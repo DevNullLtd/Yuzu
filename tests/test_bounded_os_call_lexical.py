@@ -35,9 +35,9 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       timeout of their own, so a plugin reaches them through the bounded agent-core function and a second caller
       is added to ALLOWED here, on purpose, in the change that adds it;
   (i) no spelling of `hash_file_handle_bounded` (agents/core/include/yuzu/agent/win_file_hash.hpp) in a
-      plugin: it hashes a handle the caller already holds, bounded and cancellable, and no plugin
-      consumes it yet, so ALLOWED holds no entry for it; the file that first does adds one here, on
-      purpose, in the change that adds the consumer;
+      plugin except the files in ALLOWED (today the Windows shell of the Imprint baseline): it hashes a
+      handle the caller already holds, bounded and cancellable, and a second consumer adds its file to
+      ALLOWED here, on purpose, in the change that adds it;
   (j) over agent-core's own win_file_hash.hpp and win_file_hash.cpp (not plugins): the unit enables no
       privilege (no FILE_FLAG_BACKUP_SEMANTICS, AdjustTokenPrivileges, SeBackupPrivilege or its
       relatives), moves no file pointer (no SetFilePointer(Ex): reads are positioned), spells no
@@ -80,7 +80,10 @@ ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            ("certificates/src/certificates_scan_win.cpp", "read_file_content_chunk"),
            ("certificates/src/protocols_reader.cpp", "read_file_content_chunk"),
            # the one consumer of the bounded firmware variable read (ADR-3010 D5: the Secure Boot and MOK sources of `discover` on Linux)
-           ("certificates/src/certificates_discover_linux.cpp", "read_efi_variable")}
+           ("certificates/src/certificates_discover_linux.cpp", "read_efi_variable"),
+           # the one consumer of the bounded handle hash: the Windows shell of the Imprint baseline, which hands it the
+           # attribute-only handle it has already judged a plain file (never a placeholder)
+           ("imprint/src/imprint_fs_win.cpp", "hash_file_handle_bounded")}
 
 # Frozen plugin-local sites, relative to agents/plugins: definitions of bounded_call* wrappers
 # count too. Lower a number when a site moves to agent-core; never raise one (ADR-3008 D7 repeats
@@ -248,8 +251,9 @@ def scan(name, raw, seam):
                          "its file to ALLOWED here, on purpose (ADR-3008)")
     for m in HANDLE_HASH.finditer(code):
         if (name, m[1]) not in ALLOWED:
-            found.append(f"{name}: names {m[1]}, the bounded handle hash: no plugin names it yet; the file "
-                         "that first does adds itself to ALLOWED here, on purpose (ADR-3008)")
+            found.append(f"{name}: names {m[1]}, the bounded handle hash: only the files in ALLOWED here may "
+                         "(today the Windows shell of the Imprint baseline); a new consumer adds its file to "
+                         "ALLOWED here, on purpose (ADR-3008)")
     return tuple(found), len(SITE.findall(code))
 
 

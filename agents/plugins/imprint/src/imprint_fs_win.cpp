@@ -14,6 +14,13 @@
  * handle can neither read nor recall a file. The handle's own attributes and tag are judged again (it must
  * still be a file with no recall bit), and the stamp is read from the handle.
  *
+ * A HASH opens the file the same way (attributes only), judges the handle the same way (a recall attribute is
+ * a placeholder and no hash call is made), and hands that held handle to agent core's bounded handle hash:
+ * the one call that duplicates it, reads the file on its own worker with a deadline and a cancel flag, and
+ * proves the stamp did not move. The call takes no callback, so the baseline's pacing acts between files on
+ * Windows, the read runs in background I/O mode, and a stop reaches a running hash through the plugin's
+ * cancel flag.
+ *
  * THE SCOPE of a walk or hash is the thread environment of the file search worker: background priority for
  * the thread's CPU and I/O, no hard-error dialog for a volume that is not ready, and the cloud files shown as
  * they are (thread-scoped, never the process-wide switch). The worker thread outlives every walk, so the
@@ -29,6 +36,7 @@
 #include <win_thread_error_mode.hpp>
 
 #include <yuzu/agent/confined_fs.hpp>
+#include <yuzu/agent/win_file_hash.hpp>
 #include <yuzu/agent/win_volumes.hpp>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -41,6 +49,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -56,13 +65,58 @@ namespace wr = yuzu::shared::fs_walk::win_rules;
 namespace cfs = yuzu::agent::confined_fs;
 
 /// What an opened handle says about its entry.
-enum class Judgement { file, recalled, other };
+enum class Judgement { file, recalled, link, other };
 
 [[nodiscard]] Judgement judge(const cfs::OpenFileResult& opened) noexcept {
     if (wr::has_recall(opened.attributes))
         return Judgement::recalled;
     const wr::Listed now = wr::classify(opened.attributes, opened.reparse_tag);
-    return now.type == fsw::DirEntry::Type::file && !now.gap ? Judgement::file : Judgement::other;
+    if (now.type == fsw::DirEntry::Type::file && !now.gap)
+        return Judgement::file;
+    return now.type == fsw::DirEntry::Type::link ? Judgement::link : Judgement::other;
+}
+
+/// What a bounded handle hash that did not return a digest means for the file's row.
+[[nodiscard]] HashKind hash_kind_of(const yuzu::agent::win::HandleHashResult& r) noexcept {
+    using yuzu::agent::BoundedStatus;
+    using yuzu::agent::win::HandleHashOutcome;
+    switch (r.status) {
+    case BoundedStatus::Completed:
+        break;
+    case BoundedStatus::TimedOut:
+        return HashKind::timeout;
+    case BoundedStatus::Busy:
+    case BoundedStatus::Abandoned:
+    case BoundedStatus::Rejected:
+        return HashKind::busy; // another hash is in flight or its worker has not returned: a later batch
+    }
+    switch (r.outcome) {
+    case HandleHashOutcome::ok:
+        return HashKind::ok;
+    case HandleHashOutcome::cancelled:
+        return HashKind::interrupted;
+    case HandleHashOutcome::timeout:
+        return HashKind::timeout;
+    case HandleHashOutcome::not_regular:
+        return HashKind::not_regular;
+    case HandleHashOutcome::link:
+        return HashKind::link;
+    case HandleHashOutcome::placeholder:
+        return HashKind::placeholder;
+    case HandleHashOutcome::changed:
+        return HashKind::changed;
+    case HandleHashOutcome::sharing_violation:
+        return HashKind::sharing_violation;
+    case HandleHashOutcome::access_denied:
+        return HashKind::access_denied;
+    case HandleHashOutcome::oversize: // no cap is asked for
+    case HandleHashOutcome::read_failed:
+    case HandleHashOutcome::reopen_failed:
+    case HandleHashOutcome::unsupported:
+    case HandleHashOutcome::unknown:
+        break;
+    }
+    return HashKind::read_failure;
 }
 
 /// One unit's filesystem: the shared Windows leg for the drive root. Not thread-safe: one walk at a time, as
@@ -70,8 +124,9 @@ enum class Judgement { file, recalled, other };
 /// destructor.
 class WinFs {
 public:
-    WinFs(char drive, std::string fs_type)
-        : leg_(std::string{drive, ':', '\\'}, {},
+    WinFs(char drive, std::string fs_type, std::shared_ptr<const std::atomic<bool>> cancel)
+        : cancel_(std::move(cancel)),
+          leg_(std::string{drive, ':', '\\'}, {},
                [drive](const std::string& dir) -> std::optional<std::vector<std::string>> {
                    if (fsw::drive_of_walk_path(dir) != drive)
                        return std::nullopt;
@@ -107,6 +162,62 @@ public:
         return answer;
     }
 
+    /// The hash of the file at `path`, whose directory is the leg's current or a new directory of the drive. The
+    /// stop hook is asked once, before anything is opened.
+    [[nodiscard]] HashAnswer hash(const std::string& path, std::chrono::milliseconds deadline,
+                                  const std::function<bool()>& between_reads) {
+        HashAnswer answer; // read_failure until something better is known
+        if (!between_reads()) {
+            answer.kind = HashKind::interrupted;
+            return answer;
+        }
+        const std::size_t slash = path.rfind('/');
+        if (slash == std::string::npos || slash + 1 >= path.size())
+            return answer;
+        const std::string dir = path.substr(0, slash == 2 ? 3 : slash); // "X:/f" is the root's entry
+        const auto held = leg_.acquire(dir);
+        if (held.failure) {
+            if (held.failure->list == fsw::ListError::permission_denied)
+                answer.kind = HashKind::access_denied;
+            else if (held.failure->list == fsw::ListError::dataless)
+                answer.kind = HashKind::placeholder;
+            return answer;
+        }
+        const cfs::OpenFileResult opened = cfs::open_file_attributes_at(held.handle, path.substr(slash + 1), leg_.identity());
+        if (!opened.h.valid()) {
+            if (wr::list_error_of(opened.reason, static_cast<std::uint32_t>(opened.os_error), opened.reparse_tag) ==
+                fsw::ListError::permission_denied)
+                answer.kind = HashKind::access_denied;
+            return answer;
+        }
+        switch (judge(opened)) {
+        case Judgement::file:
+            break;
+        case Judgement::recalled: // no hash call is made for a placeholder
+            answer.kind = HashKind::placeholder;
+            return answer;
+        case Judgement::link:
+            answer.kind = HashKind::link;
+            return answer;
+        case Judgement::other:
+            answer.kind = HashKind::not_regular;
+            return answer;
+        }
+        const yuzu::agent::win::HandleHashResult hashed = yuzu::agent::win::hash_file_handle_bounded(
+            opened.h.get(), std::numeric_limits<std::uint64_t>::max(), deadline, cancel_,
+            yuzu::agent::win::HashIoMode::background);
+        answer.kind = hash_kind_of(hashed);
+        if (answer.kind != HashKind::ok)
+            return answer;
+        const auto digest = digest_of_hex(hashed.hex);
+        if (!digest)
+            return HashAnswer{}; // a digest that is not 32 bytes of hex is a failed read
+        answer.sha256 = *digest;
+        answer.before = hashed.stamp; // the call proved the stamp equal before the first read and after the last
+        answer.after = hashed.stamp;
+        return answer;
+    }
+
 private:
     [[nodiscard]] static fsw::WinDirLegOptions options_of(char drive, std::string fs_type) {
         fsw::WinDirLegOptions options;
@@ -118,6 +229,7 @@ private:
         return options;
     }
 
+    std::shared_ptr<const std::atomic<bool>> cancel_;
     fsw::WinDirLeg leg_;
 };
 
@@ -149,9 +261,10 @@ ScopeGuard make_fs_scope() {
     return std::make_shared<FsScope>();
 }
 
-UnitFs make_unit_fs(const ImprintUnit& unit, std::shared_ptr<std::atomic<bool>> /*cancel*/,
+UnitFs make_unit_fs(const ImprintUnit& unit, std::shared_ptr<std::atomic<bool>> cancel,
                     std::function<void(const std::string&)> /*on_access*/) {
-    const auto fs = std::make_shared<WinFs>(fsw::drive_of_walk_path(unit.walk_root).value_or('\0'), unit.fs_type);
+    const auto fs = std::make_shared<WinFs>(fsw::drive_of_walk_path(unit.walk_root).value_or('\0'), unit.fs_type,
+                                            std::move(cancel));
     UnitFs out;
     out.ops.list = [fs](const std::string& dir, std::size_t cap) { return fs->list(dir, cap); };
     out.ops.list_page = [fs](const std::string& dir, const fsw::ListFloor& floor, std::size_t cap,
@@ -159,6 +272,8 @@ UnitFs make_unit_fs(const ImprintUnit& unit, std::shared_ptr<std::atomic<bool>> 
     out.ops.open_file = [](const std::string&) -> std::optional<fsw::FileView> { return std::nullopt; }; // never read
     out.ops.now = [] { return std::chrono::steady_clock::now(); };
     out.stamp = [fs](const std::string& dir, const fsw::DirEntry& entry) { return fs->stamp(dir, entry); };
+    out.hash = [fs](const std::string& path, std::chrono::milliseconds deadline,
+                    const std::function<bool()>& between_reads) { return fs->hash(path, deadline, between_reads); };
     return out;
 }
 

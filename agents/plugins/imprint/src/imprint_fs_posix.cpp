@@ -127,17 +127,6 @@ StampAnswer stamp_of(const fsw::PosixFs& posix, const std::string& dir, const fs
     }
 }
 
-/// The 32 bytes of a lowercase hex digest; nullopt when it is not one.
-[[nodiscard]] std::optional<Sha256Digest> digest_of_hex(const std::string& hex) noexcept {
-    if (hex.size() != 2 * std::tuple_size_v<Sha256Digest>)
-        return std::nullopt;
-    const auto nibble = [](char c) { return c >= 'a' ? c - 'a' + 10 : c - '0'; };
-    Sha256Digest out{};
-    for (std::size_t i = 0; i < out.size(); ++i)
-        out[i] = static_cast<std::uint8_t>(nibble(hex[2 * i]) << 4 | nibble(hex[2 * i + 1]));
-    return out;
-}
-
 /// The hash of the file at `path` through its own confined open. `between_reads` and `cancel` are asked
 /// before every read; either one ends the hash as interrupted with nothing hashed to the end.
 HashAnswer hash_of(const fsw::PosixFs& posix, const std::atomic<bool>* cancel, const std::string& path,

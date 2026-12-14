@@ -21,9 +21,14 @@
 #include "win_junction_test_support.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <fstream>
+#include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -169,6 +174,99 @@ TEST_CASE("imprint fs win: the boundary plans this device", "[imprint][fs]") {
         CHECK(fsw::is_drive_root_walk_path(u.walk_root));
         CHECK_FALSE(u.volume_key.empty());
     }
+}
+
+// ---- hashing ----
+
+namespace {
+
+constexpr std::string_view kAbcSha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+std::string hex_of(const Sha256Digest& d) {
+    std::string out;
+    for (const auto b : d)
+        out += std::format("{:02x}", b);
+    return out;
+}
+
+const std::function<bool()> kAlways = [] { return true; };
+
+/// A file held open for writing with no sharing: a second open for data is refused with a sharing violation.
+struct HeldNoSharing {
+    HANDLE h;
+    explicit HeldNoSharing(const stdfs::path& p)
+        : h(::CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)) {}
+    ~HeldNoSharing() {
+        if (h != INVALID_HANDLE_VALUE)
+            ::CloseHandle(h);
+    }
+    HeldNoSharing(const HeldNoSharing&) = delete;
+    HeldNoSharing& operator=(const HeldNoSharing&) = delete;
+};
+
+} // namespace
+
+TEST_CASE("imprint fs win: the digest of a file is its SHA-256 and the stamps around the read are equal",
+          "[imprint][fs][hash]") {
+    WinTree t;
+    t.write("abc", "abc");
+    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const HashAnswer a = fs.hash(WinTree::walk(t.root / "abc"), std::chrono::seconds{10}, kAlways);
+    REQUIRE(a.kind == HashKind::ok);
+    CHECK(hex_of(a.sha256) == kAbcSha256);
+    CHECK(a.before == a.after);
+    CHECK(a.before.size == 3);
+    // the same file as the enumeration stamp saw it: classify takes the digest for the row
+    const StampAnswer enumerated = fs.stamp(WinTree::walk(t.root), file_entry("abc"));
+    REQUIRE(enumerated.kind == StampAnswer::Kind::stamped);
+    CHECK(a.before.id == enumerated.stamp.id);
+}
+
+TEST_CASE("imprint fs win: a file another handle holds with no sharing is a sharing violation and stays pending",
+          "[imprint][fs][hash]") {
+    WinTree t;
+    t.write("held", "data");
+    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const StampAnswer enumerated = fs.stamp(WinTree::walk(t.root), file_entry("held"));
+    REQUIRE(enumerated.kind == StampAnswer::Kind::stamped);
+    const HeldNoSharing held{t.root / "held"};
+    REQUIRE(held.h != INVALID_HANDLE_VALUE);
+    const HashAnswer a = fs.hash(WinTree::walk(t.root / "held"), std::chrono::seconds{10}, kAlways);
+    CHECK(a.kind == HashKind::sharing_violation);
+    PendingFile row;
+    row.file_id = file_id_of(enumerated.stamp.id);
+    row.size = static_cast<int64_t>(enumerated.stamp.size);
+    const Verdict v = classify(row, a);
+    CHECK(v.kind == Verdict::Kind::pending);
+    CHECK(v.reason == "sharing_violation");
+}
+
+TEST_CASE("imprint fs win: a stop ends a hash before any call is made", "[imprint][fs][hash]") {
+    WinTree t;
+    t.write("held", "data");
+    const HeldNoSharing held{t.root / "held"};
+    REQUIRE(held.h != INVALID_HANDLE_VALUE);
+    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    // the file would answer a sharing violation if the hash were attempted: interrupted proves it was not
+    CHECK(fs.hash(WinTree::walk(t.root / "held"), std::chrono::seconds{10}, [] { return false; }).kind ==
+          HashKind::interrupted);
+
+    // the plugin's cancel flag reaches the bounded call, which reads it before its first query
+    t.write("abc", "abc");
+    const auto cancel = std::make_shared<std::atomic<bool>>(true);
+    const UnitFs cancelled = make_unit_fs(t.unit(), cancel);
+    const HashAnswer a = cancelled.hash(WinTree::walk(t.root / "abc"), std::chrono::seconds{10}, kAlways);
+    CHECK(a.kind == HashKind::interrupted);
+    CHECK(hex_of(a.sha256) == std::string(64, '0'));
+}
+
+TEST_CASE("imprint fs win: a link or a missing name is refused with no digest", "[imprint][fs][hash]") {
+    WinTree t;
+    t.write("target/inner.txt");
+    REQUIRE(yuzu::test::create_junction(t.root / "junction", t.root / "target"));
+    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    CHECK(fs.hash(WinTree::walk(t.root / "junction"), std::chrono::seconds{10}, kAlways).kind == HashKind::link);
+    CHECK(fs.hash(WinTree::walk(t.root / "gone"), std::chrono::seconds{10}, kAlways).kind == HashKind::read_failure);
 }
 
 #endif // _WIN32
