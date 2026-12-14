@@ -281,3 +281,66 @@ TEST_CASE("imprint exclusions: an interrupted page is returned as it came, and a
     no_paging.list = base.list;
     CHECK_FALSE(excluding(no_paging, policy, noted.fn()).list_page);
 }
+
+// ---- where an excluded directory falls on a volume ----
+
+TEST_CASE("imprint exclusions: an excluded directory that is, or holds, a volume's root excludes the volume",
+          "[imprint][exclusions]") {
+    using Kind = ExclusionScope::Kind;
+    for (const char* dir : {"/", "/mnt", "/mnt/data"}) {
+        INFO(dir);
+        CHECK(scope_on(dir, "/mnt/data", {}, no_fold).kind == Kind::whole_volume);
+    }
+    // a unit walked from a subdirectory of its mount is excluded by the mount point too
+    CHECK(scope_on("/mnt/data", "/mnt/data/home/alex", {}, no_fold).kind == Kind::whole_volume);
+    // Windows: the drive root excludes its own volume and no other
+    CHECK(scope_on("C:/", "C:/", {}, no_fold).kind == Kind::whole_volume);
+    CHECK(scope_on("C:/", "D:/", {}, no_fold).kind == Kind::none);
+    CHECK(scope_on("D:/x", "C:/", {}, no_fold).kind == Kind::none);
+}
+
+TEST_CASE("imprint exclusions: a directory below the walk root is a subtree, named by its components",
+          "[imprint][exclusions]") {
+    using Kind = ExclusionScope::Kind;
+    const auto below = scope_on("/mnt/data/x/y", "/mnt/data", {}, no_fold);
+    CHECK(below.kind == Kind::below);
+    CHECK(below.components == std::vector<std::string>{"x", "y"});
+    // from the root of a Linux system
+    const auto top = scope_on("/var/cache", "/", {}, no_fold);
+    CHECK(top.kind == Kind::below);
+    CHECK(top.components == std::vector<std::string>{"var", "cache"});
+    // from a drive root
+    const auto drive = scope_on("C:/Users/x", "C:/", {}, no_fold);
+    CHECK(drive.kind == Kind::below);
+    CHECK(drive.components == std::vector<std::string>{"Users", "x"});
+}
+
+TEST_CASE("imprint exclusions: a component boundary decides, and a nested unit owns what is under its mount",
+          "[imprint][exclusions]") {
+    using Kind = ExclusionScope::Kind;
+    CHECK(scope_on("/mnt/database", "/mnt/data", {}, no_fold).kind == Kind::none);
+    CHECK(scope_on("/mnt/dat", "/mnt/data", {}, no_fold).kind == Kind::none);
+    CHECK(scope_on("/srv/x", "/mnt/data", {}, no_fold).kind == Kind::none);
+    const std::vector<std::string> prune{"/mnt/data/nested"};
+    // under the nested mount: that unit's, not this one's
+    CHECK(scope_on("/mnt/data/nested/x", "/mnt/data", prune, no_fold).kind == Kind::none);
+    CHECK(scope_on("/mnt/data/nested/x", "/mnt/data/nested", {}, no_fold).kind == Kind::below);
+    // the mount point itself is the nested unit's whole volume
+    CHECK(scope_on("/mnt/data/nested", "/mnt/data", prune, no_fold).kind == Kind::none);
+    CHECK(scope_on("/mnt/data/nested", "/mnt/data/nested", {}, no_fold).kind == Kind::whole_volume);
+    // a directory that holds the nested mount is a subtree of this unit and the whole of the nested one
+    CHECK(scope_on("/mnt/data/a", "/mnt/data", {"/mnt/data/a/b"}, no_fold).kind == Kind::below);
+    CHECK(scope_on("/mnt/data/a", "/mnt/data/a/b", {}, no_fold).kind == Kind::whole_volume);
+    // a sibling that merely shares a prefix with the mount is this unit's
+    CHECK(scope_on("/mnt/data/nested2", "/mnt/data", prune, no_fold).kind == Kind::below);
+}
+
+TEST_CASE("imprint exclusions: the fold decides which spelling is the same directory", "[imprint][exclusions]") {
+    using Kind = ExclusionScope::Kind;
+    CHECK(scope_on("/MNT/Data/X", "/mnt/data", {}, toy_fold).kind == Kind::below);
+    CHECK(scope_on("/MNT/Data/X", "/mnt/data", {}, toy_fold).components == std::vector<std::string>{"X"});
+    CHECK(scope_on("/MNT/DATA", "/mnt/data", {}, toy_fold).kind == Kind::whole_volume);
+    CHECK(scope_on("/mnt/data/NESTED/x", "/mnt/data", {"/mnt/data/nested"}, toy_fold).kind == Kind::none);
+    // byte-exact: another case is another directory
+    CHECK(scope_on("/MNT/data/x", "/mnt/data", {}, no_fold).kind == Kind::none);
+}

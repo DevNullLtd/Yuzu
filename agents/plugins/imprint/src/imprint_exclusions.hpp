@@ -251,6 +251,67 @@ private:
     std::string corrupt_prefix_;
 };
 
+/// Where an excluded directory falls on one volume's walk.
+struct ExclusionScope {
+    enum class Kind {
+        none,         // the directory is not on this volume's walk
+        whole_volume, // the directory is the walk root or holds it: the volume is not indexed
+        below,        // the directory lies under the walk root: only that subtree is not indexed
+    };
+    Kind kind{Kind::none};
+    std::vector<std::string> components; // below: the components after the walk root, as the operator spelled them
+};
+
+namespace detail {
+
+/// The components of an absolute path: `/a/b` gives {a, b}, `C:/a` gives {C:, a}, a root gives none or {C:}.
+[[nodiscard]] inline std::vector<std::string> components_of(std::string_view path) {
+    std::vector<std::string> out;
+    for (std::size_t at = 0; at < path.size();) {
+        const std::size_t next = path.find('/', at);
+        const std::string_view part = path.substr(at, next == std::string_view::npos ? next : next - at);
+        if (!part.empty())
+            out.emplace_back(part);
+        at = next == std::string_view::npos ? path.size() : next + 1;
+    }
+    return out;
+}
+
+/// `longer` is `prefix` or below it, comparing each component in its folded spelling.
+[[nodiscard]] inline bool starts_with_components(const std::vector<std::string>& longer,
+                                                 const std::vector<std::string>& prefix, const FoldFn& fold) {
+    if (prefix.size() > longer.size())
+        return false;
+    for (std::size_t i = 0; i < prefix.size(); ++i)
+        if (fold(longer[i]) != fold(prefix[i]))
+            return false;
+    return true;
+}
+
+} // namespace detail
+
+/// Maps the operator's directory onto the volume walked from `walk_root`, whose nested units' mount points
+/// are `prune`. Every comparison is on components, in the spelling `fold` gives. A directory under one of
+/// the prune mounts belongs to that mount's own unit, not to this one.
+[[nodiscard]] inline ExclusionScope scope_on(std::string_view excluded_dir, std::string_view walk_root,
+                                             const std::vector<std::string>& prune, const FoldFn& fold) {
+    const auto dir = detail::components_of(excluded_dir);
+    const auto root = detail::components_of(walk_root);
+    ExclusionScope out;
+    if (detail::starts_with_components(root, dir, fold)) {
+        out.kind = ExclusionScope::Kind::whole_volume;
+        return out;
+    }
+    if (!detail::starts_with_components(dir, root, fold))
+        return out;
+    for (const auto& mount : prune)
+        if (detail::starts_with_components(dir, detail::components_of(mount), fold))
+            return out;
+    out.kind = ExclusionScope::Kind::below;
+    out.components.assign(dir.begin() + static_cast<std::ptrdiff_t>(root.size()), dir.end());
+    return out;
+}
+
 /// Told once per excluded entry the walk meets: its path and the reason token.
 using NoteFn = std::function<void(std::string_view scope, std::string_view reason)>;
 
