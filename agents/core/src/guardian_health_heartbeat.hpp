@@ -149,6 +149,10 @@ inline constexpr char kGuardianCompensationPendingAgeTag[] =
 /// "Pending too long" is what this measures, not proof of a hang.
 inline constexpr char kGuardianDisarmPendingAgeTag[] = "yuzu.guardian_disarm_pending_age_seconds";
 
+/// GuardianFixCoordinator::stalled_writes(): Spark fix writes not finished past their
+/// deadline, a CURRENT count. Sparse (0 omits); structurally absent while prefer_spark_ is false.
+inline constexpr char kGuardianFixWritesStalledTag[] = "yuzu.guardian_fix_writes_stalled";
+
 /// M1 health-stream telemetry (F5: widened from a single scalar to a stats struct, mirroring
 /// GuardianJournalStats in guardian_journal_heartbeat.hpp, now that there are three sibling
 /// counters instead of one; #4783 commit 4 added the legacy-sink loss-visibility pair; a
@@ -174,6 +178,7 @@ struct GuardianHealthStats {
     std::uint64_t detach_post_commit_failures{0};     ///< #5404 P1
     std::uint64_t claims_dropped_at_stop{0};          ///< #5404 P1
     std::uint64_t ack_maint_exceptions{0};            ///< #5404 P2
+    std::uint64_t fix_writes_stalled{0};              ///< engine-owned, a current count
     std::uint64_t rules_skipped{0};                   ///< #7658: engine-owned, filled by the engine
     std::uint64_t rules_rebuilt_unhealthy{0};         ///< #7658: engine-owned, filled by the engine
 };
@@ -228,6 +233,8 @@ void emit_guardian_health_heartbeat_tags(TagMap& tags, const GuardianHealthStats
         tags[kGuardianClaimsDroppedAtStopTag] = std::to_string(s.claims_dropped_at_stop);
     if (s.ack_maint_exceptions != 0)
         tags[kGuardianAckMaintExceptionsTag] = std::to_string(s.ack_maint_exceptions);
+    if (s.fix_writes_stalled != 0)
+        tags[kGuardianFixWritesStalledTag] = std::to_string(s.fix_writes_stalled);
     if (s.rules_skipped != 0)
         tags[kGuardianRulesSkippedTag] = std::to_string(s.rules_skipped);
     if (s.rules_rebuilt_unhealthy != 0)

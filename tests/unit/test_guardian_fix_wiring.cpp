@@ -270,6 +270,27 @@ TEST_CASE("fix wiring: a signal that cannot be built leaves the drift to the eva
     CHECK(j.world->writes.load() == 0);
 }
 
+TEST_CASE("fix wiring: a stalled write makes its current rule unhealthy", "[guardian][fix]") {
+    Joined j;
+    std::vector<FixSignal> held;
+    j.rt->set_fix_observer([&held](const std::vector<FixSignal>& batch) {
+        held.insert(held.end(), batch.begin(), batch.end());
+    });
+    j.rt->evaluate_key(j.key, EvalReason::Initial);
+    REQUIRE(held.size() == 1);
+    (void)drain_all(*j.rt);
+    CHECK(j.rt->report_fix_stalled("r1", 999));
+    CHECK(j.rt->report_fix_stalled("nope", held[0].generation));
+    CHECK(drain_all(*j.rt).empty());
+    CHECK(j.rt->report_fix_stalled("r1", held[0].generation));
+    const auto sent = drain_all(*j.rt);
+    REQUIRE(sent.size() == 1);
+    CHECK(sent[0].domain == OutboxDomain::Health);
+    CHECK_FALSE(sent[0].healthy);
+    CHECK(sent[0].rule_id == "r1");
+    j.rt->set_fix_observer({});
+}
+
 TEST_CASE("fix wiring: a stale drift is dropped, a write already made is still reported",
           "[guardian][fix]") {
     Joined j;

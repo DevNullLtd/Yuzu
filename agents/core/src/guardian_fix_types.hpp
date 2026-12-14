@@ -101,6 +101,10 @@ public:
     /// returns true: the record is dropped.
     [[nodiscard]] virtual bool report(const std::string& rule_id, std::uint64_t generation,
                                       const GuardDrift& record, std::int64_t detected_wall_ns) = 0;
+    /// The write for this rule is not finished past its deadline. Same return contract
+    /// as report().
+    [[nodiscard]] virtual bool report_stalled(const std::string& rule_id,
+                                              std::uint64_t generation) = 0;
     /// A write just succeeded and its record is still to come: the compliant read that
     /// follows is not a change of its own.
     virtual void mark_fixed(const std::string& /*rule_id*/, std::uint64_t /*generation*/) {}

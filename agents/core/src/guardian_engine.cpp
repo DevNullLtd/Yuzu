@@ -2251,6 +2251,8 @@ GuardianHealthStats GuardianEngine::spark_claim_health_stats() const { // #5404
         std::lock_guard lock(mtx_);
         if (spark_runtime_)
             s = guardian_spark_claim_health_stats(*spark_runtime_);
+        if (fix_coordinator_)
+            s.fix_writes_stalled = fix_coordinator_->stalled_writes();
     }
     // #7658: filled after the lock is released, like ack_maint_exceptions: engine atomics.
     s.ack_maint_exceptions = ack_maint_exceptions();

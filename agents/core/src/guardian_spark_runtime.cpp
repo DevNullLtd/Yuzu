@@ -6130,6 +6130,40 @@ bool GuardianSparkRuntime::report_fix(const std::string& rule_id, std::uint64_t 
     return true;
 }
 
+bool GuardianSparkRuntime::report_fix_stalled(const std::string& rule_id,
+                                              std::uint64_t generation) {
+    std::function<void()> waker;
+    {
+        std::lock_guard<std::mutex> lk{registry_mu_};
+        if (stopping_)
+            return true;
+        const auto it = rules_.find(rule_id);
+        if (it == rules_.end() || !it->second->active || it->second->generation != generation)
+            return true;
+        const std::string agent_id = agent_id_fn_ ? agent_id_fn_() : std::string{};
+        const std::int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count();
+        std::vector<OutboxEntry> entries;
+        entries.push_back(OutboxEntry::health(
+            rule_id, generation, make_event_id(rule_id, ms, agent_id), ms * 1'000'000,
+            /*healthy=*/false,
+            "fix write has not finished; its key is not written again until it does",
+            guard_type_for(it->second->assertion.kind), it->second->assertion.rule_name));
+        {
+            std::lock_guard<std::mutex> ob{outbox_mu_};
+            for (auto& e : entries)
+                stamp_seq_locked(e);
+            if (!outbox_.enqueue_all(std::move(entries)))
+                return false;
+        }
+        waker = outbox_enqueue_waker_;
+    }
+    if (waker)
+        waker();
+    return true;
+}
+
 void GuardianSparkRuntime::set_fix_observer(FixObserver observer) {
     std::lock_guard<std::mutex> lk{registry_mu_};
     fix_observer_ = std::move(observer);

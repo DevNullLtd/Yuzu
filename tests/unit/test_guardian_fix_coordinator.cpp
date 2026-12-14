@@ -74,6 +74,7 @@ struct Port : IFixPort {
     std::vector<std::string> rechecks;
     std::vector<GuardDrift> records;
     std::vector<std::int64_t> detected;
+    std::vector<std::string> stalls; ///< rule ids reported stalled
     bool refuse{false};
     mutable bool throw_once{false}; ///< still_current throws the next time it is asked
     mutable int stale_after{-1}; ///< still_current answers true this many more times
@@ -108,6 +109,17 @@ struct Port : IFixPort {
         records.push_back(d);
         detected.push_back(detected_wall_ns);
         return true;
+    }
+    bool report_stalled(const std::string& id, std::uint64_t) override {
+        std::lock_guard<std::mutex> lk{mu};
+        if (refuse)
+            return false;
+        stalls.push_back(id);
+        return true;
+    }
+    std::size_t stall_count() const {
+        std::lock_guard<std::mutex> lk{mu};
+        return stalls.size();
     }
     std::size_t record_count() const {
         std::lock_guard<std::mutex> lk{mu};
@@ -394,12 +406,19 @@ TEST_CASE("fix coordinator: a hung write alerts at its deadline, and the result 
     rig.send(drift(rig, "a"));
     REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
     CHECK(rig.port->record_count() == 0);
+    CHECK(rig.co->stalled_writes() == 0);
+    CHECK(rig.port->stall_count() == 0);
     rig.advance(10s);
     rig.expect(1, 1);
     CHECK_FALSE(rig.port->record(0).remediation_attempted);
+    CHECK(rig.co->stalled_writes() == 1);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 1; }));
+    rig.advance(60s); // said once per write, not on every tick
+    CHECK(rig.port->stall_count() == 1);
     rig.actions->set_hold(false);
     rig.expect(1, 2);
     CHECK(rig.port->record(1).remediation_attempted);
+    CHECK(rig.co->stalled_writes() == 0);
 }
 
 TEST_CASE("fix coordinator: a failed write is reported as attempted and not successful",

@@ -117,6 +117,7 @@ struct Record {
     GuardDrift drift;
     std::int64_t detected_wall_ns{0};
     std::string recheck_key; ///< re-read this key once the record is stored, or empty
+    bool stalled{false};     ///< report_stalled() rather than report(); `drift` is unused
 };
 
 /// Stalled overflow threads replaced and still inside their write.
@@ -150,6 +151,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     std::atomic<bool> fail_launch{false};
     std::atomic<bool> enabled{true};
     std::atomic<std::uint64_t> dropped{0};
+    std::atomic<std::uint64_t> stalled{0}; ///< overdue entries of `jobs`
 
     /// Guards the policy state below. Order: a key's eval_mu, then this, then anything the
     /// port takes in still_current(). Never held across report(), a recheck or a write.
@@ -574,7 +576,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         // Plain drifts of one rule fold while they wait; result records never do.
         if (!drift.remediation_attempted) {
             for (Record& r : pending) {
-                if (r.rule_id == rule_id && r.generation == generation &&
+                if (r.rule_id == rule_id && r.generation == generation && !r.stalled &&
                     !r.drift.remediation_attempted) {
                     drift.collapsed_count += r.drift.collapsed_count + 1;
                     r.drift = std::move(drift);
@@ -621,7 +623,9 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             state.unlock();
             bool stored = false;
             try {
-                stored = port->report(r.rule_id, r.generation, r.drift, r.detected_wall_ns);
+                stored = r.stalled ? port->report_stalled(r.rule_id, r.generation)
+                                   : port->report(r.rule_id, r.generation, r.drift,
+                                                  r.detected_wall_ns);
             } catch (...) {}
             state.lock();
             if (!stored) {
@@ -853,11 +857,14 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         Job j = std::move(jit->second);
         jobs.erase(jit);
         busy_keys.erase({j.cls, j.key});
+        if (j.overdue)
+            stalled.fetch_sub(1);
 
         const FixOutcome& out = c.outcome;
         // After any write, or a value found already right, re-read: a write that raises
         // no event would otherwise leave the rule Drifted, and a later drift unfixed.
-        bool recheck = out.attempted || out.already_compliant;
+        // An overdue write was reported stalled, so a fresh read follows even a skip.
+        bool recheck = out.attempted || out.already_compliant || j.overdue;
         const auto rit = rules.find(j.rule_id);
         if (rit != rules.end() && rit->second.job == c.job) {
             Rule& r = rit->second;
@@ -903,6 +910,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             if (j.overdue || now < j.deadline)
                 continue;
             j.overdue = true;
+            stalled.fetch_add(1);
             try {
                 spdlog::warn("Guardian: a write for rule '{}' has not finished; its key is not "
                              "written again until it does",
@@ -910,6 +918,11 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             } catch (...) {}
             if (std::exchange(j.owes_alert, false))
                 queue_record(j.rule_id, j.generation, j.drift, j.detected_wall_ns);
+            // After the drift record, so the rule's last word at the server is "errored".
+            pending.push_back(Record{.rule_id = j.rule_id,
+                                     .generation = j.generation,
+                                     .drift = {},
+                                     .stalled = true});
         }
         for (auto& [rule_id, r] : rules) {
             if (!r.wake_at || now < *r.wake_at)
@@ -1198,6 +1211,10 @@ GuardianFixCoordinator::dispatcher() {
     return [core = core_](const std::string& key, std::function<void(const FixPreRead&)> report) {
         return core->dispatch(key, std::move(report));
     };
+}
+
+std::uint64_t GuardianFixCoordinator::stalled_writes() const noexcept {
+    return core_->stalled.load();
 }
 
 std::uint64_t GuardianFixCoordinator::dropped_records() const noexcept {

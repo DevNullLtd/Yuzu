@@ -263,6 +263,7 @@ TEST_CASE("every documented Guardian heartbeat tag is one the emitter actually e
                                      .detach_post_commit_failures = 1,
                                      .claims_dropped_at_stop = 1,
                                      .ack_maint_exceptions = 1,
+                                     .fix_writes_stalled = 1,
                                      // #7658: the two routine Spark-path volume tags.
                                      .rules_skipped = 1,
                                      .rules_rebuilt_unhealthy = 1});

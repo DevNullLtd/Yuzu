@@ -39,6 +39,12 @@ public:
         return !rt || rt->report_fix(rule_id, generation, record, detected_wall_ns);
     }
 
+    [[nodiscard]] bool report_stalled(const std::string& rule_id,
+                                      std::uint64_t generation) override {
+        const auto rt = runtime_.lock();
+        return !rt || rt->report_fix_stalled(rule_id, generation);
+    }
+
 private:
     std::weak_ptr<GuardianSparkRuntime> runtime_;
 };

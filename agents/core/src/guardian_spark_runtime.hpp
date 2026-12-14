@@ -1321,6 +1321,9 @@ public:
     /// record says so when it is stored; this covers the time until then.
     void mark_fixed(const std::string& rule_id, std::uint64_t generation);
 
+    /// guard.unhealthy for a rule whose fix write is not finished past its deadline.
+    /// False = the outbox refused it. A stale generation returns true: nothing is sent.
+    [[nodiscard]] bool report_fix_stalled(const std::string& rule_id, std::uint64_t generation);
     /// A push re-delivered this unchanged rule on purpose: its next fix signal says so, and
     /// the fix path restarts its retry policy.
     void mark_repushed(const std::string& rule_id);

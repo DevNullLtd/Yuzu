@@ -122,6 +122,7 @@ GuardianHealthStats all_nonzero_stats() {
     s.claim_index_release_failures = 12;   // #5404
     s.claim_drain_failures = 13;           // #5404
     s.retained_tombstones = 14;            // #5404
+    s.fix_writes_stalled = 23;
     s.detach_sweep_left_residue = 15;      // #5404
     s.detach_claim_failures = 16;          // #5404
     s.detach_post_commit_failures = 17;    // #5404
@@ -173,6 +174,7 @@ TEST_CASE("guardian health: agent emit keys bind exactly to the server table",
         {"yuzu.guardian_claim_index_release_failures", "12"},  // #5404
         {"yuzu.guardian_claim_drain_failures", "13"},          // #5404
         {"yuzu.guardian_retained_tombstones", "14"},           // #5404
+        {"yuzu.guardian_fix_writes_stalled", "23"},
         {"yuzu.guardian_detach_sweep_left_residue", "15"},     // #5404
         {"yuzu.guardian_detach_claim_failures", "16"},         // #5404
         {"yuzu.guardian_detach_post_commit_failures", "17"},   // #5404

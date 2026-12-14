@@ -18,7 +18,9 @@
  * signal it failed to handle. A second owned thread makes every
  * IFixPort::request_recheck call, because a recheck performs a blocking read. No
  * mutex here is held across a report, a recheck, a read or a write. One that never
- * returns holds its own key, which is not written again until it does; after 5 s
+ * returns holds its own key, which is not written again until it does. A write past
+ * its deadline is counted in stalled_writes() and reported once through
+ * IFixPort::report_stalled; after 5 s
  * that key's events are no longer dispatched to it, and one already waiting goes
  * to the recheck thread. Past max_fixers keys share one overflow thread, which is
  * replaced if a write on it stalls while others wait, with at most 8 stalled
@@ -107,6 +109,8 @@ public:
 
     /// Fixer threads inside a read or write (every live one once stopping), for GuardianEngine::active_io_workers().
     [[nodiscard]] std::size_t active_workers() const;
+    /// Writes not finished past write_deadline and still not back: a current count.
+    [[nodiscard]] std::uint64_t stalled_writes() const noexcept;
     /// Records dropped because max_pending_records was exceeded.
     [[nodiscard]] std::uint64_t dropped_records() const noexcept;
 
