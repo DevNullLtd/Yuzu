@@ -977,6 +977,7 @@ yuzu_server_core_lib = static_library(
     'src/offline_endpoint_store.cpp',
     'src/notification_store.cpp',
     'src/webhook_store.cpp',
+    'src/outbound_transport.cpp',   # #9380: outbound HTTP transport (no caller yet; the sender lands later)
     'src/offload_target_store.cpp',
     'src/directory_sync.cpp',
     'src/patch_manager.cpp',

@@ -113,7 +113,7 @@ inline constexpr GuardianArmMetric kGuardianArmMetrics[] = {
      "has returned and whose compensating teardown is outstanding) is the exception "
      "(#5459): its identical re-pushes are suppressed, so the application is not "
      "replaced and the gauge holds steady while a wedge is held; a forced re-apply "
-     "(the safety valve, about every 330 s at the 30 s heartbeat) may dip it within "
+     "(the safety valve, after every 10 suppressed pushes) may dip it within "
      "one application, but the dip is normally not visible at the heartbeat cadence, "
      "and the gauge falls when the wedge recovers or its hold ends by a full push that "
      "omits or re-keys the wedged rule, or by a delta push that names and re-keys it (a "
