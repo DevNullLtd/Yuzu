@@ -204,6 +204,57 @@ TEST_CASE("imprint db: a settings change writes only the keys it names and answe
     CHECK((*db)->update_settings(repair).has_value());
 }
 
+TEST_CASE("imprint db: the excluded directories are a stored setting that writes only when named",
+          "[imprint][db][open]") {
+    ScratchDir dir{"yuzu_test_imprint_excluded_"};
+    const auto path = dir.path / "imprint.db";
+    auto db = ImprintDb::open(path);
+    REQUIRE(db.has_value());
+    CHECK((*db)->settings()->excluded_dirs.empty()); // the default is no directory
+
+    SettingsChange dirs_only;
+    dirs_only.excluded_dirs = std::vector<std::string>{"/b/two", "/a/one"};
+    const auto stored = (*db)->update_settings(dirs_only);
+    REQUIRE(stored.has_value());
+    CHECK(stored->excluded_dirs == std::vector<std::string>{"/a/one", "/b/two"}); // the one spelling
+    CHECK(*(*db)->settings() == *stored);
+    CHECK(stored->enabled);
+    CHECK(stored->budget_bytes == kDefaultBudgetBytes);
+
+    // A change that names the other keys leaves the list as it is, and the reverse.
+    SettingsChange budget_only;
+    budget_only.budget_bytes = 256 * kMiB;
+    const auto after_budget = (*db)->update_settings(budget_only);
+    REQUIRE(after_budget.has_value());
+    CHECK(after_budget->excluded_dirs == stored->excluded_dirs);
+    auto raw = raw_open(path);
+    raw_exec(raw.get(), "CREATE TABLE written(key TEXT);"
+                        "CREATE TRIGGER log_write AFTER INSERT ON config "
+                        "BEGIN INSERT INTO written VALUES (new.key); END;"
+                        "CREATE TRIGGER log_update AFTER UPDATE ON config "
+                        "BEGIN INSERT INTO written VALUES (new.key); END");
+    CHECK((*db)->update_settings(dirs_only).has_value());
+    CHECK(raw_text(raw.get(), "SELECT group_concat(key) FROM written") == "excluded_dirs");
+
+    // An empty list clears it.
+    SettingsChange clear;
+    clear.excluded_dirs = std::vector<std::string>{};
+    CHECK((*db)->update_settings(clear)->excluded_dirs.empty());
+
+    // A list the parser refuses is never stored.
+    SettingsChange relative;
+    relative.excluded_dirs = std::vector<std::string>{"not/absolute"};
+    CHECK_FALSE((*db)->update_settings(relative).has_value());
+
+    // A stored list that cannot be read is an error, never a default.
+    raw_exec(raw.get(), "UPDATE config SET value='[\"relative\"]' WHERE key='excluded_dirs'");
+    const auto bad = (*db)->settings();
+    REQUIRE_FALSE(bad.has_value());
+    CHECK(bad.error().find("excluded_dirs") != std::string::npos);
+    raw_exec(raw.get(), "DELETE FROM config WHERE key='excluded_dirs'");
+    CHECK_FALSE((*db)->settings().has_value()); // a missing row too
+}
+
 TEST_CASE("imprint db: positive corruption is set aside and a fresh store is built",
           "[imprint][db][open][corruption]") {
     ScratchDir dir{"yuzu_test_imprint_corrupt_"};

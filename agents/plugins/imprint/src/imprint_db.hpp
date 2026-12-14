@@ -52,12 +52,14 @@ enum class IntegrityVerdict { ok, corrupt, busy, unreadable };
 [[nodiscard]] IntegrityVerdict classify_integrity_rc(int rc) noexcept;
 
 /// The operator's settings, stored in the config table. Defaults are the ruled ones: Imprint on,
-/// tags on, a 4 GiB budget, a 1 GiB free-disk floor.
+/// tags on, a 4 GiB budget, a 1 GiB free-disk floor, no excluded directory.
 struct Settings {
     bool enabled{true};
     bool tags_enabled{true};
     int64_t budget_bytes{kDefaultBudgetBytes};
     int64_t free_disk_floor_bytes{kDefaultFreeDiskFloorBytes};
+    /// Directories the baseline never enters (imprint_exclusions.hpp): normalised, sorted.
+    std::vector<std::string> excluded_dirs;
     bool operator==(const Settings&) const = default;
 };
 
@@ -68,8 +70,10 @@ struct SettingsChange {
     std::optional<bool> tags_enabled;
     std::optional<int64_t> budget_bytes;
     std::optional<int64_t> free_disk_floor_bytes;
+    /// A list the caller parsed with parse_excluded_dirs; the store parses it again before it keeps it.
+    std::optional<std::vector<std::string>> excluded_dirs;
     [[nodiscard]] bool any() const noexcept {
-        return enabled || tags_enabled || budget_bytes || free_disk_floor_bytes;
+        return enabled || tags_enabled || budget_bytes || free_disk_floor_bytes || excluded_dirs;
     }
 };
 

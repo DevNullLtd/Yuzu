@@ -9,6 +9,8 @@
 
 #include "imprint_db.hpp"
 
+#include "imprint_exclusions.hpp"
+
 #include <sqlite3.h>
 #include <spdlog/spdlog.h>
 
@@ -266,9 +268,11 @@ std::string insert_defaults_sql() {
     const Settings defaults;
     return std::format("INSERT OR IGNORE INTO config(key, value) VALUES "
                        "('schema_version', '{}'), ('enabled', '{}'), ('tags_enabled', '{}'), "
-                       "('budget_bytes', '{}'), ('free_disk_floor_bytes', '{}')",
+                       "('budget_bytes', '{}'), ('free_disk_floor_bytes', '{}'), "
+                       "('excluded_dirs', '{}')",
                        kSchemaVersion, defaults.enabled ? 1 : 0, defaults.tags_enabled ? 1 : 0,
-                       defaults.budget_bytes, defaults.free_disk_floor_bytes);
+                       defaults.budget_bytes, defaults.free_disk_floor_bytes,
+                       canonical_text(defaults.excluded_dirs));
 }
 
 } // namespace
@@ -586,6 +590,13 @@ std::expected<Settings, std::string> ImprintDb::settings_locked() {
         return std::unexpected(std::move(floor.error()));
     if (*budget < 0 || *floor < 0)
         return std::unexpected("config holds a negative budget or floor");
+    auto dirs = read_config(db_.get(), "excluded_dirs");
+    if (!dirs)
+        return std::unexpected(std::move(dirs.error()));
+    auto parsed = parse_excluded_dirs(*dirs);
+    if (!parsed)
+        return std::unexpected(std::format("config excluded_dirs: {}", parsed.error()));
+    s.excluded_dirs = std::move(*parsed);
     s.enabled = *enabled;
     s.tags_enabled = *tags;
     s.budget_bytes = *budget;
@@ -614,6 +625,13 @@ std::expected<Settings, std::string> ImprintDb::update_settings(const SettingsCh
         rows.emplace_back("budget_bytes", std::to_string(*change.budget_bytes));
     if (change.free_disk_floor_bytes)
         rows.emplace_back("free_disk_floor_bytes", std::to_string(*change.free_disk_floor_bytes));
+    if (change.excluded_dirs) {
+        // Kept only as a list the parser accepts, in its one spelling.
+        auto dirs = parse_excluded_dirs(canonical_text(*change.excluded_dirs));
+        if (!dirs)
+            return std::unexpected(std::format("excluded_dirs: {}", dirs.error()));
+        rows.emplace_back("excluded_dirs", canonical_text(*dirs));
+    }
     for (const auto& [key, value] : rows) {
         sqlite3_reset(stmt->get());
         if (!bind_all(stmt->get(), std::string_view{key}, std::string_view{value}) ||
