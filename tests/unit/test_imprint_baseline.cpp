@@ -1727,6 +1727,34 @@ TEST_CASE("imprint baseline: under a folding rule an entry in another case purge
     CHECK(names_in(r) == "z");
 }
 
+TEST_CASE("imprint baseline: an entry under a mount nested after its rows were stored purges them and is reported by the nested unit",
+          "[imprint][baseline][policy]") {
+    // The entry names a directory below the mount (a), or the mount point itself (b).
+    for (const char* entry : {"/r/data/secret", "/r/data"}) {
+        Rig r;
+        r.listing_ids["/r"] = 77;
+        r.add_file("/r/data/secret/x", 1);
+        r.add_file("/r/data/y", 2);
+        r.add_file("/r/keep/z", 3);
+        r.enumerate_all();
+        INFO(entry);
+        REQUIRE(names_in(r) == "x,y,z");
+        set_excluded(r, {entry});
+        const WriteFence fence{canonical_text({entry})};
+        ImprintUnit nested = r.unit; // a plan that holds /r/data as a unit of its own
+        nested.prune = {"/r/data"};
+        const SyncedUnit volume{&nested, r.volume_id};
+        const BaselineProgress held = r.progress();
+
+        CHECK(apply_policy_change(*r.db, fence, volume, held, {entry}, fold_for(Os::linux_os), r.stop, 5) ==
+              PolicyChange::applied);
+        CHECK(names_in(r) == (std::string{entry} == "/r/data" ? "z" : "y,z")); // the stored rows are gone
+        CHECK(r.progress().policy == canonical_text({entry}));                  // and the new list is the position's
+        const auto rows = r.coverage_of_volume(); // the nested unit reports the entry, not this volume
+        CHECK(std::ranges::none_of(rows, [](const std::string& row) { return row.starts_with("excluded operator_excluded "); }));
+    }
+}
+
 TEST_CASE("imprint baseline: a stop between purge batches leaves the old list on the position and the next step resumes",
           "[imprint][baseline][policy]") {
     Rig r;

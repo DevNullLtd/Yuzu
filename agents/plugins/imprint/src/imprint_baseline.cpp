@@ -515,19 +515,21 @@ PolicyChange apply_policy_change(ImprintDb& db, const WriteFence& fence, const S
     if (!root_row)
         return failed(root_row.error());
 
-    // What each list entry covers on this volume.
+    // What each list entry covers on this volume. The purge is decided without the unit's prune list: rows
+    // stored before a mount was nested below the walk root sit under that mount's path, and they go with the
+    // entry. The coverage row follows the live plan, so a directory under a nested mount is reported by that
+    // mount's own unit.
     bool whole = false;
     std::vector<std::vector<std::string>> below;
     std::vector<CoverageNote> notes;
     for (const std::string& dir : excluded_dirs) {
-        const ExclusionScope scope = scope_on(dir, unit.walk_root, unit.prune, fold);
-        if (scope.kind == ExclusionScope::Kind::none)
-            continue;
-        notes.push_back({dir, CoverageKind::excluded, std::string{kReasonOperator}, 1});
-        if (scope.kind == ExclusionScope::Kind::whole_volume)
+        const ExclusionScope held_rows = scope_on(dir, unit.walk_root, {}, fold);
+        if (held_rows.kind == ExclusionScope::Kind::whole_volume)
             whole = true;
-        else
-            below.push_back(scope.components);
+        else if (held_rows.kind == ExclusionScope::Kind::below)
+            below.push_back(held_rows.components);
+        if (scope_on(dir, unit.walk_root, unit.prune, fold).kind != ExclusionScope::Kind::none)
+            notes.push_back({dir, CoverageKind::excluded, std::string{kReasonOperator}, 1});
     }
 
     // The stored directories to empty. An empty store resolves nothing.
@@ -599,8 +601,9 @@ PolicyChange apply_policy_changes(ImprintDb& db, const WriteFence& fence, const 
         }
         if (!*held || (*held)->policy == fence.policy)
             continue;
-        // The plan's unit knows the mounts nested below it; a stored volume the plan does not name is
-        // taken to span everything below its mount.
+        // The plan's unit supplies the mounts nested below it, which decide where a coverage row is reported;
+        // the purge reaches everything below the walk root. A stored volume the plan does not name is taken
+        // to span everything below its mount.
         const auto planned = std::ranges::find(plan.units, volume.volume_key, &ImprintUnit::volume_key);
         const ImprintUnit recorded{volume.volume_key, volume.mount_path, volume.fs_type, volume.mount_path, {}};
         const SyncedUnit target{planned != plan.units.end() ? &*planned : &recorded, volume.volume_id};
