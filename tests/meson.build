@@ -820,7 +820,10 @@ agent_test_exe = executable(
     'unit/test_shares_local_dispatcher.cpp',        # shares: real plugin via LocalDispatcher + execute seam, unguarded on every OS
     'unit/test_virtualization_parsers.cpp',         # virtualization: pure classifier/vendor tables/CPUID fact builder/row formatters over labelled fixtures; portable
     'unit/test_virtualization_local_dispatcher.cpp',  # virtualization: real plugin via LocalDispatcher + execute seam, unguarded on every OS
+    'unit/test_imprint_local_dispatcher.cpp',   # imprint: real plugin via LocalDispatcher, configure + containment seam, unguarded on every OS
     'unit/test_san_inventory_local_dispatcher.cpp',   # san_inventory: real plugin via LocalDispatcher + execute seam, unguarded on every OS
+    'unit/test_imprint_budget.cpp',                   # imprint: the pure byte-budget decisions (ceilings, admission target, floor, coalescing choice); portable
+    'unit/test_imprint_db.cpp',                       # imprint: the store (open path, quarantine, schema v1, budget, eviction, coalescing, trim) over real temp files
     'unit/test_virtualization_runtime_parsers.cpp',  # virtualization runtime_posture: pure verb table/endpoint decision/JSON readers/field allow-lists/row formatters over labelled fixtures; portable
     'unit/test_virtualization_runtime_legs.cpp',    # virtualization runtime_posture: OS-free runtime_posture_linux seam over injected fakes (recording transport, fake clock); portable
     'unit/test_virtualization_wsl_parsers.cpp',     # virtualization wsl: Ops-faked Lxss walk + fake hive-access seam (live and offline outcomes) + budget + decide_wsl + row formatters, portable
@@ -873,6 +876,7 @@ agent_test_exe = executable(
     'unit/test_fs_walk_ordered.cpp',             # walker seam (agents/shared/fs_walk.hpp): sorted depth-first resumable walk_ordered over MemTree and a fake clock, unguarded on every OS
     'unit/test_file_search_walk_win_macros.cpp', # file search core: the walker and the driver compile with min and max defined as function-like macros (the #8272 acceptance; the macros are Windows-only)
     'unit/test_network_fstype_mounts.cpp',       # shared mount-table entries + local filesystem allow-list (agents/shared/network_fstype.hpp), portable
+    'unit/test_mount_table_read.cpp',            # shared mount-table read: the keep-and-bound rule and the stream readers (agents/shared/mount_table_read.hpp), body POSIX-only
     'unit/test_file_search_cursor.cpp',          # file search core: walk position order + fs1 cursor codec (agents/shared/file_search_{position,cursor}.hpp), portable
     'unit/test_file_search_names.cpp',           # file search core: reversible name encoding, file identity, match row (agents/shared/file_search_names.hpp), portable
     'unit/test_file_search_query.cpp',           # file search core: leaf-name pattern + query hash (agents/shared/file_search_query.hpp), portable
@@ -925,6 +929,8 @@ agent_test_exe = executable(
     '../agents/plugins/file_search/src/file_search_win.cpp',            # file search plugin: the Windows shell (self-gated to Windows, empty elsewhere)
     '../agents/plugins/file_search/src/file_search_extents_linux.cpp',  # file search plugin: FIEMAP shell (self-gated to __linux__, empty elsewhere)
     '../agents/plugins/file_search/src/file_search_extents_macos.cpp',  # file search plugin: F_LOG2PHYS_EXT shell (self-gated to __APPLE__, empty elsewhere)
+    '../agents/plugins/imprint/src/imprint_db.cpp',                      # imprint plugin: the store (self-contained; the plugin's own TUs are not linked here)
+    '../agents/plugins/imprint/src/imprint_maintenance.cpp',             # imprint plugin: the worker thread and the tick (joined in its destructor)
   ),
   include_directories: [
     include_directories('../agents/plugins/vuln_scan/src'),  # cve_rules.hpp, config_checks.hpp
@@ -950,6 +956,7 @@ agent_test_exe = executable(
     include_directories('../agents/plugins/shares/src'),  # shares_parsers.hpp / _legs.hpp / _posix_fs.hpp
     include_directories('../agents/plugins/virtualization/src'),  # virtualization_parsers.hpp / _legs.hpp
     include_directories('../agents/plugins/san_inventory/src'),  # san_inventory_legs.hpp
+    include_directories('../agents/plugins/imprint/src'),  # imprint_budget.hpp / imprint_db.hpp / imprint_maintenance.hpp
     include_directories('../agents/plugins/registry/src'),  # registry_parsers.hpp / registry_core.hpp (pure layer)
     include_directories('../agents/plugins/remote_access_audit/src'),  # remote_access_audit_*_parsers.hpp / _legs.hpp / _posix_fs.hpp
     include_directories('../agents/plugins/process_introspect/src'),  # process_introspect_parsers.hpp / _legs.hpp
@@ -1166,6 +1173,7 @@ agent_test_exe = executable(
                 shares_plugin_lib,  # shares
                 virtualization_plugin_lib,  # virtualization
                 san_inventory_plugin_lib,  # san_inventory
+                imprint_plugin_lib,  # test_imprint_local_dispatcher.cpp loads the real plugin by path
                 registry_plugin_lib,  # test_registry_write_local_dispatcher.cpp loads the real plugin by path
                 remote_access_audit_plugin_lib,  # remote_access_audit
                 process_introspect_plugin_lib,  # process_introspect
@@ -1308,6 +1316,7 @@ if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
                           include_directories('../agents/plugins/shares/src'),
                           include_directories('../agents/plugins/virtualization/src'),
                           include_directories('../agents/plugins/san_inventory/src'),
+                          include_directories('../agents/plugins/imprint/src'),  # imprint_maintenance.hpp: execute_contained (header-only use)
                           include_directories('../agents/plugins/remote_access_audit/src'),
                           include_directories('../agents/plugins/process_introspect/src'),
                           include_directories('../agents/plugins/file_search/src'),
@@ -1315,7 +1324,7 @@ if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
                           include_directories('../agents/core/include'),  # yuzu/agent/runner_status.hpp, subprocess_runner.hpp (mgmt_posture_legs.hpp; header-only use)
                           include_directories('../agents/shared')],
     cpp_args: test_partial_init_args,
-    dependencies: [yuzu_sdk_dep, nlohmann_dep, catch2_dep],
+    dependencies: [yuzu_sdk_dep, nlohmann_dep, sqlite3_dep, catch2_dep],  # sqlite3_dep: imprint_db.hpp, reached through imprint_maintenance.hpp
   )
   test(
     'plugin ABI containment under allocation failure',
@@ -4776,6 +4785,16 @@ test('san_inventory definition columns',
   timeout: 30,
 )
 
+# imprint's definition contract (content/definitions/imprint.yaml): the four parameters and their
+# patterns, the three result columns, the approval mode against the catalogue gate, and the
+# documented defaults against imprint_budget.hpp.
+test('imprint definition',
+  _python3_test,
+  args: [files('test_imprint_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # filesystem.exists must refuse a network/device path up front and never fall back to the raw
 # caller path (WP10 review finding; the refusal is Windows-only code, so this pins the shape on
 # every host). Also runs in .github/workflows/docs-lint.yml.
@@ -5351,6 +5370,16 @@ test('plugin bounded OS call lexical gate (ADR-3008)',
   timeout: 30,
 )
 
+# ADR-3019 / ADR-3008: Imprint's own text has no directory walker, no process spawn, no detached
+# thread, exactly one std::thread (the worker's, which joins), and no file open but its store.
+# Lexical; carries its own mutation self-test.
+test('imprint source tripwire',
+  _python3_test,
+  args: [files('test_imprint_source_tripwire.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # The full-listing process detail reader looks at every process: one limited open, a token query,
 # a libproc flavour allow-list, the no-follow /proc route and no plugin include are pinned in source
 # text. Lexical; carries its own mutation self-test.
@@ -5405,6 +5434,16 @@ test('agent-core NTFS volume read lexical gate selftest (ADR-3008)',
 test('HKEY_USERS listing callers refuse a failed listing lexical gate (#7035)',
   _python3_test,
   args: [files('test_hku_listing_pin_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# Row-12 mount-table consumers: source-text gate that remote_access_audit, virtualization and
+# filesystem each read the mount table through the shared reader composition and hold no reader of
+# their own (the unit tests rebuild the composition, so only this gate fails when a binding changes).
+test('mount-table consumers read through the shared reader lexical gate (ADR-3013)',
+  _python3_test,
+  args: [files('test_mount_guard_sibling_pin_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )

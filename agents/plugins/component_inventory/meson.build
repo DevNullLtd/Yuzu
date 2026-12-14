@@ -21,6 +21,12 @@ if host_machine.system() == 'windows'
   component_inventory_deps += [cxx.find_library('shell32'), cxx.find_library('ole32')]
 endif
 
+if host_machine.system() == 'darwin'
+  # CoreFoundation: the walker's refused-mount judgement folds names by the macOS NFC-plus-case-fold rule
+  # (agents/shared/macos_name_fold.hpp, through fs_walk_posix.hpp).
+  component_inventory_deps += dependency('appleframeworks', modules: ['CoreFoundation'], include_type: 'system')
+endif
+
 # Assigned (not anonymous) so tests/meson.build's link_depends can name this build output,
 # matching runtimes_plugin_lib.
 component_inventory_plugin_lib = shared_library(

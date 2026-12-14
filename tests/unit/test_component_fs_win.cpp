@@ -88,8 +88,7 @@ TEST_CASE("component_legs_win: the roots are both Program Files trees in walk or
     // A drive root is no root at all, and the other root is still offered.
     CHECK(windows_candidate_roots("C:\\", "C:\\Program Files (x86)").roots == std::vector<std::string>{"C:/Program Files (x86)"});
     CHECK(windows_candidate_roots("C:\\Program Files", "D:/").roots == std::vector<std::string>{"C:/Program Files"});
-    for (const auto& root : windows_candidate_roots("C:\\", "D:\\").roots)
-        FAIL("a drive root became a root: " << root);
+    CHECK(windows_candidate_roots("C:\\", "D:\\").roots.empty());
 
     // The same tree twice (a 32-bit view, a spelling that differs only in case) is one root, and a
     // repeat is the one thing left out without a count: nothing is lost by it.
