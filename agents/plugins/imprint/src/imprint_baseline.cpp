@@ -172,16 +172,21 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
     case EnumerationStore::no_space:
         break;
     }
-    // The page ceiling: nothing of the slice was kept. Count it as a slice that went nowhere, so a store
-    // that cannot make room does not spin; the position is the one the volume already had.
+    // The page ceiling: nothing of the slice was kept. It is counted as a slice that went nowhere, with the
+    // position the volume already had. That count is a second write into the same full store: when it is
+    // refused too, it is logged and not kept, and the step answers idle unless room was made (step_with_load),
+    // so a store that cannot be written does not re-list the same slice at once.
     BaselineProgress held = **stored;
     std::vector<CoverageNote> ended;
     if (++held.stalls >= kMaxStalls) {
         held.phase = BaselinePhase::enumerated;
         ended.push_back({unit.mount_path, CoverageKind::gap, "walk_stalled", 0});
     }
-    if (const auto counted = db.apply_enumeration(fence, volume_id, {}, ended, held, now); !counted)
+    const auto counted = db.apply_enumeration(fence, volume_id, {}, ended, held, now);
+    if (!counted)
         spdlog::warn("Imprint: a stalled slice could not be counted: {}", counted.error());
+    else if (*counted == EnumerationStore::no_space)
+        spdlog::warn("Imprint: a stalled slice could not be counted: the store is full");
     return SliceOutcome::no_space;
 }
 
@@ -607,24 +612,36 @@ PolicyChange apply_policy_changes(ImprintDb& db, const WriteFence& fence, const 
 
 namespace {
 
+/// What make_room_for did: an outcome when the step must end, and whether any batch was evicted.
+struct RoomMade {
+    std::optional<TickOutcome> ended;
+    bool evicted{false};
+};
+
 /// Makes room while the store reads capped: up to kMaxBatchesPerTick batches, a stop read between them.
-/// Answers an outcome only when the step must end.
-std::optional<TickOutcome> make_room_for(ImprintDb& db, const WriteFence& fence, const Boundary& boundary,
-                                         const std::function<bool()>& stop, int64_t now) {
+RoomMade make_room_for(ImprintDb& db, const WriteFence& fence, const Boundary& boundary,
+                       const std::function<bool()>& stop, int64_t now) {
+    RoomMade made;
     for (int batch = 0; batch < kMaxBatchesPerTick; ++batch) {
-        if (stop())
-            return TickOutcome::more;
+        if (stop()) {
+            made.ended = TickOutcome::more;
+            return made;
+        }
         const auto room = db.make_room(fence, boundary.free_disk(), kBatchRows, now);
         if (!room) {
             spdlog::warn("Imprint: room could not be made: {}", room.error());
-            return TickOutcome::store_error;
+            made.ended = TickOutcome::store_error;
+            return made;
         }
-        if (*room == MakeRoom::stale)
-            return TickOutcome::more;
+        if (*room == MakeRoom::stale) {
+            made.ended = TickOutcome::more;
+            return made;
+        }
         if (*room != MakeRoom::evicted)
             break;
+        made.evicted = true;
     }
-    return std::nullopt;
+    return made;
 }
 
 } // namespace
@@ -688,8 +705,8 @@ TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& s
     const auto decide = [&] { return db.admit(fence, asking, boundary.free_disk(), now); };
     auto decision = decide();
     if (decision && *decision == IndexingState::capped) {
-        if (const auto ended = make_room_for(db, fence, boundary, stop, now))
-            return *ended;
+        if (const auto made = make_room_for(db, fence, boundary, stop, now); made.ended)
+            return *made.ended;
         decision = decide();
     }
     if (!decision) {
@@ -714,10 +731,14 @@ TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& s
             return TickOutcome::more;
         case SliceOutcome::yielded:
             return TickOutcome::idle;
-        case SliceOutcome::no_space:
-            if (const auto ended = make_room_for(db, fence, boundary, stop, now))
-                return *ended;
-            return TickOutcome::more;
+        case SliceOutcome::no_space: {
+            // The slice was refused by a full store. It is tried again at once only when room was made for it;
+            // otherwise the store has nothing to give back and the next tick waits for its interval.
+            const auto made = make_room_for(db, fence, boundary, stop, now);
+            if (made.ended)
+                return *made.ended;
+            return made.evicted ? TickOutcome::more : TickOutcome::idle;
+        }
         case SliceOutcome::store_error:
             return TickOutcome::store_error;
         }

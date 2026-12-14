@@ -1443,6 +1443,34 @@ TEST_CASE("imprint baseline: a store that does not admit stores nothing and make
     }
 }
 
+TEST_CASE("imprint baseline: a full store that also refuses the stall count ends the step idle, never re-listing the slice at once",
+          "[imprint][baseline][step]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 1);
+    // A store that answers "database or disk is full" to every move of the walk position: the slice is
+    // refused and so is the count of it, as when the disk under the store has no room.
+    {
+        sqlite3* raw = nullptr;
+        REQUIRE(sqlite3_open_v2(r.db_path().string().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(raw,
+                             "CREATE TRIGGER yuzu_test_full BEFORE UPDATE ON baseline_progress WHEN "
+                             "NEW.phase <> OLD.phase OR NEW.stalls <> OLD.stalls OR "
+                             "NEW.walk_cursor <> OLD.walk_cursor BEGIN "
+                             "SELECT RAISE(ABORT, 'database or disk is full'); END",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(raw);
+    }
+    const BaselineProgress before = r.progress();
+    r.stamp_calls = 0;
+    CHECK(r.step() == TickOutcome::idle); // nothing was evicted: the next tick waits for its interval
+    CHECK(r.stamp_calls == 1);            // one listing of the slice, not a loop of them
+    CHECK(*r.db->entry_count() == 0);
+    CHECK(r.progress().stalls == before.stalls); // the count could not be stored
+    CHECK(r.progress().walk_cursor == before.walk_cursor);
+    CHECK(r.progress().phase == BaselinePhase::enumerating);
+}
+
 TEST_CASE("imprint baseline: a switch turned off between the step's snapshot and its admission leaves the volume as it was",
           "[imprint][baseline][step][fence]") {
     Rig r;
