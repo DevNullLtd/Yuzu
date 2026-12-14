@@ -26,6 +26,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/reporters/catch_reporter_event_listener.hpp>
+#include <catch2/reporters/catch_reporter_registrars.hpp>
 
 #include <functional>
 #include <string>
@@ -36,6 +38,18 @@ using yuzu::test::ExecutionOwnerRig;
 using Hdrs = ExecutionOwnerRig::Headers;
 
 namespace {
+
+// The pin is per thread and a case that drives a gate without a request scope (the step-up
+// chokepoint opens one on a pass) leaves it set, which refuses a later case's credential in a
+// random order. Every case starts unpinned. Applies to the whole binary.
+class RequestPinResetListener : public Catch::EventListenerBase {
+public:
+    using Catch::EventListenerBase::EventListenerBase;
+
+    void testCaseStarting(Catch::TestCaseInfo const& /*info*/) override {
+        request_pin::end_request();
+    }
+};
 
 constexpr const char* kSeconds[] = {"other user", "same user", "second token"};
 
@@ -380,3 +394,5 @@ TEST_CASE("request pin: a schedule of the second credential's user is not touche
     REQUIRE(rows.size() == 1);
     CHECK(rows.front().enabled);
 }
+
+CATCH_REGISTER_LISTENER(RequestPinResetListener)
