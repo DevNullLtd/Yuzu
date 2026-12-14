@@ -41,6 +41,7 @@
 #include "capability_decls/plugin_action_catalogue_middleware.hpp"
 #include "capability_decls/plugin_action_catalogue_peripherals.hpp"
 #include "capability_decls/plugin_action_catalogue_san_inventory.hpp"
+#include "capability_decls/plugin_action_catalogue_imprint.hpp"
 #include "capability_decls/plugin_action_catalogue_pkg_inventory.hpp"
 #include "capability_decls/plugin_action_catalogue_platform_security.hpp"
 #include "capability_decls/plugin_action_catalogue_power_health.hpp"
@@ -71,6 +72,7 @@
     ::yuzu::server::capdecls::plugin_action_catalogue_windows_optional_features(),\
     ::yuzu::server::capdecls::plugin_action_catalogue_peripherals(),\
     ::yuzu::server::capdecls::plugin_action_catalogue_san_inventory(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_imprint(),\
     ::yuzu::server::capdecls::plugin_action_catalogue_printing(),\
     ::yuzu::server::capdecls::plugin_action_catalogue_browser_policy(),\
     ::yuzu::server::capdecls::plugin_action_catalogue_update_source_trust(),\
