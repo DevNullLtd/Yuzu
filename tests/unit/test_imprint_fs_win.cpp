@@ -90,6 +90,12 @@ fsw::DirEntry file_entry(std::string name, std::uint64_t leg_hint = 0) {
 
 } // namespace
 
+TEST_CASE("imprint fs win: the hash reads on its own worker, so the deadline is not stretched for the duty nap",
+          "[imprint][fs]") {
+    WinTree t;
+    CHECK_FALSE(make_unit_fs(t.unit(), nullptr).paces_hash);
+}
+
 TEST_CASE("imprint fs win: a file is stamped from its own handle", "[imprint][fs]") {
     WinTree t;
     t.write("a.txt", "hello");

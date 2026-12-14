@@ -220,6 +220,11 @@ struct UnitFs {
     std::function<HashAnswer(const std::string& path, std::chrono::milliseconds deadline,
                              const std::function<bool()>& between_reads)>
         hash;
+    /// Whether `hash` asks `between_reads` between its reads, so the governor's duty nap runs inside the hash's
+    /// own deadline (the caller then stretches the deadline by it). A shell whose hash reads on a worker that
+    /// asks nothing between reads (Windows) leaves this false: the deadline is not stretched for a nap that
+    /// never lands inside it.
+    bool paces_hash{false};
 };
 
 /// A guard whose destruction restores what the shell set for filesystem work (I/O priority, the
@@ -300,7 +305,7 @@ static_assert(kDigestBatchWindow < yuzu::shared::file_search::kMaxSlice);
 
 /// The deadline of one hash. `handle_hash_deadline`, agent core's rule for the file's size, stretched by
 /// 100/duty where the hash is paced between its reads (the duty nap must not eat the budget: pass 100 where
-/// it is not), and kept inside what the batch's governor can pace.
+/// it is not: UnitFs::paces_hash), and kept inside what the batch's governor can pace.
 [[nodiscard]] constexpr std::chrono::milliseconds paced_hash_deadline(uint64_t size, unsigned duty_percent) noexcept {
     const auto base = yuzu::agent::win::handle_hash_deadline(size);
     const auto scaled = base * 100 / std::max(duty_percent, 1u);

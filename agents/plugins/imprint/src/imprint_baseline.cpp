@@ -275,8 +275,9 @@ BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const ImprintP
         } else if (at->second.unit) {
             {
                 const ScopeGuard hold = boundary.fs_scope();
-                answer = at->second.fs->hash(
-                    path, paced_hash_deadline(static_cast<uint64_t>(file.size), paced_limits.duty_percent), between_reads);
+                const unsigned duty = at->second.fs->paces_hash ? paced_limits.duty_percent : 100u;
+                answer = at->second.fs->hash(path, paced_hash_deadline(static_cast<uint64_t>(file.size), duty),
+                                             between_reads);
             }
             verdict = classify(file, answer);
         }

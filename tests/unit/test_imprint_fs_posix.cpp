@@ -88,6 +88,12 @@ TEST_CASE("imprint fs posix: a regular file is stamped from its own open", "[imp
     CHECK(a.stamp.mtime_s > 0);
 }
 
+TEST_CASE("imprint fs posix: the hash asks between its reads, so the deadline is stretched for the duty nap",
+          "[imprint][fs]") {
+    RealTree t;
+    CHECK(make_unit_fs(t.unit(), nullptr).paces_hash);
+}
+
 TEST_CASE("imprint fs posix: two hard links stamp one file", "[imprint][fs]") {
     RealTree t;
     t.write("one", "same bytes");

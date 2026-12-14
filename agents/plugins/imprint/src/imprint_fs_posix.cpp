@@ -242,6 +242,7 @@ UnitFs make_unit_fs(const ImprintUnit& unit, std::shared_ptr<std::atomic<bool>> 
                                                   const std::function<bool()>& between_reads) {
         return hash_of(*posix, cancel.get(), path, deadline, between_reads);
     };
+    fs.paces_hash = true; // hash_of asks between_reads before every read
     return fs;
 }
 

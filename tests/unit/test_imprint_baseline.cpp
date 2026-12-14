@@ -346,6 +346,7 @@ struct Rig {
     std::function<HashAnswer(const std::string&, std::chrono::milliseconds, const std::function<bool()>&)> hasher;
     std::vector<std::string> hashed_paths;
     std::vector<std::chrono::milliseconds> deadlines;
+    bool paces_hash{true}; // whether the fake hash asks between_reads between reads, as the POSIX one does
     std::unique_ptr<fsr::LoadTracker> load;
     int stamp_calls{0};
     int scope_held{0};
@@ -472,6 +473,7 @@ struct Rig {
             deadlines.push_back(deadline);
             return hasher(path, deadline, between);
         };
+        u.paces_hash = paces_hash;
         return u;
     }
 
@@ -888,6 +890,21 @@ TEST_CASE("imprint baseline: a batch hashes pending files smallest first and rec
     CHECK(r.deadlines[0] == paced_hash_deadline(5, r.limits.duty_percent));
     CHECK(r.deadlines[2] == paced_hash_deadline(300, r.limits.duty_percent));
     CHECK(r.calls_outside_scope == 0);
+}
+
+TEST_CASE("imprint baseline: a hash that does not pace between its reads gets the unstretched deadline",
+          "[imprint][baseline][digest]") {
+    Rig r;
+    r.paces_hash = false; // as the Windows shell's hash: one worker reads on its own, asking nothing between reads
+    r.limits.duty_percent = 50;
+    r.add_file("/r/big", 1, 300);
+    r.add_file("/r/small", 2, 5);
+    r.enumerate_all();
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    REQUIRE(r.deadlines.size() == 2);
+    CHECK(r.deadlines[0] == paced_hash_deadline(5, 100));
+    CHECK(r.deadlines[1] == paced_hash_deadline(300, 100));
+    CHECK(r.deadlines[0] != paced_hash_deadline(5, 50)); // the stretched one is what a pacing hash gets
 }
 
 TEST_CASE("imprint baseline: a pass over nothing pending still begins and ends", "[imprint][baseline][digest]") {
