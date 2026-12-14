@@ -133,16 +133,15 @@ their headers.
   at attach and never widens an open stream. It can continue a stream, with its attach-time scope, for up
   to the outage grace: about 40 s from the last good RBAC refresh (the 5 s stale bound, the 30 s grace
   and up to 5 s of jitter). A view that goes stale and recovers inside one gate call is still missed. The
-  owner was told of this exception on 2026-12-13 and had raised no objection when this was written; no
-  approval is recorded.
+  owner was told of this exception on 2026-12-13 and approved it on 2026-12-14 (Sign-off, below).
 - Role changes reach a stream today only where they change the gate's answer; a change to the role the
   session derives from the account is picked up when the session lifecycle fixes (#7879) land, through the
   same session read.
 
 ## Owner rulings
 
-This section records rulings, not reviews. No approval or sign-off of this record or of the change is
-recorded here.
+This section records rulings, not reviews. The owner's one approval and sign-off are under Sign-off
+below; neither is a code review or a merge approval of the change.
 
 2026-12-12 (all the delivery plan's recommendations approved, except Q8):
 
@@ -187,3 +186,13 @@ The owner accepted these as left over:
 - a close is audited before the browser receives it;
 - there is no last permission check when the outage grace expires;
 - an out-parameter style point in the code.
+
+## Sign-off
+
+2026-12-14, Dave Rae (owner):
+
+- approved the sec-8 exception described above: after a stale RBAC view an open stream may continue
+  with its attach-time scope for up to the outage grace, about 40 s;
+- signed off this design record, as it stood at commit `2699f97fab`.
+
+Nothing else in this record was put to the owner for approval on that date.
