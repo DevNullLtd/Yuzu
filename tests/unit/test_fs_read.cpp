@@ -75,7 +75,7 @@ struct Source {
                 on_call(n);
             if (script)
                 if (auto c = script(n))
-                    return *c;
+                    return std::move(*c);
             return ok_chunk(off, asked);
         };
     }
@@ -534,7 +534,7 @@ TEST_CASE("fs_read: an answer that breaks the contract ends failed/invalid with 
         src.script = [&](std::size_t) {
             fr::Chunk c = src.ok_chunk(0, 100);
             c.bytes.resize(11);
-            return std::optional<fr::Chunk>{c};
+            return std::optional<fr::Chunk>{std::move(c)};
         };
         const fr::ReadResult r = run(src, 0, 10);
         CHECK(r.stop == fr::ReadStop::failed);
@@ -547,7 +547,7 @@ TEST_CASE("fs_read: an answer that breaks the contract ends failed/invalid with 
             fr::Chunk c = src.ok_chunk(0, 100);
             c.bytes.clear();
             c.eof = false;
-            return std::optional<fr::Chunk>{c};
+            return std::optional<fr::Chunk>{std::move(c)};
         };
         const fr::ReadResult r = run(src, 0, 100);
         CHECK(r.status == fr::ReadStatus::invalid);
@@ -558,7 +558,7 @@ TEST_CASE("fs_read: an answer that breaks the contract ends failed/invalid with 
         src.script = [&](std::size_t) {
             fr::Chunk c = src.ok_chunk(0, 10);
             c.eof = true; // ten bytes asked and ten delivered: not a short read
-            return std::optional<fr::Chunk>{c};
+            return std::optional<fr::Chunk>{std::move(c)};
         };
         const fr::ReadResult r = run(src, 0, 10);
         CHECK(r.stop == fr::ReadStop::failed);
@@ -571,7 +571,7 @@ TEST_CASE("fs_read: an answer that breaks the contract ends failed/invalid with 
         src.script = [&](std::size_t) {
             fr::Chunk c = src.ok_chunk(0, 9);
             c.eof = true;
-            return std::optional<fr::Chunk>{c};
+            return std::optional<fr::Chunk>{std::move(c)};
         };
         const fr::ReadResult r = run(src, 0, 10);
         CHECK(r.stop == fr::ReadStop::complete);
@@ -582,7 +582,7 @@ TEST_CASE("fs_read: an answer that breaks the contract ends failed/invalid with 
         src.script = [&](std::size_t) {
             fr::Chunk c = src.ok_chunk(0, 4);
             c.eof = false;
-            return std::optional<fr::Chunk>{c};
+            return std::optional<fr::Chunk>{std::move(c)};
         };
         const std::uint64_t near_end = std::numeric_limits<std::uint64_t>::max() - 2;
         const fr::ReadResult r = run(src, near_end, 4);

@@ -148,7 +148,7 @@ TEST_CASE("file content read: an installed function's chunk is returned with sta
     for (const BoundedStatus status : {BoundedStatus::TimedOut, BoundedStatus::Busy, BoundedStatus::Abandoned,
                                        BoundedStatus::Rejected}) {
         INFO("status " << static_cast<int>(status));
-        agent::FileContentRead none{status, r.chunk};
+        agent::FileContentRead none{status, fixed_chunk({}, 0, 0)};
         const fr::Chunk c = agent::chunk_of(none);
         CHECK(c.status == fr::ReadStatus::unanswered);
         CHECK(c.bytes.empty());
@@ -205,11 +205,11 @@ TEST_CASE("file content read: a regular file is read at offsets, eof only on a s
     REQUIRE(stamp.has_value());
 
     const auto at = [&](std::uint64_t offset, std::size_t max_bytes) {
-        const agent::FileContentRead r = read_chunk(t.root / "f.bin", offset, max_bytes);
+        agent::FileContentRead r = read_chunk(t.root / "f.bin", offset, max_bytes);
         REQUIRE(r.status == BoundedStatus::Completed);
         REQUIRE(r.chunk.status == fr::ReadStatus::ok);
         CHECK(r.chunk.stamp == *stamp);
-        return r.chunk;
+        return std::move(r.chunk);
     };
     const fr::Chunk head = at(0, 1000);
     CHECK(head.bytes == data.substr(0, 1000));
