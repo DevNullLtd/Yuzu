@@ -702,6 +702,7 @@ TEST_CASE("compliance reads: a restricted check row serves its status and the fi
     REQUIRE(frag_res);
     CHECK(frag_res->status == 200);
     CHECK(frag_res->body.find("restricted_answer") != std::string::npos);
+    CHECK(frag_res->body.find(R"(<span class="pill ok">Compliant</span>)") != std::string::npos);
 }
 
 // #4644: the policy-fragment and policy list routes read `limit` strictly.

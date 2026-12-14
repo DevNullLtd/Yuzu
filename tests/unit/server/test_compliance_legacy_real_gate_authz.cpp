@@ -377,6 +377,7 @@ TEST_CASE("legacy /api/compliance/{id}: a restricted check row serves the fixed 
         seen = true;
         CHECK(a["status"] == "non_compliant");
         CHECK(a["check_result"] == R"({"reason":"restricted_answer"})");
+        CHECK(a.size() == 5); // agent_id, status, last_check_at, last_fix_at, check_result
     }
     CHECK(seen);
 }

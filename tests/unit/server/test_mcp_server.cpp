@@ -12083,6 +12083,7 @@ TEST_CASE("MCP Integration: tools/call get_policy_agent_statuses serves a restri
     REQUIRE(text["agents"].size() == 1);
     CHECK(text["agents"][0]["status"] == "non_compliant");
     CHECK(text["agents"][0]["check_result"] == R"({"reason":"restricted_answer"})");
+    CHECK(text["agents"][0].size() == 5); // agent_id, status, last_check_at, last_fix_at, check_result
 }
 
 // get_policy_agent_statuses's SOLE authorization gate is fleet_read_fn_
