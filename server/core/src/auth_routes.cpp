@@ -209,6 +209,12 @@ thread_local AuditProbeScope* g_probe_scope = nullptr;
 
 struct AuditProbeScope {
     std::optional<auth::Session> session; ///< what the gate's `require_auth` resolved, once
+    /// When true, `audit_log` writes NOTHING while this scope is the innermost one, for every
+    /// credential class. Used only by `probe_permission_for_read_tier` (#4654 owner ruling R6,
+    /// 2026-12-12): a tier answer is not an access attempt, so even a token or engine caller's
+    /// denial row is withheld there. Every other probe leaves it false and keeps the
+    /// cookie-only rule above.
+    bool withhold_all{false};
     AuditProbeScope* prev;
     AuditProbeScope() : prev(g_probe_scope) { g_probe_scope = this; }
     ~AuditProbeScope() { g_probe_scope = prev; }
@@ -905,6 +911,25 @@ bool AuthRoutes::probe_permission_unavailable_aware(const httplib::Request& req,
     AuditProbeScope probe; // not const: require_auth records the gate's session into it
     return require_permission_impl(req, res, securable_type, operation,
                                    RbacDegradeMapping::UnavailableAs503);
+}
+
+AuthRoutes::TierProbe AuthRoutes::probe_permission_for_read_tier(const httplib::Request& req,
+                                                                 const std::string& securable_type,
+                                                                 const std::string& operation) {
+    AuditProbeScope probe; // not const: require_auth records the gate's session into it
+    probe.withhold_all = true; // #4654 R6: no audit row for any credential class; see the header
+    httplib::Response discarded;
+    if (require_permission_impl(req, discarded, securable_type, operation,
+                                RbacDegradeMapping::UnavailableAs503))
+        return TierProbe::kAllowed;
+    // 503: the RBAC read failed. 401: the probe's OWN session lookup (`require_auth`, a second
+    // lookup after the route's) found no session: a SessionStore degrade or a session or token
+    // that expired between the two. Every caller of this probe has ALREADY authenticated, so a 401
+    // here means "could not confirm", not "lacks the permission"; reading it as kDenied would send
+    // an `Approval:Read` holder to owner mode or an approver to reduced rows (#4654 adb-1).
+    // 403 (including the MCP tier belt and service-scope default-deny) is the definitive refusal.
+    return (discarded.status == 503 || discarded.status == 401) ? TierProbe::kUnavailable
+                                                                 : TierProbe::kDenied;
 }
 
 void AuthRoutes::respond_rbac_unavailable(const httplib::Request& req, httplib::Response& res,
@@ -1929,6 +1954,8 @@ void AuthRoutes::reap_mfa_pending_locked() {
 bool AuthRoutes::audit_log(const httplib::Request& req, const std::string& action,
                            const std::string& result, const std::string& target_type,
                            const std::string& target_id, const std::string& detail) {
+    if (g_probe_scope && g_probe_scope->withhold_all)
+        return true; // the read-tier probe (#4654 R6): not an access attempt, any credential
     if (g_probe_scope && g_probe_scope->session &&
         denial_row_may_be_withheld(*g_probe_scope->session))
         return true; // an interactive cookie session's probe: nothing was attempted

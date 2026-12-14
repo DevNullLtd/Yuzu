@@ -12,6 +12,7 @@
 #include "access_review_store.hpp" // Periodic Access Reviews — campaign persistence
 #include "access_review_attest_gate.hpp" // reviewer != subject of the grant, shared with MCP
 #include "approval_model.hpp" // #2146 A2-R4: shared approval-row JSON builder (REST v1 + MCP)
+#include "approval_read_audit.hpp" // audit_read_tier_unavailable: the REST 503 audit row (#4654 adb-2)
 #include "pg_error_class.hpp" // is_permanent_pg_error — approval store error classification (PR #4656)
 #include "directory_sync.hpp"      // access-review read-model optional email enrichment
 #include "engine_store_error_class.hpp" // shared REST/MCP store-error classifier
@@ -294,6 +295,17 @@ public:
 
 std::string ok_json(std::string_view data_json) {
     return JObj().raw("data", data_json).raw("meta", R"({"api_version":"v1"})").str();
+}
+
+// `ok_json` for an approval read: an OWNER-admitted answer also carries the top-level
+// `"admission":"owner"` marker (approval_read_admission.hpp `kAdmissionField`), so a caller can tell
+// its own tickets from the queue. An Approval:Read holder's body is exactly `ok_json`'s.
+std::string ok_json_admitted(std::string_view data_json, bool owner_mode) {
+    JObj o;
+    o.raw("data", data_json);
+    if (owner_mode)
+        o.add(kAdmissionField, kAdmissionOwner);
+    return o.raw("meta", R"({"api_version":"v1"})").str();
 }
 
 // The legacy bare error_json() helper is retired (#1470): every /api/v1 error
@@ -1157,7 +1169,7 @@ const std::string& openapi_spec() {
       },
       "Approval": {
         "type": "object",
-        "description": "A queued instruction-approval request. Returned by GET /api/v1/approvals/{id} (the target of an error envelope's status_url) and as each item of GET /api/v1/approvals. A bound ticket additionally carries the request fields below.",
+        "description": "A queued instruction-approval request. Returned by GET /api/v1/approvals/{id} (the target of an error envelope's status_url) and as each item of GET /api/v1/approvals. A bound ticket additionally carries the request fields below. A caller who is neither the submitter nor able to approve (Approval:Approve) gets a REDUCED row: review_comment, scope_expression, request and excluded_roots are absent, redacted is true, and a bound ticket keeps request_digest and carries target_count (null when the frozen request has no targets array).",
         "properties": {
           "id": {"type": "string"},
           "definition_id": {"type": "string"},
@@ -1166,13 +1178,15 @@ const std::string& openapi_spec() {
           "submitted_at": {"type": "integer", "format": "int64", "description": "Unix epoch seconds."},
           "reviewed_by": {"type": "string", "description": "Empty until reviewed."},
           "reviewed_at": {"type": "integer", "format": "int64", "description": "Unix epoch seconds; 0 until reviewed."},
-          "review_comment": {"type": "string"},
-          "scope_expression": {"type": "string"},
-          "request": {"type": "object", "nullable": true, "description": "Bound tickets only: the frozen request the reviewer approves, parsed. null when there is no readable request: request_unreadable is true when one is stored but cannot be read, and absent when none is stored at all (an inconsistent row holding only a digest). Absent on an unbound ticket."},
+          "review_comment": {"type": "string", "description": "Absent on a reduced row (redacted is true)."},
+          "scope_expression": {"type": "string", "description": "Absent on a reduced row (redacted is true)."},
+          "redacted": {"type": "boolean", "description": "Present (true) only on a reduced row: review_comment, scope_expression, request and excluded_roots are withheld from this caller."},
+          "target_count": {"type": "integer", "nullable": true, "description": "Reduced bound tickets only: the number of entries in the frozen request's targets array; null when the frozen request has no readable targets array. Never a live resolution."},
+          "request": {"type": "object", "nullable": true, "description": "Bound tickets only: the frozen request the reviewer approves, parsed. null when there is no readable request: request_unreadable is true when one is stored but cannot be read, and absent when none is stored at all (an inconsistent row holding only a digest). Absent on an unbound ticket and on a reduced row."},
           "request_digest": {"type": "string", "description": "Bound tickets only: lowercase hex SHA-256 of the exact stored request bytes."},
-          "excluded_roots": {"type": "array", "items": {"type": "string"}, "description": "Bound tickets only: principals barred from approving this request."},
-          "request_unreadable": {"type": "boolean", "description": "Present (true) only when request is null because the stored request could not be read."},
-          "excluded_roots_unreadable": {"type": "boolean", "description": "Present (true) only when the stored excluded roots could not be read; such a ticket cannot be approved."}
+          "excluded_roots": {"type": "array", "items": {"type": "string"}, "description": "Bound tickets only: principals barred from approving this request. Absent on a reduced row."},
+          "request_unreadable": {"type": "boolean", "description": "Present (true) only when the stored request could not be read: request is null, or absent on a reduced row, which keeps this flag because it names no content."},
+          "excluded_roots_unreadable": {"type": "boolean", "description": "Present (true) only when the stored excluded roots could not be read; such a ticket cannot be approved. Kept on a reduced row, which names no content."}
         }
       })json"
         // Split literal (#4033 follow-up): the new /devices, /devices/{id},
@@ -1460,7 +1474,7 @@ const std::string& openapi_spec() {
       "SleAgentLicensesResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["agent_id", "licenses", "count"], "properties": {"agent_id": {"type": "string"}, "licenses": {"type": "array", "items": {"$ref": "#/components/schemas/SleAgentLicense"}}, "count": {"type": "integer"}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
       "SleAgentDecommissionResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["agent_id", "decommissioned", "stores", "deleted", "skipped", "failed"], "properties": {"agent_id": {"type": "string"}, "decommissioned": {"type": "boolean", "description": "Always true on a 200; a cascade with any failed store returns 500 instead."}, "stores": {"type": "object", "description": "Per-store outcome keyed by store name.", "additionalProperties": {"type": "string", "enum": ["deleted", "skipped", "failed"]}}, "deleted": {"type": "integer", "description": "Stores whose delete committed."}, "skipped": {"type": "integer", "description": "Stores not configured on this deployment."}, "failed": {"type": "integer", "description": "Stores whose delete is not confirmed committed; always 0 on a 200."}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
       "ForensicsAppUsageResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["agent_id", "collected_at", "apps"], "properties": {"agent_id": {"type": "string"}, "collected_at": {"type": "integer", "format": "int64", "description": "Agent-supplied collection time in epoch seconds, from the snapshot parent row; reported even when apps is empty."}, "apps": {"type": "array", "items": {"type": "object", "required": ["exe_key", "first_seen", "last_seen", "run_count_30d", "total_seconds_30d"], "properties": {"exe_key": {"type": "string"}, "first_seen": {"type": "integer", "format": "int64", "description": "Earliest retained-window sighting, epoch seconds."}, "last_seen": {"type": "integer", "format": "int64", "description": "Latest retained-window sighting, epoch seconds."}, "run_count_30d": {"type": "integer", "format": "int64"}, "total_seconds_30d": {"type": "integer", "format": "int64"}}}}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
-      "ApprovalPendingCountResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["count"], "properties": {"count": {"type": "integer"}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
+      "ApprovalPendingCountResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["count"], "properties": {"count": {"type": "integer"}}}, "admission": {"type": "string", "enum": ["owner"], "description": "Present (owner) only when the caller lacks Approval:Read and count is their own pending count; absent for an Approval:Read holder."}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
       "NetworkStat": {"type": "object", "required": ["avg", "p50", "p90", "max", "n"], "properties": {"avg": {"type": "number"}, "p50": {"type": "number"}, "p90": {"type": "number"}, "max": {"type": "number"}, "n": {"type": "integer", "format": "int64", "description": "Number of devices that reported this metric."}}},
       "NetworkFleetResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["rtt_ms", "retrans_pct", "throughput_bps", "reporting", "rtt_reporting", "online", "cooccurrence", "available_keys"], "properties": {"rtt_ms": {"allOf": [{"$ref": "#/components/schemas/NetworkStat"}], "nullable": true, "description": "Null when no device reported the metric."}, "retrans_pct": {"allOf": [{"$ref": "#/components/schemas/NetworkStat"}], "nullable": true, "description": "Null when no device reported the metric."}, "throughput_bps": {"allOf": [{"$ref": "#/components/schemas/NetworkStat"}], "nullable": true, "description": "Null when no device reported the metric."}, "reporting": {"type": "integer", "format": "int64", "description": "Devices contributing at least one network metric."}, "rtt_reporting": {"type": "integer", "format": "int64", "description": "Denominator for rtt_ms: devices that report smoothed RTT."}, "online": {"type": "integer", "format": "int64", "description": "Total online devices in the snapshot."}, "cooccurrence": {"type": "object", "description": "Counts over devices reporting net_degraded. also_device and also_app may overlap; network_only is the complement of both.", "required": ["degraded", "also_device", "also_app", "network_only"], "properties": {"degraded": {"type": "integer", "format": "int64"}, "also_device": {"type": "integer", "format": "int64"}, "also_app": {"type": "integer", "format": "int64"}, "network_only": {"type": "integer", "format": "int64"}}}, "available_keys": {"type": "array", "items": {"type": "string"}, "description": "Distinct tag keys usable as a cohort key."}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
       "NetworkDeviceRow": {"type": "object", "required": ["agent_id", "platform", "cohort", "net_degraded", "under_pressure", "app_unstable"], "properties": {"agent_id": {"type": "string"}, "platform": {"type": "string"}, "cohort": {"type": "string", "description": "Resolved tag value for the requested cohort key; empty when untagged or no key requested."}, "rtt_ms": {"type": "number", "description": "Absent when the device did not report it."}, "retrans_pct": {"type": "number", "description": "Absent when the device did not report it."}, "throughput_bps": {"type": "number", "description": "Absent when the device did not report it."}, "net_degraded": {"type": "boolean"}, "under_pressure": {"type": "boolean", "description": "Co-occurring device performance pressure; a fact, not a verdict."}, "app_unstable": {"type": "boolean", "description": "Recent application crash or hang on the device."}, "fleet_pctile": {"type": "integer", "description": "Fleet percentile for the requested metric; absent when not computed."}}},
@@ -1622,8 +1636,8 @@ const std::string& openapi_spec() {
       "overview": ["An approval is a queued request, for example an instruction execution or a supervised tool call, that waits for a different person to approve or reject it. These three routes let people and agentic workers see that queue. They are read-only. Approving and rejecting happen on separate routes (POST /api/approvals/{id}/approve and /reject) that only an interactive human session can use.", "The single fetch is the status URL a worker polls after being told its request needs approval, instead of sending the gated request again. The list and the pending count give a reviewer queue and a backlog figure."],
       "how_it_works": [{"title": "Request", "text": "A gated action that needs sign-off creates an approval and the caller receives its approval_id."}, {"title": "Review", "text": "A person signed in to the dashboard with a local or OIDC login, holding Approval:Approve, approves or rejects it, provided they have an enrolled MFA factor and an MFA proof no older than the approver window, which is the step-up window capped at 300 s (300 s when the window is 0 or negative). The submitter cannot review their own request. API token, MCP and engine credentials are refused."}, {"title": "Watch", "text": "The requester polls the single fetch, and reviewers use the list and the pending count."}, {"title": "Expire", "text": "A pending request that nobody reviewed within 7 days of submission becomes expired. An approved request that was not used within 7 days of its review also becomes expired."}],
       "tables": [{"title": "Approval status values", "columns": ["Status", "Meaning"], "rows": [["pending", "Waiting for a reviewer."], ["approved", "A reviewer approved it. It works as a one-time ticket and expires if unused for 7 days."], ["rejected", "A reviewer rejected it."], ["expired", "It timed out before being reviewed, or was approved and then not used in time."]]}],
-      "access": {"permissions": ["Approval:Read, gates all three routes. It is a plain permission check, not the per-device fleet-read check, so anyone holding it sees the whole fleet-wide queue including submitted_by and scope_expression. A reviewer needs the full scope to decide."], "audit": ["approval.read, written with result success on every successful read. The detail is status=<status> for a single fetch, surface=list count=<n> for the list and surface=count count=<n> for the count. The audit write is not checked, so a failed write does not change the response."], "notes": ["MCP has twins for the list (list_pending_approvals) and the count (get_pending_approval_count), gated on the same Approval:Read permission.", "Approving and rejecting use the separate Approval:Approve permission on the older unversioned routes, and the permission alone is not enough. The caller must be a human session from a local, OIDC or SAML login, a browser write must carry an Origin or Referer for this site, and the caller must have an enrolled MFA factor with a proof no older than the approver window on the database clock. The approver window is the step-up window capped at 300 s, and 300 s when the step-up window is 0 or negative. SAML sessions pass the class check but are refused. API token, MCP and engine credentials get 403 even when RBAC grants Approval:Approve.", "The MCP tools approve_request and reject_request stay listed but always refuse, with the same approver_assurance_required reason, so a worker cannot close the loop on its own request. Reviewers decide on the dashboard Approvals page."]},
-      "good_to_know": [{"label": "Status default", "text": "Leaving status out of the REST list returns every status. The MCP list defaults to pending only, so a REST client and an MCP client reading the same queue without a filter see different sets. An unknown status value is refused with 400."}, {"label": "List cap", "text": "The list returns at most 100 rows, newest first, with no limit or cursor. When more match, pagination.result_truncated_by_cap is true. pagination.total is the number of rows returned, and page_size always reads 50 even though up to 100 rows can come back."}, {"label": "Fail-closed reads", "text": "On a store failure the list and the count answer 503, never an empty list or a zero. retry_after_ms is a concrete hint when the failure is transient and null when retrying will not help."}, {"label": "Single fetch on failure", "text": "The single fetch does not separate a store read failure from a missing row. A failed read answers 404 approval not found, so a 404 there is not proof that the id does not exist."}, {"label": "Lazy expiry", "text": "Expiry is applied when a new approval is created, not on a timer or on read. An old pending request can read pending until the next request is created, and the pending count includes it until then."}, {"label": "Older routes", "text": "The unversioned GET /api/approvals and /api/approvals/pending/count return different shapes and answer with an empty list or a zero when the store fails. Use the versioned routes for failure-honest polling."}],
+      "access": {"permissions": ["Approval:Read admits all three routes. It is a plain permission check, not the per-device fleet-read check, so a holder sees the whole fleet-wide queue. What a row shows depends on the caller: a caller who holds Approval:Approve, or who submitted the ticket, gets the full row, including scope_expression. Any other Approval:Read holder gets a reduced row: redacted is true and review_comment, scope_expression, request and excluded_roots are absent. A reduced bound row keeps request_digest and target_count.", "A caller without Approval:Read reads only the tickets they submitted, in full (owner admission). It applies to a signed-in session or an ordinary user API or MCP token; a service-scoped or engine token is refused. For them the list holds only their own tickets, a submitted_by naming anyone else is the standard 403, another person's ticket on the single fetch is the same 403, and the pending count is their own. An owner-admitted answer carries a top-level admission field with the value owner (data and pagination stay as they are), and an Approval:Read holder's answer does not, so a caller can tell its own tickets from the queue. An empty list or a count of 0 with admission owner means the caller has submitted nothing, never that the queue is empty."], "audit": ["approval.read, written with result success on every successful read. The detail is status=<status> tier=<full|reduced> for a single fetch, surface=list count=<n> full=<f> reduced=<r> for the list and surface=count count=<n> for the count, each with admission=owner appended for an owner-admitted read. The audit write is not checked, so a failed write does not change the response."], "notes": ["MCP has twins for the list (list_pending_approvals) and the count (get_pending_approval_count), with the same Approval:Read permission, the same reduced rows and the same owner admission.", "Approving and rejecting use the separate Approval:Approve permission on the older unversioned routes, and the permission alone is not enough. The caller must be a human session from a local, OIDC or SAML login, a browser write must carry an Origin or Referer for this site, and the caller must have an enrolled MFA factor with a proof no older than the approver window on the database clock. The approver window is the step-up window capped at 300 s, and 300 s when the step-up window is 0 or negative. SAML sessions pass the class check but are refused. API token, MCP and engine credentials get 403 even when RBAC grants Approval:Approve.", "The MCP tools approve_request and reject_request stay listed but always refuse, with the same approver_assurance_required reason, so a worker cannot close the loop on its own request. Reviewers decide on the dashboard Approvals page."]},
+      "good_to_know": [{"label": "Status default", "text": "Leaving status out of the REST list returns every status. The MCP list defaults to pending only, so a REST client and an MCP client reading the same queue without a filter see different sets. An unknown status value is refused with 400."}, {"label": "List cap", "text": "The list returns at most 100 rows, newest first, with no limit or cursor. When more match, pagination.result_truncated_by_cap is true. pagination.total is the number of rows returned, and page_size always reads 50 even though up to 100 rows can come back."}, {"label": "Fail-closed reads", "text": "On a store failure, or when the read tier or owner admission cannot be decided (the permission store cannot be read), all three routes answer 503, never an empty list, a zero or a false 404. retry_after_ms is a concrete hint when the failure is transient and null when retrying will not help."}, {"label": "Single fetch", "text": "The single fetch answers 404 approval not found only when no row matches the id. A failed store read answers 503, so a 404 is a true absence for a caller who holds Approval:Read. A caller who is not allowed to read the ticket gets the standard 403, whether the id exists or not."}, {"label": "Lazy expiry", "text": "Expiry is applied when a new approval is created, not on a timer or on read. An old pending request can read pending until the next request is created, and the pending count includes it until then."}, {"label": "Older routes", "text": "The unversioned GET /api/approvals and /api/approvals/pending/count return different shapes from the versioned routes, and apply the same read tier and owner admission. They also answer 503, never an empty list or a zero, when the store fails."}],
       "docs": ["docs/user-manual/rest-api.md", "docs/user-manual/instructions.md"]
     }},
     {"name": "Audit", "description": "Read the server's audit trail of operator and automation actions, and export a sampled slice of authentication activity as evidence.", "x-yuzu-guide": {
@@ -2718,13 +2732,13 @@ const std::string& openapi_spec() {
         // Fresh literal split (MSVC C2026 ~16 KB per-literal cap) before the A4 approvals row.
         R"json(,
     "/approvals/{id}": {
-      "get": {"operationId": "getApprovalsById", "summary": "Fetch a single approval by id", "tags": ["Approvals"], "description": "The versioned single-approval status endpoint, and the target of a standard error envelope's status_url: a worker told its request needs approval polls this for the current status rather than re-issuing the gated request. Read-only — it never mutates the approval lifecycle (submit/approve/reject live on the legacy /api/approvals/* routes). Requires Approval:Read. 404 (standard error envelope) when no approval matches the id. Response always includes X-Correlation-Id.", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"}}], "responses": {"200": {"description": "Approval object", "headers": {"X-Correlation-Id": {"schema": {"type": "string"}}}, "content": {"application/json": {"schema": {"type": "object", "properties": {"data": {"$ref": "#/components/schemas/Approval"}, "meta": {"type": "object", "properties": {"api_version": {"type": "string"}}}}}}}}, "401": {"description": "Authentication required"}, "403": {"description": "Insufficient permission (Approval:Read)"}, "404": {"description": "Approval not found", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "Approval store not initialised; envelope includes retry_after_ms.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
+      "get": {"operationId": "getApprovalsById", "summary": "Fetch a single approval by id", "tags": ["Approvals"], "description": "The versioned single-approval status endpoint, and the target of a standard error envelope's status_url: a worker told its request needs approval polls this for the current status rather than re-issuing the gated request. Read-only, it never mutates the approval lifecycle (submit/approve/reject live on the legacy /api/approvals/* routes). Requires Approval:Read, or the caller submitted this ticket (owner admission: a signed-in session or an ordinary user API or MCP token; a service-scoped or engine token is refused; any other ticket answers the standard 403; an owner-admitted answer carries a top-level admission field, owner). A caller who is neither the submitter nor holding Approval:Approve gets a reduced row (redacted true; review_comment, scope_expression, request and excluded_roots absent; a bound ticket keeps request_digest and target_count). 404 (standard error envelope) only when no approval matches the id. 503 (standard error envelope) when the store read or the read-tier check fails, never a false 404. Response always includes X-Correlation-Id.", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"}}], "responses": {"200": {"description": "Approval object", "headers": {"X-Correlation-Id": {"schema": {"type": "string"}}}, "content": {"application/json": {"schema": {"type": "object", "properties": {"data": {"$ref": "#/components/schemas/Approval"}, "admission": {"type": "string", "enum": ["owner"], "description": "Present (owner) only when the caller lacks Approval:Read and read their own ticket; absent for an Approval:Read holder."}, "meta": {"type": "object", "properties": {"api_version": {"type": "string"}}}}}}}}, "401": {"description": "Authentication required"}, "403": {"description": "Insufficient permission (Approval:Read, and the caller did not submit this ticket)"}, "404": {"description": "Approval not found", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "Approval store not initialised or degraded, or the read tier could not be decided; envelope includes retry_after_ms (null when retrying will not help).", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
     },
     "/approvals": {
-      "get": {"operationId": "getApprovals", "summary": "List approval requests", "tags": ["Approvals"], "description": "REST v1 twin of the legacy unversioned GET /api/approvals and the MCP list_pending_approvals tool. Requires Approval:Read, as GET /api/v1/approvals/{id} does (a fleet-wide operator-facing review queue with no per-device axis, so it is not narrowed by device or management-group confinement). It takes the same status/submitted_by filters as the legacy route and returns the same field set (a bound ticket also carries request, request_digest and excluded_roots, under the same Approval:Read permission). A store/pool failure returns 503, never a false empty list. The underlying query is hard-capped at 100 rows (no caller-visible limit/cursor); when more than 100 approvals match, pagination.result_truncated_by_cap is added so pagination.total is never presented as the true match count.", "parameters": [{"name": "status", "in": "query", "required": false, "schema": {"type": "string", "enum": ["pending", "approved", "rejected", "expired"]}}, {"name": "submitted_by", "in": "query", "required": false, "schema": {"type": "string"}}], "responses": {"200": {"description": "Approval list. pagination.result_truncated_by_cap is present (true) when the 100-row cap dropped rows.", "content": {"application/json": {"schema": {"type": "object", "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/Approval"}}, "pagination": {"type": "object", "properties": {"total": {"type": "integer"}, "start": {"type": "integer"}, "page_size": {"type": "integer"}, "result_truncated_by_cap": {"type": "boolean"}}}, "meta": {"type": "object", "properties": {"api_version": {"type": "string"}}}}}}}}, "400": {"description": "Invalid status value (not one of pending/approved/rejected/expired)"}, "401": {"description": "Authentication required"}, "403": {"description": "Insufficient permission (Approval:Read)"}, "503": {"description": "Approval store not available or degraded; envelope's retry_after_ms is a concrete hint on a transient failure (e.g. pool exhaustion), null on a permanent one (e.g. schema drift, disk-full) that will NOT clear on retry.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
+      "get": {"operationId": "getApprovals", "summary": "List approval requests", "tags": ["Approvals"], "description": "REST v1 twin of the legacy unversioned GET /api/approvals and the MCP list_pending_approvals tool. Approval:Read admits the list, as it does GET /api/v1/approvals/{id} (a fleet-wide operator-facing review queue with no per-device axis, so it is not narrowed by device or management-group confinement). A caller without Approval:Read is listed only the tickets they submitted, in full (owner admission: a signed-in session or an ordinary user API or MCP token; a service-scoped or engine token is refused; a submitted_by naming anyone else is the standard 403; the answer then carries a top-level admission field, owner, and an empty data array means they submitted nothing, never an empty queue). It takes the same status/submitted_by filters as the legacy route and returns the same field set. A row is reduced for a caller who is neither the submitter nor holding Approval:Approve (redacted true; review_comment, scope_expression, request and excluded_roots absent; a bound ticket keeps request_digest and target_count); a full bound row also carries request, request_digest and excluded_roots. A store/pool failure, or a read-tier check that cannot be completed, returns 503, never a false empty list. The underlying query is hard-capped at 100 rows (no caller-visible limit/cursor); when more than 100 approvals match, pagination.result_truncated_by_cap is added so pagination.total is never presented as the true match count.", "parameters": [{"name": "status", "in": "query", "required": false, "schema": {"type": "string", "enum": ["pending", "approved", "rejected", "expired"]}}, {"name": "submitted_by", "in": "query", "required": false, "schema": {"type": "string"}}], "responses": {"200": {"description": "Approval list. pagination.result_truncated_by_cap is present (true) when the 100-row cap dropped rows.", "content": {"application/json": {"schema": {"type": "object", "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/Approval"}}, "pagination": {"type": "object", "properties": {"total": {"type": "integer"}, "start": {"type": "integer"}, "page_size": {"type": "integer"}, "result_truncated_by_cap": {"type": "boolean"}}}, "admission": {"type": "string", "enum": ["owner"], "description": "Present (owner) only when the caller lacks Approval:Read and was listed only their own tickets; absent for an Approval:Read holder."}, "meta": {"type": "object", "properties": {"api_version": {"type": "string"}}}}}}}}, "400": {"description": "Invalid status value (not one of pending/approved/rejected/expired)"}, "401": {"description": "Authentication required"}, "403": {"description": "Refused: a service-scoped or engine caller without Approval:Read, a caller with no username, or a submitted_by naming someone else (any other caller without Approval:Read is served as the owner, not refused)"}, "503": {"description": "Approval store not available or degraded, or the read tier / owner admission could not be decided; envelope's retry_after_ms is a concrete hint on a transient failure (e.g. pool exhaustion), null on a permanent one (e.g. schema drift, disk-full) that will NOT clear on retry.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
     },
     "/approvals/pending/count": {
-      "get": {"operationId": "getApprovalsPendingCount", "summary": "Count pending approval requests", "tags": ["Approvals"], "description": "REST v1 twin of the legacy unversioned GET /api/approvals/pending/count and the MCP get_pending_approval_count tool. Requires Approval:Read, as GET /api/v1/approvals does. A store/pool failure returns 503, never a false zero count.", "responses": {"200": {"description": "{data: {count}}", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApprovalPendingCountResponse"}}}}, "401": {"description": "Authentication required"}, "403": {"description": "Insufficient permission (Approval:Read)"}, "503": {"description": "Approval store not available or degraded; envelope's retry_after_ms is a concrete hint on a transient failure (e.g. pool exhaustion), null on a permanent one (e.g. schema drift, disk-full) that will NOT clear on retry.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
+      "get": {"operationId": "getApprovalsPendingCount", "summary": "Count pending approval requests", "tags": ["Approvals"], "description": "REST v1 twin of the legacy unversioned GET /api/approvals/pending/count and the MCP get_pending_approval_count tool. Approval:Read admits the fleet count, as it does GET /api/v1/approvals. A caller without it is answered their own pending count (owner admission: a signed-in session or an ordinary user API or MCP token; a service-scoped or engine token is refused), counted like the fleet count (expired tickets nobody has swept yet are included). A store/pool failure, or an owner-admission check that cannot be completed, returns 503, never a false zero count. An owner-admitted answer carries a top-level admission field, owner, so a count of 0 reads as no pending ticket of theirs, never an empty queue.", "responses": {"200": {"description": "{data: {count}}, plus admission: owner for an owner-admitted caller", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApprovalPendingCountResponse"}}}}, "401": {"description": "Authentication required"}, "403": {"description": "Refused: a service-scoped or engine caller without Approval:Read, or a caller with no username (any other caller without Approval:Read is served as the owner, not refused)"}, "503": {"description": "Approval store not available or degraded, or the read tier / owner admission could not be decided; envelope's retry_after_ms is a concrete hint on a transient failure (e.g. pool exhaustion), null on a permanent one (e.g. schema drift, disk-full) that will NOT clear on retry.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
     })json"
         // Fresh literal split (MSVC C2026 16,380-byte cap) before the DEX block.
         R"json(,
@@ -3350,6 +3364,27 @@ std::string approval_store_error_json(const ApprovalManager& mgr, std::string_vi
     }
     return error_json_a4(503, "approval store degraded", cid, 5000,
                          "retry shortly; if this persists, escalate to an operator");
+}
+
+/// The 503 for an approval read whose read-tier or owner-admission probe could not be decided
+/// (#4654): no rows, never a silent full, reduced or owner answer.
+void write_approval_read_unavailable(httplib::Response& res) {
+    const auto cid = ensure_correlation_id(res);
+    res.status = 503;
+    res.set_content(error_json_a4(503, "approval read tier unavailable", cid, /*retry_after_ms=*/5000,
+                                  "retry shortly; if this persists, escalate to an operator"),
+                    "application/json");
+}
+
+/// The 403 an owner-mode caller gets if the route's own gate admits them to a request the owner
+/// rule refuses (`refuse_owner_request`, approval_read_admission.hpp). Never reached while the gate
+/// and the probe agree: the gate's own denial is the normal answer.
+void write_approval_owner_forbidden(httplib::Response& res) {
+    const auto cid = ensure_correlation_id(res);
+    res.status = 403;
+    res.set_content(error_json_a4(403, "permission denied: Approval:Read", cid,
+                                  "you may read only tickets you submitted"),
+                    "application/json");
 }
 
 /// Payload size cap on `ev.data` before raw-embed into the envelope.
@@ -4263,6 +4298,10 @@ void RestApiV1::register_routes(
     // unwired, e.g. a test harness); snapshotted like the members above.
     const ForensicsPluginSet* forensics_plugins = forensics_plugins_;
     ForensicsVisibilityFn forensics_visibility_fn = forensics_visibility_fn_;
+    // #4654 - the approval read tier's Approval:Approve answer (empty = unwired: 503).
+    ApprovalTierFn approval_tier_fn = approval_tier_fn_;
+    // #4654 R8 - the owner-admission Approval:Read probe (empty = owner admission OFF).
+    ApprovalReadProbeFn approval_read_probe_fn = approval_read_probe_fn_;
     // #4981 PR-2 — see set_scope_evaluate_fn's doc comment in the .hpp.
     ScopeEvaluateFn scope_evaluate_fn = scope_evaluate_fn_;
     // #4983 — see set_all_agent_ids_fn's doc comment in the .hpp.
@@ -15664,17 +15703,26 @@ void RestApiV1::register_routes(
     // the approval lifecycle (submit/approve/reject live on the legacy
     // /api/approvals/* routes). Gated on Approval:Read (parity with the
     // legacy GET /api/approvals list). 404 is A4-shaped. Uses the store's
-    // single-fetch get() (NOT query()+filter, whose LIMIT 100 would false-404
+    // single-fetch get_checked() (NOT query()+filter, whose LIMIT 100 would false-404
     // an aged id).
     sink.Get(
         R"(/api/v1/approvals/([A-Za-z0-9_-]{1,128}))",
-        [auth_fn, perm_fn, audit_fn, approval_manager](const httplib::Request& req,
-                                                       httplib::Response& res) {
+        [auth_fn, perm_fn, audit_fn, approval_manager, approval_tier_fn,
+         approval_read_probe_fn](const httplib::Request& req, httplib::Response& res) {
             auto session = auth_fn(req, res);
             if (!session)
                 return;
-            if (!perm_fn(req, res, "Approval", "Read"))
+            // Admission (#4654 R8): the caller holds Approval:Read, or reads only their OWN ticket.
+            // Every tier-unavailable 503 of this route writes the same audit row (adb-2).
+            const std::string ticket_id = req.matches[1];
+            const auto admission = admit_approval_read(
+                req, res, &*session, perm_fn, approval_read_probe_fn, [&](httplib::Response& r) {
+                    audit_read_tier_unavailable(audit_fn, req, "detail", ticket_id);
+                    detail::write_approval_read_unavailable(r);
+                });
+            if (admission == ApprovalReadAdmission::kRefused)
                 return;
+            const bool owner_mode = admission == ApprovalReadAdmission::kOwner;
             const auto cid = detail::make_correlation_id();
             res.set_header("X-Correlation-Id", cid);
             if (!approval_manager) {
@@ -15688,24 +15736,69 @@ void RestApiV1::register_routes(
                 return;
             }
             const auto id = req.matches[1].str();
-            auto approval = approval_manager->get(id);
+            // Checked read (#4654): get() swallows a store failure into nullopt, which this
+            // route would then answer as a false 404.
+            auto fetched = approval_manager->get_checked(id);
+            if (!fetched) {
+                res.status = 503;
+                res.set_content(
+                    detail::approval_store_error_json(*approval_manager, cid, fetched.error().sqlstate),
+                    "application/json");
+                return;
+            }
+            auto& approval = *fetched;
             if (!approval) {
+                // Owner mode (R8a): a missing id answers exactly what another caller's ticket
+                // answers (the gate's 403), so the caller cannot learn whether an id exists.
+                if (owner_mode) {
+                    refuse_owner_request(req, res, perm_fn, detail::write_approval_owner_forbidden);
+                    return;
+                }
                 res.status = 404;
                 res.set_content(detail::error_json_a4(404, "approval not found", cid),
                                 "application/json");
                 return;
             }
             const auto& a = *approval;
+            // Owner mode (R8a): only the caller's own ticket is served. A ticket that is not theirs
+            // answers exactly what the gate answers (403 and its standard denial row), the same as
+            // a missing id above.
+            if (owner_mode && (a.submitted_by.empty() || a.submitted_by != session->username)) {
+                refuse_owner_request(req, res, perm_fn, detail::write_approval_owner_forbidden);
+                return;
+            }
+            // Read tier (#4654): resolved once, before the row is built. An RBAC outage or an
+            // unwired probe is a 503, never a silently full or reduced row. An owner-mode caller
+            // reads their own ticket, which is full by the submitter rule whatever the Approve
+            // answer is, so the tier probe is not consulted for them.
+            const auto authority = owner_mode
+                                       ? std::optional<TierAuthority>{TierAuthority::kApproveDenied}
+                                       : resolve_tier_authority(approval_tier_fn, req);
+            if (!authority) {
+                audit_read_tier_unavailable(audit_fn, req, "detail", ticket_id);
+                res.status = 503;
+                res.set_content(detail::error_json_a4(503, "approval read tier unavailable", cid,
+                                                      /*retry_after_ms=*/5000,
+                                                      "retry shortly; if this persists, escalate "
+                                                      "to an operator"),
+                                "application/json");
+                return;
+            }
+            const auto tier = approval_read_tier(a.submitted_by, session->username, *authority);
             // Audit the read (S2, adversarial review): this versioned endpoint is
             // the A4 status_url target and returns submitted_by / reviewed_by /
             // scope_expression. The legacy list route lacks an audit, but the
             // stable agentic surface should leave a trail. Best-effort (success
             // path only; not fail-closed — no new PII beyond the legacy route).
-            (void)audit_fn(req, "approval.read", "success", "Approval", id, "status=" + a.status);
+            (void)audit_fn(req, "approval.read", "success", "Approval", id,
+                           "status=" + a.status +
+                               std::string(tier_audit_label(tier)) +
+                               (owner_mode ? std::string(kOwnerAdmissionDetail) : std::string{}));
             // Shared builder (approval_model.hpp, #2146 A2-R4 Rule 1) — same
             // JSON shape as GET /api/v1/approvals and MCP list_pending_approvals,
             // so the three cannot drift from each other.
-            res.set_content(ok_json(approval_row_json(a).dump()), "application/json");
+            res.set_content(ok_json_admitted(approval_row_json(a, tier).dump(), owner_mode),
+                            "application/json");
         });
 
     // ── GET /api/v1/approvals — approval list (v1 twin) ───────────────────
@@ -15729,9 +15822,23 @@ void RestApiV1::register_routes(
     // /api/v1/schedules).
     sink.Get(
         "/api/v1/approvals",
-        [perm_fn, audit_fn, approval_manager](const httplib::Request& req, httplib::Response& res) {
-            if (!perm_fn(req, res, "Approval", "Read"))
+        [auth_fn, perm_fn, audit_fn, approval_manager, approval_tier_fn,
+         approval_read_probe_fn](const httplib::Request& req, httplib::Response& res) {
+            // Admission (#4654 R8): the caller holds Approval:Read, or reads only their OWN
+            // tickets. The session is resolved first because the owner rule needs it; both
+            // `auth_fn` and the gate resolve through require_auth, so an unauthenticated caller
+            // gets the same 401 as before.
+            auto session = auth_fn(req, res);
+            if (!session)
                 return;
+            const auto admission = admit_approval_read(
+                req, res, &*session, perm_fn, approval_read_probe_fn, [&](httplib::Response& r) {
+                    audit_read_tier_unavailable(audit_fn, req, "list");
+                    detail::write_approval_read_unavailable(r);
+                });
+            if (admission == ApprovalReadAdmission::kRefused)
+                return;
+            const bool owner_mode = admission == ApprovalReadAdmission::kOwner;
             const auto cid = detail::ensure_correlation_id(res);
             if (!approval_manager) {
                 res.status = 503;
@@ -15759,8 +15866,20 @@ void RestApiV1::register_routes(
                     return;
                 }
             }
-            if (req.has_param("submitted_by"))
+            if (owner_mode) {
+                // Owner mode (R8a): the caller's own tickets only, forced in the QUERY so the cap,
+                // the truncation flag and the paging stay honest. A filter naming anyone else is
+                // the gate's standard refusal.
+                if (!req.get_param_value("submitted_by").empty() &&
+                    req.get_param_value("submitted_by") != session->username) {
+                    refuse_owner_request(req, res, perm_fn,
+                                         detail::write_approval_owner_forbidden);
+                    return;
+                }
+                q.submitted_by = session->username;
+            } else if (req.has_param("submitted_by")) {
                 q.submitted_by = req.get_param_value("submitted_by");
+            }
 
             auto list_result = approval_manager->query_checked(q);
             if (!list_result) {
@@ -15772,27 +15891,48 @@ void RestApiV1::register_routes(
                 return;
             }
 
+            // Read tier (#4654): resolved ONCE per request, before any row is built. An RBAC
+            // outage or an unwired probe is a 503 with no rows, never a silent full or reduced
+            // list. The viewer is the authenticated session's username.
+            // An owner-mode caller reads only their own tickets, full by the submitter rule
+            // whatever the Approve answer is, so the tier probe is not consulted for them.
+            const auto authority = owner_mode
+                                       ? std::optional<TierAuthority>{TierAuthority::kApproveDenied}
+                                       : resolve_tier_authority(approval_tier_fn, req);
+            if (!authority) {
+                audit_read_tier_unavailable(audit_fn, req, "list");
+                res.status = 503;
+                res.set_content(detail::error_json_a4(503, "approval read tier unavailable", cid,
+                                                      /*retry_after_ms=*/5000,
+                                                      "retry shortly; if this persists, escalate "
+                                                      "to an operator"),
+                                "application/json");
+                return;
+            }
             JArr arr;
-            for (const auto& a : list_result->approvals)
-                arr.add_raw(approval_row_json(a).dump());
+            TierTally tally;
+            for (const auto& a : list_result->approvals) {
+                const auto tier = approval_read_tier(a.submitted_by, session->username, *authority);
+                tally.add(tier);
+                arr.add_raw(approval_row_json(a, tier).dump());
+            }
             // Audit the read (gov security-guardian, #2146 A2-R4 fix round):
             // this is the fleet-wide approval-review queue, a broader
             // disclosure than the single-fetch route above, which already
             // audits. Best-effort (success path only), matching that route's
             // posture.
             (void)audit_fn(req, "approval.read", "success", "Approval", "",
-                           "surface=list count=" + std::to_string(arr.size()));
+                           "surface=list count=" + std::to_string(arr.size()) + tally.detail() +
+                               (owner_mode ? std::string(kOwnerAdmissionDetail) : std::string{}));
             JObj pagination;
             pagination.add("total", arr.size()).add("start", int64_t{0}).add("page_size", int64_t{50});
             if (list_result->truncated)
                 pagination.add("result_truncated_by_cap", true);
-            res.set_content(
-                JObj()
-                    .raw("data", arr.str())
-                    .raw("pagination", pagination.str())
-                    .raw("meta", R"({"api_version":"v1"})")
-                    .str(),
-                "application/json");
+            JObj body;
+            body.raw("data", arr.str()).raw("pagination", pagination.str());
+            if (owner_mode)
+                body.add(kAdmissionField, kAdmissionOwner);
+            res.set_content(body.raw("meta", R"({"api_version":"v1"})").str(), "application/json");
         });
 
     // ── GET /api/v1/approvals/pending/count — pending count (v1 twin) ─────
@@ -15807,9 +15947,20 @@ void RestApiV1::register_routes(
     // finding, PR #4656; see approval_store_error_json below).
     sink.Get(
         "/api/v1/approvals/pending/count",
-        [perm_fn, audit_fn, approval_manager](const httplib::Request& req, httplib::Response& res) {
-            if (!perm_fn(req, res, "Approval", "Read"))
+        [auth_fn, perm_fn, audit_fn, approval_manager,
+         approval_read_probe_fn](const httplib::Request& req, httplib::Response& res) {
+            // Admission (#4654 R8): see the list route above.
+            auto session = auth_fn(req, res);
+            if (!session)
                 return;
+            const auto admission = admit_approval_read(
+                req, res, &*session, perm_fn, approval_read_probe_fn, [&](httplib::Response& r) {
+                    audit_read_tier_unavailable(audit_fn, req, "count");
+                    detail::write_approval_read_unavailable(r);
+                });
+            if (admission == ApprovalReadAdmission::kRefused)
+                return;
+            const bool owner_mode = admission == ApprovalReadAdmission::kOwner;
             const auto cid = detail::ensure_correlation_id(res);
             if (!approval_manager) {
                 res.status = 503;
@@ -15822,7 +15973,10 @@ void RestApiV1::register_routes(
                 return;
             }
 
-            auto count_result = approval_manager->pending_count_checked();
+            // Owner mode (R8a): the caller's OWN pending count, never the fleet's.
+            auto count_result = owner_mode
+                                    ? own_pending_count(*approval_manager, session->username)
+                                    : approval_manager->pending_count_checked();
             if (!count_result) {
                 res.status = 503;
                 res.set_content(
@@ -15835,9 +15989,10 @@ void RestApiV1::register_routes(
             // Audit the read (gov security-guardian, #2146 A2-R4 fix round) --
             // same posture as the list route above.
             (void)audit_fn(req, "approval.read", "success", "Approval", "",
-                           "surface=count count=" + std::to_string(*count_result));
+                           "surface=count count=" + std::to_string(*count_result) +
+                               (owner_mode ? std::string(kOwnerAdmissionDetail) : std::string{}));
             res.set_content(
-                ok_json(JObj().add("count", *count_result).str()),
+                ok_json_admitted(JObj().add("count", *count_result).str(), owner_mode),
                 "application/json");
         });
 
