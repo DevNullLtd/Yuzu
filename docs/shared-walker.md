@@ -267,7 +267,8 @@ Three properties hold the layers together:
 | Piece | What it owns | File |
 |---|---|---|
 | Ordered walk (`walk_ordered`) | Sorted depth-first traversal, per-slice bounds, resume from a position, gaps for what it could not list | `agents/shared/fs_walk.hpp` |
-| OS legs | Safe directory listing and entry facts on POSIX and on Windows | `agents/shared/fs_walk_posix.hpp`, `agents/shared/fs_walk_win.hpp` |
+| OS legs | Safe directory listing and entry facts on POSIX and on Windows; the directory pass a slice's stop cut, kept for the next slice; on POSIX an opt-in device pin (`only_device`) that refuses a directory on another device before any name of it is read | `agents/shared/fs_walk_posix.hpp`, `agents/shared/fs_walk_win.hpp` |
+| Kept walk leg (`KeptLeg`) | The one leg a plugin keeps between its dispatches: reused for the same plan inside an idle limit, destroyed before a new one is built, dropped at shutdown | `agents/shared/fs_walk_kept.hpp` |
 | Volume plan (`build_plan`) | Which mounts a search covers, the allow-list, and why a mount is refused | `agents/shared/file_search_volume_plan.hpp` |
 | Slice governor (`SliceGovernor`) | Pacing inside a slice and the stop decisions | `agents/shared/file_search_governor.hpp` |
 | Load limits and tracker (`LoadLimits`, `LoadTracker`) | The four device-load signals, their hysteresis, and how many busy readings end a slice | `agents/shared/file_search_load.hpp` |
@@ -277,6 +278,13 @@ Three properties hold the layers together:
 | Names | The reversible name encoding and the match row | `agents/shared/file_search_names.hpp` |
 | Bounded agent-core reads (ADR-3008) | Device load, executable-header version, NTFS file records, handle-relative opens | `agents/core/src/device_load_read.cpp`, `binary_version_read.cpp`, `win_ntfs_enum.cpp`, `confined_fs_*.cpp` |
 | Server job | Target set, slice dispatch, device outcomes, retained matches, the four routes and four tools | `server/core/src/file_search_job_*.{hpp,cpp}`, `server/core/src/mcp_file_search_job.*` |
+
+A leg that is built once and called for several slices keeps the one directory pass the slice's stop cut, in the leg and
+not in the position, and continues it at the next name when the next call names the same directory, opened identity and
+floor; any other call drops it. While it is kept its stream or handle is open, so the directory cannot be unmounted
+(POSIX) or renamed (Windows). `certificates` `walk` keeps its leg between slices through `KeptLeg` and releases it on a
+plan change, after five minutes unused (the next walk call finds it expired), when a pass ends refused or failed, and at
+shutdown. A page a kept pass serves may be as old as the pass.
 
 ## 13. Consumers in this build
 

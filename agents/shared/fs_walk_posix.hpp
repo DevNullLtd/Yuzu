@@ -567,11 +567,13 @@ public:
     /// pass: a name made after it is not in the later pages it serves, and the types are the pass's. The error rules
     /// are list()'s.
     ///
-    /// `stop` (may be empty) is asked on the first name and then every kStopPollNames names of a pass, wanted
+    /// `stop` (may be empty) is asked after the first name and then after every kStopPollNames names of a pass, wanted
     /// or not (a name that is not wanted costs no stat, so the poll is what bounds a long run of them). A true answer
-    /// abandons the page: the result is interrupted_page() (an error with the cause `interrupted`), nothing else, and
-    /// no set is kept. A non-empty directory of fewer names is asked once; an empty one is never asked; a page
-    /// served from the set asks nothing.
+    /// ends the call: the result is interrupted_page() (an error with the cause `interrupted`), nothing else. The pass
+    /// is kept, with its stream and the names taken so far, and the next call for the same directory, the same opened
+    /// directory and the same floor continues it at the next name; any other call drops it (KEPT PASS on walk_ordered).
+    /// A pass over the stream the descriptor stack owns is not kept. A non-empty directory is asked at least once; an
+    /// empty one is never asked; a page served from the set asks nothing.
     [[nodiscard]] ListResult list_page(const std::string& dir, const ListFloor& floor, std::size_t cap,
                                        const std::function<bool()>& stop) const {
         ListResult out;

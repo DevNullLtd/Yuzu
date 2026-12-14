@@ -1082,8 +1082,9 @@ private:
  *   - the identity is (device, file id, creation time in microseconds): two directories made in the same microsecond
  *     under one device and file id are not told apart, and a filesystem that reports no creation time (every read
  *     answers 0) compares on the ids only;
- *   - a directory whose one pass outlasts the slice budget makes no progress in that slice (the next slice makes the
- *     same pass), which the caller's stall governor counts.
+ *   - a directory whose one pass outlasts the slice budget ends the slice with no entry completed. A leg that keeps the
+ *     cut pass (KEPT PASS below) continues it in the next slice; a leg built per slice makes the same pass again,
+ *     which the caller's stall governor counts.
  * The Position is unchanged in kind: its `after` and frame names are the floor. A slice may end between two pages, at
  * the position of the last completed entry; the next slice resumes above it. It may also end inside the read of
  * a page: the leg asks the stop hook while it enumerates (POSIX: on the first name and every 1,024 names, wanted
@@ -1092,7 +1093,8 @@ private:
  * ListError::interrupted, so a caller that reads no cause sees a failed listing, never an empty finished one. The
  * walk reads that cause before anything else, then drops the
  * page, visits none of it, records no gap and ends the slice at the last completed entry: Stop::budget_time when
- * the deadline is up at that moment, else Stop::section_rows (the row cap). The next slice re-reads that page. A
+ * the deadline is up at that moment, else Stop::section_rows (the row cap). The next slice asks for that page again:
+ * a leg that kept the cut pass continues it, any other leg reads it from its first name. A
  * single call already in flight (one readdir or stat, one batch read) is never interrupted, and a leg given an
  * empty hook is never cut part-way. A walk given no row hook whose deadline and row cap are both still short
  * (so nothing asked for the cut) rejects a cut page as a leg that broke the contract: one dir_unreadable gap. A
@@ -1118,6 +1120,22 @@ private:
  * (valid_component false) met with a deadline shorter than one pass; no paging leg produces such
  * names. A cut inside a directory the slice entered, or in the re-listing after a restart,
  * reports advanced or restarted true.
+ *
+ * KEPT PASS. A leg built once and called for several slices (PosixFs, WinDirLeg) keeps the pass the stop hook cut: the
+ * stream it reads (POSIX: the open directory stream the pass owns; Windows: the held handle and its scan position), the
+ * names the pass has taken and how far its hook has polled, in one slot per leg (KeptPassSlot). The next list_page for
+ * the same directory, the same opened directory (device, file id and creation stamp) and the same floor continues from
+ * the next name; any other call, a failure and a finished pass leave the slot empty, and a directory whose identity
+ * changed starts again from its first name. A page served from a kept pass may be as old as the pass: a name made after
+ * it began is not in it. While a pass is kept its stream or handle stays open, so the directory cannot be unmounted
+ * (POSIX) or renamed (Windows) until the pass is continued, dropped by another call, or its leg is destroyed (KeptLeg,
+ * fs_walk_kept.hpp, is the holder a plugin uses to destroy it on a plan change, an idle limit or shutdown). A leg over
+ * the descriptor stack keeps nothing. A caller that builds its leg per slice gets none of this.
+ *
+ * DEVICE PIN (POSIX). PosixFsOptions::only_device, when set, makes list and list_page answer ListError::other_device,
+ * recorded as an other_device gap, for a directory on another device than the one it names: after the directory is
+ * opened and its device read, before one name of it is read. It is the backstop for a mount the refused list did not
+ * name (mounted after the table was read); the open and the fstat still reach the foreign filesystem.
  *
  * MEMORY. The sorted listings of the directories currently entered are held and the entry budget does
  * NOT bound them (descending through first children counts one entry per level while every level holds
