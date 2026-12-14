@@ -25,6 +25,8 @@
 #   ha-gateway-two-replica-probe.sh settletime [--runs N=6] [--max SECS=1800] [--step SECS=10]   (needs --upstream pair)
 #   ha-gateway-two-replica-probe.sh breaker [--runs N=3] [--hang SECS=90] [--recovery SECS=180]
 #                                    (#5648; needs --upstream pair; pauses server-2 with `docker pause`)
+#   ha-gateway-two-replica-probe.sh chaos ch3 [--trials N=5] [--inside N=3] [--bursts N=3] [--burst-size K=6]
+#                                    [--wait SECS=45] [--gap SECS=70]   (#9696; needs --upstream pair)
 #   ha-gateway-two-replica-probe.sh scale N | status | holders | restore | down
 #
 # `breaker` measures a third thing: the per-endpoint upstream circuit breaker (#5648). One replica is HUNG,
@@ -928,6 +930,148 @@ cmd_breaker() {
     else echo "$((runs - passed)) of $runs runs failed" > "$out/INVALID"; fi
 }
 
+# ---- chaos: the #9214 chaos scenarios that were not run (#9696) --------------------------------------------
+# ch3 (the governance run's UP-6): can a heartbeat verdict that names ONE session the route directory does not know
+# start a FULL replay (trigger server_lost_state) although no server lost any state? The gateway's rule
+# (yuzu_gw_upstream:maybe_full_replay/3) is: unknown >= 1 and the list truncated, OR unknown*2 >= batch and
+# unknown >= verdict_floor (1 per 64 agents held, at least 1), and no full replay ended in the last 60 s. On a fleet
+# of under 128 agents the floor is 1 and a batch holds one or two ids, so one unknown id can satisfy it.
+#   1. induced, outside the cooldown: delete ONE live route row of an agent held by gateway-1 (its session is then
+#      unknown to the directory while every server is up and nothing was lost) and see whether gateway-1 starts a full
+#      replay. The trial waits long enough for that agent's next heartbeat. Repeated, spaced past the cooldown.
+#   2. induced, inside the cooldown: right after a full replay, delete a second row; the 60 s cooldown should hold.
+#   3. natural: restart K agents at once so their registrations race live heartbeats, with no server restart and no
+#      injected unknown, and count full replays across all three gateways.
+# At the end every agent must still be dispatchable through both replicas. The counts are OBSERVATIONS, not a pass or
+# fail of the product: this command fails only when the harness is invalid (a replica restarted, the fleet did not
+# come back, a counter could not be read, an agent was not dispatchable). Deleting a route row is a fault injected
+# into this disposable rig's database; it is NOT something a deployment does.
+gw_ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{"\n"}}{{end}}' "$(cname "$1")" 2>/dev/null | grep '^10\.77\.' | head -1; }
+gw_trigger() { # gw_trigger GATEWAY TRIGGER : yuzu_gw_registration_replay_triggered_total{trigger=TRIGGER} of one gateway ("unreadable" if it cannot be read)
+    local f v; f="$(mktemp "$STATE/trig.XXXXXX")" || { echo unreadable; return 0; }
+    if gw_scrape "$1" "$f"; then v="$(prom_value "$f" yuzu_gw_registration_replay_triggered_total "trigger=\"$2\"")"; else v=unreadable; fi
+    rm -f "$f"; case "$v" in ''|*[!0-9]*) echo unreadable;; *) echo "$v";; esac
+}
+gw_trigger_all() { # sum over the three gateways; "unreadable" if any is
+    local g v s=0
+    for g in "${GATEWAYS[@]}"; do v="$(gw_trigger "$g" server_lost_state)"; [ "$v" != unreadable ] || { echo unreadable; return 0; }; s=$((s + v)); done
+    echo "$s"
+}
+live_routes() { psql_q "SELECT count(*) FROM gateway_route_store.agent_routes WHERE session_id IS NOT NULL AND lease_until > now()"; }
+chaos_drop_route() { # chaos_drop_route NODE_IP : delete ONE live route row of an agent that gateway holds; prints the agent id
+    local a; a="$(psql_q "SELECT agent_id FROM gateway_route_store.agent_routes WHERE session_id IS NOT NULL AND lease_until > now() AND gateway_node LIKE '%$1%' ORDER BY random() LIMIT 1")"
+    [ -n "$a" ] || return 1
+    psql_q "DELETE FROM gateway_route_store.agent_routes WHERE agent_id = '$a'" >/dev/null || return 1
+    printf '%s\n' "$a"
+}
+chaos_fleet_back() { [ "$(live_routes)" = "${CHAOS_TOTAL:-x}" ]; }
+route_back() { [ "$(psql_q "SELECT count(*) FROM gateway_route_store.agent_routes WHERE agent_id = '$1' AND session_id IS NOT NULL")" = 1 ]; }
+chaos_poll_trigger() { # chaos_poll_trigger GATEWAY BEFORE SECS : 0 as soon as the gateway's server_lost_state count exceeds BEFORE
+    local g="$1" before="$2" secs="$3" t=$SECONDS v
+    while [ $((SECONDS - t)) -lt "$secs" ]; do
+        v="$(gw_trigger "$g" server_lost_state)"; [ "$v" != unreadable ] || return 2
+        [ "$v" -gt "$before" ] && return 0
+        sleep 2
+    done
+    return 1
+}
+cmd_chaos() {
+    local which="${1:-}"; shift || true
+    [ "$which" = ch3 ] || die "chaos: only 'ch3' is written so far (CH-2 and CH-4 to CH-8 of #9696 are not): chaos ch3 [--trials N=5] [--inside N=3] [--bursts N=3] [--burst-size K=6] [--wait SECS=45] [--gap SECS=70]"
+    local trials=5 inside=3 bursts=3 bsize=6 wait_s=45 gap=70
+    while [ $# -gt 0 ]; do case "$1" in
+        --trials) trials="$2"; shift 2;; --inside) inside="$2"; shift 2;; --bursts) bursts="$2"; shift 2;;
+        --burst-size) bsize="$2"; shift 2;; --wait) wait_s="$2"; shift 2;; --gap) gap="$2"; shift 2;;
+        *) die "chaos ch3: unknown arg $1";; esac; done
+    for v in "$trials" "$inside" "$bursts" "$bsize" "$wait_s" "$gap"; do
+        case "$v" in ''|*[!0-9]*|0|0[0-9]*) die "chaos ch3: every count and time must be a positive integer without a leading zero (got '$v')";; esac
+    done
+    [ "$wait_s" -ge 35 ] || die "chaos ch3: --wait must be at least 35 (an agent heartbeats every 30 s; a shorter wait can miss the verdict)"
+    [ "$gap" -ge 65 ] || die "chaos ch3: --gap must be at least 65 (the full-replay cooldown is 60 s; a shorter gap makes the 'outside the cooldown' trials meaningless)"
+    trap 'scenario_cleanup' EXIT
+    trap 'scenario_cleanup; exit 130' INT TERM
+    load_state; need_rest
+    [ "${TWOREP_UPSTREAM:-vip}" = pair ] || die "chaos ch3 needs a rig made with 'up --upstream pair' (this one is '${TWOREP_UPSTREAM:-vip}')"
+    login "$URL1" "$STATE/cookies1" && login "$URL2" "$STATE/cookies2" || die "login failed"
+    local total; total="$(compose ps -q agent | wc -l)"
+    [ "$total" = "${SPIKE_AGENTS:-$total}" ] || die "chaos ch3: $total agent container(s) are running but the rig was made with ${SPIKE_AGENTS}; refusing to measure a smaller fleet"
+    CHAOS_TOTAL="$total"
+    [ "$bsize" -lt "$total" ] || die "chaos ch3: --burst-size must be smaller than the fleet ($total)"
+    [ "$(live_routes)" = "$total" ] || die "chaos ch3: only $(live_routes) of $total agents are registered; wait for the fleet first"
+    local ip g1="${GATEWAYS[0]}"; ip="$(gw_ip "$g1")"; [ -n "$ip" ] || die "chaos ch3: cannot read $g1's address on the rig network"
+    [ "$(psql_q "SELECT count(*) FROM gateway_route_store.agent_routes WHERE gateway_node LIKE '%$ip%' AND session_id IS NOT NULL AND lease_until > now()")" -ge 3 ] \
+        || die "chaos ch3: $g1 ($ip) holds fewer than 3 agents; the trials need agents to choose from"
+    local out; out="$STATE/chaos-ch3-$(date +%H%M%S)"; mkdir -p "$out"
+    echo "interrupted or unfinished: no summary was written" > "$out/INVALID"
+    echo "trials=$trials inside=$inside bursts=$bursts burst_size=$bsize wait=$wait_s gap=$gap agents=$total tag=$SPIKE_TAG head=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null) dirty_paths=$(git -C "$REPO_ROOT" status --porcelain -- scripts/ha deploy/docker 2>/dev/null | wc -l) image_ids=$(for i in server gateway agent; do docker image inspect -f '{{.Id}}' "yuzu-spike-$i:$SPIKE_TAG" 2>/dev/null | cut -c8-19; done | tr '\n' ',')" > "$out/meta.txt"
+    say "chaos ch3: $trials outside-cooldown trial(s), $inside inside-cooldown trial(s), $bursts burst(s) of $bsize agents; $total agents -> $out"
+    converge_scrape "$out/server-before.txt"
+    local fired=0 not_fired=0 void=0 t v0 v1 a rc
+    # -- 1. induced, outside the cooldown
+    for t in $(seq 1 "$trials"); do
+        v0="$(gw_trigger "$g1" server_lost_state)"; [ "$v0" != unreadable ] || { fail "trial $t: cannot read $g1's trigger counter"; break; }
+        a="$(chaos_drop_route "$ip")" || { fail "trial $t: no live route to delete on $g1"; break; }
+        chaos_poll_trigger "$g1" "$v0" "$wait_s"; rc=$?
+        if [ "$rc" = 0 ]; then fired=$((fired + 1)); echo "trial $t fired" >> "$out/outside.txt"; note "trial $t: a full replay started ($g1 server_lost_state $v0 -> $(gw_trigger "$g1" server_lost_state))"
+        elif [ "$rc" = 2 ]; then fail "trial $t: $g1's counter became unreadable"; break
+        elif route_back "$a"; then not_fired=$((not_fired + 1)); echo "trial $t not_fired (the session was replayed by id, no full replay)" >> "$out/outside.txt"; note "trial $t: the unknown session was replayed by id and NO full replay started"
+        else void=$((void + 1)); echo "trial $t void (no verdict named the session within ${wait_s}s)" >> "$out/outside.txt"; note "trial $t: void: no verdict named the session within ${wait_s}s"; fi
+        [ "$t" -lt "$trials" ] && { note "waiting ${gap}s (past the 60 s cooldown)"; sleep "$gap"; } || true
+    done
+    sleep "$gap"
+    # -- 2. induced, inside the cooldown
+    local held=0 broke=0 ivoid=0 b
+    for t in $(seq 1 "$inside"); do
+        v0="$(gw_trigger "$g1" server_lost_state)"; [ "$v0" != unreadable ] || { fail "inside $t: cannot read $g1's trigger counter"; break; }
+        a="$(chaos_drop_route "$ip")" || { fail "inside $t: no live route to delete on $g1"; break; }
+        if ! chaos_poll_trigger "$g1" "$v0" "$wait_s"; then ivoid=$((ivoid + 1)); echo "inside $t void (the first drop started no full replay, so there is no cooldown to test)" >> "$out/inside.txt"; note "inside $t: void: the first drop started no full replay"; sleep "$gap"; continue; fi
+        v1="$(gw_trigger "$g1" server_lost_state)"
+        b="$(chaos_drop_route "$ip")" || { fail "inside $t: no second live route to delete"; break; }
+        sleep 40   # the second verdict arrives within 30 s; 40 s after the first replay is still inside its 60 s cooldown
+        if [ "$(gw_trigger "$g1" server_lost_state)" -gt "$v1" ]; then broke=$((broke + 1)); echo "inside $t cooldown did NOT hold (a second full replay started within 60 s)" >> "$out/inside.txt"; note "inside $t: a SECOND full replay started inside the cooldown"
+        elif route_back "$b"; then held=$((held + 1)); echo "inside $t held (second unknown replayed by id, no second full replay)" >> "$out/inside.txt"; note "inside $t: the cooldown held"
+        else ivoid=$((ivoid + 1)); echo "inside $t void (the second unknown was not reported within 40s)" >> "$out/inside.txt"; note "inside $t: void: the second unknown was not reported in time"; fi
+        sleep "$gap"
+    done
+    # -- 3. natural: simultaneous agent restarts, no injected unknown, no server restart
+    local base nat=0 r k ids n; base="$(gw_trigger_all)"; [ "$base" != unreadable ] || fail "cannot read the gateways' trigger counters before the bursts"
+    for r in $(seq 1 "$bursts"); do
+        ids=""; for k in $(seq 1 "$bsize"); do n=$(( (k * total) / bsize )); ids="$ids $PROJECT-agent-$n"; done
+        # shellcheck disable=SC2086
+        docker restart -t 2 $ids >/dev/null 2>&1 || { fail "burst $r: could not restart the agents"; break; }
+        wait_for "burst $r: the fleet registered again" 120 chaos_fleet_back || { fail "burst $r: the fleet did not register again"; break; }
+        note "burst $r: $bsize agents restarted together; fleet back to $(live_routes)/$total"
+        sleep "$gap"
+    done
+    v1="$(gw_trigger_all)"; [ "$v1" != unreadable ] && [ "$base" != unreadable ] && nat=$((v1 - base))
+    # -- harness validity and integrity
+    relogin || fail "login failed before the closing checks"
+    converge_scrape "$out/server-after.txt"
+    local rep metric bb aa
+    while read -r rep metric bb; do
+        aa="$(awk -v r="$rep" -v m="$metric" '$1 == r && $2 == m {print $3}' "$out/server-after.txt")"
+        case "$metric" in
+            started) { [ "$aa" = "$bb" ] && [ "$bb" != unreadable ]; } || fail "replica $rep restarted during the run (started $bb, then $aa): its counters reset";;
+            *) case "$bb$aa" in *absent*|*unreadable*) :;; *) note "replica $rep $metric: +$(( aa - bb )) (informational; the injected route deletes are expected to move unknown_session and replay_no_delivery_path)";; esac;;
+        esac
+    done < "$out/server-before.txt"
+    mkdir -p "$out/final"
+    psql_q "SELECT agent_id || ',clean,' FROM gateway_route_store.agent_routes WHERE session_id IS NOT NULL AND lease_until > now() ORDER BY agent_id" > "$out/final/sample.txt"
+    echo 0 > "$out/final/fault_ms"
+    PROBE_DEADLINE=30 probe "$out/final" end
+    python3 -I "$CLIENT" resolve --run "$out/final" --url1 "$URL1" --url2 "$URL2" --cookies1 "$STATE/cookies1" --cookies2 "$STATE/cookies2" || fail "resolve failed"
+    python3 -I "$CLIENT" recovered --run "$out/final" >/dev/null 2>&1 \
+        && note "every agent was dispatchable through both replicas at the end" \
+        || fail "an agent was NOT dispatchable through both replicas at the end"
+    { cat "$out/meta.txt"
+      echo "induced outside the cooldown: fired=$fired not_fired=$not_fired void=$void (of $trials)"
+      echo "induced inside the cooldown: held=$held broke=$broke void=$ivoid (of $inside)"
+      echo "natural: $nat full replay(s) from $bursts burst(s) of $bsize simultaneous agent restarts"
+      echo "harness failures: $FAILS"
+      echo "lab rig, $total agents, one host: this does not lift the #5649 / ADR-2002 §7g gate; deleting a route row is an injected fault, not a deployment event"; } | tee "$out/summary.txt"
+    [ "$FAILS" -eq 0 ] && rm -f "$out/INVALID" && RUN_FINISHED=1 || echo "$FAILS harness failure(s)" > "$out/INVALID"
+}
+
 # One command at a time per rig: a second scenario, a `down` or a `scale` against a rig that is mid-run would
 # invalidate it without a trace. The lock is held on fd 9 for the life of the command; the sampler and the other
 # background children close it (`exec 9>&-`) so an orphan can never block the next command.
@@ -944,13 +1088,14 @@ take_lock() {
 
 main() {
     local sub="${1:-}"; shift || true
-    case "$sub" in up|scenario|converge|settletime|breaker|scale|restore|down|holders) take_lock;; esac
+    case "$sub" in up|scenario|converge|settletime|breaker|chaos|scale|restore|down|holders) take_lock;; esac
     case "$sub" in
         up) cmd_up "$@";;
         scenario) cmd_scenario "$@";;
         converge) cmd_converge "$@";;
         settletime) cmd_settletime "$@";;
         breaker) cmd_breaker "$@";;
+        chaos) cmd_chaos "$@";;
         scale) load_state; ramp "${1:-}";;
         status) cmd_status;;
         holders) load_state; need_rest; login "$URL1" "$STATE/cookies1"; login "$URL2" "$STATE/cookies2"; mkdir -p "$STATE/holders-$$"; holders "$STATE/holders-$$"; cat "$STATE/holders-$$/holders.csv";;
