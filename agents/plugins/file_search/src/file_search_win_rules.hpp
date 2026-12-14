@@ -152,6 +152,32 @@ using yuzu::shared::fs_walk::win_rules::detail::is_ascii_letter;
     return s.size() >= prefix.size() && ascii_ieq(s.substr(0, prefix.size()), prefix);
 }
 
+/// `/Volume{<guid>}` with the GUID lower-cased: the label of a volume with no drive letter.
+[[nodiscard]] inline std::string guid_label(std::string_view guid) {
+    std::string label = "/Volume{";
+    for (const char c : guid)
+        label += ascii_lower(c);
+    label += '}';
+    return label;
+}
+
+/// The label a slash-spelled root starts with, `/<letter>:` or `/Volume{<guid>}` (the prefix case-insensitive),
+/// with `rest` the text after it; false when `raw` begins with neither, or the label is glued to more text.
+[[nodiscard]] inline bool slash_label(std::string_view raw, std::string& label, std::string_view& rest) {
+    constexpr std::string_view kVolume = "/Volume{";
+    if (raw.size() >= 3 && raw[0] == '/' && is_ascii_letter(raw[1]) && raw[2] == ':') {
+        label = {'/', static_cast<char>(raw[1] >= 'a' ? raw[1] - 'a' + 'A' : raw[1]), ':'};
+        rest = raw.substr(3);
+    } else if (starts_icase(raw, kVolume) && raw.size() >= kVolume.size() + 37 && raw[kVolume.size() + 36] == '}' &&
+               is_guid_text(raw.substr(kVolume.size(), 36))) {
+        label = guid_label(raw.substr(kVolume.size(), 36));
+        rest = raw.substr(kVolume.size() + 37);
+    } else {
+        return false;
+    }
+    return rest.empty() || is_sep(rest.front());
+}
+
 /// The components of `rest`, the text after a root prefix: empty, or a separator followed by components
 /// separated by single separators, with ONE trailing separator ignored. A doubled separator, an empty
 /// component and every component the OS could misread is root_bad_component.
@@ -187,7 +213,8 @@ using yuzu::shared::fs_walk::win_rules::detail::is_ascii_letter;
 } // namespace detail
 
 /// The root a Windows request may carry, as the canonical label, or the reason it may not. Accepted forms:
-/// `<letter>:\...` or `<letter>:/...`, and `\\?\Volume{<guid>}\...` (the prefix case-insensitive). A UNC or
+/// `<letter>:\...` or `<letter>:/...`, `\\?\Volume{<guid>}\...` (the prefix case-insensitive), and the label's
+/// own spelling `/<letter>:` or `/Volume{<guid>}`, bare or followed by `/components` and no backslash. A UNC or
 /// network root is root_unc; any other `\\?\`, `\\.\` or `\??\` form (including `\\?\C:\` and a malformed
 /// volume GUID) is root_device_path; everything else that is not absolute (`C:`, `C:foo`, `\foo`, `/foo`, a
 /// relative path) is root_not_absolute. A byte that is not well-formed UTF-8 is root_bad_component: the
@@ -220,10 +247,7 @@ using yuzu::shared::fs_walk::win_rules::detail::is_ascii_letter;
         rest = after.substr(kVolume.size() + 37);
         if (!rest.empty() && !is_sep(rest.front()))
             return std::unexpected(RequestError::root_device_path);
-        label = "/Volume{";
-        for (const char c : guid)
-            label += ascii_lower(c);
-        label += '}';
+        label = detail::guid_label(guid);
     } else if (raw.starts_with("\\??\\") ||
                (raw.size() >= 4 && is_sep(raw[0]) && is_sep(raw[1]) && (raw[2] == '?' || raw[2] == '.') &&
                 is_sep(raw[3]))) {
@@ -237,6 +261,11 @@ using yuzu::shared::fs_walk::win_rules::detail::is_ascii_letter;
         label += static_cast<char>(raw[0] >= 'a' ? raw[0] - 'a' + 'A' : raw[0]);
         label += ':';
         rest = raw.substr(2);
+    } else if (detail::slash_label(raw, label, rest)) {
+        // The label's own spelling, `/C:/dir` or `/Volume{guid}/dir`: the form every row and cursor carries.
+        // One separator only; a backslash anywhere in it is a component the OS would read as a separator.
+        if (raw.find('\\') != std::string_view::npos)
+            return std::unexpected(RequestError::root_bad_component);
     } else {
         return std::unexpected(RequestError::root_not_absolute);
     }

@@ -55,6 +55,39 @@ TEST_CASE("windows root: accepted forms are canonicalised to the label", "[file_
     CHECK(ok("C:\\\xef\xbf\xbd") == "/C:/\xef\xbf\xbd"); // a literal U+FFFD component is well-formed UTF-8
 }
 
+TEST_CASE("windows root: the label's own slash spelling is accepted and equals the form the drive gives",
+          "[file_search][win_rules]") {
+    CHECK(ok("/C:/dir") == "/C:/dir");
+    CHECK(ok("/c:/dir") == "/C:/dir");
+    CHECK(ok("/C:") == "/C:");
+    CHECK(ok("/C:/") == "/C:");
+    CHECK(ok("/C:/Users/x/") == "/C:/Users/x");
+    CHECK(ok(std::string("/Volume{") + kGuid + "}") == std::string("/Volume{") + kGuidLower + "}");
+    CHECK(ok(std::string("/Volume{") + kGuid + "}/dir") == std::string("/Volume{") + kGuidLower + "}/dir");
+    CHECK(ok(std::string("/volume{") + kGuid + "}/") == std::string("/Volume{") + kGuidLower + "}");
+    // the same label as the drive form and the volume GUID path form give, so the query hash is the same
+    CHECK(ok("/C:/Users/x") == ok("C:\\Users\\x"));
+    CHECK(ok(std::string("/Volume{") + kGuid + "}/dir") == ok(std::string("\\\\?\\Volume{") + kGuid + "}\\dir"));
+}
+
+TEST_CASE("windows root: a near miss of the slash spelling stays root_not_absolute, a bad component stays refused",
+          "[file_search][win_rules]") {
+    for (const std::string raw : {std::string("/foo"), std::string("/C"), std::string("/C:foo"), std::string("/1:/x"),
+                                  std::string("/Volume{") + kGuid, std::string("/Volume") + kGuid,
+                                  std::string("/") + kGuid, std::string("/Volume{") + kGuid + "}x",
+                                  std::string("/Volume{not-a-guid}/x")})
+        CHECK(err(raw) == RequestError::root_not_absolute);
+    for (const std::string raw : {std::string("/C:/a/../b"), std::string("/C:/."), std::string("/C:/a/./b"),
+                                  std::string("/C:/a//b"), std::string("/C:/a*"), std::string("/C:/a:b"),
+                                  std::string("/Volume{") + kGuid + "}/.."})
+        CHECK(err(raw) == RequestError::root_bad_component);
+    // a backslash anywhere in the label's own spelling is refused, never read as a separator
+    for (const std::string raw : {std::string("/C:\\Users"), std::string("/C:/a\\b"), std::string("/C:/a\\"),
+                                  std::string("/Volume{") + kGuid + "}\\dir"})
+        CHECK(err(raw) == RequestError::root_bad_component);
+    CHECK(err("//C:/x") == RequestError::root_unc); // two slashes are still the UNC refusal
+}
+
 TEST_CASE("windows root: a UNC or network root is root_unc", "[file_search][win_rules]") {
     CHECK(err("\\\\srv\\share") == RequestError::root_unc);
     CHECK(err("//srv/share") == RequestError::root_unc);
