@@ -1497,11 +1497,12 @@ place, **Hardware** and **Software**, each its own page:
     disagree on parameters (names, types, required, default or enum), the form on the Actions tab,
     and the REST and MCP lists, show the plugin's own documented inputs instead of any one
     definition's. A definition that stores no parameter schema is not compared. In those
-    documented inputs, one that the plugin's definitions describe differently has no default and
-    no description, is not marked required unless all of them require it, and offers no list of
-    choices unless all of them list the same ones. Among the built-in definitions this applies to
-    `echo.sql`, `filesystem.get_version_info`, `filesystem.replace` and
-    `windows_updates.patch_connectivity`.
+    documented inputs, each of default, description and choices is kept only where the plugin's
+    definitions agree on it (a dropped description is empty); an input is marked required only if
+    all of them require it, and one that only some declare has no default. Among the built-in
+    definitions this applies to `echo.sql`, `filesystem.get_version_info`, `filesystem.replace`
+    and `windows_updates.patch_connectivity`. On the Actions tab, a plugin with more than 500
+    enabled definitions uses the built-in documentation, as do the plugins after it.
 
     **The action list over REST and MCP.** `GET /api/v1/hardware/{id}/actions`
     ([REST API](rest-api.md)) and the MCP tool `list_device_actions` ([MCP](mcp.md)) return the
