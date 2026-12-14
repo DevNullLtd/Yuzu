@@ -12494,13 +12494,13 @@ tests:
   - interval: 1m
     name: component cycle at limit - fires after 24h, not at 23h; the other facets and statuses do not count
     input_series:
-      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="full"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="components",status="full"}'
         values: "90x1550"
-      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="delta"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="components",status="delta"}'
         values: "10x1550"
-      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="not_collected"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="components",status="not_collected"}'
         values: "500x1550"
-      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",facet="component_inventory"}'
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",facet="components"}'
         values: "10x1550"
       - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",facet="installed_software.dpkg"}'
         values: "90x1550"
@@ -12511,7 +12511,7 @@ tests:
       - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing"}'
         eval_time: 25h
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing", facet="component_inventory", job="yuzu", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing", facet="components", job="yuzu", severity="warning"}'
             value: 1
 
   # 4 of 100 devices at the limit is 4%, and 5 of 100 is exactly the threshold (the rule is `> 0.05`):
@@ -12519,17 +12519,17 @@ tests:
   - interval: 1m
     name: component cycle at limit - 5% or less never fires
     input_series:
-      - series: 'yuzu_software_facet_devices{job="yuzu-a",facet="component_inventory",status="full"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu-a",facet="components",status="full"}'
         values: "95x1800"
-      - series: 'yuzu_software_facet_devices{job="yuzu-a",facet="component_inventory",status="delta"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu-a",facet="components",status="delta"}'
         values: "5x1800"
-      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu-a",facet="component_inventory"}'
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu-a",facet="components"}'
         values: "4x1800"
-      - series: 'yuzu_software_facet_devices{job="yuzu-b",facet="component_inventory",status="full"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu-b",facet="components",status="full"}'
         values: "95x1800"
-      - series: 'yuzu_software_facet_devices{job="yuzu-b",facet="component_inventory",status="delta"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu-b",facet="components",status="delta"}'
         values: "5x1800"
-      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu-b",facet="component_inventory"}'
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu-b",facet="components"}'
         values: "5x1800"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate=~"firing|pending"}'
@@ -12540,11 +12540,11 @@ tests:
   - interval: 1m
     name: component cycle at limit - above 5% but under 20 devices never fires
     input_series:
-      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="full"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="components",status="full"}'
         values: "10x1800"
-      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="delta"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="components",status="delta"}'
         values: "9x1800"
-      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",facet="component_inventory"}'
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",facet="components"}'
         values: "10x1800"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate=~"firing|pending"}'
@@ -12556,17 +12556,17 @@ tests:
   - interval: 1m
     name: component cycle at limit - exactly 20 devices is enough to fire
     input_series:
-      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="full"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="components",status="full"}'
         values: "11x1550"
-      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="delta"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="components",status="delta"}'
         values: "9x1550"
-      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",facet="component_inventory"}'
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",facet="components"}'
         values: "10x1550"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing"}'
         eval_time: 25h
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing", facet="component_inventory", job="yuzu", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing", facet="components", job="yuzu", severity="warning"}'
             value: 1
 
   # No device has sent component rows (every device is still held, not collected or disabled): the
@@ -12575,19 +12575,19 @@ tests:
   - interval: 1m
     name: component cycle at limit - no device that sent rows does not divide by nothing
     input_series:
-      - series: 'yuzu_software_facet_devices{job="yuzu-a",facet="component_inventory",status="full"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu-a",facet="components",status="full"}'
         values: "0x1800"
-      - series: 'yuzu_software_facet_devices{job="yuzu-a",facet="component_inventory",status="delta"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu-a",facet="components",status="delta"}'
         values: "0x1800"
-      - series: 'yuzu_software_facet_devices{job="yuzu-a",facet="component_inventory",status="not_collected"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu-a",facet="components",status="not_collected"}'
         values: "40x1800"
-      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu-a",facet="component_inventory"}'
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu-a",facet="components"}'
         values: "0x1800"
-      - series: 'yuzu_software_facet_devices{job="yuzu-b",facet="component_inventory",status="full"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu-b",facet="components",status="full"}'
         values: "0x1800"
-      - series: 'yuzu_software_facet_devices{job="yuzu-b",facet="component_inventory",status="delta"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu-b",facet="components",status="delta"}'
         values: "0x1800"
-      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu-b",facet="component_inventory"}'
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu-b",facet="components"}'
         values: "3x1800"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate=~"firing|pending"}'
@@ -12601,23 +12601,23 @@ tests:
   - interval: 1m
     name: component cycle at limit - replicas with different snapshots raise one alert for the facet
     input_series:
-      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-a:9568",facet="component_inventory",status="full"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-a:9568",facet="components",status="full"}'
         values: "60x1550"
-      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-a:9568",facet="component_inventory",status="delta"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-a:9568",facet="components",status="delta"}'
         values: "40x1550"
-      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",instance="core-a:9568",facet="component_inventory"}'
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",instance="core-a:9568",facet="components"}'
         values: "10x1550"
-      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-b:9568",facet="component_inventory",status="full"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-b:9568",facet="components",status="full"}'
         values: "100x1550"
-      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-b:9568",facet="component_inventory",status="delta"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-b:9568",facet="components",status="delta"}'
         values: "0x1550"
-      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",instance="core-b:9568",facet="component_inventory"}'
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",instance="core-b:9568",facet="components"}'
         values: "0x1550"
-      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-c:9568",facet="component_inventory",status="full"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-c:9568",facet="components",status="full"}'
         values: "92x1550"
-      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-c:9568",facet="component_inventory",status="delta"}'
+      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-c:9568",facet="components",status="delta"}'
         values: "8x1550"
-      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",instance="core-c:9568",facet="component_inventory"}'
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",instance="core-c:9568",facet="components"}'
         values: "8x1550"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing"}'
@@ -12626,7 +12626,7 @@ tests:
       - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing"}'
         eval_time: 25h
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing", facet="component_inventory", job="yuzu", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing", facet="components", job="yuzu", severity="warning"}'
             value: 1
 
   # ── yuzu-delivery: webhook and offload delivery backlog ─────────────────────────────────────

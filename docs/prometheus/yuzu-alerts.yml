@@ -7070,7 +7070,7 @@ groups:
             version-skew incident to fix by reprovisioning matching builds.
           runbook_url: "https://docs.yuzu.io/runbooks/inventory-ingest"
       - alert: YuzuInventorySectionDeltaMismatch
-        # A delta or component_inventory section that did not verify is rolled back alone
+        # A delta or components section that did not verify is rolled back alone
         # (the facet keeps its previously held rows and hash) and nacked, so the agent
         # resends that facet in full, which repairs a delta that went out of step. An isolated
         # mismatch is expected (an agent restored from a snapshot, a report racing a
@@ -9836,13 +9836,13 @@ groups:
         expr: |
           max by (job, facet) (
             (
-              yuzu_software_facet_devices_at_limit{facet="component_inventory"}
-              / sum without (status) (yuzu_software_facet_devices{facet="component_inventory",status=~"full|delta"})
+              yuzu_software_facet_devices_at_limit{facet="components"}
+              / sum without (status) (yuzu_software_facet_devices{facet="components",status=~"full|delta"})
               > 0.05
             )
             and
             (
-              sum without (status) (yuzu_software_facet_devices{facet="component_inventory",status=~"full|delta"}) >= 20
+              sum without (status) (yuzu_software_facet_devices{facet="components",status=~"full|delta"}) >= 20
             )
           )
         for: 24h
@@ -9857,7 +9857,7 @@ groups:
             devices, for 24h. This is the kill criterion for the daily component collection. The
             limits are fixed in the agent and change only with an agent release. If the share
             stays above 5%, switch kinds off fleet-wide, native first, with the action-level
-            kill switch (PUT /api/v1/plugin-config/component_inventory/kill-switch?action=native
+            kill switch (PUT /api/v1/plugin-config/components/kill-switch?action=native
             with enabled false in the body). Kinds share one walk, so read each kind's own
             on-demand action on a few at-limit devices to see which walk is largest. List the
             devices with GET /api/v1/inventory/software/hosts?component_coverage=incomplete and
