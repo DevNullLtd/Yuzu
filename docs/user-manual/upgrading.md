@@ -16,7 +16,7 @@ Running `dev` between releases? Some entries below describe changes on `dev` tha
 The server used to re-push to a behind agent about once per heartbeat for as long as it stayed behind. It now doubles the minimum spacing between pushes with each delivered one, from 25 s to at most 300 s. See [Agents that stay behind](guaranteed-state.md#agents-that-stay-behind).
 
 - A rule that starts arming again can wait up to 300 s longer for its next push.
-- The agent's forced re-apply, which counts pushes, moves from about 330 s to about 42 minutes after the agent falls behind, then about every 55 minutes (arithmetic at the 30 s heartbeat, not measured).
+- The agent's forced re-apply (Spark only) comes after 10 suppressed pushes or 270 s, whichever is first: about 7 minutes after the agent falls behind, then about every 5 (arithmetic at the 30 s heartbeat, not measured). An agent without this bound waits about 42 minutes.
 - New gauge `yuzu_server_guardian_agents_persistently_behind` and two warning alerts, `YuzuGuardianAgentsPersistentlyBehind` and `YuzuGuardianReconcileShedding`. Load the updated `docs/prometheus/yuzu-alerts.yml` to get them.
 - Nothing to configure. Statements further down this page about one re-push per 25 s, about there being no back-off, or about no alert for shed reconciles, describe earlier behaviour.
 

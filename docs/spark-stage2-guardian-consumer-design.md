@@ -897,19 +897,16 @@ true) or from a fresh successful application. When the wedged claim pops without
 recovery (a late refusal, a throw, a failed adoption, or a completed compensating
 teardown) the live re-read in `decide_retry()` no longer finds an outstanding wedge,
 the next identical push is a Reapply, and the rule re-arms through the normal path.
-**Safety valve:** `decide_retry()` suppresses on a wedge at most
-`kWedgeSuppressMaxDecisions` (10) times per Application, then returns one forced
-Reapply; the counter is reset by `begin_full_application()`, `begin_delta_application()` and `retire()` (#5547: a delta replacement restarts it too, so alternating deltas and full pushes give no per-wedge elapsed-time bound). It is a
-decision-count bound, not a wall-clock one: `decide_retry()` has one production caller
-(`apply_rules()`), so it counts pushes. The push interval is
-`ceil(25 s / heartbeat) x heartbeat` (the server's 25 s minimum rounded up to a whole
-number of heartbeats), so at the 30 s default heartbeat the forced Reapply is about 330 s
-(eleven pushes) after the hold starts, about 275 s at a 25 s heartbeat (later if jitter
-delays a push to the next heartbeat), and other
-heartbeat intervals scale. Since #5612 the server also backs off an agent that stays behind
-(25 s doubling to 300 s), so these figures apply only while the interval is at 25 s; at
-the 30 s heartbeat the first forced Reapply of a continuous hold is about 42 minutes in and
-later ones about 55 minutes apart (arithmetic). The forced Reapply re-arms every
+**Safety valve:** `decide_retry()` returns a forced Reapply once it has suppressed on a
+wedge `kWedgeSuppressMaxDecisions` (10) times in an Application, or once the Application is
+`kWedgeSuppressMaxAge` (270 s) old, whichever comes first (#10432). Both are reset by
+`begin_full_application()`, `begin_delta_application()` and `retire()` (#5547: a delta
+replacement restarts them, so alternating deltas and full pushes give no per-wedge
+elapsed-time bound). `decide_retry()` has one production caller (`apply_rules()`), so
+neither acts without a push. The server backs off an agent that stays behind (25 s doubling
+to 300 s, #5612): at the 30 s heartbeat the first forced Reapply of a continuous hold is
+about 7 minutes in and later ones about 5 minutes apart (arithmetic).
+The forced Reapply re-arms every
 rule in the push that is not healthy and unchanged (#4415, flip gate AC-18; every rule before
 it) but does NOT unstick the wedged claim (an identical re-observation
 returns the existing claim); it bounds the dependence on the suppress classification
@@ -1019,7 +1016,7 @@ retries), so corroborate with `yuzu.guardian_arm_failed`/`arm_pending`, the
 compensation age/deadline tags and the agent log before concluding wedge); (2) #5459 added no server back-off (FU-13 in the flip gate, tracked on #5504) and #5612 adds one, so a held agent
 costs one `guaranteed_state.reconcile` audit row per push, about one per 30 s
 heartbeat at first and one per 300 s once backed off (the push interval is `ceil(25 s / heartbeat) x heartbeat`, so other intervals scale), plus a forced Reapply
-after every 10 suppressed pushes from the safety valve (about 42 minutes in, then about every 55, at the 30 s heartbeat) (before #4415 a full teardown and re-arm of every rule;
+after every 10 suppressed pushes from the safety valve, or once 270 s old (about 7 minutes in, then about every 5, at the 30 s heartbeat) (before #4415 a full teardown and re-arm of every rule;
 since then only of a rule that is not healthy and unchanged, AC-18, and a healthy same-type
 sibling no longer turns every later push into a Reapply, AC-16) (re-arm recaptures only
 a Spark-first-captured `FileHashEquals` baseline that was lost, never written or overwritten, #4045: the

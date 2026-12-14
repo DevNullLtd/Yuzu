@@ -140,6 +140,7 @@ void GuardianArmAckLedger::begin_full_application(std::uint64_t generation, std:
     next->content_id = std::move(content_id);
     next->full_sync = true;
     next->applied = applied;
+    next->opened_at = clock_();
     if (current_) {
         // The only OBLIGATION a full sync carries is the unattributed legacy debt; every
         // per-rule outcome is dropped (the full sync re-arms its named rules and detaches
@@ -160,6 +161,7 @@ void GuardianArmAckLedger::begin_delta_application(
     next->content_id = std::move(content_id);
     next->full_sync = false;
     next->applied = applied;
+    next->opened_at = clock_();
     if (current_) {
         const Application& old = *current_;
         const auto omitted = [&named_rules](const std::string& id) {
@@ -274,6 +276,10 @@ bool GuardianArmAckLedger::latched_failure_for_test() const {
 bool GuardianArmAckLedger::inherited_latch_for_test() const {
     return current_ && current_->inherited_latch;
 }
+void GuardianArmAckLedger::set_clock_for_test(RuntimeClock clock) {
+    clock_ = std::move(clock);
+}
+
 std::size_t GuardianArmAckLedger::wedge_suppress_count_for_test() const {
     return current_ ? current_->wedge_suppress_count : 0;
 }
@@ -705,10 +711,11 @@ GuardianArmAckLedger::RetryDecision GuardianArmAckLedger::decide_retry(
         return app.pending.empty() ? RetryDecision::Reapply : RetryDecision::Suppress;
     }
 
-    // Safety valve (#5459): a decision-count bound on wedge/compensation suppression.
-    // See kWedgeSuppressMaxDecisions for what it does and does not buy. The counter is
+    // Safety valve (#5459, #10432): a decision-count and an age bound on wedge/compensation
+    // suppression. See kWedgeSuppressMaxDecisions for what it does and does not buy. The counter is
     // incremented ONLY here, and reset only by begin_*_application()/retire().
-    if (app.wedge_suppress_count >= kWedgeSuppressMaxDecisions)
+    if (app.wedge_suppress_count >= kWedgeSuppressMaxDecisions ||
+        clock_() - app.opened_at >= kWedgeSuppressMaxAge)
         return RetryDecision::Reapply;
     ++app.wedge_suppress_count;
     return RetryDecision::Suppress;
