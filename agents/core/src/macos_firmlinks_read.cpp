@@ -3,6 +3,8 @@
 
 #include <yuzu/agent/macos_firmlinks_read.hpp>
 
+#include <yuzu/agent/bounded_single_flight.hpp>
+
 #if defined(__APPLE__)
 #include <posix_secure_read.hpp>
 

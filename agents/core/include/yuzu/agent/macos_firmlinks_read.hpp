@@ -10,7 +10,9 @@
  * calls has a deadline of its own. Bounding the WAIT needs a detached thread (`yuzu::shared::bounded_call_ex`), and a
  * detached thread whose code lives in a plugin shared object is killed by dlclose() of that plugin. Same argument, and
  * same answer, as proc_snapshot_read.hpp: the bounded body lives here, in agent-core, which is never unloaded. The
- * plugin calls the exported function ONLY and never instantiates the driver.
+ * plugin calls the exported function ONLY and never instantiates the driver. Of ADR-3008's headers this one includes
+ * only bounded_status.hpp (the driver is included by the .cpp), as binary_version_read.hpp does, so a plugin that
+ * includes it reaches the driver by no path.
  *
  * ONE READ, ONE THREAD, ONE IN FLIGHT
  * -----------------------------------
@@ -39,7 +41,6 @@
 #include <vector>
 
 #include <network_fstype.hpp> // yuzu::shared::Firmlink (agents/shared)
-#include <yuzu/agent/bounded_single_flight.hpp>
 #include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/plugin.h> // YUZU_EXPORT
 
