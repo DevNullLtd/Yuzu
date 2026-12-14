@@ -9,6 +9,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "imprint_db.hpp"
+#include "imprint_exclusions.hpp"
 #include "imprint_maintenance.hpp"
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
@@ -634,6 +635,47 @@ TEST_CASE("imprint db: a volume with no walk reads no progress, and the digest p
     CHECK_FALSE((*db)->digest_cursor().has_value());
     raw_exec(raw.get(), "DELETE FROM config WHERE key = 'digest_after_row'");
     CHECK_FALSE((*db)->digest_cursor().has_value());
+}
+
+namespace {
+/// The fence for the settings as stored now.
+WriteFence fence_now(ImprintDb& db) {
+    return WriteFence{canonical_text(db.settings()->excluded_dirs)};
+}
+} // namespace
+
+TEST_CASE("imprint db: a walk position is stored under the fence it was planned under",
+          "[imprint][db][fence]") {
+    ScratchDir dir{"yuzu_test_imprint_fence_"};
+    auto db = ImprintDb::open(dir.path / "imprint.db");
+    REQUIRE(db.has_value());
+    const auto id = *(*db)->upsert_volume("vol-a", "/vol/a", "ext4", false, 1);
+
+    // Unchanged settings: the position is stored, and a second reset restarts it.
+    const auto fence = fence_now(**db);
+    REQUIRE(*(*db)->reset_progress(fence, id, "ident-1", 10) == FencedWrite::stored);
+    CHECK(**(*db)->progress(id) ==
+          BaselineProgress{BaselinePhase::enumerating, "", fence.policy, "ident-1", 0, 10});
+    REQUIRE(*(*db)->reset_progress(fence, id, "ident-2", 20) == FencedWrite::stored);
+    CHECK(**(*db)->progress(id) ==
+          BaselineProgress{BaselinePhase::enumerating, "", fence.policy, "ident-2", 0, 20});
+    CHECK_FALSE((*db)->reset_progress(fence, 999, "x", 30).has_value()); // no such volume
+
+    // The list changed after the work was planned: the old fence stores nothing.
+    SettingsChange list;
+    list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+    REQUIRE((*db)->update_settings(list).has_value());
+    CHECK(*(*db)->reset_progress(fence, id, "ident-3", 40) == FencedWrite::stale);
+    CHECK((*(*db)->progress(id))->volume_identity == "ident-2");
+    // A fence taken from the new list stores.
+    CHECK(*(*db)->reset_progress(fence_now(**db), id, "ident-3", 40) == FencedWrite::stored);
+
+    // The switch is off: even a current fence stores nothing and the row stays.
+    SettingsChange off;
+    off.enabled = false;
+    REQUIRE((*db)->update_settings(off).has_value());
+    CHECK(*(*db)->reset_progress(fence_now(**db), id, "ident-4", 50) == FencedWrite::stale);
+    CHECK((*(*db)->progress(id))->volume_identity == "ident-3");
 }
 
 TEST_CASE("imprint db: a store without the progress table gains it on open and keeps its rows",

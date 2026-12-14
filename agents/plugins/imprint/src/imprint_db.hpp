@@ -195,6 +195,17 @@ struct DigestCursor {
     bool operator==(const DigestCursor&) const = default;
 };
 
+/// The settings a baseline write was planned under: the canonical excluded_dirs text. Every baseline
+/// write re-reads the stored settings inside its own transaction and stores nothing when the switch
+/// is off or the list differs from `policy`, so work planned before a configure that has answered
+/// never lands after it.
+struct WriteFence {
+    std::string policy;
+};
+
+/// The answer of a fenced write that has one outcome beside `stale`.
+enum class FencedWrite { stored, stale };
+
 /// A file's 16-byte identity on its volume. Sixteen zero bytes is a valid identity.
 using FileId = std::array<std::uint8_t, 16>;
 
@@ -328,6 +339,11 @@ public:
     /// The volume's stored walk position, or none when no walk has begun.
     [[nodiscard]] std::expected<std::optional<BaselineProgress>, std::string>
     progress(int64_t volume_id);
+    /// Starts (or restarts) the volume's walk: phase `enumerating`, an empty cursor, no stall, under
+    /// `fence.policy` and `volume_identity`. `stale` stores nothing and leaves the row as it was.
+    [[nodiscard]] std::expected<FencedWrite, std::string>
+    reset_progress(const WriteFence& fence, int64_t volume_id, std::string_view volume_identity,
+                   int64_t now);
     /// The store-wide digest position. A missing or negative key is an error, never a default.
     [[nodiscard]] std::expected<DigestCursor, std::string> digest_cursor();
 
@@ -370,6 +386,8 @@ private:
     std::expected<int64_t, std::string> put_file_locked(const FileInfo& f);
     std::expected<int64_t, std::string> add_path_locked(int64_t file_row, int64_t dir_row,
                                                         std::string_view name);
+    /// Does `fence` still describe the stored settings? Reads them inside the caller's transaction.
+    std::expected<bool, std::string> fence_holds_locked(const WriteFence& fence);
     std::expected<Settings, std::string> settings_locked();
     StorageBytes storage_bytes_locked();
     std::expected<void, std::string> set_volume_state_locked(int64_t volume_id, VolumeState state,

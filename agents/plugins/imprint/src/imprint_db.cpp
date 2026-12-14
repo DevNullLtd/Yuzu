@@ -1090,6 +1090,37 @@ std::expected<int64_t, std::string> ImprintDb::add_path_locked(int64_t file_row,
     return path_row;
 }
 
+std::expected<bool, std::string> ImprintDb::fence_holds_locked(const WriteFence& fence) {
+    auto stored = settings_locked();
+    if (!stored)
+        return std::unexpected(std::move(stored.error()));
+    return stored->enabled && canonical_text(stored->excluded_dirs) == fence.policy;
+}
+
+std::expected<FencedWrite, std::string>
+ImprintDb::reset_progress(const WriteFence& fence, int64_t volume_id,
+                          std::string_view volume_identity, int64_t now) {
+    return in_write_txn([&]() -> std::expected<FencedWrite, std::string> {
+        const auto holds = fence_holds_locked(fence);
+        if (!holds)
+            return std::unexpected(std::move(holds.error()));
+        if (!*holds)
+            return FencedWrite::stale;
+        if (auto r = run_write(
+                db_.get(),
+                "INSERT INTO baseline_progress(volume_id, phase, walk_cursor, policy, "
+                "volume_identity, stalls, updated_at) VALUES (?1, 'enumerating', '', ?2, ?3, 0, ?4) "
+                "ON CONFLICT(volume_id) DO UPDATE SET phase = excluded.phase, "
+                "walk_cursor = excluded.walk_cursor, policy = excluded.policy, "
+                "volume_identity = excluded.volume_identity, stalls = 0, "
+                "updated_at = excluded.updated_at",
+                volume_id, std::string_view{fence.policy}, volume_identity, now);
+            !r)
+            return std::unexpected(std::move(r.error()));
+        return FencedWrite::stored;
+    });
+}
+
 std::expected<void, std::string> ImprintDb::remove_path(int64_t path_row) {
     std::lock_guard lock(mu_);
     auto txn = Txn::begin(db_.get());
