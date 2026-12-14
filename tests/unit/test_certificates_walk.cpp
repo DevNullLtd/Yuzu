@@ -444,6 +444,8 @@ TEST_CASE("walk plan: every tree of a macOS disk container is a disk source of i
     REQUIRE(snap != nullptr);
     CHECK(snap->status.state == "not_attempted");
     CHECK(snap->status.reason == "snapshot");
+    CHECK(cd::known_reason(snap->status.reason));
+    CHECK(cd::known_reason("snapshot"));
 }
 
 TEST_CASE("walk plan: D10a holds for a unit root the plan schedules on its own (a volume mounted in a user directory)",
