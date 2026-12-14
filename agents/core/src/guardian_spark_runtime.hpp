@@ -1321,6 +1321,8 @@ public:
     /// record says so when it is stored; this covers the time until then.
     void mark_fixed(const std::string& rule_id, std::uint64_t generation);
 
+    /// The next pass over `rule_id` sends its verdict again, changed or not.
+    void forget_sent_verdict(const std::string& rule_id, std::uint64_t generation);
     /// guard.unhealthy for a rule whose fix write is not finished past its deadline.
     /// False = the outbox refused it. A stale generation returns true: nothing is sent.
     [[nodiscard]] bool report_fix_stalled(const std::string& rule_id, std::uint64_t generation);

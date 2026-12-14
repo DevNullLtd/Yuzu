@@ -38,7 +38,8 @@
 /// leave this one behind.
 ///
 /// SHAPE: three tables. `kGuardianHealthMetrics` is plain sparse rows (cumulative counters, the
-/// #5404 retained-tombstone current count, and the two #7658 volume rows), unlabelled, rolled up
+/// #5404 retained-tombstone and stalled-fix-write current counts, and the two #7658 volume rows),
+/// unlabelled, rolled up
 /// as a fleet SUM; the table, not this comment, is authoritative for how many.
 /// `kGuardianHealthAgeMetrics` (#5403, #4472) is re-statable AGEs rolled up as the fleet MAX, in
 /// their own table for the reasons the journal sibling's age table gives (a sum of ages is

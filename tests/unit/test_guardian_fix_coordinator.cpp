@@ -110,6 +110,19 @@ struct Port : IFixPort {
         detected.push_back(detected_wall_ns);
         return true;
     }
+    std::vector<std::string> restated;
+    void restate(const std::string& id, std::uint64_t) override {
+        std::lock_guard<std::mutex> lk{mu};
+        restated.push_back(id);
+    }
+    std::vector<std::string> restated_ids() const {
+        std::lock_guard<std::mutex> lk{mu};
+        return restated;
+    }
+    std::vector<std::string> stalled_ids() const {
+        std::lock_guard<std::mutex> lk{mu};
+        return stalls;
+    }
     bool report_stalled(const std::string& id, std::uint64_t) override {
         std::lock_guard<std::mutex> lk{mu};
         if (refuse)
@@ -419,6 +432,49 @@ TEST_CASE("fix coordinator: a hung write alerts at its deadline, and the result 
     rig.expect(1, 2);
     CHECK(rig.port->record(1).remediation_attempted);
     CHECK(rig.co->stalled_writes() == 0);
+}
+
+TEST_CASE("fix coordinator: a write that is back is not stalled by a later one of its pass",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    rig.send(drift(rig, "b"));
+    rig.expect(2, 2);
+    rig.advance(10s); // past the spacing between writes of one rule
+    {
+        std::lock_guard<std::mutex> lk{rig.actions->mu};
+        rig.actions->hold = true;
+        rig.actions->hold_only = "b";
+    }
+    REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead&) {}));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 4; }));
+    // Not advance(): a pass that is inside a write never looks idle.
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 1; }));
+    CHECK(rig.co->stalled_writes() == 1);
+    CHECK(rig.port->stalled_ids() == std::vector<std::string>{"b"});
+    rig.actions->set_hold(false);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.co->stalled_writes() == 0; }));
+}
+
+TEST_CASE("fix coordinator: a stalled write that wrote nothing has its rule's verdict sent again",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->result = {};
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.advance(10s);
+    CHECK(rig.co->stalled_writes() == 1);
+    CHECK(rig.port->restated_ids().empty());
+    const std::size_t rechecks = rig.port->recheck_count();
+    rig.actions->set_hold(false);
+    REQUIRE(yuzu::test::spin_until([&] {
+        return rig.co->stalled_writes() == 0 && rig.port->recheck_count() > rechecks;
+    }));
+    CHECK(rig.port->restated_ids() == std::vector<std::string>{"a"});
 }
 
 TEST_CASE("fix coordinator: a failed write is reported as attempted and not successful",

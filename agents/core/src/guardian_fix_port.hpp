@@ -28,6 +28,10 @@ public:
         if (const auto rt = runtime_.lock())
             rt->mark_fixed(rule_id, generation);
     }
+    void restate(const std::string& rule_id, std::uint64_t generation) override {
+        if (const auto rt = runtime_.lock())
+            rt->forget_sent_verdict(rule_id, generation);
+    }
     void request_recheck(const std::string& key) override {
         // Convergence, not Event: the coordinator decides whether a recheck may write.
         if (const auto rt = runtime_.lock())

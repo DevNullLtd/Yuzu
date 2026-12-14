@@ -105,6 +105,8 @@ public:
     /// as report().
     [[nodiscard]] virtual bool report_stalled(const std::string& rule_id,
                                               std::uint64_t generation) = 0;
+    /// Forget the verdict last sent for this rule, so its next pass sends one again.
+    virtual void restate(const std::string& /*rule_id*/, std::uint64_t /*generation*/) {}
     /// A write just succeeded and its record is still to come: the compliant read that
     /// follows is not a change of its own.
     virtual void mark_fixed(const std::string& /*rule_id*/, std::uint64_t /*generation*/) {}

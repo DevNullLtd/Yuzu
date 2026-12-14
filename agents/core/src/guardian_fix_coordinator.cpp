@@ -43,6 +43,8 @@ struct Job {
     std::int64_t detected_wall_ns{0};
     TimePoint deadline;
     bool overdue{false};
+    bool returned{false}; ///< its write call is back; only the completion is still to come
+    bool counted{false};  ///< in `stalled`
     bool owes_alert{false}; ///< a would_report signal is waiting for this write's record
     /// The policy as it was before this write was admitted: put back if the worker writes
     /// nothing, so a skipped write costs no attempt.
@@ -353,6 +355,10 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                     pass.judged.insert(t.rule_id);
                 continue;
             }
+            {
+                const std::lock_guard<std::mutex> state{state_mu};
+                write_returned(job);
+            }
             const bool wrote = out.success;
             if (wrote)
                 mark_fixed(t.rule_id, t.generation);
@@ -373,6 +379,17 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         try {
             report(pre);
         } catch (...) {}
+    }
+
+    /// A pass completes its jobs together, so one that is back must not be called stuck
+    /// while a later write of the same pass hangs. Under state_mu.
+    void write_returned(std::uint64_t job) noexcept {
+        const auto it = jobs.find(job);
+        if (it == jobs.end())
+            return;
+        it->second.returned = true;
+        if (std::exchange(it->second.counted, false))
+            stalled.fetch_sub(1);
     }
 
     void mark_fixed(const std::string& rule_id, std::uint64_t generation) noexcept {
@@ -857,10 +874,20 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         Job j = std::move(jit->second);
         jobs.erase(jit);
         busy_keys.erase({j.cls, j.key});
-        if (j.overdue)
+        if (j.counted)
             stalled.fetch_sub(1);
 
         const FixOutcome& out = c.outcome;
+        if (j.overdue && !out.attempted) {
+            // No result record follows to replace "errored", so the runtime must send the
+            // rule's verdict again, and a stall report not yet stored is not wanted.
+            std::erase_if(pending, [&j](const Record& r) {
+                return r.stalled && r.rule_id == j.rule_id && r.generation == j.generation;
+            });
+            try {
+                port->restate(j.rule_id, j.generation);
+            } catch (...) {}
+        }
         // After any write, or a value found already right, re-read: a write that raises
         // no event would otherwise leave the rule Drifted, and a later drift unfixed.
         // An overdue write was reported stalled, so a fresh read follows even a skip.
@@ -910,16 +937,22 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             if (j.overdue || now < j.deadline)
                 continue;
             j.overdue = true;
-            stalled.fetch_add(1);
+            if (!j.returned) {
+                j.counted = true;
+                stalled.fetch_add(1);
+            }
             try {
+                if (!j.returned)
                 spdlog::warn("Guardian: a write for rule '{}' has not finished; its key is not "
                              "written again until it does",
                              yuzu::log_id_token(j.rule_id));
             } catch (...) {}
             if (std::exchange(j.owes_alert, false))
                 queue_record(j.rule_id, j.generation, j.drift, j.detected_wall_ns);
-            // After the drift record, so the rule's last word at the server is "errored".
-            pending.push_back(Record{.rule_id = j.rule_id,
+            // After the drift record, so "errored" replaces it. A later verdict of the rule
+            // replaces "errored" in turn; the stalled count stays until the call returns.
+            if (!j.returned)
+                pending.push_back(Record{.rule_id = j.rule_id,
                                      .generation = j.generation,
                                      .drift = {},
                                      .stalled = true});

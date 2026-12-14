@@ -291,6 +291,47 @@ TEST_CASE("fix wiring: a stalled write makes its current rule unhealthy", "[guar
     j.rt->set_fix_observer({});
 }
 
+TEST_CASE("fix wiring: a write past its deadline reaches the outbox as unhealthy, and a "
+          "forgotten verdict is sent again",
+          "[guardian][fix]") {
+    Joined j;
+    j.world->hold_write.store(true);
+    GuardianFixCoordinator::Config cfg;
+    cfg.write_deadline = 50ms;
+    GuardianFixCoordinator co{std::make_shared<Actions>(j.world),
+                              std::make_shared<RuntimeFixPort>(j.rt), cfg, {}};
+    j.rt->set_fix_observer(co.observer());
+    std::vector<FixSignal> held;
+    j.rt->evaluate_key(j.key, EvalReason::Initial);
+    std::vector<OutboxEntry> sent;
+    const bool unhealthy = yuzu::test::spin_until([&] {
+        for (auto& e : drain_all(*j.rt))
+            sent.push_back(std::move(e));
+        return !sent.empty() && sent.back().domain == OutboxDomain::Health;
+    });
+    j.world->hold_write.store(false);
+    REQUIRE(unhealthy);
+    CHECK_FALSE(sent.back().healthy);
+    CHECK(sent.back().rule_id == "r1");
+    REQUIRE(yuzu::test::spin_until([&] { return co.stalled_writes() == 0 && co.idle_for_test(); }));
+    co.stop();
+    j.rt->set_fix_observer([&held](const std::vector<FixSignal>& batch) {
+        held.insert(held.end(), batch.begin(), batch.end());
+    });
+    {
+        std::lock_guard<std::mutex> lk{j.world->mu};
+        j.world->value = "bad";
+    }
+    j.rt->evaluate_key(j.key, EvalReason::Convergence);
+    j.rt->evaluate_key(j.key, EvalReason::Convergence);
+    REQUIRE_FALSE(held.empty());
+    CHECK_FALSE(held.back().would_report); // an unchanged verdict is not repeated
+    RuntimeFixPort{j.rt}.restate("r1", held.back().generation);
+    j.rt->evaluate_key(j.key, EvalReason::Convergence);
+    CHECK(held.back().would_report);
+    j.rt->set_fix_observer({});
+}
+
 TEST_CASE("fix wiring: a stale drift is dropped, a write already made is still reported",
           "[guardian][fix]") {
     Joined j;

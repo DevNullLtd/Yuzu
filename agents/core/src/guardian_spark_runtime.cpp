@@ -6188,6 +6188,16 @@ void GuardianSparkRuntime::mark_fixed(const std::string& rule_id, std::uint64_t 
         it->second->eval.emit.last_compliant = true;
 }
 
+void GuardianSparkRuntime::forget_sent_verdict(const std::string& rule_id,
+                                               std::uint64_t generation) {
+    std::lock_guard<std::mutex> lk{registry_mu_};
+    const auto it = rules_.find(rule_id);
+    if (it != rules_.end() && it->second->active && it->second->generation == generation) {
+        it->second->eval.emit.last_compliant.reset();
+        it->second->eval.emit.last_emit.reset();
+    }
+}
+
 bool GuardianSparkRuntime::still_current(const std::string& rule_id,
                                          std::uint64_t generation) const {
     std::lock_guard<std::mutex> lk{registry_mu_};

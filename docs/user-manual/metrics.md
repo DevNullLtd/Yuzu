@@ -2851,8 +2851,8 @@ The M1 flood-guard telemetry ([Guaranteed State](guaranteed-state.md)'s errored-
 staleness/priority-lane backstops), the #2993 outbox-backpressure signal, and the
 #4783 legacy-sink loss-visibility trio, the #5403 pending-Spark-Disarm deadline
 count, the #4472 outstanding-compensation deadline count, and the #5404 Spark
-claim-lifecycle counters and retained-tombstone count: sparse values (cumulative
-counters and one current count; the table below is authoritative for the set) rolled up as an
+claim-lifecycle counters, retained-tombstone count and stalled fix writes: sparse values (cumulative
+counters and two current counts; the table below is authoritative for the set) rolled up as an
 **unlabelled fleet sum**, same absent-not-zero rule and same forged-value posture as the
 journal family above - a healthy fleet reads every one **absent**, never a fabricated
 `0`. Two further rows, the #5403 pending-Disarm **age** and the #4472
