@@ -104,17 +104,15 @@ TagKeyReason create(const TagKeyOps& ops, const std::filesystem::path& data_dir,
     const tk::WipeOnExit wipe_key{key};
     if (!ops.random(key.data(), key.size()))
         return TagKeyReason::io_error;
-    std::string payload = tk::encode_payload(generation, key);
-    const tk::WipeOnExit wipe_payload{payload};
-    std::string envelope;
-    const tk::WipeOnExit wipe_envelope{envelope};
-    std::string_view to_write = payload;
+    const yuzu::shared::SecretBytes payload = tk::encode_payload(generation, key);
+    yuzu::shared::SecretBytes envelope;
+    std::string_view to_write = payload.view();
     if (ops.wrap) {
-        const auto blob = ops.wrap(payload);
+        const auto blob = ops.wrap(payload.view());
         if (!blob)
             return TagKeyReason::io_error;
         envelope = tk::encode_envelope(*blob);
-        to_write = envelope;
+        to_write = envelope.view();
     }
     const TagKeyTempWrite temp = ops.write_temp(data_dir, to_write);
     if (temp.reason != TagKeyReason::none)

@@ -19,6 +19,7 @@
 
 #include <hmac_sha256.hpp>
 #include <sealed_token.hpp>
+#include <secret_bytes.hpp>
 
 #include <algorithm>
 #include <array>
@@ -88,13 +89,14 @@ private:
 }
 
 /// The payload for `generation` (0..3) and `key`: exactly kPayloadBytes.
-[[nodiscard]] inline std::string encode_payload(std::uint8_t generation, const Key& key) {
-    std::string out;
+/// The result is the wiping type, sized once before the key is appended, so the key sits in one block.
+[[nodiscard]] inline SecretBytes encode_payload(std::uint8_t generation, const Key& key) {
+    SecretBytes out;
     out.reserve(kPayloadBytes);
     out.append(kMagic);
-    out.push_back(static_cast<char>(kFormatVersion));
-    out.push_back(static_cast<char>(generation));
-    out.append(reinterpret_cast<const char*>(key.data()), key.size());
+    const char header[2] = {static_cast<char>(kFormatVersion), static_cast<char>(generation)};
+    out.append(std::string_view(header, sizeof header));
+    out.append(std::string_view(reinterpret_cast<const char*>(key.data()), key.size()));
     return out;
 }
 
@@ -116,14 +118,15 @@ private:
     return out;
 }
 
-/// The Windows file for a wrapped `blob`.
-[[nodiscard]] inline std::string encode_envelope(std::string_view blob) {
-    std::string out;
+/// The Windows file for a wrapped `blob`, in the wiping type like the payload it wraps.
+[[nodiscard]] inline SecretBytes encode_envelope(std::string_view blob) {
+    SecretBytes out;
     out.reserve(kEnvelopeHeaderBytes + blob.size());
     out.append(kMagic);
-    out.push_back(static_cast<char>(kFormatVersion));
-    for (unsigned shift = 0; shift < 32; shift += 8)
-        out.push_back(static_cast<char>((blob.size() >> shift) & 0xFFu));
+    char header[5] = {static_cast<char>(kFormatVersion)};
+    for (unsigned i = 0; i < 4; ++i)
+        header[1 + i] = static_cast<char>((blob.size() >> (8 * i)) & 0xFFu);
+    out.append(std::string_view(header, sizeof header));
     out.append(blob);
     return out;
 }
