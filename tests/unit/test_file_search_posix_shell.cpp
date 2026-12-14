@@ -785,6 +785,50 @@ TEST_CASE("file_search macOS mounts: a realistic table plans the system volume a
             CHECK(r.reason == fsr::Reason::fstype_not_allowed);
     }
 }
+
+namespace {
+
+const auto kNeverStop = [] { return false; };
+
+[[nodiscard]] bool names_users_pair(const yuzu::shared::MountTable& t) {
+    return t.firmlinks && std::ranges::any_of(*t.firmlinks, [](const yuzu::shared::Firmlink& l) {
+               return l.system == "/Users" && l.data == "Users";
+           });
+}
+
+} // namespace
+
+TEST_CASE("file_search macOS mounts: the table of `/` and of every volume carries the verified firmlinks",
+          "[file_search][file_search_shell][file_search_mounts][firmlinks]") {
+    // The bounded read is real (the host's own list and directories). A slow host can time a call out, which leaves
+    // the list absent, so the case asks again until one answers; a call that never answers fails the case.
+    for (const std::string root : {std::string{"/"}, std::string{fsr::kAllVolumesRoot}}) {
+        CAPTURE(root);
+        std::optional<yuzu::shared::MountTable> table;
+        CHECK(yuzu::test::spin_until([&] {
+            table = os_read_mounts(root, kNeverStop);
+            return table && table->firmlinks;
+        }));
+        REQUIRE(table);
+        REQUIRE(table->firmlinks);
+        CHECK(names_users_pair(*table));
+        // A verified pair is one the system and the data side agree on: none names a path outside the Data volume.
+        for (const yuzu::shared::Firmlink& l : *table->firmlinks) {
+            CHECK(l.system.starts_with('/'));
+            CHECK_FALSE(l.data.starts_with('/'));
+        }
+    }
+}
+
+TEST_CASE("file_search macOS mounts: a root that is neither `/` nor every volume carries no firmlinks",
+          "[file_search][file_search_shell][file_search_mounts][firmlinks]") {
+    for (const char* root : {"/System/Volumes/Data", "/Users", "/tmp"}) {
+        CAPTURE(root);
+        const auto table = os_read_mounts(root, kNeverStop);
+        REQUIRE(table);
+        CHECK_FALSE(table->firmlinks.has_value());
+    }
+}
 #endif // __APPLE__
 
 #endif // !_WIN32

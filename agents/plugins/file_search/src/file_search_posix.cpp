@@ -59,6 +59,7 @@
 #include <unistd.h>
 
 #if defined(__APPLE__)
+#include <yuzu/agent/macos_firmlinks_read.hpp>
 #include <yuzu/agent/scoped_cfref.hpp>
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -92,13 +93,45 @@ namespace {
     return [&root](const yuzu::shared::MountEntry& e) { return fsr::kept_for_plan(e, root); };
 }
 
+#if defined(__APPLE__)
+/// The verified firmlinks of the host, in ONE bounded agent-core call (yuzu::agent::read_macos_firmlinks), asked for
+/// only when a search of `/` or of every volume sees the Data volume in its table: a search of any other root never
+/// reaches the Data volume through a firmlink, so it neither needs nor asks for the list. Only a Completed answer
+/// with a parsed list gives one; a timeout, a busy or abandoned slot, an unreadable list and a rejected admission all
+/// leave it absent, and the plan then reads the Data volume as firmlinks_only.
+[[nodiscard]] std::optional<std::vector<yuzu::shared::Firmlink>>
+verified_firmlinks_of(const std::string& root, const yuzu::shared::MountTable& table) {
+    if (root != "/" && root != fsr::kAllVolumesRoot)
+        return std::nullopt;
+    std::vector<std::string> mount_points;
+    mount_points.reserve(table.entries.size());
+    bool has_data_volume = false;
+    for (const yuzu::shared::MountEntry& e : table.entries) {
+        has_data_volume = has_data_volume || e.mount_point == yuzu::shared::kMacosDataVolume;
+        mount_points.push_back(e.mount_point);
+    }
+    if (!has_data_volume)
+        return std::nullopt;
+    auto answer = yuzu::agent::read_macos_firmlinks(mount_points, yuzu::agent::kFirmlinksReadDeadline);
+    if (answer.status != yuzu::agent::BoundedStatus::Completed)
+        return std::nullopt;
+    return std::move(answer.verified);
+}
+#endif
+
 } // namespace
 
 /// The host's mount table (fsw::read_mount_table: /proc/<pid>/mountinfo on Linux, getmntinfo_r_np on macOS), streamed
-/// through the keep rule: the table is never held whole. nullopt when it cannot be had in full.
+/// through the keep rule: the table is never held whole. nullopt when it cannot be had in full. On macOS, a table
+/// for `/` or for every volume also carries the verified firmlinks when the bounded read answered them.
 std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root,
                                                        const std::function<bool()>& /*stop*/) {
-    return fsw::read_mount_table(keep_for(root));
+    auto table = fsw::read_mount_table(keep_for(root));
+#if defined(__APPLE__)
+    if (table)
+        table->firmlinks = verified_firmlinks_of(root, *table);
+#endif
+    return table;
 }
 
 // ---- the leg of one unit ----
