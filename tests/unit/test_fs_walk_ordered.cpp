@@ -1250,6 +1250,31 @@ TEST_CASE("walk_ordered: a refused listing reports its cause, any other failure 
     CHECK(slice(ok, {}, {}).gaps.empty());
 }
 
+TEST_CASE("walk_ordered: a listing refused for its device is one other_device gap and nothing under it is visited",
+          "[fs_walk][walk_ordered][file_search]") {
+    Rig r;
+    r.dir("/r", {D("a"), F("f")}); // /r/a has no listing: it fails, and the Rig stamps the cause on that failure
+    r.causes["/r/a"] = ListError::other_device;
+    const auto res = slice(r, {}, {});
+    CHECK(res.stop == Stop::complete);
+    CHECK(tokens(res) == Strs{"other_device /r/a"});
+    CHECK(r.visits == Strs{"/r/a", "/r/f"}); // the entries of /r only: nothing under /r/a
+}
+
+TEST_CASE("gap_cause_of: every ListError enumerator maps to a gap cause", "[fs_walk][walk_ordered][file_search]") {
+    using Cause = OrderedGap::Cause;
+    const std::pair<ListError, Cause> want[] = {
+        {ListError::none, Cause::dir_unreadable},
+        {ListError::unreadable, Cause::dir_unreadable},
+        {ListError::permission_denied, Cause::permission_denied},
+        {ListError::dataless, Cause::dataless},
+        {ListError::interrupted, Cause::dir_unreadable},
+        {ListError::other_device, Cause::other_device},
+    };
+    for (const auto& [e, c] : want)
+        CHECK(walk_ordered_detail::gap_cause_of(e) == c);
+}
+
 TEST_CASE("walk_ordered: stop_requested ends the slice with the same stop at the same position the row cap gives",
           "[fs_walk][walk_ordered][file_search]") {
     const auto build = [](Rig& r) {

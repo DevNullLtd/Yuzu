@@ -60,8 +60,10 @@ struct DirEntry {
 /// Why a directory could not be listed. `error` stays the plain flag the breadth-first walk() reads;
 /// the ordered walk reads the cause to report a refused directory as such. `interrupted` is a paged read the stop
 /// hook cut (interrupted_page): it is an `error` too, so a caller that does not read the cause sees a listing that
-/// failed, never an empty one that finished.
-enum class ListError { none, unreadable, permission_denied, dataless, interrupted };
+/// failed, never an empty one that finished. `other_device` is a leg that refused to enumerate a directory on a device
+/// other than the one its caller pinned (PosixFsOptions::only_device): the directory was opened and its device read,
+/// its entries never were.
+enum class ListError { none, unreadable, permission_denied, dataless, interrupted, other_device };
 
 struct ListResult {
     std::vector<DirEntry> entries;
@@ -497,6 +499,25 @@ namespace fsr = yuzu::shared::file_search;
 using Type = DirEntry::Type;
 using Cause = OrderedGap::Cause;
 
+/// The gap a failed listing is recorded as. Exhaustive, no default: a new ListError that is not mapped here does
+/// not compile quietly. `none` and `interrupted` read as unreadable: the walker takes an interrupted page as a stop
+/// before it asks for a cause.
+[[nodiscard]] constexpr Cause gap_cause_of(ListError e) noexcept {
+    switch (e) {
+    case ListError::permission_denied:
+        return Cause::permission_denied;
+    case ListError::dataless:
+        return Cause::dataless;
+    case ListError::other_device:
+        return Cause::other_device;
+    case ListError::none:
+    case ListError::unreadable:
+    case ListError::interrupted:
+        return Cause::dir_unreadable;
+    }
+    return Cause::dir_unreadable;
+}
+
 using fsr::identity_changed; // the ONE identity rule (file_search_position.hpp)
 using fsr::known;
 
@@ -598,9 +619,7 @@ private:
             return walk_dir_paged(path, depth, recorded);
         ListResult lr = fs_.list(path, limits_.max_dir_entries);
         if (lr.error)
-            return skip_dir(path, lr.cause == ListError::permission_denied ? Cause::permission_denied
-                                  : lr.cause == ListError::dataless        ? Cause::dataless
-                                                                           : Cause::dir_unreadable);
+            return skip_dir(path, gap_cause_of(lr.cause));
         if (lr.truncated || lr.entries.size() > limits_.max_dir_entries)
             return skip_dir(path, Cause::dir_truncated);
         if (depth == 0)
@@ -717,9 +736,7 @@ private:
                 return skip_dir(path, Cause::dir_unreadable);
             }
             if (lr.error)
-                return skip_dir(path, lr.cause == ListError::permission_denied ? Cause::permission_denied
-                                      : lr.cause == ListError::dataless        ? Cause::dataless
-                                                                               : Cause::dir_unreadable);
+                return skip_dir(path, gap_cause_of(lr.cause));
             // A directory that is not seen whole can only be told from its replacement by its file id: a page
             // that says more follows, from a leg that reports none, is today's dir_truncated gap, none of its
             // entries visited and no further page fetched (identity_changed treats a zero half as unknown). An
