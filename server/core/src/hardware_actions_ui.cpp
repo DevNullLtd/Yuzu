@@ -164,11 +164,15 @@ std::string render_hardware_actions_lens(const std::string& agent_id, const std:
   .hw-result table{width:100%;border-collapse:collapse}
   .hw-result th,.hw-result td{padding:6px 10px;border-bottom:1px solid var(--line);font-size:12.5px;text-align:left}
   .hw-result th{background:var(--surface2);color:var(--mut);font-weight:500}
-  .hw-syntax{margin:8px 0;padding-left:10px;border-left:2px solid var(--line2);color:var(--mut);font-size:12.5px}
+  .hw-syntax{margin:8px 0;padding-left:10px;border-left:2px solid var(--line2);color:var(--mut);font-size:12.5px;overflow-x:auto}
   .hw-syntax table{margin-top:4px;border-collapse:collapse}
   .hw-syntax th,.hw-syntax td{padding:2px 12px 2px 0;border:0;text-align:left;vertical-align:top}
   .hw-syntax th{color:var(--mut);font-size:12px;font-weight:500}
   .hw-syntax code{color:var(--ink);font-family:var(--mds-font-family-mono)}
+  .hw-syntax td:nth-child(n+4),.hw-syntax>div{overflow-wrap:anywhere}
+  .hw-syntax td:nth-child(4){min-width:min(80px,9vw)}
+  .hw-syntax td:nth-child(5){min-width:min(200px,18vw)}
+  .hw-syntax td:nth-child(6){min-width:min(180px,20vw)}
   .hw-rtool{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:8px 0}
   .hw-rtool input[type=text]{height:28px;min-width:200px;padding:0 10px;border:1px solid var(--line2);border-radius:var(--rad-ctl);background:var(--bg);color:var(--ink);font-size:13px}
   .hw-rtool input.bad{border-color:var(--bad)}

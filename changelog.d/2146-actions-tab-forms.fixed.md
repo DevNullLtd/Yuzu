@@ -1,0 +1,1 @@
+- **The Actions tab's parameter tables no longer make the Hardware record page scroll sideways on narrower screens** such as a tablet in portrait: long default, constraint and description text wraps, and a table that still cannot fit scrolls inside its own box (#2146).
