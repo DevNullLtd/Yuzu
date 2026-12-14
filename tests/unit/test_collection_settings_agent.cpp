@@ -325,7 +325,7 @@ TEST_CASE("settings: the component switches are optional lines and an absent one
     REQUIRE(a.has_value());
     bare.set(a->plugins);
     CHECK(bare.enabled("component_inventory"));
-    for (const auto& [kind, action] : component_inventory_kinds()) {
+    for (const auto& [kind, action] : components_kinds()) {
         static_cast<void>(kind);
         CHECK(bare.enabled("component_inventory_" + std::string(action)));
     }

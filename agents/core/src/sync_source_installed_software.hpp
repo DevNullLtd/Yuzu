@@ -253,19 +253,19 @@ installed_software_actions();
 
 /// The component kinds the sweep walks, in wire order; each has a switch of its own.
 inline constexpr std::size_t kComponentKindCount = 4;
-/// Which of the kinds a sweep is asked for, indexed as component_inventory_kinds().
+/// Which of the kinds a sweep is asked for, indexed as components_kinds().
 using ComponentKindSet = std::array<bool, kComponentKindCount>;
 
 /// The single dispatch of the facet, (plugin, action, time limit) = (component_inventory, sweep,
 /// 60 s): the hard stop of the sync thread for a walk whose own budget is 45 s. For the descriptor
 /// pin test (test_inventory_sync_action_table.cpp).
 YUZU_EXPORT std::tuple<std::string_view, std::string_view, std::chrono::seconds>
-component_inventory_dispatch();
+components_dispatch();
 
 /// The kind table in order, (kind, action): `kind` is the `comp` row's kind column and the word in
 /// the `kinds` parameter, `action` the kind's own status-row action and the suffix of its switch
 /// (`component_inventory_<action>`). For the descriptor pin test.
-YUZU_EXPORT std::vector<std::pair<std::string_view, std::string_view>> component_inventory_kinds();
+YUZU_EXPORT std::vector<std::pair<std::string_view, std::string_view>> components_kinds();
 
 /// The two causes of the sweep row that mean "the shared budget ended the walk": the rows it
 /// reached are kept and the token carries `lim=1`. Pinned against the plugin's to_token(Stop).
@@ -286,7 +286,7 @@ struct ComponentKindRead {
     std::vector<SwComponent> rows;
     std::size_t dropped{0};
 };
-/// A sweep answer as read; `kinds` is indexed as component_inventory_kinds(). A status row is
+/// A sweep answer as read; `kinds` is indexed as components_kinds(). A status row is
 /// counted for every kind, requested or not.
 struct ComponentSweepRead {
     ComponentStatusRead sweep;

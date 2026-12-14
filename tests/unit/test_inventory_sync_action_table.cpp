@@ -148,7 +148,7 @@ TEST_CASE("the action table pins each action's time limit: three slow ones at 12
 TEST_CASE("the component facet's one dispatch and its kinds match the real plugin descriptor",
           "[sync][table]") {
     namespace ci = yuzu::components;
-    const auto [plugin, action, limit] = yuzu::agent::component_inventory_dispatch();
+    const auto [plugin, action, limit] = yuzu::agent::components_dispatch();
     // 60 s: the hard stop of the sync thread for a walk whose own budget is 45 s.
     CHECK(limit == std::chrono::seconds{60});
     CHECK(limit > ci::SweepLimits{}.max_wall);
@@ -169,7 +169,7 @@ TEST_CASE("the component facet's one dispatch and its kinds match the real plugi
 
     // Every kind's action exists in the descriptor, and the table is the plugin's own: the kind
     // names it parses, in its order, each with the action that answers for that kind alone.
-    const auto kinds = yuzu::agent::component_inventory_kinds();
+    const auto kinds = yuzu::agent::components_kinds();
     REQUIRE(kinds.size() == ci::kKinds);
     REQUIRE(kinds.size() == yuzu::agent::kComponentKindCount);
     for (std::size_t i = 0; i < kinds.size(); ++i) {

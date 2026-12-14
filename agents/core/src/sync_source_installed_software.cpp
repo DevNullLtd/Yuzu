@@ -741,11 +741,11 @@ std::int64_t component_count(std::string_view t) {
 
 } // namespace
 
-std::tuple<std::string_view, std::string_view, std::chrono::seconds> component_inventory_dispatch() {
+std::tuple<std::string_view, std::string_view, std::chrono::seconds> components_dispatch() {
     return {kComponentPlugin, kComponentSweep, kComponentLimit};
 }
 
-std::vector<std::pair<std::string_view, std::string_view>> component_inventory_kinds() {
+std::vector<std::pair<std::string_view, std::string_view>> components_kinds() {
     std::vector<std::pair<std::string_view, std::string_view>> out;
     for (const auto& k : kComponentKinds)
         out.emplace_back(k.kind, k.action);
