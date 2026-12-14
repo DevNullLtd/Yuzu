@@ -310,38 +310,35 @@ std::expected<json, JsonFault> parse_strict(std::string_view body, std::size_t m
     return root;
 }
 
-const json* pointer_get(const json& doc, const json::json_pointer& ptr) noexcept {
-    try {
-        // json_pointer keeps its tokens private; its string form is canonical ("/a~1b/0"), so
-        // splitting on '/' recovers them exactly (a '/' inside a token is always "~1").
-        const std::string text = ptr.to_string();
-        const json* cur = &doc;
-        std::size_t pos = 0;
-        while (pos < text.size()) {
-            const std::size_t next = text.find('/', pos + 1);
-            const std::size_t end = next == std::string::npos ? text.size() : next;
-            const std::string token =
-                unescape_token(std::string_view(text).substr(pos + 1, end - pos - 1));
-            if (cur->is_object()) {
-                const auto it = cur->find(token);
-                if (it == cur->end())
-                    return nullptr;
-                cur = &*it;
-            } else if (cur->is_array()) {
-                const auto idx = array_index(token); // "-" and non-canonical forms: no value
-                if (!idx || *idx >= cur->size())
-                    return nullptr;
-                cur = &(*cur)[*idx];
-            } else {
-                return nullptr; // a scalar has no children
-            }
-            pos = end;
+const json* pointer_get(const json& doc, const json::json_pointer& ptr) {
+    // Only an allocation failure throws (std::bad_alloc, from to_string or unescape_token); it
+    // propagates, so the caller cannot mistake it for an absent value.
+    // json_pointer keeps its tokens private; its string form is canonical ("/a~1b/0"), so
+    // splitting on '/' recovers them exactly (a '/' inside a token is always "~1").
+    const std::string text = ptr.to_string();
+    const json* cur = &doc;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t next = text.find('/', pos + 1);
+        const std::size_t end = next == std::string::npos ? text.size() : next;
+        const std::string token =
+            unescape_token(std::string_view(text).substr(pos + 1, end - pos - 1));
+        if (cur->is_object()) {
+            const auto it = cur->find(token);
+            if (it == cur->end())
+                return nullptr;
+            cur = &*it;
+        } else if (cur->is_array()) {
+            const auto idx = array_index(token); // "-" and non-canonical forms: no value
+            if (!idx || *idx >= cur->size())
+                return nullptr;
+            cur = &(*cur)[*idx];
+        } else {
+            return nullptr; // a scalar has no children
         }
-        return cur;
-    } catch (...) {
-        // Only an allocation failure can land here; "never throws" means absent, not terminate.
-        return nullptr;
+        pos = end;
     }
+    return cur;
 }
 
 } // namespace yuzu::server::outbound
