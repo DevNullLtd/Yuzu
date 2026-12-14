@@ -99,14 +99,18 @@ definition's id, but only when it is a valid identifier, and for a duplicate id 
   header value, or a whole JSON leaf of the body (`{"$var":"<name>"}`). Everything else
   (method, header names, query names, JSON keys, JSON structure) is a constant. Every variable
   is required. A variable whose data class is `personal` is refused (`BadVariable`) when a path
-  segment or a query value uses it; a header value or a body leaf may carry it.
+  segment or a query value uses it; a header value or a body leaf may carry it. The data class
+  is the pack author's own declaration for each variable; validation cannot check that a
+  variable declared `operational` holds no personal data.
 - A constant is at most 256 bytes of text without control bytes: well-formed UTF-8 in a query
   value, the body or a rule's string literal, ASCII only in a header value. A path constant is
   unreserved bytes only, non-empty, and neither `.` nor `..`, so it needs no encoding. A
   constant is pack text and is not scanned for a secret; a definition has no credential field,
   and `Authorization` and `Cookie` are reserved.
-- Query names: non-empty, unreserved bytes, at most 256 bytes, and no two names equal under ASCII case
-  folding (the refusal is `DuplicateQueryName`, as for header names).
+- Query names: non-empty, unreserved bytes, at most 256 bytes, and no two names that are equal
+  after ASCII case folding and after reading `.` and space as `_` (the refusal is
+  `DuplicateQueryName`; a receiver may merge such names into one parameter). A space is already
+  refused as a bad name, so in practice only `.` and `_` differ.
 - Headers: a token name, at most 256 bytes; not on the reserved list (below); no repeat,
   ignoring case; no wire key. A header value's worst-case length, counting a String variable at
   its `max_len`, an Integer at 20 bytes and a Boolean at 5, is at most 4096 bytes, and a
@@ -140,13 +144,14 @@ this); the validator does not detect a rule that an earlier rule shadows.
 | `ambiguous` | on a read, or the range meets 200-299 |
 | `effect_assumed` | on a read, or (mutation) the range is not wholly inside 300-399 |
 | any outcome but `ambiguous` or `effect_assumed` | (mutation) the range meets 300-399 |
-| any outcome but `ambiguous` | (mutation) the range meets 100-199, 408 or 500-599 |
+| any outcome but `ambiguous` | (mutation) the range meets 100-199, 408, 425, 499 or 500-599 |
 
-So a mutation that gets an interim (1xx) status, a request timeout, a redirect or any server
-error (5xx) is never read as "it did not happen" by a pack rule. `400-499 -> rejected` is
-refused on a mutation because it meets 408; write `400-407` and `409-499`. A "not processed"
+So a mutation that gets an interim (1xx) status, a request timeout (408), 425, 499 (a status an
+intermediary may emit after the vendor has acted), a redirect or any server error (5xx) is never
+read as "it did not happen" by a pack rule. `400-499 -> rejected` is refused on a mutation
+because it meets 408, 425 and 499; write `400-407`, `409-424` and `426-498`. A "not processed"
 list (statuses that mean the vendor did not act) is for mutations only, each status 400-499 and
-not 408, at most 16.
+not 408, 425 or 499, at most 16.
 
 ### Wire key placement
 

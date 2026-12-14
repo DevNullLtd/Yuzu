@@ -12,6 +12,7 @@
 ///     method, a header name, a query name, a JSON key or any structure; those are constants.
 ///   - a variable whose data class is personal cannot be a path segment or a query value; it may
 ///     only be part of a header value or a body leaf.
+///     The data class is the pack author's own declaration; validation cannot check it.
 ///   - every constant is at most 256 bytes of text without control bytes (UTF-8 in a query value
 ///     or the body, ASCII in a header), and a path constant is plain unreserved bytes, so it
 ///     needs no encoding and cannot spell a dot segment.
