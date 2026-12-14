@@ -5,7 +5,7 @@
  * MUTATION NOTES (each assertion below FAILS if the named wiring is removed):
  *  - returning the held leg without comparing the key fails the key-change case: a plan for another root would
  *    continue the first plan's pass.
- *  - building the new leg before destroying the old one fails the order case: both would hold their descriptors at
+ *  - building the new leg ahead of destroying the old one fails the order case: both would hold their descriptors at
  *    once.
  *  - comparing the age with >= instead of > (or not at all) fails the boundary and expiry cases.
  *  - taking the time stamp only when a leg is built fails the sliding-window case: a leg used every four minutes
@@ -69,7 +69,7 @@ TEST_CASE("KeptLeg: the same key within the idle limit returns the held leg", "[
     CHECK(r.made == 1);
 }
 
-TEST_CASE("KeptLeg: a changed key destroys the old leg before the new one is built", "[fs_walk][kept]") {
+TEST_CASE("KeptLeg: a changed key destroys the old leg first and then builds the new one", "[fs_walk][kept]") {
     Rig r;
     (void)r.take("a");
     CHECK(r.take("b").id == 2);

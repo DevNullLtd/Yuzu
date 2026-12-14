@@ -23,9 +23,9 @@ public:
 
     explicit KeptLeg(Clock::duration idle_limit) : idle_limit_(idle_limit) {}
 
-    /// The leg for `key`: the held one when it was built for the same key and was last taken no more than the idle
-    /// limit before `now`; otherwise the held one is destroyed FIRST (what it holds is released before the new leg
-    /// opens anything) and `make()` builds a new one. A leg that `make` returns is held until the next call.
+    /// The leg for `key`: the held one when it was built for the same key and was last taken within the idle limit
+    /// of `now`; otherwise the held one is destroyed FIRST (what it holds is released while the new leg does not
+    /// exist yet) and `make()` builds a new one. A leg that `make` returns is held until the next call.
     template <class Make>
     [[nodiscard]] Leg& take(const std::string& key, Clock::time_point now, Make&& make) {
         if (leg_ && (key_ != key || expired(now)))

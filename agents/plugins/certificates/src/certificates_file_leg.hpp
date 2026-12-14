@@ -1,36 +1,65 @@
-// certificates_file_leg.hpp -- the POSIX construction of a FileLeg (certificates_discover.hpp), shared by the
+// certificates_file_leg.hpp -- the construction of a FileLeg (certificates_discover.hpp) and the walker leg `walk` keeps
+// between slices; the POSIX construction is shared by the
 // `discover` and `scan` shells: the ordered walker over PosixFs (links never followed, a refused-mount list), the
 // bounded one-call content reader with the same list, and the monotonic clock. The shell supplies the mounts it
 // refuses (Linux: /proc/self/mountinfo) and the action's stop predicate.
 #pragma once
 
-#if !defined(_WIN32)
-
 #include "certificates_discover.hpp"
+
+#include <fs_walk_kept.hpp>
+
+#include <chrono>
+#include <memory>
+
+namespace yuzu::certificates_discover {
+
+/// The walker leg the `walk` action keeps between two slices, type-erased: a shared PosixFs on POSIX, the volume legs
+/// on Windows (a directory pass a slice cut stays in it, with the descriptor or handle it reads). One per process,
+/// touched only by the call that holds the walk slot and by shutdown (certificates_plugin.cpp). The next walk call that
+/// finds it unused for kWalkHeldIdleLimit drops it, as do a plan change, a pass that does not continue and shutdown:
+/// ADR-3008 forbids a timer thread that would release it sooner, and until then the directory it holds open cannot be
+/// unmounted (POSIX) or renamed (Windows).
+using HeldLeg = ::yuzu::shared::fs_walk::KeptLeg<std::shared_ptr<void>>;
+inline constexpr std::chrono::minutes kWalkHeldIdleLimit{5};
+
+[[nodiscard]] inline HeldLeg& walk_held_leg() {
+    static HeldLeg held{kWalkHeldIdleLimit};
+    return held;
+}
+
+} // namespace yuzu::certificates_discover
+
+#if !defined(_WIN32)
 
 #include <fs_walk_posix.hpp>
 
 #include <yuzu/agent/file_content_read.hpp>
 
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace yuzu::certificates_discover {
 
-[[nodiscard]] inline FileLeg make_posix_file_leg(std::vector<std::string> mounts, std::function<bool()> stop) {
+namespace detail {
+
+/// The leg over the PosixFs `posix_of()` answers each time a listing or an open is made: the one built for this leg, or
+/// the one a holder keeps between slices.
+template <class PosixOf>
+[[nodiscard]] FileLeg posix_file_leg(PosixOf posix_of, std::vector<std::string> mounts, std::function<bool()> stop) {
     namespace fsw = ::yuzu::shared::fs_walk;
-    const auto posix = std::make_shared<const fsw::PosixFs>(mounts);
     FileLeg leg;
-    leg.fs.list = [posix](const std::string& dir, std::size_t cap) { return posix->list(dir, cap); };
-    leg.fs.list_page = [posix](const std::string& dir, const fsw::ListFloor& floor, std::size_t cap,
-                               const std::function<bool()>& page_stop) {
-        return posix->list_page(dir, floor, cap, page_stop);
+    leg.fs.list = [posix_of](const std::string& dir, std::size_t cap) { return posix_of().list(dir, cap); };
+    leg.fs.list_page = [posix_of](const std::string& dir, const fsw::ListFloor& floor, std::size_t cap,
+                                  const std::function<bool()>& page_stop) {
+        return posix_of().list_page(dir, floor, cap, page_stop);
     };
-    leg.fs.open_file = [posix](const std::string& path) { return posix->open_file(path); };
+    leg.fs.open_file = [posix_of](const std::string& path) { return posix_of().open_file(path); };
     leg.fs.now = [] { return std::chrono::steady_clock::now(); };
-    leg.root_state = [posix](const std::string& path) { return posix->root_state(path); };
+    leg.root_state = [posix_of](const std::string& path) { return posix_of().root_state(path); };
     leg.read_chunk = [mounts = std::move(mounts)](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
         return yuzu::agent::chunk_of(yuzu::agent::read_file_content_chunk(path, mounts, offset, max_bytes,
                                                                           yuzu::agent::kFileContentDeadline));
@@ -38,6 +67,34 @@ namespace yuzu::certificates_discover {
     leg.now = [] { return std::chrono::steady_clock::now(); };
     leg.stop = std::move(stop);
     return leg;
+}
+
+} // namespace detail
+
+[[nodiscard]] inline FileLeg make_posix_file_leg(std::vector<std::string> mounts, std::function<bool()> stop) {
+    const auto posix = std::make_shared<const ::yuzu::shared::fs_walk::PosixFs>(mounts);
+    return detail::posix_file_leg([posix]() -> const ::yuzu::shared::fs_walk::PosixFs& { return *posix; }, std::move(mounts),
+                                  std::move(stop));
+}
+
+/// The same leg over the PosixFs walk_held_leg() keeps between slices, keyed by the plan it was built for (the unit's root
+/// and refused mounts). The PosixFs is looked up on every listing and open, never at build time, so a plan that builds the
+/// legs of every unit and walks one of them holds only that unit's PosixFs (and its cut directory pass) between slices.
+/// Called only inside the walk slot, which is the holder's only lock.
+[[nodiscard]] inline FileLeg make_held_posix_file_leg(const std::string& root, std::vector<std::string> mounts,
+                                                      std::function<bool()> stop) {
+    namespace fsw = ::yuzu::shared::fs_walk;
+    std::string key = root;
+    for (const std::string& mount : mounts) {
+        key += '\0'; // no path holds a NUL: another root or another mount table is another plan
+        key += mount;
+    }
+    auto posix_of = [key = std::move(key), mounts]() -> const fsw::PosixFs& {
+        std::shared_ptr<void>& leg = walk_held_leg().take(key, HeldLeg::Clock::now(),
+                                               [&mounts] { return std::static_pointer_cast<void>(std::make_shared<fsw::PosixFs>(mounts)); });
+        return *static_cast<const fsw::PosixFs*>(leg.get());
+    };
+    return detail::posix_file_leg(std::move(posix_of), std::move(mounts), std::move(stop));
 }
 
 } // namespace yuzu::certificates_discover
