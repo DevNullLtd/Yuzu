@@ -287,8 +287,9 @@ struct MountEntry {
     std::string source;
     std::uint32_t dev_major{0};
     std::uint32_t dev_minor{0};
-    /// The options after the source, as written (`ro,relatime,lowerdir=...`): mount_entries fills them for the one
-    /// rule that reads them (StrictNetworkMounts). A reader that keeps a table drops them (keep_mounts).
+    /// The options after the source, as written (`ro,relatime,lowerdir=...`): mount_entries fills them for the rules
+    /// that read them (StrictNetworkMounts, overlay_backing). A reader that keeps a table drops them (keep_mounts),
+    /// except those of an overlay mounted at `/`.
     std::string super_options;
 };
 

@@ -113,7 +113,11 @@ struct KeptMounts {
     for (auto& e : batch.entries) {
         if (keep && !keep(e))
             continue;
-        std::string().swap(e.super_options); // no kept table holds the options: only the strict rule reads them
+        // A kept table holds no options but the root overlay's (the rule of a container's root filesystem reads its
+        // layers, shared::overlay_backing): a table can hold thousands of overlay mounts and the one bound that
+        // counts them is their number, so no other entry carries its options. The strict rule reads them as parsed.
+        if (e.fstype != "overlay" || e.mount_point != "/")
+            std::string().swap(e.super_options);
         if (const auto it = kept.at.find(e.mount_point); it != kept.at.end()) {
             kept.table.entries[it->second] = std::move(e);
             continue;

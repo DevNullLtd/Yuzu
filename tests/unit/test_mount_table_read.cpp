@@ -145,21 +145,29 @@ TEST_CASE("keep_mounts: an entry the predicate refuses is never counted, and mal
     CHECK(kept.table.malformed == 5);
 }
 
-TEST_CASE("keep_mounts: a kept entry holds no super-options, whether it is new or replaces an earlier one",
+TEST_CASE("keep_mounts: a kept entry holds no super-options but a root overlay's, new or replacing an earlier one",
           "[mount_table_read]") {
     KeptMounts kept;
     MountTable first;
-    first.entries = {mount("/a", "overlay")};
-    first.entries[0].super_options = std::string(100'000, 'x');
+    first.entries = {mount("/a", "overlay"), mount("/", "overlay"), mount("/b", "ext4")};
+    for (auto& e : first.entries)
+        e.super_options = std::string(100'000, 'x');
     REQUIRE(keep_mounts(kept, std::move(first), {}, 4));
-    CHECK(kept.table.entries[0].super_options.empty());
+    REQUIRE(kept.table.entries.size() == 3);
+    CHECK(kept.table.entries[0].super_options.empty()); // an overlay that is not the root's
     CHECK(kept.table.entries[0].super_options.capacity() < 100'000); // released, not just emptied
+    CHECK(kept.table.entries[1].super_options.size() == 100'000);     // the root overlay's, whole
+    CHECK(kept.table.entries[2].super_options.empty());               // another type at another point
 
+    // a later entry replaces its mount point and follows the same rule
     MountTable again;
-    again.entries = {mount("/a", "overlay")};
+    again.entries = {mount("/a", "overlay"), mount("/", "ext4")};
     again.entries[0].super_options = "rw,lowerdir=/x";
+    again.entries[1].super_options = "rw,lowerdir=/x";
     REQUIRE(keep_mounts(kept, std::move(again), {}, 4));
     CHECK(kept.table.entries[0].super_options.empty());
+    CHECK(kept.table.entries[1].super_options.empty()); // `/` is no longer an overlay
+    CHECK(kept.table.entries.size() == 3);               // and the bound counts the same mount points
 }
 
 // ---- the strict stream reader ----
@@ -331,7 +339,8 @@ TEST_CASE("read_mount_table and read_strict_network_mounts: the host's table lis
     REQUIRE(all.has_value());
     CHECK(std::any_of(all->entries.begin(), all->entries.end(), [](const MountEntry& e) { return e.mount_point == "/"; }));
     for (const auto& e : all->entries)
-        CHECK(e.super_options.empty());
+        if (e.fstype != "overlay" || e.mount_point != "/") // a container's root overlay keeps its options
+            CHECK(e.super_options.empty());
 
     const auto none = read_mount_table([](const MountEntry&) { return false; });
     REQUIRE(none.has_value());
