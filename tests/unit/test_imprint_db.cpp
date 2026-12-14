@@ -1870,6 +1870,37 @@ TEST_CASE("imprint db: the root directory of a volume is found once it holds an 
                           std::to_string(**root)) == "1");
 }
 
+TEST_CASE("imprint db: an exclusion change replaces the operator's rows and restarts the walk in one step",
+          "[imprint][db][volumes]") {
+    Store s{"yuzu_test_imprint_exclusion_change_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated("d", "a", 1, 1)}, {},
+                                     position(fence, "cursor"), 1) == EnumerationStore::stored);
+    REQUIRE(s.db->record_coverage(s.volume, "/old", CoverageKind::excluded, "operator_excluded", 1, 2).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/gone", CoverageKind::excluded, "network_mount", 1, 2).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/slow", CoverageKind::failed, "dir_unreadable", 1, 2).has_value());
+
+    BaselineProgress fresh;
+    fresh.policy = fence.policy;
+    fresh.volume_identity = "id";
+    const std::vector<CoverageNote> now_excluded{{"/new", CoverageKind::excluded, "operator_excluded", 1}};
+    REQUIRE(*s.db->apply_exclusion_change(fence, s.volume, fresh, now_excluded, 9) == FencedWrite::stored);
+    std::vector<std::string> left;
+    for (const auto& c : *s.db->coverage(s.volume))
+        left.push_back(c.scope_path + " " + c.reason);
+    CHECK(left == std::vector<std::string>{"/gone network_mount", "/new operator_excluded", "/slow dir_unreadable"});
+    const auto progress = *s.db->progress(s.volume);
+    REQUIRE(progress.has_value());
+    CHECK(progress->walk_cursor.empty());
+    CHECK(progress->volume_identity == "id");
+
+    SettingsChange list;
+    list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+    REQUIRE(s.db->update_settings(list).has_value());
+    CHECK(*s.db->apply_exclusion_change(fence, s.volume, fresh, {}, 10) == FencedWrite::stale);
+    CHECK(s.db->coverage(s.volume)->size() == 3);
+}
+
 TEST_CASE("imprint db: a stored directory is purged by row in bounded batches", "[imprint][db][purge]") {
     Store s{"yuzu_test_imprint_purge_"};
     const auto fence = fence_now(*s.db);

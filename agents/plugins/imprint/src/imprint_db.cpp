@@ -1414,6 +1414,31 @@ std::expected<VolumeSynced, std::string> ImprintDb::apply_volume_sync(const Writ
     });
 }
 
+std::expected<FencedWrite, std::string>
+ImprintDb::apply_exclusion_change(const WriteFence& fence, int64_t volume_id, const BaselineProgress& fresh,
+                                  std::span<const CoverageNote> excluded, int64_t now) {
+    return in_write_txn([&]() -> std::expected<FencedWrite, std::string> {
+        const auto holds = fence_holds_locked(fence);
+        if (!holds)
+            return std::unexpected(std::move(holds.error()));
+        if (!*holds)
+            return FencedWrite::stale;
+        if (auto r = run_write(db_.get(),
+                               "DELETE FROM coverage WHERE volume_id = ?1 AND kind = 'excluded' AND "
+                               "reason = 'operator_excluded'",
+                               volume_id);
+            !r)
+            return std::unexpected(std::move(r.error()));
+        for (const auto& note : excluded) {
+            if (auto r = record_coverage_locked(volume_id, note.scope_path, note.kind, note.reason, note.entries, now); !r)
+                return std::unexpected(std::move(r.error()));
+        }
+        if (auto r = write_progress_locked(volume_id, fresh, now); !r)
+            return std::unexpected(std::move(r.error()));
+        return FencedWrite::stored;
+    });
+}
+
 std::expected<FencedWrite, std::string> ImprintDb::refresh_file(const WriteFence& fence, const FileInfo& file,
                                                                  const DigestPosition& next) {
     return in_write_txn([&]() -> std::expected<FencedWrite, std::string> {
