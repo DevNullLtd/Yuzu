@@ -586,17 +586,13 @@ std::string last_ssl_error(const char* fallback) {
 }
 
 bool use_pem_pair(SSL_CTX* ctx, const std::string& cert_pem, const std::string& key_pem) {
-    BIO* cb = BIO_new_mem_buf(cert_pem.data(), static_cast<int>(cert_pem.size()));
-    X509* x = cb ? PEM_read_bio_X509(cb, nullptr, nullptr, nullptr) : nullptr;
-    BIO_free(cb);
-    BIO* kb = BIO_new_mem_buf(key_pem.data(), static_cast<int>(key_pem.size()));
-    EVP_PKEY* k = kb ? PEM_read_bio_PrivateKey(kb, nullptr, nullptr, nullptr) : nullptr;
-    BIO_free(kb);
-    const bool ok = x != nullptr && k != nullptr && SSL_CTX_use_certificate(ctx, x) == 1 &&
-                    SSL_CTX_use_PrivateKey(ctx, k) == 1 && SSL_CTX_check_private_key(ctx) == 1;
-    X509_free(x);
-    EVP_PKEY_free(k);
-    return ok;
+    namespace gp = yuzu::test::gwpeer::detail;
+    const gp::BioU cb{BIO_new_mem_buf(cert_pem.data(), static_cast<int>(cert_pem.size()))};
+    const gp::X509U x{cb ? PEM_read_bio_X509(cb.get(), nullptr, nullptr, nullptr) : nullptr};
+    const gp::BioU kb{BIO_new_mem_buf(key_pem.data(), static_cast<int>(key_pem.size()))};
+    const gp::PkeyU k{kb ? PEM_read_bio_PrivateKey(kb.get(), nullptr, nullptr, nullptr) : nullptr};
+    return x != nullptr && k != nullptr && SSL_CTX_use_certificate(ctx, x.get()) == 1 &&
+           SSL_CTX_use_PrivateKey(ctx, k.get()) == 1 && SSL_CTX_check_private_key(ctx) == 1;
 }
 
 /// The server SSL_CTX for a profile. Empty pointer and `err` set on failure.

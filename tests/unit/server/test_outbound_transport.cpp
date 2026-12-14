@@ -354,6 +354,7 @@ TEST_CASE("outbound_transport: no descriptor to reserve is NotSent LocalResource
     } restore{old, {}};
     rlimit low = old;
     low.rlim_cur = static_cast<rlim_t>(highest) + 1;
+    restore.fds.reserve(static_cast<std::size_t>(low.rlim_cur));
     REQUIRE(::setrlimit(RLIMIT_NOFILE, &low) == 0);
     for (int fd; (fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0;)
         restore.fds.push_back(fd);

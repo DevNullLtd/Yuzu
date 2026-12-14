@@ -29,6 +29,7 @@
 
 #include "fake_vendor.hpp"
 
+#include "../gateway_peer_test_pki.hpp"
 #include "../../tls_probe.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -312,12 +313,12 @@ public:
         if (o.ca_pem.empty()) {
             SSL_CTX_set_verify(ctx_.get(), SSL_VERIFY_NONE, nullptr);
         } else {
-            BIO* b = BIO_new_mem_buf(o.ca_pem.data(), static_cast<int>(o.ca_pem.size()));
-            X509* ca = b ? PEM_read_bio_X509(b, nullptr, nullptr, nullptr) : nullptr;
-            BIO_free(b);
+            namespace gp = yuzu::test::gwpeer::detail;
+            const gp::BioU b{BIO_new_mem_buf(o.ca_pem.data(), static_cast<int>(o.ca_pem.size()))};
+            const gp::X509U ca{b ? PEM_read_bio_X509(b.get(), nullptr, nullptr, nullptr) : nullptr};
             const bool added =
-                ca != nullptr && X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx_.get()), ca) == 1;
-            X509_free(ca);
+                ca != nullptr &&
+                X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx_.get()), ca.get()) == 1;
             if (!added) {
                 error = "loading the CA failed";
                 return;
