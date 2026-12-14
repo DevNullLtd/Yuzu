@@ -1839,7 +1839,7 @@ TEST_CASE("imprint baseline: an exclusion added while a volume's root cannot be 
     r.add_file("/r/skip/b", 2);
     r.enumerate_all();
     REQUIRE(names_in(r) == "a,b");
-    r.listing_ids.erase("/r"); // the root now answers with no file id: the volume cannot be told
+    r.listing_ids.erase("/r"); // from here the root answers with no file id: the volume cannot be told
     set_excluded(r, {"/r/skip"});
     (void)r.step();
     CHECK(names_in(r) == "a");
