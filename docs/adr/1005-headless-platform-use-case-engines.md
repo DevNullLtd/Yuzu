@@ -2868,7 +2868,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        `scripts/ci/api-parity/executions.json` reads
        `exception:#8532 revisit:2027-01-31`, is pinned in
        `STRICT_EXCEPTION_PINS`, and counts untwinned, which is why
-       `BASELINE_UNTWINNED` rose by one (192 to 193). The gate's strict row shape
+       `BASELINE_UNTWINNED` rose by one (189 to 190). The gate's strict row shape
        needs an issue number and no issue tracks this tool yet: #8532 (the MCP
        `list_pending_approvals` continuation marker) is named only to satisfy
        that shape and does not track it. The tracker is filed once this change
