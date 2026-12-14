@@ -223,6 +223,19 @@ struct FileInfo {
     int64_t changed_at{0};
 };
 
+/// A file waiting for its digest, with one name to read it by (`path`, '/'-separated, below the
+/// volume's mount).
+struct PendingFile {
+    int64_t file_row{0};
+    int64_t volume_id{0};
+    FileId file_id{};
+    int64_t incarnation{0};
+    bool incarnation_known{false};
+    int64_t size{0};
+    int64_t mtime_ns{0};
+    std::string path;
+};
+
 /// One entry a baseline slice reached, ready to store. `dir` is its directory's path below the
 /// volume's mount, '/'-separated with no leading or trailing separator ("" is the volume root).
 /// `skipped_reason` is set for an entry the walk met and could not read (a cloud placeholder):
@@ -274,6 +287,16 @@ inline constexpr const char* kCoalesceEvictedSql =
     "SELECT scope_path FROM coverage WHERE volume_id = ?1 AND kind = 'evicted' ORDER BY scope_path";
 inline constexpr const char* kCoalesceNameCountSql =
     "SELECT count(*) FROM (SELECT 1 FROM paths WHERE dir_row = ?1 LIMIT ?2)";
+
+/// The digest selection: pending files in size order (smallest first), resumed from the last file
+/// read by (size, file row). An index scan in order on files_pending_by_size, so it needs no
+/// temporary b-tree. ?1 and ?2 are the position, ?3 the limit.
+inline constexpr const char* kPendingBatchSql =
+    "SELECT file_row, volume_id, file_id, incarnation, incarnation_known, size, mtime_ns FROM files "
+    "WHERE hash_state = 'pending' AND (size, file_row) > (?1, ?2) ORDER BY size, file_row LIMIT ?3";
+/// One name of a file, the oldest first: an index scan on paths_by_file.
+inline constexpr const char* kFirstNameSql =
+    "SELECT dir_row, name FROM paths WHERE file_row = ?1 ORDER BY path_row LIMIT 1";
 
 /// One bounded step toward the budget (see enforce_budget).
 struct BudgetStep {
@@ -377,6 +400,10 @@ public:
     apply_enumeration(const WriteFence& fence, int64_t volume_id,
                       std::span<const EnumeratedFile> entries, std::span<const CoverageNote> notes,
                       const BaselineProgress& next, int64_t now);
+    /// Up to `limit` pending files after (`after_size`, `after_row`), smallest first. A file with
+    /// several names answers one path. A pending row with no name is passed over.
+    [[nodiscard]] std::expected<std::vector<PendingFile>, std::string>
+    pending_batch(int64_t after_size, int64_t after_row, int64_t limit);
     /// The store-wide digest position. A missing or negative key is an error, never a default.
     [[nodiscard]] std::expected<DigestCursor, std::string> digest_cursor();
 

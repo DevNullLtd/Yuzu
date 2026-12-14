@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstring>
 #include <format>
 #include <map>
 #include <memory>
@@ -814,6 +815,67 @@ std::expected<std::optional<BaselineProgress>, std::string> ImprintDb::progress(
     out.stalls = sqlite3_column_int64(stmt->get(), 4);
     out.updated_at = sqlite3_column_int64(stmt->get(), 5);
     return std::optional<BaselineProgress>{std::move(out)};
+}
+
+std::expected<std::vector<PendingFile>, std::string>
+ImprintDb::pending_batch(int64_t after_size, int64_t after_row, int64_t limit) {
+    std::lock_guard lock(mu_);
+    auto stmt = prepare(db_.get(), kPendingBatchSql);
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    if (!bind_all(stmt->get(), after_size, after_row, limit))
+        return std::unexpected(std::format("pending batch: bind: {}", sqlite3_errmsg(db_.get())));
+    std::vector<PendingFile> out;
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(stmt->get())) == SQLITE_ROW) {
+        PendingFile f;
+        f.file_row = sqlite3_column_int64(stmt->get(), 0);
+        f.volume_id = sqlite3_column_int64(stmt->get(), 1);
+        if (sqlite3_column_bytes(stmt->get(), 2) != static_cast<int>(f.file_id.size()))
+            return std::unexpected(std::format("file {} holds a file id that is not 16 bytes", f.file_row));
+        std::memcpy(f.file_id.data(), sqlite3_column_blob(stmt->get(), 2), f.file_id.size());
+        f.incarnation = sqlite3_column_int64(stmt->get(), 3);
+        f.incarnation_known = sqlite3_column_int64(stmt->get(), 4) != 0;
+        f.size = sqlite3_column_int64(stmt->get(), 5);
+        f.mtime_ns = sqlite3_column_int64(stmt->get(), 6);
+        out.push_back(std::move(f));
+    }
+    if (rc != SQLITE_DONE)
+        return std::unexpected(std::format("pending batch: {}", sqlite3_errmsg(db_.get())));
+    // The path of each: its first name below its volume's mount.
+    auto first_name = prepare(db_.get(), kFirstNameSql);
+    if (!first_name)
+        return std::unexpected(std::move(first_name.error()));
+    std::unordered_map<int64_t, std::string> mounts;
+    std::vector<PendingFile> named;
+    for (auto& f : out) {
+        sqlite3_reset(first_name->get());
+        if (!bind_all(first_name->get(), f.file_row))
+            return std::unexpected(std::format("pending batch: bind: {}", sqlite3_errmsg(db_.get())));
+        const int name_rc = sqlite3_step(first_name->get());
+        if (name_rc == SQLITE_DONE)
+            continue; // a row with no name has nothing to read
+        if (name_rc != SQLITE_ROW)
+            return std::unexpected(std::format("pending batch: {}", sqlite3_errmsg(db_.get())));
+        const int64_t dir_row = sqlite3_column_int64(first_name->get(), 0);
+        const auto name = column_text(first_name->get(), 1).value_or("");
+        auto mount = mounts.find(f.volume_id);
+        if (mount == mounts.end()) {
+            const auto volume = volume_locked(f.volume_id);
+            if (!volume)
+                return std::unexpected(std::move(volume.error()));
+            mount = mounts.emplace(f.volume_id, volume->mount_path).first;
+        }
+        auto dir = dir_scope_locked(dir_row, mount->second);
+        if (!dir)
+            return std::unexpected(std::move(dir.error()));
+        f.path = std::filesystem::path{*dir}.generic_string();
+        if (f.path.empty() || f.path.back() != '/')
+            f.path += '/';
+        f.path += name;
+        named.push_back(std::move(f));
+    }
+    return named;
 }
 
 std::expected<DigestCursor, std::string> ImprintDb::digest_cursor() {

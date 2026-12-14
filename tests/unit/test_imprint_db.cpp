@@ -1578,6 +1578,74 @@ TEST_CASE("imprint db: the eviction selections use no temporary b-tree", "[impri
     }
 }
 
+TEST_CASE("imprint db: pending files are read smallest first and resume after the last one read",
+          "[imprint][db][digest]") {
+    Store s{"yuzu_test_imprint_pending_"};
+    const auto fence = fence_now(*s.db);
+    // Sizes 5, 5 (a tie broken by row), 3, 9, 0, and one file with two names; a hashed and a skipped
+    // row are not offered.
+    std::vector<EnumeratedFile> entries{enumerated("d", "five-a", 1, 5), enumerated("d", "five-b", 2, 5),
+                                        enumerated("d", "three", 3, 3),  enumerated("e", "nine", 4, 9),
+                                        enumerated("e", "empty", 5, 0),  enumerated("d", "link-1", 6, 7),
+                                        enumerated("e", "link-2", 6, 7), enumerated("d", "done", 7, 1),
+                                        enumerated("d", "link", 8, 2)};
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, entries, {}, position(fence, "c"), 1) ==
+            EnumerationStore::stored);
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "UPDATE files SET hash_state = 'hashed', sha256 = zeroblob(32) WHERE size = 1");
+        raw_exec(raw.get(), "UPDATE files SET hash_state = 'skipped', hash_reason = 'link' WHERE size = 2");
+    }
+    const auto names = [](const std::vector<PendingFile>& v) {
+        std::string out;
+        for (const auto& f : v)
+            out += (out.empty() ? "" : ",") + std::to_string(f.size) + ":" + f.path.substr(f.path.rfind('/') + 1);
+        return out;
+    };
+    const auto all = *s.db->pending_batch(-1, 0, 100);
+    CHECK(names(all) == "0:empty,3:three,5:five-a,5:five-b,7:link-1,9:nine");
+    CHECK(all[2].path == "/vol/a/d/five-a");
+    CHECK(all[0].incarnation_known);
+    CHECK(all[0].volume_id == s.volume);
+    CHECK(all[2].mtime_ns == 5000);
+
+    // Resume after each file in turn: the ties on size come back in row order, none twice or lost.
+    std::string seen;
+    int64_t size = -1;
+    int64_t row = 0;
+    for (int guard = 0; guard < 10; ++guard) {
+        const auto page = *s.db->pending_batch(size, row, 2);
+        if (page.empty())
+            break;
+        seen += (seen.empty() ? "" : ",") + names(page);
+        size = page.back().size;
+        row = page.back().file_row;
+    }
+    CHECK(seen == names(all));
+    CHECK(s.db->pending_batch(9, all.back().file_row, 5)->empty());
+}
+
+TEST_CASE("imprint db: the pending selections use no temporary b-tree", "[imprint][db][digest]") {
+    Store s{"yuzu_test_imprint_pending_plan_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated("d", "a", 1, 1)}, {},
+                                     position(fence, "c"), 1) == EnumerationStore::stored);
+    for (const std::string& sql : {std::string{kPendingBatchSql}, std::string{kFirstNameSql}}) {
+        std::string text = sql;
+        for (const char* param : {"?1", "?2", "?3"}) {
+            for (auto at = text.find(param); at != std::string::npos; at = text.find(param))
+                text.replace(at, 2, "1");
+        }
+        const auto plan = explain(s, text.c_str());
+        INFO(sql << "\n" << plan);
+        CHECK(plan.find("TEMP B-TREE") == std::string::npos);
+        CHECK(plan.find("SEARCH") != std::string::npos);
+    }
+    CHECK(explain(s, "SELECT file_row FROM files WHERE hash_state = 'pending' AND (size, file_row) > (1, 1) "
+                     "ORDER BY size, file_row LIMIT 1")
+              .find("files_pending_by_size") != std::string::npos);
+}
+
 namespace {
 
 /// One directory `name` under `parent` holding `files` names; coldest first by `when`.
