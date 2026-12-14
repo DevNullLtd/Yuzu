@@ -27,6 +27,7 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include "secret_wipe_probe.hpp"
 #include "test_helpers.hpp"
 
 #include <yuzu/agent/file_content_read.hpp>
@@ -72,6 +73,7 @@ namespace agent = yuzu::agent;
 namespace fr = yuzu::shared::fs_read;
 namespace fs = std::filesystem;
 using agent::BoundedStatus;
+using yuzu::test::WipeProbe;
 
 namespace {
 
@@ -119,6 +121,7 @@ struct Tree {
 // A seam function has no captures: its gate and counter are static, set at the start of the case that uses them.
 std::atomic<int> g_calls{0};
 std::shared_future<void> g_gate;
+std::atomic<const void*> g_last_block{nullptr}; // the block of the chunk fixed_chunk last built
 
 [[nodiscard]] fr::Chunk fixed_chunk(const std::string&, std::uint64_t, std::size_t) {
     fr::Chunk c;
@@ -126,6 +129,7 @@ std::shared_future<void> g_gate;
     c.bytes = yuzu::shared::SecretBytes(std::string_view("seam"));
     c.eof = true;
     c.stamp = {7, 8, 4, 1, 0, 1, 0};
+    g_last_block.store(c.bytes.data());
     return c;
 }
 
@@ -192,6 +196,81 @@ TEST_CASE("file content read: a function that blocks past the deadline answers T
     release();
     CHECK(yuzu::test::spin_until(
         [] { return agent::read_file_content_chunk("/x", {}, 0, 16, kPatient).status == BoundedStatus::Completed; }));
+}
+
+TEST_CASE("file content read: the late chunk of an abandoned read is wiped on the worker that destroys it",
+          "[fs_read][file_content_read]") {
+    WipeProbe probe; // arms the hook of this image and of agent core's
+    std::promise<void> gate;
+    g_gate = gate.get_future().share();
+    g_calls = 0;
+    g_last_block = nullptr;
+    bool gate_open = false;
+    const auto release = [&] {
+        if (!gate_open) {
+            gate_open = true;
+            gate.set_value();
+        }
+    };
+    yuzu::test::ScopeExit restore{[&] {
+        release();
+        agent::detail::set_file_content_for_test(nullptr, false);
+    }};
+    agent::detail::set_file_content_for_test(&blocked_chunk, true);
+
+    CHECK(agent::read_file_content_chunk("/x", {}, 0, 16, 1ms).status == BoundedStatus::TimedOut);
+    REQUIRE(yuzu::test::spin_until([] {
+        if (g_calls.load() == 0)
+            static_cast<void>(agent::read_file_content_chunk("/x", {}, 0, 16, 1ms));
+        return g_calls.load() > 0;
+    }));
+    release();
+    // The chunk the worker builds after the release belongs to nobody who is waiting: the call's state destroys it.
+    REQUIRE(yuzu::test::spin_until([] {
+        const void* block = g_last_block.load();
+        return block != nullptr && WipeProbe::wiped_once(block, 4);
+    }));
+}
+
+TEST_CASE("file content read: a completed read's block is wiped when the caller's result ends",
+          "[fs_read][file_content_read]") {
+    WipeProbe probe;
+    yuzu::test::ScopeExit restore{[] { agent::detail::set_file_content_for_test(nullptr, false); }};
+    agent::detail::set_file_content_for_test(&fixed_chunk, true);
+    const void* block = nullptr;
+    {
+        agent::FileContentRead r = agent::read_file_content_chunk("/anything", {}, 0, 16, kPatient);
+        REQUIRE(r.status == BoundedStatus::Completed);
+        block = r.chunk.bytes.data();
+        CHECK(WipeProbe::count() == 0); // moved out of the worker's state, not copied
+    }
+    CHECK(WipeProbe::wiped_once(block, 4));
+}
+
+TEST_CASE("file content read: chunk_of moves the chunk of a completed call, and one that did not complete is "
+          "unanswered and wipes what it held",
+          "[fs_read][file_content_read]") {
+    WipeProbe probe;
+    {
+        agent::FileContentRead r{BoundedStatus::Completed, fixed_chunk({}, 0, 0)};
+        const void* moved = r.chunk.bytes.data();
+        fr::Chunk c = agent::chunk_of(std::move(r));
+        CHECK(c.bytes.data() == moved);
+        CHECK(r.chunk.bytes.empty()); // NOLINT(bugprone-use-after-move): the moved-from state is the case
+        CHECK(WipeProbe::count() == 0);
+    }
+    CHECK(WipeProbe::count() == 1); // one block, one wipe, at its final owner
+
+    const void* held = nullptr;
+    WipeProbe again; // a fresh log: the block below may reuse the address of the one above
+    {
+        agent::FileContentRead none{BoundedStatus::TimedOut, fixed_chunk({}, 0, 0)};
+        held = none.chunk.bytes.data();
+        const fr::Chunk c = agent::chunk_of(std::move(none));
+        CHECK(c.status == fr::ReadStatus::unanswered);
+        CHECK(WipeProbe::count() == 0); // `none` still holds its block
+    }
+    CHECK(WipeProbe::wiped_once(held, 4));
 }
 
 #if !defined(_WIN32)

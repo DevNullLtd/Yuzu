@@ -1058,14 +1058,19 @@ def secret_type_findings(src: str) -> list[str]:
     return out
 
 
+SECRET_HOOK_SEAM = "agents/core/src/file_content_read.cpp"  # the one test seam that stores the hook
+
+
 def secret_site_findings(name: str, src: str) -> list[str]:
-    """Any other file under agents/: no wipe call of its own and no store to the hook."""
+    """Any other file under agents/: no wipe call of its own, no load of the hook and no store to it, except the one
+    store of the agent-core test seam."""
     code = lexh.live_text(src)
     out = []
     if SECRET_ZERO_FILL.search(code):
         out.append(f"{name}: names zero_fill (only the two destructors in {SECRET_HEADER_NAME} wipe)")
-    if SECRET_HOOK_STORE.search(code):
-        out.append(f"{name}: stores wiped_hook (a test seam is the only store)")
+    stores = len(SECRET_HOOK_STORE.findall(code))
+    if stores and (name != SECRET_HOOK_SEAM or stores != 1):
+        out.append(f"{name}: stores wiped_hook {stores} time(s) (the one store is {SECRET_HOOK_SEAM}'s test seam)")
     if SECRET_HOOK_LOAD.search(code):
         out.append(f"{name}: loads wiped_hook (only the SecretBuffer destructor does)")
     return out
@@ -1079,6 +1084,9 @@ def secret_tree_findings() -> list[str]:
         text = path.read_text(encoding="utf-8", errors="replace")
         if "zero_fill" in text or "wiped_hook" in text:
             out.extend(secret_site_findings(str(path.relative_to(ROOT)), text))
+    seam = ROOT / SECRET_HOOK_SEAM
+    if not seam.is_file() or not SECRET_HOOK_STORE.search(lexh.live_text(seam.read_text(encoding="utf-8"))):
+        out.append(f"{SECRET_HOOK_SEAM}: holds no store to wiped_hook (the test seam moved? update this gate)")
     return out
 
 
@@ -2002,6 +2010,51 @@ def self_check() -> list[str]:
             errs.append(f"self-check: did not flag fixture text {bad!r}")
     if not fixture_findings("// nothing recorded\n"):
         errs.append("self-check: did not flag fixtures with no provenance")
+    # the one wiping type (a positive control first, then each mutation, then the decoy and the site rules)
+    secret_good = (
+        "template <typename Byte> class SecretBuffer {\n"
+        "public:\n"
+        "  SecretBuffer(const SecretBuffer&) = delete;\n"
+        "  SecretBuffer& operator=(const SecretBuffer&) = delete;\n"
+        "  ~SecretBuffer() {\n"
+        "    if (p_) {\n"
+        "      detail::zero_fill(p_.get(), 0, cap_);\n"
+        "      if (const auto h = detail::wiped_hook.load(std::memory_order_relaxed)) h(p_.get(), cap_);\n"
+        "    }\n"
+        "  }\n"
+        "};\n"
+        "template <typename T> struct SecretValue { ~SecretValue() { detail::zero_fill(&value, 0, sizeof(T)); } };\n"
+        "inline void* (*const volatile zero_fill)(void*, int, std::size_t) = std::memset;\n"
+        "inline constinit std::atomic<WipedHook> wiped_hook{nullptr};\n")
+    if secret_type_findings(secret_good):
+        errs.append(f"self-check: flagged the good wiping type: {secret_type_findings(secret_good)}")
+    for what, bad in (
+            ("a destructor that wipes size_", secret_good.replace("0, cap_);", "0, size_);")),
+            ("a destructor with no null check", secret_good.replace("if (p_) {", "{")),
+            ("a second zero_fill call site", secret_good.replace("public:\n", "public:\n  void f() { detail::zero_fill(p_.get(), 0, 1); }\n")),
+            ("a store to wiped_hook", secret_good + "void arm() { wiped_hook.store(nullptr); }\n"),
+            ("an assignment to wiped_hook", secret_good + "void arm() { wiped_hook = nullptr; }\n"),
+            ("a second load of wiped_hook", secret_good + "void peek() { wiped_hook.load(); }\n"),
+            ("a copy constructor", secret_good.replace("SecretBuffer(const SecretBuffer&) = delete;", "SecretBuffer(const SecretBuffer&);")),
+            ("a copy assignment", secret_good.replace("operator=(const SecretBuffer&) = delete;", "operator=(const SecretBuffer&);")),
+            ("the correct destructor only inside #if 0", "#if 0\n" + secret_good + "#endif\n"),
+            ("a decoy #if 0 beside a broken live destructor",
+             "#if 0\n" + secret_good + "#endif\n" + secret_good.replace("0, cap_);", "0, size_);"))):
+        if not secret_type_findings(bad):
+            errs.append(f"self-check: did not flag the wiping type with {what}")
+    for what, name, bad in (("a zero_fill call", "agents/x.cpp", "void f() { zero_fill(p, 0, n); }\n"),
+                            ("a store to the hook", "agents/x.cpp", "void f() { wiped_hook.store(&fn); }\n"),
+                            ("an assignment to the hook", "agents/x.cpp", "void f() { wiped_hook = &fn; }\n"),
+                            ("a load of the hook", "agents/x.cpp", "auto h = wiped_hook.load();\n"),
+                            ("a store to the hook in the seam file's neighbour", "agents/core/src/file_content_read.hpp",
+                             "void f(WipedHook h) noexcept { wiped_hook.store(h); }\n"),
+                            ("two stores in the seam file", SECRET_HOOK_SEAM, "void f() { wiped_hook.store(a); wiped_hook.store(b); }\n")):
+        if not secret_site_findings(name, bad):
+            errs.append(f"self-check: did not flag {what} outside the wiping type")
+    if secret_site_findings(SECRET_HOOK_SEAM, "void f(WipedHook h) noexcept { wiped_hook.store(h); }\n"):
+        errs.append("self-check: flagged the one store of the test seam")
+    if secret_site_findings("agents/x.cpp", "// zero_fill wiped_hook.store(f)\n#if 0\nzero_fill(p);\n#endif\n"):
+        errs.append("self-check: flagged a comment or a dead branch that names the wipe")
     # the reader's types (a positive control, then a plain string, then a decoy)
     fs_read_good = (
         "struct Chunk {\n  ReadStatus status{};\n  yuzu::shared::SecretBytes bytes;\n};\n"

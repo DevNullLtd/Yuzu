@@ -1,7 +1,8 @@
 /**
  * secret_wipe_probe.hpp -- test observation of SecretBuffer's wipe (agents/shared/secret_bytes.hpp).
  *
- * A WipeProbe stores a recorder in the wipe hook of the test image. The recorder runs inside a SecretBuffer
+ * A WipeProbe stores a recorder in the wipe hook of the test image and of agent core's image (a block destroyed
+ * in agent core text reads that image's copy). The recorder runs inside a SecretBuffer
  * destructor after the block is zeroed and before it is freed, so it can read the block: it logs the block
  * address, the capacity and whether every byte was zero. The log lives for the whole process behind a mutex,
  * is cleared when a probe is armed, and is queried by block address, so an address reused by an earlier case
@@ -10,6 +11,8 @@
 #pragma once
 
 #include <secret_bytes.hpp>
+
+#include <yuzu/agent/file_content_read.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -60,8 +63,12 @@ public:
             log.records.clear();
         }
         yuzu::shared::detail::wiped_hook.store(&detail::record_wipe);
+        yuzu::agent::detail::set_secret_wipe_hook_for_test(&detail::record_wipe);
     }
-    ~WipeProbe() { yuzu::shared::detail::wiped_hook.store(nullptr); }
+    ~WipeProbe() {
+        yuzu::shared::detail::wiped_hook.store(nullptr);
+        yuzu::agent::detail::set_secret_wipe_hook_for_test(nullptr);
+    }
     WipeProbe(const WipeProbe&) = delete;
     WipeProbe& operator=(const WipeProbe&) = delete;
 

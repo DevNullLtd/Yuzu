@@ -136,6 +136,11 @@ YUZU_EXPORT void set_file_content_for_test(FileContentFn fn, bool enable) noexce
 /// read refuse.
 YUZU_EXPORT void set_dataless_guard_failure_for_test(bool fail) noexcept;
 
+/// TEST SEAM: sets the wipe hook of agent core's image (agents/shared/secret_bytes.hpp). A SecretBytes destroyed in
+/// agent core text, such as the late chunk of an abandoned read, runs this image's copy of the hook, which a test
+/// image cannot reach by name. Null restores production. It is the only store to the hook under agents/.
+YUZU_EXPORT void set_secret_wipe_hook_for_test(yuzu::shared::detail::WipedHook hook) noexcept;
+
 } // namespace detail
 
 } // namespace yuzu::agent

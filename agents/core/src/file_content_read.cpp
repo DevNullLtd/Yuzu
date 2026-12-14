@@ -87,6 +87,10 @@ void set_dataless_guard_failure_for_test(bool fail) noexcept {
     g_dataless_guard_failure.store(fail);
 }
 
+void set_secret_wipe_hook_for_test(yuzu::shared::detail::WipedHook hook) noexcept {
+    yuzu::shared::detail::wiped_hook.store(hook);
+}
+
 } // namespace detail
 
 // The driver is instantiated here so every byte the detached thread runs is agent-core text.
