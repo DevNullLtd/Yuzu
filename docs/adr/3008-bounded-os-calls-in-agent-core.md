@@ -107,6 +107,10 @@ covers the wait for the slot and the call together.
   page bound is `Completed` with `truncated` or `no_progress` set, and it is partial: reporting
   actions write the rows and mark them `CONSTRAINED` + `PARTIAL`, and Echo skips the tick and keeps
   its baseline.
+- A multi-chunk content read (`yuzu::shared::fs_read::read_bounded`) that ends at its byte budget, its
+  deadline or its stop hook before end of file answers `partial`, keeping its bytes and its resume offset;
+  only a read that reached end of file answers `ok`. A consumer that needs the whole file takes `ok`, never
+  the absence of a failure.
 - `local_admins` and `group_members` write no member rows when a NetAPI call failed.
 - `shares.list` pages inside the plugin (`read_share_page` answers one page and carries neither
   flag). Its paging rule predates this decision and is unchanged: the row cap keeps the rows; a
@@ -230,9 +234,10 @@ chunk deadline early. What one call reads is confined: a regular file only, with
 followed, none on a refused mount or on a network, FUSE or pseudo filesystem, none the OS marks as a cloud
 placeholder or offline file at the open (a file that becomes one between that check and the read is read: the
 residual is stated in the `file_content_read.hpp` banner), and on macOS only with dataless materialisation switched off, else the call is
-refused. The refused-mount list is a test of spelling, so the reader reintroduces the D7 residual: a hang on a
-mount nothing refused abandons the worker and holds `g_content_slot` until the OS returns, and every call in
-between answers `Abandoned`.
+refused. The refused-mount list is a test of spelling (on macOS folded by the NFC-plus-case-fold name rule, each
+entry judged in both its Data-volume spellings), so the reader keeps the D7 residual for a mount nobody listed and
+for a spelling that fold does not equate: a hang on a mount nothing refused abandons the worker and holds
+`g_content_slot` until the OS returns, and every call in between answers `Abandoned`.
 
 `yuzu::agent::read_efi_variable` (`agents/core/include/yuzu/agent/efi_variable_read.hpp`, `kEfiVariableDeadline` 5000 ms,
 `g_efi_slot`) bounds one read of one UEFI firmware variable of a closed set of six (`PK`, `KEK`, `db`, `dbx`,

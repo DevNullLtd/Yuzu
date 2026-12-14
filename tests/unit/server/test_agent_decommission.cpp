@@ -323,13 +323,13 @@ TEST_CASE("InventoryStore::delete_agent guards an empty id and reports commit st
     // Empty id: guarded — never a `WHERE agent_id = ''` — reports false (no
     // commit), and the real row is untouched.
     CHECK_FALSE(inv.delete_agent(""));
-    auto got = inv.get_agent_inventory("agent-x");
+    auto got = inv.get_agent_inventory("agent-x", std::nullopt);
     REQUIRE(got.has_value()); // store open + query OK, not a degrade
     CHECK_FALSE(got->empty());
 
     // A real delete commits → true, and the row is gone.
     CHECK(inv.delete_agent("agent-x"));
-    got = inv.get_agent_inventory("agent-x");
+    got = inv.get_agent_inventory("agent-x", std::nullopt);
     REQUIRE(got.has_value());
     CHECK(got->empty());
 
@@ -688,7 +688,7 @@ TEST_CASE("AgentDecommission erases an agent from every real store; a bystander 
     CHECK(census_by->size() == 1);
 
     // agent-del is gone from EVERY store.
-    auto inv_del = inventory.get_agent_inventory("agent-del");
+    auto inv_del = inventory.get_agent_inventory("agent-del", std::nullopt);
     REQUIRE(inv_del.has_value()); // store open + query OK → empty value, not a degrade
     CHECK(inv_del->empty());
 
@@ -728,7 +728,7 @@ TEST_CASE("AgentDecommission erases an agent from every real store; a bystander 
     CHECK(removal_rows(pool, "agent-bystander") == 0);
 
     // The bystander is untouched in EVERY store (agent-scoped deletes).
-    auto inv_by = inventory.get_agent_inventory("agent-bystander");
+    auto inv_by = inventory.get_agent_inventory("agent-bystander", std::nullopt);
     REQUIRE(inv_by.has_value());
     CHECK_FALSE(inv_by->empty());
 

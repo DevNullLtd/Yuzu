@@ -353,6 +353,7 @@ agent_test_exe = executable(
     'unit/test_vuln_rules.cpp',
     'unit/test_vuln_single_flight.cpp', # vuln_scan single-flight/cache helper cannot wedge (portable)
     'unit/test_vuln_macos_software.cpp', # macOS enumeration status/abs-path contract (macos_software.hpp), portable
+    'unit/test_vuln_windows_software.cpp', # Windows per-user walk + coverage decisions (windows_software.hpp), portable
     'unit/test_vuln_config_checks.cpp', # #4961: pure config-check decisions over injected reads (vuln_scan config_checks.hpp), portable
     'unit/test_metrics.cpp',
     'unit/test_metrics_perf.cpp',
@@ -820,7 +821,10 @@ agent_test_exe = executable(
     'unit/test_shares_local_dispatcher.cpp',        # shares: real plugin via LocalDispatcher + execute seam, unguarded on every OS
     'unit/test_virtualization_parsers.cpp',         # virtualization: pure classifier/vendor tables/CPUID fact builder/row formatters over labelled fixtures; portable
     'unit/test_virtualization_local_dispatcher.cpp',  # virtualization: real plugin via LocalDispatcher + execute seam, unguarded on every OS
+    'unit/test_imprint_local_dispatcher.cpp',   # imprint: real plugin via LocalDispatcher, configure + containment seam, unguarded on every OS
     'unit/test_san_inventory_local_dispatcher.cpp',   # san_inventory: real plugin via LocalDispatcher + execute seam, unguarded on every OS
+    'unit/test_imprint_budget.cpp',                   # imprint: the pure byte-budget decisions (ceilings, admission target, floor, coalescing choice); portable
+    'unit/test_imprint_db.cpp',                       # imprint: the store (open path, quarantine, schema v1, budget, eviction, coalescing, trim) over real temp files
     'unit/test_virtualization_runtime_parsers.cpp',  # virtualization runtime_posture: pure verb table/endpoint decision/JSON readers/field allow-lists/row formatters over labelled fixtures; portable
     'unit/test_virtualization_runtime_legs.cpp',    # virtualization runtime_posture: OS-free runtime_posture_linux seam over injected fakes (recording transport, fake clock); portable
     'unit/test_virtualization_wsl_parsers.cpp',     # virtualization wsl: Ops-faked Lxss walk + fake hive-access seam (live and offline outcomes) + budget + decide_wsl + row formatters, portable
@@ -873,6 +877,7 @@ agent_test_exe = executable(
     'unit/test_fs_walk_ordered.cpp',             # walker seam (agents/shared/fs_walk.hpp): sorted depth-first resumable walk_ordered over MemTree and a fake clock, unguarded on every OS
     'unit/test_file_search_walk_win_macros.cpp', # file search core: the walker and the driver compile with min and max defined as function-like macros (the #8272 acceptance; the macros are Windows-only)
     'unit/test_network_fstype_mounts.cpp',       # shared mount-table entries + local filesystem allow-list (agents/shared/network_fstype.hpp), portable
+    'unit/test_mount_table_read.cpp',            # shared mount-table read: the keep-and-bound rule and the stream readers (agents/shared/mount_table_read.hpp), body POSIX-only
     'unit/test_file_search_cursor.cpp',          # file search core: walk position order + fs1 cursor codec (agents/shared/file_search_{position,cursor}.hpp), portable
     'unit/test_file_search_names.cpp',           # file search core: reversible name encoding, file identity, match row (agents/shared/file_search_names.hpp), portable
     'unit/test_file_search_query.cpp',           # file search core: leaf-name pattern + query hash (agents/shared/file_search_query.hpp), portable
@@ -883,6 +888,7 @@ agent_test_exe = executable(
     'unit/test_file_search_resume_contract.cpp', # file search core: walk_ordered + cursor transitions + governor + coverage composed over MemTree (the resume contract), portable
     'unit/test_file_search_volumes.cpp',         # file search plugin: volume plan (agents/shared/file_search_volume_plan.hpp, re-exported by the plugin header), units and refused rows, fsv1 cursor and its transition rule, portable
     'unit/test_file_search_driver.cpp',          # file search plugin: request parsing, in-memory state and the one-slice driver over fakes (MemTree, fake clock, fake runner), portable
+    'unit/test_file_search_start.cpp',           # file search plugin: the approval start token, its single-use ledger and the first-step wrapper over a fake slice (agents/plugins/file_search/src/file_search_start.hpp), portable
     'unit/test_file_search_ntfs_source.cpp',     # file search plugin: one slice over a volume's NTFS file records -- selection of names, resume position, timeouts and budgets, over fake pages, fake names and a fake clock (file_search_ntfs_source.hpp), portable
     'unit/test_file_search_package.cpp',         # file search plugin: the package_files request, path rules and one-call slice over fakes (agents/plugins/file_search/src/file_search_package.hpp)
     'unit/test_file_search_rows.cpp',            # file search plugin: row arity, budgets, extents model and the user-directory tag (agents/plugins/file_search/src), portable
@@ -924,6 +930,8 @@ agent_test_exe = executable(
     '../agents/plugins/file_search/src/file_search_win.cpp',            # file search plugin: the Windows shell (self-gated to Windows, empty elsewhere)
     '../agents/plugins/file_search/src/file_search_extents_linux.cpp',  # file search plugin: FIEMAP shell (self-gated to __linux__, empty elsewhere)
     '../agents/plugins/file_search/src/file_search_extents_macos.cpp',  # file search plugin: F_LOG2PHYS_EXT shell (self-gated to __APPLE__, empty elsewhere)
+    '../agents/plugins/imprint/src/imprint_db.cpp',                      # imprint plugin: the store (self-contained; the plugin's own TUs are not linked here)
+    '../agents/plugins/imprint/src/imprint_maintenance.cpp',             # imprint plugin: the worker thread and the tick (joined in its destructor)
   ),
   include_directories: [
     include_directories('../agents/plugins/vuln_scan/src'),  # cve_rules.hpp, config_checks.hpp
@@ -949,6 +957,7 @@ agent_test_exe = executable(
     include_directories('../agents/plugins/shares/src'),  # shares_parsers.hpp / _legs.hpp / _posix_fs.hpp
     include_directories('../agents/plugins/virtualization/src'),  # virtualization_parsers.hpp / _legs.hpp
     include_directories('../agents/plugins/san_inventory/src'),  # san_inventory_legs.hpp
+    include_directories('../agents/plugins/imprint/src'),  # imprint_budget.hpp / imprint_db.hpp / imprint_maintenance.hpp
     include_directories('../agents/plugins/registry/src'),  # registry_parsers.hpp / registry_core.hpp (pure layer)
     include_directories('../agents/plugins/remote_access_audit/src'),  # remote_access_audit_*_parsers.hpp / _legs.hpp / _posix_fs.hpp
     include_directories('../agents/plugins/process_introspect/src'),  # process_introspect_parsers.hpp / _legs.hpp
@@ -1165,6 +1174,7 @@ agent_test_exe = executable(
                 shares_plugin_lib,  # shares
                 virtualization_plugin_lib,  # virtualization
                 san_inventory_plugin_lib,  # san_inventory
+                imprint_plugin_lib,  # test_imprint_local_dispatcher.cpp loads the real plugin by path
                 registry_plugin_lib,  # test_registry_write_local_dispatcher.cpp loads the real plugin by path
                 remote_access_audit_plugin_lib,  # remote_access_audit
                 process_introspect_plugin_lib,  # process_introspect
@@ -1307,6 +1317,7 @@ if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
                           include_directories('../agents/plugins/shares/src'),
                           include_directories('../agents/plugins/virtualization/src'),
                           include_directories('../agents/plugins/san_inventory/src'),
+                          include_directories('../agents/plugins/imprint/src'),  # imprint_maintenance.hpp: execute_contained (header-only use)
                           include_directories('../agents/plugins/remote_access_audit/src'),
                           include_directories('../agents/plugins/process_introspect/src'),
                           include_directories('../agents/plugins/file_search/src'),
@@ -1314,7 +1325,7 @@ if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
                           include_directories('../agents/core/include'),  # yuzu/agent/runner_status.hpp, subprocess_runner.hpp (mgmt_posture_legs.hpp; header-only use)
                           include_directories('../agents/shared')],
     cpp_args: test_partial_init_args,
-    dependencies: [yuzu_sdk_dep, nlohmann_dep, catch2_dep],
+    dependencies: [yuzu_sdk_dep, nlohmann_dep, sqlite3_dep, catch2_dep],  # sqlite3_dep: imprint_db.hpp, reached through imprint_maintenance.hpp
   )
   test(
     'plugin ABI containment under allocation failure',
@@ -1993,6 +2004,8 @@ if build_server
       'unit/server/test_step_up_wiring.cpp', # step-up chokepoint wired as the post-read stage (registry + HttplibRouteSink wrapper), over a real httplib::Server (no PG)
       'unit/server/test_post_read_stage.cpp', # PostReadStageRegistry + HttplibRouteSink handler wrapper: order, short-circuit, install guards, unwrapped servers (no PG)
       'unit/server/test_outbound_http_client.cpp', # #8209: harden_outbound_client policy over a loopback httplib::Server (no PG)
+      'unit/server/test_outbound_close_guard.cpp', # #9380: outbound close guard (SO_LINGER release decided at return) over loopback TCP; reads YUZU_SERVER_SRC_DIR (no PG)
+      'unit/server/test_outbound_send_outcome.cpp', # #9380: outbound send outcome taxonomy + classify, exhaustive fact walk (pure, no socket, no PG)
       'unit/server/test_http_response_policy.cpp', # HEAD refusal + measured-quality brotli composed into HttplibRouteSink (pure, no socket, no PG)
       'unit/server/test_model_param_to_params.cpp', # model_detail::to_params: key-sorted copy of httplib params for the pure parsers (no PG)
       'unit/server/test_step_up_null_store.cpp', # the two unwired-auth-store 503 sites (server.cpp step_up_fn, auth_routes elevation_step_up); [stepup][null_store] pure + [pg] route cases
@@ -2329,6 +2342,7 @@ if build_server
       'unit/server/test_software_page_ui.cpp',
       'unit/server/test_auto_fragments_ui.cpp',
       'unit/server/test_inventory_store.cpp',
+      'unit/server/test_inventory_model.cpp', # pure shared generic-inventory read model
       'unit/server/test_data_inventory_routes.cpp', # #2542 PR-11: the 3-route generic plugin-data Inventory API, extracted onto the HttpRouteSink seam
       'unit/server/test_sle_routes.cpp',
       'unit/server/test_inventory_ci_join.cpp',
@@ -2445,12 +2459,12 @@ if build_server
       'unit/server/test_rest_mgmt_group_audit_first.cpp', # #7074: REST group create, add member and remove member store their `attempted` audit row first
       'unit/server/test_rest_mgmt_group_audit_real_auth.cpp', # #7074: the same routes through the production AuthRoutes + AuditStore wiring (no stub in the identity path)
       'unit/server/test_mgmt_group_agent_known.cpp', # #6967/#7074: add member flags an unknown agent id (pure classification, no PG)
-      'unit/server/test_mgmt_group_owner_gate.cpp', # owner-arm predicate: surface, token class, engine, grant rows (pure, no PG)
       'unit/server/test_rest_guardian_baselines_real_gate_authz.cpp', # GET /api/v1/guaranteed-state/baselines[/{id}] over the real gates: global-only Read, service-scoped refusal, fail-closed detail audit
       'unit/server/test_rest_rbac_role_reads.cpp', # PR-0b: GET /rbac/roles + /rbac/roles/{role}/permissions fail closed (503) and 404 an unknown role
       'unit/server/test_rest_management_group_detail_degrade.cpp', # #1762 governance round-1: GET /management-groups/{id} fails closed on a degraded member read
       'unit/server/test_engine_aware_visibility.cpp', # #6204: the engine rule in the username-keyed visibility/dispatch resolvers, against real stores
       'unit/server/test_authz_model.cpp', # PR1.4: registry-independent authz model + #1788 per-device visibility (all four arms)
+      'unit/server/test_group_role_authority_filter.cpp', # #7858: a group role row the store refuses to create confers no device visibility or dispatch reach (visibility/dispatch resolvers, real stores)
       'unit/server/test_authz_gates.cpp', # service-scope-confinement PR2: require_fleet_read / confine_agent_target
       'unit/server/test_fleet_read_ceiling_routes_authz.cpp', # #3526: ITServiceOwner ceiling through real fleet-read routes (Execution x3, Enrollment, a four-securable table, and the Policy and Workflow sites)
       'unit/server/test_upload_grants_service_scope.cpp', # #3526: GET /api/v1/upload-grants refuses a service-scoped token (real AuthRoutes)
@@ -2517,6 +2531,8 @@ if build_server
       'unit/server/test_openapi_spec_completeness.cpp',   # #3991 F1: ADR-0031 INV-31-4 / #842 unit-test half
       'unit/server/test_rest_software_packages.cpp',
       'unit/server/test_rest_inventory_software.cpp',
+      'unit/server/test_rest_inventory_real_gate_authz.cpp', # the four generic inventory reads over the real fleet-read gate: confinement, full pages, deny-first service-token refusal, degrade
+      'unit/server/test_rest_inventory_reads.cpp',      # REST v1 generic inventory reads on the shared model: parse, projection, cursor/next_cursor, poison, degrade
       'unit/server/test_rest_software_catalogue.cpp',   # GET /api/v1/inventory/software/catalogue[/versions]
       'unit/server/test_rest_software_components.cpp',  # GET /api/v1/inventory/software/components (SAM-17)
       'unit/server/test_rest_software_curation.cpp',    # software normalisation curation REST routes
@@ -4409,6 +4425,16 @@ test('tokens page rotate behaviour',
   timeout: 60,
 )
 
+# Result sets page, inventory query outcome: runs the real server/core/static/yuzu-operate-extras.js
+# under node against a fake DOM and asserts the warning naming devices left out of the read; skips
+# (77) without node.
+test('result sets inventory warning behaviour',
+  _python3_test,
+  args: [files('test_result_sets_inventory_warning.py')],
+  suite: ['server', 'docs'],
+  timeout: 60,
+)
+
 # Echo timeline page script: runs server/core/static/yuzu-echo-timeline.js under node (pure helpers as
 # tables; the DOM shell against a fake DOM, a recording fetch and a fake clock, never a sleep).
 # Skips (77) without node.
@@ -4756,6 +4782,16 @@ test('disk_actions definition columns',
 test('san_inventory definition columns',
   _python3_test,
   args: [files('test_san_inventory_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# imprint's definition contract (content/definitions/imprint.yaml): the four parameters and their
+# patterns, the three result columns, the approval mode against the catalogue gate, and the
+# documented defaults against imprint_budget.hpp.
+test('imprint definition',
+  _python3_test,
+  args: [files('test_imprint_definition.py')],
   suite: 'docs',
   timeout: 30,
 )
@@ -5335,6 +5371,16 @@ test('plugin bounded OS call lexical gate (ADR-3008)',
   timeout: 30,
 )
 
+# ADR-3019 / ADR-3008: Imprint's own text has no directory walker, no process spawn, no detached
+# thread, exactly one std::thread (the worker's, which joins), and no file open but its store.
+# Lexical; carries its own mutation self-test.
+test('imprint source tripwire',
+  _python3_test,
+  args: [files('test_imprint_source_tripwire.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # The full-listing process detail reader looks at every process: one limited open, a token query,
 # a libproc flavour allow-list, the no-follow /proc route and no plugin include are pinned in source
 # text. Lexical; carries its own mutation self-test.
@@ -5389,6 +5435,16 @@ test('agent-core NTFS volume read lexical gate selftest (ADR-3008)',
 test('HKEY_USERS listing callers refuse a failed listing lexical gate (#7035)',
   _python3_test,
   args: [files('test_hku_listing_pin_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# Row-12 mount-table consumers: source-text gate that remote_access_audit, virtualization and
+# filesystem each read the mount table through the shared reader composition and hold no reader of
+# their own (the unit tests rebuild the composition, so only this gate fails when a binding changes).
+test('mount-table consumers read through the shared reader lexical gate (ADR-3013)',
+  _python3_test,
+  args: [files('test_mount_guard_sibling_pin_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )
@@ -6569,6 +6625,24 @@ test('file_search read tier tripwire selftest',
   timeout: 60,
 )
 
+# #7858: every reader of management_group_roles is classified as the allow-only visibility join
+# (appends the one refused-role filter), the resolver input or a LISTING/WRITE (both must not); the
+# resolver consults the refused-role predicate on its allow arm, and there is one list. The
+# self-test mutates the sources in memory and requires each mutation to be named. Both also run in
+# .github/workflows/docs-lint.yml on every PR.
+test('group role authority filter lexical',
+  _python3_test,
+  args: [files('test_group_role_authority_filter_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+test('group role authority filter lexical selftest',
+  _python3_test,
+  args: [files('test_group_role_authority_filter_lexical.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 120,
+)
+
 # A user-session action reaches the bridge through ONE route: execute() is called from one place
 # (route_execute), the helper mode is named in two files, the duplicate-delivery branch replays a
 # stream's handle rows before its terminal answer, the bridge stops before both plugin shutdown
@@ -6704,6 +6778,18 @@ test('software lifecycle wiring lexical',
   args: [files('test_software_lifecycle_wiring_lexical.py')],
   suite: 'docs',
   timeout: 30,
+)
+# Generic inventory fleet-read wiring: the legacy /api/inventory/* routes keep the loud fleet-read
+# gate and the service-scope deny, and every production inventory-store read passes its scope
+# through inventory_read::effective_agent_set except the one allow-listed unrestricted site (the
+# Software page sources panel, behind a global Inventory:Read probe). Every unit test injects its
+# own gate and scope, so a rewired closure or a `std::nullopt` scope leaves them green. Carries its
+# own in-memory mutation self-test. No build required.
+test('inventory scope wiring lexical',
+  _python3_test,
+  args: [files('test_inventory_scope_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 120,
 )
 # SAM-17: the software lookup routes' hostname roster must be handed to RestApiV1 before
 # register_routes(); an unset function leaves every hostname null with no other signal.

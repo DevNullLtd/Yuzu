@@ -416,6 +416,7 @@ TEST_CASE("file content read: a regular file is read at offsets; a junction and 
     CHECK(status_of(t.root / "absent.txt") == fr::ReadStatus::not_found);
 }
 
+// The real-host run: `yuzu_agent_tests "[.fs_read_placeholder]"` on a Windows host with a cloud sync root (below).
 TEST_CASE("file content read: an unhydrated cloud file is a placeholder and is not recalled",
           "[.fs_read_placeholder]") {
     // The real-host run (not run by CI): YUZU_TEST_CLOUD_PLACEHOLDER names an unhydrated file of a cloud sync

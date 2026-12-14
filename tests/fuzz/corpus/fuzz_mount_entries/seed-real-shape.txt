@@ -1,0 +1,7 @@
+22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw,errors=remount-ro
+30 22 8:1 / /boot/efi rw,relatime shared:7 master:2 - vfat /dev/sda1 rw,fmask=0077
+31 22 0:25 / /proc rw,nosuid,nodev,noexec,relatime shared:13 - proc proc rw
+40 22 0:40 / /mnt/my\040share rw,relatime shared:20 - nfs4 srv:/export/my\040share rw,vers=4.2
+41 22 0:41 / /var/lib/docker/overlay2/x/merged rw,relatime - overlay overlay rw,lowerdir=/a
+42 22 8:2 /sub /bind rw,relatime shared:1 - ext4 /dev/sda2 rw
+43 22 0:44 /@home /home rw,relatime shared:30 - btrfs /dev/nvme0n1p3 rw,subvol=/@home

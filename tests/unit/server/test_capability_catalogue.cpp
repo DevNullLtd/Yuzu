@@ -32,6 +32,7 @@
 #include "capability_decls/plugin_action_catalogue_windows_optional_features.hpp"
 #include "capability_decls/plugin_action_catalogue_peripherals.hpp"
 #include "capability_decls/plugin_action_catalogue_san_inventory.hpp"
+#include "capability_decls/plugin_action_catalogue_imprint.hpp"
 #include "capability_decls/plugin_action_catalogue_printing.hpp"
 #include "capability_decls/plugin_action_catalogue_browser_policy.hpp"
 #include "capability_decls/plugin_action_catalogue_update_source_trust.hpp"
@@ -168,6 +169,7 @@ struct LabeledSpan {
         {"windows_optional_features", capdecls::plugin_action_catalogue_windows_optional_features(), false},
         {"peripherals", capdecls::plugin_action_catalogue_peripherals(), false},
         {"san_inventory", capdecls::plugin_action_catalogue_san_inventory(), false},
+        {"imprint", capdecls::plugin_action_catalogue_imprint(), false},
         {"printing", capdecls::plugin_action_catalogue_printing(), false},
         {"browser_policy", capdecls::plugin_action_catalogue_browser_policy(), false},
         {"update_source_trust", capdecls::plugin_action_catalogue_update_source_trust(), false},
@@ -214,6 +216,7 @@ struct LabeledSpan {
         capdecls::plugin_action_catalogue_windows_optional_features(),
         capdecls::plugin_action_catalogue_peripherals(),
         capdecls::plugin_action_catalogue_san_inventory(),
+        capdecls::plugin_action_catalogue_imprint(),
         capdecls::plugin_action_catalogue_printing(),
         capdecls::plugin_action_catalogue_browser_policy(),
         capdecls::plugin_action_catalogue_update_source_trust(),
@@ -590,6 +593,39 @@ TEST_CASE("capability catalogue: shares.list pins its exact classification",
     CHECK(row.risk_tier == authz::RiskTier::Low);
     CHECK(row.system_reserved == false);
     CHECK(row.execute_gate == ExecuteGate::None);
+}
+
+/// Exact-row pins for the two signed-in-user Windows reads. `printing.printer_connections` is
+/// `Inventory`:Read and `network_config.mapped_drives` is `Infrastructure`:Read, both ReadOnly,
+/// Low risk, no execute gate and the Ordinary stored-row tier. The generic invariants accept any valid
+/// seeded securable, so without this pin a swap to another one would go unnoticed.
+TEST_CASE("capability catalogue: printing.printer_connections and network_config.mapped_drives pin "
+          "their exact classification",
+          "[server][dispatch][capability]") {
+    struct Expected {
+        std::string_view plugin;
+        std::string_view action;
+        std::string_view securable;
+    };
+    constexpr Expected kExpected[] = {
+        {"printing", "printer_connections", "Inventory"},
+        {"network_config", "mapped_drives", "Infrastructure"},
+    };
+    const auto registry = build_registry(all_labeled_sources());
+    for (const auto& e : kExpected) {
+        const auto row = registry.classify(e.plugin, e.action);
+        REQUIRE(row.has_value());
+        CHECK(row->plugin == e.plugin);
+        CHECK(row->action == e.action);
+        CHECK(row->dispatch_class == DispatchClass::ReadOnly);
+        CHECK(row->mutability == Mutability::None);
+        CHECK(row->securable == e.securable);
+        CHECK(row->operation == authz::Operation::Read);
+        CHECK(row->risk_tier == authz::RiskTier::Low);
+        CHECK_FALSE(row->system_reserved);
+        CHECK(row->execute_gate == ExecuteGate::None);
+        CHECK(row->stored_rows == StoredRowTier::Ordinary);
+    }
 }
 
 /// Exact-row pin for `virtualization.host`. A read-only device-facts read (VM or not, which
@@ -1506,4 +1542,24 @@ TEST_CASE("capability catalogue: san_inventory.fc_hba and san_inventory.iscsi pi
         CHECK_FALSE(it->system_reserved);
         CHECK(it->execute_gate == ExecuteGate::None);
     }
+}
+
+/// Exact-row pin for `imprint.configure`: it writes the plugin's own store, so it is
+/// Mutating/Reversible on `Infrastructure:Write` at Medium risk, behind the same
+/// `AdminOrApproval` gate as `echo.configure`. The generic invariants accept any seeded securable
+/// and any gate, so only this pin catches the gate being dropped.
+TEST_CASE("capability catalogue: imprint.configure pins its exact classification and gate",
+          "[server][dispatch][capability]") {
+    const auto rows = capdecls::plugin_action_catalogue_imprint();
+    REQUIRE(rows.size() == 1);
+    const auto& r = rows[0];
+    CHECK(r.plugin == "imprint");
+    CHECK(r.action == "configure");
+    CHECK(r.dispatch_class == DispatchClass::Mutating);
+    CHECK(r.mutability == Mutability::Reversible);
+    CHECK(r.securable == "Infrastructure");
+    CHECK(r.operation == authz::Operation::Write);
+    CHECK(r.risk_tier == authz::RiskTier::Medium);
+    CHECK_FALSE(r.system_reserved);
+    CHECK(r.execute_gate == ExecuteGate::AdminOrApproval);
 }

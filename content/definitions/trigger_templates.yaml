@@ -175,7 +175,9 @@ spec:
       registry_hive:
         type: string
         displayName: Registry Hive
-        description: The root hive to watch.
+        description: >
+          The root hive to watch. `HKCU` is the agent service account's own
+          hive (LocalSystem's `HKU\.DEFAULT`), not a signed-in user's.
         validation:
           enum: ["HKLM", "HKCU", "HKCR", "HKU"]
       registry_key:
