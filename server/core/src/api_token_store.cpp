@@ -2354,7 +2354,11 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
     std::string candidate_raw, candidate_hash, candidate_token_id, candidate_error;
     std::string error_msg;
     std::string raw_out;
-    std::string grace_group_out, grace_raw_out;
+    // The grace-cache key the mint arm wrote BEFORE its commit (see the mint
+    // arm), and whether that commit is known to have succeeded. Hoisted to
+    // function scope for the `evict_uncommitted_grace` guard below.
+    std::string pending_grace_group;
+    bool mint_committed = false;
     // Re-serve arm's local secret + owner, hoisted to FUNCTION scope (rather
     // than declared inside the lambda below) so the scope-exit scrub guard
     // immediately below can reach `cached_raw` regardless of how the
@@ -2369,11 +2373,8 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
     //   `candidate_raw`  — always speculatively generated before the txn
     //                      opens (Hermes F2); dead/unreturned on the
     //                      re-serve arm or any rejection, and redundant
-    //                      (raw_out/grace_raw_out already hold their OWN
-    //                      copies) even on the mint-success path.
-    //   `grace_raw_out`  — a redundant duplicate of raw_out once
-    //                      store_rotation_raw (below, success-only) has
-    //                      copied it into the grace cache.
+    //                      (raw_out and the grace cache already hold their
+    //                      OWN copies) even on the mint-success path.
     //   `cached_raw`     — the re-serve arm's local copy of the SAME secret
     //                      already assigned into raw_out — redundant from
     //                      that point on.
@@ -2399,9 +2400,20 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
     // future work.
     ScopeExit scrub_secrets{[&] {
         yuzu::secure_zero(candidate_raw);
-        yuzu::secure_zero(grace_raw_out);
         yuzu::secure_zero(cached_raw);
         yuzu::secure_zero(raw_out);
+    }};
+
+    // #10225: the mint arm caches the successor's raw secret UNDER the
+    // principal lock, before COMMIT, so the entry exists before any other
+    // holder of that lock can see the committed row. This guard removes it
+    // (scrubbed, `evict_rotation_raw`) on every exit where the commit is not
+    // known to have succeeded: a COMMIT failure, the aborted-transaction
+    // refusal ahead of it, or an exception. No entry is ever left for a
+    // successor row that did not commit.
+    ScopeExit evict_uncommitted_grace{[&] {
+        if (!pending_grace_group.empty() && !mint_committed)
+            evict_rotation_raw(pending_grace_group);
     }};
 
     // Successor TTL: inherit the predecessor's absolute expires_at VERBATIM
@@ -2583,11 +2595,24 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
             }
 
             raw_out = candidate_raw;
-            grace_group_out = candidate_token_id;
-            grace_raw_out = candidate_raw;
+            // #10225: cache the raw secret + initiating operator for the
+            // grace window HERE, under the principal lock and before COMMIT.
+            // Every other path that reads or resolves this rotation group (a
+            // racing same-operator rotate's re-serve arm, confirm, the sweep,
+            // the revoke partner-clear, revoke_for_principal) takes the same
+            // lock and so runs after this commit, by which time the entry
+            // exists. Caching after the commit, as this arm used to, left a
+            // window in which a same-operator rotate that queued on the lock
+            // saw the committed pair, found no entry and was refused with
+            // "rotation grace window elapsed" (a 409) for a rotation minted
+            // milliseconds earlier. If the commit then fails, the
+            // `evict_uncommitted_grace` guard above removes the entry, so it
+            // never outlives an uncommitted row.
+            pending_grace_group = candidate_token_id;
+            store_rotation_raw(candidate_token_id, candidate_raw, requesting_user);
             // Test-only seam (round 4 regression): let a test force the
-            // COMMIT that follows this `return true` to fail, and assert
-            // store_rotation_raw below never ran for this attempt.
+            // COMMIT that follows this `return true` to fail, and assert no
+            // grace-cache entry survives that attempt.
             if (test_hook_before_mint_commit_)
                 test_hook_before_mint_commit_(conn);
             return true;
@@ -2679,36 +2704,12 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
         return std::unexpected(error_msg.empty() ? "rotation failed" : error_msg);
     }
 
-    // Cache the raw secret + initiating operator for the grace window AFTER
-    // the mint committed — mirrors rotate_engine_credential's ordering
-    // exactly (this file, engine arm) and for the SAME reason: `with_txn_for`
-    // (`pool_.with_txn_for` -> `PgPool::run_in_txn`, pg/pg_pool.cpp) can still
-    // return false AFTER this callback returned true — a COMMIT failure
-    // (`PgTxn::commit()`, pg/pg_raii.hpp, false when COMMIT != PGRES_COMMAND_OK)
-    // or the aborted-transaction refusal ahead of it. Caching BEFORE checking
-    // `ok` would insert a grace-cache entry keyed to a `candidate_token_id`
-    // with NO committed row — permanently unevictable, since
-    // `evict_rotation_raw` fires only on confirm-success or the sweep
-    // resolving a pair, both of which require a committed row to exist at
-    // all; `scrub_elapsed_grace_secrets` zeroes the entry's `raw` past the
-    // grace window but deliberately never erases the entry itself. The
-    // one-time-reveal contract's "once" means once per grace-bounded
-    // rotation ATTEMPT that actually committed (§7), so a bounded retry BY
-    // THE SAME OPERATOR can re-serve this exact value.
-    //
-    // #2961 fix-round finding 2: same re-check as rotate_engine_credential's
-    // mirror-image call site — the mint's advisory lock is already released
-    // here, so a confirm/sweep/revoke-partner-clear for this rotation group
-    // can resolve the pair, via the durable rotation_initiator column this
-    // same commit just wrote, before this cache write runs. See
-    // successor_rotation_still_pending's doc comment.
-    if (!grace_group_out.empty()) {
-        if (test_hook_before_store_rotation_raw_)
-            test_hook_before_store_rotation_raw_();
-        if (successor_rotation_still_pending(grace_group_out))
-            store_rotation_raw(grace_group_out, grace_raw_out, requesting_user);
-    }
-
+    // Committed (or the re-serve arm's read-only transaction ended): the
+    // grace-cache entry the mint arm wrote before COMMIT stays. The
+    // one-time-reveal contract's "once" means once per grace-bounded rotation
+    // ATTEMPT that actually committed (§7), so a bounded retry BY THE SAME
+    // OPERATOR re-serves this exact value.
+    mint_committed = true;
     return raw_out;
 }
 

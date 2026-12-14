@@ -1175,12 +1175,14 @@ public:
     /// RAM-only grace cache. Without this, "sign out everywhere" left an
     /// already-cached raw secret from a recent rotate re-servable via a
     /// grace-window replay for up to `kRotationGraceSecs` AFTER every
-    /// credential for the principal was just revoked. This does NOT close
-    /// every conceivable interleaving with `store_rotation_raw`'s own
-    /// post-commit, outside-the-lock cache write (see that function's own
-    /// doc comment and `successor_rotation_still_pending` — a genuinely
-    /// concurrent in-flight mint racing this call is bounded by that
-    /// existing guard, not by this one) — reworking that RAM re-serve
+    /// credential for the principal was just revoked. For the engine arm this
+    /// does NOT close every conceivable interleaving with that arm's
+    /// post-commit, outside-the-lock `store_rotation_raw` call (the human arm
+    /// has none since #10225: it caches under the lock, before its commit;
+    /// see that function's own doc comment and
+    /// `successor_rotation_still_pending` — a genuinely concurrent in-flight
+    /// engine mint racing this call is bounded by that existing guard, not by
+    /// this one) — reworking that RAM re-serve
     /// design further is explicitly out of scope here (#2961 residual B).
     ///   * value — the number of tokens marked revoked (0 = the principal had
     ///             none; the DB write still succeeded).
@@ -1279,16 +1281,19 @@ public:
     /// Exists so a test can force the COMMIT itself (or the
     /// aborted/idle-transaction refusal ahead of it — `PgPool::run_in_txn`,
     /// `pg/pg_pool.cpp`) to fail AFTER this callback has returned `true`, and
-    /// assert `store_rotation_raw` never ran for that attempt — the ordering
-    /// bug class this hook exists to catch (a cache write racing ahead of
-    /// the commit outcome leaves a permanently unevictable grace-cache entry,
-    /// invisible to LeakSanitizer since it stays reachable from
-    /// `rotation_grace_cache_`).
+    /// assert no grace-cache entry survives that attempt — the bug class this
+    /// hook exists to catch (an entry for an uncommitted successor is
+    /// permanently unevictable, invisible to LeakSanitizer since it stays
+    /// reachable from `rotation_grace_cache_`). Since #10225 this arm writes
+    /// the entry under the principal lock BEFORE the commit and its
+    /// `evict_uncommitted_grace` guard removes it when the commit is not known
+    /// to have succeeded; the hook fires after that write.
     std::function<void(PGconn*)> test_hook_before_mint_commit_;
 
-    /// #2961 fix-round finding 2: fired once per SUCCESSFUL mint attempt
-    /// (`rotate_engine_credential`'s 1-active arm, `rotate_token`'s mint
-    /// arm), AFTER `with_txn_for` has returned true — the mint's INSERT +
+    /// #2961 fix-round finding 2: fired once per SUCCESSFUL mint attempt of
+    /// `rotate_engine_credential`'s 1-active arm (only: since #10225
+    /// `rotate_token`'s mint arm caches under the lock, before its commit, and
+    /// has no such window), AFTER `with_txn_for` has returned true — the mint's INSERT +
     /// pair-stamp UPDATE are already committed and the mint's advisory lock
     /// is already RELEASED — but BEFORE `store_rotation_raw` caches the raw
     /// secret + initiating operator into `rotation_grace_cache_` for the
@@ -1601,11 +1606,13 @@ private:
 
     /// #2961 fix-round finding 2: a fresh, OUTSIDE-the-lock re-read of a
     /// just-minted successor row, called immediately before
-    /// `store_rotation_raw` below — both `rotate_engine_credential`'s
-    /// 1-active mint arm and `rotate_token`'s mint arm cache the raw secret
-    /// AFTER `with_txn_for` commits and RELEASES the principal's advisory
-    /// lock (deliberately, so the cache write never outruns the commit
-    /// outcome — see `store_rotation_raw`'s call-site comments). That
+    /// `store_rotation_raw` below. Its only caller since #10225 is
+    /// `rotate_engine_credential`'s 1-active mint arm (`rotate_token`'s mint
+    /// arm now caches under the lock, before its commit, and evicts on a
+    /// failed commit, which closes this window for it). That arm caches the
+    /// raw secret AFTER `with_txn_for` commits and RELEASES the principal's
+    /// advisory lock (deliberately, so the cache write never outruns the
+    /// commit outcome — see `store_rotation_raw`'s call-site comments). That
     /// leaves a window, between the commit and the cache write, where a
     /// confirm/sweep/revoke-partner-clear for the SAME rotation group can
     /// slip in on the now-free lock and resolve/clear the pair BEFORE the
