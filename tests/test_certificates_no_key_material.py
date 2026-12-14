@@ -92,6 +92,8 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      agents/ (a decoy inside `#if 0` does not count: the rule reads the live text);
   9b. the bounded reader holds what it reads in that type (fs_read.hpp): `Chunk::bytes` and the buffer of
      `stamped_chunk` spell SecretBytes, so a chunk cannot be a plain string;
+  9c. every `base64_decode` call in a scanned file spells the SecretBytes instantiation, so a decoded body is held in
+     the wiping type from its first byte; a file that decodes no secret is named, with its reason, in BASE64_ALLOWED;
 
   8. no object is ever fetched (a certificate, a revocation list, a signed relative and a firmware variable all
      carry URLs: an issuer, a distribution point, an OCSP responder, a timestamp authority): no file the gate reads
@@ -1070,6 +1072,31 @@ def fs_read_type_findings(src: str) -> list[str]:
     return out
 
 
+# Every base64 decode on the certificate path lands in the wiping type: a call to base64_decode names its SecretBytes
+# instantiation. A site that decodes something that is no secret is named here with its reason.
+BASE64_DECODE = re.compile(r"\bbase64_decode\b")
+BASE64_SECRET_DECODE = re.compile(r"\bbase64_decode\s*<\s*(?:yuzu::shared::)?SecretBytes\s*>\s*\(")
+BASE64_ALLOWED = {
+    "sealed_token.hpp": "the sealed cursor is a signed state value handed to the caller in clear, not a secret",
+    "cert_jwk.hpp": "a JWK member and an x5c entry are public, but the decode is still plain until the JWK step",
+    "cert_ssh_blob.hpp": "an SSH public key blob is public, but the decode is still plain until the SSH step",
+    "certificates_profiles.hpp": "the profile decode is passed by pointer until the profile step",
+}
+
+
+def base64_decode_findings(name: str, src: str) -> list[str]:
+    """Every call to base64_decode in a scanned file spells the SecretBytes instantiation, so what a certificate file
+    decodes is held in the wiping type from its first byte; BASE64_ALLOWED names a file that decodes no secret, with
+    the reason. A mention in a comment or a string is not a call."""
+    if name in BASE64_ALLOWED:
+        return []
+    code = lexh.lex(src, keep_strings=False)
+    plain = [m for m in BASE64_DECODE.finditer(code)
+             if not BASE64_SECRET_DECODE.match(code, m.start())]
+    return [f"{name}: base64_decode is called without the SecretBytes instantiation (`base64_decode<SecretBytes>(`): "
+            "what a certificate file decodes is held in the wiping type" for _ in plain[:1]]
+
+
 def scanned_files() -> list[pathlib.Path]:
     plugin = sorted(p for p in PLUGIN_DIR.rglob("*") if p.is_file())
     return plugin + [WIN_READ_CPP, WIN_READ_HPP, KEYCHAIN_CPP, KEYCHAIN_HPP] + [ROOT / "agents/shared" / n for n in SHARED_NAMES]
@@ -1115,6 +1142,7 @@ def scan() -> list[str]:
         out.extend(wiring_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(sniff_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(fetch_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(base64_decode_findings(path.name, path.read_text(encoding="utf-8")))
         if path.name == KEYSTORE_FILE:
             out.extend(password_constant_findings(path.read_text(encoding="utf-8")))
             out.extend(wipe_guard_findings(path.read_text(encoding="utf-8")))
@@ -1417,6 +1445,20 @@ def self_check() -> list[str]:
                       ("a constructor that drops the length", wipe_good.replace("length(n)", "length(0)"))):
         if not wipe_guard_findings(bad):
             errs.append(f"self-check: did not flag the wipe mutation: {what}")
+    # every base64 decode names the SecretBytes instantiation
+    b64_good = ("void f(std::string_view t) {\n  auto a = yuzu::shared::base64_decode<yuzu::shared::SecretBytes>(t);\n"
+                "  auto b = base64_decode<SecretBytes>(t);\n  // base64_decode(t) in a comment\n  auto s = \"base64_decode(t)\";\n}\n")
+    if base64_decode_findings("certificates_x.hpp", b64_good):
+        errs.append(f"self-check: flagged the good base64 decodes: {base64_decode_findings('certificates_x.hpp', b64_good)}")
+    for what, bad in (("a plain call", "void f() { auto a = base64_decode(t); }\n"),
+                      ("a qualified plain call", "void f() { auto a = yuzu::shared::base64_decode(t); }\n"),
+                      ("a string instantiation", "void f() { auto a = base64_decode<std::string>(t); }\n"),
+                      ("a function pointer", "void f() { use(&yuzu::shared::base64_decode); }\n"),
+                      ("a plain call beside a good one", b64_good + "void g() { auto c = base64_decode(t); }\n")):
+        if not base64_decode_findings("certificates_x.hpp", bad):
+            errs.append(f"self-check: did not flag the base64 decode mutation: {what}")
+    if base64_decode_findings(next(iter(BASE64_ALLOWED)), "void f() { auto a = base64_decode(t); }\n"):
+        errs.append("self-check: flagged a named allow-list entry")
     # the one secret read: a positive control, then a second call, a call elsewhere and the wrapper
     action_good = ("int run_slice_action(Ctx* c, Ctx& ctx, Params p, bool scan) {\n"
                    "  const char* s = yuzu_ctx_get_secret(c, ref);\n"

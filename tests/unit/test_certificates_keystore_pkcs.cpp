@@ -46,6 +46,8 @@
 #include "certificates_operator_password_fixtures.hpp"
 #include "secret_wipe_probe.hpp"
 
+#include <base64.hpp>
+
 #include <openssl/evp.h>
 #include <openssl/pkcs12.h>
 #include <openssl/pkcs7.h>
@@ -937,4 +939,25 @@ TEST_CASE("pkcs12 operator password: a legacy-cipher safe whose MAC the delivere
     REQUIRE(r.file.gaps.size() == 1);
     CHECK(r.file.gaps[0].reason == "legacy_cipher_unavailable");
     CHECK(r.derivations == 1); // the MAC verified by the first candidate, and the legacy safe was never derived
+}
+
+TEST_CASE("pkcs7 pem: the base64 text and the decoded body of a block are each wiped, a refused one included",
+          "[certificates_keystore][pkcs7][wipe]") {
+    const auto block = [](const std::string& body) { return "-----BEGIN PKCS7-----\n" + body + "\n-----END PKCS7-----\n"; };
+    {
+        // base64 of bytes that are no SignedData: the text and the decoded body are held, then refused
+        const yuzu::test::WipeProbe probe;
+        const auto parsed = ks::parse_pkcs7_pem(block(yuzu::shared::base64_encode(std::string(64, 'Q'))));
+        CHECK(has_gap(parsed, "partial", "unreadable_file"));
+        CHECK(yuzu::test::WipeProbe::count() == 2);
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+    }
+    {
+        // a body that is not base64: the text, and the block the refused decode had reserved
+        const yuzu::test::WipeProbe probe;
+        const auto parsed = ks::parse_pkcs7_pem(block("@@@@"));
+        CHECK(has_gap(parsed, "partial", "unreadable_file"));
+        CHECK(yuzu::test::WipeProbe::count() == 2);
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+    }
 }

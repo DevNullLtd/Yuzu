@@ -256,12 +256,13 @@ struct Pkcs7Deleter {
             cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
             break;
         }
-        std::string stripped;
+        yuzu::shared::SecretBytes stripped; // the body's base64 text
+        stripped.reserve(end - body);
         for (std::size_t i = body; i < end; ++i)
             if (const char c = text[i]; c != ' ' && c != '\t' && c != '\r' && c != '\n')
-                stripped += c;
-        const auto der = ::yuzu::shared::base64_decode(stripped);
-        auto parsed = der && !der->empty() ? parse_pkcs7_der(*der, at) : std::nullopt;
+                stripped.push_back(c);
+        const auto der = ::yuzu::shared::base64_decode<yuzu::shared::SecretBytes>(stripped.view());
+        auto parsed = der && !der->empty() ? parse_pkcs7_der(der->view(), at) : std::nullopt;
         if (!parsed) {
             cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
             continue;

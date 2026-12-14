@@ -42,6 +42,7 @@
 #include <cert_x509.hpp>
 
 #include "cert_ssh_openpgp_fixtures.hpp"
+#include "secret_wipe_probe.hpp"
 
 #include <algorithm>
 #include <map>
@@ -1019,4 +1020,23 @@ TEST_CASE("cert_openpgp: crc24 is the RFC 4880 checksum", "[cert_openpgp]") {
     CHECK(cert::crc24(sp(Bytes{})) == 0xB704CE);
     const std::string nine = "123456789";
     CHECK(cert::crc24({reinterpret_cast<const unsigned char*>(nine.data()), nine.size()}) == 0x21CF02);
+}
+
+TEST_CASE("cert_openpgp: armor: each decoded body line and the CRC line are wiped as they go, the output when it dies",
+          "[cert_openpgp][wipe]") {
+    const yuzu::test::WipeProbe probe;
+    const void* block = nullptr;
+    std::size_t cap = 0;
+    {
+        yuzu::shared::SecretBytes out;
+        std::vector<cert::ArmorBlock> blocks;
+        REQUIRE(cert::dearmor_public_blocks(fx::kAlice.armored, out, blocks));
+        // every line's decode block and the CRC's are gone while `out` is alive: at least two, all zero
+        CHECK(yuzu::test::WipeProbe::count() >= 2);
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+        block = out.data();
+        cap = out.capacity();
+        CHECK(yuzu::test::WipeProbe::records_of(block).empty()); // the output itself is still live
+    }
+    CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
 }

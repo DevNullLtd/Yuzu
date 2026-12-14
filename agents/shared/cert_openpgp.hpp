@@ -153,26 +153,26 @@ struct ArmorBlock {
             if (refused)
                 continue;
             if (!line.empty() && line.front() == '=') { // the CRC-24 line
-                const auto sum = line.size() == 5 && !crc ? yuzu::shared::base64_decode(line.substr(1)) : std::nullopt;
+                const auto sum = line.size() == 5 && !crc ? yuzu::shared::base64_decode<SecretBytes>(line.substr(1)) : std::nullopt;
                 if (!sum || sum->size() != 3) {
                     refused = true;
                     continue;
                 }
-                crc = (static_cast<std::uint32_t>(static_cast<unsigned char>((*sum)[0])) << 16) |
-                      (static_cast<std::uint32_t>(static_cast<unsigned char>((*sum)[1])) << 8) |
-                      static_cast<std::uint32_t>(static_cast<unsigned char>((*sum)[2]));
+                const auto* octets = reinterpret_cast<const unsigned char*>(sum->data());
+                crc = (static_cast<std::uint32_t>(octets[0]) << 16) | (static_cast<std::uint32_t>(octets[1]) << 8) |
+                      static_cast<std::uint32_t>(octets[2]);
                 continue;
             }
             if (crc || padded || line.empty() || line.size() % 4 != 0) {
                 refused = true;
                 continue;
             }
-            const auto decoded = yuzu::shared::base64_decode(line);
+            const auto decoded = yuzu::shared::base64_decode<SecretBytes>(line);
             if (!decoded) {
                 refused = true;
                 continue;
             }
-            out.append(std::string_view(*decoded));
+            out.append(decoded->view());
             padded = line.back() == '=';
         }
         block.length = out.size() - block.begin;
