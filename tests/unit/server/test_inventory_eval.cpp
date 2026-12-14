@@ -335,6 +335,89 @@ TEST_CASE("InventoryEval: version_gte match", "[inventory_eval][version]") {
     CHECK(results[0].matched_value == "1.2.3");
 }
 
+namespace {
+bool version_cond_matches(const std::string& stored, const std::string& op,
+                          const std::string& operand) {
+    Records records = {
+        {"agent-1|software", nlohmann::json{{"version", stored}}.dump()},
+    };
+    InventoryEvalRequest req;
+    req.conditions = {{"software", "version", op, operand}};
+    return !evaluate_inventory(req, records).empty();
+}
+} // namespace
+
+TEST_CASE("InventoryEval: version ordering of well-formed values", "[inventory_eval][version]") {
+    CHECK(version_cond_matches("1.10.0", "version_gte", "1.9.9"));
+    CHECK_FALSE(version_cond_matches("1.9.9", "version_gte", "1.10.0"));
+    CHECK(version_cond_matches("1.9.9", "version_lte", "1.10.0"));
+    CHECK(version_cond_matches("2", "version_gte", "2.0.0"));
+    CHECK(version_cond_matches("2.0.0", "version_lte", "2"));
+    CHECK(version_cond_matches("1.02", "version_gte", "1.2"));
+    CHECK(version_cond_matches("1.2", "version_lte", "1.02"));
+    CHECK_FALSE(version_cond_matches("1.2.1", "version_lte", "1.2"));
+}
+
+TEST_CASE("InventoryEval: version oversized segment compares exactly", "[inventory_eval][version]") {
+    const std::string big = "99999999999999999999"; // 20 digits, beyond int64
+    CHECK(version_cond_matches(big + ".0", "version_gte", "1.0"));
+    CHECK_FALSE(version_cond_matches(big + ".0", "version_lte", "1.0"));
+    CHECK(version_cond_matches("1.0", "version_lte", big + ".0"));
+    CHECK(version_cond_matches("100000000000000000000", "version_gte", big));
+    CHECK_FALSE(version_cond_matches("100000000000000000000", "version_lte", big));
+}
+
+TEST_CASE("InventoryEval: version segment width boundaries", "[inventory_eval][version]") {
+    // 18 and 19 digits, and the int64 edge: every segment is an exact digit string.
+    CHECK(version_cond_matches("999999999999999999", "version_gte", "999999999999999998"));
+    CHECK_FALSE(version_cond_matches("999999999999999998", "version_gte", "999999999999999999"));
+    CHECK(version_cond_matches("1000000000000000000", "version_gte", "999999999999999999"));
+    CHECK_FALSE(version_cond_matches("1000000000000000000", "version_lte", "999999999999999999"));
+    CHECK(version_cond_matches("9223372036854775808", "version_gte", "9223372036854775807"));
+    CHECK_FALSE(version_cond_matches("9223372036854775808", "version_lte", "9223372036854775807"));
+    CHECK(version_cond_matches("9223372036854775807", "version_lte", "9223372036854775808"));
+    CHECK(version_cond_matches("9999999999999999999", "version_gte", "9223372036854775808"));
+    CHECK_FALSE(version_cond_matches("9999999999999999999", "version_lte", "9223372036854775808"));
+}
+
+TEST_CASE("InventoryEval: version zero padding and equal oversized segments",
+          "[inventory_eval][version]") {
+    const std::string padded = "0000000000000000000000001";
+    CHECK(version_cond_matches(padded, "version_gte", "1"));
+    CHECK(version_cond_matches(padded, "version_lte", "1"));
+    CHECK(version_cond_matches("1", "version_gte", padded));
+    CHECK(version_cond_matches("1", "version_lte", padded));
+    CHECK(version_cond_matches("0", "version_gte", "000"));
+    CHECK(version_cond_matches("0", "version_lte", "000"));
+    const std::string big = "99999999999999999999999999";
+    CHECK(version_cond_matches(big, "version_gte", big));
+    CHECK(version_cond_matches(big, "version_lte", big));
+}
+
+TEST_CASE("InventoryEval: version padding with a non-zero tail", "[inventory_eval][version]") {
+    CHECK(version_cond_matches("1.2", "version_lte", "1.2.1"));
+    CHECK_FALSE(version_cond_matches("1.2", "version_gte", "1.2.1"));
+    CHECK(version_cond_matches("1.2.0.1", "version_gte", "1.2"));
+    CHECK_FALSE(version_cond_matches("1.2.0.1", "version_lte", "1.2"));
+}
+
+TEST_CASE("InventoryEval: version not comparable fails closed for both operators",
+          "[inventory_eval][version]") {
+    // Positive controls: the helper does return true for comparable values on both operators, so
+    // the CHECK_FALSE rows below cannot pass on an unrelated failure of the helper.
+    CHECK(version_cond_matches("1.0.0", "version_gte", "0.0.1"));
+    CHECK(version_cond_matches("1.0.0", "version_lte", "999.0.0"));
+    for (const char* bad : {"1a", "1.2rc1", "-1.0", "+1.0", "1..2", "1.2.", "", "v1.2", "1.2-3",
+                              "1.0.0+build5", "1.0.0-beta"}) {
+        CAPTURE(bad);
+        CHECK_FALSE(version_cond_matches(bad, "version_gte", "0.0.1"));
+        CHECK_FALSE(version_cond_matches(bad, "version_lte", "999.0.0"));
+        // A non-comparable operand fails closed too.
+        CHECK_FALSE(version_cond_matches("1.0.0", "version_gte", bad));
+        CHECK_FALSE(version_cond_matches("1.0.0", "version_lte", bad));
+    }
+}
+
 TEST_CASE("InventoryEval: version_gte no match", "[inventory_eval][version]") {
     Records records = {
         {"agent-1|software", R"({"version": "1.2.3"})"},
@@ -416,19 +499,17 @@ TEST_CASE("InventoryEval: version padding with zeros", "[inventory_eval][version
 }
 
 TEST_CASE("InventoryEval: version with non-numeric segments", "[inventory_eval][version]") {
-    // "1.0.0-beta" -- the "-beta" part is non-numeric, parsed as 0
+    // "1.0.0-beta": the last segment "0-beta" is not all digits, so the value is not comparable
+    // and matches under neither operator.
     Records records = {
         {"agent-1|software", R"({"version": "1.0.0-beta"})"},
     };
 
-    // "1.0.0-beta" segments: [1, 0, 0] (the "0-beta" part parses as 0)
-    // compared against "1.0.0" segments: [1, 0, 0] -- should be equal
     InventoryEvalRequest req;
     req.conditions = {{"software", "version", "version_gte", "1.0.0"}};
-
-    auto results = evaluate_inventory(req, records);
-    // Non-numeric suffix gets parsed as 0 by from_chars, so 1.0.0 >= 1.0.0 is true
-    REQUIRE(results.size() == 1);
+    CHECK(evaluate_inventory(req, records).empty());
+    req.conditions = {{"software", "version", "version_lte", "1.0.0"}};
+    CHECK(evaluate_inventory(req, records).empty());
 }
 
 TEST_CASE("InventoryEval: version single segment", "[inventory_eval][version]") {

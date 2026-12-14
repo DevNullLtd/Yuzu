@@ -870,7 +870,7 @@ Not implemented. List all active survey/question responses waiting for user inpu
 
 ### 15.4 Inventory Evaluation (Item Lookup) :white_check_mark: `T2`
 
-`inventory_eval.hpp/cpp` evaluation engine. JSON dot-path field extraction, 10 comparison operators including version_gte/version_lte (semver-aware). REST: `POST /api/v1/inventory/evaluate` with conditions array and AND/OR combine.
+`inventory_eval.hpp/cpp` evaluation engine. JSON dot-path field extraction, 10 comparison operators including version_gte/version_lte (dotted all-digit versions; a segment that is not all digits is not comparable and matches neither operator). REST: `POST /api/v1/inventory/evaluate` with conditions array and AND/OR combine.
 
 ### 15.5 Inventory Replication (Local Replica) :x: `T3`
 
