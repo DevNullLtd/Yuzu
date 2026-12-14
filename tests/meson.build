@@ -2007,6 +2007,10 @@ if build_server
       'unit/server/test_outbound_http_client.cpp', # #8209: harden_outbound_client policy over a loopback httplib::Server (no PG)
       'unit/server/test_outbound_close_guard.cpp', # #9380: outbound close guard (SO_LINGER release decided at return) over loopback TCP; reads YUZU_SERVER_SRC_DIR (no PG)
       'unit/server/test_outbound_send_outcome.cpp', # #9380: outbound send outcome taxonomy + classify, exhaustive fact walk (pure, no socket, no PG)
+      'unit/server/fake_vendor/fake_vendor.cpp', # #9380: loopback fake vendor fixture (raw sockets + OpenSSL server) for the outbound transport tests
+      'unit/server/fake_vendor/test_fake_vendor.cpp', # #9380: [fake_vendor] fixture self-tests (no PG)
+      'unit/server/test_outbound_transport.cpp', # #9380: outbound transport over the fake vendor, [outbound_transport] (no PG)
+      'unit/server/test_outbound_transport_partb.cpp', # #9380: outbound transport Part B (N-run timing and fault runs), hidden tag [outbound_transport_partb][.] (no PG)
       'unit/server/test_http_response_policy.cpp', # HEAD refusal + measured-quality brotli composed into HttplibRouteSink (pure, no socket, no PG)
       'unit/server/test_model_param_to_params.cpp', # model_detail::to_params: key-sorted copy of httplib params for the pure parsers (no PG)
       'unit/server/test_step_up_null_store.cpp', # the two unwired-auth-store 503 sites (server.cpp step_up_fn, auth_routes elevation_step_up); [stepup][null_store] pure + [pg] route cases
@@ -5364,6 +5368,18 @@ test('server httplib clients use harden_outbound_client lexical gate (#8209)',
 test('server outbound destination guard wiring lexical gate (#8277)',
   _python3_test,
   args: [files('test_server_outbound_destination_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 120,
+)
+
+# #9380: the outbound transport (outbound_transport.{hpp,cpp}) keeps httplib out of its header,
+# lets only outbound_transport.cpp and the outcome unit test include outbound_send_classify.hpp,
+# lets no other file under server/core/src include the transport header (unit tests include it
+# too), has one hardened client site with set_path_encode(false), cuts only through the close
+# guard and never follows a redirect. Lexical; carries its own mutation self-test.
+test('outbound transport lexical gate (#9380)',
+  _python3_test,
+  args: [files('test_outbound_transport_lexical.py')],
   suite: 'docs',
   timeout: 120,
 )
