@@ -87,21 +87,10 @@ Volumes list_volumes_raw() {
     return out;
 }
 
-/// Phase 2 for one volume: mount points, filesystem and backing drives. Every call's failure is
-/// recorded as data, never swallowed. Runs on the bounded worker and owns the handle it opens.
-VolumeFacts read_volume_raw(const std::string& name) {
-    const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
-    VolumeFacts f;
-    f.name = name;
-    const std::wstring vol = yuzu::win::to_wide(name);
-    if (vol.empty()) {
-        f.unread = true; // a name that does not convert is not a volume this read can ask about
-        return f;
-    }
-
-    // Mount points. A successful sizing call on a volume with no mount point reports needed == 1
-    // (the list terminator); GetLastError is not set on success, so the sizing error is keyed off
-    // the return value.
+/// The mount points of one volume (drive letters and folders), or the error that stopped the read, into `f`.
+/// A successful sizing call on a volume with no mount point reports needed == 1 (the list terminator);
+/// GetLastError is not set on success, so the sizing error is keyed off the return value.
+void read_mount_points(const std::wstring& vol, VolumeFacts& f) {
     DWORD needed = 0;
     ::SetLastError(ERROR_SUCCESS);
     const BOOL sized = ::GetVolumePathNamesForVolumeNameW(vol.c_str(), nullptr, 0, &needed);
@@ -120,6 +109,21 @@ VolumeFacts read_volume_raw(const std::string& name) {
     } else if (!sized && size_err != ERROR_MORE_DATA) {
         f.mounts_error = size_err; // a FAILED sizing call, not an empty mount list
     }
+}
+
+/// Phase 2 for one volume: mount points, filesystem and backing drives. Every call's failure is
+/// recorded as data, never swallowed. Runs on the bounded worker and owns the handle it opens.
+VolumeFacts read_volume_raw(const std::string& name) {
+    const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
+    VolumeFacts f;
+    f.name = name;
+    const std::wstring vol = yuzu::win::to_wide(name);
+    if (vol.empty()) {
+        f.unread = true; // a name that does not convert is not a volume this read can ask about
+        return f;
+    }
+
+    read_mount_points(vol, f);
 
     // Filesystem type.
     {
