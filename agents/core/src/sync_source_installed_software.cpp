@@ -721,6 +721,9 @@ namespace {
 // The component facet's one dispatch and its kind table (the `kinds` words, and the status-row
 // action and switch suffix of each).
 constexpr std::string_view kComponentPlugin = "component_inventory";
+// The plugin-wide collection switch and the prefix of the per-kind switches (`<prefix><action>`).
+constexpr std::string_view kComponentSwitch = "component_inventory";
+constexpr std::string_view kComponentSwitchPrefix = "component_inventory_";
 constexpr std::string_view kComponentSweep = "sweep";
 // The hard stop of the sync thread for a sweep whose own budget is 45 s (ADR-0028).
 constexpr std::chrono::seconds kComponentLimit{60};
@@ -1254,8 +1257,8 @@ struct CollectorState {
         ComponentKindSet requested{};
         for (std::size_t i = 0; i < kComponentKindCount; ++i)
             requested[i] = CollectorEnabledSet::is_on(
-                sw, "component_inventory_" + std::string(kComponentKinds[i].action));
-        if (!CollectorEnabledSet::is_on(sw, kComponentPlugin) ||
+                sw, std::string(kComponentSwitchPrefix) + std::string(kComponentKinds[i].action));
+        if (!CollectorEnabledSet::is_on(sw, kComponentSwitch) ||
             std::ranges::none_of(requested, std::identity{})) {
             // Nothing is dispatched or cached: a switch back on collects afresh.
             k.cache.reset();
@@ -1403,7 +1406,7 @@ SyncSource make_installed_software_source(SyncPluginMap plugins, SyncScheduler::
     };
     for (const auto& row : kInventoryActions)
         st->facets.push_back(make_facet(std::string(row.plugin) + '.' + std::string(row.action)));
-    st->component.f = make_facet(std::string(kComponentPlugin));
+    st->component.f = make_facet(std::string(kComponentFacet));
     st->component.token_key = SyncScheduler::kv_key(
         "installed_software", (st->component.f.source + ".token").c_str());
 

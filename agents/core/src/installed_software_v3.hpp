@@ -160,6 +160,11 @@ inline constexpr int kV3MaxCanonicalPasses = 8;
 v3_report_hash(std::vector<std::pair<std::string, std::string>> held);
 
 // ── Components (the `component_inventory` facet) ─────────────────────────────────────────
+
+/// The facet name of the component section: the section's facet label on the wire and the source
+/// name of its sync state.
+inline constexpr std::string_view kComponentFacet = "component_inventory";
+
 // The records and hashes are pinned to the server recipe. v3_component_record and the hash
 // functions below normalise by the recipe only (clamp_field, the closed version_source set) and
 // apply NO machine-root allowlist to `path` or `anchor_app` (the server stores both as sent, and
