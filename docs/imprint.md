@@ -101,9 +101,10 @@ identity, size and times its filesystem reports, and its SHA-256 follows later (
 and plans from it: one unit for each local volume the baseline can walk. A volume it can name and cannot
 index gets its own volume row in state `unsupported` and a coverage row naming why: a filesystem whose
 file ids are not stable (the FAT family, or any Windows volume that is not NTFS) and a Windows drive that
-is not fixed (`not_fixed`) or is mounted on a folder (`mounted_folder`). A mount table the
-reader could not read whole, or one that holds more than 16,384 mounts, is not walked at all: the plan
-changes no row, and a volume it does not name is not reported detached.
+is not fixed (`not_fixed`). A Windows volume reached only through a folder (`mounted_folder`) is not a drive
+of its own: it has no volume row, and the volume that holds the folder carries one `excluded` coverage row
+for it. A mount table the reader could not read whole, or one that holds more than 16,384 mounts, is not
+walked at all: the plan changes no row, and a volume it does not name is not reported detached.
 
 **Exclusions.** Four categories are always excluded, have no setting and are each reported under their own
 reason: network mounts, cloud placeholders (a file or folder whose content is not on the device),
@@ -185,6 +186,8 @@ filesystem mounted at the same place) has its entries removed by row and is walk
   can outlast the agent's grace. On Windows a hash in flight runs on to its own deadline (at most 30
   minutes), and a file whose hash timed out stays pending.
 - A file whose hash timed out is pending and is retried by the hourly rule above.
+- A plan holds at most 64 volumes, in byte order of the mount path. On a Linux or macOS device with more,
+  the rest are not walked and the first volume walked carries one `plan_partial` gap row.
 - A Windows placeholder row carries no size and no time: the file is never opened.
 - A filesystem that reports no creation time for a volume's root cannot show that the volume was replaced
   by another at the same mount point.
