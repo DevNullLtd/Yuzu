@@ -32,6 +32,7 @@
 #include "test_forensics_tier_fixture.hpp" // #4990
 #include "test_mgmt_group_pg_helper.hpp"
 #include "test_policy_capability_fixture.hpp"
+#include "compliance_model.hpp"
 #include "policy_evaluator.hpp"
 #include "policy_restricted_verdict.hpp" // #9402
 #include "policy_store.hpp"
@@ -1673,8 +1674,8 @@ TEST_CASE("policy evaluator: a scope-expression policy's target resolution repor
                 .status() == PGRES_COMMAND_OK);
 }
 
-TEST_CASE("policy evaluator: a Forensics-plugin check scores unknown and stores no output "
-          "(#4990)",
+TEST_CASE("policy evaluator: a Forensics-tier check gets a verdict and stores only the fixed token "
+          "(#4990, #9402)",
           "[pg][policy][evaluator][forensics_tier]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -1682,9 +1683,7 @@ TEST_CASE("policy evaluator: a Forensics-plugin check scores unknown and stores 
     constexpr const char* kMarker = "marker-4990-check-output";
     const std::string plugin = yuzu::server::test::kForensicsPlugin;
     h.canned["agentA|" + plugin] = {1, out_json("hostname", kMarker)};
-    h.canned["agentB|" + plugin] = {1, out_json("hostname", kMarker)};
-    // The expression would be COMPLIANT if the row were read: it is not, so the verdict cannot
-    // come from Forensics output.
+    h.canned["agentB|" + plugin] = {1, out_json("hostname", "")};
     auto pid = h.author("result.hostname != ''", /*with_fix=*/false, /*interval=*/0,
                         "test.check_forensic");
 
@@ -1694,13 +1693,15 @@ TEST_CASE("policy evaluator: a Forensics-plugin check scores unknown and stores 
     ev.tick(true);
 
     REQUIRE(h.dispatch_calls == 1);
-    CHECK(h.dispatched_plugins.front() == plugin); // the system-caller dispatch itself still ran
+    CHECK(h.dispatched_plugins.front() == plugin);
+    // The verdict comes from the Forensics-tier answer; the stored result is the fixed token.
+    CHECK(h.status_of(pid, "agentA") == "compliant");
+    CHECK(h.status_of(pid, "agentB") == "non_compliant");
     for (const char* agent : {"agentA", "agentB"}) {
-        CHECK(h.status_of(pid, agent) == "unknown");
         auto st = h.ps.get_agent_status(pid, agent);
         REQUIRE(st.has_value());
         REQUIRE(st->has_value());
-        CHECK((*st)->check_result.empty());
+        CHECK((*st)->check_result == kRestrictedCheckResult);
         CHECK((*st)->check_result.find(kMarker) == std::string::npos);
     }
 }
@@ -1806,6 +1807,23 @@ TEST_CASE("policy evaluator: an unwired Forensics plugin set scores every check 
     h.fake_now += 20;
     ev.tick(true);
     CHECK(h.status_of(pid, "agentA") == "unknown");
+
+    // A check on a Forensics-tier action reads nothing either without the set (#9402).
+    const std::string plugin = yuzu::server::test::kForensicsPlugin;
+    h.canned["agentA|" + plugin] = {1, out_json("hostname", "yuzu-a")};
+    h.canned["agentB|" + plugin] = {1, out_json("hostname", "yuzu-b")};
+    h.dispatch_calls = 0;
+    auto forensic = h.author("result.hostname != ''", /*with_fix=*/false, /*interval=*/0,
+                             "test.check_forensic");
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(forensic)).empty());
+    h.fake_now += 20;
+    ev.tick(true);
+    CHECK(h.dispatch_calls == 1);
+    CHECK(h.status_of(forensic, "agentA") == "unknown");
+    auto st = h.ps.get_agent_status(forensic, "agentA");
+    REQUIRE(st.has_value());
+    REQUIRE(st->has_value());
+    CHECK((*st)->check_result.empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -4198,4 +4216,62 @@ TEST_CASE("policy snapshot (D4): re-approving a fragment heals its blocked polic
     ev.tick(false);
     CHECK(h.status_of(pid, "agentA") == "non_compliant"); // the device's own result replaced `blocked`
     CHECK(h.dispatch_calls == 1);
+}
+
+// ---------------------------------------------------------------------------
+// #9402: a check on an ungated Forensics-tier action is dispatched and scored; the answer reaches
+// the verdict and nothing else. The pairs are real rows of the full production registry.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("policy evaluator: certificates.discover gets a verdict and no sink holds a byte of the answer "
+          "(#9402)",
+          "[pg][policy][evaluator][forensics_tier]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    AuditStore audit{pool};
+    REQUIRE(audit.is_open());
+    constexpr const char* kMarker = "marker-9402-discover-answer";
+    h.canned["agentA|certificates"] = {1, out_json("hostname", kMarker)};
+    h.canned["agentB|certificates"] = {1, out_json("hostname", "")};
+    const auto check = define_real_pair(h, "certificates", "discover");
+    const auto pid = author_real_pairs(h, check);
+
+    yuzu::MetricsRegistry metrics;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    deps.audit_store = &audit;
+    PolicyEvaluator ev(deps);
+
+    yuzu::test::LogCapture cap(spdlog::level::trace);
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
+    h.fake_now += 20;
+    ev.tick(true);
+    cap.stop();
+
+    CHECK(pair_was_dispatched(h, "certificates.discover"));
+    CHECK(h.status_of(pid, "agentA") == "compliant");
+    CHECK(h.status_of(pid, "agentB") == "non_compliant");
+    for (const char* agent : {"agentA", "agentB"}) {
+        auto st = h.ps.get_agent_status(pid, agent);
+        REQUIRE(st.has_value());
+        REQUIRE(st->has_value());
+        CHECK((*st)->check_result == kRestrictedCheckResult); // exactly the token
+        CHECK(policy_agent_status_json(**st).dump().find(kMarker) == std::string::npos);
+    }
+
+    AuditQuery q;
+    q.limit = 100;
+    auto rows = audit.query(q);
+    REQUIRE(rows.has_value());
+    for (const auto& r : *rows) {
+        CHECK(r.detail.find(kMarker) == std::string::npos);
+        CHECK(r.target_id.find(kMarker) == std::string::npos);
+    }
+    CHECK(cap.text().find(kMarker) == std::string::npos);
+    const auto exposition = metrics.serialize();
+    CHECK(exposition.find(kMarker) == std::string::npos);
+    CHECK(metrics.counter("yuzu_server_policy_verdicts_total", {{"status", "compliant"}}).value() == 1);
+    CHECK(metrics.counter("yuzu_server_policy_verdicts_total", {{"status", "non_compliant"}}).value() == 1);
 }

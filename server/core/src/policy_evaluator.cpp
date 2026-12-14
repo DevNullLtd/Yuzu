@@ -1712,19 +1712,23 @@ void PolicyEvaluator::collect_ready() {
         // reads as "no terminal response yet", the same as a genuinely slow
         // agent — verdict_for() below already treats an unmatched target as
         // "unknown", never a fabricated compliant/drifted verdict.
-        // #4990: the verdict and the first bytes of a check's output (`make_check_result`) are
-        // served by the compliance routes and MCP to readers below the Forensics tier. So this
-        // read EXCLUDES the Forensics plugins outright (`deny_all()`), so a Forensics row never
-        // yields a verdict or a stored copy of its output, whichever way it got here. A check of a
-        // plugin on the Forensics securable is not dispatched at all: every such action carries an
-        // execute gate, so `dispatch_instruction` refuses it and the targets show `blocked`. A check
-        // of a `certificates` read action (`list`, `details`, `discover` or `protocols`), flagged by
-        // the stored-row tier but ungated, IS dispatched; its answer is withheld by this exclusion
-        // and every target reads `unknown`. `certificates.scan` and `certificates.walk` carry an execute gate, so a
-        // check of either is refused like a Forensics action and shows `blocked`. The two ungated
-        // `interaction` actions differ: `survey_result` is sent (its row is excluded here, so it
-        // shows `unknown`) and `survey_cancel` is refused as destructive.
-        const auto tier = d_.forensics_plugins
+        // #4990, #9402: the verdict and the first bytes of a check's output (`make_check_result`)
+        // are served by the compliance routes and MCP to readers below the Forensics tier.
+        // The Check phase reads the answer through `policy_verdict_read` and reduces a
+        // Forensics-tier row to its verdict: `policy_status.check_result` holds the fixed
+        // `kRestrictedCheckResult`, never the output, and no log line, audit row or metric label
+        // carries any of it (`policy_restricted_verdict.hpp`). That is the ONE call of the factory
+        // (tests/test_response_store_read_tripwire.py, CHECK 2c). A check of a plugin on the
+        // Forensics securable is not dispatched at all: every such action carries an execute gate,
+        // so `dispatch_instruction` refuses it and the targets show `blocked`; the same holds for
+        // `certificates.scan`, `certificates.walk` and `certificates.delete`. A check of an
+        // ungated Forensics-tier action (the `certificates` read actions `list`, `details`,
+        // `discover` and `protocols`, and `interaction.survey_result`) is dispatched and scored;
+        // `interaction.survey_cancel` is refused as destructive. The FixWait phase reads no
+        // verdict from an answer: its read excludes the Forensics plugins outright.
+        const auto tier = f.phase == Phase::Check
+                              ? ResponseTierFilter::policy_verdict_read(d_.forensics_plugins)
+                          : d_.forensics_plugins
                               ? ResponseTierFilter::exclude(*d_.forensics_plugins, authz::deny_all())
                               : ResponseTierFilter::refuse_unwired();
         auto rows = d_.response_store

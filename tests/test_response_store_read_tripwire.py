@@ -123,7 +123,7 @@ INTERNAL_CONSUMER_SITES = {
 }
 
 # The policy verdict read: file -> number of `policy_verdict_read(` calls (CHECK 2c).
-POLICY_VERDICT_READ_SITES: dict[str, int] = {}
+POLICY_VERDICT_READ_SITES: dict[str, int] = {"server/core/src/policy_evaluator.cpp": 1}
 
 FORBIDDEN_MARKERS = ("operator_surface_pending_wiring", "TODO(#4990)")
 
