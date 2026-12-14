@@ -8438,10 +8438,12 @@ groups:
             As last computed, about {{ $value }} agent(s) reported SparkEngine running without listing
             the service mechanism. That can include a double count or a value carried after reporting
             stops. No endpoint and no cause are named: check the {{ $labels.os }} agent logs (the
-            runbook lists the log lines and the limits). Legacy Guardian detection is unaffected
-            by this (prefer_spark is off). A resolved alert is not proof of repair: a server restart, even
-            with only one server, can reset the 10 minute hold or resolve the alert, and a worker
-            that flaps can keep restarting the hold.
+            runbook lists the log lines and the limits). Legacy Guardian does not enforce through
+            Spark (prefer_spark is off) and its service guard runs its own worker, but it needs the
+            same service manager access: an agent refused that access at start is degraded in both.
+            A resolved alert is not proof of repair: a server restart, even with only one server,
+            can reset the 10 minute hold or resolve the alert, and a worker that flaps can keep
+            restarting the hold.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#a-dead-bus-less-or-stalled-service-worker-linux-and-windows"
       - alert: YuzuSparkServiceMechanismInertLinux
         expr: |

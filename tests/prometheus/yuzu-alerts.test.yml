@@ -10038,10 +10038,8 @@ tests:
   #   static `mechanism` label gone   -> SV1 SV3 SV4 SV6 SV7 SV8 SV10 SV11 SV12 SV13 SV14
   #   either rule removed             -> SV1 SV3 SV4 SV6 SV7 SV8 SV10 SV11 (and SV12 SV13 SV14
   #                                      for the Linux rule)
-  #   mechanism selector removed      -> SV4 SV6 (Windows rule only)
-  # NOT caught, and not expected to be: removing the mechanism selector from the Linux rule alone
-  # (`service` is the only mechanism a Linux agent lists today, so the selector changes nothing
-  # until Linux gains another mechanism); removing `os` from the mechanisms selector of one rule
+  #   mechanism selector removed      -> SV4 SV6 (SV4 alone for the Linux rule)
+  # NOT caught, and not expected to be: removing `os` from the mechanisms selector of one rule
   # alone (vector matching against the other operand drops the extra operating systems again, the
   # SM block's same limit); changing [5m:1m] to [5m:] (no step).
   # Must-fail-before: against the rules file without the two Service rules, every case that
@@ -10138,7 +10136,8 @@ tests:
   # CASE SV4 -- no agent lists service, so the service series does not exist on either OS (on
   # Linux, a fleet of agents with no systemd system bus, typically containers). The `or`
   # fallback makes the deficit the whole reporting count; the value is pinned through the
-  # rendered summary of each alert.
+  # rendered summary of each alert. Each OS also carries a `file` series (the server accepts any
+  # known token from any OS), so a rule that loses its mechanism selector stops firing here.
   - interval: 1m
     name: spark service mechanism inert - service series absent on every agent
     input_series:
@@ -10147,6 +10146,8 @@ tests:
       - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
         values: "3x40"
       - series: 'yuzu_fleet_spark_reporting{os="linux",job="yuzu",instance="s1"}'
+        values: "6x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="linux",mechanism="file",job="yuzu",instance="s1"}'
         values: "6x40"
     promql_expr_test:
       - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
@@ -10170,9 +10171,11 @@ tests:
                 As last computed, about 3 agent(s) reported SparkEngine running without listing the service mechanism.
                 That can include a double count or a value carried after reporting stops. No endpoint and no cause
                 are named: check the windows agent logs (the runbook lists the log lines and the limits). Legacy
-                Guardian detection is unaffected by this (prefer_spark is off). A resolved alert is not proof of
-                repair: a server restart, even with only one server, can reset the 10 minute hold or resolve the
-                alert, and a worker that flaps can keep restarting the hold.
+                Guardian does not enforce through Spark (prefer_spark is off) and its service guard runs its own
+                worker, but it needs the same service manager access: an agent refused that access at start is
+                degraded in both. A resolved alert is not proof of repair: a server restart, even with only one
+                server, can reset the 10 minute hold or resolve the alert, and a worker that flaps can keep
+                restarting the hold.
               runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#a-dead-bus-less-or-stalled-service-worker-linux-and-windows"
       - eval_time: 10m
         alertname: YuzuSparkServiceMechanismInertLinux
