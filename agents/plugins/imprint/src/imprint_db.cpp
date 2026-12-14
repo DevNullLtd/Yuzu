@@ -488,13 +488,25 @@ ImprintDb::open(const std::filesystem::path& path, const OpenSeams& seams) {
     }
 
 #ifndef _WIN32
-    // Owner-only (0600) on the store and its sidecars, as Echo does. Best effort per file
-    // (-wal/-shm/-journal may not exist yet); `nofollow` so a link swapped in since the check
-    // above does not have its target changed.
+    // Owner-only (0600) on the store and its sidecars, as Echo does, and a failure refuses the open:
+    // a store that cannot be made owner-only is not used (Alex 2026-12-14, fail closed). A sidecar
+    // that does not exist yet (-wal, -shm, -journal) has nothing to harden; `nofollow` so a link
+    // swapped in since the check above does not have its target changed. The handle SQLite holds is
+    // released by `db` on every early return.
     for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
+        const fs::path file = path.string() + suffix;
         std::error_code pec;
-        fs::permissions(path.string() + suffix, fs::perms::owner_read | fs::perms::owner_write,
-                        fs::perm_options::replace | fs::perm_options::nofollow, pec);
+        if (seams.set_owner_only) {
+            pec = seams.set_owner_only(file);
+        } else {
+            fs::permissions(file, fs::perms::owner_read | fs::perms::owner_write,
+                            fs::perm_options::replace | fs::perm_options::nofollow, pec);
+        }
+        if (pec && !(*suffix != '\0' && pec == std::errc::no_such_file_or_directory)) {
+            return std::unexpected(std::format(
+                "{} could not be made owner-only ({}); imprint.db was not opened", file.string(),
+                pec.message()));
+        }
     }
 #else
     // On a fresh (0-page) database SQLite deletes the pre-created -wal and recreates it with the

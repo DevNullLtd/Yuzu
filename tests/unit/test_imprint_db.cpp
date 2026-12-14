@@ -301,6 +301,62 @@ TEST_CASE("imprint db: a planted symbolic link at the store is refused and its t
     CHECK(read_bytes(target) == before);
     CHECK(quarantined_copies(path).empty());
 }
+
+TEST_CASE("imprint db: a store that cannot be made owner-only is not opened",
+          "[imprint][db][open][hardening]") {
+    // Class 1 (a hardening result is never discarded): the injected operation fails on the main
+    // file, the open is refused, and the handle SQLite held is released, so a second connection can
+    // take the file exclusively.
+    ScratchDir dir{"yuzu_test_imprint_harden_main_"};
+    const auto path = dir.path / "imprint.db";
+    OpenSeams seams;
+    std::vector<std::string> asked;
+    seams.set_owner_only = [&](const fs::path& p) {
+        asked.push_back(p.filename().string());
+        return std::make_error_code(std::errc::operation_not_permitted);
+    };
+    auto refused = ImprintDb::open(path, seams);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("imprint.db") != std::string::npos);
+    CHECK(refused.error().find("owner-only") != std::string::npos);
+    REQUIRE(asked.size() == 1); // the main file first, and nothing after the failure
+    CHECK(asked[0] == "imprint.db");
+
+    auto other = raw_open(path);
+    raw_exec(other.get(), "BEGIN EXCLUSIVE");
+    raw_exec(other.get(), "ROLLBACK"); // cutover-ok: the SQL statement
+}
+
+TEST_CASE("imprint db: an existing sidecar that cannot be made owner-only fails the open, an absent "
+          "one does not",
+          "[imprint][db][open][hardening]") {
+    ScratchDir dir{"yuzu_test_imprint_harden_side_"};
+    const auto path = dir.path / "imprint.db";
+    auto ok_except = [&](std::string_view sidecar, std::errc cause) {
+        OpenSeams seams;
+        seams.set_owner_only = [&, sidecar, cause](const fs::path& p) -> std::error_code {
+            if (p.filename().string() == std::string{"imprint.db"}.append(sidecar))
+                return std::make_error_code(cause);
+            return {};
+        };
+        return ImprintDb::open(path, seams);
+    };
+    for (const std::string_view sidecar : {"-wal", "-shm", "-journal"}) {
+        INFO(sidecar);
+        auto denied = ok_except(sidecar, std::errc::permission_denied);
+        REQUIRE_FALSE(denied.has_value());
+        CHECK(denied.error().find(sidecar) != std::string::npos);
+        // A sidecar that is not there yet has nothing to harden.
+        auto absent = ok_except(sidecar, std::errc::no_such_file_or_directory);
+        CHECK(absent.has_value());
+    }
+    // The main file is never excused for being absent: it is created by the open.
+    OpenSeams main_gone;
+    main_gone.set_owner_only = [](const fs::path&) {
+        return std::make_error_code(std::errc::no_such_file_or_directory);
+    };
+    CHECK_FALSE(ImprintDb::open(path, main_gone).has_value());
+}
 #else
 TEST_CASE("imprint db (Windows): a hard-linked store refuses the open",
           "[imprint][db][open][hardening]") {

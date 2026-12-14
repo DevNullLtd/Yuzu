@@ -28,6 +28,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 struct sqlite3;
@@ -93,6 +94,9 @@ struct OpenSeams {
     std::function<std::optional<int64_t>(const std::filesystem::path&)> wal_bytes;
     /// Coverage rows kept per volume before siblings are coalesced. 0 means kMaxCoverageRows.
     int64_t max_coverage_rows{0};
+    /// Makes one store file owner-only (POSIX; Windows has its own DACL pass). Empty = mode 0600 by
+    /// `fs::permissions`, replacing the mode and refusing to follow a link.
+    std::function<std::error_code(const std::filesystem::path&)> set_owner_only;
 };
 
 /// A volume's state (ADR-3019 D6). `partial` is an answer verdict and is never a volume state.
