@@ -230,14 +230,15 @@ Check check_query(const Ctx& ctx) {
     const auto& params = ctx.def.query;
     if (params.size() > kMaxTemplateEntries)
         return fail(Code::TooManyEntries, "query");
-    std::set<std::string_view> names;
     for (std::size_t i = 0; i < params.size(); ++i) {
         const auto& p = params[i];
         const auto where = std::format("query[{}]", i);
         if (p.name.size() > kMaxConstantBytes || !check_query_name(p.name).has_value())
             return fail(Code::BadQueryName, where + ".name");
-        if (!names.insert(p.name).second)
-            return fail(Code::DuplicateQueryName, where + ".name");
+        for (std::size_t j = 0; j < i; ++j) {
+            if (detail::ascii_iequals(params[j].name, p.name))
+                return fail(Code::DuplicateQueryName, where + ".name");
+        }
         if (auto f = check_part(p.value, Pos::Query, ctx, where + ".value"))
             return f;
     }
