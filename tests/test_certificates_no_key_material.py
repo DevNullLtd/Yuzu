@@ -88,6 +88,11 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      `run_slice_contained` has no catch of its own and one run_contained( call (the recovery whose log line a test
      captures).
 
+  9. one wiping type (agents/shared/secret_bytes.hpp): SecretBuffer's destructor wipes the whole capacity under a null
+     check, its copy operations are deleted, `zero_fill` is named only in the two destructors (anywhere under
+     agents/), and the test hook `wiped_hook` is loaded only in SecretBuffer's destructor and stored nowhere under
+     agents/ (a decoy inside `#if 0` does not count: the rule reads the live text);
+
   8. no object is ever fetched (a certificate, a revocation list, a signed relative and a firmware variable all
      carry URLs: an issuer, a distribution point, an OCSP responder, a timestamp authority): no file the gate reads
      names a network client or a socket call (libcurl, an http client, name resolution, WinHttp or WinInet,
@@ -114,7 +119,7 @@ KEYCHAIN_CPP = ROOT / "agents/core/src/keychain_read.cpp"
 KEYCHAIN_HPP = ROOT / "agents/core/include/yuzu/agent/keychain_read.hpp"
 SHARED_NAMES = ("cert_der.hpp", "cert_object.hpp", "cert_rows.hpp", "cert_filter.hpp", "cert_x509.hpp",
                 "cert_ssh_blob.hpp", "cert_ssh.hpp", "cert_openpgp.hpp", "cert_keybox.hpp",
-                "sealed_token.hpp", "cert_revocation.hpp", "cert_request.hpp", "cert_cvc.hpp", "cert_cms.hpp",
+                "secret_bytes.hpp", "sealed_token.hpp", "cert_revocation.hpp", "cert_request.hpp", "cert_cvc.hpp", "cert_cms.hpp",
                 "cert_signed_relatives.hpp", "cert_efi_siglist.hpp", "cert_jwk.hpp")
 WIN_READ = WIN_READ_CPP.name
 
@@ -1005,6 +1010,76 @@ def fetch_findings(name: str, src: str) -> list[str]:
             for m in FETCH_BANNED.finditer(ident)]
 
 
+SECRET_HEADER_NAME = "secret_bytes.hpp"
+SECRET_BUFFER_DTOR = re.compile(r"~SecretBuffer\s*\(\s*\)\s*\{")
+SECRET_VALUE_DTOR = re.compile(r"~SecretValue\s*\(\s*\)\s*\{")
+SECRET_ZERO_FILL = re.compile(r"\bzero_fill\b")
+SECRET_HOOK_LOAD = re.compile(r"\bwiped_hook\s*\.\s*load\s*\(")
+SECRET_HOOK_STORE = re.compile(r"\bwiped_hook\s*(?:\.\s*(?:store|exchange|compare_exchange_\w+)\s*\(|=(?!=))")
+SECRET_COPY_DELETED = (re.compile(r"SecretBuffer\s*\(\s*const\s+SecretBuffer\s*&\s*\)\s*=\s*delete\s*;"),
+                       re.compile(r"operator\s*=\s*\(\s*const\s+SecretBuffer\s*&\s*\)\s*=\s*delete\s*;"))
+
+
+def secret_type_findings(src: str) -> list[str]:
+    """The one wiping type is what it says (ADR-3010 D10c): the destructor wipes the whole capacity under a null check,
+    nothing copies it, zero_fill is named only in its two destructors and the test hook is loaded only in the first."""
+    code = lexh.live_text(src)  # a decoy inside `#if 0` is not live text
+    out = []
+    body = _function_body(code, SECRET_BUFFER_DTOR)
+    if not body:
+        return [f"{SECRET_HEADER_NAME}: no live SecretBuffer destructor"]
+    if not re.search(r"\bif\s*\(\s*p_\s*\)", body):
+        out.append(f"{SECRET_HEADER_NAME}: the SecretBuffer destructor does not test the block for null before it wipes")
+    m = SECRET_ZERO_FILL.search(body)
+    if not m:
+        out.append(f"{SECRET_HEADER_NAME}: the SecretBuffer destructor does not call zero_fill")
+    elif [re.sub(r"\s+", "", a) for a in _call_args(body, m.start())] != ["p_.get()", "0", "cap_"]:
+        out.append(f"{SECRET_HEADER_NAME}: the SecretBuffer destructor wipes something other than p_.get(), 0, cap_ "
+                   "(the whole capacity, not the size)")
+    if not SECRET_HOOK_LOAD.search(body):
+        out.append(f"{SECRET_HEADER_NAME}: the SecretBuffer destructor does not load wiped_hook (the tests see no wipe)")
+    for rx in SECRET_COPY_DELETED:
+        if not rx.search(code):
+            out.append(f"{SECRET_HEADER_NAME}: SecretBuffer has a copy operation (both must be = delete)")
+            break
+    rest = code
+    for rx in (SECRET_BUFFER_DTOR, SECRET_VALUE_DTOR):
+        span = _function_span(rest, rx)
+        if span:
+            rest = rest[:span[0]] + rest[span[1]:]
+    if len(SECRET_ZERO_FILL.findall(rest)) != 1:
+        out.append(f"{SECRET_HEADER_NAME}: zero_fill is named outside the two destructors and its one declaration")
+    if len(SECRET_HOOK_LOAD.findall(code)) != 1:
+        out.append(f"{SECRET_HEADER_NAME}: wiped_hook is loaded other than once, in the SecretBuffer destructor")
+    if SECRET_HOOK_STORE.search(code):
+        out.append(f"{SECRET_HEADER_NAME}: wiped_hook is stored in the header (only the test seams store it)")
+    return out
+
+
+def secret_site_findings(name: str, src: str) -> list[str]:
+    """Any other file under agents/: no wipe call of its own and no store to the hook."""
+    code = lexh.live_text(src)
+    out = []
+    if SECRET_ZERO_FILL.search(code):
+        out.append(f"{name}: names zero_fill (only the two destructors in {SECRET_HEADER_NAME} wipe)")
+    if SECRET_HOOK_STORE.search(code):
+        out.append(f"{name}: stores wiped_hook (a test seam is the only store)")
+    if SECRET_HOOK_LOAD.search(code):
+        out.append(f"{name}: loads wiped_hook (only the SecretBuffer destructor does)")
+    return out
+
+
+def secret_tree_findings() -> list[str]:
+    out = []
+    for path in sorted((ROOT / "agents").rglob("*")):
+        if path.suffix not in (".hpp", ".cpp", ".h", ".cc", ".mm") or path.name == SECRET_HEADER_NAME:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if "zero_fill" in text or "wiped_hook" in text:
+            out.extend(secret_site_findings(str(path.relative_to(ROOT)), text))
+    return out
+
+
 def scanned_files() -> list[pathlib.Path]:
     plugin = sorted(p for p in PLUGIN_DIR.rglob("*") if p.is_file())
     return plugin + [WIN_READ_CPP, WIN_READ_HPP, KEYCHAIN_CPP, KEYCHAIN_HPP] + [ROOT / "agents/shared" / n for n in SHARED_NAMES]
@@ -1028,10 +1103,13 @@ def scan() -> list[str]:
                                                   REFUSAL_FUNCTION) is None:
         out.append(f"{REFUSAL_FILE}: no longer holds names_secret (the exemption would cover nothing: update "
                    "this gate)")
+    out.extend(secret_tree_findings())
     for path in files:
         if not path.is_file():
             out.append(f"{path.name}: not found")
             continue
+        if path.name == SECRET_HEADER_NAME:
+            out.extend(secret_type_findings(path.read_text(encoding="utf-8")))
         out.extend(findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(paged_dirs_pin_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(walk_file_findings(path.name, path.read_text(encoding="utf-8")))
