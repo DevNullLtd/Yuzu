@@ -642,6 +642,55 @@ TEST_CASE("process_gateway_synthetic_outcomes: the bounded mode waits one budget
     CHECK_FALSE(h.svc.response_recorded_unverified("cmd-bounded", "agent-0"));
 }
 
+TEST_CASE("process_gateway_synthetic_outcomes: in the bounded mode a slot lost in a retry yield "
+          "is not re-entered with a fresh budget; the rest are counted (re-review G8-S1)",
+          "[pg][agent_service][ingest_gate][g5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    TrackerScope ts{h.svc, pool};
+    std::vector<yuzu::server::GatewaySyntheticOutcome> outcomes;
+    for (int i = 0; i < 10; ++i)
+        outcomes.push_back({"agent-" + std::to_string(i),
+                            yuzu::server::build_gateway_forward_terminal_failure(
+                                "cmd-lost", "gateway_unknown_cluster", "no cluster")});
+    h.svc.set_response_ingest_capacity(1);
+    h.svc.set_response_ingest_wait_budget(std::chrono::milliseconds{400});
+    auto& gate = h.svc.response_ingest_gate();
+    std::atomic<bool> abandon{false};
+    std::atomic<int> applied{0};
+    std::atomic<bool> lost{false};
+    std::thread other;
+    // The first outcome's "store" yields for a retry while another frame waits; that frame takes
+    // the slot and keeps it past this call's deadline (600 ms after it is admitted), so the yield
+    // loses the slot. Before the fix the loop then re-entered with a fresh 400 ms budget, was
+    // admitted when the other frame let go, and applied the next outcome.
+    h.svc.set_synthetic_apply_for_test([&](const yuzu::server::GatewaySyntheticOutcome&) {
+        if (applied++ > 0)
+            return;
+        other = std::thread([&] {
+            auto p = gate.enter(yuzu::server::IngestPath::kDirect);
+            if (p.admitted())
+                std::this_thread::sleep_for(std::chrono::milliseconds{600});
+        });
+        for (int i = 0; i < 2000 && gate.waiting() == 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        lost = !gate.yield_for_retry();
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    h.svc.process_gateway_synthetic_outcomes(outcomes, false, abandon,
+                                             AgentServiceImpl::SyntheticApply::kBounded);
+    const auto took = std::chrono::steady_clock::now() - t0;
+    if (other.joinable())
+        other.join();
+    h.svc.set_synthetic_apply_for_test({});
+    REQUIRE(lost.load());
+    CHECK(applied.load() == 1); // never re-admitted for the second outcome
+    CHECK(took < std::chrono::milliseconds{700}); // one budget, not two
+    for (int i = 1; i < 10; ++i)
+        CHECK(h.svc.response_recorded_unverified("cmd-lost", "agent-" + std::to_string(i)));
+}
+
 // ── #4672 — gateway-forward terminal-failure synthesis resolves the
 //    command_id exactly like a real gateway response would ────────────────
 //

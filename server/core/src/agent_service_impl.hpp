@@ -536,12 +536,21 @@ public:
     static constexpr std::chrono::seconds kStopApplyBudget{20};
     /// Tests: as if the shutdown apply budget had already run out.
     void spend_stop_budget_for_test() noexcept { stop_apply_deadline_.store(1); }
+    /// Tests: replaces the per-outcome apply of `process_gateway_synthetic_outcomes` (the
+    /// `process_gateway_response` call), so a test can drive the permit loop (for example a
+    /// store's retry yield losing the slot) without database work. Never set in production.
+    void set_synthetic_apply_for_test(std::function<void(const GatewaySyntheticOutcome&)> fn) {
+        synthetic_apply_for_test_ = std::move(fn);
+    }
     /// How `process_gateway_synthetic_outcomes` waits for its ingest permit. `kUntilAdmitted`
     /// (the forwarding executor's batch ends): waits until admitted, never dropped before
     /// shutdown. `kBounded` (Gate 5 M2: `forward_gateway_pending`, which runs on the dispatching
     /// request thread): ONE permit for the whole set, waited for at most one ingest wait budget
     /// (10 s); if it is not admitted, every outcome is dropped on the counted path
-    /// (`reason="ingest_gate_timeout"`, reported as not fully stored) and logged.
+    /// (`reason="ingest_gate_timeout"`, reported as not fully stored) and logged. A slot lost in
+    /// a store's retry yield is never re-entered with a fresh budget (re-review G8-S1): the
+    /// outcomes not yet applied take the same counted drop, so the caller waits at most the one
+    /// budget (plus the database work of the outcomes applied inside it).
     enum class SyntheticApply { kUntilAdmitted, kBounded };
     void process_gateway_synthetic_outcomes(const std::vector<GatewaySyntheticOutcome>& outcomes,
                                             bool protective, const std::atomic<bool>& abandon,
@@ -784,6 +793,7 @@ private:
     void note_stop_budget_drop(const std::string& command_id, const std::string& agent_id);
     /// steady_clock ticks; 0 until shutdown is first seen by process_gateway_synthetic_outcomes.
     std::atomic<std::chrono::steady_clock::rep> stop_apply_deadline_{0};
+    std::function<void(const GatewaySyntheticOutcome&)> synthetic_apply_for_test_;
     FrameCapLimits frame_cap_{}; // see set_response_frame_cap
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990, borrowed
     TagStore* tag_store_{nullptr};

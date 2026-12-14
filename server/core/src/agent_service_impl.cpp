@@ -2436,15 +2436,24 @@ void AgentServiceImpl::process_gateway_synthetic_outcomes(
         // out (Gate 5 D2).
         if (permit && !bounded && i % kSyntheticOutcomesPerPermit == 0 && !abandon.load())
             permit.reset();
-        if (!permit || ingest_gate_.this_thread_lost_slot()) {
+        bool admitted = true;
+        if (bounded && permit && ingest_gate_.this_thread_lost_slot()) {
+            // Re-review G8-S1: the one budget is spent (a store's retry yield could not regain
+            // the slot within it). Never re-enter with a fresh budget: drop the rest.
+            permit.reset(); // a lost slot holds nothing; releasing resets this thread's state
+            admitted = false;
+        } else if (!permit || ingest_gate_.this_thread_lost_slot()) {
             permit.reset(); // a lost slot holds nothing; releasing resets this thread's state
             permit.emplace(bounded ? ingest_gate_.enter_server_made(path)
                                    : ingest_gate_.enter_until_admitted(path, abandon));
+            admitted = permit->admitted();
+        } else {
+            admitted = permit->admitted();
         }
-        if (!permit->admitted()) {
+        if (!admitted) {
             // Unbounded mode: only at shutdown (`abandon` set and a further wait budget passed).
-            // Bounded mode: the one wait budget passed. The rest are dropped on the counted path,
-            // never left to wait one budget each.
+            // Bounded mode: the one wait budget passed, or the slot was lost within it. The rest
+            // are dropped on the counted path, never left to wait one budget each.
             if (bounded) {
                 try {
                     spdlog::error("Gateway forwarding: {} synthetic outcome(s) not recorded: no "
@@ -2466,7 +2475,10 @@ void AgentServiceImpl::process_gateway_synthetic_outcomes(
             return;
         }
         try {
-            process_gateway_response(o.agent_id, o.response, protective);
+            if (synthetic_apply_for_test_)
+                synthetic_apply_for_test_(o);
+            else
+                process_gateway_response(o.agent_id, o.response, protective);
         } catch (...) {
             try {
                 spdlog::error("Gateway forwarding: applying the synthetic outcome for agent {} "
