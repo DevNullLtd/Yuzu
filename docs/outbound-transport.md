@@ -135,10 +135,11 @@ Two cases where the guard's own reading would mislead are handled by the transpo
   abortive with the reason `ABORT_NOT_MARKED`. One reading is taken just before the clean-close
   request, so a reset that arrives after it is not seen.
 - If the guard cannot put its refusal socket under the library's socket (for example when the
-  descriptor limit is lower than the socket's number), it shuts that socket down instead. No
-  request byte can leave then, but a connection may exist. The outcome is classified as usual.
-  The transport only records this: one warning line in the log with the errno. The metric is not
-  labelled by it.
+  descriptor limit is lower than the socket's number), it shuts that socket down instead and
+  records the failure. The transport treats this as: no request byte can leave, a connection may
+  exist. The outcome is classified as usual. The transport only records it: one warning line in
+  the log with the errno, and the fields on the last attempt's release record in the result. The
+  metric is not labelled by it.
 
 ## One total deadline
 

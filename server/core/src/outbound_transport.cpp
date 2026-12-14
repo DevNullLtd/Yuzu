@@ -492,13 +492,14 @@ void configure(httplib::Client& cli, const Call& call, const std::string& ip, At
     return f;
 }
 
-/// A socket that is already in TCP_CLOSE (the peer reset it after the response), in SYN_SENT, or
-/// not a TCP socket reads 0 unacknowledged bytes whatever was queued, and the guard would then
-/// label its release CLEAN_IMMEDIATE (0.2a follow-up). That reading is no acknowledgement, so the
-/// transport does not ask for a CLEAN close then (the release stays abortive, `NotMarked`; the
-/// outcome is already fixed and does not change). An unsettled reading is not skipped here: the
-/// guard judges it itself (ABORT_UNSETTLED). This is one reading taken just before `mark_clean`:
-/// a reset that arrives between it and the guard's own reading is not seen.
+/// A socket in TCP_CLOSE (for example after a peer reset), in SYN_SENT, or not a TCP socket reads
+/// 0 unacknowledged bytes whatever was queued, and the guard can then label its release
+/// CLEAN_IMMEDIATE (0.2a follow-up; its receive queue must also be within the drain cap). That
+/// reading is no acknowledgement, so the transport does not ask for a CLEAN close then: the
+/// release stays abortive (`NotMarked`) and the outcome, already fixed, does not change. An
+/// unsettled reading is not skipped here: the guard judges it itself (it waits to its deadline,
+/// then ABORT_UNSETTLED). This is one reading taken just before `mark_clean`: a reset that
+/// arrives between it and the guard's own reading is not seen.
 [[nodiscard]] bool socket_already_closed(const CloseGuard& guard) noexcept {
     const UnackedReading u = read_unacked_payload(guard.fd());
     return u.no_socket || never_connected(u.state);
@@ -618,12 +619,13 @@ void log_result(const PreparedRequest& request, const SendResult& r) {
                 clean_reason_name(r.release.decision.reason), annotation_name(r.release.annotation),
                 drain_end_name(r.release.drain_end));
     // A-G7: the guard could not put its refusal socket under the library's and shut the socket
-    // down instead. No byte can leave, but a connection may exist. The outcome is unchanged and
-    // the metric is not labelled by it: this line is the whole record.
+    // down instead (that result is not checked). Treated as: no request byte can leave, a
+    // connection may exist. The outcome is classified as usual and the metric is not labelled by
+    // it; this warning and `SendResult::release` (the last attempt's record) are the record.
     if (r.release.refusal_failed)
-        spdlog::warn("OutboundTransport: send to {}: the guard's refusal failed (errno {}); the "
-                     "library's socket was shut down instead: no request byte can leave, a "
-                     "connection may exist",
+        spdlog::warn("OutboundTransport: send to {}: the guard's refusal failed (errno {}) and it "
+                     "shut the library's socket down instead: treated as no request byte can "
+                     "leave, a connection may exist",
                      url_log_host(request.url), r.release.refusal_errno);
     // TCP_INFO figures: debug only.
     spdlog::debug("OutboundTransport: release detail: abortive {} unacked_at_mark {} recvq_at_mark "

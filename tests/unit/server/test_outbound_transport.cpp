@@ -1030,11 +1030,12 @@ TEST_CASE("outbound_transport: a socket that read data and is already in TCP_CLO
     // unacked payload, so a socket the peer reset after the response would be released as
     // CLEAN_IMMEDIATE. The server answers 200 and RSTs at once. Where the response was still read
     // completely, the transport must not ask for a CLEAN close when it sees the socket in
-    // TCP_CLOSE (a fix in outbound_transport.cpp, never in the guard): mark_clean is not called,
-    // the release is NotMarked and abortive, and the outcome stays Definite. A reset that arrives
-    // after the transport's own reading but before the guard's is the one case this cannot see.
-    // The response handler waits 300 ms, so the reset has been processed before the answer is
-    // judged and the socket is in TCP_CLOSE when the transport reads it.
+    // TCP_CLOSE (a fix in outbound_transport.cpp, never in the guard): mark_clean is not called
+    // and the release is NotMarked and abortive. Only runs whose response completed are judged.
+    // One reading is taken just before mark_clean, so a reset arriving after it but before the
+    // guard's own reading is the one case this cannot see. The response handler waits 300 ms, so
+    // the reset has normally been processed before the answer is judged; a run where it was not
+    // only warns.
     const int run = GENERATE(0, 1, 2, 3, 4);
     CAPTURE(run);
     fv::Response r;
@@ -1056,7 +1057,8 @@ TEST_CASE("outbound_transport: a socket that read data and is already in TCP_CLO
         return;
     }
     if (ob::never_connected(dec.at_mark.state)) {
-        // The guard judged a TCP_CLOSE socket: that must never be CLEAN. (The race above.)
+        // The reset arrived between the transport's reading and the guard's own: the guard saw
+        // TCP_CLOSE. That must still never be CLEAN.
         CHECK_FALSE(dec.clean());
     } else if (dec.reason == ob::CleanReason::NotMarked) {
         // The transport skipped mark_clean: the release saw the socket in TCP_CLOSE, and abortive.
