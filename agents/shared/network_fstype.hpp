@@ -460,4 +460,70 @@ namespace detail {
     return false;
 }
 
+/// What the source of an APFS mount names: `/dev/disk<C>s<V>` is volume V of container C, `/dev/disk<C>s<V>s<S>` is
+/// snapshot S of that volume, and `<name>@<device>` is the named snapshot of the volume the device part names. An
+/// identity is bound only when a device part parsed; container 0 is a value (disk0s1), so `bound` is the flag, never
+/// the number. A `@` whose device part is unreadable is a snapshot with no identity: the caller declines it and
+/// never searches it beside its base volume.
+struct ApfsSource {
+    bool bound{false};
+    std::uint32_t container{0};
+    std::uint32_t volume{0};
+    bool snapshot{false};
+};
+
+namespace detail {
+
+/// The digits of `s` at `pos` as a number, and the position after them; false when there is no digit or the number
+/// does not fit.
+[[nodiscard]] inline bool take_number(std::string_view s, std::size_t& pos, std::uint32_t& out) noexcept {
+    const char* const first = s.data() + pos;
+    const char* const last = s.data() + s.size();
+    const auto r = std::from_chars(first, last, out);
+    if (r.ec != std::errc{}) // no digit (an unsigned read takes no sign) or too many
+        return false;
+    pos = static_cast<std::size_t>(r.ptr - s.data());
+    return true;
+}
+
+/// `/dev/disk<C>s<V>` or `/dev/disk<C>s<V>s<S>`; nullopt for any other spelling.
+[[nodiscard]] inline std::optional<ApfsSource> parse_apfs_device(std::string_view device) noexcept {
+    constexpr std::string_view kPrefix = "/dev/disk";
+    if (!device.starts_with(kPrefix))
+        return std::nullopt;
+    std::size_t pos = kPrefix.size();
+    ApfsSource out;
+    out.bound = true;
+    if (!take_number(device, pos, out.container) || pos >= device.size() || device[pos] != 's')
+        return std::nullopt;
+    ++pos;
+    if (!take_number(device, pos, out.volume))
+        return std::nullopt;
+    if (pos == device.size())
+        return out;
+    std::uint32_t snapshot = 0;
+    if (device[pos] != 's')
+        return std::nullopt;
+    ++pos;
+    if (!take_number(device, pos, snapshot) || pos != device.size())
+        return std::nullopt;
+    out.snapshot = true;
+    return out;
+}
+
+} // namespace detail
+
+/// The container, volume and snapshot of an APFS mount source; nullopt when the source is neither a device nor a
+/// named snapshot (disk0, a path, an empty string).
+[[nodiscard]] inline std::optional<ApfsSource> parse_apfs_source(std::string_view source) noexcept {
+    const auto at = source.find('@');
+    if (at == std::string_view::npos)
+        return detail::parse_apfs_device(source);
+    auto device = detail::parse_apfs_device(source.substr(at + 1));
+    if (!device)
+        return ApfsSource{.snapshot = true}; // a snapshot with no identity
+    device->snapshot = true;
+    return device;
+}
+
 } // namespace yuzu::shared

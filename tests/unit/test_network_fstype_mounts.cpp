@@ -406,3 +406,66 @@ TEST_CASE("StrictNetworkMounts: network, unlisted FUSE and overlay-over-network 
     CHECK(strict_of(text) == std::vector<std::string>{"/mnt/nfs", "/mnt/gcs", "/mnt/unknown", "/mnt/plain",
                                                       "/var/lib/ctr", "/srv/uponfs"});
 }
+
+// ---- the source of an APFS mount ----
+
+TEST_CASE("parse_apfs_source: the device spellings of a local Mac host name container, volume and snapshot",
+          "[network_fstype][apfs]") {
+    const auto snap = parse_apfs_source("/dev/disk3s1s1"); // the sealed system snapshot mounted at /
+    REQUIRE(snap.has_value());
+    CHECK(snap->bound);
+    CHECK(snap->container == 3);
+    CHECK(snap->volume == 1);
+    CHECK(snap->snapshot);
+
+    const auto data = parse_apfs_source("/dev/disk3s5"); // the data volume
+    REQUIRE(data.has_value());
+    CHECK(data->bound);
+    CHECK(data->container == 3);
+    CHECK(data->volume == 5);
+    CHECK_FALSE(data->snapshot);
+
+    const auto other = parse_apfs_source("/dev/disk1s2"); // a volume of the other container
+    REQUIRE(other.has_value());
+    CHECK(other->container == 1);
+    CHECK(other->volume == 2);
+
+    const auto external = parse_apfs_source("/dev/disk4s2"); // an external disk's container
+    REQUIRE(external.has_value());
+    CHECK(external->container == 4);
+    CHECK(external->volume == 2);
+    CHECK_FALSE(external->snapshot);
+
+    // container 0 is a value: bound says so, not the number
+    const auto zero = parse_apfs_source("/dev/disk0s1");
+    REQUIRE(zero.has_value());
+    CHECK(zero->bound);
+    CHECK(zero->container == 0);
+    CHECK(zero->volume == 1);
+}
+
+TEST_CASE("parse_apfs_source: a named snapshot is a snapshot of the volume its device part names",
+          "[network_fstype][apfs]") {
+    const auto named = parse_apfs_source("com.apple.TimeMachine.2026-12-01-120000.local@/dev/disk3s5");
+    REQUIRE(named.has_value());
+    CHECK(named->bound);
+    CHECK(named->container == 3);
+    CHECK(named->volume == 5);
+    CHECK(named->snapshot);
+
+    // an `@` whose device part cannot be read is a snapshot with no identity: declined, never searched beside its base
+    for (const std::string_view odd : {"name@", "name@/dev/disk", "name@/dev/disk3", "name@/dev/sda1", "name@garbage"}) {
+        const auto s = parse_apfs_source(odd);
+        REQUIRE(s.has_value());
+        CHECK_FALSE(s->bound);
+        CHECK(s->snapshot);
+    }
+}
+
+TEST_CASE("parse_apfs_source: anything else is not an APFS source", "[network_fstype][apfs]") {
+    for (const std::string_view bad :
+         {"", "disk3s1", "/dev/disk0", "/dev/disk", "/dev/disk3", "/dev/disk3s", "/dev/disk3s1s", "/dev/disk3s1s1s1",
+          "/dev/disk3s1x", "/dev/disk-3s1", "/dev/disk3s-1", "/dev/disk3s+1", "/dev/rdisk3s1", "/dev/sda2", "garbage",
+          "/dev/disk99999999999s1"})
+        CHECK_FALSE(parse_apfs_source(bad).has_value());
+}
