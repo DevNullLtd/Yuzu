@@ -7110,7 +7110,7 @@ TEST_CASE("component facet: one sweep dispatch per collection, with the kinds th
     }
     SECTION("native switched off") {
         Collector c(component_plugins(), must_complete_tuning());
-        c.enabled->set({{"component_inventory_native", false}});
+        c.enabled->set({{"components_native", false}});
         release_hold(c);
         run_cycle(c, true);
         CHECK(g_comp.calls == 1);
@@ -7335,7 +7335,7 @@ TEST_CASE("component facet: every answer that is not a usable read is status-onl
                     k.ended ? component_call_ends(*k.ended) : must_complete_tuning());
         c.kv = base.kv;
         if (k.native_off)
-            c.enabled->set({{"component_inventory_native", false}});
+            c.enabled->set({{"components_native", false}});
         if (k.busy)
             REQUIRE(c.workers->try_begin("components"));
         g_fake[0].out["list_inventory"] = "inv|alpha|1.0|Acme\ninv|beta|2.1|Acme\ninv|gamma|3.0|Acme\n";
@@ -7531,7 +7531,7 @@ TEST_CASE("component facet: a comp row that is not nine tokens of a requested ki
         set_rows("java", {kJar});
         g_comp.stray = {k.bad};
         if (std::string_view{k.name}.starts_with("a kind"))
-            c.enabled->set({{"component_inventory_native", false}});
+            c.enabled->set({{"components_native", false}});
         release_hold(c);
         const auto run = run_cycle(c, true);
         REQUIRE(run.comp.has_value());
@@ -7548,7 +7548,7 @@ TEST_CASE("component facet: the plugin-wide switch, the kind switches and the ca
     SECTION("component_inventory off: disabled, nothing dispatched") {
         Collector c(component_plugins(), must_complete_tuning());
         standard_rows();
-        c.enabled->set({{"component_inventory", false}});
+        c.enabled->set({{"components", false}});
         const auto run = run_cycle(c, true); // before the hold: the switch is read first
         REQUIRE(run.comp.has_value());
         CHECK(run.comp->status == "disabled");
@@ -7560,7 +7560,7 @@ TEST_CASE("component facet: the plugin-wide switch, the kind switches and the ca
     SECTION("native off: the token says so and the acknowledged native rows are deleted") {
         Collector c(component_plugins(), must_complete_tuning());
         baseline(c);
-        c.enabled->set({{"component_inventory_native", false}});
+        c.enabled->set({{"components_native", false}});
         const auto run = run_cycle(c);
         REQUIRE(run.comp.has_value());
         CHECK(run.comp->status == "delta");
@@ -7579,10 +7579,10 @@ TEST_CASE("component facet: the plugin-wide switch, the kind switches and the ca
     }
     SECTION("all four kinds off is disabled") {
         Collector c(component_plugins(), must_complete_tuning());
-        c.enabled->set({{"component_inventory_scan", false},
-                        {"component_inventory_python", false},
-                        {"component_inventory_node", false},
-                        {"component_inventory_native", false}});
+        c.enabled->set({{"components_scan", false},
+                        {"components_python", false},
+                        {"components_node", false},
+                        {"components_native", false}});
         const auto run = run_cycle(c, true);
         REQUIRE(run.comp.has_value());
         CHECK(run.comp->status == "disabled");
@@ -7820,7 +7820,7 @@ TEST_CASE("component facet: the hold is released with native switched off, and n
     std::vector<CompRun> blobs;
     blobs.push_back(run_cycle(c, true));
     c.ack();
-    c.enabled->set({{"component_inventory_native", false}}); // the settings arrive
+    c.enabled->set({{"components_native", false}}); // the settings arrive
     c.pass_cooldown();
     blobs.push_back(run_cycle(c, true));
     CHECK(g_comp.calls == 1);
@@ -7841,7 +7841,7 @@ TEST_CASE("component facet: settings that arrive inside the cooldown release the
     standard_rows();
     REQUIRE(run_cycle(c, true).comp.has_value()); // held, cached
     c.ack();
-    c.enabled->set({{"component_inventory_native", false}}); // the set of enabled kinds changes
+    c.enabled->set({{"components_native", false}}); // the set of enabled kinds changes
     const auto run = run_cycle(c, true);
     CHECK(g_comp.calls == 1);
     REQUIRE(run.comp.has_value());
@@ -7987,7 +7987,7 @@ TEST_CASE("component facet: the switches come before the hold, and the hold befo
     fake_all_supported();
     SECTION("the plugin-wide switch off on a new device: disabled, not awaiting_settings") {
         Collector c(component_plugins(), must_complete_tuning());
-        c.enabled->set({{"component_inventory", false}});
+        c.enabled->set({{"components", false}});
         const auto run = run_cycle(c, true);
         REQUIRE(run.comp.has_value());
         CHECK(run.comp->status == "disabled");

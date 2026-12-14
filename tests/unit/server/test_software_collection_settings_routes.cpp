@@ -389,7 +389,7 @@ TEST_CASE("collection settings PUT: body validation answers 400 and writes nothi
     }
     SECTION("a carried component key is not a document key") {
         auto b = json::parse(put_body());
-        b["plugins"]["component_inventory"] = true;
+        b["plugins"]["components"] = true;
         expect_400(b.dump());
     }
     SECTION("a hostile key name is neutralised in the audit detail") {
@@ -856,20 +856,20 @@ TEST_CASE("collection settings host route: effective settings over the pure reso
         REQUIRE(rig.plugins->set_kill_switch("components", "sweep", false, "test", "tester")
                     .has_value());
         const auto b = rig.parse(*rig.call("GET", host1, boss));
-        CHECK(b["data"]["effective"]["plugins"]["component_inventory"] == false);
-        CHECK(b["data"]["effective"]["plugins"]["component_inventory_scan"] == false);
-        CHECK(b["data"]["effective"]["plugins"]["component_inventory_native"] == false);
+        CHECK(b["data"]["effective"]["plugins"]["components"] == false);
+        CHECK(b["data"]["effective"]["plugins"]["components_scan"] == false);
+        CHECK(b["data"]["effective"]["plugins"]["components_native"] == false);
         // The plugin-wide row also reads off for every kind: the collector once, then the four.
         REQUIRE(b["data"]["kill_switched"].size() == 5);
-        CHECK(b["data"]["kill_switched"][0] == "component_inventory");
+        CHECK(b["data"]["kill_switched"][0] == "components");
     }
     SECTION("an action=sweep kill alone lists the collector key and nothing else") {
         REQUIRE(rig.plugins->set_kill_switch("components", "sweep", false, "test", "tester")
                     .has_value());
         const auto b = rig.parse(*rig.call("GET", host1, boss));
         REQUIRE(b["data"]["kill_switched"].size() == 1);
-        CHECK(b["data"]["kill_switched"][0] == "component_inventory");
-        CHECK(b["data"]["effective"]["plugins"]["component_inventory"] == false);
+        CHECK(b["data"]["kill_switched"][0] == "components");
+        CHECK(b["data"]["effective"]["plugins"]["components"] == false);
     }
     SECTION("a degraded kill-switch read is a 503, never a document with everything off") {
         TableFault fault{rig.plugin_db.dsn(), "plugin_config_store.kill_switches"};

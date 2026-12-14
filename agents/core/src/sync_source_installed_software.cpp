@@ -722,8 +722,8 @@ namespace {
 // action and switch suffix of each).
 constexpr std::string_view kComponentPlugin = "components";
 // The plugin-wide collection switch and the prefix of the per-kind switches (`<prefix><action>`).
-constexpr std::string_view kComponentSwitch = "component_inventory";
-constexpr std::string_view kComponentSwitchPrefix = "component_inventory_";
+constexpr std::string_view kComponentSwitch = "components";
+constexpr std::string_view kComponentSwitchPrefix = "components_";
 constexpr std::string_view kComponentSweep = "sweep";
 // The hard stop of the sync thread for a sweep whose own budget is 45 s (ADR-0028).
 constexpr std::chrono::seconds kComponentLimit{60};

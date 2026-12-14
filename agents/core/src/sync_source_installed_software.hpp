@@ -264,7 +264,7 @@ components_dispatch();
 
 /// The kind table in order, (kind, action): `kind` is the `comp` row's kind column and the word in
 /// the `kinds` parameter, `action` the kind's own status-row action and the suffix of its switch
-/// (`component_inventory_<action>`). For the descriptor pin test.
+/// (`components_<action>`). For the descriptor pin test.
 YUZU_EXPORT std::vector<std::pair<std::string_view, std::string_view>> components_kinds();
 
 /// The two causes of the sweep row that mean "the shared budget ended the walk": the rows it
@@ -455,7 +455,7 @@ struct CollectorTuning {
 /// The component facet (`component_inventory`) is one more section beside the table's, with its own
 /// state (`component_inventory.acked` / `.need_full` / `.token` beside the table's). It is built from
 /// ONE dispatch of the plugin's `sweep` action with the parameter `kinds` (the kinds whose switch
-/// `component_inventory_<scan|python|node|native>` is on; an absent switch reads as on), never from
+/// `components_<scan|python|node|native>` is on; an absent switch reads as on), never from
 /// the four kind actions. Its answer is classified in this order: busy / rejected / timed out
 /// (`timeout`); rc not 0 or a truncated capture, an answer that is not exactly one sweep row and one
 /// status row per requested kind, a sweep row constrained for any cause but the shared budget (an
@@ -468,7 +468,7 @@ struct CollectorTuning {
 /// longer reaches are deleted (the agent holds acknowledged hashes only and cannot vouch for a row
 /// it did not read), and the server reads the device's components as unconfirmed. The token also
 /// lists `<kind>=off` (switched off) and `<kind>=na` (no leg on this OS), then `lim=1` when the
-/// shared time or entry budget ended the walk. `component_inventory=0` writes `disabled`
+/// shared time or entry budget ended the walk. `components=0` writes `disabled`
 /// (`switched_off`) and dispatches nothing, as does every kind being off. The planner
 /// (plan_component_section) compares the token as well as the rows; the token the server holds is
 /// kept in `component_inventory.token` as `k:<token>` only while it is KNOWN, and is erased as a

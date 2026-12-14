@@ -385,35 +385,35 @@ TEST_CASE("collection settings resolve: carried component kill switches",
 
     SECTION("no component kill: text and version equal the golden values") {
         CHECK(text(kNoKills) == base);
-        CHECK(text({{"component_inventory", false}, {"component_inventory_native", false}}) == base);
+        CHECK(text({{"components", false}, {"components_native", false}}) == base);
         const auto r = cs::resolve({"aa"}, tree, {}, kNoKills);
         REQUIRE(r.has_value());
         CHECK(r->version == "e27b0298c4ad0aabc3963e6dfa2ca5a3d60b687fa15315557385a020816d1696");
     }
     SECTION("the collector key and all four kind keys add exactly those five lines") {
-        CHECK(text({{"component_inventory", true},
-                    {"component_inventory_native", true},
-                    {"component_inventory_node", true},
-                    {"component_inventory_python", true},
-                    {"component_inventory_scan", true}}) ==
-              with_lines(line("component_inventory") + line("component_inventory_native") +
-                         line("component_inventory_node") + line("component_inventory_python") +
-                         line("component_inventory_scan")));
+        CHECK(text({{"components", true},
+                    {"components_native", true},
+                    {"components_node", true},
+                    {"components_python", true},
+                    {"components_scan", true}}) ==
+              with_lines(line("components") + line("components_native") +
+                         line("components_node") + line("components_python") +
+                         line("components_scan")));
     }
     SECTION("the collector key and three kind keys add exactly those four lines") {
-        CHECK(text({{"component_inventory", true},
-                    {"component_inventory_node", true},
-                    {"component_inventory_python", true},
-                    {"component_inventory_scan", true}}) ==
-              with_lines(line("component_inventory") + line("component_inventory_node") +
-                         line("component_inventory_python") + line("component_inventory_scan")));
+        CHECK(text({{"components", true},
+                    {"components_node", true},
+                    {"components_python", true},
+                    {"components_scan", true}}) ==
+              with_lines(line("components") + line("components_node") +
+                         line("components_python") + line("components_scan")));
     }
     SECTION("an action=native kill adds exactly the native line") {
-        CHECK(text({{"component_inventory_native", true}}) ==
-              with_lines(line("component_inventory_native")));
+        CHECK(text({{"components_native", true}}) ==
+              with_lines(line("components_native")));
     }
     SECTION("a sweep kill reads as the collector key alone: one line, never two") {
-        CHECK(text({{"component_inventory", true}}) == with_lines(line("component_inventory")));
+        CHECK(text({{"components", true}}) == with_lines(line("components")));
     }
     SECTION("every carried key is a legal agent name and the table is sorted") {
         std::string_view prev;
@@ -429,7 +429,7 @@ TEST_CASE("collection settings resolve: carried component kill switches",
     }
     SECTION("a document carrying a component key is still refused") {
         auto s = make();
-        s.plugins["component_inventory"] = false;
+        s.plugins["components"] = false;
         CHECK(invalid(s));
     }
 }
@@ -453,7 +453,7 @@ TEST_CASE("collection settings resolve: the kill fold ORs a key's entries and fa
     SECTION("nothing off: every plugin and carried key reads on") {
         const auto killed = cs::fold_kill_switches(get);
         REQUIRE(killed.has_value());
-        // 5: the distinct kKillCarried keys (component_inventory is listed twice).
+        // 5: the distinct kKillCarried keys (components is listed twice).
         CHECK(killed->size() == cs::kCollectionPlugins.size() + 5);
         CHECK(std::ranges::none_of(*killed, [](const auto& kv) { return kv.second; }));
     }
@@ -461,14 +461,14 @@ TEST_CASE("collection settings resolve: the kill fold ORs a key's entries and fa
         off = {{"components", ""}};
         const auto killed = cs::fold_kill_switches(get);
         REQUIRE(killed.has_value());
-        CHECK(killed->at("component_inventory"));
-        CHECK_FALSE(killed->at("component_inventory_native"));
+        CHECK(killed->at("components"));
+        CHECK_FALSE(killed->at("components_native"));
     }
     SECTION("sweep off and the plugin-wide switch on: the collector key reads off") {
         off = {{"components", "sweep"}};
         const auto killed = cs::fold_kill_switches(get);
         REQUIRE(killed.has_value());
-        CHECK(killed->at("component_inventory"));
+        CHECK(killed->at("components"));
     }
     SECTION("one carried key that cannot be read answers nothing") {
         broken = {"components", "native"};

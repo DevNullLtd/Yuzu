@@ -719,7 +719,7 @@ std::map<std::string, bool> component_killed(PluginConfigStore& store) {
         });
     REQUIRE(killed.has_value());
     std::erase_if(*killed,
-                  [](const auto& kv) { return !kv.first.starts_with("component_inventory"); });
+                  [](const auto& kv) { return !kv.first.starts_with("components"); });
     return *killed;
 }
 
@@ -740,11 +740,11 @@ TEST_CASE("component kill switches: precedence of the plugin row and the action 
         REQUIRE(w.store.set_kill_switch("components", "native", true, "on", "bob")
                     .has_value());
         const auto killed = component_killed(w.store);
-        CHECK(killed.at("component_inventory"));
-        CHECK(killed.at("component_inventory_scan"));
-        CHECK(killed.at("component_inventory_python"));
-        CHECK(killed.at("component_inventory_node"));
-        CHECK_FALSE(killed.at("component_inventory_native"));
+        CHECK(killed.at("components"));
+        CHECK(killed.at("components_scan"));
+        CHECK(killed.at("components_python"));
+        CHECK(killed.at("components_node"));
+        CHECK_FALSE(killed.at("components_native"));
     }
 
     SECTION("a plugin-wide off with no action row: all five read off") {
@@ -759,21 +759,21 @@ TEST_CASE("component kill switches: precedence of the plugin row and the action 
         REQUIRE(w.store.set_kill_switch("components", "native", false, "off", "bob")
                     .has_value());
         for (const auto& [key, off] : component_killed(w.store))
-            CHECK(off == (key == "component_inventory_native"));
+            CHECK(off == (key == "components_native"));
     }
 
     SECTION("an action=sweep off row alone reads the collector off and every kind on") {
         REQUIRE(w.store.set_kill_switch("components", "sweep", false, "off", "bob")
                     .has_value());
         for (const auto& [key, off] : component_killed(w.store))
-            CHECK(off == (key == "component_inventory"));
+            CHECK(off == (key == "components"));
     }
 
     SECTION("a plugin-wide off beside an enabled sweep row still reads the collector off") {
         REQUIRE(w.store.set_kill_switch("components", "", false, "off", "bob").has_value());
         REQUIRE(w.store.set_kill_switch("components", "sweep", true, "on", "bob")
                     .has_value());
-        CHECK(component_killed(w.store).at("component_inventory"));
+        CHECK(component_killed(w.store).at("components"));
     }
 
     SECTION("an enabled sweep row alone changes nothing") {
