@@ -486,4 +486,122 @@ SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPla
     return out;
 }
 
+namespace {
+
+/// Makes room while the store reads capped: up to kMaxBatchesPerTick batches, a stop read between them.
+/// Answers an outcome only when the step must end.
+std::optional<TickOutcome> make_room_for(ImprintDb& db, const WriteFence& fence, const Boundary& boundary,
+                                         const std::function<bool()>& stop, int64_t now) {
+    for (int batch = 0; batch < kMaxBatchesPerTick; ++batch) {
+        if (stop())
+            return TickOutcome::more;
+        const auto room = db.make_room(fence, boundary.free_disk(), kBatchRows, now);
+        if (!room) {
+            spdlog::warn("Imprint: room could not be made: {}", room.error());
+            return TickOutcome::store_error;
+        }
+        if (*room == MakeRoom::stale)
+            return TickOutcome::more;
+        if (*room != MakeRoom::evicted)
+            break;
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, const std::function<bool()>& stop,
+                          int64_t now) {
+    if (stop())
+        return TickOutcome::idle;
+    const auto settings = db.settings();
+    if (!settings) {
+        spdlog::warn("Imprint: the settings could not be read: {}", settings.error());
+        return TickOutcome::store_error;
+    }
+    if (!settings->enabled)
+        return TickOutcome::idle;
+    const WriteFence fence{canonical_text(settings->excluded_dirs)};
+    const FoldFn fold = fold_for(kHostOs);
+    const ExclusionPolicy policy{settings->excluded_dirs, boundary.store_dir, fold};
+
+    const ImprintPlan plan = boundary.plan();
+    const SyncResult synced = sync_volumes(db, fence, plan, settings->excluded_dirs, fold, boundary, stop, now);
+    switch (synced.outcome) {
+    case SyncOutcome::idle:
+        return TickOutcome::idle;
+    case SyncOutcome::more:
+    case SyncOutcome::stale:
+        return TickOutcome::more;
+    case SyncOutcome::store_error:
+        return TickOutcome::store_error;
+    case SyncOutcome::synced:
+        break;
+    }
+
+    // The first volume still being walked; with none, the digest pass.
+    const SyncedUnit* walking = nullptr;
+    for (const SyncedUnit& unit : synced.units) {
+        const auto progress = db.progress(unit.volume_id);
+        if (!progress) {
+            spdlog::warn("Imprint: a walk position could not be read: {}", progress.error());
+            return TickOutcome::store_error;
+        }
+        if (*progress && (*progress)->phase == BaselinePhase::enumerating) {
+            walking = &unit;
+            break;
+        }
+    }
+    if (synced.units.empty())
+        return TickOutcome::idle;
+    const int64_t asking = walking ? walking->volume_id : synced.units.front().volume_id;
+
+    // Only an active store takes more. A capped one is given room first; every other state waits.
+    const auto decide = [&] { return db.admit(asking, *settings, boundary.free_disk(), now); };
+    auto decision = decide();
+    if (decision && *decision == IndexingState::capped) {
+        if (const auto ended = make_room_for(db, fence, boundary, stop, now))
+            return *ended;
+        decision = decide();
+    }
+    if (!decision) {
+        spdlog::warn("Imprint: admission could not be decided: {}", decision.error());
+        return TickOutcome::store_error;
+    }
+    if (*decision != IndexingState::active)
+        return TickOutcome::idle;
+
+    const fsr::GovernorLimits limits;
+    if (walking != nullptr) {
+        fsr::SliceGovernor governor(limits, {boundary.now, boundary.nap}, nullptr);
+        switch (enumerate_slice(db, fence, walking->volume_id, *walking->unit, policy, boundary, governor, stop, now)) {
+        case SliceOutcome::more:
+        case SliceOutcome::finished:
+        case SliceOutcome::stalled:
+        case SliceOutcome::stale:
+            return TickOutcome::more;
+        case SliceOutcome::yielded:
+            return TickOutcome::idle;
+        case SliceOutcome::no_space:
+            if (const auto ended = make_room_for(db, fence, boundary, stop, now))
+                return *ended;
+            return TickOutcome::more;
+        case SliceOutcome::store_error:
+            return TickOutcome::store_error;
+        }
+        return TickOutcome::store_error;
+    }
+    switch (digest_batch(db, fence, plan, policy, boundary, limits, nullptr, stop, now)) {
+    case BatchOutcome::more:
+    case BatchOutcome::stale:
+        return TickOutcome::more;
+    case BatchOutcome::pass_done:
+    case BatchOutcome::yielded:
+        return TickOutcome::idle;
+    case BatchOutcome::store_error:
+        return TickOutcome::store_error;
+    }
+    return TickOutcome::store_error;
+}
+
 } // namespace yuzu::imprint

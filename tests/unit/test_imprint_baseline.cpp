@@ -336,6 +336,8 @@ struct Rig {
     std::map<std::string, std::uint64_t> listing_births; // path -> the creation time its listing reports
     std::vector<std::string> excluded;                   // the operator's list, as the settings hold it
     int opened_units{0};
+    std::function<void()> on_stamp;                      // runs inside every stamp
+    std::optional<int64_t> free_bytes{100 * kGiB};       // what the free-disk probe answers
     std::function<bool()> stop = [] { return false; };
     std::vector<std::chrono::milliseconds> naps;
     std::vector<std::string> cursors_at_release;
@@ -368,6 +370,8 @@ struct Rig {
         boundary.open_unit = [this](const ImprintUnit&) { return open_unit(); };
         boundary.now = [this] { return tree.clock; };
         boundary.fs_scope = [this] { return scope(); };
+        boundary.plan = [this] { return plan; };
+        boundary.free_disk = [this] { return free_bytes; };
         boundary.nap = [this](std::chrono::milliseconds d) {
             naps.push_back(d);
             tree.clock += d;
@@ -449,6 +453,8 @@ struct Rig {
             if (scope_held == 0)
                 ++calls_outside_scope;
             ++stamp_calls;
+            if (on_stamp)
+                on_stamp();
             const std::string path = fsw::walk_detail::join(dir, e.name);
             StampAnswer a;
             if (placeholders.contains(path)) {
@@ -491,6 +497,7 @@ struct Rig {
                 return to_string(v.state);
         return "absent";
     }
+    TickOutcome step() { return baseline_step(*db, boundary, stop, now); }
     BatchOutcome batch() {
         return digest_batch(*db, fence, plan, policy, boundary, limits, load.get(), stop, now);
     }
@@ -1305,4 +1312,189 @@ TEST_CASE("imprint baseline: a sync under settings that have changed stores noth
     REQUIRE(r.db->update_settings(list).has_value());
     CHECK(r.sync().outcome == SyncOutcome::stale);
     CHECK(r.volume_state(second.volume_key) == "absent");
+}
+
+// ---- one step of the baseline ----
+
+namespace {
+
+/// Adds `dirs` directories of `files` names each straight to the store, through a second connection with no
+/// page ceiling, so a test can reach the admission target without walking a device. Directory i is
+/// newer than directory i - 1.
+void fill_store(Rig& r, int dirs, int files, int name_bytes, int first_dir = 0) {
+    const int64_t root = *r.db->ensure_dir(r.volume_id, std::nullopt, "", 0, 0);
+    sqlite3* raw = nullptr;
+    REQUIRE(sqlite3_open_v2(r.db_path().string().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+    const auto exec = [&](const char* sql) { REQUIRE(sqlite3_exec(raw, sql, nullptr, nullptr, nullptr) == SQLITE_OK); };
+    exec("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE");
+    sqlite3_stmt* dir = nullptr;
+    sqlite3_stmt* file = nullptr;
+    sqlite3_stmt* path = nullptr;
+    REQUIRE(sqlite3_prepare_v2(raw, "INSERT INTO dirs(volume_id, parent_dir_row, name, depth, newest_change_at) VALUES (?1, ?2, ?3, 1, ?4)", -1, &dir, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_prepare_v2(raw, "INSERT INTO files(volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, hash_state, changed_at) VALUES (?1, ?2, 1, 1, 1, 1, 'pending', 1)", -1, &file, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_prepare_v2(raw, "INSERT INTO paths(file_row, dir_row, name) VALUES (?1, ?2, ?3)", -1, &path, nullptr) == SQLITE_OK);
+    const std::string pad(static_cast<std::size_t>(name_bytes), 'p');
+    for (int d = first_dir; d < first_dir + dirs; ++d) {
+        const std::string dname = "fill" + std::to_string(d);
+        sqlite3_bind_int64(dir, 1, r.volume_id);
+        sqlite3_bind_int64(dir, 2, root);
+        sqlite3_bind_text(dir, 3, dname.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(dir, 4, 1000 + d);
+        REQUIRE(sqlite3_step(dir) == SQLITE_DONE);
+        sqlite3_reset(dir);
+        const auto dir_row = sqlite3_last_insert_rowid(raw);
+        for (int f = 0; f < files; ++f) {
+            std::uint8_t id[16] = {static_cast<std::uint8_t>(d), static_cast<std::uint8_t>(f), 0xAB};
+            sqlite3_bind_int64(file, 1, r.volume_id);
+            sqlite3_bind_blob(file, 2, id, 16, SQLITE_TRANSIENT);
+            REQUIRE(sqlite3_step(file) == SQLITE_DONE);
+            sqlite3_reset(file);
+            sqlite3_bind_int64(path, 1, sqlite3_last_insert_rowid(raw));
+            sqlite3_bind_int64(path, 2, dir_row);
+            const std::string name = pad + std::to_string(f);
+            sqlite3_bind_text(path, 3, name.c_str(), -1, SQLITE_TRANSIENT);
+            REQUIRE(sqlite3_step(path) == SQLITE_DONE);
+            sqlite3_reset(path);
+        }
+    }
+    sqlite3_finalize(dir);
+    sqlite3_finalize(file);
+    sqlite3_finalize(path);
+    exec("COMMIT");
+    sqlite3_close(raw);
+}
+
+std::string evicted_rows(Rig& r) { return r.text("SELECT count(*) FROM coverage WHERE kind = 'evicted'"); }
+
+} // namespace
+
+TEST_CASE("imprint baseline: a step walks the first volume, then digests it, then waits", "[imprint][baseline][step]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 1, 10);
+    r.add_file("/r/b", 2, 20);
+    CHECK(r.step() == TickOutcome::more); // the walk reached its end
+    CHECK(r.progress().phase == BaselinePhase::enumerated);
+    CHECK(*r.db->entry_count() == 2);
+    CHECK(r.hashed_paths.empty());
+    CHECK(r.step() == TickOutcome::idle); // the digest pass ran off the end
+    CHECK(r.hashed_paths.size() == 2);
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(r.volume_state(r.unit.volume_key) == "building");
+}
+
+TEST_CASE("imprint baseline: with the switch off a step opens nothing and writes nothing", "[imprint][baseline][step]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 1);
+    SettingsChange off;
+    off.enabled = false;
+    REQUIRE(r.db->update_settings(off).has_value());
+    CHECK(r.step() == TickOutcome::idle);
+    CHECK(r.opened_units == 0);
+    CHECK(*r.db->entry_count() == 0);
+    CHECK(r.stamp_calls == 0);
+}
+
+TEST_CASE("imprint baseline: a store that does not admit stores nothing and makes no room", "[imprint][baseline][step]") {
+    for (const char* why : {"a budget under the minimum", "a disk under its floor", "a disk that could not be read"}) {
+        Rig r;
+        r.listing_ids["/r"] = 77;
+        r.add_file("/r/a", 1);
+        fill_store(r, 2, 10, 100);
+        const auto rows = *r.db->entry_count();
+        INFO(why);
+        if (std::string{why}.starts_with("a budget")) {
+            SettingsChange small;
+            small.budget_bytes = kMinBudgetBytes - kMiB;
+            REQUIRE(r.db->update_settings(small).has_value());
+        } else if (std::string{why}.find("floor") != std::string::npos) {
+            r.free_bytes = 0;
+        } else {
+            r.free_bytes = std::nullopt;
+        }
+        CHECK(r.step() == TickOutcome::idle);
+        CHECK(*r.db->entry_count() == rows);
+        CHECK(r.stamp_calls == 0);
+        CHECK(evicted_rows(r) == "0");
+    }
+}
+
+TEST_CASE("imprint baseline: at the admission target a step evicts the coldest directory and goes on storing entries",
+          "[imprint][baseline][step]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    SettingsChange budget;
+    budget.budget_bytes = kMinBudgetBytes; // the smallest workable store: a 16 MiB admission target
+    REQUIRE(r.db->update_settings(budget).has_value());
+    REQUIRE(r.db->apply_budget(kMinBudgetBytes).has_value());
+    const int64_t target = admission_target_pages(kMinBudgetBytes, 4096);
+    for (int next = 0; r.db->storage_bytes().used_pages() < target && next < 500; next += 5)
+        fill_store(r, 5, 100, 3000, next);
+    REQUIRE(r.db->storage_bytes().used_pages() >= target);
+    const auto rows = *r.db->entry_count();
+    r.add_file("/r/new", 5000);
+
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(evicted_rows(r) != "0");                  // the coldest directory was evicted to make room
+    CHECK(*r.db->entry_count() < rows + 1);         // and the walk's entry went in after it
+    CHECK(r.text("SELECT count(*) FROM paths WHERE name = 'new'") == "1");
+    // the coldest directory was the first one filled, and the newest still holds its names
+    CHECK(r.text("SELECT count(*) FROM paths p JOIN dirs d ON d.dir_row = p.dir_row WHERE d.name = 'fill0'") == "0");
+    CHECK(r.text("SELECT count(*) FROM paths p JOIN dirs d ON d.dir_row = p.dir_row WHERE d.name = 'fill0' OR "
+                 "d.newest_change_at = (SELECT max(newest_change_at) FROM dirs WHERE name LIKE 'fill%')") != "0");
+}
+
+TEST_CASE("imprint baseline: a budget under the minimum adds no eviction to the maintenance tick",
+          "[imprint][baseline][step]") {
+    // Two identical stores: one runs the maintenance tick alone, the other the tick and then the baseline.
+    const auto leftover = [](bool with_baseline) {
+        Rig r;
+        r.listing_ids["/r"] = 77;
+        r.add_file("/r/a", 1);
+        fill_store(r, 40, 100, 3000);
+        SettingsChange small;
+        small.budget_bytes = 8 * kMiB;
+        REQUIRE(r.db->update_settings(small).has_value());
+        const std::function<bool()> go = [] { return false; };
+        (void)run_tick(*r.db, go, 5);
+        if (with_baseline)
+            (void)r.step();
+        return std::pair{r.text("SELECT count(*) FROM paths"), r.text("SELECT count(*) FROM coverage")};
+    };
+    CHECK(leftover(true) == leftover(false));
+}
+
+TEST_CASE("imprint baseline: a switch turned off mid-slice commits nothing and keeps the position",
+          "[imprint][baseline][step]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 1);
+    r.add_file("/r/b", 2);
+    r.on_stamp = [&r] {
+        SettingsChange off;
+        off.enabled = false;
+        REQUIRE(r.db->update_settings(off).has_value());
+    };
+    const auto before = *r.db->progress(r.volume_id);
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(*r.db->entry_count() == 0);
+    CHECK(*r.db->progress(r.volume_id) == before);
+}
+
+TEST_CASE("imprint baseline: a list changed mid-hash records no digest and leaves the cursor", "[imprint][baseline][step]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 1);
+    REQUIRE(r.step() == TickOutcome::more); // walked
+    const auto plain = r.hasher;
+    r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d, const std::function<bool()>& b) {
+        SettingsChange list;
+        list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+        REQUIRE(r.db->update_settings(list).has_value());
+        return plain(path, d, b);
+    };
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(file_state(r, "a") == "pending//1");
+    CHECK(r.db->digest_cursor()->after_size == 0);
 }

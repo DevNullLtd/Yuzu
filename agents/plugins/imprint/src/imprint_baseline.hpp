@@ -9,6 +9,7 @@
 
 #include "imprint_db.hpp"
 #include "imprint_exclusions.hpp"
+#include "imprint_maintenance.hpp"
 #include "imprint_volumes.hpp"
 
 #include <yuzu/agent/win_file_hash.hpp> // handle_hash_deadline: the one deadline rule for a hash
@@ -227,6 +228,8 @@ struct Boundary {
     std::function<void(std::chrono::milliseconds)> nap;
     std::function<std::optional<int64_t>()> free_disk;
     std::function<ScopeGuard()> fs_scope;
+    /// The directory holding imprint.db, in the walk's spelling: the baseline never indexes the store's own files.
+    std::string store_dir;
 };
 
 // ---- what a hash answer means ----
@@ -422,5 +425,15 @@ struct SyncResult {
                                       const std::vector<std::string>& excluded_dirs, const FoldFn& fold,
                                       const Boundary& boundary, const std::function<bool()>& stop, int64_t now);
 
+
+// ---- one step of the baseline ----
+
+/// One step of the baseline, run after the budget's own maintenance: reads the settings (off means nothing
+/// at all), syncs the volumes to the device's plan, asks the store whether it may take more, makes room
+/// while it is capped, and then runs ONE slice of the first volume still being walked, or else ONE batch of
+/// digests. `more` when work remains or the step was cut short by a stop or a settings change (the next step
+/// reads the new settings); `idle` when there is nothing to do or the device is busy.
+[[nodiscard]] TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary,
+                                        const std::function<bool()>& stop, int64_t now);
 
 } // namespace yuzu::imprint

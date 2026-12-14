@@ -14,6 +14,10 @@ imprint_sources = files(
 if host_machine.system() == 'windows'
   imprint_deps += cxx.find_library('advapi32')  # imprint_db.cpp: the owner-only DACL pass
 endif
+if host_machine.system() == 'darwin'
+  # CoreFoundation: the exclusion list folds names by the macOS NFC-plus-case-fold rule
+  imprint_deps += dependency('appleframeworks', modules: ['CoreFoundation'], include_type: 'system')
+endif
 
 # Assigned (not anonymous) so tests/meson.build's link_depends can name this build output.
 imprint_plugin_lib = shared_library(
