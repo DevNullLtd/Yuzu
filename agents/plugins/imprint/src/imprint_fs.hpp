@@ -25,7 +25,8 @@
 
 namespace yuzu::imprint {
 
-/// The 32 bytes of a lowercase hex digest; nullopt when it is not one. The bounded hashers answer hex.
+/// The 32 bytes a 64-character hex digest names; nullopt when the text is not 64 characters long. The
+/// callers pass a bounded hasher's own lower-case hex, so the characters themselves are not checked.
 [[nodiscard]] inline std::optional<Sha256Digest> digest_of_hex(const std::string& hex) noexcept {
     if (hex.size() != 2 * std::tuple_size_v<Sha256Digest>)
         return std::nullopt;
@@ -53,7 +54,7 @@ namespace yuzu::imprint {
 /// The Boundary of this device. `store_dir` is the directory holding imprint.db in the walk's spelling.
 /// `nap` waits (the worker passes a wait that a stop request ends), `free_disk` probes the volume holding the
 /// store, and `cancel` is the plugin's flag that a shutdown sets: a hash in flight stops at its next read.
-/// Nothing here is held between ticks except the device-load reader's own baseline.
+/// Nothing here is held between ticks: each tick copies the load reader and takes a fresh device-load baseline.
 [[nodiscard]] inline Boundary make_boundary(std::string store_dir, std::function<void(std::chrono::milliseconds)> nap,
                                             std::function<std::optional<int64_t>()> free_disk,
                                             std::shared_ptr<std::atomic<bool>> cancel) {

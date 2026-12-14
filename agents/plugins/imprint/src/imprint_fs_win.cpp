@@ -211,7 +211,7 @@ public:
             return answer;
         const auto digest = digest_of_hex(hashed.hex);
         if (!digest)
-            return HashAnswer{}; // a digest that is not 32 bytes of hex is a failed read
+            return HashAnswer{}; // digest text that is not 64 characters is a failed read
         answer.sha256 = *digest;
         answer.before = hashed.stamp; // the call proved the stamp equal before the first read and after the last
         answer.after = hashed.stamp;

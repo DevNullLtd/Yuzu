@@ -338,7 +338,8 @@ ImprintDb::open(const std::filesystem::path& path, const OpenSeams& seams) {
 #ifdef _WIN32
     // Create or re-secure imprint.db, -wal, -shm and -journal BEFORE SQLite touches them, and
     // refuse a planted file (foreign owner or extra hard link).
-    // Fail closed: a store the pass cannot show to be owner-only is not opened (Alex 2026-12-14).
+    // Fail closed (the routed-concern row for imprint, clause 1): a store the pass cannot show to be
+    // owner-only is not opened.
     yuzu::win::OwnerOnlyDbDacl dacl;
     if (!dacl.ok()) {
         return std::unexpected(std::format(
@@ -529,7 +530,7 @@ ImprintDb::open(const std::filesystem::path& path, const OpenSeams& seams) {
 
 #ifndef _WIN32
     // Owner-only (0600) on the store and its sidecars, as Echo does, and a failure refuses the open:
-    // a store that cannot be made owner-only is not used (Alex 2026-12-14, fail closed). A sidecar
+    // a store that cannot be made owner-only is not used (the routed-concern row, clause 1). A sidecar
     // that does not exist yet (-wal, -shm, -journal) has nothing to harden; `nofollow` so a link
     // swapped in since the check above does not have its target changed. The handle SQLite holds is
     // released by `db` on every early return.

@@ -2,8 +2,11 @@
  * imprint_baseline.hpp -- the first complete index of a device (ADR-3019 D7 to D9): how a walk's
  * answers become rows in the store, and the steps that walk, hash and keep the position durable.
  *
- * This header is the pure half: the mappings from what a walk or a stamp reports to what the store
- * keeps. Nothing here opens a file, reads a clock or touches the store.
+ * The top of this header is the pure half: the mappings from what a walk or a stamp reports to what the
+ * store keeps, and the Boundary the steps ask for the operating system and the clock. The steps themselves
+ * (enumerate_slice, digest_batch, sync_volumes, apply_policy_change, baseline_step) are declared below it
+ * and defined in imprint_baseline.cpp: they read and write the store, and reach a file or a clock only
+ * through the Boundary.
  */
 #pragma once
 
@@ -294,9 +297,9 @@ inline constexpr std::chrono::milliseconds kDigestBatchWindow{10'000};
 inline constexpr int64_t kDigestBatchFiles = 32;
 static_assert(kDigestBatchWindow < yuzu::shared::file_search::kMaxSlice);
 
-/// The deadline of one hash. The PR2 rule for the file's size, stretched by 100/duty where the hash is
-/// paced between its reads (the duty nap must not eat the budget: pass 100 where it is not), and kept
-/// inside what the batch's governor can pace.
+/// The deadline of one hash. `handle_hash_deadline`, agent core's rule for the file's size, stretched by
+/// 100/duty where the hash is paced between its reads (the duty nap must not eat the budget: pass 100 where
+/// it is not), and kept inside what the batch's governor can pace.
 [[nodiscard]] constexpr std::chrono::milliseconds paced_hash_deadline(uint64_t size, unsigned duty_percent) noexcept {
     const auto base = yuzu::agent::win::handle_hash_deadline(size);
     const auto scaled = base * 100 / std::max(duty_percent, 1u);
@@ -317,8 +320,8 @@ enum class Continuity { same, replaced, unknown };
 /// Compares the stored identity with what a listing of the volume's root shows. A listing that failed, or
 /// that names no id, says nothing (`unknown`). A different id is another volume, and so are two creation
 /// times that are both known and differ; an unknown creation time on either side is no evidence of change.
-/// An empty stored identity is a volume seen for the first time. Text that is not an identity was not
-/// written by this build and is another volume.
+/// An empty stored identity is a volume seen for the first time. Text that does not parse as an identity
+/// is treated as another volume.
 [[nodiscard]] inline Continuity volume_continuity(std::string_view stored,
                                                   const yuzu::shared::fs_walk::ListResult& root) {
     if (root.error || root.file_id == 0)
