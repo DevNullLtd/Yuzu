@@ -204,9 +204,12 @@ public:
             if (cancel_)
                 cancel_->store(true); // a hash in flight ends at its next read, before the stop request
         }
-        // The worker's destructor signals its thread and joins it: a step is bounded, a nap ends on
-        // the stop request and a hash on the cancel flag, so this returns well inside the agent's
-        // shutdown grace. The store closes after.
+        // The worker's destructor signals its thread and joins it. A nap ends on the stop request, a
+        // step between its batches and a hash at its next read, but each of those is a cooperative
+        // check: a read stalled in the kernel holds the worker, and this join, until it returns, and
+        // on Windows a hash in flight ends only at its own deadline. This join is therefore not
+        // bounded by the agent's shutdown grace (ADR-3019 D6 asks that every blocking call be
+        // bounded; docs/imprint.md states where this build does not meet it). The store closes after.
         worker.reset();
         db.reset();
     }

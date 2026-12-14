@@ -171,9 +171,14 @@ filesystem mounted at the same place) has its entries removed by row and is walk
   until one of them changes.
 - The walk is not a snapshot: an entry created behind the resume point between two slices can be missed
   until the volume is walked again.
-- On Linux and macOS a read has no deadline of its own (ADR-3008 D7). A hash checks its deadline and the
-  stop request between reads, so one read that blocks in the kernel on a failing local disk holds the worker
-  until it returns. On Windows the bounded call returns at the deadline and the file stays pending.
+- **Not every blocking call is bounded.** ADR-3019 D6 asks that every blocking call be bounded under
+  ADR-3008, and this build does not meet it. The Windows volume list, the Windows hash and the device load
+  reading are agent-core calls that return at a deadline. A directory listing or a file open on any
+  operating system, the mount table read on Linux and macOS and every read of a hash on Linux and macOS run
+  on the worker, which checks its deadline and the stop request between calls: one that blocks in the kernel
+  on a failing local disk holds the worker, and with it the join at shutdown, until it returns, so shutdown
+  can outlast the agent's grace. On Windows a hash in flight runs on to its own deadline (at most 30
+  minutes), and a file whose hash timed out stays pending.
 - A file whose hash timed out is pending and is retried by the hourly rule above.
 - A Windows placeholder row carries no size and no time: the file is never opened.
 - A filesystem that reports no creation time for a volume's root cannot show that the volume was replaced
@@ -330,7 +335,10 @@ flowchart LR
   thread outlives the plugin. A tick is a bounded number of batches that checks for a stop between batches,
   so a join returns within one batch, or within one merge of coverage rows (at most 4096 names). A step of
   the baseline waits only through the worker's own wait, which a stop request ends, and the plugin's cancel
-  flag ends a hash in flight at its next read. Each batch
+  flag ends a hash in flight at its next read. Every one of those is a cooperative check, so the join is
+  not bounded by the agent's shutdown grace: a read stalled in the kernel holds the worker, and the join,
+  until it returns, and on Windows a hash in flight ends at its own deadline (ADR-3019 D6 asks that every
+  blocking call be bounded; the Limits list in section 4 names where this build does not meet it). Each batch
   reads the stored switch and budget under the store lock it runs in, so a switch-off or a corrected budget
   takes effect at the next batch, and with the switch off a batch reads the settings and writes nothing.
 - **One containment.** `execute` runs its body inside `execute_contained`, so an exception becomes one
