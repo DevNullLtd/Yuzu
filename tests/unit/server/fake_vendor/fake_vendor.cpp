@@ -8,11 +8,11 @@
  *  - the head is read exactly (MSG_PEEK / SSL_peek up to the blank line), so "the body was never
  *    read" is a fact the record can state; the spike read the head with 4 KiB reads and counted
  *    the over-read as body;
- *  - the read, write, drip and hold loops wait in slices of at most 20 ms (the handshake-fault
- *    ClientHello read is one poll of up to 2 s, and the wait for the listening socket to close is
- *    up to 1 s), check the stop flag and are bounded by a
- *    per-connection cap, and stop() shuts live sockets down and detaches a thread it cannot join in
- *    time (the spike's finish() joined unbounded).
+ *  - the read, write, drip and hold loops wait in slices of at most 20 ms, check the stop flag and
+ *    are bounded by a per-connection cap (longer waits: the handshake-fault ClientHello read, one
+ *    poll of up to 2 s; the listening-socket close, up to 1 s; and send_close_notify, up to 50
+ *    polls of 20 ms, about 1 s, with no stop-flag check); stop() shuts live sockets down and
+ *    detaches a thread it cannot join in time (the spike's finish() joined unbounded).
  */
 
 #include "fake_vendor.hpp"

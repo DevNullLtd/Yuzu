@@ -28,10 +28,11 @@
 /// assertion runs on those threads; the test thread reads snapshots (`connections()`), which are
 /// copied under the listener's mutex. Every wait has a timeout. The server-side read, write, drip
 /// and hold loops wait in slices of at most 20 ms and check the stop flag between slices, and they
-/// are bounded by `ListenerOptions::connection_cap`; two waits are longer: the ClientHello read of
-/// the DripServerHello handshake fault (a single poll of up to 2 s that `stop()`'s socket shutdown
-/// also ends) and the wait of up to 1 s for the accept loop to close the listening socket when a
-/// script asks for that. `stop()` shuts every live socket down (SHUT_RDWR), waits at most
+/// are bounded by `ListenerOptions::connection_cap`; three waits are longer: the ClientHello read
+/// of the DripServerHello handshake fault (one poll of up to 2 s, also ended by `stop()`'s socket
+/// shutdown), the wait of up to 1 s for the accept loop to close the listening socket when a
+/// script asks for that, and `send_close_notify`'s wait (up to 50 polls of 20 ms, about 1 s, with
+/// no stop-flag check). `stop()` shuts every live socket down (SHUT_RDWR), waits at most
 /// `stop_join_timeout` and detaches a thread that has not finished by then (memory-safe: each
 /// thread holds the shared state, and the detach is reported on stderr, with `stop()` returning
 /// false), so a failing test cannot hang the binary in teardown.

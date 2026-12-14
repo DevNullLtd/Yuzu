@@ -755,8 +755,9 @@ SendResult HttplibOutboundTransport::send(const PreparedRequest& request, Deadli
     try {
         send_call(cfg_, lookup_, pool_, request, deadline, out);
     } catch (...) {
-        // Outside any attempt (an allocation while vetting or planning): every attempt catches
-        // its own throws. A client existed only if an attempt counted one.
+        // Outside any attempt (vetting, planning), or a throw run_attempt does not catch (it
+        // catches only std::system_error from Watchdog::start(), and what exchange() throws).
+        // No attempt counted a client: local_resource_unavailable (not_sent); else ambiguous.
         out.core = core_of(out.attempts > 0 ? OutcomeReason::ExceptionDuringSend
                                             : OutcomeReason::LocalResourceUnavailable);
     }

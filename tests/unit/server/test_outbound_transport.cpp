@@ -8,8 +8,8 @@
  * connection. The transport's own report is what is judged, never the evidence.
  *
  * Most cases assert the outcome AND the reason (YUZU_CHECK_SEND). Some assert less, or something
- * else, on purpose; this is not a complete list. A case that only rules an outcome out checks
- * `!= Definite` or `!= NotSent` (the partly handed body case and the descriptor-leak case); the
+ * else, on purpose; this is not a complete list. The partly handed body case rules outcomes out
+ * (`!= Definite`, `!= NotSent`) and checks FinalMidBody only when it read a status of 200; the
  * "no status is stored as 0" case checks the outcome and the status in its first section; the
  * second-socket refusal case checks the reason only in the rows where httplib opens a second
  * socket; the outcome counter case checks metric labels and counts, not reasons; and the
