@@ -23,6 +23,7 @@
  * switched on, and the tag store becoming unreadable.
  */
 
+#include "request_credential_pin.hpp"
 #include "test_execution_owner_scope_rig.hpp"
 #include "test_route_sink.hpp"
 #include "test_stream_authority_api_helpers.hpp"
@@ -1077,7 +1078,10 @@ TEST_CASE("GET /api/v1/events refuses an attach whose credential dies while anot
     EventsRig E{db.dsn()};
     const auto second =
         GENERATE(std::string{"same user"}, std::string{"other user"}, std::string{"second token"});
-    CAPTURE(second);
+    // Pinned: the request's own state, where the second lookup yields no session. With the pin
+    // lifted, the attach's own comparison of the two sessions is what refuses.
+    const bool pinned = GENERATE(true, false);
+    CAPTURE(second, pinned);
     const auto exec = E.r.ids.minter_pending;
     auto both = E.r.two_credentials(second);
     {
@@ -1088,11 +1092,13 @@ TEST_CASE("GET /api/v1/events refuses an attach whose credential dies while anot
 
     E.r.on_admit = [&](authz::FleetReadGate&) {
         both.end_first();
+        if (!pinned)
+            request_pin::end_request();
     };
     const auto res = E.sink.dispatch("GET", "/api/v1/events?execution_id=" + exec, {},
                                      "application/json", both.headers);
     REQUIRE(res);
-    CHECK(res->status == 503);
+    CHECK(res->status == (pinned ? 401 : 503));
     CHECK_FALSE(res->content_provider_);
     CHECK(E.r.audit("api.v1.events.subscribe").size() == rows_before);
     E.expect_released(exec);

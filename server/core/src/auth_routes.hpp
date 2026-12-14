@@ -413,9 +413,10 @@ public:
     /// that has already cleared its authorization gate via require_auth or
     /// require_permission and just needs to know who's calling.
     ///
-    /// One principal per request: once the step-up chokepoint has passed a gated request, a
-    /// resolution that lands on any other principal returns nullopt (the caller's ordinary
-    /// "no session" answer), on every credential path (`detail::step_up_binding_admits`).
+    /// One credential per request: the first resolution that succeeds in a request scope pins its
+    /// credential, and a later one that lands on any other credential (of the same user or
+    /// another) returns nullopt, the caller's ordinary "no session" answer
+    /// (`request_credential_pin.hpp`).
     std::optional<auth::Session> resolve_session(const httplib::Request& req);
 
     /// Re-validate the credential on a HELD-OPEN stream (MCP `GET /mcp/v1/`),
@@ -1274,8 +1275,8 @@ private:
                                   const auth::Session& session, const std::string& securable_type,
                                   const std::string& operation);
 
-    /// The credential walk behind `resolve_session`, before the per-request binding is applied.
-    /// Only `resolve_session` calls it, so no return path can skip the binding.
+    /// The credential walk behind `resolve_session`, before the request credential pin is applied.
+    /// Only `resolve_session` calls it, so no return path can skip the pin.
     std::optional<auth::Session> resolve_session_unbound(const httplib::Request& req);
 
     /// SHA-256 hex of the `yuzu_session` cookie when the request carries one; empty

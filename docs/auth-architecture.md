@@ -959,30 +959,30 @@ by each handler.
   `rotate`/`confirm` routes re-evaluate on every call, including an
   idempotent re-serve. A per-request stash lets the handler's own
   `step_up_fn` call (kept as a second, identical check) reuse the verdict
-  instead of reading enrollment state a second time. One principal per
-  request: once the central check passes a gated request, every
-  `AuthRoutes::resolve_session` call for that request yields the same principal or
-  none, and a pass is honoured only for the principal that earned it. The stash is
+  instead of reading enrollment state a second time. One credential per
+  request ("One credential per request" below) holds every later resolution to the
+  credential the request was authenticated with,
+  and a pass is honoured only for the principal that earned it. The stash is
   bound to the principal the central check decided on (principal class exactly, plus
   a fingerprint of principal kind, auth source and username) as well as to the
   request and the action label: a handler whose own resolved session is a different
   principal does not consume it, the pass is spent, and that session is evaluated
   afresh. For the two `kFactorCredential` rows the pass also carries the factor
   generation the check admitted (`StepUpAdmission`), handed to the handler under
-  the same identity check, so only the principal that earned the pass can claim it. The binding outlives the pass until the end of the request, and
-  `resolve_session` applies it on every credential path, so a resolution that would
-  land on another principal returns no session and the route answers its ordinary
-  no-session response (usually `401`; approve and reject answer `503` with
-  `retry_after_ms` 5000 when the change falls between the handler's two resolutions). The documented direct validators (the elevation routes, the
+  the same identity check, so only the principal that earned the pass can claim it. The request credential pin outlives the pass until the end of the
+  request, so a resolution that would land on another credential returns no session
+  and the route answers its ordinary no-session response (usually `401`; approve and
+  reject answer `503` with `retry_after_ms` 5000 when the change falls between the
+  handler's two resolutions). The documented direct validators (the elevation routes, the
   login and SSO callbacks, the MFA enrolment confirm, the SCIM bearer, stream
-  revalidation) do not authorise a gated handler. The stash and the binding are
-  thread-local: a resolution made on another thread is unbound (admitted, as for any
+  revalidation) do not authorise a gated handler. The stash and the pin are
+  thread-local: a resolution made on another thread is unpinned (admitted, as for any
   non-gated request), and no `kRequired` route resolves off the worker thread today.
   The pass, its consumer (`consume_step_up_pass`), the `handler_skipped` outcome (a
   report-only tripwire raised when a 2xx follows an unspent pass) and the in-handler
   calls themselves are transitional. Chokepoint PR 2: the pass and the in-handler
   calls may be deleted once handlers consume the centrally resolved session or the
-  repeated resolves are removed (#6200); the binding stays until then. Until then
+  repeated resolves are removed (#6200); the pin stays until then. Until then
   the in-handler calls remain
   as defence in depth (45 distinct labels: one per enforced row, 43 (41
   `kRequired` and 2 `kFactorCredential`), plus the two the elevation path uses).
@@ -5218,6 +5218,38 @@ many* attempts occurred while only ~1% carry a forensic log line with
 timestamp/source — state this plainly if asked "can you show every attempt". When delegation
 ships it will use a **server-issued artifact**, never a client-asserted
 header, so these names stay rejected on client ingress permanently.
+
+## One credential per request (#7815)
+
+A request can carry more than one credential: a session cookie, `Authorization: Bearer`
+and `X-Yuzu-Token`. `AuthRoutes::resolve_session` takes the first that works, and each gate
+and handler resolves again. One principal per request is therefore enforced as one
+**credential** per request (`server/core/src/request_credential_pin.hpp`):
+
+- The first resolution that succeeds in a request scope pins its credential. Every later
+  resolution of that request yields the same credential or nothing. A second credential of
+  the same user is a different credential.
+- A credential is what `stream_attach::credential_id` reads: principal kind, auth source,
+  API token id, MCP tier, service scope and username. Role, JIT elevation and MFA proof
+  age are not part of it, so a step-up or an elevation does not change it.
+- Pre-routing opens the scope and post-routing ends it, per worker thread. `TestRouteSink`
+  opens one per dispatch.
+- The pin is applied in `resolve_session`, and also in the in-request credential check
+  behind `revalidate_stream` (the workflow run's step boundary) and in the elevation routes,
+  which validate the cookie directly.
+- An audit row or analytics event written after the pinned credential stopped resolving
+  still names the request's first actor. That record is never an authorization input.
+
+Behaviour: if the first credential stops working part-way through a request (revoked,
+signed out, expired or unreadable), the rest of that request is refused (`401`, or `503`
+where the handler resolves the caller separately) even though the request also carries a
+second, valid credential. A new request is authenticated with whatever still works.
+
+Not covered by the pin: held-open response providers (they run after post-routing; the
+event streams compare the attach credential themselves, and the MCP `GET /mcp/v1/` stream
+rechecks against the principal it is bound to), background threads, a resolution made on
+another thread during a request, and the credential classes that do not resolve a session
+through `resolve_session` (SCIM bearer, device tokens, agent gRPC).
 
 ## API tokens and automation
 

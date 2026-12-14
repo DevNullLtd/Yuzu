@@ -17,6 +17,7 @@
  * and release races.
  */
 
+#include "request_credential_pin.hpp"
 #include "test_execution_owner_scope_rig.hpp"
 #include "test_route_sink.hpp"
 #include "test_stream_authority_api_helpers.hpp"
@@ -1019,7 +1020,10 @@ TEST_CASE("the legacy stream refuses an attach whose credential dies between any
         GENERATE(std::string{"same user"}, std::string{"other user"}, std::string{"second token"});
     // 1 = between the two gates, 2 = between the second gate and the resolver.
     const int after = GENERATE(1, 2);
-    CAPTURE(second, after);
+    // Pinned: the request's own state. With the pin lifted, the route's own comparison is what
+    // refuses. Pinned and ended between the gates, the second gate finds no session (401).
+    const bool pinned = GENERATE(true, false);
+    CAPTURE(second, after, pinned);
     auto both = rig.two_credentials(second);
     {
         const auto whole = r.sink.Get("/events", both.headers); // both alive: admitted
@@ -1028,12 +1032,15 @@ TEST_CASE("the legacy stream refuses an attach whose credential dies between any
     }
     r.gate_calls = 0;
     r.after_gate = [&](int n) {
-        if (n == after)
+        if (n == after) {
             both.end_first();
+            if (!pinned)
+                request_pin::end_request();
+        }
     };
     const auto res = r.sink.Get("/events", both.headers);
     REQUIRE(res);
-    CHECK(res->status == 503);
+    CHECK(res->status == (pinned && after == 1 ? 401 : 503));
     CHECK_FALSE(res->content_provider_);
     CHECK(r.budget.active() == 0);
     CHECK(r.bus.listener_count() == 0);

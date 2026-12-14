@@ -121,6 +121,7 @@
 #include "step_up_wiring.hpp" // post-read body cap + MFA step-up chokepoint (the post-read stage body)
 #include "mfa_binding_gauge.hpp" // yuzu_auth_mfa_binding_enforcement_ok (#6079)
 #include "step_up_gate.hpp" // MFA step-up chokepoint (policy table: step_up_policy.hpp)
+#include "request_credential_pin.hpp" // one credential per request
 #include "same_site_write_gate.hpp" // cookie-session writes require a same-site Origin or Referer
 #include "rest_a4_envelope_http.hpp"
 #include "inventory_ingestion.hpp"
@@ -18150,6 +18151,9 @@ private:
             // slot above. A stash left by a prior request on this thread must never be seen by
             // this one.
             detail::clear_step_up_pass();
+            // One credential per request: the scope opens here and post-routing
+            // (finish_step_up_pass) ends it. request_credential_pin.hpp.
+            request_pin::begin_request();
 
             // principal_class metric (PR 4.5) — defensive reset at the TOP of
             // pre-routing, before all early returns, mirroring the quota

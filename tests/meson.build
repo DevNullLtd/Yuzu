@@ -2157,6 +2157,7 @@ if build_server
       'unit/server/test_stream_authority_api.cpp', # #7815: StreamAuthorityApi seam + the shared close helper (frame bytes, audit policy, counters), production adapters on the real-gate rig
       'unit/server/test_stream_events_api.cpp', # #7815: GET /api/v1/events stream authority recheck (unwired seam is 503; recheck cases follow)
       'unit/server/test_stream_executions_sse.cpp', # #7815: GET /sse/executions/{id} stream authority recheck (unwired seam is 503; recheck cases follow)
+      'unit/server/test_request_credential_pin.cpp',   # #7815: one credential per HTTP request
       'unit/server/test_stream_legacy_events.cpp', # #7815: legacy GET /events stream authority recheck (unwired seam is 503; recheck cases follow)
       'unit/server/test_execution_mutation_owner_key.cpp', # #5557: cancel/rerun admission keys on ExecutionOwnerKey; username stays the audit principal
       'unit/server/test_workflow_executions_list_authz.cpp', # #3526: /fragments/executions real fleet-read confinement

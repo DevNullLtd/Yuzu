@@ -189,8 +189,12 @@ struct Rig {
     // cannot leak a stash into the next test, and a test never starts on another's leftovers.
     // A test that needs a stash to SURVIVE a Rig (arming one "as a previous request would have
     // left it") must keep that Rig alive for the duration, not scope it in a block.
-    Rig() { detail::clear_step_up_pass(); }
-    ~Rig() { detail::clear_step_up_pass(); }
+    Rig() { reset(); }
+    ~Rig() { reset(); }
+    static void reset() {
+        detail::clear_step_up_pass();
+        yuzu::server::request_pin::end_request(); // the chokepoint opens a scope on a pass
+    }
     Rig(const Rig&) = delete;
     Rig& operator=(const Rig&) = delete;
 
@@ -2572,7 +2576,7 @@ TEST_CASE("pass identity: the fingerprint separates fields and is deterministic"
     CHECK(fp("human", "engine_token", "a").engine); // the engine auth source is an engine class
 }
 
-// ── the per-request principal binding ────────────────────────────────────────
+// ── the request credential pin, armed by the chokepoint ────────────────────────────────────────
 
 namespace {
 // Holds the digest-failure test seam on for one scope.
@@ -2584,18 +2588,18 @@ struct IdentityFault {
 };
 } // namespace
 
-// One principal per request: once the chokepoint passes a gated request, a later session
-// resolution for that request is admitted only for the principal the check was made for.
+// One credential per request: once the chokepoint passes a gated request, a later session
+// resolution for that request is admitted only for the credential the check was made for.
 TEST_CASE("binding: later resolutions for a gated request are admitted only for its principal",
-          "[stepup][gate][stepbind]") {
+          "[stepup][gate][stepbind][pin]") {
     Rig rig;
     rig.session = make_session("alice", "local", Role::admin, ago(10s));
     const auto alice = *rig.session;
     auto req = make_request("POST", kTokensPattern, "/api/v1/tokens");
 
-    SECTION("no stash: every session is admitted") {
-        CHECK(detail::step_up_binding_admits(req, alice));
-        CHECK(detail::step_up_binding_admits(req, make_session("bob", "local", Role::user)));
+    SECTION("no scope: every session is admitted") {
+        CHECK(request_pin::admits(alice));
+        CHECK(request_pin::admits(make_session("bob", "local", Role::user)));
     }
 
     httplib::Response res;
@@ -2607,67 +2611,71 @@ TEST_CASE("binding: later resolutions for a gated request are admitted only for 
 
     SECTION("armed: the same identity is admitted, whatever its role or proof age") {
         arm();
-        CHECK(detail::step_up_binding_admits(req, alice));
-        CHECK(detail::step_up_binding_admits(req, make_session("alice", "local", Role::user,
-                                                               ago(2h))));
+        CHECK(request_pin::admits(alice));
+        CHECK(request_pin::admits(make_session("alice", "local", Role::user, ago(2h))));
     }
     SECTION("armed: a different username, auth source, principal kind or engine class is refused") {
         arm();
-        CHECK_FALSE(detail::step_up_binding_admits(req, make_session("bob", "local", Role::admin)));
-        CHECK_FALSE(detail::step_up_binding_admits(req, make_session("alice", "oidc", Role::admin)));
-        CHECK_FALSE(
-            detail::step_up_binding_admits(req, make_session("alice", "api_token", Role::admin)));
+        CHECK_FALSE(request_pin::admits(make_session("bob", "local", Role::admin)));
+        CHECK_FALSE(request_pin::admits(make_session("alice", "oidc", Role::admin)));
+        CHECK_FALSE(request_pin::admits(make_session("alice", "api_token", Role::admin)));
         auto other_kind = make_session("alice", "local", Role::admin);
         other_kind.principal_kind = "service";
-        CHECK_FALSE(detail::step_up_binding_admits(req, other_kind));
-        CHECK_FALSE(detail::step_up_binding_admits(req, engine_session("alice")));
-        CHECK_FALSE(detail::step_up_binding_admits(req, engine_session("engine:ci")));
+        CHECK_FALSE(request_pin::admits(other_kind));
+        CHECK_FALSE(request_pin::admits(engine_session("alice")));
+        CHECK_FALSE(request_pin::admits(engine_session("engine:ci")));
         // A refusal does not disarm the binding: the bound principal is still admitted.
-        CHECK(detail::step_up_binding_admits(req, alice));
+        CHECK(request_pin::admits(alice));
     }
-    SECTION("armed for another request address: this request is unbound") {
+    SECTION("armed: the pin is not keyed on the request object") {
         arm();
-        auto other = make_request("POST", kTokensPattern, "/api/v1/tokens");
-        REQUIRE(&other != &req);
-        CHECK(detail::step_up_binding_admits(other, make_session("bob", "local", Role::admin)));
+        // A copy of the request, or a second request object, resolved on this thread before the
+        // scope ends is held to the same credential.
+        CHECK_FALSE(request_pin::admits(make_session("bob", "local", Role::admin)));
     }
     SECTION("the binding outlives the pass: it holds after the pass is spent") {
         arm();
         REQUIRE(detail::consume_step_up_pass(req, alice, std::string(kTokensLabel), nullptr));
-        CHECK(detail::step_up_binding_admits(req, alice));
-        CHECK_FALSE(detail::step_up_binding_admits(req, make_session("bob", "local", Role::admin)));
-        CHECK_FALSE(detail::step_up_binding_admits(req, engine_session("engine:ci")));
+        CHECK(request_pin::admits(alice));
+        CHECK_FALSE(request_pin::admits(make_session("bob", "local", Role::admin)));
+        CHECK_FALSE(request_pin::admits(engine_session("engine:ci")));
     }
     SECTION("the binding also outlives a pass refused for identity") {
         arm();
         CHECK_FALSE(detail::consume_step_up_pass(req, make_session("bob", "local", Role::admin),
                                                  std::string(kTokensLabel), nullptr));
-        CHECK(detail::step_up_binding_admits(req, alice));
-        CHECK_FALSE(detail::step_up_binding_admits(req, make_session("bob", "local", Role::admin)));
+        CHECK(request_pin::admits(alice));
+        CHECK_FALSE(request_pin::admits(make_session("bob", "local", Role::admin)));
     }
-    SECTION("the end-of-request clears drop the binding") {
+    SECTION("the end of the request lifts the pin") {
         arm();
-        SECTION("pre-routing / fail-closed clear") {
-            detail::clear_step_up_pass();
-        }
-        SECTION("post-routing report") {
-            httplib::Response done;
-            done.status = 200;
-            detail::finish_step_up_pass(req, done, &rig.metrics);
-        }
-        CHECK(detail::step_up_binding_admits(req, make_session("bob", "local", Role::admin)));
+        httplib::Response done;
+        done.status = 200;
+        detail::finish_step_up_pass(req, done, &rig.metrics);
+        CHECK(request_pin::admits(make_session("bob", "local", Role::admin)));
+    }
+    SECTION("the next request's scope starts unpinned") {
+        arm();
+        request_pin::begin_request();
+        CHECK(request_pin::admits(make_session("bob", "local", Role::admin)));
+    }
+    SECTION("clearing the pass stash alone (the fail-closed path) keeps the pin") {
+        arm();
+        detail::clear_step_up_pass();
+        CHECK_FALSE(request_pin::admits(make_session("bob", "local", Role::admin)));
     }
     SECTION("a refused request arms no binding") {
         rig.session = make_session("alice", "local", Role::admin, ago(1h));
         REQUIRE(detail::apply_step_up_chokepoint(req, res, rig.deps()) ==
                 StepUpChokepointResult::kRefused);
-        CHECK(detail::step_up_binding_admits(req, make_session("bob", "local", Role::admin)));
+        CHECK(request_pin::admits(make_session("bob", "local", Role::admin)));
     }
     detail::clear_step_up_pass();
 }
 
-TEST_CASE("binding: a refusal logs one fixed-text warning per hundred and never names the principal",
-          "[stepup][gate][stepbind]") {
+TEST_CASE(
+    "binding: a refusal logs one fixed-text warning per hundred and never names the principal",
+    "[stepup][gate][stepbind][pin]") {
     Rig rig;
     rig.session = make_session("yuzu_test_alice", "local", Role::admin, ago(10s));
     auto req = make_request("POST", kTokensPattern, "/api/v1/tokens");
@@ -2679,10 +2687,11 @@ TEST_CASE("binding: a refusal logs one fixed-text warning per hundred and never 
     yuzu::test::LogCapture capture;
     // The line is sampled and the counter is process-wide, so drive a full period.
     for (int i = 0; i < 100; ++i)
-        REQUIRE_FALSE(detail::step_up_binding_admits(req, other));
+        REQUIRE_FALSE(request_pin::admits(other));
     capture.stop();
     const auto logs = capture.text();
-    CHECK(count_occurrences(logs, "not the principal the step-up check was made for") == 1);
+    CHECK(count_occurrences(logs, "not the credential this request was first authenticated with") ==
+          1);
     CHECK(logs.find("yuzu_test_alice") == std::string::npos);
     CHECK(logs.find("yuzu_test_carol") == std::string::npos);
     detail::clear_step_up_pass();
@@ -2690,14 +2699,14 @@ TEST_CASE("binding: a refusal logs one fixed-text warning per hundred and never 
 
 // A digest that cannot be computed fails closed at every site that needs one.
 TEST_CASE("binding: an identity digest failure fails closed at the chokepoint, consume and binding",
-          "[stepup][gate][stepbind]") {
+          "[stepup][gate][stepbind][pin]") {
     Rig rig;
     rig.session = make_session("alice", "local", Role::admin, ago(10s));
     const auto alice = *rig.session;
     auto req = make_request("POST", kTokensPattern, "/api/v1/tokens");
     httplib::Response res;
 
-    SECTION("chokepoint: the request is refused 503 and nothing is armed") {
+    SECTION("chokepoint: the request is refused 503 and nothing is pinned") {
         {
             const IdentityFault fault;
             REQUIRE(detail::apply_step_up_chokepoint(req, res, rig.deps()) ==
@@ -2710,7 +2719,7 @@ TEST_CASE("binding: an identity digest failure fails closed at the chokepoint, c
         REQUIRE(rig.audits.size() == 1);
         CHECK(rig.audits[0].detail.find("reason=chokepoint_exception") != std::string::npos);
         // No pass and no binding: a later resolution is unconstrained, and a consume finds nothing.
-        CHECK(detail::step_up_binding_admits(req, make_session("bob", "local", Role::admin)));
+        CHECK(request_pin::admits(make_session("bob", "local", Role::admin)));
         CHECK_FALSE(detail::consume_step_up_pass(req, alice, std::string(kTokensLabel), nullptr));
     }
     SECTION("consume: false, and the pass is spent") {
@@ -2724,22 +2733,15 @@ TEST_CASE("binding: an identity digest failure fails closed at the chokepoint, c
         // Spent: the principal that earned it cannot consume it once the digest works again.
         CHECK_FALSE(detail::consume_step_up_pass(req, alice, std::string(kTokensLabel), nullptr));
         // The binding is untouched.
-        CHECK(detail::step_up_binding_admits(req, alice));
-        CHECK_FALSE(detail::step_up_binding_admits(req, make_session("bob", "local", Role::admin)));
+        CHECK(request_pin::admits(alice));
+        CHECK_FALSE(request_pin::admits(make_session("bob", "local", Role::admin)));
     }
-    SECTION("binding check: an armed binding admits nobody while the digest fails") {
+    SECTION("the pin does not depend on the step-up digest") {
         REQUIRE(detail::apply_step_up_chokepoint(req, res, rig.deps()) ==
                 StepUpChokepointResult::kPassed);
-        {
-            const IdentityFault fault;
-            CHECK_FALSE(detail::step_up_binding_admits(req, alice));
-            CHECK_FALSE(detail::step_up_binding_admits(req, make_session("bob", "local", Role::admin)));
-        }
-        CHECK(detail::step_up_binding_admits(req, alice));
-    }
-    SECTION("binding check: with no binding armed the digest is never needed") {
         const IdentityFault fault;
-        CHECK(detail::step_up_binding_admits(req, alice));
+        CHECK(request_pin::admits(alice));
+        CHECK_FALSE(request_pin::admits(make_session("bob", "local", Role::admin)));
     }
     detail::clear_step_up_pass();
 }
@@ -2790,7 +2792,7 @@ struct ResolveBindingFixture {
 } // namespace
 
 TEST_CASE("resolve_session: a gated request resolves to the principal it was passed for, or none",
-          "[stepup][gate][stepbind][auth_routes]") {
+          "[stepup][gate][stepbind][pin][auth_routes]") {
     ResolveBindingFixture fix;
     const auto alice_cookie = fix.mint("yuzu_test_alice");
     const auto bob_cookie = fix.mint("yuzu_test_bob");
@@ -2830,20 +2832,23 @@ TEST_CASE("resolve_session: a gated request resolves to the principal it was pas
         CHECK_FALSE(fix.routes->require_auth(req, res).has_value());
         CHECK(res.status == 401);
     }
-    SECTION("armed for alice: another request is not constrained") {
+    SECTION("armed for alice: the next request is not constrained") {
         const auto req =
             ResolveBindingFixture::gated_request({{"Cookie", "yuzu_session=" + alice_cookie}});
         REQUIRE(fix.arm_for(rig, req) == StepUpChokepointResult::kPassed);
         const auto other =
             ResolveBindingFixture::gated_request({{"Cookie", "yuzu_session=" + bob_cookie}});
+        // Held while the first request's scope is open, free once it ends.
+        CHECK_FALSE(fix.routes->resolve_session(other).has_value());
+        request_pin::begin_request();
         const auto s = fix.routes->resolve_session(other);
         REQUIRE(s.has_value());
         CHECK(s->username == "yuzu_test_bob");
     }
-    SECTION("the end-of-request clear lifts the binding") {
+    SECTION("the end of the request lifts the pin") {
         auto req = ResolveBindingFixture::gated_request({{"Cookie", "yuzu_session=" + alice_cookie}});
         REQUIRE(fix.arm_for(rig, req) == StepUpChokepointResult::kPassed);
-        detail::clear_step_up_pass();
+        request_pin::end_request();
         req.headers.clear();
         req.headers.emplace("Cookie", "yuzu_session=" + bob_cookie);
         const auto s = fix.routes->resolve_session(req);
@@ -2854,7 +2859,7 @@ TEST_CASE("resolve_session: a gated request resolves to the principal it was pas
 
 TEST_CASE("resolve_session: the binding holds on the Bearer and X-Yuzu-Token paths and across a "
           "credential change",
-          "[pg][stepup][gate][stepbind][auth_routes]") {
+          "[pg][stepup][gate][stepbind][pin][auth_routes]") {
     yuzu::test::ApiTokenStorePg api_tokens;
     ResolveBindingFixture fix(api_tokens.get());
     const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
@@ -2944,7 +2949,7 @@ TEST_CASE("pass stash: an unconsumed pass on a 2xx response is counted handler_s
 // `httplib::Request` address, so the address is not a key. These cases run the sequences the
 // clear sites in server.cpp (pre-routing top, post-routing) and the chokepoint's fail-closed
 // path exist for, through the same `detail::` entry points those sites call. Consume is not a
-// clear site: it spends the pass and leaves the binding armed.
+// clear site: it spends the pass and leaves the request pinned.
 // server.cpp's own calls are pinned by test_step_up_wiring.cpp.
 TEST_CASE("pass stash lifecycle: a pass armed by request A is not consumable by request B at the "
           "same address",
@@ -3288,13 +3293,13 @@ TEST_CASE_METHOD(EquivFixture,
           StepUpChokepointResult::kPassed);
     CHECK(fresh_res.status == -1);
     CHECK(audits.empty());
-    detail::clear_step_up_pass();
+    Rig::reset(); // the next request: no pass and no pinned credential
 
     session = make_session("bob", "local", Role::user, ago(1h));
     httplib::Response bob_res;
     CHECK(detail::apply_step_up_chokepoint(req, bob_res, make_deps()) ==
           StepUpChokepointResult::kPassed);
-    detail::clear_step_up_pass();
+    Rig::reset();
 }
 
 // ── both gates over real stores: the chain, the legacy interleaving, the mixed version (#6079) ──

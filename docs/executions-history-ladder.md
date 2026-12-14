@@ -841,11 +841,12 @@ server takes the first that still works. A stream uses one of them: the session 
 admitted serves ownership, the stream lease, the route's own audit rows and the recheck. Every other
 lookup on the attach path, the legacy route's second gate included, must answer with the same
 credential (user, credential kind, token, MCP tier, service scope and principal kind), or the attach is
-refused with a 503 before the lease and the bus subscription. A recheck answered by another credential,
+refused (`401` or `503`) before the lease and the bus subscription. This is the attach's case of the
+rule every request follows, "One credential per request" in `docs/auth-architecture.md`. A recheck answered by another credential,
 the same user's included, closes the stream as `credential_revoked`. If a session cookie on the request
 could not be read, such an answer is unknown instead: it confirms nothing and the stream rides the
-outage grace. A gate's own refusal row still
-resolves the request for its actor.
+outage grace. A gate's own refusal row names the
+request's first actor.
 
 **One exception to "any difference closes it".** With RBAC enforcement off, a replica whose cached view
 of that setting is older than its 5 s refresh bound has the gate skip its legacy-open arm, so a caller

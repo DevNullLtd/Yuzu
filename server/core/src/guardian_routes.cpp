@@ -1502,10 +1502,11 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
     const std::string now = format_iso_utc(now_epoch_seconds());
     row.created_at = now;
     row.updated_at = now;
-    if (auto session = auth_fn_(req, res)) {
-        row.created_by = session->username;
-        row.updated_by = session->username;
-    }
+    const auto session = auth_fn_(req, res);
+    if (!session)
+        return; // 401 written: the gate's credential is gone, so nothing is created
+    row.created_by = session->username;
+    row.updated_by = session->username;
 
     if (auto r = store_->create_rule(row); !r) {
         if (guardian_rule_error_is_store_fault(r.error())) {
@@ -1616,10 +1617,11 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
     Baseline b;
     b.name = name;
     b.description = get("description");
-    if (auto session = auth_fn_(req, res)) {
-        b.created_by = session->username;
-        b.updated_by = session->username;
-    }
+    const auto session = auth_fn_(req, res);
+    if (!session)
+        return; // as the Guard create: nothing is created
+    b.created_by = session->username;
+    b.updated_by = session->username;
     auto created = baseline_store_->create_baseline(b);
     if (!created)
         return fail("Create failed: " + std::string(strip_conflict_prefix(created.error())));
@@ -1725,10 +1727,11 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     // it, clearing the flag and converging the fleet to the new set. Format: a JSON
     // array of rule_id strings (parsed back in baseline_store.cpp).
     b->deployed_snapshot = nlohmann::json(*members_result).dump();
-    if (auto session = auth_fn_(req, res)) {
-        b->deployed_by = session->username;
-        b->updated_by = session->username;
-    }
+    const auto session = auth_fn_(req, res);
+    if (!session)
+        return; // 401 written: the gate's credential is gone, so nothing is deployed
+    b->deployed_by = session->username;
+    b->updated_by = session->username;
     if (auto r = baseline_store_->update_baseline(*b); !r) {
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "failure", "GuaranteedState", baseline_id,
@@ -1838,8 +1841,10 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
     // Rename only — preserve lifecycle + deploy stamps + description (the form has
     // no description field, so don't let an absent value wipe it).
     b->name = name;
-    if (auto session = auth_fn_(req, res))
-        b->updated_by = session->username;
+    const auto session = auth_fn_(req, res);
+    if (!session)
+        return; // as the Guard create: nothing is saved
+    b->updated_by = session->username;
     if (auto r = baseline_store_->update_baseline(*b); !r)
         return fail("Save failed: " + std::string(strip_conflict_prefix(r.error())));
     if (auto r = baseline_store_->set_members(baseline_id, member_ids); !r)

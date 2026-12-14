@@ -4626,7 +4626,9 @@ void RestApiV1::register_routes(
                       return;
                   }
                   auto session = auth_fn(req, res);
-                  const std::string principal = session ? session->username : std::string{};
+                  if (!session)
+                      return; // auth_fn answered 401: the gate's credential is gone
+                  const std::string principal = session->username;
                   // #1398: JIT-elevation-aware, matching every other session-derived
                   // caller — threaded into bundle_orch->dispatch() below so an
                   // admin's bundle step on an AdminOrApproval-gated pair is not
@@ -5003,7 +5005,9 @@ void RestApiV1::register_routes(
                      return;
                  }
                  auto session = auth_fn(req, res);
-                 const std::string principal = session ? session->username : std::string{};
+                 if (!session)
+                     return; // auth_fn answered 401
+                 const std::string principal = session->username;
                  const bool is_admin =
                      session && auth::effective_role(*session) == auth::Role::admin; // JIT elevation
                  const auto id = req.matches[1].str();

@@ -1206,15 +1206,17 @@ TEST_CASE("instruction_routes: POST import stores the AUTHENTICATED caller as cr
     CHECK(r3->status == 200);
     CHECK(created_by("test.route.import.creator.odd") == "alice");
 
-    // No resolvable session: the claim is still not trusted (stored empty, as the POST create
-    // route does).
+    // No resolvable session after the gate: nothing is stored (as the POST create route does),
+    // so neither the claim nor a blank creator reaches the store.
     h.resolve_session_username.clear();
     json anon = doc("test.route.import.creator.anon");
     anon["created_by"] = "someone-else";
     auto r4 = h.sink.Post("/api/instructions/import", anon.dump());
     REQUIRE(r4);
-    CHECK(r4->status == 200);
-    CHECK(created_by("test.route.import.creator.anon").empty());
+    CHECK(r4->status == 503);
+    const auto anon_row = w.store.get_definition("test.route.import.creator.anon");
+    REQUIRE(anon_row.has_value());
+    CHECK_FALSE(anon_row->has_value());
     h.resolve_session_username = "alice";
 
     // A malformed body is refused exactly as before: 400, one denied row, nothing stored.

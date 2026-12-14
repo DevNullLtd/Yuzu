@@ -1,4 +1,5 @@
 #include "auth_routes.hpp"
+#include "request_credential_pin.hpp"
 #include "oidc_writer_gate.hpp"
 
 #include <yuzu/log_token.hpp> // log_key_token: the IdP callback error parameters in a log line
@@ -590,13 +591,12 @@ std::optional<auth::Session> AuthRoutes::synthesize_token_session(const ApiToken
 }
 
 std::optional<auth::Session> AuthRoutes::resolve_session(const httplib::Request& req) {
-    // One principal per request. Once the step-up chokepoint has passed a gated request, every
-    // later resolution for it must yield the same principal or none: the walk below falls through
+    // One credential per request (request_credential_pin.hpp): the walk below falls through
     // cookie, Bearer and X-Yuzu-Token, so a later resolution is not guaranteed to land on the
-    // principal the check was made for. The binding is applied here, to whatever the walk
-    // returns, so no path of it can skip it. A request with no binding armed is unaffected.
+    // credential the first one did. The pin is applied here, to whatever the walk returns, so no
+    // path of it can skip it.
     auto session = resolve_session_unbound(req);
-    if (session && !detail::step_up_binding_admits(req, *session))
+    if (session && !request_pin::admits(*session))
         return std::nullopt;
     return session;
 }
@@ -784,7 +784,11 @@ auth::CredentialCheck AuthRoutes::stream_credential_core(
             // A credential that now resolves to a DIFFERENT principal is a rebind, and
             // a rebind revokes the stream's authority: the stream carries the original
             // principal's messages and must not survive the change.
-            if (session->username == expected_principal) {
+            if (session->username != expected_principal)
+                return R::kRevoked;
+            // Inside a request scope the cookie answers only if it is the credential the request
+            // was authenticated with; otherwise the token headers may still hold that one.
+            if (request_pin::admits(*session)) {
                 if (resolved)
                     *resolved = std::move(session);
                 if (!confirmation_age)
@@ -793,7 +797,6 @@ auth::CredentialCheck AuthRoutes::stream_credential_core(
                 return cookie_age > auth::kSessionConfirmationFreshness ? R::kValidStale
                                                                         : R::kValid;
             }
-            return R::kRevoked;
         }
         // Cookie present but dead — fall through to the token headers, exactly as
         // resolve_session does.
@@ -819,7 +822,8 @@ auth::CredentialCheck AuthRoutes::stream_credential_core(
                                          : ApiTokenStore::TokenReadMode::kCached);
         switch (checked.status) {
         case ApiTokenStore::TokenCheck::kValid:
-            if (checked.token && checked.token->principal_id == expected_principal) {
+            if (checked.token && checked.token->principal_id == expected_principal &&
+                request_pin::admits_token(checked.token->token_id)) {
                 // A live token row is NOT sufficient. synthesize_token_session applies two
                 // further gates before it will mint a session, and the "a stream lives iff
                 // a fresh request would still authenticate" invariant is only true if this
@@ -2082,7 +2086,13 @@ AuditEvent AuthRoutes::make_audit_event(const httplib::Request& req, const std::
     // Resolve principal via cookie / Bearer token / X-Yuzu-Token (same as require_auth).
     // Without this, audit rows for API-token-authenticated requests (REST API automation
     // and every MCP tool call) would have an empty `principal`, breaking the audit trail.
-    if (auto session = resolve_session(req)) {
+    auto session = resolve_session(req);
+    // The credential can stop resolving in the middle of a request (a revoke, a sign-out, the
+    // handler's own invalidation). The row still names who the request was authenticated as.
+    if (!session)
+        if (const auto* first = request_pin::first_actor())
+            session = *first;
+    if (session) {
         event.principal = session->username;
         // effective_role so an action taken under an active JIT elevation is
         // audited as `admin` (the role it was AUTHORIZED as), not the base role —
@@ -2337,7 +2347,11 @@ void AuthRoutes::emit_event(const std::string& event_type, const httplib::Reques
     ae.attributes = attrs;
     ae.payload = payload_data;
 
-    if (auto session = resolve_session(req)) {
+    auto session = resolve_session(req);
+    if (!session) // as make_audit_event: the event keeps the request's first actor
+        if (const auto* first = request_pin::first_actor())
+            session = *first;
+    if (session) {
         ae.principal = session->username;
         // effective_role: an elevated session's analytics row reflects admin too
         // (#1748 H1/L4). No-op when not elevated.
@@ -6421,7 +6435,8 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
             return;
         }
         auto session = auth_mgr_.validate_session(token, auth::SessionTouch::kSlide);
-        if (!session) {
+        // Also 401 when this cookie is not the credential the request was authenticated with.
+        if (!session || !request_pin::admits(*session)) {
             res.status = 401;
             res.set_content(detail::a4_denial(res, 401, "unauthorized"), "application/json");
             return;
@@ -6849,7 +6864,7 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
                       return;
                   }
                   auto session = auth_mgr_.validate_session(token, auth::SessionTouch::kSlide);
-                  if (!session) {
+                  if (!session || !request_pin::admits(*session)) {
                       res.status = 401;
                       res.set_content(detail::a4_denial(res, 401, "unauthorized"), "application/json");
                       return;

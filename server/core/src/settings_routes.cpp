@@ -4150,9 +4150,10 @@ void SettingsRoutes::register_routes(
                 selected.insert(std::move(decoded));
         }
         auto session = auth_fn_(req, res);
+        if (!session)
+            return; // 401 written: the gate's credential is gone, so nothing is saved
         const auto json = routed_types_to_json(selected);
-        auto rc = runtime_config_store_->set("dex_alert_routing", json,
-                                             session ? session->username : "unknown");
+        auto rc = runtime_config_store_->set("dex_alert_routing", json, session->username);
         if (!rc) {
             res.status = 500;
             res.set_header("HX-Trigger",
@@ -4217,7 +4218,9 @@ void SettingsRoutes::register_routes(
             return;
         }
         auto session = auth_fn_(req, res);
-        const std::string by = session ? session->username : "unknown";
+        if (!session)
+            return; // as above: nothing is saved
+        const std::string by = session->username;
         bool ok = true;
         ok &= runtime_config_store_->set("dex_blast_min_devices", std::to_string(min_dev), by)
                   .has_value();
@@ -4276,8 +4279,9 @@ void SettingsRoutes::register_routes(
             return;
         }
         auto session = auth_fn_(req, res);
-        auto rc = runtime_config_store_->set("dex_cohort_export_key", key,
-                                             session ? session->username : "unknown");
+        if (!session)
+            return; // as above: nothing is saved
+        auto rc = runtime_config_store_->set("dex_cohort_export_key", key, session->username);
         if (!rc) {
             res.status = 500;
             res.set_header(
@@ -5183,10 +5187,9 @@ void SettingsRoutes::register_routes(
         if (!runtime_config_store_) {
             persist_errors.emplace_back("store: runtime configuration store unavailable");
         } else {
-            auto who = std::string("admin");
-            auto session = auth_fn_(req, res);
-            if (session)
-                who = session->username;
+            // The caller resolved above: the provider is already swapped, so the save and its
+            // audit row must not depend on a second lookup.
+            const std::string who = caller->username;
             // Every result is observed. `set()` is [[nodiscard]] for this reason: a
             // discarded rejection reported "saved" for a write the store refused.
             auto note = [&](const char* k, std::expected<void, std::string> r) {

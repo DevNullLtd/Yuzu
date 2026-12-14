@@ -65,6 +65,7 @@
 // header, never silent misbehaviour.
 
 #include "http_route_sink.hpp"
+#include "request_credential_pin.hpp"
 
 #include <httplib.h>
 
@@ -189,6 +190,9 @@ public:
 
             auto res = std::make_unique<httplib::Response>();
             res->status = 200;
+            // As in the server: one credential for the whole request (pre-routing to
+            // post-routing), and none carried to the next one.
+            const yuzu::server::request_pin::RequestScope pin_scope;
             route.handler(req, *res);
             return res;
         }

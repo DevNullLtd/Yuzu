@@ -17,7 +17,10 @@ cpp-safety judged the ledger complete at 485b02f0e7 and reported no new raw reso
 | Browser retry timers and `EventSource` objects (`instruction_ui.cpp`, `static/yuzu-operate.js`) | page script | on a close or renew | teardown in the page script (`clearTimeout` seen in `yuzu-operate.js`; drawer teardown not re-checked for this ledger), or page unload |
 | Session confirmation age (0b573a6d41): optional `std::chrono::milliseconds*` out-parameter of `validate_session`, plus value fields and time points in the watch | caller's stack, watch state | per recheck | scope exit; borrowed pointer not retained (cpp-safety: no new state beyond plain values) |
 | Dropped-frame counter pointer and `on_dropped` watch hook (9a7db40386, 809d7fe0b8) | metrics registry owns the counter; the watch holds the hook | attach | with the registry and the provider |
+| `request_pin::Pin` (one credential per request): a `Session` copy and its credential id, `thread_local` | the httplib worker thread | first successful resolution inside a request scope | `end_request` from `finish_step_up_pass` (post-routing), the next `begin_request` (pre-routing), or `RequestScope` in `TestRouteSink`; `first_actor()` lends a pointer that callers copy at once |
 
 No new thread, file descriptor, handle, SQLite or OpenSSL object, or subprocess.
 
 Sanitizers: cpp-safety asked for ASan/UBSan and TSan on the stream suites at head. The sanitizer runs ran at or before e55917512e, not on 551e580772 or 52538d8609; no result is recorded here.
+
+The request-pin row was added after 52538d8609; cpp-safety has not reviewed it and no sanitizer ran on it.

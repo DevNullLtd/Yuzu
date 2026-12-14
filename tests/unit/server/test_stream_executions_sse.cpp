@@ -18,6 +18,7 @@
  * bus subscription and the listener back at baseline.
  */
 
+#include "request_credential_pin.hpp"
 #include "test_execution_owner_scope_rig.hpp"
 #include "test_route_sink.hpp"
 #include "test_stream_authority_api_helpers.hpp"
@@ -968,7 +969,10 @@ TEST_CASE("the dashboard stream refuses an attach whose credential dies while an
     Live L{rig};
     const auto second =
         GENERATE(std::string{"same user"}, std::string{"other user"}, std::string{"second token"});
-    CAPTURE(second);
+    // Pinned: the request's own state, where the second lookup yields no session. With the pin
+    // lifted, the attach's own comparison of the two sessions is what refuses.
+    const bool pinned = GENERATE(true, false);
+    CAPTURE(second, pinned);
     const auto exec = rig.ids.minter_pending;
     auto both = rig.two_credentials(second);
     {
@@ -980,10 +984,12 @@ TEST_CASE("the dashboard stream refuses an attach whose credential dies while an
 
     rig.on_admit = [&](authz::FleetReadGate&) {
         both.end_first();
+        if (!pinned)
+            request_pin::end_request();
     };
     const auto res = L.attach(exec, both.headers);
     REQUIRE(res);
-    CHECK(res->status == 503);
+    CHECK(res->status == (pinned ? 401 : 503));
     CHECK_FALSE(res->content_provider_);
     CHECK(rig.audit("execution.live_subscribe").size() == rows_before);
     CHECK(L.budget.active() == 0);
