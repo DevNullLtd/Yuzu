@@ -101,9 +101,11 @@ void check_b5(MemSampler& mem) {
     const long rss = mem.rss_growth_kb();
     const long vsz = mem.vsize_growth_kb();
     INFO("peak RSS growth " << rss << " kB, peak VmSize growth " << vsz << " kB, limit "
-                            << kB5LimitKb << " kB");
+                            << kB5LimitKb << " kB (VmSize: plus " << thread_stack_vsz_kb()
+                            << " kB for the fixture's thread)");
     CHECK(rss <= kB5LimitKb);
-    CHECK(vsz <= kB5LimitKb);
+    // VmSize: one more thread stack is the fake vendor's connection thread (same process).
+    CHECK(vsz <= kB5LimitKb + thread_stack_vsz_kb());
 }
 
 } // namespace
@@ -532,7 +534,11 @@ TEST_CASE("partb T4a-d: drips before and after the status, by D + 500 ms (EC2, A
     };
     const auto c = GENERATE(
         Case{"T4a status line", fv::Script::drip_status_line(), O::Ambiguous, R::DeadlineExceeded},
-        Case{"T4b headers", fv::Script::drip_headers(), O::Ambiguous, R::DeadlineExceeded},
+        // T4b: the status line (200) has been read when the deadline cuts the call, so the status
+        // fact is 200 (d2 line 53: the handler's status, else httplib's); the request body was
+        // handed and no ack sample was taken (the handler never ran), so classify step 3
+        // (d2.1 A-NS1 item 3) gives FinalAckUnsampled. Still Ambiguous, never NotSent.
+        Case{"T4b headers", fv::Script::drip_headers(), O::Ambiguous, R::FinalAckUnsampled},
         Case{"T4c Content-Length body", fv::Script::drip_body(fv::Framing::Length),
              O::EffectAssumed, R::SuccessDeadline},
         Case{"T4d chunked body", fv::Script::drip_body(fv::Framing::Chunked), O::EffectAssumed,

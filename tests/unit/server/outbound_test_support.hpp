@@ -36,6 +36,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -81,8 +82,25 @@ inline constexpr Ms kReturnBound{500};
 /// Scheduling slack on top of a bound, for a loaded CI host. Bounds are asserted, never exact
 /// times; a run that needs more than this is a finding, not noise.
 inline constexpr Ms kSchedSlack{250};
-/// B5: C + 8 MiB with C = OutboundBodyCap::StatusOnly (1 MiB).
+/// B5: C + 8 MiB with C = OutboundBodyCap::StatusOnly (1 MiB). The 8 MiB is one thread stack: the
+/// transport's watchdog thread.
 inline constexpr long kB5LimitKb = 1024 + 8 * 1024;
+/// Address space of one new thread's stack plus its guard page, in kB (8196 with glibc's default
+/// 8 MiB stack). The spike measured the client in its own process; here the fake vendor's
+/// connection thread for the judged request lives in the same process, so its stack is in the
+/// VmSize growth too (two new 8392704-byte stack mappings per judged request, observed with
+/// strace). `check_b5` in the Part B file allows exactly that one stack on top of `kB5LimitKb`.
+[[nodiscard]] inline long thread_stack_vsz_kb() {
+    pthread_attr_t a;
+    std::size_t stack = 0;
+    std::size_t guard = 0;
+    if (::pthread_getattr_default_np(&a) != 0)
+        return 8196;
+    const bool ok = ::pthread_attr_getstacksize(&a, &stack) == 0 &&
+                    ::pthread_attr_getguardsize(&a, &guard) == 0;
+    (void)::pthread_attr_destroy(&a);
+    return ok ? static_cast<long>((stack + guard) / 1024) : 8196;
+}
 /// How long a test waits for the fixture to settle (connections finished, threads gone).
 inline constexpr Ms kSettle{5000};
 /// G4 quiet period after a return: nothing may reach a server afterwards.
