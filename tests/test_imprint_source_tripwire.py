@@ -1,11 +1,22 @@
 #!/usr/bin/env python3
 """Imprint source tripwire (ADR-3019, ADR-3008): what the plugin's own text may not contain.
 
-Over agents/plugins/imprint/src/*.{cpp,hpp}, with comments and string/char literals blanked:
+Over agents/plugins/imprint/src/*.{cpp,hpp}, with comments and string/char literals blanked.
+
+What this build reads: the store (through sqlite), the directories and file stamps of the volumes it
+indexes (through the shared walker, on handles the OS shells hold) and the bytes of a file it hashes
+(through the shared bounded hashers, on a held handle, never by path). Each of those calls has ONE
+home file, named below; a call anywhere else is a finding.
+
   (a) no directory enumeration of its own: opendir, readdir, scandir, fts, nftw, getdents,
       getattrlistbulk, FindFirstFile/FindNextFile, NtQueryDirectoryFile and std::filesystem's
-      (recursive_)directory_iterator. The one shared walker (the shared fs_walk) is the only walker
-      a later change may call, and its caller names it here on purpose, in that change;
+      (recursive_)directory_iterator. The one shared walker (`walk_ordered`) is called only in
+      imprint_baseline.cpp;
+  (a2) the OS reads each have one home: open_checked, match_facts, hash_stream_bounded and
+      read_mount_table only in imprint_fs_posix.cpp; WinDirLeg, open_file_attributes_at,
+      hash_file_handle_bounded, read_volumes and ScopedExposedPlaceholderView only in
+      imprint_fs_win.cpp. hash_fd_regular (a hash of a descriptor that names a path), open_file_read_at
+      and open_file_no_reparse (a data open by name) are named nowhere in the plugin;
   (b) no process spawn: system, popen, fork, vfork, exec*, posix_spawn, CreateProcess*, ShellExecute*,
       WinExec, and no include of the argv runner;
   (c) no detached thread (`.detach(` or `->detach(`), and no thread of any other spelling than the
@@ -50,6 +61,22 @@ FILE_OPEN = re.compile(
     r"\b(std::[iow]?fstream|[iow]?fstream|fopen|_wfopen|freopen|openat|creat|CreateFile(?:2|[AW])?|mmap"
     r"|read_file_content_chunk)\b|(?<![\w>)\]])::\s*open\s*\(")
 JOIN = re.compile(r"\bjoin\s*\(")
+# Names with one home file each. A name is a site wherever it is spelled in code, other than its home.
+HOMES = (
+    ("walk_ordered", "imprint_baseline.cpp"),
+    ("open_checked", "imprint_fs_posix.cpp"),
+    ("match_facts", "imprint_fs_posix.cpp"),
+    ("hash_stream_bounded", "imprint_fs_posix.cpp"),
+    ("read_mount_table", "imprint_fs_posix.cpp"),
+    ("WinDirLeg", "imprint_fs_win.cpp"),
+    ("open_file_attributes_at", "imprint_fs_win.cpp"),
+    ("hash_file_handle_bounded", "imprint_fs_win.cpp"),
+    ("read_volumes", "imprint_fs_win.cpp"),
+    ("ScopedExposedPlaceholderView", "imprint_fs_win.cpp"),
+)
+HOME_NAME = {n: re.compile(rf"\b{n}\b") for n, _ in HOMES}
+NOWHERE = ("hash_fd_regular", "open_file_read_at", "open_file_no_reparse")
+NOWHERE_NAME = {n: re.compile(rf"\b{n}\b") for n in NOWHERE}
 PLUGIN_HOME = "imprint_plugin.cpp"
 # The ABI entries and the containment each must call inside its body.
 ENTRIES = (
@@ -110,6 +137,12 @@ def problems(srcs):
             found.append(f"{name}: names std::thread outside {THREAD_HOME}")
         for m in FILE_OPEN.finditer(code):
             found.append(f"{name}: names {(m[1] or '::open')}: Imprint opens no file but its store")
+        for ident, home in HOMES:
+            if name != home and HOME_NAME[ident].search(code):
+                found.append(f"{name}: names {ident}, which only {home} may name")
+        for ident, pattern in NOWHERE_NAME.items():
+            if pattern.search(code):
+                found.append(f"{name}: names {ident}, which no plugin text may name")
     plugin = blank(srcs.get(PLUGIN_HOME, ""))
     for entry, signature, containment in ENTRIES:
         m = signature.search(plugin)
@@ -176,6 +209,23 @@ class ImprintSourceTripwire(unittest.TestCase):
             with self.subTest(plant=needle):
                 self.assert_flagged(name, text, needle)
 
+    def test_selftest_each_homed_name_is_caught_away_from_its_home(self):
+        for ident, home in HOMES:
+            with self.subTest(name=ident):
+                self.assert_flagged("imprint_db.cpp", f"void f(){{ auto x = {ident}(a); }}", f"names {ident}")
+                # at its home it is no finding, and another home does not clear it
+                self.assertEqual(self.run_gate(edits={home: self.srcs.get(home, "") + f"\nvoid g(){{ {ident}(a); }}\n"}),
+                                 [])
+                other = "imprint_fs_win.cpp" if home != "imprint_fs_win.cpp" else "imprint_fs_posix.cpp"
+                self.assert_flagged(other, f"void f(){{ {ident}(a); }}", f"names {ident}")
+
+    def test_selftest_the_forbidden_reads_are_caught_everywhere(self):
+        homes = {h for _, h in HOMES} | {"imprint_db.cpp"}
+        for ident in NOWHERE:
+            for home in sorted(homes):
+                with self.subTest(name=ident, file=home):
+                    self.assert_flagged(home, f"void f(){{ {ident}(a); }}", f"names {ident}")
+
     def test_selftest_a_second_or_missing_thread_is_caught(self):
         without = {THREAD_HOME: blank(self.srcs[THREAD_HOME]).replace("std::thread", "std::string")}
         self.assertTrue(any("exactly one" in h for h in self.run_gate(edits=without)))
@@ -198,7 +248,8 @@ class ImprintSourceTripwire(unittest.TestCase):
         self.assertTrue(any("no join(" in h for h in self.run_gate(edits=edit)))
 
     def test_selftest_comments_and_literals_are_not_sites(self):
-        text = ('// opendir(p) system(c) std::async fopen(x) mmap(\n'
+        text = ('// opendir(p) system(c) std::async fopen(x) mmap( walk_ordered( hash_fd_regular(\n'
+                'auto n = "open_checked( open_file_read_at( read_volumes(";\n'
                 '/* readdir(h)\n posix_spawn( ::open( std::thread */\n'
                 'auto s = "FindFirstFileW( popen( std::ifstream t.detach(";\n'
                 'auto r = R"x(nftw( CreateProcessW( )x";\n'
