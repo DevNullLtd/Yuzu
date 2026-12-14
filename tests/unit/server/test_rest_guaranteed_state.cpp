@@ -46,6 +46,7 @@
 #include "live_outcome.hpp" // the closed outcome vocabulary the pre-seeding walks
 #include "live_model.hpp" // kMaxLiveRows: the parser bound the cap-hit test crosses
 #include "rest_api_v1.hpp"
+#include "request_credential_pin.hpp"
 #include "test_dex_perf_api_double.hpp"
 #include "test_events_table_lock.hpp"
 #include "test_forensics_tier_fixture.hpp" // #4990
@@ -286,6 +287,8 @@ struct RestGsHarness {
     std::unique_ptr<AuthRoutes> auth_routes_;
 
     std::string session_user{"alice"};
+    /// The stub auth_fn holds the request to one credential, as `resolve_session` does.
+    bool pinned_auth{false};
     auth::Role session_role{auth::Role::admin};
     // Non-empty simulates a service-scoped API token session (SEC-3: the
     // fleet-wide /guaranteed-state/events branch denies these outright, since
@@ -688,7 +691,7 @@ struct RestGsHarness {
                            : RestApiV1::CommandDispatchFn{};
 
         auto auth_fn = [this](const httplib::Request&,
-                              httplib::Response&) -> std::optional<auth::Session> {
+                              httplib::Response& res) -> std::optional<auth::Session> {
             if (session_user.empty())
                 return std::nullopt;
             auth::Session s;
@@ -696,6 +699,12 @@ struct RestGsHarness {
             s.role = session_role;
             s.token_scope_service = session_token_scope_service;
             s.auth_source = session_auth_source;
+            if (pinned_auth && !yuzu::server::request_pin::admits(s)) {
+                res.status = 401;
+                res.set_content(R"({"error":{"code":401,"retry_after_ms":null}})",
+                                "application/json");
+                return std::nullopt;
+            }
             return s;
         };
 
@@ -7629,10 +7638,14 @@ TEST_CASE("REST dex/devices/{id}/live: a credential that resolves to a different
     // (newline, `=`, space) is tokenised by `audit_token` so it cannot forge a field or a line.
     const std::vector<std::pair<std::string, std::string>> seconds = {
         {"mallory", "mallory"}, {"evil\nx=y z", "evil_x_y_z"}};
+    // Pinned: the second account is refused by the request pin instead of resolving.
+    const bool pinned = GENERATE(false, true);
+    INFO("request pin: " << pinned);
     for (const auto& [second, token] : seconds) {
     INFO("second principal: " << token);
     RestGsHarness h(true, true, true, true, &pool);
     h.session_user = "alice";
+    h.pinned_auth = pinned;
     h.on_audit = [&](const std::string& result) {
         if (result == "requested")
             h.session_user = second; // the next authentication yields someone else
@@ -13541,22 +13554,26 @@ TEST_CASE("REST dex perf-live and procperf-live: an unreadable gate at the re-de
             CHECK(h.live_dispatches == 0);
             CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
         }
-        DYNAMIC_SECTION(r.name << " a credential that resolves to a different principal") {
-            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
-            RestGsHarness h(true, true, true, true, &pool);
-            h.on_audit = [&](const std::string& result) {
-                if (result == "requested")
-                    h.session_user = "evil\nx=y z";
-            };
-            auto res = h.sink.Post(dex_echo_path(r), "");
-            REQUIRE(res);
-            CHECK(res->status == 401);
-            CHECK(h.live_dispatches == 0);
-            REQUIRE(h.audit_log.size() == 2);
-            CHECK(h.audit_log[1].detail.find("caller_unresolved now=evil_x_y_z") == 0);
-            CHECK(h.audit_log[1].detail.find('\n') == std::string::npos);
-            CHECK(h.audit_principals[1] == "alice");
-        }
+        for (const bool pinned : {false, true})
+            DYNAMIC_SECTION(r.name
+                            << " a credential that resolves to a different principal, pinned="
+                            << pinned) {
+                PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+                RestGsHarness h(true, true, true, true, &pool);
+                h.pinned_auth = pinned;
+                h.on_audit = [&](const std::string& result) {
+                    if (result == "requested")
+                        h.session_user = "evil\nx=y z";
+                };
+                auto res = h.sink.Post(dex_echo_path(r), "");
+                REQUIRE(res);
+                CHECK(res->status == 401);
+                CHECK(h.live_dispatches == 0);
+                REQUIRE(h.audit_log.size() == 2);
+                CHECK(h.audit_log[1].detail.find("caller_unresolved now=evil_x_y_z") == 0);
+                CHECK(h.audit_log[1].detail.find('\n') == std::string::npos);
+                CHECK(h.audit_principals[1] == "alice");
+            }
     }
 }
 

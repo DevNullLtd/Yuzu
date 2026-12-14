@@ -158,6 +158,10 @@ struct Harness {
     std::unique_ptr<BaselineStore> baselines;
 
     std::string session_user{"alice"};
+    // When >= 0, only the first `auth_live_calls` look-ups counted in `auth_calls` resolve: a
+    // credential that stops resolving part-way through a request.
+    int auth_live_calls{-1};
+    int auth_calls{0};
     auth::Role session_role{auth::Role::admin};
     // Non-empty simulates a service-scoped API token session (SEC-2: the
     // fleet-wide/identity-bearing Guardian fragments blanket-deny these —
@@ -228,7 +232,8 @@ struct Harness {
 
         auto auth_fn = [this](const httplib::Request&,
                               httplib::Response&) -> std::optional<auth::Session> {
-            if (session_user.empty())
+            ++auth_calls;
+            if (session_user.empty() || (auth_live_calls >= 0 && auth_calls > auth_live_calls))
                 return std::nullopt;
             auth::Session s;
             s.username = session_user;
@@ -2832,4 +2837,40 @@ TEST_CASE("baseline page banner and status card: the pending signal follows the 
             REQUIRE(h.baselines->delete_baseline("bl1").has_value());
         }
     }
+}
+
+// #7815: each form write resolves the caller again for the creator or updater it stamps. When
+// that look-up yields nothing, nothing is written.
+TEST_CASE("Guardian form writes do nothing when the caller no longer resolves",
+          "[pg][guardian_routes][7815]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    h.auth_live_calls = 1; // the mutation guard resolves; the handler's own look-up does not
+
+    const auto post = [&](const std::string& path) {
+        INFO(path);
+        h.auth_calls = 0;
+        REQUIRE(h.sink.dispatch("POST", path, "", "application/x-www-form-urlencoded") != nullptr);
+        CHECK(h.auth_calls == 2);
+    };
+
+    // A file-exists trigger needs only its two params, so the form is otherwise complete.
+    post("/fragments/guardian/guards?name=NewGuard&trigger_type=file-exists"
+         "&file-exists__path=/etc/x&file-exists__expected=present");
+    auto rules = h.store->list_rules();
+    REQUIRE(rules.has_value());
+    CHECK(rules->size() == 1);
+
+    post(std::string(kBaselinesPath) + "?name=BL2");
+    CHECK(h.baselines->list_baselines().size() == 1);
+
+    post("/fragments/guardian/baseline/bl1?name=Renamed");
+    CHECK(h.baseline_named("BL1").has_value());
+
+    post("/fragments/guardian/baseline/bl1/deploy");
+    auto bl = h.baselines->get_baseline("bl1");
+    REQUIRE(bl.has_value());
+    CHECK(bl->lifecycle != kBaselineDeployed);
+    CHECK(h.pushes.empty());
 }

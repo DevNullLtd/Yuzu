@@ -17,7 +17,8 @@
 /// it (`begin_request`), post-routing ends it (`detail::finish_step_up_pass`), and `TestRouteSink`
 /// opens and ends one per dispatch. Outside a scope nothing is pinned or refused, so a held-open
 /// response provider (which httplib runs after post-routing) and a background thread are not
-/// covered; the stream rechecks compare the attach credential themselves (`stream_attach.hpp`). A
+/// covered. The SSE event streams compare the attach credential on each recheck themselves
+/// (`stream_attach.hpp`); the MCP streams (`GET /mcp/v1/` and the streamed POST) do not. A
 /// resolution made on another thread during a request is not covered either. The pin is not keyed
 /// on the `httplib::Request` address: a copy of the request resolved on the same thread is held to
 /// the same credential.
@@ -42,6 +43,8 @@ struct Pin {
     /// The session of the first successful resolution in this scope.
     std::optional<auth::Session> first;
     std::string first_id;
+    /// Account of the first refused session naming someone other than `first`. Audit only.
+    std::string refused_other;
 };
 
 [[nodiscard]] inline Pin& current() {
@@ -54,6 +57,7 @@ inline void end_request() noexcept {
     pin.open = false;
     pin.first.reset();
     pin.first_id.clear();
+    pin.refused_other.clear();
 }
 
 /// Drops whatever an earlier request on this thread left and opens a new scope.
@@ -75,6 +79,8 @@ inline void begin_request() noexcept {
     }
     if (id == pin.first_id)
         return true;
+    if (pin.refused_other.empty() && session.username != pin.first->username)
+        pin.refused_other = session.username;
     // One sampled line with a fixed text: no username, no credential.
     static std::atomic<std::uint64_t> refused{0};
     constexpr std::uint64_t kLogEvery = 100;
@@ -109,6 +115,13 @@ inline void begin_request() noexcept {
 [[nodiscard]] inline const auth::Session* first_actor() noexcept {
     const Pin& pin = current();
     return pin.open && pin.first ? &*pin.first : nullptr;
+}
+
+/// The other account a refused credential of this request named, or empty. A route that records a
+/// principal change needs it: the refusal answers 401 before the route's own comparison can run.
+/// Never an authorization input.
+[[nodiscard]] inline const std::string& refused_principal() noexcept {
+    return current().refused_other;
 }
 
 /// One request's scope, for a driver that is not the httplib pipeline.

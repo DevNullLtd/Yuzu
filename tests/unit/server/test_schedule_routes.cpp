@@ -1787,3 +1787,20 @@ TEST_CASE("ScheduleEngine::create_schedule: a parameter_values key with a NUL or
     }
     CHECK(h.schedule_engine->query_schedules().empty());
 }
+
+// #7815: the create route resolves the caller again after its gates; when that yields nothing it
+// creates no schedule, so none exists with an empty `created_by`.
+TEST_CASE("POST /api/schedules creates nothing when the caller no longer resolves",
+          "[server][routes][schedule_routes][7815][rest][pg]") {
+    ScheduleRouteHarness h;
+    MockHarness gates_pass; // gates admit; the session look-up yields nothing
+    gates_pass.schedule_engine = h.schedule_engine.get();
+    gates_pass.wire();
+
+    auto res = gates_pass.sink.Post(
+        "/api/schedules",
+        R"({"name":"nightly-scan","definition_id":"def-1","frequency_type":"daily"})");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(h.schedule_engine->query_schedules().empty());
+}

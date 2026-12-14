@@ -2202,6 +2202,10 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        the gate's own `403` (the failure row reads `permission_revoked`); the MCP
        tool compares the principal first and answers `caller_unresolved` in both
        cases.
+     - Update (#7815): a request is now held to one credential, so the second
+       account's credential is refused rather than resolved. The re-run gates
+       answer `401`, not that account's `403`, and both surfaces write
+       `caller_unresolved` naming it as `now=<principal>`.
      - Wire reference: `docs/user-manual/mcp.md` (row 246) and
        `docs/user-manual/rest-api.md`; audit rows: `docs/user-manual/audit-log.md`.
      - Recorded by the change author; ADR-owner acceptance pending.

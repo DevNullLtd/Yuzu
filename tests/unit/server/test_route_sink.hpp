@@ -193,11 +193,17 @@ public:
             // As in the server: one credential for the whole request (pre-routing to
             // post-routing), and none carried to the next one.
             const yuzu::server::request_pin::RequestScope pin_scope;
+            if (pre_routing)
+                pre_routing(req);
             route.handler(req, *res);
             return res;
         }
         return nullptr;
     }
+
+    /// Runs inside the request's pin scope, before the handler: stands in for what the server's
+    /// pre-routing resolved.
+    std::function<void(const httplib::Request&)> pre_routing;
 
     /// Sent with every dispatch before per-call headers (which override by name).
     std::unordered_map<std::string, std::string> default_headers;

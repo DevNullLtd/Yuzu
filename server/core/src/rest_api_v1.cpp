@@ -77,6 +77,7 @@
 #include "guardian_rule_spec.hpp"
 #include "guardian_schema_registry.hpp"
 #include "http_route_sink.hpp"
+#include "request_credential_pin.hpp"       // request_pin::refused_principal
 #include "instruction_definition_model.hpp" // #4029: shared row/detail/export builders
 #include "inventory_eval.hpp"
 #include "openapi_spec_access.hpp" // external-linkage accessor for discover_routes.cpp / mcp_server.cpp
@@ -4166,6 +4167,46 @@ authenticate_for_session_audit(const httplib::Request& req, httplib::Response& r
     return session;
 }
 
+// The `denied` row for a request that carried a second account's credential.
+void write_principal_change_row(const RestApiV1::AuditFn& audit, const httplib::Request& req,
+                                const auth::Session& first, const std::string& other,
+                                const std::string& audit_action, const std::string& agent_id) {
+    // `audit_token` first (control bytes, space, `=` and `,` become `_`, so a username cannot
+    // forge a key=value token), then `sanitize_detail_value` for its length cap.
+    const std::string second = detail::sanitize_detail_value(audit_token(other));
+    spdlog::warn("{}: the authenticated principal changed during the request first={} second={}",
+                 audit_action, detail::sanitize_detail_value(audit_token(first.username)), second);
+    audit(req, audit_action, "denied", "Security", agent_id,
+          "authenticated principal changed during the request now=" + second);
+}
+
+// ` now=<account>` for the outcome row of a request that also carried another account's
+// credential, else empty.
+[[nodiscard]] std::string refused_now() {
+    const std::string& other = request_pin::refused_principal();
+    return other.empty() ? std::string{} : " now=" + audit_token(other);
+}
+
+void answer_principal_changed(httplib::Response& res) {
+    res.status = 401;
+    res.set_content(detail::a4_error(res, "the authenticated principal changed during the request",
+                                     {.remediation = "retry the request"}),
+                    "application/json");
+}
+
+// For a gate or a second lookup that answered 401 because the request pin refused another
+// account's credential (`request_credential_pin.hpp`): the same row and body as the comparison
+// below would have produced.
+void refuse_pinned_out_principal(httplib::Response& res, const RestApiV1::AuditFn& audit,
+                                 const httplib::Request& req, const auth::Session& first,
+                                 const std::string& audit_action, const std::string& agent_id) {
+    const std::string& other = request_pin::refused_principal();
+    if (res.status != 401 || other.empty())
+        return;
+    answer_principal_changed(res);
+    write_principal_change_row(audit, req, first, other, audit_action, agent_id);
+}
+
 // The re-resolution a quarantine route does after its scoped gate must name the SAME
 // principal as the first one: a request whose credentials resolve to two different
 // principals was authorized by one and would be attributed to, and checked at the
@@ -4179,17 +4220,8 @@ authenticate_for_session_audit(const httplib::Request& req, httplib::Response& r
                                             const std::string& agent_id) {
     if (again.username == first.username)
         return true;
-    res.status = 401;
-    res.set_content(detail::a4_error(res, "the authenticated principal changed during the request",
-                                     {.remediation = "retry the request"}),
-                    "application/json");
-    // `audit_token` first (control bytes, space, `=` and `,` become `_`, so a username cannot
-    // forge a key=value token), then `sanitize_detail_value` for its length cap.
-    const std::string second = detail::sanitize_detail_value(audit_token(again.username));
-    spdlog::warn("{}: the authenticated principal changed during the request first={} second={}",
-                 audit_action, detail::sanitize_detail_value(audit_token(first.username)), second);
-    audit(req, audit_action, "denied", "Security", agent_id,
-          "authenticated principal changed during the request now=" + second);
+    answer_principal_changed(res);
+    write_principal_change_row(audit, req, first, again.username, audit_action, agent_id);
     return false;
 }
 
@@ -9309,8 +9341,10 @@ void RestApiV1::register_routes(
                   "scope gate not configured");
             return;
         }
-        if (!scoped_perm_fn(req, res, "Security", "Execute", agent_id))
+        if (!scoped_perm_fn(req, res, "Security", "Execute", agent_id)) {
+            refuse_pinned_out_principal(res, audit, req, *first, "quarantine.enable", agent_id);
             return;
+        }
 
         // #3425 gate3-rest-whitelist-validation-gap: this write is the ONLY creation path that
         // skipped the check the reconciler and MCP's already_active retry both apply before ever
@@ -9342,8 +9376,10 @@ void RestApiV1::register_routes(
         // gate above ends the request at the 401 `auth_fn` just wrote; it never
         // falls back to a record attributed to "system".
         auto session = auth_fn(req, res);
-        if (!session)
+        if (!session) {
+            refuse_pinned_out_principal(res, audit, req, *first, "quarantine.enable", agent_id);
             return;
+        }
         if (!same_principal_or_refuse(res, audit, req, *first, *session, "quarantine.enable",
                                       agent_id))
             return;
@@ -9454,16 +9490,22 @@ void RestApiV1::register_routes(
                       "scope gate not configured");
                 return;
             }
-            if (!scoped_perm_fn(req, res, "Security", "Execute", agent_id))
+            if (!scoped_perm_fn(req, res, "Security", "Execute", agent_id)) {
+                refuse_pinned_out_principal(res, audit, req, *first, "quarantine.disable",
+                                            agent_id);
                 return;
+            }
 
             // #6065: release is the `firewall.release` pair of the same chokepoint, so
             // a caller who cannot create a record cannot end one either (it was the
             // scoped gate only before). Re-resolve the session as POST does: one
             // that expired since the gate above ends at the 401 `auth_fn` wrote.
             auto session = auth_fn(req, res);
-            if (!session)
+            if (!session) {
+                refuse_pinned_out_principal(res, audit, req, *first, "quarantine.disable",
+                                            agent_id);
                 return;
+            }
             if (!same_principal_or_refuse(res, audit, req, *first, *session, "quarantine.disable",
                                           agent_id))
                 return;
@@ -21884,7 +21926,8 @@ void RestApiV1::register_routes(
             // `gate_unreadable`, never a bool fallback.
             const auto fail = [&](const std::string& why) {
                 (void)detail::emit_behavioral_audit(live_audit, req, res, audit_action, "failure",
-                                                    "Agent", agent_id, why + " cid=" + cid);
+                                                    "Agent", agent_id,
+                                                    why + refused_now() + " cid=" + cid);
             };
             ScopedGateOutcome regate = ScopedGateOutcome::Admitted;
             if (scoped_gate_fn) {
@@ -22513,7 +22556,8 @@ void RestApiV1::register_routes(
                 const auto fail = [&](const std::string& why) {
                     failure_row_written = true;
                     (void)detail::emit_behavioral_audit(live_audit, req, res, spec.audit_verb,
-                                                        "failure", "Agent", agent_id, why + " cid=" + cid);
+                                                        "failure", "Agent", agent_id,
+                                                        why + refused_now() + " cid=" + cid);
                 };
                 const auto answer_threw = [&]() {
                     outcome = live::LiveOutcome::kInternal;

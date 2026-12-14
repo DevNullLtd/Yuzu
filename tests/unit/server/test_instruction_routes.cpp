@@ -2386,3 +2386,26 @@ TEST_CASE("instruction_routes: editor render template edge cases",
     d.name = "{{DEF_VERSION}}";
     CHECK(render_instruction_editor("{{DEF_NAME}}", &d) == "{{DEF_VERSION}}");
 }
+
+// #7815: the legacy create stamps `created_by` from a second look-up of the caller.
+TEST_CASE("instruction_routes: POST /api/instructions creates nothing when the caller no longer "
+          "resolves",
+          "[pg][server][routes][instruction_routes][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, route_instr_tpl);
+    PgWired w{db.dsn()};
+    Harness h;
+    h.store = &w.store;
+    h.wire();
+    h.resolve_session_username.clear();
+
+    auto res = h.sink.Post("/api/instructions", json{{"name", "Get Hostname"},
+                                                     {"plugin", "system_info"},
+                                                     {"action", "query"},
+                                                     {"type", "question"}}
+                                                    .dump());
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    auto stored = w.store.query_definitions();
+    REQUIRE(stored.has_value());
+    CHECK(stored->empty());
+}

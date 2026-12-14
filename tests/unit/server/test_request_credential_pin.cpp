@@ -293,6 +293,7 @@ TEST_CASE("request pin: cancel and rerun change nothing once the first credentia
         CHECK(res->status < 300);
         CHECK(routes.succeeded("execution." + verb));
         CHECK(routes.kill.calls == 3);
+        CHECK(r.tracker.get_children(id).size() == (verb == "rerun" ? 1u : 0u));
     } else {
         CHECK(res->status >= 400);
         CHECK_FALSE(routes.succeeded("execution." + verb));

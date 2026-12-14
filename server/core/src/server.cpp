@@ -19079,11 +19079,10 @@ private:
             } engine_class_stash_clear;
 
             // Step-up chokepoint: a pass that the in-handler gate never spent, on a 2xx
-            // response, is counted as handler_skipped (report-only); always clears the stash,
-            // the per-request principal binding included. It is noexcept and runs before any
-            // later code in this lambda (the quota-slot release, the response headers), so the
-            // stash and the binding are cleared first. The lexical test in test_step_up_wiring.cpp
-            // pins this order.
+            // response, is counted as handler_skipped (report-only); always clears the stash
+            // and ends the request credential pin's scope. It is noexcept and runs before any
+            // later code in this lambda (the quota-slot release, the response headers), so both
+            // happen first. The lexical test in test_step_up_wiring.cpp pins this order.
             detail::finish_step_up_pass(req, res, &metrics_);
 
             // Per-principal quota (PR 4.4) — release the concurrency slot
@@ -19952,7 +19951,7 @@ private:
             // else evaluate) lives in `detail::run_in_handler_step_up` (step_up_wiring.hpp) so a
             // test can drive it with a null store. Chokepoint PR 2 deletes the pass,
             // consume_step_up_pass and the handler_skipped outcome with the in-handler calls;
-            // the principal binding stays until resolve-once lands (#6200).
+            // the request credential pin (request_credential_pin.hpp) is separate and stays.
             const StepUpAuditFn audit = [this](const httplib::Request& r, const std::string& a,
                                                const std::string& rs, const std::string& tt,
                                                const std::string& ti, const std::string& d) {

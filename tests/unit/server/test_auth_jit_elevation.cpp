@@ -16,6 +16,7 @@
 #include "auth_routes.hpp"
 
 #include "analytics_event_store.hpp"
+#include "request_credential_pin.hpp"
 #include "api_token_store.hpp"
 #include "test_analytics_pg_helper.hpp" // AnalyticsEventStorePg — ADR-0049 PG port
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg — PR 4.1 PG port
@@ -1374,4 +1375,34 @@ TEST_CASE("a lazy role.elevation.expired reap survives an unwritable audit store
     auto s = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK_FALSE(auth::is_elevated(*s));
+}
+
+// #7815: the elevation routes validate the cookie themselves. A request pre-routing authenticated
+// as an API token must not act on a cookie session it also carries.
+TEST_CASE("elevate and revoke refuse a cookie on a request pinned to an API token",
+          "[pg][jit][routes][7815]") {
+    JitHarness h;
+    const auto token = h.session_for("alice");
+    auto token_session = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
+    REQUIRE(token_session.has_value());
+    token_session->auth_source = "api_token";
+    token_session->api_token_id = "tok-pinned";
+    const auto pin_token = [session = *token_session](const httplib::Request&) {
+        REQUIRE(yuzu::server::request_pin::admits(session));
+    };
+    const auto elevated = [&] {
+        return auth::is_elevated(*h.auth_mgr.validate_session(token, SessionTouch::kSlide));
+    };
+
+    h.sink.pre_routing = pin_token;
+    CHECK(h.post("/api/v1/elevate", token, R"({"justification":"x"})")->status == 401);
+    CHECK_FALSE(elevated());
+
+    h.sink.pre_routing = nullptr;
+    REQUIRE(h.post("/api/v1/elevate", token, R"({"justification":"x"})")->status == 200);
+    REQUIRE(elevated());
+
+    h.sink.pre_routing = pin_token;
+    CHECK(h.post("/api/v1/elevate/revoke", token, "")->status == 401);
+    CHECK(elevated());
 }
