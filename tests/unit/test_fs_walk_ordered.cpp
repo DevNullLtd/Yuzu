@@ -1308,6 +1308,106 @@ TEST_CASE("KeptPassSlot: only the same path, opened directory and floor continue
     CHECK(token.use_count() == 1);
 }
 
+namespace {
+
+/// A leg whose one directory is a pass of many names that costs `per_name` of fake time each, and asks the stop hook
+/// after every name (a real leg asks every 1,024). With `keep`, a cut pass waits in the leg for the next call, as the
+/// shared legs keep it; without it the pass is thrown away and the next call starts at the first name.
+struct SlowPassLeg {
+    MemTree& tree;
+    std::string dir;
+    std::vector<DirEntry> names;
+    std::chrono::milliseconds per_name;
+    KeptPassSlot<std::size_t> kept; // the state is the number of names read: the stream position
+
+    [[nodiscard]] FsOps ops(bool keep) {
+        FsOps o = tree.ops();
+        o.list_page = [this, keep](const std::string& d, const ListFloor& floor, std::size_t cap,
+                                   const std::function<bool()>& stop) {
+            ListResult opened;
+            opened.dev = 1;
+            opened.file_id = 2;
+            auto pass = kept.take(d, opened, floor);
+            if (!pass)
+                pass.emplace(KeptPass<std::size_t>{d, 1, 2, 0, floor, PageSet(floor), 0});
+            for (; pass->state < names.size(); ++pass->state) {
+                tree.clock += per_name;
+                pass->set.add(names[pass->state]);
+                if (stop && stop()) {
+                    ++pass->state;
+                    if (keep)
+                        kept.keep(std::move(*pass));
+                    return interrupted_page();
+                }
+            }
+            pass->set.seal();
+            ListResult page = pass->set.page(floor, cap);
+            page.dev = 1;
+            page.file_id = 2;
+            return page;
+        };
+        return o;
+    }
+};
+
+} // namespace
+
+TEST_CASE("walk_ordered: a directory whose one pass outlasts a slice is finished over several slices by a held leg, "
+          "and a leg rebuilt per slice makes no progress",
+          "[fs_walk][walk_ordered][kept][file_search]") {
+    Rig r;
+    r.dir("/r", {});
+    const auto build = [](std::size_t n) {
+        std::vector<DirEntry> names;
+        for (std::size_t i = 0; i < n; ++i) {
+            char name[8];
+            std::snprintf(name, sizeof name, "f%03zu", i);
+            names.push_back(F(name));
+        }
+        return names;
+    };
+    constexpr auto kSlice = 100ms; // ten names of 10 ms each
+    WalkLimits lim;
+    lim.paged_dirs = true;
+
+    // One slice of the walk: its deadline is `kSlice` of fake time from now; the leg's stop hook is the walker's.
+    const auto run_slices = [&](bool keep, std::size_t names_in_dir) {
+        SlowPassLeg leg{r.fs, "/r", build(names_in_dir), 10ms, {}};
+        std::vector<OrderedResult> slices;
+        fsr::Position pos;
+        const std::size_t visits_before = r.visits.size();
+        for (std::size_t i = 0; i < 6; ++i) {
+            SlowPassLeg rebuilt{r.fs, "/r", build(names_in_dir), 10ms, {}}; // a leg built for this slice alone
+            FsOps ops = (keep ? leg : rebuilt).ops(keep);
+            slices.push_back(walk_ordered("/r", pos, lim, ops, r.fs.clock + kSlice, r.visitor()));
+            pos = slices.back().position;
+            if (slices.back().stop == Stop::complete)
+                break;
+        }
+        return std::pair{slices, r.visits.size() - visits_before};
+    };
+
+    // Held: 25 names are cut after 10 and 20 and finished in the third slice, every name visited once.
+    const auto [held, held_visits] = run_slices(true, 25);
+    REQUIRE(held.size() == 3);
+    CHECK(held[0].stop == Stop::budget_time);
+    CHECK(held[1].stop == Stop::budget_time);
+    CHECK_FALSE(held[0].advanced);
+    CHECK(held[2].stop == Stop::complete);
+    CHECK(held[2].gaps.empty());
+    CHECK(held_visits == 25);
+
+    // Rebuilt every slice: each slice reads its ten names and starts over, so no slice advances and none completes.
+    r.visits.clear();
+    const auto [rebuilt, rebuilt_visits] = run_slices(false, 25);
+    REQUIRE(rebuilt.size() == 6);
+    for (const auto& slice : rebuilt) {
+        CHECK(slice.stop == Stop::budget_time);
+        CHECK_FALSE(slice.advanced);
+    }
+    CHECK(rebuilt_visits == 0);
+}
+
 TEST_CASE("gap_cause_of: every ListError enumerator maps to a gap cause", "[fs_walk][walk_ordered][file_search]") {
     using Cause = OrderedGap::Cause;
     const std::pair<ListError, Cause> want[] = {
