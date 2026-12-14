@@ -501,7 +501,8 @@ std::shared_ptr<GuardianSparkRuntime> make_rt(std::shared_ptr<FakeReader> r,
 // still compensating and reaps nothing, and nothing later in the test reaps it (in
 // production the next heartbeat's pass does): nightly #10225 (ASan, 2026-12-12 and 12-13).
 // Wait instead until no io_executor_ worker is alive, which is after the worker's payload,
-// finalize_arm_compensation included, has returned.
+// finalize_arm_compensation included, has returned. That holds only while nothing else in the
+// test keeps an io_executor_ worker alive (a hung backend call would time this wait out).
 void await_double_fault_residue(const GuardianSparkRuntime& rt) {
     REQUIRE(yuzu::test::spin_until(
         [&] { return rt.io_executor_stats_for_test().active_total == 0; },
