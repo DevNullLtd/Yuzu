@@ -183,14 +183,19 @@ bool HardwareRoutes::poll_binds_(const auth::Session& session, const std::string
     return verdict.bound;
 }
 
+HwAgentOsFn HardwareRoutes::agent_os_from_ci(CiDetailFn ci_detail_fn) {
+    if (!ci_detail_fn)
+        return {};
+    return [ci_detail_fn = std::move(ci_detail_fn)](const std::string& id) {
+        const auto ident = ci_detail_fn(id, CiRead::RecordOnly).identity; // identity only
+        return ident ? ident->os : std::string{};
+    };
+}
+
 HwActionSources HardwareRoutes::action_sources() const {
     HwActionSources src;
     src.actions_fn = deps_.actions_fn;
-    if (deps_.ci_detail_fn)
-        src.agent_os_fn = [this](const std::string& id) {
-            const auto ident = deps_.ci_detail_fn(id, CiRead::RecordOnly).identity; // identity only
-            return ident ? ident->os : std::string{};
-        };
+    src.agent_os_fn = agent_os_from_ci(deps_.ci_detail_fn);
     src.classify_fn = deps_.classify_fn;
     src.schema_fn = deps_.schema_fn;
     src.manifest_fn = deps_.manifest_fn;

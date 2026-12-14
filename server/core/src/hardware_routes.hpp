@@ -290,7 +290,12 @@ public:
     /// May this session be shown parameters derived from an instruction definition by the actions
     /// twin? Production wires one closure in server.cpp: `may_read_hw_definition_parameters` over
     /// the RBAC store.
-    using DefinitionReadFn = std::function<bool(const auth::Session&)>;
+    using DefinitionReadFn = HwDefinitionReadFn;
+
+    /// The catalogue's agent-OS provider over the CI record's identity (`CiRead::RecordOnly`),
+    /// "" when unknown. `action_sources()` and the MCP `list_device_actions` wiring both build
+    /// theirs here. An empty `ci_detail_fn` gives an empty provider.
+    [[nodiscard]] static HwAgentOsFn agent_os_from_ci(CiDetailFn ci_detail_fn);
 
     /// DEX experience score 0-100 for one device (`dex_device_score`, one GROUP-BY
     /// query); -1 = not scored / store unwired. Called ONLY on the page's rendered

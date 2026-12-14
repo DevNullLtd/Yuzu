@@ -72,6 +72,10 @@ using HwSchemaFn =
 /// no manifest documents that plugin.
 using HwManifestFn = std::function<std::optional<std::string>(const std::string& plugin)>;
 
+/// May this session be shown parameters derived from an instruction definition? The twins' rule:
+/// production wires ONE closure over `may_read_hw_definition_parameters` for both of them.
+using HwDefinitionReadFn = std::function<bool(const auth::Session&)>;
+
 /// The providers the catalogue is built from. Every member may be empty; an empty provider
 /// contributes nothing (an empty `actions_fn` makes `read_hw_action_catalogue` answer nullopt).
 struct HwActionSources {

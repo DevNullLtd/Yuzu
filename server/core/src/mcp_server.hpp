@@ -13,6 +13,7 @@
 #include "authz_gates.hpp" // #3290 Phase 2: authz::FleetReadGate — query_installed_software's real confinement seam
 #include "guardian_push_intent.hpp" // #5718: PushIntentFn -- GuardianPushFn's fourth parameter
 #include "mcp_tool_deps.hpp" // ToolDeps: provider closures a registry handler may reach
+#include "hardware_actions_model.hpp" // HwActionSources: the list_device_actions providers
 #include "authz_model.hpp" // #1788: VisibleSet — MCP dispatch confinement (in_scope/filter_to_scope)
 #include "ca_routes.hpp" // IssueCodeSigningFn/CodeSigningIssuance (free at yuzu::server scope, unlike
                          // CaRoutes::PublishCrlFn below) — reused verbatim by issue_code_signing_cert
@@ -711,6 +712,16 @@ public:
     /// as this McpServer, which outlives every request. Unset leaves every closure
     /// empty and the handlers answer an internal error.
     void set_tool_deps(ToolDeps deps) { tool_deps_ = std::move(deps); }
+
+    /// `list_device_actions`: the SAME catalogue providers the Actions lens and
+    /// `GET /api/v1/hardware/{id}/actions` are built from (server.cpp passes the same closure
+    /// objects), plus the same definition-parameter rule. Set once before `build_handler`. An
+    /// unset `actions_fn` makes the tool answer an internal error, never an empty list; an unset
+    /// rule omits the definition-derived parameters for every caller.
+    void set_hardware_action_sources(HwActionSources sources, HwDefinitionReadFn definition_read_fn) {
+        hw_action_sources_ = std::move(sources);
+        hw_definition_read_fn_ = std::move(definition_read_fn);
+    }
 
     /// #4037 — the injected-callback twin of `AuthRoutes::require_list_read`
     /// (ADR-0017), backing `get_guardian_status`'s real confinement and
@@ -1543,6 +1554,9 @@ private:
     ForensicsVisibilityFn forensics_visibility_fn_;         // #4990 - see set_forensics_visibility_fn
     // See set_tool_deps above; `&tool_deps_` is ToolCallContext::deps.
     ToolDeps tool_deps_;
+    // See set_hardware_action_sources above.
+    HwActionSources hw_action_sources_;
+    HwDefinitionReadFn hw_definition_read_fn_;
     // #4037 — see set_list_read_fn above.
     ListReadFn list_read_fn_;
     // #4036 (api-parity Batch A) — see set_preflight_run_store above.
