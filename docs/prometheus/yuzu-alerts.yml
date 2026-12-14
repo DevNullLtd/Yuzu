@@ -7070,6 +7070,7 @@ groups:
             version-skew incident to fix by reprovisioning matching builds.
           runbook_url: "https://docs.yuzu.io/runbooks/inventory-ingest"
       - alert: YuzuInventorySectionDeltaMismatch
+        # cutover-ok: a database savepoint rollback, not an earlier build
         # A delta or components section that did not verify is rolled back alone
         # (the facet keeps its previously held rows and hash) and nacked, so the agent
         # resends that facet in full, which repairs a delta that went out of step. An isolated
