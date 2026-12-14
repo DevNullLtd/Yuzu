@@ -4265,6 +4265,16 @@ tests:
         exp_samples: []
 
   - interval: 1m
+    name: guardian reconcile shed - exactly thirty per ten minutes stays quiet
+    input_series:
+      - series: 'yuzu_server_guardian_reconciles_total{result="shed",job="yuzu",instance="s1"}'
+        values: "0+3x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianReconcileShedding", alertstate="firing"}'
+        eval_time: 50m
+        exp_samples: []
+
+  - interval: 1m
     name: guardian reconcile shed - ordinary sent traffic stays quiet
     input_series:
       - series: 'yuzu_server_guardian_reconciles_total{result="sent",job="yuzu",instance="s1"}'

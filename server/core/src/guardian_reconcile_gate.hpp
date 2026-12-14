@@ -47,9 +47,10 @@
 /// memory: an agent that moves replicas, or a restarted server, starts again at `min_interval`.
 ///
 /// STUCK MARK. A claim whose count reaches the cap is marked stuck; `persistently_behind()`
-/// counts the marks. A generation bump or a new session clears the count, not the mark, so
-/// frequent policy edits cannot hide an agent that never catches up. The mark goes on the second
-/// converged report in a row, or with the claim (sweep).
+/// counts the marks. A generation bump or a new session clears the count but not the mark. An
+/// agent whose count is cleared more often than it takes to reach the cap (about 7 minutes at a
+/// 30 s heartbeat) is never marked. The mark goes on the second converged report in a row, or
+/// with the claim (sweep).
 ///
 /// NO ADMISSION PRIORITY (#5612 asked for one, or a reason). The back-off already takes a stuck
 /// agent from one push per 25 s (30 s at the default heartbeat) to one per 300 s, so it takes
@@ -80,8 +81,9 @@
 /// this is an in-memory `steady_clock` cutoff over no store and no durable data. A claim
 /// older than its interval with no push in flight no longer rate-limits anything (one with a
 /// push in flight is kept). Erasing one that carries a count or mark WOULD change a decision, so
-/// those are held for twice `max_backoff` (600 s by default): slow heartbeats and sheds shorter
-/// than that keep the back-off; an agent silent for longer starts again. A clock that jumps cannot cause a
+/// those are held until the agent has not been seen behind for twice `max_backoff` (600 s by
+/// default): a shed or rate-limited agent that still heartbeats keeps its back-off; one silent
+/// for longer starts again. A clock that jumps cannot cause a
 /// wrong bulk delete of live state: `steady_clock` is monotonic, an entry that appears older than
 /// it is is merely re-claimed on its next heartbeat, and a clock moving backwards yields a negative
 /// age which is never swept. Each `sweep()` call is bounded (entries erased AND units scanned) and
@@ -210,7 +212,8 @@ public:
           max_interval_(std::max(min_interval_, sanitize_interval(opts.max_backoff))),
           opts_(opts) {
         // Sized for the steady state (admissions per second over two floor intervals, what a
-        // healthy claim lives) so the table does not rehash under mu_ on the heartbeat path; a rehash of
+        // claim without a back-off lives) to avoid a rehash under mu_ on the heartbeat path in the ordinary
+        // case (backed-off claims live longer, so a very large stuck population can still cause one); a rehash of
         // a 500k-entry table is a ~50 ms stall with the mutex held.
         const auto per_s = static_cast<std::size_t>(budget_.config().max_per_s);
         // `min_interval_` is already clamped, so the doubling cannot overflow.
@@ -325,8 +328,10 @@ public:
             }
             return Decision::Converged;
         }
-        if (it != claims_.end())
+        if (it != claims_.end()) {
             it->second.converged_last = false;
+            it->second.seen = now;  // rate limited or shed: still here, keep its back-off
+        }
         if (limiting || pushing)
             return Decision::RateLimited;
         if (in_flight_.load(std::memory_order_relaxed) >= opts_.max_in_flight) {
@@ -343,7 +348,7 @@ public:
         if (it != claims_.end())
             it->second.at = now;  // find() result is still valid: nothing inserted since
         else
-            claims_.emplace(agent_id, Claim{.at = now});
+            claims_.emplace(agent_id, Claim{.at = now, .seen = now});
         return Decision::Admit;
     }
 
@@ -442,7 +447,7 @@ public:
             bool complete_bucket = true;
             for (auto it = claims_.cbegin(b); it != claims_.cend(b); ++it) {
                 ++units;
-                if ((now - it->second.at) > keep_for(it->second) &&
+                if ((now - last_active(it->second)) > keep_for(it->second) &&
                     it->second.push.expired()) {
                     if (stale.size() >= max_erase) {
                         complete_bucket = false;  // revisit this bucket on the next call
@@ -478,6 +483,7 @@ public:
 private:
     struct Claim {
         ClockType::time_point at;  // the last Admit
+        ClockType::time_point seen{};  // the last Admit or behind report (ages a backed-off claim)
         // The token of that agent's admitted push; expired once the push's Scoped is gone.
         std::weak_ptr<void> push{};
         std::uint64_t generation{0};  // highest label delivered
@@ -501,8 +507,12 @@ private:
     bool at_cap(unsigned delivered) const {
         return delivered != 0 && interval_for(delivered) == max_interval_;
     }
+    static bool backed_off(const Claim& c) { return c.delivered != 0 || c.stuck; }
     std::chrono::seconds keep_for(const Claim& c) const {
-        return 2 * ((c.delivered != 0 || c.stuck) ? max_interval_ : min_interval_);
+        return 2 * (backed_off(c) ? max_interval_ : min_interval_);
+    }
+    static ClockType::time_point last_active(const Claim& c) {
+        return backed_off(c) ? c.seen : c.at;
     }
     // Both need mu_ held; every change of a stuck mark goes through one of them.
     void set_stuck(Claim& c, bool v) {

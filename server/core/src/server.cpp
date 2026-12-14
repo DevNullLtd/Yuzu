@@ -11697,10 +11697,9 @@ public:
                 // Reap Subscribe streams for agents that missed heartbeats
                 registry_.reap_stale_sessions(cfg_.session_timeout);
                 // #5513: bound the Guardian reconcile per-agent claim map. In-memory,
-                // steady_clock cutoff over no store: a claim older than its interval
-                // (25 s, up to 300 s under back-off) with no push in flight no longer limits
-                // anything, so an entry older than twice that is erased unless its push
-                // is in flight (retention reasoning and the per-call erase
+                // steady_clock cutoff over no store: an entry is erased once older than 50 s, or,
+                // when it carries a back-off count or stuck mark, 600 s since the agent was
+                // last seen behind, unless its push is in flight (retention reasoning and the per-call erase
                 // and scan caps are in guardian_reconcile_gate.hpp). Not a retention pass
                 // over durable data, and it adds no thread.
                 try {

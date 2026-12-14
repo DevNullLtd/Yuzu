@@ -2197,4 +2197,35 @@ TEST_CASE("GuardianReconcileFlow: a gateway-routed push backs off too, and a stu
     rig.clock.advance(300s);
     rig.run();
     CHECK(warnings() == 1);  // already marked
+    CHECK(log.text().find("agent_id=agent-1 is persistently behind (reports policy generation 3, "
+                          "server 7)") != std::string::npos);
+}
+
+TEST_CASE("GuardianReconcileFlow: the stuck-agent warning is logged at most once a minute",
+          "[guardian][reconcile_flow][backoff]") {
+    Rig rig;
+    yuzu::test::LogCapture log{spdlog::level::warn};
+    const auto warnings = [&] {
+        const std::string text = log.text();
+        std::size_t n = 0;
+        for (auto at = text.find("is persistently behind"); at != std::string::npos;
+             at = text.find("is persistently behind", at + 1))
+            ++n;
+        return n;
+    };
+    const auto ramp = [&](const std::string& a, const std::string& b) {
+        for (const auto wait : {25s, 50s, 100s, 200s}) {
+            rig.run(a);
+            rig.run(b);
+            rig.clock.advance(wait);
+        }
+        rig.run(a);  // both reach the cap at the same instant
+        rig.run(b);
+    };
+    ramp("agent-1", "agent-2");
+    CHECK(warnings() == 1);
+    rig.shed_clock.advance(61s);  // the flow's log-throttle clock
+    ramp("agent-3", "agent-4");
+    CHECK(rig.gate.persistently_behind() == 4);
+    CHECK(warnings() == 2);
 }

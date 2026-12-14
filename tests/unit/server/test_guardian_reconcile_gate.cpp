@@ -1069,7 +1069,7 @@ TEST_CASE("GuardianReconcileGate: alternating 0 / current at heartbeat cadence s
     CHECK(admits <= 16);  // without the back-off: 60
 }
 
-TEST_CASE("GuardianReconcileGate: the sweep keeps a claim for twice its backed-off interval",
+TEST_CASE("GuardianReconcileGate: the sweep keeps a backed-off claim for twice the cap",
           "[guardian][reconcile_gate][backoff]") {
     BackoffRig r;
     r.drive_to_cap();
@@ -1165,6 +1165,40 @@ TEST_CASE("GuardianReconcileGate: a stuck claim survives a bump then silence unt
     r.clk.advance(1ns);
     CHECK(r.gate.sweep() == 1);
     CHECK(r.gate.persistently_behind() == 0);
+}
+
+TEST_CASE("GuardianReconcileGate: one converged report does not uncount a restarted stuck agent",
+          "[guardian][reconcile_gate][backoff]") {
+    BackoffRig r;
+    r.drive_to_cap();
+    r.clk.advance(30s);
+    CHECK(r.gate.decide("a", kCurrent, kCurrent, nullptr, "s2") == Decision::Converged);
+    CHECK(r.gate.persistently_behind() == 1);
+    CHECK(r.gate.claims_size() == 1);
+}
+
+TEST_CASE("GuardianReconcileGate: a stuck agent that is shed but still reporting stays counted",
+          "[guardian][reconcile_gate][backoff]") {
+    ManualClock clk;
+    GuardianReconcileBudget budget(roomy(), clk.fn());
+    GuardianReconcileGate gate(budget, clk.fn(), 25s, {.max_in_flight = 1, .max_reserve = 0});
+    deliver(gate);
+    for (const auto wait : {25s, 50s, 100s, 200s}) {
+        clk.advance(wait);
+        deliver(gate);
+    }
+    REQUIRE(gate.persistently_behind() == 1);
+    const auto held = gate.begin_admitted();  // the one slot: everything else is shed from here
+    for (int beat = 0; beat < 40; ++beat) {  // 20 minutes of 30 s heartbeats
+        clk.advance(30s);
+        const auto d = gate.decide("a", kBehind, kCurrent + 1, nullptr, "s1");
+        REQUIRE((d == Decision::Shed || d == Decision::RateLimited));
+        CHECK(gate.sweep() == 0);
+    }
+    CHECK(gate.persistently_behind() == 1);
+    clk.advance(600s + 1ns);  // now silent
+    CHECK(gate.sweep() == 1);
+    CHECK(gate.persistently_behind() == 0);
 }
 
 TEST_CASE("GuardianReconcileGate: a slow heartbeat keeps its back-off across sweeps",

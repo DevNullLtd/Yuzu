@@ -777,7 +777,7 @@ post-flip package. **Consequence under ruling 14(a), stated explicitly:** a same
 stall can no longer cause healthy sibling keys to be treated as wedges, because
 admission congestion is not a suppressible wedge (ruling 14(a), as amended by #5459);
 the consequence is instead that the affected generation's acknowledgment
-is HELD, with the server's 25 s `full_sync` retry re-applying the whole push until the
+is HELD, with the server's `full_sync` retry (25 s, backing off to 300 s since #5612) re-applying the whole push until the
 contention clears. `yuzu.guardian_arm_failed` is therefore intended to carry a reason/phase
 (admission-expiry / admission-rejection / dispatched-timeout, R5.3; since #5168 a
 congestion refusal that is parked and never admitted is logged as
@@ -863,7 +863,7 @@ only once every rule accepted under it has armed - a wedged rule HOLDS the
 generation (see "A wedged key HOLDS", below) - never on acceptance alone. An **episode**, here, is one accepted
 rule's not-yet-resolved arm attempt under a given generation — a rule that has already
 armed has no episode left to be pending, so it does not count against the condition
-below. A same-generation re-push (the server's 25 s `full_sync=true` heartbeat retry)
+below. A same-generation re-push (the server's `full_sync=true` heartbeat retry, 25 s backing off to 300 s since #5612)
 is a no-op while every *outstanding* episode for that generation is still genuinely
 pending and within its deadline, or is an outstanding wedge (#5459) — including the ordinary case where SOME rules in the
 push have already armed and the rest are still resolving, the common shape of a
@@ -988,7 +988,7 @@ and those held rules force Reapplies while the wedge itself stays outstanding; n
 generation is promised to acknowledge within any number of re-applies.
 **Zero-accepted push:** a push whose every rule is refused at
 admission has nothing pending and nothing armed; its generation does NOT advance
-vacuously - it stays behind and the 25 s retry re-applies it, because an
+vacuously - it stays behind and the server's retry (25 s, backing off to 300 s since #5612) re-applies it, because an
 admission-rejected rule counts as accepted-and-unresolved for the predicate.
 **Completion ownership and recovery under the hold:** a held wedge's dispatched
 operation has an owner (its retained per-key claim, R5.2), and its eventual result is

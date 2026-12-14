@@ -6180,8 +6180,8 @@ groups:
             check that the server can reach the gateway. Find agents in the server log
             ("is persistently behind") or in the guaranteed_state.reconcile audit rows that
             repeat for one agent, then read that agent's log and fix the rule or endpoint.
-            Restarting the agent or editing policy does not fix the cause and does not clear
-            this count; a server restart clears it until the agent is counted again. A
+            Restarting the agent or editing policy without fixing the cause does not by itself
+            clear this count; a server restart clears it until the agent is counted again. A
             disconnected agent leaves the count after about 11 minutes (longer on a very large
             fleet).
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#agents-that-stay-behind"

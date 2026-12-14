@@ -18,7 +18,7 @@ The server used to re-push to a behind agent about once per heartbeat, without l
 - A rule that starts arming again can wait up to 300 s longer for its next push.
 - The agent's forced re-apply, which counts pushes, moves from about 330 s to about 42 minutes after the agent falls behind, then about every 55 minutes (arithmetic at the 30 s heartbeat, not measured).
 - New gauge `yuzu_server_guardian_agents_persistently_behind` and two warning alerts, `YuzuGuardianAgentsPersistentlyBehind` and `YuzuGuardianReconcileShedding`. Load the updated `docs/prometheus/yuzu-alerts.yml` to get them.
-- Nothing to configure. Statements further down this page about one re-push per 25 s, or about no alert for shed reconciles, describe earlier behaviour.
+- Nothing to configure. Statements further down this page about one re-push per 25 s, about there being no back-off, or about no alert for shed reconciles, describe earlier behaviour.
 
 ## ⚠️ Breaking: Guardian status `errored_rules` counts online agents only (#7553)
 
