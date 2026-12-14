@@ -2093,6 +2093,102 @@ TEST_CASE("imprint db: at the cap with the disk under its floor, eviction and tr
     CHECK(*s.db->admit(s.volume, settings, 100 * kGiB, 3) == IndexingState::active);
 }
 
+TEST_CASE("imprint db: make_room evicts the coldest directory only while the store reads capped",
+          "[imprint][db][budget][eviction]") {
+    Store s{"yuzu_test_imprint_make_room_"};
+    SettingsChange budget;
+    budget.budget_bytes = kMinBudgetBytes; // the smallest workable store: a 16 MiB admission target
+    budget.free_disk_floor_bytes = kGiB;
+    const auto settings = *s.db->update_settings(budget);
+    const int64_t plenty = 100 * kGiB;
+    REQUIRE(s.db->apply_budget(settings.budget_bytes).has_value());
+    const auto fence = fence_now(*s.db);
+
+    // 40 directories x 100 names of 3000 bytes is past the admission target: the first call evicts
+    // the coldest directory, d0.
+    fill(s, 40, 100, 3000);
+    CHECK(*s.db->make_room(fence, plenty, 200, 5) == MakeRoom::evicted);
+    CHECK(count_of(s, "SELECT count(*) FROM coverage WHERE kind = 'evicted'") == "1");
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE dir_row = (SELECT dir_row FROM dirs WHERE name = 'd0')") ==
+          "0");
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE dir_row = (SELECT dir_row FROM dirs WHERE name = 'd1')") !=
+          "0");
+
+    // Admission reads capped, then, call by call, the store gets under the target and admit reads
+    // active again with the volume building.
+    int calls = 1;
+    while (*s.db->admit(s.volume, settings, plenty, 10 + calls) == IndexingState::capped && calls < 2000) {
+        CHECK(s.db->volume(s.volume)->state == VolumeState::capped);
+        REQUIRE(*s.db->make_room(fence, plenty, 200, 10 + calls) == MakeRoom::evicted);
+        ++calls;
+    }
+    CHECK(*s.db->admit(s.volume, settings, plenty, 3000) == IndexingState::active);
+    CHECK(s.db->volume(s.volume)->state == VolumeState::building);
+    // Below the target the call evicts nothing and says why.
+    const auto names = count_of(s, "SELECT count(*) FROM paths");
+    CHECK(*s.db->make_room(fence, plenty, 200, 3001) == MakeRoom::not_capped);
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == names);
+    // A disk under its floor is not the capped state while the store is under the target.
+    CHECK(*s.db->make_room(fence, settings.free_disk_floor_bytes - 1, 200, 3002) == MakeRoom::not_capped);
+    CHECK(*s.db->make_room(fence, std::nullopt, 200, 3003) == MakeRoom::not_capped);
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == names);
+}
+
+TEST_CASE("imprint db: make_room reads the settings stored now, not the ones its caller saw",
+          "[imprint][db][budget][eviction]") {
+    Store s{"yuzu_test_imprint_make_room_now_"};
+    SettingsChange budget;
+    budget.budget_bytes = kMinBudgetBytes;
+    budget.free_disk_floor_bytes = 0;
+    REQUIRE(s.db->update_settings(budget).has_value());
+    REQUIRE(s.db->apply_budget(kMinBudgetBytes).has_value());
+    const auto fence = fence_now(*s.db);
+    fill(s, 40, 100, 3000);
+    const auto names = count_of(s, "SELECT count(*) FROM paths");
+    REQUIRE(*s.db->admit(s.volume, *s.db->settings(), 100 * kGiB, 1) == IndexingState::capped);
+
+    SECTION("the switch was turned off") {
+        SettingsChange off;
+        off.enabled = false;
+        REQUIRE(s.db->update_settings(off).has_value());
+        CHECK(*s.db->make_room(fence, 100 * kGiB, 200, 2) == MakeRoom::stale);
+    }
+    SECTION("the excluded list changed") {
+        SettingsChange list;
+        list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+        REQUIRE(s.db->update_settings(list).has_value());
+        CHECK(*s.db->make_room(fence, 100 * kGiB, 200, 2) == MakeRoom::stale);
+    }
+    SECTION("the budget moved under the minimum") {
+        SettingsChange small;
+        small.budget_bytes = kMinBudgetBytes - 1;
+        REQUIRE(s.db->update_settings(small).has_value());
+        CHECK(*s.db->make_room(fence, 100 * kGiB, 200, 2) == MakeRoom::not_capped);
+    }
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == names);
+    CHECK(count_of(s, "SELECT count(*) FROM coverage WHERE kind = 'evicted'") == "0");
+}
+
+TEST_CASE("imprint db: make_room with a capped store and nothing indexed evicts nothing",
+          "[imprint][db][budget][eviction]") {
+    Store s{"yuzu_test_imprint_make_room_none_"};
+    SettingsChange budget;
+    budget.budget_bytes = kMinBudgetBytes;
+    budget.free_disk_floor_bytes = 0;
+    REQUIRE(s.db->update_settings(budget).has_value());
+    REQUIRE(s.db->apply_budget(kMinBudgetBytes).has_value());
+    const auto fence = fence_now(*s.db);
+    {
+        // Pages that are not entries: the store reads capped with no directory to evict.
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "CREATE TABLE pad(x BLOB)");
+        raw_exec(raw.get(), "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 130) "
+                            "INSERT INTO pad SELECT zeroblob(131072) FROM n");
+    }
+    REQUIRE(*s.db->admit(s.volume, *s.db->settings(), 100 * kGiB, 1) == IndexingState::capped);
+    CHECK(*s.db->make_room(fence, 100 * kGiB, 200, 2) == MakeRoom::nothing_to_evict);
+}
+
 TEST_CASE("imprint db: lowering the budget reports a pending reduction until the file complies",
           "[imprint][db][budget]") {
     Store s{"yuzu_test_imprint_lower_"};

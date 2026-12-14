@@ -207,6 +207,12 @@ struct WriteFence {
 /// The answer of a fenced write that has one outcome beside `stale`.
 enum class FencedWrite { stored, stale };
 
+/// What make_room did. `nothing_to_evict`: no directory below a volume root holds an entry, or the
+/// coverage ceiling blocks the next eviction (the volume reads capped); `not_capped`: the store is
+/// not at its admission target now (the switch is off, the budget is under the minimum, a size
+/// measurement failed, the disk is under its floor, or room already exists), so nothing was evicted.
+enum class MakeRoom { evicted, nothing_to_evict, not_capped, stale };
+
 /// A SHA-256 digest: 32 raw bytes.
 using Sha256Digest = std::array<std::uint8_t, 32>;
 
@@ -394,6 +400,15 @@ public:
     [[nodiscard]] std::expected<EvictResult, std::string>
     evict_coldest(int64_t volume_id, int64_t batch_rows, int64_t now);
 
+    /// Makes room for the baseline's next entries: evicts one batch from the coldest directory of any
+    /// volume, but only while the store reads `capped` under the settings stored NOW (the decision
+    /// admit() makes, with `free_disk_bytes` the injected probe of the volume holding the store), all
+    /// in one transaction behind the fence. A switch turned off, a budget moved under the minimum, a
+    /// failed measurement or low disk since the caller's own admit evicts nothing here.
+    [[nodiscard]] std::expected<MakeRoom, std::string>
+    make_room(const WriteFence& fence, std::optional<int64_t> free_disk_bytes, int64_t batch_rows,
+              int64_t now);
+
     /// The state the plugin reports for its indexing: the budget decision for the store's bytes now
     /// (see imprint_budget.hpp). Reads only.
     [[nodiscard]] IndexingState indexing_state_now(const Settings& settings,
@@ -523,8 +538,14 @@ private:
                                                            int64_t now);
     std::expected<int64_t, std::string> add_path_locked(int64_t file_row, int64_t dir_row,
                                                         std::string_view name);
-    /// Does `fence` still describe the stored settings? Reads them inside the caller's transaction.
+    /// The stored settings when `fence` still describes them (the switch is on and the list spells
+    /// the fence's policy), else none. Reads them inside the caller's transaction.
+    std::expected<std::optional<Settings>, std::string> fenced_settings_locked(const WriteFence& fence);
     std::expected<bool, std::string> fence_holds_locked(const WriteFence& fence);
+    /// The coldest directory of the volume whose coldest directory is coldest overall, evicted for
+    /// one batch; none when no volume holds an entry to evict. Runs inside the caller's transaction.
+    std::expected<std::optional<EvictResult>, std::string>
+    evict_globally_coldest_locked(int64_t batch_rows, int64_t now);
     std::expected<Settings, std::string> settings_locked();
     StorageBytes storage_bytes_locked();
     std::expected<void, std::string> set_volume_state_locked(int64_t volume_id, VolumeState state,
