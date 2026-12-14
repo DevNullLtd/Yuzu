@@ -308,6 +308,31 @@ struct MountTable {
     std::optional<std::vector<Firmlink>> firmlinks;
 };
 
+namespace detail {
+
+/// True when a lowerdir, upperdir or workdir named in an overlay's super-options lies on or under one of `mounts`
+/// (colon-separated list, each path unescaped, compared on a component boundary).
+[[nodiscard]] inline bool overlay_layer_on_mount(std::string_view options, std::span<const std::string> mounts) {
+    for (const std::string_view key : {"lowerdir", "upperdir", "workdir"}) {
+        const auto value = option_value(options, key);
+        std::size_t p = 0;
+        while (!value.empty() && p <= value.size()) {
+            const auto colon = value.find(':', p);
+            const auto dir = unescape_mountinfo(
+                value.substr(p, colon == std::string_view::npos ? std::string_view::npos : colon - p));
+            for (const auto& m : mounts)
+                if (path_on_or_under(dir, m))
+                    return true;
+            if (colon == std::string_view::npos)
+                break;
+            p = colon + 1;
+        }
+    }
+    return false;
+}
+
+} // namespace detail
+
 /// The strict reading of a mount table (the path guard's, and the certificates discover, scan and protocols reads on
 /// Linux), as a rule over parsed mounts.
 /// It reports (1) every mount of a listed network type (is_network_fstype), (2) every `fuse` / `fuse.<suffix>` mount
@@ -335,28 +360,9 @@ public:
 
     /// The mount points in table order, then the overlays over a network mount. Ends the rule: call it once.
     [[nodiscard]] std::vector<std::string> finish() {
-        for (const auto& ov : overlays_) {
-            bool over_network = false;
-            for (const std::string_view key : {"lowerdir", "upperdir", "workdir"}) {
-                const auto value = detail::option_value(ov.options, key);
-                std::size_t p = 0;
-                while (!value.empty() && p <= value.size() && !over_network) {
-                    const auto colon = value.find(':', p);
-                    const auto dir = unescape_mountinfo(
-                        value.substr(p, colon == std::string_view::npos ? std::string_view::npos : colon - p));
-                    for (const auto& m : out_)
-                        if (detail::path_on_or_under(dir, m)) {
-                            over_network = true;
-                            break;
-                        }
-                    if (colon == std::string_view::npos)
-                        break;
-                    p = colon + 1;
-                }
-            }
-            if (over_network)
+        for (const auto& ov : overlays_)
+            if (detail::overlay_layer_on_mount(ov.options, out_))
                 out_.push_back(ov.mount_point);
-        }
         overlays_.clear();
         return std::move(out_);
     }
