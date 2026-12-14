@@ -44,6 +44,12 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       spdlog (a failure is a typed outcome, never a log line per file), and the production signature
       of hash_file_handle_bounded takes no std::function and no default argument (ADR-3008 D5).
 
+  (k) over the Imprint plugin (imprint/**): no shared atomic made in plugin text (make_shared,
+      allocate_shared or `new` of a std::atomic): the cancel flag a bounded agent-core call holds comes
+      from yuzu::agent::win::make_hash_cancel_flag(), so the code that destroys it is agent-core's: the
+      call's worker holds a copy of it and can outlive an unloaded plugin (ADR-3008 D1, D3). And in
+      agent-core, win_file_hash.hpp must declare that factory and win_file_hash.cpp define it.
+
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
 (IOCTL_STORAGE_QUERY_PROPERTY stays allowed: disk_actions and echo use it); (b) sees a direct
@@ -172,6 +178,11 @@ UNBOUNDED_PKGDB = re.compile(r"\b(read_package_files|read_host_packages)\b")
 CONTENT_READ = re.compile(r"\b(read_file_content_chunk)\b")
 EFI_READ = re.compile(r"\b(read_efi_variable)\b")
 HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded)\b")
+# (k): a shared atomic made in a plugin's own text. Only the Imprint plugin hands such a flag to an agent-core worker.
+PLUGIN_FLAG_DIRS = ("imprint/",)
+SHARED_FLAG = re.compile(r"\b(?:make_shared|allocate_shared)\s*<\s*(?:const\s+)?(?:std::)?atomic\b"
+                         r"|\bnew\s+(?:std::)?atomic\b")
+CANCEL_FLAG_FACTORY = re.compile(r"\bmake_hash_cancel_flag\s*\(\s*\)")
 # (j): agent-core's handle hash unit, relative to agents/core.
 # (j): os_ops takes the duplicated handle as a move-only value, empties it into the one owner before it builds
 # the closures, and its one caller hands the handle over with a move: no second owner can close it on the
@@ -254,6 +265,11 @@ def scan(name, raw, seam):
             found.append(f"{name}: names {m[1]}, the bounded handle hash: only the files in ALLOWED here may "
                          "(today the Windows shell of the Imprint baseline); a new consumer adds its file to "
                          "ALLOWED here, on purpose (ADR-3008)")
+    if name.startswith(PLUGIN_FLAG_DIRS):
+        for m in SHARED_FLAG.finditer(code):
+            found.append(f"{name}: makes a shared atomic flag: take the cancel flag of a bounded agent-core call "
+                         "from yuzu::agent::win::make_hash_cancel_flag(), so agent-core owns its control block "
+                         "(a worker can outlive this plugin: ADR-3008 D1, D3)")
     return tuple(found), len(SITE.findall(code))
 
 
@@ -271,6 +287,11 @@ def core_problems(core_srcs):
         for m in HANDLE_HASH_FORBIDDEN.finditer(code):
             found.append(f"{rel}: spells {m[1]}: the handle hash enables no privilege, moves no file pointer "
                          "and logs nothing per file (ADR-3008)")
+        if rel.endswith("win_file_hash.hpp") and not CANCEL_FLAG_FACTORY.search(code):
+            found.append(f"{rel}: does not declare make_hash_cancel_flag(), the cancel flag's one maker (ADR-3008 D3)")
+        if rel.endswith("win_file_hash.cpp") and not re.search(
+                r"\bmake_hash_cancel_flag\s*\(\s*\)\s*\{[^{}]*\bmake_shared<\s*std::atomic<bool>\s*>", code):
+            found.append(f"{rel}: does not define make_hash_cancel_flag(): agent-core makes the cancel flag (ADR-3008 D3)")
         if rel.endswith("win_file_hash.cpp") and not (HANDLE_HASH_OPS_OWNER.search(code)
                                                       and HANDLE_HASH_OPS_CALL.search(code)):
             found.append(f"{rel}: os_ops does not take a move-only handle, empty it into its one owner and get it "
@@ -434,6 +455,30 @@ class BoundedOsCall(unittest.TestCase):
                     got = self.run_gate(edits={name: edit})
                     self.assertTrue(got and all(g.startswith(name + ":") for g in got), got)
 
+    def test_selftest_the_cancel_flag_is_never_made_in_the_imprint_plugin(self):
+        plugin = "imprint/src/imprint_plugin.cpp"
+        self.assertIn(plugin, self.srcs)  # else the plants below are vacuous
+        self.assertIn("make_hash_cancel_flag", self.srcs[plugin])
+        for name in (plugin, "imprint/src/imprint_fs_win.cpp", "imprint/src/imprint_fs_posix.cpp"):
+            for line in ("auto c = std::make_shared<std::atomic<bool>>(false);",
+                         "auto c = std::allocate_shared<std::atomic<bool>>(a, false);",
+                         "std::shared_ptr<std::atomic<bool>> c{new std::atomic<bool>(false)};",
+                         "auto c = make_shared< const std::atomic<bool> >(false);"):
+                with self.subTest(file=name, line=line):
+                    self.assert_flagged(name, "makes a shared atomic flag", edits=self.append(name, line))
+        # another plugin's own flag is its own business; a declaration or a parameter is not a making
+        other = "file_search/src/file_search_state.hpp"
+        self.assertEqual(self.run_gate(edits=self.append(other, "auto c = std::make_shared<std::atomic<bool>>(false);")), [])
+        self.assertEqual(self.run_gate(edits=self.append(plugin, "void f(const std::shared_ptr<std::atomic<bool>>& c);")), [])
+        # the factory itself is gated in agent-core: both halves must exist
+        header, source = HANDLE_HASH_UNIT
+        for rel, old in ((header, "make_hash_cancel_flag"), (source, "make_hash_cancel_flag")):
+            weakened = self.core[rel].replace(old, "make_other_flag")
+            with self.subTest(weakened=rel):
+                got = core_problems({**self.core, rel: weakened})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(rel + ":") and "make_hash_cancel_flag" in got[0], got)
+
     def test_selftest_the_firmware_read_has_one_allowed_caller(self):
         linux = "certificates/src/certificates_discover_linux.cpp"
         self.assertIn(linux, self.srcs)  # else the allowance below is vacuous
@@ -501,6 +546,10 @@ class BoundedOsCall(unittest.TestCase):
                 '// hash_file_handle_bounded(h, 1, d, c, m)\nauto y = "hash_file_handle_bounded(";\n'
                 'void k() { my_hash_file_handle_bounded_x(); }\n')
         self.assertEqual(self.run_gate(edits={"shares/src/planted.cpp": text}), [])
+        flag = ('// auto c = std::make_shared<std::atomic<bool>>(false);\n'
+                'auto s = "std::make_shared<std::atomic<bool>>(";\n'
+                'void f() { make_hash_cancel_flag(); my_make_shared_atomic(); }\n')
+        self.assertEqual(self.run_gate(edits={"imprint/src/planted.cpp": flag}), [])
         unit = ("// AdjustTokenPrivileges( FILE_FLAG_BACKUP_SEMANTICS SetFilePointerEx( spdlog::warn\n"
                 'auto s = "SeBackupPrivilege spdlog";\n/* hash_file_handle_bounded(h, std::function f = 1) */\n')
         header, source = HANDLE_HASH_UNIT

@@ -32,6 +32,7 @@
 #include "imprint_fs.hpp"
 #include "imprint_maintenance.hpp"
 
+#include <yuzu/agent/win_file_hash.hpp> // make_hash_cancel_flag: the cancel flag is agent-core's to make
 #include <yuzu/plugin.hpp>
 #include <yuzu/string_utils.hpp>
 
@@ -247,7 +248,7 @@ private:
             return;
         }
         db_ = std::shared_ptr<imprint::ImprintDb>{std::move(*opened)};
-        cancel_ = std::make_shared<std::atomic<bool>>(false);
+        cancel_ = yuzu::agent::win::make_hash_cancel_flag(); // agent-core makes it: a hash worker can outlive this plugin
         worker_ = std::make_unique<imprint::MaintenanceWorker>(
             [db = db_, cancel = cancel_, run = std::make_shared<BaselineRun>()](const imprint::TickEnv& env) {
                 return run_baseline_tick(*db, *run, cancel, env);
