@@ -127,7 +127,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "constrained: fixed NTFS, ReFS, FAT, FAT32 and exFAT volumes only; a root of * is every volume of the "
          "host and /C: names one by its label; the listing of the volumes and the query of each share one "
          "10 second budget, a host whose volumes do not all answer inside it ends the slice with "
-         "mount_table_unreadable (name one volume as the root), and a volume that could not be queried is "
+         "mount_table_unreadable (search a volume by naming it as the root), and a volume that could not be queried is "
          "refused (volume_unreadable) while the others are searched; names compare upper-cased; the walk "
          "skips and counts links, junctions and mount points, and the NTFS enumeration matches a link as itself; "
          "a populated cloud-synced folder is searched; placeholder and offline files and folders are never "
