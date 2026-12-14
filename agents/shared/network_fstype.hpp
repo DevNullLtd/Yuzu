@@ -495,6 +495,44 @@ namespace detail {
 
 } // namespace detail
 
+/// What the layers of an overlay mount rest on, judged from the mount table alone (overlay_backing).
+enum class OverlayBacking {
+    local,    ///< every layer is a plain absolute directory and none is on or under a network-type mount of the table
+    network,  ///< a lowerdir, upperdir or workdir is on or under a network-type mount of the table
+    unjudged, ///< a layer cannot be judged from its spelling: no lowerdir, or a layer that is not a plain absolute path
+};
+
+/// Whether the overlay `overlay` (an entry whose super_options the reader kept) is backed by local directories. A
+/// layer is judged by its spelling in the options, unescaped, on a component boundary against every network-type
+/// mount point (is_network_mount_fstype) of `table`, wherever the mount is listed. A layer that is relative, holds an
+/// empty, `.` or `..` component, a control byte, or is the data-only separator of a layer list (an empty entry) cannot
+/// be placed on a mount by its text, and an overlay with no lowerdir has no layer to judge: both are `unjudged`, and an
+/// unjudged overlay is never read as local. The spelling is not resolved: a layer reached through a link is judged as
+/// the options name it.
+[[nodiscard]] inline OverlayBacking overlay_backing(const MountEntry& overlay, const MountTable& table) {
+    if (detail::option_value(overlay.super_options, "lowerdir").empty())
+        return OverlayBacking::unjudged;
+    for (const std::string_view key : {"lowerdir", "upperdir", "workdir"}) {
+        const auto value = detail::option_value(overlay.super_options, key);
+        std::size_t p = 0;
+        while (!value.empty() && p <= value.size()) {
+            const auto colon = value.find(':', p);
+            const auto layer = unescape_mountinfo(
+                value.substr(p, colon == std::string_view::npos ? std::string_view::npos : colon - p));
+            if (!detail::is_plain_firmlink_path(layer, true))
+                return OverlayBacking::unjudged;
+            if (colon == std::string_view::npos)
+                break;
+            p = colon + 1;
+        }
+    }
+    std::vector<std::string> network;
+    for (const MountEntry& e : table.entries)
+        if (is_network_mount_fstype(e.fstype))
+            network.push_back(e.mount_point);
+    return detail::overlay_layer_on_mount(overlay.super_options, network) ? OverlayBacking::network : OverlayBacking::local;
+}
+
 /// The firmlinks of the text of /usr/share/firmlinks: one `<absolute system path><TAB><relative data path>` per line.
 /// A line that is too long, has no tab or two, or holds a path that is not plain (detail::is_plain_firmlink_path), too
 /// many lines, or no line at all drops the WHOLE list: nullopt, never the pairs that did parse.

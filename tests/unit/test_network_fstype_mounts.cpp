@@ -593,3 +593,70 @@ TEST_CASE("verified_firmlinks: only a pair whose two sides are one directory is 
     CHECK(calls == 2);
     CHECK_FALSE(MountTable{}.firmlinks.has_value()); // a table that was never given a list does not claim to have one
 }
+
+namespace {
+
+/// The overlay at `/o` with these super-options, and the table of it beside `rest` (mountinfo lines).
+struct OverlayCase {
+    MountTable table;
+    const MountEntry* overlay{nullptr};
+};
+
+OverlayCase overlay_case(const std::string& options, const std::string& rest = "") {
+    OverlayCase c;
+    c.table = mount_entries(rest + "40 22 0:31 / /o rw - overlay overlay " + options + "\n");
+    for (const MountEntry& e : c.table.entries)
+        if (e.mount_point == "/o")
+            c.overlay = &e;
+    REQUIRE(c.overlay != nullptr);
+    return c;
+}
+
+OverlayBacking backing(const std::string& options, const std::string& rest = "") {
+    const OverlayCase c = overlay_case(options, rest);
+    return overlay_backing(*c.overlay, c.table);
+}
+
+const std::string kNfs = "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n";
+
+} // namespace
+
+TEST_CASE("overlay_backing: layers on no network mount are local, on one are network, wherever the mount is listed",
+          "[network_fstype][overlay]") {
+    CHECK(backing("rw,lowerdir=/a:/b,upperdir=/u,workdir=/w", kNfs) == OverlayBacking::local);
+    CHECK(backing("rw,lowerdir=/a") == OverlayBacking::local); // a lowerdir alone is a stock read-only overlay
+    CHECK(backing("rw,lowerdir=/mnt/nfs/lower:/ro,upperdir=/u,workdir=/w", kNfs) == OverlayBacking::network);
+    // the backing mount listed AFTER the overlay: the same answer
+    const std::string overlay_first = "40 22 0:31 / /o rw - overlay overlay rw,lowerdir=/mnt/nfs/lower,upperdir=/u,workdir=/w\n";
+    const MountTable late = mount_entries(overlay_first + kNfs);
+    REQUIRE(late.entries.size() == 2);
+    CHECK(overlay_backing(late.entries[0], late) == OverlayBacking::network);
+}
+
+TEST_CASE("overlay_backing: the upperdir, the workdir and any entry of the lowerdir list count",
+          "[network_fstype][overlay]") {
+    CHECK(backing("rw,lowerdir=/ro,upperdir=/mnt/nfs/up,workdir=/w", kNfs) == OverlayBacking::network);
+    CHECK(backing("rw,lowerdir=/ro,upperdir=/u,workdir=/mnt/nfs/w", kNfs) == OverlayBacking::network);
+    CHECK(backing("rw,lowerdir=/a:/b:/mnt/nfs/c,upperdir=/u,workdir=/w", kNfs) == OverlayBacking::network);
+    CHECK(backing("rw,lowerdir=/mnt/nfs,upperdir=/u,workdir=/w", kNfs) == OverlayBacking::network); // the mount point itself
+    CHECK(backing("rw,lowerdir=/mnt/nfsx,upperdir=/u,workdir=/w", kNfs) == OverlayBacking::local);  // a name prefix is not a path
+}
+
+TEST_CASE("overlay_backing: an escaped layer is decoded before it is compared", "[network_fstype][overlay]") {
+    const std::string nfs = "30 22 0:25 / /mnt/my\\040share rw - nfs4 srv:/e rw\n";
+    CHECK(backing("rw,lowerdir=/mnt/my\\040share/lower,upperdir=/u,workdir=/w", nfs) == OverlayBacking::network);
+    CHECK(backing("rw,lowerdir=/mnt/my\\040sharex/lower,upperdir=/u,workdir=/w", nfs) == OverlayBacking::local);
+}
+
+TEST_CASE("overlay_backing: a layer that its spelling cannot place is unjudged, never local", "[network_fstype][overlay]") {
+    CHECK(backing("rw") == OverlayBacking::unjudged);                                    // no lowerdir
+    CHECK(backing("rw,upperdir=/u,workdir=/w") == OverlayBacking::unjudged);             // no lowerdir
+    CHECK(backing("rw,lowerdir=lower,upperdir=/u,workdir=/w") == OverlayBacking::unjudged); // relative
+    CHECK(backing("rw,lowerdir=/a:rel,upperdir=/u,workdir=/w") == OverlayBacking::unjudged);
+    CHECK(backing("rw,lowerdir=/a,upperdir=up,workdir=/w") == OverlayBacking::unjudged);
+    CHECK(backing("rw,lowerdir=/mnt/nfs/../x,upperdir=/u,workdir=/w", kNfs) == OverlayBacking::unjudged); // `..`
+    CHECK(backing("rw,lowerdir=/a/./b,upperdir=/u,workdir=/w") == OverlayBacking::unjudged);              // `.`
+    CHECK(backing("rw,lowerdir=/a//b,upperdir=/u,workdir=/w") == OverlayBacking::unjudged);               // empty component
+    CHECK(backing("rw,lowerdir=/a::/b,upperdir=/u,workdir=/w") == OverlayBacking::unjudged);              // data-only layers
+    CHECK(backing("rw,lowerdir=/,upperdir=/u,workdir=/w") == OverlayBacking::unjudged);                   // the root itself
+}
