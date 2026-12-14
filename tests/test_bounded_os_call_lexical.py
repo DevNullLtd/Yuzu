@@ -35,10 +35,19 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       certificates/src/certificates_discover_linux.cpp, the one caller: it reads firmware variables, which have no
       timeout of their own, so a plugin reaches them through the bounded agent-core function and a second caller
       is added to ALLOWED here, on purpose, in the change that adds it;
-  (i) no spelling of `read_volume_names` (agents/core/include/yuzu/agent/win_volumes.hpp) in a plugin except
+  (i) no spelling of `hash_file_handle_bounded` (agents/core/include/yuzu/agent/win_file_hash.hpp) in a
+      plugin: it hashes a handle the caller already holds, bounded and cancellable, and no plugin
+      consumes it yet, so ALLOWED holds no entry for it; the file that first does adds one here, on
+      purpose, in the change that adds the consumer;
+  (j) over agent-core's own win_file_hash.hpp and win_file_hash.cpp (not plugins): the unit enables no
+      privilege (no FILE_FLAG_BACKUP_SEMANTICS, AdjustTokenPrivileges, SeBackupPrivilege or its
+      relatives), moves no file pointer (no SetFilePointer(Ex): reads are positioned), spells no
+      spdlog (a failure is a typed outcome, never a log line per file), and the production signature
+      of hash_file_handle_bounded takes no std::function and no default argument (ADR-3008 D5);
+  (k) no spelling of `read_volume_names` (agents/core/include/yuzu/agent/win_volumes.hpp) in a plugin except
       file_search/src/file_search_win.cpp, the one caller: the listing of every Windows volume for the all-volumes
       root, which a plugin reaches only through the bounded agent-core function;
-  (j) no spelling of `read_macos_firmlinks` (agents/core/include/yuzu/agent/macos_firmlinks_read.hpp) in a plugin
+  (l) no spelling of `read_macos_firmlinks` (agents/core/include/yuzu/agent/macos_firmlinks_read.hpp) in a plugin
       except file_search/src/file_search_posix.cpp, the one caller: the verified macOS firmlink list that lets the
       search of the root or of every volume search the Data volume once, which a plugin reaches only through the
       bounded agent-core function.
@@ -47,7 +56,8 @@ Stated limits: a wrapper whose name does not start with `bounded_call` is not se
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
 (IOCTL_STORAGE_QUERY_PROPERTY stays allowed: disk_actions and echo use it); (b) sees a direct
 include, not a transitive one; (e) does not see `->detach(`; (f) sees the two public names only,
-not the `detail::` readers beneath them (read_dpkg, read_rpm_host); (g) and (h) see the one public name each.
+not the `detail::` readers beneath them (read_dpkg, read_rpm_host); (g), (h) and (i) see the one public name each;
+(j) sees the two files' text, so a spelling behind a macro or in another file is not seen.
 Lexical only; the
 self-test plants each violation in memory and requires it flagged.
 """
@@ -170,6 +180,20 @@ DETACH = re.compile(r"\.\s*detach\s*\(")
 UNBOUNDED_PKGDB = re.compile(r"\b(read_package_files|read_host_packages)\b")
 CONTENT_READ = re.compile(r"\b(read_file_content_chunk)\b")
 ONE_CALLER_READ = re.compile(r"\b(read_efi_variable|read_volume_names|read_macos_firmlinks)\b")
+HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded)\b")
+# (j): agent-core's handle hash unit, relative to agents/core.
+# (j): os_ops takes the duplicated handle as a move-only value, empties it into the one owner before it builds
+# the closures, and its one caller hands the handle over with a move: no second owner can close it on the
+# calling thread after the worker is done.
+HANDLE_HASH_OPS_OWNER = re.compile(
+    r"os_ops\(yuzu::win::NoReparseHandle\s+(\w+)\)[^{]*\{\s*const\s+auto\s+os\s*=\s*std::make_shared<OsFile>\(\)\s*;"
+    r"\s*os->held\s*=\s*std::move\(\1\)\s*;")
+HANDLE_HASH_OPS_CALL = re.compile(r"\bos_ops\(\s*std::move\(\s*\w+\s*\)\s*\)")
+HANDLE_HASH_UNIT = ("include/yuzu/agent/win_file_hash.hpp", "src/win_file_hash.cpp")
+HANDLE_HASH_FORBIDDEN = re.compile(
+    r"\b(FILE_FLAG_BACKUP_SEMANTICS|AdjustTokenPrivileges|SeBackupPrivilege|SE_BACKUP_NAME|"
+    r"LookupPrivilegeValue[AW]?|RtlAdjustPrivilege|SetFilePointer(?:Ex)?|spdlog)\b")
+HANDLE_HASH_SIGNATURE = re.compile(r"\bhash_file_handle_bounded\s*\([^)]*(std::function|=)")
 INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\b", re.M)
 DRIVER = re.compile(r'[ \t]*[<"][^<>"\n]*\bbounded_single_flight\.hpp[>"]')
 TOKEN = re.compile(
@@ -236,7 +260,36 @@ def scan(name, raw, seam):
                          "firmware variable read, the Windows shell of file_search for the volume names, the POSIX shell of "
                          "file_search for the macOS firmlinks); a new "
                          "consumer adds its file to ALLOWED here, on purpose (ADR-3008)")
+    for m in HANDLE_HASH.finditer(code):
+        if (name, m[1]) not in ALLOWED:
+            found.append(f"{name}: names {m[1]}, the bounded handle hash: no plugin names it yet; the file "
+                         "that first does adds itself to ALLOWED here, on purpose (ADR-3008)")
     return tuple(found), len(SITE.findall(code))
+
+
+def core_sources():
+    core = ROOT / "agents" / "core"
+    return {rel: (core / rel).read_text(encoding="utf-8") for rel in HANDLE_HASH_UNIT}
+
+
+def core_problems(core_srcs):
+    """(j): what the handle hash unit in agent-core must not spell."""
+    found = [f"{rel}: missing: the handle hash unit is gated here (ADR-3008)"
+             for rel in HANDLE_HASH_UNIT if rel not in core_srcs]
+    for rel in sorted(core_srcs):
+        code = blank(core_srcs[rel])
+        for m in HANDLE_HASH_FORBIDDEN.finditer(code):
+            found.append(f"{rel}: spells {m[1]}: the handle hash enables no privilege, moves no file pointer "
+                         "and logs nothing per file (ADR-3008)")
+        if rel.endswith("win_file_hash.cpp") and not (HANDLE_HASH_OPS_OWNER.search(code)
+                                                      and HANDLE_HASH_OPS_CALL.search(code)):
+            found.append(f"{rel}: os_ops does not take a move-only handle, empty it into its one owner and get it "
+                         "from a moved argument: a second owner of the handles can close them on the calling "
+                         "thread, after the worker is done (ADR-3008 D3)")
+        for m in HANDLE_HASH_SIGNATURE.finditer(code):
+            found.append(f"{rel}: hash_file_handle_bounded takes {m[1]!r}: an exported production function "
+                         "takes no std::function and no default argument (ADR-3008 D5)")
+    return found
 
 
 def problems(srcs, table, seam_names):
@@ -267,7 +320,7 @@ def problems(srcs, table, seam_names):
 class BoundedOsCall(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.srcs, cls.seams = sources(), seams()  # one read of the tree; no test edits it
+        cls.srcs, cls.seams, cls.core = sources(), seams(), core_sources()  # one read of the tree; no test edits it
 
     def run_gate(self, edits=None, table=GRANDFATHERED):
         return problems({**self.srcs, **(edits or {})}, table, self.seams)
@@ -290,7 +343,9 @@ class BoundedOsCall(unittest.TestCase):
         self.assertIn("set_efi_os_for_test", self.seams)
         self.assertIn("set_efi_syscalls_for_test", self.seams)
         self.assertIn("read_macos_firmlinks_for_test", self.seams)
+        self.assertIn("hash_file_handle_for_test", self.seams)
         self.assertEqual(self.run_gate(), [])
+        self.assertEqual(core_problems(self.core), [])
 
     def test_selftest_planted_violations_are_caught(self):
         new = "shares/src/planted.cpp"
@@ -327,6 +382,10 @@ class BoundedOsCall(unittest.TestCase):
              "names read_file_content_chunk"),
             (new, "yuzu::agent::detail::set_efi_os_for_test(f, true);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_efi_syscalls_for_test(&t, true);", "seam for test binaries"),
+            (new, "auto r = yuzu::agent::win::hash_file_handle_for_test(s, o, 1, d, c);",
+             "seam for test binaries"),
+            (new, "auto r = yuzu::agent::win::hash_file_handle_bounded(h, 1, d, c, m);",
+             "names hash_file_handle_bounded"),
             # a second plugin caller of the firmware read: any certificates file but the Linux discover shell
             ("certificates/src/certificates_discover_macos.cpp",
              "auto r = yuzu::agent::read_efi_variable(yuzu::agent::EfiVar::db, d);",
@@ -420,6 +479,38 @@ class BoundedOsCall(unittest.TestCase):
         self.assert_flagged(posix, "seam for test binaries",
                             edits=self.append(posix, "auto r = yuzu::agent::read_macos_firmlinks_for_test(m, d, f);"))
 
+    def test_selftest_the_handle_hash_unit_stays_privilege_free(self):
+        header, source = HANDLE_HASH_UNIT
+        for rel, line, needle in (
+            (source, "HANDLE h = CreateFileW(p, 0, 0, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);",
+             "spells FILE_FLAG_BACKUP_SEMANTICS"),
+            (source, "AdjustTokenPrivileges(t, FALSE, &n, 0, 0, 0);", "spells AdjustTokenPrivileges"),
+            (source, "auto n = SE_BACKUP_NAME;", "spells SE_BACKUP_NAME"),
+            (source, "LookupPrivilegeValueW(0, L\"SeBackupPrivilege\", &l);", "spells LookupPrivilegeValueW"),
+            (source, "RtlAdjustPrivilege(17, 1, 0, &was);", "spells RtlAdjustPrivilege"),
+            (source, "SetFilePointer(h, 0, 0, FILE_BEGIN);", "spells SetFilePointer"),
+            (source, "SetFilePointerEx(h, o, &n, FILE_CURRENT);", "spells SetFilePointerEx"),
+            (source, "spdlog::warn(\"{}\", 1);", "spells spdlog"),
+            (header, "inline auto log = spdlog::default_logger();", "spells spdlog"),
+            (header, "YUZU_EXPORT int hash_file_handle_bounded(void* h, std::function<void()> f);", "std::function"),
+            (header, "YUZU_EXPORT int hash_file_handle_bounded(void* h, int n = 3);", "'='"),
+        ):
+            with self.subTest(line=line):
+                got = core_problems({**self.core, rel: self.core[rel] + "\n" + line + "\n"})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
+        source_text = self.core[source]
+        for old, new in (("os->held = std::move(held_in);", "os->held = held_in;"),
+                         ("os_ops(std::move(held))", "os_ops(held)"),
+                         ("yuzu::win::NoReparseHandle held_in", "std::shared_ptr<OsFile> held_in")):
+            weakened = source_text.replace(old, new)
+            with self.subTest(weakened=old):
+                self.assertNotEqual(weakened, source_text)
+                got = core_problems({**self.core, source: weakened})
+                self.assertEqual(len(got), 1, got)
+                self.assertIn("does not take a move-only handle", got[0])
+        self.assertEqual(len(core_problems({header: self.core[header]})), 1)  # a missing file is flagged
+
     def test_selftest_the_table_only_ratchets_down(self):
         name = "processes/src/processes_plugin.cpp"
         self.assert_flagged(name, "lower GRANDFATHERED", table={**GRANDFATHERED, name: 3})
@@ -445,8 +536,14 @@ class BoundedOsCall(unittest.TestCase):
                 '// read_volume_names(d)\nauto y = "read_volume_names(";\n'
                 'void k() { read_volume_names_for_x(); my_read_volume_names(); }\n'
                 '// read_macos_firmlinks(m, d)\nauto z = "read_macos_firmlinks(";\n'
-                'void l() { read_macos_firmlinks_x(); my_read_macos_firmlinks(); }\n')
+                'void l() { read_macos_firmlinks_x(); my_read_macos_firmlinks(); }\n'
+                '// hash_file_handle_bounded(h, 1, d, c, m)\nauto hy = "hash_file_handle_bounded(";\n'
+                'void hk() { my_hash_file_handle_bounded_x(); }\n')
         self.assertEqual(self.run_gate(edits={"shares/src/planted.cpp": text}), [])
+        unit = ("// AdjustTokenPrivileges( FILE_FLAG_BACKUP_SEMANTICS SetFilePointerEx( spdlog::warn\n"
+                'auto s = "SeBackupPrivilege spdlog";\n/* hash_file_handle_bounded(h, std::function f = 1) */\n')
+        header, source = HANDLE_HASH_UNIT
+        self.assertEqual(core_problems({**self.core, source: self.core[source] + unit}), [])
 
 
 if __name__ == "__main__":
