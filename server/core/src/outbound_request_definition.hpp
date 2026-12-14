@@ -1,0 +1,259 @@
+#pragma once
+
+/// @file outbound_request_definition.hpp
+/// The request definition model of the outbound REST engine (PR 1.1b) and the load-time check
+/// that keeps a bad one out. A definition is pack data: the method, the path, query, headers and
+/// body of one vendor call as templates, the variables that fill them, and how a response is to
+/// be read. Nothing here sends anything, renders anything or reads a response.
+///
+/// What validation guarantees, and the renderer (next PR) relies on:
+///   - a variable can land only where a position encoder handles it: a whole path segment, a
+///     query value, part of a header value, or a whole JSON leaf of the body. It cannot reach the
+///     method, a header name, a query name, a JSON key or any structure; those are constants.
+///   - every constant is short, well-formed UTF-8 text, and a path constant is plain unreserved
+///     bytes, so it needs no encoding and cannot spell a dot segment.
+///   - no header the engine or transport owns can be set (the reserved list), and no header or
+///     query name repeats.
+///   - an outcome rule can never read a response that might mean "it happened" as "it did not":
+///     a 5xx gateway status, a request timeout and any redirect on a mutation can only be
+///     ambiguous (or, for a redirect, an assumed effect), and a "rejected" verdict on a success
+///     status needs a pointer into the body to justify it.
+///   - the wire key (the key a receiver-dedup mutation sends so the vendor can recognise a
+///     repeat) appears only where a receiver-dedup mutation carries it, in exactly the declared
+///     place.
+///   - a fault names the place that failed ("headers[2].name") and never a value from the pack.
+///
+/// Header-only model, validation in outbound_request_definition.cpp. Pure: no I/O, no store, no
+/// transport, no secret type. Names a credential nowhere: the connection supplies it.
+
+#include <nlohmann/json.hpp>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <limits>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+#include "outbound_registry.hpp"
+#include "outbound_strict_json.hpp" // kMaxJsonDepth, kMaxJsonValues: the one owner of both
+
+namespace yuzu::server::outbound {
+
+/// Why a definition (or one pointer) was refused. `kCount` is the number of codes, not a code.
+enum class DefinitionFaultCode : std::uint8_t {
+    BadId,                  ///< the id is not a lower-case identifier
+    BadMethodForEffect,     ///< method or effect out of range, or a method the effect forbids
+    BodyNotAllowed,         ///< a body on a read or on a method that takes none
+    BadVariable,            ///< a variable's name, type or data class is invalid
+    DuplicateVariable,      ///< two variables share a name
+    TooManyVariables,       ///< more than kMaxVariablesPerDefinition
+    BadConstant,            ///< a constant is too long, not clean text or breaks its position
+    BadPathConstant,        ///< a path constant is not plain unreserved bytes, or is a dot segment
+    BadQueryName,           ///< a query name is empty, too long or not unreserved bytes
+    DuplicateQueryName,     ///< two query parameters share a name
+    BadHeaderName,          ///< a header name is not a token or is too long
+    ReservedHeader,         ///< a header the engine or transport owns
+    DuplicateHeader,        ///< two headers share a name, ignoring case
+    BadPointer,             ///< a JSON pointer is malformed, too long or inconsistent
+    BadPlaceholder,         ///< a template names no declared variable or is not a placeholder
+    BodyTemplateFault,      ///< the body template is too large, too deep or not clean
+    RuleRange,              ///< a status range outside 100-599 or with lo above hi
+    RuleOutcomeNotAllowed,  ///< this outcome is not allowed on this status range or effect
+    TooManyRules,           ///< more than kMaxRulesPerDefinition
+    NotProcessedNotAllowed, ///< a not-processed status that is not allowed, or on a read
+    TooManyNotProcessed,    ///< more than kMaxNotProcessed
+    ExtractionFault,        ///< an extraction spec is invalid, repeats a name or is on a read
+    ClassAndRepeatSafe,     ///< a mutation names a class and also says repeat_safe
+    MutationWithoutClass,   ///< a mutation names neither a class nor repeat_safe
+    ReadWithClass,          ///< a read names a guarantee class
+    CarrierFault,           ///< the wire key carrier is not declared consistently
+    KeyPointerFault,        ///< the wire key is not in the body exactly once at its pointer
+    DuplicateId,            ///< two definitions in a set share an id
+    BoundOutOfRange,        ///< a numeric bound is outside what the registry allows
+    WireKeyWithoutClass,    ///< a wire key where no receiver-dedup mutation carries it
+    RepeatSafeOnRead,       ///< repeat_safe on a read
+    LiteralWithoutPointer,  ///< a rule compares a literal but names no pointer
+    RejectedOn2xxNeedsPointer, ///< a "rejected" verdict on a success status with no pointer
+    RuleOnAmbiguousOnlyStatus, ///< a mutation rule on 408 or 502-504 that is not ambiguous
+    RuleOnRedirect,            ///< a mutation rule on 3xx that is neither ambiguous nor assumed
+    EffectAssumedRange,        ///< "effect assumed" outside 300-399 or off a mutation
+    TooManyEntries,            ///< more than kMaxTemplateEntries path segments, params or headers
+    Unimplemented,             ///< an enumerator with no validation case (the sweep catches this)
+    kCount,
+};
+
+/// A JSON pointer as the pack wrote it and as parsed. `ptr` is built from `text` by
+/// parse_pack_pointer; a hand-built pair whose two halves disagree is refused by validation.
+struct PackPointer {
+    std::string text;
+    nlohmann::json::json_pointer ptr;
+};
+
+/// Parse a pack's pointer text (RFC 6901): "" is the root. Malformed text, text over
+/// kMaxConstantBytes bytes and text holding a NUL give `BadPointer`. Never throws a JSON error.
+[[nodiscard]] std::expected<PackPointer, DefinitionFaultCode>
+parse_pack_pointer(std::string_view text);
+
+// --- template parts --------------------------------------------------------------------------
+
+/// Fixed text from the pack.
+struct Constant {
+    std::string text;
+};
+/// A declared variable's value, by name.
+struct VariableRef {
+    std::string name;
+};
+/// The wire key of the request (see the file comment for where it may appear).
+struct WireKeyRef {};
+using TemplatePart = std::variant<Constant, VariableRef, WireKeyRef>;
+
+/// One variable a definition declares. A value is always supplied (there are no optional
+/// variables). `max_len` bounds a String's bytes; `min` and `max` bound an Integer; a Boolean has
+/// no bound. Each ignores the fields of the other types.
+struct VariableSpec {
+    std::string name;
+    VariableType type = VariableType::String;
+    DataClass data_class = DataClass::Operational;
+    std::size_t max_len = kMaxStringVariableBytes;
+    std::int64_t min = std::numeric_limits<std::int64_t>::min();
+    std::int64_t max = std::numeric_limits<std::int64_t>::max();
+};
+
+struct QueryParam {
+    std::string name; ///< a constant: unreserved bytes only
+    TemplatePart value;
+};
+
+struct HeaderTemplate {
+    std::string name;                ///< a constant: a token, not reserved
+    std::vector<TemplatePart> value; ///< concatenated; no wire key here
+};
+
+// --- outcome rules, extraction, guarantee ----------------------------------------------------
+
+/// What a rule's pointer value is compared with: JSON null, a string, an integer or a bool.
+using RuleLiteral = std::variant<std::monostate, std::string, std::int64_t, bool>;
+
+/// One ordered rule: a status range (inclusive), optionally a pointer into the JSON body (and a
+/// literal the value there must equal), and the outcome when it matches.
+struct OutcomeRule {
+    std::uint16_t status_lo;
+    std::uint16_t status_hi;
+    std::optional<PackPointer> pointer;
+    std::optional<RuleLiteral> literal;
+    RuleOutcome outcome;
+};
+
+/// One value to read from a response: a JSON pointer, or a response header kept as opaque text.
+/// At most one spec per definition is the reference to the vendor's record.
+struct ExtractionSpec {
+    std::string name;
+    ExtractionSource source = ExtractionSource::JsonPointer;
+    std::optional<PackPointer> pointer; ///< JsonPointer source only
+    std::string header;                 ///< ResponseHeader source only
+    bool is_reference = false;
+};
+
+/// Class ReceiverDedup: the vendor deduplicates on a key we send. The carrier says where.
+struct ReceiverDedupDecl {
+    KeyCarrier carrier = KeyCarrier::Header;
+    std::string header; ///< Header carrier: the header the renderer adds
+    std::optional<PackPointer>
+        body_pointer; ///< BodyPointer carrier: where the key sits in the body
+    DedupScope scope = DedupScope::Credential;
+    SameKeyDifferentPayload same_key_diff = SameKeyDifferentPayload::Undocumented;
+    std::chrono::seconds window{kMinDedupWindow};
+};
+/// Class None: nothing protects a repeat; an uncertain send waits for an operator.
+struct NoGuaranteeDecl {};
+using GuaranteeDecl = std::variant<ReceiverDedupDecl, NoGuaranteeDecl>;
+
+static_assert(std::variant_size_v<GuaranteeDecl> ==
+                  static_cast<std::size_t>(GuaranteeClass::kCount),
+              "every guarantee class has exactly one declaration type");
+
+/// The class a declaration belongs to.
+[[nodiscard]] inline GuaranteeClass guarantee_class(const GuaranteeDecl& decl) noexcept {
+    return std::holds_alternative<ReceiverDedupDecl>(decl) ? GuaranteeClass::ReceiverDedup
+                                                           : GuaranteeClass::None;
+}
+
+// --- the definition ---------------------------------------------------------------------------
+
+struct RequestDefinition {
+    std::string id; ///< lower-case identifier, 1 to 64 bytes, unique within a set
+    Effect effect = Effect::Read;
+    /// A mutation that is safe to send again (the vendor makes it idempotent). A mutation has
+    /// exactly one of `guarantee` and `repeat_safe`; a read has neither.
+    bool repeat_safe = false;
+    HttpMethod method = HttpMethod::Get;
+    /// One part per path segment, below the connection's path prefix. A Constant, a VariableRef
+    /// or a WireKeyRef, never a mix inside one segment.
+    std::vector<TemplatePart> path_segments;
+    std::vector<QueryParam> query;
+    std::vector<HeaderTemplate> headers;
+    /// JSON with whole-leaf placeholders: {"$var":"<name>"} and {"$wire_key":true}.
+    std::optional<nlohmann::json> body_template;
+    std::vector<VariableSpec> variables;
+    std::vector<OutcomeRule> rules;
+    std::vector<std::uint16_t>
+        not_processed;                      ///< statuses that mean "the vendor did not process it"
+    std::vector<ExtractionSpec> extraction; ///< mutations only
+    std::optional<GuaranteeDecl> guarantee; ///< mutations only
+};
+
+/// Where and why a definition was refused. `definition_id` is the id when it is a valid
+/// identifier and empty otherwise; `where` names a place ("rules[3]"), never a value.
+struct DefinitionFault {
+    std::string definition_id;
+    DefinitionFaultCode code;
+    std::string where;
+};
+
+/// The first fault in `def`, or nullopt when it is valid. Never throws a JSON error.
+[[nodiscard]] std::optional<DefinitionFault> validate_definition(const RequestDefinition& def);
+
+/// validate_definition over every member in order, then ids unique across the set (`DuplicateId`,
+/// reported on the first member whose id repeats an earlier one).
+[[nodiscard]] std::optional<DefinitionFault>
+validate_definitions(std::span<const RequestDefinition> defs);
+
+// --- contract rows ---------------------------------------------------------------------------
+// One table per enum that validation dispatches on. rows_complete proves each enumerator has a
+// row at compile time; the unit test named in each row loops every enumerator through
+// validate_definition; the seam lexical gate checks each title is a real test case.
+
+inline constexpr ContractRow kRowsGuaranteeClass[] = {
+    {static_cast<std::uint8_t>(GuaranteeClass::ReceiverDedup),
+     "T-SWEEP guarantee class: every class validates", "T-CLS guarantee class: refusals per class"},
+    {static_cast<std::uint8_t>(GuaranteeClass::None),
+     "T-SWEEP guarantee class: every class validates", "T-CLS guarantee class: refusals per class"},
+};
+static_assert(rows_complete<GuaranteeClass>(kRowsGuaranteeClass));
+
+inline constexpr ContractRow kRowsVariableType[] = {
+    {static_cast<std::uint8_t>(VariableType::String), "T-SWEEP variable type: every type validates",
+     "T-VAR variable type: refusals per type"},
+    {static_cast<std::uint8_t>(VariableType::Integer),
+     "T-SWEEP variable type: every type validates", "T-VAR variable type: refusals per type"},
+    {static_cast<std::uint8_t>(VariableType::Boolean),
+     "T-SWEEP variable type: every type validates", "T-VAR variable type: refusals per type"},
+};
+static_assert(rows_complete<VariableType>(kRowsVariableType));
+
+inline constexpr ContractRow kRowsKeyCarrier[] = {
+    {static_cast<std::uint8_t>(KeyCarrier::Header), "T-SWEEP key carrier: every carrier validates",
+     "T-CAR key carrier: refusals per carrier"},
+    {static_cast<std::uint8_t>(KeyCarrier::BodyPointer),
+     "T-SWEEP key carrier: every carrier validates", "T-CAR key carrier: refusals per carrier"},
+};
+static_assert(rows_complete<KeyCarrier>(kRowsKeyCarrier));
+
+} // namespace yuzu::server::outbound
