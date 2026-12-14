@@ -40,7 +40,7 @@ CHECK7_SCOPE = (
 )
 
 # Names: word-bounded on both sides, case-insensitive. The space in "microsoft graph" matches any
-# run of whitespace.
+# run of whitespace within one line; a name split across a line break is not matched.
 VENDOR_NAMES = (
     "servicenow", "service-now", "salesforce", "stripe", "zendesk", "okta", "jira", "atlassian",
     "microsoft graph", "msgraph", "github", "gitlab", "pagerduty", "twilio", "datadog", "splunk",
@@ -50,8 +50,8 @@ VENDOR_NAMES = (
 VENDOR_TOKENS = (
     "hooks.slack.com", "sysparm_", "/api/now", "sys_id", "/services/data", "sobjects",
 )  # fmt: skip
-# Not listed on purpose: bare `slack` (PR 0.2 uses it as an ordinary word: "scheduling slack",
-# `kSchedSlack`) and the generic word `vendor`.
+# Not listed on purpose: bare `slack` (it is also an ordinary word, as in "scheduling slack") and
+# the generic word `vendor`.
 
 # Allow-list: (file, listed word) exact, so a new word in the same file still fails.
 ALLOW = {
@@ -202,8 +202,10 @@ _TEST_CASE_RE = re.compile(r'\bTEST_CASE\(\s*"((?:[^"\\]|\\.)*)"')
 
 
 def check9(src_files, test_files):
-    """(file, name) for every string literal in a kRows* initialiser (the rows' test names)
-    that is not a TEST_CASE title in `test_files`."""
+    """(file, name) for every string literal in an initialiser of the form `kRows...[] = { ... };`
+    whose closing `};` starts a line (other forms, such as a std::array, are not matched) that is
+    not a TEST_CASE title in `test_files`. Every string literal in the initialiser is checked,
+    not only test names."""
     titles = {t for text in test_files.values() for t in _TEST_CASE_RE.findall(text)}
     return sorted(
         (rel, name)

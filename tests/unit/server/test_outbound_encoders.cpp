@@ -3,10 +3,12 @@
  * path canonicalisation of outbound_encoders.hpp (gold plan §6.3; build plan T6, T7, T8, T16 and
  * the wire-key charset half of T33). Pure: no I/O, no network.
  *
- * A variable reaches a request only through one of these functions, so each refusal below is a
- * breakout attempt a pack variable must not achieve: a second query parameter, a second header,
- * a path outside the connection's prefix. Every encoder also gets a loop over all 256 byte values
- * that pins its exact accept set and output alphabet.
+ * Each refusal below is a breakout attempt a pack variable must not achieve: a second query
+ * parameter, a second header, a path outside the connection's prefix. encode_path_segment,
+ * encode_query_value, check_query_name, check_header_value, is_token and join_and_canonicalise
+ * also get a loop over all 256 byte values, one byte at a time, that pins which bytes each
+ * accepts and, for the two encoders, what each outputs. Multi-byte UTF-8 and %HH inputs are
+ * pinned by separate cases.
  */
 #include "outbound_encoders.hpp"
 

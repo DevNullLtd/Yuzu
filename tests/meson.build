@@ -5327,10 +5327,12 @@ test('agent outbound destination guard wiring lexical gate (#8277)',
   timeout: 120,
 )
 
-# Outbound REST engine (PR 1.1a): the request-seam gate. 1.1 leaf files (encoders, strict JSON)
-# include no transport, store, secret or logging header, and no outbound_* file or test names a
-# vendor; the routed-concerns row for the engine exists and cites its contract doc. Lexical; carries
-# its own mutation self-tests.
+# Outbound REST engine (PR 1.1a): the request-seam gate. The gate fails if a 1.1 file (the
+# encoders, strict JSON and their tests) includes httplib, pg/, a *_store.hpp, secret_codec,
+# secure_buffer or outbound_transport, or has a spdlog include or `spdlog::`; if an outbound_*
+# file or test under the scopes in the gate names a listed vendor word; or if the routed-concerns
+# row for the engine is missing or does not cite its contract doc. Lexical; carries its own
+# mutation self-tests.
 test('outbound REST engine seam lexical gate (PR 1.1a)',
   _python3_test,
   args: [files('test_outbound_seam_lexical.py')],

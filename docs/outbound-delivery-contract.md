@@ -7,9 +7,10 @@ listed here so the pack parser (PR 1.2) uses the same numbers and never restates
 
 ## The rule
 
-A variable reaches a request only through the encoder for the position it lands in. It never
-reaches the scheme, host, port, a header name or the structure of a body: those are pack or
-connection constants, and no encoder takes one from a variable.
+Every caller must pass a variable through the encoder for the position it lands in. No caller
+exists in PR 1.1a and nothing enforces this yet. A variable must never reach the scheme, host,
+port, a header name or the structure of a body: those are pack or connection constants, and the
+encoders have no function for a variable in any of those places.
 
 ## Wire keys
 
@@ -24,7 +25,8 @@ Owner: `server/core/src/outbound_strict_json.hpp` (`parse_strict`, `pointer_get`
 - Maximum nesting depth 32 (`kMaxJsonDepth`, equal to `mcp::kMcpMaxJsonDepth`).
 - Maximum structural values 100,000 (`kMaxJsonValues`, equal to `kJsonValuesDefault`).
 - The caller supplies the byte cap. Checks run in this order: byte cap, value count, depth,
-  UTF-8 (NUL anywhere and unpaired surrogate escapes refused), then one strict parse.
+  UTF-8 (a raw NUL byte (0x00) anywhere in the text is refused, and unpaired surrogate escapes
+  are refused), then one strict parse.
 - A duplicate object key at any depth, a byte-order mark, comments, a trailing comma and
   trailing data are refused. Integers are held exactly in int64 or uint64, else refused;
   doubles are allowed and overflow is refused.
@@ -50,8 +52,9 @@ Owner: `server/core/src/outbound_encoders.hpp`.
 ## Neutrality floor
 
 Code and tests of the engine (`server/core/src/outbound_*`, `tests/unit/server/test_outbound_*`,
-`tests/unit/server/outbound_*`) use neutral names only. `tests/test_outbound_seam_lexical.py`
-(check 7) fails on any of these, case-insensitive, comments and string literals included:
+`tests/unit/server/outbound_*`) must hold none of the names or tokens listed here.
+`tests/test_outbound_seam_lexical.py` (check 7) fails on any of them, case-insensitive,
+comments and string literals included; it checks no other word:
 
 - names (whole word): servicenow, service-now, salesforce, stripe, zendesk, okta, jira,
   atlassian, microsoft graph, msgraph, github, gitlab, pagerduty, twilio, datadog, splunk,

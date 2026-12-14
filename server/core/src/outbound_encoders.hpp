@@ -4,9 +4,10 @@
 /// Position-specific encoders and path canonicalisation for the outbound REST engine (PR 1.1,
 /// gold plan §6.3). Pure functions, header-only: no I/O, no store, no transport, no secret type.
 ///
-/// A pack variable reaches a request only through one of these, chosen by the position it lands
-/// in. It never reaches the scheme, host, port, a header name or the structure of the body: those
-/// are pack or connection constants and no function here takes one from a variable.
+/// Every caller must pass a pack variable through one of these, chosen by the position it lands
+/// in. No caller exists in this PR and nothing enforces that yet. A variable must never reach the
+/// scheme, host, port, a header name or the structure of the body: those are pack or connection
+/// constants, and this file has no encoder for a variable in any of those places.
 ///
 ///   - encode_path_segment: one path segment. Unreserved bytes (RFC 3986 §2.3) pass, every other
 ///     byte becomes %HH with uppercase hex. Refused rather than encoded (build plan D5): an empty
@@ -24,8 +25,10 @@
 ///     segment against the connection's prefix. Refused: dot segments raw or encoded, encoded
 ///     '/' or '\' in any case, double encoding (%25 followed by two hex digits), an encoded
 ///     control byte, a percent-encoded unreserved byte or lowercase hex (not canonical), a
-///     malformed triplet, and any raw byte that is not unreserved. Constants from a pack go
-///     through the same checks as encoder output.
+///     malformed triplet, and any raw byte that is not unreserved. Every caller must pass a pack
+///     constant used as a path segment to join_and_canonicalise. It then gets only these checks:
+///     they do not test the bytes of a %HH at or above 0x80 as UTF-8, so a constant "%C0%AF" is
+///     accepted. Encoder output has also passed the UTF-8 check. Nothing enforces this yet.
 ///   - kWireKeyCharset / kMaxWireKeyLen / is_wire_key: the charset and the length bound (64 bytes)
 ///     a wire key is drawn from. Both are defined here once; the registry, the definitions and
 ///     the wire-key derivation include them and never restate them.
@@ -37,7 +40,8 @@
 /// url_encode copies elsewhere in the tree: those encode for other positions and are not
 /// consolidated here.
 ///
-/// No length cap is applied here: per-type variable caps belong to the renderer (§6.3 "Size").
+/// No cap is applied here to the length of a variable value: per-type variable caps belong to the
+/// renderer. The only length bounds in this file are kMaxWireKeyLen and the 256 bytes of is_token.
 
 #include <array>
 #include <cstddef>
@@ -76,7 +80,7 @@ inline constexpr std::array kAllEncodeFaults = {
 
 /// Why a path join or a prefix check refused.
 enum class PathFault : std::uint8_t {
-    InvalidPrefix,       ///< the connection prefix itself fails the segment rules
+    InvalidPrefix,       ///< the connection prefix has no leading '/' or a segment fails the rules
     EmptySegment,        ///< "//", a trailing '/', or an empty segment
     DotSegment,          ///< "." or "..", raw or with %2E / %2e
     EncodedSeparator,    ///< %2F or %5C, either case

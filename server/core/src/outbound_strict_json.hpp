@@ -2,9 +2,10 @@
 
 /// @file outbound_strict_json.hpp
 ///
-/// The ONE strict JSON parser of the outbound REST engine (PR 1.1, gold plan section 6.3): every
-/// vendor response body and every pack-supplied JSON document is parsed here, never with a bare
-/// `nlohmann::json::parse` and never with `json_extract.hpp` (which swallows errors).
+/// The ONE strict JSON parser of the outbound REST engine (PR 1.1, gold plan section 6.3). Every
+/// caller must parse every vendor response body and every pack-supplied JSON document here, never
+/// with a bare `nlohmann::json::parse` and never with `json_extract.hpp` (which swallows errors).
+/// No caller exists in this PR and no gate checks this.
 ///
 /// Why a parser of its own: `nlohmann::json::parse` keeps the LAST value of a duplicate key, so
 /// `{"status":"failed","status":"ok"}` reads as success, and two readers that disagree on which
@@ -17,11 +18,16 @@
 ///   1. byte cap (`TooLarge`)
 ///   2. structural value count, `json_exceeds_value_count` (`TooManyValues`)
 ///   3. nesting depth, `mcp::json_exceeds_depth` (`TooDeep`)
-///   4. UTF-8 well-formedness of every byte, and pairing of every `\u` surrogate escape (`NotUtf8`)
+///   4. UTF-8 well-formedness of every byte, and pairing of every `\u` surrogate escape inside a
+///      string (`NotUtf8`); a raw NUL byte (0x00) anywhere in the text is refused (`Malformed`,
+///      unless step 4 also finds a bad sequence, which is `NotUtf8`).
+///      On text that is not valid JSON the scan can lose track of where a string starts, and an
+///      unpaired surrogate escape is then refused by step 5 as `Malformed`.
+///   A leading byte-order mark is refused (`Malformed`) after step 4 and before step 5.
 ///   5. one SAX pass (`nlohmann::json::sax_parse`, strict) that refuses a duplicate key at any
 ///      depth (`DuplicateKey`), re-checks the depth (`TooDeep`), and builds the tree; everything
-///      else it refuses is `Malformed`, including empty input, a byte-order mark, comments, a
-///      trailing comma, trailing garbage, a non-finite number and an integer outside 64 bits.
+///      else it refuses is `Malformed`, including empty input, comments, a trailing comma,
+///      trailing garbage, a non-finite number and an integer outside 64 bits.
 ///
 /// Number policy: an integer is held exactly as int64 or uint64. An integer literal outside both
 /// ranges is refused (`Malformed`) rather than rounded to a double, because a vendor reference or
@@ -39,9 +45,9 @@ namespace yuzu::server::outbound {
 
 /// Deepest nesting accepted, counted the way `mcp::json_exceeds_depth` counts: the outermost
 /// array or object is depth 1, so 32 nested containers parse and 33 are refused. The same value
-/// as `mcp::kMcpMaxJsonDepth` (pinned by a static_assert in the .cpp), so every JSON parse in the
-/// server refuses the same depth. A vendor response is shallow (a typical single-record API
-/// response is three levels), so 32 is headroom, not a fit.
+/// as `mcp::kMcpMaxJsonDepth` (pinned by a static_assert in the .cpp), so this parser and
+/// `mcp::json_exceeds_depth` refuse the same depth. A vendor response is shallow (a typical
+/// single-record API response is three levels), so 32 is headroom, not a fit.
 inline constexpr int kMaxJsonDepth = 32;
 
 /// Most structural values a document may hold, as counted by `json_exceeds_value_count` (one per

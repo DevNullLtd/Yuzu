@@ -14,6 +14,8 @@
 
 namespace yuzu::server::outbound {
 
+// Pins the outbound depth to the one mcp::json_exceeds_depth uses; it says nothing about the
+// other JSON parse sites in the server.
 static_assert(kMaxJsonDepth == mcp::kMcpMaxJsonDepth,
               "the outbound parser refuses the same depth as every other JSON parse in the server");
 
