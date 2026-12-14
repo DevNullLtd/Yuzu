@@ -94,6 +94,13 @@ public:
         return !rs.empty() && std::all_of(rs.begin(), rs.end(), [](const WipeRecord& r) { return r.all_zero; });
     }
 
+    /// True when every block destroyed since the probe was armed was all zero when it was freed.
+    [[nodiscard]] static bool every_record_zero() {
+        auto& log = detail::wipe_log();
+        const std::lock_guard<std::mutex> lock(log.mu);
+        return std::all_of(log.records.begin(), log.records.end(), [](const WipeRecord& r) { return r.all_zero; });
+    }
+
     [[nodiscard]] static std::size_t count() {
         auto& log = detail::wipe_log();
         const std::lock_guard<std::mutex> lock(log.mu);
