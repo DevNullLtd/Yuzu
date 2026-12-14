@@ -1498,3 +1498,136 @@ TEST_CASE("imprint baseline: a list changed mid-hash records no digest and leave
     CHECK(file_state(r, "a") == "pending//1");
     CHECK(r.db->digest_cursor()->after_size == 0);
 }
+
+// ---- an exclusion change ----
+
+namespace {
+
+void set_excluded(Rig& r, std::vector<std::string> dirs) {
+    SettingsChange list;
+    list.excluded_dirs = std::move(dirs);
+    REQUIRE(r.db->update_settings(list).has_value());
+}
+
+std::string names_in(Rig& r) { return r.text("SELECT group_concat(name, ',') FROM (SELECT name FROM paths ORDER BY name)"); }
+
+} // namespace
+
+TEST_CASE("imprint baseline: adding a directory removes its entries when the new list takes effect, and removing it indexes it again",
+          "[imprint][baseline][policy]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/keep/a", 1);
+    r.add_file("/r/skip/b", 2);
+    r.enumerate_all();
+    REQUIRE(r.batch() == BatchOutcome::pass_done); // both files hashed
+    REQUIRE(names_in(r) == "a,b");
+
+    set_excluded(r, {"/r/skip"});
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(names_in(r) == "a");                                       // the directory's entries are gone
+    CHECK(r.progress().policy == canonical_text({"/r/skip"}));       // and the new list is the position's
+    CHECK(has(r.coverage_of_volume(), "excluded operator_excluded /r/skip"));
+    CHECK(file_state(r, "a") == "hashed//0");                         // a file the list does not touch keeps its digest
+
+    set_excluded(r, {});
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(names_in(r) == "a,b");                                     // the next slice indexed it again
+    CHECK_FALSE(has(r.coverage_of_volume(), "excluded operator_excluded /r/skip"));
+    CHECK(file_state(r, "a") == "hashed//0");
+}
+
+TEST_CASE("imprint baseline: an entry that holds the whole volume empties it when the new list takes effect",
+          "[imprint][baseline][policy]") {
+    for (const char* entry : {"/r", "/"}) { // the volume's own root, and an ancestor of it
+        Rig r;
+        r.listing_ids["/r"] = 77;
+        r.add_file("/r/a", 1);
+        r.add_file("/r/d/b", 2);
+        r.enumerate_all();
+        REQUIRE(*r.db->entry_count() == 2);
+        set_excluded(r, {entry});
+        INFO(entry);
+        (void)r.step();
+        CHECK(*r.db->entry_count() == 0);
+        CHECK(r.progress().phase == BaselinePhase::enumerated);
+        CHECK(r.progress().policy == canonical_text({entry}));
+        CHECK(r.stamp_calls == 2); // nothing was listed again
+    }
+}
+
+TEST_CASE("imprint baseline: under a folding rule an entry in another case purges every stored spelling",
+          "[imprint][baseline][policy]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/Skip/x", 1);
+    r.add_file("/r/skip/y", 2);
+    r.add_file("/r/keep/z", 3);
+    r.enumerate_all();
+    REQUIRE(names_in(r) == "x,y,z");
+    set_excluded(r, {"/r/SKIP"});
+    const WriteFence fence{canonical_text({"/r/SKIP"})};
+    const SyncedUnit volume{&r.unit, r.volume_id};
+    const BaselineProgress held = r.progress();
+
+    // a byte-exact rule finds no directory of that spelling
+    CHECK(apply_policy_change(*r.db, fence, volume, held, {"/r/SKIP"}, fold_for(Os::linux_os), r.stop, 5) ==
+          PolicyChange::applied);
+    CHECK(names_in(r) == "x,y,z");
+
+    // the folding rule finds both
+    REQUIRE(r.db->reset_progress(WriteFence{r.fence}, r.volume_id, "", 6).value() == FencedWrite::stale); // old fence is gone
+    CHECK(apply_policy_change(*r.db, fence, volume, held, {"/r/SKIP"}, fold_for(Os::macos), r.stop, 7) ==
+          PolicyChange::applied);
+    CHECK(names_in(r) == "z");
+}
+
+TEST_CASE("imprint baseline: a stop between purge batches leaves the old list on the position and the next step resumes",
+          "[imprint][baseline][policy]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    for (int i = 0; i < 1100; ++i)
+        r.add_file("/r/skip/f" + std::to_string(i), 1000 + static_cast<std::uint64_t>(i));
+    r.add_file("/r/keep", 1);
+    r.enumerate_all();
+    REQUIRE(*r.db->entry_count() == 1101);
+    set_excluded(r, {"/r/skip"});
+    r.stop = [&r] {
+        const auto left = *r.db->entry_count();
+        return left > 1 && left < 1101;
+    };
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(*r.db->entry_count() > 1);
+    CHECK(r.progress().policy == canonical_text({})); // still the old list
+
+    r.stop = [] { return false; };
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(names_in(r) == "keep");
+    CHECK(r.progress().policy == canonical_text({"/r/skip"}));
+}
+
+TEST_CASE("imprint baseline: a switch turned off during a purge ends it with nothing more removed",
+          "[imprint][baseline][policy]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    for (int i = 0; i < 1100; ++i)
+        r.add_file("/r/skip/f" + std::to_string(i), 1000 + static_cast<std::uint64_t>(i));
+    r.enumerate_all();
+    set_excluded(r, {"/r/skip"});
+    int asked = 0;
+    r.stop = [&] {
+        if (++asked == 5) { // after the first purge batch
+            SettingsChange off;
+            off.enabled = false;
+            REQUIRE(r.db->update_settings(off).has_value());
+        }
+        return false;
+    };
+    CHECK(r.step() == TickOutcome::more);
+    const auto left = *r.db->entry_count();
+    CHECK(left > 0);
+    CHECK(left < 1100);
+    CHECK(r.progress().policy == canonical_text({})); // the new list was never stored
+    CHECK(r.step() == TickOutcome::idle);             // off: nothing at all
+    CHECK(*r.db->entry_count() == left);
+}

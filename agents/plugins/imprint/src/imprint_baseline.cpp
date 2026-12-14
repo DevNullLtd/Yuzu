@@ -486,6 +486,86 @@ SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPla
     return out;
 }
 
+PolicyChange apply_policy_change(ImprintDb& db, const WriteFence& fence, const SyncedUnit& volume,
+                                 const BaselineProgress& held, const std::vector<std::string>& excluded_dirs,
+                                 const FoldFn& fold, const std::function<bool()>& stop, int64_t now) {
+    const ImprintUnit& unit = *volume.unit;
+    const auto failed = [](const std::string& what) {
+        spdlog::warn("Imprint: an exclusion change could not be applied: {}", what);
+        return PolicyChange::store_error;
+    };
+    const auto root_row = db.root_dir(volume.volume_id);
+    if (!root_row)
+        return failed(root_row.error());
+
+    // What each list entry covers on this volume.
+    bool whole = false;
+    std::vector<std::vector<std::string>> below;
+    std::vector<CoverageNote> notes;
+    for (const std::string& dir : excluded_dirs) {
+        const ExclusionScope scope = scope_on(dir, unit.walk_root, unit.prune, fold);
+        if (scope.kind == ExclusionScope::Kind::none)
+            continue;
+        notes.push_back({dir, CoverageKind::excluded, std::string{kReasonOperator}, 1});
+        if (scope.kind == ExclusionScope::Kind::whole_volume)
+            whole = true;
+        else
+            below.push_back(scope.components);
+    }
+
+    // The stored directories to empty. An empty store resolves nothing.
+    std::vector<int64_t> targets;
+    if (*root_row && !whole) {
+        for (const auto& components : below) {
+            std::vector<int64_t> frontier{**root_row};
+            for (const std::string& component : components) {
+                std::vector<int64_t> next;
+                for (const int64_t parent : frontier) {
+                    std::string after;
+                    for (;;) {
+                        if (stop())
+                            return PolicyChange::more;
+                        const auto page = db.child_dirs_page(volume.volume_id, parent, after, kChildPage);
+                        if (!page)
+                            return failed(page.error());
+                        for (const ChildDir& child : *page)
+                            if (fold(child.name) == fold(component))
+                                next.push_back(child.dir_row);
+                        if (static_cast<int64_t>(page->size()) < kChildPage)
+                            break;
+                        after = page->back().name;
+                    }
+                }
+                frontier = std::move(next);
+            }
+            targets.insert(targets.end(), frontier.begin(), frontier.end());
+        }
+    }
+    if (*root_row && whole)
+        targets.push_back(**root_row);
+    for (const int64_t row : targets) {
+        for (bool done = false; !done;) {
+            if (stop())
+                return PolicyChange::more;
+            const auto step = db.purge_dir(fence, volume.volume_id, row, whole, kPurgeBatchRows);
+            if (!step)
+                return failed(step.error());
+            if (step->stale)
+                return PolicyChange::stale;
+            done = step->done;
+        }
+    }
+
+    BaselineProgress fresh;
+    fresh.phase = whole ? BaselinePhase::enumerated : BaselinePhase::enumerating;
+    fresh.policy = fence.policy;
+    fresh.volume_identity = held.volume_identity;
+    const auto written = db.apply_exclusion_change(fence, volume.volume_id, fresh, notes, now);
+    if (!written)
+        return failed(written.error());
+    return *written == FencedWrite::stale ? PolicyChange::stale : PolicyChange::applied;
+}
+
 namespace {
 
 /// Makes room while the store reads capped: up to kMaxBatchesPerTick batches, a stop read between them.
@@ -539,18 +619,33 @@ TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, const std::fu
         break;
     }
 
-    // The first volume still being walked; with none, the digest pass.
+    // The first volume still being walked; with none, the digest pass. A volume whose walk was planned under
+    // another list is brought to this one first: nothing is walked until what the list covers is removed.
     const SyncedUnit* walking = nullptr;
     for (const SyncedUnit& unit : synced.units) {
-        const auto progress = db.progress(unit.volume_id);
+        auto progress = db.progress(unit.volume_id);
         if (!progress) {
             spdlog::warn("Imprint: a walk position could not be read: {}", progress.error());
             return TickOutcome::store_error;
         }
-        if (*progress && (*progress)->phase == BaselinePhase::enumerating) {
-            walking = &unit;
-            break;
+        if (*progress && (*progress)->policy != fence.policy) {
+            switch (apply_policy_change(db, fence, unit, **progress, settings->excluded_dirs, fold, stop, now)) {
+            case PolicyChange::applied:
+                progress = db.progress(unit.volume_id);
+                if (!progress || !*progress) {
+                    spdlog::warn("Imprint: a walk position could not be read after an exclusion change");
+                    return TickOutcome::store_error;
+                }
+                break;
+            case PolicyChange::more:
+            case PolicyChange::stale:
+                return TickOutcome::more;
+            case PolicyChange::store_error:
+                return TickOutcome::store_error;
+            }
         }
+        if (*progress && (*progress)->phase == BaselinePhase::enumerating && walking == nullptr)
+            walking = &unit;
     }
     if (synced.units.empty())
         return TickOutcome::idle;

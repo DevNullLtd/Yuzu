@@ -394,6 +394,8 @@ enum class BatchOutcome {
 
 /// Names removed from an emptied volume per call, so a stop is read between batches.
 inline constexpr int64_t kPurgeBatchRows = 500;
+/// Child directories read per page when a list entry is matched against the stored directories.
+inline constexpr int64_t kChildPage = 256;
 
 enum class SyncOutcome {
     synced,      // every volume the plan names is stored
@@ -425,6 +427,27 @@ struct SyncResult {
                                       const std::vector<std::string>& excluded_dirs, const FoldFn& fold,
                                       const Boundary& boundary, const std::function<bool()>& stop, int64_t now);
 
+
+// ---- an exclusion change ----
+
+enum class PolicyChange {
+    applied,     // what the new list covers is removed and the walk starts again under it
+    more,        // a stop arrived: the volume still holds the old list's text, so the next step carries on
+    stale,       // the settings changed under the purge: nothing more was stored
+    store_error, // the store failed
+};
+
+/// Applies a changed exclusion list to one volume whose walk position holds the old list's text: what the
+/// new list covers is removed by row (the volume's root emptied for a list entry that holds the whole
+/// volume; for one below it, every stored directory its components name, a case-folding volume's several
+/// spellings included), in bounded batches with a stop read between them. Only when every purge has ended
+/// does one fenced write replace the volume's operator-exclusion rows with the new list's, one per entry in
+/// the operator's spelling, and start the walk again under the new text. A directory the list drops keeps no
+/// row of its own. A volume holding nothing needs no purge.
+[[nodiscard]] PolicyChange apply_policy_change(ImprintDb& db, const WriteFence& fence, const SyncedUnit& volume,
+                                               const BaselineProgress& held,
+                                               const std::vector<std::string>& excluded_dirs, const FoldFn& fold,
+                                               const std::function<bool()>& stop, int64_t now);
 
 // ---- one step of the baseline ----
 
