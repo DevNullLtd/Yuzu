@@ -295,6 +295,31 @@ struct CoverageNote {
     int64_t entries{0};
 };
 
+/// What a volume is to the baseline: a unit it walks, a volume it cannot follow file by file, or one
+/// the device does not report.
+enum class VolumeRole { unit, unsupported, detached };
+
+/// What one volume's sync stores, together. A unit is added (state `building`) or refreshed, and
+/// returns to `building` from `detached` or `unsupported`; an unsupported volume reads `unsupported`;
+/// a detached one reads `detached` and is not added. `progress`, when set, becomes the volume's walk
+/// position; `retract_plan_partial` deletes the volume's `plan_partial` gap row.
+struct VolumeSync {
+    VolumeRole role{VolumeRole::unit};
+    std::string volume_key;
+    std::string mount_path;
+    std::string fs_type;
+    std::optional<BaselineProgress> progress;
+    std::vector<CoverageNote> notes;
+    bool retract_plan_partial{false};
+};
+
+/// What apply_volume_sync did: `stale` stored nothing; `volume_id` is 0 for a detached volume the
+/// store does not hold.
+struct VolumeSynced {
+    bool stale{false};
+    int64_t volume_id{0};
+};
+
 /// What apply_enumeration did. `no_space` is the store's own page ceiling (SQLITE_FULL): nothing was
 /// stored and the position did not move.
 enum class EnumerationStore { stored, stale, no_space };
@@ -436,6 +461,13 @@ public:
                   std::string_view fs_type, bool tag_capable, int64_t now);
     [[nodiscard]] std::expected<void, std::string>
     set_volume_state(int64_t volume_id, VolumeState state, int64_t now);
+    /// Every stored volume, in the order they were added.
+    [[nodiscard]] std::expected<std::vector<VolumeRecord>, std::string> volumes();
+    /// The row of the volume's root directory, or none when the store holds no entry of the volume yet.
+    [[nodiscard]] std::expected<std::optional<int64_t>, std::string> root_dir(int64_t volume_id);
+    /// Stores what one volume's sync found, in ONE transaction behind the fence (see VolumeSync).
+    [[nodiscard]] std::expected<VolumeSynced, std::string>
+    apply_volume_sync(const WriteFence& fence, const VolumeSync& sync, int64_t now);
     [[nodiscard]] std::expected<VolumeRecord, std::string> volume(int64_t volume_id);
 
     /// The volume's stored walk position, or none when no walk has begun.
@@ -562,6 +594,11 @@ private:
     StorageBytes storage_bytes_locked();
     std::expected<void, std::string> set_volume_state_locked(int64_t volume_id, VolumeState state,
                                                              int64_t now);
+    std::expected<int64_t, std::string> upsert_volume_locked(std::string_view volume_key,
+                                                             std::string_view mount_path,
+                                                             std::string_view fs_type, bool tag_capable,
+                                                             int64_t now);
+    std::expected<std::optional<VolumeRecord>, std::string> find_volume_locked(std::string_view volume_key);
     std::expected<VolumeRecord, std::string> volume_locked(int64_t volume_id);
     IndexingState indexing_state_locked(const Settings& settings,
                                         std::optional<int64_t> free_disk_bytes);

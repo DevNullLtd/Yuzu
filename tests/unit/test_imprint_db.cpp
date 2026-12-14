@@ -1791,6 +1791,85 @@ TEST_CASE("imprint db: a digest pass is stamped when it starts and when it ends"
     CHECK(*s.db->digest_cursor() == DigestCursor{0, 0, 100, 160});
 }
 
+TEST_CASE("imprint db: a volume sync adds, restores, marks and detaches volumes in one fenced step",
+          "[imprint][db][volumes]") {
+    Store s{"yuzu_test_imprint_volume_sync_"};
+    const auto fence = fence_now(*s.db);
+    const auto state_of = [&](int64_t id) { return to_string(s.db->volume(id)->state); };
+    VolumeSync unit;
+    unit.volume_key = "k2";
+    unit.mount_path = "/two";
+    unit.fs_type = "ext4";
+    BaselineProgress progress;
+    progress.phase = BaselinePhase::enumerated;
+    progress.policy = fence.policy;
+    progress.volume_identity = "id-1";
+    unit.progress = progress;
+    unit.notes.push_back({"/two", CoverageKind::excluded, "operator_excluded", 1});
+    unit.notes.push_back({"/two", CoverageKind::gap, "plan_partial", 0});
+    const auto added = *s.db->apply_volume_sync(fence, unit, 10);
+    REQUIRE_FALSE(added.stale);
+    CHECK(added.volume_id != s.volume);
+    CHECK(state_of(added.volume_id) == std::string{"building"});
+    CHECK(s.db->progress(added.volume_id)->value().volume_identity == "id-1");
+    CHECK(s.db->coverage(added.volume_id)->size() == 2);
+    CHECK(s.db->volumes()->size() == 2);
+
+    // a known unit keeps a state of its own (capped), and the plan being whole retracts the partial row
+    REQUIRE(s.db->set_volume_state(added.volume_id, VolumeState::capped, 11).has_value());
+    unit.progress.reset();
+    unit.notes.clear();
+    unit.retract_plan_partial = true;
+    CHECK(s.db->apply_volume_sync(fence, unit, 12)->volume_id == added.volume_id);
+    CHECK(state_of(added.volume_id) == std::string{"capped"});
+    REQUIRE(s.db->coverage(added.volume_id)->size() == 1);
+    CHECK(s.db->coverage(added.volume_id)->front().reason == "operator_excluded");
+
+    // detached, then back in the plan: building again
+    VolumeSync gone;
+    gone.role = VolumeRole::detached;
+    gone.volume_key = "k2";
+    CHECK(s.db->apply_volume_sync(fence, gone, 13)->volume_id == added.volume_id);
+    CHECK(state_of(added.volume_id) == std::string{"detached"});
+    CHECK(s.db->apply_volume_sync(fence, unit, 14)->volume_id == added.volume_id);
+    CHECK(state_of(added.volume_id) == std::string{"building"});
+
+    // a volume the store never held is not added by a detach
+    gone.volume_key = "never";
+    CHECK(s.db->apply_volume_sync(fence, gone, 15)->volume_id == 0);
+    CHECK(s.db->volumes()->size() == 2);
+
+    // an unsupported volume reads unsupported from its first sight
+    VolumeSync fat;
+    fat.role = VolumeRole::unsupported;
+    fat.volume_key = "fat";
+    fat.mount_path = "/fat";
+    fat.fs_type = "vfat";
+    const auto fat_id = s.db->apply_volume_sync(fence, fat, 16)->volume_id;
+    CHECK(state_of(fat_id) == std::string{"unsupported"});
+
+    // under a fence the settings have left, nothing is stored
+    SettingsChange list;
+    list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+    REQUIRE(s.db->update_settings(list).has_value());
+    unit.volume_key = "k3";
+    CHECK(s.db->apply_volume_sync(fence, unit, 17)->stale);
+    CHECK(s.db->volumes()->size() == 3);
+}
+
+TEST_CASE("imprint db: the root directory of a volume is found once it holds an entry", "[imprint][db][volumes]") {
+    Store s{"yuzu_test_imprint_root_dir_"};
+    const auto fence = fence_now(*s.db);
+    const int64_t empty = *s.db->upsert_volume("empty", "/empty", "ext4", false, 1);
+    CHECK_FALSE(s.db->root_dir(empty)->has_value());
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated("d", "a", 1, 1)}, {},
+                                     position(fence, "c"), 1) == EnumerationStore::stored);
+    const auto root = s.db->root_dir(s.volume);
+    REQUIRE(root->has_value());
+    CHECK(count_of(s, "SELECT count(*) FROM dirs WHERE parent_dir_row IS NULL AND dir_row = " +
+                          std::to_string(**root)) == "1");
+}
+
 TEST_CASE("imprint db: a stored directory is purged by row in bounded batches", "[imprint][db][purge]") {
     Store s{"yuzu_test_imprint_purge_"};
     const auto fence = fence_now(*s.db);

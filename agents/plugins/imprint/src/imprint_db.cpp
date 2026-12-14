@@ -732,6 +732,13 @@ std::expected<int64_t, std::string> ImprintDb::upsert_volume(std::string_view vo
                                                              std::string_view fs_type,
                                                              bool tag_capable, int64_t now) {
     std::lock_guard lock(mu_);
+    return upsert_volume_locked(volume_key, mount_path, fs_type, tag_capable, now);
+}
+
+std::expected<int64_t, std::string> ImprintDb::upsert_volume_locked(std::string_view volume_key,
+                                                                    std::string_view mount_path,
+                                                                    std::string_view fs_type,
+                                                                    bool tag_capable, int64_t now) {
     // A new volume starts `building`; a known one keeps its state and only refreshes what the
     // operating system reports about it. RETURNING answers the row id of either case.
     auto stmt = prepare(
@@ -778,6 +785,62 @@ std::expected<void, std::string> ImprintDb::set_volume_state_locked(int64_t volu
 std::expected<VolumeRecord, std::string> ImprintDb::volume(int64_t volume_id) {
     std::lock_guard lock(mu_);
     return volume_locked(volume_id);
+}
+
+std::expected<std::vector<VolumeRecord>, std::string> ImprintDb::volumes() {
+    std::lock_guard lock(mu_);
+    auto stmt = prepare(db_.get(),
+                        "SELECT volume_id, volume_key, mount_path, fs_type, tag_capable, state, "
+                        "identity_established, notify_position_set, coverage_generation, "
+                        "last_reconcile_at, state_changed_at FROM volumes ORDER BY volume_id");
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    std::vector<VolumeRecord> out;
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(stmt->get())) == SQLITE_ROW) {
+        auto row = volume_from_row(stmt->get());
+        if (!row)
+            return std::unexpected(std::move(row.error()));
+        out.push_back(std::move(*row));
+    }
+    if (rc != SQLITE_DONE)
+        return std::unexpected(std::format("volumes: {}", sqlite3_errmsg(db_.get())));
+    return out;
+}
+
+std::expected<std::optional<VolumeRecord>, std::string> ImprintDb::find_volume_locked(std::string_view volume_key) {
+    auto stmt = prepare(db_.get(),
+                        "SELECT volume_id, volume_key, mount_path, fs_type, tag_capable, state, "
+                        "identity_established, notify_position_set, coverage_generation, "
+                        "last_reconcile_at, state_changed_at FROM volumes WHERE volume_key = ?1");
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    if (!bind_all(stmt->get(), volume_key))
+        return std::unexpected(std::format("find volume: bind: {}", sqlite3_errmsg(db_.get())));
+    const int rc = sqlite3_step(stmt->get());
+    if (rc == SQLITE_DONE)
+        return std::optional<VolumeRecord>{};
+    if (rc != SQLITE_ROW)
+        return std::unexpected(std::format("find volume: {}", sqlite3_errmsg(db_.get())));
+    auto row = volume_from_row(stmt->get());
+    if (!row)
+        return std::unexpected(std::move(row.error()));
+    return std::optional<VolumeRecord>{std::move(*row)};
+}
+
+std::expected<std::optional<int64_t>, std::string> ImprintDb::root_dir(int64_t volume_id) {
+    std::lock_guard lock(mu_);
+    auto stmt = prepare(db_.get(), "SELECT dir_row FROM dirs WHERE volume_id = ?1 AND parent_dir_row IS NULL");
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    if (!bind_all(stmt->get(), volume_id))
+        return std::unexpected(std::format("root dir: bind: {}", sqlite3_errmsg(db_.get())));
+    const int rc = sqlite3_step(stmt->get());
+    if (rc == SQLITE_DONE)
+        return std::optional<int64_t>{};
+    if (rc != SQLITE_ROW)
+        return std::unexpected(std::format("root dir: {}", sqlite3_errmsg(db_.get())));
+    return std::optional<int64_t>{sqlite3_column_int64(stmt->get(), 0)};
 }
 
 std::expected<VolumeRecord, std::string> ImprintDb::volume_locked(int64_t volume_id) {
@@ -1295,6 +1358,59 @@ ImprintDb::set_hash_state(const WriteFence& fence, int64_t file_row, DigestState
         if (auto r = write_digest_position_locked(next); !r)
             return std::unexpected(std::move(r.error()));
         return FencedWrite::stored;
+    });
+}
+
+std::expected<VolumeSynced, std::string> ImprintDb::apply_volume_sync(const WriteFence& fence,
+                                                                      const VolumeSync& sync, int64_t now) {
+    return in_write_txn([&]() -> std::expected<VolumeSynced, std::string> {
+        const auto holds = fence_holds_locked(fence);
+        if (!holds)
+            return std::unexpected(std::move(holds.error()));
+        if (!*holds)
+            return VolumeSynced{true, 0};
+        const auto before = find_volume_locked(sync.volume_key);
+        if (!before)
+            return std::unexpected(std::move(before.error()));
+        if (sync.role == VolumeRole::detached && !*before)
+            return VolumeSynced{false, 0};
+        int64_t id = *before ? (*before)->volume_id : 0;
+        if (sync.role != VolumeRole::detached) {
+            const auto added = upsert_volume_locked(sync.volume_key, sync.mount_path, sync.fs_type, false, now);
+            if (!added)
+                return std::unexpected(std::move(added.error()));
+            id = *added;
+        }
+        // A new volume reads `building` already; a known one changes state only where its role says so.
+        const bool returning = *before && ((*before)->state == VolumeState::detached ||
+                                           (*before)->state == VolumeState::unsupported);
+        std::optional<VolumeState> to;
+        if (sync.role == VolumeRole::unsupported)
+            to = VolumeState::unsupported;
+        else if (sync.role == VolumeRole::detached)
+            to = VolumeState::detached;
+        else if (returning)
+            to = VolumeState::building;
+        if (to && (!*before || (*before)->state != *to)) {
+            if (auto r = set_volume_state_locked(id, *to, now); !r)
+                return std::unexpected(std::move(r.error()));
+        }
+        if (sync.progress) {
+            if (auto r = write_progress_locked(id, *sync.progress, now); !r)
+                return std::unexpected(std::move(r.error()));
+        }
+        for (const auto& note : sync.notes) {
+            if (auto r = record_coverage_locked(id, note.scope_path, note.kind, note.reason, note.entries, now); !r)
+                return std::unexpected(std::move(r.error()));
+        }
+        if (sync.retract_plan_partial) {
+            if (auto r = run_write(db_.get(),
+                                   "DELETE FROM coverage WHERE volume_id = ?1 AND kind = 'gap' AND reason = 'plan_partial'",
+                                   id);
+                !r)
+                return std::unexpected(std::move(r.error()));
+        }
+        return VolumeSynced{false, id};
     });
 }
 
