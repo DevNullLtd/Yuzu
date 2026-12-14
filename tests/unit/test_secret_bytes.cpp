@@ -17,6 +17,9 @@
 #include <secret_bytes.hpp>
 
 #include <cstddef>
+#include <limits>
+#include <span>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 
@@ -101,4 +104,117 @@ TEST_CASE("SecretBuffer: size, fill and element access", "[secret_bytes]") {
     CHECK(b.end() - b.begin() == 4);
     CHECK_FALSE(b.empty());
     CHECK(SecretOctets().empty());
+}
+
+TEST_CASE("SecretBuffer: growth wipes the old block at its old capacity", "[secret_bytes]") {
+    WipeProbe probe;
+    SecretBytes b(std::string_view("0123456789"));
+    const void* old_block = b.data();
+    b.append("abcdef");
+    CHECK(b.view() == "0123456789abcdef");
+    CHECK(b.data() != old_block);
+    CHECK(WipeProbe::wiped_once(old_block, 10));
+}
+
+TEST_CASE("SecretBuffer: reserve wipes the old block at its old capacity", "[secret_bytes]") {
+    WipeProbe probe;
+    SecretBytes r(std::string_view("xyz"));
+    const void* r_old = r.data();
+    r.reserve(64);
+    CHECK(r.capacity() == 64);
+    CHECK(r.view() == "xyz");
+    CHECK(WipeProbe::wiped_once(r_old, 3));
+}
+
+TEST_CASE("SecretBuffer: clear keeps the block and destroy wipes its full capacity", "[secret_bytes]") {
+    WipeProbe probe;
+    const void* block = nullptr;
+    {
+        SecretBytes b(std::string_view("secret-material"));
+        block = b.data();
+        b.clear();
+        CHECK(b.empty());
+        CHECK(b.data() == block);
+        CHECK(WipeProbe::count() == 0);
+    }
+    CHECK(WipeProbe::wiped_once(block, 15));
+}
+
+TEST_CASE("SecretBuffer: resize adds zero bytes and push_back appends", "[secret_bytes]") {
+    SecretOctets b(2, 9);
+    b.resize(5);
+    REQUIRE(b.size() == 5);
+    CHECK(b[1] == 9);
+    CHECK(b[2] == 0);
+    CHECK(b[4] == 0);
+    b.resize(1);
+    b.resize(3);
+    CHECK(b[2] == 0); // bytes past a shrink come back as zero
+    b.push_back(42);
+    CHECK(b.size() == 4);
+    CHECK(b[3] == 42);
+}
+
+TEST_CASE("SecretBuffer: appending a view of its own bytes keeps them right", "[secret_bytes]") {
+    WipeProbe probe;
+    SecretBytes grow(std::string_view("abc")); // size == capacity: the append must grow
+    grow.append(grow.view());
+    CHECK(grow.view() == "abcabc");
+
+    SecretBytes room(std::string_view("abc"));
+    room.reserve(32); // the append fits
+    const void* block = room.data();
+    room.append(room.view().substr(1));
+    CHECK(room.view() == "abcbc");
+    CHECK(room.data() == block);
+}
+
+TEST_CASE("SecretBuffer: assigning a sub-view of its own bytes keeps them right and wipes the old block",
+          "[secret_bytes]") {
+    WipeProbe probe;
+    SecretBytes b(std::string_view("0123456789"));
+    const void* old_block = b.data();
+    b.assign(b.view().substr(3, 4));
+    CHECK(b.view() == "3456");
+    CHECK(WipeProbe::wiped_once(old_block, 10));
+}
+
+TEST_CASE("SecretBuffer: the size helpers hold at the size_t boundary", "[secret_bytes]") {
+    constexpr std::size_t kMax = (std::numeric_limits<std::size_t>::max)();
+    CHECK(yuzu::shared::detail::checked_sum(kMax - 1, 1) == kMax);
+    CHECK_THROWS_AS(yuzu::shared::detail::checked_sum(kMax, 1), std::length_error);
+    CHECK_THROWS_AS(yuzu::shared::detail::checked_sum(1, kMax), std::length_error);
+
+    using yuzu::shared::detail::grown_capacity;
+    CHECK(grown_capacity(10, 11) == 15);
+    CHECK(grown_capacity(10, 100) == 100);
+    CHECK(grown_capacity(0, 1) == 1);
+    CHECK(grown_capacity(kMax, kMax) == kMax);
+    CHECK(grown_capacity(kMax - 1, kMax) == kMax);
+    CHECK(grown_capacity(kMax / 2 + 2, kMax) == kMax); // 1.5x would wrap
+}
+
+TEST_CASE("SecretBuffer: a refused growth leaves contents, size and capacity as they were", "[secret_bytes]") {
+    WipeProbe probe;
+    SecretBytes b(std::string_view("intact"));
+    const void* block = b.data();
+    CHECK_THROWS(b.reserve((std::numeric_limits<std::size_t>::max)()));
+    CHECK(b.view() == "intact");
+    CHECK(b.capacity() == 6);
+    CHECK(b.data() == block);
+    CHECK(WipeProbe::count() == 0);
+}
+
+TEST_CASE("SecretBuffer: equality against the same type and against a view", "[secret_bytes]") {
+    SecretBytes a(std::string_view("same"));
+    SecretBytes b(std::string_view("same"));
+    SecretBytes c(std::string_view("diff"));
+    CHECK(a == b);
+    CHECK_FALSE(a == c);
+    CHECK(a == std::string_view("same"));
+    CHECK_FALSE(a == std::string_view("sam"));
+    CHECK(SecretBytes() == std::string_view());
+    SecretOctets o(3, 1);
+    const unsigned char want[] = {1, 1, 1};
+    CHECK(o == std::span<const unsigned char>(want));
 }

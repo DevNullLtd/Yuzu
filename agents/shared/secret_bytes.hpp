@@ -22,8 +22,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -39,6 +41,21 @@ inline constinit std::atomic<WipedHook> wiped_hook{nullptr};
 
 /// memset through a volatile function pointer: the compiler cannot elide the call as a dead store.
 inline void* (*const volatile zero_fill)(void*, int, std::size_t) = std::memset;
+
+/// a + b, or std::length_error when the sum would wrap, before any allocation or state change.
+[[nodiscard]] inline std::size_t checked_sum(std::size_t a, std::size_t b) {
+    if (b > (std::numeric_limits<std::size_t>::max)() - a)
+        throw std::length_error("SecretBuffer: size overflow");
+    return a + b;
+}
+
+/// The capacity a growth from `cap` to hold `need` bytes allocates: 1.5x, never less than `need`, and `need`
+/// itself when 1.5x would wrap.
+[[nodiscard]] constexpr std::size_t grown_capacity(std::size_t cap, std::size_t need) noexcept {
+    const std::size_t half = cap / 2;
+    const std::size_t grown = cap > (std::numeric_limits<std::size_t>::max)() - half ? need : cap + half;
+    return grown > need ? grown : need;
+}
 
 } // namespace detail
 
@@ -104,7 +121,78 @@ public:
     [[nodiscard]] const Byte& operator[](std::size_t i) const noexcept { return p_[i]; }
     [[nodiscard]] View view() const noexcept { return View(p_.get(), size_); }
 
+    /// Growth builds a new block, copies, and swaps: the old block leaves through the temporary's destructor, so
+    /// it is wiped at its old capacity. A growth that throws (length_error, bad_alloc) leaves this buffer as it was.
+    void reserve(std::size_t n) {
+        if (n <= cap_)
+            return;
+        SecretBuffer next = with_capacity(n);
+        copy_bytes(next.p_.get(), p_.get(), size_);
+        next.size_ = size_;
+        swap(next);
+    }
+
+    /// New bytes are zero.
+    void resize(std::size_t n) {
+        if (n > cap_)
+            reserve(detail::grown_capacity(cap_, n));
+        if (n > size_)
+            std::memset(static_cast<void*>(p_.get() + size_), 0, n - size_);
+        size_ = n;
+    }
+
+    /// `v` may view this buffer's own bytes: it is copied before the old block is released.
+    void append(View v) {
+        const std::size_t need = detail::checked_sum(size_, v.size());
+        if (v.empty())
+            return;
+        if (need <= cap_) {
+            std::memmove(static_cast<void*>(p_.get() + size_), v.data(), v.size());
+            size_ = need;
+            return;
+        }
+        SecretBuffer next = with_capacity(detail::grown_capacity(cap_, need));
+        copy_bytes(next.p_.get(), p_.get(), size_);
+        copy_bytes(next.p_.get() + size_, v.data(), v.size());
+        next.size_ = need;
+        swap(next);
+    }
+
+    void push_back(Byte b) { append(View(&b, 1)); }
+
+    /// Always builds the new block first, so `v` may view this buffer's own bytes.
+    void assign(View v) {
+        SecretBuffer next(v);
+        swap(next);
+    }
+
+    /// Empties the buffer and keeps the block: its full capacity is wiped when the buffer is destroyed.
+    void clear() noexcept { size_ = 0; }
+
+    [[nodiscard]] friend bool operator==(const SecretBuffer& a, const SecretBuffer& b) noexcept {
+        return same(a.p_.get(), a.size_, b.p_.get(), b.size_);
+    }
+    [[nodiscard]] friend bool operator==(const SecretBuffer& a, View v) noexcept {
+        return same(a.p_.get(), a.size_, v.data(), v.size());
+    }
+
 private:
+    [[nodiscard]] static SecretBuffer with_capacity(std::size_t n) {
+        SecretBuffer b;
+        if (n != 0) {
+            b.p_.reset(new Byte[n]);
+            b.cap_ = n;
+        }
+        return b;
+    }
+    static void copy_bytes(Byte* to, const Byte* from, std::size_t n) noexcept {
+        if (n != 0)
+            std::memcpy(static_cast<void*>(to), from, n);
+    }
+    [[nodiscard]] static bool same(const Byte* a, std::size_t an, const Byte* b, std::size_t bn) noexcept {
+        return an == bn && (an == 0 || std::memcmp(a, b, an) == 0);
+    }
+
     std::unique_ptr<Byte[]> p_;
     std::size_t size_{0};
     std::size_t cap_{0};
