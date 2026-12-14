@@ -45,6 +45,8 @@
 #include <yuzu/agent/scoped_ioobject.hpp>
 #include <yuzu/agent/subprocess_runner.hpp>
 
+#include <macos_network_mounts.hpp> // yuzu::shared::with_macos_mount_table
+
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOBSD.h>
 #include <IOKit/IOKitLib.h>
@@ -55,10 +57,10 @@
 #include <sys/mount.h>
 
 #include <chrono>
-#include <cstdlib> // std::free — owns getmntinfo_r_np's caller-owned allocation
 #include <expected>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -146,25 +148,24 @@ struct MountInfo {
 };
 
 std::map<std::string, MountInfo> mount_points_by_bsd_name(bool& ok) {
-    std::map<std::string, MountInfo> out;
-    struct statfs* mnts = nullptr;
-    const int n = ::getmntinfo_r_np(&mnts, MNT_NOWAIT);
-    // The allocation is OURS. Adopt it before anything can return, so no exit
-    // path leaks it; free(nullptr) is a no-op, so the failure case is safe too.
-    const std::unique_ptr<struct statfs, decltype(&std::free)> owned{mnts, &std::free};
-    ok = n > 0;
-    if (!ok) return out;
-    for (int i = 0; i < n; ++i) {
-        std::string from = mnts[i].f_mntfromname;
-        // "/dev/disk0s2" -> "disk0s2"; anything not under /dev/ is not a
-        // block device we can join on (network mounts, synthetic roots).
-        constexpr std::string_view kDev = "/dev/";
-        if (from.rfind(kDev, 0) != 0) continue;
-        auto& info = out[from.substr(kDev.size())];
-        info.mount_points.push_back(mnts[i].f_mntonname);
-        if (info.fstype.empty()) info.fstype = mnts[i].f_fstypename;
-    }
-    return out;
+    // The shared snapshot call owns the caller's allocation from the moment it is acquired (macos_network_mounts.hpp).
+    auto joined = yuzu::shared::with_macos_mount_table([](const struct statfs* mnts, int n) {
+        std::map<std::string, MountInfo> out;
+        for (int i = 0; i < n; ++i) {
+            std::string from = mnts[i].f_mntfromname;
+            // "/dev/disk0s2" -> "disk0s2"; anything not under /dev/ is not a
+            // block device we can join on (network mounts, synthetic roots).
+            constexpr std::string_view kDev = "/dev/";
+            if (from.rfind(kDev, 0) != 0) continue;
+            auto& info = out[from.substr(kDev.size())];
+            info.mount_points.push_back(mnts[i].f_mntonname);
+            if (info.fstype.empty()) info.fstype = mnts[i].f_fstypename;
+        }
+        return std::optional{std::move(out)};
+    });
+    ok = joined.has_value();
+    if (!joined) return {};
+    return std::move(*joined);
 }
 
 /// The PHYSICAL whole disk backing an IOMedia object, resolved by walking the

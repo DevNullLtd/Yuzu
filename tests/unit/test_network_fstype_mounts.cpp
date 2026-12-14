@@ -4,6 +4,7 @@
 
 #include <network_fstype.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -53,6 +54,33 @@ TEST_CASE("mount_entries: real-shape table parses exactly, in order", "[network_
     CHECK(t.entries[6].source == "/dev/nvme0n1p3");
 }
 
+TEST_CASE("mount_entries: the super-options start with ro or rw, alone or before a comma", "[network_fstype]") {
+    const auto t = mount_entries("1 0 8:1 / /a rw - ext4 /dev/a rw\n"
+                                 "2 0 8:2 / /b rw - ext4 /dev/b ro\n"
+                                 "3 0 8:3 / /c rw - ext4 /dev/c ro,sync,errors=remount-ro\n"
+                                 "4 0 8:4 / /d rw - tmpfs tmpfs rw,size=1k\n");
+    CHECK(t.malformed == 0);
+    CHECK(t.entries.size() == 4);
+}
+
+TEST_CASE("mount_entries: an unterminated last line is a table cut short, counted once and adding no entry",
+          "[network_fstype]") {
+    const std::string whole = "1 0 8:1 / /a rw - ext4 /dev/a rw\n2 0 8:2 / /b rw - xfs /dev/b rw\n";
+    // the same two lines with the last newline lost
+    const auto cut = mount_entries(whole.substr(0, whole.size() - 1));
+    CHECK(cut.malformed == 1);
+    REQUIRE(cut.entries.size() == 1);
+    CHECK(cut.entries[0].mount_point == "/a");
+    // a lone unterminated line, and an unterminated line with no separator at all
+    const auto lone = mount_entries("1 0 8:1 / /a rw - ext4 /dev/a rw");
+    CHECK(lone.malformed == 1);
+    CHECK(lone.entries.empty());
+    CHECK(mount_entries("not a mount").malformed == 1);
+    // a table that ends in a newline, and a blank line at its end, are whole
+    CHECK(mount_entries(whole + "\n").malformed == 0);
+    CHECK(mount_entries(whole).malformed == 0);
+}
+
 TEST_CASE("mount_entries: root is octal-decoded like the mount point and source",
           "[network_fstype]") {
     // The root is the path inside the filesystem that a bind mount exposes; an escaped one must
@@ -89,6 +117,11 @@ TEST_CASE("mount_entries: each malformed shape counts once and adds no entry", "
              "22 1 8:2 / / rw - ext4 ",                            // cut before the source
              "22 1 8:2 / / rw - ext4 /dev/sd",                     // cut inside the source
              "22 1 8:2 / / rw - ext4 /dev/sda2 ",                  // cut before the super-options
+             "22 1 8:2 / / rw - ext4 /dev/sda2 relatime",          // super-options without the read-only flag
+             "22 1 8:2 / / rw - ext4 /dev/sda2 noatime,rw",        // the flag is not first
+             "22 1 8:2 / / rw - ext4 /dev/sda2 rwx",               // a word that only starts like the flag
+             "22 1 8:2 / / rw - ext4 /dev/sda2 r",                 // a cut flag
+             "22 1 8:2 / / rw - ext4 /dev/sda2 RW",                // the case is the kernel's
          }) {
         INFO("line: " << line);
         const auto t = mount_entries(std::string(line) + "\n");
@@ -179,6 +212,89 @@ TEST_CASE("under_network_mount: segment-boundary match, a root mount covers ever
     CHECK(under_network_mount("/Users/user", root));
 }
 
+TEST_CASE("under_network_mount: a trailing separator on an entry is not part of the mount's name",
+          "[network_fstype]") {
+    const std::vector<std::string> slash{"/mnt/nfs/"};
+    CHECK(under_network_mount("/mnt/nfs", slash));
+    CHECK(under_network_mount("/mnt/nfs/x", slash));
+    CHECK_FALSE(under_network_mount("/mnt/nfs2", slash));
+    CHECK_FALSE(under_network_mount("/mnt", slash));
+    const std::vector<std::string> doubled{"/mnt/nfs//"};
+    CHECK(under_network_mount("/mnt/nfs/x", doubled));
+    // The root spelled with extra separators is still the root, and every path is under it.
+    CHECK(under_network_mount("/anything", std::vector<std::string>{"//"}));
+#if defined(_WIN32)
+    // The Windows walk compares `path.string()`, which spells a separator with a backslash.
+    const std::vector<std::string> win{"C:\\mnt\\nfs\\"};
+    CHECK(under_network_mount("C:\\mnt\\nfs", win));
+    CHECK(under_network_mount("C:\\mnt\\nfs\\x", win));
+    CHECK_FALSE(under_network_mount("C:\\mnt\\nfs2", win));
+#else
+    // On POSIX a backslash is a name byte, never a separator: `/mnt/nfs\` is another directory.
+    const std::vector<std::string> odd{"/mnt/nfs\\"};
+    CHECK_FALSE(under_network_mount("/mnt/nfs", odd));
+    CHECK_FALSE(under_network_mount("/mnt/nfs/x", odd));
+    CHECK(under_network_mount("/mnt/nfs\\/x", odd));
+#endif
+}
+
+TEST_CASE("under_network_mount: an empty entry covers every absolute path", "[network_fstype]") {
+    // No reader emits one; a list that holds one fails closed.
+    const std::vector<std::string> empty_entry{""};
+    CHECK(under_network_mount("/Users/test", empty_entry));
+    CHECK_FALSE(under_network_mount("/Users/test", std::vector<std::string>{}));
+}
+
+TEST_CASE("touches_network_mount: a trailing separator on an entry reads as the mount", "[network_fstype]") {
+    const std::vector<std::string> slash{"/mnt/nfs/"};
+    CHECK(touches_network_mount("/mnt/nfs/x", slash)); // under
+    CHECK(touches_network_mount("/mnt", slash));       // contains
+    CHECK_FALSE(touches_network_mount("/mnt/nf", slash));
+    CHECK_FALSE(touches_network_mount("/mnt/nfs2", slash));
+}
+
+TEST_CASE("add_macos_data_volume_aliases: each mount is listed in both spellings", "[network_fstype]") {
+    std::vector<std::string> mounts{"/Volumes/nas", "/System/Volumes/Data/home", "/Users/test/mnt/"};
+    add_macos_data_volume_aliases(mounts);
+    CHECK(mounts == std::vector<std::string>{"/Volumes/nas", "/System/Volumes/Data/home", "/Users/test/mnt/",
+                                             "/System/Volumes/Data/Volumes/nas", "/home",
+                                             "/System/Volumes/Data/Users/test/mnt/"});
+}
+
+TEST_CASE("add_macos_data_volume_aliases: `/`, the volume's own mount point and a relative entry get none",
+          "[network_fstype]") {
+    std::vector<std::string> none{"/", "/System/Volumes/Data", "/System/Volumes/Data/", "rel/mount", ""};
+    const auto before = none;
+    add_macos_data_volume_aliases(none);
+    CHECK(none == before);
+    // A sibling that only shares the volume's name is another path: it is respelled onto the volume, never stripped.
+    std::vector<std::string> sibling{"/System/Volumes/DataX/vol"};
+    add_macos_data_volume_aliases(sibling);
+    CHECK(sibling == std::vector<std::string>{"/System/Volumes/DataX/vol",
+                                              "/System/Volumes/Data/System/Volumes/DataX/vol"});
+    std::vector<std::string> empty;
+    add_macos_data_volume_aliases(empty);
+    CHECK(empty.empty());
+}
+
+TEST_CASE("add_macos_data_volume_aliases: a path in either spelling is under the mount in either spelling",
+          "[network_fstype]") {
+    std::vector<std::string> system_made{"/System/Volumes/Data/home"};
+    add_macos_data_volume_aliases(system_made);
+    CHECK(under_network_mount("/home/dave", system_made));
+    CHECK(under_network_mount("/System/Volumes/Data/home/dave", system_made));
+    CHECK_FALSE(under_network_mount("/homework", system_made));
+    CHECK_FALSE(under_network_mount("/System/Volumes/Data/homework", system_made));
+    std::vector<std::string> user_made{"/Volumes/nas"};
+    add_macos_data_volume_aliases(user_made);
+    CHECK(under_network_mount("/Volumes/nas/x", user_made));
+    CHECK(under_network_mount("/System/Volumes/Data/Volumes/nas/x", user_made));
+    CHECK_FALSE(under_network_mount("/System/Volumes/Data/Volumes/nas2", user_made));
+    CHECK(macos_data_volume_alias("/System/Volumes/Data/home") == "/home");
+    CHECK_FALSE(macos_data_volume_alias("/System/Volumes/Data/").has_value());
+    CHECK_FALSE(macos_data_volume_alias("/System/Volumes/DataX/vol").has_value());
+}
+
 TEST_CASE("touches_network_mount: under a mount or containing one", "[network_fstype]") {
     const std::vector<std::string> mounts{"/Users/test/homebrew"};
     CHECK(touches_network_mount("/Users/test/homebrew/Cellar", mounts)); // under
@@ -199,4 +315,94 @@ TEST_CASE("touches_network_mount: a name prefix is not a path prefix, and no mou
     const std::vector<std::string> sibling{"/Users/tester"};
     CHECK_FALSE(touches_network_mount("/Users/test", sibling));
     CHECK_FALSE(touches_network_mount("/", {}));
+}
+
+// ---- the strict reading as a rule over parsed mounts (StrictNetworkMounts) ----
+
+namespace {
+
+/// The strict reading of `text` the way a stream reader makes it: every parsed entry handed to the rule in table
+/// order, and the answer asked for once the whole table has been seen.
+std::vector<std::string> strict_of(std::string_view text) {
+    const auto t = mount_entries(text);
+    StrictNetworkMounts rule;
+    for (const auto& e : t.entries)
+        rule.add(e);
+    return rule.finish();
+}
+
+} // namespace
+
+TEST_CASE("mount_entries: the super-options are the text after the source, as written", "[network_fstype]") {
+    const auto t = mount_entries("22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw,errors=remount-ro\n"
+                                 "50 22 0:50 / /mnt/t rw - tmpfs  rw,size=1k\n");
+    REQUIRE(t.entries.size() == 2);
+    CHECK(t.entries[0].super_options == "rw,errors=remount-ro");
+    CHECK(t.entries[1].super_options == "rw,size=1k"); // an empty source is a field
+}
+
+TEST_CASE("StrictNetworkMounts: an overlay is decided after the whole table, whichever mount is listed first",
+          "[network_fstype][strict]") {
+    const std::string overlay =
+        "35 22 0:30 / /var/lib/ctr rw - overlay overlay rw,lowerdir=/mnt/nfs/lower:/ro,upperdir=/var/up,workdir=/var/w\n";
+    const std::string nfs = "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n";
+    // the overlay listed before its backing mount, and after it: the same answer, the overlay last
+    const std::vector<std::string> want{"/mnt/nfs", "/var/lib/ctr"};
+    CHECK(strict_of(overlay + nfs) == want);
+    CHECK(strict_of(nfs + overlay) == want);
+    CHECK(strict_of(overlay).empty()); // with no backing mount in the table it is a local overlay
+}
+
+TEST_CASE("StrictNetworkMounts: the upperdir and the workdir count, and so does a directory of a list",
+          "[network_fstype][strict]") {
+    const std::string nfs = "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n";
+    const auto overlay = [](const std::string& point, const std::string& options) {
+        return "40 22 0:31 / " + point + " rw - overlay overlay " + options + "\n";
+    };
+    const auto reported = [&](const std::string& options) {
+        const auto r = strict_of(nfs + overlay("/o", options));
+        return std::ranges::find(r, "/o") != r.end();
+    };
+    CHECK(reported("rw,lowerdir=/ro,upperdir=/mnt/nfs/up,workdir=/var/w"));
+    CHECK(reported("rw,lowerdir=/ro,upperdir=/var/up,workdir=/mnt/nfs/w"));
+    CHECK(reported("rw,lowerdir=/a:/b:/mnt/nfs/c,upperdir=/var/up,workdir=/var/w")); // the last of a list
+    CHECK(reported("rw,lowerdir=/mnt/nfs,upperdir=/var/up,workdir=/var/w"));           // the mount point itself
+    CHECK_FALSE(reported("rw,lowerdir=/mnt/nfsx,upperdir=/var/up,workdir=/var/w"));    // a name prefix is not a path
+    CHECK_FALSE(reported("rw,lowerdir=/usr/share/lower,upperdir=/var/up2,workdir=/var/w2"));
+    CHECK_FALSE(reported("rw"));                                                       // no directories at all
+}
+
+TEST_CASE("StrictNetworkMounts: an escaped directory is decoded before it is compared", "[network_fstype][strict]") {
+    const std::string nfs = "30 22 0:25 / /mnt/my\\040share rw - nfs4 srv:/e rw\n";
+    const std::string overlay =
+        "40 22 0:31 / /o rw - overlay overlay rw,lowerdir=/mnt/my\\040share/lower,upperdir=/var/up,workdir=/var/w\n";
+    const auto r = strict_of(nfs + overlay);
+    REQUIRE(r.size() == 2);
+    CHECK(r[0] == "/mnt/my share");
+    CHECK(r[1] == "/o");
+}
+
+TEST_CASE("StrictNetworkMounts: a bare fuse and an unlisted fuse client are reported, a known-local one is not",
+          "[network_fstype][strict]") {
+    const std::string text = "30 22 0:26 / /mnt/plain rw - fuse plain rw\n"
+                             "31 22 0:27 / /mnt/ssh rw - fuse.sshfs u@h:/ rw\n"
+                             "32 22 0:28 / /mnt/chaos rw - fuse.chaosfs chaos rw\n"
+                             "33 22 0:29 / /run/portal rw - fuse.portal portal rw\n"
+                             "34 22 8:1 / /boot rw - ext4 /dev/sda1 rw\n";
+    CHECK(strict_of(text) == std::vector<std::string>{"/mnt/plain", "/mnt/ssh", "/mnt/chaos"});
+}
+
+TEST_CASE("StrictNetworkMounts: network, unlisted FUSE and overlay-over-network mounts in one table",
+          "[network_fstype][strict]") {
+    const std::string text =
+        "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n"
+        "31 22 0:26 / /mnt/gcs rw - fuse.gcsfuse bucket rw\n"
+        "32 22 0:27 / /mnt/unknown rw - fuse.chaosfs chaos rw\n"
+        "33 22 0:28 / /mnt/plain rw - fuse plain rw\n"
+        "34 22 0:29 / /run/portal rw - fuse.portal portal rw\n"
+        "35 22 0:30 / /var/lib/ctr rw - overlay overlay rw,lowerdir=/mnt/nfs/lower:/ro,upperdir=/var/up,workdir=/var/w\n"
+        "36 22 0:31 / /var/lib/ok rw - overlay overlay rw,lowerdir=/usr/share/lower,upperdir=/var/up2,workdir=/var/w2\n"
+        "37 22 0:32 / /srv/uponfs rw - overlay overlay rw,lowerdir=/ro,upperdir=/mnt/nfs/up,workdir=/mnt/nfs/w\n";
+    CHECK(strict_of(text) == std::vector<std::string>{"/mnt/nfs", "/mnt/gcs", "/mnt/unknown", "/mnt/plain",
+                                                      "/var/lib/ctr", "/srv/uponfs"});
 }

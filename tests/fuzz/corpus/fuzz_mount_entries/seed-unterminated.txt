@@ -1,0 +1,2 @@
+1 0 8:1 / /a rw - ext4 /dev/a rw
+2 0 8:2 / /b rw - nfs4 srv:/b rw

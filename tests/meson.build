@@ -873,6 +873,7 @@ agent_test_exe = executable(
     'unit/test_fs_walk_ordered.cpp',             # walker seam (agents/shared/fs_walk.hpp): sorted depth-first resumable walk_ordered over MemTree and a fake clock, unguarded on every OS
     'unit/test_file_search_walk_win_macros.cpp', # file search core: the walker and the driver compile with min and max defined as function-like macros (the #8272 acceptance; the macros are Windows-only)
     'unit/test_network_fstype_mounts.cpp',       # shared mount-table entries + local filesystem allow-list (agents/shared/network_fstype.hpp), portable
+    'unit/test_mount_table_read.cpp',            # shared mount-table read: the keep-and-bound rule and the stream readers (agents/shared/mount_table_read.hpp), body POSIX-only
     'unit/test_file_search_cursor.cpp',          # file search core: walk position order + fs1 cursor codec (agents/shared/file_search_{position,cursor}.hpp), portable
     'unit/test_file_search_names.cpp',           # file search core: reversible name encoding, file identity, match row (agents/shared/file_search_names.hpp), portable
     'unit/test_file_search_query.cpp',           # file search core: leaf-name pattern + query hash (agents/shared/file_search_query.hpp), portable
@@ -5405,6 +5406,16 @@ test('agent-core NTFS volume read lexical gate selftest (ADR-3008)',
 test('HKEY_USERS listing callers refuse a failed listing lexical gate (#7035)',
   _python3_test,
   args: [files('test_hku_listing_pin_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# Row-12 mount-table consumers: source-text gate that remote_access_audit, virtualization and
+# filesystem each read the mount table through the shared reader composition and hold no reader of
+# their own (the unit tests rebuild the composition, so only this gate fails when a binding changes).
+test('mount-table consumers read through the shared reader lexical gate (ADR-3013)',
+  _python3_test,
+  args: [files('test_mount_guard_sibling_pin_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )
