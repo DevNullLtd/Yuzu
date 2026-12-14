@@ -52,7 +52,7 @@
 // answer ends it with `interrupted` and no root and notes no reason, because a cut resolve is retried whole and never
 // used in part.
 //
-// SECRETS. The metadata buffers are wiped when each read is done (cd::WipeOnExit). The image configuration is read
+// SECRETS. The metadata buffers are read into the wiping type, which zeroes each buffer when it is destroyed. The image configuration is read
 // through a SAX handler that keeps `rootfs.diff_ids` only, so no environment value is built into a document;
 // the parser's own transient copy of a token is freed, not wiped, which is the residual. The documents read through
 // with_json (repositories.json, layers.json, images.json and containers.json) are held as a document tree that is

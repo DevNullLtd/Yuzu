@@ -128,7 +128,7 @@ struct FakeStore {
             for (std::size_t k = at; k < end; ++k) {
                 cd::KeyedItem it;
                 it.id = all[k].first;
-                it.der = bytes_of(all[k].second);
+                it.der.assign(bytes_of(all[k].second));
                 it.der_len = it.der.size();
                 it.dup_index = static_cast<std::uint32_t>(k - at);
                 items.push_back(std::move(it));
@@ -529,7 +529,7 @@ TEST_CASE("discover slices: an object whose row group is several slices pages in
         cd::Chunk c;
         cd::Item item;
         item.id = "unused";
-        item.bytes = bytes_of("synthetic");
+        item.bytes.assign(bytes_of("synthetic"));
         item.der_len = item.bytes.size();
         item.occ.source_kind = "file";
         item.occ.source_id = "fake:huge";
@@ -617,7 +617,7 @@ TEST_CASE("discover slices: the object replaced between two slices starts at row
     src.read = [&](const std::string&, std::size_t, std::size_t) {
         cd::Chunk c;
         cd::Item item;
-        item.bytes = bytes_of(which);
+        item.bytes.assign(bytes_of(which));
         item.id = sc::object_id({item.bytes.data(), item.bytes.size()});
         item.der_len = item.bytes.size();
         item.occ.source_kind = "file";
@@ -908,7 +908,7 @@ TEST_CASE("discover slices: a file whose stamp moved restarts, with generation +
         cd::Chunk c;
         ++calls;
         cd::Item item;
-        item.bytes = bytes_of("a-file-certificate");
+        item.bytes.assign(bytes_of("a-file-certificate"));
         item.id = sc::object_id({item.bytes.data(), item.bytes.size()});
         item.der_len = item.bytes.size();
         item.occ.source_kind = "file";
@@ -1215,7 +1215,7 @@ TEST_CASE("discover slices: a property over its bound makes the source partial, 
         cd::Chunk c;
         for (const char* name : {"plain", "over"}) {
             cd::Item item;
-            item.bytes = bytes_of(name);
+            item.bytes.assign(bytes_of(name));
             item.der_len = item.bytes.size();
             item.id = sc::object_id(item.bytes);
             item.occ.source_kind = "machine";
@@ -1248,7 +1248,7 @@ TEST_CASE("discover slices: a property over its bound makes the source partial, 
     clean.read = [](const std::string&, std::size_t, std::size_t) {
         cd::Chunk c;
         cd::Item item;
-        item.bytes = bytes_of("plain");
+        item.bytes.assign(bytes_of("plain"));
         item.der_len = item.bytes.size();
         item.id = sc::object_id(item.bytes);
         item.occ.source_kind = "machine";
@@ -1772,7 +1772,7 @@ cd::Source kinds_source(const std::vector<sc::Kind>& kinds, std::size_t over_bou
         for (std::size_t i = 0; i < kinds.size(); ++i) {
             cd::Item item;
             item.kind = kinds[i];
-            item.bytes = bytes_of("object-" + std::to_string(i));
+            item.bytes.assign(bytes_of("object-" + std::to_string(i)));
             item.der_len = item.bytes.size();
             item.id = sc::object_id(item.bytes);
             item.over_object_bound = i == over_bound_at;

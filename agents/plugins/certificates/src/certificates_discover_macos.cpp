@@ -149,8 +149,8 @@ Source login_source(const PlatformCtx& ctx) {
             const sc::PemBlock& block = *blocks[index];
             Item item;
             item.id = ids[index];
-            const auto* body = reinterpret_cast<const unsigned char*>(block.der->data());
-            item.bytes.assign(body, body + block.der->size());
+            item.bytes.assign(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(block.der->data()),
+                                                             block.der->size()));
             item.der_len = item.bytes.size();
             item.over_object_bound = item.bytes.size() > sc::kMaxObjectBytes;
             if (item.over_object_bound)

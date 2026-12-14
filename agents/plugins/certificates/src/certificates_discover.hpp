@@ -172,7 +172,7 @@ struct SourceStatus {
 struct Item {
     std::string id;
     sc::Kind kind{sc::Kind::x509}; ///< the decoder of the object's bytes
-    std::vector<unsigned char> bytes;
+    yuzu::shared::SecretOctets bytes; ///< owned in the wiping type from the first byte
     std::uint64_t der_len = 0;
     bool over_object_bound = false;
     sc::Occurrence occ;
@@ -340,7 +340,7 @@ namespace detail {
 /// One object of a keyed store as the OS read hands it over.
 struct KeyedItem {
     std::string id;
-    std::vector<unsigned char> der;
+    yuzu::shared::SecretOctets der;
     std::uint64_t der_len = 0;
     bool over_object_bound = false;
     std::uint32_t dup_index = 0; ///< among items of the same id, in the store's own order
@@ -466,7 +466,7 @@ inline void add_time_prop(sc::Occurrence& occ, const char* key, const std::optio
                                              const std::string& source_id, const std::string& path) {
     KeyedItem k;
     k.id = it.id;
-    k.der.assign(it.der.begin(), it.der.end());
+    k.der.assign(it.der);
     k.der_len = it.der_len;
     k.over_object_bound = it.over_object_bound;
     k.dup_index = it.dup_index;
@@ -492,7 +492,7 @@ inline void add_time_prop(sc::Occurrence& occ, const char* key, const std::optio
                                           const std::string& source_id) {
     KeyedItem k;
     k.id = it.id;
-    k.der.assign(it.der.begin(), it.der.end());
+    k.der.assign(it.der);
     k.der_len = it.der_len;
     k.over_object_bound = it.over_object_bound;
     k.dup_index = it.dup_index;
@@ -615,20 +615,6 @@ inline void assign_der(FileObject& o, const Range& r) {
 
 /// Reads `bytes`, a view of the buffer that holds the file: the parser keeps no copy of it.
 using FileParser = std::function<ParsedFile(const std::string& name, std::string_view bytes)>;
-
-/// Zeroes a buffer when it goes out of scope, a throw included: THE wipe guard of the file path. Every buffer a read
-/// returns, every decrypted safe and every derived key is wiped through one of these, declared where the buffer is, so
-/// no exit after the read returned (a return, a refusal, a throw from a push_back) skips the wipe.
-struct WipeOnExit {
-    std::string& buffer;
-    ~WipeOnExit() { OPENSSL_cleanse(buffer.data(), buffer.size()); }
-};
-
-/// The same for an object's DER bytes: wiped when the item that holds them is done, whichever way the loop leaves it.
-struct WipeBytesOnExit {
-    std::vector<unsigned char>& buffer;
-    ~WipeBytesOnExit() { OPENSSL_cleanse(buffer.data(), buffer.size()); }
-};
 
 struct FileLeg {
     fsw::FsOps fs;
@@ -1449,7 +1435,7 @@ struct Located {
             item.der_len = o.der.size();
             item.over_object_bound = o.der.size() > sc::kMaxObjectBytes;
             if (!item.over_object_bound)
-                item.bytes.assign(o.der.data(), o.der.data() + o.der.size());
+                item.bytes = std::move(o.der);
             item.occ.source_kind = root.kind;
             item.occ.source_id = root.id;
             item.occ.store_id = root.store_id;
@@ -1911,7 +1897,6 @@ struct SourceRun {
                             ended = true;
                             break;
                         }
-                        const WipeBytesOnExit wipe_item{item.bytes};
                         try { // one object that cannot be decoded or written must not fail every slice that reads it
                             if (std::ranges::any_of(item.occ.props, [](const sc::Prop& p) { return p.over_bound; })) {
                                 // a property over its bound is a prop row with no value: the source is partial

@@ -241,17 +241,21 @@ TEST_CASE("protocols model: a parsed object's DER is a wiping block, wiped when 
     CHECK(yuzu::test::WipeProbe::wiped_once(thrown, thrown_cap));
 }
 
-TEST_CASE("protocols model: the byte-buffer wipe zeroes the whole capacity, spare bytes included", "[protocols][model]") {
-    std::vector<unsigned char> v(64, 'k');
-    v.resize(5); // the other 59 bytes stay in the allocation, still holding 'k'
-    const unsigned char* const kept = v.data();
-    const auto capacity = v.capacity();
-    REQUIRE(capacity >= 64);
-    detail::wipe(v);
-    CHECK(v.empty());
-    CHECK(v.data() == kept); // the allocation is the same one: the bytes below are the ones that held the key
-    for (std::size_t i = 0; i < capacity; ++i)
-        CHECK(kept[i] == 0);
+TEST_CASE("protocols model: a retained byte buffer wipes the whole capacity, spare bytes included",
+          "[protocols][model][wipe]") {
+    const yuzu::test::WipeProbe probe;
+    unsigned char* block = nullptr;
+    std::size_t capacity = 0;
+    {
+        yuzu::shared::SecretOctets v;
+        v.reserve(64);
+        const std::array<unsigned char, 5> key{'k', 'k', 'k', 'k', 'k'};
+        v.append(std::span<const unsigned char>(key)); // the other bytes of the block stay in the allocation
+        block = v.data();
+        capacity = v.capacity();
+        REQUIRE(capacity >= 64);
+    }
+    CHECK(yuzu::test::WipeProbe::wiped_once(block, capacity));
 }
 
 TEST_CASE("protocols model: an allow-list matches keys case-insensitively and nothing else", "[protocols][model]") {

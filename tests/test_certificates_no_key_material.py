@@ -45,12 +45,12 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
   4b. the walk's own files (certificates_walk*): no std::thread, std::async, bounded_call, std::filesystem or password
      name, and no file under tests/unit names read_walk_volumes or make_walk_leg (the two functions only a shell
      defines), so no unit test can read the build host's mount table or walk its disks;
-  4c. wipes and wiring that no unit test can read (each pinned in code, a comment or a string does not count): in
-     file_reader every buffer a read returns (the sniff, the read, the second read, and each read of a signed image's
-     header or signature region) is followed, as the next statement, by its WipeOnExit guard, each signature region's
-     two buffers are declared with their guard before they are filled, run_slice declares its per-object WipeBytesOnExit before the per-object
-     try, and a profile's plaintext is held in SecretBytes from its first byte (the unwrapped property list, each payload, the
-     text gathered for a payload, the Decode alias and the decoder parse_profile passes), with no WipeProfileOnExit; the six shells that build a file leg for discover or scan (discover and scan on Linux, macOS and Windows)
+  4c. wipes and wiring that no unit test can read (each pinned in code, a comment or a string does not count): file_reader
+     holds four read results (the sniff, the read, the second read and the range read of a signed image) in the wiping
+     type, the discover file names no wipe guard, and a profile's plaintext is held in SecretBytes from its first byte (the
+     unwrapped property list, each payload, the text gathered for a payload, the Decode alias and the decoder parse_profile
+     passes), with no WipeProfileOnExit; the six shells that build a file leg for discover or scan (discover and scan on
+     Linux, macOS and Windows)
      build it through `paced(..., ctx.pace)`; run_walk spells the one-walk slot, the stop, the pace hook taken
      from the governor, the busy answer and the walk's cursor label, and walk_stages applies the leg wrappers and the
      source pacing (no unit test links the plugin file);
@@ -625,8 +625,8 @@ def _statement_end(ident: str, at: int) -> int:
 def read_wipe_guard_findings(name: str, src: str) -> list[str]:
     """ADR-3010 D10c: file_reader holds the four read results (the sniff, the read, the second read and the range
     read of a signed image); the bytes of each are owned by the wiping type, which FS_READ_ROWS pins in fs_read.hpp, so
-    no guard is looked for. run_slice declares the per-object guard before the per-object try. No test can read a
-    buffer a function frees at its own exit, so the text is the pin."""
+    no guard is looked for, and the file names none. No test can read a buffer a function frees at its own exit, so the
+    text is the pin."""
     if name != DISCOVER_FILE:
         return []
     ident = lexh.lex(src, keep_strings=False)
@@ -635,15 +635,8 @@ def read_wipe_guard_findings(name: str, src: str) -> list[str]:
     if len(decls) != 4:
         out.append(f"{name}: expected 4 read results in file_reader (the sniff, the read, the second read and the "
                    f"range read of a signed image), found {len(decls)} (update this gate)")
-    item = re.search(r"\bItem&\s+item\s*=\s*chunk\.items\[", ident)
-    if not item:
-        out.append(f"{name}: run_slice's per-object loop is not found (update this gate)")
-    else:
-        tail = ident[item.end():]
-        guard = re.search(r"\bWipeBytesOnExit\s+\w+\s*\{\s*item\.bytes\s*\}", tail)
-        first_try = re.search(r"\btry\b", tail)
-        if not guard or not first_try or guard.start() > first_try.start():
-            out.append(f"{name}: run_slice does not declare WipeBytesOnExit{{item.bytes}} before the per-object try")
+    if re.search(r"\bWipe\w*OnExit\b", ident):
+        out.append(f"{name}: names a wipe guard (a found item's bytes are owned by the wiping type, not by a guard)")
     return out
 
 
@@ -656,6 +649,8 @@ HOLDER_ROWS = {  # file -> (what, the scope it is read in (None: the whole file)
         *((f"the signature region buffer `{blob}`", None, re.compile(rf"\bSecretBytes\s+{blob}\s*;"))
           for blob in RANGE_BLOB_NAMES),
         ("FileObject::der", re.compile(r"\bstruct\s+FileObject\s*\{"), re.compile(r"\bSecretOctets\s+der\s*;")),
+        ("Item::bytes", re.compile(r"\bstruct\s+Item\s*\{"), re.compile(r"\bSecretOctets\s+bytes\s*;")),
+        ("KeyedItem::der", re.compile(r"\bstruct\s+KeyedItem\s*\{"), re.compile(r"\bSecretOctets\s+der\s*;")),
     ),
     KEYSTORE_FILE: (
         ("SafeCert::der", re.compile(r"\bstruct\s+SafeCert\s*\{"), re.compile(r"\bSecretOctets\s+der\s*;")),
@@ -1532,8 +1527,6 @@ def self_check() -> list[str]:
         "SliceResult run_slice(const SliceEnv& env) {\n"
         "  for (std::size_t ii = 0; ii < chunk.items.size(); ++ii) {\n"
         "    Item& item = chunk.items[ii];\n"
-        "    if (env.stop && env.stop()) { break; }\n"
-        "    const WipeBytesOnExit wipe_item{item.bytes};\n"
         "    try { decode(item); } catch (...) {}\n"
         "  }\n"
         "}\n")
@@ -1542,9 +1535,8 @@ def self_check() -> list[str]:
     if read_wipe_guard_findings("certificates_scan.hpp", "int x;\n"):
         errs.append("self-check: applied the read rule to another file")
     wipe_bad = (
-        wipe_good.replace("    const WipeBytesOnExit wipe_item{item.bytes};\n    try", "    try"),             # the object guard removed
-        wipe_good.replace("    const WipeBytesOnExit wipe_item{item.bytes};\n    try { decode(item); } catch (...) {}\n",
-                          "    try { decode(item); } catch (...) {}\n    const WipeBytesOnExit wipe_item{item.bytes};\n"),  # after the try
+        wipe_good.replace("    try { decode(item); } catch (...) {}\n",
+                          "    const WipeBytesOnExit wipe_item{item.bytes};\n    try { decode(item); } catch (...) {}\n"),  # a guard named
         wipe_good.replace("    rd::ReadResult again = read_whole();\n", ""),                                    # a read result gone
         wipe_good.replace("    rd::ReadResult r = rd::read_bounded(a, offset, b, leg_.now, leg_.stop, stamp_);\n", ""),  # the range read gone
     )
@@ -1823,7 +1815,9 @@ def self_check() -> list[str]:
                    "  yuzu::shared::SecretBytes first;\n"
                    "  yuzu::shared::SecretBytes second;\n"
                    "}\n"
-                   "struct FileObject {\n  yuzu::shared::SecretOctets der;\n  sc::Kind kind{};\n};\n")
+                   "struct FileObject {\n  yuzu::shared::SecretOctets der;\n  sc::Kind kind{};\n};\n"
+                   "struct Item {\n  std::string id;\n  yuzu::shared::SecretOctets bytes;\n};\n"
+                   "struct KeyedItem {\n  std::string id;\n  yuzu::shared::SecretOctets der;\n};\n")
     if holder_type_findings(DISCOVER_FILE, holder_good):
         errs.append(f"self-check: flagged the good range holders: {holder_type_findings(DISCOVER_FILE, holder_good)}")
     if holder_type_findings("elsewhere.hpp", "int x;\n"):
@@ -1836,6 +1830,7 @@ def self_check() -> list[str]:
         "#if 0\n" + holder_good + "#endif\n",                                               # a decoy
         holder_good.replace("SecretOctets der;", "std::vector<unsigned char> der;"),         # the object's DER a vector
         holder_good.replace("SecretOctets der;", "SecretBytes der;"),                          # the wrong width
+        holder_good.replace("SecretOctets bytes;", "std::vector<unsigned char> bytes;"),     # a found item's bytes a vector
         "int unrelated;\n",                                                                 # the holders are gone
     )
     for bad in holder_bad:

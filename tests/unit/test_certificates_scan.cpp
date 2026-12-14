@@ -633,7 +633,7 @@ TEST_CASE("scan stop: the stop fired once at the n-th call of a run loses no cer
         int calls = 0;
         cd::FileLeg leg = tree.leg();
         leg.stop = [&] { return ++calls == fire_at; };
-        const Walked walked = walk_all(scan::scan_source({"/r", 2}, leg, nullptr).read);
+        Walked walked = walk_all(scan::scan_source({"/r", 2}, leg, nullptr).read);
         calls_made = calls;
         return walked;
     };
@@ -740,10 +740,10 @@ TEST_CASE("scan kdf budget: several keystores whose derivations outlast the stop
     // the next slice has a whole clock: the rest is delivered, each certificate once
     stopped = false;
     tree.mutate = {};
-    const Walked rest = walk_all_from(read, position);
+    Walked rest = walk_all_from(read, position);
     CHECK(rest.gaps.empty());
     for (auto& item : rest.items)
-        delivered.push_back(item);
+        delivered.push_back(std::move(item));
     Walked together;
     together.items = std::move(delivered);
     CHECK(identities(together) == identities(clean));
@@ -1354,34 +1354,31 @@ TEST_CASE("scan parser: an unknown or unreadable format is format_unsupported, n
     CHECK_FALSE(unsupported(pem_of(raw_of(corpus::kRsaLeafHex))));
 }
 
-TEST_CASE("scan wipe: the object guard zeroes its bytes on a normal exit, on a continue and on a throw", "[certificates_scan][wipe]") {
-    // the driver declares one WipeBytesOnExit per object (run_slice): the guard is the whole contract of that exit, and
-    // the buffers it wipes are the item's own (a test cannot read a driver local after the driver returns)
-    const auto all_zero = [](const std::vector<unsigned char>& v) {
-        return std::ranges::all_of(v, [](unsigned char c) { return c == 0; });
-    };
-    const std::vector<unsigned char> filled(48, 0x5A);
-    std::vector<unsigned char> control = filled; // no guard: the bytes stay
-    std::vector<unsigned char> normal = filled;
+TEST_CASE("scan wipe: an item's bytes are zeroed when the item is destroyed, on a normal exit and on a throw",
+          "[certificates_scan][wipe]") {
+    const std::array<unsigned char, 48> filled = [] {
+        std::array<unsigned char, 48> a{};
+        a.fill(0x5A);
+        return a;
+    }();
+    const yuzu::test::WipeProbe probe;
+    unsigned char* normal = nullptr;
+    unsigned char* thrown = nullptr;
     {
-        const cd::WipeBytesOnExit guard{normal};
+        cd::Item item;
+        item.bytes.assign(std::span<const unsigned char>(filled));
+        normal = item.bytes.data();
     }
-    std::vector<unsigned char> skipped = filled;
-    for (int i = 0; i < 1; ++i) { // an object that is not a certificate leaves the loop body by `continue`
-        const cd::WipeBytesOnExit guard{skipped};
-        continue;
-    }
-    std::vector<unsigned char> thrown = filled;
     try {
-        const cd::WipeBytesOnExit guard{thrown};
+        cd::Item item;
+        item.bytes.assign(std::span<const unsigned char>(filled));
+        thrown = item.bytes.data();
         throw std::runtime_error("x");
     } catch (const std::runtime_error&) {
     }
-    CHECK_FALSE(all_zero(control));
-    for (const auto* buffer : {&normal, &skipped, &thrown}) {
-        CHECK(buffer->size() == filled.size()); // wiped in place, never released
-        CHECK(all_zero(*buffer));
-    }
+    CHECK(yuzu::test::WipeProbe::wiped(normal));
+    CHECK(yuzu::test::WipeProbe::wiped(thrown));
+    CHECK(yuzu::test::WipeProbe::every_record_zero());
 }
 
 TEST_CASE("scan keys: every property key a scan reader sets is a filter key and a typo is unknown_key",
@@ -1848,7 +1845,7 @@ TEST_CASE("scan rows: a scan cursor is refused by discover and a discover cursor
         for (int i = 0; i < 2; ++i) {
             cd::Item item;
             item.id = sc::object_id({reinterpret_cast<const unsigned char*>(der.data()), der.size()});
-            item.bytes.assign(der.begin(), der.end());
+            item.bytes.assign(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(der.data()), der.size()));
             item.der_len = der.size();
             item.occ.source_kind = "trust";
             item.occ.source_id = "linux:/etc/ssl/certs";
