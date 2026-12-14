@@ -1794,6 +1794,27 @@ TEST_CASE("file_search driver: an unreadable or malformed mount table ends the s
     CHECK(rig.runner_calls == 0);
 }
 
+TEST_CASE("file_search driver: no mount table while the agent stops answers cancelled, without it mount_table_unreadable",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    bool stopping = true;
+    rig.b.read_mounts = [](const std::string&) { return std::optional<yuzu::shared::MountTable>{}; };
+    rig.b.stop_requested = [&stopping] { return stopping; };
+    const SliceResult stopped = checked_slice(make_request(kCtl), rig.b);
+    CHECK(stopped.status == Status::failed);
+    CHECK(stopped.reason == "cancelled");
+    CHECK(stopped.cursor.empty());
+    CHECK(starts(row_of(stopped, "search|"), "search|failed|cancelled|"));
+    CHECK(rig.runner_calls == 0);
+    CHECK_FALSE(rig.slot.load()); // the slot is free for the next call
+
+    stopping = false;
+    const SliceResult unread = checked_slice(make_request(kCtl), rig.b);
+    CHECK(unread.reason == "mount_table_unreadable");
+    CHECK_FALSE(rig.slot.load());
+}
+
 // ---- caps ----
 
 TEST_CASE("file_search driver: the per-directory match cap is one gap and a partial verdict",

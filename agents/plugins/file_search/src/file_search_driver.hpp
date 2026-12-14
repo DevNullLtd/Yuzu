@@ -9,7 +9,8 @@
  *      boundary is called) and refuse invalid GovernorLimits before a governor is built;
  *   2. take the single-flight slot (a second call answers `busy` at once, touching nothing);
  *   3. drop abandoned workers that have returned; two still blocked in a volume answer `busy`;
- *   4. read the mount table (unreadable or malformed answers `failed`, mount_table_unreadable), plan the
+ *   4. read the mount table (unreadable or malformed answers `failed`, mount_table_unreadable; none read
+ *      while the stop flag is set answers `failed`, cancelled), plan the
  *      volumes and check the cursor against the plan (a changed unit set ends the search with
  *      mount_table_changed, and the same mounts under the other source with the retryable
  *      source_changed);
@@ -647,6 +648,9 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
 
     // 4. the mount table, the plan, the cursor against the plan
     const auto table = b.read_mounts ? b.read_mounts(req.query.root) : std::nullopt;
+    if (!table && b.stop_requested && b.stop_requested()) // the reader ended on the stop flag: not a read fault
+        return conclude(seed_envelope(inner, VolumePlan{}), {}, Status::failed,
+                        fsr::to_token(fsr::Reason::cancelled), {}, 0);
     if (!table || table->malformed > 0)
         return conclude(seed_envelope(inner, VolumePlan{}), {}, Status::failed,
                         fsr::to_token(fsr::Reason::mount_table_unreadable), {}, 0);
