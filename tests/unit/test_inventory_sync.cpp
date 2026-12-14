@@ -1691,7 +1691,7 @@ struct Collector {
         REQUIRE(got.has_value());
         const auto secs = sections_of(got->first);
         REQUIRE(secs.size() == 1); // the table facets are quiet on this pass
-        CHECK(secs[0].facet == "component_inventory");
+        CHECK(secs[0].facet == "components");
         ack();
     }
 
@@ -5429,7 +5429,7 @@ TEST_CASE("collector: a status-only section is re-sent only on a change, a nack,
         CHECK(statuses_only(forced->first) ==
               std::vector<std::string>{"pkg_inventory.store_packages",
                                        "windows_optional_features.list", kMsi,
-                                       "hardware.drivers_inventory", "component_inventory"});
+                                       "hardware.drivers_inventory", "components"});
         CHECK(full_sections(forced->first) == 7);
     }
     SECTION("the facet returning rows is full, and a later status change is sent") {
@@ -6971,7 +6971,7 @@ TEST_CASE("SAM-39: a disabled facet is sent once and then left out while it stay
 }
 
 // ============================================================================
-// The component facet (`component_inventory`): ONE `sweep` dispatch with the kinds that are on,
+// The component facet (`components`): ONE `sweep` dispatch with the kinds that are on,
 // classified, planned against the acknowledged set and the token the server is known to hold, and
 // behind the first-cycle hold. The fake plugin above answers from fixture rows and records what it
 // was asked; no process, no sleep, no clock assertion.
@@ -6981,10 +6981,10 @@ namespace {
 
 using yuzu::agent::SwComponent;
 
-constexpr const char* kFacetComp = "component_inventory";
+constexpr const char* kFacetComp = "components";
 
 std::string comp_key(std::string_view suffix) {
-    return "sync.installed_software.component_inventory." + std::string(suffix);
+    return "sync.installed_software.components." + std::string(suffix);
 }
 const std::string kUnknownTotalKey = "sync.installed_software.completeness_unknown_total";
 
@@ -7545,7 +7545,7 @@ TEST_CASE("component facet: a comp row that is not nine tokens of a requested ki
 TEST_CASE("component facet: the plugin-wide switch, the kind switches and the cache",
           "[sync][collector][component]") {
     fake_all_supported();
-    SECTION("component_inventory off: disabled, nothing dispatched") {
+    SECTION("components off: disabled, nothing dispatched") {
         Collector c(component_plugins(), must_complete_tuning());
         standard_rows();
         c.enabled->set({{"components", false}});
@@ -7625,7 +7625,7 @@ TEST_CASE("component facet: a nack, a whole-source nack and a forced send each m
         REQUIRE(s != nullptr);
         return s->status;
     };
-    CHECK(next_after({"installed_software:component_inventory"}, false) == "full");
+    CHECK(next_after({"installed_software:components"}, false) == "full");
     CHECK(next_after({"installed_software"}, false) == "full");
     CHECK(next_after({}, true) == "full");
 }
@@ -7975,7 +7975,7 @@ TEST_CASE("component facet: the hold adds no KV key", "[sync][collector][compone
         INFO(key);
         CHECK(n > 0);
         CHECK(key.starts_with("sync.installed_software."));
-        if (key.find("component_inventory") != std::string::npos) {
+        if (key.find("components") != std::string::npos) {
             const std::string_view tail = std::string_view{key}.substr(key.rfind('.') + 1);
             CHECK((tail == "acked" || tail == "need_full" || tail == "token"));
         }

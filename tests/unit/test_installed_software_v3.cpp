@@ -1458,7 +1458,7 @@ TEST_CASE("plan_component_section: a kind already partial gets one marker",
 
 TEST_CASE("plan_component_section: an empty set plans an empty full section", "[v3][components][planner]") {
     const ComponentPlan cp = plan_component_section({}, kNoAcked, false, "", kNoToken);
-    CHECK(cp.plan.facet == "component_inventory");
+    CHECK(cp.plan.facet == "components");
     CHECK(cp.plan.status == V3Status::full);
     CHECK(cp.plan.components.empty());
     CHECK(cp.plan.section_hash == kEmptyHash);

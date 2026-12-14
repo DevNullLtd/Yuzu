@@ -246,7 +246,7 @@ YUZU_EXPORT AdaptedRows parse_hardware_drivers_inventory_output(const std::strin
 YUZU_EXPORT std::vector<std::tuple<std::string_view, std::string_view, std::chrono::seconds>>
 installed_software_actions();
 
-// ── The component facet (`component_inventory`) ──────────────────────────────────────────
+// ── The component facet (`components`) ──────────────────────────────────────────
 // ONE more section beside the table's: built from ONE dispatch of the plugin's `sweep` action per
 // collection, never from its scan / native / python / node actions. It is not a table row (its
 // answer is a set of SwComponent rows, not SwEntry rows), so it has its own accessors below.
@@ -452,8 +452,8 @@ struct CollectorTuning {
 /// collects afresh. A collector that is on but whose plugin is not loaded still reports
 /// `not_collected`.
 ///
-/// The component facet (`component_inventory`) is one more section beside the table's, with its own
-/// state (`component_inventory.acked` / `.need_full` / `.token` beside the table's). It is built from
+/// The component facet (`components`) is one more section beside the table's, with its own
+/// state (`components.acked` / `.need_full` / `.token` beside the table's). It is built from
 /// ONE dispatch of the plugin's `sweep` action with the parameter `kinds` (the kinds whose switch
 /// `components_<scan|python|node|native>` is on; an absent switch reads as on), never from
 /// the four kind actions. Its answer is classified in this order: busy / rejected / timed out
@@ -471,7 +471,7 @@ struct CollectorTuning {
 /// shared time or entry budget ended the walk. `components=0` writes `disabled`
 /// (`switched_off`) and dispatches nothing, as does every kind being off. The planner
 /// (plan_component_section) compares the token as well as the rows; the token the server holds is
-/// kept in `component_inventory.token` as `k:<token>` only while it is KNOWN, and is erased as a
+/// kept in `components.token` as `k:<token>` only while it is KNOWN, and is erased as a
 /// section with a different token leaves, so an acknowledgement lost over a token-only change is
 /// repaired by an empty delta on the next cycle, across a restart too.
 ///
