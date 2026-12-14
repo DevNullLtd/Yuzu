@@ -39,8 +39,9 @@
  * refused row with its own reason, decided in this order: network type -> network_mount; a /tmp or
  * /var/tmp bind from a private namespace -> private_namespace; a Windows volume that could not be read
  * (kUnreadableVolume) -> volume_unreadable; not on the allow-list -> fstype_not_allowed; an APFS snapshot that does
- * not contain the root -> snapshot; macOS data volume under a root of "/" -> firmlinks_only (the system volume reaches
- * it through its firmlinks; walking its mount point too would find everything twice); beneath a network
+ * not contain the root -> snapshot; macOS data volume under a root of "/" and no verified firmlinks in the table ->
+ * firmlinks_only (the system volume reaches it through its firmlinks; walking its mount point too would find
+ * everything twice; see DATA VOLUME below); beneath a network
  * mount -> behind_network_mount (reaching it would open a directory on that mount); equal identity to a
  * kept mount -> duplicate_mount. A mount that is only an ANCESTOR of a unit and is of another refused type
  * (tmpfs, overlay) never blocks it: it is crossed by one no-follow open per hop and never listed.
@@ -50,6 +51,7 @@
  * plan's rows are the one record of a pruned mount, a nested unit by its own volume row and a refused
  * mount by its own refused row (not_searched, or partial for firmlinks_only). So a mount point's own
  * directory name is not a match candidate.
+ * The Data volume's tree also prunes its verified firmlink directories (DATA VOLUME).
  *
  * CAPS. At most kMaxVolumes volumes are planned, units first and then refused rows; the rest are counted
  * in volumes_dropped and make the verdict partial. A mount point longer than kMaxVolumePathBytes cannot
@@ -61,6 +63,15 @@
  * so a worker abandoned in one tree stalls every tree of its container (Unit::key). The cap counts trees
  * (tree_count) and a volume cursor's index counts them too (trees); grouping comes after the cap, so a container
  * never hides volumes behind itself.
+ *
+ * DATA VOLUME (macOS). The system volume reaches the directories of the Data volume that a firmlink names, so a search
+ * of `/` walks those through it. With the table's verified firmlinks (MountTable::firmlinks: only a reader that made
+ * the bounded verified read sets them, and only a list with at least one verified pair counts), the Data volume is
+ * searched too, as a tree of its container walked from its mount point with the verified data-side directories
+ * (Unit::firmlink_prune, byte order, also in its prune set) left to the walk of `/`, so every file is found once:
+ * through the firmlink when a firmlink names its directory, through the Data tree otherwise. A pair that did not
+ * verify prunes nothing. Without the list (never read, not read in time, or no pair verified) the Data volume stays
+ * firmlinks_only. A root of the Data volume's own mount point prunes nothing: the volume is the containing mount.
  *
  * ALL VOLUMES. The root `*` (kAllVolumesRoot) names every local volume of the host. It is not a path on any
  * OS, so one spelling serves all three. On Linux and macOS it plans exactly as root `/`, which already
@@ -415,6 +426,7 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
     const bool token = requested == kAllVolumesRoot;
     const bool every_volume = token && os == Os::windows; // no containing mount: every volume is a root of its own
     const std::string root = token && !every_volume ? "/" : requested;
+    const bool has_verified_firmlinks = table.firmlinks && !table.firmlinks->empty();
 
     // In scope: at or under the root, or containing it. One entry per mount point, the last one wins.
     std::map<std::string, const MountEntry*> by_point; // byte order
@@ -467,7 +479,7 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
             refuse(Reason::fstype_not_allowed);
         else if (!is_containing && detail::apfs_source_of(*e, os).value_or(yuzu::shared::ApfsSource{}).snapshot)
             refuse(Reason::snapshot);
-        else if (os == Os::macos && root == "/" && mp == detail::kMacosDataVolume)
+        else if (os == Os::macos && root == "/" && mp == detail::kMacosDataVolume && !has_verified_firmlinks)
             refuse(Reason::firmlinks_only);
         else if (behind_network(*e))
             refuse(Reason::behind_network_mount);
@@ -515,6 +527,17 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
         for (const auto& point : by_point)
             if (strictly_under(point.first, u.walk_root))
                 u.prune.push_back(point.first);
+        if (os == Os::macos && root == "/" && has_verified_firmlinks && e->mount_point == detail::kMacosDataVolume) {
+            for (const yuzu::shared::Firmlink& link : *table.firmlinks)
+                u.firmlink_prune.push_back(yuzu::shared::firmlink_data_path(link));
+            std::ranges::sort(u.firmlink_prune);
+            const auto dup = std::ranges::unique(u.firmlink_prune);
+            u.firmlink_prune.erase(dup.begin(), dup.end());
+            u.prune.insert(u.prune.end(), u.firmlink_prune.begin(), u.firmlink_prune.end());
+            std::ranges::sort(u.prune);
+            const auto dup_prune = std::ranges::unique(u.prune);
+            u.prune.erase(dup_prune.begin(), dup_prune.end());
+        }
         plan.units.push_back(std::move(u));
     }
     std::ranges::sort(refused, {}, &Refused::mount_point);

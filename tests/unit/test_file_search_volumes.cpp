@@ -371,6 +371,105 @@ TEST_CASE("file_search volumes: macOS prunes the data volume under '/' as firmli
     CHECK(mount_points(build_plan(real.table(), "/", Os::linux_os)) == Strs{"/", "/System/Volumes/Data"});
 }
 
+namespace {
+
+using yuzu::shared::Firmlink;
+
+/// `m` as a table that also carries the verified firmlinks, as the macOS shell sets them.
+yuzu::shared::MountTable with_firmlinks(const Mounts& m, std::vector<Firmlink> links) {
+    auto t = m.table();
+    t.firmlinks = std::move(links);
+    return t;
+}
+
+Mounts boot_container() {
+    Mounts m;
+    m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1")
+        .add("/System/Volumes/Data", "apfs", "1:5", "/", "/dev/disk3s5")
+        .add("/System/Volumes/VM", "apfs", "1:6", "/", "/dev/disk3s6");
+    return m;
+}
+
+const std::vector<Firmlink> kLinks{{"/usr/local", "usr/local"}, {"/Users", "Users"}, {"/Applications", "Applications"}};
+
+} // namespace
+
+TEST_CASE("file_search volumes: verified firmlinks make the data volume a tree whose firmlink directories are left to '/'",
+          "[file_search][file_search_volumes][firmlinks]") {
+    const Mounts m = boot_container();
+    for (const char* root : {"/", "*"}) {
+        CAPTURE(root);
+        const VolumePlan p = build_plan(with_firmlinks(m, kLinks), root, Os::macos);
+        REQUIRE(p.valid);
+        REQUIRE(p.units.size() == 1); // the whole container is one unit
+        CHECK(mount_points(p) == Strs{"/", "/System/Volumes/Data", "/System/Volumes/VM"});
+        CHECK(p.refused.empty()); // no firmlinks_only row
+        const Unit& data = unit_at(p, "/System/Volumes/Data");
+        CHECK(data.walk_root == "/System/Volumes/Data");
+        // byte order, each path below the Data volume's mount point
+        const Strs expected{"/System/Volumes/Data/Applications", "/System/Volumes/Data/Users",
+                            "/System/Volumes/Data/usr/local"};
+        CHECK(data.firmlink_prune == expected);
+        CHECK(data.prune == expected); // the walk prunes them
+        // the system volume reaches them through the firmlinks and never lists the data volume itself
+        CHECK(unit_at(p, "/").prune == Strs{"/System/Volumes/Data", "/System/Volumes/VM"});
+        CHECK(unit_at(p, "/").firmlink_prune.empty());
+    }
+}
+
+TEST_CASE("file_search volumes: no verified firmlinks leaves the data volume firmlinks_only",
+          "[file_search][file_search_volumes][firmlinks]") {
+    const Mounts m = boot_container();
+    // never read (what the shell returns when the bounded read does not complete) and read with no pair verified
+    for (const auto& table : {m.table(), with_firmlinks(m, {})}) {
+        const VolumePlan p = build_plan(table, "/", Os::macos);
+        REQUIRE(p.valid);
+        CHECK(mount_points(p) == Strs{"/", "/System/Volumes/VM"});
+        CHECK(reason_at(p, "/System/Volumes/Data") == fsr::Reason::firmlinks_only);
+        CHECK(unit_at(p, "/").prune == Strs{"/System/Volumes/Data", "/System/Volumes/VM"});
+    }
+}
+
+TEST_CASE("file_search volumes: a root of the data volume, or below '/', or on another OS prunes nothing",
+          "[file_search][file_search_volumes][firmlinks]") {
+    const Mounts m = boot_container();
+    const auto table = with_firmlinks(m, kLinks);
+
+    const VolumePlan data = build_plan(table, "/System/Volumes/Data", Os::macos);
+    REQUIRE(data.valid);
+    REQUIRE(data.units.size() == 1);
+    CHECK(data.units[0].mount_point == "/System/Volumes/Data");
+    CHECK(data.units[0].firmlink_prune.empty());
+    CHECK(data.units[0].prune.empty());
+
+    const VolumePlan home = build_plan(table, "/Users/alex", Os::macos);
+    REQUIRE(home.valid);
+    CHECK(mount_points(home) == Strs{"/"});
+    CHECK(home.units[0].firmlink_prune.empty());
+
+    // a path of the list that is not one of its own (Linux) is no rule there
+    const VolumePlan linux = build_plan(table, "/", Os::linux_os);
+    for (const Unit* t : trees(linux))
+        CHECK(t->firmlink_prune.empty());
+}
+
+TEST_CASE("file_search volumes: the firmlink set is part of the macOS plan's hash, whatever order it was read in",
+          "[file_search][file_search_volumes][firmlinks]") {
+    const Mounts m = boot_container();
+    const std::string base = build_plan(with_firmlinks(m, kLinks), "/", Os::macos).units_hash;
+    // the same pairs in another order, and a repeated pair, are the same plan
+    CHECK(build_plan(with_firmlinks(m, {kLinks[2], kLinks[0], kLinks[1]}), "/", Os::macos).units_hash == base);
+    CHECK(build_plan(with_firmlinks(m, {kLinks[0], kLinks[1], kLinks[2], kLinks[1]}), "/", Os::macos).units_hash == base);
+    // one pair lost, one pair gained and the list lost each move it
+    CHECK(build_plan(with_firmlinks(m, {kLinks[0], kLinks[1]}), "/", Os::macos).units_hash != base);
+    auto more = kLinks;
+    more.push_back({"/opt", "opt"});
+    CHECK(build_plan(with_firmlinks(m, more), "/", Os::macos).units_hash != base);
+    CHECK(build_plan(m.table(), "/", Os::macos).units_hash != base);
+    // the data volume's own refused row is what separates the refused hashes
+    CHECK(build_plan(with_firmlinks(m, kLinks), "/", Os::macos).refused_hash != build_plan(m.table(), "/", Os::macos).refused_hash);
+}
+
 TEST_CASE("file_search volumes: an APFS snapshot away from the root is declined and its base volume is searched once",
           "[file_search][file_search_volumes]") {
     // the system snapshot at `/`, its base volume mounted elsewhere under another device label, and a named snapshot
