@@ -7,6 +7,7 @@ imprint_deps = [yuzu_sdk_dep, yuzu_agent_core_dep, nlohmann_dep, spdlog_dep, sql
 imprint_sources = files(
   'src/imprint_plugin.cpp',
   'src/imprint_db.cpp',
+  'src/imprint_baseline.cpp',
   'src/imprint_maintenance.cpp',
 )
 

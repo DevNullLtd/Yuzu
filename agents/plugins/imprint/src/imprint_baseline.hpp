@@ -219,4 +219,33 @@ struct Boundary {
     std::function<ScopeGuard()> fs_scope;
 };
 
+// ---- enumerating one volume ----
+
+/// One slice walks at most this many rows or this many estimated store bytes, whichever comes first.
+/// A slice's own buffer plus the transaction it makes must stay inside the maintenance headroom.
+inline constexpr std::size_t kSliceEntries = 2000;
+inline constexpr int64_t kSliceBytes = 4 * kMiB;
+static_assert(4 * kSliceBytes <= kMaintenanceHeadroomBytes);
+/// Consecutive slices that move the position no further before the volume's walk is ended with a gap row.
+inline constexpr int64_t kMaxStalls = 3;
+
+enum class SliceOutcome {
+    more,        // the position moved; more of the volume remains
+    finished,    // the walk reached its end: the volume is enumerated
+    yielded,     // the device is busy: the position is committed and the step ends
+    stalled,     // the position would not move: the walk was ended with a gap row
+    stale,       // the settings changed under the slice: nothing was stored
+    no_space,    // the store's page ceiling: nothing was stored, the position stands
+    store_error, // the store failed: nothing was stored, the position stands
+};
+
+/// Walks one slice of `unit`, from the position the store holds, and stores its entries, coverage rows
+/// and next position in ONE transaction after the filesystem work is done (the scope guard is released
+/// first, so no store write runs at throttled priority).
+[[nodiscard]] SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t volume_id,
+                                           const ImprintUnit& unit, const ExclusionPolicy& policy,
+                                           const Boundary& boundary,
+                                           yuzu::shared::file_search::SliceGovernor& governor,
+                                           const std::function<bool()>& stop, int64_t now);
+
 } // namespace yuzu::imprint
