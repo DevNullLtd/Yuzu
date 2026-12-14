@@ -3181,6 +3181,48 @@ TEST_CASE("file_search driver: a product name too long to judge is a gap, never 
     CHECK(complete(no_product));
 }
 
+TEST_CASE("file_search driver: a cursor is bound to the product pattern it was issued under",
+          "[file_search][file_search_driver][product]") {
+    Rig rig;
+    for (const char* n : {"1", "2", "3"})
+        rig.fs.add_file(std::string("/r/yuzu-fs-control-") + n + ".bin", "");
+    rig.version_override = [](const std::string&) { return declares({5}, "Microsoft Office"); };
+    rig.b.limits.max_rows = 1; // one match per slice, so the first slice issues a cursor
+    const SliceResult first = checked_slice(make_filtered(kCtl, "", "*office*"), rig.b);
+    REQUIRE(first.status == Status::ok);
+    REQUIRE_FALSE(first.cursor.empty());
+    const auto status_with = [&](const std::string& product) {
+        const auto req =
+            parse_request("/r", kCtl, "files", first.cursor, fsr::byte_exact(), &normalise_root, "", product, true);
+        REQUIRE(req.has_value());
+        return checked_slice(*req, rig.b);
+    };
+    CHECK(status_with("*OFFICE*").status == Status::ok); // the same pattern, any case: the control
+    CHECK(status_with("*offic?").reason == "bad_cursor"); // another pattern
+    CHECK(status_with("office").reason == "bad_cursor");  // the same word without its wildcards
+    CHECK(status_with("*office").reason == "bad_cursor");
+}
+
+TEST_CASE("file_search driver: the per-directory cap counts reported matches whichever filter rejects a name",
+          "[file_search][file_search_driver][product]") {
+    Rig rig;
+    // 1,200 name matches in one directory: 0-399 fail the product glob, 400-799 fail the version, 800-899 hold
+    // both and 900-1199 fail both. Only the 100 reported count toward the cap of 500.
+    for (int i = 0; i < 1200; ++i)
+        rig.bulk_file("/r", "yuzu-fs-control-" + std::to_string(1000 + i) + ".bin");
+    rig.version_override = [](const std::string& p) {
+        const int n = std::stoi(p.substr(p.size() - 8, 4)) - 1000;
+        const bool product_ok = n >= 400 && n < 900;
+        const bool version_ok = n < 400 || (n >= 800 && n < 900);
+        return declares({version_ok ? 1u : 2u}, product_ok ? "Microsoft Office" : "Microsoft Word");
+    };
+    rig.b.limits.max_rows = 100'000;
+    const Run run = search_filtered(rig, kCtl, "=1", "*office*");
+    CHECK(found(run).size() == 100);
+    CHECK(count_rows(run, "gap|") == 0);
+    CHECK(complete(run));
+}
+
 // ---- the device load check ----
 
 namespace {
@@ -3970,6 +4012,43 @@ TEST_CASE("file_search driver: the NTFS source composes with a version and a pro
     CHECK(capped.rig.version_calls.size() == kMaxMatchesPerDirectory);
     CHECK(count_rows(all, "gap|/C:/a|match_cap") == 1);
     CHECK_FALSE(complete(all));
+}
+
+TEST_CASE("file_search driver: the NTFS source judges a product glob and reports a name too long to judge as a gap",
+          "[file_search][file_search_driver][ntfs][product]") {
+    const std::string one = "/C:/a/yuzu-fs-control-1.bin", two = "/C:/a/yuzu-fs-control-2.bin",
+                      three = "/C:/a/yuzu-fs-control-3.bin", four = "/C:/b/yuzu-fs-control-4.bin";
+    NtfsRig n;
+    n.record(0, 100, 20, "/a/yuzu-fs-control-1.bin");
+    n.record(0, 100, 21, "/a/yuzu-fs-control-2.bin");
+    n.record(0, 100, 22, "/a/yuzu-fs-control-3.bin");
+    n.record(0, 100, 23, "/b/yuzu-fs-control-4.bin");
+    n.rig.version_override = [&](const std::string& p) {
+        if (p == one)
+            return declares({1}, "Microsoft Office 2021");
+        if (p == two)
+            return declares({1}, "Microsoft Word");
+        if (p == three)
+            return declares_over({1});
+        return declares({1}, "OFFICE");
+    };
+    const Run run = search_filtered(n.rig, kCtl, "", "*office*", "/C:");
+    REQUIRE(run.last().status == Status::ok);
+    CHECK(found(run) == Strs{one, four});
+    CHECK(count_rows(run, "version|") == 2);
+    CHECK(rows_of_kind(run, "gap|") == Strs{"gap|" + three + "|version_unreadable"});
+    CHECK_FALSE(complete(run));
+    CHECK(n.rig.version_calls == Strs{one, two, three, four}); // each name match once
+    CHECK(n.rig.fs.listed.empty());                            // nothing was walked
+
+    // no wildcard: only the name equal to the filter, case aside
+    NtfsRig exact;
+    exact.record(0, 100, 20, "/a/yuzu-fs-control-1.bin");
+    exact.record(0, 100, 21, "/a/yuzu-fs-control-2.bin");
+    exact.rig.version_override = [](const std::string& p) {
+        return p.ends_with("-1.bin") ? declares({1}, "Microsoft Office") : declares({1}, "Microsoft Office 2021");
+    };
+    CHECK(found(search_filtered(exact.rig, kCtl, "", "MICROSOFT OFFICE", "/C:")) == Strs{one});
 }
 
 TEST_CASE("file_search driver: the volume row names the NTFS source, and a walked unit's row is unchanged",
