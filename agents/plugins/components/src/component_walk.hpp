@@ -241,7 +241,10 @@ public:
     std::array<bool, kMaxWalkKinds> open{};
 
     explicit Rules(std::span<const KindWalk> kinds)
-        : kinds_(kinds), count_((std::min)(kinds.size(), kMaxWalkKinds)) {}
+        : kinds_(kinds), count_((std::min)(kinds.size(), kMaxWalkKinds)) {
+        for (std::size_t k = 0; k < count_; ++k)
+            anchor_rows_[k].resize(kinds[k].roots.size());
+    }
 
     [[nodiscard]] std::size_t count() const noexcept { return count_; }
 
@@ -282,6 +285,65 @@ public:
             each_live(at, [&](std::size_t k) { record(k, Stop::dir_unreadable); });
         else if (listing.truncated || listing.entries.size() > max_dir_entries)
             each_live(at, [&](std::size_t k) { record(k, Stop::dir_truncated); });
+    }
+
+    /// What an entry is for the kinds active in its directory, before it is entered or read as a candidate:
+    /// examined; a name the leg cannot spell is a dir_unreadable for each; a link or network mount is counted
+    /// and never entered, any other type passed over. true = nothing more is to be done with the entry.
+    [[nodiscard]] bool note_entry(const At& at, const DirEntry& e) {
+        each_live(at, [&](std::size_t k) { ++out.kinds[k].stats.entries; });
+        if (e.gap) {
+            each_live(at, [&](std::size_t k) { record(k, Stop::dir_unreadable); });
+            return true;
+        }
+        switch (e.type) {
+        case DirEntry::Type::link:
+            each_live(at, [&](std::size_t k) { ++out.kinds[k].stats.links_skipped; });
+            return true;
+        case DirEntry::Type::network_mount:
+            each_live(at, [&](std::size_t k) { ++out.kinds[k].stats.mounts_skipped; });
+            return true;
+        case DirEntry::Type::other: return true;
+        case DirEntry::Type::dir:
+        case DirEntry::Type::file: return false;
+        }
+        return false;
+    }
+
+    /// Offers the file `name` of `dir_path` to each kind active there: its is_candidate, then its
+    /// (root, anchor) quota, then its max_rows, then `sink`. A kind that reaches max_rows, or is answered
+    /// kind_full, is closed with section_rows. `anchor_name(node)` is the name of an anchor directory's
+    /// node. false = the sink said the deadline passed: the cause is tripped and the walk ends.
+    template <class AnchorName>
+    [[nodiscard]] bool offer(const At& at, const std::string& dir_path, const std::string& name,
+                             const AnchorName& anchor_name, const CandidateSink& sink) {
+        for (std::size_t k = 0; k < count_; ++k) {
+            if (!live(at, k) || !kinds_[k].policy.is_candidate(name))
+                continue;
+            const KindAt& here = at[k];
+            const std::string& anchor = here.anchor == kNone ? name : anchor_name(here.anchor);
+            std::size_t& rows = anchor_rows_[k][here.root][anchor];
+            if (rows >= kinds_[k].max_rows_per_anchor) {
+                record(k, Stop::anchor_rows);
+                continue;
+            }
+            if (offered_[k] >= kinds_[k].max_rows) {
+                record(k, Stop::section_rows);
+                open[k] = false;
+                continue;
+            }
+            ++rows;
+            ++offered_[k];
+            switch (sink(k, Candidate{walk_detail::join(dir_path, name), anchor, here.root})) {
+            case SinkVerdict::more: break;
+            case SinkVerdict::kind_full:
+                record(k, Stop::section_rows);
+                open[k] = false;
+                break;
+            case SinkVerdict::stop_time: trip(Stop::budget_time); return false;
+            }
+        }
+        return true;
     }
 
     /// The state of the child directory `child_path` (`child_id` names its node) for each kind. A kind
@@ -325,6 +387,9 @@ public:
 private:
     std::span<const KindWalk> kinds_;
     std::size_t count_;
+    std::array<std::size_t, kMaxWalkKinds> offered_{};
+    // Per kind and root.
+    std::array<std::vector<std::unordered_map<std::string, std::size_t>>, kMaxWalkKinds> anchor_rows_;
 };
 
 } // namespace walk_shared_detail
@@ -359,7 +424,6 @@ private:
                                                   const CandidateSink& sink) {
     using Type = DirEntry::Type;
     using walk_shared_detail::Descent;
-    using walk_shared_detail::KindAt;
     using walk_shared_detail::kNone;
     using walk_shared_detail::Root;
     using walk_shared_detail::Rules;
@@ -372,12 +436,8 @@ private:
     std::unordered_map<std::string, std::size_t> root_ids;
     auto& work = rules.work;
     auto& open = rules.open;
-    std::array<std::size_t, kMaxWalkKinds> offered{};
-    // Per kind and root.
-    std::array<std::vector<std::unordered_map<std::string, std::size_t>>, kMaxWalkKinds> anchor_rows;
     for (std::size_t k = 0; k < count; ++k) {
         open[k] = true;
-        anchor_rows[k].resize(kinds[k].roots.size());
         for (std::size_t j = 0; j < kinds[k].roots.size(); ++j) {
             const auto [it, added] = root_ids.try_emplace(kinds[k].roots[j], roots.size());
             if (added)
@@ -460,11 +520,8 @@ private:
 
         while (!queue.empty()) {
             const Slot cur = queue.front();
-            const auto live = [&](std::size_t k) { return rules.live(cur.at, k); };
-            const auto each_live = [&](const auto& fn) { rules.each_live(cur.at, fn); };
-            const auto any_live = [&] { return rules.any_live(cur.at); };
             // A directory only closed kinds wanted is dropped unlisted, whatever the clock says.
-            const bool wanted_here = any_live();
+            const bool wanted_here = rules.any_live(cur.at);
             if (wanted_here && fs.now() >= deadline) {
                 rules.trip(Stop::budget_time);
                 return out;
@@ -483,27 +540,20 @@ private:
                     const DirEntry& e = listing.entries[i];
                     if (e.name.empty() || e.name == "." || e.name == "..")
                         continue;
-                    if (!any_live())
+                    if (!rules.any_live(cur.at))
                         break; // every kind active here has closed
                     if (out.entries >= max_entries) {
                         rules.trip(Stop::budget_entries);
                         return out;
                     }
                     ++out.entries;
-                    each_live([&](std::size_t k) { ++out.kinds[k].stats.entries; });
-                    if (e.gap) { // a name the leg cannot spell: not entered, not a candidate, and the kind says so
-                        each_live([&](std::size_t k) { rules.record(k, Stop::dir_unreadable); });
+                    if (rules.note_entry(cur.at, e))
                         continue;
-                    }
 
                     switch (e.type) {
                     case Type::link:
-                        each_live([&](std::size_t k) { ++out.kinds[k].stats.links_skipped; });
-                        continue;
                     case Type::network_mount:
-                        each_live([&](std::size_t k) { ++out.kinds[k].stats.mounts_skipped; });
-                        continue;
-                    case Type::other: continue;
+                    case Type::other: continue; // dealt with by note_entry
                     case Type::dir: {
                         const std::string child = walk_detail::join(cur_path, e.name);
                         Root* own_root = nullptr; // `child` is a root not started yet
@@ -527,32 +577,11 @@ private:
                     case Type::file: break;
                     }
 
-                    for (std::size_t k = 0; k < count; ++k) {
-                        if (!live(k) || !kinds[k].policy.is_candidate(e.name))
-                            continue;
-                        const KindAt& at = cur.at[k];
-                        const std::string& anchor = at.anchor == kNone ? e.name : nodes[at.anchor].name;
-                        std::size_t& rows = anchor_rows[k][at.root][anchor];
-                        if (rows >= kinds[k].max_rows_per_anchor) {
-                            rules.record(k, Stop::anchor_rows);
-                            continue;
-                        }
-                        if (offered[k] >= kinds[k].max_rows) {
-                            rules.record(k, Stop::section_rows);
-                            open[k] = false;
-                            continue;
-                        }
-                        ++rows;
-                        ++offered[k];
-                        switch (sink(k, Candidate{walk_detail::join(cur_path, e.name), anchor, at.root})) {
-                        case SinkVerdict::more: break;
-                        case SinkVerdict::kind_full:
-                            rules.record(k, Stop::section_rows);
-                            open[k] = false;
-                            break;
-                        case SinkVerdict::stop_time: rules.trip(Stop::budget_time); return out;
-                        }
-                    }
+                    const auto anchor_name = [&nodes](std::uint32_t node) -> const std::string& {
+                        return nodes[node].name;
+                    };
+                    if (!rules.offer(cur.at, cur_path, e.name, anchor_name, sink))
+                        return out;
                 }
             }
             for (std::size_t k = 0; k < count; ++k)
