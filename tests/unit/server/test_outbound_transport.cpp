@@ -774,8 +774,8 @@ TEST_CASE("outbound_transport: guard reason codes are logged; CLEAN TLS with a l
         REQUIRE(l.ok());
         ob::HttplibOutboundTransport t(test_config());
         // One capture per send: LogCapture::text() is read only after stop(). The transport's
-        // only spdlog calls are in log_result(), which send() runs on the calling thread, and the
-        // fake vendor does not use spdlog, so nothing writes to the stream while it is read.
+        // spdlog calls (log_result(), send_call()) all run on the calling thread inside send(), and
+        // the fake vendor does not use spdlog, so nothing writes to the stream while it is read.
         // Each capture holds only its own send's lines.
         const auto says = [](const std::string& text, std::string_view needle) {
             return text.find(needle) != std::string::npos;
