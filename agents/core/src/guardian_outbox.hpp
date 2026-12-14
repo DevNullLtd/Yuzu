@@ -309,8 +309,8 @@ public:
     void drop_rule(const std::string& rule_id) {
         bool removed = false;
         for (auto it = pending_.begin(); it != pending_.end();) {
-            const std::uint8_t fix = key_of(*it).fix;
-            if (it->rule_id == rule_id && (fix == 0 || fix == 3)) {
+            // Only a matching entry builds its Key, which allocates.
+            if (it->rule_id == rule_id && (key_of(*it).fix == 0 || key_of(*it).fix == 3)) {
                 index_.erase(key_of(*it));
                 it = pending_.erase(it);
                 removed = true;

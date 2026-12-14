@@ -424,7 +424,6 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         } catch (...) {}
     }
 
-    /// The gate of a fix pass: the job to write under, or 0 for no write.
     /// A write of this key has not come back, whichever path started it. Under state_mu.
     [[nodiscard]] bool write_out(IoClass cls, const std::string& key) const {
         return std::any_of(jobs.begin(), jobs.end(), [&](const auto& e) {
@@ -432,6 +431,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         });
     }
 
+    /// The gate of a fix pass: the job to write under, or 0 for no write.
     std::uint64_t admit_write(const std::string& rule_id, std::uint64_t generation,
                               const FixObservation& seen, Pass& pass) noexcept {
         try {
@@ -925,7 +925,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         rec.remediation_latency_us = out.latency_us;
         rec.remediation_action = out.action;
         if (j.overdue && recheck_key.empty())
-            recheck_key = j.key; // the verdict sent again needs a read, pass hung or not
+            recheck_key = j.key; // an overdue write is read again, pass hung or not
         queue_record(j.rule_id, j.generation, std::move(rec), j.detected_wall_ns,
                      std::move(recheck_key));
         // A result record never folds into an earlier one.

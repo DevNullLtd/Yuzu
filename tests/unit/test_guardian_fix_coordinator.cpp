@@ -488,7 +488,7 @@ TEST_CASE("fix coordinator: a key that left the overflow thread is not written w
           "is stuck there",
           "[guardian][fix]") {
     // The overflow thread counts towards the cap, so two keys must leave to free a place.
-    // 6 s: the thread has been replaced, the write is not yet past its 10 s deadline.
+    // 6 s: the write is not yet past its 10 s deadline. 10 s: it is.
     const int after_ms = GENERATE(6'000, 10'000);
     Rig rig{GuardianFixCoordinator::Config{.max_fixers = 2}};
     rig.send(drift(rig, "a"));
