@@ -272,13 +272,13 @@ Implemented as a special-purpose tag via the device tagging system (`TagStore`).
 
 ### 3.8 Mapped Drive History :large_orange_diamond: `T3`
 
-`mapdrive` Echo capture source (`agents/plugins/echo/src/echo_mapdrive_collector.cpp`). Tracks network-share mappings in **both** directions — outbound (drives this host maps to remote shares) and inbound (remote hosts mapping this host's shares, the lateral-movement signal) — via a `direction` column. A one-time init backfill seeds **historical** mappings (`origin='historical'`) from persistent artifacts; the periodic `collect_slow` leg snapshot-diffs current state (`appeared`/`removed`). Windows: outbound `WNetEnumResourceW`; outbound history from registry `Network`/MRU/`MountPoints2` across offline profiles; inbound `NetSessionEnum` (needs local-admin/Server-Operator); inbound history from Security event log 4624/4634. Linux: outbound `/proc/mounts` + `/etc/fstab`; inbound `smbstatus` + Samba logs. On by default (`mapdrive_enabled`) — rows carry usernames + share paths. Queryable via `$MapDrive_Hourly` and `$MapDrive_Daily`. The `shares` plugin is the complement on the serving side: it reports the shares this host serves over SMB/NFS (on Linux as configured, on Windows the live Server-service shares; names and paths, never ACLs), not the mappings and sessions mapdrive observes.
+`mapdrive` Echo capture source (`agents/plugins/echo/src/echo_mapdrive_collector.cpp`). Tracks network-share mappings in **both** directions — outbound (drives this host maps to remote shares) and inbound (remote hosts mapping this host's shares, the lateral-movement signal) — via a `direction` column. A one-time init backfill seeds **historical** mappings (`origin='historical'`) from persistent artifacts; the periodic `collect_slow` leg snapshot-diffs current state (`appeared`/`removed`). Windows: outbound `WNetEnumResourceW`; outbound history from registry `Network`/MRU/`MountPoints2` across offline profiles; inbound `NetSessionEnum` (needs local-admin/Server-Operator); inbound history from Security event log 4624/4634. Linux: outbound `/proc/mounts` + `/etc/fstab`; inbound `smbstatus` + Samba logs. The `network_config` plugin's Windows `mapped_drives` action is the on-demand read of the signed-in user's current mappings (user-session helper, rows name the user, `status|not_reachable` when nobody is signed in); it is separate from this capture source, which runs in the agent service. On by default (`mapdrive_enabled`) — rows carry usernames + share paths. Queryable via `$MapDrive_Hourly` and `$MapDrive_Daily`. The `shares` plugin is the complement on the serving side: it reports the shares this host serves over SMB/NFS (on Linux as configured, on Windows the live Server-service shares; names and paths, never ACLs), not the mappings and sessions mapdrive observes.
 
 > **Gap:** macOS has an outbound live leg only (`getfsstat`, `classify_macos_mounts`); macOS history and inbound are not collected. Linux inbound requires Samba installed; Windows inbound-history over-captures (all type-3 network logons, not only SMB).
 
 ### 3.9 Printer Inventory :white_check_mark: `T3` *(verified 2026-09-15)*
 
-`printing` agent plugin. `printers`/`jobs` enumerate local/connected printers and their not-completed queued jobs via IPP over the CUPS Unix socket (macOS/Linux) or winspool (Windows) — no libcups. `clear_queue` cancels exactly one job (Destructive/Irreversible, admin-or-approval) with no purge-all path; it is supported on Windows and constrained on macOS and Linux, where the agent runs unprivileged and cupsd refuses (403) to cancel a job the agent does not own. See `agents/plugins/printing/README.md`.
+`printing` agent plugin. `printers`/`jobs` enumerate local/connected printers and their not-completed queued jobs via IPP over the CUPS Unix socket (macOS/Linux) or winspool (Windows) — no libcups. `clear_queue` cancels exactly one job (Destructive/Irreversible, admin-or-approval) with no purge-all path; it is supported on Windows and constrained on macOS and Linux, where the agent runs unprivileged and cupsd refuses (403) to cancel a job the agent does not own. `printer_connections` is Windows-only: it lists the network printers the signed-in user has connected, runs in the user-session helper as that user (rows name the user; `status|not_reachable` when nobody is signed in), and is read-only. See `agents/plugins/printing/README.md`.
 
 ### 3.10 Device Tagging (Key-Value Metadata) :white_check_mark: `T2` *(verified 2026-09-10)*
 
@@ -304,7 +304,7 @@ Implemented as a special-purpose tag via the device tagging system (`TagStore`).
 
 ### 4.1 IP Address and Interface Enumeration :white_check_mark: `T1`
 
-`network_config` plugin (cross-platform).
+`network_config` plugin (cross-platform). On Windows, `proxy` reads the signed-in user's own proxy settings and `mapped_drives` lists that user's mapped network drives; both run in the user-session helper as that user (rows name the user, `status|not_reachable` when nobody is signed in), and `mapped_drives` is read-only and Windows-only.
 
 ### 4.2 TCP Connection Listing :white_check_mark: `T1`
 
@@ -605,6 +605,8 @@ product-name based, not vendor/CPE-precise (false positives from name
 collisions possible; vendor precision pending ADR-0018). See
 `docs/vuln-scan-roadmap.md`.
 
+On Windows, per-user installs are read by the agent service from each profile's registry hive (not through the user-session helper). A signed-out profile is counted and not read; a loaded hive or Uninstall key that cannot be read completely is reported `UNREADABLE` and the run prints no clean-result row. The answer is CONSTRAINED / PARTIAL in both cases.
+
 > **ADR-1005 grandfathered surface #2.** The server-side NVD sync + CVE
 > matching is in-server *interpretation* under ADR-1005's boundary test and is
 > grandfathered until re-homed into the first use-case engine (UCE) module —
@@ -864,7 +866,7 @@ Not implemented. List all active survey/question responses waiting for user inpu
 
 ### 15.3 Inventory Table Enumeration :white_check_mark: `T2`
 
-`InventoryStore::list_tables()` returns all distinct inventory "tables" (one per plugin) with agent count and last collection timestamp. REST API endpoint and MCP `list_inventory_tables` tool expose this data.
+`InventoryStore::list_tables()` returns all distinct inventory "tables" (one per plugin) with agent count and last collection timestamp, counted over an agent set the caller supplies (every device, or only the devices a management-group-confined caller may read). REST API endpoint and MCP `list_inventory_tables` tool expose this data through the fleet-read check on `Inventory:Read`; a service-scoped token is refused.
 
 ### 15.4 Inventory Evaluation (Item Lookup) :white_check_mark: `T2`
 
@@ -1865,6 +1867,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | disk_actions | Y | - | 🟡 | Disk |
 | disk_space | Y | Y | Y | Disk |
 | san_inventory | - | - | - | Disk |
+| imprint | Y | Y | Y | File System |
 | processes | Y | Y | Y | Process/Service |
 | procfetch | Y | Y | Y | Process/Service |
 | services | Y | Y | Y | Process/Service |
@@ -1933,7 +1936,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | chargen | Y | Y | Y | Test/Debug |
 | example | Y | Y | Y | Test/Debug |
 
-**76 plugin directories: 74 production plugins plus the two test/debug plugins (`chargen`, `example`)**, which appear in the table but are excluded from the headline count (`ls -d agents/plugins/*/` = 76 at HEAD, 2026-12-11; device containment is the `firewall` plugin's four actions). Coverage spans hardware, peripherals, network, security posture, filesystem, registry, WMI, WiFi, WoL, IOC, device containment, certificates, content distribution, user interaction and more, across cross-platform and Windows-only plugins. `pkg_inventory` Windows is supported, constrained legs are shown `🟡`, and usage metering is `app_usage` (§27.2, §35.6). The recount history (51 → 71 between 2026-09-15 and 2026-11) is in git history.
+**77 plugin directories: 75 production plugins plus the two test/debug plugins (`chargen`, `example`)**, which appear in the table but are excluded from the headline count (`ls -d agents/plugins/*/` = 77 at HEAD, 2026-12-13; device containment is the `firewall` plugin's four actions). Coverage spans hardware, peripherals, network, security posture, filesystem, registry, WMI, WiFi, WoL, IOC, device containment, certificates, content distribution, user interaction and more, across cross-platform and Windows-only plugins. `pkg_inventory` Windows is supported, constrained legs are shown `🟡`, and usage metering is `app_usage` (§27.2, §35.6). The recount history (51 → 71 between 2026-09-15 and 2026-11) is in git history.
 ---
 
 ## Appendix B: Foundation Tier Status

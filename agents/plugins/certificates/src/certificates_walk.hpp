@@ -103,7 +103,7 @@ inline constexpr std::size_t kMaxWalkPathBytes = 240;
 /// thing.
 [[nodiscard]] constexpr std::size_t sealed_bytes_of_deepest_position(std::size_t depth) noexcept {
     const std::size_t walker_token =
-        4 + 4 * ((50 + depth * (2 + fsr::kMaxNameBytes + 16) + 2 + fsr::kMaxNameBytes + 2) / 3);
+        4 + 4 * ((57 + depth * (2 + fsr::kMaxNameBytes + 23) + 2 + fsr::kMaxNameBytes + 2) / 3);
     const std::size_t position = walker_token + 1 + 20 + 1 + (7 * 20 + 6) + 1 + 20 + 1 + 1;
     const std::size_t body = 3 + 16 + 8 + 8 + 4 + 4 + 4 + 2 + position + 16 + 4;
     return 4 + 4 * ((body + 2) / 3) + 1 + 32;
@@ -195,6 +195,18 @@ using scan::without_volume;
     if (os != fsr::Os::linux_os)
         v.notes.push_back({"walk:user_directories", {"not_attempted", "user_dir_unmeasured"}});
     return v;
+}
+
+/// The units and notes of one mount-table read, on a POSIX host: a table that was not read (nullopt: a failed or capped
+/// read, more mount points than the reader keeps) or one holding a line that yielded no entry is no table, since a
+/// mount the walk did not see could be a network mount, so it plans nothing and volumes_of gives the one failed note;
+/// otherwise the plan is built from "/" and judged by volumes_of. Both POSIX shells make this one call over
+/// fsw::read_mount_table.
+[[nodiscard]] inline WalkVolumes volumes_of_table(const std::optional<yuzu::shared::MountTable>& table, fsr::Os os) {
+    std::optional<fsr::VolumePlan> plan;
+    if (table && table->malformed == 0)
+        plan = fsr::build_plan(*table, "/", os);
+    return volumes_of(plan, os);
 }
 
 // ---- Windows: the drives and the profile list, judged whole ----

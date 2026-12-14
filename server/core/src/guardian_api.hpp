@@ -39,7 +39,8 @@
 ///
 /// Method-to-function mapping (each wraps the SAME shared pure function
 /// `guardian_model.hpp` already exposed to REST/MCP, so this seam changes
-/// WHO calls them, never WHAT they compute):
+/// WHO calls them; the one addition is that `status`/`agent_status` also apply
+/// the online-agent list (#7553)):
 ///   - `list_rules`/`get_rule` wrap `GuaranteedStateStore::list_rules`/
 ///     `get_rule` directly (no separate model function existed for these —
 ///     REST/MCP/dashboard each called the store method inline).
@@ -137,9 +138,9 @@ public:
 
     /// The fleet status rollup behind `GET /api/v1/guaranteed-state/status` /
     /// MCP `get_guardian_status`. `agent_scope`: `nullopt` = whole fleet;
-    /// engaged (including empty, ADR-0017 INV-2) = confine `errored_rules`
-    /// to exactly these agents (applied in SQL, INV-3 — never a C++
-    /// post-filter); the same scope confines `unordered_agents` and its ids (a hidden agent is in
+    /// engaged (including empty, ADR-0017 INV-2) = confine both errored
+    /// figures to these agents (`errored_rules` to the online ones among them; applied in SQL,
+    /// INV-3 — never a C++ post-filter); the same scope confines `unordered_agents` and its ids (a hidden agent is in
     /// neither). Returns `nullopt` on a degraded read (ADR-0038
     /// catastrophic-read set) — the caller MUST refuse to render (503),
     /// never a silent 0 that would misreport the fleet as compliant.

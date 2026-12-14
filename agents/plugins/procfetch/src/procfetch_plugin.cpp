@@ -48,7 +48,8 @@
 #include <image_hash_cache.hpp>   // identity-keyed (dev, inode, size, mtime) hash cache
 #include <helper_budget.hpp>      // HelperBudget + hash_unavailable markers
 #include <bounded_wait.hpp>      // bounded_call_ex: a stalled filesystem cannot hold the command worker
-#include <local_path_policy.hpp> // posix_open_checked / the path guard (macOS image path)
+#include <fs_walk_posix.hpp>      // PosixFs::open_checked: the one POSIX open confinement (macOS image path)
+#include <local_path_policy.hpp> // the path guard (macOS image path)
 #endif
 #ifdef __APPLE__
 #include <libproc.h>
@@ -187,11 +188,10 @@ std::string hash_image_bounded(int pid, const std::string& path,
             const auto j = guard.judge(path);
             if (lp::refused(j.refusal))
                 return {};
-            auto o = lp::posix_open_checked(j.resolved.empty() ? path : j.resolved,
-                                            O_RDONLY | O_NONBLOCK | O_NOCTTY, /*require_regular=*/true);
-            if (!o.opened())
+            auto o = yuzu::shared::fs_walk::PosixFs{}.open_checked(j.resolved.empty() ? path : j.resolved);
+            if (!o)
                 return {};
-            fd = std::move(o.file);
+            fd = std::move(o->file);
 #endif
             struct stat st{};
             if (::fstat(fd.fd(), &st) != 0 || !S_ISREG(st.st_mode))

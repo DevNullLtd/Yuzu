@@ -13,8 +13,8 @@
 /// WHY THIS EXISTS (adversarial-review finding, PR1/A2 "Should fix" #1): of
 /// the seeded roles, `ITServiceOwner` is excluded from this fleet-wide
 /// surface — see `rbac_admin_predicate.hpp` / the A2 route's own doc comment
-/// for the full reasoning (its 92-permission grant is designed around
-/// group-scoped confinement this surface does not carry). Before this file
+/// for the full reasoning (its 93-permission grant is the ceiling of a
+/// service-scoped token, and no route assigns it to a person). Before this file
 /// existed, the route/tool handlers rejected ONLY `ITServiceOwner` and a
 /// genuinely-unknown role name — any OTHER existing role, including an
 /// `is_system=false` CUSTOM role, was silently accepted, contradicting the
@@ -36,7 +36,8 @@
 /// response rows (Forensics:Read, Response:Read, Execution:Read, Inventory:Read; no
 /// Execute, no write). It is fleet-wide assignable ONLY: management-group scoped
 /// assignment is deliberately not offered (the scoped route's own allow-list stays
-/// Operator/Viewer), and being `is_system` it is structurally refused for engine
+/// Operator/Viewer, and the group store refuses every other built-in role), and being
+/// `is_system` it is structurally refused for engine
 /// principals by `RbacStore::assign_role`.
 ///
 /// EXTEND this, never fork it — REST route validation
@@ -93,7 +94,7 @@ inline constexpr std::string_view kRbacAssignableRoles[] = {
 [[nodiscard]] inline std::string rbac_role_rejection_reason(std::string_view role_name,
                                                              std::string_view role_name_for_audit) {
     if (role_name == "ITServiceOwner")
-        return "ITServiceOwner: requires group-scoped confinement, not supported fleet-wide";
+        return "ITServiceOwner: service-scoped token ceiling, not assignable to a person";
     return std::string(role_name_for_audit) + ": not one of the 7 fleet-wide-assignable roles";
 }
 

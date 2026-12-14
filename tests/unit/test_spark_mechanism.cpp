@@ -20672,6 +20672,414 @@ TEST_CASE("File spark (real mechanism): stop() with a lost path whose completion
     CHECK(raw->stats().quarantined_total == 0);
 }
 
+// ── #7875: a lost path whose cancelled read never drains is set aside ─────────────────────
+//
+// These cases hold a REAL read outstanding: cancel_block_hook skips the mechanism's CancelIoEx
+// for the watched directory, so the ReadDirectoryChangesW on the old handle stays pending in
+// the kernel, as on a redirector that does not complete a cancelled read. (The swallow cases
+// above cannot: run() clears io_pending before the swallow, so nothing stays outstanding.)
+// The read is real, so a change inside the renamed directory still completes it: that is how
+// a case delivers the late completion. Releasing the block lets the sweep's re-cancel through.
+namespace {
+struct CancelBlockState {
+    std::wstring tag;                ///< lower-case fragment of the blocked directory's path
+    std::atomic<bool> block{true};
+};
+
+std::function<bool(std::wstring_view)> cancel_block_hook(std::shared_ptr<CancelBlockState> st) {
+    return [st = std::move(st)](std::wstring_view dir) -> bool {
+        if (!st->block.load(std::memory_order_acquire))
+            return false;
+        std::wstring d(dir);
+        for (auto& ch : d)
+            ch = static_cast<wchar_t>(::towlower(ch));
+        // Only the watched directory itself (".../<tag>.../watched"), never its shelter.
+        return d.find(st->tag) != std::wstring::npos && d.size() >= 7 &&
+               d.compare(d.size() - 7, 7, L"watched") == 0;
+    };
+}
+
+std::shared_ptr<CancelBlockState> block_for(const DeafWatchTree& tree) {
+    auto st = std::make_shared<CancelBlockState>();
+    st->tag = tree.root.filename().wstring();
+    for (auto& ch : st->tag)
+        ch = static_cast<wchar_t>(::towlower(ch));
+    return st;
+}
+
+std::uint64_t stuck_counter(ISparkMechanism& mech, std::uint64_t FileMechanismDebugCounters::*field) {
+    return verify_counter(mech, field);
+}
+std::size_t stuck_gauge(ISparkMechanism& mech) {
+    const auto d = file_debug_counters_for_test(mech);
+    REQUIRE(d.has_value());
+    return d->stuck_reads;
+}
+
+/// The #7875 cases' waits, scaled for the sanitizer legs like the stash cases' bound.
+constexpr auto kStuckBound = kDeafBound * yuzu::test::kSpinScale;
+
+FileMechanismTestControls stuck_controls(std::shared_ptr<CancelBlockState> st,
+                                         std::chrono::milliseconds deadline) {
+    auto ctl = identity_controls(50ms);
+    ctl.path_lost_stuck_deadline = deadline;
+    ctl.cancel_block_hook = cancel_block_hook(std::move(st));
+    return ctl;
+}
+} // namespace
+
+TEST_CASE("File spark (real mechanism): a lost path whose cancelled read never drains is set "
+          "aside after the stuck deadline, the watch recovers while that read is still "
+          "outstanding, and its late completion is discarded (#7875)",
+          "[spark][mechanism][windows][7875]") {
+    DeafWatchTree tree("stuck_escalate");
+    const auto renamed = tree.root / "renamed";
+    auto blk = block_for(tree);
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism();
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    REQUIRE(set_file_test_controls_for_test(*raw, stuck_controls(blk, 300ms)));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec = file_spec(tree.file.string());
+    const std::string key = spark_key(spec);
+    auto sub = engine.arm(*c, spec);
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kStuckBound));
+
+    std::error_code ec;
+    std::filesystem::rename(tree.parent, renamed, ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually([&] { return count_kind(got, key, SparkEventKind::Faulted) >= 1; },
+                       kStuckBound));
+    REQUIRE(eventually(
+        [&] { return stuck_counter(*raw, &FileMechanismDebugCounters::path_lost_escalated) == 1; },
+        kStuckBound));
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::path_lost_stuck) == 1);
+    CHECK(stuck_gauge(*raw) == 1);
+    // The fresh object re-establishes (the path is gone, so it shelters on the root) and the
+    // fault clears, while the old read is still outstanding in the kernel.
+    REQUIRE(eventually([&] { return count_kind(got, key, SparkEventKind::Recovered) >= 1; },
+                       kStuckBound));
+    CHECK(stuck_gauge(*raw) == 1);
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_drained) == 0);
+    CHECK(raw->stats().retiring == 0); // the parked read holds no retiring slot
+
+    // The late completion: a change to the watched leaf's own name inside the renamed
+    // directory completes the old read WITH data that would match the watch's key. It lands on
+    // the parked object and is discarded unread (no Fired); the object is freed.
+    const auto fired_before = count_kind(got, key, SparkEventKind::Fired);
+    { std::ofstream(renamed / tree.file.filename(), std::ios::app) << "late"; }
+    REQUIRE(eventually(
+        [&] { return stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_drained) == 1; },
+        kStuckBound));
+    CHECK(stuck_gauge(*raw) == 0);
+    std::this_thread::sleep_for(200ms);
+    CHECK(count_kind(got, key, SparkEventKind::Fired) == fired_before);
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::path_lost_escalated) == 1);
+
+    std::filesystem::create_directories(tree.parent, ec);
+    { std::ofstream(tree.file) << "recreated"; }
+    expect_fire_after_repair(*raw, engine, got, *sub, spec, tree.file);
+    engine.disarm(*sub);
+    engine.stop();
+    CHECK(raw->stats().quarantined_total == 0);
+}
+
+TEST_CASE("File spark (real mechanism): escalation of a stuck read is bounded, one parked read "
+          "per directory and the parked-set cap (#7875)",
+          "[spark][mechanism][windows][7875]") {
+    DeafWatchTree a("stuck_bound_a");
+    DeafWatchTree b("stuck_bound_b");
+    auto blk_a = block_for(a);
+    auto blk_b = block_for(b);
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism();
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    {
+        auto ctl = identity_controls(50ms);
+        ctl.path_lost_stuck_deadline = 300ms;
+        ctl.stuck_read_cap = 1;
+        ctl.cancel_block_hook = [ha = cancel_block_hook(blk_a), hb = cancel_block_hook(blk_b)](
+                                    std::wstring_view d) { return ha(d) || hb(d); };
+        REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+    }
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec_a = file_spec(a.file.string());
+    const auto spec_b = file_spec(b.file.string());
+    auto sub_a = engine.arm(*c, spec_a);
+    auto sub_b = engine.arm(*c, spec_b);
+    REQUIRE(sub_a.has_value());
+    REQUIRE(sub_b.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] {
+            return deaf_coverage(engine, *sub_a) == SparkCoverage::Notification &&
+                   deaf_coverage(engine, *sub_b) == SparkCoverage::Notification;
+        },
+        kStuckBound));
+
+    // Same directory, second episode: A is lost and set aside, re-established on a recreated
+    // directory, then lost again while its first read is still parked. The second escalation
+    // is refused (one per directory key) and counted once, however many sweeps see it.
+    std::error_code ec;
+    std::filesystem::rename(a.parent, a.root / "renamed1", ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually(
+        [&] { return stuck_counter(*raw, &FileMechanismDebugCounters::path_lost_escalated) == 1; },
+        kStuckBound));
+    std::filesystem::create_directories(a.parent, ec);
+    { std::ofstream(a.file) << "recreated"; }
+    REQUIRE(eventually(
+        [&] {
+            return deaf_coverage(engine, *sub_a) == SparkCoverage::Notification &&
+                   engine.stats().armed_faulted == 0;
+        },
+        kStuckBound));
+    std::filesystem::rename(a.parent, a.root / "renamed2", ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually(
+        [&] { return stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_refused) == 1; },
+        kStuckBound));
+    std::this_thread::sleep_for(600ms); // two more deadlines: refused once per episode
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_refused) == 1);
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::path_lost_escalated) == 1);
+    CHECK(stuck_gauge(*raw) == 1);
+    CHECK(engine.stats().armed_faulted == 1); // A stays faulted while refused
+
+    // Cap: B is lost too; the parked set is full (cap 1), so B is refused as well.
+    std::filesystem::rename(b.parent, b.root / "renamed", ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually(
+        [&] { return stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_refused) == 2; },
+        kStuckBound));
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::path_lost_escalated) == 1);
+    CHECK(stuck_gauge(*raw) == 1);
+
+    // Release: the sweep's re-cancels go through, every read drains, both watches recover.
+    // (A lost watch whose released cancel has not been dequeued yet may still be set aside
+    // once the first parked read is gone; it then drains at once, hence ">=".)
+    blk_a->block.store(false, std::memory_order_release);
+    blk_b->block.store(false, std::memory_order_release);
+    REQUIRE(eventually(
+        [&] {
+            return stuck_gauge(*raw) == 0 &&
+                   stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_drained) >= 1;
+        },
+        kStuckBound));
+    REQUIRE(eventually([&] { return engine.stats().armed_faulted == 0; }, kStuckBound));
+    engine.disarm(*sub_a);
+    engine.disarm(*sub_b);
+    engine.stop();
+    CHECK(raw->stats().quarantined_total == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a retired watch whose cancelled read never drains is "
+          "moved out of retiring_ after the stuck deadline (#7875, #8187 item 17)",
+          "[spark][mechanism][windows][7875]") {
+    // An IDLE worker: path verification and the parent watch are off, so nothing but the
+    // retired read's own stuck deadline schedules a pass. The unwatch runs on this thread,
+    // after the worker computed its wait; it must be nudged to recompute it (found on the
+    // rig, where a Samba share has no directory identity and so no verification).
+    DeafWatchTree tree("stuck_retired");
+    auto blk = block_for(tree);
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    {
+        FileMechanismTestControls ctl;
+        ctl.health_grace = 100ms;
+        ctl.backend_retry_base = 1500ms;
+        ctl.sweep_cadence = 20ms;
+        ctl.parent_sentinel_off = true;
+        ctl.path_lost_stuck_deadline = 1000ms;
+        ctl.cancel_block_hook = cancel_block_hook(blk);
+        REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+    }
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec = file_spec(tree.file.string());
+    auto sub = engine.arm(*c, spec);
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kStuckBound));
+    std::this_thread::sleep_for(300ms); // let the worker settle into its idle wait
+    // Disarm while the read is held: the unwatch's own cancel is blocked, so the watch goes to
+    // retiring_ with its read still outstanding.
+    engine.disarm(*sub);
+    REQUIRE(eventually([&] { return raw->stats().retiring == 1; }, kStuckBound));
+    REQUIRE(eventually(
+        [&] {
+            return stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_from_retiring) == 1;
+        },
+        kStuckBound));
+    CHECK(raw->stats().retiring == 0);
+    CHECK(stuck_gauge(*raw) == 1);
+    // Nothing else is watched, so no pass runs to re-cancel it: a real change in the directory
+    // completes the parked read instead.
+    blk->block.store(false, std::memory_order_release);
+    { std::ofstream(tree.parent / "late.txt") << "late"; }
+    REQUIRE(eventually(
+        [&] {
+            return stuck_gauge(*raw) == 0 &&
+                   stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_drained) == 1;
+        },
+        kStuckBound));
+    engine.stop();
+    CHECK(raw->stats().quarantined_total == 0);
+}
+
+TEST_CASE("File spark (real mechanism): stop() with a parked stuck read outstanding cancels it, "
+          "waits for it, and quarantines nothing (#7875)",
+          "[spark][mechanism][windows][7875]") {
+    DeafWatchTree tree("stuck_stop");
+    auto blk = block_for(tree);
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism();
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    REQUIRE(set_file_test_controls_for_test(*raw, stuck_controls(blk, 300ms)));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    auto sub = engine.arm(*c, file_spec(tree.file.string()));
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kStuckBound));
+    std::error_code ec;
+    std::filesystem::rename(tree.parent, tree.root / "renamed", ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually([&] { return stuck_gauge(*raw) == 1; }, kStuckBound));
+    const auto t0 = std::chrono::steady_clock::now();
+    engine.stop(); // stop()'s own cancel is not blocked here
+    const auto took = std::chrono::steady_clock::now() - t0;
+    INFO("stop() took " << std::chrono::duration_cast<std::chrono::milliseconds>(took).count()
+                        << " ms");
+    CHECK(took < 1500ms * yuzu::test::kSpinScale);
+    CHECK(raw->stats().quarantined_total == 0);
+    // The parked read was cancelled and counted in stop()'s reap (an uncounted one would let
+    // the reap end early and free it with its read outstanding), and was not quarantined.
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_reaped_in_stop) == 1);
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_quarantined) == 0);
+}
+
+TEST_CASE("File spark (real mechanism): stop() with a parked stuck read whose cancel never "
+          "completes quarantines it instead of freeing it (#7875)",
+          "[spark][mechanism][windows][7875]") {
+    DeafWatchTree tree("stuck_stop_quarantine");
+    auto blk = block_for(tree);
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism();
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    {
+        auto ctl = stuck_controls(blk, 300ms);
+        ctl.cancel_block_in_stop = true;
+        REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+    }
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    auto sub = engine.arm(*c, file_spec(tree.file.string()));
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kStuckBound));
+    std::error_code ec;
+    std::filesystem::rename(tree.parent, tree.root / "renamed", ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually([&] { return stuck_gauge(*raw) == 1; }, kStuckBound));
+    engine.stop(); // the parked read is counted, never drains, and stop() takes its 2 s route
+    // The parked object is quarantined to process lifetime, never freed with its read
+    // outstanding (a free would be a use-after-free on the windows-asan leg). The fresh watch's
+    // read (in shelter mode, on the root) is cancelled normally, so it may or may not be among
+    // the quarantined: at least one.
+    CHECK(raw->stats().quarantined_total >= 1);
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_reaped_in_stop) == 1);
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_quarantined) == 1);
+}
+
+TEST_CASE("File spark (real mechanism): a retired watch that cannot be parked stays in "
+          "retiring_ and does not spin the worker (#7875)",
+          "[spark][mechanism][windows][7875]") {
+    // Parked-set cap 1 and an idle worker (no verification, no parent watch). Tree a's retired
+    // read is parked; tree b's then cannot be (cap), so it stays in retiring_, and the wait
+    // excludes it (a wake for an entry the sweep refuses would be a zero-timeout loop).
+    DeafWatchTree a("stuck_capret_a");
+    DeafWatchTree b("stuck_capret_b");
+    auto blk_a = block_for(a);
+    auto blk_b = block_for(b);
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    {
+        FileMechanismTestControls ctl;
+        ctl.health_grace = 100ms;
+        ctl.backend_retry_base = 1500ms;
+        ctl.sweep_cadence = 20ms;
+        ctl.parent_sentinel_off = true;
+        ctl.path_lost_stuck_deadline = 500ms;
+        ctl.stuck_read_cap = 1;
+        ctl.cancel_block_hook = [ha = cancel_block_hook(blk_a),
+                                 hb = cancel_block_hook(blk_b)](std::wstring_view d) {
+            return ha(d) || hb(d);
+        };
+        REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+    }
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    auto sub_a = engine.arm(*c, file_spec(a.file.string()));
+    auto sub_b = engine.arm(*c, file_spec(b.file.string()));
+    REQUIRE(sub_a.has_value());
+    REQUIRE(sub_b.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] {
+            return deaf_coverage(engine, *sub_a) == SparkCoverage::Notification &&
+                   deaf_coverage(engine, *sub_b) == SparkCoverage::Notification;
+        },
+        kStuckBound));
+    engine.disarm(*sub_a);
+    REQUIRE(eventually(
+        [&] {
+            return stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_from_retiring) == 1;
+        },
+        kStuckBound));
+    engine.disarm(*sub_b);
+    REQUIRE(eventually([&] { return raw->stats().retiring == 1; }, kStuckBound));
+    std::this_thread::sleep_for(800ms); // b's read is now past its deadline
+    const auto passes0 = verify_counter(*raw, &FileMechanismDebugCounters::sweep_passes);
+    std::this_thread::sleep_for(1000ms);
+    const auto passes = verify_counter(*raw, &FileMechanismDebugCounters::sweep_passes) - passes0;
+    INFO("sweep passes in 1 s with an unparkable retired read: " << passes);
+    CHECK(passes < 20);
+    CHECK(raw->stats().retiring == 1);
+    CHECK(stuck_gauge(*raw) == 1);
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_from_retiring) == 1);
+    // Release both: real changes complete the parked read and the retired one.
+    blk_a->block.store(false, std::memory_order_release);
+    blk_b->block.store(false, std::memory_order_release);
+    { std::ofstream(a.parent / "late.txt") << "late"; }
+    { std::ofstream(b.parent / "late.txt") << "late"; }
+    REQUIRE(eventually(
+        [&] { return stuck_gauge(*raw) == 0 && raw->stats().retiring == 0; }, kStuckBound));
+    engine.stop();
+    CHECK(raw->stats().quarantined_total == 0);
+}
+
 // ── #5719 item 5: the test-control completion stash cannot outlive its watch ──────────────
 //
 // The four cases below pin the lifetime contract of completion_suppress_hook /
@@ -21617,7 +22025,7 @@ std::wstring lower_ws(std::wstring_view v) {
 } // namespace
 
 TEST_CASE("File spark (real mechanism): a saturated verification lane serves watches "
-          "least-recently-verified first, never refuses, and signals starvation (#5719 item 5)",
+          "least-recently-attempted first, never refuses, and signals starvation (#5719 item 5)",
           "[spark][mechanism][windows][5719]") {
     constexpr std::size_t kDirs = 10;
     constexpr std::size_t kLane = 4; // kVerifyLaneCap
@@ -21678,7 +22086,7 @@ TEST_CASE("File spark (real mechanism): a saturated verification lane serves wat
         std::set<int> first;
         for (const auto& d : st->order)
             first.insert(index_of(d));
-        // The first four ARE the four least recently verified (their order within the four is a
+        // The first four ARE the four least recently attempted (their order within the four is a
         // thread race, so a set).
         CHECK(first == std::set<int>{0, 1, 2, 3});
     }
@@ -21729,14 +22137,118 @@ TEST_CASE("File spark (real mechanism): a saturated verification lane serves wat
     engine.stop();
 }
 
+namespace {
+/// #8187 item 13. Directories whose leaf contains `healthy` verify at once; every other one
+/// fails slowly: the hook holds it for `slow` (or until release_all) and returns a network
+/// error, which reads as undecidable. By value in the hook, never by reference (VerifyHookState).
+struct SlowFailHookState {
+    std::wstring healthy; ///< lower-case leaf fragment of the one healthy directory
+    std::chrono::milliseconds slow{0};
+    std::atomic<bool> release_all{false};
+    std::atomic<int> inside{0};
+    std::atomic<int> arrived{0};
+    std::atomic<int> healthy_first_arrival{-1}; ///< 0-based arrival index, -1 = not yet
+};
+
+std::function<unsigned long(std::wstring_view)> slow_fail_hook(std::shared_ptr<SlowFailHookState> st) {
+    return [st = std::move(st)](std::wstring_view dir) -> unsigned long {
+        st->inside.fetch_add(1, std::memory_order_acq_rel);
+        const int idx = st->arrived.fetch_add(1, std::memory_order_acq_rel);
+        std::wstring d(dir);
+        for (auto& ch : d)
+            ch = static_cast<wchar_t>(::towlower(ch));
+        unsigned long rc = 0;
+        if (d.find(st->healthy) != std::wstring::npos) {
+            int none = -1;
+            st->healthy_first_arrival.compare_exchange_strong(none, idx, std::memory_order_acq_rel);
+        } else {
+            const auto until = std::chrono::steady_clock::now() + st->slow;
+            while (!st->release_all.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < until)
+                std::this_thread::sleep_for(1ms);
+            rc = ERROR_NETWORK_UNREACHABLE; // undecidable, never lost
+        }
+        st->inside.fetch_sub(1, std::memory_order_acq_rel);
+        return rc;
+    };
+}
+
+struct SlowFailParkGuard {
+    std::shared_ptr<SlowFailHookState> st;
+    ~SlowFailParkGuard() {
+        st->release_all.store(true, std::memory_order_release);
+        const auto until = std::chrono::steady_clock::now() + 5s;
+        while (st->inside.load(std::memory_order_acquire) != 0 &&
+               std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(1ms);
+    }
+};
+} // namespace
+
+TEST_CASE("File spark (real mechanism): watches whose checks keep failing slowly do not hold the "
+          "verification lane ahead of a healthy watch (#8187 item 13)",
+          "[spark][mechanism][windows][8187]") {
+    // Eight failing watches (twice the lane) armed first, the healthy one last, so on arm time
+    // alone the healthy watch is the youngest. Each failing check takes 300 ms, three times the
+    // 100 ms interval, so whenever a slot frees some failing watch is due again. Keyed on the
+    // last DECIDED check (verified_at), the failing watches keep their arm-time stamps and win
+    // every pick until each has failed kVerifyUnverifiableFaultStreak (3) times and faulted:
+    // about 8 x 3 = 24 failing arrivals before the healthy one. Keyed on the last ATTEMPT, a
+    // watch that just failed goes behind the healthy one: it is admitted in the third round
+    // (arrival 8 to 11) at the latest.
+    constexpr std::size_t kFailing = 8;
+    constexpr std::size_t kLane = 4; // kVerifyLaneCap
+    constexpr int kHealthyBy = static_cast<int>(3 * kLane); // arrival index bound, 0-based, exclusive
+    std::vector<std::unique_ptr<DeafWatchTree>> trees; // outlive the engine
+    for (std::size_t i = 0; i < kFailing; ++i)
+        trees.push_back(std::make_unique<DeafWatchTree>(("slowfail" + std::to_string(i)).c_str()));
+    trees.push_back(std::make_unique<DeafWatchTree>("healthy8187"));
+    auto st = std::make_shared<SlowFailHookState>();
+    st->healthy = L"healthy8187";
+    st->slow = 300ms;
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism();
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    auto make_ctl = [&](std::chrono::milliseconds interval, bool hook) {
+        auto ctl = identity_controls(interval);
+        ctl.parent_sentinel_off = true; // the periodic order only, as in the lane case above
+        if (hook)
+            ctl.verify_hook = slow_fail_hook(st);
+        return ctl;
+    };
+    REQUIRE(set_file_test_controls_for_test(*raw, make_ctl(3'600'000ms, false)));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    SlowFailParkGuard park_guard{st}; // after the state; runs before the engine unwinds
+    engine.start();
+    for (auto& t : trees) {
+        auto sub = engine.arm(*c, file_spec(t->file.string()));
+        REQUIRE(sub.has_value());
+        REQUIRE(eventually(
+            [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+    }
+    std::this_thread::sleep_for(150ms); // every watch is older than the interval set next
+    REQUIRE(set_file_test_controls_for_test(*raw, make_ctl(100ms, true)));
+
+    REQUIRE(eventually([&] { return st->healthy_first_arrival.load() >= 0; }, 20'000ms));
+    const int first = st->healthy_first_arrival.load();
+    INFO("healthy watch first admitted at arrival " << first << " (0-based)");
+    CHECK(first >= static_cast<int>(kLane)); // it was the youngest: never in the first round
+    CHECK(first < kHealthyBy);
+    st->release_all.store(true, std::memory_order_release);
+    engine.stop();
+}
+
 // What the round-4 File cases above (network error, damping A and B, saturated lane) do NOT pin.
 // None is a defect; each is a stated residual, and a later change that depends on one of them
 // must add its own case.
 //  - Flaps whose verdict is Unverifiable rather than Lost (damping is verdict-agnostic, but only
 //    the Lost route is driven here).
 //  - The kMaxLostFlaps ceiling and the 300 s retry cap: reaching them takes minutes of real time.
-//  - verified_at versus last_verify_at ordering: the lane case arms watches serially, so the
-//    two stamps are equal there and cannot tell the admission key apart from the retry clock.
+//  - verified_at versus last_verify_at ordering is pinned by the #8187 item 13 case (failing
+//    watches go behind a healthy one); the lane case alone could not tell them apart.
 //  - verify_wait_since being reset at launch, and verify_starved being cleared at a decided Same
 //    (the lane case counts one warn per watch and never revisits the same watch afterwards).
 //  - The more-due-than-slots zero-timeout branch of wait_timeout_locked beyond the sweep_passes

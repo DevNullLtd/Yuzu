@@ -49,14 +49,73 @@ constexpr std::chrono::milliseconds kWriteTimeout{4000};
 // Validated trees never approach it (`create_group` caps hierarchy at 5).
 constexpr int kMaxHierarchyDepth = 10;
 
-// Roles `assign_role` refuses at management-group scope. Add the next one here. This is NOT the
-// delegation allowlist: any other role name still stores, so a caller that must restrict which
-// roles it hands out (the REST and MCP routes allow only Operator and Viewer) applies its own
-// check first. EXACT byte match only: no case folding, no trimming. Every consumer of a stored
-// role name matches it exactly, and `sanitize_pg_text` only SUBSTITUTES bad bytes (it never
-// deletes one), so a stored value equals the name only if the input did; a variant
-// ("itserviceowner", a trailing space, an embedded NUL) is an ordinary custom role, not this one.
-constexpr std::array<std::string_view, 1> kRefusedGroupScopedRoles = {"ITServiceOwner"};
+// Roles `assign_role` refuses at management-group scope: every built-in role that rbac_store.cpp
+// seeds except Operator and Viewer (owner ruling, #7858). A new seeded role is added here unless it
+// is meant to be held on a group; test_group_role_authority_filter.cpp fails until one of the two
+// is decided. This is NOT the delegation allowlist: any other role name, a custom role included,
+// still stores, so a caller that must restrict which roles it hands out (the REST and MCP routes
+// allow only Operator and Viewer) applies its own check first. The match is on the name. EXACT byte
+// match only: no case folding, no trimming. Every consumer of a stored role name matches it
+// exactly, and `sanitize_pg_text` only SUBSTITUTES bad bytes (it never deletes one), so a stored
+// value equals a name here only if the input did; a variant ("itserviceowner", a trailing space, an
+// embedded NUL) is an ordinary custom role, not the built-in one. A row of a listed role that is
+// already stored grants nothing, but a deny on its role still applies, and the row stays listed and
+// removable: see authority_role_filter_sql below and role_refused_at_group_scope().
+constexpr std::array<std::string_view, 6> kRefusedGroupScopedRoles = {
+    "Administrator",  "PlatformEngineer", "ApiTokenManager",
+    "ITServiceOwner", "Reviewer",         "ForensicsAnalyst"};
+
+// A refused role's name is embedded in SQL as a literal by authority_role_filter_sql below, so every
+// entry must be a bare identifier ([A-Za-z0-9_]): no quote, no backslash, nothing to escape. Adding
+// a name outside that alphabet to the list is a BUILD error, not a quoting bug.
+constexpr bool all_sql_safe_role_names(const auto& names) {
+    for (const std::string_view name : names) {
+        if (name.empty())
+            return false;
+        for (const char c : name) {
+            const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                            (c >= '0' && c <= '9') || c == '_';
+            if (!ok)
+                return false;
+        }
+    }
+    return true;
+}
+static_assert(all_sql_safe_role_names(kRefusedGroupScopedRoles),
+              "every kRefusedGroupScopedRoles entry must match [A-Za-z0-9_]: it is embedded in SQL "
+              "as a literal");
+
+// Group role rows that GRANT nothing: a row whose role `assign_role` refuses (#7858). The one
+// allow-only read of management_group_roles (get_visible_agents, the visibility join) appends this
+// to its WHERE. The scoped resolver's input (get_assignments_for_principal) must NOT append it:
+// that read carries denies too, and a deny on a refused role still applies, so it returns every row
+// and RbacStore::resolve_perm_groups asks role_refused_at_group_scope() before it counts an allow.
+// The LISTING reads (get_group_roles_checked, the group delete's grant read, the access review
+// export) and the writes never filter, so a leftover row stays visible and removable. The filter
+// and the predicate are both built from kRefusedGroupScopedRoles: there is no second list, and a
+// role added to it is refused and grants nothing in the same change. `column` is a fixed column
+// name from this file (never caller data). COLLATE "C" makes the comparison byte for byte whatever
+// the database collation is, matching assign_role's exact `==`: a variant ("itserviceowner", a
+// trailing space) is an ordinary custom role in both. role_name is part of the primary key and
+// never NULL; were it NULL, `<> ALL` is unknown and the row is dropped, the closed direction.
+// tests/test_group_role_authority_filter_lexical.py pins the one call site and the resolver's use
+// of the predicate.
+std::string authority_role_filter_sql(std::string_view column) {
+    std::string sql = " AND ";
+    sql += column;
+    sql += " COLLATE \"C\" <> ALL (ARRAY[";
+    bool first = true;
+    for (const std::string_view role : kRefusedGroupScopedRoles) {
+        if (!first)
+            sql += ',';
+        first = false;
+        sql += '\'';
+        sql += role;
+        sql += '\'';
+    }
+    sql += "]::text[])";
+    return sql;
+}
 
 // Read-degrade reason labels (ADR-0037 convention).
 constexpr const char* kReasonStoreClosed = "store_not_open";
@@ -1547,6 +1606,13 @@ ManagementGroupStore::get_descendant_ids(const std::string& group_id) const {
 
 // ── Group-scoped role assignments ────────────────────────────────────────────
 
+bool ManagementGroupStore::role_refused_at_group_scope(std::string_view role_name) noexcept {
+    for (const auto refused : kRefusedGroupScopedRoles)
+        if (role_name == refused)
+            return true;
+    return false;
+}
+
 std::expected<void, std::string>
 ManagementGroupStore::assign_role(const GroupRoleAssignment& assignment) {
     if (!open_)
@@ -1561,9 +1627,8 @@ ManagementGroupStore::assign_role(const GroupRoleAssignment& assignment) {
     // echo caller text) and the pool acquire. ONE fixed message: never echo the caller's value
     // (REST and MCP put a non-fault refusal verbatim into the response and the audit detail) and
     // never start it with a fault prefix (mgmt_group_error.hpp), so it is a 400-class refusal.
-    for (const auto refused : kRefusedGroupScopedRoles)
-        if (assignment.role_name == refused)
-            return std::unexpected("this role cannot be assigned at management-group scope");
+    if (role_refused_at_group_scope(assignment.role_name))
+        return std::unexpected("this role cannot be assigned at management-group scope");
     // The three key fields are bounded where they are written: the access review freezes this row
     // and attests it by exactly these fields (kMgmtGroupPrincipalIdMaxBytes), so a longer or empty
     // one could never be reviewed and would make a campaign impossible to open. A fixed message,
@@ -1615,19 +1680,39 @@ ManagementGroupStore::unassign_role(const std::string& group_id, const std::stri
 
 std::vector<GroupRoleAssignment>
 ManagementGroupStore::get_group_roles(const std::string& group_id) const {
-    std::vector<GroupRoleAssignment> result;
-    if (!open_)
-        return result;
+    // Fail-soft by design: a degraded read is an empty list. Operator-facing listings must call
+    // get_group_roles_checked() instead, so a degraded store is not presented as an empty group.
+    return get_group_roles_checked(group_id).value_or(std::vector<GroupRoleAssignment>{});
+}
+
+std::expected<std::vector<GroupRoleAssignment>, std::string>
+ManagementGroupStore::get_group_roles_checked(const std::string& group_id) const {
+    if (!open_) {
+        static DegradeSampler sampler;
+        if (note_read_degrade(metrics_, kReasonStoreClosed, sampler))
+            spdlog::warn("ManagementGroupStore::get_group_roles_checked: store not open");
+        return std::unexpected("management group store not open");
+    }
     auto lease = pool_.try_acquire_for(kReadTimeout);
-    if (!lease)
-        return result;
+    if (!lease) {
+        static DegradeSampler sampler;
+        if (note_read_degrade(metrics_, kReasonPoolTimeout, sampler))
+            spdlog::warn("ManagementGroupStore::get_group_roles_checked: pool acquire timed out");
+        return std::unexpected("management group store: pool acquire timed out");
+    }
     pg::PgResult r = pg::exec_params(
         lease.get(),
         "SELECT group_id, principal_type, principal_id, role_name "
         "FROM management_group_store.management_group_roles WHERE group_id = $1 ORDER BY role_name",
         std::vector<std::string>{group_id});
-    if (r.status() != PGRES_TUPLES_OK)
-        return result;
+    if (r.status() != PGRES_TUPLES_OK) {
+        static DegradeSampler sampler;
+        if (note_read_degrade(metrics_, kReasonQueryError, sampler))
+            spdlog::warn("ManagementGroupStore::get_group_roles_checked: query failed: {}",
+                         PQerrorMessage(lease.get()));
+        return std::unexpected(std::string("query failed: ") + PQerrorMessage(lease.get()));
+    }
+    std::vector<GroupRoleAssignment> result;
     for (int i = 0; i < PQntuples(r.get()); ++i) {
         GroupRoleAssignment a;
         a.group_id = text_col(r.get(), i, 0);
@@ -1657,8 +1742,10 @@ ManagementGroupStore::get_assignments_for_principal(
         return std::unexpected("management group store: pool acquire timed out");
     }
 
-    // (principal_type='user' AND principal_id=$1) OR
-    // (principal_type='group' AND principal_id IN ($2,$3,...))
+    // ((principal_type='user' AND principal_id=$1) OR
+    //  (principal_type='group' AND principal_id IN ($2,$3,...)))
+    // Every row, a refused role's included (#7858): the caller needs its denies. Do NOT add the
+    // authority filter here; RbacStore::resolve_perm_groups decides what an allow counts.
     std::string sql = "SELECT group_id, principal_type, principal_id, role_name "
                       "FROM management_group_store.management_group_roles "
                       "WHERE (principal_type='user' AND principal_id=$1)";
@@ -1778,12 +1865,15 @@ ManagementGroupStore::get_visible_agents(const std::string& username) const {
             spdlog::warn("ManagementGroupStore::get_visible_agents: pool acquire timed out — DENY");
         return std::nullopt;
     }
-    pg::PgResult r = pg::exec_params(
-        lease.get(),
+    // A row of a refused role (#7858) grants no visibility: the filter drops it from the join. This
+    // read is allow-only, so there is no deny to keep.
+    const std::string sql =
         "SELECT DISTINCT m.agent_id FROM management_group_store.management_group_members m "
         "JOIN management_group_store.management_group_roles r ON m.group_id = r.group_id "
-        "WHERE r.principal_type = 'user' AND r.principal_id = $1",
-        std::vector<std::string>{username});
+        "WHERE r.principal_type = 'user' AND r.principal_id = $1" +
+        authority_role_filter_sql("r.role_name");
+    pg::PgResult r =
+        pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{username});
     if (r.status() != PGRES_TUPLES_OK) {
         static DegradeSampler sampler;
         if (note_read_degrade(metrics_, kReasonQueryError, sampler))
