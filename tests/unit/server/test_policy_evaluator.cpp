@@ -4233,8 +4233,9 @@ TEST_CASE("policy evaluator: certificates.discover gets a verdict and no sink ho
     AuditStore audit{pool};
     REQUIRE(audit.is_open());
     constexpr const char* kMarker = "marker-9402-discover-answer";
+    constexpr const char* kMarkerB = "marker-9402-discover-answer-b"; // the non_compliant answer's note
     h.canned["agentA|certificates"] = {1, out_json("hostname", kMarker)};
-    h.canned["agentB|certificates"] = {1, out_json("hostname", "")};
+    h.canned["agentB|certificates"] = {1, out_json2("hostname", "", "note", kMarkerB)};
     const auto check = define_real_pair(h, "certificates", "discover");
     const auto pid = author_real_pairs(h, check);
 
@@ -4253,25 +4254,28 @@ TEST_CASE("policy evaluator: certificates.discover gets a verdict and no sink ho
     CHECK(pair_was_dispatched(h, "certificates.discover"));
     CHECK(h.status_of(pid, "agentA") == "compliant");
     CHECK(h.status_of(pid, "agentB") == "non_compliant");
-    for (const char* agent : {"agentA", "agentB"}) {
-        auto st = h.ps.get_agent_status(pid, agent);
-        REQUIRE(st.has_value());
-        REQUIRE(st->has_value());
-        CHECK((*st)->check_result == kRestrictedCheckResult); // exactly the token
-        CHECK(policy_agent_status_json(**st).dump().find(kMarker) == std::string::npos);
-    }
-
+    // Neither answer's marker reaches the status JSON, an audit row, the log or the metrics text.
     AuditQuery q;
     q.limit = 100;
     auto rows = audit.query(q);
     REQUIRE(rows.has_value());
-    for (const auto& r : *rows) {
-        CHECK(r.detail.find(kMarker) == std::string::npos);
-        CHECK(r.target_id.find(kMarker) == std::string::npos);
-    }
-    CHECK(cap.text().find(kMarker) == std::string::npos);
     const auto exposition = metrics.serialize();
-    CHECK(exposition.find(kMarker) == std::string::npos);
+    for (const char* marker : {kMarker, kMarkerB}) {
+        INFO("marker " << marker);
+        for (const char* agent : {"agentA", "agentB"}) {
+            auto st = h.ps.get_agent_status(pid, agent);
+            REQUIRE(st.has_value());
+            REQUIRE(st->has_value());
+            CHECK((*st)->check_result == kRestrictedCheckResult); // exactly the token
+            CHECK(policy_agent_status_json(**st).dump().find(marker) == std::string::npos);
+        }
+        for (const auto& r : *rows) {
+            CHECK(r.detail.find(marker) == std::string::npos);
+            CHECK(r.target_id.find(marker) == std::string::npos);
+        }
+        CHECK(cap.text().find(marker) == std::string::npos);
+        CHECK(exposition.find(marker) == std::string::npos);
+    }
     CHECK(metrics.counter("yuzu_server_policy_verdicts_total", {{"status", "compliant"}}).value() == 1);
     CHECK(metrics.counter("yuzu_server_policy_verdicts_total", {{"status", "non_compliant"}}).value() == 1);
 }
