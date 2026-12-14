@@ -5,7 +5,7 @@ replica is NOT a supported deployment.** This advances #5649; it does not close 
 so that one question can be measured, and a result here is evidence for this rig only.
 
 Statements are tagged **[measured]** (read from the run data), **[code]** (read from `origin/dev`, not run)
-or **[inferred]** (reasoned from the two, not tested).
+or **[inferred]** (reasoned from the two, not tested). Untagged sentences are method or caveats.
 
 ## The question
 
@@ -39,25 +39,27 @@ streak was 4 [measured].**
 | 4 | pass | +80 | +0 | +0 |
 | 5 | pass | +79 | +0 | +0 |
 
-Run 1 was the first run after a fresh `up`. Whether that matters was not tested. In run 1, `unknown_session`
+Run 1 was the first run after a fresh `up` [measured]. Whether that matters was not tested. In run 1, `unknown_session`
 was +0 on both replicas, delivery probes were 40 of 40 through both replicas at the start, middle and end,
 and no accepted-no-result probe became terminal late [measured].
 
 ## What the failing run shows
 
-Only a failing run keeps the server logs, so the analysis below is of run 1 alone [measured].
+Only a failing run keeps the server and gateway logs (the last 3000 lines of each container,
+which here covered the whole run), so the analysis below is of run 1 alone [measured].
 
 - The window contained no `ProxyRegister` on either replica.
 - It contained 55 heartbeat verdicts that each named one session and queued one replay (gateway-3: 41,
   gateway-1: 9, gateway-2: 5). The same rate held in the ten minutes before the window, about 45 on
-  gateway-3, so the loop was not settling down. The 55 equals replica 1's `replay_noop` of +55.
+  gateway-3, so the rate did not fall. The 55 equals replica 1's `replay_noop` of +55.
 - The 55 came from 7 distinct agents, five of them 9 to 11 times each, about once a minute. The two agents
   whose own logs were read showed no reconnect in the window, so the agents were not flapping.
 
 **[inferred]** A few sessions are named by a heartbeat verdict about once a minute; the gateway replays each
 one; the replay lands on a replica that already holds a live session and is a no-op; nothing changes, and
 the next verdict names it again. That fits the §7g statement that, with round-robin over two endpoints, the
-reconcile converges only probabilistically. It was not shown which replica named which session, nor that
+reconcile converges only probabilistically, and the gateway does not send a replay to the endpoint that named
+the session [code]. It was not shown which replica named which session, nor that
 the loop ever ends. The `replay_noop` of +52 to +80 on replica 1 in the four passing runs (whose logs were
 not kept) is the same figure, so the loop probably ran in them too.
 
@@ -68,7 +70,7 @@ not kept) is the same figure, so the loop probably ran in them too.
   criterion.
 - It does not show the loop is harmful: every sampled agent stayed dispatchable through both replicas.
 - It does not decide whether the #5649 gate item is met; that is the project lead's call.
-- Tracked as #10361.
+- Follow-up: #10361.
 - Not measured: a fleet larger than 100, more than one host, the current server and agent build, the cause
   of run 1's +1, and a repeat pass.
 
