@@ -49,7 +49,7 @@
 /// STUCK MARK. A claim whose count reaches the cap is marked stuck; `persistently_behind()`
 /// counts the marks. A generation bump or a new session clears the count but not the mark. An
 /// agent whose count is cleared more often than it takes to reach the cap (about 7 minutes at a
-/// 30 s heartbeat) is never marked. The mark goes on the second converged report in a row, or
+/// 30 s heartbeat) is never marked. The mark is removed on the second converged report in a row, or
 /// with the claim (sweep).
 ///
 /// NO ADMISSION PRIORITY (#5612 asked for one, or a reason). The back-off already takes a stuck
@@ -71,8 +71,9 @@
 /// BOUNDED MEMORY. The map was never erased (unbounded over agent-id churn). It is now
 /// bounded two ways: `decide()` erases an expired claim when the agent reports a
 /// generation at or ahead of the server's (one map operation per converged heartbeat; this
-/// does the bulk), and `sweep()` erases entries older than twice `min_interval`, or twice
-/// `max_backoff` for a claim carrying a back-off count or stuck mark, called from
+/// does the bulk), and `sweep()` erases entries older than twice `min_interval`, or,
+/// for a claim carrying a back-off count or stuck mark, not seen behind for twice
+/// `max_backoff`; it is called from
 /// an existing maintenance tick; neither erases a claim whose push is in flight. The sweep is
 /// a backstop, not a fast path: one bounded call scans about 16384 units and a full cycle over
 /// ~500k claims therefore takes ~90 ticks (~20 minutes at a 15 s tick), so a stale claim can

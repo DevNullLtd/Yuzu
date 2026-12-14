@@ -2224,8 +2224,12 @@ TEST_CASE("GuardianReconcileFlow: the stuck-agent warning is logged at most once
     };
     ramp("agent-1", "agent-2");
     CHECK(warnings() == 1);
-    rig.shed_clock.advance(61s);  // the flow's log-throttle clock
+    rig.shed_clock.advance(59s);  // the flow's log-throttle clock
     ramp("agent-3", "agent-4");
     CHECK(rig.gate.persistently_behind() == 4);
+    CHECK(warnings() == 1);  // inside the minute
+    rig.shed_clock.advance(1s);
+    ramp("agent-5", "agent-6");
+    CHECK(rig.gate.persistently_behind() == 6);
     CHECK(warnings() == 2);
 }
