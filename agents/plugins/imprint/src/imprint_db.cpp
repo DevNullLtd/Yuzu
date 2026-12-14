@@ -261,6 +261,19 @@ constexpr const char* kCreateSchema = R"(
         recorded_at  INTEGER NOT NULL,
         UNIQUE (volume_id, scope_path, kind)
     );
+
+    -- Where one volume's baseline walk stands (ADR-3019 D8 item 5): a walk that stopped resumes
+    -- from `walk_cursor` under the same `policy` (the canonical excluded_dirs text it was planned
+    -- under) and `volume_identity` (the identity the volume had when the walk began).
+    CREATE TABLE IF NOT EXISTS baseline_progress (
+        volume_id       INTEGER PRIMARY KEY REFERENCES volumes ON DELETE CASCADE,
+        phase           TEXT NOT NULL CHECK (phase IN ('enumerating', 'enumerated')),
+        walk_cursor     TEXT NOT NULL,
+        policy          TEXT NOT NULL,
+        volume_identity TEXT NOT NULL DEFAULT '',
+        stalls          INTEGER NOT NULL DEFAULT 0,
+        updated_at      INTEGER NOT NULL
+    );
 )";
 
 // The settings' stored keys and their first values. The defaults are the constants Settings uses.
@@ -269,7 +282,9 @@ std::string insert_defaults_sql() {
     return std::format("INSERT OR IGNORE INTO config(key, value) VALUES "
                        "('schema_version', '{}'), ('enabled', '{}'), ('tags_enabled', '{}'), "
                        "('budget_bytes', '{}'), ('free_disk_floor_bytes', '{}'), "
-                       "('excluded_dirs', '{}')",
+                       "('excluded_dirs', '{}'), "
+                       "('digest_after_size', '0'), ('digest_after_row', '0'), "
+                       "('digest_pass_started_at', '0'), ('digest_pass_completed_at', '0')",
                        kSchemaVersion, defaults.enabled ? 1 : 0, defaults.tags_enabled ? 1 : 0,
                        defaults.budget_bytes, defaults.free_disk_floor_bytes,
                        canonical_text(defaults.excluded_dirs));
@@ -754,6 +769,53 @@ std::expected<VolumeRecord, std::string> ImprintDb::volume_locked(int64_t volume
     if (rc != SQLITE_ROW)
         return std::unexpected(std::format("volume: {}", sqlite3_errmsg(db_.get())));
     return volume_from_row(stmt->get());
+}
+
+std::expected<std::optional<BaselineProgress>, std::string> ImprintDb::progress(int64_t volume_id) {
+    std::lock_guard lock(mu_);
+    auto stmt = prepare(db_.get(), "SELECT phase, walk_cursor, policy, volume_identity, stalls, "
+                                   "updated_at FROM baseline_progress WHERE volume_id = ?1");
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    if (!bind_all(stmt->get(), volume_id))
+        return std::unexpected(std::format("progress: bind: {}", sqlite3_errmsg(db_.get())));
+    const int rc = sqlite3_step(stmt->get());
+    if (rc == SQLITE_DONE)
+        return std::optional<BaselineProgress>{};
+    if (rc != SQLITE_ROW)
+        return std::unexpected(std::format("progress: {}", sqlite3_errmsg(db_.get())));
+    BaselineProgress out;
+    const auto phase = column_text(stmt->get(), 0).value_or("");
+    if (phase == "enumerating")
+        out.phase = BaselinePhase::enumerating;
+    else if (phase == "enumerated")
+        out.phase = BaselinePhase::enumerated;
+    else
+        return std::unexpected(std::format("volume {} holds an unknown baseline phase", volume_id));
+    out.walk_cursor = column_text(stmt->get(), 1).value_or("");
+    out.policy = column_text(stmt->get(), 2).value_or("");
+    out.volume_identity = column_text(stmt->get(), 3).value_or("");
+    out.stalls = sqlite3_column_int64(stmt->get(), 4);
+    out.updated_at = sqlite3_column_int64(stmt->get(), 5);
+    return std::optional<BaselineProgress>{std::move(out)};
+}
+
+std::expected<DigestCursor, std::string> ImprintDb::digest_cursor() {
+    std::lock_guard lock(mu_);
+    DigestCursor out;
+    using Key = std::pair<const char*, int64_t*>;
+    for (const auto& [key, slot] : {Key{"digest_after_size", &out.after_size},
+                                    Key{"digest_after_row", &out.after_row},
+                                    Key{"digest_pass_started_at", &out.pass_started_at},
+                                    Key{"digest_pass_completed_at", &out.pass_completed_at}}) {
+        auto v = read_int(db_.get(), key);
+        if (!v)
+            return std::unexpected(std::move(v.error()));
+        if (*v < 0)
+            return std::unexpected(std::format("config {} is negative: {}", key, *v));
+        *slot = *v;
+    }
+    return out;
 }
 
 std::expected<void, std::string> ImprintDb::record_coverage(int64_t volume_id,

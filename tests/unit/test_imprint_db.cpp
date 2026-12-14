@@ -599,6 +599,77 @@ TEST_CASE("imprint db: a new volume reads unset until the plugin sets a flag", "
     CHECK_FALSE((*db)->set_volume_state(999, VolumeState::current, 1).has_value());
 }
 
+TEST_CASE("imprint db: a volume with no walk reads no progress, and the digest position starts at zero",
+          "[imprint][db][schema]") {
+    ScratchDir dir{"yuzu_test_imprint_progress_"};
+    const auto path = dir.path / "imprint.db";
+    auto db = ImprintDb::open(path);
+    REQUIRE(db.has_value());
+    const auto id = *(*db)->upsert_volume("vol-a", "/vol/a", "ext4", false, 1);
+    const auto none = (*db)->progress(id);
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->has_value());
+    CHECK_FALSE((*(*db)->progress(999)).has_value()); // a volume that does not exist has none either
+    CHECK(*(*db)->digest_cursor() == DigestCursor{});
+
+    // A stored row reads back whole, and the table refuses a phase that is not one of the two.
+    auto raw = raw_open(path);
+    raw_exec(raw.get(), "PRAGMA foreign_keys=ON");
+    raw_exec(raw.get(), ("INSERT INTO baseline_progress(volume_id, phase, walk_cursor, policy, "
+                         "volume_identity, stalls, updated_at) VALUES (" + std::to_string(id) +
+                         ", 'enumerating', 'cur', '[]', 'ident', 2, 77)").c_str());
+    const auto got = *(*db)->progress(id);
+    REQUIRE(got.has_value());
+    CHECK(*got == BaselineProgress{BaselinePhase::enumerating, "cur", "[]", "ident", 2, 77});
+    CHECK(sqlite3_exec(raw.get(), ("UPDATE baseline_progress SET phase = 'done' WHERE volume_id = " +
+                                   std::to_string(id)).c_str(), nullptr, nullptr, nullptr) ==
+          SQLITE_CONSTRAINT);
+
+    // The row goes with its volume.
+    raw_exec(raw.get(), "DELETE FROM volumes");
+    CHECK_FALSE((*(*db)->progress(id)).has_value());
+
+    // A digest key that is missing or negative is an error, never a default.
+    raw_exec(raw.get(), "UPDATE config SET value = '-1' WHERE key = 'digest_after_row'");
+    CHECK_FALSE((*db)->digest_cursor().has_value());
+    raw_exec(raw.get(), "DELETE FROM config WHERE key = 'digest_after_row'");
+    CHECK_FALSE((*db)->digest_cursor().has_value());
+}
+
+TEST_CASE("imprint db: a store without the progress table gains it on open and keeps its rows",
+          "[imprint][db][schema]") {
+    ScratchDir dir{"yuzu_test_imprint_progress_open_"};
+    const auto path = dir.path / "imprint.db";
+    int64_t id = 0;
+    {
+        auto db = ImprintDb::open(path);
+        REQUIRE(db.has_value());
+        id = *(*db)->upsert_volume("vol-a", "/vol/a", "ext4", false, 1);
+        const auto dir_row = *(*db)->ensure_dir(id, std::nullopt, "", 0, 0);
+        FileInfo f;
+        f.volume_id = id;
+        f.incarnation_known = true;
+        REQUIRE((*db)->add_path(*(*db)->put_file(f), dir_row, "kept").has_value());
+        REQUIRE((*db)->update_settings(change_to(Settings{false, true, 321 * kMiB, 9})).has_value());
+    }
+    {
+        auto raw = raw_open(path);
+        raw_exec(raw.get(), "DROP TABLE baseline_progress");
+        raw_exec(raw.get(), "DELETE FROM config WHERE key LIKE 'digest_%'");
+    }
+    auto db = ImprintDb::open(path);
+    REQUIRE(db.has_value());
+    CHECK(*(*db)->digest_cursor() == DigestCursor{});
+    CHECK_FALSE((*(*db)->progress(id)).has_value());
+    CHECK(*(*db)->entry_count() == 1);
+    CHECK((*db)->volume(id)->volume_key == "vol-a");
+    const auto kept = *(*db)->settings();
+    CHECK(kept.budget_bytes == 321 * kMiB); // a stored setting is not put back to its default
+    CHECK_FALSE(kept.enabled);
+    auto raw = raw_open(path);
+    CHECK(raw_text(raw.get(), "SELECT value FROM config WHERE key='schema_version'") == "1");
+}
+
 TEST_CASE("imprint db: coverage rows are one per volume, scope and kind", "[imprint][db][schema]") {
     ScratchDir dir{"yuzu_test_imprint_coverage_"};
     auto db = ImprintDb::open(dir.path / "imprint.db");

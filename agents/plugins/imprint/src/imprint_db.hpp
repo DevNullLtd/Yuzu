@@ -168,6 +168,33 @@ struct CoverageRow {
     int64_t recorded_at{0};
 };
 
+/// How far one volume's baseline walk has got: walking, or walked to the end.
+enum class BaselinePhase { enumerating, enumerated };
+
+/// One volume's stored walk position. `walk_cursor` is the walker's own resume token (empty before
+/// the first slice), `policy` the canonical excluded_dirs text the walk was planned under and
+/// `volume_identity` the identity the volume had when it began. `stalls` counts slices that moved
+/// nothing, `updated_at` is the store's own stamp: a value passed in is ignored.
+struct BaselineProgress {
+    BaselinePhase phase{BaselinePhase::enumerating};
+    std::string walk_cursor;
+    std::string policy;
+    std::string volume_identity;
+    int64_t stalls{0};
+    int64_t updated_at{0};
+    bool operator==(const BaselineProgress&) const = default;
+};
+
+/// The store-wide digest position: the next pending file is the first one after (after_size,
+/// after_row) in size then row order. The pass stamps are epoch seconds, 0 meaning never.
+struct DigestCursor {
+    int64_t after_size{0};
+    int64_t after_row{0};
+    int64_t pass_started_at{0};
+    int64_t pass_completed_at{0};
+    bool operator==(const DigestCursor&) const = default;
+};
+
 /// A file's 16-byte identity on its volume. Sixteen zero bytes is a valid identity.
 using FileId = std::array<std::uint8_t, 16>;
 
@@ -297,6 +324,12 @@ public:
     [[nodiscard]] std::expected<void, std::string>
     set_volume_state(int64_t volume_id, VolumeState state, int64_t now);
     [[nodiscard]] std::expected<VolumeRecord, std::string> volume(int64_t volume_id);
+
+    /// The volume's stored walk position, or none when no walk has begun.
+    [[nodiscard]] std::expected<std::optional<BaselineProgress>, std::string>
+    progress(int64_t volume_id);
+    /// The store-wide digest position. A missing or negative key is an error, never a default.
+    [[nodiscard]] std::expected<DigestCursor, std::string> digest_cursor();
 
     /// Records (or refreshes) one uncovered scope. One row per volume, scope and kind.
     [[nodiscard]] std::expected<void, std::string>
