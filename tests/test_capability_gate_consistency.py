@@ -146,6 +146,7 @@ FRAGMENT_FILES = [
     "server/core/src/capability_decls/plugin_action_catalogue_windows_optional_features.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_peripherals.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_san_inventory.hpp",
+    "server/core/src/capability_decls/plugin_action_catalogue_imprint.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_printing.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_browser_policy.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_update_source_trust.hpp",
@@ -277,7 +278,9 @@ FRAGMENT_FILES = [
 # san_inventory fc_hba and iscsi (ReadOnly/None, Inventory:Read, Low, gate None): the total is 270,
 # re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
 # UCB-6 printing.printer_connections and network_config.mapped_drives: +2 (ReadOnly/None, Windows session actions, gate None, no stored-row tier) on top of 270 = 272, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
-EXPECTED_TOTAL_ROWS = 272
+# imprint.configure (Mutating/Reversible, Infrastructure:Write, Medium, gate AdminOrApproval): +1 on top of 272 = 273,
+# re-derived by running this test. Ships enabled: no kill-switch seed.
+EXPECTED_TOTAL_ROWS = 273
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no

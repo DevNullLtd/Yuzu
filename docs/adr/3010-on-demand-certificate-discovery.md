@@ -30,6 +30,8 @@ drops most of a certificate; the daily-sync inventory of ADR-0070 (#9309) stores
 a schedule. An operator who asks "which devices hold a certificate signed with SHA-1, or issued by
 this CA, or expiring in 30 days" has no answer that does not wait for a sync.
 
+Every statement in this ADR that a directory, a file or a file's content is not read is about the `certificates` plugin. The Imprint plugin (ADR-3019) is a separate decision: it reads and hashes files in user-profile directories as the service account, as the ADR-3003 Update of 2026-12-13 records.
+
 ## Decision
 
 ### D1. `discover` is an on-demand action beside the ADR-0070 daily sync
@@ -502,7 +504,7 @@ by every other root, on a component boundary and in both nestings (a key directo
 below a key directory), so each file is read by one source. macOS: `/private/etc` 4, `/opt` 4, `/usr/local/etc` 3, the Java virtual machines 6, `/Library/Application
 Support` 3. Windows, from the known-folder API: `ProgramData` 4, the Java vendors, Apache, OpenVPN and PostgreSQL
 directories under both Program Files folders, and the nginx, Apache and XAMPP configuration directories of the
-system drive. **The per-user profile directories of Windows and macOS are not read.** Nothing
+system drive. **The per-user profile directories of Windows and macOS are not read by the `certificates` plugin.** Nothing
 measured them under antivirus, cloud placeholders or consent prompts, so each is one coverage row,
 `not_attempted` with `user_dir_unmeasured`; Linux local-user NSS profiles are read (no placeholder or prompt
 exists there, and a network or autofs home is refused by the mount check). The tables are a starting point: the
@@ -891,7 +893,7 @@ unit that holds a store and can read it reaches them again as it reaches any fil
 reported by each);
 only the store source's rows carry the `image.*` properties and only its read reports a link in a layer.
 
-**D10a holds for the walk, with one Windows exception: a profile on a volume that has two drive letters is read under the letter its path does not name (Residuals, #9681).** Windows and macOS user profile directories are not read and are named in one note, `not_attempted` with
+**D10a holds for the walk, with one Windows exception: a profile on a volume that has two drive letters is read under the letter its path does not name (Residuals, #9681).** Windows and macOS user profile directories are not read by `certificates` and are named in one note, `not_attempted` with
 `user_dir_unmeasured` (#9317, #9311); Linux homes are read. On macOS the rule is a path rule: `/Users/<name>` (not
 `/Users/Shared`), `/private/var/root`, and the same paths below a volume mounted at `/Volumes/<name>`; a macOS home kept anywhere
 else is read. The rule is applied to every entry of a
