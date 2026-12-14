@@ -491,6 +491,12 @@ jobs:
       - name: Forensics tier wiring gate self-test (#4990)
         run: python3 -I tests/test_forensics_tier_wiring_lexical_selftest.py
 
+      # #2146: server.cpp's wiring of the device action list (REST, MCP and the Actions tab), and
+      # the InstructionDefinition:Read rule over its definition-derived parameters. No unit test
+      # exercises that wiring; the gate deletes each pinned statement in memory to prove itself.
+      - name: Device action list wiring gate (#2146)
+        run: python3 -I tests/test_device_actions_wiring_lexical.py
+
       # #9163: DispatchCaller::record_owner is stamped in derive_dispatch_caller and read only at
       # the dispatch-record call in build_classified_command; the gate runs its own self-test.
       - name: Record owner read-site gate (#9163)

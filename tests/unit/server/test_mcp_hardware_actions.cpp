@@ -13,6 +13,7 @@
 #include "api_token_store.hpp"
 #include "audit_store.hpp"
 #include "auth_routes.hpp"
+#include "engine_principal_store.hpp"
 #include "hardware_routes.hpp"
 #include "management_group_store.hpp"
 #include "mcp_jsonrpc.hpp"
@@ -56,8 +57,11 @@ namespace {
 /// whose captured example differs by OS.
 struct Catalog {
     bool online = true;
-    bool audit_ok = true;
+    std::string failing_verb; // the audit action whose write fails; "" = none
     bool definition_read = true;
+    std::string demo_version = "1";
+    bool extra_plugins = false;  // two more plugins, so a third and a fourth definition read
+    int failing_schema_call = 0; // 1-based definition read that fails; 0 = none
     int actions_calls = 0;
     int schema_calls = 0;
     std::vector<std::string> audits; // "action|result|type|id|detail"
@@ -68,9 +72,14 @@ struct Catalog {
             ++actions_calls;
             if (!online)
                 return std::nullopt;
-            return std::vector<HwPluginActions>{
-                {.name = "demo", .version = "1", .actions = {"typed", "hinted"}},
+            std::vector<HwPluginActions> out{
+                {.name = "demo", .version = demo_version, .actions = {"typed", "hinted"}},
                 {.name = "firewall", .version = "1", .actions = {"quarantine"}}};
+            if (extra_plugins) {
+                out.push_back({.name = "extra", .version = "1", .actions = {"x"}});
+                out.push_back({.name = "last", .version = "1", .actions = {"x"}});
+            }
+            return out;
         };
     }
     static HwClassifyFn classify_fn() {
@@ -87,8 +96,10 @@ struct Catalog {
         };
     }
     HwSchemaFn schema_fn() {
-        return [this](const std::string& plugin) {
-            ++schema_calls;
+        return [this](const std::string& plugin)
+                   -> std::optional<std::unordered_map<std::string, std::string>> {
+            if (++schema_calls == failing_schema_call)
+                return std::nullopt;
             std::unordered_map<std::string, std::string> out;
             if (plugin == "demo")
                 out["typed"] = R"({"type":"object","properties":{"mode":{"type":"string"}}})";
@@ -120,7 +131,7 @@ struct Catalog {
         return [this](const httplib::Request&, const std::string& a, const std::string& r,
                       const std::string& tt, const std::string& tid, const std::string& detail) {
             audits.push_back(a + "|" + r + "|" + tt + "|" + tid + "|" + detail);
-            return audit_ok;
+            return a != failing_verb;
         };
     }
 
@@ -523,13 +534,51 @@ TEST_CASE("MCP list_device_actions: --mcp-read-only still serves this read",
     CHECK(structured(rig.t.mcp_call(kAgent1)).at("actions").size() == 3);
 }
 
-TEST_CASE("MCP list_device_actions: a failed audit write serves the list and says so",
+TEST_CASE("MCP list_device_actions: a failed write of either audit row serves the list and says so",
           "[mcp][hardware][actions]") {
+    // One case per term: the verb's own row, and the per-call mcp row.
+    const std::string failing = GENERATE("hardware.actions.view", "mcp.list_device_actions");
     FakeGateTwin rig;
-    rig.t.cat.audit_ok = false;
+    rig.t.cat.failing_verb = failing;
     const auto data = structured(rig.t.mcp_call(kAgent1));
+    INFO("failing verb: " << failing);
     CHECK(data.at("audit_persisted") == false);
     CHECK(data.at("actions").size() == 3);
+}
+
+TEST_CASE("MCP list_device_actions: a failed third definition read drops them all on both twins",
+          "[mcp][hardware][actions]") {
+    FakeGateTwin rig;
+    rig.t.cat.extra_plugins = true;
+    rig.t.cat.failing_schema_call = 3;
+
+    const auto data = structured(rig.t.mcp_call(kAgent1));
+    CHECK(rig.t.cat.schema_calls == 3); // the fourth plugin is never asked
+    CHECK(data.at("state") == "ready");
+    CHECK(data.at("definition_parameters_included") == false);
+    CHECK(data.at("actions").size() == 5);
+    CHECK(param_names(data, "demo", "typed").empty());
+    CHECK(param_names(data, "demo", "hinted") == std::vector<std::string>{"path"});
+
+    rig.t.cat.schema_calls = 0;
+    auto rest = rig.t.rest("/api/v1/hardware/agent-1/actions");
+    REQUIRE(rest);
+    REQUIRE(rest->status == 200);
+    CHECK(rig.t.cat.schema_calls == 3);
+    CHECK(json::parse(rest->body).at("data") == data);
+}
+
+TEST_CASE(
+    "MCP list_device_actions: a plugin version that is not valid UTF-8 is served on both twins",
+    "[mcp][hardware][actions]") {
+    FakeGateTwin rig;
+    rig.t.cat.demo_version = "1\xff";
+    const auto data = structured(rig.t.mcp_call(kAgent1));
+    CHECK(data.at("actions")[0].at("plugin_version") == "1\xEF\xBF\xBD");
+    auto rest = rig.t.rest("/api/v1/hardware/agent-1/actions");
+    REQUIRE(rest);
+    REQUIRE(rest->status == 200);
+    CHECK(json::parse(rest->body).at("data") == data);
 }
 
 TEST_CASE("MCP list_device_actions: strict arguments are refused before any gate",
@@ -583,7 +632,9 @@ TEST_CASE("MCP list_device_actions real gate: a management-group grant reaches i
           "[pg][mcp][hardware][actions]") {
     YUZU_REQUIRE_PG_DB_TPL(db, hw_actions_mcp_rbac_tpl);
     RealGateTwin rig(db.dsn());
-    rig.role("GroupActions", kBothGrants);
+    auto group_grants = kBothGrants;
+    group_grants.emplace_back("InstructionDefinition", "Read");
+    rig.role("GroupActions", group_grants);
     ManagementGroup g;
     g.name = "HwActions";
     g.membership_type = "static";
@@ -595,7 +646,7 @@ TEST_CASE("MCP list_device_actions real gate: a management-group grant reaches i
 
     const auto in = structured(rig.t.mcp_call({{"agent_id", "agent-in"}}, token));
     CHECK(in.at("state") == "ready");
-    // No global InstructionDefinition:Read for a group-only caller.
+    // The group role's InstructionDefinition:Read is not a global grant.
     CHECK(in.at("definition_parameters_included") == false);
     const auto out = rig.t.mcp_call({{"agent_id", "agent-out"}}, token);
     CHECK(out->status == 403);
@@ -652,4 +703,66 @@ TEST_CASE("MCP list_device_actions real gate: a service token reaches its servic
     const auto out = rig.t.mcp_call({{"agent_id", "agent-hr"}}, token);
     CHECK(out->status == 403);
     CHECK(rig.t.cat.actions_calls == 3);
+}
+
+// An engine credential's tier is always `readonly`. The route's scoped gate decides it by RBAC
+// grants before any tier check; the MCP handler's tier check refuses it.
+TEST_CASE("MCP list_device_actions real gate: an engine credential is served on REST by its "
+          "grants and refused on MCP",
+          "[pg][mcp][hardware][actions]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, hw_actions_mcp_rbac_tpl);
+    const bool granted = GENERATE(true, false);
+    RealGateTwin rig(db.dsn());
+    EnginePrincipalStore engines{rig.pool};
+    REQUIRE(engines.is_open());
+    REQUIRE(engines.create("Actions reader", "minter", "test", "internal", "admin", "engine:hw")
+                .has_value());
+    rig.api_tokens->set_engine_referent_check(
+        [&](const std::string& id) { return engines.get_for_auth(id).status; });
+    rig.ar->set_engine_principal_store(&engines);
+    rig.role("EngineActions", kBothGrants);
+    if (granted)
+        REQUIRE(rig.rbac.assign_role({"engine", "engine:hw", "EngineActions"}).has_value());
+    const auto token = rig.api_tokens->create_token("hw-engine", "engine:hw", now_epoch() + 3600,
+                                                    "", "readonly", "engine");
+    REQUIRE(token.has_value());
+
+    auto rest = rig.t.rest("/api/v1/hardware/agent-1/actions", *token);
+    REQUIRE(rest);
+    INFO("granted=" << granted << " " << rest->body);
+    CHECK(rest->status == (granted ? 200 : 403));
+    if (granted)
+        CHECK(json::parse(rest->body).at("data").at("actions").size() == 3);
+    CHECK(rig.t.cat.actions_calls == (granted ? 1 : 0));
+
+    CHECK(error_code(rig.t.mcp_call(kAgent1, *token)) == mcp::kTierDenied);
+    CHECK(rig.t.cat.actions_calls == (granted ? 1 : 0));
+}
+
+TEST_CASE("MCP list_device_actions real gate: with RBAC off an administrator is served, without "
+          "definition parameters, on both transports",
+          "[pg][mcp][hardware][actions]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, hw_actions_mcp_rbac_tpl);
+    RealGateTwin rig(db.dsn());
+    rig.rbac.set_rbac_enabled(false);
+
+    // No role row, so the definition rule (a global RBAC grant) answers no.
+    const auto admin = rig.token();
+    const auto data = structured(rig.t.mcp_call(kAgent1, admin));
+    CHECK(data.at("state") == "ready");
+    CHECK(data.at("definition_parameters_included") == false);
+    CHECK(param_names(data, "demo", "typed").empty());
+    auto rest = rig.t.rest("/api/v1/hardware/agent-1/actions", admin);
+    REQUIRE(rest);
+    REQUIRE(rest->status == 200);
+    CHECK(json::parse(rest->body).at("data") == data);
+
+    // Legacy Execution:Execute is admin only.
+    REQUIRE(rig.auth_mgr.upsert_user("plain", "correct-horse-battery-staple", auth::Role::user));
+    const auto user =
+        rig.api_tokens->create_token("hw-plain", "plain", now_epoch() + 3600, "", "operator");
+    REQUIRE(user.has_value());
+    CHECK(rig.t.mcp_call(kAgent1, *user)->status == 403);
+    CHECK(rig.t.rest("/api/v1/hardware/agent-1/actions", *user)->status == 403);
+    CHECK(rig.t.cat.actions_calls == 2);
 }

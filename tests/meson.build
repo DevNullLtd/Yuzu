@@ -6704,6 +6704,14 @@ test('forensics tier wiring lexical',
   suite: 'docs',
   timeout: 30,
 )
+# #2146: server.cpp's wiring of the device action list and its definition-parameter rule. Self-checks
+# by deleting each pinned statement in memory; also runs in .github/workflows/docs-lint.yml.
+test('device actions wiring lexical',
+  _python3_test,
+  args: [files('test_device_actions_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
 # WP01: the agent re-registration proof gate must stay wired into BOTH ingest paths, server.cpp
 # must wire/clear the hooks, and the test seam must not leak into production. Unit tests use fake
 # hooks, so only this lexical gate (plus its mutation selftest) guards the production wiring.
