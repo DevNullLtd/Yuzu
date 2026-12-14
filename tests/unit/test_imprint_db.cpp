@@ -938,6 +938,197 @@ TEST_CASE("imprint db: a row skipped as a placeholder is re-armed by a local sig
     CHECK(count_of(s, "SELECT hash_state || '/' || '[' || hash_reason || ']'" + where) == "pending/[]");
 }
 
+namespace {
+
+EnumeratedFile enumerated(std::string dir, std::string name, uint8_t id, int64_t size,
+                          int64_t changed_at = 10) {
+    EnumeratedFile e;
+    e.dir = std::move(dir);
+    e.name = std::move(name);
+    e.file.file_id[0] = id;
+    e.file.incarnation_known = true;
+    e.file.incarnation = 1;
+    e.file.size = size;
+    e.file.mtime_ns = size * 1000;
+    e.file.changed_at = changed_at;
+    return e;
+}
+
+BaselineProgress position(const WriteFence& fence, std::string cursor, int64_t stalls = 0) {
+    return BaselineProgress{BaselinePhase::enumerating, std::move(cursor), fence.policy, "ident", stalls, 0};
+}
+
+} // namespace
+
+TEST_CASE("imprint db: one slice stores its entries, directories, coverage and position together",
+          "[imprint][db][enumeration]") {
+    Store s{"yuzu_test_imprint_enum_"};
+    const auto fence = fence_now(*s.db);
+    // Two names of one file (a hard link) in different directories, and a deeper directory whose
+    // parent holds no entry of its own.
+    auto linked_a = enumerated("docs", "a.txt", 1, 10, 50);
+    auto linked_b = enumerated("docs/sub/deep", "b.txt", 1, 10, 60);
+    auto other = enumerated("", "top", 2, 7, 5);
+    const std::vector<EnumeratedFile> entries{linked_a, linked_b, other};
+    const std::vector<CoverageNote> notes{{"/vol/a/secret", CoverageKind::failed, "entry_unreadable", 2}};
+    const auto r = s.db->apply_enumeration(fence, s.volume, entries, notes, position(fence, "cursor-1"), 100);
+    REQUIRE(r.has_value());
+    CHECK(*r == EnumerationStore::stored);
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "2");
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == "3");
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE file_row = (SELECT file_row FROM files "
+                      "WHERE file_id = x'01000000000000000000000000000000')") == "2");
+    // The chain: root, docs, docs/sub, docs/sub/deep, each below the last, newest where entries sit.
+    CHECK(count_of(s, "SELECT group_concat(d.name || ':' || d.depth || ':' || d.newest_change_at, ',') "
+                      "FROM (SELECT * FROM dirs ORDER BY depth) d") == ":0:5,docs:1:50,sub:2:0,deep:3:60");
+    CHECK(count_of(s, "SELECT kind || '/' || reason || '/' || entries FROM coverage") ==
+          "failed/entry_unreadable/2");
+    CHECK(**s.db->progress(s.volume) == BaselineProgress{BaselinePhase::enumerating, "cursor-1", fence.policy,
+                                                         "ident", 0, 100});
+
+    // The same slice again changes no row: names, files and directories are keyed.
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, entries, notes, position(fence, "cursor-1"), 200) ==
+            EnumerationStore::stored);
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "2");
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == "3");
+    CHECK(count_of(s, "SELECT count(*) FROM dirs") == "4");
+    CHECK(count_of(s, "SELECT count(*) FROM coverage") == "1");
+}
+
+TEST_CASE("imprint db: a slice that fails part way keeps nothing and leaves the earlier position",
+          "[imprint][db][enumeration]") {
+    Store s{"yuzu_test_imprint_enum_fail_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated("kept", "k", 1, 1)}, {},
+                                     position(fence, "before"), 10) == EnumerationStore::stored);
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "CREATE TRIGGER boom BEFORE INSERT ON paths WHEN new.name = 'boom' "
+                            "BEGIN SELECT RAISE(ABORT, 'boom'); END");
+    }
+    const std::vector<EnumeratedFile> batch{enumerated("new", "n1", 2, 2), enumerated("new", "boom", 3, 3),
+                                            enumerated("new", "n2", 4, 4)};
+    const auto r = s.db->apply_enumeration(fence, s.volume, batch,
+                                           std::vector<CoverageNote>{{"/vol/a/x", CoverageKind::gap, "g", 0}},
+                                           position(fence, "after"), 20);
+    CHECK_FALSE(r.has_value());
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == "1");
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "1");
+    CHECK(count_of(s, "SELECT count(*) FROM dirs WHERE name = 'new'") == "0");
+    CHECK(count_of(s, "SELECT count(*) FROM coverage") == "0");
+    CHECK((*s.db->progress(s.volume))->walk_cursor == "before");
+}
+
+TEST_CASE("imprint db: a slice planned under settings that are gone stores nothing",
+          "[imprint][db][enumeration]") {
+    Store s{"yuzu_test_imprint_enum_stale_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated("d", "a", 1, 1)}, {},
+                                     position(fence, "p1"), 10) == EnumerationStore::stored);
+    const std::vector<EnumeratedFile> next{enumerated("d", "b", 2, 2)};
+
+    SECTION("the list changed") {
+        SettingsChange list;
+        list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+        REQUIRE(s.db->update_settings(list).has_value());
+    }
+    SECTION("the switch is off") {
+        SettingsChange off;
+        off.enabled = false;
+        REQUIRE(s.db->update_settings(off).has_value());
+    }
+    CHECK(*s.db->apply_enumeration(fence, s.volume, next, {}, position(fence, "p2"), 20) ==
+          EnumerationStore::stale);
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == "1");
+    CHECK((*s.db->progress(s.volume))->walk_cursor == "p1");
+    // A position planned under another policy than the fence is a caller's defect, not a stale slice.
+    CHECK_FALSE(s.db->apply_enumeration(fence, s.volume, next, {},
+                                        BaselineProgress{BaselinePhase::enumerating, "p3", "other", "", 0, 0}, 30)
+                    .has_value());
+}
+
+TEST_CASE("imprint db: a placeholder entry is stored skipped and never costs a digest",
+          "[imprint][db][enumeration]") {
+    Store s{"yuzu_test_imprint_enum_placeholder_"};
+    const auto fence = fence_now(*s.db);
+    auto placeholder = enumerated("cloud", "p.docx", 1, 0, 0);
+    placeholder.file.incarnation_known = false;
+    placeholder.skipped_reason = "placeholder";
+    const auto store = [&](const EnumeratedFile& e, int64_t now) {
+        REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{e}, {}, position(fence, "c"), now) ==
+                EnumerationStore::stored);
+    };
+    const std::string row = "SELECT hash_state || '/' || hash_reason || '/' || (sha256 IS NOT NULL) || '/' || size "
+                            "FROM files";
+    store(placeholder, 1);
+    CHECK(count_of(s, row) == "skipped/placeholder/0/0");
+
+    // A pending row met as a placeholder reads skipped, with its size and time left alone.
+    auto local = enumerated("cloud", "p.docx", 1, 40);
+    local.file.incarnation_known = false;
+    store(local, 2);
+    CHECK(count_of(s, row) == "pending//0/40");
+    store(placeholder, 3);
+    CHECK(count_of(s, row) == "skipped/placeholder/0/40");
+
+    // The next local sighting re-arms it, even though it reads the same size and time as the row.
+    store(local, 4);
+    CHECK(count_of(s, row) == "pending//0/40");
+
+    // A row that already holds a digest keeps it: nothing about the file was read.
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "UPDATE files SET hash_state = 'hashed', sha256 = zeroblob(32), hashed_at = 9");
+    }
+    store(placeholder, 5);
+    CHECK(count_of(s, row) == "hashed//1/40");
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "1");
+}
+
+TEST_CASE("imprint db: a slice into a full store answers no_space and keeps nothing",
+          "[imprint][db][enumeration]") {
+    Store s{"yuzu_test_imprint_enum_full_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated("d", "a", 1, 1)}, {},
+                                     position(fence, "p1"), 10) == EnumerationStore::stored);
+    // The page ceiling at the file's own size: the next page the slice needs is refused.
+    REQUIRE(s.db->apply_budget(kMiB).has_value());
+    std::vector<EnumeratedFile> many;
+    for (int i = 0; i < 400; ++i)
+        many.push_back(enumerated("big/" + std::string(200, 'x') + std::to_string(i), std::string(240, 'n'),
+                                  static_cast<uint8_t>(i % 200 + 10), i + 1));
+    const auto r = s.db->apply_enumeration(fence, s.volume, many, {}, position(fence, "p2"), 20);
+    REQUIRE(r.has_value());
+    CHECK(*r == EnumerationStore::no_space);
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == "1");
+    CHECK((*s.db->progress(s.volume))->walk_cursor == "p1");
+    // The store still answers after the refusal.
+    CHECK(s.db->entry_count().has_value());
+}
+
+TEST_CASE("imprint db: a slice never takes a volume past the coverage ceiling",
+          "[imprint][db][enumeration]") {
+    OpenSeams seams;
+    seams.max_coverage_rows = 3;
+    Store s{"yuzu_test_imprint_enum_cov_", seams};
+    const auto fence = fence_now(*s.db);
+    std::vector<CoverageNote> notes;
+    for (int i = 0; i < 6; ++i)
+        notes.push_back({"/vol/a/d" + std::to_string(i), CoverageKind::failed, "entry_unreadable", i});
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, {}, notes, position(fence, "c"), 1) ==
+            EnumerationStore::stored);
+    // Three scopes kept, the rest said once on the mount.
+    CHECK(count_of(s, "SELECT count(*) FROM coverage") == "4");
+    CHECK(count_of(s, "SELECT kind || '/' || reason FROM coverage WHERE scope_path = '/vol/a'") ==
+          "gap/coverage_full");
+    // A scope the table already holds is refreshed in place, ceiling or not.
+    notes.assign(1, CoverageNote{"/vol/a/d1", CoverageKind::failed, "entry_unreadable", 99});
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, {}, notes, position(fence, "c"), 2) ==
+            EnumerationStore::stored);
+    CHECK(count_of(s, "SELECT count(*) FROM coverage") == "4");
+    CHECK(count_of(s, "SELECT entries FROM coverage WHERE scope_path = '/vol/a/d1'") == "99");
+}
+
 TEST_CASE("imprint db: a known incarnation replaces an unknown one, and an unknown sighting never "
           "alters a known row",
           "[imprint][db][files]") {

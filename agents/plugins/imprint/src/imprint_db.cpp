@@ -17,10 +17,12 @@
 #include <algorithm>
 #include <charconv>
 #include <format>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 
 #ifdef _WIN32
@@ -1113,6 +1115,23 @@ std::expected<bool, std::string> ImprintDb::fence_holds_locked(const WriteFence&
     return stored->enabled && canonical_text(stored->excluded_dirs) == fence.policy;
 }
 
+std::expected<void, std::string> ImprintDb::write_progress_locked(int64_t volume_id,
+                                                                 const BaselineProgress& progress,
+                                                                 int64_t now) {
+    return run_write(db_.get(),
+                     "INSERT INTO baseline_progress(volume_id, phase, walk_cursor, policy, "
+                     "volume_identity, stalls, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) "
+                     "ON CONFLICT(volume_id) DO UPDATE SET phase = excluded.phase, "
+                     "walk_cursor = excluded.walk_cursor, policy = excluded.policy, "
+                     "volume_identity = excluded.volume_identity, stalls = excluded.stalls, "
+                     "updated_at = excluded.updated_at",
+                     volume_id,
+                     std::string_view{progress.phase == BaselinePhase::enumerated ? "enumerated"
+                                                                                    : "enumerating"},
+                     std::string_view{progress.walk_cursor}, std::string_view{progress.policy},
+                     std::string_view{progress.volume_identity}, progress.stalls, now);
+}
+
 std::expected<FencedWrite, std::string>
 ImprintDb::reset_progress(const WriteFence& fence, int64_t volume_id,
                           std::string_view volume_identity, int64_t now) {
@@ -1122,19 +1141,165 @@ ImprintDb::reset_progress(const WriteFence& fence, int64_t volume_id,
             return std::unexpected(std::move(holds.error()));
         if (!*holds)
             return FencedWrite::stale;
-        if (auto r = run_write(
-                db_.get(),
-                "INSERT INTO baseline_progress(volume_id, phase, walk_cursor, policy, "
-                "volume_identity, stalls, updated_at) VALUES (?1, 'enumerating', '', ?2, ?3, 0, ?4) "
-                "ON CONFLICT(volume_id) DO UPDATE SET phase = excluded.phase, "
-                "walk_cursor = excluded.walk_cursor, policy = excluded.policy, "
-                "volume_identity = excluded.volume_identity, stalls = 0, "
-                "updated_at = excluded.updated_at",
-                volume_id, std::string_view{fence.policy}, volume_identity, now);
-            !r)
+        BaselineProgress fresh;
+        fresh.policy = fence.policy;
+        fresh.volume_identity = std::string{volume_identity};
+        if (auto r = write_progress_locked(volume_id, fresh, now); !r)
             return std::unexpected(std::move(r.error()));
         return FencedWrite::stored;
     });
+}
+
+std::expected<int64_t, std::string> ImprintDb::put_placeholder_locked(const FileInfo& f,
+                                                                      std::string_view reason) {
+    const auto seen = resolve_sighting_locked(f);
+    if (!seen)
+        return std::unexpected(std::move(seen.error()));
+    auto held = select_pairs(db_.get(),
+                             "SELECT file_row, 0 FROM files WHERE volume_id = ?1 AND file_id = ?2 "
+                             "AND incarnation = ?3 AND stream = ?4",
+                             seen->volume_id, seen->file_id, seen->incarnation,
+                             std::string_view{seen->stream});
+    if (!held)
+        return std::unexpected(std::move(held.error()));
+    if (!held->empty()) {
+        // Nothing about the file was read: a digest stays, and only a pending row reads skipped.
+        const int64_t row = held->front().first;
+        if (auto r = run_write(db_.get(),
+                               "UPDATE files SET hash_state = 'skipped', hash_reason = ?2 "
+                               "WHERE file_row = ?1 AND hash_state = 'pending'",
+                               row, reason);
+            !r)
+            return std::unexpected(std::move(r.error()));
+        return row;
+    }
+    auto stmt = prepare(db_.get(),
+                        "INSERT INTO files(volume_id, file_id, incarnation, incarnation_known, "
+                        "stream, size, mtime_ns, hash_state, hash_reason, changed_at) "
+                        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'skipped', ?8, ?9) RETURNING file_row");
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    if (!bind_all(stmt->get(), seen->volume_id, seen->file_id, seen->incarnation,
+                  int64_t{seen->incarnation_known ? 1 : 0}, std::string_view{seen->stream},
+                  seen->size, seen->mtime_ns, reason, seen->changed_at))
+        return std::unexpected(std::format("put placeholder: bind: {}", sqlite3_errmsg(db_.get())));
+    if (sqlite3_step(stmt->get()) != SQLITE_ROW)
+        return std::unexpected(std::format("put placeholder: {}", sqlite3_errmsg(db_.get())));
+    const int64_t row = sqlite3_column_int64(stmt->get(), 0);
+    if (sqlite3_step(stmt->get()) != SQLITE_DONE)
+        return std::unexpected(std::format("put placeholder: {}", sqlite3_errmsg(db_.get())));
+    return row;
+}
+
+std::expected<EnumerationStore, std::string>
+ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
+                             std::span<const EnumeratedFile> entries,
+                             std::span<const CoverageNote> notes, const BaselineProgress& next,
+                             int64_t now) {
+    if (next.policy != fence.policy)
+        return std::unexpected("the next position was planned under another policy than the fence");
+    // Not in_write_txn: a store that is full must keep nothing and still answer `no_space`, not a
+    // value the helper would commit.
+    std::lock_guard lock(mu_);
+    auto txn = Txn::begin(db_.get());
+    if (!txn)
+        return std::unexpected(std::move(txn.error()));
+    // Every store error carries SQLite's own message, and finalising a statement resets the
+    // connection's error code, so the full-store answer is read from the text.
+    const auto fail = [&](std::string error) -> std::expected<EnumerationStore, std::string> {
+        if (error.find(sqlite3_errstr(SQLITE_FULL)) != std::string::npos)
+            return EnumerationStore::no_space;
+        return std::unexpected(std::move(error));
+    };
+    const auto holds = fence_holds_locked(fence);
+    if (!holds)
+        return std::unexpected(std::move(holds.error()));
+    if (!*holds)
+        return EnumerationStore::stale;
+
+    // The newest change in each directory that holds an entry; a directory's ancestors are created
+    // on the way. A map keeps a parent ahead of its children.
+    std::map<std::string, int64_t> newest;
+    for (const auto& e : entries) {
+        auto& at = newest.try_emplace(e.dir, 0).first->second;
+        at = std::max(at, e.file.changed_at);
+    }
+    std::unordered_map<std::string, int64_t> dir_rows;
+    for (const auto& [path, changed] : newest) {
+        auto root = ensure_dir_locked(volume_id, std::nullopt, "", 0, path.empty() ? changed : 0);
+        if (!root)
+            return fail(std::move(root.error()));
+        dir_rows.try_emplace("", *root);
+        int64_t parent = *root;
+        std::string prefix;
+        int64_t depth = 0;
+        for (std::size_t from = 0; from < path.size();) {
+            const auto cut = std::min(path.find('/', from), path.size());
+            const auto name = std::string_view{path}.substr(from, cut - from);
+            prefix = path.substr(0, cut);
+            from = cut + 1;
+            ++depth;
+            if (const auto known = dir_rows.find(prefix); known != dir_rows.end() && cut != path.size()) {
+                parent = known->second;
+                continue;
+            }
+            auto row = ensure_dir_locked(volume_id, parent, name, depth, cut == path.size() ? changed : 0);
+            if (!row)
+                return fail(std::move(row.error()));
+            dir_rows[prefix] = *row;
+            parent = *row;
+        }
+    }
+    for (const auto& e : entries) {
+        FileInfo file = e.file;
+        file.volume_id = volume_id;
+        auto file_row = e.skipped_reason.empty() ? put_file_locked(file)
+                                                 : put_placeholder_locked(file, e.skipped_reason);
+        if (!file_row)
+            return fail(std::move(file_row.error()));
+        if (auto added = add_path_locked(*file_row, dir_rows.at(e.dir), e.name); !added)
+            return fail(std::move(added.error()));
+    }
+
+    auto held = select_pairs(db_.get(), "SELECT count(*), 0 FROM coverage WHERE volume_id = ?1", volume_id);
+    if (!held)
+        return fail(std::move(held.error()));
+    int64_t rows = held->front().first;
+    for (const auto& note : notes) {
+        CoverageNote use = note;
+        const auto exists = [&](const CoverageNote& n) {
+            return select_pairs(db_.get(),
+                                "SELECT 1, 0 FROM coverage WHERE volume_id = ?1 AND scope_path = ?2 "
+                                "AND kind = ?3",
+                                volume_id, std::string_view{n.scope_path},
+                                std::string_view{to_string(n.kind)});
+        };
+        auto present = exists(use);
+        if (!present)
+            return fail(std::move(present.error()));
+        if (present->empty() && rows >= max_coverage_rows_) {
+            // The volume holds as many coverage rows as it may: one row on the mount says that more
+            // scopes went uncovered than the table keeps.
+            const auto mount = volume_locked(volume_id);
+            if (!mount)
+                return fail(std::move(mount.error()));
+            use = CoverageNote{mount->mount_path, CoverageKind::gap, "coverage_full", 0};
+            present = exists(use);
+            if (!present)
+                return fail(std::move(present.error()));
+        }
+        if (auto r = record_coverage_locked(volume_id, use.scope_path, use.kind, use.reason,
+                                            use.entries, now);
+            !r)
+            return fail(std::move(r.error()));
+        if (present->empty())
+            ++rows;
+    }
+    if (auto r = write_progress_locked(volume_id, next, now); !r)
+        return fail(std::move(r.error()));
+    if (auto c = txn->commit(); !c)
+        return fail(std::move(c.error()));
+    return EnumerationStore::stored;
 }
 
 std::expected<void, std::string> ImprintDb::remove_path(int64_t path_row) {

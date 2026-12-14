@@ -26,6 +26,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -222,6 +223,29 @@ struct FileInfo {
     int64_t changed_at{0};
 };
 
+/// One entry a baseline slice reached, ready to store. `dir` is its directory's path below the
+/// volume's mount, '/'-separated with no leading or trailing separator ("" is the volume root).
+/// `skipped_reason` is set for an entry the walk met and could not read (a cloud placeholder):
+/// nothing about the file was read, so `file` carries what the listing knew and the row reads skipped.
+struct EnumeratedFile {
+    std::string dir;
+    std::string name;
+    FileInfo file;
+    std::string skipped_reason;
+};
+
+/// One scope a slice could not cover, for the coverage table.
+struct CoverageNote {
+    std::string scope_path;
+    CoverageKind kind{CoverageKind::gap};
+    std::string reason;
+    int64_t entries{0};
+};
+
+/// What apply_enumeration did. `no_space` is the store's own page ceiling (SQLITE_FULL): nothing was
+/// stored and the position did not move.
+enum class EnumerationStore { stored, stale, no_space };
+
 /// Result of one eviction batch.
 struct EvictResult {
     bool evicted{false}; ///< false when no directory below the volume root holds an entry, or `blocked`
@@ -344,6 +368,15 @@ public:
     [[nodiscard]] std::expected<FencedWrite, std::string>
     reset_progress(const WriteFence& fence, int64_t volume_id, std::string_view volume_identity,
                    int64_t now);
+    /// Stores one slice in ONE transaction: the entries (each name a paths row, a hard link has
+    /// several, its directories created as needed), the coverage notes and the volume's next walk
+    /// position. `fence` is checked first and `next.policy` must equal it. Every failure keeps
+    /// nothing, the earlier position included. A volume that already holds the coverage ceiling
+    /// takes a note that would add a row as one `coverage_full` gap row on its mount instead.
+    [[nodiscard]] std::expected<EnumerationStore, std::string>
+    apply_enumeration(const WriteFence& fence, int64_t volume_id,
+                      std::span<const EnumeratedFile> entries, std::span<const CoverageNote> notes,
+                      const BaselineProgress& next, int64_t now);
     /// The store-wide digest position. A missing or negative key is an error, never a default.
     [[nodiscard]] std::expected<DigestCursor, std::string> digest_cursor();
 
@@ -388,6 +421,13 @@ private:
     /// row of the same file.
     std::expected<FileInfo, std::string> resolve_sighting_locked(const FileInfo& f);
     std::expected<int64_t, std::string> put_file_locked(const FileInfo& f);
+    /// The row of a file the walk met as a cloud placeholder: new, it is stored skipped with
+    /// `reason`; pending, it becomes skipped; any other state (a digest included) is left alone.
+    std::expected<int64_t, std::string> put_placeholder_locked(const FileInfo& f,
+                                                               std::string_view reason);
+    std::expected<void, std::string> write_progress_locked(int64_t volume_id,
+                                                           const BaselineProgress& progress,
+                                                           int64_t now);
     std::expected<int64_t, std::string> add_path_locked(int64_t file_row, int64_t dir_row,
                                                         std::string_view name);
     /// Does `fence` still describe the stored settings? Reads them inside the caller's transaction.
