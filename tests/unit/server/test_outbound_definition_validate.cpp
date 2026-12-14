@@ -815,7 +815,24 @@ TEST_CASE("T-VAL rule table on a mutation", "[outbound_definition]") {
             {"Rejected 400-499 meets 408", with_rule(rule(400, 499, R::Rejected)),
              Code::RuleOnAmbiguousOnlyStatus},
             {"Rejected 400-407", with_rule(rule(400, 407, R::Rejected)), std::nullopt},
-            {"Rejected 409-499", with_rule(rule(409, 499, R::Rejected)), std::nullopt},
+            {"Rejected 409-499 meets 425 and 499", with_rule(rule(409, 499, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 409-424", with_rule(rule(409, 424, R::Rejected)), std::nullopt},
+            {"Rejected 426-498", with_rule(rule(426, 498, R::Rejected)), std::nullopt},
+            {"Rejected 425", with_rule(rule(425, 425, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 499", with_rule(rule(499, 499, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 424-426 meets 425", with_rule(rule(424, 426, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 498-499 meets 499", with_rule(rule(498, 499, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Throttled 425", with_rule(rule(425, 425, R::Throttled)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"AuthFailed 499", with_rule(rule(499, 499, R::AuthFailed)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Ambiguous 425", with_rule(rule(425, 425, R::Ambiguous)), std::nullopt},
+            {"Ambiguous 499", with_rule(rule(499, 499, R::Ambiguous)), std::nullopt},
             {"Rejected 408", with_rule(rule(408, 408, R::Rejected)),
              Code::RuleOnAmbiguousOnlyStatus},
             {"Ambiguous 408", with_rule(rule(408, 408, R::Ambiguous)), std::nullopt},
@@ -959,15 +976,19 @@ TEST_CASE("T-VAL rule table on a read", "[outbound_definition]") {
         read_plain);
 }
 
-TEST_CASE("T-VAL not_processed: mutations only, 400-499 bar 408, at most 16",
+TEST_CASE("T-VAL not_processed: mutations only, 400-499 bar 408, 425 and 499, at most 16",
           "[outbound_definition]") {
     run(
         {
-            {"400, 409, 422, 499",
+            {"400, 409, 422, 424, 426, 498",
+             [](auto& d) { d.not_processed = {400, 409, 422, 424, 426, 498}; }, std::nullopt},
+            {"425", [](auto& d) { d.not_processed = {425}; }, Code::NotProcessedNotAllowed},
+            {"499", [](auto& d) { d.not_processed = {499}; }, Code::NotProcessedNotAllowed},
+            {"400, 499",
              [](auto& d) {
-                 d.not_processed = {400, 409, 422, 499};
+                 d.not_processed = {400, 499};
              },
-             std::nullopt},
+             Code::NotProcessedNotAllowed},
             {"500", [](auto& d) { d.not_processed = {500}; }, Code::NotProcessedNotAllowed},
             {"501", [](auto& d) { d.not_processed = {501}; }, Code::NotProcessedNotAllowed},
             {"505", [](auto& d) { d.not_processed = {505}; }, Code::NotProcessedNotAllowed},
