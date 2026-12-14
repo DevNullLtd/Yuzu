@@ -21,6 +21,7 @@
 #include "oidc_provider.hpp"
 #include "pg/pg_pool.hpp"
 #include "rbac_store.hpp"
+#include "rest_a4_envelope_http.hpp"
 #include "tag_store.hpp"
 #include "test_api_token_pg_helper.hpp"
 #include "test_json_schema_subset.hpp"
@@ -253,6 +254,23 @@ int error_code(const std::unique_ptr<httplib::Response>& res) {
     return body.at("error").at("code").get<int>();
 }
 
+/// A scoped-gate refusal as this tool answers it: a JSON-RPC error for request 7, on HTTP 200.
+/// Returns the `error` object.
+json gate_refusal(const std::unique_ptr<httplib::Response>& res, int code) {
+    REQUIRE(res);
+    INFO(res->body);
+    CHECK(res->status == 200);
+    const auto body = json::parse(res->body);
+    CHECK(body.at("jsonrpc") == "2.0");
+    CHECK(body.at("id") == 7);
+    CHECK_FALSE(body.contains("meta"));
+    const auto& error = body.at("error");
+    CHECK(error.at("code") == code);
+    CHECK_FALSE(error.at("data").at("correlation_id").get<std::string>().empty());
+    CHECK(error.at("data").contains("retry_after_ms"));
+    return error;
+}
+
 /// The parameter names of `plugin.action`; fails when the action is absent.
 std::vector<std::string> param_names(const json& data, const std::string& plugin,
                                      const std::string& action) {
@@ -344,14 +362,18 @@ struct RealGateTwin {
     std::unique_ptr<AuthRoutes> ar;
     Twin t;
 
-    explicit RealGateTwin(const std::string& dsn) : pool{{.conninfo = dsn, .size = 4}}, rbac{pool} {
+    /// `wire_tags == false` leaves the gate without a tag store: a service token's scope then
+    /// cannot be checked, the gate's degraded answer.
+    explicit RealGateTwin(const std::string& dsn, bool wire_tags = true)
+        : pool{{.conninfo = dsn, .size = 4}}, rbac{pool} {
         REQUIRE(pool.valid());
         REQUIRE(rbac.is_open());
         rbac.set_rbac_enabled(true);
         auth_mgr.set_metrics_registry(&metrics);
         REQUIRE(auth_mgr.upsert_user("minter", "correct-horse-battery-staple", auth::Role::admin));
         ar = std::make_unique<AuthRoutes>(cfg, auth_mgr, &rbac, api_tokens.get(),
-                                          /*audit_store=*/nullptr, &mgmt, &tags,
+                                          /*audit_store=*/nullptr, &mgmt,
+                                          wire_tags ? &tags : nullptr,
                                           /*analytics_store=*/nullptr, oidc_mu, oidc_provider);
         Twin::Wiring w;
         w.auth = [this](const httplib::Request& req, httplib::Response& res) {
@@ -478,10 +500,57 @@ TEST_CASE("MCP list_device_actions: a refusal of either gate serves nothing and 
         rig.authenticated = false;
     }
     const auto res = rig.t.mcp_call(kAgent1);
-    CHECK(res->status == (rig.authenticated ? 403 : 401));
+    if (rig.authenticated)
+        gate_refusal(res, mcp::kPermissionDenied);
+    else
+        CHECK(res->status == 401); // refused before the tool is reached
     CHECK(res->body.find("demo") == std::string::npos);
     CHECK(rig.t.cat.actions_calls == 0);
     CHECK(rig.t.cat.domain_rows().empty());
+}
+
+// What the real gate writes, one case per shape the translation reads.
+TEST_CASE("MCP list_device_actions: a gate's REST refusal is answered as a JSON-RPC error",
+          "[mcp][hardware][actions]") {
+    struct Shape {
+        int status;
+        int code;
+        std::optional<std::int64_t> gate_retry;
+        json retry;
+    };
+    const auto shape = GENERATE(Shape{401, mcp::kPermissionDenied, std::nullopt, nullptr},
+                                Shape{403, mcp::kPermissionDenied, std::nullopt, nullptr},
+                                Shape{503, mcp::kInternalError, 7000, 7000},
+                                Shape{503, mcp::kInternalError, std::nullopt,
+                                      mcp::kMcpStoreFaultRetryMs});
+    const bool second_gate = GENERATE(false, true);
+    Twin::Wiring w;
+    w.auth = [](const httplib::Request&, httplib::Response&) -> std::optional<auth::Session> {
+        auth::Session s;
+        s.username = "alice";
+        s.mcp_tier = "operator";
+        return s;
+    };
+    w.scoped = [&](const httplib::Request&, httplib::Response& res, const std::string& type,
+                   const std::string&, const std::string&) {
+        if (second_gate && type == "Inventory")
+            return true;
+        res.status = shape.status;
+        res.set_content(yuzu::server::detail::a4_denial(
+                            res, shape.status, "gate said no",
+                            {.retry_after_ms = shape.gate_retry, .remediation = "gate advice"}),
+                        "application/json");
+        return false;
+    };
+    Twin t;
+    t.wire(w);
+
+    const auto error = gate_refusal(t.mcp_call(kAgent1), shape.code);
+    CHECK(error.at("message") == "gate said no");
+    CHECK(error.at("data").at("remediation") == "gate advice");
+    CHECK(error.at("data").at("retry_after_ms") == shape.retry);
+    CHECK(t.cat.actions_calls == 0);
+    CHECK(t.cat.audits.empty()); // the gate audits its own refusal
 }
 
 TEST_CASE("MCP list_device_actions: readonly is refused at the tier check, supervised by the "
@@ -622,9 +691,8 @@ TEST_CASE("MCP list_device_actions real gate: one of the two grants is not enoug
         missing = "Inventory:Read";
     }
     rig.grant_global("OneGrant", grants);
-    const auto res = rig.t.mcp_call(kAgent1, rig.token());
-    CHECK(res->status == 403);
-    CHECK(res->body.find(missing) != std::string::npos);
+    const auto error = gate_refusal(rig.t.mcp_call(kAgent1, rig.token()), mcp::kPermissionDenied);
+    CHECK(error.at("message").get<std::string>().find(missing) != std::string::npos);
     CHECK(rig.t.cat.actions_calls == 0);
 }
 
@@ -648,8 +716,7 @@ TEST_CASE("MCP list_device_actions real gate: a management-group grant reaches i
     CHECK(in.at("state") == "ready");
     // The group role's InstructionDefinition:Read is not a global grant.
     CHECK(in.at("definition_parameters_included") == false);
-    const auto out = rig.t.mcp_call({{"agent_id", "agent-out"}}, token);
-    CHECK(out->status == 403);
+    gate_refusal(rig.t.mcp_call({{"agent_id", "agent-out"}}, token), mcp::kPermissionDenied);
     CHECK(rig.t.cat.actions_calls == 1);
 }
 
@@ -700,9 +767,23 @@ TEST_CASE("MCP list_device_actions real gate: a service token reaches its servic
     REQUIRE(rest->status == 200);
     CHECK(json::parse(rest->body).at("data") == in);
 
-    const auto out = rig.t.mcp_call({{"agent_id", "agent-hr"}}, token);
-    CHECK(out->status == 403);
+    gate_refusal(rig.t.mcp_call({{"agent_id", "agent-hr"}}, token), mcp::kPermissionDenied);
     CHECK(rig.t.cat.actions_calls == 3);
+}
+
+TEST_CASE("MCP list_device_actions real gate: a scope check that cannot be made is a retryable "
+          "error",
+          "[pg][mcp][hardware][actions]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, hw_actions_mcp_rbac_tpl);
+    RealGateTwin rig(db.dsn(), /*wire_tags=*/false);
+    for (const auto& [type, op] : kBothGrants)
+        REQUIRE(rig.rbac.set_permission({"ITServiceOwner", type, op, "allow"}).has_value());
+    rig.grant_global("BothGrants", kBothGrants);
+
+    const auto error =
+        gate_refusal(rig.t.mcp_call(kAgent1, rig.token("payments")), mcp::kInternalError);
+    CHECK(error.at("data").at("retry_after_ms") == 5000);
+    CHECK(rig.t.cat.actions_calls == 0);
 }
 
 // An engine credential's tier is always `readonly`. The route's scoped gate decides it by RBAC
@@ -762,7 +843,7 @@ TEST_CASE("MCP list_device_actions real gate: with RBAC off an administrator is 
     const auto user =
         rig.api_tokens->create_token("hw-plain", "plain", now_epoch() + 3600, "", "operator");
     REQUIRE(user.has_value());
-    CHECK(rig.t.mcp_call(kAgent1, *user)->status == 403);
+    gate_refusal(rig.t.mcp_call(kAgent1, *user), mcp::kPermissionDenied);
     CHECK(rig.t.rest("/api/v1/hardware/agent-1/actions", *user)->status == 403);
     CHECK(rig.t.cat.actions_calls == 2);
 }

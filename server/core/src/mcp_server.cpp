@@ -25181,10 +25181,50 @@ McpServer::HandlerFn McpServer::build_handler(
                                     "application/json");
                     return;
                 }
-                if (!scoped_perm_fn(req, res, "Inventory", "Read", agent_id))
-                    return; // the gate wrote its own 401/403
-                if (!scoped_perm_fn(req, res, "Execution", "Execute", agent_id))
-                    return; // the gate wrote its own 401/403
+                // The gate writes a REST body: answer this call with a JSON-RPC error that carries
+                // its message and hints. The gate has audited already. As on get_device_live's
+                // re-decision, a handler-rendered envelope rides HTTP 200.
+                const auto refuse_as_rpc = [&] {
+                    const int status = res.status;
+                    const auto body = nlohmann::json::parse(res.body, nullptr, false);
+                    const nlohmann::json err = body.is_object() && body.contains("error") &&
+                                                       body.at("error").is_object()
+                                                   ? body.at("error")
+                                                   : nlohmann::json::object();
+                    const auto text = [&err](const char* key) {
+                        const auto it = err.find(key);
+                        return it != err.end() && it->is_string() ? it->get<std::string>()
+                                                                  : std::string{};
+                    };
+                    long retry_ms = -1;
+                    if (const auto it = err.find("retry_after_ms");
+                        it != err.end() && it->is_number_integer())
+                        retry_ms = it->get<long>();
+                    std::string message = text("message");
+                    std::string remediation = text("remediation");
+                    int code = kPermissionDenied;
+                    if (status >= 500) { // the gate could not read its authority
+                        code = kInternalError;
+                        if (retry_ms < 0)
+                            retry_ms = mcp::kMcpStoreFaultRetryMs;
+                        if (remediation.empty())
+                            remediation = "retry the request";
+                    }
+                    if (message.empty())
+                        message = status >= 500 ? "authorization could not be checked"
+                                                : "permission denied";
+                    res.status = 200;
+                    res.set_content(a4_error(code, message, remediation, retry_ms, cid),
+                                    "application/json");
+                };
+                if (!scoped_perm_fn(req, res, "Inventory", "Read", agent_id)) {
+                    refuse_as_rpc();
+                    return;
+                }
+                if (!scoped_perm_fn(req, res, "Execution", "Execute", agent_id)) {
+                    refuse_as_rpc();
+                    return;
+                }
                 if (requires_approval_for_tool(tier, tool_name, "Execution", "Execute")) {
                     mcp_audit("denied", "approval-gated tier; no ticket for an action list cid=" + cid);
                     res.set_content(
