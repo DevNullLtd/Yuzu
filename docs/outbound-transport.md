@@ -125,6 +125,21 @@ guard runs. The close guard only chooses how the socket is closed (an orderly cl
 guard aborts by default on every path, including exceptions, and only the success path asks for an
 orderly close. That request is latched: the first call decides (R5, R6).
 
+Two cases where the guard's own reading would mislead are handled by the transport:
+
+- A socket the peer has already reset (kernel state `TCP_CLOSE`) reads 0 unacknowledged bytes
+  whatever was queued, so it is never counted as "all acknowledged". At the acknowledgement sample
+  it counts as not acknowledged, so an early 2xx answered and then reset over an unread body stays
+  `ambiguous` (`final_mid_body`), never `definite`. Before a release it is not offered to the guard
+  as a clean close: a complete response on such a socket stays `definite`, and the release is
+  abortive with the reason `ABORT_NOT_MARKED`. One reading is taken just before the clean-close
+  request, so a reset that arrives after it is not seen.
+- If the guard cannot put its refusal socket under the library's socket (for example when the
+  descriptor limit is lower than the socket's number), it shuts that socket down instead. No
+  request byte can leave then, but a connection may exist. The outcome is classified as usual.
+  The transport only records this: one warning line in the log with the errno. The metric is not
+  labelled by it.
+
 ## One total deadline
 
 `send` takes one `Deadline`, a `std::chrono::steady_clock` time point. It covers the whole call:

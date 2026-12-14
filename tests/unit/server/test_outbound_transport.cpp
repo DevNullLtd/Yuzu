@@ -1027,11 +1027,14 @@ TEST_CASE("outbound_transport: a socket that read data and is already in TCP_CLO
           "labelled CLEAN (0.2a follow-up)",
           "[outbound_transport]") {
     // The guard's J.3 reading treats TCP_SYN_SENT and TCP_CLOSE as "never connected" and reads 0
-    // unacked payload, so a socket the peer reset after the response could be released as
+    // unacked payload, so a socket the peer reset after the response would be released as
     // CLEAN_IMMEDIATE. The server answers 200 and RSTs at once. Where the response was still read
-    // completely, the release must not be CLEAN if the guard saw the socket in TCP_CLOSE. If it
-    // does, the transport must not call mark_clean for it (a fix in outbound_transport.cpp, never
-    // in the guard); this case is the proof the 0.2a follow-up asked for.
+    // completely, the transport must not ask for a CLEAN close when it sees the socket in
+    // TCP_CLOSE (a fix in outbound_transport.cpp, never in the guard): mark_clean is not called,
+    // the release is NotMarked and abortive, and the outcome stays Definite. A reset that arrives
+    // after the transport's own reading but before the guard's is the one case this cannot see.
+    // The response handler waits 300 ms, so the reset has been processed before the answer is
+    // judged and the socket is in TCP_CLOSE when the transport reads it.
     const int run = GENERATE(0, 1, 2, 3, 4);
     CAPTURE(run);
     fv::Response r;
@@ -1040,21 +1043,30 @@ TEST_CASE("outbound_transport: a socket that read data and is already in TCP_CLO
     s.after = fv::After::Reset;
     fv::Listener l{scripted({s})};
     REQUIRE(l.ok());
-    ob::HttplibOutboundTransport t(test_config());
+    ob::HttplibOutboundTransport t(config_pausing_at_response_handler(300ms));
     const auto tr = timed_send(t, post(l.url(), "{}"), deadline_in(3s));
     const auto& dec = tr.r.release.decision;
     INFO("outcome " << static_cast<int>(tr.r.core.outcome) << " reason "
                     << ob::reason_name(tr.r.core.reason) << " guard "
                     << ob::clean_reason_name(dec.reason) << " state at mark " << dec.at_mark.state
-                    << " outq " << dec.at_mark.outq);
+                    << " outq " << dec.at_mark.outq << " state at release "
+                    << tr.r.release.at_release.state);
     if (tr.r.core.reason != R::Complete) {
         WARN("the reset beat the read: no complete response in this run, nothing to judge");
         return;
     }
-    if (ob::never_connected(dec.at_mark.state))
-        CHECK_FALSE(dec.clean()); // TCP_CLOSE (or SYN_SENT) after data is never CLEAN
-    else
-        CHECK(dec.reason != ob::CleanReason::NotMarked);
+    if (ob::never_connected(dec.at_mark.state)) {
+        // The guard judged a TCP_CLOSE socket: that must never be CLEAN. (The race above.)
+        CHECK_FALSE(dec.clean());
+    } else if (dec.reason == ob::CleanReason::NotMarked) {
+        // The transport skipped mark_clean: the release saw the socket in TCP_CLOSE, and abortive.
+        CHECK(ob::never_connected(tr.r.release.at_release.state));
+        CHECK(tr.r.release.abortive);
+        CHECK_FALSE(dec.clean());
+    } else {
+        // The socket was not yet reset when the transport read it: the guard decided on a live one.
+        WARN("the reset had not arrived when the transport read the socket: nothing to judge");
+    }
 }
 
 // ── S8, NB2: encoded bodies ──────────────────────────────────────────────────
