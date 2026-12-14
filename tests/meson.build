@@ -827,6 +827,7 @@ agent_test_exe = executable(
     'unit/test_imprint_db.cpp',                       # imprint: the store (open path, quarantine, schema v1, budget, eviction, coalescing, trim) over real temp files
     'unit/test_imprint_exclusions.cpp',               # imprint: the baseline's exclusion rules (operator list, wire spelling, component-boundary match, own store files); pure, portable
     'unit/test_imprint_volumes.cpp',                  # imprint: the volume plan (POSIX mount table, device-independent key, unsupported volumes, incomplete reads); pure, portable
+    'unit/test_imprint_baseline.cpp',                 # imprint: the baseline's mappings (walk gap to coverage, stamp to row, hash answer to verdict) and its slice and batch steps over a fake tree, clock and temp store
     'unit/test_virtualization_runtime_parsers.cpp',  # virtualization runtime_posture: pure verb table/endpoint decision/JSON readers/field allow-lists/row formatters over labelled fixtures; portable
     'unit/test_virtualization_runtime_legs.cpp',    # virtualization runtime_posture: OS-free runtime_posture_linux seam over injected fakes (recording transport, fake clock); portable
     'unit/test_virtualization_wsl_parsers.cpp',     # virtualization wsl: Ops-faked Lxss walk + fake hive-access seam (live and offline outcomes) + budget + decide_wsl + row formatters, portable
