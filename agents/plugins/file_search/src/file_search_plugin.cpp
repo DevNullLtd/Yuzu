@@ -85,7 +85,10 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "the extents of every matched regular file from FIEMAP; matched files are opened and read only "
          "when a version filter asks, by one bounded agent-core read of the executable header",
          "constrained: only local filesystem types on the allow-list are searched and every other mount is "
-         "reported by its own row; names compare byte for byte; a directory the agent cannot search is a "
+         "reported by its own row; a root of * is every local mount, planned as / is; the overlay mounted at / "
+         "in a container is searched when every layer it names is a local directory, and is refused "
+         "(network_mount, or fstype_not_allowed when a layer cannot be judged) otherwise; names compare byte "
+         "for byte; a directory the agent cannot search is a "
          "gap, and the capability that lets the agent search directories of other accounts is held on the "
          "walking thread only around directory opens, directory listings and the leaf open (hygiene, not a "
          "boundary), and the same capability is raised for the open of a matched file's header when a "
@@ -102,8 +105,11 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "agent-core read of the executable header",
          "constrained: names compare by Unicode normalisation and case folding whatever the volume's own "
          "rule, so a case-sensitive volume can over-match; folders protected by the system's privacy "
-         "controls are permission-denied gaps; a search rooted at / reaches the data volume through its "
-         "firmlinks and reads partial; a version filter matches the version a file declares (a Mach-O's dylib "
+         "controls are permission-denied gaps; a search rooted at / or * reaches the data volume through its "
+         "firmlinks and searches the part of that volume no firmlink names, each file once, and when the "
+         "verified firmlinks are not read in time the data volume reads firmlinks_only and the verdict "
+         "partial; the volumes of one APFS container are one unit, and an APFS snapshot of a volume that "
+         "does not hold the root is refused (snapshot); a version filter matches the version a file declares (a Mach-O's dylib "
          "current version, else its source version, or a PE's file version), and a product filter is refused "
          "(product_unsupported); the verdict reads partial when any mount, directory or name was not "
          "searched"},
@@ -118,7 +124,11 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "an attribute-only handle, after FSCTL_GET_EXTERNAL_BACKING rules out an externally backed file; "
          "matched files are opened for their attributes and read only when a version or product filter asks, by "
          "one bounded agent-core read that re-opens the file itself",
-         "constrained: fixed NTFS, ReFS, FAT, FAT32 and exFAT volumes only; names compare upper-cased; the walk "
+         "constrained: fixed NTFS, ReFS, FAT, FAT32 and exFAT volumes only; a root of * is every volume of the "
+         "host and /C: names one by its label; the listing of the volumes and the query of each share one "
+         "10 second budget, a host whose volumes do not all answer inside it ends the slice with "
+         "mount_table_unreadable (name one volume as the root), and a volume that could not be queried is "
+         "refused (volume_unreadable) while the others are searched; names compare upper-cased; the walk "
          "skips and counts links, junctions and mount points, and the NTFS enumeration matches a link as itself; "
          "a populated cloud-synced folder is searched; placeholder and offline files and folders are never "
          "opened (the NTFS enumeration counts such a file instead of naming it), except that each folder of the "
@@ -129,7 +139,9 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "the backup privilege is enabled on that token (a name whose by-id open is refused is counted in "
          "gaps_dropped and not listed); with a filter, a "
          "link or other reparse-point file and a placeholder or offline file are never opened for data and are a "
-         "version_unreadable gap, and the product filter matches the PE ProductName; the search enables "
+         "version_unreadable gap, and the product filter is a name pattern (at most four *, and ?) matched without "
+         "regard to ASCII case against the PE ProductName, a ProductName over 256 bytes being a "
+         "version_unreadable gap; the search enables "
          "no extra privilege; the verdict reads partial when any volume, directory or name was not searched"},
     },
     {
