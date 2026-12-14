@@ -2158,4 +2158,46 @@ TEST_CASE("fs_walk_posix: a big directory is walked completely across slices (re
     CHECK(std::ranges::is_sorted(visits));
 }
 
+TEST_CASE("fs_walk_posix: only_device refuses a directory on another device before one name of it is read",
+          "[fs_walk][fs_posix][device]") {
+    Tree t;
+    make_files(t.root / "d", 3);
+    const std::string dir = (t.root / "d").string();
+    std::size_t reads = 0; // every readdir(3) the leg makes: the enumeration the pin must not reach
+    const auto leg = [&reads](std::uint64_t only_device) {
+        PosixFsOptions opts;
+        opts.only_device = only_device;
+        opts.read_dir = [&reads](DIR* d) {
+            ++reads;
+            return ::readdir(d);
+        };
+        return PosixFs{std::vector<std::string>{}, {}, std::move(opts)};
+    };
+    const std::uint64_t dev = leg(0).device_of(dir);
+    REQUIRE(dev != 0);
+    CHECK(leg(0).device_of((t.root / "missing").string()) == 0);
+
+    reads = 0;
+    const ListResult equal = leg(dev).list_page(dir, {}, 10, {});
+    CHECK_FALSE(equal.error);
+    CHECK(equal.entries.size() == 3);
+    CHECK(equal.dev == dev);
+    CHECK(reads > 0);
+
+    reads = 0;
+    CHECK(leg(0).list_page(dir, {}, 10, {}).entries.size() == 3); // 0 is off
+    CHECK(leg(0).list(dir, 10).entries.size() == 3);
+
+    // another device: fails closed on both listings, with no entry, no identity and not one name read
+    reads = 0;
+    const PosixFs pinned = leg(dev + 1);
+    for (const ListResult& refused : {pinned.list_page(dir, {}, 10, {}), pinned.list(dir, 10)}) {
+        CHECK(refused.error);
+        CHECK(refused.cause == ListError::other_device);
+        CHECK(refused.entries.empty());
+        CHECK(refused.file_id == 0);
+    }
+    CHECK(reads == 0);
+}
+
 #endif // !_WIN32

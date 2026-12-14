@@ -430,6 +430,10 @@ struct PosixFsOptions {
     std::function<std::uint64_t(const std::string& dir)> birth;
     // The byte budget of the names one paged pass keeps for the later pages of that directory (PageSet).
     std::size_t page_set_bytes{kPageSetBytes};
+    // Opt-in device pin: a directory whose device differs from this one is refused (ListError::other_device) after it
+    // is opened and its device read and before one name of it is read. 0 = off. It is the backstop for a mount the
+    // caller's refused list did not name; the open and the fstat still reach the foreign filesystem.
+    std::uint64_t only_device{0};
 };
 
 /// The creation time of an open descriptor, where the OS reports one: macOS always does; Linux does through statx
@@ -711,6 +715,13 @@ public:
         return f;
     }
 
+    /// The device of the directory `path` reaches with no link followed, 0 when it does not open or cannot be read.
+    [[nodiscard]] std::uint64_t device_of(const std::string& path) const {
+        const Acquired a = acquire(path);
+        struct stat st {};
+        return a.opened() && ::fstat(a.fd(), &st) == 0 ? posix_detail::device_of(st) : 0;
+    }
+
     [[nodiscard]] RootState root_state(const std::string& path) const {
         const Acquired a = acquire(path);
         if (a.opened())
@@ -741,6 +752,11 @@ private:
         const std::uint64_t dev = ::fstat(a.fd(), &st) == 0 ? posix_detail::device_of(st) : 0;
         if (dev == 0) { // identity is part of the answer: a listing without a device is not one
             out.error = true;
+            return a;
+        }
+        if (opts_.only_device != 0 && dev != opts_.only_device) { // fails closed: nothing of it is enumerated
+            out.error = true;
+            out.cause = ListError::other_device;
             return a;
         }
         out.dev = dev;
