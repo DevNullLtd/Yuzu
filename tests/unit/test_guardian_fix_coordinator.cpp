@@ -30,7 +30,9 @@ struct Actions : IFixActions {
     std::condition_variable cv;
     bool hold{false};
     std::string hold_only; ///< hold just this value_name; empty = every write
-    std::atomic<bool> skip{false}; ///< an ungated write finds it cannot write yet
+    std::atomic<bool> skip{false}; ///< the write finds it cannot write yet
+    std::atomic<bool> hold_read{false}; ///< block in the read, before the gate
+    std::atomic<int> reading{0};
     std::atomic<int> skipped{0};
     FixOutcome result{.attempted = true, .success = true, .action = "registry-write"};
     std::vector<std::string> wrote; ///< value_name of every apply
@@ -38,12 +40,16 @@ struct Actions : IFixActions {
 
     FixOutcome apply(const SparkSpec&, const RuleAssertion& a,
                      const FixGate& may_write) noexcept override {
-        if (may_write && !may_write({ComplianceVerdict::Drifted, "seen"}))
-            return FixOutcome{};
-        if (!may_write && skip.load()) {
+        if (hold_read.load()) {
+            ++reading;
+            yuzu::test::spin_until([this] { return !hold_read.load(); }, 300s);
+        }
+        if (skip.load()) {
             ++skipped;
             return FixOutcome{};
         }
+        if (may_write && !may_write({ComplianceVerdict::Drifted, "seen"}))
+            return FixOutcome{};
         std::unique_lock<std::mutex> lk{mu};
         wrote.push_back(a.value_name);
         wrote_on = std::this_thread::get_id();
@@ -1105,4 +1111,78 @@ TEST_CASE("fix coordinator: stop while a fix pass returns from its write", "[gua
         release.join();
         REQUIRE(yuzu::test::spin_until([&] { return rig.co->active_workers() == 0; }));
     }
+}
+
+TEST_CASE("fix coordinator: a rule that goes while the queued write reads is not written",
+          "[guardian][fix]") {
+    Rig rig;
+    const bool disabled = GENERATE(false, true);
+    rig.actions->hold_read.store(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->reading.load() == 1; }));
+    if (disabled) {
+        rig.co->set_enabled(false);
+    } else {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->current.erase("a");
+    }
+    rig.actions->hold_read.store(false);
+    rig.rest();
+    CHECK(rig.actions->count() == 0);
+}
+
+TEST_CASE("fix coordinator: an edited rule keeps the write spacing", "[guardian][fix]") {
+    Rig rig;
+    // With another rule signalling first, the old generation is pruned before the new one.
+    const bool pruned = GENERATE(false, true);
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    auto edited = drift(rig, "a");
+    edited.generation = 2;
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->current["a"] = 2;
+    }
+    if (pruned) {
+        auto other = drift(rig, "b");
+        other.key = "key2";
+        rig.send(other);
+        rig.expect(2, 2);
+    }
+    const std::size_t writes = rig.actions->count();
+    const std::size_t records = rig.port->record_count();
+    rig.send(edited);
+    rig.expect(writes, records + 1); // refused: the alert only
+    rig.advance(5s);
+    edited.reason = EvalReason::Convergence;
+    edited.would_report = false;
+    rig.send(edited);
+    rig.expect(writes + 1, records + 2);
+}
+
+TEST_CASE("fix coordinator: a queued write that ran late is spaced from when it returned",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.advance(9s); // past the spacing, short of the write deadline
+    rig.actions->set_hold(false);
+    rig.rest();
+    rig.send(drift(rig, "a"));
+    rig.rest();
+    CHECK(rig.actions->count() == 1);
+}
+
+TEST_CASE("fix coordinator: a write that cannot launch costs no bounded attempt",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.co->fail_launch_for_test(true);
+    rig.send(bounded(rig, "a", 1, 60000));
+    rig.expect(0, 1);
+    rig.co->fail_launch_for_test(false);
+    rig.advance(1s);
+    rig.send(bounded(rig, "a", 1, 60000));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.rest();
 }

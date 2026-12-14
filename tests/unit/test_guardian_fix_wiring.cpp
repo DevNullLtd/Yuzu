@@ -384,6 +384,40 @@ TEST_CASE("fix wiring: a write that succeeds after its deadline is followed by c
     j.rt->set_fix_observer({});
 }
 
+TEST_CASE("fix wiring: a result over an unreadable rule is followed by unreadable again",
+          "[guardian][fix]") {
+    Joined j;
+    j.world->hold_write.store(true);
+    j.rt->evaluate_key(j.key, EvalReason::Initial); // queued write, held
+    const bool held = yuzu::test::spin_until([&] { return j.world->write_held.load(); });
+    j.world->reg_unreadable.store(true);
+    j.rt->evaluate_key(j.key, EvalReason::Convergence);
+    std::vector<OutboxEntry> sent;
+    const auto collect = [&] {
+        for (auto& e : drain_all(*j.rt))
+            sent.push_back(std::move(e));
+    };
+    const auto result_seq = [&sent] {
+        std::uint64_t seq = 0;
+        for (const auto& e : sent)
+            if (e.domain == OutboxDomain::Compliance && e.drift.remediation_attempted)
+                seq = e.seq;
+        return seq;
+    };
+    j.world->hold_write.store(false);
+    REQUIRE(held);
+    REQUIRE(yuzu::test::spin_until([&] {
+        collect();
+        return result_seq() != 0;
+    }));
+    j.settle();
+    j.rt->evaluate_key(j.key, EvalReason::Convergence);
+    collect();
+    CHECK(std::any_of(sent.begin(), sent.end(), [&](const OutboxEntry& e) {
+        return e.domain == OutboxDomain::Health && !e.healthy && e.seq > result_seq();
+    }));
+}
+
 TEST_CASE("fix wiring: a stale drift is dropped, a write already made is still reported",
           "[guardian][fix]") {
     Joined j;

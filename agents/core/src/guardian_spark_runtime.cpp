@@ -4741,10 +4741,12 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             // primary emission. `scratch.last_unhealthy_emit` reflects the LAST COMMITTED
             // emission (untouched by eval_rule); errored_refresh_ms == 0 disables refresh
             // entirely (edge-only, pre-F5 behaviour).
-            const bool refresh_due = out.status == EvalStatus::Unhealthy && !out.unhealthy_edge &&
-                                     cfg_.errored_refresh_ms > 0 &&
-                                     (now - scratch.last_unhealthy_emit) >=
-                                         std::chrono::milliseconds(cfg_.errored_refresh_ms);
+            const bool refresh_due =
+                out.status == EvalStatus::Unhealthy && !out.unhealthy_edge &&
+                (rg->unhealthy_resend ||
+                 (cfg_.errored_refresh_ms > 0 &&
+                  (now - scratch.last_unhealthy_emit) >=
+                      std::chrono::milliseconds(cfg_.errored_refresh_ms)));
 
             // M1 item (b), decided on the READ outcome (this pass observed Unknown),
             // independent of the WIRE-side accept/reject check below (#2992). A
@@ -4876,6 +4878,7 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             }
 
             rg->eval = std::move(scratch); // COMMIT
+            rg->unhealthy_resend = false;  // this pass has had its say
             // This drift was read before a write that succeeded: the target is compliant now.
             if (pre && out.verdict == ComplianceVerdict::Drifted &&
                 pre->fixed.contains(rg->assertion.rule_id))
@@ -6105,6 +6108,10 @@ bool GuardianSparkRuntime::report_fix(const std::string& rule_id, std::uint64_t 
             if (!outbox_.enqueue_all(std::move(entries)))
                 return false;
         }
+        // The record is now the newest word on this rule; if the rule cannot be read, the
+        // next pass must say so again, or the server keeps the record's verdict.
+        if (current && it->second->eval.in_unknown)
+            it->second->unhealthy_resend = true;
         // A successful write restored the value: the result already says so, so the
         // compliant read that follows is not a second edge (as the legacy guards do).
         if (!current) {
@@ -6113,9 +6120,7 @@ bool GuardianSparkRuntime::report_fix(const std::string& rule_id, std::uint64_t 
             if (it != rules_.end() && it->second->active) {
                 it->second->eval.emit.last_compliant.reset();
                 it->second->eval.emit.last_emit.reset();
-                // An errored rule repeats itself only on its refresh clock: make that due.
-                it->second->eval.last_unhealthy_emit =
-                    clock_() - std::chrono::milliseconds(cfg_.errored_refresh_ms);
+                it->second->unhealthy_resend = true; // and an unreadable one says so again
             }
         } else if (record.remediation_attempted && record.remediation_success)
             it->second->eval.emit.last_compliant = true;

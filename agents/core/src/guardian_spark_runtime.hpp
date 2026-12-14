@@ -1431,6 +1431,9 @@ private:
         /// keys_with_forced_verdict(). force_verdict stays set; a pass that runs for another
         /// reason still serves it. Cleared with force_verdict, or by a new request (a new SET).
         bool force_verdict_deferred{false};
+        /// A fix record or an old generation's result was sent over an unreadable rule:
+        /// the next Unknown pass sends guard.unhealthy again, whatever the refresh clock.
+        bool unhealthy_resend{false};
         /// A push re-delivered this unchanged rule; the next fix signal says so.
         bool fix_repushed{false};
     };

@@ -711,11 +711,20 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     // ── policy ──────────────────────────────────────────────────────────────
 
     void prune_stale_rules() {
+        const TimePoint now = clock();
         for (auto it = rules.begin(); it != rules.end();) {
             if (port->still_current(it->first, it->second.generation)) {
                 ++it;
+                continue;
+            }
+            targets.erase(it->second.key);
+            const auto last = it->second.last_write;
+            if (last && now < *last + cfg.min_write_spacing) {
+                // Only the time of its write is kept: an edited rule is spaced from it too.
+                it->second = Rule{};
+                it->second.last_write = last;
+                ++it;
             } else {
-                targets.erase(it->second.key);
                 it = rules.erase(it); // any write of it is still tracked in `jobs`
             }
         }
@@ -745,7 +754,9 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         Rule& r = rules[s.rule_id];
         if (r.generation != s.generation || !r.strategy) {
             targets.erase(r.key);
+            const auto last_write = r.last_write;
             r = Rule{};
+            r.last_write = last_write; // an edit does not reset the spacing
             r.generation = s.generation;
             r.strategy.emplace(policy_of(s.assertion));
         }
@@ -810,7 +821,11 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             alert_if_due(s);
             return;
         }
-        submit(r, s, cls, now);
+        if (!submit(r, s, cls, now)) {
+            r.strategy = strategy_before; // never launched: it cost no attempt
+            r.last_write = write_before;
+            return;
+        }
         if (const auto it = jobs.find(r.job); it != jobs.end()) {
             it->second.prior_strategy = strategy_before;
             it->second.prior_last_write = write_before;
@@ -860,7 +875,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         return id;
     }
 
-    void submit(Rule& r, const FixSignal& s, IoClass cls, TimePoint now) {
+    bool submit(Rule& r, const FixSignal& s, IoClass cls, TimePoint now) {
         const std::uint64_t id =
             open_job(s.rule_id, r, cls, s.drift, s.detected_wall_ns, now, s.would_report);
 
@@ -873,7 +888,12 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 if (self->stopping.load() || !self->enabled.load() ||
                     !self->port->still_current(rule_id, generation))
                     return FixOutcome{};
-                FixOutcome done = self->actions->apply(spec, desired);
+                // And again between the read and the write: the read can block for long.
+                FixOutcome done = self->actions->apply(
+                    spec, desired, [&](const FixObservation&) {
+                        return !self->stopping.load() && self->enabled.load() &&
+                               self->port->still_current(rule_id, generation);
+                    });
                 if (done.success)
                     self->mark_fixed(rule_id, generation);
                 log_write(rule_id, done);
@@ -892,7 +912,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         }
         if (launched) {
             r.last_write = now;
-            return;
+            return true;
         }
         // Not launched (thread or memory exhaustion): alert now, try again later.
         jobs.erase(id);
@@ -900,6 +920,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         r.job = 0;
         r.wake_at = now + cfg.retry_delay;
         alert_if_due(s);
+        return false;
     }
 
     /// On the key's own thread it runs as soon as the current evaluation returns.
@@ -956,6 +977,9 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         // An overdue write was reported stalled, so a fresh read follows even a skip.
         bool recheck = out.attempted || out.already_compliant || j.overdue;
         const auto rit = rules.find(j.rule_id);
+        // A queued write can run long after it was admitted: space from its return.
+        if (out.attempted && rit != rules.end())
+            rit->second.last_write = clock();
         if (rit != rules.end() && rit->second.job == c.job) {
             Rule& r = rit->second;
             r.job = 0;
