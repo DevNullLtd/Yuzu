@@ -77,6 +77,9 @@ struct Harness {
         return std::optional<auth::Session>{s};
     }();
 
+    /// What the fake gate reports it admitted; unset = `session_to_return`.
+    std::optional<auth::Session> gate_session;
+
     // WP06 F11: fake `require_fleet_read`. Default = admitted with TOP scope.
     bool fleet_wired{true};
     bool stream_authority_wired{true}; // #7815: false = the unwired-seam 503 case
@@ -119,7 +122,10 @@ struct Harness {
                     res.set_content(R"({"error":{"code":403}})", "application/json");
                     return authz::FleetReadGate{};
                 }
-                return authz::FleetReadGate{.admitted = true, .scope = fleet_scope};
+                return authz::FleetReadGate{.admitted = true,
+                                            .scope = fleet_scope,
+                                            .session =
+                                                gate_session ? gate_session : session_to_return};
             };
         deps.audit_fn = [this](const httplib::Request&, const std::string& action,
                                const std::string& result, const std::string&, const std::string&,
@@ -289,7 +295,8 @@ TEST_CASE("legacy_events_routes: a session that no longer resolves after admissi
     Harness h{&bus};
     StreamBudget budget{StreamBudget::Config{}};
     h.budget = &budget;
-    h.session_to_return = std::nullopt; // "who is this" lookup fails
+    h.gate_session = h.session_to_return; // the gates admit
+    h.session_to_return = std::nullopt;   // "who is this" lookup fails
     h.wire();
 
     auto res = h.sink.Get("/events");

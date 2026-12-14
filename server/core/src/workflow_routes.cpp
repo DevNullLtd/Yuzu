@@ -1496,10 +1496,11 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     // `execution.detail.view`.
     auto* stream_budget = deps.stream_budget;
     const auto stream_authority_api = deps.stream_authority_api;
+    const auto audit_as_session = deps.audit_as_session_fn;
     sink.Get(R"(/sse/executions/([A-Za-z0-9_-]{1,128}))",
              [auth_fn, fleet_read_fn, audit_fn, execution_tracker, execution_event_bus,
-              stream_budget, stream_authority_api](const httplib::Request& req,
-                                                   httplib::Response& res) {
+              stream_budget, stream_authority_api,
+              audit_as_session](const httplib::Request& req, httplib::Response& res) {
                  if (!fleet_read_fn) {
                      spdlog::error("/sse/executions/{{id}}: fleet_read_fn unwired");
                      res.status = 503;
@@ -1519,9 +1520,32 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  auto gate = fleet_read_fn(req, res, "Execution", "Read");
                  if (!gate.admitted)
                      return;
-                 auto session = auth_fn(req, res);
-                 if (!session)
+                 // One credential for the whole attach: ownership, audit, lease and recheck use
+                 // the session the gate admitted. The second lookup only confirms it: a
+                 // credential that died in between must not be replaced by another one.
+                 const std::optional<auth::Session>& session = gate.session;
+                 const auto confirmed = auth_fn(req, res);
+                 if (!confirmed)
                      return;
+                 if (!session || !stream_attach::same_credential(*session, *confirmed)) {
+                     spdlog::warn("/sse/executions/{{id}}: the credential changed during attach");
+                     res.status = 503;
+                     res.set_header("Retry-After", "5");
+                     res.set_content("live updates unavailable, retry shortly",
+                                     "text/plain; charset=utf-8");
+                     return;
+                 }
+                 const auto stream_audit = [&](const std::string& result,
+                                               const std::string& target_id,
+                                               const std::string& detail) {
+                     if (audit_as_session)
+                         (void)audit_as_session(
+                             req, *session, auth::role_to_string(auth::effective_role(*session)),
+                             "execution.live_subscribe", result, "Execution", target_id, detail);
+                     else
+                         audit_fn(req, "execution.live_subscribe", result, "Execution", target_id,
+                                  detail);
+                 };
                  if (!execution_tracker) {
                      res.status = 503;
                      res.set_content("tracker not available", "text/plain; charset=utf-8");
@@ -1591,8 +1615,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                      // matching its success row below), but uses the SAME
                      // non-distinguishing detail text so no enumeration oracle
                      // is reopened via query_audit_log.
-                     (void)audit_fn(req, "execution.live_subscribe", "denied", "Execution",
-                                    exec_id, "not found or outside caller's fleet-read scope");
+                     stream_audit("denied", exec_id,
+                                  "not found or outside caller's fleet-read scope");
                      res.status = 404;
                      res.set_content("execution not found", "text/plain; charset=utf-8");
                      return;
@@ -1610,7 +1634,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  // Audit every successful subscribe. Dedup is deferred per
                  // governance Deferred-5 / #700; the comment block above this
                  // route registration explains the contract.
-                 audit_fn(req, "execution.live_subscribe", "success", "Execution", exec_id, "");
+                 stream_audit("success", exec_id, "");
 
                  res.set_header("Cache-Control", "no-cache");
                  res.set_header("X-Accel-Buffering", "no");
@@ -1658,7 +1682,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                      stream_revalidate::make_stream_watch(
                          stream_authority_api, attach_request, session->username,
                          {{"Execution", "Read"}},
-                         std::vector<stream_revalidate::ScopeSet>{gate.scope}, {}));
+                         std::vector<stream_revalidate::ScopeSet>{gate.scope}, {},
+                         stream_attach::credential_id(*session)));
                  stream_revalidate::StreamCloseInfo close_info;
                  close_info.surface = detail::SseSurface::kDashboardExec;
                  close_info.request = attach_request;

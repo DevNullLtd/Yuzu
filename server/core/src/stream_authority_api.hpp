@@ -74,7 +74,9 @@ inline constexpr char kMetricStreamCloses[] = "yuzu_server_sse_stream_closes_tot
 inline constexpr char kMetricStreamCloseAuditFailed[] =
     "yuzu_server_sse_stream_close_audit_failed_total";
 /// Frames the per-connection queue cap discarded before they could be written, by `surface`. The
-/// client is told the same number in an `events-dropped` frame and has to read what it missed.
+/// client is told the same number in an `events-dropped` frame and has to read what it missed,
+/// unless the same pass ends in an authority close: then the frames are counted here and no
+/// `events-dropped` frame is written.
 inline constexpr char kMetricStreamFramesDropped[] = "yuzu_server_sse_stream_frames_dropped_total";
 /// The metric-only reason for a stream that ended because its client left (never a wire reason,
 /// never audited).
@@ -146,12 +148,15 @@ void describe_and_seed_stream_close_metrics(yuzu::MetricsRegistry& metrics);
 /// The watch a stream's provider owns: its recheck calls `api->recheck(*attach_request,
 /// principal, targets)` with the stream's own copy of the request. `attach_scopes[i]` is the
 /// scope the stream was admitted with on `targets[i]`. `api` is kept alive by the callable.
+/// `attach_credential` is `stream_attach::credential_id` of the admitted session; a recheck
+/// answered by another credential reads as revoked. Every route passes it (a lexical test pins
+/// this); empty compares nothing.
 /// `api` must be non-null (a null seam is refused at attach, before this is reached).
 [[nodiscard]] StreamAuthorityWatch
 make_stream_watch(std::shared_ptr<const StreamAuthorityApi> api,
                   std::shared_ptr<const httplib::Request> attach_request, std::string principal,
                   std::vector<ScopeTarget> targets, std::vector<ScopeSet> attach_scopes,
-                  std::function<bool()> closing);
+                  std::function<bool()> closing, std::string attach_credential = {});
 
 /// What a close names. `request` is the stream's own copy of the attach request (the audit sink
 /// is handed it). It is shared, so it lives as long as this value does. A provider must set it:

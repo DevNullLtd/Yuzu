@@ -30,6 +30,7 @@
 #include <yuzu/metrics.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <nlohmann/json.hpp>
 
@@ -74,7 +75,10 @@ struct SseRoute {
         d.fleet_read_fn = [this](const httplib::Request&, httplib::Response&, const std::string&,
                                  const std::string&) -> authz::FleetReadGate {
             ++fleet_read_calls;
-            return {true, std::nullopt};
+            auth::Session s; // the session `auth_fn` above resolves
+            s.username = "tester";
+            s.role = auth::Role::admin;
+            return {true, std::nullopt, s};
         };
         d.audit_fn = [this](const httplib::Request&, const std::string&, const std::string&,
                             const std::string&, const std::string&, const std::string&) {
@@ -181,6 +185,7 @@ struct Live {
         d.execution_event_bus = &bus;
         d.stream_budget = &budget;
         d.stream_authority_api = api;
+        d.audit_as_session_fn = r.auth->audit_as_session_fn(); // as server.cpp wires it
         routes.register_routes(sink, std::move(d));
     }
 
@@ -951,4 +956,72 @@ TEST_CASE("a client that leaves is counted as client_disconnect and never audite
     CHECK(L.closes_total() == 1);
     CHECK(close_rows(r).empty());
     expect_released(L, exec, res);
+}
+
+// -- one credential for the whole attach ----------------------------------------------------
+
+TEST_CASE("the dashboard stream refuses an attach whose credential dies while another on the "
+          "request answers",
+          "[pg][stream][executions_sse][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig rig{db.dsn()};
+    Live L{rig};
+    const auto second =
+        GENERATE(std::string{"same user"}, std::string{"other user"}, std::string{"second token"});
+    CAPTURE(second);
+    const auto exec = rig.ids.minter_pending;
+    auto both = rig.two_credentials(second);
+    {
+        const auto whole = L.attach(exec, both.headers); // both alive: admitted
+        REQUIRE(whole);
+        CHECK(whole->status == 200);
+    }
+    const auto rows_before = rig.audit("execution.live_subscribe").size();
+
+    rig.on_admit = [&](authz::FleetReadGate&) {
+        both.end_first();
+    };
+    const auto res = L.attach(exec, both.headers);
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK_FALSE(res->content_provider_);
+    CHECK(rig.audit("execution.live_subscribe").size() == rows_before);
+    CHECK(L.budget.active() == 0);
+    CHECK(L.bus.subscriber_count(exec) == 0);
+}
+
+TEST_CASE("the dashboard stream refuses an admit that reports no session",
+          "[pg][stream][executions_sse][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig rig{db.dsn()};
+    Live L{rig};
+    rig.on_admit = [](authz::FleetReadGate& gate) {
+        gate.session.reset();
+    };
+    const auto res = L.attach(rig.ids.minter_pending, ExecutionOwnerRig::bearer(rig.creds.mina));
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK_FALSE(res->content_provider_);
+    CHECK(L.budget.active() == 0);
+}
+
+TEST_CASE("the dashboard stream rechecks only the credential it was admitted on",
+          "[pg][stream][executions_sse][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig rig{db.dsn()};
+    Live L{rig};
+    const auto second = GENERATE(std::string{"same user"}, std::string{"second token"});
+    CAPTURE(second);
+    const auto exec = rig.ids.minter_pending;
+    auto both = rig.two_credentials(second);
+    // Every subscribe row is written by the session-bound writer; this route's plain `audit_fn`
+    // stores nothing in this rig.
+    const auto res = attach_and_deliver(L, exec, both.headers, "a1");
+    CHECK(rig.audit("execution.live_subscribe").size() == 1);
+
+    both.end_first();
+    L.advance(11s);
+    const auto run = test::drive_chunked_provider_once(*res);
+    CHECK(run.body.find("\"reason\":\"credential_revoked\"") != std::string::npos);
+    CHECK(run.done_called);
 }

@@ -15069,10 +15069,12 @@ private:
                                                            httplib::Response& res,
                                                            const std::string& securable_type,
                                                            const std::string& operation) {
-        auto result = auth_routes_->require_fleet_read(req, res, securable_type, operation);
+        std::optional<yuzu::server::auth::Session> session;
+        auto result =
+            auth_routes_->require_fleet_read(req, res, securable_type, operation, &session);
         if (!result)
             return {}; // admitted=false, res already written
-        return {true, result->visible_for_query()};
+        return {true, result->visible_for_query(), std::move(session)};
     }
 
     /// `require_fleet_read` for the Dashboard panel fragments: the same decision and scope, with
@@ -20218,6 +20220,7 @@ private:
                              .fleet_read_fn = fleet_read_fn, // WP06 F11
                              .audit_fn = audit_fn,
                              .resolve_session_fn = resolve_session_fn,
+                             .audit_as_session_fn = auth_routes_->audit_as_session_fn(),
                              .event_bus = &event_bus_,
                              .stream_budget = stream_budget_.get(),
                              .stream_authority_api = stream_authority_api, // #7815
@@ -24834,6 +24837,7 @@ private:
         // a cookie session, a 503 told apart from a refusal), never the loud `perm_fn`.
         wf_deps.response_probe_fn = draw_fleet_read_fn;
         wf_deps.audit_fn = audit_fn;
+        wf_deps.audit_as_session_fn = auth_routes_->audit_as_session_fn(); // #7815: SSE attach rows
         wf_deps.persist_audit_fn = audit_fn; // #4990: the drawer's response.forensics.read row
         wf_deps.emit_fn = [this](const std::string& event_type, const httplib::Request& req) {
             emit_event(event_type, req);

@@ -186,7 +186,10 @@ struct RestEventsHarness {
                 res.set_content(R"({"error":"forbidden"})", "application/json");
                 return {false, authz::deny_all()};
             }
-            return {true, fleet_read_scope};
+            auth::Session s; // the session `auth_fn` above resolves
+            s.username = "tester";
+            s.role = auth::Role::admin;
+            return {true, fleet_read_scope, s};
         };
         if (fleet_read_override)
             fleet_read_fn = std::move(fleet_read_override);

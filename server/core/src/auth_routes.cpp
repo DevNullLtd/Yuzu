@@ -28,6 +28,7 @@
 #include "mfa_qr.hpp"
 #include "mfa_step_up.hpp"
 #include "step_up_gate.hpp"
+#include "stream_attach.hpp"
 #include "oidc_principal.hpp" // oidc_principal_id — ADR-2001 §5 single principal-string builder
 #include "oidc_scim_link.hpp" // link_oidc_login_to_scim — ADR-2001 §2/D2 login-site orchestration
 #include "password_policy.hpp" // #5342 — password_exceeds_max (the /login max)
@@ -1073,6 +1074,8 @@ AuthRoutes::stream_authorities(const httplib::Request& req, const std::string& e
         auto& out = answers[i];
         out.credential = credential;
         out.confirmation_age = confirmation_age;
+        if (session)
+            out.credential_id = stream_attach::credential_id(*session);
         if (credential == auth::CredentialCheck::kRevoked) {
             out.scope = std::unexpected(authz::GateFailure::Unauthenticated);
             continue;

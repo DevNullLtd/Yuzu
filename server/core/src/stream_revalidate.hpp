@@ -200,6 +200,8 @@ struct StreamRecheck {
     std::vector<ScopeRead> scopes;
     /// How long ago the database confirmed the credential verdict; zero for a fresh read.
     std::chrono::milliseconds confirmation_age{0};
+    /// Which credential answered (`stream_attach::credential_id`); empty when no session was read.
+    std::string credential_id{};
 };
 
 /// The closed set of reasons a server-initiated close names on the wire (the final frame's

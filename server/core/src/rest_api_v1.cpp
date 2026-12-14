@@ -55,6 +55,7 @@
 #include "event_bus.hpp"
 #include "execution_event_bus.hpp"
 #include "execution_event_scope.hpp"
+#include "stream_attach.hpp"
 #include "stream_authority_api.hpp" // #7815: the stream authority seam of GET /api/v1/events
 #include "execution_model.hpp" // #4030: shared execution list/agent/kpi/response row builders
 #include "me_response.hpp" // shared GET /api/v1/me + /api/me + MCP get_me body builder
@@ -25709,8 +25710,8 @@ void RestApiV1::register_routes(
     // browser already knows the channel from the URL path.
     sink.Get("/api/v1/events", [auth_fn, fleet_read_fn, audit_fn, execution_tracker,
                                 execution_event_bus, metrics_registry, stream_budget,
-                                stream_authority_api](const httplib::Request& req,
-                                                      httplib::Response& res) {
+                                stream_authority_api, audit_as_session = audit_as_session_fn_](
+                                   const httplib::Request& req, httplib::Response& res) {
         // A4 correlation id binds every error / audit row / spdlog
         // line on this request to a single grep token. Generated
         // once up-front so 4xx branches and the audit row share it.
@@ -25735,11 +25736,25 @@ void RestApiV1::register_routes(
         auto gate = fleet_read_fn(req, res, "Execution", "Read");
         if (!gate.admitted)
             return; // gate already wrote the response.
-        // The fleet-read gate already authenticated the request. Re-read the
-        // resolved session only for ownership, audit, and stream budgeting.
-        auto session = auth_fn(req, res);
-        if (!session)
+        // One credential for the whole attach: ownership, audit, lease and recheck use the
+        // session the gate admitted. The second lookup only confirms it: a credential that
+        // died in between must not be replaced by another one on the request.
+        const std::optional<auth::Session>& session = gate.session;
+        const auto confirmed = auth_fn(req, res);
+        if (!confirmed)
             return;
+        if (!session || !stream_attach::same_credential(*session, *confirmed)) {
+            spdlog::warn("api.v1.events.subscribe: the credential changed during attach cid={}",
+                         cid);
+            res.status = 503;
+            res.set_header("Retry-After", "5");
+            res.set_content(detail::error_json_a4(503, "service unavailable", cid,
+                                                  /*retry_after_ms=*/5000, "retry the subscribe"),
+                            "application/json");
+            return;
+        }
+        const RestApiV1::AuditFn stream_audit =
+            audit_as_session ? audit_as(audit_as_session, *session) : audit_fn;
 
         // execution_id is mandatory for the W5.1 skeleton — see
         // sprint plan §2 R-4. Unfiltered subscription expands the
@@ -25851,8 +25866,8 @@ void RestApiV1::register_routes(
             // way the sibling MCP get_execution_status treats it — audit it
             // distinctly from a genuine 401/403, even though the caller-visible
             // response stays identical to a nonexistent execution_id.
-            (void)audit_fn(req, "api.v1.events.subscribe", "denied", "Execution", exec_id,
-                           "not found or outside caller's fleet-read scope cid=" + cid);
+            (void)stream_audit(req, "api.v1.events.subscribe", "denied", "Execution", exec_id,
+                               "not found or outside caller's fleet-read scope cid=" + cid);
             res.status = 404;
             res.set_content(detail::error_json_a4(404, "execution not found", cid),
                             "application/json");
@@ -25911,8 +25926,8 @@ void RestApiV1::register_routes(
         // header per PR #883 / PR W1.1 contract (CC6.6 evidence).
         bool audit_ok = true;
         try {
-            audit_ok = audit_fn(req, "api.v1.events.subscribe", "success", "Execution", exec_id,
-                                "correlation_id=" + cid);
+            audit_ok = stream_audit(req, "api.v1.events.subscribe", "success", "Execution", exec_id,
+                                    "correlation_id=" + cid);
         } catch (...) {
             audit_ok = false;
         }
@@ -25986,7 +26001,8 @@ void RestApiV1::register_routes(
             stream_revalidate::make_stream_watch(
                 stream_authority_api, attach_request, session->username,
                 std::vector<stream_revalidate::ScopeTarget>{{"Execution", "Read"}},
-                std::vector<stream_revalidate::ScopeSet>{gate.scope}, {}));
+                std::vector<stream_revalidate::ScopeSet>{gate.scope}, {},
+                stream_attach::credential_id(*session)));
         // The actor a close row names, captured now while the credential is still good (the
         // row is written at teardown, by when a revoked credential no longer resolves). Role
         // and class are derived as the MCP stream's close row derives them. This route is per

@@ -33,6 +33,10 @@ comments and string literals blanked:
   G. every `set_chunked_content_provider(` call in a source or header under server/core is one
      counted in PROVIDER_SITES. A new held-open response fails here until someone says how it is ended when
      the caller's authority changes (or why it need not be).
+  H. one credential for the whole attach (stream_attach.hpp): each route compares every later
+     lookup with the gate's session and hands that credential to its watch; server.cpp's fleet-read
+     conversion returns the admitted session and wires the session-bound audit writer to the two
+     Deps blocks.
 
 WHAT THIS DOES NOT PROVE (a lexical gate is not a C++ parser): a call kept in a block but made
 unreachable, a seam passed as a null pointer expression, or a guard whose body is wrong in a way
@@ -279,6 +283,43 @@ def check_provider_sites(files):
             if found.get(rel, 0) != PROVIDER_SITES.get(rel, 0)]
 
 
+# key -> how many `stream_attach::same_credential(` comparisons the route makes on attach.
+ATTACH_COMPARISONS = {"api_events": 1, "dashboard_exec": 1, "legacy_events": 2}
+
+
+def check_attach_binding(files):
+    fails = []
+    for key, (rel, anchor, _seam, _captured) in ROUTES.items():
+        got = route_block(files[rel], anchor) if rel in files else None
+        if got is None:
+            continue  # check A reports it
+        body = got[1]
+        found = body.count("stream_attach::same_credential(")
+        if found != ATTACH_COMPARISONS[key]:
+            fails.append("H: %s must compare the attach credential %d time(s) (found %d)"
+                         % (key, ATTACH_COMPARISONS[key], found))
+        if not re.search(r"stream_attach::credential_id\(\*session\)\)", body):
+            fails.append("H: %s does not hand the admitted credential to its watch" % key)
+    rel = SRC + "server.cpp"
+    if rel not in files:
+        return fails
+    code = blank(files[rel])
+    for what, pattern in (
+        ("the fleet-read conversion must ask require_fleet_read for the admitted session",
+         r"require_fleet_read\(req, res, securable_type, operation, &session\)"),
+        ("the fleet-read conversion must return the admitted session",
+         r"return\s*\{\s*true,\s*result->visible_for_query\(\),\s*std::move\(session\)\s*\}"),
+        ("the legacy_events::Deps{ block must wire .audit_as_session_fn",
+         r"\.audit_as_session_fn\s*=\s*auth_routes_->audit_as_session_fn\(\)\s*,"),
+        ("wf_deps.audit_as_session_fn must be wired",
+         r"wf_deps\.audit_as_session_fn\s*=\s*auth_routes_->audit_as_session_fn\(\)\s*;"),
+    ):
+        found = len(re.findall(pattern, code))
+        if found != 1:
+            fails.append("H: %s exactly once (found %d)" % (what, found))
+    return fails
+
+
 def check(files, watch_checked=WATCH_CHECKED_SURFACES):
     fails = []
     for key in ROUTES:
@@ -287,6 +328,7 @@ def check(files, watch_checked=WATCH_CHECKED_SURFACES):
     fails += check_require_auth(files)
     fails += check_frame(files)
     fails += check_provider_sites(files)
+    fails += check_attach_binding(files)
     return fails
 
 
@@ -338,8 +380,7 @@ def selftest():
     if moved == text or not check(dict(base, **{rest: moved})):
         failures.append("mutation not caught: rest: seam check moved after the gate")
     mutate("dashboard: seam not captured", wf,
-           "stream_budget, stream_authority_api](const httplib::Request& req,",
-           "stream_budget](const httplib::Request& req,")
+           "stream_budget, stream_authority_api,", "stream_budget,")
     # server.cpp
     srv = SRC + "server.cpp"
     mutate("server: legacy deps unwired", srv,
@@ -392,10 +433,23 @@ def selftest():
            "undo_subscribe.dismiss(); res.set_chunked_content_provider(a, b);")
     mutate("rest: gauge bumped before the guard", rest, "bool counted_active = false;",
            'metrics_registry->gauge("g", {}).increment(); bool counted_active = false;')
+    # check H: one credential for the whole attach.
+    for label, rel in (("rest", rest), ("dashboard", wf), ("legacy", legacy)):
+        mutate("%s: attach credential not compared" % label, rel,
+               "stream_attach::same_credential(", "stream_attach::any_credential(")
+        mutate("%s: watch not bound to the credential" % label, rel,
+               "stream_attach::credential_id(*session)));", "{}));")
+    mutate("server: gate session not asked for", srv,
+           "securable_type, operation, &session)", "securable_type, operation)")
+    mutate("server: wf audit writer unwired", srv,
+           "wf_deps.audit_as_session_fn = auth_routes_->audit_as_session_fn();", "")
+    mutate("server: legacy audit writer unwired", srv,
+           ".audit_as_session_fn = auth_routes_->audit_as_session_fn(),\n                             .event_bus",
+           ".event_bus")
     if failures:
         print("\n".join(failures))
         return 1
-    print("OK: 25 mutations caught, check B is not vacuous")
+    print("OK: 34 mutations caught, check B is not vacuous")
     return 0
 
 

@@ -3,6 +3,7 @@
 #include "dispatch_confined_arms.hpp" // #3424/#3511: ConfinedDispatchOutcome -- DispatchFn/CommandDispatchFn return type
 
 #include "stream_budget.hpp"
+#include "stream_attach.hpp"
 
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
@@ -204,6 +205,9 @@ public:
         /// = nothing proven = the section is not drawn. Do not wire `perm_fn` here: that gate is loud.
         FleetReadFn response_probe_fn;
         AuditFn audit_fn;
+        /// `AuthRoutes::audit_as_session_fn()`: the `GET /sse/executions/{id}` subscribe rows
+        /// name the admitted session. Unwired (tests): `audit_fn`.
+        yuzu::server::stream_attach::AuditAsSessionFn audit_as_session_fn;
         /// #4990: persist-reporting sink for the drawer's `response.forensics.read` row (set-and-
         /// proceed: a failed persist sets `Sec-Audit-Failed` and the drawer still renders). Unwired
         /// is audit-off, the established `AuditFn` contract (`rest_audit.hpp`): no row is written.

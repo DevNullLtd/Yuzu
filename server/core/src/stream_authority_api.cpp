@@ -135,6 +135,7 @@ StreamAuthorityApi::RecheckFn recheck_via_auth_routes(AuthRoutes& auth) {
                                           : to_scope_read(answer.scope.error()));
         StreamRecheck out{answers.front().credential, std::move(scopes)};
         out.confirmation_age = answers.front().confirmation_age;
+        out.credential_id = std::move(answers.front().credential_id);
         return out;
     };
 }
@@ -183,17 +184,25 @@ StreamAuthorityWatch make_stream_watch(std::shared_ptr<const StreamAuthorityApi>
                                        std::shared_ptr<const httplib::Request> attach_request,
                                        std::string principal, std::vector<ScopeTarget> targets,
                                        std::vector<ScopeSet> attach_scopes,
-                                       std::function<bool()> closing) {
+                                       std::function<bool()> closing,
+                                       std::string attach_credential) {
     const auto cfg = api->watch;
     const auto clock = api->clock;
     std::string expected = principal;
-    return StreamAuthorityWatch(std::move(principal), std::move(attach_scopes), cfg, clock,
-                                [api = std::move(api), req = std::move(attach_request),
-                                 expected = std::move(expected), targets = std::move(targets),
-                                 closing = std::move(closing)]() -> StreamRecheck {
-                                    const RecheckClosingScope scope{closing};
-                                    return api->recheck(*req, expected, targets);
-                                });
+    return StreamAuthorityWatch(
+        std::move(principal), std::move(attach_scopes), cfg, clock,
+        [api = std::move(api), req = std::move(attach_request), expected = std::move(expected),
+         targets = std::move(targets), closing = std::move(closing),
+         attach = std::move(attach_credential)]() -> StreamRecheck {
+            const RecheckClosingScope scope{closing};
+            auto out = api->recheck(*req, expected, targets);
+            // The request is read again, so another credential of the same
+            // user can answer for a dead one. That is not the credential
+            // this stream was admitted on.
+            if (!attach.empty() && !out.credential_id.empty() && out.credential_id != attach)
+                out.credential = auth::CredentialCheck::kRevoked;
+            return out;
+        });
 }
 
 const char* close_event_name(StreamCloseReason reason) noexcept {

@@ -44,6 +44,9 @@ scope with that session and the marker set and calls the unchanged `require_flee
 carries the credential verdict together with the visible set or the gate failure. The scope restores the
 outer one on exit. `AuthRoutes::stream_authority` is the single-pair wrapper over the same entry point.
 
+The answer also names the credential that was read (`stream_attach::credential_id`). The stream's watch
+compares it with the credential of the session admitted at attach and treats a different one as revoked.
+
 ## Why the gate is not edited instead
 
 The alternative (option 2 in the ruling) splits `require_fleet_read` into a decision part and a render

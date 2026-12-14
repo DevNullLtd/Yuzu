@@ -836,6 +836,15 @@ existing `require_fleet_read` gate run unchanged, so a future change to what tha
 what keeps a stream open; nothing here copies its logic. The owning account of a human API token is
 not checked, because a fresh request with that token is not checked against it either.
 
+**One credential per attach.** A request can carry a session cookie and an API token at once, and the
+server takes the first that still works. A stream uses one of them: the session its fleet-read gate
+admitted serves ownership, the stream lease, the route's own audit rows and the recheck. Every other
+lookup on the attach path, the legacy route's second gate included, must answer with the same
+credential (user, credential kind, token, MCP tier, service scope and principal kind), or the attach is
+refused with a 503 before the lease and the bus subscription. A recheck answered by another credential,
+the same user's included, closes the stream as `credential_revoked`. A gate's own refusal row still
+resolves the request for its actor.
+
 **One exception to "any difference closes it".** With RBAC enforcement off, a replica whose cached view
 of that setting is older than its 5 s refresh bound has the gate skip its legacy-open arm, so a caller
 with no grant would read as refused or narrowed although nothing changed. A recheck therefore samples
@@ -913,7 +922,7 @@ about 150 seconds and then resume. No metric or alert reports a parked recheck (
 are counted only when the stream's next pass runs). A server shutdown does not interrupt a parked recheck or a parked
 close-row write either: if one outlasts the 15 s listener bound, the process force-exits and skips the
 rest of its teardown. A recheck that asks two permissions (the legacy `/events`) does not start the
-second one once the server is stopping; it reads as unknown. A definitive answer already read, such as a
+second one once the server is stopping; it reads as Degraded. A definitive answer already read, such as a
 revoked credential, a refusal or a changed scope, can still close the stream with its frame and audit
 row.
 

@@ -311,6 +311,8 @@ struct StreamAuthority {
     /// be narrower than a fresh answer only because of that. The watch takes it as confirmation
     /// only when it equals the attach-time scope, and otherwise does not act on it.
     bool narrowed_on_stale_view = false;
+    /// Which credential answered (`stream_attach::credential_id`); empty when no session was read.
+    std::string credential_id{};
 };
 
 /// Extracted auth helpers and route handlers (Phase 2 of god-object decomposition).
@@ -886,7 +888,8 @@ public:
     /// (documented Breaking change).
     [[nodiscard]] std::expected<authz::ListAuthority, authz::GateFailure>
     require_fleet_read(const httplib::Request& req, httplib::Response& res,
-                       const std::string& securable_type, const std::string& operation);
+                       const std::string& securable_type, const std::string& operation,
+                       std::optional<auth::Session>* admitted_session = nullptr);
 
     /// The single-agent confinement gate: does `agent_id` carry the
     /// `service` tag matching this session's `token_scope_service`?

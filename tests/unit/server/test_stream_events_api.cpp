@@ -87,7 +87,10 @@ struct EventsRoute {
             [this](const httplib::Request&, httplib::Response&, const std::string&,
                    const std::string&) -> authz::FleetReadGate {
             ++fleet_read_calls;
-            return {true, std::nullopt};
+            auth::Session s; // the session `auth_fn` above resolves
+            s.username = "tester";
+            s.role = auth::Role::admin;
+            return {true, std::nullopt, s};
         };
         api.register_routes(sink, auth_fn, perm_fn, audit_fn,
                             /*rbac_store=*/nullptr, /*mgmt_store=*/nullptr, /*token_store=*/nullptr,
@@ -247,6 +250,7 @@ struct EventsRig {
                            const std::string&, const std::string&, const std::string&) -> bool {
             return true;
         };
+        api.set_audit_as_session_fn(r.auth->audit_as_session_fn()); // as server.cpp wires it
         api.register_routes(sink, r.auth_fn(), r.perm_fn(), audit_fn,
                             /*rbac_store=*/nullptr, /*mgmt_store=*/nullptr, /*token_store=*/nullptr,
                             /*quarantine_store=*/nullptr, /*response_store=*/nullptr,
@@ -1062,4 +1066,71 @@ TEST_CASE("events stream: publish racing a close never writes a frame after the 
     CHECK(R.closes("credential_revoked") == static_cast<double>(kIterations));
     CHECK(R.close_rows().size() == static_cast<std::size_t>(kIterations));
     CHECK(R.rechecks == kIterations);
+}
+
+// ── one credential for the whole attach ──────────────────────────────────────
+
+TEST_CASE("GET /api/v1/events refuses an attach whose credential dies while another on the "
+          "request answers",
+          "[pg][stream][events_api][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    EventsRig E{db.dsn()};
+    const auto second =
+        GENERATE(std::string{"same user"}, std::string{"other user"}, std::string{"second token"});
+    CAPTURE(second);
+    const auto exec = E.r.ids.minter_pending;
+    auto both = E.r.two_credentials(second);
+    {
+        const auto whole = E.attach(exec, both.headers); // both alive: admitted
+        CHECK(whole->content_provider_);
+    }
+    const auto rows_before = E.r.audit("api.v1.events.subscribe").size();
+
+    E.r.on_admit = [&](authz::FleetReadGate&) {
+        both.end_first();
+    };
+    const auto res = E.sink.dispatch("GET", "/api/v1/events?execution_id=" + exec, {},
+                                     "application/json", both.headers);
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK_FALSE(res->content_provider_);
+    CHECK(E.r.audit("api.v1.events.subscribe").size() == rows_before);
+    E.expect_released(exec);
+}
+
+TEST_CASE("GET /api/v1/events refuses an admit that reports no session",
+          "[pg][stream][events_api][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    EventsRig E{db.dsn()};
+    E.r.on_admit = [](authz::FleetReadGate& gate) {
+        gate.session.reset();
+    };
+    const auto res =
+        E.sink.dispatch("GET", "/api/v1/events?execution_id=" + E.r.ids.minter_pending, {},
+                        "application/json", ExecutionOwnerRig::bearer(E.r.creds.mina));
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK_FALSE(res->content_provider_);
+    E.expect_released(E.r.ids.minter_pending);
+}
+
+TEST_CASE("GET /api/v1/events rechecks only the credential it was admitted on",
+          "[pg][stream][events_api][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    EventsRig E{db.dsn()};
+    const auto second = GENERATE(std::string{"same user"}, std::string{"second token"});
+    CAPTURE(second);
+    const auto exec = E.r.ids.minter_pending;
+    auto both = E.r.two_credentials(second);
+    const auto res = E.attach(exec, both.headers);
+    // The success row names the admitted session, written by the session-bound writer (the
+    // route's plain `audit_fn` in this rig stores nothing).
+    CHECK(E.r.audit("api.v1.events.subscribe").size() == 1);
+
+    both.end_first();
+    E.clock.advance(11s);
+    E.transition(exec, "a1");
+    const auto run = drive(*res);
+    CHECK(run.body == EventsRig::close_frame(*res, exec, "credential_revoked"));
+    CHECK(run.done_called);
 }

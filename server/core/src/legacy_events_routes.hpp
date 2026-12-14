@@ -62,7 +62,8 @@
 ///                  recheck and the close row use, and no answer there is a 503. The
 ///                  pre-routing chokepoint is the authentication gate for this route.)
 
-#include "authz_gates.hpp" // authz::FleetReadGate - FleetReadFn (WP06 F11)
+#include "authz_gates.hpp"
+#include "stream_attach.hpp" // authz::FleetReadGate - FleetReadFn (WP06 F11)
 
 #include <yuzu/server/auth.hpp>
 
@@ -102,9 +103,10 @@ struct Deps {
                            const std::string& target_id)>;
     /// Wraps `AuthRoutes::resolve_session` — same shape/posture as every
     /// other #2542 module's `resolve_session_fn` (non-blocking, never
-    /// writes to `res`). It names the principal the stream is leased, rechecked
-    /// and audited as. When wired and it returns nothing for a request both
-    /// gates just admitted, the route answers 503 (#7815).
+    /// writes to `res`). It only confirms the session the gates admitted
+    /// (`stream_attach.hpp`): when wired and it returns nothing, or another
+    /// credential, for a request both gates just admitted, the route answers
+    /// 503 (#7815).
     using ResolveSessionFn = std::function<std::optional<auth::Session>(const httplib::Request&)>;
 
     /// WP06 F11: the injected twin of `AuthRoutes::require_fleet_read` (same
@@ -129,6 +131,9 @@ struct Deps {
     FleetReadFn fleet_read_fn;
     AuditFn audit_fn;
     ResolveSessionFn resolve_session_fn;
+    /// `AuthRoutes::audit_as_session_fn()`: the route's own refusal row names the admitted
+    /// session. Unwired (tests): `audit_fn`.
+    yuzu::server::stream_attach::AuditAsSessionFn audit_as_session_fn;
     /// `ServerImpl::event_bus_` (`detail::EventBus`, by-value member) — the
     /// legacy dashboard bus this route subscribes to. Never null in
     /// production.

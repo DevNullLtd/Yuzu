@@ -5,6 +5,7 @@
 #include "principal_quota_gate.hpp" // adopt_quota_slot_into_stream
 #include "rest_a4_envelope.hpp"
 #include "rest_a4_envelope_http.hpp" // a4_denial: body + X-Correlation-Id header together
+#include "stream_attach.hpp"
 #include "stream_authority_api.hpp" // #7815: the stream authority seam of GET /events
 #include "stream_budget.hpp"
 
@@ -101,15 +102,39 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
         // scope each gate returned (always unrestricted here: an engaged scope is refused below).
         std::vector<stream_revalidate::ScopeTarget> watch_targets;
         std::vector<stream_revalidate::ScopeSet> attach_scopes;
+        // One credential for the whole attach: the session the first gate admitted. Every later
+        // lookup must answer with the same one, or the attach is refused before the lease and the
+        // bus subscription (a credential that died in between must not be replaced by another).
+        std::optional<auth::Session> session;
+        const auto refuse_retryably = [&res] {
+            res.status = 503;
+            res.set_header("Retry-After", "5");
+            res.set_content(detail::a4_denial(res, 503, "service unavailable",
+                                              detail::A4ErrorOpts{.retry_after_ms = 5000}),
+                            "application/json");
+        };
         for (const char* type : {"Response", "Execution"}) {
             const auto gate = deps.fleet_read_fn(req, res, type, "Read");
             if (!gate.admitted)
                 return; // the gate rendered its own 401/403/503 and audit row
+            if (!gate.session ||
+                (session && !stream_attach::same_credential(*session, *gate.session))) {
+                spdlog::warn("/events: the credential changed during attach; refusing the stream");
+                refuse_retryably();
+                return;
+            }
+            session = gate.session;
             if (gate.scope.has_value()) {
                 // Audited like every sibling refusal; the 403 does not depend on the write.
-                if (deps.audit_fn)
+                const std::string detail_text =
+                    std::string("reason=scoped_authority securable=") + type;
+                if (deps.audit_as_session_fn)
+                    (void)deps.audit_as_session_fn(
+                        req, *session, auth::role_to_string(auth::effective_role(*session)),
+                        "events.stream.access_denied", "denied", "", "", detail_text);
+                else if (deps.audit_fn)
                     (void)deps.audit_fn(req, "events.stream.access_denied", "denied", "", "",
-                                        std::string("reason=scoped_authority securable=") + type);
+                                        detail_text);
                 res.status = 403;
                 res.set_content(
                     detail::a4_denial(res, 403, std::string("permission denied: ") + type + ":Read",
@@ -121,32 +146,23 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
             attach_scopes.push_back(gate.scope);
         }
 
-        std::string principal = "anonymous";
-        std::size_t per_principal = detail::kPerPrincipalAnonymous;
-        // Who the close audit row names, captured now while the credential is good (the row is
-        // written after it may have been revoked). The "anonymous" values are used only
-        // where no resolver is wired at all, which server.cpp never does.
-        stream_revalidate::StreamClosePrincipal close_principal{"anonymous", "", ""};
         if (deps.resolve_session_fn) {
-            const auto sess = deps.resolve_session_fn(req);
-            if (!sess) {
-                // Both gates admitted this caller a moment ago, so no answer here is a
-                // sign-out or a store failure between the two reads. A stream opened as
-                // "anonymous" could not be rechecked as its caller: refuse, retryably,
-                // before the lease and the bus subscription.
-                spdlog::warn("/events: no session after admission; refusing the stream");
-                res.status = 503;
-                res.set_header("Retry-After", "5");
-                res.set_content(detail::a4_denial(res, 503, "service unavailable",
-                                                  detail::A4ErrorOpts{.retry_after_ms = 5000}),
-                                "application/json");
+            const auto confirmed = deps.resolve_session_fn(req);
+            if (!confirmed || !stream_attach::same_credential(*session, *confirmed)) {
+                // Both gates admitted this caller a moment ago, so this is a sign-out, a revoke
+                // or a store failure between the reads.
+                spdlog::warn("/events: the credential changed during attach; refusing the stream");
+                refuse_retryably();
                 return;
             }
-            principal = sess->username;
-            per_principal = detail::kPerPrincipalDashboard;
-            close_principal = {sess->username, auth::role_to_string(auth::effective_role(*sess)),
-                               sess->is_engine() ? "engine" : ""};
         }
+        const std::string principal = session->username;
+        const std::size_t per_principal = detail::kPerPrincipalDashboard;
+        // Who the close audit row names, captured now while the credential is good (the row is
+        // written after it may have been revoked).
+        const stream_revalidate::StreamClosePrincipal close_principal{
+            session->username, auth::role_to_string(auth::effective_role(*session)),
+            session->is_engine() ? "engine" : ""};
         auto lease = std::make_shared<detail::StreamBudget::Lease>();
         if (deps.stream_budget) {
             auto admitted = deps.stream_budget->try_acquire(detail::SseSurface::kLegacyEvents,
@@ -178,7 +194,8 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
         auto watch_state = std::make_shared<StreamWatchState>(stream_revalidate::make_stream_watch(
             deps.stream_authority_api, attach_request, principal, std::move(watch_targets),
             std::move(attach_scopes),
-            [budget = deps.stream_budget] { return budget && budget->closing(); }));
+            [budget = deps.stream_budget] { return budget && budget->closing(); },
+            stream_attach::credential_id(*session)));
         watch_state->close_info.surface = detail::SseSurface::kLegacyEvents;
         watch_state->close_info.request = std::move(attach_request);
         watch_state->close_info.principal = std::move(close_principal);

@@ -28,6 +28,7 @@
 #include <yuzu/metrics.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <nlohmann/json.hpp>
 
 #include <atomic>
@@ -104,6 +105,7 @@ struct LegacyRoute {
     detail::StreamBudget budget{detail::StreamBudget::Config{}};
     int fleet_read_calls = 0;
     std::optional<auth::Session> session;
+    std::optional<auth::Session> gate_session; ///< when the gates answer differently
 
     test::TestRouteSink sink;
 
@@ -157,7 +159,9 @@ struct LegacyRoute {
         deps.fleet_read_fn = [this](const httplib::Request&, httplib::Response&, const std::string&,
                                     const std::string&) -> authz::FleetReadGate {
             ++fleet_read_calls;
-            return authz::FleetReadGate{.admitted = true, .scope = std::nullopt};
+            return authz::FleetReadGate{.admitted = true,
+                                        .scope = std::nullopt,
+                                        .session = gate_session ? gate_session : session};
         };
         deps.audit_fn = [](const httplib::Request&, const std::string&, const std::string&,
                            const std::string&, const std::string&, const std::string&) {
@@ -542,6 +546,7 @@ TEST_CASE("a session that no longer resolves after admission is refused, never s
           "anonymous",
           "[stream][legacy_events][7815]") {
     LegacyRoute r; // the gates admit; the resolver returns nothing
+    r.gate_session = make_session("mina", auth::Role::admin);
     const auto res = r.attach();
     REQUIRE(res);
     CHECK(res->status == 503);
@@ -928,6 +933,7 @@ struct RealLegacyRoute {
             return true;
         };
         deps.resolve_session_fn = r.resolve_session_fn();
+        deps.audit_as_session_fn = r.auth->audit_as_session_fn(); // as server.cpp wires it
         deps.stream_authority_api = sr::make_stream_authority_api(
             sr::recheck_via_auth_routes(*r.auth), sr::principal_audit_via_auth_routes(*r.auth),
             &metrics, [this] { return now; }, cfg);
@@ -1000,4 +1006,121 @@ TEST_CASE("a stopping server ends the legacy stream with no frame, recheck or au
     }
     CHECK(r.budget.active() == 0);
     CHECK(r.bus.listener_count() == 0);
+}
+
+// -- one credential for the whole attach ----------------------------------------------------
+
+TEST_CASE("the legacy stream refuses an attach whose credential dies between any two lookups",
+          "[pg][stream][legacy_events][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    yuzu::test::ExecutionOwnerRig rig{db.dsn()};
+    RealLegacyRoute r{rig};
+    const auto second =
+        GENERATE(std::string{"same user"}, std::string{"other user"}, std::string{"second token"});
+    // 1 = between the two gates, 2 = between the second gate and the resolver.
+    const int after = GENERATE(1, 2);
+    CAPTURE(second, after);
+    auto both = rig.two_credentials(second);
+    {
+        const auto whole = r.sink.Get("/events", both.headers); // both alive: admitted
+        REQUIRE(whole);
+        CHECK(whole->status == 200);
+    }
+    r.gate_calls = 0;
+    r.after_gate = [&](int n) {
+        if (n == after)
+            both.end_first();
+    };
+    const auto res = r.sink.Get("/events", both.headers);
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK_FALSE(res->content_provider_);
+    CHECK(r.budget.active() == 0);
+    CHECK(r.bus.listener_count() == 0);
+}
+
+TEST_CASE("the legacy stream refuses an admit that reports no session",
+          "[pg][stream][legacy_events][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    yuzu::test::ExecutionOwnerRig rig{db.dsn()};
+    RealLegacyRoute r{rig};
+    rig.on_admit = [](authz::FleetReadGate& gate) {
+        gate.session.reset();
+    };
+    const auto res = r.sink.Get("/events", yuzu::test::ExecutionOwnerRig::bearer(rig.creds.mina));
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK_FALSE(res->content_provider_);
+    CHECK(r.budget.active() == 0);
+}
+
+TEST_CASE("the legacy stream rechecks only the credential it was admitted on",
+          "[pg][stream][legacy_events][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    yuzu::test::ExecutionOwnerRig rig{db.dsn()};
+    RealLegacyRoute r{rig};
+    const auto second = GENERATE(std::string{"same user"}, std::string{"second token"});
+    CAPTURE(second);
+    auto both = rig.two_credentials(second);
+    const auto res = r.sink.Get("/events", both.headers);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+
+    both.end_first();
+    r.now += 11s;
+    r.bus.publish("command-output", "after-end");
+    const auto run = test::drive_chunked_provider_once(*res);
+    CHECK(run.body.find("\"reason\":\"credential_revoked\"") != std::string::npos);
+    CHECK(run.body.find("after-end") == std::string::npos);
+    CHECK(run.done_called);
+}
+
+TEST_CASE("the legacy scoped refusal row names the admitted session",
+          "[pg][stream][legacy_events][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    yuzu::test::ExecutionOwnerRig rig{db.dsn()};
+    RealLegacyRoute r{rig};
+    // bob's grant is management-group scoped; mina's token sits behind his cookie.
+    const auto cookie = rig.cookie_session("bob");
+    auto headers = yuzu::test::ExecutionOwnerRig::cookie(cookie);
+    headers["Authorization"] = "Bearer " + rig.creds.mina;
+    r.after_gate = [&](int) {
+        rig.sign_out(cookie);
+    }; // before the route writes its row
+    const auto res = r.sink.Get("/events", headers);
+    REQUIRE(res);
+    CHECK(res->status == 403);
+
+    AuditQuery q;
+    q.action = "events.stream.access_denied";
+    const auto rows = rig.audit_store.query(q);
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    CHECK(rows->front().principal == "bob");
+}
+
+TEST_CASE("credential_id tells apart every part of a credential and ignores role",
+          "[stream][legacy_events][7815]") {
+    using yuzu::server::stream_attach::same_credential;
+    const auto base = make_session("mina", auth::Role::admin);
+    auto changed = base;
+    changed.role = auth::Role::user;
+    CHECK(same_credential(base, changed));
+
+    for (std::string auth::Session::* field :
+         {&auth::Session::username, &auth::Session::auth_source, &auth::Session::api_token_id,
+          &auth::Session::mcp_tier, &auth::Session::token_scope_service,
+          &auth::Session::principal_kind}) {
+        auto other = base;
+        other.*field += "x";
+        CHECK_FALSE(same_credential(base, other));
+    }
+    // Length-prefixed: moving a character across two fields is still a different credential.
+    auto left = base;
+    auto right = base;
+    left.mcp_tier = "ab";
+    left.token_scope_service = "c";
+    right.mcp_tier = "a";
+    right.token_scope_service = "bc";
+    CHECK_FALSE(same_credential(left, right));
 }

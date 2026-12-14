@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -225,6 +226,9 @@ struct FleetReadGate {
     /// that forgets to overwrite this on the admitted path filters
     /// everything out rather than leaking the whole fleet.
     VisibleSet scope{deny_all()};
+    /// The session this gate authenticated and admitted. The stream routes use it for the whole
+    /// attach (`stream_attach.hpp`) and refuse an admit that reports none.
+    std::optional<auth::Session> session{};
 };
 
 } // namespace yuzu::server::authz
