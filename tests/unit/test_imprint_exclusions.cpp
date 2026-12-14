@@ -1,6 +1,6 @@
 /**
  * test_imprint_exclusions.cpp -- the baseline's exclusion rules (ADR-3019 D3): the operator's list,
- * its wire spelling, the match on component boundaries and Imprint's own store files. Pure: every
+ * its wire spelling, the match on component boundaries and Imprint's own store directory. Pure: every
  * case feeds strings, none touches a filesystem.
  */
 #include <catch2/catch_test_macros.hpp>
