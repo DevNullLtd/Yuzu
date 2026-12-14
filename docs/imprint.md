@@ -175,8 +175,10 @@ filesystem mounted at the same place) has its entries removed by row and is walk
 
 - A stamp is a file's identity, size and times. Content rewritten with the same size and times is not seen
   until one of them changes.
-- The walk is not a snapshot: an entry created behind the resume point between two slices can be missed
-  until the volume is walked again.
+- The walk is not a snapshot, and a volume is walked once: again only after the exclusion list changes or
+  the volume is replaced. A name created behind the walk's position (between two slices, or between two pages
+  of a directory being listed) can be missing from the index, and nothing in this build finds it later. The
+  volume never reads `current`.
 - **Not every blocking call is bounded.** ADR-3019 D6 asks that every blocking call be bounded under
   ADR-3008, and this build does not meet it. The Windows volume list, the Windows hash and the device load
   reading are agent-core calls that return at a deadline. A directory listing or a file open on any

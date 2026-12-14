@@ -1436,6 +1436,13 @@ TEST_CASE("imprint baseline: a step walks the first volume, then digests it, the
     CHECK(r.hashed_paths.size() == 2);
     CHECK(file_state(r, "a") == "hashed//0");
     CHECK(r.volume_state(r.unit.volume_key) == "building");
+    // A volume is walked once: a later step lists nothing more, and a walked and hashed volume still reads
+    // building, since no code path sets current.
+    const auto pages = r.tree.page_calls.size();
+    CHECK(r.step() == TickOutcome::idle);
+    CHECK(r.tree.page_calls.size() == pages);
+    CHECK(r.progress().phase == BaselinePhase::enumerated);
+    CHECK(r.volume_state(r.unit.volume_key) == "building");
 }
 
 TEST_CASE("imprint baseline: with the switch off a step opens nothing and writes nothing", "[imprint][baseline][step]") {
