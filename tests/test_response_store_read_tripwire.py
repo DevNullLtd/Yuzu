@@ -578,7 +578,7 @@ def check_policy_verdict_sites(files: dict[str, str]) -> list[str]:
             errors.append(f"{rel}: {n} policy_verdict_read() call(s), expected {want}")
     for rel, want in sorted(POLICY_VERDICT_READ_SITES.items()):
         if rel not in found:
-            errors.append(f"frozen policy_verdict_read() site no longer present: {rel} "
+            errors.append(f"frozen policy_verdict_read() site not found: {rel} "
                           f"(expected {want}): update the list")
     return errors
 
