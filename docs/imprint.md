@@ -157,7 +157,7 @@ With no parameter it changes nothing and answers the settings, the indexing stat
 number of entries it holds (the names of files; `unknown` when a figure could not be read, never 0).
 With parameters it checks every one first: if any is malformed the call fails with an `error|` row and
 **none of the request is stored**. Otherwise all are stored together and the worker is woken. A budget under
-64 MiB is accepted: it stops admission and trims the store to it (section 4), which empties the index at
+64 MiB is accepted: it stops admission and trims the store to it (section 4), which evicts every directory below a volume root at
 16 MiB or less.
 
 The instruction needs `Infrastructure:Write` and is approval-gated for anyone but an administrator

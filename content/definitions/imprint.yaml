@@ -31,7 +31,7 @@ metadata:
     budget_reduction_pending until it does, and evicted entries are not
     restored by raising the budget again. A budget under 67108864 (64 MiB) is
     accepted, stops admission and reads disabled_budget_too_small; the store is
-    still trimmed to it, so 16777216 (16 MiB) or less empties the index, and
+    still trimmed to it, so at 16777216 (16 MiB) or less every directory below a volume root is evicted, and
     enabled=false is how to stop indexing and keep the index. If the store could not be opened
     the call answers an error| line (store_unavailable) and exit code 1.
   tags: [imprint, file-identity, configuration]
@@ -74,7 +74,7 @@ spec:
           number is refused with an error| line and nothing changes. A value
           under 67108864 (64 MiB) is stored, stops admission and reads
           disabled_budget_too_small, and the store is still trimmed to it: 16777216
-          (16 MiB) or less empties the index. Use enabled=false to stop indexing
+          (16 MiB) or less every directory below a volume root is evicted. Use enabled=false to stop indexing
           and keep the index.
           Lowering it makes maintenance evict the coldest directories until the
           store fits; raising it again does not restore what was evicted.

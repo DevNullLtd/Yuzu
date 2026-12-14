@@ -1194,8 +1194,8 @@ TEST_CASE("imprint db: lowering the budget reports a pending reduction until the
     CHECK(idle->freed_pages == 0);
 }
 
-TEST_CASE("imprint db: a budget under the minimum stops admission and still trims to it, so 16 MiB or "
-          "less empties the index",
+TEST_CASE("imprint db: a budget under the minimum stops admission and still trims to it, so at 16 MiB or "
+          "less every directory below a volume root is evicted",
           "[imprint][db][budget]") {
     // The wording operators read (docs/imprint.md section 4): the state reads
     // disabled_budget_too_small for every budget under 64 MiB, and eviction still brings the store
