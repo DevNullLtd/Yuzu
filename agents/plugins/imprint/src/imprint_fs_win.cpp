@@ -79,8 +79,10 @@ enum class Judgement { file, recalled, link, other };
     return now.type == fsw::DirEntry::Type::link ? Judgement::link : Judgement::other;
 }
 
-/// What a bounded handle hash that did not return a digest means for the file's row.
-[[nodiscard]] HashKind hash_kind_of(const yuzu::agent::win::HandleHashResult& r) noexcept {
+} // namespace
+
+/// What a bounded handle hash's answer means for the file's row (declared in imprint_fs.hpp for its test).
+HashKind hash_kind_of(const yuzu::agent::win::HandleHashResult& r) noexcept {
     using yuzu::agent::BoundedStatus;
     using yuzu::agent::win::HandleHashOutcome;
     switch (r.status) {
@@ -121,6 +123,8 @@ enum class Judgement { file, recalled, link, other };
     }
     return HashKind::read_failure;
 }
+
+namespace {
 
 /// One unit's filesystem: the shared Windows leg for the drive root. Not thread-safe: one walk at a time, as
 /// the leg. Everything is opened lazily, on first use, on the thread that walks, and closed in the leg's

@@ -24,7 +24,15 @@
 #include <utility>
 #include <vector>
 
+namespace yuzu::agent::win {
+struct HandleHashResult;
+}
+
 namespace yuzu::imprint {
+
+/// What a bounded handle hash's answer means for the file's row: a status that is not Completed, or one of the
+/// outcomes. Defined in imprint_fs_win.cpp (Windows only); declared here for the Windows shell's test.
+[[nodiscard]] HashKind hash_kind_of(const yuzu::agent::win::HandleHashResult& r) noexcept;
 
 /// The 32 bytes a 64-character hex digest names; nullopt when the text is not 64 characters long. The
 /// callers pass a bounded hasher's own lower-case hex, so the characters themselves are not checked.

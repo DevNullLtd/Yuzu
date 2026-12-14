@@ -20,6 +20,8 @@
 #include "test_helpers.hpp"
 #include "win_junction_test_support.hpp"
 
+#include <yuzu/agent/win_file_hash.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -89,6 +91,38 @@ fsw::DirEntry file_entry(std::string name, std::uint64_t leg_hint = 0) {
 }
 
 } // namespace
+
+TEST_CASE("imprint fs win: every answer of the bounded handle hash maps to its own verdict, none to a digest",
+          "[imprint][fs]") {
+    using yuzu::agent::BoundedStatus;
+    using yuzu::agent::win::HandleHashOutcome;
+    using yuzu::agent::win::HandleHashResult;
+    const auto of = [](BoundedStatus status, HandleHashOutcome outcome) {
+        HandleHashResult r;
+        r.status = status;
+        r.outcome = outcome;
+        return hash_kind_of(r);
+    };
+    // the call did not complete: the file stays pending for a later batch, or timed out
+    CHECK(of(BoundedStatus::TimedOut, HandleHashOutcome::ok) == HashKind::timeout);
+    CHECK(of(BoundedStatus::Busy, HandleHashOutcome::ok) == HashKind::busy);
+    CHECK(of(BoundedStatus::Abandoned, HandleHashOutcome::ok) == HashKind::busy);
+    CHECK(of(BoundedStatus::Rejected, HandleHashOutcome::ok) == HashKind::busy);
+    // the call completed: each outcome keeps its own cause
+    constexpr auto kDone = BoundedStatus::Completed;
+    CHECK(of(kDone, HandleHashOutcome::ok) == HashKind::ok);
+    CHECK(of(kDone, HandleHashOutcome::cancelled) == HashKind::interrupted);
+    CHECK(of(kDone, HandleHashOutcome::timeout) == HashKind::timeout);
+    CHECK(of(kDone, HandleHashOutcome::not_regular) == HashKind::not_regular);
+    CHECK(of(kDone, HandleHashOutcome::link) == HashKind::link);
+    CHECK(of(kDone, HandleHashOutcome::placeholder) == HashKind::placeholder);
+    CHECK(of(kDone, HandleHashOutcome::changed) == HashKind::changed);
+    CHECK(of(kDone, HandleHashOutcome::sharing_violation) == HashKind::sharing_violation);
+    CHECK(of(kDone, HandleHashOutcome::access_denied) == HashKind::access_denied);
+    for (const auto other : {HandleHashOutcome::oversize, HandleHashOutcome::read_failed, HandleHashOutcome::reopen_failed,
+                             HandleHashOutcome::unsupported, HandleHashOutcome::unknown})
+        CHECK(of(kDone, other) == HashKind::read_failure);
+}
 
 TEST_CASE("imprint fs win: the hash reads on its own worker, so the deadline is not stretched for the duty nap",
           "[imprint][fs]") {
