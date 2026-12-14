@@ -90,7 +90,12 @@ inline constexpr std::uint32_t kMaxVolumeExtents = 32;
 /// measured on a real host.
 inline constexpr std::chrono::milliseconds kVolumesDeadline{15000};
 
-/// The longest the names-only listing is given by its own bound. A caller with less time left passes less.
+/// The longest the names-only listing is given by its own bound. A caller with less time left passes less. ADR-3008
+/// D6 wants it at least 4x the worst healthy time. Measured (2026-12-14, one Windows 11 host, an MSVC debug build,
+/// three fixed volumes of which one has a drive letter; a throwaway program, not committed): nine consecutive calls of
+/// `read_volume_names` alone, the cold first call included, each answered Completed with all three volumes and took
+/// 0.16 ms at the fastest, 0.18 ms at the median and 0.68 ms at the slowest, the first. The bar is 1,250 ms, so 5000 ms
+/// stands.
 inline constexpr std::chrono::milliseconds kVolumeNamesDeadline{5000};
 
 /// Reads every volume in ONE bounded call. Non-Windows builds answer Completed with no volume.

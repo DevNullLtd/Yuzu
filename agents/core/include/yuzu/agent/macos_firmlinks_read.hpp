@@ -46,8 +46,11 @@
 
 namespace yuzu::agent {
 
-/// The reads answer in milliseconds on a healthy host; this only bounds a call that never returns. Set before it was
-/// measured: the leg records the healthy time and the constant is raised if four times that exceeds it.
+/// The read answers in a fraction of a millisecond on a healthy host; this only bounds a call that never returns.
+/// ADR-3008 D6 wants it at least 4x the worst healthy time. Measured (2026-12-14, one macOS 27.2.1 arm64 host under a
+/// build load, a debug build, a list of 19 pairs of which 18 verified; a throwaway program, not committed): 96 calls in
+/// eight processes, the first call of each included, took 0.111 ms at the fastest, about 0.12 ms at the median and
+/// 1.742 ms at the slowest, the first call of one process. Four times that is 7 ms, so 2000 ms stands.
 inline constexpr std::chrono::milliseconds kFirmlinksReadDeadline{2000};
 
 struct FirmlinksRead {
