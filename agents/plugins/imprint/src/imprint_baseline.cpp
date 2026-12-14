@@ -590,17 +590,11 @@ std::optional<TickOutcome> make_room_for(ImprintDb& db, const WriteFence& fence,
 
 } // namespace
 
-TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, const std::function<bool()>& stop,
-                          int64_t now) {
-    if (stop())
-        return TickOutcome::idle;
-    const auto settings = db.settings();
-    if (!settings) {
-        spdlog::warn("Imprint: the settings could not be read: {}", settings.error());
-        return TickOutcome::store_error;
-    }
-    if (!settings->enabled)
-        return TickOutcome::idle;
+namespace {
+
+TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& state, fsr::LoadTracker& load,
+                           const Settings* settings_ptr, const std::function<bool()>& stop, int64_t now) {
+    const auto settings = settings_ptr;
     const WriteFence fence{canonical_text(settings->excluded_dirs)};
     const FoldFn fold = fold_for(kHostOs);
     const ExclusionPolicy policy{settings->excluded_dirs, boundary.store_dir, fold};
@@ -649,6 +643,11 @@ TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, const std::fu
     }
     if (synced.units.empty())
         return TickOutcome::idle;
+    // With nothing left to walk, a digest pass runs when a slice stored entries since the last one or the retry
+    // interval has passed.
+    if (walking == nullptr && !state.entries_since_pass && state.pass_ended_at &&
+        boundary.now() - *state.pass_ended_at < kDigestRetryInterval)
+        return TickOutcome::idle;
     const int64_t asking = walking ? walking->volume_id : synced.units.front().volume_id;
 
     // Only an active store takes more. A capped one is given room first; every other state waits.
@@ -668,11 +667,13 @@ TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, const std::fu
 
     const fsr::GovernorLimits limits;
     if (walking != nullptr) {
-        fsr::SliceGovernor governor(limits, {boundary.now, boundary.nap}, nullptr);
+        fsr::SliceGovernor governor(limits, {boundary.now, boundary.nap}, &load);
         switch (enumerate_slice(db, fence, walking->volume_id, *walking->unit, policy, boundary, governor, stop, now)) {
         case SliceOutcome::more:
         case SliceOutcome::finished:
         case SliceOutcome::stalled:
+            state.entries_since_pass = true;
+            return TickOutcome::more;
         case SliceOutcome::stale:
             return TickOutcome::more;
         case SliceOutcome::yielded:
@@ -686,17 +687,43 @@ TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, const std::fu
         }
         return TickOutcome::store_error;
     }
-    switch (digest_batch(db, fence, plan, policy, boundary, limits, nullptr, stop, now)) {
+    switch (digest_batch(db, fence, plan, policy, boundary, limits, &load, stop, now)) {
     case BatchOutcome::more:
     case BatchOutcome::stale:
         return TickOutcome::more;
     case BatchOutcome::pass_done:
+        state.entries_since_pass = false;
+        state.pass_ended_at = boundary.now();
+        return TickOutcome::idle;
     case BatchOutcome::yielded:
         return TickOutcome::idle;
     case BatchOutcome::store_error:
         return TickOutcome::store_error;
     }
     return TickOutcome::store_error;
+}
+
+} // namespace
+
+TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, StepState& state,
+                          const std::function<bool()>& stop, int64_t now) {
+    if (stop())
+        return TickOutcome::idle;
+    const auto settings = db.settings();
+    if (!settings) {
+        spdlog::warn("Imprint: the settings could not be read: {}", settings.error());
+        return TickOutcome::store_error;
+    }
+    if (!settings->enabled)
+        return TickOutcome::idle;
+    // The device's load is the only pace: a busy device ends the step before anything is listed.
+    const fsr::GovernorLimits limits;
+    fsr::LoadTracker load(limits.load, boundary.load, state.latched);
+    TickOutcome outcome = TickOutcome::idle;
+    if (!load.precheck(boundary.nap))
+        outcome = step_with_load(db, boundary, state, load, &*settings, stop, now);
+    state.latched = load.report().latched;
+    return outcome;
 }
 
 } // namespace yuzu::imprint

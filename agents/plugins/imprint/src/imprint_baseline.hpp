@@ -451,12 +451,26 @@ enum class PolicyChange {
 
 // ---- one step of the baseline ----
 
+/// A digest pass that ended with files still pending is not begun again for this long, unless a slice
+/// has stored new entries since.
+inline constexpr std::chrono::hours kDigestRetryInterval{1};
+
+/// What the baseline keeps between steps, in memory only: the device-load hysteresis, and when a digest
+/// pass last ended. A restart begins with a pass due.
+struct StepState {
+    yuzu::shared::file_search::LoadSignals latched{0};
+    bool entries_since_pass{true};
+    std::optional<yuzu::shared::file_search::Clock::time_point> pass_ended_at;
+};
+
 /// One step of the baseline, run after the budget's own maintenance: reads the settings (off means nothing
-/// at all), syncs the volumes to the device's plan, asks the store whether it may take more, makes room
-/// while it is capped, and then runs ONE slice of the first volume still being walked, or else ONE batch of
-/// digests. `more` when work remains or the step was cut short by a stop or a settings change (the next step
-/// reads the new settings); `idle` when there is nothing to do or the device is busy.
-[[nodiscard]] TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary,
+/// at all), asks whether the device is busy (a busy device ends the step with nothing listed), syncs the
+/// volumes to the device's plan, brings a volume to a changed exclusion list, asks the store whether it
+/// may take more, makes room while it is capped, and then runs ONE slice of the first volume still being
+/// walked, or else ONE batch of digests. There is no pace setting: the device's load is the only pace.
+/// `more` when work remains or the step was cut short by a stop or a settings change (the next step reads
+/// the new settings); `idle` when there is nothing to do, the device is busy, or a digest pass is not yet due.
+[[nodiscard]] TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, StepState& state,
                                         const std::function<bool()>& stop, int64_t now);
 
 } // namespace yuzu::imprint

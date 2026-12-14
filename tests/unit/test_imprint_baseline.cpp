@@ -497,7 +497,8 @@ struct Rig {
                 return to_string(v.state);
         return "absent";
     }
-    TickOutcome step() { return baseline_step(*db, boundary, stop, now); }
+    StepState step_state;
+    TickOutcome step() { return baseline_step(*db, boundary, step_state, stop, now); }
     BatchOutcome batch() {
         return digest_batch(*db, fence, plan, policy, boundary, limits, load.get(), stop, now);
     }
@@ -1630,4 +1631,95 @@ TEST_CASE("imprint baseline: a switch turned off during a purge ends it with not
     CHECK(r.progress().policy == canonical_text({})); // the new list was never stored
     CHECK(r.step() == TickOutcome::idle);             // off: nothing at all
     CHECK(*r.db->entry_count() == left);
+}
+
+// ---- yielding to the device ----
+
+namespace {
+
+/// A load reader the test flips between busy and idle; `reads` counts its readings.
+struct LoadKnob {
+    bool busy{false};
+    int reads{0};
+    fsr::LoadReader reader() {
+        return [this] {
+            ++reads;
+            yuzu::shared::DeviceLoadReading reading;
+            reading.cpu_pct = busy ? 99.0 : 1.0;
+            reading.disk_ms = busy ? 100.0 : 1.0;
+            return reading;
+        };
+    }
+};
+
+} // namespace
+
+TEST_CASE("imprint baseline: a busy device ends the step before anything is listed", "[imprint][baseline][step][load]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 1);
+    LoadKnob knob;
+    knob.busy = true;
+    r.boundary.load = knob.reader();
+    r.tree.listed.clear();
+    CHECK(r.step() == TickOutcome::idle);
+    CHECK(r.tree.listed.empty());
+    CHECK(r.opened_units == 0);
+    CHECK(*r.db->entry_count() == 0);
+    // the verdict is kept for the next step, which clears only when the device does
+    CHECK(r.step_state.latched != 0);
+    knob.busy = false;
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(*r.db->entry_count() == 1);
+}
+
+TEST_CASE("imprint baseline: a device that turns busy mid-slice commits the slice and ends the step",
+          "[imprint][baseline][step][load]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    for (int i = 0; i < 30; ++i)
+        r.add_file("/r/f" + std::to_string(i), 100 + static_cast<std::uint64_t>(i));
+    LoadKnob knob;
+    r.boundary.load = knob.reader();
+    // every stamp takes long enough that the governor reads the device, and the device is busy from the first
+    r.on_stamp = [&r, &knob] {
+        r.tree.clock += 700ms;
+        knob.busy = true;
+    };
+    CHECK(r.step() == TickOutcome::idle);
+    const auto stored = *r.db->entry_count();
+    CHECK(stored > 0);
+    CHECK(stored < 30);
+    CHECK_FALSE(r.progress().walk_cursor.empty()); // the position of what was stored is committed
+    CHECK(r.progress().phase == BaselinePhase::enumerating);
+}
+
+TEST_CASE("imprint baseline: a digest pass is not begun again inside the hour unless entries were stored since",
+          "[imprint][baseline][step]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 1);
+    const auto plain = r.hasher;
+    r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d, const std::function<bool()>& b) {
+        HashAnswer a = plain(path, d, b);
+        a.kind = HashKind::timeout; // the file stays pending, so a later pass has something to read
+        return a;
+    };
+    REQUIRE(r.step() == TickOutcome::more); // walked
+    REQUIRE(r.step() == TickOutcome::idle); // the first pass
+    REQUIRE(r.hashed_paths.size() == 1);
+
+    CHECK(r.step() == TickOutcome::idle); // no second pass inside the hour
+    r.tree.clock += 59min;
+    CHECK(r.step() == TickOutcome::idle);
+    CHECK(r.hashed_paths.size() == 1);
+    r.tree.clock += 2min;
+    CHECK(r.step() == TickOutcome::idle); // an hour has passed: the pass runs, and ends
+    CHECK(r.hashed_paths.size() == 2);
+
+    // a slice that stores entries makes the next pass due at once
+    set_excluded(r, {"/r/none"});
+    REQUIRE(r.step() == TickOutcome::more); // the walk starts again under the new list
+    CHECK(r.step() == TickOutcome::idle);
+    CHECK(r.hashed_paths.size() == 3);
 }
