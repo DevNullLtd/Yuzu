@@ -13,6 +13,7 @@
 /// (the two fields of GuardianHealthAgeStats, emitted by emit_guardian_health_age_tags), which
 /// are ages, not counters: each is absent while nothing is pending.
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -315,6 +316,32 @@ void emit_guardian_spark_fault_tags(TagMap& tags, const std::optional<GuardianSp
     tags[kGuardianSweepSnapshotFailuresTag] = std::move(snapshot);
     tags[kGuardianSweepHealthQueryFailuresTag] = std::move(health_query);
     tags[kGuardianHealthProbeFailuresTag] = std::move(probe); // presence tag LAST
+}
+
+/// #10159: the Spark fix path's state. Presence-gated like GuardianSparkFaultStats: nullopt while
+/// prefer_spark_ is false or no runtime is wired.
+struct GuardianSparkFixStats {
+    bool fix_disabled{false};         ///< --spark-fix-disable
+    std::uint64_t reports_dropped{0}; ///< fix or drift reports lost since the process started
+};
+
+inline constexpr char kGuardianFixDisabledTag[] = "yuzu.guardian_fix_disabled";
+inline constexpr char kGuardianFixReportsDroppedTag[] = "yuzu.guardian_fix_reports_dropped";
+/// The server refuses a larger count, so the agent saturates here.
+inline constexpr std::uint64_t kGuardianFixReportsDroppedCeiling = 1'000'000'000;
+
+/// The ONE emitter for GuardianSparkFixStats: nothing for nullopt, both tags otherwise. The
+/// presence tag (kGuardianFixDisabledTag) is inserted LAST, so a throw cannot leave it without
+/// the count beside it.
+template <typename TagMap>
+void emit_guardian_spark_fix_tags(TagMap& tags, const std::optional<GuardianSparkFixStats>& s) {
+    if (!s)
+        return;
+    std::string dropped =
+        std::to_string(std::min(s->reports_dropped, kGuardianFixReportsDroppedCeiling));
+    std::string disabled = s->fix_disabled ? "1" : "0";
+    tags[kGuardianFixReportsDroppedTag] = std::move(dropped);
+    tags[kGuardianFixDisabledTag] = std::move(disabled); // presence tag LAST
 }
 
 /// #7658: read the three GuardianSparkRuntime catch counters into a GuardianSparkFaultStats: the

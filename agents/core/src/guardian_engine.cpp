@@ -2261,6 +2261,16 @@ GuardianHealthStats GuardianEngine::spark_claim_health_stats() const { // #5404
     return s;
 }
 
+std::optional<GuardianSparkFixStats> GuardianEngine::spark_fix_stats() const { // #10159
+    if (!prefer_spark_)
+        return std::nullopt;
+    std::lock_guard lock(mtx_);
+    if (!spark_runtime_)
+        return std::nullopt;
+    return GuardianSparkFixStats{spark_fix_disabled_,
+                                 fix_coordinator_ ? fix_coordinator_->dropped_records() : 0};
+}
+
 std::optional<GuardianSparkFaultStats> GuardianEngine::spark_fault_stats() const { // #7658
     if (!prefer_spark_) // const, immutable for the object's lifetime: no lock needed to decide
         return std::nullopt;

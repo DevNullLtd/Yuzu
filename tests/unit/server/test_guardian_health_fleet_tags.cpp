@@ -26,6 +26,7 @@
  * Plus the sparse-emit contract, the mechanical tag->gauge name rule, and the
  * forged-value posture of parse_guardian_health_count.
  */
+#include "guardian_fix_fleet_tags.hpp"
 #include "guardian_health_fleet_tags.hpp"
 
 #include "guardian_health_heartbeat.hpp" // agent emitter - the writer side of the bind
@@ -44,6 +45,8 @@ namespace detail = yuzu::server::detail;
 using yuzu::agent::emit_guardian_health_age_tags;
 using yuzu::agent::emit_guardian_health_heartbeat_tags;
 using yuzu::agent::emit_guardian_spark_fault_tags;
+using yuzu::agent::emit_guardian_spark_fix_tags;
+using yuzu::agent::GuardianSparkFixStats;
 using yuzu::agent::guardian_spark_fault_stats;
 using yuzu::agent::GuardianHealthAgeStats;
 using yuzu::agent::GuardianHealthStats;
@@ -514,6 +517,33 @@ struct FakeSparkRuntime {
 };
 
 } // namespace
+
+TEST_CASE("guardian spark fix path: agent emit keys bind to the server rows",
+          "[guardian][health][fleet][spark_fix]") {
+    std::map<std::string, std::string> tags;
+    emit_guardian_spark_fix_tags(tags, std::optional<GuardianSparkFixStats>{});
+    CHECK(tags.empty()); // Spark is not the path: not measured
+
+    emit_guardian_spark_fix_tags(tags, std::optional{GuardianSparkFixStats{true, 7}});
+    REQUIRE(tags.size() == detail::kNGuardianSparkFixRows);
+    for (const auto& m : detail::kGuardianSparkFixRows) {
+        INFO("row never emitted by the agent: " << m.tag);
+        CHECK(tags.count(m.tag) == 1);
+        CHECK(std::string_view{m.help}.size() > 0);
+    }
+    CHECK(tags.at("yuzu.guardian_fix_disabled") == "1");
+    CHECK(tags.at("yuzu.guardian_fix_reports_dropped") == "7");
+    CHECK(std::string_view{
+              detail::kGuardianSparkFixRows[detail::kGuardianSparkFixPresenceIndex].tag} ==
+          "yuzu.guardian_fix_disabled");
+
+    // A count above what the server accepts saturates, so it is never read as out of contract.
+    emit_guardian_spark_fix_tags(tags,
+                                 std::optional{GuardianSparkFixStats{false, UINT64_MAX}});
+    CHECK(tags.at("yuzu.guardian_fix_disabled") == "0");
+    CHECK(detail::classify_spark_count(tags.at("yuzu.guardian_fix_reports_dropped")).verdict ==
+          detail::SparkCountVerdict::kCounted);
+}
 
 TEST_CASE("guardian spark fault: agent emit keys bind exactly to the server count table",
           "[guardian][health][fleet][spark_fault]") {

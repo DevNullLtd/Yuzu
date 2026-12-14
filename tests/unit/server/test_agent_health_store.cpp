@@ -30,6 +30,7 @@
 #include "capability_fragments.hpp" // the SHIPPED composed catalogue (plugin_init_failed label bound)
 #include "dedup_fleet_tags.hpp"   // #3663: the SHIPPED dedup tag table (no parallel repro)
 #include "guardian_health_fleet_tags.hpp" // #5403: the SHIPPED age-table row (no parallel repro)
+#include "guardian_fix_fleet_tags.hpp"   // #10159: the SHIPPED fix path rows
 #include "network_perf_rules.hpp" // SHIPPED net-fact validators (no parallel repro)
 #include "plugin_init_failed_labels.hpp" // SHIPPED catalogue bound + rejected-gauge names
 #include "spark_fleet_tags.hpp"   // SHIPPED spark helpers (no parallel repro)
@@ -5473,6 +5474,34 @@ std::vector<std::string> sfv_all_gauges() {
 }
 
 } // namespace
+
+TEST_CASE("REAL AgentHealthStore: the Spark fix path tags roll up as counts of agents per os",
+          "[guardian][spark_fix][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    const auto beat = [&store](const char* id, const char* os, const char* disabled,
+                               const char* dropped) {
+        fault_beat(store, id, os,
+                   {{"yuzu.guardian_fix_disabled", disabled},
+                    {"yuzu.guardian_fix_reports_dropped", dropped}});
+    };
+    beat("a", "windows", "1", "0");
+    beat("b", "windows", "0", "12");
+    beat("c", "windows", "0", "0");
+    fault_beat(store, "half", "windows", {{"yuzu.guardian_fix_disabled", "1"}}); // partial
+    fault_beat(store, "old", "linux", {});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+    const auto at = [&out](const char* gauge, const char* os) {
+        return series_val(out, fault_series(gauge, os));
+    };
+    CHECK(at(sd::kGuardianSparkFixReportingGauge, "windows") == 3.0);
+    CHECK(at(sd::kGuardianSparkFixTagRejectedGauge, "windows") == 1.0);
+    CHECK(at(sd::kGuardianSparkFixRows[0].gauge, "windows") == 1.0);
+    CHECK(at(sd::kGuardianSparkFixRows[1].gauge, "windows") == 1.0); // agents, not reports
+    CHECK(at(sd::kGuardianSparkFixReportingGauge, "linux") == 0.0);
+    CHECK_FALSE(fault_has_series(out, sd::kGuardianSparkFixRows[0].gauge, "linux"));
+}
 
 TEST_CASE("REAL AgentHealthStore: file verify counts publish 0 once an agent reports and none "
           "has anything to count",

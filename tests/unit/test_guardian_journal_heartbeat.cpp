@@ -236,6 +236,7 @@ TEST_CASE("every documented Guardian heartbeat tag is one the emitter actually e
     // doc-scrape exists for yuzu.spark_* since metrics.md contains no yuzu.-prefixed
     // spark wire-key literal for a scrape to match (only the yuzu.spark_* family
     // glob; prose mentions like spark_running are unprefixed).
+    emit_guardian_spark_fix_tags(emitted, std::optional{GuardianSparkFixStats{}});
     emit_guardian_health_heartbeat_tags(
         emitted, GuardianHealthStats{
                      .unhealthy_suppressed = 1, .unhealthy_refreshed = 1, .priority_demoted = 1});

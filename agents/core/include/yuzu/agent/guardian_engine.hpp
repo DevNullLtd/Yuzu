@@ -79,6 +79,7 @@ struct GuardianJournalAgeStats;
 struct GuardianArmStats;
 struct GuardianHealthStats;
 struct GuardianSparkFaultStats;
+struct GuardianSparkFixStats;
 class GuardianStateReader;
 class GuardianSparkEngineBackend;
 class GuardianLegacySinkExecutor;
@@ -538,6 +539,8 @@ public:
     /// frozen file for a read made once per heartbeat; the cost is that a heartbeat can wait behind
     /// a long apply_rules.
     [[nodiscard]] std::optional<GuardianSparkFaultStats> spark_fault_stats() const;
+    /// #10159: the fix path's switch and lost-report count; nullopt while Spark is not the path.
+    [[nodiscard]] std::optional<GuardianSparkFixStats> spark_fix_stats() const;
     /// #7658: rules the Spark runtime SKIPPED re-arming because the arm was healthy and
     /// unchanged, counted at the CONFIRMED skip only (an Armed outcome), at every site that runs
     /// reconcile_rule_locked: a full push, a delta push (apply_rules) and the boot re-arm walk

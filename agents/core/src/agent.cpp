@@ -3290,6 +3290,7 @@ public:
                             kHbGuardianSparkHealth,
                             kHbGuardianSparkFaults,
                             kHbGuardianBaseline,
+                            kHbGuardianSparkFix,
                             kHbGuardianGroupCount
                         };
                         std::array<std::uint64_t, kHbGuardianGroupCount> hb_guardian_failures{};
@@ -3743,6 +3744,15 @@ public:
                                                       "Guardian heartbeat Spark fault counters "
                                                       "failed (the fault tags were skipped this "
                                                       "tick)");
+                              }
+                              // #10159, its own try: the fix path's switch and lost reports.
+                              try {
+                                  yuzu::agent::emit_guardian_spark_fix_tags(
+                                      tags, guardian_->spark_fix_stats());
+                              } catch (...) {
+                                  hb_guardian_contain(kHbGuardianSparkFix,
+                                                      "Guardian heartbeat Spark fix path tags "
+                                                      "failed (they were skipped this tick)");
                               }
                               // Group D2 (after D, its own try so it can neither drop an older
                               // tag nor be dropped by one): #4045, the Spark baseline-persist

@@ -106,6 +106,7 @@
 #include "guardian_backend_fleet_tags.hpp" // yuzu.guardian_backend fleet gauge names + HELP (#2240)
 #include "guardian_baseline_fleet_tags.hpp" // Guardian baseline-persistence fleet gauge names + HELP (#5605)
 #include "guardian_health_fleet_tags.hpp" // Guardian M1 health-stream fleet gauge names + HELP (#2298 item 6d)
+#include "guardian_fix_fleet_tags.hpp"
 #include "spark_file_verify_fleet_tags.hpp" // File verification set names + HELP (#7658)
 #include "spark_registry_verify_fleet_tags.hpp" // Registry verification set names + HELP (#7658)
 #include "guardian_io_ceiling_fleet_tags.hpp" // Guardian io-ceiling fleet gauge names + HELP (rung 9c PR-3)
@@ -3611,6 +3612,13 @@ public:
                           detail::kSparkFileVerifyReportingHelp, "gauge");
         metrics_.describe(detail::kSparkFileVerifyTagRejectedGauge,
                           detail::kSparkFileVerifyTagRejectedHelp, "gauge");
+        // #10159: the Spark fix path set (two counts of agents and two `{os}` meta gauges).
+        for (const auto& m : detail::kGuardianSparkFixRows)
+            metrics_.describe(m.gauge, m.help, "gauge");
+        metrics_.describe(detail::kGuardianSparkFixReportingGauge,
+                          detail::kGuardianSparkFixReportingHelp, "gauge");
+        metrics_.describe(detail::kGuardianSparkFixTagRejectedGauge,
+                          detail::kGuardianSparkFixTagRejectedHelp, "gauge");
         // #7658 PR 3: the Registry mechanism's verification set (seven counts of agents, one fleet
         // MAX gauge and two `{os}` meta gauges), from the SAME tables AgentHealthStore::
         // recompute_metrics clears and publishes from.

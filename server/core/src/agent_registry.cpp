@@ -17,6 +17,7 @@
 #include "dex_perf_rules.hpp"
 #include "guardian_backend_fleet_tags.hpp" // yuzu.guardian_backend fleet rollup + device accessors (#2240)
 #include "guardian_health_fleet_tags.hpp" // Guardian M1 health-stream fleet telemetry table (#2298 gate 3, item 6d)
+#include "guardian_fix_fleet_tags.hpp" // Spark fix path count set (#10159)
 #include "spark_file_verify_fleet_tags.hpp" // File verification count set (#7658)
 #include "spark_registry_verify_fleet_tags.hpp" // Registry verification set with a MAX row (#7658)
 #include "guardian_arm_fleet_tags.hpp" // Guardian arm-ledger fleet telemetry table (rung 9c PR-3)
@@ -3642,6 +3643,14 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             keys[i] = kSparkFileVerifyRows[i].tag;
         return keys;
     }();
+    // #10159: the Spark fix path set (kGuardianSparkFixRows), a count of agents per os.
+    std::unordered_map<std::string, SparkCountOsBucket<kNGuardianSparkFixRows>> gfix_os;
+    static const std::array<std::string, kNGuardianSparkFixRows> gfix_keys = [] {
+        std::array<std::string, kNGuardianSparkFixRows> keys;
+        for (std::size_t i = 0; i < kNGuardianSparkFixRows; ++i)
+            keys[i] = kGuardianSparkFixRows[i].tag;
+        return keys;
+    }();
     // #7658 PR 3: the Registry mechanism's path-verification set (kSparkRegistryVerifyRows plus its
     // one MAX row): a count of agents per normalized `os` for the seven count rows and the fleet
     // MAXIMUM of the lane gauge, one combined bucket per os built from THIS sweep only.
@@ -4167,6 +4176,23 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             }
         }
 
+        // #10159: the fix path set, read the same way as the File verification set above.
+        {
+            auto& bucket = gfix_os[net_os];
+            SparkCountSetTally tally;
+            std::array<bool, kNGuardianSparkFixRows> counted{};
+            tally_spark_count_rows(snap.status_tags, gfix_keys, kGuardianSparkFixPresenceIndex,
+                                   tally, counted);
+            if (tally.rejected(kNGuardianSparkFixRows))
+                ++bucket.rejected;
+            if (tally.measured(kNGuardianSparkFixRows)) {
+                ++bucket.reporting;
+                for (std::size_t i = 0; i < kNGuardianSparkFixRows; ++i)
+                    if (counted[i])
+                        ++bucket.counts[i];
+            }
+        }
+
         // #7658 PR 3: the Registry verification set, a count of agents per os plus a fleet MAX.
         // The bucket is touched for EVERY agent so `_reporting`/`_tag_rejected` publish (0
         // included) for each os the sweep saw. Measured only if the presence row (a 0/1 witness
@@ -4613,6 +4639,9 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     // ages out every series for that os disappears at the next sweep.
     publish_spark_count_set(metrics, kSparkFileVerifyRows, kSparkFileVerifyReportingGauge,
                             kSparkFileVerifyTagRejectedGauge, sfv_os);
+    // #10159: the Spark fix path set, the same publisher.
+    publish_spark_count_set(metrics, kGuardianSparkFixRows, kGuardianSparkFixReportingGauge,
+                            kGuardianSparkFixTagRejectedGauge, gfix_os);
 
     // #7658 PR 3: the Registry verification set, published from the SAME tables the HELP is
     // registered from, by ONE ordered call (`_reporting` cleared first and set last, the seven

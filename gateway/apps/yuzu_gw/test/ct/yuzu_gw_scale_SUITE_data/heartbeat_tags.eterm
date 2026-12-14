@@ -8,6 +8,7 @@
 %% Five Guardian keys were added for #7658 (the three Spark runtime catch counters and
 %% yuzu.guardian_rules_skipped / yuzu.guardian_rules_rebuilt_unhealthy), in sorted position.
 %% yuzu.guardian_fix_writes_stalled was added for #10159, in sorted position.
+%% yuzu.guardian_fix_disabled and yuzu.guardian_fix_reports_dropped likewise.
 %% Six File verification keys were added for #7658 (yuzu.spark_file_*), in sorted position.
 %% Eight Registry verification keys were added for #7658 (yuzu.spark_registry_verify_* and
 %% yuzu.spark_registry_commit_name_missing), in sorted position.
@@ -41,6 +42,8 @@
     {<<"yuzu.guardian_disarm_deadline_elapsed">>, <<"0">>},
     {<<"yuzu.guardian_disarm_pending_age_seconds">>, <<"0">>},
     {<<"yuzu.guardian_drain_exceptions">>, <<"0">>},
+    {<<"yuzu.guardian_fix_disabled">>, <<"0">>},
+    {<<"yuzu.guardian_fix_reports_dropped">>, <<"0">>},
     {<<"yuzu.guardian_fix_writes_stalled">>, <<"0">>},
     {<<"yuzu.guardian_generation">>, <<"3">>},
     {<<"yuzu.guardian_health_probe_failures">>, <<"0">>},

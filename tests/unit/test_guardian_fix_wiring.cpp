@@ -798,6 +798,10 @@ TEST_CASE("fix wiring: the engine reports stalled writes and stops with a write 
         REQUIRE(rt->attach_rule("r1", reg_spec(), reg_rule(), true).has_value());
         rt->evaluate_key(spark_key(reg_spec()), EvalReason::Initial);
         const bool held = yuzu::test::spin_until([&] { return world->write_held.load(); });
+        const auto fix = engine.spark_fix_stats();
+        REQUIRE(fix);
+        CHECK_FALSE(fix->fix_disabled);
+        CHECK(fix->reports_dropped == co->dropped_records());
         CHECK(engine.spark_claim_health_stats().fix_writes_stalled == 0);
         co->add_stalled_for_test();
         CHECK(engine.spark_claim_health_stats().fix_writes_stalled == 1);
@@ -808,4 +812,32 @@ TEST_CASE("fix wiring: the engine reports stalled writes and stops with a write 
         CHECK(yuzu::test::spin_until([&] { return engine.active_io_workers() == 0; }));
     }
     spark.stop();
+}
+
+TEST_CASE("fix wiring: the engine reports the fix switch only when Spark is the path",
+          "[guardian][fix]") {
+    const auto stats = [](bool prefer_spark, bool disabled) {
+        yuzu::test::TempDbFile db{"yuzu_test_fixstat_"};
+        auto opened = KvStore::open(db.path);
+        REQUIRE(opened.has_value());
+        KvStore kv{std::move(*opened)};
+        SparkEngine spark;
+        spark.start();
+        std::optional<GuardianSparkFixStats> out;
+        {
+            GuardianEngine engine{&kv, "agent-test", prefer_spark};
+            engine.set_spark_fix_disabled(disabled);
+            engine.wire_spark_engine(&spark, /*spark_disabled_by_config=*/false,
+                                     [](const OutboxEntry&) { return SendResult::Sent; });
+            out = engine.spark_fix_stats();
+            engine.stop();
+        }
+        spark.stop();
+        return out;
+    };
+    const auto off = stats(true, true);
+    REQUIRE(off);
+    CHECK(off->fix_disabled);
+    CHECK(off->reports_dropped == 0);
+    CHECK_FALSE(stats(false, true)); // production today: prefer_spark is false
 }
