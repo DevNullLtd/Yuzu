@@ -15,14 +15,16 @@
 ///     needs no encoding and cannot spell a dot segment.
 ///   - none of the reserved headers can be set, no header name repeats (ignoring case) and no
 ///     query name repeats.
-///   - an outcome rule cannot map the statuses that most often mean "the vendor may have acted"
-///     to a no-effect verdict: on a mutation, 408, 502 to 504 and any redirect can only be
-///     ambiguous (a redirect may also be an assumed effect), and a "rejected" verdict on a
-///     success status needs a pointer into the body to justify it.
+///   - on a mutation, an outcome rule cannot read 408, 502 to 504 or a redirect as a no-effect
+///     verdict: 408 and 502 to 504 can only be ambiguous and a redirect only ambiguous or an
+///     assumed effect. Other statuses (500, 501, 505, 1xx) are not guarded. A "rejected" verdict
+///     on a success status needs a pointer into the body to justify it.
 ///   - the wire key (the key a receiver-dedup mutation sends so the vendor can recognise a
 ///     repeat) appears only in a receiver-dedup mutation: as a whole path segment, and, when the
 ///     key is carried in the body, once in the body at the declared pointer.
-///   - a fault names the place that failed ("headers[2].name") and never a value from the pack.
+///   - a fault names the place that failed ("headers[2].name"), and that place never holds a
+///     value from the pack. The fault also carries the definition's id, but only when it is a
+///     valid identifier, and for a duplicate id that id.
 ///
 /// Model here, validation in outbound_request_definition.cpp. Pure: no I/O, no store, no
 /// transport, no secret type. A definition has no field for a credential (the connection supplies

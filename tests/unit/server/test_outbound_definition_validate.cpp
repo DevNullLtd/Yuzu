@@ -1005,7 +1005,9 @@ TEST_CASE("validate_definitions: ids are unique across the set and each member i
 
 TEST_CASE("T19d a fault names the place, never a value", "[outbound_definition]") {
     const std::string sentinel = "SENTINEL-4f9c2e-VALUE";
-    // A bad constant carrying the sentinel, a bad header name, a bad id and a bad pointer.
+    // A bad query constant carrying the sentinel, a bad header name, a bad id, a bad variable name
+    // and an undeclared variable reference. `where` never holds the sentinel; definition_id is
+    // empty unless the id is a valid identifier.
     auto d = mutation_d();
     d.query[0].value = Constant{sentinel + "\n"};
     auto f = validate_definition(d);

@@ -270,7 +270,7 @@ class Check9RealTree(unittest.TestCase):
                if rel.startswith("server/core/src/")}
         tests = read_scope(ROOT, (("tests/unit/server", "test_outbound_"),))
         tables = [b for text in src.values() for b in _ROWS_RE.findall(text)]
-        # not vacuous: the 1.1b definition header holds three tables, six rows' worth of titles
+        # not vacuous: the 1.1b definition header holds three tables, seven rows, six distinct titles
         self.assertGreaterEqual(len(tables), 3)
         self.assertEqual([], check9(src, tests))
 

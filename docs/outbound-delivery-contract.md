@@ -88,7 +88,8 @@ uncertain send waits for an operator).
 
 Owner: `server/core/src/outbound_request_definition.{hpp,cpp}` (`validate_definition`,
 `validate_definitions`). A definition that fails is refused whole; the fault names a place such
-as `rules[3]` and never a value from the pack.
+as `rules[3]`, and that place never holds a value from the pack. The fault also carries the
+definition's id, but only when it is a valid identifier, and for a duplicate id that id.
 
 - Id, variable names and extraction names: `[a-z][a-z0-9_]{0,63}`.
 - Reads use GET or HEAD, carry no body, no guarantee and are not `repeat_safe`. Mutations use
@@ -110,6 +111,8 @@ as `rules[3]` and never a value from the pack.
 - Body template: JSON; depth at most 32 (counted as for strict JSON) and at most 100,000 nodes
   (`kMaxJsonValues`; every value counts once); strings and keys are constants; no non-finite number; at most 256 KiB when serialised. A key beginning
   `$` is allowed only as a placeholder object with exactly that one key.
+- JSON pointer text (a rule's, an extraction's or the wire key's) is at most 256 bytes. A response
+  header name in an extraction spec or a wire key header is a token of 1 to 256 bytes.
 - Bounds: 32 variables, 32 rules, 32 path segments, 32 query parameters, 32 headers, 16
   not-processed statuses, 16 extraction specs; a String variable's own bound is 1 to 4096 bytes.
 - Reserved headers (any letter case, plus every name starting `Proxy-`): Host, Content-Length,

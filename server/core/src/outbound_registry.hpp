@@ -2,14 +2,14 @@
 
 /// @file outbound_registry.hpp
 /// The closed, versioned vocabulary of the outbound REST engine (PR 1.1b): the enums a request
-/// definition may use, their stable names, the numeric bounds every definition is held to, and
+/// definition may use, their stable names, the numeric bounds the validator reads from here, and
 /// the reserved header list. Pure and header-only: no I/O, no store, no transport, no secret type.
 ///
 /// Closed means closed. Each enum below has a fixed number of enumerators, ending in `kCount`
 /// (the count, not a value), and `name()` is the spelling a pack uses for each. The rule for
 /// change: adding an enumerator raises `kOutboundRegistryVersion`, and the same change gives it
 /// an implementation and a contract row. Other files include this one; none defines another
-/// spelling of an enumerator or another copy of a bound.
+/// spelling of an enumerator or another copy of a bound listed below.
 ///
 /// What this registry leaves out on purpose: a lookup or probe read role, an equality filter
 /// dialect, a response-cardinality check and the two guarantee classes that need a lookup or a
@@ -190,7 +190,9 @@ template <class E>
 }
 
 // --- bounds ------------------------------------------------------------------------------------
-// Every number a definition is held to. The contract doc lists the same numbers.
+// The numeric bounds the validator reads from here. The contract doc lists these and the rest.
+// Not here, as literals in outbound_request_definition.cpp: the 64-byte name length, the 20 and 5
+// byte worst cases of an Integer and a Boolean in a header value, and the 100 to 599 status range.
 
 /// Largest request body, in bytes. So far it bounds the serialised body template.
 inline constexpr std::size_t kMaxRequestBodyBytes = 256 * 1024;

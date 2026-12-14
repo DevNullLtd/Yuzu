@@ -433,7 +433,8 @@ Check check_rule(const OutcomeRule& r, bool mutation, const std::string& where) 
     }
     if (!mutation)
         return std::nullopt;
-    // On a mutation a response that may mean "it happened" is never read as "it did not".
+    // On a mutation, 408, 502-504 and 3xx are never read as "it did not happen" (500, 501, 505
+    // and 1xx are not guarded).
     const bool maybe_effect =
         r.outcome == RuleOutcome::Ambiguous || r.outcome == RuleOutcome::EffectAssumed;
     if (meets(r, 300, 399) && !maybe_effect)
