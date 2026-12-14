@@ -647,21 +647,33 @@ def read_wipe_guard_findings(name: str, src: str) -> list[str]:
 
 RANGE_BLOB_NAMES = ("first", "second")
 
+LAYER_HEADER = "certificates_container_layers.hpp"
+HOLDER_ROWS = {  # file -> (what, the scope it is read in (None: the whole file), the spelling it must have)
+    DISCOVER_FILE: (
+        ("RangeReader::read_into's out parameter", None, re.compile(r"\bread_into\s*\([^)]*\bSecretBytes\s*&\s*out\s*\)")),
+        *((f"the signature region buffer `{blob}`", None, re.compile(rf"\bSecretBytes\s+{blob}\s*;"))
+          for blob in RANGE_BLOB_NAMES),
+    ),
+    LAYER_HEADER: (
+        ("ReadSmall::bytes", re.compile(r"\bstruct\s+ReadSmall\s*\{"), re.compile(r"\bSecretBytes\s+bytes\s*;")),
+    ),
+}
 
-def range_blob_findings(name: str, src: str) -> list[str]:
-    """ADR-3010 D10f and D10c: the two reads of a signature region land in buffers that are declared with their wipe
-    guard, as the next statement and before anything fills them, so a stop, a changed file or a throw between the reads
-    leaves nothing unwiped. The text is the pin: no test can read a local after the function returns."""
-    if name != DISCOVER_FILE:
+
+def holder_type_findings(name: str, src: str) -> list[str]:
+    """ADR-3010 D10c: what the plugin's readers hold is owned by the wiping type from the read to the destructor: each
+    row of HOLDER_ROWS spells SecretBytes. The type wipes, so no guard is looked for."""
+    rows = HOLDER_ROWS.get(name)
+    if not rows:
         return []
-    ident = lexh.lex(src, keep_strings=False)
+    code = lexh.live_text(src)
     out = []
-    for blob in RANGE_BLOB_NAMES:
-        declared = re.search(rf"\bstd::string\s+{blob}\s*;\s*const\s+WipeOnExit\s+\w+\s*\{{\s*{blob}\s*\}}\s*;", ident)
-        filled = re.search(rf"\bread_into\s*\([^;]*,\s*{blob}\s*\)", ident)
-        if not declared or not filled or filled.start() < declared.end():
-            out.append(f"{name}: the signature region buffer `{blob}` is not declared with its WipeOnExit guard as the "
-                       "next statement and before read_into fills it")
+    for what, scope, need in rows:
+        body = code if scope is None else _function_body(code, scope)
+        if not body:
+            out.append(f"{name}: holds no {what} (renamed? update this gate)")
+        elif not need.search(body):
+            out.append(f"{name}: {what} is not a SecretBytes")
     return out
 
 
@@ -1149,7 +1161,7 @@ def scan() -> list[str]:
         out.extend(paged_dirs_pin_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(walk_file_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(read_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
-        out.extend(range_blob_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(holder_type_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(layer_read_wipe_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(profile_wipe_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(pem_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
@@ -1877,34 +1889,32 @@ def self_check() -> list[str]:
     for bad in wipe_bad:
         if not wipe_findings(DISCOVER_FILE, bad):
             errs.append(f"self-check: did not flag a mutated wipe order: {bad!r}")
-    # the two buffers of a signature region: declared with their guard as the next statement, before read_into fills them
-    blob_good = ("const auto read_signatures = [&](int format) -> bool {\n"
-                 "  std::string first;\n"
-                 "  const WipeOnExit wipe_first{first};\n"
-                 "  if (!ranges.read_into(range.offset, len, first)) return emit_gap(path, g);\n"
-                 "  std::string second;\n"
-                 "  const WipeOnExit wipe_second{second};\n"
-                 "  if (!ranges.read_into(range.offset, len, second)) return emit_gap(path, g);\n"
-                 "  return true;\n"
-                 "};\n")
-    if range_blob_findings(DISCOVER_FILE, blob_good):
-        errs.append(f"self-check: flagged the good range buffers: {range_blob_findings(DISCOVER_FILE, blob_good)}")
-    if range_blob_findings("elsewhere.hpp", "int x;\n"):
-        errs.append("self-check: the range buffer rule was applied to a file it is not about")
-    blob_bad = (
-        blob_good.replace("  const WipeOnExit wipe_first{first};\n", ""),                                     # a guard removed
-        blob_good.replace("  const WipeOnExit wipe_second{second};\n", ""),
-        blob_good.replace("  const WipeOnExit wipe_second{second};\n", "  // const WipeOnExit wipe_second{second};\n"),  # a comment only
-        blob_good.replace("  std::string first;\n  const WipeOnExit wipe_first{first};\n",
-                          "  std::string first;\n  int gap = 0;\n  const WipeOnExit wipe_first{first};\n"),  # not the next statement
-        blob_good.replace("  std::string second;\n  const WipeOnExit wipe_second{second};\n  if (!ranges.read_into(range.offset, len, second)) return emit_gap(path, g);\n",
-                          "  if (!ranges.read_into(range.offset, len, second)) return emit_gap(path, g);\n  std::string second;\n  const WipeOnExit wipe_second{second};\n"),  # filled first
-        blob_good.replace("  std::string first;\n", "  std::string first2;\n"),                                # another name
-        "int unrelated;\n",                                                                                   # the reads are gone
+    # the plugin's holders spell the wiping type: a plain std::string in any row is named
+    holder_good = ("[[nodiscard]] bool read_into(std::uint64_t offset, std::size_t len, yuzu::shared::SecretBytes& out) {\n"
+                   "  yuzu::shared::SecretBytes first;\n"
+                   "  yuzu::shared::SecretBytes second;\n"
+                   "}\n")
+    if holder_type_findings(DISCOVER_FILE, holder_good):
+        errs.append(f"self-check: flagged the good range holders: {holder_type_findings(DISCOVER_FILE, holder_good)}")
+    if holder_type_findings("elsewhere.hpp", "int x;\n"):
+        errs.append("self-check: the holder rule was applied to a file it is not about")
+    holder_bad = (
+        holder_good.replace("yuzu::shared::SecretBytes& out", "std::string& out"),          # the reader's out parameter
+        holder_good.replace("SecretBytes first;", "std::string first;"),                      # a region buffer
+        holder_good.replace("SecretBytes second;", "std::string second;"),
+        holder_good.replace("  yuzu::shared::SecretBytes first;\n", "  // yuzu::shared::SecretBytes first;\n"),  # a comment only
+        "#if 0\n" + holder_good + "#endif\n",                                               # a decoy
+        "int unrelated;\n",                                                                 # the holders are gone
     )
-    for bad in blob_bad:
-        if not range_blob_findings(DISCOVER_FILE, bad):
-            errs.append(f"self-check: did not flag mutated range buffers: {bad!r}")
+    for bad in holder_bad:
+        if not holder_type_findings(DISCOVER_FILE, bad):
+            errs.append(f"self-check: did not flag mutated range holders: {bad!r}")
+    small_good = "struct ReadSmall {\n  ReadState state{};\n  yuzu::shared::SecretBytes bytes;\n};\n"
+    if holder_type_findings(LAYER_HEADER, small_good):
+        errs.append(f"self-check: flagged the good ReadSmall: {holder_type_findings(LAYER_HEADER, small_good)}")
+    for bad in (small_good.replace("yuzu::shared::SecretBytes bytes", "std::string bytes"), "struct Other {};\n"):
+        if not holder_type_findings(LAYER_HEADER, bad):
+            errs.append(f"self-check: did not flag a mutated ReadSmall: {bad!r}")
     # the layer metadata reads: each of the two results is followed, as the next statement, by its guard
     layer_good = (
         "inline layers::StoreFs layer_store_fs(const cd::FileLeg& leg, std::function<bool()> stop) {\n"

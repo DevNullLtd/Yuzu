@@ -1461,7 +1461,7 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
                 return out;
             }
         }
-        out.bytes = std::move(read.bytes);
+        out.bytes = yuzu::shared::SecretBytes(std::string_view(read.bytes));
         if (read.stamp) {
             out.owner = read.stamp->owner;
             out.links = read.stamp->links;

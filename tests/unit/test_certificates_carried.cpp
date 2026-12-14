@@ -944,13 +944,13 @@ TEST_CASE("carried ranged: one image's reads share a running budget of 16 MiB an
     const std::string path = "/r/app.exe";
     const cd::rd::FileStamp stamp{};
     const auto deadline = std::chrono::steady_clock::time_point::max();
-    std::string out;
+    yuzu::shared::SecretBytes out;
     SECTION("bytes: reads that add up to 16 MiB are served and the next byte is partial walk_budget") {
         cd::detail::RangeReader r(leg, path, stamp, deadline);
         CHECK(r.read_into(0, cd::kFileWindowBytes / 2, out));
         CHECK(r.read_into(0, cd::kFileWindowBytes / 2, out));
         CHECK(r.stop() == cd::detail::RangeStop::none);
-        std::string refused;
+        yuzu::shared::SecretBytes refused;
         CHECK_FALSE(r.read_into(0, 1, refused));
         CHECK(r.stop() == cd::detail::RangeStop::budget);
         CHECK(refused.empty());

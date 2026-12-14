@@ -61,6 +61,7 @@
 #include "certificates_discover.hpp"
 
 #include <nlohmann/json.hpp>
+#include <secret_bytes.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -102,7 +103,7 @@ struct ReadSmall {
     ReadState state{ReadState::failed};
     bool over{};
     std::size_t read_bytes{};
-    std::string bytes;
+    yuzu::shared::SecretBytes bytes;
     std::optional<std::uint64_t> owner;
     std::optional<std::uint64_t> links;
 };
@@ -416,7 +417,7 @@ private:
     /// refusal or a failed read: the reason is noted).
     enum class Got { used, absent, unusable };
 
-    /// Reads one file and hands its bytes to `use`; the buffer is wiped when this returns. A missing file is a
+    /// Reads one file and hands a view of its bytes to `use`; the buffer wipes itself when this returns. A missing file is a
     /// gap unless `absent_ok`. A file that is not root-owned or does not have exactly one link is not parsed. The
     /// read is handed the room the store has left and asked for kMaxReadBytes, or for one byte less than the room when
     /// that is less; every byte it read is charged before its state is looked at, and a file it found over its cap or
@@ -433,7 +434,6 @@ private:
         const std::size_t room = kMaxStoreMetaBytes - bytes_;
         const std::size_t cap = (std::min)(kMaxReadBytes, room - 1); // the byte past the cap fits in the room
         ReadSmall rs = fs_.read_small(path_of(rel), cap, room);
-        const cd::WipeOnExit wipe{rs.bytes};
         // every byte the boundary read for this call is charged, whatever came of it (a file of several chunks is read
         // twice, and a read that failed or was refused or cut still read its bytes)
         bytes_ += (std::max)(rs.read_bytes, rs.bytes.size());
@@ -448,7 +448,7 @@ private:
                 note("owner_or_link_refused");
                 return Got::unusable;
             }
-            use(rs.bytes);
+            use(rs.bytes.view());
             return Got::used;
         case ReadState::absent:
             if (!absent_ok)
@@ -471,7 +471,7 @@ private:
     template <class V>
     [[nodiscard]] std::optional<std::string> value_of(std::string_view rel, V&& valid) {
         std::optional<std::string> out;
-        const Got got = with_file(rel, false, [&](const std::string& b) { out = valid(trimmed(b)); });
+        const Got got = with_file(rel, false, [&](std::string_view b) { out = valid(trimmed(b)); });
         if (got == Got::used && !out)
             note("format_unsupported");
         return out;
@@ -479,7 +479,7 @@ private:
 
     template <class F>
     Got with_json(std::string_view rel, bool absent_ok, F&& use) {
-        return with_file(rel, absent_ok, [&](const std::string& bytes) {
+        return with_file(rel, absent_ok, [&](std::string_view bytes) {
             if (!depth_ok(bytes, kMaxJsonDepth)) {
                 note("format_unsupported");
                 return;
@@ -640,7 +640,7 @@ private:
             bool parsed = false;
             const Got got =
                 with_file("image/overlay2/imagedb/content/sha256/" + name, false,
-                          [&](const std::string& bytes) { parsed = json::sax_parse(bytes, &sax); });
+                          [&](std::string_view bytes) { parsed = json::sax_parse(bytes, &sax); });
             if (ended())
                 return;
             if (got != Got::used)

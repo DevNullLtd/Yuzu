@@ -53,6 +53,7 @@
 #include <cert_x509.hpp>
 #include <file_search_cursor.hpp>
 #include <fs_read.hpp>
+#include <secret_bytes.hpp>
 #include <fs_walk.hpp>
 #include <row_byte_budget.hpp>
 #include <sealed_token.hpp>
@@ -933,9 +934,9 @@ public:
     RangeReader(const RangeReader&) = delete; // a copy would carry its own counters and fork the budget
     RangeReader& operator=(const RangeReader&) = delete;
 
-    /// Reads `len` bytes at `offset` into `out` (declared by the caller with its wipe guard): fewer only at the end of the
+    /// Reads `len` bytes at `offset` into `out`, a wiping buffer: fewer only at the end of the
     /// file (the contract of binary_header::ReadAt). False: the read ended short, `out` is empty and stop() says how.
-    [[nodiscard]] bool read_into(std::uint64_t offset, std::size_t len, std::string& out) {
+    [[nodiscard]] bool read_into(std::uint64_t offset, std::size_t len, yuzu::shared::SecretBytes& out) {
         if (stop_ != RangeStop::none)
             return false;
         if (len > left_ || calls_ >= kMaxCalls) {
@@ -954,7 +955,7 @@ public:
         const WipeOnExit wipe{r.bytes}; // what is not handed on is wiped here
         switch (r.stop) {
         case rd::ReadStop::complete: // the file ended inside the range: the locator reads a short answer as truncated
-        case rd::ReadStop::budget_bytes: out = std::move(r.bytes); return true; // exactly `len` bytes
+        case rd::ReadStop::budget_bytes: out = yuzu::shared::SecretBytes(std::string_view(r.bytes)); return true; // exactly `len` bytes
         case rd::ReadStop::stopped: stop_ = RangeStop::stopped; break;
         case rd::ReadStop::budget_time: stop_ = RangeStop::deadline; break;
         case rd::ReadStop::failed:
@@ -968,10 +969,10 @@ public:
     /// The same as binary_header::ReadAt wants it: the bytes, or nullopt when the read ended short. The headers the locators
     /// read are public file structure, so these bytes are not wiped; a signature region is read with read_into.
     [[nodiscard]] std::optional<std::string> read(std::uint64_t offset, std::size_t len) {
-        std::string bytes;
+        yuzu::shared::SecretBytes bytes;
         if (!read_into(offset, len, bytes))
             return std::nullopt;
-        return bytes;
+        return std::string(bytes.view());
     }
 
     [[nodiscard]] RangeStop stop() const noexcept { return stop_; }
@@ -1189,17 +1190,15 @@ struct Located {
                 }
                 const auto len = static_cast<std::size_t>(range.size);
                 // the first read is classified before the second, the second before any compare
-                std::string first;
-                const WipeOnExit wipe_first{first};
+                yuzu::shared::SecretBytes first;
                 if (!ranges.read_into(range.offset, len, first))
                     return ended_short();
-                std::string second;
-                const WipeOnExit wipe_second{second};
+                yuzu::shared::SecretBytes second;
                 if (!ranges.read_into(range.offset, len, second))
                     return ended_short();
                 if (first != second) // both buffers are in memory: compared as they are
                     return emit_gap(path, {"partial", "store_changed_during_read"});
-                ParsedFile parsed = root.parse_signature(name, format, first);
+                ParsedFile parsed = root.parse_signature(name, format, first.view());
                 for (FileObject& o : parsed.objects) {
                     if (f.parsed.objects.size() >= kMaxCertsPerContainer) {
                         detail::push_unique(f.parsed.gaps, {"partial", "walk_budget"});
