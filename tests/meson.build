@@ -4398,6 +4398,16 @@ test('shell bell script behaviour',
   timeout: 60,
 )
 
+# Hardware Actions tab Run button: runs hwRunAction (cut from
+# server/core/src/guardian_page_ui.cpp) under node against a fake form and asserts the two
+# refusals (unreadable number, blank required dropdown) and what is sent; skips (77) without node.
+test('hardware action run behaviour',
+  _python3_test,
+  args: [files('test_hw_run_action_behaviour.py')],
+  suite: ['server', 'docs'],
+  timeout: 60,
+)
+
 # Instructions executions drawer: runs the live-update functions cut from
 # server/core/src/instruction_ui.cpp under node against a fake DOM, timers, EventSource and htmx
 # (#3844: the final re-read after completion or a closed stream); skips (77) without node.

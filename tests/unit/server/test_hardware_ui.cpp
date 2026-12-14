@@ -1348,8 +1348,12 @@ TEST_CASE("hardware actions lens: a dropdown never preselects a value nobody dec
     CHECK(render(f).find(open + "<option value=\"x\">") != std::string::npos);
     CHECK(render(f).find("<option value=\"y\" selected>") != std::string::npos);
 
-    f.required = false;
+    f.required = false; // an optional dropdown is never refused by Run
     f.default_value.clear();
+    const std::string optional = render(f);
+    CHECK(optional.find(optional_open + blank) != std::string::npos);
+    CHECK(optional.find("data-required") == std::string::npos);
+
     f.enum_values = {"x", ""}; // an empty member is the blank choice, not a second one
     const std::string html = render(f);
     CHECK(html.find(optional_open + blank + "<option value=\"x\">x</option></select>") !=
