@@ -420,7 +420,9 @@ Check check_rule(const OutcomeRule& r, bool mutation, const std::string& where) 
             return fail(Code::RuleOutcomeNotAllowed, where);
         break;
     case RuleOutcome::Rejected:
-        if (meets_2xx && !r.pointer.has_value())
+        // The root pointer ("") with no literal matches every JSON body, so it justifies nothing.
+        if (meets_2xx &&
+            (!r.pointer.has_value() || (r.pointer->text.empty() && !r.literal.has_value())))
             return fail(Code::RejectedOn2xxNeedsPointer, where);
         break;
     case RuleOutcome::AuthFailed:
