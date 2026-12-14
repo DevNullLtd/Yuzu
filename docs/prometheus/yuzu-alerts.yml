@@ -4592,7 +4592,7 @@ groups:
       # AS INTENDED, not store unhealth -- a single hostile/misbehaving agent
       # sending malformed command_ids would otherwise page this "store
       # degraded"-flavored alert for its own bad input, exactly the false-page
-      # class the inventory sibling's reason!="stale" exclusion exists to
+      # class the inventory sibling's reason exclusions exist to
       # avoid (yuzu_inventory_ingest_dropped_total, above). Excluded here the
       # same way; by (reason) so a genuine store_not_open/pool_acquire_timeout/
       # query_error drop stays distinguishable from a benign malformed-input
@@ -7221,10 +7221,13 @@ groups:
         # Generic InventoryStore ingest is intentionally fail-soft. Alert on a
         # sustained rate, not a single event: transient pool pressure can
         # self-heal on a later changed/full report. reason="stale" is excluded
-        # because clock-step suppression is expected to self-clear. The reason
-        # dimension is pre-seeded, so absent() remains a scrape/config signal.
+        # because clock-step suppression is expected to self-clear; reason="invalid_key"
+        # and reason="source_limit" because they are refusals of an entry, not a
+        # persistence fault, and YuzuInventoryReportEntriesRefused covers them.
+        # The reason dimension is pre-seeded, so absent() remains a scrape/config
+        # signal.
         expr: |
-          sum(rate(yuzu_inventory_ingest_dropped_total{reason!="stale"}[15m])) by (reason) > 0
+          sum(rate(yuzu_inventory_ingest_dropped_total{reason!~"stale|invalid_key|source_limit"}[15m])) by (reason) > 0
         for: 15m
         labels:
           severity: warning
@@ -7233,8 +7236,36 @@ groups:
           description: >-
             Generic inventory writes have been dropped for 15 minutes. Check
             yuzu_pg_pool_* for saturation or connection failures and the server
-            InventoryStore warnings. The alert excludes reason="stale"; firing
-            reasons indicate unavailable storage, bad keys, or query failures.
+            InventoryStore warnings. Firing reasons indicate unavailable storage,
+            query failures or pool exhaustion. reason="stale" is excluded, and so
+            are reason="invalid_key" and reason="source_limit", which
+            YuzuInventoryReportEntriesRefused reports.
+          runbook_url: "https://docs.yuzu.io/runbooks/inventory-ingest"
+      - alert: YuzuInventoryReportEntriesRefused
+        # A generic report entry the store REFUSES (a blank or over-bound key, or a new source
+        # name from an agent at the source limit) is acknowledged,
+        # not stored and not retried until the entry changes or the weekly full report, so it
+        # is too sparse for the sustained rate above ever to see. increase over a day with NO
+        # hold (the YuzuCertInventoryReportsRejected shape): one refusal a day is enough. The
+        # reason series is pre-seeded at 0.
+        expr: |
+          sum by (reason) (increase(yuzu_inventory_ingest_dropped_total{reason=~"invalid_key|source_limit"}[1d])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Generic inventory report entries refused ({{ $labels.reason }})"
+          description: >-
+            The generic inventory store refused at least one report entry in the last
+            day. invalid_key is a blank source name or agent id, a source name over 128
+            bytes or an agent id over 256 bytes. source_limit is a new source name from a
+            device that already holds 1000: find what is producing new source names
+            there and stop it; stored rows go only with a device decommission, which
+            is irreversible. Find the agent in the server log, in the InventoryStore:
+            upsert rejected WARN. A blank key is logged every time. The other two
+            WARNs are sampled; only debug logging names every such refusal
+            (InventoryStore: upsert refused (key over the bound), upsert refused
+            (source limit)). The alert clearing does not mean the cause is fixed: an entry
+            re-sent only with the weekly full report is still refused.
           runbook_url: "https://docs.yuzu.io/runbooks/inventory-ingest"
       - alert: YuzuInventoryReadDegraded
         # An AUTHORITATIVE inventory read (query_software / get_agent_software)
@@ -7389,6 +7420,8 @@ groups:
         # list, the MCP list and update, the Settings page, the dashboard scope
         # picker and the DEX, Pre-flight and VERIFY pickers read through the
         # checked twins and report the degrade instead.
+        # The group-ROLE listing (REST and MCP) counts here too, through
+        # get_group_roles_checked, and answers 503 / a retryable error.
         # reason = store_not_open | pool_acquire_timeout | query_error.
         expr: |
           sum(rate(yuzu_server_mgmt_group_read_degrade_total[5m])) by (reason) > 0
@@ -7405,7 +7438,9 @@ groups:
             caller (e.g. the DEX app-perf group trend, /auto VERIFY compare,
             or GET /api/v1/management-groups/{id} and its MCP twin — both now
             on get_group_checked for the group row as well as
-            get_members_checked for the member list), or — for the legacy
+            get_members_checked for the member list, and the group-role
+            listing GET /api/v1/management-groups/{id}/roles and MCP
+            list_management_group_roles, on get_group_roles_checked), or — for the legacy
             get_group()/get_members() wrappers' remaining callers (#4907) —
             received a flat not-found / an empty member list rather than the
             real row/membership, which for the dashboard scope picker is a
