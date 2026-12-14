@@ -3497,7 +3497,7 @@ public:
         // exceptions are STATE gauges recomputed and cleared every sweep, live-actionable
         // at rung 1, whose rules ship ACTIVE: yuzu_fleet_spark_failed (`> 0 for: 30m`), and
         // yuzu_fleet_spark_mechanisms read against yuzu_fleet_spark_reporting (#2084, the
-        // Windows File and Registry mechanism alerts).
+        // Windows File and Registry mechanism alerts; #8988, the Windows and Linux Service ones).
         metrics_.describe("yuzu_fleet_spark_reporting",
                           "Agents (per `os`) whose latest heartbeat reported the SparkEngine "
                           "running (spark_running=1) - the denominator for all spark telemetry",
