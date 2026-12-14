@@ -209,8 +209,7 @@ TEST_CASE("T-SHP definition shape: method, body, class and repeat_safe follow th
              std::nullopt},
             {"mutation DELETE with a body", [](auto& d) { d.method = HttpMethod::Delete; },
              Code::BodyNotAllowed},
-            {"mutation GET", [](auto& d) { d.method = HttpMethod::Get; },
-             Code::BadMethodForEffect},
+            {"mutation GET", [](auto& d) { d.method = HttpMethod::Get; }, Code::BadMethodForEffect},
             {"mutation HEAD", [](auto& d) { d.method = HttpMethod::Head; },
              Code::BadMethodForEffect},
             {"mutation without a body", [](auto& d) { d.body_template.reset(); }, std::nullopt},
@@ -218,8 +217,9 @@ TEST_CASE("T-SHP definition shape: method, body, class and repeat_safe follow th
         mutation_d);
 }
 
-TEST_CASE("T3 definition class: a mutation names a class or is repeat_safe, never both, never neither",
-          "[outbound_definition]") {
+TEST_CASE(
+    "T3 definition class: a mutation names a class or is repeat_safe, never both, never neither",
+    "[outbound_definition]") {
     run(
         {
             {"class D only", [](auto&) {}, std::nullopt},
@@ -260,12 +260,10 @@ TEST_CASE("T-SHP variables: names, count, type bounds and use", "[outbound_defin
             {"max_len 1", [](auto& d) { d.variables[0].max_len = 1; }, std::nullopt},
             {"max_len 4096", [](auto& d) { d.variables[0].max_len = 4096; }, std::nullopt},
             {"max_len 0", [](auto& d) { d.variables[0].max_len = 0; }, Code::BoundOutOfRange},
-            {"max_len 4097", [](auto& d) { d.variables[0].max_len = 4097; },
-             Code::BoundOutOfRange},
+            {"max_len 4097", [](auto& d) { d.variables[0].max_len = 4097; }, Code::BoundOutOfRange},
             {"bad name: upper", [](auto& d) { d.variables[0].name = "Item"; }, Code::BadVariable},
             {"bad name: empty", [](auto& d) { d.variables[0].name.clear(); }, Code::BadVariable},
-            {"duplicate",
-             [](auto& d) { d.variables.push_back(string_var("item")); },
+            {"duplicate", [](auto& d) { d.variables.push_back(string_var("item")); },
              Code::DuplicateVariable},
             {"32 variables",
              [](auto& d) {
@@ -283,8 +281,8 @@ TEST_CASE("T-SHP variables: names, count, type bounds and use", "[outbound_defin
              Code::BadVariable},
             {"data class out of range",
              [](auto& d) { d.variables[0].data_class = DataClass::kCount; }, Code::BadVariable},
-            {"personal data class", [](auto& d) { d.variables[0].data_class = DataClass::Personal; },
-             std::nullopt},
+            {"personal data class",
+             [](auto& d) { d.variables[0].data_class = DataClass::Personal; }, std::nullopt},
             {"integer with min <= max",
              [](auto& d) {
                  d.variables[0].type = VariableType::Integer;
@@ -308,10 +306,11 @@ TEST_CASE("T-SHP variables: names, count, type bounds and use", "[outbound_defin
              Code::BoundOutOfRange},
             {"boolean", [](auto& d) { d.variables[0].type = VariableType::Boolean; }, std::nullopt},
             {"undeclared in the path",
-             [](auto& d) { d.path_segments.push_back(VariableRef{"nope"}); },
-             Code::BadPlaceholder},
+             [](auto& d) { d.path_segments.push_back(VariableRef{"nope"}); }, Code::BadPlaceholder},
             {"undeclared in a query value",
-             [](auto& d) { d.query.push_back(QueryParam{"q", VariableRef{"nope"}}); },
+             [](auto& d) {
+                 d.query.push_back(QueryParam{"q", VariableRef{"nope"}});
+             },
              Code::BadPlaceholder},
             {"undeclared in a header value",
              [](auto& d) { d.headers[0].value.push_back(VariableRef{"nope"}); },
@@ -327,7 +326,8 @@ TEST_CASE("T-SHP variables: names, count, type bounds and use", "[outbound_defin
 // Path, query and header positions
 // ---------------------------------------------------------------------------------------------
 
-TEST_CASE("T6d path constants: unreserved bytes only, never a dot segment", "[outbound_definition]") {
+TEST_CASE("T6d path constants: unreserved bytes only, never a dot segment",
+          "[outbound_definition]") {
     const auto with_const = [](std::string text) {
         return [text = std::move(text)](RequestDefinition& d) {
             d.path_segments = {Constant{text}};
@@ -348,11 +348,9 @@ TEST_CASE("T6d path constants: unreserved bytes only, never a dot segment", "[ou
             {"non-ASCII", with_const("caf\xC3\xA9"), Code::BadPathConstant},
             {"256 bytes", with_const(std::string(256, 'a')), std::nullopt},
             {"257 bytes", with_const(std::string(257, 'a')), Code::BadConstant},
-            {"32 segments",
-             [](auto& d) { d.path_segments.assign(32, Constant{"a"}); },
+            {"32 segments", [](auto& d) { d.path_segments.assign(32, Constant{"a"}); },
              std::nullopt},
-            {"33 segments",
-             [](auto& d) { d.path_segments.assign(33, Constant{"a"}); },
+            {"33 segments", [](auto& d) { d.path_segments.assign(33, Constant{"a"}); },
              Code::TooManyEntries},
             {"no segments", [](auto& d) { d.path_segments.clear(); }, std::nullopt},
         },
@@ -363,7 +361,9 @@ TEST_CASE("T7d query: a constant name, a clean value, no repeats", "[outbound_de
     run(
         {
             {"two params",
-             [](auto& d) { d.query.push_back(QueryParam{"limit", VariableRef{"item"}}); },
+             [](auto& d) {
+                 d.query.push_back(QueryParam{"limit", VariableRef{"item"}});
+             },
              std::nullopt},
             {"name with tilde", [](auto& d) { d.query[0].name = "a.b~c_d-e"; }, std::nullopt},
             {"empty name", [](auto& d) { d.query[0].name.clear(); }, Code::BadQueryName},
@@ -375,17 +375,23 @@ TEST_CASE("T7d query: a constant name, a clean value, no repeats", "[outbound_de
             {"257-byte name", [](auto& d) { d.query[0].name = std::string(257, 'a'); },
              Code::BadQueryName},
             {"duplicate name",
-             [](auto& d) { d.query.push_back(QueryParam{"mode", Constant{"x"}}); },
+             [](auto& d) {
+                 d.query.push_back(QueryParam{"mode", Constant{"x"}});
+             },
              Code::DuplicateQueryName},
             {"names differ by case",
-             [](auto& d) { d.query.push_back(QueryParam{"Mode", Constant{"x"}}); }, std::nullopt},
-            {"constant with a control byte",
-             [](auto& d) { d.query[0].value = Constant{"a\nb"}; }, Code::BadConstant},
-            {"constant with bad UTF-8",
-             [](auto& d) { d.query[0].value = Constant{"\xC0\xAF"}; }, Code::BadConstant},
+             [](auto& d) {
+                 d.query.push_back(QueryParam{"Mode", Constant{"x"}});
+             },
+             std::nullopt},
+            {"constant with a control byte", [](auto& d) { d.query[0].value = Constant{"a\nb"}; },
+             Code::BadConstant},
+            {"constant with bad UTF-8", [](auto& d) { d.query[0].value = Constant{"\xC0\xAF"}; },
+             Code::BadConstant},
             {"constant with '&' (encoded at render)",
              [](auto& d) { d.query[0].value = Constant{"a&b"}; }, std::nullopt},
-            {"257-byte constant", [](auto& d) { d.query[0].value = Constant{std::string(257, 'a')}; },
+            {"257-byte constant",
+             [](auto& d) { d.query[0].value = Constant{std::string(257, 'a')}; },
              Code::BadConstant},
             {"33 params",
              [](auto& d) {
@@ -393,8 +399,8 @@ TEST_CASE("T7d query: a constant name, a clean value, no repeats", "[outbound_de
                      d.query.push_back(QueryParam{"p" + std::to_string(i), Constant{"x"}});
              },
              Code::TooManyEntries},
-            {"wire key in a query value",
-             [](auto& d) { d.query[0].value = WireKeyRef{}; }, Code::WireKeyWithoutClass},
+            {"wire key in a query value", [](auto& d) { d.query[0].value = WireKeyRef{}; },
+             Code::WireKeyWithoutClass},
         },
         mutation_d);
 }
@@ -414,29 +420,37 @@ TEST_CASE("T8d headers: a token name that is not reserved, a clean value, no rep
             {"257-byte name", [](auto& d) { d.headers[0].name = std::string(257, 'a'); },
              Code::BadHeaderName},
             {"reserved Host", [](auto& d) { d.headers[0].name = "Host"; }, Code::ReservedHeader},
-            {"reserved authorization",
-             [](auto& d) { d.headers[0].name = "authorization"; }, Code::ReservedHeader},
+            {"reserved authorization", [](auto& d) { d.headers[0].name = "authorization"; },
+             Code::ReservedHeader},
             {"reserved Content-Type", [](auto& d) { d.headers[0].name = "CONTENT-TYPE"; },
              Code::ReservedHeader},
             {"reserved Proxy-Foo", [](auto& d) { d.headers[0].name = "Proxy-Foo"; },
              Code::ReservedHeader},
             {"duplicate, other case",
-             [](auto& d) { d.headers.push_back(HeaderTemplate{"x-request-id", {Constant{"a"}}}); },
+             [](auto& d) {
+                 d.headers.push_back(HeaderTemplate{"x-request-id", {Constant{"a"}}});
+             },
              Code::DuplicateHeader},
-            {"constant with LF",
-             [](auto& d) { d.headers[0].value = {Constant{"a\nb"}}; }, Code::BadConstant},
-            {"constant with NUL",
-             [](auto& d) { d.headers[0].value = {Constant{"a\0b"s}}; }, Code::BadConstant},
+            {"constant with LF", [](auto& d) { d.headers[0].value = {Constant{"a\nb"}}; },
+             Code::BadConstant},
+            {"constant with NUL", [](auto& d) { d.headers[0].value = {Constant{"a\0b"s}}; },
+             Code::BadConstant},
             {"constant with a high byte",
              [](auto& d) { d.headers[0].value = {Constant{"caf\xC3\xA9"}}; }, Code::BadConstant},
             {"leading space on the whole value",
-             [](auto& d) { d.headers[0].value = {Constant{" a"}, VariableRef{"item"}}; },
+             [](auto& d) {
+                 d.headers[0].value = {Constant{" a"}, VariableRef{"item"}};
+             },
              Code::BadConstant},
             {"trailing space on the whole value",
-             [](auto& d) { d.headers[0].value = {VariableRef{"item"}, Constant{"a "}}; },
+             [](auto& d) {
+                 d.headers[0].value = {VariableRef{"item"}, Constant{"a "}};
+             },
              Code::BadConstant},
             {"space between a constant and a variable",
-             [](auto& d) { d.headers[0].value = {Constant{"Token "}, VariableRef{"item"}}; },
+             [](auto& d) {
+                 d.headers[0].value = {Constant{"Token "}, VariableRef{"item"}};
+             },
              std::nullopt},
             {"empty value", [](auto& d) { d.headers[0].value.clear(); }, std::nullopt},
             {"worst case 4096 bytes",
@@ -444,16 +458,17 @@ TEST_CASE("T8d headers: a token name that is not reserved, a clean value, no rep
                  d.variables[0].max_len = 4096 - 4; // plus the 4-byte constant "req-"
              },
              std::nullopt},
-            {"worst case 4097 bytes",
-             [](auto& d) { d.variables[0].max_len = 4096 - 3; }, Code::BoundOutOfRange},
+            {"worst case 4097 bytes", [](auto& d) { d.variables[0].max_len = 4096 - 3; },
+             Code::BoundOutOfRange},
             {"33 headers",
              [](auto& d) {
                  for (int i = 0; i < 32; ++i)
-                     d.headers.push_back(HeaderTemplate{"X-H" + std::to_string(i), {Constant{"a"}}});
+                     d.headers.push_back(
+                         HeaderTemplate{"X-H" + std::to_string(i), {Constant{"a"}}});
              },
              Code::TooManyEntries},
-            {"wire key in a header value",
-             [](auto& d) { d.headers[0].value = {WireKeyRef{}}; }, Code::WireKeyWithoutClass},
+            {"wire key in a header value", [](auto& d) { d.headers[0].value = {WireKeyRef{}}; },
+             Code::WireKeyWithoutClass},
         },
         mutation_d);
 }
@@ -484,8 +499,13 @@ TEST_CASE("T-SHP worst-case header length counts an integer as 20 bytes and a bo
 // Body template
 // ---------------------------------------------------------------------------------------------
 
-TEST_CASE("T9d body template: whole-leaf placeholders only, constant keys, bounded", "[outbound_definition]") {
-    const auto body = [](json j) { return [j = std::move(j)](RequestDefinition& d) { d.body_template = j; }; };
+TEST_CASE("T9d body template: whole-leaf placeholders only, constant keys, bounded",
+          "[outbound_definition]") {
+    const auto body = [](json j) {
+        return [j = std::move(j)](RequestDefinition& d) {
+            d.body_template = j;
+        };
+    };
     run(
         {
             {"a variable leaf", body(json::parse(R"({"a":{"$var":"item"}})")), std::nullopt},
@@ -494,11 +514,11 @@ TEST_CASE("T9d body template: whole-leaf placeholders only, constant keys, bound
              body(json::parse(R"({"a":[{"b":{"$var":"item"}},null,true,1,"s"]})")), std::nullopt},
             {"empty object", body(json::object()), std::nullopt},
             {"finite float", body(json::parse(R"({"a":1.5})")), std::nullopt},
-            {"placeholder with another key",
-             body(json::parse(R"({"$var":"item","b":1})")), Code::BadPlaceholder},
+            {"placeholder with another key", body(json::parse(R"({"$var":"item","b":1})")),
+             Code::BadPlaceholder},
             {"unknown dollar key", body(json::parse(R"({"$other":"item"})")), Code::BadPlaceholder},
-            {"dollar key among others",
-             body(json::parse(R"({"a":1,"$x":2})")), Code::BadPlaceholder},
+            {"dollar key among others", body(json::parse(R"({"a":1,"$x":2})")),
+             Code::BadPlaceholder},
             {"variable name not a string", body(json::parse(R"({"$var":5})")),
              Code::BadPlaceholder},
             {"wire key false", body(json::parse(R"({"$wire_key":false})")), Code::BadPlaceholder},
@@ -546,8 +566,8 @@ TEST_CASE("T33d wire key: only where a class A mutation carries it", "[outbound_
     run(
         {
             {"body carrier, key at the declared pointer", [](auto&) {}, std::nullopt},
-            {"plus a path segment",
-             [](auto& d) { d.path_segments.push_back(WireKeyRef{}); }, std::nullopt},
+            {"plus a path segment", [](auto& d) { d.path_segments.push_back(WireKeyRef{}); },
+             std::nullopt},
             {"key at another pointer",
              [](auto& d) {
                  d.body_template = json::parse(R"({"other":{"$wire_key":true},"ref":1})");
@@ -559,8 +579,7 @@ TEST_CASE("T33d wire key: only where a class A mutation carries it", "[outbound_
                      json::parse(R"({"ref":{"$wire_key":true},"b":{"$wire_key":true}})");
              },
              Code::KeyPointerFault},
-            {"no key in the body",
-             [](auto& d) { d.body_template = json::parse(R"({"ref":"x"})"); },
+            {"no key in the body", [](auto& d) { d.body_template = json::parse(R"({"ref":"x"})"); },
              Code::KeyPointerFault},
             {"no body at all", [](auto& d) { d.body_template.reset(); }, Code::KeyPointerFault},
             {"pointer missing", [](auto& d) { decl_of(d).body_pointer.reset(); },
@@ -636,7 +655,9 @@ TEST_CASE("T33d wire key: only where a class A mutation carries it", "[outbound_
 
 TEST_CASE("T-VAL rule table on a mutation", "[outbound_definition]") {
     const auto with_rule = [](OutcomeRule r) {
-        return [r = std::move(r)](RequestDefinition& d) { d.rules = {r}; };
+        return [r = std::move(r)](RequestDefinition& d) {
+            d.rules = {r};
+        };
     };
     using R = RuleOutcome;
     run(
@@ -737,7 +758,9 @@ TEST_CASE("T-VAL rule table on a mutation", "[outbound_definition]") {
 
 TEST_CASE("T-VAL rule table on a read", "[outbound_definition]") {
     const auto with_rule = [](OutcomeRule r) {
-        return [r = std::move(r)](RequestDefinition& d) { d.rules = {r}; };
+        return [r = std::move(r)](RequestDefinition& d) {
+            d.rules = {r};
+        };
     };
     using R = RuleOutcome;
     run(
@@ -780,10 +803,7 @@ TEST_CASE("T-VAL not_processed: mutations only, 400-599 bar 408 and 502-504, at 
                  d.not_processed.push_back(409); // 15 distinct values plus one repeat
              },
              std::nullopt},
-            {"17 entries",
-             [](auto& d) {
-                 d.not_processed.assign(17, 400);
-             },
+            {"17 entries", [](auto& d) { d.not_processed.assign(17, 400); },
              Code::TooManyNotProcessed},
         },
         mutation_d);
@@ -817,20 +837,24 @@ TEST_CASE("T-SHP extraction: a pointer or a header, one reference at most, mutat
     };
     run(
         {
-            {"a pointer reference",
-             [&](auto& d) { d.extraction = {pointer_spec("ref", true)}; }, std::nullopt},
-            {"a header value",
-             [&](auto& d) { d.extraction = {header_spec("loc", "Location")}; }, std::nullopt},
+            {"a pointer reference", [&](auto& d) { d.extraction = {pointer_spec("ref", true)}; },
+             std::nullopt},
+            {"a header value", [&](auto& d) { d.extraction = {header_spec("loc", "Location")}; },
+             std::nullopt},
             {"a pointer and a header",
              [&](auto& d) {
                  d.extraction = {pointer_spec("ref", true), header_spec("loc", "Location")};
              },
              std::nullopt},
             {"two references",
-             [&](auto& d) { d.extraction = {pointer_spec("a", true), pointer_spec("b", true)}; },
+             [&](auto& d) {
+                 d.extraction = {pointer_spec("a", true), pointer_spec("b", true)};
+             },
              Code::ExtractionFault},
             {"duplicate names",
-             [&](auto& d) { d.extraction = {pointer_spec("a", false), pointer_spec("a", false)}; },
+             [&](auto& d) {
+                 d.extraction = {pointer_spec("a", false), pointer_spec("a", false)};
+             },
              Code::ExtractionFault},
             {"bad name", [&](auto& d) { d.extraction = {pointer_spec("A-b", false)}; },
              Code::ExtractionFault},

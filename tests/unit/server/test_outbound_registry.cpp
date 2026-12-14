@@ -100,13 +100,13 @@ TEST_CASE("registry: rows_complete accepts a complete table and refuses every de
     const auto rd = static_cast<std::uint8_t>(Effect::Read);
     const auto mu = static_cast<std::uint8_t>(Effect::Mutation);
     const std::vector<std::vector<ContractRow>> bad = {
-        {},                                                       // empty
-        {{rd, "p", "n"}},                                         // an enumerator missing
-        {{rd, "p", "n"}, {rd, "p", "n"}},                         // a duplicate, one missing
-        {{rd, "p", "n"}, {mu, "p", "n"}, {mu, "p", "n"}},         // one row too many
-        {{rd, "", "n"}, {mu, "p", "n"}},                          // empty positive test name
-        {{rd, "p", "n"}, {mu, "p", ""}},                          // empty negative test name
-        {{rd, "p", "n"}, {static_cast<std::uint8_t>(2), "p", "n"}}, // kCount is not an enumerator
+        {},                                                           // empty
+        {{rd, "p", "n"}},                                             // an enumerator missing
+        {{rd, "p", "n"}, {rd, "p", "n"}},                             // a duplicate, one missing
+        {{rd, "p", "n"}, {mu, "p", "n"}, {mu, "p", "n"}},             // one row too many
+        {{rd, "", "n"}, {mu, "p", "n"}},                              // empty positive test name
+        {{rd, "p", "n"}, {mu, "p", ""}},                              // empty negative test name
+        {{rd, "p", "n"}, {static_cast<std::uint8_t>(2), "p", "n"}},   // kCount is not an enumerator
         {{rd, "p", "n"}, {static_cast<std::uint8_t>(200), "p", "n"}}, // far out of range
     };
     for (std::size_t i = 0; i < bad.size(); ++i) {
@@ -139,16 +139,17 @@ TEST_CASE("registry: header_reserved covers every reserved name, any case, and P
          {"Host", "Content-Length", "Transfer-Encoding", "Connection", "Expect", "Accept-Encoding"})
         CHECK(header_reserved(h));
     // The two set by the engine itself, and the rest of the list.
-    for (const std::string_view h : {"Authorization", "Cookie", "Content-Type", "TE", "Upgrade",
-                                     "Keep-Alive", "Trailer"})
+    for (const std::string_view h :
+         {"Authorization", "Cookie", "Content-Type", "TE", "Upgrade", "Keep-Alive", "Trailer"})
         CHECK(header_reserved(h));
     // The whole Proxy- family, in any case, including a bare prefix.
     for (const std::string_view h :
          {"Proxy-Authorization", "proxy-authenticate", "PROXY-X", "Proxy-", "Proxy-Foo"})
         CHECK(header_reserved(h));
     // Near misses and ordinary names are not reserved.
-    for (const std::string_view h : {"", "X-Request-Id", "Accept", "Hostess", "Host2", "Content-Typ",
-                                     "Content-Types", "Proxy", "Proxies", "XProxy-Foo", "Tea", "T"})
+    for (const std::string_view h :
+         {"", "X-Request-Id", "Accept", "Hostess", "Host2", "Content-Typ", "Content-Types", "Proxy",
+          "Proxies", "XProxy-Foo", "Tea", "T"})
         CHECK_FALSE(header_reserved(h));
 }
 
