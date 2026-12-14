@@ -1489,6 +1489,12 @@ place, **Hardware** and **Software**, each its own page:
     for a slow action and for an unbound poll. After an upgrade, if results never appear,
     confirm that every server replica runs this build.
 
+    **Actions with several instruction definitions.** When the enabled definitions for one action
+    disagree on parameters (names, types, required, default or enum), the form on the Actions tab,
+    and the REST and MCP lists, show the plugin's own documented inputs instead of any one
+    definition's. Among the built-in definitions this applies to `echo.sql`,
+    `filesystem.get_version_info`, `filesystem.replace` and `windows_updates.patch_connectivity`.
+
     **The action list over REST and MCP.** `GET /api/v1/hardware/{id}/actions`
     ([REST API](rest-api.md)) and the MCP tool `list_device_actions` ([MCP](mcp.md)) return the
     action list without the dashboard. Unlike the tab, both also list the firewall containment

@@ -66,6 +66,40 @@ const char* field_type_name(ActionFormField::Kind k) {
     return "string";
 }
 
+// What two definitions of one action must share to give one form: per parameter name, the declared
+// type, whether it is required, its default and its enum. `schema` is a JSON object.
+nlohmann::json parameter_signature(const nlohmann::json& schema) {
+    nlohmann::json out = nlohmann::json::object();
+    const auto properties = schema.find("properties");
+    if (properties == schema.end() || !properties->is_object())
+        return out;
+    const auto required = schema.find("required");
+    for (auto it = properties->begin(); it != properties->end(); ++it) {
+        const nlohmann::json& property = it.value();
+        // A flat key beats the nested `validation` one (instruction_param_schema.hpp).
+        const auto read = [&property](const char* key) -> nlohmann::json {
+            if (!property.is_object())
+                return nullptr;
+            if (const auto flat = property.find(key); flat != property.end())
+                return *flat;
+            if (const auto nested = property.find("validation");
+                nested != property.end() && nested->is_object())
+                if (const auto value = nested->find(key); value != nested->end())
+                    return *value;
+            return nullptr;
+        };
+        const bool is_required = required != schema.end() && required->is_array() &&
+                                 std::find(required->begin(), required->end(),
+                                           nlohmann::json(it.key())) != required->end();
+        nlohmann::json allowed = read("enum");
+        if (allowed.is_array() && allowed.empty())
+            allowed = nullptr;
+        out[it.key()] =
+            nlohmann::json::array({read("type"), is_required, read("default"), std::move(allowed)});
+    }
+    return out;
+}
+
 nlohmann::json string_or_null(const std::string& s) {
     return s.empty() ? nlohmann::json(nullptr) : nlohmann::json(s);
 }
@@ -110,6 +144,36 @@ nlohmann::json row_json(const HwActionRow& row) {
 }
 
 } // namespace
+
+std::unordered_map<std::string, std::string>
+agreed_hw_action_schemas(const std::vector<HwDefinitionSchema>& definitions) {
+    struct Seen {
+        nlohmann::json signature;
+        std::string schema;
+        bool agree{true};
+    };
+    std::unordered_map<std::string, Seen> by_action;
+    for (const auto& def : definitions) {
+        const auto parsed = nlohmann::json::parse(def.parameter_schema, nullptr, false);
+        const bool usable = !parsed.is_discarded() && parsed.is_object();
+        const nlohmann::json signature =
+            usable ? parameter_signature(parsed) : nlohmann::json::object();
+        const auto [it, first] = by_action.try_emplace(def.action);
+        Seen& seen = it->second;
+        if (first)
+            seen.signature = signature;
+        else if (seen.signature != signature)
+            seen.agree = false;
+        // Among equal parameter sets the smallest text is shown, whatever order they arrive in.
+        if (usable && (seen.schema.empty() || def.parameter_schema < seen.schema))
+            seen.schema = def.parameter_schema;
+    }
+    std::unordered_map<std::string, std::string> out;
+    for (auto& [action, seen] : by_action)
+        if (seen.agree && !seen.schema.empty())
+            out.emplace(action, std::move(seen.schema));
+    return out;
+}
 
 bool bad_hw_ident(std::string_view v) {
     constexpr std::size_t kIdentMax = 128;

@@ -13,7 +13,9 @@ Required statements (each is one requirement id below):
     InstructionDefinition:Read;
   * that closure reaches HardwareRoutes::Deps and, with the providers, the MCP server, and the MCP
     setter runs before register_routes;
-  * the schema provider answers nullopt, never an empty map, when it cannot read.
+  * the schema provider answers nullopt, never an empty map, when it cannot read;
+  * it returns agreed_hw_action_schemas of the definitions, never one definition of several that
+    disagree.
 
 The gate then deletes each required statement in memory, and swaps the securable pair, and requires
 the matching row to fail, so a stale pattern cannot pass vacuously.
@@ -64,8 +66,12 @@ REQUIRED: list[tuple[str, str, str]] = [
      "a missing instruction store is reported, not an empty map"),
     ("schema-read-failed",
      r"instruction_store_->query_definitions\(q\);if\(!defs\)\{.{0,300}?(?P<k>return std::nullopt;)\}"
-     r"for\(const auto&d:\*defs\)\{auto parsed=nlohmann::json::parse\(d\.parameter_schema",
+     r"std::vector<HwDefinitionSchema>read;",
      "a failed definition read is reported, not an empty map"),
+    ("schema-agreement",
+     r"for\(const auto&d:\*defs\)read\.push_back\(\{d\.action,d\.parameter_schema\}\);"
+     r"(?P<k>return agreed_hw_action_schemas\(read\);)",
+     "the provider shows only the parameters an action's definitions agree on"),
 ]
 
 

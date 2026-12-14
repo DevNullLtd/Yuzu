@@ -3,6 +3,7 @@
 /// shares with its twins, and the twins' JSON. No store, no HTTP.
 
 #include "bundled_content.hpp" // kBundledDefinitions
+#include "discover_routes.hpp" // plugin_docs_manifest
 #include "hardware_actions_model.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -287,4 +288,123 @@ TEST_CASE("hw actions model: definition parameters need the grant and no service
 
     session.token_scope_service = "payments";
     CHECK_FALSE(may_read_hw_definition_parameters(session, holds));
+}
+
+namespace {
+
+/// A definition of `action` whose schema has one parameter `p` with the given body.
+HwDefinitionSchema one_param(const std::string& action, const std::string& body,
+                             const std::string& required = "") {
+    return {action, R"({"type":"object",)" + (required.empty() ? std::string{} : required + ",") +
+                        R"("properties":{"p":)" + body + "}}"};
+}
+
+} // namespace
+
+TEST_CASE("hw actions model: definitions that agree on parameters are used, in any order",
+          "[hardware][actions]") {
+    // Key order and descriptions differ; names, types, required, default and enum do not.
+    const HwDefinitionSchema first{
+        "a", R"({"type":"object","required":["p"],"properties":{"p":{"type":"string",)"
+             R"("default":"x","enum":["x","y"],"description":"one"}}})"};
+    const HwDefinitionSchema second{
+        "a", R"({"properties":{"p":{"description":"two","enum":["x","y"],"default":"x",)"
+             R"("type":"string"}},"required":["p"],"type":"object"})"};
+    const auto forward = agreed_hw_action_schemas({first, second});
+    const auto backward = agreed_hw_action_schemas({second, first});
+    REQUIRE(forward.contains("a"));
+    CHECK(forward == backward);
+    CHECK(
+        (forward.at("a") == first.parameter_schema || forward.at("a") == second.parameter_schema));
+
+    // No parameters, spelled two ways, is agreement too.
+    CHECK(agreed_hw_action_schemas({{"a", "{}"}, {"a", R"({"type":"object","properties":{}})"}})
+              .contains("a"));
+}
+
+TEST_CASE("hw actions model: any difference between definitions drops the action",
+          "[hardware][actions]") {
+    const auto base = one_param("a", R"({"type":"string","default":"x","enum":["x","y"]})");
+    const HwDefinitionSchema other = GENERATE_COPY(
+        HwDefinitionSchema{"a",
+                           R"({"type":"object","properties":{"q":{"type":"string"}}})"}, // name
+        one_param("a", R"({"type":"int32","default":"x","enum":["x","y"]})"),            // type
+        one_param("a", R"({"type":"string","default":"x","enum":["x","y"]})",
+                  R"("required":["p"])"),                                      // required
+        one_param("a", R"({"type":"string","default":"y","enum":["x","y"]})"), // default
+        one_param("a", R"({"type":"string","default":"x","enum":["x"]})"),     // enum
+        one_param("a", R"({"type":"string","default":"x","validation":{"enum":["x"]}})"),
+        HwDefinitionSchema{"a", "{}"}, // no parameters
+        HwDefinitionSchema{"a", ""}, HwDefinitionSchema{"a", "not json"});
+    INFO(other.parameter_schema);
+    const auto unrelated = one_param("b", R"({"type":"string"})");
+    for (const auto& order :
+         {std::vector{base, other, unrelated}, std::vector{other, base, unrelated},
+          std::vector{base, other, base, unrelated}}) {
+        const auto agreed = agreed_hw_action_schemas(order);
+        CHECK_FALSE(agreed.contains("a"));
+        CHECK(agreed.contains("b"));
+    }
+}
+
+TEST_CASE("hw actions model: an echo.sql-shaped family shows the manifest inputs",
+          "[hardware][actions]") {
+    const std::vector<HwDefinitionSchema> family{
+        {"sql", R"({"type":"object","required":["sql"],"properties":{"sql":{"type":"string"}}})"},
+        {"sql", R"({"type":"object","required":["sql"],"properties":{"sql":{"type":"string",)"
+                R"("default":"SELECT 1"}}})"},
+        {"sql", R"({"type":"object","required":["sql"],"properties":{"sql":{"type":"string",)"
+                R"("default":"SELECT 2"}}})"}};
+    HwActionSources src;
+    src.actions_fn = [](const std::string&) {
+        return std::optional{
+            std::vector<HwPluginActions>{{.name = "echo", .version = "1", .actions = {"sql"}}}};
+    };
+    src.classify_fn =
+        [](std::string_view plugin,
+           std::string_view action) -> std::expected<CommandCapability, ClassificationError> {
+        return CommandCapability{.plugin = plugin, .action = action};
+    };
+    src.schema_fn = [&family](const std::string&) {
+        return agreed_hw_action_schemas(family);
+    };
+    src.manifest_fn = [](const std::string&) -> std::optional<std::string> {
+        return std::string(R"({"actions":[{"action":"sql","definition_ids":["d"]}],)"
+                           R"("inputs":[{"definition_id":"d","name":"sql","type":"string",)"
+                           R"("required":true,"description":"From the manifest"}]})");
+    };
+
+    const auto catalogue =
+        read_hw_action_catalogue("agent-1", src, {.include_definition_parameters = true});
+    REQUIRE(catalogue.has_value());
+    CHECK(catalogue->definition_parameters_included); // the read succeeded
+    const auto data = hw_action_catalogue_json("agent-1", *catalogue);
+    const auto parameters = action_of(data, "echo", "sql").at("parameters");
+    REQUIRE(parameters.size() == 1);
+    CHECK(parameters[0].at("description") == "From the manifest");
+    CHECK(parameters[0].at("default").is_null());
+}
+
+TEST_CASE("hw actions model: the bundled actions whose definitions disagree have manifest inputs",
+          "[hardware][actions]") {
+    const auto [plugin, action] =
+        GENERATE(table<std::string, std::string>({{"echo", "sql"},
+                                                  {"filesystem", "get_version_info"},
+                                                  {"filesystem", "replace"},
+                                                  {"windows_updates", "patch_connectivity"}}));
+    INFO(plugin << "." << action);
+    std::vector<HwDefinitionSchema> definitions;
+    for (const auto& raw : kBundledDefinitions) {
+        const auto envelope = nlohmann::json::parse(raw);
+        if (envelope.value("plugin", "") == plugin && envelope.value("action", "") == action)
+            definitions.push_back({action, envelope.value("parameter_schema", "{}")});
+    }
+    REQUIRE(definitions.size() >= 2);
+    CHECK_FALSE(agreed_hw_action_schemas(definitions).contains(action));
+
+    const auto* manifest = plugin_docs_manifest(plugin);
+    REQUIRE(manifest != nullptr);
+    ActionFormSpec form;
+    apply_manifest_hints(form, manifest->json, action, "linux");
+    CHECK_FALSE(form.fields.empty());
 }

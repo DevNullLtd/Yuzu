@@ -23753,13 +23753,12 @@ private:
                                                                         std::string_view a) {
             return capability_registry_.classify(p, a);
         };
-        // Enabled definitions' parameter_schema for one plugin, keyed by action: object-shaped
-        // schemas only (mirrors discover_routes.cpp's catalogue join).
+        // Enabled definitions' parameter_schema for one plugin, keyed by action; an action whose
+        // definitions disagree has none (agreed_hw_action_schemas).
         // A read that cannot be made answers nullopt, never an empty map. The catalogue makes no
         // further call after one, so each warning below is at most one line per request.
         const HardwareRoutes::SchemaFn hw_action_schema_fn = [this](const std::string& plugin)
             -> std::optional<std::unordered_map<std::string, std::string>> {
-            std::unordered_map<std::string, std::string> out;
             if (!instruction_store_) {
                 spdlog::warn("hardware actions: no instruction store, definition parameters left "
                              "out (plugin {})",
@@ -23777,12 +23776,11 @@ private:
                              ::yuzu::log_key_token(plugin), ::yuzu::log_key_token(defs.error()));
                 return std::nullopt;
             }
-            for (const auto& d : *defs) {
-                auto parsed = nlohmann::json::parse(d.parameter_schema, nullptr, false);
-                if (!parsed.is_discarded() && parsed.is_object())
-                    out[d.action] = d.parameter_schema;
-            }
-            return out;
+            std::vector<HwDefinitionSchema> read;
+            read.reserve(defs->size());
+            for (const auto& d : *defs)
+                read.push_back({d.action, d.parameter_schema});
+            return agreed_hw_action_schemas(read);
         };
         // Parameter hints: the embedded plugin-docs manifest (pre-serialised, byte-identical to
         // /api/v1/discover/plugin-docs/{name}).

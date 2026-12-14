@@ -64,8 +64,26 @@ using HwAgentOsFn = std::function<std::string(const std::string& agent_id)>;
 using HwClassifyFn = std::function<std::expected<CommandCapability, ClassificationError>(
     std::string_view plugin, std::string_view action)>;
 
-/// Enabled `InstructionDefinition`s' `parameter_schema` for one plugin, keyed by action name
-/// (object-shaped schemas only, the same filter `discover_routes.cpp`'s catalogue join applies).
+/// One enabled `InstructionDefinition` as the catalogue reads it.
+struct HwDefinitionSchema {
+    std::string action;
+    std::string parameter_schema;
+};
+
+/// The `parameter_schema` to show per action, from ONE plugin's enabled definitions.
+///
+/// An action whose definitions disagree on parameters has no entry, so its form comes from the
+/// plugin's own manifest inputs: no definition's parameters or defaults are picked over another's.
+/// Disagreeing means any difference in the parameter names, or in a parameter's type, required
+/// flag, default or enum; a definition with no parameters differs from one with some. Key order,
+/// descriptions and other keywords do not count. The answer does not depend on the input order.
+/// Text that is not a JSON object counts as no parameters and is never returned.
+///
+/// `GET /api/v1/discover/plugins` does not use this: it joins definitions its own way.
+[[nodiscard]] std::unordered_map<std::string, std::string>
+agreed_hw_action_schemas(const std::vector<HwDefinitionSchema>& definitions);
+
+/// `agreed_hw_action_schemas` of the enabled definitions for one plugin, keyed by action name.
 /// An action with no entry falls back to the manifest hints. nullopt = the definitions could not
 /// be read (no store, or a failed query), which is not the same as a plugin with none.
 using HwSchemaFn = std::function<std::optional<std::unordered_map<std::string, std::string>>(
@@ -117,7 +135,8 @@ struct HwActionCatalogue {
     std::optional<std::vector<HwActionRow>> rows; ///< nullopt = the agent has no live session
     /// False when the caller may not see definition-derived parameters, when any definition read
     /// of this request failed (then NO row carries them), and for an offline device (nothing was
-    /// consulted).
+    /// consulted). It stays true for an action whose definitions disagree: that row shows the
+    /// plugin's own inputs (`agreed_hw_action_schemas`).
     bool definition_parameters_included{false};
 };
 
