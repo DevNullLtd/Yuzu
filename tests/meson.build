@@ -615,6 +615,7 @@ agent_test_exe = executable(
     'unit/test_certificates_scan.cpp',        # cert scan: source-kind vocabulary, the file source's admit rule, the #9364 integrity control, candidate tiers, the sniff read and the key-derivation work budget (injected tree and reader, no OS call)
     'unit/test_certificates_walk.cpp',        # cert walk: the pure plan (mount and drive rules, user directories, the Windows profile list), the leg wrappers, stages, slot and busy answers, and the acceptance cases over an in-memory tree
     'unit/test_sealed_token.cpp',             # cert discover: the keyed mac, keystream and whole-token seal (agents/shared/sealed_token.hpp), pure
+    'unit/test_tag_key_store.cpp',            # Imprint tag key custody: the key file format (agents/shared/tag_key_format.hpp) and the key store (agents/core) over injected and real file operations
     'unit/test_mutation_gate.cpp',            # MutationGate bounded-wait serialization (#3286)
     'unit/test_reconnect_backoff.cpp',        # HA WS-13 (#291): jittered reconnect delay, pure, random source injected
     'unit/test_server_address_parsers.cpp',   # #3429 round 4: pure host:port / IP-literal helpers for
@@ -2167,6 +2168,8 @@ if build_server
       'unit/server/test_execution_event_bus.cpp',
       'unit/server/test_approval_manager.cpp',
       'unit/server/test_approval_manager_bound.cpp', # #6062: origin-declared consume, bound request, excluded roots
+      'unit/server/test_approval_read_tier.cpp', # #4654: the approval read tier (full vs reduced) pure rule
+      'unit/server/test_approval_read_admission.cpp', # #4654 R8: owner admission order (fake closures)
       'unit/server/test_approval_dormant_code_tripwire.cpp', # #6062: lexical tripwire, ADR-1009 accepted dormant code
       'unit/server/test_schedule_engine.cpp',
       'unit/server/test_schedule_routes.cpp',
@@ -5375,6 +5378,18 @@ test('agent outbound destination guard wiring lexical gate (#8277)',
   args: [files('test_outbound_destination_wiring_lexical.py')],
   suite: 'agent',
   timeout: 120,
+)
+
+# The device tag key's custody rules (tag_key_store.hpp): no accessor returns the key bytes, every log
+# call in its files is a frozen bare literal, no privilege is named or enabled, no file outside the key's
+# own names the store, TagMacCheck has exactly two answers, and the Windows leg creates the key file with
+# its owner-only descriptor and applies the DACL by handle before any key byte is written. Lexical; carries
+# its own planted-violation self-test.
+test('agent tag key custody lexical gate',
+  _python3_test,
+  args: [files('test_tag_key_custody_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
 )
 
 # ADR-3008: plugin code makes no direct call to the Windows APIs agent-core bounds, never includes
