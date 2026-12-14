@@ -284,6 +284,8 @@ HandleHashResult run(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops,
 
 } // namespace
 
+std::shared_ptr<std::atomic<bool>> make_hash_cancel_flag() { return std::make_shared<std::atomic<bool>>(false); }
+
 HandleHashResult hash_file_handle_bounded([[maybe_unused]] void* file_handle,
                                           [[maybe_unused]] std::uint64_t max_bytes,
                                           [[maybe_unused]] std::chrono::milliseconds deadline,

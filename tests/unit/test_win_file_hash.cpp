@@ -244,6 +244,19 @@ TEST_CASE("handle_hash_deadline never shrinks with the size, is never zero and n
     CHECK(handle_hash_deadline(1ull << 62) == kHandleHashDeadlineCeiling);
 }
 
+TEST_CASE("the cancel flag is made by agent-core, starts false and is its own for each call",
+          "[win_file_hash][bounded_os_call][agent]") {
+    const auto a = yuzu::agent::win::make_hash_cancel_flag();
+    const auto b = yuzu::agent::win::make_hash_cancel_flag();
+    REQUIRE(a != nullptr);
+    REQUIRE(b != nullptr);
+    CHECK(a != b);
+    CHECK_FALSE(a->load());
+    a->store(true);
+    CHECK(a->load());
+    CHECK_FALSE(b->load());
+}
+
 #ifndef _WIN32
 TEST_CASE("a build with no handle to hash answers unsupported, with no digest and no worker",
           "[win_file_hash][bounded_os_call][agent]") {

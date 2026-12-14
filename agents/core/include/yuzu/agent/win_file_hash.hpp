@@ -62,7 +62,7 @@
  * only then frees the slot). A call whose worker never runs (`Busy`, `Abandoned`, `Rejected`, or a
  * budget already spent) closes its unused duplicate on the calling thread; no data handle exists then.
  *
- * `cancel` is read before the first query, before the data-right open and before every chunk; the
+ * `cancel` is a flag from make_hash_cancel_flag(), read before the first query, before the data-right open and before every chunk; the
  * call's own stop point (its deadline) is read before the data-right open and before every chunk. Once
  * `cancel` is set the call ends with `cancelled` at the next of those points, with no digest; a cancel
  * that comes after the last chunk does not discard a digest that is finished and stamp-verified. A null
@@ -154,6 +154,14 @@ inline constexpr std::chrono::milliseconds kHandleHashDeadlineCeiling{30 * 60 * 
     return std::chrono::milliseconds{static_cast<std::chrono::milliseconds::rep>(
         ms >= ceiling - base ? ceiling : base + ms)};
 }
+
+/// The cancel flag for hash_file_handle_bounded, made here so the code that destroys it is agent-core's.
+/// The worker holds a copy of the pointer and can outlive the call, so the last release may run on the
+/// worker after the caller's module is unloaded: a flag whose control block was made in plugin text would
+/// then be destroyed by code that is gone (ADR-3008 D1, D3). A plugin takes its flag from this function
+/// and never makes one itself (tests/test_bounded_os_call_lexical.py). The flag starts false. Out-of-line
+/// (agent-core only), on every OS: the shared flag is the plugin's whatever the platform.
+[[nodiscard]] YUZU_EXPORT std::shared_ptr<std::atomic<bool>> make_hash_cancel_flag();
 
 /// SHA-256 of the file behind `file_handle` (a HANDLE the caller holds open and keeps open for the call;
 /// null or INVALID_HANDLE_VALUE is `unknown`), at most `max_bytes` of it, waiting at most `deadline`
