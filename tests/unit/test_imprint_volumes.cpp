@@ -162,3 +162,155 @@ TEST_CASE("imprint volumes: a failed read, or a table that does not describe the
     CHECK(p.units.empty());
     CHECK(p.refusals.empty());
 }
+
+// ---- Windows ----
+
+namespace {
+
+namespace win = yuzu::agent::win;
+namespace fsw = yuzu::shared::fs_walk;
+
+win::VolumeFacts volume(std::string name, std::vector<std::string> mounts, std::string fstype) {
+    win::VolumeFacts v;
+    v.name = std::move(name);
+    v.mount_points = std::move(mounts);
+    v.fstype = std::move(fstype);
+    return v;
+}
+
+win::Volumes read_of(std::vector<win::VolumeFacts> volumes,
+                     win::VolumeEnumEnd end = win::VolumeEnumEnd::Complete,
+                     yuzu::agent::BoundedStatus status = yuzu::agent::BoundedStatus::Completed) {
+    win::Volumes r;
+    r.status = status;
+    r.enum_end = end;
+    r.volumes = std::move(volumes);
+    return r;
+}
+
+// C: and D: are fixed disks, E: is removable, a network drive is not fixed.
+fsw::DriveClass drives(char letter) {
+    return letter == 'E' || letter == 'Z' ? fsw::DriveClass::not_fixed
+           : letter == 'Q'                  ? fsw::DriveClass::unknown
+                                            : fsw::DriveClass::fixed;
+}
+
+const char* kC = R"(\\?\Volume{c0c0c0c0-0000-0000-0000-000000000001}\)";
+const char* kD = R"(\\?\Volume{d0d0d0d0-0000-0000-0000-000000000002}\)";
+const char* kE = R"(\\?\Volume{e0e0e0e0-0000-0000-0000-000000000003}\)";
+const char* kData = R"(\\?\Volume{a1a1a1a1-0000-0000-0000-000000000004}\)";
+
+std::string unsupported_reason(const ImprintPlan& p, const std::string& mount_path) {
+    for (const auto& u : p.unsupported)
+        if (u.mount_path == mount_path)
+            return u.reason;
+    return "";
+}
+
+} // namespace
+
+TEST_CASE("imprint volumes: a Windows plan keeps fixed NTFS drives as units and names the rest",
+          "[imprint][volumes]") {
+    const ImprintPlan p = plan_windows(
+        read_of({volume(kC, {R"(C:\)"}, "NTFS"), volume(kD, {R"(D:\)"}, "FAT32"),
+                 volume(kE, {R"(E:\)"}, "NTFS"), volume(kData, {R"(C:\mnt\data\)"}, "NTFS")}),
+        drives);
+    REQUIRE(p.ok);
+    CHECK(p.inventory_complete);
+    CHECK_FALSE(p.partial);
+    REQUIRE(p.units.size() == 1);
+    CHECK(p.units[0].volume_key == kC);
+    CHECK(p.units[0].mount_path == "C:/");
+    CHECK(p.units[0].walk_root == "C:/");
+    CHECK(p.units[0].fs_type == "NTFS");
+    CHECK(unsupported_reason(p, "D:/") == "no_stable_file_id");
+    CHECK(unsupported_reason(p, "E:/") == "not_fixed");
+    // a volume reached only through a folder is a refusal for the walk of the volume that holds the folder
+    REQUIRE(p.refusals.size() == 1);
+    CHECK(p.refusals[0].scope == "C:/mnt/data");
+    CHECK(p.refusals[0].reason == "mounted_folder");
+}
+
+TEST_CASE("imprint volumes: the key of a Windows volume is its name, not its drive letter", "[imprint][volumes]") {
+    const auto before = plan_windows(read_of({volume(kC, {R"(C:\)"}, "NTFS")}), drives);
+    const auto moved = plan_windows(read_of({volume(kC, {R"(F:\)"}, "NTFS")}), drives);
+    REQUIRE(before.units.size() == 1);
+    REQUIRE(moved.units.size() == 1);
+    CHECK(before.units[0].volume_key == moved.units[0].volume_key);
+    CHECK(moved.units[0].mount_path == "F:/");
+}
+
+TEST_CASE("imprint volumes: a Windows read that did not complete is not a plan", "[imprint][volumes]") {
+    using yuzu::agent::BoundedStatus;
+    for (const BoundedStatus s : {BoundedStatus::TimedOut, BoundedStatus::Busy, BoundedStatus::Abandoned,
+                                  BoundedStatus::Rejected}) {
+        const auto p = plan_windows(read_of({volume(kC, {R"(C:\)"}, "NTFS")}, win::VolumeEnumEnd::Complete, s),
+                                    drives);
+        CHECK_FALSE(p.ok);
+        CHECK(p.units.empty());
+    }
+    for (const auto end : {win::VolumeEnumEnd::FirstFailed, win::VolumeEnumEnd::Threw}) {
+        const auto p = plan_windows(read_of({volume(kC, {R"(C:\)"}, "NTFS")}, end), drives);
+        CHECK_FALSE(p.ok);
+        CHECK_FALSE(p.inventory_complete);
+        CHECK(p.units.empty());
+    }
+}
+
+TEST_CASE("imprint volumes: a listing cut short keeps the volumes it read and detaches nothing",
+          "[imprint][volumes]") {
+    for (const auto end : {win::VolumeEnumEnd::NextFailed, win::VolumeEnumEnd::Capped}) {
+        const auto p = plan_windows(read_of({volume(kC, {R"(C:\)"}, "NTFS")}, end), drives);
+        REQUIRE(p.ok);
+        CHECK(p.units.size() == 1);
+        CHECK(p.partial);
+        CHECK_FALSE(p.inventory_complete);
+    }
+}
+
+TEST_CASE("imprint volumes: a Windows volume that could not be read is neither a unit nor unsupported",
+          "[imprint][volumes]") {
+    win::VolumeFacts unread = volume(kD, {}, "");
+    unread.unread = true;
+    win::VolumeFacts no_mounts = volume(kD, {R"(D:\)"}, "NTFS");
+    no_mounts.mounts_error = 5;
+    win::VolumeFacts no_type = volume(kD, {R"(D:\)"}, "");
+    no_type.fstype_error = 5; // access denied: not known what it is
+    for (const auto& bad : {unread, no_mounts, no_type}) {
+        const auto p = plan_windows(read_of({volume(kC, {R"(C:\)"}, "NTFS"), bad}), drives);
+        REQUIRE(p.ok);
+        CHECK(mount_paths(p) == Strs{"C:/"});
+        CHECK(p.unsupported.empty());
+        CHECK(p.partial);
+        CHECK_FALSE(p.inventory_complete);
+    }
+    // a drive the OS cannot class is not known either
+    const auto unknown = plan_windows(read_of({volume(kC, {R"(Q:\)"}, "NTFS")}), drives);
+    REQUIRE(unknown.ok);
+    CHECK(unknown.units.empty());
+    CHECK(unknown.unsupported.empty());
+    CHECK_FALSE(unknown.inventory_complete);
+}
+
+TEST_CASE("imprint volumes: an empty slot or an unformatted volume is a state, not a failed read",
+          "[imprint][volumes]") {
+    win::VolumeFacts slot = volume(kE, {R"(E:\)"}, "");
+    slot.fstype_error = kErrNotReady;
+    win::VolumeFacts raw = volume(kD, {R"(D:\)"}, "");
+    raw.fstype_error = kErrUnrecognizedVolume;
+    const auto p = plan_windows(read_of({volume(kC, {R"(C:\)"}, "NTFS"), slot, raw}), drives);
+    REQUIRE(p.ok);
+    CHECK(p.inventory_complete);
+    CHECK(mount_paths(p) == Strs{"C:/"});
+    CHECK(unsupported_reason(p, "E:/") == "not_fixed");
+    CHECK(unsupported_reason(p, "D:/") == "no_stable_file_id");
+}
+
+TEST_CASE("imprint volumes: a Windows volume with no mount point is not reported", "[imprint][volumes]") {
+    const auto p = plan_windows(read_of({volume(kC, {R"(C:\)"}, "NTFS"), volume(kD, {}, "NTFS")}), drives);
+    REQUIRE(p.ok);
+    CHECK(p.inventory_complete);
+    CHECK(mount_paths(p) == Strs{"C:/"});
+    CHECK(p.unsupported.empty());
+    CHECK(p.refusals.empty());
+}

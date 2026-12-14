@@ -21,8 +21,13 @@
 
 #include <file_search_coverage.hpp>
 #include <file_search_volume_plan.hpp>
+#include <fs_walk_win.hpp>
 #include <network_fstype.hpp>
 
+#include <yuzu/agent/win_volumes.hpp>
+
+#include <algorithm>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -32,6 +37,8 @@ namespace yuzu::imprint {
 
 /// The reason tokens a plan adds to the shared mount-refusal tokens (to_token(Reason)).
 inline constexpr std::string_view kReasonNoStableFileId = "no_stable_file_id";
+inline constexpr std::string_view kReasonNotFixed = "not_fixed";
+inline constexpr std::string_view kReasonMountedFolder = "mounted_folder";
 
 /// One volume the baseline walks, from `walk_root`, never entering a path in `prune`.
 struct ImprintUnit {
@@ -98,6 +105,76 @@ struct ImprintPlan {
     }
     for (const auto& r : plan.refused)
         out.refusals.push_back({r.mount_point, fs::to_token(r.reason)});
+    return out;
+}
+
+// ---- Windows ----
+
+/// GetVolumeInformationW answers these for a volume that has no filesystem to read (an empty card slot, an
+/// unformatted volume): a state of the device, not a failed read.
+inline constexpr std::uint32_t kErrNotReady = 21;
+inline constexpr std::uint32_t kErrUnrecognizedVolume = 1005;
+
+/// The plan of a Windows device from agent-core's bounded volume read. `drive_class` answers, for a drive
+/// letter, whether its volume is a local fixed disk.
+///
+/// A read that did not complete, or whose listing failed at its first volume, is not a plan. A listing that
+/// stopped later (a failed step, the volume cap) is used for the volumes it read and is marked incomplete. A
+/// volume whose own read failed is neither a unit nor unsupported (it is not known what it is) and marks the
+/// plan incomplete, so nothing about it is detached.
+[[nodiscard]] inline ImprintPlan plan_windows(const yuzu::agent::win::Volumes& read,
+                                              const yuzu::shared::fs_walk::DriveClassTest& drive_class) {
+    namespace fsw = yuzu::shared::fs_walk;
+    using yuzu::agent::win::VolumeEnumEnd;
+    ImprintPlan out;
+    if (read.status != yuzu::agent::BoundedStatus::Completed || read.enum_end == VolumeEnumEnd::FirstFailed ||
+        read.enum_end == VolumeEnumEnd::Threw)
+        return out;
+    out.ok = true;
+    out.inventory_complete = read.enum_end == VolumeEnumEnd::Complete;
+    for (const auto& v : read.volumes) {
+        const bool no_filesystem = v.fstype_error && (*v.fstype_error == kErrNotReady ||
+                                                      *v.fstype_error == kErrUnrecognizedVolume);
+        if (v.unread || v.mounts_error || (v.fstype_error && !no_filesystem)) {
+            out.inventory_complete = false;
+            continue;
+        }
+        std::optional<char> letter;
+        std::vector<std::string> folders;
+        for (const auto& mount : v.mount_points) {
+            const std::string walk = fsw::walk_path_from_native(mount);
+            if (!fsw::drive_of_walk_path(walk))
+                continue;
+            if (!fsw::is_drive_root_walk_path(walk))
+                folders.push_back(walk);
+            else if (!letter)
+                letter = walk[0];
+        }
+        if (!letter) { // no drive letter: a volume reached only through folders of other volumes
+            for (auto& folder : folders)
+                out.refusals.push_back({std::move(folder), std::string{kReasonMountedFolder}});
+            continue;
+        }
+        const std::string root{*letter, ':', '/'};
+        switch (drive_class(*letter)) {
+        case fsw::DriveClass::fixed:
+            if (fsw::win_rules::fs_has_stable_ids(v.fstype))
+                out.units.push_back({v.name, root, v.fstype, root, {}});
+            else
+                out.unsupported.push_back({v.name, root, v.fstype, std::string{kReasonNoStableFileId}});
+            break;
+        case fsw::DriveClass::not_fixed:
+            out.unsupported.push_back({v.name, root, v.fstype, std::string{kReasonNotFixed}});
+            break;
+        case fsw::DriveClass::unknown:
+            out.inventory_complete = false;
+            break;
+        }
+    }
+    out.partial = !out.inventory_complete;
+    std::ranges::sort(out.units, {}, &ImprintUnit::mount_path);
+    std::ranges::sort(out.unsupported, {}, &ImprintUnsupported::mount_path);
+    std::ranges::sort(out.refusals, {}, &ImprintRefusal::scope);
     return out;
 }
 
