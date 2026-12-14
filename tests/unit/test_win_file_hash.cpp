@@ -45,6 +45,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -230,8 +231,9 @@ TEST_CASE("handle_hash_deadline is the base plus the size over the floor rate, r
 TEST_CASE("handle_hash_deadline never shrinks with the size, is never zero and never passes the ceiling",
           "[win_file_hash][bounded_os_call][agent]") {
     auto previous = 0ms;
-    for (const std::uint64_t size : {0ull, 1ull, 4095ull, kMiB, 64 * kMiB, 1024 * kMiB, 4096 * kMiB,
-                                     1ull << 40, 1ull << 62, (std::numeric_limits<std::uint64_t>::max)()}) {
+    for (const std::uint64_t size : std::initializer_list<std::uint64_t>{
+             0, 1, 4095, kMiB, 64 * kMiB, 1024 * kMiB, 4096 * kMiB, std::uint64_t{1} << 40, std::uint64_t{1} << 62,
+             (std::numeric_limits<std::uint64_t>::max)()}) {
         const auto d = handle_hash_deadline(size);
         CHECK(d > 0ms);
         CHECK(d >= previous);
