@@ -28,9 +28,10 @@
 /// assertion runs on those threads; the test thread reads snapshots (`connections()`), which are
 /// copied under the listener's mutex. Every wait has a timeout. The server-side read, write, drip
 /// and hold loops wait in slices of at most 20 ms and check the stop flag between slices, and they
-/// are bounded by `ListenerOptions::connection_cap`; the one longer wait is the ClientHello read
-/// of the DripServerHello handshake fault, a single poll of up to 2 s that `stop()`'s socket
-/// shutdown also ends. `stop()` shuts every live socket down (SHUT_RDWR), waits at most
+/// are bounded by `ListenerOptions::connection_cap`; two waits are longer: the ClientHello read of
+/// the DripServerHello handshake fault (a single poll of up to 2 s that `stop()`'s socket shutdown
+/// also ends) and the wait of up to 1 s for the accept loop to close the listening socket when a
+/// script asks for that. `stop()` shuts every live socket down (SHUT_RDWR), waits at most
 /// `stop_join_timeout` and detaches a thread that has not finished by then (memory-safe: each
 /// thread holds the shared state, and the detach is reported on stderr, with `stop()` returning
 /// false), so a failing test cannot hang the binary in teardown.
@@ -488,11 +489,11 @@ public:
     ~RefusedPort();
     RefusedPort(const RefusedPort&) = delete;
     RefusedPort& operator=(const RefusedPort&) = delete;
-    [[nodiscard]] bool ok() const { return fd_ >= 0 && port_ > 0; }
+    [[nodiscard]] bool ok() const { return fd_.valid() && port_ > 0; }
     [[nodiscard]] int port() const { return port_; }
 
 private:
-    int fd_ = -1;
+    OwnedFd fd_;
     int port_ = 0;
 };
 
@@ -506,13 +507,13 @@ public:
     ~BlackHole();
     BlackHole(const BlackHole&) = delete;
     BlackHole& operator=(const BlackHole&) = delete;
-    [[nodiscard]] bool ok() const { return lfd_ >= 0 && filler_ >= 0 && port_ > 0; }
+    [[nodiscard]] bool ok() const { return lfd_.valid() && filler_.valid() && port_ > 0; }
     [[nodiscard]] int port() const { return port_; }
     [[nodiscard]] int filler_port() const { return filler_port_; }
 
 private:
-    int lfd_ = -1;
-    int filler_ = -1;
+    OwnedFd lfd_;
+    OwnedFd filler_;
     int port_ = 0;
     int filler_port_ = 0;
 };

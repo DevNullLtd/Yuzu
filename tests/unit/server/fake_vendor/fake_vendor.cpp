@@ -9,7 +9,8 @@
  *    read" is a fact the record can state; the spike read the head with 4 KiB reads and counted
  *    the over-read as body;
  *  - the read, write, drip and hold loops wait in slices of at most 20 ms (the handshake-fault
- *    ClientHello read is one poll of up to 2 s), check the stop flag and are bounded by a
+ *    ClientHello read is one poll of up to 2 s, and the wait for the listening socket to close is
+ *    up to 1 s), check the stop flag and are bounded by a
  *    per-connection cap, and stop() shuts live sockets down and detaches a thread it cannot join in
  *    time (the spike's finish() joined unbounded).
  */
@@ -355,7 +356,7 @@ struct ConnThread {
 struct ListenerCore {
     ListenerOptions opts;
     std::unique_ptr<SSL_CTX, SslCtxDel> ctx;
-    int lfd = -1;
+    OwnedFd lfd; // the listening socket
     int port = 0;
     int rcvbuf_actual = -1;
     std::atomic<bool> stop{false};
@@ -373,11 +374,6 @@ struct ListenerCore {
     std::size_t running = 0;                                         // guarded by mu
     std::size_t rejected = 0;                                        // guarded by mu
     bool listener_closed = false;                                    // guarded by mu
-
-    ~ListenerCore() {
-        if (lfd >= 0)
-            ::close(lfd);
-    }
 };
 
 } // namespace detail
@@ -1566,10 +1562,7 @@ private:
 
 void close_listening_socket(ListenerCore& core) {
     std::lock_guard lk(core.mu);
-    if (core.lfd >= 0) {
-        ::close(core.lfd);
-        core.lfd = -1;
-    }
+    core.lfd.reset();
     core.listener_closed = true;
 }
 
@@ -1643,7 +1636,7 @@ void accept_loop(std::shared_ptr<ListenerCore> core) {
             bool open = false;
             {
                 std::lock_guard lk(core->mu);
-                open = core->lfd >= 0;
+                open = core->lfd.valid();
             }
             if (open) {
                 close_listening_socket(*core);
@@ -1652,10 +1645,10 @@ void accept_loop(std::shared_ptr<ListenerCore> core) {
             std::this_thread::sleep_for(Ms(kSliceMs));
             continue;
         }
-        pollfd p{core->lfd, POLLIN, 0};
+        pollfd p{core->lfd.get(), POLLIN, 0};
         if (::poll(&p, 1, kSliceMs) <= 0)
             continue;
-        OwnedFd fd{::accept4(core->lfd, nullptr, nullptr, SOCK_CLOEXEC)};
+        OwnedFd fd{::accept4(core->lfd.get(), nullptr, nullptr, SOCK_CLOEXEC)};
         if (!fd.valid())
             continue;
         spawn_connection(core, std::move(fd));
@@ -1674,10 +1667,7 @@ Listener::Listener(ListenerOptions opts) : core_(std::make_shared<detail::Listen
     core_->scripts = core_->opts.scripts;
     auto fail = [this](std::string what) {
         error_ = std::move(what);
-        if (core_->lfd >= 0) {
-            ::close(core_->lfd);
-            core_->lfd = -1;
-        }
+        core_->lfd.reset();
     };
     if (core_->opts.tls) {
         const TestPki& p = core_->opts.pki != nullptr ? *core_->opts.pki : shared_test_pki();
@@ -1688,35 +1678,35 @@ Listener::Listener(ListenerOptions opts) : core_(std::make_shared<detail::Listen
             return;
         }
     }
-    core_->lfd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (core_->lfd < 0) {
+    core_->lfd.reset(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+    if (!core_->lfd.valid()) {
         fail(std::string("socket: ") + std::strerror(errno));
         return;
     }
     if (core_->opts.rcvbuf > 0) {
         int v = core_->opts.rcvbuf;
-        ::setsockopt(core_->lfd, SOL_SOCKET, SO_RCVBUF, &v, sizeof(v));
+        ::setsockopt(core_->lfd.get(), SOL_SOCKET, SO_RCVBUF, &v, sizeof(v));
     }
     {
         int v = 0;
         socklen_t vl = sizeof(v);
-        if (::getsockopt(core_->lfd, SOL_SOCKET, SO_RCVBUF, &v, &vl) == 0)
+        if (::getsockopt(core_->lfd.get(), SOL_SOCKET, SO_RCVBUF, &v, &vl) == 0)
             core_->rcvbuf_actual = v;
     }
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = 0;
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (::bind(core_->lfd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+    if (::bind(core_->lfd.get(), reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
         fail(std::string("bind: ") + std::strerror(errno));
         return;
     }
-    if (::listen(core_->lfd, core_->opts.backlog) != 0) {
+    if (::listen(core_->lfd.get(), core_->opts.backlog) != 0) {
         fail(std::string("listen: ") + std::strerror(errno));
         return;
     }
     socklen_t al = sizeof(a);
-    if (::getsockname(core_->lfd, reinterpret_cast<sockaddr*>(&a), &al) != 0) {
+    if (::getsockname(core_->lfd.get(), reinterpret_cast<sockaddr*>(&a), &al) != 0) {
         fail(std::string("getsockname: ") + std::strerror(errno));
         return;
     }
@@ -1912,54 +1902,45 @@ int bind_loopback_ephemeral(int fd) {
 } // namespace
 
 RefusedPort::RefusedPort() {
-    fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd_ >= 0)
-        port_ = bind_loopback_ephemeral(fd_); // bound, never listen()ed: a SYN gets an RST
+    fd_.reset(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    if (fd_.valid())
+        port_ = bind_loopback_ephemeral(fd_.get()); // bound, never listen()ed: a SYN gets an RST
 }
 
-RefusedPort::~RefusedPort() {
-    if (fd_ >= 0)
-        ::close(fd_);
-}
+RefusedPort::~RefusedPort() = default;
 
 BlackHole::BlackHole() {
-    lfd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (lfd_ < 0)
+    lfd_.reset(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    if (!lfd_.valid())
         return;
-    port_ = bind_loopback_ephemeral(lfd_);
-    if (port_ == 0 || ::listen(lfd_, 0) != 0) {
-        ::close(lfd_);
-        lfd_ = -1;
+    port_ = bind_loopback_ephemeral(lfd_.get());
+    if (port_ == 0 || ::listen(lfd_.get(), 0) != 0) {
+        lfd_.reset();
         port_ = 0;
         return;
     }
-    filler_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (filler_ < 0)
+    filler_.reset(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    if (!filler_.valid())
         return;
     timeval tv{2,
                0}; // the filler's connect completes at once (backlog 0 admits one); bound it anyway
-    ::setsockopt(filler_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    ::setsockopt(filler_.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons(static_cast<std::uint16_t>(port_));
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (::connect(filler_, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
-        ::close(filler_);
-        filler_ = -1;
+    if (::connect(filler_.get(), reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+        filler_.reset();
         return;
     }
     sockaddr_in l{};
     socklen_t ll = sizeof(l);
-    if (::getsockname(filler_, reinterpret_cast<sockaddr*>(&l), &ll) == 0)
+    if (::getsockname(filler_.get(), reinterpret_cast<sockaddr*>(&l), &ll) == 0)
         filler_port_ = ntohs(l.sin_port);
 }
 
-BlackHole::~BlackHole() {
-    if (filler_ >= 0)
-        ::close(filler_);
-    if (lfd_ >= 0)
-        ::close(lfd_);
-}
+// The members close in reverse declaration order: the filler first, then the listener.
+BlackHole::~BlackHole() = default;
 
 // ── ScopedSigpipeBlock ───────────────────────────────────────────────────────
 
