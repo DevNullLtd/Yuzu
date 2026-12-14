@@ -13,9 +13,12 @@
  * placeholder (a cloud placeholder or offline file, or a macOS dataless file), mount_refused (a refused mount,
  * a network, FUSE or pseudo filesystem under an opened POSIX file, or a Windows volume that is not a fixed
  * local disk), permission_denied, refused (the leg refused it for a reason it cannot tell apart: see the
- * Windows table in fs_walk_win.hpp, or a macOS read whose dataless guard could not be set), io, unanswered
+ * Windows table in fs_walk_win.hpp, or a macOS read whose dataless guard could not be set), io, busy (the OS had
+ * no descriptor, memory or answer to give this call right now, or the file was held: a later try may succeed;
+ * the POSIX table is posix_detail::kReadStatusRows in fs_walk_posix.hpp), unanswered
  * (the bounded call did not complete), changed (the file's stamp moved while this chunk was read) and invalid
- * (the request, or the chunk function's answer, broke the contract).
+ * (the request, or the chunk function's answer, broke the contract). `partial` is no chunk's status: it is the
+ * status of a ReadResult that ended before end of file (below), and a chunk that answers it is `invalid`.
  *
  * ONE CHUNK, STAMPED BEFORE AND AFTER (stamped_chunk). A chunk function stamps the handle it reads from,
  * reads, and stamps the same handle again. Two stamps that differ are `changed` with no bytes, so a file
@@ -35,12 +38,13 @@
  * bytes. A chunk that is not ok ends the read `failed` with its status (`changed` for a changed one), NO bytes:
  * a partial answer is never returned as if it were whole, and next_offset and stamp go back to the call's own
  * offset and `expect`, so a resume can never skip what that read discarded. A budget, deadline or stop end
- * keeps the bytes read so far and sets next_offset, so a caller resumes at next_offset with expect = stamp and
- * reassembles the file byte for byte; nothing is truncated. A read that ends before its first chunk (a stop, a
+ * keeps the bytes read so far, answers status `partial` (only a read that reached end of file answers `ok`) and
+ * sets next_offset, so a caller resumes at next_offset with expect = stamp and reassembles the file byte for
+ * byte; nothing is truncated. A read that ends before its first chunk (a stop, a
  * deadline already passed, a zero byte budget) has seen no file: its stamp is empty, and an empty stamp passed
  * back as `expect` is no expectation. Every answer of the chunk function is validated before it is used: more
- * bytes than asked, no bytes without end of file, or bytes that would carry the offset past UINT64_MAX end the
- * read failed/invalid.
+ * bytes than asked, no bytes without end of file, end of file with as many bytes as were asked (end of file is a
+ * short read), or bytes that would carry the offset past UINT64_MAX end the read failed/invalid.
  *
  * THE DEADLINE IS A BETWEEN-CHUNK CHECK. The loop never interrupts a chunk in flight and keeps its answer,
  * so the worst case past the deadline is ONE chunk call, which the chunk function bounds itself
@@ -74,6 +78,8 @@ enum class ReadStatus {
     permission_denied,
     refused,
     io,
+    busy, // no resource or answer for this call right now (descriptors, memory, a stale handle, a held file): retryable
+    partial, // a ReadResult only: the read ended before end of file (stop hook, deadline, byte budget); bytes kept
     unanswered,
     changed, // the file's stamp moved while this chunk was read
     invalid, // the request, or the chunk function's answer, broke the contract
@@ -90,6 +96,8 @@ enum class ReadStatus {
     case ReadStatus::permission_denied: return "permission_denied";
     case ReadStatus::refused: return "refused";
     case ReadStatus::io: return "io";
+    case ReadStatus::busy: return "busy";
+    case ReadStatus::partial: return "partial";
     case ReadStatus::unanswered: return "unanswered";
     case ReadStatus::changed: return "changed";
     case ReadStatus::invalid: return "invalid";
@@ -161,7 +169,8 @@ enum class ReadStop {
 
 struct ReadResult {
     ReadStop stop{ReadStop::failed};
-    ReadStatus status{ReadStatus::unanswered}; // ok unless stop is failed
+    // ok only for `complete`; partial for a stopped, budget_time or budget_bytes end; else why the read failed
+    ReadStatus status{ReadStatus::unanswered};
     std::string bytes;                         // only for complete, budget_bytes, budget_time and stopped
     std::uint64_t next_offset{0};              // the first byte not yet read; a failed read: `offset`
     /// The file's stamp: pass it back as `expect` to resume. Empty until a chunk was read or `expect` was given
@@ -230,27 +239,30 @@ template <class StampFn, class ReadFn>
     for (;;) {
         if (should_stop && should_stop()) {
             out.stop = ReadStop::stopped;
-            out.status = ReadStatus::ok;
+            out.status = ReadStatus::partial;
             return out;
         }
         if (now() >= budget.deadline) {
             out.stop = ReadStop::budget_time;
-            out.status = ReadStatus::ok;
+            out.status = ReadStatus::partial;
             return out;
         }
         if (left == 0) {
             out.stop = ReadStop::budget_bytes;
-            out.status = ReadStatus::ok;
+            out.status = ReadStatus::partial;
             return out;
         }
         const std::size_t asked = static_cast<std::size_t>(
             (std::min)({static_cast<std::uint64_t>(budget.chunk_bytes), static_cast<std::uint64_t>(kMaxChunkBytes), left}));
 
         Chunk c = read_chunk(out.next_offset, asked);
+        if (c.status == ReadStatus::partial) // a status of a whole read, never of one chunk
+            return fail(ReadStatus::invalid);
         if (c.status != ReadStatus::ok)
             return fail(c.status); // `changed` included: a chunk that says the stamp moved ends the read like any other
-        // The answer is validated before it is used: a chunk function is a boundary.
-        if (c.bytes.size() > asked || (c.bytes.empty() && !c.eof) ||
+        // The answer is validated before it is used: a chunk function is a boundary. End of file is a SHORT read
+        // (Chunk::eof), so one that claims it with all the bytes asked for contradicts itself.
+        if (c.bytes.size() > asked || (c.bytes.empty() && !c.eof) || (c.eof && c.bytes.size() == asked) ||
             c.bytes.size() > (std::numeric_limits<std::uint64_t>::max)() - out.next_offset)
             return fail(ReadStatus::invalid);
         if (!out.stamp)
