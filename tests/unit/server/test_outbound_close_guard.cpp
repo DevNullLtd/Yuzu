@@ -576,9 +576,11 @@ int run_child(ChildFn fn) {
     ignore_sigpipe();
     ChildArgs a;
     const Listener lst = make_listener(0);
-    a.listener = lst.fd;
+    OwnedFd listener{lst.fd}; // closed at scope exit, after the child is reaped
+    a.listener = listener.fd;
     a.port = lst.port;
-    a.sock = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0); // made before the limit
+    OwnedFd sock{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)}; // made before the limit
+    a.sock = sock.fd;
     const pid_t pid = a.sock >= 0 ? ::fork() : -1;
     if (pid == 0) {
         fn(a);
@@ -604,9 +606,6 @@ int run_child(ChildFn fn) {
             while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
         }
     }
-    if (a.sock >= 0)
-        ::close(a.sock);
-    ::close(a.listener);
     REQUIRE(pid > 0);
     if (got != pid)
         return -1;
