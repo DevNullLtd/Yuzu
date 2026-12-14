@@ -302,7 +302,7 @@ TEST_CASE("components plugin: on Windows scan, native and sweep answer a real st
             std::error_code ec;
             const auto where = fs::symlink_status(fs::path{program_files} / "WindowsApps", ec);
             if (supported && !ec && where.type() == fs::file_type::directory)
-                CHECK(has("windows:component_inventory:package_tree_skipped"));
+                CHECK(has("windows:components:package_tree_skipped"));
         }
 
         // `native` on Windows reads PE files: a walk that spent its whole time left none to read a

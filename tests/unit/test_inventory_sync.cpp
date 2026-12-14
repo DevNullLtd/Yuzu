@@ -1554,7 +1554,7 @@ int fake_component_execute(YuzuCommandContext* ctx, const char* action, const Yu
                                    "linux:planned");
     else if (g_comp.declared && constrained)
         yuzu_ctx_set_result_status(ctx, YUZU_RESULT_STATUS_CONSTRAINED,
-                                   YUZU_RESULT_COMPLETENESS_PARTIAL, "linux:component_inventory:x");
+                                   YUZU_RESULT_COMPLETENESS_PARTIAL, "linux:components:x");
     else if (g_comp.declared)
         yuzu_ctx_set_result_status(ctx, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, "");
     return g_comp.rc;
@@ -7169,7 +7169,7 @@ TEST_CASE("component facet: a kind the walk did not finish sends what it reached
           "[sync][collector][component]") {
     fake_all_supported();
     using yuzu::shared::StatusLevel;
-    constexpr const char* kCause = "linux:component_inventory:section_rows";
+    constexpr const char* kCause = "linux:components:section_rows";
     SECTION("a constrained kind with fewer rows than were acknowledged") {
         Collector c(component_plugins(), must_complete_tuning());
         baseline(c);
@@ -7220,7 +7220,7 @@ TEST_CASE("component facet: the shared budget adds lim=1; the token alone moves 
         Collector c(component_plugins(), must_complete_tuning());
         baseline(c);
         // The cause is on the sweep row and on a kind that still had work.
-        g_comp.sweep_tokens = std::string("linux:component_inventory:") + cause;
+        g_comp.sweep_tokens = std::string("linux:components:") + cause;
         g_comp.by_kind["native"].level = yuzu::shared::StatusLevel::constrained;
         g_comp.by_kind["native"].tokens = g_comp.sweep_tokens;
         check_empty_delta(run_cycle(c).comp, "native=part,lim=1"); // after the kind markers
@@ -7240,7 +7240,7 @@ TEST_CASE("component facet: an unreadable mount table is status-only and touches
     baseline(c);
     const std::string acked_before = c.kv[comp_key("acked")];
     REQUIRE_FALSE(acked_before.empty());
-    const std::string cause = "linux:component_inventory:mount_table_unreadable";
+    const std::string cause = "linux:components:mount_table_unreadable";
     g_comp.sweep_tokens = cause;
     for (const char* k : {"java", "python", "node", "native"}) {
         g_comp.by_kind[k].level = yuzu::shared::StatusLevel::constrained;
@@ -7440,7 +7440,7 @@ TEST_CASE("component facet: a Windows-shaped answer sets the unsupported kinds a
 
     // native constrained, typed CONSTRAINED and PARTIAL.
     g_comp.by_kind["native"].level = StatusLevel::constrained;
-    g_comp.by_kind["native"].tokens = "linux:component_inventory:section_rows";
+    g_comp.by_kind["native"].tokens = "linux:components:section_rows";
     const auto part = run_cycle(c);
     REQUIRE(part.comp.has_value());
     CHECK(part.comp->token == "python=na,node=na,native=part");
@@ -8059,7 +8059,7 @@ TEST_CASE("component sweep: the classification runs in its declared order", "[sy
     const std::string ok = nl({"status|sweep|supported|-", "status|scan|supported|-",
                                "status|python|supported|-", "status|node|supported|-",
                                "status|native|supported|-"});
-    const std::string mount = nl({"status|sweep|constrained|linux:component_inventory:mount_table_unreadable",
+    const std::string mount = nl({"status|sweep|constrained|linux:components:mount_table_unreadable",
                                   "status|scan|constrained|x", "status|python|constrained|x",
                                   "status|node|constrained|x", "status|native|constrained|x"});
     const std::string planned = nl({"status|sweep|supported|-", "status|scan|unsupported|linux:planned",
@@ -8095,7 +8095,7 @@ TEST_CASE("component sweep: the classification runs in its declared order", "[sy
     CHECK_FALSE(m.completeness_unknown);
     // (d) a budget cause beside no constrained kind row contradicts itself.
     const auto no_kind = classify_component_sweep(
-        call(nl({"status|sweep|constrained|linux:component_inventory:budget_time",
+        call(nl({"status|sweep|constrained|linux:components:budget_time",
                  "status|scan|supported|-", "status|python|supported|-", "status|node|supported|-",
                  "status|native|supported|-", "comp|java|a|1.0|manifest|/opt/a|1|2|acme"}),
              0, false, kOk, kFull),

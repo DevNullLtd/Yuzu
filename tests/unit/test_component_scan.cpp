@@ -767,14 +767,14 @@ TEST_CASE("verdict: only a complete scan is supported; the table is a pure funct
         const auto v = scan_verdict("linux", s, false, 2, 5, 3, 4);
         CHECK(v.level == StatusLevel::constrained);
         CHECK_FALSE(v.complete);
-        CHECK(v.tokens == "linux:component_inventory:" + std::string(to_token(s)));
+        CHECK(v.tokens == "linux:components:" + std::string(to_token(s)));
     }
 
     SECTION("mount table unreadable maps to constrained (that nothing is walked is pinned by answer_scan)") {
         const auto v = scan_verdict("macos", Stop::complete, true, 0, 0, 0, 0);
         CHECK(v.level == StatusLevel::constrained);
         CHECK_FALSE(v.complete);
-        CHECK(v.tokens == "macos:component_inventory:mount_table_unreadable");
+        CHECK(v.tokens == "macos:components:mount_table_unreadable");
     }
     SECTION("complete with nothing to add") {
         const auto v = scan_verdict("linux", Stop::complete, false, 0, 0, 0, 0);
@@ -787,16 +787,16 @@ TEST_CASE("verdict: only a complete scan is supported; the table is a pure funct
         CHECK(v.level == StatusLevel::supported);
         CHECK(v.complete);
         CHECK(v.tokens ==
-              "linux:component_inventory:root_link_skipped,linux:component_inventory:link_skipped,"
-              "linux:component_inventory:network_fs_skipped,linux:component_inventory:version_unreadable");
+              "linux:components:root_link_skipped,linux:components:link_skipped,"
+              "linux:components:network_fs_skipped,linux:components:version_unreadable");
         const auto one = scan_verdict("macos", Stop::complete, false, 0, 0, 5, 0);
         CHECK(one.level == StatusLevel::supported);
-        CHECK(one.tokens == "macos:component_inventory:network_fs_skipped");
+        CHECK(one.tokens == "macos:components:network_fs_skipped");
         // A link met inside a tree is reported on its own, not folded into the root token.
         const auto link = scan_verdict("macos", Stop::complete, false, 0, 3, 0, 0);
         CHECK(link.level == StatusLevel::supported);
         CHECK(link.complete);
-        CHECK(link.tokens == "macos:component_inventory:link_skipped");
+        CHECK(link.tokens == "macos:components:link_skipped");
     }
 }
 
@@ -929,7 +929,7 @@ struct FakeCtx {
     }
 };
 
-constexpr std::string_view kInternalErrorToken = "linux:component_inventory:internal_error";
+constexpr std::string_view kInternalErrorToken = "linux:components:internal_error";
 
 Answer answer_over(MemTree& tree, const FakeTargets& t = {}) {
     return answer_scan("linux", t, [&tree](const FakeTargets&) { return tree.ops(); }, WalkLimits{});
@@ -964,9 +964,9 @@ TEST_CASE("answer: an unreadable mount table walks nothing and says so", "[runti
     CHECK(made == 0);    // not even the factory is reached
     CHECK(touched == 0); // no list, no open, no clock read
     REQUIRE(a.lines.size() == 1);
-    CHECK(a.lines[0] == "status|scan|constrained|macos:component_inventory:mount_table_unreadable");
+    CHECK(a.lines[0] == "status|scan|constrained|macos:components:mount_table_unreadable");
     CHECK_FALSE(a.verdict.complete);
-    CHECK(a.verdict.tokens == "macos:component_inventory:mount_table_unreadable");
+    CHECK(a.verdict.tokens == "macos:components:mount_table_unreadable");
     CHECK(a.res.rows.empty());
 }
 
@@ -987,8 +987,8 @@ TEST_CASE("answer: a readable table scans through the factory and carries what t
     CHECK(a.verdict.complete);
     CHECK(a.roots_skipped == 3);
     REQUIRE(a.lines.size() == 2);
-    CHECK(a.lines[0] == "status|scan|supported|linux:component_inventory:root_link_skipped,"
-                        "linux:component_inventory:network_fs_skipped");
+    CHECK(a.lines[0] == "status|scan|supported|linux:components:root_link_skipped,"
+                        "linux:components:network_fs_skipped");
     CHECK(a.lines[1] == "comp|java|lib|1.0|filename|/opt/a/lib-1.0.jar|" +
                             std::to_string(tree.files["/opt/a/lib-1.0.jar"].size()) + "|1700000000|a");
 }
@@ -1005,7 +1005,7 @@ TEST_CASE("answer: a link inside the tree is reported, never a bare supported", 
         CHECK(a.verdict.complete);
         CHECK(a.verdict.level == StatusLevel::supported);
         REQUIRE(a.lines.size() == 2); // the status row and the one real archive
-        CHECK(a.lines[0] == "status|scan|supported|linux:component_inventory:link_skipped");
+        CHECK(a.lines[0] == "status|scan|supported|linux:components:link_skipped");
     }
     SECTION("a link to a directory: it is not entered") {
         MemTree tree;
@@ -1013,7 +1013,7 @@ TEST_CASE("answer: a link inside the tree is reported, never a bare supported", 
         tree.add_link("/opt/app/current");
         const auto a = answer_over(tree);
         CHECK(a.verdict.complete);
-        CHECK(a.lines[0] == "status|scan|supported|linux:component_inventory:link_skipped");
+        CHECK(a.lines[0] == "status|scan|supported|linux:components:link_skipped");
         CHECK(tree.listed == std::vector<std::string>{"/opt", "/opt/app", "/opt/app/real"});
     }
     SECTION("beside the other informational tokens, in the verdict's order") {
@@ -1023,8 +1023,8 @@ TEST_CASE("answer: a link inside the tree is reported, never a bare supported", 
         FakeTargets t;
         t.roots_link_skipped = 1;
         const auto a = answer_over(tree, t);
-        CHECK(a.lines[0] == "status|scan|supported|linux:component_inventory:root_link_skipped,"
-                            "linux:component_inventory:link_skipped,linux:component_inventory:version_unreadable");
+        CHECK(a.lines[0] == "status|scan|supported|linux:components:root_link_skipped,"
+                            "linux:components:link_skipped,linux:components:version_unreadable");
     }
     SECTION("a scan that stopped for a cause reports that cause alone") {
         MemTree tree;
@@ -1034,7 +1034,7 @@ TEST_CASE("answer: a link inside the tree is reported, never a bare supported", 
         const auto a = answer_over(tree);
         CHECK(a.res.stats.links_skipped == 1);
         CHECK_FALSE(a.verdict.complete);
-        CHECK(a.lines[0] == "status|scan|constrained|linux:component_inventory:dir_unreadable");
+        CHECK(a.lines[0] == "status|scan|constrained|linux:components:dir_unreadable");
     }
     SECTION("no link, no token") {
         MemTree tree;
@@ -1113,7 +1113,7 @@ TEST_CASE("emit: an incomplete scan still writes its rows and answers CONSTRAINE
     bool wrote = false;
     emit_answer(ctx, &kv, a, wrote);
 
-    const std::string token = "linux:component_inventory:" + std::string(to_token(Stop::dir_unreadable));
+    const std::string token = "linux:components:" + std::string(to_token(Stop::dir_unreadable));
     REQUIRE(ctx.out.size() == 2); // the status row and the one reachable component
     CHECK(ctx.out[0] == "status|scan|constrained|" + token);
     CHECK(ctx.status == YUZU_RESULT_STATUS_CONSTRAINED);
@@ -1218,22 +1218,22 @@ TEST_CASE("verdict: package_tree_skipped is informational, last, and absent unle
     CHECK(skipped.level == StatusLevel::supported);
     CHECK(skipped.complete);
     CHECK(skipped.tokens ==
-          "macos:component_inventory:version_unreadable,macos:component_inventory:package_tree_skipped");
+          "macos:components:version_unreadable,macos:components:package_tree_skipped");
     // A stop cause names itself alone: the informational token never rides a constrained row.
     const auto stopped = scan_verdict("macos", Stop::budget_time, false, 0, 0, 0, 0, 2);
     CHECK(stopped.level == StatusLevel::constrained);
-    CHECK(stopped.tokens == "macos:component_inventory:budget_time");
+    CHECK(stopped.tokens == "macos:components:budget_time");
 }
 
 TEST_CASE("catch-all: the action name defaults to scan and is the one given", "[runtime][component_scan][answer][component_inventory]") {
     FakeCtx dflt;
     answer_internal_error(dflt, kInternalErrorToken, false);
     REQUIRE(dflt.out.size() == 1);
-    CHECK(dflt.out[0] == "status|scan|constrained|linux:component_inventory:internal_error");
+    CHECK(dflt.out[0] == "status|scan|constrained|linux:components:internal_error");
     FakeCtx named;
     answer_internal_error(named, kInternalErrorToken, false, "native");
     REQUIRE(named.out.size() == 1);
-    CHECK(named.out[0] == "status|native|constrained|linux:component_inventory:internal_error");
+    CHECK(named.out[0] == "status|native|constrained|linux:components:internal_error");
 }
 
 #if !defined(_WIN32)

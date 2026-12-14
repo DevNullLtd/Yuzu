@@ -38,7 +38,7 @@
  * passed over on purpose is named by an informational token on the status row). Any budget,
  * unreadable or truncated directory, archive that could not be enumerated or
  * archive that changed while read answers constrained and CONSTRAINED/PARTIAL with the cause as a
- * `<os>:component_inventory:<cause>` token. The rows that were reachable are written at both levels.
+ * `<os>:components:<cause>` token. The rows that were reachable are written at both levels.
  *
  * SHIPPED LEGS. Linux and macOS (machine roots only), and Windows for `scan` and `native` (the two
  * Program Files trees on fixed drives, through a filesystem binding that follows no reparse point;
@@ -85,20 +85,20 @@ namespace {
 // outside its own guarded calls.
 #if defined(_WIN32)
 constexpr std::string_view kOs = "windows";
-constexpr std::string_view kInternalError = "windows:component_inventory:internal_error";
+constexpr std::string_view kInternalError = "windows:components:internal_error";
 #elif defined(__linux__)
 constexpr std::string_view kOs = "linux";
-constexpr std::string_view kInternalError = "linux:component_inventory:internal_error";
+constexpr std::string_view kInternalError = "linux:components:internal_error";
 #elif defined(__APPLE__)
 constexpr std::string_view kOs = "macos";
-constexpr std::string_view kInternalError = "macos:component_inventory:internal_error";
+constexpr std::string_view kInternalError = "macos:components:internal_error";
 #else
 #error "components_plugin.cpp: unsupported host OS"
 #endif
 
-// The literal above is hand-typed per OS: it must be exactly <os>:component_inventory:internal_error.
+// The literal above is hand-typed per OS: it must be exactly <os>:components:internal_error.
 static_assert(kInternalError.starts_with(kOs) &&
-              kInternalError.substr(kOs.size()) == ":component_inventory:internal_error");
+              kInternalError.substr(kOs.size()) == ":components:internal_error");
 
 // The action the catch-all answers for; a constant, never the request-supplied text.
 constexpr std::string_view answered_action(std::string_view action) noexcept {

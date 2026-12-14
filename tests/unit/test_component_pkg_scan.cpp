@@ -172,7 +172,7 @@ TEST_CASE("python scan: egg-info forms and an unreadable file are rows, never a 
     Pruned pruned;
     const auto a = answer_python("linux", t, [&](const FakeTargets&) { return tree2.ops(); }, pruned);
     CHECK(a.verdict.complete);
-    CHECK(a.lines[0] == "status|python|supported|linux:component_inventory:version_unreadable");
+    CHECK(a.lines[0] == "status|python|supported|linux:components:version_unreadable");
 }
 
 TEST_CASE("python scan: only the first 16 KiB of a metadata file is read",
@@ -304,7 +304,7 @@ TEST_CASE("node scan: an oversized or non-object package.json is a row with sour
     Pruned pruned;
     const auto a = answer_node("linux", t, [&](const FakeTargets&) { return tree.ops(); }, pruned);
     CHECK(a.verdict.complete);
-    CHECK(a.lines[0] == "status|node|supported|linux:component_inventory:version_unreadable");
+    CHECK(a.lines[0] == "status|node|supported|linux:components:version_unreadable");
 }
 
 TEST_CASE("node scan: a package.json with no usable name falls back to the directory name",
@@ -392,14 +392,14 @@ TEST_CASE("pkg scan: the entry budget, the wall budget and the row caps give the
         build_py(tree);
         WalkLimits l = python_limits();
         l.max_entries = 3;
-        CHECK(token_of(tree, true, l) == "status|python|constrained|linux:component_inventory:budget_entries");
+        CHECK(token_of(tree, true, l) == "status|python|constrained|linux:components:budget_entries");
     }
     SECTION("budget_time") {
         MemTree tree;
         build_py(tree);
         tree.list_step = 30000ms;
         CHECK(token_of(tree, true, python_limits()) ==
-              "status|python|constrained|linux:component_inventory:budget_time");
+              "status|python|constrained|linux:components:budget_time");
     }
     SECTION("section_rows") {
         MemTree tree;
@@ -407,7 +407,7 @@ TEST_CASE("pkg scan: the entry budget, the wall budget and the row caps give the
             tree.add_file("/r/node_modules/p" + std::to_string(i) + "/package.json", pkg_json("p", "1.0.0"));
         WalkLimits l;
         l.max_rows = 2;
-        CHECK(token_of(tree, false, l) == "status|node|constrained|linux:component_inventory:section_rows");
+        CHECK(token_of(tree, false, l) == "status|node|constrained|linux:components:section_rows");
     }
     SECTION("anchor_rows") {
         MemTree tree;
@@ -415,7 +415,7 @@ TEST_CASE("pkg scan: the entry budget, the wall budget and the row caps give the
             tree.add_file("/r/node_modules/p" + std::to_string(i) + "/package.json", pkg_json("p", "1.0.0"));
         WalkLimits l;
         l.max_rows_per_anchor = 2;
-        CHECK(token_of(tree, false, l) == "status|node|constrained|linux:component_inventory:anchor_rows");
+        CHECK(token_of(tree, false, l) == "status|node|constrained|linux:components:anchor_rows");
     }
     SECTION("the deadline is checked between files") {
         MemTree tree;
@@ -444,9 +444,9 @@ TEST_CASE("pkg answer: an unreadable mount table walks nothing and says so, for 
     CHECK(made == 0);
     CHECK(pruned.calls.empty());
     REQUIRE(ap.lines.size() == 1);
-    CHECK(ap.lines[0] == "status|python|constrained|macos:component_inventory:mount_table_unreadable");
+    CHECK(ap.lines[0] == "status|python|constrained|macos:components:mount_table_unreadable");
     REQUIRE(an.lines.size() == 1);
-    CHECK(an.lines[0] == "status|node|constrained|macos:component_inventory:mount_table_unreadable");
+    CHECK(an.lines[0] == "status|node|constrained|macos:components:mount_table_unreadable");
 }
 
 TEST_CASE("pkg answer: pruned directories are reported once to the logger and never as package_tree_skipped",
@@ -477,7 +477,7 @@ TEST_CASE("pkg answer: pruned directories are reported once to the logger and ne
         const auto a = answer_node("linux", t, [&](const FakeTargets&) { return tree.ops(); }, pruned);
         REQUIRE(pruned.calls.size() == 1);
         CHECK(pruned.calls[0] == std::pair<std::string, std::size_t>{"node", 1});
-        CHECK(a.lines[0] == "status|node|supported|linux:component_inventory:root_link_skipped");
+        CHECK(a.lines[0] == "status|node|supported|linux:components:root_link_skipped");
         CHECK(a.roots_skipped == 1);
     }
 }
@@ -490,7 +490,7 @@ TEST_CASE("pkg answer: a link or network mount inside the tree is still reported
     FakeTargets t;
     Pruned pruned;
     const auto a = answer_node("linux", t, [&](const FakeTargets&) { return tree.ops(); }, pruned);
-    CHECK(a.lines[0] == "status|node|supported|linux:component_inventory:link_skipped");
+    CHECK(a.lines[0] == "status|node|supported|linux:components:link_skipped");
 }
 
 // ---- roots ----

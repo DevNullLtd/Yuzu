@@ -489,7 +489,7 @@ struct ScanVerdict {
 
 [[nodiscard]] inline std::string component_token(std::string_view os, std::string_view cause) {
     std::string t(os);
-    t += ":component_inventory:";
+    t += ":components:";
     t += cause;
     return t;
 }

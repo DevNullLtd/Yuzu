@@ -189,7 +189,7 @@ TEST_CASE("native scan: an excluded directory is not listed, is counted, and is 
     const auto v = scan_verdict("macos", r.stop, false, 0, 0, 0, 0, r.stats.dirs_excluded);
     CHECK(v.level == StatusLevel::supported);
     CHECK(v.complete);
-    CHECK(v.tokens == "macos:component_inventory:package_tree_skipped");
+    CHECK(v.tokens == "macos:components:package_tree_skipped");
 
     // The same tree with no policy exclusion: nothing is counted and the library is found.
     MemTree open_tree;
@@ -236,7 +236,7 @@ TEST_CASE("native scan: not a library gives no row; an unreadable library an ite
         CHECK(r.version_unreadable == 1);
         const auto v = scan_verdict("linux", r.stop, false, 0, 0, 0, r.version_unreadable);
         CHECK(v.level == StatusLevel::supported);
-        CHECK(v.tokens == "linux:component_inventory:version_unreadable");
+        CHECK(v.tokens == "linux:components:version_unreadable");
     }
     SECTION("a file changed while read records the changed cause and keeps its row") {
         MemTree tree;
@@ -282,7 +282,7 @@ TEST_CASE("native answer: the status row names `native`, an unreadable mount tab
         }, native_limits(), linux_policy(), CountingParse{&calls});
         CHECK(made == 0);
         REQUIRE(a.lines.size() == 1);
-        CHECK(a.lines[0] == "status|native|constrained|linux:component_inventory:mount_table_unreadable");
+        CHECK(a.lines[0] == "status|native|constrained|linux:components:mount_table_unreadable");
         CHECK_FALSE(a.verdict.complete);
     }
     SECTION("an excluded tree rides the status row of a complete answer") {
@@ -293,14 +293,14 @@ TEST_CASE("native answer: the status row names `native`, an unreadable mount tab
         const auto a = answer_native("macos", FakeTargets{}, [&](const FakeTargets&) { return tree.ops(); },
                                      native_limits(), p, CountingParse{&calls});
         REQUIRE(a.lines.size() == 1);
-        CHECK(a.lines[0] == "status|native|supported|macos:component_inventory:package_tree_skipped");
+        CHECK(a.lines[0] == "status|native|supported|macos:components:package_tree_skipped");
     }
     SECTION("the catch-all answers one constrained row for the action that ran, and writes no heartbeat") {
         FakeCtx ctx;
-        constexpr std::string_view token = "linux:component_inventory:internal_error";
+        constexpr std::string_view token = "linux:components:internal_error";
         answer_internal_error(ctx, token, false, kNativeAction);
         REQUIRE(ctx.out.size() == 1);
-        CHECK(ctx.out[0] == "status|native|constrained|linux:component_inventory:internal_error");
+        CHECK(ctx.out[0] == "status|native|constrained|linux:components:internal_error");
         CHECK(ctx.status == YUZU_RESULT_STATUS_CONSTRAINED);
         CHECK(ctx.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
         CHECK(ctx.provenance == token);
@@ -309,7 +309,7 @@ TEST_CASE("native answer: the status row names `native`, an unreadable mount tab
         FakeCtx scan_ctx;
         answer_internal_error(scan_ctx, token, false);
         REQUIRE(scan_ctx.out.size() == 1);
-        CHECK(scan_ctx.out[0] == "status|scan|constrained|linux:component_inventory:internal_error");
+        CHECK(scan_ctx.out[0] == "status|scan|constrained|linux:components:internal_error");
     }
     SECTION("emit_answer with no heartbeat context writes the rows and the typed result only") {
         MemTree tree;

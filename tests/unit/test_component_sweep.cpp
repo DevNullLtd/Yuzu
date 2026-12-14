@@ -367,14 +367,14 @@ TEST_CASE("sweep: a deadline already passed lists nothing and every kind answers
 
     CHECK(tree.listed.empty());
     CHECK(a.lines == std::vector<std::string>{
-                         "status|sweep|constrained|linux:component_inventory:budget_time",
-                         "status|scan|constrained|linux:component_inventory:budget_time",
-                         "status|python|constrained|linux:component_inventory:budget_time",
-                         "status|node|constrained|linux:component_inventory:budget_time",
-                         "status|native|constrained|linux:component_inventory:budget_time"});
+                         "status|sweep|constrained|linux:components:budget_time",
+                         "status|scan|constrained|linux:components:budget_time",
+                         "status|python|constrained|linux:components:budget_time",
+                         "status|node|constrained|linux:components:budget_time",
+                         "status|native|constrained|linux:components:budget_time"});
     CHECK(a.status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(a.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
-    CHECK(a.provenance == "linux:component_inventory:budget_time"); // each token once
+    CHECK(a.provenance == "linux:components:budget_time"); // each token once
 }
 
 TEST_CASE("sweep: a deadline inside one archive stops its reads and drops its row",
@@ -393,8 +393,8 @@ TEST_CASE("sweep: a deadline inside one archive stops its reads and drops its ro
     CHECK(std::ranges::count_if(tree.reads,
                                 [](const MemTree::Read& x) { return x.path == "/r/b.jar"; }) == 1);
     REQUIRE(a.lines.size() == 3);
-    CHECK(a.lines[0] == "status|sweep|constrained|linux:component_inventory:budget_time");
-    CHECK(a.lines[1] == "status|scan|constrained|linux:component_inventory:budget_time");
+    CHECK(a.lines[0] == "status|sweep|constrained|linux:components:budget_time");
+    CHECK(a.lines[1] == "status|scan|constrained|linux:components:budget_time");
     CHECK(a.lines[2].starts_with("comp|java|a|1.0|"));
 }
 
@@ -464,10 +464,10 @@ TEST_CASE("sweep: the call's stop is reported whatever a kind recorded first",
         answer(tree, targets_of({{{"/r"}, {}, {}, {}}}), {true, false, false, false}, limits)
             .answer;
     REQUIRE(a.lines.size() == 2);
-    CHECK(a.lines[0] == "status|sweep|constrained|linux:component_inventory:" + cause);
-    CHECK(a.lines[1] == "status|scan|constrained|linux:component_inventory:dir_unreadable");
+    CHECK(a.lines[0] == "status|sweep|constrained|linux:components:" + cause);
+    CHECK(a.lines[1] == "status|scan|constrained|linux:components:dir_unreadable");
     CHECK(a.provenance ==
-          "linux:component_inventory:" + cause + ",linux:component_inventory:dir_unreadable");
+          "linux:components:" + cause + ",linux:components:dir_unreadable");
 }
 
 TEST_CASE("sweep: every listing is asked at the per-directory cap, whatever the entry budget holds",
@@ -794,7 +794,7 @@ TEST_CASE("sweep answer: a kind's status row names its own skipped roots and no 
     CHECK(a.lines == std::vector<std::string>{
                          "status|sweep|supported|-", "status|scan|supported|-",
                          "status|python|supported|-",
-                         "status|node|supported|linux:component_inventory:root_link_skipped",
+                         "status|node|supported|linux:components:root_link_skipped",
                          "status|native|supported|-"});
 }
 
@@ -830,10 +830,10 @@ TEST_CASE("sweep answer: an unreadable mount table walks nothing and never build
     CHECK(a.factory_calls == 0);
     CHECK(a.answer.lines ==
           std::vector<std::string>{
-              "status|sweep|constrained|linux:component_inventory:mount_table_unreadable",
-              "status|scan|constrained|linux:component_inventory:mount_table_unreadable",
-              "status|python|constrained|linux:component_inventory:mount_table_unreadable",
-              "status|native|constrained|linux:component_inventory:mount_table_unreadable"});
+              "status|sweep|constrained|linux:components:mount_table_unreadable",
+              "status|scan|constrained|linux:components:mount_table_unreadable",
+              "status|python|constrained|linux:components:mount_table_unreadable",
+              "status|native|constrained|linux:components:mount_table_unreadable"});
     CHECK(a.answer.status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(a.answer.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
 }
@@ -849,10 +849,10 @@ TEST_CASE("sweep answer: the sweep row is the shared budgets'; pruned package tr
         answer(tree, targets_of({{{}, {"/r"}, {"/r"}, {}}}), {false, true, true, false}).answer;
     CHECK(a.lines == std::vector<std::string>{
                          "status|sweep|supported|-",
-                         "status|python|constrained|linux:component_inventory:dir_unreadable",
-                         "status|node|constrained|linux:component_inventory:dir_unreadable"});
+                         "status|python|constrained|linux:components:dir_unreadable",
+                         "status|node|constrained|linux:components:dir_unreadable"});
     CHECK(a.status == YUZU_RESULT_STATUS_CONSTRAINED);
-    CHECK(a.provenance == "linux:component_inventory:dir_unreadable");
+    CHECK(a.provenance == "linux:components:dir_unreadable");
 
     tree.dirs["/r/bad"] = {};
     const auto ok =
@@ -866,7 +866,7 @@ TEST_CASE("sweep answer: the sweep row is the shared budgets'; pruned package tr
     const auto cut =
         answer(tree, targets_of({{{}, {"/r"}, {"/r"}, {}}}), {false, true, true, false}, limits)
             .answer;
-    CHECK(cut.lines.front() == "status|sweep|constrained|linux:component_inventory:budget_entries");
+    CHECK(cut.lines.front() == "status|sweep|constrained|linux:components:budget_entries");
 }
 
 TEST_CASE("sweep answer: rows, then the typed result, then the two cycle keys",
@@ -888,11 +888,11 @@ TEST_CASE("sweep answer: rows, then the typed result, then the two cycle keys",
         }
     } kv{events};
     SweepAnswer a;
-    a.lines = {"status|sweep|constrained|linux:component_inventory:budget_time",
-               "status|scan|constrained|linux:component_inventory:budget_time"};
+    a.lines = {"status|sweep|constrained|linux:components:budget_time",
+               "status|scan|constrained|linux:components:budget_time"};
     a.status = YUZU_RESULT_STATUS_CONSTRAINED;
     a.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
-    a.provenance = "linux:component_inventory:budget_time";
+    a.provenance = "linux:components:budget_time";
     a.entries = 7;
     a.elapsed_ms = 12;
     std::vector<std::string> want = a.lines;
