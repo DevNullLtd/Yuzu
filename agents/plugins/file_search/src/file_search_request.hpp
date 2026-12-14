@@ -19,8 +19,9 @@
  *            content is decoded (and refused if forged) by the driver, which holds the query hash.
  *   version  optional: the version filter of file_search_query.hpp (an operator and 1 to 5 components). With
  *            it, only files whose own header declares a matching version are reported.
- *   product  optional: a product name, compared ASCII-case-insensitively with the product name a file's header
- *            declares. Only where the OS shell can answer it (`product_supported`; today Windows only).
+ *   product  optional: a product name pattern (the name pattern language: `*`, at most four, and `?`),
+ *            compared ASCII-case-insensitively with the product name a file's header declares. Only where
+ *            the OS shell can answer it (`product_supported`; today Windows only).
  *            A filter is only for kinds=files.
  *
  * ERROR TOKENS are a closed set: they are what the `search` trailer says on an invalid call, including

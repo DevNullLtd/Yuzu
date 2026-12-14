@@ -404,6 +404,46 @@ TEST_CASE("file_search product filter: grammar and comparison", "[file_search][q
     CHECK(fs::fold_ascii("Yuzu Fixture") != fs::fold_ascii("Yuzu Fixture 2"));
 }
 
+TEST_CASE("file_search product filter: a glob over the ASCII-folded name", "[file_search][query]") {
+    const auto pm = [](std::string_view filter, std::string_view name) {
+        REQUIRE(fs::valid_product_filter(filter));
+        return fs::product_matches(fs::fold_ascii(filter), name);
+    };
+    // A value with no wildcard matches only the name equal to it, case aside.
+    CHECK(pm("Microsoft Office", "Microsoft Office"));
+    CHECK(pm("Microsoft Office", "MICROSOFT office"));
+    CHECK_FALSE(pm("Office", "Microsoft Office"));         // a fragment is not a match
+    CHECK_FALSE(pm("Microsoft", "Microsoft Office"));
+    CHECK_FALSE(pm("Microsoft Office", "Microsoft Office 2")); // nor is a longer name
+    CHECK(pm("*office*", "Microsoft Office Professional"));
+    CHECK(pm("*OFFICE*", "microsoft office"));
+    CHECK(pm("microsoft*", "Microsoft Office"));
+    CHECK_FALSE(pm("*office*", "Microsoft Word"));
+    CHECK(pm("micro?oft office", "Microsoft Office"));
+    CHECK_FALSE(pm("micro?oft office", "Microoft Office")); // '?' is one scalar, not none
+    CHECK(pm("caf?", "CAF\xc3\xa9"));                       // '?' is one UTF-8 scalar
+    CHECK_FALSE(pm("caf\xc3\xa9", "CAF\xc3\x89"));          // only A-Z fold
+    CHECK(pm("*", "Anything"));
+    CHECK(pm("*", "")); // the matcher answers an empty name; the driver skips a file that declares none first
+    // Four stars are admitted, five are not; a star count is of the raw text.
+    CHECK(fs::valid_product_filter("a*b*c*d*e"));
+    CHECK_FALSE(fs::valid_product_filter("a*b*c*d*e*f"));
+    CHECK_FALSE(fs::valid_product_filter("*****"));
+    CHECK(fs::valid_product_filter("????"));
+}
+
+TEST_CASE("file_search product filter: the matcher's work is bounded by 128 x 257", "[file_search][query]") {
+    // The longest filter and the longest declared name (256 bytes, binary_version's kMaxProductNameBytes), the
+    // hostile shape: four stars and a final byte the name never has.
+    const std::string filter = "*a*a*a*a" + std::string(119, 'a') + "b";
+    REQUIRE(filter.size() == fs::kMaxProductFilterBytes);
+    REQUIRE(fs::valid_product_filter(filter));
+    std::size_t steps = 0;
+    CHECK(fs::glob_match_counted(filter, std::string(256, 'a'), steps) == fs::Match::no);
+    CHECK(steps <= 128u * 257u);
+    CHECK(steps > 0);
+}
+
 TEST_CASE("file_search query_hash: a query with no filter keeps the v1 bytes, a filter binds the cursor",
           "[file_search][query]") {
     // The pinned v1 vectors above stand untouched: an unfiltered query is hashed exactly as before.
