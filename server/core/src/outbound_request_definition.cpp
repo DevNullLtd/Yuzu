@@ -458,6 +458,8 @@ Check check_extraction(const RequestDefinition& d) {
         if (!is_identifier(e.name) || !names.insert(e.name).second)
             return fail(Code::ExtractionFault, where + ".name");
         references += e.is_reference ? 1 : 0;
+        if (e.source >= ExtractionSource::kCount)
+            return fail(Code::ExtractionFault, where + ".source");
         switch (e.source) {
         case ExtractionSource::JsonPointer:
             if (!e.pointer.has_value() || !pointer_ok(*e.pointer) || !e.header.empty())
