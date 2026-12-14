@@ -98,6 +98,13 @@ inline constexpr std::int64_t kAuthorizationRetryAfterMs = 5000;
 using AuthorizeInstructionFn =
     std::function<InstructionAuthority(const httplib::Request&, const std::string& instruction_id)>;
 
+/// #9402: whether the request's principal may create a policy that uses a fragment, given the
+/// fragment's stored pair snapshot. `nullopt` means they may; a refusal is answered with its status
+/// and audited like an authoriser refusal. An unwired function REFUSES a fragment that has a
+/// snapshot (fail closed). See `restricted_binding_refusal`.
+using PolicyBindingRefusalFn = std::function<std::optional<InstructionAuthority>(
+    const httplib::Request&, const std::string& instruction_pairs)>;
+
 /// The devices the request's principal may execute on (`derive_exec_visible`, through the same
 /// `derive_dispatch_caller` the closure above uses). In `visible`, `nullopt` means unfiltered and
 /// present-empty means none; a request with no principal resolves to NONE. `available` is false
