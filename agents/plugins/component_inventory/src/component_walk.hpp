@@ -13,7 +13,8 @@
  *   every kind that still had work; section_rows closes its kind, and the walk ends when no kind is open.
  *   The other causes are recorded and the walk goes on, so an operator still sees what was reachable:
  *     depth           a directory deeper than max_depth was not listed
- *     dir_unreadable  a directory could not be listed
+ *     dir_unreadable  a directory could not be listed, or an entry's name is one the leg cannot spell
+ *                     (DirEntry::gap): never searched, so never read as absent
  *     dir_truncated   a listing was cut at max_dir_entries
  *     anchor_rows     an anchor produced more than max_rows_per_anchor candidates
  *   The FIRST cause recorded is the one reported.
@@ -83,15 +84,59 @@ using yuzu::shared::fs_walk::OrderedGap;
 using yuzu::shared::fs_walk::OrderedResult;
 using yuzu::shared::fs_walk::OrderedVisit;
 using yuzu::shared::fs_walk::RootState;
-using yuzu::shared::fs_walk::Stop;
-using yuzu::shared::fs_walk::WalkLimits;
-using yuzu::shared::fs_walk::WalkStats;
 using yuzu::shared::fs_walk::deadline_bounded;
 using yuzu::shared::fs_walk::kMaxOrderedGaps;
 using yuzu::shared::fs_walk::kMaxOrderedRetainedBytes;
-using yuzu::shared::fs_walk::to_token;
 using yuzu::shared::fs_walk::walk_ordered;
 namespace walk_detail = yuzu::shared::fs_walk::walk_detail;
+
+// ---- this plugin's own walk vocabulary (the shared walker's types carry only what the ordered walk uses) ----
+
+struct WalkLimits {
+    std::size_t max_entries{400000};
+    std::chrono::seconds max_wall{45}; // the scan turns this into the deadline it passes to walk()
+    std::size_t max_rows_per_anchor{3000};
+    std::size_t max_rows{20000};
+    std::size_t max_depth{32};
+    std::size_t max_dir_entries{50000};
+};
+
+struct WalkStats {
+    std::size_t entries{0};
+    std::size_t links_skipped{0};
+    std::size_t mounts_skipped{0};
+    std::size_t dirs_excluded{0}; // directories a WalkPolicy::skip_dir kept the walk out of
+};
+
+// archive_unenumerated and archive_changed are set by the scan, never by the walk.
+enum class Stop {
+    complete,
+    budget_entries,
+    budget_time,
+    anchor_rows,
+    section_rows,
+    depth,
+    dir_unreadable,
+    dir_truncated,
+    archive_unenumerated,
+    archive_changed,
+};
+
+[[nodiscard]] constexpr std::string_view to_token(Stop s) noexcept {
+    switch (s) {
+    case Stop::complete: return "complete";
+    case Stop::budget_entries: return "budget_entries";
+    case Stop::budget_time: return "budget_time";
+    case Stop::anchor_rows: return "anchor_rows";
+    case Stop::section_rows: return "section_rows";
+    case Stop::depth: return "depth";
+    case Stop::dir_unreadable: return "dir_unreadable";
+    case Stop::dir_truncated: return "dir_truncated";
+    case Stop::archive_unenumerated: return "archive_unenumerated";
+    case Stop::archive_changed: return "archive_changed";
+    }
+    return "complete"; // unreachable for a valid enumerator
+}
 
 // ---- policy ----
 
@@ -361,6 +406,10 @@ struct Root {
                     }
                     ++out.entries;
                     each_live([&](std::size_t k) { ++out.kinds[k].stats.entries; });
+                    if (e.gap) { // a name the leg cannot spell: not entered, not a candidate, and the kind says so
+                        each_live([&](std::size_t k) { record(k, Stop::dir_unreadable); });
+                        continue;
+                    }
 
                     switch (e.type) {
                     case Type::link:

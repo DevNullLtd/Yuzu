@@ -424,16 +424,21 @@ TEST_CASE("middleware linux: a path touches a network mount when on or under or 
     CHECK_FALSE(lnx::touches_network_mount("/etc/opt/mqm", std::vector<std::string>{}));
 }
 
-TEST_CASE("middleware linux: production_config reads the network mounts and flags an unreadable table",
+TEST_CASE("middleware linux: production_config arms the guard from the shared reader's answer",
           "[middleware][linux][mounts]") {
-    yuzu::test::TempDir dir{"yuzu_test_middleware_mounts_"};
-    // SYNTHETIC lines in /proc/self/mountinfo form: one nfs4 mount, one local root.
-    write_text(dir.path / "mountinfo",
-               "10 1 0:5 / /mnt/nfs rw shared:1 - nfs4 h:/x rw\n11 1 0:6 / / rw - ext4 /dev/x rw\n");
-    const auto good = lnx::production_config((dir.path / "mountinfo").c_str());
-    CHECK(good.network_mounts == std::vector<std::string>{"/mnt/nfs"});
-    CHECK_FALSE(good.mountinfo_unreadable);
-    CHECK(lnx::production_config((dir.path / "absent").c_str()).mountinfo_unreadable);
+    // MUTATION: a config that never calls the reader (or drops its mounts, or reads `complete` the wrong way
+    // round) leaves the guard unarmed or the table wrongly reported unreadable.
+    using yuzu::shared::fs_walk::NetworkMounts;
+    const auto failed = lnx::production_config(+[]() { return NetworkMounts{}; });
+    CHECK(failed.network_mounts.empty());
+    CHECK(failed.mountinfo_unreadable);
+    // A line the parser refused: the mounts that were parsed still guard the walk, and the table is reported.
+    const auto partial = lnx::production_config(+[]() { return NetworkMounts{{"/mnt/nfs"}, false}; });
+    CHECK(partial.network_mounts == std::vector<std::string>{"/mnt/nfs"});
+    CHECK(partial.mountinfo_unreadable);
+    const auto clean = lnx::production_config(+[]() { return NetworkMounts{{"/mnt/nfs"}, true}; });
+    CHECK(clean.network_mounts == std::vector<std::string>{"/mnt/nfs"});
+    CHECK_FALSE(clean.mountinfo_unreadable);
 }
 
 // == the budget ====================================================================================

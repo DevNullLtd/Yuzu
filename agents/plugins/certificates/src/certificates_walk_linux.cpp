@@ -9,30 +9,15 @@
 
 #include "certificates_file_leg.hpp"
 
-#include <network_fstype.hpp>
-#include <posix_secure_read.hpp>
+#include <mount_table_read.hpp>
 
 namespace yuzu::certificates_walk {
 
-namespace {
-
-constexpr std::size_t kMountTableCap = 16u * 1024 * 1024;
-
-} // namespace
-
 WalkVolumes read_walk_volumes() {
-    // A table that cannot be had in full (a failed or capped read, a line that yielded no entry) is no table: a mount
-    // the walk did not see could be a network mount. So is one with more entries than the walker keeps
-    // (fsw::kMaxKeptMounts, the bound the file search and the macOS shell hold): the plan is built on the command thread
-    // and its cost grows with the square of the entries.
-    const auto raw = yuzu::shared::read_file_no_follow("/proc/self/mountinfo", kMountTableCap);
-    std::optional<fsr::VolumePlan> plan;
-    if (raw.ok()) {
-        const yuzu::shared::MountTable table = yuzu::shared::mount_entries(raw.data);
-        if (table.malformed == 0 && table.entries.size() <= fsw::kMaxKeptMounts)
-            plan = fsr::build_plan(table, "/", fsr::Os::linux_os);
-    }
-    return volumes_of(plan, fsr::Os::linux_os);
+    // volumes_of_table decides what a table that was not read, or holds a line that yielded no entry, plans: nothing.
+    // More mount points than the reader keeps (fsw::kMaxKeptMounts, the bound the file search holds) is not read: the
+    // plan is built on the command thread and its cost grows with the square of the entries.
+    return volumes_of_table(fsw::read_mount_table({}), fsr::Os::linux_os);
 }
 
 cd::FileLeg make_walk_leg(const WalkUnit& unit, const std::function<bool()>& stop) {

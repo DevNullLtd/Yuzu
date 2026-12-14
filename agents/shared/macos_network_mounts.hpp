@@ -5,12 +5,13 @@
 // server, unprivileged. A mount whose filesystem type is a network one
 // (yuzu::shared::is_network_mount_fstype, network_fstype.hpp) is reported by its mount-on path.
 // The system lists a mount it creates under the Data volume (autofs `/home` can appear as
-// `/System/Volumes/Data/home`), while a walk compares the logical root-relative path, so that
-// spelling is reported with the volume prefix stripped as well; the extra entry only ever widens
-// the guard.
+// `/System/Volumes/Data/home`), while a walk compares the logical root-relative path, so every
+// mount is reported in both spellings (add_macos_data_volume_aliases, network_fstype.hpp); the
+// extra entry only ever widens the guard.
 //
 // `macos_network_mount_points` is the filter over a table the caller already holds (the unit test
-// fills a `statfs` array by hand); `read_macos_network_mounts` is the one OS call. A table that
+// fills a `statfs` array by hand); `with_macos_mount_table` is the one OS call, and
+// `read_macos_network_mounts` is that call with the filter. A table that
 // reads zero entries is a failed read, not an empty host (the root mount is always listed), so it
 // answers nullopt. Residuals the snapshot cannot close: a mount that appears after it, a stacked
 // filesystem over a dead network mount, a network type the deny-list does not name.
@@ -43,20 +44,15 @@
 
 namespace yuzu::shared {
 
-/// Mount-on paths of the network-typed entries of `table[0..n)`, plus the Data-volume firmlink
-/// spelling of any that live under /System/Volumes/Data.
+/// Mount-on paths of the network-typed entries of `table[0..n)`, each in both Data-volume spellings.
 [[nodiscard]] inline std::vector<std::string> macos_network_mount_points(const struct statfs* table,
                                                                          int n) {
-    constexpr std::string_view kDataVolume = "/System/Volumes/Data";
     std::vector<std::string> out;
     for (int i = 0; i < n; ++i) {
-        if (!is_network_mount_fstype(table[i].f_fstypename)) continue;
-        const std::string_view on{table[i].f_mntonname};
-        out.emplace_back(on);
-        if (on.size() > kDataVolume.size() + 1 && on.substr(0, kDataVolume.size()) == kDataVolume &&
-            on[kDataVolume.size()] == '/')
-            out.emplace_back(on.substr(kDataVolume.size()));
+        if (is_network_mount_fstype(table[i].f_fstypename))
+            out.emplace_back(std::string_view{table[i].f_mntonname});
     }
+    add_macos_data_volume_aliases(out);
     return out;
 }
 
@@ -83,13 +79,23 @@ namespace yuzu::shared {
     return out;
 }
 
-/// The live snapshot; nullopt when the table could not be read.
-[[nodiscard]] inline std::optional<std::vector<std::string>> read_macos_network_mounts() {
+/// The one OS call: getmntinfo_r_np(MNT_NOWAIT) and `use(table, n)` over the block it returns, which a deleter owns from
+/// the moment it is acquired. nullopt when the table could not be read; a table that reads zero entries is a failed read
+/// (the root mount is always listed). `use` answers an optional, which is what this returns.
+template <typename Use>
+[[nodiscard]] inline auto with_macos_mount_table(Use&& use) -> decltype(use(static_cast<const struct statfs*>(nullptr), 0)) {
     struct statfs* raw = nullptr;
     const int n = ::getmntinfo_r_np(&raw, MNT_NOWAIT);
     const std::unique_ptr<struct statfs, decltype(&::free)> mnt{raw, &::free};
     if (n <= 0 || raw == nullptr) return std::nullopt;
-    return macos_network_mount_points(mnt.get(), n);
+    return use(mnt.get(), n);
+}
+
+/// The live snapshot; nullopt when the table could not be read.
+[[nodiscard]] inline std::optional<std::vector<std::string>> read_macos_network_mounts() {
+    return with_macos_mount_table([](const struct statfs* table, int n) {
+        return std::optional<std::vector<std::string>>{macos_network_mount_points(table, n)};
+    });
 }
 
 } // namespace yuzu::shared

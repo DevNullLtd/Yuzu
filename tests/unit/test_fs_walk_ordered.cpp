@@ -98,6 +98,7 @@ struct Ident {
 struct Rig {
     MemTree fs;
     std::map<std::string, Ident> ids;          // directory or entry path -> identity stamped on listings
+    std::map<std::string, std::uint64_t> births; // directory path -> the creation time (microseconds) stamped on listings
     std::map<std::string, ListError> causes;   // directory path -> the cause stamped on its failed listing
     std::vector<std::string> visits;           // dir_path/name of every visit, in order
     std::map<std::string, std::uint64_t> dev_at;   // visit path -> the dir_dev the visitor was given
@@ -118,6 +119,8 @@ struct Rig {
                 r.dev = it->second.dev;
                 r.file_id = it->second.id;
             }
+            if (const auto it = births.find(d); it != births.end())
+                r.birth = it->second;
             for (auto& e : r.entries)
                 if (const auto it = ids.find(walk_detail::join(d, e.name)); it != ids.end())
                     e.file_id = it->second.id;
@@ -135,6 +138,8 @@ struct Rig {
                 r.dev = it->second.dev;
                 r.file_id = it->second.id;
             }
+            if (const auto it = births.find(d); it != births.end())
+                r.birth = it->second;
             for (auto& e : r.entries)
                 if (const auto it = ids.find(walk_detail::join(d, e.name)); it != ids.end())
                     e.file_id = it->second.id;
@@ -280,7 +285,7 @@ Concat run_sliced(Rig& r, int kind, std::size_t k, const WalkLimits& base = Walk
 } // namespace
 
 TEST_CASE("walk_ordered: visits arrive sorted by name bytes, depth first, a directory before its entries",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     // Listed out of order; "\xc3\xa9" sorts after every ASCII name, 'B' < '_' < 'a'.
     r.dir("/r", {F("a"), D("sub"), F("\xc3\xa9"), F("_"), L("lnk"), F("B"), {"dev", T::other}, F("."), F(""), F("..")});
@@ -304,7 +309,7 @@ TEST_CASE("walk_ordered: visits arrive sorted by name bytes, depth first, a dire
 }
 
 TEST_CASE("walk_ordered: the visitor sees the listed directory's device and each entry's file id",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {F("f"), D("d")});
     r.dir("/r/d", {F("g")});
@@ -325,7 +330,7 @@ TEST_CASE("walk_ordered: the visitor sees the listed directory's device and each
 }
 
 TEST_CASE("walk_ordered: resume equivalence over pseudo-random trees, cut by entries, rows and listings",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     std::size_t total_visits = 0;
     for (std::uint64_t seed = 1; seed <= 40; ++seed) {
         Rig r;
@@ -353,7 +358,7 @@ TEST_CASE("walk_ordered: resume equivalence over pseudo-random trees, cut by ent
 }
 
 TEST_CASE("walk_ordered: a zero budget returns advanced false and the same position",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {D("a"), F("z")});
     r.dir("/r/a", {D("b")});
@@ -387,7 +392,7 @@ TEST_CASE("walk_ordered: a zero budget returns advanced false and the same posit
 }
 
 TEST_CASE("walk_ordered: a row cap on a directory's own row leaves the position inside it, unlisted",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {F("b"), D("a")});
     r.dir("/r/a", {F("x"), F("y")});
@@ -412,7 +417,7 @@ TEST_CASE("walk_ordered: a row cap on a directory's own row leaves the position 
 }
 
 TEST_CASE("walk_ordered: a deadline between a directory's visit and its listing leaves it unlisted",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {D("a"), F("b")});
     r.dir("/r/a", {F("x")});
@@ -438,7 +443,7 @@ TEST_CASE("walk_ordered: a deadline between a directory's visit and its listing 
 }
 
 TEST_CASE("walk_ordered: an entry budget before a directory's first entry carries its listed identity",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {D("a"), F("b")});
     r.dir("/r/a", {F("x")});
@@ -461,7 +466,7 @@ TEST_CASE("walk_ordered: an entry budget before a directory's first entry carrie
 }
 
 TEST_CASE("walk_ordered: the deadline is read before every entry of a flat listing",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     std::vector<DirEntry> es;
     Strs expected;
@@ -492,7 +497,7 @@ TEST_CASE("walk_ordered: the deadline is read before every entry of a flat listi
 }
 
 TEST_CASE("walk_ordered: a truncated listing is one gap and none of its entries is visited",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {D("a"), D("b"), F("c")});
     r.dir("/r/a", {F("1"), F("2"), F("3"), F("4"), F("5")});
@@ -516,7 +521,7 @@ TEST_CASE("walk_ordered: a truncated listing is one gap and none of its entries 
 }
 
 TEST_CASE("walk_ordered: an unreadable directory is one gap and the walk goes on",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {D("a"), D("b")});
     r.dir("/r/b", {F("k")}); // /r/a has no listing: MemTree reports an error
@@ -528,7 +533,7 @@ TEST_CASE("walk_ordered: an unreadable directory is one gap and the walk goes on
 }
 
 TEST_CASE("walk_ordered: a directory past max_depth is one depth gap",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {D("a"), F("z")});
     r.dir("/r/a", {D("deep"), F("f")});
@@ -553,7 +558,7 @@ TEST_CASE("walk_ordered: a directory past max_depth is one depth gap",
 }
 
 TEST_CASE("walk_ordered: a network mount is one gap, counted, never visited or listed",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {M("m"), F("f")});
     const auto res = slice(r, {}, {});
@@ -566,7 +571,7 @@ TEST_CASE("walk_ordered: a network mount is one gap, counted, never visited or l
 }
 
 TEST_CASE("walk_ordered: a directory on another device is one gap and none of its entries is visited",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {D("a"), D("b")});
     r.dir("/r/a", {F("x")});
@@ -589,7 +594,7 @@ TEST_CASE("walk_ordered: a directory on another device is one gap and none of it
 }
 
 TEST_CASE("walk_ordered: unknown identities never trigger other_device; a known half that reads unknown restarts",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {D("a")});
     r.dir("/r/a", {F("x"), F("y"), F("z")});
@@ -661,9 +666,66 @@ TEST_CASE("walk_ordered: unknown identities never trigger other_device; a known 
     }
 }
 
+TEST_CASE("walk_ordered: the creation time of the root and of an entered directory is part of its identity",
+          "[fs_walk][walk_ordered][file_search][birth]") {
+    constexpr std::uint64_t kOld = 1'700'000'000'000'000;
+    constexpr std::uint64_t kNew = kOld + 1; // one microsecond later: the same second
+    Rig r;
+    r.dir("/r", {D("a")});
+    r.dir("/r/a", {F("x"), F("y"), F("z")});
+    r.ids["/r"] = {1, 5};
+    r.ids["/r/a"] = {1, 9};
+    WalkLimits one; // the resumed slices stop inside /r/a, so the issued position still carries its frame
+    one.max_entries = 1;
+
+    SECTION("a root made again under the same device and file id restarts the whole root") {
+        r.births["/r"] = kNew;
+        fsr::Position resume{1, 5, {{"a", 1, 9, 0}}, "x"};
+        resume.root_birth = kOld;
+        const auto res = slice(r, resume, one);
+        CHECK(res.restarted);
+        CHECK(r.visits == Strs{"/r/a"}); // the root's first entry: the resume point is dropped
+        CHECK(res.position.root_birth == kNew);
+    }
+    SECTION("a directory made again under the same device and file id restarts from its first entry") {
+        r.births["/r/a"] = kNew;
+        const auto res = slice(r, fsr::Position{1, 5, {{"a", 1, 9, kOld}}, "x"}, one);
+        CHECK(res.restarted);
+        CHECK(r.visits == Strs{"/r/a/x"}); // "x" is not skipped
+        REQUIRE(res.position.dirs.size() == 1);
+        CHECK(res.position.dirs[0].birth == kNew);
+    }
+    SECTION("the same creation time resumes in place") {
+        r.births["/r/a"] = kOld;
+        const auto res = slice(r, fsr::Position{1, 5, {{"a", 1, 9, kOld}}, "x"}, one);
+        CHECK_FALSE(res.restarted);
+        CHECK(r.visits == Strs{"/r/a/y"});
+    }
+    SECTION("a creation time the listing cannot read leaves the record in place: the ids decide") {
+        const auto res = slice(r, fsr::Position{1, 5, {{"a", 1, 9, kOld}}, "x"}, one);
+        CHECK_FALSE(res.restarted);
+        CHECK(r.visits == Strs{"/r/a/y"});
+        REQUIRE(res.position.dirs.size() == 1);
+        CHECK(res.position.dirs[0].birth == kOld); // kept, not blanked by the empty reading
+    }
+    SECTION("a creation time the record never had is learned from the listing") {
+        r.births["/r/a"] = kNew;
+        const auto res = slice(r, fsr::Position{1, 5, {{"a", 1, 9, 0}}, "x"}, one);
+        CHECK_FALSE(res.restarted);
+        CHECK(r.visits == Strs{"/r/a/y"});
+        REQUIRE(res.position.dirs.size() == 1);
+        CHECK(res.position.dirs[0].birth == kNew);
+    }
+    SECTION("a replaced directory under a recycled id is still caught by the ids when no time is known") {
+        r.ids["/r/a"] = {1, 10};
+        const auto res = slice(r, fsr::Position{1, 5, {{"a", 1, 9, 0}}, "x"}, one);
+        CHECK(res.restarted);
+    }
+}
+
 TEST_CASE("walk_ordered: a directory replaced by one whose identity cannot be read is walked from its "
           "start, and the cursor chain stays valid",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     // Slice 1 stopped in /r/d (identity 1/123) after "m". Before slice 2 the directory is replaced by
     // one holding a, m and z whose listing reports no identity. Resuming as if unchanged would visit
     // only "z" and report the walk complete with "a" never visited.
@@ -687,7 +749,7 @@ TEST_CASE("walk_ordered: a directory replaced by one whose identity cannot be re
 }
 
 TEST_CASE("walk_ordered: an entry whose name a Position cannot hold is a name_too_long gap, never placed",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     // A legal name on an HFS-family or Windows volume can be longer than kMaxNameBytes. Placing it
     // in the position would make the cursor empty and stall every retry at this directory.
     Rig r;
@@ -711,7 +773,7 @@ TEST_CASE("walk_ordered: an entry whose name a Position cannot hold is a name_to
 }
 
 TEST_CASE("walk_ordered: a directory whose name a Position cannot hold is a gap and is not descended",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     const std::string wide = "b" + std::string(fsr::kMaxNameBytes, 'w');
     r.dir("/r", {D("a"), D(wide), D("c")});
@@ -726,7 +788,7 @@ TEST_CASE("walk_ordered: a directory whose name a Position cannot hold is a gap 
 }
 
 TEST_CASE("walk_ordered: an unplaceable name never pins bounded continuations, whatever the budget",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     // The unplaceable entry costs no entry budget, so a slice that stops on the NEXT entry still
     // moves the position past it: repeating the same bounded slice reaches every placeable entry.
     const std::string wide = "b" + std::string(fsr::kMaxNameBytes, 'w');
@@ -752,7 +814,7 @@ TEST_CASE("walk_ordered: an unplaceable name never pins bounded continuations, w
 }
 
 TEST_CASE("walk_ordered: an entry carrying a gap is one gap, never visited, entered or counted",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {G("f", T::file, Cause::reparse_unknown), G("d", T::dir, Cause::dataless),
                  G("l", T::link, Cause::reparse_unknown), F("z")});
@@ -767,7 +829,7 @@ TEST_CASE("walk_ordered: an entry carrying a gap is one gap, never visited, ente
 }
 
 TEST_CASE("walk_ordered: an entry carrying a gap never pins bounded continuations, whatever the budget",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     for (const std::size_t budget : {1u, 2u, 3u}) {
         Rig r;
         r.dir("/r", {F("a"), G("b", T::file, Cause::reparse_unknown), F("c"), F("d")});
@@ -790,7 +852,7 @@ TEST_CASE("walk_ordered: an entry carrying a gap never pins bounded continuation
 }
 
 TEST_CASE("walk_ordered: a gap and a searchable entry of one name are both kept, in either listing order",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     const bool gap_first = GENERATE(true, false);
     INFO("gap listed first: " << gap_first);
     Rig r;
@@ -805,7 +867,7 @@ TEST_CASE("walk_ordered: a gap and a searchable entry of one name are both kept,
 }
 
 TEST_CASE("walk_ordered: two entries carrying a gap under one name are two gaps",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {G("a", T::file, Cause::reparse_unknown), G("a", T::dir, Cause::dataless), F("b")});
     const auto res = slice(r, {}, {});
@@ -815,7 +877,7 @@ TEST_CASE("walk_ordered: two entries carrying a gap under one name are two gaps"
 }
 
 TEST_CASE("walk_ordered: a resume-path directory that now carries a gap is not entered, and no restart is reported",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {G("a", T::dir, Cause::reparse_unknown), F("b"), F("c")});
     r.dir("/r/a", {F("x"), F("y")});
@@ -830,7 +892,7 @@ TEST_CASE("walk_ordered: a resume-path directory that now carries a gap is not e
 }
 
 TEST_CASE("walk_ordered: a gap carrying the resume frame's name leaves the real directory resumed, not restarted",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {D("a"), G("a", T::file, Cause::reparse_unknown), F("b")});
     r.dir("/r/a", {F("w"), F("x"), F("y")});
@@ -845,7 +907,7 @@ TEST_CASE("walk_ordered: a gap carrying the resume frame's name leaves the real 
 }
 
 TEST_CASE("walk_ordered: once the searchable twin of a gap has completed, a resumed slice skips both",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {G("b", T::file, Cause::reparse_unknown), F("b"), F("c")});
     WalkLimits one;
@@ -862,7 +924,7 @@ TEST_CASE("walk_ordered: once the searchable twin of a gap has completed, a resu
 }
 
 TEST_CASE("walk_ordered: a name with a slash or a NUL is not placed either",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     // valid_component refuses these as well as a long name; a listing never carries them from a real
     // filesystem, but a hostile or broken leg could.
     Rig r;
@@ -876,7 +938,7 @@ TEST_CASE("walk_ordered: a name with a slash or a NUL is not placed either",
 }
 
 TEST_CASE("walk_ordered: a listing that does not fit max_retained_bytes is a memory_cap gap, siblings continue",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     std::vector<DirEntry> big;
     for (int i = 0; i < 50; ++i)
@@ -906,7 +968,7 @@ TEST_CASE("walk_ordered: a listing that does not fit max_retained_bytes is a mem
 }
 
 TEST_CASE("walk_ordered: a chain of nested large directories never takes the peak over the cap",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     std::vector<std::string> paths{"/r"};
     for (int i = 0; i < 6; ++i)
@@ -937,7 +999,7 @@ TEST_CASE("walk_ordered: a chain of nested large directories never takes the pea
 }
 
 TEST_CASE("walk_ordered: a replaced directory restarts that subtree, and the position may go back",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     // The directory is replaced by a new file id, or (device_only) by another device with the same id.
     const bool device_only = GENERATE(false, true);
     CAPTURE(device_only);
@@ -974,7 +1036,7 @@ TEST_CASE("walk_ordered: a replaced directory restarts that subtree, and the pos
 }
 
 TEST_CASE("walk_ordered: a directory deleted between slices continues at the next greater sibling",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {D("b"), F("c"), F("0")});
     r.dir("/r/b", {F("x")});
@@ -990,7 +1052,7 @@ TEST_CASE("walk_ordered: a directory deleted between slices continues at the nex
 }
 
 TEST_CASE("walk_ordered: a directory replaced by a file is treated as new and visited",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {F("a"), F("b")});
     const auto res = slice(r, fsr::Position{0, 0, {{"a", 0, 0}}, "q"}, {});
@@ -1001,7 +1063,7 @@ TEST_CASE("walk_ordered: a directory replaced by a file is treated as new and vi
 }
 
 TEST_CASE("walk_ordered: a changed root identity restarts the whole root",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     // The root is restamped with a new file id, or (device_only) with another device and the same id.
     const bool device_only = GENERATE(false, true);
     CAPTURE(device_only);
@@ -1039,7 +1101,7 @@ TEST_CASE("walk_ordered: a changed root identity restarts the whole root",
 }
 
 TEST_CASE("walk_ordered: a forged resume never lists a path that was not a directory entry of a real listing",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {F("f"), L("l"), D("a"), F("m")});
     r.dir("/r/a", {F("x")});
@@ -1075,7 +1137,7 @@ TEST_CASE("walk_ordered: a forged resume never lists a path that was not a direc
 }
 
 TEST_CASE("walk_ordered: listings re-read on the resume path are not charged to max_entries",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     Strs paths{"/r"};
     for (int i = 1; i <= 5; ++i)
@@ -1098,7 +1160,7 @@ TEST_CASE("walk_ordered: listings re-read on the resume path are not charged to 
 }
 
 TEST_CASE("walk_ordered: a name repeated in one listing keeps its first entry",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {F("a"), D("a"), D("b"), F("b"), F("c")}); // "a": the file is first; "b": the directory is
     r.dir("/r/a", {F("x")});
@@ -1112,7 +1174,7 @@ TEST_CASE("walk_ordered: a name repeated in one listing keeps its first entry",
 }
 
 TEST_CASE("walk_ordered: max_depth is capped at the deepest directory a Position can name",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     std::string path = "/r";
     for (std::size_t i = 0; i <= fsr::kMaxPositionDepth; ++i, path += "/d")
@@ -1129,7 +1191,7 @@ TEST_CASE("walk_ordered: max_depth is capped at the deepest directory a Position
 }
 
 TEST_CASE("walk_ordered: only a visit that returns true counts a row",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {F("a"), D("b"), F("z")});
     r.dir("/r/b", {F("c"), F("d")});
@@ -1150,7 +1212,7 @@ TEST_CASE("walk_ordered: only a visit that returns true counts a row",
 }
 
 TEST_CASE("walk_ordered: gaps past kMaxOrderedGaps are counted and no file is ever opened",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     std::vector<DirEntry> es;
     for (std::size_t i = 0; i < kMaxOrderedGaps + 5; ++i)
@@ -1169,7 +1231,7 @@ TEST_CASE("walk_ordered: gaps past kMaxOrderedGaps are counted and no file is ev
 // ---- listing cause, the second row cap, and faults on the resume path ----
 
 TEST_CASE("walk_ordered: a refused listing reports its cause, any other failure stays dir_unreadable",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     r.dir("/r", {D("a"), D("b"), D("c"), D("d")}); // none of a..d has a listing: each one fails
     r.causes["/r/a"] = ListError::permission_denied;
@@ -1189,7 +1251,7 @@ TEST_CASE("walk_ordered: a refused listing reports its cause, any other failure 
 }
 
 TEST_CASE("walk_ordered: rows_full ends the slice with the same stop at the same position the row cap gives",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     const auto build = [](Rig& r) {
         r.dir("/r", {D("a"), F("b"), F("c")});
         r.dir("/r/a", {F("x"), F("y")});
@@ -1245,7 +1307,7 @@ TEST_CASE("walk_ordered: rows_full ends the slice with the same stop at the same
 }
 
 TEST_CASE("walk_ordered: a stop hook that turns true while the resume path is re-read ends the slice there",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     const auto build = [](Rig& r) {
         r.dir("/r", {D("a"), F("z")});
         r.dir("/r/a", {D("b")});
@@ -1286,7 +1348,7 @@ TEST_CASE("walk_ordered: a stop hook that turns true while the resume path is re
 }
 
 TEST_CASE("walk_ordered: a name with a slash or a NUL is a gap and is never joined into a listed path",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r;
     // directories, so a path joined from the name would be listed: it must not be
     r.dir("/r", {D("a"), D("b/x"), D(std::string("b\0x", 3)), D(std::string(fsr::kMaxNameBytes + 1, 'n'))});
@@ -1303,7 +1365,7 @@ TEST_CASE("walk_ordered: a name with a slash or a NUL is a gap and is never join
 }
 
 TEST_CASE("walk_ordered: a fault on a resume-path directory is one gap, no restart, and a replay is the same",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     enum class Fault { unreadable, truncated, over_cap, other_device };
     const auto fault = GENERATE(Fault::unreadable, Fault::truncated, Fault::over_cap, Fault::other_device);
     INFO("fault " << static_cast<int>(fault));
@@ -1363,7 +1425,7 @@ TEST_CASE("walk_ordered: a fault on a resume-path directory is one gap, no resta
 }
 
 TEST_CASE("walk_ordered: a root that fails on a resumed slice completes with one gap",
-          "[walk_ordered][file_search][component_walk]") {
+          "[fs_walk][walk_ordered][file_search]") {
     Rig r; // /r has no listing at all: it was replaced by something unreadable between slices
     fsr::Cursor in;
     in.sequence = 7;
@@ -1630,6 +1692,62 @@ TEST_CASE("walk_ordered paged: an identity that changes between two pages restar
     CHECK(r.fs.page_calls[2].floor.name.empty());      // and the directory started again from its first entry
 }
 
+TEST_CASE("walk_ordered paged: the same device and file id with another creation time is a restart, never an omission",
+          "[fs_walk][paged][birth]") {
+    Rig r;
+    paged_root(r, 20);
+    r.births["/r"] = 1'700'000'000'000'000;
+    r.hook = [&](const std::string& path) {
+        if (path == "/r/f000006")
+            r.births["/r"] = 1'700'000'000'000'001; // made again under the recycled inode, one microsecond later
+    };
+    const auto res = slice(r, {}, paged(7));
+    CHECK(res.stop == Stop::complete);
+    CHECK(res.restarted);
+    const auto all = paths_of("/r", r.fs.dirs["/r"]);
+    CHECK(std::set<std::string>(r.visits.begin(), r.visits.end()) == std::set<std::string>(all.begin(), all.end()));
+    CHECK(r.visits.size() == all.size() + 7);
+    REQUIRE(r.fs.page_calls.size() >= 3);
+    CHECK(r.fs.page_calls[2].floor.name.empty()); // started again from the first entry
+}
+
+TEST_CASE("walk_ordered paged: a creation time known on one page only never restarts the directory",
+          "[fs_walk][paged][birth]") {
+    for (const bool known_first : {true, false}) {
+        CAPTURE(known_first);
+        Rig r;
+        paged_root(r, 20);
+        if (known_first)
+            r.births["/r"] = 1'700'000'000'000'000;
+        r.hook = [&](const std::string& path) {
+            if (path == "/r/f000006") { // the reading changes between pages: known to unknown, or unknown to known
+                if (known_first)
+                    r.births.erase("/r");
+                else
+                    r.births["/r"] = 1'700'000'000'000'000;
+            }
+        };
+        const auto res = slice(r, {}, paged(7));
+        CHECK(res.stop == Stop::complete);
+        CHECK_FALSE(res.restarted);
+        CHECK(r.visits == paths_of("/r", r.fs.dirs["/r"])); // each name once
+    }
+}
+
+TEST_CASE("identity_changed: the creation time is compared only when both readings know it",
+          "[fs_walk][paged][birth]") {
+    using fsr::identity_changed;
+    constexpr std::uint64_t t = 1'700'000'000'000'000;
+    CHECK_FALSE(identity_changed(1, 5, 1, 5, t, t));
+    CHECK(identity_changed(1, 5, 1, 5, t, t + 1));  // a difference below one second is a difference
+    CHECK_FALSE(identity_changed(1, 5, 1, 5, 0, t)); // unknown to known: refinement
+    CHECK_FALSE(identity_changed(1, 5, 1, 5, t, 0)); // known to unknown: the reading, not the directory, changed
+    CHECK_FALSE(identity_changed(1, 5, 1, 5, 0, 0)); // unknown on both readings: the two halves decide
+    CHECK(identity_changed(1, 5, 1, 6, t, t));       // the halves still decide on their own
+    CHECK(identity_changed(1, 5, 2, 5, 0, 0));
+    CHECK(identity_changed(1, 5, 1, 0, t, t));       // a file id that went back to unknown is still a change
+}
+
 TEST_CASE("walk_ordered paged: an identity that changed against the resume frame discards the floored page and lists "
           "the directory from its start",
           "[fs_walk][paged]") {
@@ -1811,6 +1929,196 @@ TEST_CASE("PageSelector: the floor, the cut, the run rule and the gap twin", "[f
     }
 }
 
+TEST_CASE("PageSet: fill and serve, the floor, an exhausted set, the byte budget and a short page that says more",
+          "[fs_walk][paged][pageset]") {
+    const auto names = [](const ListResult& r) {
+        Strs out;
+        for (const auto& e : r.entries)
+            out.push_back(e.name);
+        return out;
+    };
+    const std::size_t one = 1 + sizeof(DirEntry); // the cost of a one-byte name
+    const auto fill = [](ListFloor floor, std::size_t budget, std::vector<DirEntry> es) {
+        PageSet set(std::move(floor), budget);
+        for (auto& e : es)
+            if (set.offer(e.name))
+                set.add(std::move(e));
+        set.seal();
+        return set;
+    };
+    const auto five = [] { return std::vector<DirEntry>{F("c"), F("a"), F("e"), F("b"), F("d")}; };
+
+    SECTION("a set that holds the directory serves every page and is never exhausted") {
+        const PageSet set = fill({}, kPageSetBytes, five());
+        CHECK_FALSE(set.cut());
+        CHECK(set.size() == 5);
+        CHECK(set.can_answer({}, 3));
+        const auto first = set.page({}, 3);
+        CHECK(names(first) == Strs{"a", "b", "c"});
+        CHECK(first.truncated);
+        CHECK(set.can_answer({"c", false}, 3));
+        const auto second = set.page({"c", false}, 3);
+        CHECK(names(second) == Strs{"d", "e"});
+        CHECK_FALSE(second.truncated); // the set saw the whole directory
+        CHECK(set.can_answer({"e", false}, 3)); // past the end: an empty, final page
+        CHECK(set.page({"e", false}, 3).entries.empty());
+        CHECK_FALSE(set.page({"e", false}, 3).truncated);
+    }
+    SECTION("the floor of a later page is inside the set; one below the pass's floor is not served") {
+        const PageSet set = fill({"b", false}, kPageSetBytes, five());
+        CHECK(names(set.page({"b", false}, 9)) == Strs{"c", "d", "e"});
+        CHECK(names(set.page({"c", true}, 9)) == Strs{"c", "d", "e"});
+        CHECK(names(set.page({"d", false}, 9)) == Strs{"e"});
+        CHECK(set.can_answer({"b", false}, 9));
+        CHECK(set.can_answer({"c", false}, 9));
+        CHECK_FALSE(set.can_answer({"a", false}, 9)); // the pass never saw `b` or below
+        CHECK_FALSE(set.can_answer({"b", true}, 9));  // `b` itself was above the pass's exclusive floor: not held
+        CHECK_FALSE(set.can_answer({}, 9));
+        const PageSet inclusive = fill({"b", true}, kPageSetBytes, five());
+        CHECK(inclusive.can_answer({"b", true}, 9));
+        CHECK(inclusive.can_answer({"b", false}, 9));
+        CHECK(names(inclusive.page({"b", true}, 2)) == Strs{"b", "c"});
+    }
+    SECTION("the byte budget: exactly full is not a cut, one byte under is") {
+        const PageSet exact = fill({}, 5 * one, five());
+        CHECK_FALSE(exact.cut());
+        CHECK(exact.size() == 5);
+        CHECK(exact.bytes() == 5 * one);
+        const PageSet under = fill({}, 5 * one - 1, five());
+        CHECK(under.cut());
+        CHECK(under.size() == 4); // the largest name went
+        CHECK(names(under.page({}, 9)) == Strs{"a", "b", "c", "d"});
+        CHECK(under.page({}, 9).truncated); // entries the set could not hold remain
+    }
+    SECTION("an exhausted set asks for a pass, and a fresh cut set serves a short page that still says more") {
+        const PageSet set = fill({}, 3 * one, five()); // holds a, b, c of five
+        CHECK(set.cut());
+        CHECK(names(set.page({}, 2)) == Strs{"a", "b"});
+        CHECK(set.can_answer({}, 2));                // three held above the floor, more than the page
+        CHECK_FALSE(set.can_answer({"b", false}, 2)); // one held: the page cannot tell whether more follows
+        const auto short_page = set.page({"b", false}, 2);
+        CHECK(names(short_page) == Strs{"c"});
+        CHECK(short_page.truncated); // fewer than the cap, and it still reports that the directory has more
+        // the next pass starts at that page's last name and holds the rest
+        const PageSet next = fill({"c", false}, 3 * one, five());
+        CHECK_FALSE(next.cut());
+        CHECK(names(next.page({"c", false}, 9)) == Strs{"d", "e"});
+        CHECK_FALSE(next.page({"c", false}, 9).truncated);
+    }
+    SECTION("a run of equal names the budget split is dropped whole, and the page never ends inside a run") {
+        const PageSet split = fill({}, 3 * one, {F("a"), F("b"), F("b"), F("b")});
+        CHECK(split.cut());
+        CHECK(names(split.page({}, 9)) == Strs{"a"}); // the run of b may continue past the set
+        CHECK(split.page({}, 9).truncated);
+        const PageSet whole = fill({}, kPageSetBytes, {F("a"), F("b"), F("b"), F("c")});
+        const auto page = whole.page({}, 2);
+        CHECK(names(page) == Strs{"a"}); // a page of two would end inside the run of b
+        CHECK(page.truncated);
+        CHECK(names(whole.page({"a", false}, 2)) == Strs{"b", "b"});
+        const PageSet longer = fill({}, kPageSetBytes, {F("b"), F("b"), F("b"), F("c")});
+        CHECK(longer.page({}, 2).entries.empty()); // a run longer than the page is an empty truncated page
+        CHECK(longer.page({}, 2).truncated);
+    }
+    SECTION("a gap twin is held with, and before, its searchable twin") {
+        const PageSet set = fill({}, kPageSetBytes, {F("x"), G("x", T::file, Cause::permission_denied), F("a")});
+        const auto page = set.page({}, 9);
+        CHECK(names(page) == Strs{"a", "x", "x"});
+        CHECK(page.entries[1].gap.has_value());
+        CHECK_FALSE(page.entries[2].gap.has_value());
+    }
+    SECTION("dot entries and empty names are ignored, and offer says which names can still be held") {
+        PageSet set({}, 2 * one);
+        for (const char* n : {".", "..", ""})
+            CHECK_FALSE(set.offer(n));
+        CHECK_FALSE(set.cut()); // an ignored name is not a name left out
+        set.add(F("c"));
+        set.add(F("d"));
+        CHECK(set.offer("a")); // smaller than the largest held: it would displace it
+        CHECK(set.offer("d")); // equal to the largest held: a gap twin could still displace it
+        CHECK_FALSE(set.cut());
+        CHECK_FALSE(set.offer("e")); // it would displace nothing: it is left out, and the set is cut
+        CHECK(set.cut());
+        CHECK_FALSE(set.offer("d2")); // nothing above a name left out is held, whatever room is left
+        set.seal();
+        CHECK(set.size() == 2);
+    }
+    SECTION("a budget below one entry still holds the smallest entry, so a pass makes progress") {
+        PageSet set({}, 1);
+        for (const char* n : {"c", "a", "b"})
+            if (set.offer(n))
+                set.add(F(n));
+        set.seal();
+        CHECK(set.cut());
+        CHECK(names(set.page({}, 9)) == Strs{"a"});
+        CHECK(set.page({}, 9).truncated);
+        CHECK_FALSE(set.can_answer({"a", false}, 9)); // nothing left above "a": the leg makes a new pass for "b"
+    }
+    SECTION("a name that fits in the room a drop left is still refused when it sorts above a name left out") {
+        // "b" is left out for want of room; a shorter "c" would fit the room, but accepting it would leave a hole
+        // between the held names and "c": what is held is always a prefix of the directory above the floor.
+        PageSet set({}, 2 * one + 5);
+        set.add(F("a"));
+        set.add(F("d"));
+        CHECK_FALSE(set.offer("zzzzzzzz")); // too long to fit and above the largest held: left out
+        CHECK_FALSE(set.offer("e"));
+        set.seal();
+        CHECK(names(set.page({}, 9)) == Strs{"a", "d"});
+        CHECK(set.page({}, 9).truncated);
+    }
+    SECTION("the default budget holds a page of the longest names") {
+        static_assert(kPageSetBytes == 8u * 1024 * 1024);
+        PageSet set({});
+        DirEntry longest = F(std::string(yuzu::shared::file_search::kMaxNameBytes, 'n').c_str());
+        set.add(std::move(longest));
+        set.seal();
+        CHECK(set.size() == 1);
+        CHECK_FALSE(set.cut());
+    }
+}
+
+TEST_CASE("HeldPages: a hit needs the path, device, file id and creation stamp each exactly equal, and a floor the set "
+          "answers",
+          "[fs_walk][paged][pageset][birth]") {
+    const auto held = [] {
+        PageSet set({});
+        set.add(F("a"));
+        set.add(F("b"));
+        set.seal();
+        return HeldPages{"/d", 7, 42, 1'700'000'000'000'000ULL, std::move(set)};
+    };
+    const auto opened = [](std::uint64_t dev, std::uint64_t id, std::uint64_t birth) {
+        ListResult r;
+        r.dev = dev;
+        r.file_id = id;
+        r.birth = birth;
+        return r;
+    };
+    const HeldPages h = held();
+    const std::uint64_t birth = 1'700'000'000'000'000ULL;
+
+    CHECK(h.serves("/d", opened(7, 42, birth), {}, 9)); // every half equal: a hit
+    CHECK_FALSE(h.serves("/e", opened(7, 42, birth), {}, 9));      // another path
+    CHECK_FALSE(h.serves("/d", opened(8, 42, birth), {}, 9));      // another device
+    CHECK_FALSE(h.serves("/d", opened(7, 43, birth), {}, 9));      // another file id
+    CHECK_FALSE(h.serves("/d", opened(7, 42, birth + 1), {}, 9));  // the same ids, another creation stamp
+    CHECK_FALSE(h.serves("/d", opened(7, 42, 0), {}, 9));          // the stamp is unknown now: still a miss
+    CHECK_FALSE(h.serves("/d", opened(0, 42, birth), {}, 9));      // an unknown half is a miss, never a refinement
+    CHECK_FALSE(h.serves("/d", opened(7, 0, birth), {}, 9));
+    // The ids all equal but the pass began above the floor asked for: the set cannot answer it, a miss.
+    PageSet above({"b", false});
+    above.add(F("c"));
+    above.seal();
+    const HeldPages later{"/d", 7, 42, birth, std::move(above)};
+    CHECK(later.serves("/d", opened(7, 42, birth), {"c", false}, 9));
+    CHECK_FALSE(later.serves("/d", opened(7, 42, birth), {}, 9));
+    // A set recorded with an unknown stamp hits only a reading with an unknown stamp.
+    PageSet bare({});
+    bare.seal();
+    const HeldPages unknown{"/d", 7, 42, 0, std::move(bare)};
+    CHECK(unknown.serves("/d", opened(7, 42, 0), {}, 9));
+    CHECK_FALSE(unknown.serves("/d", opened(7, 42, birth), {}, 9));
+}
+
 // ---- a paged listing ends part-way when the walk's deadline or row cap fires (#9314) ----
 
 namespace {
@@ -1830,9 +2138,7 @@ struct StopAsking {
             r.fs.clock += cost;
             if (stop && stop()) {
                 ++interrupted;
-                ListResult cut;
-                cut.interrupted = true;
-                return cut;
+                return interrupted_page();
             }
             return inner(d, floor, cap, stop);
         };
@@ -1901,6 +2207,60 @@ TEST_CASE("walk_ordered paged: a page cut by the row cap is a section_rows stop;
     CHECK(res.stop == Stop::complete);
     CHECK(whole.fs.page_calls.size() == 3);
     CHECK(whole.visits == paths_of("/r", whole.fs.dirs["/r"]));
+}
+
+TEST_CASE("walk_ordered paged: a page cut in a walk with no hook, before its deadline or row cap, is rejected as an "
+          "unreadable directory, never read as a stop or as an empty directory",
+          "[fs_walk][paged][interrupted]") {
+    Rig r;
+    paged_root(r, 25);
+    auto ops = r.ops();
+    int calls = 0;
+    ops.list_page = [&calls](const std::string&, const ListFloor&, std::size_t, const std::function<bool()>&) {
+        ++calls;
+        return interrupted_page(); // the stop hook is never asked: neither the clock nor the row hook is up
+    };
+    const auto res = walk_ordered("/r", {}, paged(10), ops, r.fs.clock + 1h, r.visitor());
+    CHECK(res.stop == Stop::complete); // the directory is skipped as a gap and the walk finishes
+    CHECK(calls == 1);
+    CHECK(tokens(res) == Strs{"dir_unreadable /r"});
+    CHECK(r.visits.empty());
+}
+
+TEST_CASE("walk_ordered paged: a page cut under a stop that was asked for still ends the slice, and a cut page "
+          "is an error to a caller that reads no cause",
+          "[fs_walk][paged][interrupted]") {
+    const ListResult cut = interrupted_page();
+    CHECK(cut.error);
+    CHECK(cut.cause == ListError::interrupted);
+    CHECK(cut.entries.empty());
+    CHECK_FALSE(cut.truncated);
+    Rig r;
+    paged_root(r, 25);
+    auto ops = r.ops();
+    bool full = false;
+    int calls = 0;
+    ops.list_page = [&](const std::string&, const ListFloor&, std::size_t, const std::function<bool()>&) {
+        ++calls;
+        full = true; // the caller's row hook turns true while the page is read
+        return interrupted_page();
+    };
+    const auto res = walk_ordered("/r", {}, paged(10), ops, r.fs.clock + 1h, r.visitor(), kMaxOrderedRetainedBytes,
+                                  [&full] { return full; });
+    CHECK(calls == 1);
+    CHECK(res.stop == Stop::section_rows);
+    CHECK(res.gaps.empty());
+
+    // A caller's hook (a yield) can turn true while the page is read and be false again when the walk looks: the cut
+    // still ends the slice, since only a walk with no hook can tell a cut nobody asked for.
+    Rig flipped;
+    paged_root(flipped, 25);
+    auto flipped_ops = flipped.ops();
+    flipped_ops.list_page = ops.list_page;
+    const auto yielded = walk_ordered("/r", {}, paged(10), flipped_ops, flipped.fs.clock + 1h, flipped.visitor(),
+                                      kMaxOrderedRetainedBytes, [] { return false; });
+    CHECK(yielded.stop == Stop::section_rows);
+    CHECK(yielded.gaps.empty());
 }
 
 // ---- the entry budget is checked before every page, the deadline and the row cap before every page after the
@@ -2167,9 +2527,7 @@ TEST_CASE("walk_ordered paged: a page cut right after a restart is a stop with r
         if (calls == 3)
             full = true; // the caller's hook fires while the restart's first page is read
         if (stop && stop()) {
-            ListResult cut;
-            cut.interrupted = true;
-            return cut;
+            return interrupted_page();
         }
         return inner(d, floor, cap, stop);
     };
@@ -2269,4 +2627,19 @@ TEST_CASE("walk_ordered paged: the row cap that turns true between two pages end
     CHECK(run(1'000'000, pages, visited) == Stop::complete);
     CHECK(pages == 3);
     CHECK(visited == 25);
+}
+
+namespace {
+template <class T> concept HasRowsPerAnchor = requires(T t) { t.max_rows_per_anchor; };
+template <class T> concept HasDirsExcluded = requires(T t) { t.dirs_excluded; };
+} // namespace
+
+TEST_CASE("walk types: the shared Stop, WalkLimits and WalkStats carry no component-only member",
+          "[fs_walk][types]") {
+    STATIC_REQUIRE(!HasRowsPerAnchor<WalkLimits>);
+    STATIC_REQUIRE(!HasDirsExcluded<WalkStats>);
+    // Every Stop the shared walk names has a token; the component-only causes are not among them.
+    for (const Stop s : {Stop::complete, Stop::budget_entries, Stop::budget_time, Stop::section_rows, Stop::depth,
+                         Stop::dir_unreadable, Stop::dir_truncated})
+        CHECK(to_token(s) != std::string_view{});
 }

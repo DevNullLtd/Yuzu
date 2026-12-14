@@ -2,9 +2,9 @@
  * component_fs_win.cpp -- the Windows binding of the component_inventory plugin: the known-folder lookup
  * of the two Program Files roots, and the scan and sweep targets built from them (component_legs_win.hpp).
  *
- * This file consumes the shared Windows leg (agents/shared/fs_walk_win.hpp, whose banner holds the
- * no-reparse rule, the volume rule and the residuals) and holds only what needs the shell's known-folder
- * API. Converging it with file_search's own Windows leg is #9311.
+ * This file consumes the shared Windows leg (agents/shared/fs_walk_win.hpp: one WinDirLeg per volume, built
+ * under ReparseDirs::refuse, so no reparse point is ever opened; its banner holds the volume rule and the
+ * residuals) and holds only what needs the shell's known-folder API.
  */
 #include "component_legs_win.hpp"
 
