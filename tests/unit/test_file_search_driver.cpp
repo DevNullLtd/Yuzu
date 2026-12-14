@@ -44,6 +44,7 @@
 #include "fs_walk_fixture_tree.hpp"
 #include "file_search_driver.hpp"
 #include "file_search_test_support.hpp"
+#include "file_search_win_rules.hpp"
 
 #include <base64.hpp>
 #include <binary_version.hpp>
@@ -442,6 +443,26 @@ TEST_CASE("file_search request: a good request is normalised", "[file_search][fi
     CHECK(ok("/a", "both").query.kinds == fsr::Kinds::both);
     CHECK(ok("/a").query.pattern.semantics_id() == "bytes");
     CHECK(ok("/a").cursor.empty());
+}
+
+TEST_CASE("file_search request: the all-volumes root is accepted alike by both normalisers, near misses are refused",
+          "[file_search][file_search_driver][request]") {
+    for (const RootNormaliser normalise : {&normalise_root, &win_rules::normalise_windows_root}) {
+        const auto all = parse_request("*", "abc*", "", "", fsr::byte_exact(), normalise);
+        REQUIRE(all.has_value());
+        CHECK(all->query.root == fsr::kAllVolumesRoot);
+        for (const char* near : {"**", "* ", " *", "*/x", "*x", "a*"}) {
+            INFO(near);
+            const auto r = parse_request(near, "abc*", "", "", fsr::byte_exact(), normalise);
+            REQUIRE_FALSE(r.has_value());
+            CHECK((r.error() == RequestError::root_not_absolute || r.error() == RequestError::root_bad_component));
+        }
+    }
+    // a search of every volume is not a search of `/`: a cursor of one is refused by the other
+    const auto all = parse_request("*", "abc*", "", "", fsr::byte_exact());
+    const auto slash = parse_request("/", "abc*", "", "", fsr::byte_exact());
+    REQUIRE((all.has_value() && slash.has_value()));
+    CHECK(fsr::query_hash(all->query) != fsr::query_hash(slash->query));
 }
 
 TEST_CASE("file_search request: a canonicaliser that writes wildcards is refused, one that expands is a gap",

@@ -5,7 +5,9 @@
  *
  * PARAMETERS (a missing parameter reads as ""):
  *   root     mandatory. The POSIX form (normalise_root): absolute, at most kMaxRootBytes, no NUL, no "//",
- *            no "." or ".." component. One trailing '/' is stripped; "/" is the whole filesystem. The
+ *            no "." or ".." component. One trailing '/' is stripped; "/" is the whole filesystem. The text
+ *            `*` alone (fsr::kAllVolumesRoot) is every local volume, on every OS; it is not a path, so no
+ *            normaliser sees it and every other text that starts with it is refused. The
  *            Windows form is the OS shell's own normaliser (file_search_win_rules.hpp), handed to
  *            parse_request: it answers the same canonical '/'-joined label shape. A root that is a link,
  *            missing or not a directory is the driver's to answer, from the leg, because that needs the
@@ -157,7 +159,7 @@ using RootNormaliser = std::expected<std::string, RequestError> (*)(std::string_
 parse_request(std::string_view root, std::string_view pattern, std::string_view kinds, std::string_view cursor,
               const fsr::NameSemantics& semantics, RootNormaliser normalise = &normalise_root,
               std::string_view version = {}, std::string_view product = {}, bool product_supported = false) {
-    auto r = normalise(root);
+    auto r = root == fsr::kAllVolumesRoot ? std::expected<std::string, RequestError>(std::string(root)) : normalise(root);
     if (!r)
         return std::unexpected(r.error());
 
