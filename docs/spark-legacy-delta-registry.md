@@ -590,13 +590,15 @@ doc just makes sure they're findable rather than rediscovered from scratch.
   (`docs/spark-flip-gate.md`, section 3a).
 - **#2084's mechanism-alert sentence about legacy detection.** The `description` annotations of
   `YuzuSparkFileMechanismInert` and `YuzuSparkRegistryMechanismInert` in
-  `docs/prometheus/yuzu-alerts.yml` say "Legacy Guardian detection is unaffected by this
+  `docs/prometheus/yuzu-alerts.yml` (and the two Service rules of #8988, which say "Legacy
+  Guardian does not enforce through Spark (prefer_spark is off)" and add that the legacy service
+  guard shares the system bus on Linux and service manager access on Windows) say "Legacy Guardian detection is unaffected by this
   (prefer_spark is off).", and the "What it means" bullet under "Diagnosing an inert File worker or Registry
   sweeper (Windows)" in `docs/user-manual/guaranteed-state.md` says "Guardian does not enforce
   through Spark in production (`prefer_spark` is off), so legacy detection is unaffected by
   this." True today; false post-flip: a rule Spark takes over has no legacy guard (A2), and one
   whose mechanism failed at start or was never registered is `Unsupported`, withdrawn from both
-  backends (C1). Cases SM15a and SM15b in `tests/prometheus/yuzu-alerts.test.yml` assert the
+  backends (C1). Cases SM15a, SM15b and SV4 in `tests/prometheus/yuzu-alerts.test.yml` assert the
   annotation text verbatim, so a rewording of the annotations changes them too.
 
 ---
