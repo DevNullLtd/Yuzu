@@ -6159,9 +6159,9 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "Guardian reconcile re-pushes have been shed for 30 minutes"
+          summary: "Guardian reconcile shed condition has held for 30 minutes"
           description: >-
-            More than 30 heartbeat reconciles per 10 minutes have been shed for 30 minutes
+            For 30 minutes, more than 30 heartbeat reconciles had been shed in the previous 10
             (yuzu_server_guardian_reconciles_total{result="shed"}: admission budget or
             per-second ceiling exhausted, or in-flight cap reached), so agents that are behind
             the policy generation stay behind longer. A long, healthy drain after a policy
