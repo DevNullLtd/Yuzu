@@ -4427,10 +4427,18 @@ TEST_CASE("policy evaluator: interaction.survey_result gets a verdict and the to
     CHECK(stored_check_result(h, survey_pid, "agentA") == kRestrictedCheckResult);
     CHECK(pair_was_dispatched(h, "interaction.survey_result"));
 
-    // A gated row is refused before anything is sent.
+    // A gated row is refused before anything is sent: the kickoff reports the refusal as a value
+    // with no execution id, so run_policy (which requires an id) does not apply.
     h.dispatch_calls = 0;
     const auto scan_pid = author_real_pairs(h, scan);
-    run_policy(h, ev, scan_pid);
+    auto kicked = ev.evaluate_now(scan_pid);
+    h.fake_now += 20;
+    ev.tick(true);
+    REQUIRE(kicked.has_value());
+    CHECK(kicked->execution_id.empty());
+    REQUIRE(kicked->denial.has_value());
+    CHECK(kicked->denial->reason == PolicyDispatchDenialReason::Gated);
+    CHECK_FALSE(pair_was_dispatched(h, "certificates.scan"));
     CHECK(h.dispatch_calls == 0);
     check_blocked(h, scan_pid, "check", "gated", "certificates", "scan");
 }
