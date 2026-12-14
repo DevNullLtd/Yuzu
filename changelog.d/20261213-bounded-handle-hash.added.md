@@ -8,6 +8,6 @@
   failure keeps its own typed cause (a sharing violation, an access refusal, a read error) with the OS
   code. The call enables no privilege, logs nothing per file, adds no action or setting, and no plugin
   calls it yet; on other platforms it answers `unsupported`. A lexical gate refuses a plugin that names it.
-  The deadline constants keep at least a 4x margin over one measurement on an idle Windows host (slowest
-  healthy rate 51 MiB/s, slowest healthy 1 MiB call 21 ms, debug build, warm files); cold files, a loaded
-  disk and paths outside the antivirus exclusion are not measured, and ADR-3008 records what is covered.
+  The deadline constants keep at least a 4x margin over measurements on an idle Windows host (slowest
+  healthy rate 34 MiB/s cold, slowest healthy 1 MiB call 23 ms, debug build); a disk saturated by another
+  process can fall below the floor and times out, and ADR-3008 records the figures and that limit.

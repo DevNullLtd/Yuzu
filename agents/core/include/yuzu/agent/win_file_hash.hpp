@@ -134,12 +134,12 @@ struct HandleHashResult {
 /// The call's deadline for a file of `size_bytes`: a base for the opens and the two stamps, plus the
 /// size over the slowest healthy rate a read may fall to, never more than the ceiling. Never zero, and
 /// never smaller for a larger file. A caller sizes its deadline with this; the call clamps it to the
-/// ceiling. ADR-3008 D6 wants each constant at least 4x the worst healthy time on a real host. One
-/// measurement (a debug build, an idle host, warm files in a directory inside the antivirus exclusion)
-/// found 0.021 s for the slowest healthy 1 MiB call and 51 MiB/s for the slowest healthy large file, so
-/// the base is about 95x and the floor about 12x inside that bar. Cold files, a loaded disk, paths outside
-/// the exclusion, a release build, a spinning disk, a network share and ReFS are not measured; the ADR
-/// records the figures and what they do not cover.
+/// ceiling. ADR-3008 D6 wants each constant at least 4x the worst healthy time on a real host. Measured
+/// on an idle host (a debug build, cold and warm files, paths inside and outside the antivirus exclusion):
+/// the slowest healthy 1 MiB call took 0.023 s and the slowest healthy large file ran at 34 MiB/s, so the
+/// base is about 87x and the floor about 8.6x inside that bar. A saturated disk can fall below the floor
+/// and then times out; a release build, a spinning disk, a network share and ReFS are not measured. The
+/// ADR records the figures and the limit.
 inline constexpr std::chrono::milliseconds kHandleHashBaseDeadline{2000};
 inline constexpr std::uint64_t kHandleHashFloorBytesPerSecond = 4ull * 1024 * 1024;
 inline constexpr std::chrono::milliseconds kHandleHashDeadlineCeiling{30 * 60 * 1000};
