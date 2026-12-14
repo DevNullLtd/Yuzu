@@ -63,6 +63,7 @@
 #include "software_catalog_rules.hpp"   // M.10b: kEcosystemFamilies + expand_ecosystem_tokens (ecosystem enums/pipe list)
 #include "crypto_library_model.hpp" // crypto_library::dump_safe (list_issued_certs)
 #include "crypto_widget_catalogue.hpp" // the /crypto widget, layout and Yuzu-issued twins (shared model)
+#include "inventory_model.hpp"  // the generic inventory tools: shared parse, projection, paging
 #include "software_inventory_store.hpp"  // query_installed_software (typed daily-sync store)
 #include "software_licensing_store.hpp"  // query_software_licenses (ADR-3018 discovery store)
 #include "software_curation_api.hpp"    // SAM-29: the five curation twins' shared body
@@ -88,7 +89,6 @@
 // handler's pre-validation can never diverge from what the store accepts.
 #include "upload_grant_parsers.hpp"
 #include "engine_principal_store.hpp"     // PR 4.2: engine role-assignment MCP twins
-#include "mgmt_group_owner_gate.hpp"        // the one management-group owner-arm predicate
 #include "rbac_admin_predicate.hpp"       // A2: is_rbac_administrator/is_self_target — global human role assignment gate
 #include "rbac_assignable_roles.hpp"      // A2: kRbacAssignableRoles/is_rbac_assignable_role — closed 7-role set
 #include "rbac_assignable_principal.hpp"  // A2: is_rbac_assignable_principal: username or exact oidc:/saml: id
@@ -693,6 +693,32 @@ std::string tool_result_split(std::string_view content_text, std::string_view st
     return result.str();
 }
 
+// The result of the two paged generic inventory tools (query_inventory, get_agent_inventory):
+// ONE object, identical in content[0].text and structuredContent, built from the shared model's
+// page (inventory_model.hpp) so every surface reports the same facts. `next_cursor` is the opaque
+// cursor of the next page, server-computed, or null when the page ended the permitted rows (or,
+// with `result_truncated_by_cap` true, the page ended on a row that
+// no cursor can name: a plugin name too long for a token, or an agent id over 256 bytes).
+// `confined` marks a read narrowed to the caller's authority: a status, never a count of hidden
+// rows.
+std::string inventory_page_result(const inventory_read::Page& page, bool store_truncated,
+                                  bool confined) {
+    JObj o;
+    o.raw("results", page.records_json);
+    if (confined)
+        o.add("scope_basis", "authority_scoped");
+    o.add("result_truncated_by_cap", store_truncated);
+    if (page.next_cursor)
+        o.add("next_cursor", *page.next_cursor);
+    else
+        o.raw("next_cursor", "null");
+    o.add("results_excluded_by_poison", static_cast<int64_t>(page.excluded_by_poison));
+    if (page.excluded_by_size > 0)
+        o.add("results_excluded_by_size", static_cast<int64_t>(page.excluded_by_size));
+    const auto body = o.str();
+    return tool_result_split(body, body, kObjectOutputSchema);
+}
+
 // #2530 H1: arbitrary-instant twin of utc_now_iso() below, for formatting a
 // PAST captured instant (e.g. KekOpResult::lock_holder_captured_at) rather
 // than "now".
@@ -752,7 +778,7 @@ static_assert(kMaxFacetValueBytes == 2048,
 // nine result-set outputSchemas inside kTools[], so the nine copies cannot drift. They sit above the
 // array because scripts/ci/check-api-parity.py refuses a preprocessor line inside it; both are
 // #undef'd right after it.
-#define YUZU_MCP_RESULT_SET_ROW_PROPS R"j("id":{"type":"string"},"name":{"type":"string"},"owner_principal":{"type":"string"},"created_at":{"type":"integer"},"ttl_at":{"type":"integer"},"last_used_at":{"type":"integer"},"pinned":{"type":"boolean"},"parent_id":{"type":"string"},"source_kind":{"type":"string"},"status":{"type":"string","description":"pending, materialized or failed. failed: the fill was abandoned because the execution stored more than 100000 response rows; the set then reads device_count 0, agents_failed 0 and partial false, and the reason is in the server log only"},"source_execution_id":{"type":"string"},"device_count":{"type":"integer"},"agents_failed":{"type":"integer","description":"Agents that answered with a failure (or without the matcher's column, or with a constrained, partly completed answer when the definition sets partialWhenConstrained and the matcher's column is one it declares) and never matched; they are absent from the membership. Agents that never answered are counted in agents_unanswered. 0 for a failed set"},"agents_unanswered":{"type":"integer","description":"Targeted agents absent from the membership because they never answered before the set was filled, or because their answer was not fully stored. 1 can mean not known complete rather than an exact count. 0 for a failed set"},"partial":{"type":"boolean","description":"True when agents_failed or agents_unanswered is above zero: the set may be missing devices. A set created from a parent's members carries the parent's counters, summed along a lineage, so partial is the reliable signal. False for a failed set"})j"
+#define YUZU_MCP_RESULT_SET_ROW_PROPS R"j("id":{"type":"string"},"name":{"type":"string"},"owner_principal":{"type":"string"},"created_at":{"type":"integer"},"ttl_at":{"type":"integer"},"last_used_at":{"type":"integer"},"pinned":{"type":"boolean"},"parent_id":{"type":"string"},"source_kind":{"type":"string"},"status":{"type":"string","description":"pending, materialized or failed. failed: the fill was abandoned because the execution stored more than 100000 response rows; the set then reads device_count 0, agents_failed 0 and partial false, and the reason is in the server log only"},"source_execution_id":{"type":"string"},"device_count":{"type":"integer"},"agents_failed":{"type":"integer","description":"Agents that answered with a failure (or without the matcher's column, or with a constrained, partly completed answer when the definition sets partialWhenConstrained and the matcher's column is one it declares) and never matched; they are absent from the membership. Agents that never answered are counted in agents_unanswered. 0 for a failed set"},"agents_unanswered":{"type":"integer","description":"Targeted agents absent from the membership because they never answered before the set was filled, or because their answer was not fully stored; a set made from an inventory query also counts the devices left out of that read for the per-device limit (with a parent_id, only members of the parent, or all of them when more than 100 were left out). 1 can mean not known complete rather than an exact count. 0 for a failed set"},"partial":{"type":"boolean","description":"True when agents_failed or agents_unanswered is above zero: the set may be missing devices. A set created from a parent's members carries the parent's counters, summed along a lineage, so partial is the reliable signal. False for a failed set"})j"
 #define YUZU_MCP_RESULT_SET_ROW_REQUIRED R"j("id","name","owner_principal","created_at","ttl_at","last_used_at","pinned","parent_id","source_kind","status","source_execution_id","device_count","agents_failed","agents_unanswered","partial")j"
 static const ToolDef kTools[] = {
     {"list_agents",
@@ -975,26 +1001,79 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"group_value":{"type":"string"},"count":{"type":"integer"},"aggregate_value":{"type":"number"}},"required":["group_value","count","aggregate_value"]}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["results"]})j"},
 
     {"query_inventory",
-     "Query GENERIC per-source inventory blobs across agents (filter by agent or plugin). For the "
-     "typed installed-software inventory (name/version/publisher per device, fleet-queryable), use "
-     "query_installed_software instead. `limit` is 1..1000 (default 100): a value above 1000 is "
-     "clamped to 1000 and a value below 1 falls back to the default. The typed daily-sync sources "
+     "Query GENERIC per-source inventory blobs across agents, ordered by `agent_id` then `plugin` "
+     "in byte order, not newest first (filter by `agent_id` from list_agents, "
+     "`plugin` from list_inventory_tables, and an inclusive `since`/`until` window of epoch seconds on the collection time). "
+     "For the typed installed-software inventory (name/version/publisher per device, "
+     "fleet-queryable), use query_installed_software instead. The typed daily-sync sources "
      "(installed_software, app_perf, device_ci, software_licensing, app_usage, "
-     "certificate_inventory) are never returned here; use their typed tools.",
-     R"({"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100,"description":"Page size, 1..1000. Out of range does not error: above 1000 is clamped to 1000, below 1 uses the default"}}})",
-     R"j({"type":"object","properties":{"records":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"data":{"type":"string"},"collected_at":{"type":"integer"}},"required":["agent_id","plugin","data","collected_at"]}},"result_truncated_by_cap":{"type":"boolean"}},"required":["records","result_truncated_by_cap"]})j"},
+     "certificate_inventory) are never returned here; use their typed tools. Paging is by cursor: "
+     "`limit` is 1..1000 (default 100), above 1000 is clamped to 1000, below 1 or not an integer "
+     "is an error; pass the previous page's `next_cursor` back unchanged as `cursor` until it is "
+     "null (a cursor is valid only with the same `agent_id`, `plugin`, `since` and `until`, "
+     "otherwise it is an invalid-params error). The result is ONE object: `results` "
+     "(each row's `data` is the stored JSON value, or the stored text as a string when it is not "
+     "JSON), `next_cursor` (null means this page ended the permitted rows; otherwise call again "
+     "with it, and do not stop on an empty page, which can still carry one; a page of exactly "
+     "`limit` rows can be followed by an empty last page; null while `result_truncated_by_cap` is "
+     "true means the listing is cut short and no cursor can resume it, so narrow the "
+     "query with `since`/`until`, "
+     "`plugin` or `agent_id`), `result_truncated_by_cap` (this page reached the row limit or the "
+     "8 MiB response budget: more rows may exist), `results_excluded_by_poison` (rows left out "
+     "because the stored blob nests too deeply) and, when one row alone exceeds the response "
+     "budget, `results_excluded_by_size`. A walk is not a snapshot: no key is returned twice, a row "
+     "that exists and matches the filters for the whole walk is met once however it is "
+     "re-reported, a row added behind the cursor is not seen (one added ahead is), and with "
+     "`until` a row re-reported past it mid-walk may not be seen; walk again to pick up changes. A "
+     "wrong-typed argument is an error, never ignored; an unknown argument such as `offset` is "
+     "ignored. Requires Inventory:Read; a "
+     "management-group-confined caller reads only its own devices' rows (the scope is applied "
+     "before the cursor position and `limit` on every page, so a page is full of them and "
+     "`scope_basis` is `authority_scoped`; a change in the caller's groups mid-walk applies to "
+     "the remaining pages, and the cursor itself never widens a page beyond that scope). A "
+     "service-scoped token is "
+     "refused. A degraded read is a retryable error (`retry_after_ms`); a store that is not "
+     "available answers a plain internal error; neither is ever an empty result, while an empty "
+     "result from a healthy store is normal (the generic store is empty on a stock deployment).",
+     R"({"type":"object","properties":{"agent_id":{"type":"string","maxLength":256,"description":"Only this agent's rows"},"plugin":{"type":"string","maxLength":128,"description":"Only this plugin's rows"},"since":{"type":"integer","minimum":0,"description":"Inclusive lower bound on the collection time, epoch seconds"},"until":{"type":"integer","minimum":1,"description":"Inclusive upper bound on the collection time, epoch seconds"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100,"description":"Page size, 1..1000. Above 1000 is clamped to 1000; below 1 or not an integer is an error"},"cursor":{"type":"string","minLength":1,"maxLength":2048,"description":"The previous page's next_cursor, unchanged. Valid only with the same agent_id, plugin, since and until; omit for the first page"}}})",
+     R"j({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"data":{"description":"The stored JSON value, or the stored text as a string when it is not valid JSON"},"collected_at":{"type":"integer"}},"required":["agent_id","plugin","data","collected_at"]}},"scope_basis":{"type":"string","description":"authority_scoped when the read was narrowed to the caller's authority; a status, never a count of hidden rows"},"result_truncated_by_cap":{"type":"boolean"},"next_cursor":{"type":["string","null"],"description":"Pass back as cursor for the next page, or null when this page ended the permitted rows. An empty page can still carry one. With result_truncated_by_cap true, null means the last row cannot be named by a cursor: narrow the query"},"results_excluded_by_poison":{"type":"integer"},"results_excluded_by_size":{"type":"integer","description":"Present only when one row alone exceeds the response budget"}},"required":["results","result_truncated_by_cap","next_cursor","results_excluded_by_poison"]})j"},
 
     {"list_inventory_tables",
-     "List available generic inventory data types with agent counts. The typed daily-sync sources "
-     "are not listed; use their typed tools.",
+     "List the available generic inventory data types (one per reporting plugin) with the number of "
+     "agents that reported each and the latest collection time. Each `plugin` value is a filter "
+     "for query_inventory and get_agent_inventory. The typed daily-sync sources are "
+     "not listed; use their typed tools. Requires Inventory:Read; a management-group-confined caller "
+     "sees the counts and times over its own devices only (`scope_basis` is `authority_scoped`). A "
+     "service-scoped token is refused. A degraded read is a retryable error (`retry_after_ms`); a "
+     "store that is not available answers a plain internal error; neither is ever an empty list, while an "
+     "empty list from a healthy store is normal (the generic store is empty on a stock deployment).",
      R"({"type":"object","properties":{}})",
-     R"j({"type":"object","properties":{"tables":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string"},"agent_count":{"type":"integer"},"last_collected":{"type":"integer"}},"required":["plugin","agent_count","last_collected"]}}},"required":["tables"]})j"},
+     R"j({"type":"object","properties":{"tables":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string"},"agent_count":{"type":"integer"},"last_collected":{"type":"integer"}},"required":["plugin","agent_count","last_collected"]}},"scope_basis":{"type":"string","description":"authority_scoped when the list was narrowed to the caller's authority"}},"required":["tables"]})j"},
 
     {"get_agent_inventory",
-     "Get all generic inventory data for a specific agent. The typed daily-sync sources are not "
-     "returned; use their typed tools.",
-     R"({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"description":"Agent ID"}},"required":["agent_id"]})",
-     R"j({"type":"object","properties":{"records":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string"},"data":{"type":"string"},"collected_at":{"type":"integer"}},"required":["plugin","data","collected_at"]}},"result_truncated_by_cap":{"type":"boolean"}},"required":["records","result_truncated_by_cap"]})j"},
+     "Get the generic inventory data of one agent, ordered by plugin name in byte order (all its "
+     "plugins, or one with `plugin`, a name from list_inventory_tables; `agent_id` comes from "
+     "list_agents). The typed daily-sync sources are not returned; use their typed tools. `limit` is "
+     "1..1000 (default 1000: a device holds few plugins), above 1000 is clamped, below 1 or not "
+     "an integer is an error; pass the previous page's `next_cursor` back unchanged as `cursor` "
+     "until it is null (valid only with the same `agent_id` and `plugin`). The result has the "
+     "same shape as query_inventory: `results` (each row's `data` is the stored JSON value, or "
+     "the stored text as a string when it is not JSON), `next_cursor`, `result_truncated_by_cap`, "
+     "`results_excluded_by_poison` and, when set, `results_excluded_by_size`; an empty page can "
+     "still carry a `next_cursor`, so do not stop on one. A null `next_cursor` with "
+     "`result_truncated_by_cap` true means the listing is cut short and no cursor can resume it "
+     "(narrow the read with `plugin`). A walk is not "
+     "a snapshot: no key is returned twice, a row that stays for the whole walk is met once however "
+     "it is re-reported, and a row added behind the cursor is not seen; call again from the first "
+     "page to pick up changes. A "
+     "wrong-typed argument is an error, never ignored; an unknown argument such as `offset` is "
+     "ignored. Requires Inventory:Read; an agent outside a "
+     "management-group-confined caller's scope reads as one with no data (an empty `results`). A "
+     "service-scoped token is refused. A degraded read is a retryable error (`retry_after_ms`); a "
+     "store that is not available answers a plain internal error; neither is ever an empty result, while an empty result from a "
+     "healthy store is normal (the generic store is empty on a stock deployment).",
+     R"({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"Agent ID"},"plugin":{"type":"string","maxLength":128,"description":"Only this plugin's row"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":1000,"description":"Page size, 1..1000. Above 1000 is clamped to 1000; below 1 or not an integer is an error"},"cursor":{"type":"string","minLength":1,"maxLength":2048,"description":"The previous page's next_cursor, unchanged. Valid only with the same agent_id and plugin; omit for the first page"}},"required":["agent_id"]})",
+     R"j({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"data":{"description":"The stored JSON value, or the stored text as a string when it is not valid JSON"},"collected_at":{"type":"integer"}},"required":["agent_id","plugin","data","collected_at"]}},"scope_basis":{"type":"string","description":"authority_scoped when the read was narrowed to the caller's authority; a status, never a count of hidden rows"},"result_truncated_by_cap":{"type":"boolean"},"next_cursor":{"type":["string","null"],"description":"Pass back as cursor for the next page, or null when this page ended the permitted rows. An empty page can still carry one. With result_truncated_by_cap true, null means the last row cannot be named by a cursor: narrow the query"},"results_excluded_by_poison":{"type":"integer"},"results_excluded_by_size":{"type":"integer","description":"Present only when one row alone exceeds the response budget"}},"required":["results","result_truncated_by_cap","next_cursor","results_excluded_by_poison"]})j"},
 
     {"query_installed_software",
      "Query the typed installed-software inventory collected by the agent daily-sync framework "
@@ -1013,8 +1092,7 @@ static const ToolDef kTools[] = {
      "machine-context Windows Installer products are kind pkg (ecosystem msi). "
      "Filter by software `name` and/or `agent_id`. "
      "This is DISTINCT from "
-     "query_inventory/get_agent_inventory, which read the generic per-source blob store on "
-     "Infrastructure:Read. Requires Inventory:Read (#3290 Phase 2: the sole gate is the ADR-0017 "
+     "query_inventory/get_agent_inventory, which read the generic per-source blob store. Requires Inventory:Read (#3290 Phase 2: the sole gate is the ADR-0017 "
      "admit-then-filter fleet-read gate). Results are scoped to the caller's management groups "
      "AND, for a service-scoped API token, to that token's service-tagged agents (the intersection "
      "of both when both apply): the scope is applied in SQL (up to 10000 visible devices), so a "
@@ -1229,27 +1307,27 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{"added":{"type":"boolean"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the closing success row could not be stored; the member was added. A closing failure row that could not be stored is not reported here (nothing was added then)"}},"required":["added"]})j"},
 
     {"list_management_group_roles",
-     "List a management group's role-assignment grants (who holds ITServiceOwner/Operator/Viewer "
-     "on this group) — authorization TOPOLOGY, not group metadata. Mirrors GET "
+     "List a management group's role-assignment grants (who holds Operator/Viewer on this "
+     "group): authorization TOPOLOGY, not group metadata. Mirrors GET "
      "/api/v1/management-groups/{id}/roles exactly: requires ManagementGroup:Read as a LEADING "
-     "gate (the caller must be allowed to see the group at all), then EITHER the fleet-wide "
-     "UserManagement:Read permission OR the caller holding ITServiceOwner on THIS group (a "
-     "group-scoped admin can read the role grants of a group it administers even without the "
-     "fleet-wide permission) - the ITServiceOwner fallback is skipped for a service-scoped MCP "
-     "token, matching REST.",
+     "gate (the caller must be allowed to see the group at all), AND the fleet-wide "
+     "UserManagement:Read permission. A role held on this group does not admit the caller. "
+     "Every stored row is listed, including a leftover group-scoped row of a built-in role other "
+     "than Operator or Viewer written straight to the database, which confers no authority. A group with no "
+     "roles answers an empty list; a "
+     "store that cannot be read is a retryable internal error, never an empty list.",
      R"j({"type":"object","properties":{)j"
      R"j("group_id":{"type":"string","minLength":1,"maxLength":256,"description":"Management group id"})j"
      R"j(},"required":["group_id"]})j",
      R"j({"type":"object","properties":{"roles":{"type":"array","items":{"type":"object","properties":{"group_id":{"type":"string"},"principal_type":{"type":"string"},"principal_id":{"type":"string"},"role_name":{"type":"string"}},"required":["group_id","principal_type","principal_id","role_name"]}}},"required":["roles"]})j"},
 
     {"assign_management_group_role",
-     "Delegate a group-scoped role (ITServiceOwner-of-this-group can only delegate Operator or "
-     "Viewer, never ITServiceOwner itself or any fleet-wide/admin role) to a user/group/engine "
+     "Assign a group-scoped role to a user/group/engine "
      "principal on this management group. Mirrors POST /api/v1/management-groups/{id}/roles. "
-     "Gate is compound, mirrored exactly: authorized by the fleet-wide ManagementGroup:Write "
-     "permission OR by the caller already holding ITServiceOwner on THIS group (skipped for a "
-     "service-scoped MCP token). role_name is restricted to \"Operator\" or \"Viewer\" only — no "
-     "other role, including ITServiceOwner itself, can be delegated via this route. The "
+     "Gate, mirrored exactly: the fleet-wide ManagementGroup:Write permission "
+     "alone (a role held on this group does not admit the caller). role_name is restricted to "
+     "\"Operator\" or \"Viewer\" only: no other role, including ITServiceOwner, can be "
+     "assigned via this route. The "
      "underlying store ALSO runs RbacStore::validate_assignment (Gate 4 happy-path fix: the "
      "protection that actually fires here is its F2 shadow-row guard against a user/group "
      "principal_id spoofed with an \"engine:\" prefix - assign_role already rejects "
@@ -1652,7 +1730,10 @@ static const ToolDef kTools[] = {
      "matching nothing or everything. An owned set that is still pending aborts with "
      "kInternalError result_set_unusable and retry_after_ms 5000; one that has failed, or is "
      "incomplete (partial) and referenced under NOT, LEN or STARTSWITH, aborts as "
-     "result_set_unusable with retry_after_ms null (re-run the producer that created the set). "
+     "result_set_unusable with retry_after_ms null (re-run the producer that created the set; a set that is partial "
+     "because an inventory query left a device out over the per-device limit is partial again on "
+     "a re-run until that device is within the limit, and a partial parent set has to be rebuilt "
+     "first because a set narrowed by a parent inherits its stored counts). "
      "REST v1 twin: POST /api/v1/scope/preview.",
      R"({"type":"object","properties":{"expression":{"type":"string","minLength":1,"description":"Scope expression"}},"required":["expression"]})",
      R"j({"type":"object","properties":{"expression":{"type":"string"},"matched_count":{"type":"integer"},"matched_agents":{"type":"array","items":{"type":"string"}},"warning":{"type":"string","description":"Present only when the match count exceeds the display threshold"}},"required":["expression","matched_count","matched_agents"]})j"},
@@ -1706,13 +1787,27 @@ static const ToolDef kTools[] = {
      "or for failing to parse as JSON at all, this call refuses (kInternalError) rather than "
      "materialise a result set narrower than the true match set (#4496, extended by the #4496 "
      "follow-up for the parse-error cause; each cause is its own distinctly-named refusal "
-     "reason - query_truncated/poison_excluded/parse_error_excluded). A parent_id that is "
+     "reason - query_truncated/poison_excluded/parse_error_excluded). The read covers every "
+     "generic inventory record the caller may see, before `conditions` and `parent_id` apply, so "
+     "changing them does not shorten it: past 5000 records or the 8 MiB payload cap the call is "
+     "refused with a message starting `INVENTORY_QUERY_TRUNCATED: row_cap` or "
+     "`INVENTORY_QUERY_TRUNCATED: byte_cap`, with no `retry_after_ms` (a retry will not change "
+     "it; create_result_set takes explicit device ids instead); exactly 5000 records is whole. A "
+     "device whose generic records visible to the read are more than 32, or more than 1 MiB "
+     "(data, both ids and 8 bytes per record), is left out whole, before those caps, and is not "
+     "judged: the result always carries `excluded_agents` (at most 100, only devices the caller "
+     "may read) and `excluded_agent_count` (exact). The new set counts them in "
+     "agents_unanswered and is partial: with no `parent_id` every one, with a `parent_id` only "
+     "members of the parent (every one when more than 100 were left out). `excluded_agents` and "
+     "`excluded_agent_count` in the result are those of the read, made before `conditions` and "
+     "`parent_id` apply, so they can include a device outside the parent set. A parent_id that is "
      "pending or failed is refused -32602 RESULT_SET_NOT_READY; the new set inherits the "
      "parent's agents_failed and agents_unanswered. REST v1 twin: "
      "POST /api/v1/result-sets/from-inventory-query.",
      R"j({"type":"object","properties":{"name":{"type":"string","maxLength":256},"combine":{"type":"string","enum":["all","any"],"default":"all"},"conditions":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string","maxLength":64},"field":{"type":"string","maxLength":128},"op":{"type":"string","maxLength":32},"value":{"type":"string","maxLength":512,"description":"Declared as a string because the in-house schema compiler (mcp_input_schema.cpp) supports a single type per node. The handler also accepts a JSON number for ==, !=, >, >=, <, <= (== and != then compare numerically) and a boolean for == and != only. Under > >= < <= a string that is a plain decimal number (e.g. \"4\", \"2e-7\") is compared exactly against a stored number or fully numeric string; a stored string that merely starts with a number (a dotted version, \"5 GB\") keeps the legacy leading-number read (use version_gte or version_lte for dotted versions) and any other stored value never matches, whereas a JSON number operand never matches a non-numeric stored string; == and != with a string stay an exact text compare. JSON integers are exact; every JSON float (a decimal point or exponent: 5.0, 1e3, 5.5) is -32602: send an integer, or send the decimal as a string under > >= < <= (at most 15 significant digits, a magnitude below 2^53, not subnormal, within the range of a double), where == and != stay a text compare; write a whole number as an integer up to 18446744073709551615, or as digits or an exponent form such as 1e16 (read exactly). Null, an array, an object, or a number/boolean under another op is -32602. maxLength bounds the string form."}}}},"parent_id":{"type":"string","maxLength":64,"description":"An owned result set whose CURRENT members narrow the candidate set"}},"required":["conditions"]})j",
      R"j({"type":"object","properties":{)j" YUZU_MCP_RESULT_SET_ROW_PROPS
-     R"j(},"required":[)j" YUZU_MCP_RESULT_SET_ROW_REQUIRED R"j(]})j"},
+     R"j(,"excluded_agents":{"type":"array","maxItems":100,"items":{"type":"string"},"description":"Devices left out of the inventory read for being over the per-device record or byte limit, in byte order, only devices the caller may read"},"excluded_agent_count":{"type":"integer","minimum":0,"description":"Exact number of devices left out for that reason"}},"required":[)j" YUZU_MCP_RESULT_SET_ROW_REQUIRED
+     R"j(,"excluded_agents","excluded_agent_count"]})j"},
 
     {"create_result_set_from_echo_query",
      "Create a result set by DISPATCHING a read-only Echo SQL query to the fleet. ASYNC: "
@@ -1947,7 +2042,17 @@ static const ToolDef kTools[] = {
     {"get_guardian_status",
      "Fleet Guaranteed State status rollup: total_rules (global rule-catalogue size, never "
      "confined), compliant_rules/drifted_rules (still 0 — full status ingest lands in a later "
-     "rung), errored_rules (real, management-group-confined for a non-global caller). Mirrors "
+     "rung), errored_rules (real, management-group-confined for a non-global caller; counts a "
+     "rule only when an online agent reports it errored), offline_errored_rules (rules reported "
+     "errored only by agents that are not online, same confinement; read separately, so not one "
+     "snapshot with errored_rules). Online means a live session on any replica; a disconnect "
+     "that no server recorded can leave an agent counted online until the session "
+     "timeout lapses (90 s by default; a raised heartbeat_timeout applies to this server's "
+     "own sessions), and a gateway-connected agent whose session this server holds until it "
+     "reconnects or this server restarts. A zero from a confined caller covers "
+     "only its visible agents. get_guardian_rule_status lists the agents reporting one rule "
+     "(without liveness). A degraded store or agent-presence read is a retryable error "
+     "(retry_after_ms 5000), never a zero count; a permission refusal is terminal. Mirrors "
      "GET /api/v1/guaranteed-state/status exactly — same shared builder, same "
      "require_list_read (ADR-0017) confinement. uncertain_rules counts live rules with at least "
      "one reported (agent, rule) pair whose census ordering cannot be proven (order_uncertain) or "
@@ -1974,7 +2079,7 @@ static const ToolDef kTools[] = {
      "API token is refused outright (this is a fleet rollup with no per-service slice to narrow "
      "to).",
      R"({"type":"object","properties":{}})",
-     R"j({"type":"object","properties":{"total_rules":{"type":"integer"},"compliant_rules":{"type":"integer"},"drifted_rules":{"type":"integer"},"errored_rules":{"type":"integer"},"uncertain_rules":{"type":"integer"},"unordered_agents":{"type":"integer","minimum":0},"unordered_agent_ids":{"type":"array","maxItems":50,"uniqueItems":true,"items":{"type":"string"}},"note":{"type":"string"}},"required":["total_rules","compliant_rules","drifted_rules","errored_rules","uncertain_rules","unordered_agents","unordered_agent_ids"]})j"},
+     R"j({"type":"object","properties":{"total_rules":{"type":"integer"},"compliant_rules":{"type":"integer"},"drifted_rules":{"type":"integer"},"errored_rules":{"type":"integer"},"offline_errored_rules":{"type":"integer","minimum":0},"uncertain_rules":{"type":"integer"},"unordered_agents":{"type":"integer","minimum":0},"unordered_agent_ids":{"type":"array","maxItems":50,"uniqueItems":true,"items":{"type":"string"}},"note":{"type":"string"}},"required":["total_rules","compliant_rules","drifted_rules","errored_rules","offline_errored_rules","uncertain_rules","unordered_agents","unordered_agent_ids"]})j"},
 
     {"list_guardian_rules",
      "List every Guaranteed State rule (Guard) in the catalogue — full rule bodies "
@@ -2385,14 +2490,22 @@ static const ToolDef kTools[] = {
      "(guardian_agent_status_rollup). Per-device behavioral read — every call is "
      "audit-logged (guardian.device.view). Per-device scoped (management-group aware) via "
      "the SAME gate get_guardian_device_guards uses; a service-scoped API token is confined "
-     "to its own service's agents rather than denied outright. uncertain_rules counts this "
+     "to its own service's agents rather than denied outright. agent_online says whether the "
+     "device has a live session on any replica; a disconnect that no server recorded can read "
+     "true until the session timeout lapses (90 s by default; a raised heartbeat_timeout applies "
+     "to this server's own sessions), and for a gateway-connected agent whose session this "
+     "server holds until it reconnects or this server restarts. When false the counts are its last reported states. Take "
+     "agent_id from list_agents (connected devices) or list_hardware_ci (offline ones too); for "
+     "a caller allowed to ask, an unknown id reads all zero with agent_online false. A degraded store or agent-presence read is a retryable error "
+     "(retry_after_ms 5000), never an all-zero result; a permission refusal is terminal. "
+     "uncertain_rules counts this "
      "device's rules whose row is order_uncertain or projection_pending; 0 does not prove "
      "freshness. This rollup counts only pairs that have a census row; a device whose only "
      "evidence is pending events with no census row reads all-zero here. Read "
      "get_guardian_device_guards (GET /guaranteed-state/agents/{agent_id}/rules) or "
      "get_guardian_device_compliance for unrepresented_pending_guards.",
      R"({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":256}},"required":["agent_id"]})",
-     R"j({"type":"object","properties":{"agent_id":{"type":"string"},"total_rules":{"type":"integer"},"compliant_rules":{"type":"integer"},"drifted_rules":{"type":"integer"},"errored_rules":{"type":"integer"},"uncertain_rules":{"type":"integer"},"note":{"type":"string"},"audit_persisted":{"type":"boolean"}},"required":["agent_id","total_rules","compliant_rules","drifted_rules","errored_rules","uncertain_rules"]})j"},
+     R"j({"type":"object","properties":{"agent_id":{"type":"string"},"total_rules":{"type":"integer"},"compliant_rules":{"type":"integer"},"drifted_rules":{"type":"integer"},"errored_rules":{"type":"integer"},"uncertain_rules":{"type":"integer"},"agent_online":{"type":"boolean"},"note":{"type":"string"},"audit_persisted":{"type":"boolean"}},"required":["agent_id","total_rules","compliant_rules","drifted_rules","errored_rules","uncertain_rules","agent_online"]})j"},
 
     {"get_guardian_device_compliance",
      "Is this device compliant with ONE named Baseline: the Guards actually applicable to "
@@ -3920,9 +4033,9 @@ static const ToolDef kTools[] = {
      "Mint a new API token for the CALLING PRINCIPAL — always self-issued, like create_token's "
      "REST twin (there is no operator-mints-for-another-user path on this route). An mcp_tier or "
      "scope_service token MUST carry an expires_at (90-day cap for an mcp_tier token). A "
-     "scope_service token additionally requires the caller to hold ITServiceOwner on the "
-     "'Service: <scope_service>' management group (or the fleet-wide ManagementGroup:Write "
-     "permission) — the SAME multi-store check (rbac_store + mgmt_store) the REST route runs; "
+     "scope_service token additionally requires the fleet-wide ManagementGroup:Write "
+     "permission (a role held on a management group does not admit the caller), the SAME "
+     "check the REST route runs; "
      "RBAC must be enabled for a scope_service token at all. The raw token is returned exactly "
      "once - store it now. Mirrors POST /api/v1/tokens. Requires ApiToken:Write (approval-gated "
      "at the supervised MCP tier - maker-checker for self-service credential minting). Requires "
@@ -3937,7 +4050,7 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{)j"
      R"j("name":{"type":"string","maxLength":256,"description":"Human-readable label"},)j"
      R"j("expires_at":{"type":"integer","description":"Unix seconds; required if mcp_tier or scope_service is set (90-day cap for mcp_tier); 0/omitted = never expires"},)j"
-     R"j("scope_service":{"type":"string","maxLength":256,"description":"Scope this token to one IT service (change-window token); requires RBAC on and ITServiceOwner authority for that service"},)j"
+     R"j("scope_service":{"type":"string","maxLength":256,"description":"Scope this token to one IT service (change-window token); requires RBAC on and the fleet-wide ManagementGroup:Write permission"},)j"
      R"j("mcp_tier":{"type":"string","enum":["readonly","operator","supervised"],"description":"Mint this as an MCP token at the given tier; omit for an ordinary REST-only token"})j"
      R"j(},"required":["name"]})j",
      R"j({"type":"object","properties":{"token":{"type":"string","description":"The raw token secret — shown once, never retrievable again"},"name":{"type":"string"},"scope_service":{"type":"string"}},"required":["token","name"]})j"},
@@ -4203,9 +4316,9 @@ static const ToolDef kTools[] = {
      "is a stronger gate than an ordinary Security:Write permission check, since it mints "
      "standing authority (including, potentially, Administrator itself). principal_type "
      "must be \"user\" (group-scoped assignment is not supported yet). 'ITServiceOwner' is "
-     "REJECTED for this fleet-wide surface — its confinement model requires a "
-     "management-group scope this tool does not carry; use the management-group role route "
-     "instead. A role that is not a built-in role but holds a built-in role's name is "
+     "REJECTED for this fleet-wide surface: it is the ceiling of a service-scoped token and "
+     "is not assignable to a person anywhere (the group role routes accept only "
+     "Operator and Viewer). A role that is not a built-in role but holds a built-in role's name is "
      "refused with invalid params and nothing is assigned. principal_id is a local username "
      "or the exact lower-case oidc: or saml: id of a single sign-on user (engine:, ad: and "
      "upper-case prefixes are refused). Assigning to a principal with "
@@ -4513,7 +4626,8 @@ static const ToolDef kTools[] = {
      "gated on a GLOBAL AccessReview:Read (a dedicated securable seeded to Administrator + "
      "the Reviewer role, NOT AuditLog:Read), not a management-group-confined read — a scoped "
      "slice would be useless as fleet-wide CC6.2 evidence; a group-scoped grant is listed "
-     "with its group, not filtered by it. For fleet-wide grants only use "
+     "with its group, not filtered by it (a group row of a built-in role other than Operator "
+     "or Viewer is listed but confers nothing and is not counted). For fleet-wide grants only use "
      "list_rbac_role_assignments. An empty rows array means the grant tables hold no grants; "
      "a failed read is an internal error with a retry hint, never a partial list. The "
      "same retryable error (about 5 seconds) is returned when three access-review builds are "
@@ -6460,9 +6574,13 @@ static const ToolSecurityEntry kToolSecurityRows[] = {
     // a real, filtered answer instead of a blanket 403.
     {"query_responses", {"Response", "Read", ServiceScopeClass::confined}},
     {"aggregate_responses", {"Response", "Read", ServiceScopeClass::confined}},
-    {"query_inventory", {"Infrastructure", "Read"}},
-    {"list_inventory_tables", {"Infrastructure", "Read"}},
-    {"get_agent_inventory", {"Infrastructure", "Read"}},
+    // The generic inventory reads gate on the fleet-read chokepoint (their handlers call
+    // fleet_read_fn_ with exactly this pair), which confines a scoped caller to its devices in the
+    // store query. The class stays the default `denied`: a service-scoped token is refused before
+    // the handler, deny-first, exactly as on the REST twins.
+    {"query_inventory", {"Inventory", "Read"}},
+    {"list_inventory_tables", {"Inventory", "Read"}},
+    {"get_agent_inventory", {"Inventory", "Read"}},
     {"query_installed_software", {"Inventory", "Read", ServiceScopeClass::confined}},
     // M.9: the catalogue twins read a FLEET-WIDE rollup that cannot be scoped to a service tag,
     // so they keep the default-deny class (C8 refuses a service-scoped token before the handler).
@@ -6525,18 +6643,15 @@ static const ToolSecurityEntry kToolSecurityRows[] = {
     {"get_management_group", {"ManagementGroup", "Read"}},
     {"update_management_group", {"ManagementGroup", "Write"}},
     {"add_management_group_member", {"ManagementGroup", "Write"}},
-    // list_management_group_roles: mapped to the REST route's PRIMARY gate arm
-    // (UserManagement:Read) — the ITServiceOwner-of-this-group fallback is a
-    // DATA check the handler runs itself, not an RBAC op this generic C8 tier
-    // gate can see. UserManagement is in the "authorization-topology reads"
+    // list_management_group_roles: mapped to the REST route's second gate
+    // (UserManagement:Read); the handler also asks ManagementGroup:Read first,
+    // exactly as the REST route does. UserManagement is in the "authorization-topology reads"
     // category mcp_policy.hpp's tier_allows() explicitly keeps reachable at
     // every MCP tier (never in the #520/#4031 server-administration deny list).
     {"list_management_group_roles", {"UserManagement", "Read"}},
-    // assign_management_group_role: mapped to the REST route's PRIMARY gate arm
-    // (ManagementGroup:Write) — same reasoning as list_management_group_roles
-    // above; the handler's own perm_fn call mirrors the SAME compound gate the
-    // REST route runs (fleet-wide ManagementGroup:Write OR ITServiceOwner-of-
-    // this-group).
+    // assign_management_group_role: mapped to the REST route's gate
+    // (ManagementGroup:Write); the handler's own perm_fn call asks the SAME
+    // single fleet-wide permission the REST route does.
     {"assign_management_group_role", {"ManagementGroup", "Write"}},
     // #1634 (adversarial-review K3/D3 follow-up) — both migrated onto
     // fleet_read_fn_ alongside the response tools above; same reclassification
@@ -15631,157 +15746,169 @@ McpServer::HandlerFn McpServer::build_handler(
 
             // ── query_inventory ───────────────────────────────────────────
             if (tool_name == "query_inventory") {
-                if (!tier_allows(tier, "Infrastructure", "Read")) {
-                    res.set_content(
-                        a4_error(kTierDenied, "MCP tier does not allow this operation", kTierRemediation),
-                        "application/json");
+                // The fleet-read chokepoint (admit-then-filter) is the SOLE gate in this handler:
+                // no separate tier_allows/perm_fn (the C8 gate above has already tier-checked this
+                // tool's pair for every principal class, and a stacked perm_fn would refuse the
+                // group-scoped caller this gate admits). A service-scoped token never reaches this
+                // point (the tool class is `denied`). Unwired fails closed.
+                if (!fleet_read_fn_) {
+                    spdlog::error("query_inventory: fleet_read_fn_ unwired - misconfigured call site; "
+                                  "failing closed");
+                    mcp_audit("failure");
+                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                                    "application/json");
                     return;
                 }
-                if (!perm_fn(req, res, "Infrastructure", "Read"))
-                    return;
+                auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
+                if (!gate.admitted)
+                    return; // gate already wrote the A4 error body + status
                 if (!inventory_store || !inventory_store->is_open()) {
                     res.set_content(
                         error_response(id, kInternalError, "Inventory store unavailable"),
                         "application/json");
                     return;
                 }
-                InventoryQuery iq;
-                iq.agent_id = param_str(args, "agent_id");
-                iq.plugin = param_str(args, "plugin");
-                iq.limit = std::min(param_int32(args, "limit", 100), 1000);
-                bool inventory_truncated = false;
-                auto records = inventory_store->query(iq, &inventory_truncated);
-                if (!records) {
-                    mcp_audit("failure", "inventory store degraded; query");
-                    res.set_content(
-                        error_response(id, kInternalError, "Inventory store degraded"),
-                        "application/json");
+                // Strict, shared parsing (inventory_model.hpp): a wrong-typed argument and a
+                // `limit` below 1 or non-integer are -32602, never silently dropped (a dropped
+                // `agent_id` would widen the read to every device). A null `arguments` never
+                // reaches here: the dispatcher refuses it for every tool.
+                const auto parsed = inventory_read::parse_query_args(args);
+                if (!parsed) {
+                    res.set_content(error_response(id, kInvalidParams, parsed.error().message),
+                                    "application/json");
                     return;
                 }
-                JArr arr;
-                for (const auto& r : *records) {
-                    arr.add(JObj()
-                                .add("agent_id", r.agent_id)
-                                .add("plugin", r.plugin)
-                                .add("data", r.data_json)
-                                .add("collected_at", r.collected_at));
+                InventoryQuery iq;
+                iq.agent_id = parsed->agent_id;
+                iq.plugin = parsed->plugin;
+                iq.since = parsed->since;
+                iq.until = parsed->until;
+                iq.limit = parsed->limit;
+                iq.walk = InventoryKeyWalk{parsed->after};
+                bool inventory_truncated = false;
+                InventoryPageInfo page_info;
+                auto records = inventory_store->query(
+                    iq, inventory_read::effective_agent_set(gate.scope, parsed->agent_id),
+                    &inventory_truncated, &page_info);
+                if (!records) {
+                    mcp_audit("failure", "inventory store degraded; query");
+                    res.set_content(a4_error(kInternalError, "Inventory store degraded",
+                                             "retry the request", mcp::kMcpStoreFaultRetryMs),
+                                    "application/json");
+                    return;
                 }
-                auto result =
-                    JObj()
-                        .raw("content",
-                             JArr().add(JObj().add("type", "text").add("text", arr.str())).str())
-                        .add("result_truncated_by_cap", inventory_truncated)
-                        // #2712: structuredContent wraps the same rows under "records"
-                        // plus the same flag (content[].text above stays the legacy
-                        // bare array + sibling-field shape, unchanged).
-                        .raw("structuredContent", JObj()
-                                                      .raw("records", arr.str())
-                                                      .add("result_truncated_by_cap",
-                                                           inventory_truncated)
-                                                      .str())
-                        .str();
+                const auto page = inventory_read::project_page(*records, page_info, parsed->cursor_fp);
                 mcp_audit("success");
-                res.set_content(success_response(id, result), "application/json");
+                res.set_content(success_response(id, inventory_page_result(page, inventory_truncated,
+                                                                           gate.scope.has_value())),
+                                "application/json");
                 return;
             }
 
             // ── list_inventory_tables ─────────────────────────────────────
             if (tool_name == "list_inventory_tables") {
-                if (!tier_allows(tier, "Infrastructure", "Read")) {
-                    res.set_content(
-                        a4_error(kTierDenied, "MCP tier does not allow this operation", kTierRemediation),
-                        "application/json");
+                // The fleet-read chokepoint (admit-then-filter) is the SOLE gate in this handler:
+                // no separate tier_allows/perm_fn (the C8 gate above has already tier-checked this
+                // tool's pair for every principal class, and a stacked perm_fn would refuse the
+                // group-scoped caller this gate admits). A service-scoped token never reaches this
+                // point (the tool class is `denied`). Unwired fails closed.
+                if (!fleet_read_fn_) {
+                    spdlog::error("list_inventory_tables: fleet_read_fn_ unwired - misconfigured call site; "
+                                  "failing closed");
+                    mcp_audit("failure");
+                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                                    "application/json");
                     return;
                 }
-                if (!perm_fn(req, res, "Infrastructure", "Read"))
-                    return;
+                auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
+                if (!gate.admitted)
+                    return; // gate already wrote the A4 error body + status
                 if (!inventory_store || !inventory_store->is_open()) {
                     res.set_content(
                         error_response(id, kInternalError, "Inventory store unavailable"),
                         "application/json");
                     return;
                 }
-                auto tables = inventory_store->list_tables();
+                auto tables = inventory_store->list_tables(
+                    inventory_read::effective_agent_set(gate.scope, std::string()));
                 if (!tables) {
                     mcp_audit("failure", "inventory store degraded; list tables");
-                    res.set_content(
-                        error_response(id, kInternalError, "Inventory store degraded"),
-                        "application/json");
+                    res.set_content(a4_error(kInternalError, "Inventory store degraded",
+                                             "retry the request", mcp::kMcpStoreFaultRetryMs),
+                                    "application/json");
                     return;
                 }
-                JArr arr;
-                for (const auto& t : *tables) {
-                    arr.add(JObj()
-                                .add("plugin", t.plugin)
-                                .add("agent_count", t.agent_count)
-                                .add("last_collected", t.last_collected));
-                }
+                JObj body;
+                body.raw("tables", inventory_read::json_text(inventory_read::project_tables(*tables)));
+                if (gate.scope)
+                    body.add("scope_basis", "authority_scoped");
+                const auto text = body.str();
                 mcp_audit("success");
                 res.set_content(
-                    success_response(id,
-                                      tool_result_split(arr.str(),
-                                                         JObj().raw("tables", arr.str()).str(),
-                                                         kObjectOutputSchema)),
+                    success_response(id, tool_result_split(text, text, kObjectOutputSchema)),
                     "application/json");
                 return;
             }
 
             // ── get_agent_inventory ───────────────────────────────────────
             if (tool_name == "get_agent_inventory") {
-                if (!tier_allows(tier, "Infrastructure", "Read")) {
-                    res.set_content(
-                        a4_error(kTierDenied, "MCP tier does not allow this operation", kTierRemediation),
-                        "application/json");
+                // The fleet-read chokepoint (admit-then-filter) is the SOLE gate in this handler:
+                // no separate tier_allows/perm_fn (the C8 gate above has already tier-checked this
+                // tool's pair for every principal class, and a stacked perm_fn would refuse the
+                // group-scoped caller this gate admits). A service-scoped token never reaches this
+                // point (the tool class is `denied`). Unwired fails closed.
+                if (!fleet_read_fn_) {
+                    spdlog::error("get_agent_inventory: fleet_read_fn_ unwired - misconfigured call site; "
+                                  "failing closed");
+                    mcp_audit("failure");
+                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                                    "application/json");
                     return;
                 }
-                if (!perm_fn(req, res, "Infrastructure", "Read"))
-                    return;
+                auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
+                if (!gate.admitted)
+                    return; // gate already wrote the A4 error body + status
                 if (!inventory_store || !inventory_store->is_open()) {
                     res.set_content(
                         error_response(id, kInternalError, "Inventory store unavailable"),
                         "application/json");
                     return;
                 }
-                auto agent_id = param_str(args, "agent_id");
-                if (agent_id.empty()) {
-                    res.set_content(error_response(id, kInvalidParams, "agent_id is required"),
+                auto parsed = inventory_read::parse_get_args(args);
+                if (!parsed) {
+                    res.set_content(error_response(id, kInvalidParams, parsed.error().message),
                                     "application/json");
                     return;
                 }
-                if (refuse_unsafe_agent_id(agent_id)) // the success row below carries the id
+                // A device holds few plugins: when the caller names no `limit`, the page is the
+                // 1000 this tool has always returned, not the query default of 100.
+                if (!args.contains("limit"))
+                    parsed->limit = inventory_read::kMaxGetAgentLimit;
+                const std::string agent_id = parsed->agent_id;
+                if (refuse_unsafe_agent_id(agent_id)) // defence in depth: parse_get_args has refused unsafe ids already
                     return;
+                InventoryQuery iq;
+                iq.agent_id = agent_id;
+                iq.plugin = parsed->plugin;
+                iq.limit = parsed->limit;
+                iq.walk = InventoryKeyWalk{parsed->after};
                 bool inventory_truncated = false;
-                auto records = inventory_store->get_agent_inventory(agent_id, &inventory_truncated);
+                InventoryPageInfo page_info;
+                auto records = inventory_store->query(
+                    iq, inventory_read::effective_agent_set(gate.scope, agent_id),
+                    &inventory_truncated, &page_info);
                 if (!records) {
                     mcp_audit("failure", "inventory store degraded; get agent");
-                    res.set_content(
-                        error_response(id, kInternalError, "Inventory store degraded"),
-                        "application/json");
+                    res.set_content(a4_error(kInternalError, "Inventory store degraded",
+                                             "retry the request", mcp::kMcpStoreFaultRetryMs),
+                                    "application/json");
                     return;
                 }
-                JArr arr;
-                for (const auto& r : *records) {
-                    arr.add(JObj()
-                                .add("plugin", r.plugin)
-                                .add("data", r.data_json)
-                                .add("collected_at", r.collected_at));
-                }
-                auto result =
-                    JObj()
-                        .raw("content",
-                             JArr().add(JObj().add("type", "text").add("text", arr.str())).str())
-                        .add("result_truncated_by_cap", inventory_truncated)
-                        // #2712: structuredContent wraps the same rows under "records"
-                        // plus the same flag (content[].text above stays the legacy
-                        // bare array + sibling-field shape, unchanged).
-                        .raw("structuredContent", JObj()
-                                                      .raw("records", arr.str())
-                                                      .add("result_truncated_by_cap",
-                                                           inventory_truncated)
-                                                      .str())
-                        .str();
+                const auto page = inventory_read::project_page(*records, page_info, parsed->cursor_fp);
                 mcp_audit("success", agent_id);
-                res.set_content(success_response(id, result), "application/json");
+                res.set_content(success_response(id, inventory_page_result(page, inventory_truncated,
+                                                                           gate.scope.has_value())),
+                                "application/json");
                 return;
             }
 
@@ -16792,7 +16919,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 // hint.
                 auto g = mgmt_store->get_group_checked(group_id);
                 if (!g) {
-                    mcp_audit("failure", "management group store read degraded; group=" + group_id);
+                    mcp_audit("failure", "management group store read degraded; group=" +
+                                             audit_caller_id(group_id));
                     res.set_content(
                         a4_error(kInternalError, "management group store read degraded",
                                  "retry shortly",
@@ -16812,7 +16940,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 // matching the REST twin's 503.
                 auto members = mgmt_store->get_members_checked(group_id);
                 if (!members) {
-                    mcp_audit("failure", "management group store read degraded; group=" + group_id);
+                    mcp_audit("failure", "management group store read degraded; group=" +
+                                             audit_caller_id(group_id));
                     res.set_content(
                         a4_error(kInternalError, "management group store read degraded",
                                  "retry shortly",
@@ -16820,7 +16949,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                mcp_audit("success", group_id);
+                mcp_audit("success", audit_caller_id(group_id));
                 // Shared builder (management_group_model.hpp) - the REST twin
                 // GET /api/v1/management-groups/{id} calls the SAME function,
                 // so the two JSON shapes cannot drift (docs/api-twin-recipe.md
@@ -17296,12 +17425,12 @@ McpServer::HandlerFn McpServer::build_handler(
             }
 
             // ── list_management_group_roles (B4, #2146 API-parity) ────────
-            // Gate is COMPOUND, mirrored exactly from GET /api/v1/management-groups/
-            // {id}/roles: authorized by the fleet-wide UserManagement:Read
-            // permission OR by the caller holding ITServiceOwner on THIS group
-            // (skipped for a service-scoped token — same as the REST route's own
-            // guardian-confinement-2298 PR3 §3e fix). NOT ManagementGroup:Read —
-            // this response is authorization TOPOLOGY, not group metadata.
+            // Gate is mirrored exactly from GET /api/v1/management-groups/
+            // {id}/roles: ManagementGroup:Read, then the fleet-wide
+            // UserManagement:Read permission (a role row held on this group does
+            // not admit). The second gate is UserManagement:Read, not
+            // ManagementGroup:Read alone: this response is authorization
+            // TOPOLOGY, not group metadata.
             if (tool_name == "list_management_group_roles") {
                 if (!tier_allows(tier, "UserManagement", "Read")) {
                     res.set_content(
@@ -17311,13 +17440,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 // #2376 (gov security-guardian finding, B4 fix round): the REST
                 // twin (GET /api/v1/management-groups/{id}/roles) requires
-                // ManagementGroup:Read as a LEADING gate, on top of the compound
-                // UserManagement:Read-OR-ITServiceOwner check below -- "the
+                // ManagementGroup:Read as a LEADING gate, on top of the
+                // UserManagement:Read check below -- "the
                 // caller must be allowed to see the group AND allowed to see
-                // role assignments." This tool was missing that first gate,
-                // letting a caller with group-scoped ITServiceOwner but no
-                // ManagementGroup:Read/UserManagement:Read read the role graph
-                // via MCP where REST would 403 them.
+                // role assignments."
                 if (!perm_fn(req, res, "ManagementGroup", "Read"))
                     return;
                 const auto group_id_arg = mg_string_arg("group_id");
@@ -17345,27 +17471,35 @@ McpServer::HandlerFn McpServer::build_handler(
                                     "application/json");
                     return;
                 }
-                httplib::Response probe; // throwaway: the fleet-wide arm, never sent
-                bool authorized = perm_fn(req, probe, "UserManagement", "Read");
-                if (!authorized)
-                    authorized = group_owner_admits(*mgmt_store, group_id, *session,
-                                                    RbacAdminSurface::kMcp);
-                if (!authorized) {
+                httplib::Response probe; // throwaway: the permission probe, never sent
+                if (!perm_fn(req, probe, "UserManagement", "Read")) {
                     mcp_audit("denied", "forbidden");
                     res.set_content(a4_error(kPermissionDenied, "forbidden"), "application/json");
                     return;
                 }
 
-                auto roles = mgmt_store->get_group_roles(group_id);
+                // get_group_roles_checked (not the fail-soft get_group_roles()): a degraded store
+                // is a retryable internal error, never an empty list that reads as "no roles".
+                auto roles = mgmt_store->get_group_roles_checked(group_id);
+                if (!roles) {
+                    mcp_audit("failure", "management group store read degraded; group=" +
+                                             audit_caller_id(group_id));
+                    res.set_content(
+                        a4_error(kInternalError, "management group store read degraded",
+                                 "retry shortly",
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultShortRetryMs),
+                        "application/json");
+                    return;
+                }
                 JArr arr;
-                for (const auto& r : roles) {
+                for (const auto& r : *roles) {
                     arr.add(JObj()
                                 .add("group_id", r.group_id)
                                 .add("principal_type", r.principal_type)
                                 .add("principal_id", r.principal_id)
                                 .add("role_name", r.role_name));
                 }
-                mcp_audit("success", group_id);
+                mcp_audit("success", audit_caller_id(group_id));
                 res.set_content(
                     success_response(id,
                                       tool_result_split(arr.str(),
@@ -17376,10 +17510,9 @@ McpServer::HandlerFn McpServer::build_handler(
             }
 
             // ── assign_management_group_role (B4, #2146 API-parity) ───────
-            // Gate is COMPOUND, mirrored exactly from POST /api/v1/management-groups/
-            // {id}/roles: fleet-wide ManagementGroup:Write OR the caller already
-            // holding ITServiceOwner on THIS group (skipped for a service-scoped
-            // token). role_name restricted to Operator/Viewer ONLY, matching REST's
+            // Gate is mirrored exactly from POST /api/v1/management-groups/
+            // {id}/roles: fleet-wide ManagementGroup:Write only. role_name restricted
+            // to Operator/Viewer ONLY, matching REST's
             // own explicit check — no other role, including ITServiceOwner itself,
             // can be delegated here. The store's assign_role() ALSO runs
             // RbacStore::validate_assignment - Gate 4 happy-path fix: the protection
@@ -17436,13 +17569,9 @@ McpServer::HandlerFn McpServer::build_handler(
                                     "application/json");
                     return;
                 }
-                httplib::Response probe; // throwaway: the fleet-wide arm, never sent
-                bool authorized = perm_fn(req, probe, "ManagementGroup", "Write");
-                const bool fleet_wide = authorized; // asked again at the re-check
-                if (!authorized)
-                    authorized = group_owner_admits(*mgmt_store, group_id, *session,
-                                                    RbacAdminSurface::kMcp);
-                if (!authorized) {
+                httplib::Response probe; // throwaway: the permission probe, never sent
+                // Asked again at the re-check below.
+                if (!perm_fn(req, probe, "ManagementGroup", "Write")) {
                     mcp_audit("denied", "forbidden");
                     res.set_content(a4_error(kPermissionDenied, "forbidden"), "application/json");
                     return;
@@ -17537,12 +17666,10 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 // The attempted row can wait on the audit pool: authenticate and authorise
                 // again, so a credential revoked or a grant removed meanwhile adds nothing. The
-                // permission is the one the call started with (fleet-wide Write, or
-                // ITServiceOwner of this group).
+                // permission is the one the call started with (fleet-wide Write).
                 // A request that carries two credentials of one user resolves the other one once
                 // the first is revoked: the user name still matches, so the MCP tier is compared
-                // too (the tier gate at the top of this tool was decided on the first credential,
-                // and the owner arm below has no tier rule of its own).
+                // too (the tier gate at the top of this tool was decided on the first credential).
                 const auto fresh = auth_fn(req, res);
                 if (!fresh || fresh->username != session->username ||
                     fresh->mcp_tier != session->mcp_tier ||
@@ -17559,13 +17686,9 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 {
-                    httplib::Response again; // throwaway: the fleet-wide arm, never sent
-                    // Never wider than the first decision: the fleet-wide permission is asked
-                    // again only when it admitted the call, as on the REST twin.
-                    const bool still_allowed =
-                        (fleet_wide && perm_fn(req, again, "ManagementGroup", "Write")) ||
-                        group_owner_admits(*mgmt_store, group_id, *fresh, RbacAdminSurface::kMcp);
-                    if (!still_allowed) {
+                    httplib::Response again; // throwaway: the permission probe, never sent
+                    // The fleet-wide permission is asked again, as on the REST twin.
+                    if (!perm_fn(req, again, "ManagementGroup", "Write")) {
                         (void)mg_audit_bound("management_group.assign_role", "failure", group_id,
                                              mgmt_group_failure_detail("permission_revoked", key));
                         res.set_content(a4_error(kPermissionDenied, "forbidden"),
@@ -19920,9 +20043,15 @@ McpServer::HandlerFn McpServer::build_handler(
                 // `args` is not read anywhere below this point in this handler.
                 cr.source_payload = args.dump();
                 InventoryQuery iq;
-                iq.limit = 5000;
-                bool inv_truncated = false;
-                auto records_raw = inventory_store->query(iq, &inv_truncated);
+                // One row MORE than the cap, so a read of exactly kEvalRowCap rows is
+                // materialised and only a read that really lost a row is refused.
+                iq.limit = inventory_read::kEvalRowCap + 1;
+                iq.exclude_oversize_agents = true;
+                InventoryPageInfo read_info;
+                // The gate's scope is pushed into the store: the cap applies after confinement.
+                auto records_raw = inventory_store->query(
+                    iq, inventory_read::effective_agent_set(gate.scope, std::string()), nullptr,
+                    &read_info);
                 if (!records_raw) {
                     (void)audit_fn(req, "result_set.create", "failure", "ResultSet", "",
                                    "reason=store_degraded source_kind=inventory_query");
@@ -19933,11 +20062,14 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                if (inv_truncated) {
+                if (const auto cap_reason =
+                        inventory_read::classify_cap(read_info, inventory_read::kEvalRowCap);
+                    cap_reason != inventory_read::CapReason::kNone) {
                     // Governance M1: a capped read must NEVER be materialised
                     // as a targeting set — the missing tail silently changes
                     // who gets acted on (#2500/#2492 dispatch-targeting
-                    // invariant class).
+                    // invariant class). The refusal names which cap cut the
+                    // read (UP-9): a row cut or a byte cut.
                     if (metrics) {
                         metrics
                             ->counter("yuzu_server_dispatch_target_rejected_total",
@@ -19946,24 +20078,21 @@ McpServer::HandlerFn McpServer::build_handler(
                             .increment();
                     }
                     (void)audit_fn(req, "result_set.create", "failure", "ResultSet", "",
-                                   "reason=query_truncated source_kind=inventory_query");
+                                   "reason=query_truncated source_kind=inventory_query cap=" +
+                                       std::string(inventory_read::cap_reason_text(cap_reason)));
                     res.set_content(
-                        a4_error(kInternalError,
-                                 "inventory query truncated at the row or byte cap — refusing to "
-                                 "materialise a partial result set",
-                                 "narrow the query, or wait for the row/byte cap to be raised"),
+                        a4_error(kInternalError, inventory_read::cap_refusal_message(cap_reason),
+                                 "no change to this request (conditions, parent_id or a retry) "
+                                 "shortens the read; create the set from explicit device ids "
+                                 "instead with create_result_set (device_ids)"),
                         "application/json");
                     return;
                 }
-                // Narrow to the caller's admitted scope BEFORE evaluation - gate.scope
-                // is the sole filter, mirroring preview_scope_targets' own fix above.
+                // gate.scope is the sole filter and was applied by the store read above.
                 std::vector<std::pair<std::string, std::string>> records;
                 records.reserve(records_raw->size());
-                for (const auto& r : *records_raw) {
-                    if (!authz::in_scope(gate.scope, r.agent_id))
-                        continue;
+                for (const auto& r : *records_raw)
                     records.emplace_back(r.agent_id + "|" + r.plugin, r.data_json);
-                }
                 // #4496: fold poison-exclusion into the SAME M1
                 // dispatch-targeting-invariant refusal as inv_truncated just
                 // above, rather than a silent flag - this tool MATERIALISES
@@ -20031,6 +20160,11 @@ McpServer::HandlerFn McpServer::build_handler(
                     if (seen.insert(r.agent_id).second)
                         members.push_back(r.agent_id);
                 }
+                // A device left out of the read was not judged: the set may be missing it
+                // (with a parent, only if it is a member of it). Added after
+                // inherit_completeness, which assigns the parent's counts.
+                cr.agents_unanswered += inventory_read::unjudged_count(
+                    read_info, parent_members ? &*parent_members : nullptr);
                 auto created = result_set_store_->create_materialized(cr, members);
                 if (!created) {
                     if (created.error() == ResultSetError::DbError) {
@@ -20056,9 +20190,13 @@ McpServer::HandlerFn McpServer::build_handler(
                         ->counter("yuzu_result_sets_total",
                                   {{"source_kind", cr.source_kind}, {"result", "created"}})
                         .increment();
-                const bool audit_ok =
-                    audit_fn(req, "result_set.create", "success", "ResultSet", created->id, cr.source_kind);
+                const bool audit_ok = audit_fn(
+                    req, "result_set.create", "success", "ResultSet", created->id,
+                    cr.source_kind + " excluded_agent_count=" +
+                        std::to_string(read_info.excluded_agent_count));
                 nlohmann::json payload = result_set_json(*created);
+                payload["excluded_agents"] = read_info.excluded_agents;
+                payload["excluded_agent_count"] = read_info.excluded_agent_count;
                 if (!audit_ok)
                     payload["audit_persisted"] = false;
                 mcp_audit("success", created->id);
@@ -21300,7 +21438,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 auto rollup = guardian_api_->status(gate.scope);
                 if (!rollup) {
                     res.set_content(
-                        a4_error(kInternalError, "guaranteed-state store degraded", {},
+                        a4_error(kInternalError, "guaranteed-state or agent presence read degraded", {},
                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
                         "application/json");
                     return;
@@ -21317,6 +21455,8 @@ McpServer::HandlerFn McpServer::build_handler(
                                              .add("compliant_rules", rollup->compliant_rules)
                                              .add("drifted_rules", rollup->drifted_rules)
                                              .add("errored_rules", rollup->errored_rules)
+                                             .add("offline_errored_rules",
+                                                  rollup->offline_errored_rules)
                                              .add("uncertain_rules", rollup->uncertain_rules)
                                              .add("unordered_agents", rollup->unordered_agents)
                                              .raw("unordered_agent_ids", unordered_ids.str())
@@ -23556,7 +23696,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     "Agent", agent_id, "per-agent Guaranteed State status via MCP");
                 if (!rollup) {
                     res.set_content(
-                        a4_error(kInternalError, "guaranteed-state store degraded", {},
+                        a4_error(kInternalError, "guaranteed-state or agent presence read degraded", {},
                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
                         "application/json");
                     return;
@@ -23568,12 +23708,15 @@ McpServer::HandlerFn McpServer::build_handler(
                     .add("drifted_rules", rollup->drifted_rules)
                     .add("errored_rules", rollup->errored_rules)
                     .add("uncertain_rules", rollup->uncertain_rules)
+                    .add("agent_online", rollup->agent_online)
                     .add("note", "total_rules and errored_rules are both real (M1 "
                                 "census-derived, #2298 item 6d) and both intersected "
                                 "against the live rule catalogue; compliant_rules/"
                                 "drifted_rules land with full status ingest in a later rung; "
                                 "uncertain_rules counts this device's rules whose row is "
-                                "order-uncertain or pending, and 0 does not prove freshness");
+                                "order-uncertain or pending, and 0 does not prove freshness; "
+                                "agent_online says whether the device is counted online (an unrecorded disconnect can lag), and when "
+                                "it is false the counts are its last reported states");
                 if (!audit_ok)
                     payload.add("audit_persisted", false);
                 res.set_content(
@@ -36649,9 +36792,9 @@ McpServer::HandlerFn McpServer::build_handler(
             // Mirrors POST /api/v1/tokens: always self-issued (create_token's
             // principal_id argument is ALWAYS session->username, never caller-
             // supplied), the mcp_tier/scope_service expiry rules, the 90-day
-            // MCP-tier TTL cap, the length caps, and the multi-store
-            // (rbac_store + mgmt_store) ITServiceOwner-of-service-group check for
-            // a scope_service token. Does NOT mirror the REST route's MFA
+            // MCP-tier TTL cap, the length caps, and the fleet-wide
+            // ManagementGroup:Write check for a scope_service token.
+            // Does NOT mirror the REST route's MFA
             // step-up gate -- no MCP tool in this file calls step_up_fn. Unlike
             // that gap, this one IS closed by a compensating control: ApiToken:Write
             // is approval-gated at the supervised MCP tier (mcp_policy.hpp's
@@ -36817,24 +36960,15 @@ McpServer::HandlerFn McpServer::build_handler(
                             "application/json");
                         return;
                     }
-                    // Same multi-store (rbac_store + mgmt_store) authority check as
-                    // the REST route: fleet-wide ManagementGroup:Write OR the caller
-                    // already holding ITServiceOwner on the 'Service: <scope_service>'
-                    // management group (the owner arm skips a service-scoped or
-                    // engine-classed session: mgmt_group_owner_gate.hpp).
-                    httplib::Response probe; // throwaway: the fleet-wide arm, never sent
-                    bool authorized = perm_fn(req, probe, "ManagementGroup", "Write");
-                    if (!authorized && mgmt_store) {
-                        auto svc_group = mgmt_store->find_group_by_name("Service: " + scope_service);
-                        if (svc_group)
-                            authorized = group_owner_admits(*mgmt_store, svc_group->id, *session,
-                                                            RbacAdminSurface::kMcp);
-                    }
-                    if (!authorized) {
-                        mcp_audit("denied", "ITServiceOwner authority required");
+                    // Same authority check as the REST route: fleet-wide
+                    // ManagementGroup:Write only; a role row held on a management
+                    // group does not admit.
+                    httplib::Response probe; // throwaway: the permission probe, never sent
+                    if (!perm_fn(req, probe, "ManagementGroup", "Write")) {
+                        mcp_audit("denied", "ManagementGroup:Write required");
                         res.set_content(
-                            a4_error(kPermissionDenied, "ITServiceOwner authority required for service '" +
-                                                       scope_service + "'"),
+                            a4_error(kPermissionDenied, "minting a service-scoped token requires the "
+                                                       "ManagementGroup:Write permission"),
                             "application/json");
                         return;
                     }

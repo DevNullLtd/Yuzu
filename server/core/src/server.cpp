@@ -165,6 +165,7 @@
 #include <sqlite3.h> // direct include per house IWYU convention (baseline_store.cpp, ca_store.cpp, etc.), not relied on transitively via sqlite_raii.hpp
 #include "guaranteed_state_store.hpp"
 #include "baseline_store.hpp"
+#include "guardian_online_agents.hpp" // #7553 the online list GuardianApi counts against
 #include "guardian_push_builder.hpp"
 #include "guardian_rule_scope_preflight.hpp"
 #include "guardian_directory_route.hpp" // HA WS-5 (#5685) the route-directory decision for the reconcile send
@@ -2750,7 +2751,7 @@ public:
                           "get_ancestor_ids / get_descendant_ids / get_member_agents_in_subtrees "
                           "/ get_assignments_for_principal / get_visible_agents / "
                           "get_members_checked, incl. the legacy get_members() wrapper - "
-                          "#1762) that returned a degrade (nullopt/DenyAll) rather than a "
+                          "#1762 / the group-role listing) that returned a degrade (nullopt/DenyAll) rather than a "
                           "result, by reason (store_not_open/pool_acquire_timeout/query_error)",
                           "counter");
         for (const auto reason : {"store_not_open", "pool_acquire_timeout", "query_error"})
@@ -2848,16 +2849,26 @@ public:
         metrics_.describe(
             "yuzu_inventory_ingest_dropped_total",
             "Generic InventoryStore upsert calls that did not persist, by reason "
-            "(store_not_open/pool_acquire_timeout/query_error/invalid_key/stale) - the next "
-            "changed/full report re-sends the blob (weekly full floor), but a sustained "
-            "non-zero rate means writes are silently not landing",
+            "(store_not_open/pool_acquire_timeout/query_error/invalid_key/source_limit/stale). "
+            "invalid_key is permanent: a blank or over-bound key is refused on every report, and "
+            "a stored over-bound row is never refreshed. source_limit: a source name the agent "
+            "does not hold, when it holds 1000 or more, refused on every report. For the other "
+            "reasons the next changed/full "
+            "report re-sends the blob (weekly full floor), but a sustained non-zero rate means "
+            "writes are silently not landing",
             "counter");
         // Closed reason dimension: seed every reachable path so an idle or
         // newly-started server exports zeros and absent-series alerting remains
         // distinguishable from a scrape/configuration failure.
         for (const auto reason : {"store_not_open", "pool_acquire_timeout", "query_error",
-                                  "invalid_key", "stale"})
+                                  "invalid_key", "source_limit", "stale"})
             metrics_.counter("yuzu_inventory_ingest_dropped_total", {{"reason", reason}});
+        metrics_.describe(
+            "yuzu_inventory_bulk_read_excluded_devices_total",
+            "Devices left out of a fleet-wide generic inventory read (evaluate, "
+            "from-inventory-query) for holding more than 32 records or 1 MiB, summed over reads",
+            "counter");
+        metrics_.counter("yuzu_inventory_bulk_read_excluded_devices_total");
         metrics_.describe("yuzu_inventory_typed_purge_rows_total",
                           "Stray typed-source rows removed from the generic InventoryStore by the "
                           "once-per-boot background purge",
@@ -20113,10 +20124,12 @@ private:
 
         // #2542 PR-11: the 3-route generic plugin-data Inventory API
         // (Issue 7.17: /api/inventory/{tables,query,:agent_id/:plugin}),
-        // extracted onto the same inline_sink seam. Only needs perm_fn.
+        // extracted onto the same inline_sink seam. Gated on the fleet-read gate
+        // (`fleet_read_fn`, defined above) behind the service-scoped deny closure.
         yuzu::server::data_inventory::register_data_inventory_routes(
             inline_sink, yuzu::server::data_inventory::Deps{
-                             .perm_fn = perm_fn,
+                             .fleet_read_fn = fleet_read_fn,
+                             .deny_service_scoped_fn = deny_service_scoped_fn,
                              .store = inventory_store_.get(),
                          });
 
@@ -23075,8 +23088,11 @@ private:
         // mere absence 503 the other seven routes too).
         // `guaranteed_state_store_`/`baseline_store_` stay wired below too,
         // for the rule/baseline MUTATORS this seam does not cover.
+        // #7553: the fleet rollup counts errored rules on online agents only, and the
+        // per-agent rollup says whether its agent is online.
         auto guardian_api = make_local_guardian_api(guaranteed_state_store_.get(),
-                                                     baseline_store_.get());
+                                                    baseline_store_.get(),
+                                                    make_registry_online_agents(registry_));
         // Per-row/per-page DEX score — wraps dex_device_score against the SAME
         // fixed 7-day window the pre-rewire dashboard code used; dex_device_score
         // itself already returns -1 on a null store, so no separate null-guard is
@@ -24365,7 +24381,11 @@ private:
         }
 
         // Software page: the "Inventory sources" panel, the HTML twin of
-        // GET /api/v1/inventory/tables (same global Inventory:Read gate).
+        // GET /api/v1/inventory/tables. Deliberately STRICTER than that route: the panel asks a
+        // GLOBAL Inventory:Read probe (a management-group-confined caller gets the note, not a
+        // scoped list) and then reads the UNCONFINED list_tables(std::nullopt), so the nullopt
+        // below is safe only because that probe precedes it. The lexical tripwire
+        // tests/test_inventory_scope_wiring_lexical.py allow-lists exactly this site.
         {
             HttplibRouteSink sources_sink{*web_server_};
             yuzu::server::device_data::register_inventory_sources_route(
@@ -24382,7 +24402,7 @@ private:
                         [this]() -> std::optional<std::vector<yuzu::server::device_data::SourceRow>> {
                         if (!inventory_store_ || !inventory_store_->is_open())
                             return std::nullopt;
-                        auto tables = inventory_store_->list_tables();
+                        auto tables = inventory_store_->list_tables(std::nullopt);
                         if (!tables)
                             return std::nullopt;
                         std::vector<yuzu::server::device_data::SourceRow> out;

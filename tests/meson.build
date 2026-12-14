@@ -1995,6 +1995,8 @@ if build_server
       'unit/server/test_step_up_wiring.cpp', # step-up chokepoint wired as the post-read stage (registry + HttplibRouteSink wrapper), over a real httplib::Server (no PG)
       'unit/server/test_post_read_stage.cpp', # PostReadStageRegistry + HttplibRouteSink handler wrapper: order, short-circuit, install guards, unwrapped servers (no PG)
       'unit/server/test_outbound_http_client.cpp', # #8209: harden_outbound_client policy over a loopback httplib::Server (no PG)
+      'unit/server/test_outbound_close_guard.cpp', # #9380: outbound close guard (SO_LINGER release decided at return) over loopback TCP; reads YUZU_SERVER_SRC_DIR (no PG)
+      'unit/server/test_outbound_send_outcome.cpp', # #9380: outbound send outcome taxonomy + classify, exhaustive fact walk (pure, no socket, no PG)
       'unit/server/test_http_response_policy.cpp', # HEAD refusal + measured-quality brotli composed into HttplibRouteSink (pure, no socket, no PG)
       'unit/server/test_model_param_to_params.cpp', # model_detail::to_params: key-sorted copy of httplib params for the pure parsers (no PG)
       'unit/server/test_step_up_null_store.cpp', # the two unwired-auth-store 503 sites (server.cpp step_up_fn, auth_routes elevation_step_up); [stepup][null_store] pure + [pg] route cases
@@ -2331,6 +2333,7 @@ if build_server
       'unit/server/test_software_page_ui.cpp',
       'unit/server/test_auto_fragments_ui.cpp',
       'unit/server/test_inventory_store.cpp',
+      'unit/server/test_inventory_model.cpp', # pure shared generic-inventory read model
       'unit/server/test_data_inventory_routes.cpp', # #2542 PR-11: the 3-route generic plugin-data Inventory API, extracted onto the HttpRouteSink seam
       'unit/server/test_sle_routes.cpp',
       'unit/server/test_inventory_ci_join.cpp',
@@ -2447,12 +2450,12 @@ if build_server
       'unit/server/test_rest_mgmt_group_audit_first.cpp', # #7074: REST group create, add member and remove member store their `attempted` audit row first
       'unit/server/test_rest_mgmt_group_audit_real_auth.cpp', # #7074: the same routes through the production AuthRoutes + AuditStore wiring (no stub in the identity path)
       'unit/server/test_mgmt_group_agent_known.cpp', # #6967/#7074: add member flags an unknown agent id (pure classification, no PG)
-      'unit/server/test_mgmt_group_owner_gate.cpp', # owner-arm predicate: surface, token class, engine, grant rows (pure, no PG)
       'unit/server/test_rest_guardian_baselines_real_gate_authz.cpp', # GET /api/v1/guaranteed-state/baselines[/{id}] over the real gates: global-only Read, service-scoped refusal, fail-closed detail audit
       'unit/server/test_rest_rbac_role_reads.cpp', # PR-0b: GET /rbac/roles + /rbac/roles/{role}/permissions fail closed (503) and 404 an unknown role
       'unit/server/test_rest_management_group_detail_degrade.cpp', # #1762 governance round-1: GET /management-groups/{id} fails closed on a degraded member read
       'unit/server/test_engine_aware_visibility.cpp', # #6204: the engine rule in the username-keyed visibility/dispatch resolvers, against real stores
       'unit/server/test_authz_model.cpp', # PR1.4: registry-independent authz model + #1788 per-device visibility (all four arms)
+      'unit/server/test_group_role_authority_filter.cpp', # #7858: a group role row the store refuses to create confers no device visibility or dispatch reach (visibility/dispatch resolvers, real stores)
       'unit/server/test_authz_gates.cpp', # service-scope-confinement PR2: require_fleet_read / confine_agent_target
       'unit/server/test_fleet_read_ceiling_routes_authz.cpp', # #3526: ITServiceOwner ceiling through real fleet-read routes (Execution x3, Enrollment, a four-securable table, and the Policy and Workflow sites)
       'unit/server/test_upload_grants_service_scope.cpp', # #3526: GET /api/v1/upload-grants refuses a service-scoped token (real AuthRoutes)
@@ -2519,6 +2522,8 @@ if build_server
       'unit/server/test_openapi_spec_completeness.cpp',   # #3991 F1: ADR-0031 INV-31-4 / #842 unit-test half
       'unit/server/test_rest_software_packages.cpp',
       'unit/server/test_rest_inventory_software.cpp',
+      'unit/server/test_rest_inventory_real_gate_authz.cpp', # the four generic inventory reads over the real fleet-read gate: confinement, full pages, deny-first service-token refusal, degrade
+      'unit/server/test_rest_inventory_reads.cpp',      # REST v1 generic inventory reads on the shared model: parse, projection, cursor/next_cursor, poison, degrade
       'unit/server/test_rest_software_catalogue.cpp',   # GET /api/v1/inventory/software/catalogue[/versions]
       'unit/server/test_rest_software_components.cpp',  # GET /api/v1/inventory/software/components (SAM-17)
       'unit/server/test_rest_software_curation.cpp',    # software normalisation curation REST routes
@@ -4407,6 +4412,16 @@ test('executions drawer script behaviour',
 test('tokens page rotate behaviour',
   _python3_test,
   args: [files('test_access_tokens_rotate_behaviour.py')],
+  suite: ['server', 'docs'],
+  timeout: 60,
+)
+
+# Result sets page, inventory query outcome: runs the real server/core/static/yuzu-operate-extras.js
+# under node against a fake DOM and asserts the warning naming devices left out of the read; skips
+# (77) without node.
+test('result sets inventory warning behaviour',
+  _python3_test,
+  args: [files('test_result_sets_inventory_warning.py')],
   suite: ['server', 'docs'],
   timeout: 60,
 )
@@ -6581,6 +6596,24 @@ test('file_search read tier tripwire selftest',
   timeout: 60,
 )
 
+# #7858: every reader of management_group_roles is classified as the allow-only visibility join
+# (appends the one refused-role filter), the resolver input or a LISTING/WRITE (both must not); the
+# resolver consults the refused-role predicate on its allow arm, and there is one list. The
+# self-test mutates the sources in memory and requires each mutation to be named. Both also run in
+# .github/workflows/docs-lint.yml on every PR.
+test('group role authority filter lexical',
+  _python3_test,
+  args: [files('test_group_role_authority_filter_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+test('group role authority filter lexical selftest',
+  _python3_test,
+  args: [files('test_group_role_authority_filter_lexical.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 120,
+)
+
 # A user-session action reaches the bridge through ONE route: execute() is called from one place
 # (route_execute), the helper mode is named in two files, the duplicate-delivery branch replays a
 # stream's handle rows before its terminal answer, the bridge stops before both plugin shutdown
@@ -6716,6 +6749,18 @@ test('software lifecycle wiring lexical',
   args: [files('test_software_lifecycle_wiring_lexical.py')],
   suite: 'docs',
   timeout: 30,
+)
+# Generic inventory fleet-read wiring: the legacy /api/inventory/* routes keep the loud fleet-read
+# gate and the service-scope deny, and every production inventory-store read passes its scope
+# through inventory_read::effective_agent_set except the one allow-listed unrestricted site (the
+# Software page sources panel, behind a global Inventory:Read probe). Every unit test injects its
+# own gate and scope, so a rewired closure or a `std::nullopt` scope leaves them green. Carries its
+# own in-memory mutation self-test. No build required.
+test('inventory scope wiring lexical',
+  _python3_test,
+  args: [files('test_inventory_scope_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 120,
 )
 # SAM-17: the software lookup routes' hostname roster must be handed to RestApiV1 before
 # register_routes(); an unset function leaves every hostname null with no other signal.

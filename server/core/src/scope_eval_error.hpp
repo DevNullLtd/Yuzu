@@ -59,9 +59,11 @@ struct ScopeEvalError {
         ResultSetUnusable,
         /// A referenced result set (owned by the caller) cannot be used as scope and retrying will
         /// not change that: its fill `failed`, or it is incomplete (an agent failed or never
-        /// answered) and is referenced where a missing member would match (under NOT, LEN or
-        /// STARTSWITH). Re-running the producer that created the set is the remedy. Same wire
-        /// reason as `ResultSetUnusable`; `detail` is `cause=<failed|incomplete> result_set=<id>`.
+        /// answered, or a device was left out of an inventory read) and is referenced where a
+        /// missing member would match (under NOT, LEN or STARTSWITH). Re-running the producer that
+        /// created the set is the remedy, except that a device left out over the per-device limit
+        /// is left out again until it is within the limit. Same wire reason as `ResultSetUnusable`;
+        /// `detail` is `cause=<failed|incomplete> result_set=<id>`.
         ResultSetUnusablePermanent,
     };
     Kind kind;
