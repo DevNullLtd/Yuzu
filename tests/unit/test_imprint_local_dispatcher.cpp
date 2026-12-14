@@ -654,14 +654,18 @@ TEST_CASE("imprint plugin: with every root excluded the store holds an excluded 
     REQUIRE_FALSE(planned.units.empty());
     Running r;
     r.start();
-    // A step begins only when the device is not busy, so the wait can come back empty on a loaded machine:
-    // what is checked after it holds at every moment, and the wait makes it likely that a sync was seen.
+    // A step begins only when the device is not busy, so the wait can come back empty on a loaded machine.
+    // It is then a visible skip, never a pass that checked nothing.
     const char* excluded_rows =
         "SELECT count(*) FROM coverage WHERE kind = 'excluded' AND reason = 'operator_excluded'";
-    (void)yuzu::test::spin_until(
+    const bool synced = yuzu::test::spin_until(
         [&] { return scalar(r.store(), excluded_rows) == std::to_string(planned.units.size()); },
         std::chrono::seconds{30});
     r.stop();
+    if (!synced)
+        SKIP("the device stayed busy for the whole wait, so no baseline step ran and no unit was synced");
+    // A synced unit has its own progress row: the check below is about rows that exist.
+    REQUIRE(scalar(r.store(), "SELECT count(*) FROM baseline_progress") != "0");
 
     // No name, no file and no digest: nothing below an excluded root was listed or read.
     CHECK(scalar(r.store(), "SELECT count(*) FROM paths") == "0");
