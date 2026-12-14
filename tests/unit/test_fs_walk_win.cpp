@@ -791,6 +791,34 @@ TEST_CASE("fs_walk_win: a pass asks the stop hook before every batch and a true 
     CHECK(fill({}, unasked) == PassEnd::done); // an empty hook is never asked, so its pass is never interrupted
 }
 
+TEST_CASE("fs_walk_win: a cut pass continues at the next batch and fills the same set as one uninterrupted pass",
+          "[fs_walk][fs_win][kept]") {
+    const auto batches = [] {
+        return std::vector<std::string>{batch({Rec{u"b"}, Rec{u"d"}}), batch({Rec{u"a"}, Rec{u"c"}}), batch({Rec{u"e"}})};
+    };
+    // One source and one set carried over every call, as the leg carries a Scan and a PageSet: a hook that is true on
+    // every second ask cuts the pass before batches 2, 3 and the end-of-directory answer.
+    const DirBatchSource source = serve(batches());
+    PageSet set(ListFloor{}, kPageSetBytes);
+    int asked = 0;
+    const auto stop = [&asked] { return ++asked % 2 == 0; };
+    std::size_t cuts = 0;
+    PassEnd end = PassEnd::interrupted;
+    while (end == PassEnd::interrupted) {
+        end = fill_page_set(source, set, stop, [](DirEntry&) {});
+        cuts += end == PassEnd::interrupted ? 1 : 0;
+        REQUIRE(cuts < 10);
+    }
+    CHECK(end == PassEnd::done);
+    CHECK(cuts == 3);
+    set.seal();
+    PageSet whole(ListFloor{}, kPageSetBytes);
+    REQUIRE(fill_page_set(serve(batches()), whole, {}, [](DirEntry&) {}) == PassEnd::done);
+    whole.seal();
+    CHECK(names_of(set.page({}, 9)) == std::vector<std::string>{"a", "b", "c", "d", "e"});
+    CHECK(names_of(set.page({}, 9)) == names_of(whole.page({}, 9)));
+}
+
 TEST_CASE("fs_walk_win: a malformed batch or a failed source is a failed pass, never a short page",
           "[fs_walk][fs_win]") {
     PassEnd end = PassEnd::done;

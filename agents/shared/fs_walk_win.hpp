@@ -552,14 +552,15 @@ using DirBatchSource = std::function<std::optional<std::span<const std::byte>>()
 /// What one pass over a directory's records ended with.
 enum class PassEnd {
     done,        ///< the end of the directory: every record was offered
-    interrupted, ///< the stop hook fired before a batch: nothing of the pass is to be used
+    interrupted, ///< the stop hook fired before a batch: the names taken so far wait in `set` for the pass to continue
     failed,      ///< the source failed or a batch was malformed: a half-read directory is never a page
 };
 
 /// One pass over every record of a directory into `set` (the pass of a PageSet leg): each record is decoded, the
 /// ones `set` offers are typed by `finish(DirEntry&)` and added. `stop` (may be empty) is asked before every batch,
 /// so a pass is abandoned after at most one 64 KiB batch (about 600 records at the 106-byte minimum record) past the
-/// moment it turns true. The caller seals the set on `done` and drops it on anything else.
+/// moment it turns true. The caller seals the set on `done`, keeps it with the scan position on `interrupted` (the
+/// pass continues at the next batch) and drops it on `failed`.
 template <class Finish>
 [[nodiscard]] PassEnd fill_page_set(const DirBatchSource& next_batch, PageSet& set, const std::function<bool()>& stop,
                                     Finish&& finish) {
@@ -847,6 +848,7 @@ public:
     [[nodiscard]] ListResult list(const std::string& dir, std::size_t cap) {
         ListResult out;
         const Acquired a = open_listing(dir, out);
+        kept_.drop(); // this call reads the held handle from its first record: a cut pass on it cannot continue
         if (out.error)
             return out;
         win_detail::Scan scan;
@@ -867,40 +869,47 @@ public:
     /// over the held handle are kept in a PageSet, and the next page of the same directory, of the same identity
     /// (device, file id and creation stamp, HeldPages::serves), whose floor the set covers is served from it with no
     /// second pass; a set that cannot answer takes a new pass, which replaces it. `stop` (may be empty) is asked
-    /// before every batch of a pass and a true answer abandons the page as an `interrupted` one, leaving no set
-    /// behind. The error rules are list()'s.
+    /// before every batch of a pass and a true answer ends the call as an `interrupted` one with no page. The pass is
+    /// kept, not abandoned: the handle stays held in its frame and the names taken so far and the scan position stay
+    /// with the leg, and the next call for the same directory, identity and floor continues from the next batch (any
+    /// other call drops the pass; a failure leaves none). The error rules are list()'s.
     [[nodiscard]] ListResult list_page(const std::string& dir, const ListFloor& floor, std::size_t cap,
                                        const std::function<bool()>& stop) {
         ListResult out;
         const Acquired a = open_listing(dir, out);
         if (out.error) {
             pages_.reset();
+            kept_.drop();
             return out;
         }
-        if (pages_ && pages_->serves(dir, out, floor, cap)) {
-            ListResult served = pages_->set.page(floor, cap);
-            out.entries = std::move(served.entries);
-            out.truncated = served.truncated;
-            return out;
+        auto pass = kept_.take(dir, out, floor);
+        if (!pass) {
+            if (pages_ && pages_->serves(dir, out, floor, cap)) {
+                ListResult served = pages_->set.page(floor, cap);
+                out.entries = std::move(served.entries);
+                out.truncated = served.truncated;
+                return out;
+            }
+            pages_.reset(); // a pass replaces the set; one that fails or is stopped leaves none
+            pass.emplace(KeptPass<win_detail::Scan>{dir, out.dev, out.file_id, out.birth, floor,
+                                                    PageSet(floor, options_.page_set_bytes), win_detail::Scan{}});
         }
-        pages_.reset(); // a pass replaces the set; one that fails or is stopped leaves none
-        PageSet set(floor, options_.page_set_bytes);
-        win_detail::Scan scan;
-        switch (fill_page_set(source_of(a.handle, scan), set, stop, [this](DirEntry& e) { finish(e); })) {
+        switch (fill_page_set(source_of(a.handle, pass->state), pass->set, stop, [this](DirEntry& e) { finish(e); })) {
         case PassEnd::interrupted:
+            kept_.keep(std::move(*pass));
             return interrupted_page();
         case PassEnd::failed:
             out.error = true;
-            out.cause = win_rules::list_error_of(yuzu::agent::confined_fs::Reason::OsError, scan.error, 0);
+            out.cause = win_rules::list_error_of(yuzu::agent::confined_fs::Reason::OsError, pass->state.error, 0);
             return out;
         case PassEnd::done:
             break;
         }
-        set.seal();
-        ListResult served = set.page(floor, cap);
+        pass->set.seal();
+        ListResult served = pass->set.page(floor, cap);
         out.entries = std::move(served.entries);
         out.truncated = served.truncated;
-        pages_.emplace(HeldPages{dir, out.dev, out.file_id, out.birth, std::move(set)});
+        pages_.emplace(HeldPages{dir, out.dev, out.file_id, out.birth, std::move(pass->set)});
         return out;
     }
 
@@ -1033,6 +1042,7 @@ private:
     std::vector<Frame> stack_; // [0] the walk root, then one frame per directory below it
 
     std::optional<HeldPages> pages_; // the last paged pass (list_page)
+    KeptPassSlot<win_detail::Scan> kept_; // the pass the stop hook cut, continued by the next matching list_page
 };
 
 /// One positioned ReadFile on `h` as read_range's ReadOnce: the count read (0 at end of file), nullopt when the
