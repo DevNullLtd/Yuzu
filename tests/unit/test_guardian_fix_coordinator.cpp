@@ -477,6 +477,29 @@ TEST_CASE("fix coordinator: a stalled write that wrote nothing has its rule's ve
     CHECK(rig.port->restated_ids() == std::vector<std::string>{"a"});
 }
 
+TEST_CASE("fix coordinator: a stall report not yet stored is dropped once its write is back",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->result = {};
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a", EvalReason::Event, false));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = true;
+    }
+    rig.advance(10s);
+    CHECK(rig.co->stalled_writes() == 1);
+    rig.actions->set_hold(false);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.co->stalled_writes() == 0; }));
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = false;
+    }
+    rig.advance(10s); // past the retry delay
+    CHECK(rig.port->stall_count() == 0);
+}
+
 TEST_CASE("fix coordinator: a failed write is reported as attempted and not successful",
           "[guardian][fix]") {
     Rig rig;
