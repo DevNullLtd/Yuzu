@@ -1006,6 +1006,104 @@ TEST_CASE("file_search volumes: a unit takes the NTFS source on Windows only, an
     CHECK(units_hash({u}) == "db6f6df351ce15c0"); // the same fields, then the source
 }
 
+// ---- a unit of several trees ----
+
+namespace {
+
+Unit tree_of(const std::string& mount_point, const std::string& label) {
+    Unit u;
+    u.mount_point = mount_point;
+    u.fstype = "apfs";
+    u.label = label;
+    u.root_field = "/";
+    u.walk_root = mount_point;
+    return u;
+}
+
+} // namespace
+
+TEST_CASE("file_search volumes: the units hash of a plan with no firmlink prune is the hash it has always had",
+          "[file_search][file_search_volumes]") {
+    // pinned from the formula before a unit could hold several trees: a Linux plan and a Windows plan
+    Mounts lin;
+    lin.add("/", "ext4", "8:1").add("/home", "xfs", "8:2").add("/srv", "btrfs", "0:44", "/@srv");
+    CHECK(build_plan(lin.table(), "/", Os::linux_os).units_hash == "6fc97467aab72146");
+    Mounts win;
+    win.add("/C:", "NTFS", "0:5", "\\?\\Volume{0f1e2d3c-1111-2222-3333-444455556666}\\")
+        .add("/D:", "NTFS", "0:6", "\\?\\Volume{0f1e2d3c-1111-2222-3333-444455556677}\\", std::string(kNtfsEnumSource));
+    CHECK(build_plan(win.table(), std::string(fsr::kAllVolumesRoot), Os::windows).units_hash == "29d7cb43ce381f29");
+
+    // the same plan read through its trees: one tree per unit, in order, and the hash does not move
+    const VolumePlan p = build_plan(lin.table(), "/", Os::linux_os);
+    const auto flat = trees(p);
+    REQUIRE(flat.size() == p.units.size());
+    for (std::size_t i = 0; i < flat.size(); ++i)
+        CHECK(flat[i] == &p.units[i]);
+    CHECK(tree_count(p.units) == p.units.size());
+}
+
+TEST_CASE("file_search volumes: a unit's further trees are walked in order and each is in the units hash",
+          "[file_search][file_search_volumes]") {
+    Unit one = tree_of("/", "1:1");
+    one.container = "3";
+    Unit more_a = tree_of("/System/Volumes/Data", "1:5");
+    more_a.container = "3";
+    Unit more_b = tree_of("/System/Volumes/VM", "1:6");
+    more_b.container = "3";
+    Unit whole = one;
+    whole.more = {more_a, more_b};
+
+    VolumePlan p;
+    p.valid = true;
+    p.units = {whole, tree_of("/Volumes/x", "1:9")};
+    const auto flat = trees(p);
+    REQUIRE(flat.size() == 4);
+    CHECK(flat[0]->mount_point == "/");
+    CHECK(flat[1]->mount_point == "/System/Volumes/Data");
+    CHECK(flat[2]->mount_point == "/System/Volumes/VM");
+    CHECK(flat[3]->mount_point == "/Volumes/x");
+    CHECK(tree_count(p.units) == 4);
+
+    // every tree of a container shares the container's key; a tree of no container keys by its own identity
+    CHECK(flat[0]->key() == flat[1]->key());
+    CHECK(flat[1]->key() == flat[2]->key());
+    CHECK(flat[2]->key() != flat[3]->key());
+    CHECK(flat[3]->key() == flat[3]->label + '\x1f' + flat[3]->root_field + '\x1f' + flat[3]->fstype);
+
+    // the hash covers the trees: dropping or adding one, or reordering them, moves it
+    const std::string full = units_hash(p.units);
+    VolumePlan fewer = p;
+    fewer.units[0].more.pop_back();
+    CHECK(units_hash(fewer.units) != full);
+    VolumePlan swapped = p;
+    std::swap(swapped.units[0].more[0], swapped.units[0].more[1]);
+    CHECK(units_hash(swapped.units) != full);
+    // and the same trees listed as units of their own hash as one unit's trees do: grouping is not searched content
+    VolumePlan split;
+    split.units = {one, more_a, more_b, tree_of("/Volumes/x", "1:9")};
+    CHECK(units_hash(split.units) == full);
+    CHECK(other_source_hash(p.units) != full); // every tree's source is flipped
+}
+
+TEST_CASE("file_search volumes: a firmlink prune is part of the tree's hash, in order and by count",
+          "[file_search][file_search_volumes]") {
+    const Unit plain = tree_of("/System/Volumes/Data", "1:5");
+    Unit pruned = plain;
+    pruned.firmlink_prune = {"/System/Volumes/Data/Users"};
+    Unit more = plain;
+    more.firmlink_prune = {"/System/Volumes/Data/Users", "/System/Volumes/Data/opt"};
+    Unit reordered = plain;
+    reordered.firmlink_prune = {"/System/Volumes/Data/opt", "/System/Volumes/Data/Users"};
+    // one path more, a different path and a different order each move the hash; an empty prune adds nothing
+    const std::string h0 = units_hash({plain});
+    const std::string h1 = units_hash({pruned});
+    const std::string h2 = units_hash({more});
+    CHECK(h0 != h1);
+    CHECK(h1 != h2);
+    CHECK(h0 != h2);
+    CHECK(units_hash({reordered}) != h2);
+}
+
 // ---- the all-volumes root ----
 
 TEST_CASE("file_search volumes: the all-volumes root plans on Linux and macOS exactly as the root `/`",

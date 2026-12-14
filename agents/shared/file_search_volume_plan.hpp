@@ -199,7 +199,8 @@ inline constexpr std::string_view kNtfsEnumSource = "ntfs_enum";
 enum class UnitSource { walk, ntfs_enum };
 
 /// One mount the search walks, from its own mount point (or, for the mount that contains the root, from
-/// the root).
+/// the root). A unit is the thing one hung disk can stall: on macOS the mounts of one disk container are ONE unit,
+/// its first tree and the `more` that follow, each tree walked from its own mount point as a tree of its own.
 struct Unit {
     std::string mount_point;
     std::string fstype;
@@ -207,20 +208,48 @@ struct Unit {
     std::string root_field; // the mount's root inside its filesystem
     std::string walk_root;
     std::vector<std::string> prune; // mount points strictly below walk_root, in byte order
+    /// Paths of this tree the walk leaves to another tree because a verified firmlink reaches them there (macOS
+    /// data volume); empty for every other tree. Covered by the units hash, so a cursor ends when it changes.
+    std::vector<std::string> firmlink_prune;
     UnitSource source{UnitSource::walk};
+    /// The disk container this tree belongs to (macOS); empty when the tree is a unit of its own. Every tree of one
+    /// container carries the same value, which is what makes the key one.
+    std::string container;
+    std::vector<Unit> more; // the container's further trees, same shape, none with trees of its own
 
     /// The key an abandoned worker is recorded under: the volume's identity, never the spelling of its mount
     /// point (a Windows volume is reached as `/C:` or as `/Volume{guid}`, and one hung volume must not take a
     /// stalled slot per spelling). It is the identity build_plan already uses for one subtree mounted twice
-    /// (label and root field), plus the type, plus the source when it is not the walk. units_hash below covers
+    /// (label and root field), plus the type, plus the source when it is not the walk; a tree of a container
+    /// is keyed by the container, so a worker abandoned in one tree stalls its siblings. units_hash below covers
     /// the fields itself, mount point included, and does not go through key().
     [[nodiscard]] std::string key() const {
-        std::string out = label + '\x1f' + root_field + '\x1f' + fstype;
+        std::string out = container.empty() ? label + '\x1f' + root_field + '\x1f' + fstype : "container\x1f" + container;
         if (source == UnitSource::ntfs_enum)
             out.append(1, '\x1f').append(kNtfsEnumSource);
         return out;
     }
 };
+
+/// The trees of `units` in the order they are searched: each unit's first tree, then its `more`. The index of a
+/// volume cursor counts these.
+[[nodiscard]] inline std::vector<const Unit*> trees(const std::vector<Unit>& units) {
+    std::vector<const Unit*> out;
+    for (const Unit& u : units) {
+        out.push_back(&u);
+        for (const Unit& t : u.more)
+            out.push_back(&t);
+    }
+    return out;
+}
+
+/// How many trees `units` hold: what the volume cap counts and what a cursor index is checked against.
+[[nodiscard]] inline std::size_t tree_count(const std::vector<Unit>& units) {
+    std::size_t n = units.size();
+    for (const Unit& u : units)
+        n += u.more.size();
+    return n;
+}
 
 struct Refused {
     std::string mount_point;
@@ -237,6 +266,11 @@ struct VolumePlan {
     std::string other_source_hash; // units_hash with every unit's source swapped (walk <-> NTFS file records)
     std::string refused_hash; // 16 lowercase hex digits
 };
+
+/// The trees of a plan in search order (see trees(units)).
+[[nodiscard]] inline std::vector<const Unit*> trees(const VolumePlan& plan) {
+    return trees(plan.units);
+}
 
 namespace detail {
 
@@ -283,16 +317,23 @@ inline constexpr const char* kMacosDataVolume = "/System/Volumes/Data";
 
 } // namespace detail
 
-/// Covers the units only: mount point, label, root field and fstype of each, in order, and the source of a
-/// unit that is not walked (so a cursor is bound to the source that issued it, and a walk-only plan hashes as
-/// it did before there was a second source). Nothing about a refused mount changes it.
+/// Covers the trees only: mount point, label, root field and fstype of each, in order, and the source of a
+/// tree that is not walked (so a cursor is bound to the source that issued it, and a walk-only plan hashes as
+/// it did before there was a second source), and, after those, the firmlink prune of a tree that has one (a marker
+/// part, the count and each path in order: a tree with none adds nothing, so a plan without one hashes as it
+/// did before there was one). Nothing about a refused mount changes it.
 [[nodiscard]] inline std::string units_hash(const std::vector<Unit>& units) {
     std::vector<std::string> parts;
-    for (const auto& u : units) {
-        for (const auto* f : {&u.mount_point, &u.label, &u.root_field, &u.fstype})
+    for (const Unit* u : trees(units)) {
+        for (const auto* f : {&u->mount_point, &u->label, &u->root_field, &u->fstype})
             parts.push_back(*f);
-        if (u.source == UnitSource::ntfs_enum)
+        if (u->source == UnitSource::ntfs_enum)
             parts.emplace_back(kNtfsEnumSource);
+        if (!u->firmlink_prune.empty()) {
+            parts.emplace_back("firmlink_prune");
+            parts.push_back(std::to_string(u->firmlink_prune.size()));
+            parts.insert(parts.end(), u->firmlink_prune.begin(), u->firmlink_prune.end());
+        }
     }
     return detail::hash16("yuzu.file_search.units.v1", parts);
 }
@@ -304,8 +345,12 @@ inline constexpr const char* kMacosDataVolume = "/System/Volumes/Data";
 /// where only some flip matches neither hash and stays terminal `mount_table_changed`. Two sources only: a third
 /// would need this swap rewritten.
 [[nodiscard]] inline std::string other_source_hash(std::vector<Unit> units) {
-    for (auto& u : units)
-        u.source = u.source == UnitSource::ntfs_enum ? UnitSource::walk : UnitSource::ntfs_enum;
+    const auto flip = [](Unit& u) { u.source = u.source == UnitSource::ntfs_enum ? UnitSource::walk : UnitSource::ntfs_enum; };
+    for (auto& u : units) {
+        flip(u);
+        for (auto& t : u.more)
+            flip(t);
+    }
     return units_hash(units);
 }
 
