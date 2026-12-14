@@ -6149,9 +6149,10 @@ groups:
       # more than 30 sheds per 10 minutes (a lone shed every few minutes is noise) for 30.
       # observability-conventions.md asks for an expected transient to be suppressed by a metric
       # of the event that explains it. No metric here tells a slow healthy drain from a stall, so
-      # a long drain fires this. In a model (not a measurement) at 8 ms per push and the default
-      # budget, a replica's drain passes 30 minutes from about 16,000 agents when every heartbeat
-      # arrives at once, and from about 110,000 when heartbeats are evenly spread.
+      # a long drain fires this: about 23 minutes of shedding is enough, because the 10m window
+      # keeps the condition true after it stops. In a model (not a measurement) at 8 ms per push and
+      # the default budget, a replica's drain lasts that long from about 12,000 agents when every
+      # heartbeat arrives at once, and from about 86,000 when heartbeats are evenly spread.
       - alert: YuzuGuardianReconcileShedding
         expr: sum(increase(yuzu_server_guardian_reconciles_total{result="shed"}[10m])) > 30
         for: 30m
@@ -6180,7 +6181,7 @@ groups:
           summary: "Agents are not catching up with the Guardian policy generation"
           description: >-
             About {{ $value }} agent(s) (summed across core replicas, so one agent can be
-            counted twice) were re-pushed until the server slowed them to one push every
+            counted more than once) were re-pushed until the server slowed them to one push every
             300 s and have not acknowledged the current rule set since. The usual cause is a
             rule that fails to arm on the endpoint; if many gateway agents are counted at once,
             check that the server can reach the gateway. Find agents in the server log

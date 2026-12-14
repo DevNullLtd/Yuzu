@@ -481,7 +481,7 @@ An agent that is pushed and still reports an older generation is pushed less oft
 
 What this costs: a rule that starts arming again can wait up to 300 s longer for its next push, and the agent's forced re-apply after 10 suppressed pushes, which counts pushes rather than time, moves from about 330 s to about 42 minutes after the agent first falls behind, and about 55 minutes between later ones (arithmetic at the 30 s heartbeat, not measured). The state is in memory on each replica, so a server restart, or an agent that moves to another replica, starts again at 25 s. An agent that has not reported an older generation for more than about 11 minutes also starts again at 25 s; a generation read that keeps failing does not count as silence, and a shed agent that still heartbeats keeps its wait and its place in the count. There is no separate admission priority: the back-off already cuts a stuck agent to about a tenth of the pushes.
 
-`yuzu_server_guardian_agents_persistently_behind` counts the agents that reached the 300 s wait and have not caught up since, and `YuzuGuardianAgentsPersistentlyBehind` alerts when it stays above 0 for 30 minutes. A policy edit or agent restart does not remove a counted agent; two up-to-date heartbeats in a row do, and so does disconnecting.
+`yuzu_server_guardian_agents_persistently_behind` counts the agents that reached the 300 s wait and have not caught up since, and `YuzuGuardianAgentsPersistentlyBehind` alerts when it stays above 0 for about 30 minutes (gaps under 5 minutes are ignored). A policy edit or agent restart does not remove a counted agent; two up-to-date heartbeats in a row do, and so does disconnecting.
 
 What to do:
 
