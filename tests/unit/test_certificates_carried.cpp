@@ -43,6 +43,7 @@
 #include "cert_cms_signers_fixtures.hpp"
 #include "cert_corpus_fixtures.hpp"
 #include "certificates_operator_password_fixtures.hpp"
+#include "secret_wipe_probe.hpp"
 
 #include <openssl/asn1.h>
 #include <openssl/x509.h>
@@ -978,6 +979,75 @@ TEST_CASE("carried ranged: one image's reads share a running budget of 16 MiB an
         CHECK_FALSE(r.read_into(0, cd::kFileWindowBytes + 1, out));
         CHECK_FALSE(r.read_into(0, 1, out));
         CHECK(r.stop() == cd::detail::RangeStop::budget);
+    }
+}
+
+TEST_CASE("carried ranged: every exit of a ranged read wipes the blocks it held", "[certificates_carried][ranged][wipe]") {
+    using yuzu::test::WipeProbe;
+    struct Exit {
+        const char* what;
+        std::function<void(cd::FileLeg&)> shape;      // how the leg answers
+        std::chrono::steady_clock::time_point deadline; // the read's own clock
+        std::size_t len;                              // what the read asks for
+        bool held;                                    // a chunk was handed out
+        cd::detail::RangeStop stop;
+    };
+    const auto never = std::chrono::steady_clock::time_point::max();
+    const std::vector<Exit> exits{
+        {"a complete read", [](cd::FileLeg&) {}, never, 16, true, cd::detail::RangeStop::none},
+        {"a read the running budget refuses", [](cd::FileLeg&) {}, never, cd::kFileWindowBytes + 1, false,
+         cd::detail::RangeStop::budget},
+        {"a stop hook that fires", [](cd::FileLeg& l) { l.stop = [] { return true; }; }, never, 16, false,
+         cd::detail::RangeStop::stopped},
+        {"a deadline already passed", [](cd::FileLeg&) {}, std::chrono::steady_clock::time_point{}, 16, false,
+         cd::detail::RangeStop::deadline},
+        {"a chunk that fails", [](cd::FileLeg& l) {
+             const auto inner = l.read_chunk;
+             l.read_chunk = [inner](const std::string& p, std::uint64_t o, std::size_t n) {
+                 cd::rd::Chunk c = inner(p, o, n);
+                 c.status = cd::rd::ReadStatus::io;
+                 return c;
+             };
+         }, never, 16, true, cd::detail::RangeStop::failed},
+        {"a chunk whose stamp moved", [](cd::FileLeg& l) {
+             const auto inner = l.read_chunk;
+             l.read_chunk = [inner](const std::string& p, std::uint64_t o, std::size_t n) {
+                 cd::rd::Chunk c = inner(p, o, n);
+                 c.stamp.size = 99;
+                 return c;
+             };
+         }, never, 16, true, cd::detail::RangeStop::changed},
+    };
+    for (const Exit& e : exits) {
+        INFO(e.what);
+        WipeProbe probe;
+        std::vector<const void*> blocks;
+        cd::FileLeg leg;
+        leg.read_chunk = [&blocks](const std::string&, std::uint64_t, std::size_t n) {
+            cd::rd::Chunk c;
+            c.status = cd::rd::ReadStatus::ok;
+            c.bytes = yuzu::shared::SecretBytes(n, 'x');
+            blocks.push_back(c.bytes.data());
+            return c;
+        };
+        leg.now = [] { return std::chrono::steady_clock::time_point{} + std::chrono::seconds(1); };
+        e.shape(leg);
+        const std::string path = "/r/app.exe";
+        {
+            cd::detail::RangeReader r(leg, path, cd::rd::FileStamp{}, e.deadline);
+            yuzu::shared::SecretBytes out;
+            const bool ok = r.read_into(0, e.len, out);
+            CHECK(ok == (e.stop == cd::detail::RangeStop::none));
+            CHECK(r.stop() == e.stop);
+            if (ok)
+                CHECK(out.size() == e.len); // the control: what a completed read hands on is the block, held until `out` dies
+            else
+                CHECK(out.empty());
+        }
+        CHECK(blocks.empty() == !e.held);
+        for (const void* b : blocks)
+            CHECK(WipeProbe::wiped(b));
+        CHECK(WipeProbe::every_record_zero());
     }
 }
 
@@ -2213,6 +2283,100 @@ TEST_CASE("carried layers: a metadata file of several chunk calls is read twice 
         CHECK(read.over);
         CHECK(read.bytes.empty());
         CHECK(tree.reads_of(file) == 1);
+    }
+}
+
+TEST_CASE("carried layers: every exit of a metadata read wipes the blocks it held", "[certificates_carried][layers][wipe]") {
+    using yuzu::test::WipeProbe;
+    const std::string file = "/var/lib/docker/image/overlay2/repositories.json";
+    const std::string multi = "{\"Repositories\":{}}" + std::string(cd::kFileChunkBytes + cd::kFileChunkBytes / 2, ' ');
+    const std::string single = "{\"Repositories\":{}}";
+    struct Exit {
+        const char* what;
+        const std::string* body;
+        std::size_t cap;
+        std::size_t room;
+        layers::ReadState state;
+        bool delivers; // the bytes are handed on, so the caller's block is wiped when it lets go
+        std::function<void(Tree&, bool& cut)> setup;
+    };
+    const std::vector<Exit> exits{
+        {"a file of one chunk call", &single, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes, layers::ReadState::ok, true,
+         [](Tree&, bool&) {}},
+        {"a file of several chunk calls, read twice and equal", &multi, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes,
+         layers::ReadState::ok, true, [](Tree&, bool&) {}},
+        {"a second read that differs", &multi, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes, layers::ReadState::changed, false,
+         [](Tree& t, bool&) {
+             t.change = [](std::uint64_t offset, std::size_t before, yuzu::shared::SecretBytes& bytes, cd::rd::FileStamp&) {
+                 if (offset == 0 && before == 1)
+                     bytes[3] = 'X';
+             };
+         }},
+        {"a second read that finds the file gone", &multi, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes,
+         layers::ReadState::changed, false,
+         [](Tree& t, bool&) {
+             t.fail = [](std::uint64_t offset, std::size_t before) -> std::optional<cd::rd::ReadStatus> {
+                 return offset == 0 && before == 1 ? std::optional{cd::rd::ReadStatus::not_found} : std::nullopt;
+             };
+         }},
+        {"a second read that is refused", &multi, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes,
+         layers::ReadState::permission_denied, false,
+         [](Tree& t, bool&) {
+             t.fail = [](std::uint64_t offset, std::size_t before) -> std::optional<cd::rd::ReadStatus> {
+                 return offset == 0 && before == 1 ? std::optional{cd::rd::ReadStatus::permission_denied} : std::nullopt;
+             };
+         }},
+        {"a second read the stop cuts", &multi, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes, layers::ReadState::stopped,
+         false,
+         [](Tree& t, bool& cut) {
+             t.change = [&cut](std::uint64_t offset, std::size_t before, yuzu::shared::SecretBytes&, cd::rd::FileStamp&) {
+                 if (offset == 0 && before == 1)
+                     cut = true;
+             };
+         }},
+        {"a first read that fails after a chunk", &multi, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes,
+         layers::ReadState::failed, false,
+         [](Tree& t, bool&) {
+             t.fail = [](std::uint64_t offset, std::size_t) -> std::optional<cd::rd::ReadStatus> {
+                 return offset != 0 ? std::optional{cd::rd::ReadStatus::io} : std::nullopt;
+             };
+         }},
+        {"a second read that does not fit in the room", &multi, layers::kMaxReadBytes, 2 * multi.size(), layers::ReadState::ok,
+         false, [](Tree&, bool&) {}},
+        {"a file over its cap", &multi, 1024, layers::kMaxStoreMetaBytes, layers::ReadState::ok, false, [](Tree&, bool&) {}},
+    };
+    for (const Exit& e : exits) {
+        INFO(e.what);
+        WipeProbe probe;
+        Tree tree;
+        as_root(tree);
+        tree.files[file] = *e.body;
+        bool cut = false;
+        e.setup(tree, cut);
+        std::vector<const void*> blocks;
+        cd::FileLeg leg = tree.leg();
+        const auto inner = leg.read_chunk;
+        leg.read_chunk = [inner, &blocks](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
+            cd::rd::Chunk c = inner(path, offset, max_bytes);
+            if (c.bytes.data() != nullptr)
+                blocks.push_back(c.bytes.data());
+            return c;
+        };
+        const layers::StoreFs fs = scan::layer_store_fs(leg, [&cut] { return cut; });
+        const void* delivered = nullptr;
+        {
+            const layers::ReadSmall read = fs.read_small(file, e.cap, e.room);
+            CHECK(read.state == e.state);
+            CHECK((!read.over && read.bytes.size() != 0) == e.delivers);
+            delivered = read.bytes.data();
+        }
+        REQUIRE_FALSE(blocks.empty());
+        for (const void* b : blocks)
+            CHECK(WipeProbe::wiped(b)); // every chunk the reader was handed
+        if (e.delivers)
+            CHECK(WipeProbe::wiped(delivered)); // and the block the caller was given
+        CHECK(WipeProbe::every_record_zero());
+        CHECK(WipeProbe::count() >= blocks.size() + 1); // the control: the assembled block was held too
     }
 }
 

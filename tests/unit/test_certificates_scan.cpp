@@ -63,6 +63,7 @@
 #include "cert_ssh_openpgp_fixtures.hpp"
 #include "certificates_operator_password_fixtures.hpp"
 #include "fs_walk_fixture_tree.hpp"
+#include "secret_wipe_probe.hpp"
 #include "test_log_capture.hpp"
 
 
@@ -5172,4 +5173,173 @@ TEST_CASE("scan plan: a macOS user directory below a scan root is not entered, o
     (void)run_slice_rows(std::move(boot_plan), request_with({}, cd::kScanSourceKinds));
     CHECK_FALSE(boot.reads.contains("/Users/alice/k.pem")); // a scan root that is the users directory itself
     CHECK(boot.reads.contains("/Users/Shared/k.pem"));
+}
+
+TEST_CASE("scan reader: every exit of the whole-file reader wipes every block it held", "[certificates_scan][wipe]") {
+    using yuzu::test::WipeProbe;
+    struct Block {
+        const void* p;
+    };
+    // the leg a reader is given: it records the block of every chunk it hands out
+    const auto tracked = [](cd::FileLeg leg, std::vector<Block>& blocks) {
+        const auto inner = leg.read_chunk;
+        leg.read_chunk = [inner, &blocks](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
+            cd::rd::Chunk c = inner(path, offset, max_bytes);
+            if (c.bytes.data() != nullptr)
+                blocks.push_back({c.bytes.data()});
+            return c;
+        };
+        return leg;
+    };
+    struct Exit {
+        const char* what;
+        bool throws;
+        std::function<void(std::vector<Block>&)> run;
+    };
+    const std::string der = raw_of(corpus::kRsaLeafHex);
+    const auto big = [] {
+        FakeTree t;
+        t.files["/r/big.pem"] = padded_pem(1536 * 1024); // two chunk calls
+        return t;
+    };
+    cd::FileRoot multi = root_over("/r");
+    multi.verify_multi_chunk = true;
+    cd::FileRoot sniffed = root_over("/r", [](const std::string&) { return cd::Admit::sniff; });
+    sniffed.sniff_hit = [](std::string_view bytes) { return bytes.starts_with("-----BEGIN"); };
+
+    const std::vector<Exit> exits{
+        {"a complete read", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t;
+             t.files["/r/a.pem"] = pem_of(der);
+             CHECK(walk_all(cd::file_reader(root_over("/r"), tracked(t.leg(), blocks))).items.size() == 1);
+         }},
+        {"a read that fails", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t;
+             t.files["/r/a.pem"] = pem_of(der);
+             t.deny_from_read["/r/a.pem"] = 1;
+             (void)walk_all(cd::file_reader(root_over("/r"), tracked(t.leg(), blocks)));
+         }},
+        {"a second read that matches", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t = big();
+             CHECK(walk_all(cd::file_reader(multi, tracked(t.leg(), blocks))).items.size() == 1);
+         }},
+        {"a second read that differs", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t = big();
+             t.mutate = [](const std::string&, std::size_t read_number, std::string& served) {
+                 if (read_number == 2)
+                     served[served.size() - 10] ^= 0x01;
+             };
+             CHECK(walk_all(cd::file_reader(multi, tracked(t.leg(), blocks))).items.empty());
+         }},
+        {"a second read that fails", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t = big();
+             t.deny_from_read["/r/big.pem"] = 2;
+             CHECK(walk_all(cd::file_reader(multi, tracked(t.leg(), blocks))).items.empty());
+         }},
+        {"a stop during the first read", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t;
+             t.files["/r/big.pem"] = padded_pem(2560 * 1024); // three chunk calls
+             cd::FileLeg leg = tracked(t.leg(), blocks);
+             bool fired = false;
+             leg.stop = [&] {
+                 if (fired || t.reads["/r/big.pem"] < 2)
+                     return false;
+                 fired = true;
+                 return true;
+             };
+             (void)cd::file_reader(multi, leg)("", 256, 1u << 24);
+         }},
+        {"a stop during the second read", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t = big();
+             bool stop = false;
+             t.mutate = [&](const std::string&, std::size_t read_number, std::string&) {
+                 if (read_number == 2)
+                     stop = true;
+             };
+             cd::FileLeg leg = tracked(t.leg(), blocks);
+             leg.stop = [&] { return stop; };
+             (void)cd::file_reader(multi, leg)("", 256, 1u << 24);
+         }},
+        {"a sniff that misses", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t;
+             t.files["/r/a.dat"] = "not a certificate";
+             CHECK(walk_all(cd::file_reader(sniffed, tracked(t.leg(), blocks))).items.empty());
+         }},
+        {"a sniff that hits and a read that completes", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t;
+             t.files["/r/a.dat"] = pem_of(der);
+             CHECK(walk_all(cd::file_reader(sniffed, tracked(t.leg(), blocks))).items.size() == 1);
+         }},
+        {"a file the owner rule refuses after its sniff", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t;
+             t.files["/r/a.dat"] = pem_of(der);
+             t.owners["/r/a.dat"] = 4242;
+             t.link_counts["/r/a.dat"] = 1;
+             cd::FileRoot owned = sniffed;
+             owned.owner = 1000;
+             CHECK(walk_all(cd::file_reader(owned, tracked(t.leg(), blocks))).items.empty());
+         }},
+        {"a file the owner rule refuses after its whole read", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t;
+             t.files["/r/a.pem"] = pem_of(der);
+             t.owners["/r/a.pem"] = 4242;
+             t.link_counts["/r/a.pem"] = 1;
+             cd::FileRoot owned = root_over("/r");
+             owned.owner = 1000;
+             CHECK(walk_all(cd::file_reader(owned, tracked(t.leg(), blocks))).items.empty());
+         }},
+        {"a parser that throws, which the reader contains", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t;
+             t.files["/r/a.pem"] = pem_of(der);
+             cd::FileRoot throwing = root_over("/r");
+             throwing.parse = [](const std::string&, std::string_view) -> cd::ParsedFile { throw std::bad_alloc(); };
+             (void)walk_all(cd::file_reader(throwing, tracked(t.leg(), blocks)));
+         }},
+        {"a parser cut by the action's stop, so the file is read again", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t;
+             t.files["/r/a.pem"] = pem_of(der);
+             cd::FileRoot cut = root_over("/r");
+             int calls = 0;
+             cut.parse = [&calls](const std::string& name, std::string_view bytes) {
+                 if (++calls == 1) {
+                     cd::ParsedFile p;
+                     p.gaps.push_back({"partial", "deadline_exceeded"});
+                     return p;
+                 }
+                 return cd::parse_cert_file(name, bytes);
+             };
+             CHECK(walk_all(cd::file_reader(cut, tracked(t.leg(), blocks))).items.size() == 1);
+             CHECK(calls == 2);
+         }},
+    };
+    for (const Exit& e : exits) {
+        INFO(e.what);
+        WipeProbe probe;
+        std::vector<Block> blocks;
+        bool threw = false;
+        try {
+            e.run(blocks);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        CHECK(threw == e.throws);
+        for (const Block& b : blocks)
+            CHECK(WipeProbe::wiped(b.p)); // every chunk the reader was handed
+        CHECK(WipeProbe::every_record_zero());
+        if (!blocks.empty())
+            CHECK(WipeProbe::count() >= blocks.size() + 1); // the control: a block of the assembled bytes was held too
+    }
 }
