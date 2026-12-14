@@ -32,6 +32,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "secret_wipe_probe.hpp"
 #include "test_helpers.hpp"
 
 #include <file_search_position.hpp>
@@ -55,6 +56,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -71,6 +73,7 @@
 #include <unistd.h>
 
 namespace fs = std::filesystem;
+using yuzu::test::WipeProbe;
 using namespace yuzu::shared::fs_walk;
 namespace fs_read = yuzu::shared::fs_read;
 namespace fsr = yuzu::shared::file_search;
@@ -351,6 +354,58 @@ TEST_CASE("fs_walk_posix leg: pread_range through an injected read keeps the byt
             },
             0, 10);
         CHECK_FALSE(got.has_value());
+    }
+}
+
+TEST_CASE("fs_walk_posix leg: every exit of pread_range_with<SecretBytes> wipes the buffer it filled",
+          "[runtime][fs_walk][fs_posix][wipe]") {
+    using yuzu::shared::SecretBytes;
+    const std::string body = "0123456789abcdefghij";
+    WipeProbe probe;
+    const void* block = nullptr;
+    // Four bytes a call. `fail_at` > 0 fails the read at that offset with EIO, `throw_at` > 0 throws there.
+    const auto read = [&](off_t fail_at, off_t throw_at) {
+        return [&body, &block, fail_at, throw_at](off_t at, char* buf, std::size_t n) -> ssize_t {
+            if (block == nullptr)
+                block = buf; // the first call writes at the start of the block
+            if (throw_at > 0 && at >= throw_at)
+                throw std::runtime_error("read");
+            if (fail_at > 0 && at >= fail_at) {
+                errno = EIO;
+                return -1;
+            }
+            if (static_cast<std::size_t>(at) >= body.size())
+                return 0;
+            const std::size_t take = (std::min)({std::size_t{4}, n, body.size() - static_cast<std::size_t>(at)});
+            std::memcpy(buf, body.data() + at, take);
+            return static_cast<ssize_t>(take);
+        };
+    };
+    SECTION("a full read is wiped when its owner ends") {
+        {
+            const auto got = pread_range_with<SecretBytes>(read(0, 0), 0, 20);
+            REQUIRE(got.has_value());
+            CHECK(*got == body);
+            CHECK(WipeProbe::count() == 0);
+        }
+        CHECK(WipeProbe::wiped_once(block, 20));
+    }
+    SECTION("a short read at end of file keeps the capacity it asked for and wipes all of it") {
+        {
+            const auto got = pread_range_with<SecretBytes>(read(0, 0), 15, 100);
+            REQUIRE(got.has_value());
+            CHECK(*got == body.substr(15));
+        }
+        CHECK(WipeProbe::wiped_once(block, 100));
+    }
+    SECTION("an error after partial bytes answers nothing and wipes what it held") {
+        const auto got = pread_range_with<SecretBytes>(read(8, 0), 0, 20);
+        CHECK_FALSE(got.has_value());
+        CHECK(WipeProbe::wiped_once(block, 20));
+    }
+    SECTION("a read that throws wipes what it held") {
+        CHECK_THROWS(pread_range_with<SecretBytes>(read(0, 8), 0, 20));
+        CHECK(WipeProbe::wiped_once(block, 20));
     }
 }
 

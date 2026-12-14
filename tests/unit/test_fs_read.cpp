@@ -18,6 +18,8 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include "secret_wipe_probe.hpp"
+
 #include <file_search_load.hpp>
 #include <fs_read.hpp>
 
@@ -27,6 +29,7 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,6 +38,7 @@ namespace fr = yuzu::shared::fs_read;
 namespace ys = yuzu::shared;
 namespace fsl = yuzu::shared::file_search;
 using Clock = std::chrono::steady_clock;
+using yuzu::test::WipeProbe;
 using namespace std::chrono_literals;
 
 namespace {
@@ -306,6 +310,68 @@ TEST_CASE("fs_read: a read that ends before its first chunk has no stamp, and it
         CHECK(resumed.stop == fr::ReadStop::complete);
         CHECK(resumed.bytes == src.data);
         CHECK(resumed.stamp == src.stamp());
+    }
+}
+
+TEST_CASE("fs_read: every exit of stamped_chunk wipes the buffer it read", "[fs_read][wipe]") {
+    const fr::FileStamp a{1, 2, 10, 100, 0, 100, 0};
+    fr::FileStamp b = a;
+    b.mtime_ns += 1;
+    struct Exit {
+        const char* what;
+        bool first_stamp;   // the first stamp answers
+        bool read_answers;  // the read answers
+        bool second_stamp;  // the second stamp answers
+        bool same;          // and equals the first
+        bool second_throws; // the second stamp call throws
+        bool keeps;         // the chunk keeps the bytes (only ok does)
+    };
+    const Exit exits[] = {
+        {"no first stamp", false, true, true, true, false, false},
+        {"the read answers nothing", true, false, true, true, false, false},
+        {"no second stamp", true, true, false, true, false, false},
+        {"the stamps differ", true, true, true, false, false, false},
+        {"ok", true, true, true, true, false, true},
+        {"the second stamp call throws", true, true, true, true, true, false},
+    };
+    for (const Exit& e : exits) {
+        INFO(e.what);
+        WipeProbe probe;
+        const void* block = nullptr;
+        int stamps = 0;
+        const auto stamp = [&]() -> std::optional<fr::FileStamp> {
+            if (++stamps == 1)
+                return e.first_stamp ? std::optional<fr::FileStamp>{a} : std::nullopt;
+            if (e.second_throws)
+                throw std::runtime_error("stamp");
+            if (!e.second_stamp)
+                return std::nullopt;
+            return e.same ? a : b;
+        };
+        const auto read = [&]() -> std::optional<ys::SecretBytes> {
+            if (!e.read_answers)
+                return std::nullopt;
+            ys::SecretBytes bytes(std::string_view("abcd"));
+            block = bytes.data();
+            return std::optional<ys::SecretBytes>{std::move(bytes)};
+        };
+        {
+            std::optional<fr::Chunk> chunk;
+            if (e.second_throws) {
+                CHECK_THROWS(chunk = fr::stamped_chunk(stamp, read, 8));
+            } else {
+                chunk = fr::stamped_chunk(stamp, read, 8);
+                CHECK((chunk->status == fr::ReadStatus::ok) == e.keeps);
+            }
+            if (block != nullptr) {
+                // a refused read has been wiped by now; a kept one is wiped when the chunk is
+                CHECK(WipeProbe::wiped_once(block, 4) == !e.keeps);
+            }
+        }
+        if (block != nullptr)
+            CHECK(WipeProbe::wiped_once(block, 4));
+        else
+            CHECK(WipeProbe::count() == 0);
     }
 }
 
