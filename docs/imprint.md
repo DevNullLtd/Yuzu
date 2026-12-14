@@ -149,7 +149,9 @@ unloading the plugin does not wait out a pause.
 
 **After the switch is turned off.** Every baseline write is checked against the settings it ran under, in
 the same transaction. A step that was running when the switch went off, or when the list changed, stores
-nothing more: the write is refused and the next step reads the new settings.
+nothing more: the write is refused and the next step reads the new settings. A file already being hashed is
+read on to its end or its deadline (at most about an hour on Linux and macOS, 30 minutes on Windows), and the
+worker does no other work, budget eviction included, until that read returns; its result is then refused.
 
 **Volume states this build sets.**
 
@@ -246,7 +248,9 @@ a full disk never stops the store from shrinking.
 Imprint is on by default and has its own switch, `enabled`, per device. It does not wait for a release
 gate, and it is separate from the server's plugin kill switch (section 7).
 
-- `enabled=false` stops every index write, the walk, the hashing and all maintenance on that device. The
+- `enabled=false` stops every index write, the walk, the hashing and all maintenance on that device from
+  the next step: nothing is stored after it, but a file already being hashed is read on to its end or its
+  deadline and holds the worker, budget eviction included, until then (section 4). The
   store file and its contents stay on disk and are inert while it is off. Switching it on again resumes
   maintenance and the baseline from its last committed position.
 - `tags_enabled` is the separate switch for the tag Imprint may write on a file (ADR-3019 D10). This build

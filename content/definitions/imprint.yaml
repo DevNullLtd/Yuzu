@@ -30,7 +30,9 @@ metadata:
     switch on the device walks its local volumes and hashes their files by itself,
     yielding to the device's load. Setting enabled to false stops all index writes,
     walking, hashing and maintenance on that device (the indexing state reads off);
-    the store file and its contents stay on disk.
+    nothing is stored after it, but a file already being hashed is read on to its
+    deadline (up to about an hour) and holds maintenance until then. The store file
+    and its contents stay on disk.
     Lowering budget_bytes below what the store holds makes the next maintenance
     passes evict the coldest directories until the store fits; the state reads
     budget_reduction_pending until it does, and evicted entries are not
@@ -58,7 +60,9 @@ spec:
         displayName: Imprint Enabled
         description: >
           "true" (default) keeps Imprint on; "false" stops every index write
-          and all maintenance on the device. Valid: "true" | "false".
+          and all maintenance on the device, except that a file already being hashed
+          is read on to its deadline (up to about an hour) and holds maintenance until
+          then. Valid: "true" | "false".
         validation:
           pattern: "^(true|false)$"
       tags_enabled:
