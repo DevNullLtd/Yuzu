@@ -219,7 +219,7 @@ For `package_files` the catalogue row is the same (`FileRetrieval` · Read · ri
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
 | `package_files` | 🟡 planned · rung 1 · none yet | 🟡 planned · rung 1 · none yet | 🟡 constrained · rung 1 · the file lists of one package name from the dpkg and rpm databases through one bounded agent-core read; each listed path is reached from / through no-follow directory opens, with the extents of every regular file from FIEMAP; files are opened and never read |
-| `search` | 🟡 constrained · rung 1 · resumable search of one fixed volume, one slice per call: a whole-volume search of an NTFS volume by an elevated agent, on a device that reports no seek penalty and a bus that is reported and is not USB, FireWire, SD or MMC, enumerates the volume's NTFS file records through agent core and resolves every name of each match by file id; every other search is a sorted depth-first walk through parent-handle-relative no-reparse opens; the volume type and the drive type decide whether it is searched; the extents of every matched file from FSCTL_GET_RETRIEVAL_POINTERS on an attribute-only handle, after FSCTL_GET_EXTERNAL_BACKING rules out an externally backed file; matched files are opened for their attributes and read only when a version or product filter asks, by one bounded agent-core read that re-opens the file itself | 🟡 constrained · rung 1 · resumable sorted depth-first search of the requested root, one slice per call, through no-follow directory opens; the mount table from getmntinfo_r_np decides which mounts are searched; the extents of every matched regular file from F_LOG2PHYS_EXT; dataless files are never materialised; matched files are opened and read only when a version filter asks, by one bounded agent-core read of the executable header | 🟡 constrained · rung 1 · resumable sorted depth-first search of the requested root, one slice per call, through no-follow directory opens; the mount table from /proc/<pid>/mountinfo decides which mounts are searched; the extents of every matched regular file from FIEMAP; matched files are opened and read only when a version filter asks, by one bounded agent-core read of the executable header |
+| `search` | 🟡 constrained · rung 1 · resumable search of one fixed volume, or of every fixed volume in turn for a root of * (the volumes listed by one bounded agent-core read of their names, each queried by a bounded read of its facts), one slice per call: a whole-volume search of an NTFS volume by an elevated agent, on a device that reports no seek penalty and a bus that is reported and is not USB, FireWire, SD or MMC, enumerates the volume's NTFS file records through agent core and resolves every name of each match by file id; every other search is a sorted depth-first walk through parent-handle-relative no-reparse opens; the volume type and the drive type decide whether it is searched; the extents of every matched file from FSCTL_GET_RETRIEVAL_POINTERS on an attribute-only handle, after FSCTL_GET_EXTERNAL_BACKING rules out an externally backed file; matched files are opened for their attributes and read only when a version or product filter asks, by one bounded agent-core read that re-opens the file itself | 🟡 constrained · rung 1 · resumable sorted depth-first search of the requested root, one slice per call, through no-follow directory opens; the mount table from getmntinfo_r_np decides which mounts are searched, and a root of / or * adds one bounded agent-core read of the verified firmlinks; the extents of every matched regular file from F_LOG2PHYS_EXT; dataless files are never materialised; matched files are opened and read only when a version filter asks, by one bounded agent-core read of the executable header | 🟡 constrained · rung 1 · resumable sorted depth-first search of the requested root, one slice per call, through no-follow directory opens; the mount table from /proc/<pid>/mountinfo decides which mounts are searched; the extents of every matched regular file from FIEMAP; matched files are opened and read only when a version filter asks, by one bounded agent-core read of the executable header |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
@@ -227,7 +227,7 @@ For `package_files` the catalogue row is the same (`FileRetrieval` · Read · ri
 - **`package_files` / macOS** — planned: the action touches nothing and answers a partial coverage row and search|failed|unsupported
 - **`package_files` / Linux** — constrained: dpkg and rpm only; a path on a mount a search would not walk is a gap and is never opened; links are counted and never followed, except that the merged-usr alias is read as text and a path is rewritten under /usr only when a top-level bin or lib link reads exactly usr/<same> or /usr/<same>; one package name per call, continued by offset and list; the verdict reads partial when a path was not checked
 - **`search` / Windows** — constrained: fixed NTFS, ReFS, FAT, FAT32 and exFAT volumes only; a root of * is every volume of the host and /C: names one by its label; the listing of the volumes and the query of each share one 10 second budget, a host whose volumes do not all answer inside it ends the slice with mount_table_unreadable (search a volume by naming it as the root), and a volume that could not be queried is refused (volume_unreadable) while the others are searched; names compare upper-cased; the walk skips and counts links, junctions and mount points, and the NTFS enumeration matches a link as itself; a populated cloud-synced folder is searched; placeholder and offline files and folders are never opened (the NTFS enumeration counts such a file instead of naming it), except that each folder of the operator-named root's own path is opened (never listed) before any listing decision and that the NTFS enumeration opens the parent folder of a matched local file by id, for its attributes only (tracked in #8755); file ids are reported on NTFS only; a folder the agent's token is refused is a gap in the walk, while the NTFS enumeration lists names whatever a folder's access list says only while the backup privilege is enabled on that token (a name whose by-id open is refused is counted in gaps_dropped and not listed); with a filter, a link or other reparse-point file and a placeholder or offline file are never opened for data and are a version_unreadable gap, and the product filter is a name pattern (at most four *, and ?) matched without regard to ASCII case against the PE ProductName, a ProductName over 256 bytes being a version_unreadable gap; the search enables no extra privilege; the verdict reads partial when any volume, directory or name was not searched
-- **`search` / macOS** — constrained: names compare by Unicode normalisation and case folding whatever the volume's own rule, so a case-sensitive volume can over-match; folders protected by the system's privacy controls are permission-denied gaps; a search rooted at / or * reaches the data volume through its firmlinks and searches the part of that volume no firmlink names, each file once, and when the verified firmlinks are not read in time the data volume reads firmlinks_only and the verdict partial; the volumes of one APFS container are one unit, and an APFS snapshot of a volume that does not hold the root is refused (snapshot); a version filter matches the version a file declares (a Mach-O's dylib current version, else its source version, or a PE's file version), and a product filter is refused (product_unsupported); the verdict reads partial when any mount, directory or name was not searched
+- **`search` / macOS** — constrained: names compare by Unicode normalisation and case folding whatever the volume's own rule, so a case-sensitive volume can over-match; folders protected by the system's privacy controls are permission-denied gaps; a search rooted at / or * reaches the data volume through its firmlinks and searches the part of that volume no firmlink names, each file once, and when the verified firmlinks are not read in time the data volume reads firmlinks_only and the verdict partial; the volumes of one APFS container are one unit, an APFS snapshot of a volume that does not hold the root is refused (snapshot), and so is a removable volume or attached disk image and a hidden volume of another APFS container (fstype_not_allowed); a version filter matches the version a file declares (a Mach-O's dylib current version, else its source version, or a PE's file version), and a product filter is refused (product_unsupported); the verdict reads partial when any mount, directory or name was not searched
 - **`search` / Linux** — constrained: only local filesystem types on the allow-list are searched and every other mount is reported by its own row; a root of * is every local mount, planned as / is; the overlay mounted at / in a container is searched when every layer it names is a local directory, and is refused (network_mount, or fstype_not_allowed when a layer cannot be judged) otherwise; names compare byte for byte; a directory the agent cannot search is a gap, and the capability that lets the agent search directories of other accounts is held on the walking thread only around directory opens, directory listings and the leaf open (hygiene, not a boundary), and the same capability is raised for the open of a matched file's header when a version filter asks; an ELF matches a version filter only through a versioned SONAME (a numeric tail), and a PE's file version is read on every OS; a product filter is refused (product_unsupported); the verdict reads partial when any mount, directory or name was not searched
 <!-- END GENERATED -->
 
@@ -370,15 +370,15 @@ The gap causes `network_mount` and `private_namespace` are reserved for a search
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-12-03 · interactive user (elevated) · leg-hash ba6a2451a33c
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-14 · interactive user (elevated) · leg-hash aad790630254
 
 ```
 == action=search root=C:\yuzu-dev\yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
-match|/C:/yuzu-dev/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|342805ea2805abc4:00220000000b190e|2|1796293752|system
-extents|342805ea2805abc4:00220000000b190e|ok|1|0:0:2:resident
-match|/C:/yuzu-dev/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|342805ea2805abc4:00260000000b1911|2|1796293752|system
-extents|342805ea2805abc4:00260000000b1911|ok|1|0:0:2:resident
-match|/C:/yuzu-dev/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|342805ea2805abc4:002b0000000b1913|-|-|system
+match|/C:/yuzu-dev/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|342805ea2805abc4:0073000000093a1e|2|1797275426|system
+extents|342805ea2805abc4:0073000000093a1e|ok|1|0:0:2:resident
+match|/C:/yuzu-dev/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|342805ea2805abc4:002b000000094ad2|2|1797275426|system
+extents|342805ea2805abc4:002b000000094ad2|ok|1|0:0:2:resident
+match|/C:/yuzu-dev/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|342805ea2805abc4:0190000000094b92|-|-|system
 volume|/C:|NTFS|complete|none|extents=collected|entries=14
 coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
 search|ok|none|windows_upcase_v1|seq=0|q=4efbf165|links_skipped=0
@@ -390,15 +390,15 @@ search|failed|unsupported|-|seq=0|q=-|links_skipped=0
 [result_status] UNAVAILABLE / UNKNOWN / file_search:unsupported
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-03 · euid 501 · leg-hash ba6a2451a33c
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-14 · euid 501 · leg-hash aad790630254
 
 ```
 == action=search root=/private/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
-match|/private/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000001000011:000000003d5d2978|2|1796293769|system
-extents|0000000001000011:000000003d5d2978|ok|1|0:24896417792:2:-
-match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000001000011:000000003d5d2979|2|1796293769|system
-extents|0000000001000011:000000003d5d2979|ok|1|0:24896421888:2:-
-match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000001000011:000000003d5d297a|-|-|system
+match|/private/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000001000011:000000004095c312|2|1797272705|system
+extents|0000000001000011:000000004095c312|ok|1|0:351251296256:2:-
+match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000001000011:000000004095c313|2|1797272705|system
+extents|0000000001000011:000000004095c313|ok|1|0:351252500480:2:-
+match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000001000011:000000004095c314|-|-|system
 volume|/|apfs|complete|none|extents=collected|entries=14
 coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
 search|ok|none|macos_nfc_casefold_v1|seq=0|q=f25c9ba4|links_skipped=0
@@ -410,34 +410,34 @@ search|failed|unsupported|-|seq=0|q=-|links_skipped=0
 [result_status] UNAVAILABLE / UNKNOWN / file_search:unsupported
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-03 · euid 0 · leg-hash ba6a2451a33c
+**Linux** — captured: linux Ubuntu 26.04.1 LTS aarch64 · container · 2026-12-14 · euid 0 · leg-hash aad790630254
 
 ```
 == action=search root=/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
-match|/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000000000830:00000000000f8db8|2|1796293775|system
-extents|0000000000000830:00000000000f8db8|ok|1|0:0:4096:delalloc
-match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000000000830:00000000000f8db9|2|1796293775|system
-extents|0000000000000830:00000000000f8db9|ok|1|0:0:4096:delalloc
-match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000000000830:00000000000f8dba|-|-|system
-volume|/tmp|ext4|complete|none|extents=collected|entries=14
+match|/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|000000000000003f:00000000000042ef|2|1797273123|system
+extents|000000000000003f:00000000000042ef|ok|1|0:0:4096:delalloc
+match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|000000000000003f:00000000000042f3|2|1797273123|system
+extents|000000000000003f:00000000000042f3|ok|1|0:0:4096:delalloc
+match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|000000000000003f:00000000000042fd|-|-|system
+volume|/|overlay|complete|none|extents=collected|entries=14
 coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
 search|ok|none|bytes|seq=0|q=a3032aca|links_skipped=0
 [result_status] OK / FULL
 
 == action=package_files package=tar
-package|tar|dpkg|1.35+dfsg-4ubuntu0.4|amd64|installed|listed=27
-match|/usr/bin/tar|file|0000000000000830:000000000000089b|452624|1784555102|system
-extents|0000000000000830:000000000000089b|ok|1|0:8784793600:454656:-
-match|/usr/lib/mime/packages/tar|file|0000000000000830:0000000000000aa9|321|1764809848|system
-extents|0000000000000830:0000000000000aa9|ok|1|0:8837939200:4096:-
-match|/usr/sbin/rmt-tar|file|0000000000000830:0000000000003f06|56104|1784555102|system
-extents|0000000000000830:0000000000003f06|ok|1|0:9565888512:57344:-
-match|/usr/sbin/tarcat|file|0000000000000830:0000000000003f1c|936|1764809848|system
-extents|0000000000000830:0000000000003f1c|ok|1|0:9566355456:4096:-
-match|/usr/share/doc/tar/AUTHORS|file|0000000000000830:0000000000006288|601|1703056522|system
-extents|0000000000000830:0000000000006288|ok|1|0:9652989952:4096:-
-match|/usr/share/doc/tar/NEWS.gz|file|0000000000000830:0000000000006289|23590|1703056522|system
-… 12 of 31 rows shown
+package|tar|dpkg|1.35+dfsg-4ubuntu0.4|arm64|installed|listed=27
+match|/usr/bin/tar|file|000000000000003f:0000000000000276|472872|1784555102|system
+extents|000000000000003f:0000000000000276|ok|1|0:10351017984:475136:-
+match|/usr/lib/mime/packages/tar|file|000000000000003f:00000000000059e6|321|1764809848|system
+extents|000000000000003f:00000000000059e6|ok|1|0:10359099392:4096:-
+match|/usr/sbin/rmt-tar|file|000000000000003f:0000000000005a70|68312|1784555102|system
+extents|000000000000003f:0000000000005a70|ok|1|0:11008380928:69632:-
+match|/usr/sbin/tarcat|file|000000000000003f:0000000000005a7b|936|1764809848|system
+extents|000000000000003f:0000000000005a7b|ok|1|0:10359377920:4096:-
+match|/usr/share/doc/tar/changelog.Debian.gz|file|000000000000003f:000000000000675b|1793|1784555102|system
+extents|000000000000003f:000000000000675b|ok|1|0:10461597696:4096:-
+match|/usr/share/doc/tar/copyright|file|000000000000003f:000000000000675c|6560|1764809848|system
+… 12 of 17 rows shown
 [result_status] OK / FULL
 ```
 <!-- END GENERATED -->
