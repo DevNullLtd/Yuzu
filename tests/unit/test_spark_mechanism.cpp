@@ -36269,10 +36269,12 @@ TEST_CASE("Registry chain (real mechanism): stop and unwatch with an event verif
 
 // W35, the install counts (the arm counts are A-5's): a root-sheltered Ancestor watch arms no node,
 // but each of its periodic verifications installs a fresh zero-node chain (one chain event per
-// interval, cause root, no open), so the installs grow by exactly one per verification while no
-// worker stage ever runs. Positive control: after the establishment the install count is exactly
-// one.
-// Mutation pinned: a periodic harvest that disposes its chain (the install count stays at one).
+// interval, cause root, no open), so the installs grow by one per verification while no worker
+// stage ever runs. Positive control: the establishment installs a chain. The watch sits on the
+// HKCU root, so a new top-level key made by anything else on the box fires it and re-arms with one
+// more install: each count is exact with no root notification, and bounded by them otherwise.
+// Mutation pinned: a periodic harvest that disposes its chain (the install count stays at one; a
+// run with enough root notifications can mask it).
 TEST_CASE("Registry chain (real mechanism): a root-sheltered watch installs a zero-node chain at every "
           "periodic verification (#7877 R3 A-6b, W35 install counts)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {
@@ -36288,13 +36290,19 @@ TEST_CASE("Registry chain (real mechanism): a root-sheltered watch installs a ze
     RegVerifyHarness h(rig.targets(), ctl(60s), nullptr, "HKCU", /*wait_healthy=*/false);
     RootStopGuard stop_on_exit(h);
     establish_root_sheltered(h, 1);
-    CHECK(h.counters().chain_installed_total == 1);
+    const auto e = h.counters();
+    const auto e_later = h.counters(); // read second, so its fires cover e's installs
+    CHECK(e.chain_installed_total >= 1);
+    CHECK(e.chain_installed_total <= 1 + e_later.notifications_consumed);
     h.apply(ctl(20ms));
     REQUIRE(eventually([&] { return h.counters().verify_launched >= 4; }, kDeafBound));
     h.apply(ctl(60s));
     REQUIRE(quiesced(h));
     const auto c = h.counters();
-    CHECK(c.chain_installed_total == 1 + c.verify_launched); // one install per verification
+    const auto later = h.counters(); // read second, so its counts cover c's installs
+    CHECK(c.chain_installed_total >= 1 + c.verify_launched); // one install per verification
+    CHECK(c.chain_installed_total <=
+          1 + later.verify_launched + later.notifications_consumed); // plus one per root fire
     CHECK(chain_partial_of(c, registry_chain::ChainCause::root) == c.chain_installed_total);
     CHECK(st->worker_stage_calls() == 0);
     CHECK(c.chain_nodes_live == 0);
