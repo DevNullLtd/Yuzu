@@ -101,8 +101,8 @@ These are all the reasons. The classifier tries its rules in this order and the 
 
 ### `effect_assumed`
 
-These are all the reasons. Each is a failure after a 2xx status line with the request body fully
-written and acknowledged:
+These are all the reasons. Each applies to a 2xx answer after the request body was fully written
+and acknowledged (or was empty), when the response could not be used:
 
 | Reason | When |
 |---|---|

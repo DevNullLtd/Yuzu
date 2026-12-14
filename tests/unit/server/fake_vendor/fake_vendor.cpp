@@ -314,8 +314,9 @@ struct SslDel {
 
 /// A connection thread and its owner: a joinable thread never reaches a destructor or an
 /// assignment unretired (`std::terminate` otherwise). `retire()` joins a thread that has set `done`
-/// and detaches one that has not; only `Listener::stop()` calls it on a thread it waited for, so
-/// the detach is the bounded-stop fallback described there.
+/// and detaches one that has not. `Listener::stop()` calls it after waiting `stop_join_timeout`
+/// (the bounded-stop fallback described there); the destructor and the move assignment call it as
+/// a backstop for a thread `stop()` never reached.
 struct ConnThread {
     std::thread th;
     std::shared_ptr<std::atomic<bool>> done;

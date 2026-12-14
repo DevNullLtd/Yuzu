@@ -19,10 +19,11 @@
  *
  */
 
-// Whole file compiled out under TSan: the cases drive the real transport (a loopback httplib
-// client) or the fake vendor's threads, and httplib's connect hits the glibc getaddrinfo_a crash
-// under this repo's TSan build (#2504), as in test_webhook_store.cpp and the other loopback-httplib
-// tests. The watchdog and the fixture's threads therefore have no TSan coverage from this file.
+// Whole file compiled out under TSan: most cases drive the real transport, whose loopback httplib
+// client hits the glibc getaddrinfo_a crash under this repo's TSan build (#2504), as in
+// test_webhook_store.cpp and the other loopback-httplib tests. The few cases that build no client
+// (config checks, refusals before any connect) go with them, because the guard covers the whole
+// file. The watchdog and the fixture's threads therefore have no TSan coverage from this file.
 #if defined(__has_feature)
 #if __has_feature(thread_sanitizer)
 #define YUZU_TSAN_BUILD 1
