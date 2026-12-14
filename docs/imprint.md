@@ -119,7 +119,8 @@ reported as excluded under its own `own_store` row, and none is opened, stored o
   byte-exact on Linux, Unicode-normalised and case-folded on macOS, and upper-cased with the invariant
   locale's table on Windows (a name that is not valid UTF-8 compares as its bytes). On macOS an entry under
   `/var`, `/tmp` or `/etc` is stored with its `/private` spelling as well, so `configure` answers more
-  entries than were sent and the stored list can hold more than 256. A path reached through a link excludes
+  entries than were sent, and a list whose stored form would hold more than 256 entries is refused with
+  nothing stored. A path reached through a link excludes
   nothing, because only the walked spelling is compared. `configure` answers the stored list, in its
   normalised spelling.
 - **A whole volume.** A list entry at or above a volume's root excludes the volume: its `excluded` row is the
