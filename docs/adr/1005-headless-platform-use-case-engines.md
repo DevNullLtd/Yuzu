@@ -2866,16 +2866,12 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      - **A dated exception.** The v1-keyed row
        `get.api-v1-executions-param-targets` in
        `scripts/ci/api-parity/executions.json` reads
-       `exception:#8532 revisit:2027-01-31`, is pinned in
+       `exception:#5963 revisit:2027-01-31`, is pinned in
        `STRICT_EXCEPTION_PINS`, and counts untwinned, which is why
-       `BASELINE_UNTWINNED` rose by one (189 to 190). The gate's strict row shape
-       needs an issue number and no issue tracks this tool yet: #8532 (the MCP
-       `list_pending_approvals` continuation marker) is named only to satisfy
-       that shape and does not track it. The tracker is filed once this change
-       is on dev; the row, its pin, the baseline comment in
-       `check-api-parity.py`, this entry and the parity ledger paragraph then
-       take its number in one docs-only change. The row is retired, and the
-       baseline lowered, when the tool lands. The tool calls
+       `BASELINE_UNTWINNED` rose by one (189 to 190). #5963 is the standing
+       tracker for REST routes that have no MCP tool; this route is added to its
+       table once this change is on dev. The row is retired, and the baseline
+       lowered, when the tool lands. The tool calls
        `ExecutionTracker::get_targets_checked` and `execution_targets_visible`,
        so the admission rule and the audit row are specified once.
      - **The exception relaxes no control.** The route requires the fleet-read
