@@ -56,20 +56,17 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "configure",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 1,
-         "sqlite; the baseline walks the local filesystems on the allow-list from /proc/self/mountinfo through "
-         "no-follow directory opens and hashes regular files under a held descriptor",
-         nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
+         "the baseline reads the directories and files of the local filesystems on the allow-list from "
+         "/proc/self/mountinfo through no-follow opens and hashes regular files under a held descriptor"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 1,
-         "sqlite; the baseline walks the local filesystems from the mount table through no-follow directory "
-         "opens and hashes regular files under a held descriptor, never a dataless file",
-         nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
+         "the baseline reads the directories and files of the local filesystems from the mount table through "
+         "no-follow opens and hashes regular files under a held descriptor, never a dataless file"},
         /* .windows_leg = */
-        {YUZU_SUPPORT_SUPPORTED, 1,
-         "sqlite; the baseline walks the fixed NTFS drives through handle-relative directory opens and hashes "
-         "regular files under a held handle, never a cloud placeholder",
-         nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
+         "the baseline reads the directories and files of the fixed NTFS drives through handle-relative opens "
+         "and hashes regular files under a held handle, never a cloud placeholder"},
     },
 };
 
