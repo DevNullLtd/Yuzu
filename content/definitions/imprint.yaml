@@ -1,5 +1,5 @@
 ## Imprint Definitions
-## Reads or sets Imprint's local switch and byte budget (ADR-3019).
+## Reads or sets Imprint's local switch, byte budget and excluded directories (ADR-3019).
 ## Plugin: imprint | Actions: configure
 ##
 ## Imprint keeps a retained file identity index on each device. It is on by default and has its
@@ -18,7 +18,7 @@ metadata:
   displayName: Configure Imprint
   version: 1.0.0
   description: >
-    Reads or sets Imprint's local switch and byte budget on a device. With no
+    Reads or sets Imprint's local switch, byte budget and excluded directories on a device. With no
     parameter it changes nothing and answers the current settings, the indexing
     state, the store's size and its entry count. With one or more parameters it checks every one
     first; if any is malformed the call stops with exit code 1 and an error| line
@@ -90,6 +90,20 @@ spec:
           the floor off.
         validation:
           pattern: "^[0-9]+$"
+      excluded_dirs:
+        type: string
+        displayName: Excluded Directories
+        description: >
+          A JSON array of absolute directory paths Imprint leaves out of the index, for
+          example ["/srv/backups","D:/scratch"]; "[]" clears the list. Default "[]". At most 256
+          paths, each at most 4096 bytes: a Linux or macOS path starts with / and a Windows
+          path with a drive letter, and a relative path, a UNC path, a path with a . or ..
+          component and a NUL are refused. The list replaces the stored one, repeated and
+          trailing separators are dropped, a path is matched on whole components and compared
+          by the device's own case rule (ASCII only on Windows). A malformed list stores
+          nothing and the call answers an error| line.
+        validation:
+          pattern: '^\s*\[[\s\S]*\]\s*$'
 
   result:
     # setting|<key>|<value>     one row per setting, in this order
@@ -107,8 +121,8 @@ spec:
       - name: name
         type: string
         description: >-
-          The setting key (enabled, tags_enabled, budget_bytes, free_disk_floor_bytes), "state" on
-          the indexing row, or the store figure (data_bytes, physical_bytes, entries) on a store row.
+          The setting key (enabled, tags_enabled, budget_bytes, free_disk_floor_bytes,
+          excluded_dirs), "state" on the indexing row, or the store figure (data_bytes, physical_bytes, entries) on a store row.
         example: "budget_bytes"
         platforms: [windows, linux, darwin]
       - name: value
@@ -116,8 +130,9 @@ spec:
         description: >-
           The value as a string. The indexing state is one of off, disabled_budget_too_small,
           measurement_failed, budget_reduction_pending, capped, paused_low_disk, active. The
-          store sizes are whole bytes and entries is the number of names the index holds; each is
-          "unknown" when it could not be read.
+          excluded_dirs value is the stored list as compact ASCII JSON, with a | in a path written
+          as \u007c so a row keeps its three columns. The store sizes are whole bytes and entries
+          is the number of names the index holds; each is "unknown" when it could not be read.
         example: "4294967296"
         platforms: [windows, linux, darwin]
 

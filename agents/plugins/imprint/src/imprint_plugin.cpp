@@ -15,13 +15,17 @@
  *   "configure" -- reads or sets the local switch and the budget. Parameters (all optional):
  *       enabled, tags_enabled  "true" | "false"
  *       budget_bytes, free_disk_floor_bytes  whole bytes
+ *       excluded_dirs  a JSON array of absolute directory paths (at most 256), "[]" clears it
  *     Every parameter is validated before any is stored. With no parameter it changes nothing.
- *     It answers one row per setting, then the indexing state and the store's size and entry count:
+ *     It answers one row per setting, then the indexing state and the store's size and entry count
+ *     (the excluded_dirs row spells a `|` in a path as the JSON escape \u007c, so a row keeps
+ *     its three columns):
  *       setting|<key>|<value>   indexing|state|<state>   store|<figure>|<n>
  *     (figure: data_bytes, physical_bytes, or entries; `unknown` when it could not be read)
  */
 
 #include "imprint_db.hpp"
+#include "imprint_exclusions.hpp"
 #include "imprint_maintenance.hpp"
 
 #include <yuzu/plugin.hpp>
@@ -241,6 +245,14 @@ private:
             }
             *slot = *value;
         }
+        if (params.has("excluded_dirs")) {
+            auto dirs = imprint::parse_excluded_dirs(params.get("excluded_dirs"));
+            if (!dirs) {
+                ctx.write_output("error|" + yuzu::util::safe_output_field(dirs.error()));
+                return 1;
+            }
+            change.excluded_dirs = std::move(*dirs);
+        }
 
         // Phase 2: one store call writes only the keys the request named and answers the settings
         // read in that same transaction, so a concurrent call cannot be overwritten with a stale
@@ -271,6 +283,8 @@ private:
         ctx.write_output(std::format("setting|tags_enabled|{}", s.tags_enabled ? "true" : "false"));
         ctx.write_output(std::format("setting|budget_bytes|{}", s.budget_bytes));
         ctx.write_output(std::format("setting|free_disk_floor_bytes|{}", s.free_disk_floor_bytes));
+        ctx.write_output(
+            std::format("setting|excluded_dirs|{}", imprint::wire_text(s.excluded_dirs)));
         ctx.write_output(std::format(
             "indexing|state|{}",
             imprint::to_string(db.indexing_state_now(s, free_disk_bytes(db.path())))));

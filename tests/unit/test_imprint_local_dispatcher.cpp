@@ -19,11 +19,13 @@
 #include <yuzu/string_utils.hpp>
 
 #include "imprint_db.hpp"
+#include "imprint_exclusions.hpp"
 #include "imprint_maintenance.hpp"
 #include "local_dispatcher.hpp"
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -124,6 +126,13 @@ struct Running {
         yuzu::agent::LocalDispatcher dispatcher;
         return dispatcher.run(plugin->descriptor(), "configure", params);
     }
+    /// The same call with values built at run time: the strings outlive the call.
+    Result run_text(const std::vector<std::pair<std::string, std::string>>& named) {
+        std::vector<YuzuParam> params;
+        for (const auto& [name, value] : named)
+            params.push_back({name.c_str(), value.c_str()});
+        return run(std::move(params));
+    }
     fs::path store() const { return dir.path / "imprint.db"; }
 };
 
@@ -210,11 +219,12 @@ TEST_CASE("imprint plugin: configure with no parameter answers the defaults and 
     const auto first = r.run();
     REQUIRE(first.rc == 0);
     const auto first_rows = captured_rows(first.captured);
-    REQUIRE(first_rows.size() == 8);
+    REQUIRE(first_rows.size() == 9);
     CHECK(first_rows[0] == "setting|enabled|true");
     CHECK(first_rows[1] == "setting|tags_enabled|true");
     CHECK(first_rows[2] == "setting|budget_bytes|4294967296");
     CHECK(first_rows[3] == "setting|free_disk_floor_bytes|1073741824");
+    CHECK(first_rows[4] == "setting|excluded_dirs|[]");
 
     // The free-disk floor is the one setting that depends on the machine running the test: zero
     // it so the state row is the same on a full disk.
@@ -225,15 +235,16 @@ TEST_CASE("imprint plugin: configure with no parameter answers the defaults and 
     CHECK(result.rc == 0);
     CHECK(result.result_status == YUZU_RESULT_STATUS_OK);
     const auto rows = captured_rows(result.captured);
-    REQUIRE(rows.size() == 8);
+    REQUIRE(rows.size() == 9);
     CHECK(rows[0] == "setting|enabled|true");
     CHECK(rows[1] == "setting|tags_enabled|true");
     CHECK(rows[2] == "setting|budget_bytes|4294967296");
     CHECK(rows[3] == "setting|free_disk_floor_bytes|0");
-    CHECK(rows[4] == "indexing|state|active");
-    CHECK(rows[5].rfind("store|data_bytes|", 0) == 0);
-    CHECK(rows[6].rfind("store|physical_bytes|", 0) == 0);
-    CHECK(rows[7] == "store|entries|0"); // an empty store holds no entry
+    CHECK(rows[4] == "setting|excluded_dirs|[]");
+    CHECK(rows[5] == "indexing|state|active");
+    CHECK(rows[6].rfind("store|data_bytes|", 0) == 0);
+    CHECK(rows[7].rfind("store|physical_bytes|", 0) == 0);
+    CHECK(rows[8] == "store|entries|0"); // an empty store holds no entry
     CHECK(stored_settings(r.store()) == before);
 }
 
@@ -259,15 +270,15 @@ TEST_CASE("imprint plugin: configure reports the entry count, and unknown when i
     }
     const auto counted = r.run();
     REQUIRE(counted.rc == 0);
-    CHECK(captured_rows(counted.captured)[7] == "store|entries|3");
+    CHECK(captured_rows(counted.captured)[8] == "store|entries|3");
 
     // A count that cannot be read is `unknown` and the answer still carries the rest: never 0.
     exec_raw(r.store(), "DROP TABLE paths");
     const auto unreadable = r.run();
     CHECK(unreadable.rc == 0);
     const auto rows = captured_rows(unreadable.captured);
-    REQUIRE(rows.size() == 8);
-    CHECK(rows[7] == "store|entries|unknown");
+    REQUIRE(rows.size() == 9);
+    CHECK(rows[8] == "store|entries|unknown");
 }
 
 TEST_CASE("imprint plugin: a switch set through configure is the stored switch", "[imprint][actions]") {
@@ -276,7 +287,7 @@ TEST_CASE("imprint plugin: a switch set through configure is the stored switch",
     auto off = r.run({{"enabled", "false"}});
     CHECK(off.rc == 0);
     CHECK(captured_rows(off.captured)[0] == "setting|enabled|false");
-    CHECK(captured_rows(off.captured)[4] == "indexing|state|off");
+    CHECK(captured_rows(off.captured)[5] == "indexing|state|off");
     CHECK_FALSE(stored_settings(r.store()).enabled);
 
     // A request that does not name the switch leaves it where it is, and says so.
@@ -299,9 +310,9 @@ TEST_CASE("imprint plugin: a budget below the minimum is accepted and reported a
     const auto result = r.run({{"budget_bytes", "1048576"}, {"free_disk_floor_bytes", "0"}});
     CHECK(result.rc == 0);
     const auto rows = captured_rows(result.captured);
-    REQUIRE(rows.size() == 8);
+    REQUIRE(rows.size() == 9);
     CHECK(rows[2] == "setting|budget_bytes|1048576");
-    CHECK(rows[4] == "indexing|state|disabled_budget_too_small");
+    CHECK(rows[5] == "indexing|state|disabled_budget_too_small");
 }
 
 TEST_CASE("imprint plugin: the largest budget is stored and answered, and one past it is refused",
@@ -313,9 +324,9 @@ TEST_CASE("imprint plugin: the largest budget is stored and answered, and one pa
     const auto top = r.run({{"budget_bytes", "9223372036854775807"}, {"free_disk_floor_bytes", "0"}});
     CHECK(top.rc == 0);
     const auto rows = captured_rows(top.captured);
-    REQUIRE(rows.size() == 8);
+    REQUIRE(rows.size() == 9);
     CHECK(rows[2] == "setting|budget_bytes|9223372036854775807");
-    CHECK(rows[4] == "indexing|state|active");
+    CHECK(rows[5] == "indexing|state|active");
     CHECK(stored_settings(r.store()).budget_bytes == 9223372036854775807LL);
 
     const auto over = r.run({{"budget_bytes", "9223372036854775808"}});
@@ -344,6 +355,116 @@ TEST_CASE("imprint plugin: a malformed parameter refuses the whole request", "[i
         // The valid half of a refused request is not stored either.
         CHECK(stored_settings(r.store()) == before);
     }
+}
+
+namespace {
+/// A directory spelling the host's own rule accepts: a drive letter on Windows, rooted at / elsewhere.
+std::string host_dir(const std::string& posix) {
+#ifdef _WIN32
+    return "C:" + posix;
+#else
+    return posix;
+#endif
+}
+
+/// The value column of the one `setting|excluded_dirs|...` row, the row split on `|`.
+std::string excluded_row_value(const std::vector<std::string>& rows) {
+    for (const auto& row : rows) {
+        if (row.rfind("setting|excluded_dirs|", 0) != 0)
+            continue;
+        std::vector<std::string> cols;
+        std::size_t from = 0;
+        for (std::size_t at; (at = row.find('|', from)) != std::string::npos; from = at + 1)
+            cols.push_back(row.substr(from, at - from));
+        cols.push_back(row.substr(from));
+        REQUIRE(cols.size() == 3);
+        return cols[2];
+    }
+    FAIL("no excluded_dirs row");
+    return {};
+}
+} // namespace
+
+TEST_CASE("imprint plugin: the excluded directories are stored, answered and cleared",
+          "[imprint][actions]") {
+    Running r;
+    r.start();
+    const auto a = host_dir("/srv/backups");
+    const auto b = host_dir("/opt/scratch");
+    // Out of order, with a repeated separator, a trailing one and a duplicate: the stored list is
+    // sorted, de-duplicated and spelled without them.
+    const auto set = r.run_text({{"free_disk_floor_bytes", "0"},
+                            {"excluded_dirs", "[\"" + b + "//x/\",\"" + a + "\",\"" + a + "/\"]"}});
+    REQUIRE(set.rc == 0);
+    const std::vector<std::string> want = {b + "/x", a}; // sorted on the spelling, so b < a
+    const auto stored = stored_settings(r.store()).excluded_dirs;
+    CHECK(stored == [&] {
+        auto v = want;
+        std::ranges::sort(v);
+        return v;
+    }());
+    CHECK(excluded_row_value(captured_rows(set.captured)) == wire_text(stored));
+
+    // A call that names no excluded_dirs leaves the list alone and still answers it.
+    const auto other = r.run_text({{"tags_enabled", "false"}});
+    REQUIRE(other.rc == 0);
+    CHECK(stored_settings(r.store()).excluded_dirs == stored);
+    CHECK(excluded_row_value(captured_rows(other.captured)) == wire_text(stored));
+
+    const auto cleared = r.run_text({{"excluded_dirs", "[]"}});
+    REQUIRE(cleared.rc == 0);
+    CHECK(stored_settings(r.store()).excluded_dirs.empty());
+    CHECK(excluded_row_value(captured_rows(cleared.captured)) == "[]");
+}
+
+TEST_CASE("imprint plugin: a malformed excluded directory list refuses the whole request",
+          "[imprint][actions]") {
+    Running r;
+    r.start();
+    REQUIRE(r.run_text({{"excluded_dirs", "[\"" + host_dir("/srv/keep") + "\"]"}}).rc == 0);
+    const auto before = stored_settings(r.store());
+    std::string many = "[";
+    for (int i = 0; i < 257; ++i)
+        many += (i ? ",\"" : "\"") + host_dir("/d/" + std::to_string(i)) + "\"";
+    many += "]";
+    const std::vector<std::string> bad = {
+        "[\"docs/relative\"]",                           // not absolute
+        "[\"" + host_dir("/a/../b") + "\"]",             // a .. component
+        "[\"" + host_dir("/a/./b") + "\"]",              // a . component
+        "[\"\\\\\\\\server\\\\share\\\\x\"]",            // a UNC path
+        many,                                            // 257 entries
+        "{\"dirs\":[]}",                                 // not an array
+        "[1]",                                           // not a string
+        "[\"" + host_dir("/ok") + "\",",                 // not JSON
+        "",                                              // nothing
+    };
+    for (const auto& list : bad) {
+        INFO(list.substr(0, 60));
+        // The valid half of a refused request is not stored either.
+        const auto result = r.run_text({{"enabled", "false"}, {"excluded_dirs", list}});
+        CHECK(result.rc == 1);
+        const auto rows = captured_rows(result.captured);
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].rfind("error|", 0) == 0);
+        CHECK(stored_settings(r.store()) == before);
+    }
+}
+
+TEST_CASE("imprint plugin: a directory named with a pipe keeps the row to three columns",
+          "[imprint][actions]") {
+    Running r;
+    r.start();
+    const auto piped = host_dir("/a|b");
+    const auto set = r.run_text({{"excluded_dirs", "[\"" + piped + "\"]"}});
+    REQUIRE(set.rc == 0);
+    const auto rows = captured_rows(set.captured);
+    const auto value = excluded_row_value(rows); // REQUIREs exactly three columns
+    // The third column reads back to the stored list, the pipe intact.
+    const auto parsed = parse_excluded_dirs(value);
+    REQUIRE(parsed.has_value());
+    CHECK(*parsed == stored_settings(r.store()).excluded_dirs);
+    REQUIRE(parsed->size() == 1);
+    CHECK((*parsed)[0] == piped);
 }
 
 TEST_CASE("imprint plugin: a store that cannot be opened leaves the plugin loaded and answers a failed row",
