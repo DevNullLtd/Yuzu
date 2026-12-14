@@ -478,7 +478,10 @@ void configure(httplib::Client& cli, const Call& call, const std::string& ip, At
     f.status = status_fact(st.handler_ran ? st.handler_status : res.status);
     const std::size_t body_size = call.request.body.size();
     f.request_body_empty = body_size == 0;
-    f.body_handed = f.request_body_empty || st.handed >= body_size;
+    // An empty body has nothing to hand over, so it counts as handed once the request head may
+    // have left (the header writer ran); before that nothing has been handed, and a pre-write
+    // failure (a refused connect) of a GET or a DELETE stays NotSent (classify step 1).
+    f.body_handed = f.request_body_empty ? st.header_writer_fired : st.handed >= body_size;
     f.ack_sampled = st.ack_sampled;
     f.unacked_zero_at_final = st.unacked_zero;
     if (!send_ok && st.handler_ran) {
