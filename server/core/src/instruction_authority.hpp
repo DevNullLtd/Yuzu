@@ -23,8 +23,11 @@
 
 #include "authz_model.hpp"
 #include "dispatch_denial.hpp"
+#include "forensics_visibility.hpp"
+#include "policy_restricted_verdict.hpp"
 
 #include <httplib.h>
+#include <nlohmann/json.hpp>
 
 #include <cstdint>
 #include <functional>
@@ -158,6 +161,78 @@ struct ExecVisibleReads {
     if (!securable_named)
         return false;
     return !(grant_read_ok && grant_read_ok());
+}
+
+/// #9402: a policy check on a Forensics-tier action stores a verdict, one bit per device chosen by
+/// the check's compliance expression, so whoever picks what such a check asks can learn something
+/// about restricted answers. Storing a fragment that checks such an action, and creating a policy
+/// that uses one, therefore need the global `Forensics:Read` permission (there is no scoped
+/// Forensics read tier). The denial reason the audit row carries:
+inline constexpr std::string_view kForensicsReadRequiredReason = "forensics_read_required";
+
+namespace detail {
+[[nodiscard]] inline InstructionAuthority forensics_authority_unavailable() {
+    InstructionAuthority out;
+    out.status = 503;
+    out.message = "Forensics:Read could not be checked, try again";
+    return out;
+}
+} // namespace detail
+
+/// The refusal, if any, for a principal that stores a check on `plugin`.`action`. `nullopt` means
+/// allowed. Arms, in order: an unwired set refuses (503); a plugin that is not Forensics-tier is
+/// allowed and `resolve` is never called; an empty `resolve` refuses (503); a resolver that could
+/// not answer refuses (503); any present answer, empty or not, refuses (403,
+/// `kForensicsReadRequiredReason`); the global grant (no subset) is allowed. `resolve` is the
+/// production resolver's own answer type, so the mapping from a grant to an answer is here and
+/// nowhere else.
+[[nodiscard]] inline std::optional<InstructionAuthority>
+restricted_verdict_refusal(const ForensicsPluginSet* set, std::string_view plugin, std::string_view action,
+                           const std::function<ForensicsVisibility()>& resolve) {
+    if (!set)
+        return detail::forensics_authority_unavailable();
+    if (!stored_row_is_restricted(set, plugin))
+        return std::nullopt;
+    if (!resolve)
+        return detail::forensics_authority_unavailable();
+    const auto visible = resolve();
+    if (!visible)
+        return detail::forensics_authority_unavailable();
+    if (!*visible)
+        return std::nullopt; // a global Forensics:Read
+    InstructionAuthority out;
+    out.status = 403;
+    out.denial_reason = std::string(kForensicsReadRequiredReason);
+    out.message = "a policy check on " + std::string(plugin) + "." + std::string(action) +
+                  " needs the global Forensics:Read permission";
+    return out;
+}
+
+/// The same decision over a fragment's stored pair snapshot (`{"<id>":{"plugin":"p","action":"a"}}`):
+/// the first entry on a Forensics-tier plugin decides. An empty or non-object snapshot is allowed
+/// (dispatch refuses a fragment with no snapshot); an entry with no string plugin counts as an
+/// empty plugin, which is restricted.
+[[nodiscard]] inline std::optional<InstructionAuthority>
+restricted_binding_refusal(const ForensicsPluginSet* set, std::string_view instruction_pairs_json,
+                           const std::function<ForensicsVisibility()>& resolve) {
+    if (instruction_pairs_json.empty())
+        return std::nullopt;
+    const auto snap = nlohmann::json::parse(instruction_pairs_json, nullptr, false);
+    if (!snap.is_object())
+        return std::nullopt;
+    const auto str_of = [](const nlohmann::json& entry, const char* key) -> std::string {
+        if (!entry.is_object())
+            return {};
+        const auto it = entry.find(key);
+        return it != entry.end() && it->is_string() ? it->get<std::string>() : std::string{};
+    };
+    for (const auto& [id, entry] : snap.items()) {
+        const auto plugin = str_of(entry, "plugin");
+        if (!stored_row_is_restricted(set, plugin))
+            continue;
+        return restricted_verdict_refusal(set, plugin, str_of(entry, "action"), resolve);
+    }
+    return std::nullopt;
 }
 
 } // namespace yuzu::server
