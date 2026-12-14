@@ -600,7 +600,7 @@ When a guard is enforcing and a competing writer keeps reverting the value, a **
 | `mode` | all | `persist` | `persist` (re-enforce on every drift, sub-ms, never give up), `backoff` (exponential delay between re-enforcements, never gives up), or `bounded` (give up after N re-fix cycles in one fight; keep detecting + alerting). |
 | `max_attempts` | bounded | `5` | Consecutive re-fix cycles before giving up. Must be ≥ 1 (`0` would never give up — use `persist` for that). |
 | `quiet_reset_s` | backoff, bounded | `60` | Sustained no-drift gap (seconds) that resets the Bounded counter / Backoff exponent. |
-| `resume_after_s` | bounded | `0` | After giving up, auto-resume this many seconds later. `0` = stay given up until an admin re-pushes. |
+| `resume_after_s` | bounded | `0` | After giving up, auto-resume this many seconds later. `0` = stay given up until a full push delivers the rule again (a re-push, a deploy, or the server's reconcile after a rule change) or the agent restarts. |
 | `backoff_initial_ms` | backoff | `1000` | Initial re-enforcement delay; doubles up to `backoff_max_ms`. Must be ≤ `backoff_max_ms`. |
 | `backoff_max_ms` | backoff | `60000` | Cap on the exponential delay. |
 | `event_debounce_ms` | all | `1000` | Collapse-with-count window for repeated drift events. `0` = emit every event. |

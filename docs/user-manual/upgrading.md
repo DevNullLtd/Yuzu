@@ -93,7 +93,7 @@ curl -sS -H "Authorization: Bearer $TOKEN" https://<server>/api/v1/guaranteed-st
     | select(.value_type == "REG_DWORD" or .value_type == "REG_QWORD")
     | (.expected | tostring) as $e
     | (if .value_type == "REG_DWORD" then "4294967295" else "18446744073709551615" end) as $max
-    | select(($e | test("^(0|[1-9][0-9]*)$") | not)
+    | select(($e | test("\\A(0|[1-9][0-9]*)\\z") | not)
         or ($e | length) > ($max | length)
         or (($e | length) == ($max | length) and $e > $max))
     | [$r.rule_id, $r.enforcement_mode, .value_type, $e] | @tsv'
