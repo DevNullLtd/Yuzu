@@ -41,7 +41,8 @@
 
 namespace yuzu::server::outbound {
 
-/// A borrowed list of response headers, in the order received; the names keep their case.
+/// A borrowed list of response headers, in the order received; the names keep their case. Valid
+/// for one call only: read_throttle does not keep it.
 using HeaderView = std::span<const std::pair<std::string, std::string>>;
 
 /// What a Retry-After reading is measured against. `now` is passed in, never read from a clock.

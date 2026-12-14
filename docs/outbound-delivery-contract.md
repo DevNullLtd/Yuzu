@@ -11,10 +11,11 @@ restates them.
 
 Every caller must pass a variable through the encoder for the position it lands in. The renderer
 (`render`, below) is the first caller: it passes every variable through `encode_for` for its
-position, and its unit tests check each position. No lexical gate enforces the rule for other
-callers. A variable must never reach the scheme, host, port, a header name or the structure of a
-body: those are pack or connection constants, and the encoders have no function for a variable
-in any of those places.
+position, except an Integer or Boolean body value, which it writes as its canonical text
+(checked before rendering), and its unit tests check each position. No lexical gate enforces the
+rule for other callers. A variable must never reach the scheme, host, port, a header name or the
+structure of a body: those are pack or connection constants, and the encoders have no function
+for a variable in any of those places.
 
 ## Wire keys
 

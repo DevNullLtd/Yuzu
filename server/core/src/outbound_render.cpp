@@ -296,8 +296,8 @@ Result<HeaderList> render_headers(const RequestDefinition& def, const Env& env, 
 // --- body ------------------------------------------------------------------------------------
 
 /// Writes the rendered body straight into a string, keeping a running size and stopping with
-/// BodyTooLarge the moment it passes kMaxRequestBodyBytes, so no tree or string larger than the
-/// cap (plus one token) is ever built.
+/// BodyTooLarge as soon as a token takes it past kMaxRequestBodyBytes. One escaped string literal
+/// can be built before that check, up to six times the text it escapes.
 class BodyWriter {
 public:
     explicit BodyWriter(const Env& env) : env_(env) {}

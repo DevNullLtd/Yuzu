@@ -507,8 +507,8 @@ TEST_CASE("T17r render bounds: rendered body, path and query", "[outbound_render
     CHECK(fault_of(padded(kCap - 3), {}) == Fault::BodyTooLarge);
     CHECK(fault_of(padded(kCap + 1000), {}) == Fault::BodyTooLarge);
 
-    // A template that repeats a 4096-byte value 20,000 times: refused (an unvalidated definition;
-    // the validator would refuse the template on its own size).
+    // A template that repeats a 4096-byte value 20,000 times: refused (the validator accepts
+    // this template; only render refuses it, on the rendered size).
     RequestDefinition rep = bare();
     json one = json::parse(R"({"$var":"v"})");
     json arr = json::array();
@@ -840,7 +840,7 @@ TEST_CASE("T-ORD render faults: the first failing phase wins", "[outbound_render
     CHECK(run(v) == Fault::MissingVariable);
     v.vals = {{"item", "ok"}, {"other", "ok"}, {"zzz", "x"}, {"aaa", "y"}};
     CHECK(run(v) == Fault::UnknownVariable);
-    // Inside phase 3: a bad header name before a clash.
+    // Inside phase 3: a clash with a definition header, and a name that is not a token.
     Scenario au = ord_base();
     au.auth = {AuthScheme::ApiKeyHeader, "X-H"};
     CHECK(run(au) == Fault::AuthHeaderClash);

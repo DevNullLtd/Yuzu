@@ -6,9 +6,11 @@
 ///
 /// Every caller must pass a pack variable through one of these, chosen by the position it lands
 /// in. The renderer (outbound_render.hpp) is the first caller and passes each of its variables
-/// through one of these; no lexical gate enforces it for any other caller. A variable must never
-/// reach the scheme, host, port, a header name or the structure of the body: those are pack or
-/// connection constants, and this file has no encoder for a variable in any of those places.
+/// through one of these, except an Integer or Boolean body value, which it writes as its
+/// canonical text (checked before rendering); no lexical gate enforces it for any other caller. A
+/// variable must never reach the scheme, host, port, a header name or the structure of the body:
+/// those are pack or connection constants, and this file has no encoder for a variable in any of
+/// those places.
 ///
 ///   - encode_path_segment: one path segment. Unreserved bytes (RFC 3986 §2.3) pass, every other
 ///     byte becomes %HH with uppercase hex. Refused rather than encoded (build plan D5): an empty

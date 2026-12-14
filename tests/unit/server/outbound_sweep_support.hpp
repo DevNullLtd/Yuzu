@@ -5,8 +5,9 @@
 ///
 /// A sweep calls one dispatch (a function that switches on an enum) once for every enumerator of
 /// that enum, from 0 up to kCount - 1, and reports which enumerators the dispatch did not handle.
-/// Every `T-SWEEP` test case of the engine uses `sweep_failures`; test_outbound_render.cpp holds
-/// the case that shows it reports an enumerator a dispatch leaves out.
+/// Every `T-SWEEP` case of the renderer and the Retry-After reader uses `sweep_failures`;
+/// test_outbound_render.cpp holds the case that shows it reports an enumerator a dispatch leaves
+/// out.
 
 #include <cstddef>
 #include <vector>
