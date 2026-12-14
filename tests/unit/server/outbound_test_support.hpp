@@ -12,7 +12,6 @@
 ///    (`BlackHoleAt`, `PendingCounter`, `Ipv6OneShot`), which bind a chosen loopback address so
 ///    two vetted addresses of one name can share a port (T1e);
 ///  - process facts: thread and descriptor counts (G5), `/proc/self/statm` sampling (B5);
-///  - a spdlog capture (logged guard reason codes, R5 / R8);
 ///  - Catch2 printers for the outcome enums, so a failed CHECK names the reason.
 ///
 /// SIGPIPE is ignored process-wide as soon as a test TU including this header is loaded
@@ -27,9 +26,6 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_tostring.hpp>
-
-#include <spdlog/sinks/ostream_sink.h>
-#include <spdlog/spdlog.h>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -296,7 +292,8 @@ inline void check_kernel_view_plain(const fv::ConnectionRecord& c) {
 /// No-go 8 / T5b: nothing reached the server after the call returned. `at_return` is
 /// `Listener::snapshot_now()` taken right after `send()` returned (never inside a wait_until
 /// predicate: same lock); `final_records` is `Listener::records()` after the connections
-/// finished. The kernel's tcpi_bytes_received of every connection must not have grown.
+/// finished. The kernel's tcpi_bytes_received of every connection must not have grown. An empty
+/// `at_return` fails: there would be no connection to compare.
 ///
 /// The raw counts are compared, not the fixture's payload figures. The fixture subtracts the
 /// client's FIN (one byte of sequence space) by the socket state, and in state CLOSE it cannot
@@ -307,6 +304,8 @@ inline void check_kernel_view_plain(const fv::ConnectionRecord& c) {
 /// FIN arrived. Any other growth, a payload byte included, fails.
 inline void check_no_payload_after_return(const std::vector<fv::ConnectionSnapshot>& at_return,
                                           const std::vector<fv::ConnectionRecord>& final_records) {
+    // An empty snapshot would make the loop below pass without comparing anything.
+    REQUIRE_FALSE(at_return.empty());
     for (const auto& s : at_return) {
         INFO("connection #" << s.index << " live at return: " << s.live);
         REQUIRE(s.index >= 1);
@@ -621,40 +620,6 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<long> base_size_{0}, base_rss_{0}, peak_size_{0}, peak_rss_{0};
     std::thread th_;
-};
-
-// ── Logs ─────────────────────────────────────────────────────────────────────
-
-/// Captures spdlog output for one case (restored in the destructor), as
-/// test_enablement_store_pg.cpp does.
-class LogCapture {
-public:
-    LogCapture() : saved_(spdlog::default_logger()) {
-        sink_ = std::make_shared<spdlog::sinks::ostream_sink_mt>(stream_);
-        auto logger = std::make_shared<spdlog::logger>("outbound_capture", sink_);
-        logger->set_level(spdlog::level::trace);
-        logger->set_pattern("%v");
-        spdlog::set_default_logger(logger);
-    }
-    ~LogCapture() { spdlog::set_default_logger(saved_); }
-    LogCapture(const LogCapture&) = delete;
-    LogCapture& operator=(const LogCapture&) = delete;
-    [[nodiscard]] std::string text() const {
-        sink_->flush();
-        return stream_.str();
-    }
-    [[nodiscard]] bool says(std::string_view needle) const {
-        return text().find(needle) != std::string::npos;
-    }
-    void clear() {
-        sink_->flush();
-        stream_.str({});
-    }
-
-private:
-    std::ostringstream stream_;
-    std::shared_ptr<spdlog::sinks::ostream_sink_mt> sink_;
-    std::shared_ptr<spdlog::logger> saved_;
 };
 
 // ── Metrics ──────────────────────────────────────────────────────────────────
