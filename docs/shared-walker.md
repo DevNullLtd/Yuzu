@@ -68,8 +68,11 @@ every row ends `signature=not_checked`: a declared value is what the file says a
 fact.
 
 - `version` takes an operator and one to five dot-separated numbers; `=` compares the components given.
-- `product` is Windows only and is exact equality after ASCII case folding. It is not a substring or a
-  glob, so a partial name matches nothing and the search still answers `ok` (#10280).
+- `product` is Windows only. A value with no wildcard is exact equality after ASCII case folding. With a
+  wildcard it is a glob over the declared product name, folded the same way: `*` is any run of characters
+  and `?` any one character, with at most four `*`, at most 128 bytes and no control byte. A name that
+  matches nothing still answers `ok` (#10280). A declared product name over 256 bytes cannot be judged
+  and is a `version_unreadable` gap, never a miss.
 - A file whose header could not be judged is never silently dropped: it is a `version_unreadable` gap and the
   answer is partial.
 
