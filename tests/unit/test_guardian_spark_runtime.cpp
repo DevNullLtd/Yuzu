@@ -498,9 +498,10 @@ std::shared_ptr<GuardianSparkRuntime> make_rt(std::shared_ptr<FakeReader> r,
 // reap_stranded_claims_locked checks before it will touch the claim. That catch runs on the
 // io_executor_ worker AFTER the backend's disarm has returned, so `disarms == 1` and a queue
 // depth of 1 are both true before it. A maintenance pass that runs in between sees a claim
-// still compensating and reaps nothing, and nothing later reaps it: nightly #10225 (ASan,
-// 2026-12-12 and 12-13). Wait instead until no io_executor_ worker is alive, which is after
-// the worker's payload, finalize_arm_compensation included, has returned.
+// still compensating and reaps nothing, and nothing later in the test reaps it (in
+// production the next heartbeat's pass does): nightly #10225 (ASan, 2026-12-12 and 12-13).
+// Wait instead until no io_executor_ worker is alive, which is after the worker's payload,
+// finalize_arm_compensation included, has returned.
 void await_double_fault_residue(const GuardianSparkRuntime& rt) {
     REQUIRE(yuzu::test::spin_until(
         [&] { return rt.io_executor_stats_for_test().active_total == 0; },
@@ -12395,7 +12396,7 @@ TEST_CASE("up-4 (#4221): a Queued, withdrawn head with no outcome (a double-faul
     // run - that part is unaffected by either fault seam.
     REQUIRE(yuzu::test::spin_until([&] { return b->disarms.load() == 1; },
                                    std::chrono::seconds(10)));
-    await_double_fault_residue(*rt); // the claim is Queued and compensation_finished
+    await_double_fault_residue(*rt); // finalize has returned: Queued, compensation_finished
 
     // The residue itself: still queued, no receipt resolution, no further sweep has
     // touched it (neither expire_overdue_claims's own overdue-arm scan - this claim
@@ -12453,7 +12454,7 @@ TEST_CASE("up-4/ch-1 (#4221, Gate 8 governance follow-up): fault point 9 - an al
     rt->set_drain_gap_hook_for_test({});
     REQUIRE(yuzu::test::spin_until([&] { return b->disarms.load() == 1; },
                                    std::chrono::seconds(10)));
-    await_double_fault_residue(*rt); // the claim is Queued and compensation_finished
+    await_double_fault_residue(*rt); // finalize has returned: Queued, compensation_finished
     REQUIRE(rt->claim_queue_depth_for_test(key) == 1);
     const auto failures_before = rt->claim_drain_failures();
 
@@ -14382,10 +14383,11 @@ TEST_CASE("#5322: a blocking waiter is woken by the pass that reaper-synthesizes
 
     REQUIRE(yuzu::test::spin_until([&] { return hook_fired.load(std::memory_order_acquire); },
                                    10s));
-    // The compensating disarm has run (compensation_finished) and the residue is in place:
+    // The compensating disarm has run and, once finalize_arm_compensation has returned
+    // (compensation_finished), the residue is in place:
     // one Queued claim, no outcome, so the waiter is still blocked.
     REQUIRE(yuzu::test::spin_until([&] { return b->disarms.load() == 1; }, 10s));
-    await_double_fault_residue(*rt); // the claim is Queued and compensation_finished
+    await_double_fault_residue(*rt); // finalize has returned: Queued, compensation_finished
     REQUIRE(yuzu::test::spin_until([&] { return rt->claim_queue_depth_for_test(key) == 1; }, 10s));
     REQUIRE_FALSE(waiter_done.load(std::memory_order_acquire));
 
@@ -14444,10 +14446,11 @@ TEST_CASE("#5322: a blocking waiter is woken by a synthesizing pass even when th
 
     REQUIRE(yuzu::test::spin_until([&] { return hook_fired.load(std::memory_order_acquire); },
                                    10s));
-    // The compensating disarm has run (compensation_finished) and the residue is in place:
+    // The compensating disarm has run and, once finalize_arm_compensation has returned
+    // (compensation_finished), the residue is in place:
     // one Queued claim, no outcome, so the waiter is still blocked.
     REQUIRE(yuzu::test::spin_until([&] { return b->disarms.load() == 1; }, 10s));
-    await_double_fault_residue(*rt); // the claim is Queued and compensation_finished
+    await_double_fault_residue(*rt); // finalize has returned: Queued, compensation_finished
     REQUIRE(yuzu::test::spin_until([&] { return rt->claim_queue_depth_for_test(key) == 1; }, 10s));
     REQUIRE_FALSE(waiter_done.load(std::memory_order_acquire));
 
