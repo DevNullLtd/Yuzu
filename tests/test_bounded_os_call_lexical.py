@@ -9,7 +9,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       argument, so a call pattern would not see it);
   (b) no include of the agent-core driver bounded_single_flight.hpp, and no use of a *_for_test
       seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp,
-      pkgdb_files_read.hpp, binary_version_read.hpp, efi_variable_read.hpp or agents/core/src/device_load_read.hpp;
+      pkgdb_files_read.hpp, binary_version_read.hpp, efi_variable_read.hpp, macos_firmlinks_read.hpp or
+      agents/core/src/device_load_read.hpp;
   (c) the per-file count of `bounded_call*(` sites equals GRANDFATHERED. A new file or a higher
       count fails; a lower count fails until the table is lowered, so the freeze only ratchets down;
   (d) each WIRED site keeps the text that handles a bounded answer, in shells no unit test reaches:
@@ -36,7 +37,11 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       is added to ALLOWED here, on purpose, in the change that adds it;
   (i) no spelling of `read_volume_names` (agents/core/include/yuzu/agent/win_volumes.hpp) in a plugin except
       file_search/src/file_search_win.cpp, the one caller: the listing of every Windows volume for the all-volumes
-      root, which a plugin reaches only through the bounded agent-core function.
+      root, which a plugin reaches only through the bounded agent-core function;
+  (j) no spelling of `read_macos_firmlinks` (agents/core/include/yuzu/agent/macos_firmlinks_read.hpp) in a plugin
+      except file_search/src/file_search_posix.cpp, the one caller: the verified macOS firmlink list that lets the
+      search of the root or of every volume search the Data volume once, which a plugin reaches only through the
+      bounded agent-core function.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -75,7 +80,9 @@ ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            # the one consumer of the bounded firmware variable read (ADR-3010 D5: the Secure Boot and MOK sources of `discover` on Linux)
            ("certificates/src/certificates_discover_linux.cpp", "read_efi_variable"),
            # the one consumer of the bounded Windows volume-names listing (the all-volumes root of file_search)
-           ("file_search/src/file_search_win.cpp", "read_volume_names")}
+           ("file_search/src/file_search_win.cpp", "read_volume_names"),
+           # the one consumer of the bounded macOS firmlink read (the all-volumes and root `/` searches on macOS)
+           ("file_search/src/file_search_posix.cpp", "read_macos_firmlinks")}
 
 # Frozen plugin-local sites, relative to agents/plugins: definitions of bounded_call* wrappers
 # count too. Lower a number when a site moves to agent-core; never raise one (ADR-3008 D7 repeats
@@ -162,7 +169,7 @@ BANNED_CODE = re.compile(r"\b(" + "|".join(BANNED_CODES) + r")\b")
 DETACH = re.compile(r"\.\s*detach\s*\(")
 UNBOUNDED_PKGDB = re.compile(r"\b(read_package_files|read_host_packages)\b")
 CONTENT_READ = re.compile(r"\b(read_file_content_chunk)\b")
-ONE_CALLER_READ = re.compile(r"\b(read_efi_variable|read_volume_names)\b")
+ONE_CALLER_READ = re.compile(r"\b(read_efi_variable|read_volume_names|read_macos_firmlinks)\b")
 INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\b", re.M)
 DRIVER = re.compile(r'[ \t]*[<"][^<>"\n]*\bbounded_single_flight\.hpp[>"]')
 TOKEN = re.compile(
@@ -192,7 +199,7 @@ def seams():
     return {name
             for p in (*headers.glob("win_*.hpp"), headers / "proc_snapshot_read.hpp",
                       headers / "pkgdb_files_read.hpp", headers / "binary_version_read.hpp", headers / "file_content_read.hpp",
-                      headers / "efi_variable_read.hpp",
+                      headers / "efi_variable_read.hpp", headers / "macos_firmlinks_read.hpp",
                       core / "src" / "device_load_read.hpp")
             for name in re.findall(r"\b(\w+_for_test)\s*\(", blank(p.read_text(encoding="utf-8")))}
 
@@ -226,7 +233,8 @@ def scan(name, raw, seam):
         if (name, m[1]) not in ALLOWED:
             found.append(f"{name}: names {m[1]}, a bounded agent-core read with one allowed plugin caller: only the "
                          "files in ALLOWED here may (the Linux shell of the certificates `discover` action for the "
-                         "firmware variable read, the Windows shell of file_search for the volume names); a new "
+                         "firmware variable read, the Windows shell of file_search for the volume names, the POSIX shell of "
+                         "file_search for the macOS firmlinks); a new "
                          "consumer adds its file to ALLOWED here, on purpose (ADR-3008)")
     return tuple(found), len(SITE.findall(code))
 
@@ -281,6 +289,7 @@ class BoundedOsCall(unittest.TestCase):
         self.assertIn("set_dataless_guard_failure_for_test", self.seams)
         self.assertIn("set_efi_os_for_test", self.seams)
         self.assertIn("set_efi_syscalls_for_test", self.seams)
+        self.assertIn("read_macos_firmlinks_for_test", self.seams)
         self.assertEqual(self.run_gate(), [])
 
     def test_selftest_planted_violations_are_caught(self):
@@ -399,6 +408,18 @@ class BoundedOsCall(unittest.TestCase):
         self.assert_flagged("file_search/src/file_search_win.cpp", "seam for test binaries",
                             edits=self.append(win, "auto r = yuzu::agent::win::read_volume_names_for_test(d, l, f);"))
 
+    def test_selftest_the_firmlinks_read_has_one_allowed_caller(self):
+        posix = "file_search/src/file_search_posix.cpp"
+        self.assertIn(posix, self.srcs)  # else the allowance below is vacuous
+        line = "auto r = yuzu::agent::read_macos_firmlinks(m, d);"
+        self.assertEqual(self.run_gate(edits=self.append(posix, line)), [])
+        # the same line anywhere else in the plugin tree is the planted second caller
+        for other in ("file_search/src/file_search_win.cpp", "certificates/src/certificates_walk_macos.cpp"):
+            with self.subTest(file=other):
+                self.assert_flagged(other, "names read_macos_firmlinks", edits=self.append(other, line))
+        self.assert_flagged(posix, "seam for test binaries",
+                            edits=self.append(posix, "auto r = yuzu::agent::read_macos_firmlinks_for_test(m, d, f);"))
+
     def test_selftest_the_table_only_ratchets_down(self):
         name = "processes/src/processes_plugin.cpp"
         self.assert_flagged(name, "lower GRANDFATHERED", table={**GRANDFATHERED, name: 3})
@@ -422,7 +443,9 @@ class BoundedOsCall(unittest.TestCase):
                 '// read_efi_variable(v, d)\nauto x = "read_efi_variable(";\n'
                 'void j() { read_efi_variables(); my_read_efi_variable(); }\n'
                 '// read_volume_names(d)\nauto y = "read_volume_names(";\n'
-                'void k() { read_volume_names_for_x(); my_read_volume_names(); }\n')
+                'void k() { read_volume_names_for_x(); my_read_volume_names(); }\n'
+                '// read_macos_firmlinks(m, d)\nauto z = "read_macos_firmlinks(";\n'
+                'void l() { read_macos_firmlinks_x(); my_read_macos_firmlinks(); }\n')
         self.assertEqual(self.run_gate(edits={"shares/src/planted.cpp": text}), [])
 
 
