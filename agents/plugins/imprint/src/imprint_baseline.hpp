@@ -11,6 +11,8 @@
 #include "imprint_exclusions.hpp"
 #include "imprint_volumes.hpp"
 
+#include <yuzu/agent/win_file_hash.hpp> // handle_hash_deadline: the one deadline rule for a hash
+
 #include <file_search_governor.hpp>
 #include <file_search_load.hpp>
 #include <file_search_position.hpp>
@@ -90,14 +92,20 @@ constexpr void put_le(std::vector<uint8_t>& out, uint64_t value) {
 
 } // namespace detail
 
-/// The row a stamped file is stored as. The 16-byte file id is the stamp's id, little-endian, in the first
-/// eight bytes; the incarnation is the birth time in seconds when the filesystem reports one, and unknown
-/// otherwise (never a stand-in such as the modification time).
+/// The 16-byte file id a filesystem's 64-bit id is stored under: little-endian in the first eight bytes.
+[[nodiscard]] constexpr FileId file_id_of(uint64_t id) noexcept {
+    FileId out{};
+    for (int i = 0; i < 8; ++i)
+        out[static_cast<std::size_t>(i)] = static_cast<uint8_t>(id >> (8 * i));
+    return out;
+}
+
+/// The row a stamped file is stored as. The incarnation is the birth time in seconds when the filesystem
+/// reports one, and unknown otherwise (never a stand-in such as the modification time).
 [[nodiscard]] inline FileInfo file_info_of(int64_t volume_id, const yuzu::shared::fs_read::FileStamp& stamp) {
     FileInfo info;
     info.volume_id = volume_id;
-    for (int i = 0; i < 8; ++i)
-        info.file_id[static_cast<std::size_t>(i)] = static_cast<uint8_t>(stamp.id >> (8 * i));
+    info.file_id = file_id_of(stamp.id);
     if (stamp.birth_s) {
         info.incarnation = *stamp.birth_s;
         info.incarnation_known = true;
@@ -218,6 +226,72 @@ struct Boundary {
     std::function<std::optional<int64_t>()> free_disk;
     std::function<ScopeGuard()> fs_scope;
 };
+
+// ---- what a hash answer means ----
+
+/// What one hash answer means for the file's row. `refresh` carries the stamp the file holds at the end of the read: the row
+/// describes other bytes than the ones hashed, so the file is stamped again (which re-arms it) and
+/// hashed on a later pass. `interrupted` stores nothing at all.
+struct Verdict {
+    enum class Kind { hashed, pending, skipped, unreadable, refresh, interrupted };
+    Kind kind{Kind::interrupted};
+    std::string reason; // pending, skipped and unreadable: the token the row keeps
+    yuzu::shared::fs_read::FileStamp stamp; // refresh
+};
+
+[[nodiscard]] inline Verdict classify(const PendingFile& row, const HashAnswer& answer) {
+    using Kind = Verdict::Kind;
+    switch (answer.kind) {
+    case HashKind::interrupted:
+        return {Kind::interrupted, {}, {}};
+    case HashKind::timeout:
+        return {Kind::pending, "timeout", {}};
+    case HashKind::busy:
+        return {Kind::pending, "busy", {}};
+    case HashKind::sharing_violation:
+        return {Kind::pending, "sharing_violation", {}};
+    case HashKind::placeholder:
+        return {Kind::skipped, "placeholder", {}};
+    case HashKind::link:
+        return {Kind::skipped, "link", {}};
+    case HashKind::not_regular:
+        return {Kind::skipped, "not_regular", {}};
+    case HashKind::mount_refused:
+        return {Kind::skipped, "mount_refused", {}};
+    case HashKind::access_denied:
+        return {Kind::unreadable, "access_denied", {}};
+    case HashKind::read_failure:
+        return {Kind::unreadable, "read_failure", {}};
+    case HashKind::ok:
+        break;
+    }
+    // A digest counts only when the file was the same object, with the same bytes' metadata, before and
+    // after the read, and is the row the digest is for.
+    if (!(answer.before == answer.after))
+        return {Kind::pending, "changed", {}};
+    const FileInfo seen = file_info_of(row.volume_id, answer.after);
+    if (seen.file_id != row.file_id ||
+        (row.incarnation_known && seen.incarnation_known && row.incarnation != seen.incarnation))
+        return {Kind::pending, "identity_mismatch", {}};
+    if ((!row.incarnation_known && seen.incarnation_known) || seen.size != row.size ||
+        seen.mtime_ns != row.mtime_ns)
+        return {Kind::refresh, {}, answer.after};
+    return {Kind::hashed, {}, {}};
+}
+
+/// A digest batch ends between files after this long, and holds at most this many files.
+inline constexpr std::chrono::milliseconds kDigestBatchWindow{10'000};
+inline constexpr int64_t kDigestBatchFiles = 32;
+static_assert(kDigestBatchWindow < yuzu::shared::file_search::kMaxSlice);
+
+/// The deadline of one hash. The PR2 rule for the file's size, stretched by 100/duty where the hash is
+/// paced between its reads (the duty nap must not eat the budget: pass 100 where it is not), and kept
+/// inside what the batch's governor can pace.
+[[nodiscard]] constexpr std::chrono::milliseconds paced_hash_deadline(uint64_t size, unsigned duty_percent) noexcept {
+    const auto base = yuzu::agent::win::handle_hash_deadline(size);
+    const auto scaled = base * 100 / std::max(duty_percent, 1u);
+    return std::min(scaled, yuzu::shared::file_search::kMaxSlice - kDigestBatchWindow);
+}
 
 // ---- enumerating one volume ----
 

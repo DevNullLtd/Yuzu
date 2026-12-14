@@ -22,14 +22,6 @@ std::string relative_dir(const std::string& dir, const std::string& mount) {
     return dir.substr(mount.size() + (mount.back() == '/' ? 0 : 1));
 }
 
-/// The id a placeholder is stored under: its listing's file id, little-endian in the first eight bytes.
-FileId id_of_listing(uint64_t id) {
-    FileId out{};
-    for (int i = 0; i < 8; ++i)
-        out[static_cast<std::size_t>(i)] = static_cast<uint8_t>(id >> (8 * i));
-    return out;
-}
-
 } // namespace
 
 SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t volume_id,
@@ -102,7 +94,7 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
             file.file = file_info_of(volume_id, answer.stamp);
         } else if (answer.kind == StampAnswer::Kind::placeholder && e.file_id != 0) {
             file.file.volume_id = volume_id;
-            file.file.file_id = id_of_listing(e.file_id);
+            file.file.file_id = file_id_of(e.file_id);
             file.skipped_reason = "placeholder";
         } else {
             ++unreadable[dir];

@@ -576,3 +576,153 @@ TEST_CASE("imprint baseline: deep chains of long names end a slice at the byte b
     const StorageBytes full = r.db->storage_bytes();
     CHECK((full.used_pages() - empty.used_pages()) * full.page_size < kMaintenanceHeadroomBytes);
 }
+
+// ---- what a hash answer means ----
+
+namespace {
+
+fsd::FileStamp stamp_of(std::uint64_t id, std::uint64_t size, std::int64_t mtime_s,
+                        std::optional<std::int64_t> birth = std::nullopt) {
+    fsd::FileStamp st;
+    st.dev = 1;
+    st.id = id;
+    st.size = size;
+    st.mtime_s = mtime_s;
+    st.mtime_ns = 5;
+    st.ctime_s = mtime_s + 1;
+    st.birth_s = birth;
+    return st;
+}
+
+/// The row a file stamped as `st` is stored as, waiting for its digest.
+PendingFile row_of(const fsd::FileStamp& st) {
+    const FileInfo info = file_info_of(1, st);
+    PendingFile row;
+    row.file_row = 1;
+    row.volume_id = 1;
+    row.file_id = info.file_id;
+    row.incarnation = info.incarnation;
+    row.incarnation_known = info.incarnation_known;
+    row.size = info.size;
+    row.mtime_ns = info.mtime_ns;
+    return row;
+}
+
+HashAnswer answer_of(HashKind kind, const fsd::FileStamp& before, const fsd::FileStamp& after) {
+    HashAnswer a;
+    a.kind = kind;
+    a.before = before;
+    a.after = after;
+    return a;
+}
+
+} // namespace
+
+TEST_CASE("imprint baseline: only an unchanged file that is the row's own file is hashed", "[imprint][baseline][classify]") {
+    using Kind = Verdict::Kind;
+    const fsd::FileStamp st = stamp_of(42, 100, 1'700'000'000, 1'600'000'000);
+    const PendingFile row = row_of(st);
+    CHECK(classify(row, answer_of(HashKind::ok, st, st)).kind == Kind::hashed);
+
+    // the file moved under the read
+    fsd::FileStamp moved = st;
+    moved.mtime_s += 1;
+    const Verdict changed = classify(row, answer_of(HashKind::ok, st, moved));
+    CHECK(changed.kind == Kind::pending);
+    CHECK(changed.reason == "changed");
+    fsd::FileStamp grown = st;
+    grown.size += 1;
+    CHECK(classify(row, answer_of(HashKind::ok, st, grown)).reason == "changed");
+    fsd::FileStamp touched = st;
+    touched.ctime_s += 1;
+    CHECK(classify(row, answer_of(HashKind::ok, st, touched)).reason == "changed");
+
+    // another file at the path: its id, or its creation time, is not the row's
+    const fsd::FileStamp other = stamp_of(43, 100, 1'700'000'000, 1'600'000'000);
+    CHECK(classify(row, answer_of(HashKind::ok, other, other)).reason == "identity_mismatch");
+    const fsd::FileStamp reborn = stamp_of(42, 100, 1'700'000'000, 1'650'000'000);
+    CHECK(classify(row, answer_of(HashKind::ok, reborn, reborn)).reason == "identity_mismatch");
+}
+
+TEST_CASE("imprint baseline: a row that differs from what was hashed is refreshed, not recorded",
+          "[imprint][baseline][classify]") {
+    using Kind = Verdict::Kind;
+    const fsd::FileStamp st = stamp_of(42, 100, 1'700'000'000, 1'600'000'000);
+    PendingFile row = row_of(st);
+    row.size = 99; // the row was stored for fewer bytes
+    const Verdict size = classify(row, answer_of(HashKind::ok, st, st));
+    CHECK(size.kind == Kind::refresh);
+    CHECK(size.stamp == st);
+    row = row_of(st);
+    row.mtime_ns += 1;
+    CHECK(classify(row, answer_of(HashKind::ok, st, st)).kind == Kind::refresh);
+    // a row stored with no creation time learns it from the stamp
+    row = row_of(stamp_of(42, 100, 1'700'000'000));
+    CHECK_FALSE(row.incarnation_known);
+    CHECK(classify(row, answer_of(HashKind::ok, st, st)).kind == Kind::refresh);
+}
+
+TEST_CASE("imprint baseline: two unknown creation times claim no match beyond id, size and time",
+          "[imprint][baseline][classify]") {
+    using Kind = Verdict::Kind;
+    const fsd::FileStamp st = stamp_of(42, 100, 1'700'000'000);
+    const PendingFile row = row_of(st);
+    CHECK_FALSE(row.incarnation_known);
+    CHECK(classify(row, answer_of(HashKind::ok, st, st)).kind == Kind::hashed);
+    // the same id with other bytes' metadata is a refresh, never a hash
+    fsd::FileStamp bigger = st;
+    bigger.size = 101;
+    CHECK(classify(row, answer_of(HashKind::ok, bigger, bigger)).kind == Kind::refresh);
+    // another id is a mismatch even with no creation times at all
+    const fsd::FileStamp other = stamp_of(7, 100, 1'700'000'000);
+    CHECK(classify(row, answer_of(HashKind::ok, other, other)).reason == "identity_mismatch");
+    // a zero-byte file is an ordinary file
+    const fsd::FileStamp empty = stamp_of(9, 0, 1'700'000'000);
+    CHECK(classify(row_of(empty), answer_of(HashKind::ok, empty, empty)).kind == Kind::hashed);
+}
+
+TEST_CASE("imprint baseline: every way a hash can end has its own verdict", "[imprint][baseline][classify]") {
+    using Kind = Verdict::Kind;
+    const fsd::FileStamp st = stamp_of(42, 100, 1'700'000'000);
+    const PendingFile row = row_of(st);
+    struct Case {
+        HashKind kind;
+        Kind verdict;
+        const char* reason;
+    };
+    for (const Case& c : {Case{HashKind::interrupted, Kind::interrupted, ""},
+                          Case{HashKind::timeout, Kind::pending, "timeout"},
+                          Case{HashKind::busy, Kind::pending, "busy"},
+                          Case{HashKind::sharing_violation, Kind::pending, "sharing_violation"},
+                          Case{HashKind::placeholder, Kind::skipped, "placeholder"},
+                          Case{HashKind::link, Kind::skipped, "link"},
+                          Case{HashKind::not_regular, Kind::skipped, "not_regular"},
+                          Case{HashKind::mount_refused, Kind::skipped, "mount_refused"},
+                          Case{HashKind::access_denied, Kind::unreadable, "access_denied"},
+                          Case{HashKind::read_failure, Kind::unreadable, "read_failure"}}) {
+        INFO(c.reason);
+        // whatever the stamps say, a refused or failed read is its own verdict
+        const Verdict v = classify(row, answer_of(c.kind, st, stamp_of(1, 1, 1)));
+        CHECK(v.kind == c.verdict);
+        CHECK(v.reason == c.reason);
+    }
+}
+
+TEST_CASE("imprint baseline: a paced hash gets the unscaled deadline at full duty and a stretched one below it",
+          "[imprint][baseline][classify]") {
+    using std::chrono::milliseconds;
+    namespace win = yuzu::agent::win;
+    for (const std::uint64_t size : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{64} << 20}) {
+        INFO(size);
+        CHECK(paced_hash_deadline(size, 100) == win::handle_hash_deadline(size));
+        CHECK(paced_hash_deadline(size, 50) == win::handle_hash_deadline(size) * 2);
+    }
+    CHECK(paced_hash_deadline(0, 100) == milliseconds{2000});
+    // a huge file is clamped to what one batch's governor can pace
+    const auto cap = fsr::kMaxSlice - kDigestBatchWindow;
+    CHECK(paced_hash_deadline(~0ull, 50) == cap);
+    CHECK(paced_hash_deadline(~0ull, 100) <= cap);
+    CHECK(paced_hash_deadline(1ull << 40, 1) == cap);
+    // a duty of zero is read as the gentlest setting, never divided by
+    CHECK(paced_hash_deadline(1, 0) == paced_hash_deadline(1, 1));
+}
