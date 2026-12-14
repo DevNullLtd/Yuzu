@@ -109,7 +109,7 @@ spec:
           path with a drive letter, and a relative path, a UNC path, a path with a . or ..
           component and a NUL are refused. The list replaces the stored one, repeated and
           trailing separators are dropped, a path is matched on whole components and compared
-          by the device's own case rule (ASCII only on Windows). A listed directory and
+          by the device's own case rule (the invariant upper-case on Windows). A listed directory and
           everything below it is never entered, is reported as excluded, and loses any entry
           already stored under it before a new list takes effect. Network mounts, cloud
           placeholders, pseudo filesystems and the macOS system and data duplicates are always
