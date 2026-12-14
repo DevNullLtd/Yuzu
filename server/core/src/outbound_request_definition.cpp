@@ -227,6 +227,22 @@ Check check_path(const Ctx& ctx) {
     return std::nullopt;
 }
 
+/// Do two query names read the same? They do when they are equal after ASCII case-folding and
+/// after reading `.` and space as `_`: a receiver may merge such names into one parameter. A
+/// space is refused earlier as a bad name, so only `.` can reach here today.
+bool query_names_repeat(std::string_view a, std::string_view b) noexcept {
+    const auto fold = [](char c) noexcept {
+        return (c == '.' || c == ' ') ? '_' : detail::ascii_lower(c);
+    };
+    if (a.size() != b.size())
+        return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (fold(a[i]) != fold(b[i]))
+            return false;
+    }
+    return true;
+}
+
 Check check_query(const Ctx& ctx) {
     const auto& params = ctx.def.query;
     if (params.size() > kMaxTemplateEntries)
@@ -237,7 +253,7 @@ Check check_query(const Ctx& ctx) {
         if (p.name.size() > kMaxConstantBytes || !check_query_name(p.name).has_value())
             return fail(Code::BadQueryName, where + ".name");
         for (std::size_t j = 0; j < i; ++j) {
-            if (detail::ascii_iequals(params[j].name, p.name))
+            if (query_names_repeat(params[j].name, p.name))
                 return fail(Code::DuplicateQueryName, where + ".name");
         }
         if (auto f = check_part(p.value, Pos::Query, ctx, where + ".value"))

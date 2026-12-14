@@ -15,8 +15,9 @@
 ///   - every constant is at most 256 bytes of text without control bytes (UTF-8 in a query value
 ///     or the body, ASCII in a header), and a path constant is plain unreserved bytes, so it
 ///     needs no encoding and cannot spell a dot segment.
-///   - none of the reserved headers can be set, and no header name or query name repeats
-///     (ignoring ASCII case).
+///   - none of the reserved headers can be set, and no header name repeats (ignoring ASCII case).
+///     No query name repeats either: two query names are a repeat when they are equal after ASCII
+///     case-folding and after reading `.` and space as `_`.
 ///   - on a mutation, an outcome rule cannot read 100 to 199, 408, 425, 499, 500 to 599 or a
 ///     redirect as a no-effect verdict: those statuses can only be ambiguous and a redirect only
 ///     ambiguous or an assumed effect. The not-processed list may not hold any such status. A
@@ -72,7 +73,7 @@ enum class DefinitionFaultCode : std::uint8_t {
     BadConstant,            ///< a constant is too long, not clean text or breaks its position
     BadPathConstant,        ///< a path constant is not plain unreserved bytes, or is a dot segment
     BadQueryName,           ///< a query name is empty, too long or not unreserved bytes
-    DuplicateQueryName,     ///< two query parameters share a name, ignoring ASCII case
+    DuplicateQueryName,     ///< two query names repeat (case, `.` and space as `_`)
     BadHeaderName,          ///< a header name is not a token or is too long
     ReservedHeader,         ///< a header the engine or transport owns
     DuplicateHeader,        ///< two headers share a name, ignoring case
