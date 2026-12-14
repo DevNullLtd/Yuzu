@@ -16,6 +16,7 @@
 #include "compliance_api_local.hpp" // make_local_compliance_api — ADR-0031 WS-A4
 #include "compliance_routes.hpp"
 #include "pg/pg_pool.hpp"
+#include "policy_restricted_verdict.hpp"
 #include "policy_store.hpp"
 #include "test_route_sink.hpp"
 
@@ -665,6 +666,42 @@ TEST_CASE("GET /api/v1/compliance/{id}: audit succeeds -> 200 with the per-agent
         if (c.action == "compliance.agent_statuses.view" && c.result == "success")
             saw_success = true;
     CHECK(saw_success);
+}
+
+// #9402: a check on a restricted action leaves only its verdict and the fixed token in
+// policy_status; the REST and fragment reads serve the token and nothing else.
+TEST_CASE("compliance reads: a restricted check row serves its status and the fixed token only",
+          "[compliance][rest][pg][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore store{pool};
+
+    auto frag = yuzu::test::create_fragment_for_test(store, kFragmentYaml);
+    REQUIRE(frag.has_value());
+    auto pol = store.create_policy(make_policy_yaml(frag.value(), "Restricted Verdict Policy"));
+    REQUIRE(pol.has_value());
+    REQUIRE(store.update_agent_status(pol.value(), "agent-1", "compliant",
+                                      std::string(yuzu::server::kRestrictedCheckResult))
+                .has_value());
+
+    ComplianceHarness h{&store};
+    h.fleet_admitted = true;
+    h.audit_ok = true;
+
+    auto rest = h.sink.Get("/api/v1/compliance/" + pol.value());
+    REQUIRE(rest);
+    REQUIRE(rest->status == 200);
+    auto j = nlohmann::json::parse(rest->body);
+    REQUIRE(j["data"]["agents"].size() == 1);
+    const auto& row = j["data"]["agents"][0];
+    CHECK(row["status"].get<std::string>() == "compliant");
+    CHECK(row["check_result"].get<std::string>() == R"({"reason":"restricted_answer"})");
+    CHECK(row.size() == 5);
+
+    auto frag_res = h.sink.Get("/fragments/compliance/" + pol.value());
+    REQUIRE(frag_res);
+    CHECK(frag_res->status == 200);
+    CHECK(frag_res->body.find("restricted_answer") != std::string::npos);
 }
 
 // #4644: the policy-fragment and policy list routes read `limit` strictly.

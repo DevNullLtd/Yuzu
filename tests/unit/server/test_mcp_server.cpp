@@ -123,6 +123,7 @@
 #include <yuzu/server/auto_approve.hpp>
 #include "deployment_routes.hpp"    // deployment_row_json (shared REST/MCP builder)
 #include "deployment_run_store.hpp" // list_deployments / get_deployment
+#include "policy_restricted_verdict.hpp"
 #include "preflight_run_store.hpp" // #4036: PreflightRunStore for list_preflight_runs / get_deployment_preview
 #include "result_set_store.hpp" // #2146 Batch B2: ResultSetStore for the 12 result-set MCP tools
 #include "custom_properties_store.hpp" // #4981 PR-2: props.<key> preview_scope_targets [pg] coverage
@@ -12049,6 +12050,39 @@ TEST_CASE("MCP Integration: resources/read yuzu://compliance/fleet returns the "
     CHECK(fc["non_compliant"] == 10);
     CHECK(fc["unknown"] == 5);
     CHECK(fc["compliance_pct"].get<double>() == 62.5);
+}
+
+// #9402: a restricted check row is served as its status and the fixed token only.
+TEST_CASE("MCP Integration: tools/call get_policy_agent_statuses serves a restricted check row as "
+          "the fixed token",
+          "[mcp][compliance]") {
+    McpTestServer ts;
+    auto capi = std::make_shared<yuzu::server::test::FnComplianceApi>();
+    capi->policy_agent_statuses_fn =
+        [](const std::string& policy_id)
+        -> std::expected<std::vector<yuzu::server::PolicyAgentStatus>,
+                        yuzu::server::PolicyReadError> {
+        yuzu::server::PolicyAgentStatus st;
+        st.policy_id = policy_id;
+        st.agent_id = "agent-001";
+        st.status = "non_compliant";
+        st.last_check_at = 10;
+        st.check_result = std::string(yuzu::server::kRestrictedCheckResult);
+        return std::vector<yuzu::server::PolicyAgentStatus>{st};
+    };
+    ts.compliance_api_for_test = capi;
+    ts.start();
+
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":307,)"
+        R"("params":{"name":"get_policy_agent_statuses","arguments":{"policy_id":"pol-1"}}})");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    auto body = nlohmann::json::parse(res->body);
+    auto text = nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+    REQUIRE(text["agents"].size() == 1);
+    CHECK(text["agents"][0]["status"] == "non_compliant");
+    CHECK(text["agents"][0]["check_result"] == R"({"reason":"restricted_answer"})");
 }
 
 // get_policy_agent_statuses's SOLE authorization gate is fleet_read_fn_
