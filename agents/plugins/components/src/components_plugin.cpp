@@ -102,7 +102,7 @@ static_assert(kInternalError.starts_with(kOs) &&
 
 // The action the catch-all answers for; a constant, never the request-supplied text.
 constexpr std::string_view answered_action(std::string_view action) noexcept {
-    namespace ci = yuzu::component_inventory;
+    namespace ci = yuzu::components;
     return action == ci::kNativeAction   ? ci::kNativeAction
            : action == ci::kPythonAction ? ci::kPythonAction
            : action == ci::kNodeAction   ? ci::kNodeAction
@@ -112,10 +112,10 @@ constexpr std::string_view answered_action(std::string_view action) noexcept {
 static_assert(answered_action("sweep") == "sweep" && answered_action("bogus") == "scan");
 
 // The OS legs fill SweepTargets' slots in this order (component_legs.hpp); the sweep indexes them by Kind.
-static_assert(static_cast<int>(yuzu::component_inventory::Kind::java) == 0 &&
-              static_cast<int>(yuzu::component_inventory::Kind::python) == 1 &&
-              static_cast<int>(yuzu::component_inventory::Kind::node) == 2 &&
-              static_cast<int>(yuzu::component_inventory::Kind::native) == 3);
+static_assert(static_cast<int>(yuzu::components::Kind::java) == 0 &&
+              static_cast<int>(yuzu::components::Kind::python) == 1 &&
+              static_cast<int>(yuzu::components::Kind::node) == 2 &&
+              static_cast<int>(yuzu::components::Kind::native) == 3);
 
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
@@ -263,32 +263,32 @@ const YuzuActionDescriptor kActionDescriptors[] = {
 // The native action's per-OS parts: which names are candidates, how a file is read, which trees are
 // the package manager's. Chosen at compile time, like kOs.
 #if defined(_WIN32)
-constexpr auto kNativeCandidate = &yuzu::component_inventory::is_windows_native_candidate;
-const yuzu::component_inventory::NativeParse kNativeParse = yuzu::component_inventory::describe_windows_file;
+constexpr auto kNativeCandidate = &yuzu::components::is_windows_native_candidate;
+const yuzu::components::NativeParse kNativeParse = yuzu::components::describe_windows_file;
 #elif defined(__APPLE__)
-constexpr auto kNativeCandidate = &yuzu::component_inventory::is_macos_native_candidate;
-const yuzu::component_inventory::NativeParse kNativeParse = yuzu::component_inventory::describe_macos_file;
+constexpr auto kNativeCandidate = &yuzu::components::is_macos_native_candidate;
+const yuzu::components::NativeParse kNativeParse = yuzu::components::describe_macos_file;
 #else
-constexpr auto kNativeCandidate = &yuzu::component_inventory::is_linux_native_candidate;
-const yuzu::component_inventory::NativeParse kNativeParse = yuzu::component_inventory::describe_linux_file;
+constexpr auto kNativeCandidate = &yuzu::components::is_linux_native_candidate;
+const yuzu::components::NativeParse kNativeParse = yuzu::components::describe_linux_file;
 #endif
 
 // The scan's walk reads Java archives (the default candidate test). Only the Windows scan excludes a
 // tree today; the Linux and macOS scan walk excludes nothing, as before.
-yuzu::component_inventory::WalkPolicy scan_policy([[maybe_unused]] const yuzu::component_inventory::Targets& t) {
-    yuzu::component_inventory::WalkPolicy p;
+yuzu::components::WalkPolicy scan_policy([[maybe_unused]] const yuzu::components::Targets& t) {
+    yuzu::components::WalkPolicy p;
 #if defined(_WIN32)
-    p = yuzu::component_inventory::windows_walk_policy(t); // WindowsApps kept out and counted
+    p = yuzu::components::windows_walk_policy(t); // WindowsApps kept out and counted
 #endif
     return p;
 }
 
-yuzu::component_inventory::WalkPolicy native_policy([[maybe_unused]] const yuzu::component_inventory::Targets& t) {
+yuzu::components::WalkPolicy native_policy([[maybe_unused]] const yuzu::components::Targets& t) {
 #if defined(_WIN32)
-    yuzu::component_inventory::WalkPolicy p = yuzu::component_inventory::windows_walk_policy(t);
+    yuzu::components::WalkPolicy p = yuzu::components::windows_walk_policy(t);
 #else
-    yuzu::component_inventory::WalkPolicy p;
-    p.skip_dir = [excluded = yuzu::component_inventory::native_excluded_dirs()](const std::string& dir) {
+    yuzu::components::WalkPolicy p;
+    p.skip_dir = [excluded = yuzu::components::native_excluded_dirs()](const std::string& dir) {
         return std::ranges::find(excluded, dir) != excluded.end();
     };
 #endif
@@ -329,7 +329,7 @@ public:
     int execute(yuzu::CommandContext& ctx, std::string_view action,
                 yuzu::Params params) override {
         // No exception may cross the plugin ABI: the whole body runs inside the try.
-        namespace ci = yuzu::component_inventory;
+        namespace ci = yuzu::components;
         bool wrote = false;
         const std::string_view answered = answered_action(action);
         try {

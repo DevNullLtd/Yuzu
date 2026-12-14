@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-namespace yuzu::component_inventory {
+namespace yuzu::components {
 
 /// A directory tree this many node_modules deep is not walked (npm hoists, so real trees stay shallow).
 inline constexpr std::size_t kMaxNodeNesting = 8;
@@ -205,4 +205,4 @@ inline constexpr std::string_view kNodeModules = "node_modules";
     return out;
 }
 
-} // namespace yuzu::component_inventory
+} // namespace yuzu::components

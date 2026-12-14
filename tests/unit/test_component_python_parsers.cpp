@@ -20,7 +20,7 @@
 #endif
 
 using namespace std::string_view_literals;
-using namespace yuzu::component_inventory;
+using namespace yuzu::components;
 namespace fs = std::filesystem;
 
 namespace {

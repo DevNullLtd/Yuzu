@@ -32,7 +32,7 @@
 #include <string>
 #include <vector>
 
-using namespace yuzu::component_inventory;
+using namespace yuzu::components;
 
 namespace {
 

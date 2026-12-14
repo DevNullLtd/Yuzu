@@ -29,7 +29,7 @@
 #include <utility>
 #include <vector>
 
-namespace yuzu::component_inventory::fixture {
+namespace yuzu::components::fixture {
 
 // ---- ZIP archives ----
 
@@ -151,4 +151,4 @@ struct Zip {
 
 using yuzu::shared::fs_walk::fixture::MemTree;
 
-} // namespace yuzu::component_inventory::fixture
+} // namespace yuzu::components::fixture

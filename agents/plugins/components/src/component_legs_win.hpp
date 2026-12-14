@@ -33,7 +33,7 @@
 #include <utility>
 #include <vector>
 
-namespace yuzu::component_inventory {
+namespace yuzu::components {
 
 // ---- the shared Windows leg (agents/shared/fs_walk_win.hpp), re-exported so this plugin's code is unchanged ----
 
@@ -221,13 +221,13 @@ enum class KnownFolderPath {
     return out;
 }
 
-} // namespace yuzu::component_inventory
+} // namespace yuzu::components
 
 // ---- the Windows-only functions component_fs_win.cpp defines ----
 
 #if defined(_WIN32)
 
-namespace yuzu::component_inventory {
+namespace yuzu::components {
 
 using yuzu::shared::fs_walk::live_drive_class;
 
@@ -259,6 +259,6 @@ using yuzu::shared::fs_walk::live_drive_class;
 /// The live sweep targets: plan_windows_sweep_targets over scan_targets (SweepTargets' slot order).
 [[nodiscard]] SweepTargets sweep_targets(const std::array<bool, 4>& requested);
 
-} // namespace yuzu::component_inventory
+} // namespace yuzu::components
 
 #endif // _WIN32

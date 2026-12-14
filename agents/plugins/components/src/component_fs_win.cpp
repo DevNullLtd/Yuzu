@@ -26,7 +26,7 @@
 #include <string_view>
 #include <type_traits>
 
-namespace yuzu::component_inventory {
+namespace yuzu::components {
 
 namespace {
 
@@ -66,6 +66,6 @@ FsOps make_fs_ops(const Targets& /*targets*/, const DriveClassTest& drive_class)
     return yuzu::shared::fs_walk::make_fs_ops(drive_class);
 }
 
-} // namespace yuzu::component_inventory
+} // namespace yuzu::components
 
 #endif // _WIN32

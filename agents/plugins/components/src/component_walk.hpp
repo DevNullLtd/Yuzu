@@ -70,7 +70,7 @@
 #include <utility>
 #include <vector>
 
-namespace yuzu::component_inventory {
+namespace yuzu::components {
 
 // ---- the shared seam (agents/shared/fs_walk.hpp), re-exported so this plugin's code is unchanged ----
 
@@ -523,4 +523,4 @@ struct Root {
     return out;
 }
 
-} // namespace yuzu::component_inventory
+} // namespace yuzu::components

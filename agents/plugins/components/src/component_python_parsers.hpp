@@ -15,7 +15,7 @@
 #include <string>
 #include <string_view>
 
-namespace yuzu::component_inventory {
+namespace yuzu::components {
 
 /// The caller reads no more than this many bytes of a METADATA / PKG-INFO file.
 inline constexpr std::size_t kMaxPythonMetadataBytes = 16 * 1024;
@@ -180,4 +180,4 @@ inline PythonComponent python_component(std::string_view path, std::optional<std
     return {std::string(owner ? *owner : python_detail::leaf_of(path)), "", "unreadable"};
 }
 
-} // namespace yuzu::component_inventory
+} // namespace yuzu::components

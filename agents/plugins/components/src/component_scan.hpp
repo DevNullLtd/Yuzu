@@ -69,7 +69,7 @@
 #include <utility>
 #include <vector>
 
-namespace yuzu::component_inventory {
+namespace yuzu::components {
 
 inline constexpr std::string_view kSourceFilename = "filename";
 inline constexpr std::string_view kSourcePom = "pom";
@@ -641,4 +641,4 @@ inline void answer_internal_error(Ctx& ctx, std::string_view token, bool wrote,
     }
 }
 
-} // namespace yuzu::component_inventory
+} // namespace yuzu::components

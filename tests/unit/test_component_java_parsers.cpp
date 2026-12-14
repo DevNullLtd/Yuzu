@@ -13,7 +13,7 @@
 #include <string_view>
 
 using namespace std::string_view_literals;
-using namespace yuzu::component_inventory;
+using namespace yuzu::components;
 
 TEST_CASE("jar filename: artifact and version split", "[runtime][component_inventory][java]") {
     struct Row {

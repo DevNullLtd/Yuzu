@@ -20,7 +20,7 @@
 #include <string_view>
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
-    namespace ci = yuzu::component_inventory;
+    namespace ci = yuzu::components;
     if (size == 0)
         return 0;
     const std::string file(reinterpret_cast<const char*>(data) + 1, size - 1);

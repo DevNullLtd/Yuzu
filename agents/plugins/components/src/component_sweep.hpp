@@ -53,7 +53,7 @@
 #include <utility>
 #include <vector>
 
-namespace yuzu::component_inventory {
+namespace yuzu::components {
 
 inline constexpr std::string_view kSweepAction = "sweep";
 
@@ -386,4 +386,4 @@ inline void emit_sweep(Ctx& ctx, Kv* kv, const SweepAnswer& a, bool& wrote) {
     }
 }
 
-} // namespace yuzu::component_inventory
+} // namespace yuzu::components

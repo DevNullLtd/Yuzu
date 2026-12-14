@@ -34,8 +34,8 @@
 #include "component_legs.hpp"
 #endif
 
-using namespace yuzu::component_inventory;
-using namespace yuzu::component_inventory::fixture;
+using namespace yuzu::components;
+using namespace yuzu::components::fixture;
 using namespace std::chrono_literals;
 
 namespace {

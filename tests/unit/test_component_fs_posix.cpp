@@ -61,7 +61,7 @@
 #include <unistd.h>
 
 namespace fs = std::filesystem;
-using namespace yuzu::component_inventory;
+using namespace yuzu::components;
 using namespace std::chrono_literals;
 using Type = DirEntry::Type;
 

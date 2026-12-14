@@ -21,7 +21,7 @@
 #include <string>
 #include <string_view>
 
-namespace yuzu::component_inventory {
+namespace yuzu::components {
 
 inline constexpr std::string_view kManifestEntry = "META-INF/MANIFEST.MF";
 
@@ -357,4 +357,4 @@ inline std::optional<std::string_view> pom_properties_artifact(std::string_view 
     return mid.substr(slash + 1);
 }
 
-} // namespace yuzu::component_inventory
+} // namespace yuzu::components

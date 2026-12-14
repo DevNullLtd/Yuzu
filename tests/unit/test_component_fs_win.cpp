@@ -74,7 +74,7 @@
 #include <fstream>
 #endif
 
-using namespace yuzu::component_inventory;
+using namespace yuzu::components;
 using Type = DirEntry::Type;
 
 TEST_CASE("component_legs_win: the roots are both Program Files trees in walk order and never a drive root",
@@ -193,7 +193,7 @@ TEST_CASE("component_legs_win: WindowsApps is excluded by exact path, case-insen
 
 TEST_CASE("component_legs_win: the scan keeps out of WindowsApps too and says so on a supported row",
           "[component_inventory][fs_win]") {
-    namespace fx = yuzu::component_inventory::fixture;
+    namespace fx = yuzu::components::fixture;
     // Three Java archives: one in an application, one under WindowsApps (any case), one under a
     // sibling that only shares the prefix.
     const auto build = [] {
@@ -400,7 +400,7 @@ TEST_CASE("component_legs_win: plan_windows_targets keeps fixed-drive roots in o
 
 TEST_CASE("component_legs_win: a host whose every candidate was dropped never answers supported with nothing said",
           "[component_inventory][fs_win]") {
-    namespace fx = yuzu::component_inventory::fixture;
+    namespace fx = yuzu::components::fixture;
     using Folder = std::optional<std::string>;
     const auto answer_for = [](const Folder& pf, const Folder& pf86, DriveClass drive, bool& walked) {
         const Targets t = windows_targets_from_known_folders(pf, pf86, [drive](char) { return drive; });

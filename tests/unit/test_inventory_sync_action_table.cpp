@@ -147,7 +147,7 @@ TEST_CASE("the action table pins each action's time limit: three slow ones at 12
 
 TEST_CASE("the component facet's one dispatch and its kinds match the real plugin descriptor",
           "[sync][table]") {
-    namespace ci = yuzu::component_inventory;
+    namespace ci = yuzu::components;
     const auto [plugin, action, limit] = yuzu::agent::component_inventory_dispatch();
     // 60 s: the hard stop of the sync thread for a walk whose own budget is 45 s.
     CHECK(limit == std::chrono::seconds{60});
@@ -186,7 +186,7 @@ TEST_CASE("the component facet's one dispatch and its kinds match the real plugi
 
 TEST_CASE("the component facet's budget causes are the plugin's tokens, and a full sweep fits the capture cap",
           "[sync][table]") {
-    namespace ci = yuzu::component_inventory;
+    namespace ci = yuzu::components;
     CHECK(yuzu::agent::kComponentBudgetTime == ci::to_token(ci::Stop::budget_time));
     CHECK(yuzu::agent::kComponentBudgetEntries == ci::to_token(ci::Stop::budget_entries));
     // The sweep's row-text budget plus 64 KiB for its status rows stays under the sync's capture

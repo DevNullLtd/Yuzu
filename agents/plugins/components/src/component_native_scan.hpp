@@ -42,7 +42,7 @@
 #include <string_view>
 #include <utility>
 
-namespace yuzu::component_inventory {
+namespace yuzu::components {
 
 inline constexpr std::string_view kNativeAction = "native";
 
@@ -152,4 +152,4 @@ template <class Targets, class MakeFs>
     return assemble_answer(kNativeAction, os, t, std::move(res));
 }
 
-} // namespace yuzu::component_inventory
+} // namespace yuzu::components

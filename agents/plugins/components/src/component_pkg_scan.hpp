@@ -46,7 +46,7 @@
 #include <string_view>
 #include <utility>
 
-namespace yuzu::component_inventory {
+namespace yuzu::components {
 
 inline constexpr std::string_view kPythonAction = "python";
 inline constexpr std::string_view kNodeAction = "node";
@@ -263,4 +263,4 @@ template <class Targets, class MakeFs, class OnPruned>
         on_pruned);
 }
 
-} // namespace yuzu::component_inventory
+} // namespace yuzu::components

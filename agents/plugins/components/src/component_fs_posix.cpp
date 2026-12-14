@@ -20,7 +20,7 @@
 
 #include <unistd.h>
 
-namespace yuzu::component_inventory {
+namespace yuzu::components {
 
 namespace {
 
@@ -277,6 +277,6 @@ FsOps make_fs_ops(const Targets& targets, AccessLog on_access) {
     return yuzu::shared::fs_walk::make_fs_ops(targets.network_mounts, std::move(on_access));
 }
 
-} // namespace yuzu::component_inventory
+} // namespace yuzu::components
 
 #endif // !_WIN32

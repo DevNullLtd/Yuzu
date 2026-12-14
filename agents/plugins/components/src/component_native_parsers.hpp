@@ -52,7 +52,7 @@
 #include <string_view>
 #include <utility>
 
-namespace yuzu::component_inventory {
+namespace yuzu::components {
 
 /// nullopt = I/O error; fewer bytes than asked only at end of file (FileView::read_at).
 using ReadAt = std::function<std::optional<std::string>(std::uint64_t offset, std::size_t len)>;
@@ -375,4 +375,4 @@ struct NativeDescription {
     return describe_windows(leaf, r ? *r : std::optional<std::string>{});
 }
 
-} // namespace yuzu::component_inventory
+} // namespace yuzu::components

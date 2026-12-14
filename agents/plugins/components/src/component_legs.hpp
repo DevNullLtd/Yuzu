@@ -31,7 +31,7 @@
 #include <string>
 #include <vector>
 
-namespace yuzu::component_inventory {
+namespace yuzu::components {
 
 /// What an OS leg offers the portable answer: the roots to walk and what was kept out. Shared by the
 /// POSIX leg (below) and the Windows leg (component_legs_win.hpp).
@@ -53,7 +53,7 @@ struct SweepTargets {
     Targets all;
 };
 
-} // namespace yuzu::component_inventory
+} // namespace yuzu::components
 
 #if !defined(_WIN32)
 
@@ -64,7 +64,7 @@ struct SweepTargets {
 #include <functional>
 #include <optional>
 
-namespace yuzu::component_inventory {
+namespace yuzu::components {
 
 // ---- the shared POSIX leg (agents/shared/fs_walk_posix.hpp), re-exported so this plugin's code is unchanged ----
 
@@ -199,6 +199,6 @@ sweep_targets(const std::array<std::optional<std::vector<std::string>>, 4>& cand
 /// without being stat'ed or opened.
 [[nodiscard]] FsOps make_fs_ops(const Targets& targets, AccessLog on_access = {});
 
-} // namespace yuzu::component_inventory
+} // namespace yuzu::components
 
 #endif // !_WIN32
