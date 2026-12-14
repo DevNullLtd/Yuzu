@@ -127,6 +127,50 @@ TEST_CASE("imprint baseline: the continuity blob changes with the size, the time
     }
 }
 
+// ---- which volume this is ----
+
+namespace {
+
+fsw::ListResult root_of(std::uint64_t id, std::uint64_t birth, bool error = false) {
+    fsw::ListResult r;
+    r.file_id = id;
+    r.birth = birth;
+    r.error = error;
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("imprint baseline: a volume is told from another by its root's id and creation time",
+          "[imprint][baseline][volumes]") {
+    const std::string stored = volume_identity_of(root_of(42, 1'600'000'000'000'000));
+    CHECK(stored == "42:1600000000000000");
+    struct Case {
+        const char* why;
+        std::string stored;
+        fsw::ListResult root;
+        Continuity expect;
+    };
+    const std::vector<Case> cases{
+        {"the same id and birth", stored, root_of(42, 1'600'000'000'000'000), Continuity::same},
+        {"first sight", "", root_of(42, 5), Continuity::same},
+        {"another id", stored, root_of(43, 1'600'000'000'000'000), Continuity::replaced},
+        {"the same id, another birth", stored, root_of(42, 1'700'000'000'000'000), Continuity::replaced},
+        {"a root with no birth is no evidence", stored, root_of(42, 0), Continuity::same},
+        {"a stored identity with no birth is no evidence", "42:0", root_of(42, 99), Continuity::same},
+        {"a failed listing says nothing", stored, root_of(42, 1, true), Continuity::unknown},
+        {"a root with no id says nothing", stored, root_of(0, 1), Continuity::unknown},
+        {"first sight of an unreadable root says nothing", "", root_of(0, 0), Continuity::unknown},
+        {"text that is not an identity", "garbage", root_of(42, 1), Continuity::replaced},
+        {"a stored id with trailing text", "42x:1", root_of(42, 1), Continuity::replaced},
+        {"a stored birth that is not a number", "42:", root_of(42, 1), Continuity::replaced},
+    };
+    for (const auto& c : cases) {
+        INFO(c.why);
+        CHECK(volume_continuity(c.stored, c.root) == c.expect);
+    }
+}
+
 // ---- pacing ----
 
 namespace {

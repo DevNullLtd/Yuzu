@@ -21,8 +21,10 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <format>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -291,6 +293,45 @@ static_assert(kDigestBatchWindow < yuzu::shared::file_search::kMaxSlice);
     const auto base = yuzu::agent::win::handle_hash_deadline(size);
     const auto scaled = base * 100 / std::max(duty_percent, 1u);
     return std::min(scaled, yuzu::shared::file_search::kMaxSlice - kDigestBatchWindow);
+}
+
+// ---- which volume this is ----
+
+/// Whether the volume a stored index was built from is the one the device shows now.
+enum class Continuity { same, replaced, unknown };
+
+/// The identity a volume is stored under: its root directory's file id and creation time (microseconds, 0
+/// when the volume records none). The device number is left out: it changes from one boot to the next.
+[[nodiscard]] inline std::string volume_identity_of(const yuzu::shared::fs_walk::ListResult& root) {
+    return std::format("{}:{}", root.file_id, root.birth);
+}
+
+/// Compares the stored identity with what a listing of the volume's root shows. A listing that failed, or
+/// that names no id, says nothing (`unknown`). A different id is another volume, and so are two creation
+/// times that are both known and differ; an unknown creation time on either side is no evidence of change.
+/// An empty stored identity is a volume seen for the first time. Text that is not an identity was not
+/// written by this build and is another volume.
+[[nodiscard]] inline Continuity volume_continuity(std::string_view stored,
+                                                  const yuzu::shared::fs_walk::ListResult& root) {
+    if (root.error || root.file_id == 0)
+        return Continuity::unknown;
+    if (stored.empty())
+        return Continuity::same;
+    const std::size_t colon = stored.find(':');
+    std::uint64_t id = 0;
+    std::uint64_t birth = 0;
+    if (colon == std::string_view::npos)
+        return Continuity::replaced;
+    const auto parsed_id = std::from_chars(stored.data(), stored.data() + colon, id);
+    const auto parsed_birth = std::from_chars(stored.data() + colon + 1, stored.data() + stored.size(), birth);
+    if (parsed_id.ec != std::errc{} || parsed_id.ptr != stored.data() + colon || parsed_birth.ec != std::errc{} ||
+        parsed_birth.ptr != stored.data() + stored.size())
+        return Continuity::replaced;
+    if (id != root.file_id)
+        return Continuity::replaced;
+    if (birth != 0 && root.birth != 0 && birth != root.birth)
+        return Continuity::replaced;
+    return Continuity::same;
 }
 
 // ---- enumerating one volume ----
