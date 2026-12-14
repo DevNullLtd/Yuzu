@@ -145,48 +145,18 @@ inline constexpr std::int64_t kMaxDbBytes = 4LL << 20;
 inline constexpr std::chrono::milliseconds kRunBudget{10'000};
 inline constexpr std::chrono::milliseconds kSourceBudget{500};
 
-/// One mounted filesystem, from a single non-blocking mount-table snapshot taken at the start of
-/// the run (getmntinfo_r_np(MNT_NOWAIT): the kernel's cached table into a caller-owned array,
-/// never a call into a wedged server).
-struct MountEntry {
-    std::string mount_point;
-    std::string fstype;
-};
-
 /// The shared deny-list plus the macOS client names it lacks (webdav, afpfs, macfuse, osxfuse),
 /// defined in agents/shared/network_fstype.hpp and re-exported here so call sites keep the name.
 using yuzu::shared::is_network_mount_fstype;
-
-/// A mount under the firmlinked read-write volume that the system creates itself (autofs's `/home`)
-/// is listed with this prefix (`/System/Volumes/Data/home`); a mount a user makes is listed under
-/// the path it was made at. Both spellings are matched.
-inline constexpr std::string_view kDataVolume = "/System/Volumes/Data";
-
-/// True when `path`, or any directory on the way to it, is a network-backed mount point: an
-/// lstat/open/read under one pins a worker of the agent's shared command pool until the server
-/// answers, and no deadline here can interrupt it. Segment-boundary match (`/Users/js` is not under
-/// `/Users/jsmith`); `/` is every path's ancestor. A stacked filesystem reports its own local type
-/// and is not seen -- the disclosed limit shared with runtimes and filesystem_posture.
-[[nodiscard]] inline bool path_under_network_mount(std::string_view path,
-                                                   std::span<const MountEntry> mounts) {
-    const auto covers = [&](std::string_view mp) {
-        return mp == "/" || path == mp ||
-               (path.size() > mp.size() && path.starts_with(mp) && path[mp.size()] == '/');
-    };
-    return std::any_of(mounts.begin(), mounts.end(), [&](const MountEntry& m) {
-        if (!is_network_mount_fstype(m.fstype)) return false;
-        const std::string_view mp = m.mount_point;
-        if (covers(mp)) return true;
-        return mp.size() > kDataVolume.size() && mp.starts_with(kDataVolume) &&
-               mp[kDataVolume.size()] == '/' && covers(mp.substr(kDataVolume.size()));
-    });
-}
 
 struct ReadBounds {
     std::chrono::steady_clock::time_point run_end = std::chrono::steady_clock::now() + kRunBudget;
     std::chrono::steady_clock::duration source_budget = kSourceBudget;
     std::size_t row_cap = kMaxRowsPerService;
-    std::vector<MountEntry> mounts; // empty = no mount-table guard (tests); production fills it
+    /// The network mount points of one non-blocking snapshot taken at the start of the run, each in both Data-volume
+    /// spellings (yuzu::shared::macos_network_mount_points); judged by yuzu::shared::under_network_mount. Empty = no
+    /// mount-table guard (tests); production fills it.
+    std::vector<std::string> mounts;
 };
 
 // Why a category's read stopped short: the token suffix after `<source>:<category>:`.

@@ -112,7 +112,9 @@ WHAT IT CHECKS
      `scoped_perm_fn(`, `fleet_read_fn(`, `list_read_fn(`, `require_permission(`,
      `require_scoped_permission(`, with any `deps.`/`deps_.` receiver and an optional
      trailing `_`), taking its `"Securable", "Operation"` literals; plain perm vs
-     scoped vs fleet-read is the gate kind. The FIRST call is the route's gate; a plain
+     scoped vs fleet-read is the gate kind. A helper on the closed _FIXED_PAIR_GATES list
+     (`admit_approval_read(`, #4654) carries no pair literal and is read as the gate its body
+     makes, checked against that body by fixed_pair_gate_errors(). The FIRST call is the route's gate; a plain
      gate that comes after an unconditional service-scope refusal (`if (deny_fleet_wide_
      service_scoped(...)) return;` or `deny_service_scoped_schedule_list`, directly in the
      handler body, the call being the whole condition and the branch returning) has kind
@@ -2033,6 +2035,20 @@ _GATE_CALL = re.compile(r"(?<![\w])(?:\w+(?:\.|->))*(perm_fn_?|scoped_perm_fn_?|
 _GATE_KIND = {"perm_fn": "plain", "require_permission": "plain",
               "scoped_perm_fn": "scoped", "require_scoped_permission": "scoped",
               "fleet_read_fn": "fleet", "list_read_fn": "fleet"}
+# Helper gates whose (securable, operation) is FIXED inside the helper, so the call site carries no
+# pair literal: a closed list, each mapped to the gate its body makes. `admit_approval_read`
+# (approval_read_admission.hpp, #4654) runs `perm_fn(req, res, "Approval", "Read")` first and
+# admits a caller who fails it to their own tickets only; the REST v1 approval reads and their MCP
+# twins all call it, so both sides read as the same plain Approval:Read gate. FIXED_PAIR_GATE_SOURCES
+# names the file holding each helper's body; fixed_pair_gate_errors() fails when the body of the
+# helper's definition no longer makes exactly the mapped gate. all_gate_calls also reads each such
+# call as a further gate ("helper", name, "fixed"), so a twin that does not call the same helper
+# is a check 6 mismatch.
+# The table is pinned to an exact size like the check 6 allowlists: it was introduced with one entry
+# by owner ruling 2026-12-13 (PR #10355), and raising the pin needs a ruling recorded in ADR-1005.
+_FIXED_PAIR_GATES = {"admit_approval_read": ("plain", "Approval", "Read")}
+_FIXED_PAIR_GATES_MAX = 1
+_FIXED_GATE_CALL = re.compile(r"(?<![\w])(?:\w+(?:\.|->))*(" + "|".join(_FIXED_PAIR_GATES) + r")\s*\(")
 _GATE_ARGS = re.compile(r'\s*[\w.>-]+\s*,\s*[\w.>-]+\s*,\s*"(\w+)"\s*,\s*"(\w+)"')
 
 
@@ -2042,6 +2058,9 @@ def first_gate(span_text):
     literals. First means first in the text, not the strictest on any path: a handler that gates
     a branch before its main gate reports the branch gate. `span_text` is comment-blanked."""
     m = _GATE_CALL.search(span_text)
+    f = _FIXED_GATE_CALL.search(span_text)
+    if f and (not m or f.start() < m.start()):
+        return _FIXED_PAIR_GATES[f.group(1)]
     if not m:
         return None, "no recognised gate call in the handler"
     open_i = m.end() - 1
@@ -2167,6 +2186,13 @@ def all_gate_calls(span_text):
                                                           f"\"Securable\", \"Operation\"` literals"))
         else:
             calls.append((m.start(), _GATE_KIND[m.group(1).rstrip("_")], a.group(1), a.group(2)))
+    for f in _FIXED_GATE_CALL.finditer(span_text):
+        calls.append((f.start(),) + _FIXED_PAIR_GATES[f.group(1)])
+        # The helper is WIDER than its mapped gate (it can admit a caller who fails it), so its
+        # call is also a further gate of its own, ("helper", name, "fixed"): check 6 then
+        # requires the twin to call the same helper, one call per call, in both directions.
+        calls.append((f.start(), "helper", f.group(1), "fixed"))
+    calls.sort(key=lambda c: c[0])
     return calls
 
 
@@ -2816,6 +2842,41 @@ def registry_floor_errors(count):
             f"a new mcp_tool*.hpp header needs kToolHeaderFiles there, not this constant"]
 
 
+FIXED_PAIR_GATE_SOURCES = {"admit_approval_read": ROOT / "server/core/src/approval_read_admission.hpp"}
+
+
+def fixed_pair_gate_errors(sources=None):
+    """Each _FIXED_PAIR_GATES helper must still make exactly the gate the mapping claims. The
+    helper's source file is comment-blanked, the body of its single definition is cut out, and
+    that body's gate, as handler_gate reads a route, must be exactly the mapped (kind, securable,
+    operation) with no further gate call. Text in a comment or in another function does not
+    count. A file that cannot be read, or a helper with no single definition, is an error."""
+    out = []
+    if len(_FIXED_PAIR_GATES) != _FIXED_PAIR_GATES_MAX:
+        out.append(f"_FIXED_PAIR_GATES holds {len(_FIXED_PAIR_GATES)} helper(s), its pin _FIXED_PAIR_GATES_MAX "
+                   f"is {_FIXED_PAIR_GATES_MAX}: lower the pin when retiring a helper; raising it needs a "
+                   f"ruling recorded in ADR-1005")
+    for name, triple in _FIXED_PAIR_GATES.items():
+        path = (FIXED_PAIR_GATE_SOURCES if sources is None else sources).get(name)
+        if path is None:
+            out.append(f"fixed-pair gate {name!r} has no source file in FIXED_PAIR_GATE_SOURCES")
+            continue
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as e:
+            out.append(f"fixed-pair gate {name!r}: cannot read {path} ({_why(e)})")
+            continue
+        body = _function_body(blank_cpp_comments(text), name)
+        if body is None:
+            out.append(f"fixed-pair gate {name!r}: {path} does not hold exactly one definition of it")
+            continue
+        got = handler_gate(body)
+        if got != triple:
+            out.append(f"fixed-pair gate {name!r}: its body in {path} gates on {got}, not exactly "
+                       f"{triple} - update _FIXED_PAIR_GATES")
+    return out
+
+
 def gate_checks(ledger_rows, mcp_tools, bucket_b):
     """Checks 6 and 7 over the real tree: the error strings, in order."""
     by_tool, registry = extract_mcp_security()
@@ -2831,7 +2892,8 @@ def gate_checks(ledger_rows, mcp_tools, bucket_b):
     except (OSError, UnicodeError) as e:
         raise AnchorError(f"cannot read {TESTS_MESON} ({_why(e)}) - check 7 reads it to confirm each "
                           f"registry domain's test file is registered")
-    return (gate_parity_errors(mismatches, no_gates, errors)
+    return (fixed_pair_gate_errors()
+            + gate_parity_errors(mismatches, no_gates, errors)
             + registry_floor_errors(len(list(_registry_dir().glob("mcp_tools_*.cpp"))))
             + registry_tests_errors(registry_tests_findings(registry, MCP_TOOL_TESTS_DIR, meson_text)))
 
@@ -3854,13 +3916,81 @@ def _selftest_body():
             ("require", 'require_permission(req, res, "Sec", "Delete")', ("plain", "Sec", "Delete")),
             ("require-scoped", 'auth.require_scoped_permission(req, res, "Sec", "Read", id)', ("scoped", "Sec", "Read")),
             ("first-wins", 'scoped_perm_fn(req, res, "A", "Read", id); perm_fn(req, res, "B", "Read");',
-             ("scoped", "A", "Read"))):
+             ("scoped", "A", "Read")),
+            ("fixed-pair", 'const auto a = admit_approval_read(\n    req, res, &*s, perm_fn, probe, w);',
+             ("plain", "Approval", "Read")),
+            ("fixed-pair-after", 'perm_fn(req, res, "B", "Read"); admit_approval_read(req, res, s, perm_fn, p, w);',
+             ("plain", "B", "Read"))):
         check(first_gate(code) == want, f"first_gate({label}): want {want}, got {first_gate(code)}")
     for label, code in (("none", "auth_fn(req, res);"), ("other-name", 'probe_perm_fn(req, res, "S", "Read");'),
+                        ("fixed-pair-prefix", "my_admit_approval_read(req, res, s, perm_fn, p, w);"),
                         ("variable-args", "perm_fn(req, res, securable, op);"),
                         ("declaration", "bool perm_fn;")):
         got = first_gate(code)
         check(got[0] is None and isinstance(got[1], str), f"first_gate({label}): must report no gate, got {got}")
+
+    # -- fixed-pair helper gates: the mapping holds only while the helper makes the mapped call ---
+    def _hp_row(tool, path):
+        return {"method": "GET", "path": "/fragments/g", "capability_id": "g", "status": "twinned",
+                "_file": "g.json", "mcp_twin": tool, "rest_v1_twin": {"method": "GET", "path": path}}
+    calls = all_gate_calls('admit_approval_read(req, res, s, perm_fn, p, w); fleet_read_fn(req, res, "X", "Read");')
+    check([c[1:] for c in calls] == [("plain", "Approval", "Read"), ("helper", "admit_approval_read", "fixed"),
+                                     ("fleet", "X", "Read")],
+          f"all_gate_calls: a fixed-pair helper call is read in text order as its mapped pair plus a helper "
+          f"marker, got {calls}")
+    # check 6: a REST route that calls the helper matches only a twin that calls it too
+    hp_rows = {("GET", "/fragments/h1"): _hp_row("t_h1", "/api/v1/h1"), ("GET", "/fragments/h2"): _hp_row("t_h2", "/api/v1/h2"),
+               ("GET", "/fragments/h3"): _hp_row("t_h3", "/api/v1/h3")}
+    helper_span = '("/api/v1/h", [&](const R& q, P& p) {\n auto a = admit_approval_read(q, p, s, perm_fn, pr, w);\n})'
+    bare_span = '("/api/v1/h", [&](const R& q, P& p) {\n if (!perm_fn(q, p, "Approval", "Read")) return;\n})'
+    hp_rest = {("GET", "/api/v1/h1"): [("a.cpp", handler_gate(helper_span))],
+               ("GET", "/api/v1/h2"): [("a.cpp", handler_gate(helper_span))],
+               ("GET", "/api/v1/h3"): [("a.cpp", handler_gate(bare_span))]}
+    hp_sec = {t: ("Approval", "Read", "denied") for t in ("t_h1", "t_h2", "t_h3")}
+    hp_gates = {"t_h1": mcp_handler_gates("auto a = admit_approval_read(req, res, s, perm_fn, pr, w);"),
+                "t_h2": mcp_handler_gates('if (!perm_fn(req, res, "Approval", "Read")) return;'),
+                "t_h3": mcp_handler_gates("auto a = admit_approval_read(req, res, s, perm_fn, pr, w);")}
+    hm, hn, he = gate_parity_findings(hp_rows, set(hp_sec), hp_rest, hp_sec, {}, hp_gates, {})
+    check(set(hm) == {("GET", "/api/v1/h2", "t_h2"), ("GET", "/api/v1/h3", "t_h3")} and not hn and not he,
+          f"gate parity: the helper on one side only is a mismatch, on both sides a match, got {hm} {hn} {he}")
+    with tempfile.TemporaryDirectory() as fx:
+        good, stale = Path(fx, "good.hpp"), Path(fx, "stale.hpp")
+        decoy = Path(fx, "decoy.hpp")
+        decoy.write_text('// calls perm_fn(req, res, "Approval", "Read") first\n'
+                         'inline int admit_approval_read(R& req, S& res) {\n'
+                         '    return perm_fn(req, res, "Approval", "Approve"); }\n'
+                         'inline int other(R& req, S& res) { return perm_fn(req, res, "Approval", "Read"); }\n',
+                         encoding="utf-8")
+        e = fixed_pair_gate_errors({"admit_approval_read": decoy})
+        check(len(e) == 1 and "not exactly" in e[0],
+              f"fixed_pair_gate_errors: the mapped call in a comment or another function does not count, got {e}")
+        wider = Path(fx, "wider.hpp")
+        wider.write_text('inline int admit_approval_read(R& req, S& res) {\n'
+                         '    if (!perm_fn(req, res, "Approval", "Read")) return 0;\n'
+                         '    return fleet_read_fn(req, res, "Approval", "Read"); }\n', encoding="utf-8")
+        e = fixed_pair_gate_errors({"admit_approval_read": wider})
+        check(len(e) == 1 and "not exactly" in e[0], f"fixed_pair_gate_errors: a further gate in the body is stale, got {e}")
+        nodef = Path(fx, "nodef.hpp")
+        nodef.write_text('int x = admit_approval_read(req, res, s, perm_fn, p, w);\n', encoding="utf-8")
+        e = fixed_pair_gate_errors({"admit_approval_read": nodef})
+        check(len(e) == 1 and "exactly one definition" in e[0],
+              f"fixed_pair_gate_errors: a source with only a call and no definition is an error, got {e}")
+        good.write_text('inline int admit_approval_read(R& req, S& res) {\n'
+                        '    return perm_fn(req, res, "Approval", "Read"); }\n', encoding="utf-8")
+        stale.write_text('inline int admit_approval_read(R& req, S& res) {\n'
+                         '    return perm_fn(req, res, "Approval", "Approve"); }\n', encoding="utf-8")
+        check(fixed_pair_gate_errors({"admit_approval_read": good}) == [],
+              "fixed_pair_gate_errors: a helper that makes the mapped call passes")
+        e = fixed_pair_gate_errors({"admit_approval_read": stale})
+        check(len(e) == 1 and "not exactly" in e[0], f"fixed_pair_gate_errors: a changed helper is stale, got {e}")
+        e = fixed_pair_gate_errors({"admit_approval_read": Path(fx, "missing.hpp")})
+        check(len(e) == 1 and "cannot read" in e[0], f"fixed_pair_gate_errors: an unreadable source is an error, got {e}")
+        e = fixed_pair_gate_errors({})
+        check(len(e) == 1 and "no source file" in e[0], f"fixed_pair_gate_errors: an unmapped helper is an error, got {e}")
+    with _patched(_FIXED_PAIR_GATES_MAX=2):
+        e = fixed_pair_gate_errors()
+        check(len(e) == 1 and "_FIXED_PAIR_GATES_MAX" in e[0], f"fixed_pair_gate_errors: a table off its pin is an error, got {e}")
+    check(fixed_pair_gate_errors() == [], f"fixed_pair_gate_errors: the real tree's helper matches its mapping, got {fixed_pair_gate_errors()}")
 
     # -- handler_gate: every gate call, and the refusal-then-gate shape --------------------------
     def _span(body):
