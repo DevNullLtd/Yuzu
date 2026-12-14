@@ -253,6 +253,20 @@ struct PendingFile {
     std::string path;
 };
 
+/// A stored directory below a parent.
+struct ChildDir {
+    int64_t dir_row{0};
+    std::string name;
+};
+
+/// One bounded step of purge_dir. `stale`: the settings changed and nothing was removed. `done`: the
+/// directory is gone, or, when its row is kept, holds no name and no directory.
+struct PurgeStep {
+    bool stale{false};
+    int64_t removed{0};
+    bool done{false};
+};
+
 /// One entry a baseline slice reached, ready to store. `dir` is its directory's path below the
 /// volume's mount, '/'-separated with no leading or trailing separator ("" is the volume root).
 /// `skipped_reason` is set for an entry the walk met and could not read (a cloud placeholder):
@@ -311,6 +325,12 @@ inline constexpr const char* kCoalesceNameCountSql =
 inline constexpr const char* kPendingBatchSql =
     "SELECT file_row, volume_id, file_id, incarnation, incarnation_known, size, mtime_ns FROM files "
     "WHERE hash_state = 'pending' AND (size, file_row) > (?1, ?2) ORDER BY size, file_row LIMIT ?3";
+/// One page of a directory's child directories in name order, resumed after the last name read: an
+/// index scan on the dirs table's UNIQUE (volume_id, parent_dir_row, name). ?1 volume, ?2 parent
+/// row, ?3 the name to resume after (empty for the first page), ?4 the limit.
+inline constexpr const char* kChildDirsPageSql =
+    "SELECT dir_row, name FROM dirs WHERE volume_id = ?1 AND parent_dir_row = ?2 AND name > ?3 "
+    "ORDER BY name LIMIT ?4";
 /// One name of a file, the oldest first: an index scan on paths_by_file.
 inline constexpr const char* kFirstNameSql =
     "SELECT dir_row, name FROM paths WHERE file_row = ?1 ORDER BY path_row LIMIT 1";
@@ -435,6 +455,20 @@ public:
     [[nodiscard]] std::expected<FencedWrite, std::string>
     set_hash_state(const WriteFence& fence, int64_t file_row, DigestState state,
                    std::string_view reason, const DigestPosition& next);
+    /// Up to `limit` stored directories directly below `parent_dir_row` whose names sort after
+    /// `after_name`, in name order. Names are stored byte for byte: a caller that matches under a
+    /// folding rule pages through them and compares folded names itself.
+    [[nodiscard]] std::expected<std::vector<ChildDir>, std::string>
+    child_dirs_page(int64_t volume_id, int64_t parent_dir_row, std::string_view after_name,
+                    int64_t limit);
+    /// Removes what the store holds in `dir_row` and everything below it, by row, a bounded batch per
+    /// call in one transaction: it descends to a directory with no directory below it, removes up to
+    /// `batch_rows` of its names (a file goes with its last name, a file with a name outside the scope
+    /// keeps that one) and deletes the directory row once it is empty, except `dir_row` itself when
+    /// `keep_row` is set (a volume root is emptied, never deleted). Call it until `done`.
+    [[nodiscard]] std::expected<PurgeStep, std::string>
+    purge_dir(const WriteFence& fence, int64_t volume_id, int64_t dir_row, bool keep_row,
+              int64_t batch_rows);
     /// The store-wide digest position. A missing or negative key is an error, never a default.
     [[nodiscard]] std::expected<DigestCursor, std::string> digest_cursor();
 

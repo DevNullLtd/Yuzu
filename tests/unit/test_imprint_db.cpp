@@ -1625,12 +1625,13 @@ TEST_CASE("imprint db: pending files are read smallest first and resume after th
     CHECK(s.db->pending_batch(9, all.back().file_row, 5)->empty());
 }
 
-TEST_CASE("imprint db: the pending selections use no temporary b-tree", "[imprint][db][digest]") {
+TEST_CASE("imprint db: the pending and child directory selections use no temporary b-tree",
+          "[imprint][db][digest]") {
     Store s{"yuzu_test_imprint_pending_plan_"};
     const auto fence = fence_now(*s.db);
     REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated("d", "a", 1, 1)}, {},
                                      position(fence, "c"), 1) == EnumerationStore::stored);
-    for (const std::string& sql : {std::string{kPendingBatchSql}, std::string{kFirstNameSql}}) {
+    for (const std::string& sql : {std::string{kPendingBatchSql}, std::string{kFirstNameSql}, std::string{kChildDirsPageSql}}) {
         std::string text = sql;
         for (const char* param : {"?1", "?2", "?3"}) {
             for (auto at = text.find(param); at != std::string::npos; at = text.find(param))
@@ -1742,6 +1743,118 @@ TEST_CASE("imprint db: a digest planned under settings that are gone is not reco
           FencedWrite::stale);
     CHECK(count_of(s, "SELECT hash_state FROM files") == "pending");
     CHECK(*s.db->digest_cursor() == DigestCursor{});
+}
+
+TEST_CASE("imprint db: a stored directory is purged by row in bounded batches", "[imprint][db][purge]") {
+    Store s{"yuzu_test_imprint_purge_"};
+    const auto fence = fence_now(*s.db);
+    // a/b/c holds three names (one a hard link whose other name is in z), a/b and a hold one each, z
+    // holds a name of its own and the link's other name.
+    REQUIRE(*s.db->apply_enumeration(
+                fence, s.volume,
+                std::vector{enumerated("a/b/c", "f1", 1, 1), enumerated("a/b/c", "f4", 2, 1),
+                            enumerated("a/b/c", "h", 9, 1), enumerated("a/b", "f2", 3, 1),
+                            enumerated("a", "f3", 4, 1), enumerated("z", "s1", 5, 1),
+                            enumerated("z", "h2", 9, 1)},
+                {}, position(fence, "c"), 1) == EnumerationStore::stored);
+    const auto dir_row = [&](const char* name) {
+        return std::stoll(count_of(s, std::string{"SELECT dir_row FROM dirs WHERE name = '"} + name + "'"));
+    };
+    const auto a = dir_row("a");
+    const auto consistent = [&] {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "PRAGMA foreign_keys=ON");
+        CHECK(raw_text(raw.get(), "SELECT count(*) FROM pragma_foreign_key_check") == "0");
+        CHECK(raw_text(raw.get(), "SELECT count(*) FROM files WHERE NOT EXISTS "
+                                  "(SELECT 1 FROM paths WHERE paths.file_row = files.file_row)") == "0");
+    };
+
+    int64_t removed = 0;
+    int calls = 0;
+    for (PurgeStep step; !step.done && calls < 50; ++calls) {
+        const auto r = s.db->purge_dir(fence, s.volume, a, /*keep_row=*/false, 2);
+        REQUIRE(r.has_value());
+        step = *r;
+        CHECK_FALSE(step.stale);
+        removed += step.removed;
+        consistent();
+        CHECK(step.removed <= 2); // a bounded batch
+        if (step.done)
+            break;
+    }
+    CHECK(removed == 5);
+    CHECK(calls > 2); // several calls, not one sweep
+    CHECK(count_of(s, "SELECT count(*) FROM dirs WHERE name IN ('a', 'b', 'c')") == "0");
+    // The sibling and the link's name outside the scope survive, with their file rows.
+    CHECK(count_of(s, "SELECT group_concat(name) FROM (SELECT name FROM paths ORDER BY name)") == "h2,s1");
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "2");
+    CHECK(count_of(s, "SELECT count(*) FROM dirs WHERE name = 'z'") == "1");
+    // A directory already gone is done at once.
+    CHECK(s.db->purge_dir(fence, s.volume, a, false, 2)->done);
+}
+
+TEST_CASE("imprint db: purging a volume root empties it and keeps its row", "[imprint][db][purge]") {
+    Store s{"yuzu_test_imprint_purge_root_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(
+                fence, s.volume,
+                std::vector{enumerated("", "top", 1, 1), enumerated("d", "x", 2, 1), enumerated("d/e", "y", 3, 1)},
+                {}, position(fence, "c"), 1) == EnumerationStore::stored);
+    bool done = false;
+    for (int i = 0; i < 20 && !done; ++i)
+        done = s.db->purge_dir(fence, s.volume, s.root, /*keep_row=*/true, 10)->done;
+    CHECK(done);
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == "0");
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "0");
+    CHECK(count_of(s, "SELECT count(*) FROM dirs") == "1");
+    CHECK(count_of(s, "SELECT dir_row FROM dirs") == std::to_string(s.root));
+    // The root another volume owns is not this volume's to purge.
+    const auto other = *s.db->upsert_volume("vol-b", "/vol/b", "ext4", false, 1);
+    const auto other_root = *s.db->ensure_dir(other, std::nullopt, "", 0, 0);
+    CHECK(s.db->purge_dir(fence, s.volume, other_root, true, 10)->done);
+    CHECK(count_of(s, "SELECT count(*) FROM dirs") == "2");
+}
+
+TEST_CASE("imprint db: a purge planned under settings that are gone removes nothing", "[imprint][db][purge]") {
+    Store s{"yuzu_test_imprint_purge_stale_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated("d", "x", 1, 1)}, {},
+                                     position(fence, "c"), 1) == EnumerationStore::stored);
+    SettingsChange off;
+    off.enabled = false;
+    REQUIRE(s.db->update_settings(off).has_value());
+    const auto step = *s.db->purge_dir(fence, s.volume, s.root, true, 10);
+    CHECK(step.stale);
+    CHECK_FALSE(step.done);
+    CHECK(step.removed == 0);
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == "1");
+}
+
+TEST_CASE("imprint db: child directories page in name order and resume after the last name",
+          "[imprint][db][purge]") {
+    Store s{"yuzu_test_imprint_child_dirs_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(
+                fence, s.volume,
+                std::vector{enumerated("Beta", "x", 1, 1), enumerated("alpha", "x", 2, 1), enumerated("alpha/under", "x", 3, 1),
+                            enumerated("beta", "x", 4, 1), enumerated("gamma", "x", 5, 1)},
+                {}, position(fence, "c"), 1) == EnumerationStore::stored);
+    std::string seen;
+    std::string after;
+    for (int guard = 0; guard < 10; ++guard) {
+        const auto page = *s.db->child_dirs_page(s.volume, s.root, after, 2);
+        if (page.empty())
+            break;
+        for (const auto& d : page)
+            seen += (seen.empty() ? "" : ",") + d.name;
+        after = page.back().name;
+    }
+    CHECK(seen == "Beta,alpha,beta,gamma"); // byte order: every spelling is its own directory
+    CHECK(s.db->child_dirs_page(s.volume, s.root, "gamma", 5)->empty());
+    CHECK(s.db->child_dirs_page(s.volume + 1, s.root, "", 5)->empty());
+    // Directories of another parent are not offered.
+    const auto alpha = std::stoll(count_of(s, "SELECT dir_row FROM dirs WHERE name = 'alpha'"));
+    CHECK(s.db->child_dirs_page(s.volume, alpha, "", 5)->size() == 1);
 }
 
 namespace {

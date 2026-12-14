@@ -87,6 +87,10 @@ int bind_one(sqlite3_stmt* s, int i, std::string_view v) {
 int bind_one(sqlite3_stmt* s, int i, std::optional<int64_t> v) {
     return v ? sqlite3_bind_int64(s, i, *v) : sqlite3_bind_null(s, i);
 }
+/// The deepest chain of stored directories either walk up or down will follow: the walk that wrote
+/// the rows is far shallower, so the bound only stops a corrupt parent cycle.
+constexpr std::size_t kMaxStoredDirDepth = 4096;
+
 /// Binds the arguments to ?1, ?2, ... in order; false when any bind fails.
 template <class... A>
 bool bind_all(sqlite3_stmt* s, const A&... args) {
@@ -1436,6 +1440,79 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
     return EnumerationStore::stored;
 }
 
+std::expected<std::vector<ChildDir>, std::string>
+ImprintDb::child_dirs_page(int64_t volume_id, int64_t parent_dir_row, std::string_view after_name,
+                           int64_t limit) {
+    std::lock_guard lock(mu_);
+    auto stmt = prepare(db_.get(), kChildDirsPageSql);
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    if (!bind_all(stmt->get(), volume_id, parent_dir_row, after_name, std::max<int64_t>(limit, 1)))
+        return std::unexpected(std::format("child dirs: bind: {}", sqlite3_errmsg(db_.get())));
+    std::vector<ChildDir> out;
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(stmt->get())) == SQLITE_ROW)
+        out.push_back({sqlite3_column_int64(stmt->get(), 0), column_text(stmt->get(), 1).value_or("")});
+    if (rc != SQLITE_DONE)
+        return std::unexpected(std::format("child dirs: {}", sqlite3_errmsg(db_.get())));
+    return out;
+}
+
+std::expected<PurgeStep, std::string> ImprintDb::purge_dir(const WriteFence& fence, int64_t volume_id,
+                                                          int64_t dir_row, bool keep_row,
+                                                          int64_t batch_rows) {
+    return in_write_txn([&]() -> std::expected<PurgeStep, std::string> {
+        const auto holds = fence_holds_locked(fence);
+        if (!holds)
+            return std::unexpected(std::move(holds.error()));
+        PurgeStep step;
+        if (!*holds) {
+            step.stale = true;
+            return step;
+        }
+        const auto one_row = [&](const char* sql, auto... args) -> std::expected<std::optional<int64_t>, std::string> {
+            auto rows = select_pairs(db_.get(), sql, args...);
+            if (!rows)
+                return std::unexpected(std::move(rows.error()));
+            return rows->empty() ? std::optional<int64_t>{} : std::optional<int64_t>{rows->front().first};
+        };
+        const auto here = one_row("SELECT dir_row, 0 FROM dirs WHERE dir_row = ?1 AND volume_id = ?2", dir_row, volume_id);
+        if (!here)
+            return std::unexpected(std::move(here.error()));
+        if (!*here) {
+            step.done = true; // already gone
+            return step;
+        }
+        // Down to a directory with no directory below it.
+        int64_t leaf = dir_row;
+        for (std::size_t hops = 0;; ++hops) {
+            const auto child = one_row("SELECT dir_row, 0 FROM dirs WHERE volume_id = ?1 AND "
+                                       "parent_dir_row = ?2 LIMIT 1", volume_id, leaf);
+            if (!child)
+                return std::unexpected(std::move(child.error()));
+            if (!*child)
+                break;
+            if (hops >= kMaxStoredDirDepth)
+                return std::unexpected(std::format("directory {} is nested past {} levels", dir_row, kMaxStoredDirDepth));
+            leaf = **child;
+        }
+        auto removed = evict_batch_locked(leaf, batch_rows);
+        if (!removed)
+            return std::unexpected(std::move(removed.error()));
+        step.removed = *removed;
+        const auto names_left = one_row("SELECT path_row, 0 FROM paths WHERE dir_row = ?1 LIMIT 1", leaf);
+        if (!names_left)
+            return std::unexpected(std::move(names_left.error()));
+        const bool empty = !*names_left;
+        if (empty && (leaf != dir_row || !keep_row)) {
+            if (auto r = run_write(db_.get(), "DELETE FROM dirs WHERE dir_row = ?1", leaf); !r)
+                return std::unexpected(std::move(r.error()));
+        }
+        step.done = leaf == dir_row && empty;
+        return step;
+    });
+}
+
 std::expected<void, std::string> ImprintDb::remove_path(int64_t path_row) {
     std::lock_guard lock(mu_);
     auto txn = Txn::begin(db_.get());
@@ -1880,7 +1957,7 @@ std::expected<std::string, std::string> ImprintDb::dir_scope_locked(int64_t dir_
         return std::unexpected(std::move(up.error()));
     std::vector<std::string> names;
     std::optional<int64_t> at = dir_row;
-    constexpr std::size_t kMaxDepth = 4096;
+    constexpr std::size_t kMaxDepth = kMaxStoredDirDepth;
     while (at && names.size() <= kMaxDepth) {
         sqlite3_reset(up->get());
         if (!bind_all(up->get(), *at) || sqlite3_step(up->get()) != SQLITE_ROW)
