@@ -6113,6 +6113,9 @@ bool GuardianSparkRuntime::report_fix(const std::string& rule_id, std::uint64_t 
             if (it != rules_.end() && it->second->active) {
                 it->second->eval.emit.last_compliant.reset();
                 it->second->eval.emit.last_emit.reset();
+                // An errored rule repeats itself only on its refresh clock: make that due.
+                it->second->eval.last_unhealthy_emit =
+                    clock_() - std::chrono::milliseconds(cfg_.errored_refresh_ms);
             }
         } else if (record.remediation_attempted && record.remediation_success)
             it->second->eval.emit.last_compliant = true;
@@ -6136,6 +6139,12 @@ void GuardianSparkRuntime::mark_repushed(const std::string& rule_id) {
     std::lock_guard<std::mutex> lk{registry_mu_};
     if (const auto it = rules_.find(rule_id); it != rules_.end())
         it->second->fix_repushed = true; // taken by the next fix signal
+}
+
+bool GuardianSparkRuntime::repush_marked_for_test(const std::string& rule_id) const {
+    std::lock_guard<std::mutex> lk{registry_mu_};
+    const auto it = rules_.find(rule_id);
+    return it != rules_.end() && it->second->fix_repushed;
 }
 
 void GuardianSparkRuntime::mark_fixed(const std::string& rule_id, std::uint64_t generation) {

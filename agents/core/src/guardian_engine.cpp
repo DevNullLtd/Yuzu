@@ -2429,12 +2429,12 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
         return ack_ledger_->applied_count();
 
     // A push identical to the last one applied, while this agent still reports another
-    // generation, is the server retrying: it must not restart a given-up fix policy.
-    repush_is_retry_ = !content_id.empty() && content_id == last_applied_content_id_ &&
+    // generation, is taken for the server retrying: it must not restart a given-up fix
+    // policy. emit_verdicts is set only by an operator, so such a push is never a retry.
+    repush_is_retry_ = !push.emit_verdicts() && !content_id.empty() &&
+                       content_id == last_applied_content_id_ &&
                        push.policy_generation() == last_applied_generation_ &&
                        (boot_unresolved_ || policy_generation_ != push.policy_generation());
-    last_applied_content_id_ = content_id;
-    last_applied_generation_ = push.policy_generation();
     fix_repush_marks_ = 0;
 
     // Supersedes whatever the previous push's application still had pending (a stale
@@ -2928,6 +2928,10 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
     if (unattributed_failures > 0)
         ack_ledger_->latch_failure();
     ack_ledger_->set_applied(applied);
+    // Only a push whose rule loop finished counts as "already applied": the retry of one
+    // that was cut short is treated as new.
+    last_applied_content_id_ = content_id;
+    last_applied_generation_ = push.policy_generation();
     // #5547: the rule loop finished and every failure it saw is recorded in the application (the
     // per-rule records and the tail latch above), so the application is complete: disarm the
     // unwind guard declared where it was published. Anything that unwinds from here on (the

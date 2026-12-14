@@ -36,6 +36,7 @@ struct World {
     std::string value{"bad"};
     ReadResult<ServiceRunState> svc{read_known(ServiceRunState::Stopped)};
     std::atomic<int> writes{0};
+    std::atomic<bool> reg_unreadable{false};
     std::atomic<bool> hold_read{false};
     std::atomic<bool> hold_write{false};
     std::atomic<bool> write_held{false};
@@ -54,8 +55,10 @@ struct Reader : IStateReader {
         std::lock_guard<std::mutex> lk{w->mu};
         RegistryRead out;
         for (const auto& name : plan.value_names)
-            out.values.emplace(name,
-                               read_known(RegistrySnapshot{.present = true, .value = w->value}));
+            out.values.emplace(
+                name, w->reg_unreadable.load()
+                          ? read_unknown<RegistrySnapshot>("access denied")
+                          : read_known(RegistrySnapshot{.present = true, .value = w->value}));
         return out;
     }
     ReadResult<ServiceRunState> read_service(const ServiceSparkParams&) override {
@@ -392,6 +395,36 @@ TEST_CASE("fix wiring: a late result of a replaced rule is followed by the live 
         CHECK_FALSE(sent.back().drift.remediation_attempted);
         j.rt->set_fix_observer({});
     }
+}
+
+TEST_CASE("fix wiring: a late result of a replaced rule does not hide an errored rule",
+          "[guardian][fix]") {
+    Joined j;
+    std::vector<FixSignal> held;
+    j.rt->set_fix_observer([&held](const std::vector<FixSignal>& batch) {
+        held.insert(held.end(), batch.begin(), batch.end());
+    });
+    j.rt->evaluate_key(j.key, EvalReason::Initial);
+    REQUIRE(held.size() == 1);
+    auto edited = reg_rule();
+    edited.expected_value = "other";
+    {
+        std::lock_guard<std::mutex> lk{j.world->mu};
+        j.world->reg_unreadable = true;
+    }
+    REQUIRE(j.rt->attach_rule("r1", reg_spec(), edited, true).has_value());
+    j.rt->evaluate_key(j.key, EvalReason::Initial);
+    REQUIRE_FALSE(drain_all(*j.rt).empty());
+    GuardDrift late = held[0].drift;
+    late.remediation_attempted = true;
+    late.remediation_success = true;
+    REQUIRE(j.rt->report_fix("r1", held[0].generation, late, 1));
+    j.rt->evaluate_key(j.key, EvalReason::Convergence);
+    const auto sent = drain_all(*j.rt);
+    REQUIRE(sent.size() == 2);
+    CHECK(sent.back().domain == OutboxDomain::Health);
+    CHECK_FALSE(sent.back().healthy);
+    j.rt->set_fix_observer({});
 }
 
 TEST_CASE("fix wiring: a service that leaves a pending state starts its hold again",

@@ -1324,6 +1324,7 @@ public:
     /// A push re-delivered this unchanged rule on purpose: its next fix signal says so, and
     /// the fix path restarts its retry policy.
     void mark_repushed(const std::string& rule_id);
+    [[nodiscard]] bool repush_marked_for_test(const std::string& rule_id) const;
 
     /// True while `generation` is the active generation of `rule_id`.
     [[nodiscard]] bool still_current(const std::string& rule_id, std::uint64_t generation) const;
