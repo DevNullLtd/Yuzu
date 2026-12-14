@@ -1733,13 +1733,13 @@ void accept_loop(std::shared_ptr<ListenerCore> core) {
             std::this_thread::sleep_for(Ms(kSliceMs));
             continue;
         }
-        // The descriptor is read under the mutex that close_listening_socket() holds while it
-        // resets it. The poll runs on a copy of the number outside the lock: it only waits and
-        // consumes nothing, so a closed or reused number costs at most one early or late wakeup.
-        // The accept runs under the lock, on the descriptor as it is at that moment: the listening
-        // socket is non-blocking (SOCK_NONBLOCK at creation), so accept4() returns at once, and no
-        // reset can run between reading the number and calling accept4(). A closed listener
-        // (-1) or a reused number therefore never reaches accept4().
+        // The number given to poll is read in one critical section, under the mutex that
+        // close_listening_socket() holds while it resets the descriptor, and is used after the
+        // section ends and can be stale. poll only waits and consumes nothing: a closed or reused
+        // number costs at most one early wakeup or one wait of a slice. The number given to
+        // accept4() is read and used in one critical section of its own, only if the descriptor is
+        // valid there. The socket is non-blocking, so accept4() returns at once under the lock, and
+        // no reset can run between that read and that call. Poll's number never reaches accept4().
         int lfd = -1;
         {
             std::lock_guard lk(core->mu);
