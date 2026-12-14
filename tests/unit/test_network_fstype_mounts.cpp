@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -468,4 +469,127 @@ TEST_CASE("parse_apfs_source: anything else is not an APFS source", "[network_fs
           "/dev/disk3s1x", "/dev/disk-3s1", "/dev/disk3s-1", "/dev/disk3s+1", "/dev/rdisk3s1", "/dev/sda2", "garbage",
           "/dev/disk99999999999s1"})
         CHECK_FALSE(parse_apfs_source(bad).has_value());
+}
+
+// ---- the firmlinks of macOS ----
+
+namespace {
+
+// /usr/share/firmlinks of a local Mac host (macOS 27.2): 19 lines, a tab between the two sides.
+constexpr std::string_view kMeasuredFirmlinks =
+    "/AppleInternal\tAppleInternal\n"
+    "/Applications\tApplications\n"
+    "/Library\tLibrary\n"
+    "/System/Library/Caches\tSystem/Library/Caches\n"
+    "/System/Library/Assets\tSystem/Library/Assets\n"
+    "/System/Library/PreinstalledAssets\tSystem/Library/PreinstalledAssets\n"
+    "/System/Library/AssetsV2\tSystem/Library/AssetsV2\n"
+    "/System/Library/PreinstalledAssetsV2\tSystem/Library/PreinstalledAssetsV2\n"
+    "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library\t"
+    "System/Library/CoreServices/CoreTypes.bundle/Contents/Library\n"
+    "/System/Library/Speech\tSystem/Library/Speech\n"
+    "/Users\tUsers\n"
+    "/Volumes\tVolumes\n"
+    "/cores\tcores\n"
+    "/opt\topt\n"
+    "/pkg\tpkg\n"
+    "/private\tprivate\n"
+    "/usr/local\tusr/local\n"
+    "/usr/libexec/cups\tusr/libexec/cups\n"
+    "/usr/share/snmp\tusr/share/snmp\n";
+
+bool has_system_side(const std::vector<Firmlink>& v, std::string_view system) {
+    return std::ranges::any_of(v, [&](const Firmlink& l) { return l.system == system; });
+}
+
+} // namespace
+
+TEST_CASE("parse_firmlinks: the measured list parses to its 19 pairs, system side absolute and data side relative",
+          "[network_fstype][firmlinks]") {
+    const auto list = parse_firmlinks(kMeasuredFirmlinks);
+    REQUIRE(list.has_value());
+    REQUIRE(list->size() == 19);
+    CHECK((*list)[0] == Firmlink{"/AppleInternal", "AppleInternal"});
+    CHECK((*list)[10] == Firmlink{"/Users", "Users"});
+    CHECK((*list)[8].data == "System/Library/CoreServices/CoreTypes.bundle/Contents/Library");
+    CHECK((*list)[18] == Firmlink{"/usr/share/snmp", "usr/share/snmp"});
+    // no trailing newline is the same list
+    CHECK(parse_firmlinks("/Users\tUsers")->size() == 1);
+}
+
+TEST_CASE("parse_firmlinks: one bad line drops the whole list", "[network_fstype][firmlinks]") {
+    const std::string good = "/Users\tUsers\n";
+    for (const std::string_view bad :
+         {"", "\n", "/Users Users\n", "/Users\n", "/Users\tUsers\tmore\n", "Users\tUsers\n", "/Users\t/Users\n",
+          "/\tUsers\n", "/Users/\tUsers\n", "/Users\tUsers/\n", "/a//b\tc\n", "/a\tb//c\n", "/a/./b\tc\n", "/a\tb/../c\n",
+          "/a/..\tc\n", "/a\t.\n", "/a\tb\x01\n", "/a\tb\r\n", "\t\n", "/a\t\n"}) {
+        INFO(bad);
+        CHECK_FALSE(parse_firmlinks(bad).has_value());
+        if (bad.empty())
+            continue; // an empty text is no list; nothing to put beside a good line
+        CHECK_FALSE(parse_firmlinks(good + std::string(bad)).has_value()); // a good line before it does not rescue it
+        CHECK_FALSE(parse_firmlinks(std::string(bad) + good).has_value());
+    }
+    // the bounds: one line too long, one line too many
+    CHECK_FALSE(parse_firmlinks("/" + std::string(kMaxFirmlinkLineBytes, 'a') + "\tb\n").has_value());
+    std::string many;
+    for (std::size_t i = 0; i < kMaxFirmlinkLines; ++i)
+        many += "/d" + std::to_string(i) + "\td" + std::to_string(i) + "\n";
+    CHECK(parse_firmlinks(many).has_value());
+    CHECK_FALSE(parse_firmlinks(many + "/x\tx\n").has_value());
+}
+
+TEST_CASE("probeable_firmlinks: a pair on or under any mount but / and the data volume is never looked up",
+          "[network_fstype][firmlinks]") {
+    const auto list = *parse_firmlinks(kMeasuredFirmlinks);
+    const std::vector<std::string> plain = {"/", "/System/Volumes/Data", "/System/Volumes/VM", "/dev"};
+    CHECK(probeable_firmlinks(list, plain).size() == 19);
+
+    // a network mount on the system side, at it or above it: dropped
+    const std::vector<std::string> nfs_users = {"/", "/System/Volumes/Data", "/Users"};
+    const auto kept = probeable_firmlinks(list, nfs_users);
+    CHECK(kept.size() == 18);
+    CHECK_FALSE(has_system_side(kept, "/Users"));
+    // a mount above the system side (the pair lies under it)
+    const std::vector<std::string> under_mount = {"/", "/System/Volumes/Data", "/usr/share"};
+    CHECK_FALSE(has_system_side(probeable_firmlinks(list, under_mount), "/usr/share/snmp"));
+    // a mount at the data side: dropped, and so is a pair whose data side lies under a mount of the volume
+    const std::vector<std::string> data_side = {"/", "/System/Volumes/Data", "/System/Volumes/Data/opt",
+                                                "/System/Volumes/Data/Library"};
+    const auto on_data = probeable_firmlinks(list, data_side);
+    CHECK(on_data.size() == 17);
+    CHECK_FALSE(has_system_side(on_data, "/opt"));
+    CHECK_FALSE(has_system_side(on_data, "/Library"));
+    // component boundaries, never a byte prefix: /optional is not /opt
+    const std::vector<std::string> prefix_only = {"/", "/System/Volumes/Data", "/optional", "/Userspace"};
+    CHECK(probeable_firmlinks(list, prefix_only).size() == 19);
+    // no data volume mounted, or no root: nothing is looked up
+    CHECK(probeable_firmlinks(list, std::vector<std::string>{"/"}).empty());
+    CHECK(probeable_firmlinks(list, std::vector<std::string>{"/System/Volumes/Data"}).empty());
+}
+
+TEST_CASE("verified_firmlinks: only a pair whose two sides are one directory is kept, and each side is asked about once",
+          "[network_fstype][firmlinks]") {
+    const auto list = *parse_firmlinks("/Users\tUsers\n/opt\topt\n/Library\tLibrary\n");
+    std::vector<std::pair<std::string, std::string>> asked;
+    const auto kept = verified_firmlinks(list, [&](const std::string& system, const std::string& data) {
+        asked.emplace_back(system, data);
+        return system != "/opt"; // /opt does not verify
+    });
+    REQUIRE(kept.size() == 2);
+    CHECK(kept[0].system == "/Users");
+    CHECK(kept[1].system == "/Library");
+    REQUIRE(asked.size() == 3);
+    CHECK(asked[0] == std::pair<std::string, std::string>{"/Users", "/System/Volumes/Data/Users"});
+
+    // the test is not called for a pair the probeable rule dropped (the caller applies it first)
+    int calls = 0;
+    const auto probed = probeable_firmlinks(list, std::vector<std::string>{"/", "/System/Volumes/Data", "/Users"});
+    CHECK(probed.size() == 2);
+    static_cast<void>(verified_firmlinks(probed, [&](const std::string&, const std::string&) {
+        ++calls;
+        return true;
+    }));
+    CHECK(calls == 2);
+    CHECK_FALSE(MountTable{}.firmlinks.has_value()); // a table that was never given a list does not claim to have one
 }

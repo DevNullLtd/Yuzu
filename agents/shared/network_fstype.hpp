@@ -292,9 +292,20 @@ struct MountEntry {
     std::string super_options;
 };
 
+/// One firmlink of macOS (a line of /usr/share/firmlinks): a directory of the system volume and the directory of the
+/// Data volume it is the same directory as. `system` is absolute; `data` is relative to the Data volume's root.
+struct Firmlink {
+    std::string system;
+    std::string data;
+    bool operator==(const Firmlink&) const = default;
+};
+
 struct MountTable {
     std::vector<MountEntry> entries;
     std::size_t malformed{0}; ///< non-blank lines that yielded no entry
+    /// The firmlinks of macOS that were read AND verified (verified_firmlinks), set only by a reader that made that
+    /// bounded read; absent otherwise. Absent is never "no firmlinks": the plan reads it as "not known".
+    std::optional<std::vector<Firmlink>> firmlinks;
 };
 
 /// The strict reading of a mount table (the path guard's, and the certificates discover, scan and protocols reads on
@@ -447,6 +458,94 @@ namespace detail {
         table.entries.push_back(std::move(e));
     }
     return table;
+}
+
+/// The bounds of a firmlink list: the system's own has 19 lines of under 100 bytes each.
+inline constexpr std::size_t kMaxFirmlinkLines = 256;
+inline constexpr std::size_t kMaxFirmlinkLineBytes = 1024;
+
+namespace detail {
+
+/// A path of `/`-separated components with none empty, `.` or `..` and no control byte; absolute when `absolute`, else
+/// relative (no leading slash). A bare `/` has no component and is refused.
+[[nodiscard]] inline bool is_plain_firmlink_path(std::string_view path, bool absolute) noexcept {
+    if (path.empty() || (path.front() == '/') != absolute)
+        return false;
+    if (absolute)
+        path.remove_prefix(1);
+    for (;;) {
+        const auto slash = path.find('/');
+        const std::string_view part = path.substr(0, slash);
+        if (part.empty() || part == "." || part == "..")
+            return false;
+        for (const char c : part)
+            if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f)
+                return false;
+        if (slash == std::string_view::npos)
+            return true;
+        path.remove_prefix(slash + 1);
+    }
+}
+
+} // namespace detail
+
+/// The firmlinks of the text of /usr/share/firmlinks: one `<absolute system path><TAB><relative data path>` per line.
+/// A line that is too long, has no tab or two, or holds a path that is not plain (detail::is_plain_firmlink_path), too
+/// many lines, or no line at all drops the WHOLE list: nullopt, never the pairs that did parse.
+[[nodiscard]] inline std::optional<std::vector<Firmlink>> parse_firmlinks(std::string_view text) {
+    std::vector<Firmlink> out;
+    while (!text.empty()) {
+        const auto newline = text.find('\n');
+        const std::string_view line = text.substr(0, newline);
+        text = newline == std::string_view::npos ? std::string_view{} : text.substr(newline + 1);
+        const auto tab = line.find('\t');
+        if (out.size() >= kMaxFirmlinkLines || line.size() > kMaxFirmlinkLineBytes || tab == std::string_view::npos ||
+            line.find('\t', tab + 1) != std::string_view::npos)
+            return std::nullopt;
+        const std::string_view system = line.substr(0, tab);
+        const std::string_view data = line.substr(tab + 1);
+        if (!detail::is_plain_firmlink_path(system, true) || !detail::is_plain_firmlink_path(data, false))
+            return std::nullopt;
+        out.push_back({std::string{system}, std::string{data}});
+    }
+    if (out.empty())
+        return std::nullopt;
+    return out;
+}
+
+/// The data side of `link` as a path of the running system: under the Data volume's mount point.
+[[nodiscard]] inline std::string firmlink_data_path(const Firmlink& link) {
+    return std::string{kMacosDataVolume} + '/' + link.data;
+}
+
+/// The pairs of `pairs` worth looking up: the longest mount point at or above the system side is `/` and the longest
+/// at or above the data side is the Data volume, on component boundaries. A side that is, or lies under, any other
+/// mount (a network mount, an autofs home) is never looked up, so the verification never opens a directory on one.
+[[nodiscard]] inline std::vector<Firmlink> probeable_firmlinks(const std::vector<Firmlink>& pairs,
+                                                               std::span<const std::string> mount_points) {
+    const auto longest_above = [&](std::string_view path) {
+        std::string_view best;
+        for (const std::string& m : mount_points)
+            if (detail::path_on_or_under(path, m) && m.size() > best.size())
+                best = m;
+        return best;
+    };
+    std::vector<Firmlink> out;
+    for (const Firmlink& link : pairs)
+        if (longest_above(link.system) == "/" && longest_above(firmlink_data_path(link)) == kMacosDataVolume)
+            out.push_back(link);
+    return out;
+}
+
+/// The pairs of `pairs` whose two sides are one directory: `same_dir(system path, data path)` is the caller's identity
+/// test (the device and inode of a no-follow lstat of each side). Order is kept.
+template <typename SameDir>
+[[nodiscard]] inline std::vector<Firmlink> verified_firmlinks(const std::vector<Firmlink>& pairs, SameDir&& same_dir) {
+    std::vector<Firmlink> out;
+    for (const Firmlink& link : pairs)
+        if (same_dir(link.system, firmlink_data_path(link)))
+            out.push_back(link);
+    return out;
 }
 
 /// Exact, case-sensitive allow-list of local filesystem names a search may enter. Everything
