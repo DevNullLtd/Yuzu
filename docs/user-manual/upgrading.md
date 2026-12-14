@@ -246,7 +246,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **What you will see.**
 
-- A device that satisfies or fails the compliance expression reads `compliant` or `non_compliant` instead of `unknown`.
+- A device that satisfies or fails the compliance expression reads `compliant` or `non_compliant`.
 - The verdict is one bit per device per evaluation, chosen by the author's compliance expression: a reader of the compliance pages learns whether the tested field matched, and nothing else.
 - With RBAC off, only an administrator can author such a policy. A policy that already uses a fragment is not asked again when the fragment is approved again, so the approver reviews the policies that use it first.
 
