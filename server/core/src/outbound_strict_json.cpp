@@ -56,10 +56,9 @@ enum class TextVerdict : std::uint8_t { Ok, NotUtf8, HasNul };
 /// One pass over the raw text: every byte of 0x80 and above must start or continue a well-formed
 /// UTF-8 sequence (anywhere, not only in strings: RFC 8259 section 8.1 makes the whole text UTF-8),
 /// and inside a string every `\u` surrogate escape must be a high one followed at once by a low
-/// one. Also notes a NUL byte, which nlohmann's lexer reads as END OF INPUT outside a string, so
-/// "{}<NUL>anything" would otherwise parse as "{}". A bad sequence wins over a NUL wherever each
-/// sits, so the verdict does not depend on which comes first. Escapes that are malformed in other
-/// ways are left to the parser, which refuses them.
+/// one. Also notes a NUL byte: a NUL byte anywhere in the text is refused. A bad sequence wins
+/// over a NUL wherever each sits, so the verdict does not depend on which comes first. Escapes
+/// that are malformed in other ways are left to the parser, which refuses them.
 [[nodiscard]] TextVerdict scan_text(std::string_view s) noexcept {
     bool has_nul = false;
     bool in_string = false;

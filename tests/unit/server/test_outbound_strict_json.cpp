@@ -269,8 +269,7 @@ TEST_CASE("strict json: trailing garbage is refused", "[outbound_strict_json]") 
     CHECK(outcome("1 2") == "malformed");
     CHECK(outcome("{}{}") == "malformed");
     CHECK(outcome("{},") == "malformed");
-    // nlohmann's lexer reads a NUL byte outside a string as END OF INPUT, so without an explicit
-    // refusal "{}<NUL>anything" would parse as "{}". A NUL anywhere is refused.
+    // A NUL byte anywhere in the text is refused.
     CHECK(outcome(std::string("{}\0", 3)) == "malformed");
     CHECK(outcome(std::string("{}\0garbage", 10)) == "malformed");
     CHECK(outcome(std::string("[1]\0[2]", 8)) == "malformed");
