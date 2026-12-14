@@ -166,7 +166,7 @@ TEST_CASE("keep_mounts: a kept entry holds no super-options but a root overlay's
     again.entries[1].super_options = "rw,lowerdir=/x";
     REQUIRE(keep_mounts(kept, std::move(again), {}, 4));
     CHECK(kept.table.entries[0].super_options.empty());
-    CHECK(kept.table.entries[1].super_options.empty()); // `/` is no longer an overlay
+    CHECK(kept.table.entries[1].super_options.empty()); // `/` is not an overlay: its options are dropped
     CHECK(kept.table.entries.size() == 3);               // and the bound counts the same mount points
 }
 

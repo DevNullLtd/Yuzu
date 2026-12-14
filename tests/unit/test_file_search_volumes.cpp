@@ -559,7 +559,7 @@ TEST_CASE("file_search volumes: an overlay that is not the root, and the overlay
         for (const Unit* t : trees(other))
             CHECK(t->mount_point != "/");
     }
-    CHECK_FALSE(yuzu::shared::is_searchable_local_fstype("overlay")); // the allow-list itself is unchanged
+    CHECK_FALSE(yuzu::shared::is_searchable_local_fstype("overlay")); // overlay is not on the allow-list itself
 }
 
 TEST_CASE("file_search volumes: an APFS snapshot away from the root is declined and its base volume is searched once",
@@ -1213,9 +1213,9 @@ Unit tree_of(const std::string& mount_point, const std::string& label) {
 
 } // namespace
 
-TEST_CASE("file_search volumes: the units hash of a plan with no firmlink prune is the hash it has always had",
+TEST_CASE("file_search volumes: the units hash of single-tree units with no firmlink prune is pinned",
           "[file_search][file_search_volumes]") {
-    // pinned from the formula before a unit could hold several trees: a Linux plan and a Windows plan
+    // a Linux plan and a Windows plan, each unit one tree, pinned to the hash formula
     Mounts lin;
     lin.add("/", "ext4", "8:1").add("/home", "xfs", "8:2").add("/srv", "btrfs", "0:44", "/@srv");
     CHECK(build_plan(lin.table(), "/", Os::linux_os).units_hash == "6fc97467aab72146");
@@ -1224,7 +1224,7 @@ TEST_CASE("file_search volumes: the units hash of a plan with no firmlink prune 
         .add("/D:", "NTFS", "0:6", "\\?\\Volume{0f1e2d3c-1111-2222-3333-444455556677}\\", std::string(kNtfsEnumSource));
     CHECK(build_plan(win.table(), std::string(fsr::kAllVolumesRoot), Os::windows).units_hash == "29d7cb43ce381f29");
 
-    // the same plan read through its trees: one tree per unit, in order, and the hash does not move
+    // the same plan read through its trees: one tree per unit, in order
     const VolumePlan p = build_plan(lin.table(), "/", Os::linux_os);
     const auto flat = trees(p);
     REQUIRE(flat.size() == p.units.size());

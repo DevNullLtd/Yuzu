@@ -53,7 +53,7 @@
  * and none on or under a network-type mount of the table. Over a network mount it is network_mount; when a layer
  * cannot be judged from its spelling, or the kept entry holds no options, it is fstype_not_allowed. Every other
  * overlay mount stays fstype_not_allowed (the merged directory of a container on its host is not a volume of the
- * host), and is_searchable_local_fstype is unchanged.
+ * host), and is_searchable_local_fstype does not list overlay.
  *
  * PRUNING. A unit's prune set is every in-scope mount point strictly BELOW its walk root, refused and
  * dropped mounts included, never an ancestor. The walk never lists them and reports nothing for them: the

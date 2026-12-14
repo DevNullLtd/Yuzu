@@ -89,7 +89,7 @@ TEST_CASE("windows root: a near miss of the slash spelling stays root_not_absolu
     for (const std::string raw : {std::string("/C:\\Users"), std::string("/C:/a\\b"), std::string("/C:/a\\"),
                                   std::string("/Volume{") + kGuid + "}\\dir"})
         CHECK(err(raw) == RequestError::root_bad_component);
-    CHECK(err("//C:/x") == RequestError::root_unc); // two slashes are still the UNC refusal
+    CHECK(err("//C:/x") == RequestError::root_unc); // two slashes are the UNC refusal
 }
 
 TEST_CASE("windows root: a UNC or network root is root_unc", "[file_search][win_rules]") {
