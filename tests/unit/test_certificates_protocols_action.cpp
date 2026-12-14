@@ -805,7 +805,7 @@ struct World {
         ProtoEnv env;
         env.request = &req;
         env.plan = plan;
-        env.key = key;
+        env.key.value = key;
         env.device_busy = [this] {
             ++busy_reads;
             return busy;

@@ -519,7 +519,7 @@ std::vector<std::string> rows_of(std::vector<cd::Source> plan) {
     cd::SliceEnv env;
     env.request = &req;
     env.make_plan = [&plan] { return std::move(plan); };
-    env.key.fill(0x42);
+    env.key.value.fill(0x42);
     env.slice_bytes = sc::kSliceBytes;
     env.tail_reserve = sc::kTailReserve;
     env.decode = yuzu::certificates_ssh_openpgp::decode_object;
@@ -1938,7 +1938,7 @@ Paged run_plan(std::vector<cd::Source> plan, const std::string& cursor = {}, std
     cd::SliceEnv env;
     env.request = &req;
     env.make_plan = [&plan] { return std::move(plan); };
-    env.key.fill(0x42);
+    env.key.value.fill(0x42);
     env.slice_bytes = slice_bytes;
     env.tail_reserve = tail_reserve;
     env.decode = yuzu::certificates_ssh_openpgp::decode_object;

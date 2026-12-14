@@ -1681,7 +1681,7 @@ struct Stage {
 struct SliceEnv {
     const Request* request = nullptr;
     std::function<std::vector<Source>()> make_plan; ///< the one bound stage when `stages` is empty
-    st::Key key{};
+    yuzu::shared::SecretArray<st::kKeyBytes> key{}; ///< the cursor key, wiped with the env
     std::function<bool()> device_busy; ///< empty: never busy; asked after the first stage's plan is built
     std::function<bool()> stop;        ///< empty: never; true ends the slice between two objects (a deadline)
     DecodeFn decode;                   ///< decode_object (certificates_ssh_openpgp.hpp) in production: one decoder per kind
@@ -1735,7 +1735,7 @@ struct SourceRun {
     };
     if (!req.error.empty())
         return invalid(req.error);
-    if (!st::key_is_set(env.key)) {
+    if (!st::key_is_set(env.key.value)) {
         trailer("internal_error", "key_unavailable", 0, false);
         return result;
     }
@@ -1746,7 +1746,7 @@ struct SourceRun {
         stages.push_back({env.make_plan, true});
     CursorState cur;
     if (!req.cursor.empty()) {
-        const auto decoded = decode_cursor(req.cursor, env.key, env.cursor);
+        const auto decoded = decode_cursor(req.cursor, env.key.value, env.cursor);
         if (!decoded || decoded->query != req.query_hash || decoded->stage >= stages.size())
             return invalid("bad_cursor");
         cur = *decoded;
@@ -2010,7 +2010,7 @@ struct SourceRun {
     next.prior_gaps = gaps;
     next.sequence = cur.sequence + 1;
     if (ended) {
-        const std::string token = encode_cursor(next, env.key, env.cursor);
+        const std::string token = encode_cursor(next, env.key.value, env.cursor);
         if (token.empty()) { // a position too long to seal: refuse rather than loop
             trailer("internal_error", "cursor_unavailable", cur.sequence, false);
             return result;

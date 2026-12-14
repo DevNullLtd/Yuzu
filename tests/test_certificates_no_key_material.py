@@ -643,6 +643,7 @@ def read_wipe_guard_findings(name: str, src: str) -> list[str]:
 RANGE_BLOB_NAMES = ("first", "second")
 
 LAYER_HEADER = "certificates_container_layers.hpp"
+CURSOR_KEY = re.compile(r"\bSecretArray<[^>]*>\s+key\b")
 HMAC_FILE = "hmac_sha256.hpp"
 SEAL_FILE = "sealed_token.hpp"
 HMAC_SCOPE = re.compile(r"\bhmac_sha256_raw\s*\([^)]*\)\s*\{")
@@ -655,6 +656,14 @@ HOLDER_ROWS = {  # file -> (what, the scope it is read in (None: the whole file)
         ("FileObject::der", re.compile(r"\bstruct\s+FileObject\s*\{"), re.compile(r"\bSecretOctets\s+der\s*;")),
         ("Item::bytes", re.compile(r"\bstruct\s+Item\s*\{"), re.compile(r"\bSecretOctets\s+bytes\s*;")),
         ("KeyedItem::der", re.compile(r"\bstruct\s+KeyedItem\s*\{"), re.compile(r"\bSecretOctets\s+der\s*;")),
+        ("SliceEnv::key", re.compile(r"\bstruct\s+SliceEnv\s*\{"), CURSOR_KEY),
+    ),
+    "protocols_action.hpp": (
+        ("ProtoEnv::key", re.compile(r"\bstruct\s+ProtoEnv\s*\{"), CURSOR_KEY),
+    ),
+    "certificates_plugin.cpp": (
+        ("the process cursor key (discover_key)", re.compile(r"\bdiscover_key\s*\(\s*\)\s*noexcept\s*\{"),
+         re.compile(r"\bstatic\s+yuzu::shared::SecretArray<[^>]*>\s+key\b")),
     ),
     KEYSTORE_FILE: (
         ("SafeCert::der", re.compile(r"\bstruct\s+SafeCert\s*\{"), re.compile(r"\bSecretOctets\s+der\s*;")),
@@ -1835,6 +1844,7 @@ def self_check() -> list[str]:
                    "  yuzu::shared::SecretBytes second;\n"
                    "}\n"
                    "struct FileObject {\n  yuzu::shared::SecretOctets der;\n  sc::Kind kind{};\n};\n"
+                   "struct SliceEnv {\n  yuzu::shared::SecretArray<st::kKeyBytes> key{};\n};\n"
                    "struct Item {\n  std::string id;\n  yuzu::shared::SecretOctets bytes;\n};\n"
                    "struct KeyedItem {\n  std::string id;\n  yuzu::shared::SecretOctets der;\n};\n")
     if holder_type_findings(DISCOVER_FILE, holder_good):
@@ -1850,6 +1860,7 @@ def self_check() -> list[str]:
         holder_good.replace("SecretOctets der;", "std::vector<unsigned char> der;"),         # the object's DER a vector
         holder_good.replace("SecretOctets der;", "SecretBytes der;"),                          # the wrong width
         holder_good.replace("SecretOctets bytes;", "std::vector<unsigned char> bytes;"),     # a found item's bytes a vector
+        holder_good.replace("SecretArray<st::kKeyBytes> key", "st::Key key"),                  # the cursor key a plain array
         "int unrelated;\n",                                                                 # the holders are gone
     )
     for bad in holder_bad:
@@ -1867,6 +1878,17 @@ def self_check() -> list[str]:
     for bad in (safe_good.replace("yuzu::shared::SecretOctets der", "std::string der"), "struct Other {};\n"):
         if not holder_type_findings(KEYSTORE_FILE, bad):
             errs.append(f"self-check: did not flag a mutated SafeCert: {bad!r}")
+    key_good = "struct ProtoEnv {\n  yuzu::shared::SecretArray<st::kKeyBytes> key{};\n};\n"
+    if holder_type_findings("protocols_action.hpp", key_good):
+        errs.append("self-check: flagged the good ProtoEnv key")
+    for bad in (key_good.replace("SecretArray<st::kKeyBytes> key", "st::Key key"), "#if 0\n" + key_good + "#endif\n"):
+        if not holder_type_findings("protocols_action.hpp", bad):
+            errs.append(f"self-check: did not flag a mutated ProtoEnv key: {bad!r}")
+    plugin_good = ("SecretArray<32> discover_key() noexcept {\n  static yuzu::shared::SecretArray<32> key{};\n  return key;\n}\n")
+    if holder_type_findings("certificates_plugin.cpp", plugin_good):
+        errs.append("self-check: flagged the good discover_key")
+    if not holder_type_findings("certificates_plugin.cpp", plugin_good.replace("static yuzu::shared::SecretArray<32> key", "static st::Key key")):
+        errs.append("self-check: did not flag a plain discover_key")
     # the HMAC and the seal hold every key-derived copy in a wiping type
     hmac_good = ("[[nodiscard]] inline std::array<unsigned char, 32> hmac_sha256_raw(std::string_view key, std::string_view msg) {\n"
                  "  SecretArray<kSha256BlockBytes> k{};\n"

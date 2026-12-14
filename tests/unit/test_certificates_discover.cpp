@@ -182,7 +182,7 @@ cd::SliceEnv env_for(const cd::Request& req, std::vector<cd::Source>* plan, std:
     cd::SliceEnv e;
     e.request = &req;
     e.make_plan = [plan] { return *plan; };
-    e.key = test_key();
+    e.key.value = test_key();
     e.decode = fake_decode;
     e.slice_bytes = slice_bytes;
     e.tail_reserve = tail;
@@ -721,7 +721,7 @@ TEST_CASE("discover slices: a cursor from another query, plan or key is refused 
     };
     // another process: another key
     auto other_key = env;
-    other_key.key = test_key(0x11);
+    other_key.key.value = test_key(0x11);
     refused(request_of({{"subject", "cert"}, {"cursor", good}}), other_key);
     // another query
     refused(request_of({{"subject", "other"}, {"cursor", good}}), env);
@@ -750,7 +750,7 @@ TEST_CASE("discover slices: a cursor from another query, plan or key is refused 
     CHECK(a.page_calls == 0);
     // an unset key is an internal error, not a token anyone could forge
     auto no_key = env;
-    no_key.key = st::Key{};
+    no_key.key.value = st::Key{};
     CHECK(run(no_key, req).trailer().starts_with("discover|internal_error|key_unavailable|"));
 }
 

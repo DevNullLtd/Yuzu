@@ -486,7 +486,7 @@ using ::yuzu::certificates_discover::detail::put_be;
 struct ProtoEnv {
     const ProtoRequest* request = nullptr;
     std::span<const SourceSpec> plan; ///< plan_windows(), plan_linux() or plan_macos()
-    st::Key key{};
+    yuzu::shared::SecretArray<st::kKeyBytes> key{}; ///< the cursor key, wiped with the env
     std::function<bool()> device_busy; ///< empty: never busy
     /// The real boundaries with `deadline` as the slice's work deadline (out_of_time and every file read use it).
     std::function<Boundaries(std::chrono::steady_clock::time_point deadline)> make_boundaries;
@@ -556,7 +556,7 @@ struct Covered {
     };
     if (!req.error.empty())
         return invalid(req.error);
-    if (!st::key_is_set(env.key)) {
+    if (!st::key_is_set(env.key.value)) {
         trailer("internal_error", "key_unavailable", 0, false);
         return result;
     }
@@ -564,7 +564,7 @@ struct Covered {
     // 1. the cursor, before any boundary call
     ProtoCursor cur;
     if (!req.cursor.empty()) {
-        const auto decoded = decode_cursor(req.cursor, env.key);
+        const auto decoded = decode_cursor(req.cursor, env.key.value);
         if (!decoded || decoded->query != req.query_hash)
             return invalid("bad_cursor");
         cur = *decoded;
@@ -729,7 +729,7 @@ struct Covered {
     next.gaps = gaps;
     next.sequence = cur.sequence + 1;
     if (ended) {
-        const std::string tok = encode_cursor(next, env.key);
+        const std::string tok = encode_cursor(next, env.key.value);
         if (tok.empty()) { // a key that cannot seal: refuse rather than loop
             trailer("internal_error", "cursor_unavailable", cur.sequence, false);
             return result;

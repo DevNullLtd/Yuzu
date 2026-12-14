@@ -1697,7 +1697,7 @@ Slice run_slice_rows(std::vector<cd::Source> plan, const cd::Request& req, std::
     cd::SliceEnv env;
     env.request = &req;
     env.make_plan = [&plan] { return std::move(plan); };
-    env.key.fill(0x42);
+    env.key.value.fill(0x42);
     env.slice_bytes = slice_bytes;
     env.tail_reserve = tail_reserve;
     env.decode = yuzu::certificates_ssh_openpgp::decode_object;
@@ -3350,7 +3350,7 @@ TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line w
         plan.push_back(source_of(std::move(root), tree));
         return plan;
     };
-    decltype(cd::SliceEnv{}.key) key;
+    yuzu::shared::sealed_token::Key key;
     key.fill(0x42);
     std::vector<std::string> rows;
     std::vector<std::string> positions;
@@ -3423,7 +3423,7 @@ TEST_CASE("scan nondisclosure: the recovery at the plugin ABI seam logs a fixed 
                 plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), op::kPassword, accounts_for({})));
                 return plan;
             };
-            env.key.fill(0x42);
+            env.key.value.fill(0x42);
             env.decode = yuzu::certificates_ssh_openpgp::decode_object;
             return cd::run_slice(env, [&](std::string_view row) {
                        if (row.starts_with("discover|"))
@@ -3512,7 +3512,7 @@ struct Rotation {
 Rotation rotate(const char* first_password, const char* second_password) {
     FakeTree tree;
     tree.files["/r/rot.p12"] = rotation_file();
-    decltype(cd::SliceEnv{}.key) key;
+    yuzu::shared::sealed_token::Key key;
     key.fill(0x42);
     Rotation r;
     std::string cursor;

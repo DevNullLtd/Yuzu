@@ -184,7 +184,7 @@ std::vector<std::string> driver_rows(const fs::path& root, std::size_t slice_byt
     cd::SliceEnv env;
     env.request = &req;
     env.make_plan = [&] { return plan; };
-    env.key = [] {
+    env.key.value = [] {
         yuzu::shared::sealed_token::Key k{};
         k.fill(0x33);
         return k;
@@ -417,7 +417,7 @@ TEST_CASE("discover file leg: driven through a slice, the rows of a real certifi
     cd::SliceEnv env;
     env.request = &req;
     env.make_plan = [&] { return plan; };
-    env.key = [] {
+    env.key.value = [] {
         yuzu::shared::sealed_token::Key k{};
         k.fill(0x33);
         return k;
@@ -937,7 +937,7 @@ TEST_CASE("discover windows mapping: a store the system says is not there is com
     cd::SliceEnv env;
     env.request = &req;
     env.make_plan = [&] { return plan; };
-    env.key = [] {
+    env.key.value = [] {
         yuzu::shared::sealed_token::Key k{};
         k.fill(0x44);
         return k;
@@ -990,7 +990,7 @@ std::vector<std::string> plan_rows(const std::vector<win::ProfileStep>& steps) {
     cd::SliceEnv env;
     env.request = &req;
     env.make_plan = [&] { return plan; };
-    env.key = [] {
+    env.key.value = [] {
         yuzu::shared::sealed_token::Key k{};
         k.fill(0x55);
         return k;

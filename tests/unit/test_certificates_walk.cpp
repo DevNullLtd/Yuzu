@@ -269,7 +269,7 @@ cd::SliceEnv walk_env(const cd::Request& req, std::vector<cd::Stage> stages, std
                       std::size_t slice_bytes = sc::kSliceBytes, std::size_t tail = sc::kTailReserve) {
     cd::SliceEnv e;
     e.request = &req;
-    e.key = test_key();
+    e.key.value = test_key();
     e.decode = real_decode;
     e.stages = std::move(stages);
     e.cursor = cw::kWalkCursor;
@@ -1838,7 +1838,7 @@ TEST_CASE("walk cursor: a cursor of another action or another source_kinds is ba
     const auto plain_env = [&](const cd::Request& req, const std::string& id, const std::string& kind) {
         cd::SliceEnv e;
         e.request = &req;
-        e.key = test_key();
+        e.key.value = test_key();
         e.decode = real_decode;
         e.make_plan = [&, id, kind] { return std::vector<cd::Source>{cutting(id, kind)}; };
         return e;
