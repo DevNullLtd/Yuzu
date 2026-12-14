@@ -916,6 +916,21 @@ TEST_CASE("T-SHP extraction: a pointer or a header, one reference at most, mutat
                  d.extraction = {e};
              },
              Code::ExtractionFault},
+            {"source past kCount",
+             [&](auto& d) {
+                 auto e = pointer_spec("a", false);
+                 e.source = static_cast<ExtractionSource>(
+                     static_cast<std::uint8_t>(ExtractionSource::kCount) + 1);
+                 d.extraction = {e};
+             },
+             Code::ExtractionFault},
+            {"source at the largest underlying value",
+             [&](auto& d) {
+                 auto e = pointer_spec("a", false);
+                 e.source = static_cast<ExtractionSource>(std::numeric_limits<std::uint8_t>::max());
+                 d.extraction = {e};
+             },
+             Code::ExtractionFault},
             {"16 specs",
              [&](auto& d) {
                  for (int i = 0; i < 16; ++i)
