@@ -1574,9 +1574,12 @@ private:
     [[nodiscard]] std::optional<std::string>
     resolve_rotation_initiator(const ApiToken& successor) const;
 
-    /// Removes a grace-cache entry outright. Called once a rotation
-    /// resolves (`confirm_rotation` on success; the T12 sweep's auto-revoke
-    /// on the predecessor's window elapsing) so the entry doesn't linger in
+    /// Removes a grace-cache entry outright, scrubbing its secret first.
+    /// Called once a rotation resolves (`confirm_rotation` on success; the
+    /// T12 sweep's auto-revoke on the predecessor's window elapsing; the
+    /// revoke paths' partner-clear and `revoke_for_principal`), and by
+    /// `rotate_token`'s `evict_uncommitted_grace` guard when its mint did not
+    /// commit (#10225), so the entry doesn't linger in
     /// RAM after it can no longer be looked up by any live rotation state
     /// (rotation_group values are derived from a fresh token hash each
     /// mint, so a stale unevicted entry is otherwise inert, not a

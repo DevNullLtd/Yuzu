@@ -102,9 +102,9 @@ diverge across replicas. **WS-7 (HA Postgres) is NOT in this set** — it gates 
 SPOF / RPO=0), not the second *server* replica (which is safe against a single Postgres). The
 "Gates 2nd replica?" column below encodes this per row. Where a gate clause has no row of its own (#5648 and #5649), the gate text above governs, and the WS-4 row points at it.
 
-**Known replica-local state (not a gate item).** The engine-credential rotation grace cache
-(`ApiTokenStore::rotation_grace_cache_`, about two minutes) is held in the memory of the replica
-that served the rotate. A retry that lands on another replica, or after a restart, gets `409`
+**Known replica-local state (not a gate item).** The API-token rotation grace cache
+(`ApiTokenStore::rotation_grace_cache_`, about two minutes; engine credentials and human-owned
+tokens alike) is held in the memory of the replica that served the rotate. A retry that lands on another replica, or after a restart, gets `409`
 instead of the re-served secret; the recovery is to revoke the successor (see
 `docs/ops-runbooks/engine-principal-store-recovery.md`). Behind a load balancer, pin the retry
 to the same replica or expect that `409`.

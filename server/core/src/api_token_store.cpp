@@ -1735,9 +1735,10 @@ ApiTokenStore::rotate_engine_credential(const std::string& principal_id, int64_t
 
     // Scrub every local plaintext secret copy, unconditionally, on EVERY
     // exit from this function from this point on — including a thrown
-    // exception. Same four slots, same reasoning, as `rotate_token`'s own
-    // guard (this file) — see that guard's comment for the full rationale
-    // per slot; `raw_out` is included unconditionally there too, since the
+    // exception. Same reasoning as `rotate_token`'s own guard (this file),
+    // which has the same slots except `grace_raw_out` (gone from that arm
+    // since #10225) — see that guard's comment for the full rationale per
+    // slot; `raw_out` is included unconditionally there too, since the
     // success path already moves it out via `return raw_out;` before this
     // guard fires.
     ScopeExit scrub_secrets{[&] {
