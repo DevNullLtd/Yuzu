@@ -98,16 +98,21 @@ definition's id, but only when it is a valid identifier, and for a duplicate id 
 - A variable lands in one of four places only: a whole path segment, a query value, part of a
   header value, or a whole JSON leaf of the body (`{"$var":"<name>"}`). Everything else
   (method, header names, query names, JSON keys, JSON structure) is a constant. Every variable
-  is required.
+  is required. A variable whose data class is `personal` is refused (`BadVariable`) when a path
+  segment or a query value uses it; a header value or a body leaf may carry it.
 - A constant is at most 256 bytes of text without control bytes: well-formed UTF-8 in a query
   value, the body or a rule's string literal, ASCII only in a header value. A path constant is
   unreserved bytes only, non-empty, and neither `.` nor `..`, so it needs no encoding. A
   constant is pack text and is not scanned for a secret; a definition has no credential field,
   and `Authorization` and `Cookie` are reserved.
+- Query names: non-empty, unreserved bytes, at most 256 bytes, and no two names equal under ASCII case
+  folding (the refusal is `DuplicateQueryName`, as for header names).
 - Headers: a token name, at most 256 bytes; not on the reserved list (below); no repeat,
   ignoring case; no wire key. A header value's worst-case length, counting a String variable at
   its `max_len`, an Integer at 20 bytes and a Boolean at 5, is at most 4096 bytes, and a
-  constant may not start or end the value with a space.
+  constant may not start or end the value with a space. Validation cannot see the connection's
+  auth header name; the renderer (a later PR) is required to refuse a definition header that
+  equals it.
 - Body template: JSON; depth at most 32 (counted as for strict JSON) and at most 100,000 nodes
   (`kMaxJsonValues`; every value counts once); strings and keys are constants; no non-finite number; at most 256 KiB when serialised. A key beginning
   `$` is allowed only as a placeholder object with exactly that one key.
@@ -123,22 +128,25 @@ definition's id, but only when it is a valid identifier, and for a duplicate id 
 ### Outcome rules
 
 Rules are ordered; a rule has a status range (100 to 599, inclusive), optionally a pointer into
-the JSON body and a literal to compare, and an outcome. A literal needs a pointer.
+the JSON body and a literal to compare, and an outcome. A literal needs a pointer. Rules are
+matched in order and the first match wins (the response evaluator, a later PR, implements
+this); the validator does not detect a rule that an earlier rule shadows.
 
 | Rule | Refused when |
 |---|---|
 | `delivered` | the range is not wholly inside 200-299 |
-| `rejected` | the range meets 200-299 and has no pointer |
+| `rejected` | the range meets 200-299 and has no pointer, or its pointer is the empty root and it has no literal |
 | `auth_failed`, `throttled` | the range meets 200-299 |
 | `ambiguous` | on a read, or the range meets 200-299 |
 | `effect_assumed` | on a read, or (mutation) the range is not wholly inside 300-399 |
 | any outcome but `ambiguous` or `effect_assumed` | (mutation) the range meets 300-399 |
-| any outcome but `ambiguous` | (mutation) the range meets 408 or 502-504 |
+| any outcome but `ambiguous` | (mutation) the range meets 100-199, 408 or 500-599 |
 
-So a mutation that gets a gateway error, a request timeout or a redirect is never read as "it
-did not happen" by a pack rule. `400-499 -> rejected` is refused on a mutation because it meets
-408; write `400-407` and `409-499`. A "not processed" list (statuses that mean the vendor did
-not act) is for mutations only, each status 400-599 and not 408 or 502-504, at most 16.
+So a mutation that gets an interim (1xx) status, a request timeout, a redirect or any server
+error (5xx) is never read as "it did not happen" by a pack rule. `400-499 -> rejected` is
+refused on a mutation because it meets 408; write `400-407` and `409-499`. A "not processed"
+list (statuses that mean the vendor did not act) is for mutations only, each status 400-499 and
+not 408, at most 16.
 
 ### Wire key placement
 
@@ -155,7 +163,11 @@ A window of 1 second to 30 days is declared with it.
 ### Extraction
 
 Mutations only. A spec reads a JSON pointer or a response header (kept as opaque text), has a
-unique name, and at most one spec is the reference to the vendor's record.
+unique name, and at most one spec is the reference to the vendor's record. A response-header
+extraction is refused (`ExtractionFault`, for every spec, not only the reference) when the
+header is named, in any letter case, Set-Cookie, Set-Cookie2, Cookie, Authorization,
+Proxy-Authorization, WWW-Authenticate or Proxy-Authenticate; a JSON-pointer extraction is
+refused when its pointer text is empty (the root).
 
 ## Neutrality floor
 

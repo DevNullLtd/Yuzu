@@ -26,6 +26,13 @@
 ///     repeat) appears only in a receiver-dedup mutation whose key is carried in the body: as a
 ///     whole path segment and once in the body at the declared pointer. A header-carrier
 ///     mutation may not put it in the path (refused until a pack needs it).
+///   - an extraction cannot read the response header Set-Cookie, Set-Cookie2, Cookie,
+///     Authorization, Proxy-Authorization, WWW-Authenticate or Proxy-Authenticate (any letter
+///     case), or the whole body (an empty pointer).
+///   - not checked: rules are matched in order and the first match wins, and a rule that an
+///     earlier rule shadows is not detected.
+///   - not checked: the connection's auth header name is not visible to validation; the renderer
+///     (a later PR) is required to refuse a definition header that equals it.
 ///   - a fault names the place that failed ("headers[2].name"), and that place never holds a
 ///     value from the pack. The fault also carries the definition's id, but only when it is a
 ///     valid identifier, and for a duplicate id that id.
