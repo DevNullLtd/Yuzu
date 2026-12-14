@@ -773,9 +773,10 @@ TEST_CASE("file_search macOS mounts: a realistic table plans the system volume a
                           entry("/dev", "devfs", "devfs", 0x1000013, 0x13)};
     const VolumePlan plan = build_plan(yuzu::shared::macos_mount_entries(t, 4), "/", Os::macos);
     REQUIRE(plan.valid);
-    REQUIRE(plan.units.size() == 2);
+    REQUIRE(plan.units.size() == 1); // the system volume and the VM volume are one disk container: one unit
     CHECK(plan.units[0].mount_point == "/");
-    CHECK(plan.units[1].mount_point == "/System/Volumes/VM");
+    REQUIRE(plan.units[0].more.size() == 1);
+    CHECK(plan.units[0].more[0].mount_point == "/System/Volumes/VM");
     REQUIRE(plan.refused.size() == 2);
     for (const auto& r : plan.refused) {
         if (r.mount_point == "/System/Volumes/Data")

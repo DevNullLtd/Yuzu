@@ -55,6 +55,13 @@
  * in volumes_dropped and make the verdict partial. A mount point longer than kMaxVolumePathBytes cannot
  * be a row and is counted the same way. Prune sets are computed before the cap.
  *
+ * CONTAINERS. On macOS the kept mounts whose source parses as one APFS container (parse_apfs_source) are ONE unit:
+ * its first tree is the mount containing the root, else the first by mount point, and the container's other mounts
+ * follow in `more`, each walked from its own mount point like any unit. A unit is what one hung disk can stall,
+ * so a worker abandoned in one tree stalls every tree of its container (Unit::key). The cap counts trees
+ * (tree_count) and a volume cursor's index counts them too (trees); grouping comes after the cap, so a container
+ * never hides volumes behind itself.
+ *
  * ALL VOLUMES. The root `*` (kAllVolumesRoot) names every local volume of the host. It is not a path on any
  * OS, so one spelling serves all three. On Linux and macOS it plans exactly as root `/`, which already
  * plans every mount. On Windows every listed volume is in scope, none contains another and there is no
@@ -304,6 +311,25 @@ namespace detail {
 
 inline constexpr const char* kMacosDataVolume = "/System/Volumes/Data";
 
+/// The units of `units` with those of one disk container made ONE unit: the first tree of a container keeps its
+/// place and the container's other trees follow it in `more`, in the order they were given. A tree with no
+/// container is a unit of its own.
+inline void group_by_container(std::vector<Unit>& units) {
+    std::vector<Unit> grouped;
+    std::unordered_map<std::string, std::size_t> first; // container -> its unit in `grouped`
+    for (Unit& u : units) {
+        if (!u.container.empty()) {
+            if (const auto it = first.find(u.container); it != first.end()) {
+                grouped[it->second].more.push_back(std::move(u));
+                continue;
+            }
+            first.emplace(u.container, grouped.size());
+        }
+        grouped.push_back(std::move(u));
+    }
+    units = std::move(grouped);
+}
+
 [[nodiscard]] inline std::string hash16(std::string_view domain, const std::vector<std::string>& parts) {
     std::string buf(domain);
     for (const auto& p : parts) {
@@ -482,6 +508,8 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
         u.label = detail::label_of(*e);
         u.root_field = e->root;
         u.walk_root = e == containing ? root : e->mount_point;
+        if (const auto apfs = detail::apfs_source_of(*e, os); apfs && apfs->bound)
+            u.container = "apfs:" + std::to_string(apfs->container);
         if (os == Os::windows && e->source == kNtfsEnumSource)
             u.source = UnitSource::ntfs_enum;
         for (const auto& point : by_point)
@@ -502,6 +530,7 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
         refused.resize(room);
     }
     plan.refused = std::move(refused);
+    detail::group_by_container(plan.units); // after the cap: the cap counts mounts
     plan.units_hash = units_hash(plan.units);
     plan.other_source_hash = other_source_hash(plan.units);
     plan.refused_hash = refused_hash(plan.refused);

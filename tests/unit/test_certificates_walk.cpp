@@ -425,6 +425,27 @@ TEST_CASE("walk plan: on macOS the data volume is pruned from /, user directorie
     CHECK_FALSE(cw::user_dir_pruned("/Applications", "Safari.app", v));
 }
 
+TEST_CASE("walk plan: every tree of a macOS disk container is a disk source of its own, in the plan's order",
+          "[certificates_walk][plan]") {
+    // the system snapshot and a sibling volume of one container, an external disk, and a snapshot elsewhere
+    auto disk = [](std::string point, std::uint32_t minor, std::string source) {
+        auto e = mount(std::move(point), "apfs", minor);
+        e.source = std::move(source);
+        return e;
+    };
+    const auto v = volumes_over({disk("/", 1, "/dev/disk3s1s1"), disk("/System/Volumes/VM", 2, "/dev/disk3s6"),
+                                 disk("/Volumes/Ext", 3, "/dev/disk4s2"),
+                                 disk("/Volumes/snap", 4, "snap@/dev/disk4s2")},
+                                fsr::Os::macos);
+    CHECK(unit_paths(v) == std::vector<std::string>{"/", "/System/Volumes/VM", "/Volumes/Ext"});
+    CHECK(v.units[0].prune ==
+          std::vector<std::string>{"/System/Volumes/VM", "/Volumes/Ext", "/Volumes/snap"}); // every mount below is pruned
+    const auto* snap = note_named(v, "walk:/Volumes/snap"); // a snapshot is a not-attempted note, never a source
+    REQUIRE(snap != nullptr);
+    CHECK(snap->status.state == "not_attempted");
+    CHECK(snap->status.reason == "snapshot");
+}
+
 TEST_CASE("walk plan: D10a holds for a unit root the plan schedules on its own (a volume mounted in a user directory)",
           "[certificates_walk][plan]") {
     const std::vector<yuzu::shared::MountEntry> controls = {mount("/", "apfs", 1), mount("/Users/Shared/vol", "apfs", 20),

@@ -69,8 +69,8 @@ namespace {
 
 std::vector<std::string> mount_points(const VolumePlan& p) {
     std::vector<std::string> v;
-    for (const auto& u : p.units)
-        v.push_back(u.mount_point);
+    for (const Unit* t : trees(p))
+        v.push_back(t->mount_point);
     return v;
 }
 
@@ -90,9 +90,9 @@ fsr::Reason reason_at(const VolumePlan& p, const std::string& mp) {
 }
 
 const Unit& unit_at(const VolumePlan& p, const std::string& mp) {
-    for (const auto& u : p.units)
-        if (u.mount_point == mp)
-            return u;
+    for (const Unit* t : trees(p))
+        if (t->mount_point == mp)
+            return *t;
     FAIL("no unit at " << mp);
     return p.units.front();
 }
@@ -1102,6 +1102,70 @@ TEST_CASE("file_search volumes: a firmlink prune is part of the tree's hash, in 
     CHECK(h1 != h2);
     CHECK(h0 != h2);
     CHECK(units_hash({reordered}) != h2);
+}
+
+// ---- one unit per disk container ----
+
+TEST_CASE("file_search volumes: the mounts of one APFS container are one unit of several trees, in mount-point order",
+          "[file_search][file_search_volumes]") {
+    // the boot container (disk3) with its sibling mounts, the other container (disk1) and an hfs image
+    Mounts m;
+    m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1")
+        .add("/System/Volumes/VM", "apfs", "1:6", "/", "/dev/disk3s6")
+        .add("/System/Volumes/Preboot", "apfs", "1:2", "/", "/dev/disk3s2")
+        .add("/System/Volumes/Update", "apfs", "1:4", "/", "/dev/disk3s4")
+        .add("/System/Volumes/xarts", "apfs", "1:12", "/", "/dev/disk1s2")
+        .add("/Volumes/img", "hfs", "1:20", "/", "/dev/disk5s1");
+    const VolumePlan p = build_plan(m.table(), "/", Os::macos);
+    REQUIRE(p.valid);
+    REQUIRE(p.units.size() == 3);
+    CHECK(p.units[0].mount_point == "/"); // the mount containing the root keeps its place and leads its container
+    REQUIRE(p.units[0].more.size() == 3);
+    CHECK(p.units[0].more[0].mount_point == "/System/Volumes/Preboot");
+    CHECK(p.units[0].more[1].mount_point == "/System/Volumes/Update");
+    CHECK(p.units[0].more[2].mount_point == "/System/Volumes/VM");
+    CHECK(p.units[1].mount_point == "/System/Volumes/xarts"); // another container
+    CHECK(p.units[1].more.empty());
+    CHECK(p.units[2].mount_point == "/Volumes/img"); // not APFS: a unit of its own, keyed by its own identity
+    CHECK(p.units[2].container.empty());
+    CHECK(tree_count(p.units) == 6);
+    CHECK(mount_points(p) == Strs{"/", "/System/Volumes/Preboot", "/System/Volumes/Update", "/System/Volumes/VM",
+                                  "/System/Volumes/xarts", "/Volumes/img"});
+
+    // each tree is walked from its own mount point, and prunes what lies below it
+    CHECK(p.units[0].walk_root == "/");
+    CHECK(p.units[0].more[1].walk_root == "/System/Volumes/Update");
+    CHECK(p.units[0].prune == Strs{"/System/Volumes/Preboot", "/System/Volumes/Update", "/System/Volumes/VM",
+                                   "/System/Volumes/xarts", "/Volumes/img"});
+    // one key for the container, whichever tree a worker was abandoned in
+    CHECK(p.units[0].key() == p.units[0].more[2].key());
+    CHECK(p.units[0].key() != p.units[1].key());
+
+    // a root below the system volume names one unit with the one tree that contains it
+    const VolumePlan below = build_plan(m.table(), "/System/Volumes/Update/x", Os::macos);
+    REQUIRE(below.units.size() == 1);
+    CHECK(below.units[0].mount_point == "/System/Volumes/Update");
+    CHECK(below.units[0].more.empty());
+
+    // another OS never groups
+    Mounts lin;
+    lin.add("/", "ext4", "8:1").add("/data", "ext4", "8:2");
+    for (const auto& u : build_plan(lin.table(), "/", Os::linux_os).units)
+        CHECK(u.more.empty());
+}
+
+TEST_CASE("file_search volumes: the volume cap counts trees, so a container does not hide extra volumes behind itself",
+          "[file_search][file_search_volumes]") {
+    Mounts m;
+    m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1");
+    for (int i = 0; i < static_cast<int>(fsr::kMaxVolumes) + 5; ++i)
+        m.add("/Volumes/v" + std::to_string(1000 + i), "apfs", "2:" + std::to_string(i), "/",
+              "/dev/disk3s" + std::to_string(10 + i));
+    const VolumePlan p = build_plan(m.table(), "/", Os::macos);
+    REQUIRE(p.valid);
+    CHECK(tree_count(p.units) == fsr::kMaxVolumes);
+    CHECK(p.units.size() == 1); // all one container
+    CHECK(p.volumes_dropped == 6); // the mounts over the cap are counted, each a tree
 }
 
 // ---- the all-volumes root ----

@@ -1095,6 +1095,69 @@ TEST_CASE("file_search driver: a timeout abandons its worker, the volume reads s
     CHECK(row_of(next, "coverage|").find("prior_gaps=1") != std::string::npos);
 }
 
+TEST_CASE("file_search driver: the trees of one disk container are searched one per slice, in order, one volume row each",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.b.os = Os::macos;
+    rig.mounts = Mounts{};
+    rig.mounts.add("/", "apfs", "8:1", "/", "/dev/disk3s1s1").add("/r/data", "apfs", "8:2", "/", "/dev/disk3s7");
+    rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/r/data/yuzu-fs-control-2.bin", "");
+    const VolumePlan plan = rig.plan("/r", Os::macos);
+    REQUIRE(plan.units.size() == 1); // one container, one unit of two trees
+    REQUIRE(plan.units[0].more.size() == 1);
+    const Run run = search(rig, kCtl);
+    REQUIRE(run.slices.size() == 2); // the cursor index counts trees
+    CHECK(sorted(found(run)) == Strs{"/r/data/yuzu-fs-control-2.bin", "/r/yuzu-fs-control-1.bin"});
+    CHECK(rig.legs == Strs{"/r", "/r/data"});
+    CHECK(row_of(run.slices[0], "volume|").find("volume|/|apfs|complete|none|") == 0);
+    CHECK(row_of(run.slices[1], "volume|").find("volume|/r/data|apfs|complete|none|") == 0);
+    CHECK(complete(run));
+
+    // the cursor after the first tree names the second: its index counts trees, not units
+    Rig again;
+    again.b.os = Os::macos;
+    again.mounts = rig.mounts;
+    again.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    again.fs.add_file("/r/data/yuzu-fs-control-2.bin", "");
+    const SliceResult first = checked_slice(make_request(kCtl), again.b);
+    REQUIRE_FALSE(first.cursor.empty());
+    const auto outer = decode_volume_cursor(first.cursor, fsr::query_hash(make_request(kCtl).query), again.b.cursor_key);
+    REQUIRE(outer.has_value());
+    CHECK(outer->index == 1);
+}
+
+TEST_CASE("file_search driver: a worker abandoned in one tree of a container stalls its sibling trees too",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.b.os = Os::macos;
+    rig.mounts = Mounts{};
+    rig.mounts.add("/", "apfs", "8:1", "/", "/dev/disk3s1s1").add("/r/data", "apfs", "8:2", "/", "/dev/disk3s7");
+    rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/r/data/yuzu-fs-control-2.bin", "");
+
+    rig.mode = Rig::Mode::timeout;
+    const SliceResult t = checked_slice(make_request(kCtl), rig.b);
+    CHECK(t.reason == "timed_out");
+    REQUIRE(rig.state.abandoned_count() == 1);
+
+    // the first tree reads stalled, and so does the second: one hung disk, one key, no second worker on it
+    rig.mode = Rig::Mode::run;
+    const int calls = rig.runner_calls;
+    const SliceResult one = checked_slice(make_request(kCtl), rig.b);
+    CHECK(one.reason == "stalled");
+    CHECK(row_of(one, "volume|").find("volume|/|apfs|partial|stalled|") == 0);
+    REQUIRE_FALSE(one.cursor.empty());
+    const SliceResult two = checked_slice(make_request(kCtl, "/r", "files", one.cursor), rig.b);
+    CHECK(two.status == Status::ok);
+    CHECK(two.reason == "stalled");
+    CHECK(row_of(two, "volume|").find("volume|/r/data|apfs|partial|stalled|") == 0);
+    CHECK(two.cursor.empty());
+    CHECK(rig.runner_calls == calls);
+    CHECK(starts(row_of(two, "coverage|"), "coverage|partial|"));
+    CHECK(rig.state.abandoned_count() == 1);
+}
+
 TEST_CASE("file_search driver: a volume is stalled by its identity, not by the spelling of its mount point",
           "[file_search][file_search_driver]") {
     // one Windows volume is reached as `/C:` or as `/Volume{guid}`: same label, root and type, two spellings
