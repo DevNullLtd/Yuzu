@@ -526,11 +526,12 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
         out.objects.push_back(std::move(o));
     }
     for (const jwk::JwkKey& key : file.keys) {
-        for (const std::string& der : key.x5c) {
+        for (const yuzu::shared::SecretBytes& der : key.x5c) {
             if (!room())
                 return out;
             cd::FileObject o;
-            o.der.assign(der.begin(), der.end());
+            o.der.assign(reinterpret_cast<const unsigned char*>(der.data()),
+                         reinterpret_cast<const unsigned char*>(der.data()) + der.size());
             o.offset.reset();
             o.index = index++;
             out.objects.push_back(std::move(o));

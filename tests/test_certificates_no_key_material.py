@@ -1078,8 +1078,6 @@ BASE64_DECODE = re.compile(r"\bbase64_decode\b")
 BASE64_SECRET_DECODE = re.compile(r"\bbase64_decode\s*<\s*(?:yuzu::shared::)?SecretBytes\s*>\s*\(")
 BASE64_ALLOWED = {
     "sealed_token.hpp": "the sealed cursor is a signed state value handed to the caller in clear, not a secret",
-    "cert_jwk.hpp": "a JWK member and an x5c entry are public, but the decode is still plain until the JWK step",
-    "cert_ssh_blob.hpp": "an SSH public key blob is public, but the decode is still plain until the SSH step",
     "certificates_profiles.hpp": "the profile decode is passed by pointer until the profile step",
 }
 

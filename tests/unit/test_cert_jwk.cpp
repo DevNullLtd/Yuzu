@@ -42,6 +42,8 @@
 
 #include <cert_jwk.hpp>
 
+#include "secret_wipe_probe.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <initializer_list>
@@ -149,10 +151,14 @@ std::span<const unsigned char> bytes_of(const std::string& s) {
     return {reinterpret_cast<const unsigned char*>(s.data()), s.size()};
 }
 
+std::span<const unsigned char> bytes_of(const yuzu::shared::SecretBytes& s) {
+    return {reinterpret_cast<const unsigned char*>(s.data()), s.size()};
+}
+
 bool holds(const jwk::JwkFile& r, std::string_view needle) {
     const auto in = [&](const std::string& s) { return s.find(needle) != std::string::npos; };
     for (const auto& k : r.keys)
-        if (in(k.canonical) || in(k.kid) || in(k.use) || in(k.alg) || std::ranges::any_of(k.x5c, in))
+        if (in(k.canonical) || in(k.kid) || in(k.use) || in(k.alg) || std::ranges::any_of(k.x5c, [&](const yuzu::shared::SecretBytes& s) { return s.view().find(needle) != std::string_view::npos; }))
             return true;
     return false;
 }
@@ -858,4 +864,24 @@ TEST_CASE("jwk scan: size and shape of the file", "[cert][jwk]") {
     CHECK(jwk::detail::preflight("") == Refusal::malformed);
     CHECK(jwk::detail::preflight(ed_key() + " x") == Refusal::malformed);
     CHECK(jwk::detail::preflight(ed_key()) == Refusal::none);
+}
+
+TEST_CASE("jwk wipe: the text of a member, its decode and each x5c entry are held in the wiping type", "[cert][jwk][wipe]") {
+    const std::string chain = "\"x5c\":[" + q("not base64!") + "," + q(kCertB64) + "]";
+    const yuzu::test::WipeProbe probe;
+    const void* block = nullptr;
+    std::size_t cap = 0;
+    {
+        const auto r = jwk::parse_jwk_file(ec_key({chain}));
+        REQUIRE(r.ok);
+        REQUIRE(r.keys.size() == 1);
+        REQUIRE(r.keys[0].x5c.size() == 1);
+        // x and y: each member's converted text and its decode are gone (the refused x5c entry never reached a block)
+        CHECK(yuzu::test::WipeProbe::count() == 4);
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+        block = r.keys[0].x5c[0].data();
+        cap = r.keys[0].x5c[0].capacity();
+        CHECK(yuzu::test::WipeProbe::records_of(block).empty()); // the kept entry is live
+    }
+    CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
 }
