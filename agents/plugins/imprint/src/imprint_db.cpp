@@ -226,6 +226,10 @@ constexpr const char* kCreateSchema = R"(
         UNIQUE (volume_id, parent_dir_row, name)
     );
     CREATE INDEX IF NOT EXISTS dirs_coldest ON dirs(volume_id, newest_change_at, dir_row);
+    -- A directory's children by parent alone: the cascade that deletes a directory row, and the
+    -- coalescer's subtree walk, find them here. The unique key above leads with volume_id, so without
+    -- this index each directory delete scans every directory row of the store.
+    CREATE INDEX IF NOT EXISTS dirs_by_parent ON dirs(parent_dir_row);
 
     -- One row per file content stream. file_id is a 16-byte identity (zero is a valid value) and
     -- incarnation_known says whether `incarnation` was read: the flag, not the value, carries "unset".

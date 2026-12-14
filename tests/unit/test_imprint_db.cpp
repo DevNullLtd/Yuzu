@@ -1690,6 +1690,23 @@ TEST_CASE("imprint db: the pending and child directory selections use no tempora
               .find("files_pending_by_size") != std::string::npos);
 }
 
+TEST_CASE("imprint db: a directory's children are found by parent through an index, never a scan of every directory",
+          "[imprint][db][eviction]") {
+    // Deleting a directory row cascades to its children (ON DELETE CASCADE on parent_dir_row) and the
+    // coalescer walks a subtree the same way: both look children up by parent alone, which the unique
+    // key (it leads with volume_id) cannot serve.
+    Store s{"yuzu_test_imprint_children_plan_"};
+    fill(s, 3, 1, 20);
+    const auto plan = explain(s, "SELECT dir_row FROM dirs WHERE parent_dir_row = 1");
+    INFO(plan);
+    CHECK(plan.find("dirs_by_parent") != std::string::npos);
+    CHECK(plan.find("SCAN") == std::string::npos);
+    // The directory delete itself: its dependents are the rows of that same lookup.
+    const auto del = explain(s, "DELETE FROM dirs WHERE dir_row = 1");
+    INFO(del);
+    CHECK(del.find("SCAN") == std::string::npos);
+}
+
 TEST_CASE("imprint db: a digest is recorded only on the row that was hashed", "[imprint][db][digest]") {
     Store s{"yuzu_test_imprint_record_digest_"};
     const auto fence = fence_now(*s.db);
