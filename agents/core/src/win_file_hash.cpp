@@ -198,11 +198,13 @@ std::optional<HandleHashFacts> facts_of(HANDLE h, std::uint32_t& os_error) {
                            *stamp};
 }
 
-/// The OS calls of one hash, over the handles `os` owns. The caller hands `os` over and keeps no
-/// reference to it. The parameter is emptied first: a by-value parameter can outlive the call on some ABIs,
-/// and a fifth owner of the handles would close them on the calling thread, after the worker is done.
-std::unique_ptr<HandleHashOps> os_ops(std::shared_ptr<OsFile> os_in) {
-    const std::shared_ptr<OsFile> os = std::move(os_in);
+/// The OS calls of one hash, over the duplicate `held_in` of the caller's handle. The handle is move-only, so
+/// the caller keeps no copy of it, and it is emptied into the one owner at once: a by-value parameter can
+/// outlive the call on some ABIs, and a second owner of the handles would close them on the calling thread,
+/// after the worker is done.
+std::unique_ptr<HandleHashOps> os_ops(yuzu::win::NoReparseHandle held_in) {
+    const auto os = std::make_shared<OsFile>();
+    os->held = std::move(held_in);
     auto ops = std::make_unique<HandleHashOps>();
     ops->held_facts = [os](std::uint32_t& os_error) { return facts_of(os->held.get(), os_error); };
     ops->reopen = [os]() -> std::uint32_t {
@@ -297,18 +299,17 @@ HandleHashResult hash_file_handle_bounded([[maybe_unused]] void* file_handle,
     }
     // Duplicated here, on the calling thread, into an owner: the worker then holds a handle of its own that
     // stays valid however long it lives and whatever the caller does with theirs.
-    auto os = std::make_shared<OsFile>();
     HANDLE raw = INVALID_HANDLE_VALUE;
     const bool duplicated =
         DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &raw, 0, FALSE, DUPLICATE_SAME_ACCESS) != FALSE;
     const DWORD duplicate_error = duplicated ? 0 : GetLastError();
-    os->held = yuzu::win::NoReparseHandle{raw};
+    yuzu::win::NoReparseHandle held{raw};
     if (!duplicated) {
         out.outcome = outcome_of(duplicate_error, Outcome::unknown);
         out.os_error = duplicate_error;
         return out;
     }
-    return run(g_hash_slot, os_ops(std::move(os)), max_bytes, deadline, std::move(cancel), io_mode);
+    return run(g_hash_slot, os_ops(std::move(held)), max_bytes, deadline, std::move(cancel), io_mode);
 #else
     // This build has no handle to hash: answered before any worker starts.
     out.outcome = Outcome::unsupported;

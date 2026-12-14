@@ -170,8 +170,13 @@ CONTENT_READ = re.compile(r"\b(read_file_content_chunk)\b")
 EFI_READ = re.compile(r"\b(read_efi_variable)\b")
 HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded)\b")
 # (j): agent-core's handle hash unit, relative to agents/core.
-# (j): os_ops takes its handles by value and must empty that parameter before it builds the closures.
-HANDLE_HASH_OPS_OWNER = re.compile(r"os_ops\(std::shared_ptr<OsFile>\s+os_in\)[^{]*\{\s*const\s+std::shared_ptr<OsFile>\s+os\s*=\s*std::move\(os_in\)\s*;")
+# (j): os_ops takes the duplicated handle as a move-only value, empties it into the one owner before it builds
+# the closures, and its one caller hands the handle over with a move: no second owner can close it on the
+# calling thread after the worker is done.
+HANDLE_HASH_OPS_OWNER = re.compile(
+    r"os_ops\(yuzu::win::NoReparseHandle\s+(\w+)\)[^{]*\{\s*const\s+auto\s+os\s*=\s*std::make_shared<OsFile>\(\)\s*;"
+    r"\s*os->held\s*=\s*std::move\(\1\)\s*;")
+HANDLE_HASH_OPS_CALL = re.compile(r"\bos_ops\(\s*std::move\(\s*\w+\s*\)\s*\)")
 HANDLE_HASH_UNIT = ("include/yuzu/agent/win_file_hash.hpp", "src/win_file_hash.cpp")
 HANDLE_HASH_FORBIDDEN = re.compile(
     r"\b(FILE_FLAG_BACKUP_SEMANTICS|AdjustTokenPrivileges|SeBackupPrivilege|SE_BACKUP_NAME|"
@@ -262,9 +267,11 @@ def core_problems(core_srcs):
         for m in HANDLE_HASH_FORBIDDEN.finditer(code):
             found.append(f"{rel}: spells {m[1]}: the handle hash enables no privilege, moves no file pointer "
                          "and logs nothing per file (ADR-3008)")
-        if rel.endswith("win_file_hash.cpp") and not HANDLE_HASH_OPS_OWNER.search(code):
-            found.append(f"{rel}: os_ops does not empty its by-value parameter into a local: a fifth owner of "
-                         "the handles can close them on the calling thread, after the worker is done (ADR-3008 D3)")
+        if rel.endswith("win_file_hash.cpp") and not (HANDLE_HASH_OPS_OWNER.search(code)
+                                                      and HANDLE_HASH_OPS_CALL.search(code)):
+            found.append(f"{rel}: os_ops does not take a move-only handle, empty it into its one owner and get it "
+                         "from a moved argument: a second owner of the handles can close them on the calling "
+                         "thread, after the worker is done (ADR-3008 D3)")
         for m in HANDLE_HASH_SIGNATURE.finditer(code):
             found.append(f"{rel}: hash_file_handle_bounded takes {m[1]!r}: an exported production function "
                          "takes no std::function and no default argument (ADR-3008 D5)")
@@ -454,11 +461,15 @@ class BoundedOsCall(unittest.TestCase):
                 self.assertEqual(len(got), 1, got)
                 self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
         source_text = self.core[source]
-        weakened = source_text.replace("os = std::move(os_in);", "os = os_in;")
-        self.assertNotEqual(weakened, source_text)
-        got = core_problems({**self.core, source: weakened})
-        self.assertEqual(len(got), 1, got)
-        self.assertIn("does not empty its by-value parameter", got[0])
+        for old, new in (("os->held = std::move(held_in);", "os->held = held_in;"),
+                         ("os_ops(std::move(held))", "os_ops(held)"),
+                         ("yuzu::win::NoReparseHandle held_in", "std::shared_ptr<OsFile> held_in")):
+            weakened = source_text.replace(old, new)
+            with self.subTest(weakened=old):
+                self.assertNotEqual(weakened, source_text)
+                got = core_problems({**self.core, source: weakened})
+                self.assertEqual(len(got), 1, got)
+                self.assertIn("does not take a move-only handle", got[0])
         self.assertEqual(len(core_problems({header: self.core[header]})), 1)  # a missing file is flagged
 
     def test_selftest_the_table_only_ratchets_down(self):
