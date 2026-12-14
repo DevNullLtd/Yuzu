@@ -526,9 +526,9 @@ cadences.
   installed-software inventory. Deploy-time opt-out; not a server-side runtime
   toggle. It does not gate the operator `list`/`query`/`list_per_user` actions.
 
-### Java components (`component_inventory`)
+### Java components (`components`)
 
-The `component_inventory` plugin's `scan` action (instruction `crossplatform.components.scan`) lists
+The `components` plugin's `java` action (instruction `crossplatform.components.java`) lists
 software that no package manager owns: Java archives (`.jar`, `.war`, `.ear`) found in application
 trees, and the libraries nested one level inside them (`BOOT-INF/lib/`, `WEB-INF/lib/` or `lib/`).
 It reads the archive files themselves in-process; no process is started and no nested archive is
@@ -573,7 +573,7 @@ unpacked (the archive's directory and, when needed, two small entries are read).
   mount table could not be read so nothing was walked (`mount_table_unreadable`; on Windows, where
   there is no mount table, a Program Files location could not be named or is not a walkable
   directory, or a drive's type could not be told). Each token is
-  prefixed `<os>:component_inventory:`. The rows already read are still returned, but when time
+  prefixed `<os>:components:`. The rows already read are still returned, but when time
   runs out archives not yet read give no rows, and a walk that used the whole budget returns none.
   Only `supported` means the scan finished: no bound was reached and every directory and archive
   it opened was read in full.
@@ -605,7 +605,7 @@ unpacked (the archive's directory and, when needed, two small entries are read).
   between archives, so one blocked read is not interrupted. On the packaged Linux unit the agent
   holds `CAP_DAC_READ_SEARCH`, so permission-restricted directories are readable there and
   `dir_unreadable` is rare.
-- **Switching it off.** The kill switch (`PUT /api/v1/plugin-config/component_inventory/kill-switch?action=scan`)
+- **Switching it off.** The kill switch (`PUT /api/v1/plugin-config/components/kill-switch?action=java`)
   turns the action off, and with it Java archives in the daily
   collection. The plugin-wide switch, or a switch on the `sweep` action, stops the whole daily
   component collection on every device; see "How to opt out" in
@@ -624,19 +624,19 @@ unpacked (the archive's directory and, when needed, two small entries are read).
   never `current`, and is listed by the coverage filter of the hosts route; absence from a
   component search is not proof for it.
 
-### Native libraries (`component_inventory`, `native`)
+### Native libraries (`components`, `native`)
 
-The `component_inventory` plugin's `native` action (instruction `crossplatform.components.native`)
+The `components` plugin's `native` action (instruction `crossplatform.components.native`)
 lists the versioned shared libraries shipped inside applications: ELF `.so` files on Linux,
 Mach-O `.dylib` files on macOS and PE `.dll` files on Windows. It reads each library's header in-process;
 no process is started.
 **It is on by default**, on demand and in the daily collection, and an operator can switch it off
 (below).
 
-- **Switching it off.** `PUT /api/v1/plugin-config/component_inventory/kill-switch?action=native`
+- **Switching it off.** `PUT /api/v1/plugin-config/components/kill-switch?action=native`
   with `enabled` false in the body refuses the action and stops native libraries in the daily
   collection: the kind is not walked and its rows leave each device's list at its next report. The
-  row is separate from `scan`, which stays on. No `component_inventory.native` row exists unless an
+  row is separate from `java`, which stays on. No `components.native` row exists unless an
   operator sets one, and a switch an operator set is kept (see [Upgrading](upgrading.md)).
 - **Where.** Linux: `/opt` and `/usr/local/lib`. macOS: `/Applications`, `/usr/local` and
   `/opt/homebrew`. Windows: `Program Files` and `Program Files (x86)` on fixed local drives, the same
@@ -685,16 +685,16 @@ no process is started.
   kinds, see [The Daily Sync](daily-sync.md#components-in-the-daily-sync)). A native walk that
   stops at a limit removes the rows it did not reach, as described for Java above.
 
-### Python distributions and Node packages (`component_inventory`, `python` and `node`)
+### Python distributions and Node packages (`components`, `python` and `node`)
 
-The `component_inventory` plugin's `python` action (instruction `crossplatform.components.python`)
+The `components` plugin's `python` action (instruction `crossplatform.components.python`)
 lists installed Python distributions, and its `node` action (instruction
 `crossplatform.components.node`) lists installed Node packages. Both read each package's metadata
 file in-process; no process is started, no `python` or `node` is run and no script is run. Unlike
 `native`, **both are switched on from the start**: there is no kill-switch row to lift.
 
 - **Switching it off.** Either action can be turned off with the kill switch:
-  `PUT /api/v1/plugin-config/component_inventory/kill-switch?action=python` (or `?action=node`)
+  `PUT /api/v1/plugin-config/components/kill-switch?action=python` (or `?action=node`)
   with the JSON body `{"enabled": false}` and an optional `reason`. The row is separate for each
   action and from `scan` and `native`.
 - **Where.** Linux and macOS only, in machine-wide locations only, walked in this order. `python`
@@ -810,7 +810,7 @@ server does not hold, an added row has the key of a held row, the result
 does not match, or the facet would hold more than the per-call record cap (20,000), the section is
 undone on its own (the other sections of the report apply) and asked for again in full, which
 repairs a delta that went out of step. The
-`component_inventory` section is stored the same way, per device, as the current list of
+`components` section is stored the same way, per device, as the current list of
 components found (`full` replaces the list, `delta` changes it, an empty `full` clears it). A
 component section that names one kind and path twice (two components of one kind with an empty
 path, for example) is answered the same way, but the full section the agent sends in answer

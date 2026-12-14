@@ -1008,7 +1008,7 @@ reason as the owner-key self-test above. Both runs are also registered in `tests
 PR-scoped libFuzzer fuzzing of the untrusted-input parsers (target
 inventory: `.clusterfuzzlite/README.md`). Not a required status check, and
 deliberately path-gated to the fuzzed compile closure — the parser families under
-`server/core/src/` and `agents/shared/` (the ordered walker is `agents/shared/fs_walk*.hpp`, the mount-table parser `agents/shared/network_fstype*.hpp` and its reader `agents/shared/mount_table_read*.hpp` with `agents/shared/posix_secure_read*.hpp`), the component_inventory
+`server/core/src/` and `agents/shared/` (the ordered walker is `agents/shared/fs_walk*.hpp`, the mount-table parser `agents/shared/network_fstype*.hpp` and its reader `agents/shared/mount_table_read*.hpp` with `agents/shared/posix_secure_read*.hpp`), the components
 ZIP reader and native-library adapter under `agents/plugins/components/src/`, and the file_search sources under
 `agents/plugins/file_search/src/`, plus `tests/fuzz/` and `.clusterfuzzlite/` — so
 "why did the fuzz check not run on my PR" is almost always "the PR touches
@@ -5487,8 +5487,8 @@ longer timeout.
 Every CI leg selects the shards by `--suite agent` (ci.yml Linux step and Windows step,
 nightly.yml windows-asan) or runs `meson test` unfiltered (macOS, nightly and
 sanitizer legs); none selects the old entry name. `agent tsan-heavy checkpoints`
-is unsharded and unchanged. `component_inventory windows host walk` (Windows only, suite `agent`,
-300 s) is a separate entry too: it runs the one hidden `[.][component_inventory_host_walk]` case, which
+is unsharded and unchanged. `components windows host walk` (Windows only, suite `agent`,
+300 s) is a separate entry too: it runs the one hidden `[.][components_host_walk]` case, which
 walks the host's real Program Files three times (`scan`, `native` and `sweep`, 45 s each at most) and has no room in a shard.
 `agent spark registry sweeper scale (#10013)` (Windows only, suite `agent`, 60 s) is a separate
 entry too: it runs the four hidden `[10013]` Registry sweeper cases (257 and 256 idle watches, the zero-progress pass,

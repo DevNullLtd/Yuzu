@@ -53,7 +53,7 @@ below):
 | `runtimes.dotnet` | .NET runtimes and SDKs | .NET runtimes and SDKs | .NET runtimes, SDKs and Framework | 60 s |
 | `runtimes.jvm` | Java JDKs and JREs | Java JDKs and JREs | Java JDKs and JREs | 60 s |
 | `hardware.drivers_inventory` | loaded kernel modules | not collected (`unsupported`) | PnP signed drivers | 120 s |
-| `component_inventory` | Java archives, native libraries, Python distributions and Node packages found inside applications: one dispatch of `sweep` | all four kinds | Java archives and native libraries (Python and Node are not read yet) | 60 s for the whole walk |
+| `components` | Java archives, native libraries, Python distributions and Node packages found inside applications: one dispatch of `sweep` | all four kinds | Java archives and native libraries (Python and Node are not read yet) | 60 s for the whole walk |
 
 The mechanism behind each cell is in the [OS capability matrix](../os-capability-matrix.md), the
 fields each row carries are in [Installed-software inventory](inventory.md), and the component
@@ -293,9 +293,9 @@ the agent still reports the version it really applied. For the six collectors on
 the plugin-wide, all-OS kill switch is carried: a switch set for one operating system
 or one action does not stop that collector's daily collection. A kill switch also
 has an operating-system dimension, and only the all-OS switch is ever carried. The
-`component_inventory` plugin is the exception for actions: its plugin-wide switch,
+`components` plugin is the exception for actions: its plugin-wide switch,
 its `sweep` switch and the switch of each component kind are carried as extra
-`plugin.component_inventory`, `plugin.component_inventory_<scan|python|node|native>` lines, one per
+`plugin.components`, `plugin.components_<java|python|node|native>` lines, one per
 switch that is set (see "How to opt out" under "Components in the daily sync"). A
 per-group switch is not carried either: a stored document holds the six collector
 switches and no component switch.
@@ -361,13 +361,13 @@ Three rules matter for collection:
 
 ## Components in the daily sync
 
-The `component_inventory` plugin finds software that no package manager owns: Java archives and
+The `components` plugin finds software that no package manager owns: Java archives and
 the libraries nested in them, versioned native libraries (ELF `.so`, Mach-O `.dylib`, PE `.dll`)
 shipped inside applications, installed Python distributions and installed Node packages. The four
 on-demand actions (`scan`, `native`, `python`, `node`) answer an operator who asks. The daily sync
 sends the same rows to the server on its own, as one more section of the installed-software
 report, from a fifth action, `sweep`. Rows, kinds and what each reads are described in
-[Installed-software inventory](inventory.md#java-components-component_inventory); this section is
+[Installed-software inventory](inventory.md#java-components-components); this section is
 how they are collected for the sync, the bounds that hold, what a limit does, who is listed as
 incomplete and how to switch the collection off.
 
@@ -378,7 +378,7 @@ incomplete and how to switch the collection off.
   with the same reader as the on-demand action of that kind; there is no second copy of a reader.
   The plugin answers one `sweep` status row, one status row per requested kind and the component
   rows.
-- **One section.** The answer becomes the `component_inventory` section. A device sends the full
+- **One section.** The answer becomes the `components` section. A device sends the full
   list the first time and after a request for the whole section, and a delta of what changed
   after that; a device whose list and token did not change sends nothing. Component rows are
   software inventory under `Inventory:Read`, the same tier as installed software, and appear in
@@ -521,7 +521,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 ```
 
 Page with `next_cursor`; a cursor is bound to the filter. Each listed device carries its
-`component_inventory` facet with its `status` and `token`, which says which of the cases above it
+`components` facet with its `status` and `token`, which says which of the cases above it
 is. With `component_kind`, a device whose section is otherwise current is also listed when its
 token marks that kind, so a Windows device (`python=na,node=na`) is listed for `python` and
 `node` and a device with a kind switched off is listed for that kind: a listed device may simply
@@ -541,8 +541,8 @@ and Node are not collected yet. A Windows device's section carries `python=na,no
 ### How to opt out
 
 Every component collection is **on by default**, and each of these switches turns it off. The
-daily collection follows the kill switches of the `component_inventory` plugin
-(`PUT /api/v1/plugin-config/component_inventory/kill-switch` with `enabled` false in the body;
+daily collection follows the kill switches of the `components` plugin
+(`PUT /api/v1/plugin-config/components/kill-switch` with `enabled` false in the body;
 add `?action=<action>` for one action). They reach the agents as extra lines of the collection-settings document (see
 "How saved settings reach machines"), within about a minute of the change plus one heartbeat.
 
@@ -571,8 +571,8 @@ walking the kind (see [Upgrading](upgrading.md)).
 ### Cost, the gauge and the alert
 
 - **Cost of the last cycle.** The plugin publishes two heartbeat tags,
-  `yuzu.plugin.component_inventory.cycle_entries` (directory entries examined) and
-  `yuzu.plugin.component_inventory.cycle_ms` (milliseconds), for the last cycle that answered.
+  `yuzu.plugin.components.cycle_entries` (directory entries examined) and
+  `yuzu.plugin.components.cycle_ms` (milliseconds), for the last cycle that answered.
   `scan` publishes six more of its own; the other actions publish none, and these are all the keys a
   plugin may publish.
 - **The gauge.** `yuzu_software_facet_devices_at_limit{facet}` counts the devices whose `full` or
@@ -590,7 +590,7 @@ walking the kind (see [Upgrading](upgrading.md)).
 
 Alert `YuzuInventoryComponentCycleAtLimit` (warning).
 
-**What fired.** For the `component_inventory` facet, more than 5% of the devices whose last section was
+**What fired.** For the `components` facet, more than 5% of the devices whose last section was
 `full` or `delta` ended their last collection at the 45-second or 400,000-entry limit,
 with at least 20 such devices, for 24 hours. Each replica judges the share and the 20-device floor
 on its own snapshot of the fleet.
@@ -603,7 +603,7 @@ on its own snapshot of the fleet.
 2. Are they one OS, one kind or one application tree? A Mac with very large applications under
    `/Applications` reaches the entry budget before the later roots; read the answer as the part
    of the host reached.
-3. Read `yuzu.plugin.component_inventory.cycle_entries` and `.cycle_ms` of a few devices to see
+3. Read `yuzu.plugin.components.cycle_entries` and `.cycle_ms` of a few devices to see
    how far from the limit the others are.
 
 **Fix.** The limits are fixed in the agent and change only with an agent release. If the share
@@ -741,7 +741,7 @@ The `app_usage` source derives machine-scope executable usage evidence read-only
 | What | Where |
 |---|---|
 | Per-source ingest outcomes and apply time | `yuzu_inventory_ingest_total{source,outcome}`, `yuzu_inventory_ingest_duration_seconds{source,phase}` |
-| Per-section outcomes of the installed-software report | `yuzu_inventory_section_ingest_total{facet,outcome}` (the `component_inventory` facet included) |
+| Per-section outcomes of the installed-software report | `yuzu_inventory_section_ingest_total{facet,outcome}` (the `components` facet included) |
 | Devices by section status; the share at a limit | `yuzu_software_facet_devices{facet,status}`, `yuzu_software_facet_devices_at_limit{facet}` |
 | Collection time | `yuzu_software_facet_duration_ms{facet,quantile}`: it covers every measured section, status-only ones included (a section whose status is `full`, `delta`, `constrained`, `timeout` or `oversize` on an enabled facet), and it is each device's last **sent** section: a device whose facet did not change sends nothing, so its figure is that of the day it last sent one, not refreshed daily |
 | Settings delivery | `yuzu_server_inventory_settings_push_total` and the two related counters, alert `YuzuInventorySettingsPushLoop` |
@@ -752,7 +752,7 @@ Definitions, labels and the alerts are in [Metrics](metrics.md). Symptoms, cause
 quiet or failing sync (a plugin not loaded, a section stuck `constrained` or `timeout`, a refused
 section, a `need_full` spike, a Mac's Homebrew software marked unconfirmed) are under
 "Troubleshooting" in [Installed-software inventory](inventory.md#troubleshooting). For a device
-that shows no components: check its `component_inventory` facet on
+that shows no components: check its `components` facet on
 `GET /api/v1/inventory/software/hosts/{agent_id}`. `not_collected` with `awaiting_settings` is the
 first-collection hold and with `not_loaded` the plugin is not loaded; `disabled` is a switch; `constrained` or `timeout` names the cause in its
 token; a `full` section with `=part` is a partial walk.
@@ -811,6 +811,6 @@ Every number in this document, with the named constant it comes from, where the 
 | 3,000 rows per application folder | `WalkLimits::max_rows_per_anchor` | `agents/plugins/components/src/component_walk.hpp` |
 | 5,000 rows for native | `native_limits()` | `agents/plugins/components/src/component_native_scan.hpp` |
 | `budget_time`, `budget_entries`, `lim=1` | `kComponentBudgetTime`, `kComponentBudgetEntries` | `agents/core/src/sync_source_installed_software.hpp` |
-| `cycle_entries`, `cycle_ms` | `heartbeat.cycle_entries`, `heartbeat.cycle_ms`, published as `yuzu.plugin.component_inventory.*` | `agents/plugins/components/src/component_sweep.hpp`; `agents/core/src/plugin_heartbeat_tags.hpp` |
+| `cycle_entries`, `cycle_ms` | `heartbeat.cycle_entries`, `heartbeat.cycle_ms`, published as `yuzu.plugin.components.*` | `agents/plugins/components/src/component_sweep.hpp`; `agents/core/src/plugin_heartbeat_tags.hpp` |
 | 8 heartbeat keys a plugin may publish | `kPluginHeartbeatMaxKeys` | `agents/core/src/plugin_heartbeat_tags.hpp` |
 | 5%, 20 devices, 24 hours, the alert | `> 0.05`, `>= 20`, `for: 24h` of `YuzuInventoryComponentCycleAtLimit` | `docs/prometheus/yuzu-alerts.yml` |
