@@ -477,6 +477,19 @@ Check check_rules(const RequestDefinition& d) {
     return std::nullopt;
 }
 
+/// Response headers an extraction may not read: each names a credential, a session or an
+/// authentication challenge, and an extracted value is kept.
+constexpr std::string_view kCredentialResponseHeaders[] = {
+    "set-cookie",       "set-cookie2",        "cookie", "authorization", "proxy-authorization",
+    "www-authenticate", "proxy-authenticate",
+};
+
+bool is_credential_response_header(std::string_view name) noexcept {
+    return std::ranges::any_of(kCredentialResponseHeaders, [&](std::string_view banned) {
+        return detail::ascii_iequals(name, banned);
+    });
+}
+
 Check check_extraction(const RequestDefinition& d) {
     if (d.extraction.empty())
         return std::nullopt;
@@ -494,11 +507,14 @@ Check check_extraction(const RequestDefinition& d) {
             return fail(Code::ExtractionFault, where + ".source");
         switch (e.source) {
         case ExtractionSource::JsonPointer:
-            if (!e.pointer.has_value() || !pointer_ok(*e.pointer) || !e.header.empty())
+            // The empty root pointer would read the whole body.
+            if (!e.pointer.has_value() || !pointer_ok(*e.pointer) || e.pointer->text.empty() ||
+                !e.header.empty())
                 return fail(Code::ExtractionFault, where);
             break;
         case ExtractionSource::ResponseHeader:
-            if (e.pointer.has_value() || !is_token(e.header))
+            if (e.pointer.has_value() || !is_token(e.header) ||
+                is_credential_response_header(e.header))
                 return fail(Code::ExtractionFault, where);
             break;
         case ExtractionSource::kCount:
