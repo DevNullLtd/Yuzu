@@ -19,6 +19,11 @@ What this file proves:
   `ls-files` but never on ls_files(); `-c` settings passed through the environment are dropped
   and named; a skip-worktree entry the caller reads is refused (set by hand, with a separate git
   directory, and from a sparse checkout with a sparse index), one it does not read is not;
+- repo_env() is an allowlist: pathspec switches, repository-local variables, GIT_TRACE,
+  GIT_REDIRECT_STDOUT, `-c` settings passed through the environment and a trace2 target in a
+  config file all leave a listing whole (each proved on plain git first); git never looks above
+  the root for a repository; ls_files() refuses output that is not a `-t` listing and returns
+  each path once;
 - Callers: every tracked lint under scripts/ and tests/ that lists files with `git ls-files`
   imports this module, or is recorded in SCRATCH_ONLY with why it does not need it; each one that
   imports it makes no other git call of its own on the real repository; and each meson test()
@@ -342,6 +347,15 @@ class SelfTest(unittest.TestCase):
         with mock.patch("bounded_git.repo_env", return_value=({}, "")), \
                 mock.patch("bounded_git.run_git", return_value=b"H a\0? b c\0S d\0"):
             self.assertEqual(ls_files(ROOT, reads=lambda p: False), ["a", "b c", "d"])
+
+    def test_a_failed_kill_still_ends_in_a_bounded_overrun(self):
+        """An OSError from the kill at the timeout (the child already gone, say) is not a start failure."""
+        py = sys.executable
+        with mock.patch.object(subprocess.Popen, "kill", autospec=True, side_effect=OSError(errno.ESRCH, "gone")):
+            start = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run_bounded([py, "-c", "import time; time.sleep(3)"], timeout=0.5, drain=0.5)
+            self.assertLess(time.monotonic() - start, 10)
 
     def test_ls_files_returns_each_path_once(self):
         """A conflicted path, listed once per stage (`M` three times), comes back once, in order (UP-9637-5)."""
@@ -702,8 +716,9 @@ class SelfTest(unittest.TestCase):
         with mock.patch("bounded_git.run_bounded", side_effect=read_error), self.assertRaises(RuntimeError) as cm:
             run_git(ROOT, "ls-files", note=" (NOTE)")
         self.assertEqual(str(cm.exception), f"git ls-files started in {ROOT}, but reading its output failed: "
-                                            f"{read_error} (NOTE); it was killed, but a process it started (on "
-                                            f"Windows, the git under Git for Windows' launcher) may still be running")
+                                            f"{read_error} (NOTE); it was sent a kill, but it or a process it started "
+                                            f"(on Windows, the git under Git for Windows' launcher) may still be "
+                                            f"running")
         # On Windows a failed pipe read inside communicate() is printed by its reader thread and the
         # output comes back as None; that is a failed read too, not an empty success (xp-9637-g8-3).
         py = sys.executable

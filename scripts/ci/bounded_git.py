@@ -28,13 +28,18 @@ only with GIT_DIR or GIT_WORK_TREE set, or with `-c` settings passed through the
 One consequence: inside a commit hook, GIT_INDEX_FILE names the index about to be committed,
 and removing it makes a caller read the repository's own index instead (no hook in this
 repository runs a caller; CI reads a fresh checkout). repo_env() also sets GIT_OPTIONAL_LOCKS=0,
-GIT_NO_LAZY_FETCH=1 and GIT_TERMINAL_PROMPT=0 (see its docstring).
+GIT_NO_LAZY_FETCH=1, GIT_TERMINAL_PROMPT=0, and GIT_TRACE2, GIT_TRACE2_EVENT and GIT_TRACE2_PERF
+to "0", which overrides a trace2 target set in a config file git still reads; and given a root,
+it adds the root's parent to GIT_CEILING_DIRECTORIES, so git never looks above the root for a
+repository (see its docstring).
 
 ls_files() is the listing: `git ls-files -z -t` with the caller's arguments, run with
 repo_env(), refusing any entry the caller reads from the work tree that is marked
 skip-worktree (a sparse checkout, with or without a sparse index, or a bit set by hand), whose
 work-tree copy is absent or not what git tracks: a lint reading it would find the file missing
-and might pass by matching nothing.
+and might pass by matching nothing. ls_files() alone also refuses output that is not a `-t`
+listing (an entry without a tag and a space), a backstop against anything writing to git's
+stdout; run_repo_git() returns its output as git wrote it.
 
 What is not bounded: the work-tree reads a caller makes after the listing, and the memory git's
 output takes (all of it is held, stderr included, for at most the call's timeout; capping stderr
@@ -65,7 +70,7 @@ GIT_CONFIG_ARGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null
 class OutputReadError(OSError):
     """An OSError raised while the child ran (reading its pipes), not while starting it.
 
-    `killed` says whether run_bounded() killed the child (it had not exited when the read failed).
+    `killed` says whether run_bounded() tried to kill the child (False: it had already exited).
     """
 
     killed = True
@@ -220,8 +225,8 @@ def run_git(root, *args, env=None, note="", timeout=GIT_TIMEOUT, input=None, wit
         raise RuntimeError(f"git {args[0]} failed in {root} (exit status {e.returncode}){detail}{note}; this lint "
                            f"needs a git checkout") from e
     except OutputReadError as e:
-        after = ("; it was killed, but a process it started (on Windows, the git under Git for Windows' launcher) "
-                 "may still be running") if e.killed else ""
+        after = ("; it was sent a kill, but it or a process it started (on Windows, the git under Git for "
+                 "Windows' launcher) may still be running") if e.killed else ""
         raise RuntimeError(f"git {args[0]} started in {root}, but reading its output failed: {e}{note}{after}") from e
     except OSError as e:
         if e.errno in SYSTEM_ERRNOS or getattr(e, "winerror", None) in SYSTEM_WINERRORS:
@@ -238,9 +243,9 @@ def run_git(root, *args, env=None, note="", timeout=GIT_TIMEOUT, input=None, wit
                            f"environment value cannot be passed to a process") from e
 
 
-# The caller's GIT_* variables a call keeps: the ones that only choose which global or system
-# config file git reads, and where repository discovery stops. Every other GIT_* variable is
-# removed. git reads dozens (GIT_DIR, GIT_INDEX_FILE, GIT_CONFIG_COUNT, the GIT_*_PATHSPECS,
+# The caller's GIT_* variables repo_env() passes on: the ones that only choose which global or
+# system config file git reads, and where repository discovery stops (repo_env() adds the root's
+# parent to the last). Every other GIT_* variable is removed. git reads dozens (GIT_DIR, GIT_INDEX_FILE, GIT_CONFIG_COUNT, the GIT_*_PATHSPECS,
 # GIT_TRACE, GIT_REDIRECT_STDOUT on Windows, ...), and each one that a call let through could
 # point it at another repository or index, change what a pathspec matches, or bend its output,
 # so a listing could match nothing and a lint pass by checking nothing (UP-9637-3, sec-9637-g8-1).
@@ -272,10 +277,13 @@ def repo_env(root=None):
     file git still reads (an empty value would not), so a trace cannot be written into the
     output (sec-9637-g8b-1). The config files themselves are still read: KEPT_VARS choose them.
 
-    With `root`, `dirname(root)` is added to GIT_CEILING_DIRECTORIES, so git never looks above
-    root for a repository: a root that is not itself a repository (a source tarball unpacked
-    inside another checkout, say) fails instead of listing the outer repository's files
-    there, which are none, and passing.
+    With `root`, the parent of its real path (`dirname(realpath(root))`) is added to
+    GIT_CEILING_DIRECTORIES, so git never looks above root for a repository: a root that is not
+    itself a repository (a source tarball unpacked inside another checkout, say) fails instead
+    of listing the outer repository's files there, which are none, and passing. A tree tracked
+    as a subdirectory of another repository (a subtree) therefore fails too. Limit: git splits
+    GIT_CEILING_DIRECTORIES on os.pathsep, so a parent path containing it (`:` on POSIX, `;` on
+    Windows) sets no ceiling (UP-9637-g8c-2, tracked in #10424).
     """
     def name(k):  # the name as git reads it
         return k.upper() if os.name == "nt" else k
@@ -329,8 +337,9 @@ def ls_files(root, *args, reads=None, timeout=GIT_TIMEOUT):
 
     `reads(path)` says whether the caller reads that path from the work tree (default: every
     path); a skip-worktree entry it reads raises SkipWorktreeError, and any failure or overrun
-    of git a RuntimeError. Pass only options that keep `-t`'s "<tag> <path>" entries (not `-s`,
-    `-u`, `--format` or `--debug`). git lists a conflicted path once per stage; each path is
+    of git a RuntimeError. Pass only options that keep `-t`'s "<tag> <path>" entries with an
+    upper-case tag (not `-s`, `-u`, `-v`, `-f`, `--resolve-undo`, `--format` or `--debug`, whose
+    output the shape check refuses). git lists a conflicted path once per stage; each path is
     returned once.
     """
     env, note = repo_env(root)
