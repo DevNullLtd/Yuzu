@@ -620,8 +620,12 @@ TEST_CASE("imprint baseline: a walk that cannot move is ended with a gap row aft
 TEST_CASE("imprint baseline: a stop that ends a slice before it moves is not a stall", "[imprint][baseline]") {
     Rig r;
     r.add_file("/r/a", 1);
-    r.stop = [] { return true; };
+    // The stop turns true once the root is listed and before any entry is stamped: the walk was running and
+    // moved nothing, so it is the stop that ended it, which is no stall.
+    r.stop = [&r] { return !r.tree.page_calls.empty(); };
     CHECK(r.slice() == SliceOutcome::more);
+    CHECK_FALSE(r.tree.page_calls.empty());
+    CHECK(r.stamp_calls == 0);
     CHECK(r.progress().stalls == 0);
     CHECK(*r.db->entry_count() == 0);
 }
