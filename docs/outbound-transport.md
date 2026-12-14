@@ -60,7 +60,8 @@ are all the reasons the transport reports it for:
   header writer never fired (and no status was read, no progress hook ran, no body was handed and
   no acknowledgement was sampled);
 - `deadline_during_connect`: the address loop ended on a `pre_write_error` attempt that the
-  watchdog had cut.
+  watchdog had cut, or an attempt's header writer found the deadline reached and wrote nothing
+  (see "One total deadline").
 
 The second condition is the rule that matters. The header writer is the httplib hook that runs
 when the request starts to be written. The transport sets a flag on entry to it. If the flag is
@@ -79,7 +80,8 @@ earlier rule in the tables below matches.
 A bare `Connection` or `ConnectionTimeout` error is not enough on its own. httplib can reconnect
 inside one `send`, and the second connect can fail with a connect-class error after the first
 connection already carried request bytes. The close guard stops that resend: the transport tells
-the guard on entry to the header writer, before any byte is written, and from then on the guard
+the guard on entry to the header writer, before any byte is written (after the writer's deadline
+check, see "One total deadline"), and from then on the guard
 refuses every socket it is offered (a socket the library opens to retry cannot connect). The
 transport has no refusal path of its own. That refused connect reads as `ambiguous`
 (`reconnect_refused`), never `not_sent`. The spike calls this mitigation M4. `Expect:
@@ -100,7 +102,7 @@ is caught, not by the classifier.
 | `reconnect_refused` | The close guard refused a reconnect after the header writer fired (M4), and no earlier rule (the `effect_assumed` ones included) matched |
 | `deadline_exceeded` | The deadline or the watchdog cut the call, the response was not complete, and no earlier rule (the `effect_assumed` ones included) matched |
 | `error_after_header_writer` | The response was not complete, no earlier rule (the `effect_assumed` ones included) matched, and the error is on the allow-list (so it did not qualify as `pre_write_error`, for example because the header writer fired) |
-| `error_not_allow_listed` | The response was not complete, no earlier rule (the `effect_assumed` ones included) matched, and the error is not on the allow-list: a read, write or cancel error, a `send` that reported success with no usable final status (below 200: an interim 1xx is never final), or a non-2xx response over the cap, truncated or unreadable |
+| `error_not_allow_listed` | The response was not complete, no earlier rule (the `effect_assumed` ones included) matched, and the error is not on the allow-list: a read, write or cancel error, a `send` that reported success with no usable final status (below 200: an interim 1xx is never final), or a non-2xx response over the cap, truncated or unreadable, or whose framing was not trusted (see `success_body_read_failed`) |
 | `exception_during_send` | An exception was caught after a client had been counted: at the attempt boundary for a throw out of the attempt's exchange once the client was begun, or at the `send` boundary for a throw anywhere else when an earlier attempt of the same call had begun a client. Includes a throw from a test hook |
 
 ### `effect_assumed`
@@ -112,9 +114,9 @@ and acknowledged (or was empty), when the response could not be used:
 |---|---|
 | `success_body_encoded` | The response body was not identity-encoded (its bytes are discarded) |
 | `success_deadline` | The deadline or the watchdog cut the call before the response was complete |
-| `success_over_cap` | The response body was over the cap |
+| `success_over_cap` | The response body was over the cap: a declared length above the cap, or, when no length was declared (chunked or close-delimited), a read that failed within one receive buffer of the cap. A declared length at or under the cap is never over it, so a failure near the cap is `success_truncated` or `success_body_read_failed` |
 | `success_truncated` | Fewer body bytes arrived than the framing promised |
-| `success_body_read_failed` | The body read failed otherwise, or any other failure came after the 2xx |
+| `success_body_read_failed` | The body read failed otherwise, or any other failure came after the 2xx. Also a response whose framing the transport does not trust: a `Transfer-Encoding` whose final coding is not `chunked`, sent with a `Content-Length` header. httplib 0.59.0 refuses such a pair when the length is above 0, and reads a length of 0 as an empty body although the body runs to the close (RFC 9112 6.3), so the transport never counts that response as complete. The same pair on a non-2xx answer is `error_not_allow_listed` |
 
 ### `definite` does not mean the server acted on the body (R12)
 
@@ -199,6 +201,13 @@ httplib loading the CA bundle during the TLS setup after the connect, is not cov
 
 If the deadline has already passed when `send` is called, the outcome is `not_sent`
 (`deadline_before_connect`).
+
+No request byte is written once the deadline has been reached. The watchdog's cut does nothing
+before the guard has the socket, so the header writer checks the deadline itself, before it tells
+the guard and before it writes anything. If the deadline is reached by then, nothing is written
+and the attempt ends `not_sent` with reason `deadline_during_connect`, and no further address is
+tried. The check is the last one before the first request byte; a deadline that passes after it
+is the watchdog's.
 
 ## Addresses and destinations
 

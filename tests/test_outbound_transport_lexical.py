@@ -31,9 +31,11 @@ holds the `#include` directive, so a commented-out include neither satisfies nor
 
   8. A-G2 / A-G5. The Watchdog class calls `cut()` and nothing else on the guard: no `shutdown(`
      anywhere in outbound_transport.cpp, and no `fd()` call inside the Watchdog class.
-  9. A-G4 rev 1. The transport has no refusal path of its own (no `refuse_connect`, `dup2(`,
-     `dup3(`); the `set_header_writer` lambda calls `<guard>.mark_request_written()` as its first
-     statement, before `header_writer_fired` is set and before any `.write(`.
+  9. A-G4 rev 1, M2. The transport has no refusal path of its own (no `refuse_connect`, `dup2(`,
+     `dup3(`); the `set_header_writer` lambda starts with the deadline check `if (Clock::now() >=
+     <deadline>) { ...; return ...; }` (no `.write(` and no `mark_request_written(` in it), and
+     its next statement is `<guard>.mark_request_written()`, before `header_writer_fired` is set
+     and before any `.write(`.
  10. A-G6 / A-NN10. Exactly one `mark_clean(` call; it passes `.response_complete =
      response_complete(...)`; a `<wd>.stop()` precedes it in the same function.
  11. A-G3 / S4. Every call of `exchange(` (the function that constructs the client) lies inside an
@@ -150,6 +152,11 @@ def function_scope(b, pos):
         pos = start
 
 
+# M2: the first statement of the header writer, before mark_request_written(). The block holds no
+# braces of its own.
+DEADLINE_CHECK = r"\s*if\s*\(\s*(?:\w+::)?now\s*\(\s*\)\s*>=\s*\w+\s*\)\s*\{[^{}]*\}"
+
+
 def interface_problems(b):
     """Rules 8-13 over the blanked transport .cpp."""
     found = []
@@ -177,10 +184,16 @@ def interface_problems(b):
         brace = b.find("{", b.find("->", hw.end()) if "->" in b[hw.end():hw.end() + 200] else hw.end())
         s1, e1 = brace_scope(b, brace)
         body = b[s1 + 1:e1 - 1]
-        first = re.match(r"\s*\w+\s*\.\s*mark_request_written\s*\(\s*\)\s*;", body)
+        chk = re.match(DEADLINE_CHECK, body)
+        if (not chk or not re.search(r"\breturn\b", chk.group())
+                or re.search(r"\.\s*write\s*\(|mark_request_written", chk.group())):
+            found.append(f"{CPP}: the set_header_writer lambda must start with the deadline check "
+                         "`if (Clock::now() >= <deadline>) { ...; return ...; }`, which writes nothing "
+                         "and does not call mark_request_written() (M2)")
+        first = re.match(DEADLINE_CHECK + r"\s*\w+\s*\.\s*mark_request_written\s*\(\s*\)\s*;", body)
         if not first:
             found.append(f"{CPP}: the set_header_writer lambda must call <guard>.mark_request_written() "
-                         "as its first statement, before any byte (A-G4 rev 1)")
+                         "right after the deadline check, before any byte (A-G4 rev 1)")
         else:
             flag = re.search(r"header_writer_fired\s*=\s*true", body)
             wr = re.search(r"\.\s*write\s*\(", body)
@@ -399,7 +412,11 @@ void exchange(CloseGuard& guard, Watchdog& wd, const std::string& base) {
     harden_outbound_client(cli, OutboundBodyCap::StatusOnly);
     cli.set_path_encode(false);
     cli.set_follow_location(false);
-    cli.set_header_writer([&guard](httplib::Stream& s, httplib::Headers& h) -> ssize_t {
+    cli.set_header_writer([&guard, deadline](httplib::Stream& s, httplib::Headers& h) -> ssize_t {
+        if (Clock::now() >= deadline) {
+            st.header_refused_at_deadline = true;
+            return -1;
+        }
         guard.mark_request_written();
         st.header_writer_fired = true;
         return s.write("x", 1);
@@ -557,6 +574,15 @@ class SelfTest(unittest.TestCase):
         flag = "st.header_writer_fired = true;"
         j = src.index(flag, i)
         self.assertTrue(probs(src[:i] + src[i + len(call):j + len(flag)] + "\n" + call + src[j + len(flag):]))
+        # M2: the deadline check removed, writing, marking or not returning, or placed after the call
+        chk = re.search(r"if \(Clock::now\(\) >= deadline\) \{[^{}]*\}", src[:i])
+        self.assertTrue(chk)
+        self.assertTrue(probs(src[:chk.start()] + src[chk.end():]))
+        self.assertTrue(probs(src[:chk.start()] + "if (Clock::now() >= deadline) { st.x = true; }"
+                              + src[chk.end():]))
+        self.assertTrue(probs(src[:chk.start()] + "if (Clock::now() >= deadline) { guard.mark_request_written(); return -1; }"
+                              + src[chk.end():]))
+        self.assertTrue(probs(src[:chk.start()] + src[chk.end():i] + call + chk.group() + src[i + len(call):]))
         # 10. a constant instead of the real value, a second call, a late stop
         self.assertTrue(probs(src.replace("response_complete(f)", "true", 1)
                               if "response_complete(f)" in src else src))
