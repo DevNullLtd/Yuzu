@@ -1707,6 +1707,28 @@ TEST_CASE("imprint db: a directory's children are found by parent through an ind
     CHECK(del.find("SCAN") == std::string::npos);
 }
 
+TEST_CASE("imprint db: a directory named in UTF-8 reads back the same through a pending path, an eviction row and a coalesce",
+          "[imprint][db][digest][eviction]") {
+    // Scope paths are plain '/'-joined bytes on every OS: no path library converts them, so a name
+    // outside ASCII is never changed by a code page, and every row spells it as the walker did.
+    Store s{"yuzu_test_imprint_utf8_"};
+    const auto fence = fence_now(*s.db);
+    const std::string dir = "caf\xC3\xA9/\xE6\x97\xA5\xE6\x9C\xAC";
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated(dir, "n\xC3\xA4me", 1, 5, 40)}, {},
+                                     position(fence, "c"), 1) == EnumerationStore::stored);
+    const auto pending = *s.db->pending_batch(-1, 0, 10);
+    REQUIRE(pending.size() == 1);
+    CHECK(pending[0].path == "/vol/a/" + dir + "/n\xC3\xA4me");
+
+    const auto evicted = s.db->evict_coldest(s.volume, 100, 50);
+    REQUIRE(evicted.has_value());
+    CHECK(evicted->scope == "/vol/a/" + dir);
+    const auto cov = s.db->coverage(s.volume);
+    REQUIRE(cov.has_value());
+    REQUIRE(cov->size() == 1);
+    CHECK((*cov)[0].scope_path == "/vol/a/" + dir);
+}
+
 TEST_CASE("imprint db: a digest is recorded only on the row that was hashed", "[imprint][db][digest]") {
     Store s{"yuzu_test_imprint_record_digest_"};
     const auto fence = fence_now(*s.db);
@@ -2099,7 +2121,9 @@ TEST_CASE("imprint db: at the coverage ceiling a sibling group becomes one row f
     OpenSeams seams;
     seams.max_coverage_rows = 4;
     Store s{"yuzu_test_imprint_coalesce_", seams};
-    const auto p = add_dir_with_files(s, s.root, "p", 1, 5, 2);
+    // The parent's name is outside ASCII: the subtree is found by walking its '/'-split path.
+    const char* const kP = "p\xC3\xA9";
+    const auto p = add_dir_with_files(s, s.root, kP, 1, 5, 2);
     add_dir_with_files(s, p, "a", 2, 10, 2);
     add_dir_with_files(s, p, "b", 2, 11, 2);
     add_dir_with_files(s, p, "c", 2, 12, 2);
@@ -2107,12 +2131,12 @@ TEST_CASE("imprint db: at the coverage ceiling a sibling group becomes one row f
     add_dir_with_files(s, s.root, "q", 1, 13, 1);
     add_dir_with_files(s, s.root, "r", 1, 14, 1);
     // p is touched last, so the three children are the coldest directories that hold names.
-    REQUIRE(s.db->ensure_dir(s.volume, s.root, "p", 1, 200).has_value());
+    REQUIRE(s.db->ensure_dir(s.volume, s.root, kP, 1, 200).has_value());
 
     for (const char* expect : {"a", "b", "c"}) {
         const auto r = s.db->evict_coldest(s.volume, 100, 1);
         REQUIRE(r.has_value());
-        CHECK(r->scope == (fs::path("/vol/a") / "p" / expect).string());
+        CHECK(r->scope == scope_of(kP) + "/" + expect);
     }
     const auto q = s.db->evict_coldest(s.volume, 100, 2);
     CHECK(q->scope == scope_of("q"));
@@ -2128,7 +2152,7 @@ TEST_CASE("imprint db: at the coverage ceiling a sibling group becomes one row f
     std::vector<std::string> scopes;
     for (const auto& row : *cov)
         scopes.push_back(row.scope_path);
-    CHECK(scopes == std::vector<std::string>{scope_of("p"), scope_of("q"), scope_of("r")});
+    CHECK(scopes == std::vector<std::string>{scope_of(kP), scope_of("q"), scope_of("r")});
     for (const auto& row : *cov) {
         CHECK(row.kind == "evicted");
         CHECK(row.scope_path != "/vol/a"); // never a row for the volume root
@@ -2136,7 +2160,7 @@ TEST_CASE("imprint db: at the coverage ceiling a sibling group becomes one row f
     // 6 evicted by a, b, c + p's 2 own names + p/d's 3 names.
     CHECK((*cov)[0].entries == 6 + 2 + 3);
     CHECK(count_of(s, "SELECT count(*) FROM paths WHERE dir_row IN (SELECT dir_row FROM dirs "
-                      "WHERE name IN ('p', 'a', 'b', 'c', 'd'))") == "0");
+                      "WHERE name IN ('p\xC3\xA9', 'a', 'b', 'c', 'd'))") == "0");
 }
 
 namespace {

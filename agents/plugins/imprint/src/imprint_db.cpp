@@ -226,9 +226,9 @@ constexpr const char* kCreateSchema = R"(
         UNIQUE (volume_id, parent_dir_row, name)
     );
     CREATE INDEX IF NOT EXISTS dirs_coldest ON dirs(volume_id, newest_change_at, dir_row);
-    -- A directory's children by parent alone: the cascade that deletes a directory row, and the
+    -- A directory's children by parent alone: the cascade that removes a directory row, and the
     -- coalescer's subtree walk, find them here. The unique key above leads with volume_id, so without
-    -- this index each directory delete scans every directory row of the store.
+    -- this index each directory removal reads every directory row of the store.
     CREATE INDEX IF NOT EXISTS dirs_by_parent ON dirs(parent_dir_row);
 
     -- One row per file content stream. file_id is a 16-byte identity (zero is a valid value) and
@@ -952,10 +952,7 @@ ImprintDb::pending_batch(int64_t after_size, int64_t after_row, int64_t limit) {
         auto dir = dir_scope_locked(dir_row, mount->second);
         if (!dir)
             return std::unexpected(std::move(dir.error()));
-        f.path = std::filesystem::path{*dir}.generic_string();
-        if (f.path.empty() || f.path.back() != '/')
-            f.path += '/';
-        f.path += name;
+        f.path = join_scope(*dir, name);
         named.push_back(std::move(f));
     }
     return named;
@@ -2024,8 +2021,7 @@ std::expected<bool, std::string> ImprintDb::make_room_locked(const VolumeRecord&
             paths.push_back(column_text(evicted->get(), 0).value_or(""));
         if (rc != SQLITE_DONE)
             return std::unexpected(std::format("coalesce: {}", sqlite3_errmsg(db_.get())));
-        const auto parent = choose_coalesce_parent(
-            paths, volume.mount_path, static_cast<char>(std::filesystem::path::preferred_separator));
+        const auto parent = choose_coalesce_parent(paths, volume.mount_path);
         if (!parent)
             return false;
         auto merged = coalesce_group_locked(volume, *parent, now, names_left);
@@ -2040,7 +2036,6 @@ std::expected<bool, std::string> ImprintDb::make_room_locked(const VolumeRecord&
 std::expected<bool, std::string> ImprintDb::coalesce_group_locked(const VolumeRecord& volume,
                                                                   const std::string& parent,
                                                                   int64_t now, int64_t& names_left) {
-    namespace fs = std::filesystem;
     // The parent's directory row, walked down from the volume root by name.
     std::vector<int64_t> dirs;
     {
@@ -2050,9 +2045,7 @@ std::expected<bool, std::string> ImprintDb::coalesce_group_locked(const VolumeRe
             return std::unexpected(std::move(step.error()));
         std::optional<int64_t> at;
         bool known = true;
-        for (const auto& part : fs::path{parent}.lexically_relative(volume.mount_path)) {
-            if (part.empty() || part == ".")
-                continue;
+        for (const auto& part : names_below(parent, volume.mount_path)) {
             sqlite3_reset(step->get());
             if (!known)
                 break;
@@ -2067,7 +2060,7 @@ std::expected<bool, std::string> ImprintDb::coalesce_group_locked(const VolumeRe
                 }
                 at = sqlite3_column_int64(root->get(), 0);
             }
-            if (!bind_all(step->get(), volume.volume_id, at, std::string_view{part.string()}))
+            if (!bind_all(step->get(), volume.volume_id, at, std::string_view{part}))
                 return std::unexpected(std::format("coalesce: bind: {}", sqlite3_errmsg(db_.get())));
             if (sqlite3_step(step->get()) != SQLITE_ROW) {
                 known = false;
@@ -2131,14 +2124,13 @@ std::expected<bool, std::string> ImprintDb::coalesce_group_locked(const VolumeRe
         }
     }
     // The children's rows (and anything deeper) fold into the parent's.
-    const std::string sep(1, static_cast<char>(fs::path::preferred_separator));
     auto fold = prepare(db_.get(),
                         "DELETE FROM coverage WHERE volume_id = ?1 AND kind = 'evicted' AND "
                         "substr(scope_path, 1, length(?2)) = ?2 AND "
-                        "substr(scope_path, length(?2) + 1, 1) = ?3 RETURNING entries");
+                        "substr(scope_path, length(?2) + 1, 1) = '/' RETURNING entries");
     if (!fold)
         return std::unexpected(std::move(fold.error()));
-    if (!bind_all(fold->get(), volume.volume_id, std::string_view{parent}, std::string_view{sep}))
+    if (!bind_all(fold->get(), volume.volume_id, std::string_view{parent}))
         return std::unexpected(std::format("coalesce: bind: {}", sqlite3_errmsg(db_.get())));
     int rc = SQLITE_OK;
     while ((rc = sqlite3_step(fold->get())) == SQLITE_ROW)
@@ -2171,12 +2163,12 @@ std::expected<std::string, std::string> ImprintDb::dir_scope_locked(int64_t dir_
     }
     if (at)
         return std::unexpected(std::format("directory {} is nested past {} levels", dir_row, kMaxDepth));
-    std::filesystem::path scope{mount_path};
+    std::string scope = mount_path;
     for (auto it = names.rbegin(); it != names.rend(); ++it) {
         if (!it->empty()) // the root row carries an empty name
-            scope /= *it;
+            scope = join_scope(scope, *it);
     }
-    return scope.string();
+    return scope;
 }
 
 std::expected<int64_t, std::string> ImprintDb::trim(int64_t batch_pages) {
