@@ -76,6 +76,7 @@ struct Port : IFixPort {
     std::vector<std::int64_t> detected;
     std::vector<std::string> stalls; ///< rule ids reported stalled
     bool refuse{false};
+    int refusals{0};
     mutable bool throw_once{false}; ///< still_current throws the next time it is asked
     mutable int stale_after{-1}; ///< still_current answers true this many more times
     std::vector<std::string> marked; ///< rule ids marked fixed, in order
@@ -104,8 +105,10 @@ struct Port : IFixPort {
     bool report(const std::string&, std::uint64_t, const GuardDrift& d,
                 std::int64_t detected_wall_ns) override {
         std::lock_guard<std::mutex> lk{mu};
-        if (refuse)
+        if (refuse) {
+            ++refusals;
             return false;
+        }
         records.push_back(d);
         detected.push_back(detected_wall_ns);
         return true;
@@ -493,7 +496,10 @@ TEST_CASE("fix coordinator: an early result not yet stored holds back its rule's
     const std::size_t rechecks = rig.port->recheck_count();
     rig.ms->fetch_add(10'000);
     rig.co->wake_for_test();
-    REQUIRE(yuzu::test::spin_until([&] { return rig.co->stalled_writes() == 1; }));
+    REQUIRE(yuzu::test::spin_until([&] {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        return rig.co->stalled_writes() == 1 && rig.port->refusals > 0;
+    }));
     rig.actions->set_hold(false);
     REQUIRE(yuzu::test::spin_until(
         [&] { return rig.co->stalled_writes() == 0 && rig.co->idle_for_test(); }));
@@ -504,6 +510,21 @@ TEST_CASE("fix coordinator: an early result not yet stored holds back its rule's
     }
     rig.advance(10s); // past the retry delay
     REQUIRE(yuzu::test::spin_until([&] { return rig.port->recheck_count() > rechecks; }));
+}
+
+TEST_CASE("fix coordinator: a record dropped from a full backlog still gets its recheck",
+          "[guardian][fix]") {
+    GuardianFixCoordinator::Config cfg;
+    cfg.max_pending_records = 0;
+    Rig rig{cfg};
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = true;
+    }
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] {
+        return rig.co->dropped_records() > 0 && rig.port->recheck_count() > 0;
+    }));
 }
 
 TEST_CASE("fix coordinator: a stalled write that wrote nothing has its rule's verdict sent again",

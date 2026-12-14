@@ -622,6 +622,12 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 spdlog::warn("Guardian: fix report backlog is full; dropped the oldest record, "
                              "for rule '{}'",
                              yuzu::log_id_token(pending.front().rule_id));
+            // The record is lost; the re-read it was holding back is still owed.
+            if (!pending.front().recheck_key.empty()) {
+                try {
+                    post_recheck(pending.front().recheck_key);
+                } catch (...) {}
+            }
             pending.pop_front();
         }
     }
@@ -1029,9 +1035,8 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 for (const auto& [id, j] : jobs) {
                     if (j.recorded)
                         continue;
-                    if (++unrecorded > 5)
-                        break;
-                    rule_names += " '" + std::string{yuzu::log_id_token(j.rule_id)} + "'";
+                    if (++unrecorded <= 5)
+                        rule_names += " '" + std::string{yuzu::log_id_token(j.rule_id)} + "'";
                 }
                 pending.clear();
                 jobs.clear();
