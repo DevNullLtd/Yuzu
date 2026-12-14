@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""test_component_inventory_definition.py -- ties the C++ row grammar of the component_inventory
+"""test_components_definition.py -- ties the C++ row grammar of the component_inventory
 plugin (component_scan.hpp format_component_row:
 `comp|<java|native|python|node>|<name>|<version>|<version_source>|<path>|<size>|<mtime>|<anchor_app>`) to the
 definitions YAML that ships it (one per action: scan, native, python and node), so a reordered or renamed result column fails here rather than only in a
 dashboard.
 
-Runnable standalone: `python3 tests/test_component_inventory_definition.py` (how meson runs it).
+Runnable standalone: `python3 tests/test_components_definition.py` (how meson runs it).
 """
 import unittest
 from pathlib import Path
@@ -13,7 +13,7 @@ from pathlib import Path
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFINITION = REPO_ROOT / "content" / "definitions" / "component_inventory.yaml"
+DEFINITION = REPO_ROOT / "content" / "definitions" / "components.yaml"
 
 # The status row (`status|scan|<level>|<tokens>`) reuses the first four columns. The server decoder
 # keeps field 0 as the row's discriminator (row_kind), so it must lead.

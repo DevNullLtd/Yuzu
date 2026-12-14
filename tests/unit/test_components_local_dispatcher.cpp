@@ -1,5 +1,5 @@
 /**
- * test_component_inventory_local_dispatcher.cpp -- loads the ACTUAL built component_inventory
+ * test_components_local_dispatcher.cpp -- loads the ACTUAL built component_inventory
  * plugin (component_inventory.dylib / .so / .dll) via PluginHandle::load and drives it through
  * yuzu::agent::LocalDispatcher.
  *
