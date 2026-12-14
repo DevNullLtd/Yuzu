@@ -11,6 +11,7 @@ imprint_sources = files(
   'src/imprint_db.cpp',
   'src/imprint_baseline.cpp',
   'src/imprint_fs_posix.cpp',
+  'src/imprint_fs_win.cpp',
   'src/imprint_maintenance.cpp',
 )
 
