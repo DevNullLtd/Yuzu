@@ -1489,16 +1489,22 @@ place, **Hardware** and **Software**, each its own page:
     for a slow action and for an unbound poll. After an upgrade, if results never appear,
     confirm that every server replica runs this build.
 
-    **The same list over REST and MCP.** `GET /api/v1/hardware/{id}/actions`
+    **The action list over REST and MCP.** `GET /api/v1/hardware/{id}/actions`
     ([REST API](rest-api.md)) and the MCP tool `list_device_actions` ([MCP](mcp.md)) return the
-    action list without the dashboard. Both need `Inventory:Read` and `Execution:Execute` for
-    the device and refuse `readonly` and `supervised` MCP tokens. Parameters taken from
+    action list without the dashboard. Unlike the tab, both also list the firewall containment
+    actions while the containment controls are hidden. Both need `Inventory:Read` and
+    `Execution:Execute` for the device and refuse `supervised` MCP tokens. A person's `readonly`
+    token is refused on both; an engine credential (always `readonly`) is refused by MCP and
+    admitted by REST on its RBAC grants. Parameters taken from
     instruction definitions are included only for a caller with a global
     `InstructionDefinition:Read` grant: otherwise, and for service-scoped tokens, they are
     omitted and `definition_parameters_included` is `false` (with RBAC off, a user with no role
-    assignment also gets `false`). Running an action is checked separately: `POST /api/command`
+    assignment also gets `false`; it is also `false` when the definitions cannot be read and for
+    an offline device). Running an action is checked separately: `POST /api/command`
     requires `Execution:Execute` as a global grant, so an operator whose grant is only a
     management-group role can see a device's actions but is refused when running one there.
+    Dispatch also checks the permission named in the action's `classification`, and its
+    `execute_gate` can require an administrator or an approval.
 
 - **`/software`** — installed software by application, version and device, rebuilt on the
   catalogue model that the REST and MCP twins (`GET /api/v1/inventory/software/catalogue`,

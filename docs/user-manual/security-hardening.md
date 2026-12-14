@@ -935,7 +935,9 @@ release.
   connects.
 - **The Actions lens.** While the containment UI is hidden, the Actions lens does not list the four
   firewall containment actions (they are controls for the quarantine); `firewall.state` and
-  `firewall.rules` stay listed.
+  `firewall.rules` stay listed. The action list served over REST
+  (`GET /api/v1/hardware/{id}/actions`) and MCP (`list_device_actions`) does list all four:
+  hiding them is a choice about the page, not an access control.
 
 **Diagnosing an unexpected `403` on quarantine creation or release.** Search the audit log for action
 `quarantine.enable` (create) or `quarantine.disable` (release), result `denied`, target type
