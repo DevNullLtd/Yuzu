@@ -132,7 +132,7 @@ covers the wait for the slot and the call together.
 ### D5. The plugin boundary
 
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
-  `process_detail_read.hpp` and `open_descriptor_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
+  `process_detail_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
   `file_content_read.hpp`, `efi_variable_read.hpp` and the `win_*.hpp` headers only. It does not include
   `bounded_single_flight.hpp`.
 - One transitive exception: `process_introspect` includes `proc_snapshot_read.hpp` for its status
