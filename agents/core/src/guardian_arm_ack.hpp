@@ -60,6 +60,7 @@
  * abandons the operation.
  */
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -67,7 +68,6 @@
 #include <memory>
 #include <optional>
 #include <set>
-#include <chrono>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -98,8 +98,8 @@ inline constexpr std::size_t kAckDrainMaxPerTick = 1024;
 /// Both bounds are read only when a push arrives: decide_retry() has one production caller
 /// (apply_rules(), driven by the server's push cadence). The count alone is not a time
 /// bound, because the server spaces re-pushes to a behind agent up to 300 s apart
-/// (#5612, #10432); the age bound makes the first push at least 270 s after the
-/// application opened a Reapply. A forced Reapply
+/// (#5612, #10432); with the age bound, the first push that arrives
+/// 270 s or more after the application opened is a Reapply. A forced Reapply
 /// re-arms every rule in the push that is not healthy and unchanged (#4415: those are
 /// skipped; apply_rules persists staged Spark baseline captures
 /// first, #4045, so only a capture that was lost or never written is exposed to a

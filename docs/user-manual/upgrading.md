@@ -16,7 +16,7 @@ Running `dev` between releases? Some entries below describe changes on `dev` tha
 The server used to re-push to a behind agent about once per heartbeat for as long as it stayed behind. It now doubles the minimum spacing between pushes with each delivered one, from 25 s to at most 300 s. See [Agents that stay behind](guaranteed-state.md#agents-that-stay-behind).
 
 - A rule that starts arming again can wait up to 300 s longer for its next push.
-- The agent's forced re-apply (Spark only) comes after 10 suppressed pushes or 270 s, whichever is first: about 7 minutes after the agent falls behind, then about every 5 (arithmetic at the 30 s heartbeat, not measured). An agent without this bound waits about 42 minutes.
+- The agent's forced re-apply (Spark only) comes after 10 suppressed pushes or 270 s, whichever is first: about 7 minutes after the agent falls behind, then about every 5 (arithmetic at the 30 s heartbeat, not measured).
 - New gauge `yuzu_server_guardian_agents_persistently_behind` and two warning alerts, `YuzuGuardianAgentsPersistentlyBehind` and `YuzuGuardianReconcileShedding`. Load the updated `docs/prometheus/yuzu-alerts.yml` to get them.
 - Nothing to configure. Statements further down this page about one re-push per 25 s, about there being no back-off, or about no alert for shed reconciles, describe earlier behaviour.
 
@@ -9468,7 +9468,7 @@ Before upgrading any component:
     and ignores them).
   - **At the Spark flip (not part of this upgrade), upgraded agents.** They hold the policy generation and keep being re-pushed while a
     wedged rule or a compensating teardown is outstanding (each re-push writes a `guaranteed_state.reconcile` audit row, about once per
-    heartbeat per held agent; the agent suppresses the identical re-pushes and applies one in full about every 330 s; if a rule of the hung call's mechanism type that the push changes, or that is not healthy, is in the push, every re-push after the first of those is applied in full (a healthy, unchanged rule is skipped since #4415); see the Same-type condition in the wedged-rule hold note of [Guaranteed State](guaranteed-state.md#sparkengine--the-next-generation-detection-engine-observe-only)).
+    heartbeat per held agent; the agent suppresses the identical re-pushes and applies one in full after 10 suppressed pushes or 270 s; if a rule of the hung call's mechanism type that the push changes, or that is not healthy, is in the push, every re-push after the first of those is applied in full (a healthy, unchanged rule is skipped since #4415); see the Same-type condition in the wedged-rule hold note of [Guaranteed State](guaranteed-state.md#sparkengine--the-next-generation-detection-engine-observe-only)).
   - **At the Spark flip, agents without the #5459 retry suppression.** Every agent built from PR #4529 up to the #5459 change carries the
     earlier three-re-apply waiver; builds from before PR #4529 (release 0.13.0 and earlier) have no waiver and no acknowledgment ledger at all.
     Such an agent can acknowledge the generation after three re-applies of a wedged rule (and, without the

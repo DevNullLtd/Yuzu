@@ -1478,16 +1478,15 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): safety valve - a push kWedgeSup
     CHECK(g.retry() == RD::Suppress);
 }
 
-// The operator docs (user manual and flip gate) state the valve as "10 suppressions, about
-// 330 s at the 30 s heartbeat". Pin the number itself so a change to the constant is a
-// decision that has to touch those docs, not an accident (the budget tests below are written
-// in terms of the constant and would follow it silently).
+// The operator docs state the valve as 10 suppressions or 270 s. Pin both numbers so a change
+// to either is a decision that has to touch those docs, not an accident (the budget tests below
+// are written in terms of the constants and would follow them silently).
 static_assert(kWedgeSuppressMaxAge == std::chrono::seconds{270},
               "the operator docs state the wedge-suppression age bound as 270 s: update them in "
               "the same change");
 static_assert(kWedgeSuppressMaxDecisions == 10,
-              "the operator docs state the wedge-suppression valve as 10 decisions (alongside the age "
-              "bound): update them in the same change");
+              "the operator docs state the wedge-suppression valve as 10 decisions: update "
+              "them in the same change");
 
 TEST_CASE("GuardianArmAckLedger::decide_retry(): the safety valve bounds EVERY wedge Suppress "
           "branch - a retained compensating wedge, and an outstanding wedge (hung or "

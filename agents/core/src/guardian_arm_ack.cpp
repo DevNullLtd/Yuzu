@@ -665,11 +665,10 @@ GuardianArmAckLedger::RetryDecision GuardianArmAckLedger::decide_retry(
             // OUTSTANDING WORK instead: it never acknowledges (resolved_failed is still
             // counted until the next tick's recovery scan decrements it, after which
             // can_advance() acks), and this push is suppressed until then. It counts toward
-            // the safety valve like any other Suppress below (deliberate: the window is one
-            // heartbeat tick, so the valve is usually not the binding bound for it; if the
-            // budget is already spent, a forced Reapply re-arms the just-recovered rule
-            // (safe direction: one wasted teardown, never an acknowledgment); an uncounted
-            // Suppress would be a second unbounded path).
+            // the safety valve like any other Suppress below (deliberate: an uncounted Suppress
+            // would be a second unbounded path). If the valve is already spent (count or age,
+            // the latter likely in a long hold), this push is a forced Reapply; a healthy,
+            // unchanged rule is skipped by it (#4415).
             outstanding_wedge = true;
             break;
         case GuardianSparkRuntime::RecoveryStatus::Blocking:
@@ -712,7 +711,8 @@ GuardianArmAckLedger::RetryDecision GuardianArmAckLedger::decide_retry(
     }
 
     // Safety valve (#5459, #10432): a decision-count and an age bound on wedge/compensation
-    // suppression. See kWedgeSuppressMaxDecisions for what it does and does not buy. The counter is
+    // suppression. See kWedgeSuppressMaxDecisions for what it does and does not buy.
+    // The counter is
     // incremented ONLY here, and reset only by begin_*_application()/retire().
     if (app.wedge_suppress_count >= kWedgeSuppressMaxDecisions ||
         clock_() - app.opened_at >= kWedgeSuppressMaxAge)

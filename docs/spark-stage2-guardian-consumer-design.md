@@ -414,8 +414,8 @@ Verified safe to change now:
   unresolved after `backend_op_deadline` (5 s by default, `guardian_spark_runtime.hpp`) is
   abandoned as Wedged by the maintenance pass on the next heartbeat tick: it is counted as a failed
   resolution in the arm-acknowledgment ledger, the policy generation is held and not acknowledged,
-  an identical re-push is Suppressed for up to `kWedgeSuppressMaxDecisions` (10) decisions, and a
-  forced Reapply after that does not unstick the wedged claim (`guardian_arm_ack.hpp`). The claim
+  an identical re-push is Suppressed for up to `kWedgeSuppressMaxDecisions` (10) decisions and only while the Application is
+  younger than `kWedgeSuppressMaxAge` (270 s), and a forced Reapply after that does not unstick the wedged claim (`guardian_arm_ack.hpp`). The claim
   is released only when the blocked worker returns: a late success is adopted, a late failure lets
   the next push re-arm the rule. The blocked worker also holds the engine's per-type
   mechanism-operations mutex (`spark_engine.cpp`), so other File arms and disarms queue behind it.
@@ -1016,7 +1016,7 @@ retries), so corroborate with `yuzu.guardian_arm_failed`/`arm_pending`, the
 compensation age/deadline tags and the agent log before concluding wedge); (2) #5459 added no server back-off (FU-13 in the flip gate, tracked on #5504) and #5612 adds one, so a held agent
 costs one `guaranteed_state.reconcile` audit row per push, about one per 30 s
 heartbeat at first and one per 300 s once backed off (the push interval is `ceil(25 s / heartbeat) x heartbeat`, so other intervals scale), plus a forced Reapply
-after every 10 suppressed pushes from the safety valve, or once 270 s old (about 7 minutes in, then about every 5, at the 30 s heartbeat) (before #4415 a full teardown and re-arm of every rule;
+after every 10 suppressed pushes from the safety valve, or once the Application is 270 s old (about 7 minutes in, then about every 5, at the 30 s heartbeat) (before #4415 a full teardown and re-arm of every rule;
 since then only of a rule that is not healthy and unchanged, AC-18, and a healthy same-type
 sibling no longer turns every later push into a Reapply, AC-16) (re-arm recaptures only
 a Spark-first-captured `FileHashEquals` baseline that was lost, never written or overwritten, #4045: the
@@ -1309,8 +1309,8 @@ design is mentioned it is named as the earlier design.
   outstanding wedge was found the old result stands (empty `pending` is Reapply, which
   preserves the failed-generation-persist retry, sec-1/arch-1; non-empty all-pending is
   Suppress). Otherwise the safety valve applies: after
-  `kWedgeSuppressMaxDecisions` (10) wedge suppressions one forced Reapply, and the
-  counter resets in `begin_full_application()`, `begin_delta_application()` and `retire()`; else Suppress. A popped,
+  `kWedgeSuppressMaxDecisions` (10) wedge suppressions, or once the Application is
+  `kWedgeSuppressMaxAge` (270 s) old, one forced Reapply, and both reset in `begin_full_application()`, `begin_delta_application()` and `retire()`; else Suppress. A popped,
   late-failed claim therefore never suppresses, even before the next drain (its sticky
   `Wedged` status may remain, but it is no longer the Dispatched FIFO front).
 - **The "outstanding wedge" classification (formerly the "K-eligibility gap").**
