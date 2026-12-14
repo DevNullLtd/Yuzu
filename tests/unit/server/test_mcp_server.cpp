@@ -1524,6 +1524,20 @@ struct McpTestServer {
     /// nullptr keeps existing tests on the store-unavailable path.
     yuzu::server::TagStore* tag_store_for_test{nullptr};
     yuzu::server::ApprovalManager* approval_manager_for_test{nullptr};
+    /// #4654: the approval read tier's Approval:Approve answer, re-read per call. The default is
+    /// a caller who may approve, so every pre-tier approval case still sees full rows; nullopt is
+    /// an RBAC outage and `approval_tier_unwired_for_test` leaves the closure unwired.
+    std::optional<yuzu::server::TierAuthority> approval_tier_answer_for_test{
+        yuzu::server::TierAuthority::kApproveAllowed};
+    bool approval_tier_unwired_for_test{false};
+    int approval_tier_calls_for_test{0};
+    /// #4654 R8: the owner-admission Approval:Read probe answer, re-read per call. nullopt leaves
+    /// the closure unwired (owner admission OFF). `approval_read_gate_calls_for_test` counts the
+    /// route's own Approval:Read gate (the mock perm_fn), so a test can tell the gate's standard
+    /// refusal from an owner admission.
+    std::optional<yuzu::server::ApprovalReadProbe> approval_read_probe_for_test;
+    int approval_read_probe_calls_for_test{0};
+    int approval_read_gate_calls_for_test{0};
     yuzu::server::QuarantineStore* quarantine_store_for_test{nullptr};
     /// #4031: list_directory_users / get_directory_status. Default nullptr
     /// keeps every pre-existing test on the store-unavailable path.
@@ -1733,6 +1747,8 @@ private:
         yuzu::server::mcp::McpServer::PermFn perm_fn =
             [this](const httplib::Request&, httplib::Response& res,
                    const std::string& securable_type, const std::string& operation) -> bool {
+            if (securable_type == "Approval" && operation == "Read")
+                ++approval_read_gate_calls_for_test;
             if (perm_override_for_test && !perm_override_for_test(securable_type, operation)) {
                 res.status = 403;
                 res.set_content(R"({"error":"forbidden"})", "application/json");
@@ -1839,6 +1855,22 @@ private:
         if (!forensics_unwired_for_test) {
             mcp.set_forensics_plugin_set(&yuzu::server::test::forensics_plugin_set());
             mcp.set_forensics_visibility_fn(forensics_for_test.fn());
+        }
+
+        // #4654: the approval read tier's Approval:Approve answer, wired like the gates above.
+        if (!approval_tier_unwired_for_test) {
+            mcp.set_approval_tier_fn([this](const httplib::Request&) {
+                ++approval_tier_calls_for_test;
+                return approval_tier_answer_for_test;
+            });
+        }
+
+        // #4654 R8: owner admission's Approval:Read probe (unset = unwired = owner admission OFF).
+        if (approval_read_probe_for_test) {
+            mcp.set_approval_read_probe_fn([this](const httplib::Request&) {
+                ++approval_read_probe_calls_for_test;
+                return *approval_read_probe_for_test;
+            });
         }
 
         // The registry tools' ToolDeps rides a setter beside it. The fleet gate is the
@@ -2313,6 +2345,54 @@ TEST_CASE("MCP 2g: orientation says approvals are decided in the dashboard/REST,
     // The tools stay listed under their family (staleness tether B needs them there).
     CHECK(blob.find("approve_request") != std::string::npos);
     CHECK(blob.find("reject_request") != std::string::npos);
+}
+
+// #4654 C3: the read tools' descriptions state the read tier and owner admission; the old text
+// said the gate and the rows were the same for every Approval:Read holder.
+TEST_CASE("MCP 2g: list_pending_approvals and get_pending_approval_count descriptions state the "
+          "read tier and owner admission (#4654 C3)",
+          "[mcp][2g][approval]") {
+    McpTestServer ts;
+    ts.start();
+
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
+    const auto tools = nlohmann::json::parse(res->body)["result"]["tools"];
+    int seen = 0;
+    for (const auto& t : tools) {
+        const auto name = t["name"].get<std::string>();
+        if (name != "list_pending_approvals" && name != "get_pending_approval_count")
+            continue;
+        ++seen;
+        const auto desc = t["description"].get<std::string>();
+        INFO(name);
+        CHECK(desc.find("Approval:Read admits") != std::string::npos);
+        CHECK(desc.find("owner admission") != std::string::npos);
+        // #4654 sec-8: the admitted credentials are named exactly, and the old "ordinary
+        // signed-in session" wording (which left out the user API and MCP tokens) is gone.
+        CHECK(desc.find("a signed-in session or an ordinary user API or MCP token; a "
+                        "service-scoped or engine token is refused") != std::string::npos);
+        CHECK(desc.find("ordinary signed-in session") == std::string::npos);
+        // The owner marker and what an empty owner answer means (A5).
+        CHECK(desc.find("admission:\"owner\"") != std::string::npos);
+        CHECK(desc.find(name == "list_pending_approvals" ? "NOT that the queue is empty"
+                                                         : "not that the queue is empty") !=
+              std::string::npos);
+        // The typed output declares the optional marker (A5).
+        REQUIRE(t.contains("outputSchema"));
+        REQUIRE(t["outputSchema"].contains("properties"));
+        REQUIRE(t["outputSchema"]["properties"].contains("admission"));
+        const auto& adm = t["outputSchema"]["properties"]["admission"];
+        CHECK(adm["type"] == "string");
+        CHECK(adm["enum"] == nlohmann::json::array({"owner"}));
+        const auto& req = t["outputSchema"]["required"];
+        CHECK(std::find(req.begin(), req.end(), "admission") == req.end()); // optional
+        CHECK(desc.find("Same gate (Approval:Read)") == std::string::npos);
+        if (name == "list_pending_approvals") {
+            CHECK(desc.find("target_count") != std::string::npos);
+            CHECK(desc.find("retry_after_ms 5000") != std::string::npos);
+        }
+    }
+    CHECK(seen == 2);
 }
 
 // R3-CA-2 / #6079: the approve_request/reject_request descriptions state that the REST route
@@ -18251,7 +18331,7 @@ TEST_CASE("MCP list_pending_approvals: happy path returns the widened field set"
     for (const auto& d : ts.audit_details) {
         if (d.find("surface=list") != std::string::npos) {
             found_audit = true;
-            CHECK(d.find("count=1") != std::string::npos);
+            CHECK(d == "surface=list count=1 full=1 reduced=0");
         }
     }
     CHECK(found_audit);
@@ -18286,7 +18366,7 @@ TEST_CASE("MCP list_pending_approvals: row is byte-identical to approval_row_jso
     // not-actually-shared builder.
     auto direct = appr.get(*id);
     REQUIRE(direct.has_value());
-    CHECK(structured["approvals"][0] == yuzu::server::approval_row_json(*direct));
+    CHECK(structured["approvals"][0] == yuzu::server::approval_row_json(*direct, yuzu::server::ApprovalReadTier::kFull));
 }
 
 TEST_CASE("MCP list_pending_approvals: a bound ticket carries request/digest/roots; an unbound "
@@ -18318,14 +18398,15 @@ TEST_CASE("MCP list_pending_approvals: a bound ticket carries request/digest/roo
             CHECK(row["request_digest"].get<std::string>().size() == 64);
             CHECK(row["excluded_roots"] == nlohmann::json::array({"designer1"}));
             // Same shared builder as REST: byte-identical to it.
-            CHECK(row == yuzu::server::approval_row_json(*appr.get(*bound)));
+            CHECK(row == yuzu::server::approval_row_json(*appr.get(*bound), yuzu::server::ApprovalReadTier::kFull));
         } else {
             CHECK(row.size() == 9);
             CHECK_FALSE(row.contains("request"));
         }
     }
 
-    // The declared output schema names the new fields as OPTIONAL (not in `required`).
+    // The declared output schema names the new fields as OPTIONAL (not in `required`), the
+    // four fields a reduced row withholds included (#4654), and describes both reduced additions.
     auto list = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":308})");
     REQUIRE(list);
     for (const auto& tool : nlohmann::json::parse(list->body)["result"]["tools"]) {
@@ -18333,7 +18414,8 @@ TEST_CASE("MCP list_pending_approvals: a bound ticket carries request/digest/roo
             continue;
         const auto item = tool["outputSchema"]["properties"]["approvals"]["items"];
         for (const char* key : {"request", "request_digest", "excluded_roots", "request_unreadable",
-                                "excluded_roots_unreadable"}) {
+                                "excluded_roots_unreadable", "review_comment", "scope_expression",
+                                "redacted", "target_count"}) {
             CHECK(item["properties"].contains(key));
             for (const auto& req : item["required"])
                 CHECK(req != key);
@@ -18341,6 +18423,144 @@ TEST_CASE("MCP list_pending_approvals: a bound ticket carries request/digest/roo
         CHECK(tool["annotations"]["readOnlyHint"] == true);
         CHECK(tool["description"].get<std::string>().find("request_digest") != std::string::npos);
     }
+}
+
+namespace {
+
+/// A bound ticket with every withheld field populated, rejected so it carries a review comment.
+std::string mcp_mint_populated_bound(yuzu::server::ApprovalManager& appr,
+                                     const std::string& submitter) {
+    auto id = appr.submit_bound(
+        "guardian.deploy.r1", submitter, "ostype = 'windows'", ApprovalOrigin::kGuardianDeploy,
+        yuzu::server::BoundRequest{R"({"definition":{"name":"Block RDP"},)"
+                                   R"("targets":["host-1","host-2","host-3"]})",
+                                   {"designer1"}});
+    REQUIRE(id.has_value());
+    REQUIRE(appr.reject(*id, "reviewer9", "private reviewer note").has_value());
+    return *id;
+}
+
+constexpr const char* kMcpListApprovals =
+    R"({"jsonrpc":"2.0","method":"tools/call","id":320,"params":{"name":"list_pending_approvals","arguments":{"status":"rejected"}}})";
+
+} // namespace
+
+TEST_CASE("read tier: MCP list_pending_approvals withholds a populated request from a principal "
+          "outside the tier",
+          "[pg][mcp][approval][read_tier]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    const auto id = mcp_mint_populated_bound(appr, "submitter1");
+
+    McpTestServer ts;
+    ts.approval_manager_for_test = &appr;
+    ts.approval_tier_answer_for_test = yuzu::server::TierAuthority::kApproveDenied;
+    ts.start("operator"); // the session is "test-user", not the submitter
+
+    auto res = ts.call(kMcpListApprovals);
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("result"));
+    // Both channels carry the rows: structuredContent AND content[].text.
+    const auto structured = body["result"]["structuredContent"]["approvals"];
+    const auto text = nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+    for (const auto& rows : {structured, text}) {
+        REQUIRE(rows.size() == 1);
+        const auto& row = rows[0];
+        for (const char* field : {"request", "scope_expression", "excluded_roots", "review_comment"})
+            CHECK_FALSE(row.contains(field));
+        CHECK(row["redacted"] == true);
+        CHECK(row["id"] == id);
+        CHECK(row["request_digest"].get<std::string>().size() == 64);
+        CHECK(row["target_count"] == 3);
+    }
+    for (const char* secret : {"Block RDP", "host-1", "designer1", "private reviewer note", "ostype"})
+        CHECK(res->body.find(secret) == std::string::npos);
+    CHECK(ts.approval_tier_calls_for_test == 1); // once per request, not per row
+    bool found = false;
+    for (const auto& d : ts.audit_details)
+        if (d.find("surface=list") != std::string::npos) {
+            found = true;
+            CHECK(d == "surface=list count=1 full=0 reduced=1");
+        }
+    CHECK(found);
+}
+
+TEST_CASE("read tier: MCP list_pending_approvals gives a caller who may approve the full rows and "
+          "a submitter their own ticket in full",
+          "[pg][mcp][approval][read_tier]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    const auto mine = mcp_mint_populated_bound(appr, "test-user"); // the mock session's own name
+    const auto theirs = mcp_mint_populated_bound(appr, "submitter1");
+
+    SECTION("a caller who may approve sees both in full, identical to the builder") {
+        McpTestServer ts;
+        ts.approval_manager_for_test = &appr;
+        ts.start("supervised");
+        auto res = ts.call(kMcpListApprovals);
+        REQUIRE(res);
+        const auto rows = nlohmann::json::parse(res->body)["result"]["structuredContent"]["approvals"];
+        REQUIRE(rows.size() == 2);
+        for (const auto& row : rows)
+            CHECK(row == yuzu::server::approval_row_json(*appr.get(row["id"].get<std::string>()),
+                                                          yuzu::server::ApprovalReadTier::kFull));
+    }
+    SECTION("a submitter without approve authority: own full, another's reduced") {
+        McpTestServer ts;
+        ts.approval_manager_for_test = &appr;
+        ts.approval_tier_answer_for_test = yuzu::server::TierAuthority::kApproveDenied;
+        ts.start("operator");
+        auto res = ts.call(kMcpListApprovals);
+        REQUIRE(res);
+        const auto rows = nlohmann::json::parse(res->body)["result"]["structuredContent"]["approvals"];
+        REQUIRE(rows.size() == 2);
+        for (const auto& row : rows) {
+            if (row["id"] == mine) {
+                CHECK(row.contains("request"));
+                CHECK_FALSE(row.contains("redacted"));
+            } else {
+                REQUIRE(row["id"] == theirs);
+                CHECK_FALSE(row.contains("request"));
+                CHECK(row["redacted"] == true);
+            }
+        }
+        bool found = false;
+        for (const auto& d : ts.audit_details)
+            if (d.find("surface=list") != std::string::npos) {
+                found = true;
+                CHECK(d == "surface=list count=2 full=1 reduced=1");
+            }
+        CHECK(found);
+    }
+}
+
+TEST_CASE("read tier: MCP list_pending_approvals is an internal error with no rows when the tier "
+          "cannot be decided or is unwired",
+          "[pg][mcp][approval][read_tier]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    mcp_mint_populated_bound(appr, "submitter1");
+
+    McpTestServer ts;
+    ts.approval_manager_for_test = &appr;
+    SECTION("the RBAC read failed") {
+        ts.approval_tier_answer_for_test = std::nullopt;
+    }
+    SECTION("the tier closure is unwired") {
+        ts.approval_tier_unwired_for_test = true;
+    }
+    ts.start("operator");
+    auto res = ts.call(kMcpListApprovals);
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK_FALSE(body.contains("result"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+    CHECK(body["error"]["message"] == "approval read tier unavailable");
+    CHECK(body["error"]["data"]["retry_after_ms"] == 5000);
+    for (const char* secret : {"Block RDP", "host-1", "designer1", "ostype"})
+        CHECK(res->body.find(secret) == std::string::npos);
 }
 
 TEST_CASE("MCP list_pending_approvals: an out-of-enum status is rejected with kInvalidParams "
@@ -71995,6 +72215,32 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live: the served registration
     }
 }
 
+// ── Owner admission on the MCP approval reads (#4654 R8/R8a) ────────────────────────────────
+
+namespace {
+
+/// A caller with no Approval:Read: the probe says denied and the route's own gate refuses.
+void as_mcp_owner_mode_caller(McpTestServer& ts, const std::string& username) {
+    ts.mock_username = username;
+    ts.approval_read_probe_for_test = yuzu::server::ApprovalReadProbe::kDenied;
+    ts.approval_tier_answer_for_test = yuzu::server::TierAuthority::kApproveDenied;
+    ts.perm_override_for_test = [](const std::string& type, const std::string& op) {
+        return !(type == "Approval" && op == "Read");
+    };
+}
+
+std::string mcp_call_json(const char* tool, const std::string& arguments = "{}") {
+    return std::string(R"({"jsonrpc":"2.0","method":"tools/call","id":901,"params":{"name":")") +
+           tool + R"(","arguments":)" + arguments + "}}";
+}
+
+bool has_audit_detail(const McpTestServer& ts, const std::string& detail) {
+    return std::find(ts.audit_details.begin(), ts.audit_details.end(), detail) !=
+           ts.audit_details.end();
+}
+
+} // namespace
+
 // ── The three generic inventory tools over the REAL fleet-read gate ─────────────────────────────
 // The tests above stand a fake gate that admits every caller unrestricted, so they cannot show
 // confinement. This rig (the ListAgentsRealGate pattern) uses the real require_fleet_read, real
@@ -72902,6 +73148,192 @@ std::set<std::string> property_names(const nlohmann::json& schema) {
 }
 
 } // namespace
+
+TEST_CASE("MCP owner admission: list_pending_approvals answers exactly the caller's own tickets, "
+          "filtered in the query",
+          "[pg][mcp][approval][owner_admission]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    // carol's tickets are the OLDEST: a post-filter over the newest 100 rows would lose them.
+    REQUIRE(appr.submit("def-1", "carol", "tag:a", "", ApprovalOrigin::kInstruction).has_value());
+    REQUIRE(appr.submit("def-2", "carol", "tag:b", "", ApprovalOrigin::kInstruction).has_value());
+    for (int i = 0; i < 101; ++i)
+        REQUIRE(appr.submit("def-d", "dave", "tag:c", "", ApprovalOrigin::kInstruction).has_value());
+
+    McpTestServer ts;
+    ts.approval_manager_for_test = &appr;
+    as_mcp_owner_mode_caller(ts, "carol");
+    ts.start("operator");
+
+    auto res = ts.call(mcp_call_json("list_pending_approvals"));
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("result"));
+    const auto structured = body["result"]["structuredContent"];
+    REQUIRE(structured["approvals"].size() == 2);
+    for (const auto& row : structured["approvals"]) {
+        CHECK(row["submitted_by"] == "carol");
+        CHECK(row.contains("scope_expression")); // full: all of them are the caller's own
+        CHECK_FALSE(row.contains("redacted"));
+    }
+    CHECK_FALSE(structured.contains("result_truncated_by_cap"));
+    CHECK(res->body.find("dave") == std::string::npos);
+    CHECK(has_audit_detail(ts, "surface=list count=2 full=2 reduced=0 admission=owner"));
+    CHECK(ts.approval_tier_calls_for_test == 0); // the tier probe is not consulted in owner mode
+    CHECK(ts.approval_read_gate_calls_for_test == 0);
+
+    // Naming oneself is served; naming anyone else is the gate's standard 403.
+    auto self = ts.call(mcp_call_json("list_pending_approvals", R"({"submitted_by":"carol"})"));
+    REQUIRE(self);
+    CHECK(nlohmann::json::parse(self->body)["result"]["structuredContent"]["approvals"].size() == 2);
+    auto other = ts.call(mcp_call_json("list_pending_approvals", R"({"submitted_by":"dave"})"));
+    REQUIRE(other);
+    CHECK(other->status == 403);
+    CHECK(other->body.find("dave") == std::string::npos);
+    CHECK(ts.approval_read_gate_calls_for_test == 1);
+}
+
+TEST_CASE("MCP owner admission: get_pending_approval_count is the caller's OWN pending count",
+          "[pg][mcp][approval][owner_admission]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    REQUIRE(appr.submit("def-1", "carol", "tag:a", "", ApprovalOrigin::kInstruction).has_value());
+    REQUIRE(appr.submit("def-2", "carol", "tag:b", "", ApprovalOrigin::kInstruction).has_value());
+    auto decided = appr.submit("def-3", "carol", "tag:c", "", ApprovalOrigin::kInstruction);
+    REQUIRE(decided.has_value());
+    REQUIRE(appr.approve(*decided, "reviewer1", "ok").has_value());
+    for (int i = 0; i < 3; ++i)
+        REQUIRE(appr.submit("def-d", "dave", "tag:d", "", ApprovalOrigin::kInstruction).has_value());
+
+    McpTestServer ts;
+    ts.approval_manager_for_test = &appr;
+    as_mcp_owner_mode_caller(ts, "carol");
+    ts.start("operator");
+
+    auto res = ts.call(mcp_call_json("get_pending_approval_count"));
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("result"));
+    CHECK(body["result"]["structuredContent"]["count"] == 2);
+    CHECK(has_audit_detail(ts, "surface=count count=2 admission=owner"));
+}
+
+TEST_CASE("MCP owner admission: the own pending count is not capped at 100 rows and counts "
+          "expired-but-pending rows like the fleet count (#4654 C1)",
+          "[pg][mcp][approval][owner_admission]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    yuzu::test::seed_pending_for(appr_bundle.pool(), "mine-", "carol", 101, 60);
+    yuzu::test::seed_pending_for(appr_bundle.pool(), "stale-", "carol", 4,
+                                 yuzu::server::kApprovalTicketTtlSeconds + 60);
+    yuzu::test::seed_pending_for(appr_bundle.pool(), "theirs-", "dave", 7, 60);
+
+    McpTestServer ts;
+    ts.approval_manager_for_test = &appr;
+    as_mcp_owner_mode_caller(ts, "carol");
+    ts.start("operator");
+
+    auto res = ts.call(mcp_call_json("get_pending_approval_count"));
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("result"));
+    CHECK(body["result"]["structuredContent"]["count"] == 105);
+    CHECK(has_audit_detail(ts, "surface=count count=105 admission=owner"));
+}
+
+TEST_CASE("MCP owner admission: a service-scoped or engine session is refused and the probe is "
+          "never asked",
+          "[pg][mcp][approval][owner_admission]") {
+    for (const bool engine : {false, true}) {
+        yuzu::test::ApprovalManagerPg appr_bundle;
+        yuzu::server::ApprovalManager& appr = *appr_bundle;
+        auto mine = appr.submit("def-1", "carol", "tag:a", "", ApprovalOrigin::kInstruction);
+        REQUIRE(mine.has_value());
+
+        McpTestServer ts;
+        ts.approval_manager_for_test = &appr;
+        if (engine)
+            ts.mock_principal_kind = "engine";
+        else
+            ts.mock_token_scope_service = "billing";
+        as_mcp_owner_mode_caller(ts, "carol"); // the minting account owns the ticket
+        ts.start("operator");
+        INFO((engine ? "engine session" : "service-scoped session"));
+        for (const char* tool : {"list_pending_approvals", "get_pending_approval_count"}) {
+            INFO(tool);
+            ts.approval_read_gate_calls_for_test = 0;
+            auto res = ts.call(mcp_call_json(tool));
+            REQUIRE(res);
+            CHECK(res->body.find(*mine) == std::string::npos);
+            if (engine) {
+                // The engine reaches the route's own gate, which refuses it.
+                CHECK(res->status == 403);
+                CHECK(ts.approval_read_gate_calls_for_test == 1);
+            } else {
+                // A service-scoped token is default-denied by the tool's own class before any
+                // gate or probe runs: a JSON-RPC error, no result.
+                const auto body = nlohmann::json::parse(res->body);
+                CHECK(body.contains("error"));
+                CHECK_FALSE(body.contains("result"));
+                CHECK(ts.approval_read_gate_calls_for_test == 0);
+            }
+        }
+        CHECK(ts.approval_read_probe_calls_for_test == 0);
+    }
+}
+
+TEST_CASE("MCP owner admission: an unreadable RBAC store is an error with no rows, an unwired probe "
+          "leaves the tools as they were, a caller with Approval:Read is unchanged",
+          "[pg][mcp][approval][owner_admission]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    auto mine = appr.submit("def-1", "carol", "tag:a", "", ApprovalOrigin::kInstruction);
+    REQUIRE(mine.has_value());
+    REQUIRE(appr.submit("def-2", "dave", "tag:b", "", ApprovalOrigin::kInstruction).has_value());
+
+    SECTION("probe unavailable") {
+        McpTestServer ts;
+        ts.approval_manager_for_test = &appr;
+        as_mcp_owner_mode_caller(ts, "carol");
+        ts.approval_read_probe_for_test = yuzu::server::ApprovalReadProbe::kUnavailable;
+        ts.start("operator");
+        for (const char* tool : {"list_pending_approvals", "get_pending_approval_count"}) {
+            auto res = ts.call(mcp_call_json(tool));
+            REQUIRE(res);
+            const auto body = nlohmann::json::parse(res->body);
+            CHECK(body.contains("error"));
+            CHECK(res->body.find(*mine) == std::string::npos);
+        }
+        CHECK(ts.approval_read_gate_calls_for_test == 0);
+        CHECK_FALSE(has_audit_detail(ts, "surface=list count=1 full=1 reduced=0 admission=owner"));
+    }
+    SECTION("probe unwired") {
+        McpTestServer ts;
+        ts.approval_manager_for_test = &appr;
+        as_mcp_owner_mode_caller(ts, "carol");
+        ts.approval_read_probe_for_test.reset();
+        ts.start("operator");
+        for (const char* tool : {"list_pending_approvals", "get_pending_approval_count"}) {
+            auto res = ts.call(mcp_call_json(tool));
+            REQUIRE(res);
+            CHECK(res->status == 403);
+        }
+        CHECK(ts.approval_read_probe_calls_for_test == 0);
+    }
+    SECTION("a caller with Approval:Read") {
+        McpTestServer ts;
+        ts.approval_manager_for_test = &appr;
+        ts.mock_username = "carol";
+        ts.approval_read_probe_for_test = yuzu::server::ApprovalReadProbe::kAllowed;
+        ts.start("operator");
+        auto res = ts.call(mcp_call_json("list_pending_approvals"));
+        REQUIRE(res);
+        CHECK(nlohmann::json::parse(res->body)["result"]["structuredContent"]["approvals"].size() == 2);
+        CHECK(ts.approval_read_gate_calls_for_test == 1); // the route's own gate still decided
+        for (const auto& d : ts.audit_details)
+            CHECK(d.find("admission=owner") == std::string::npos);
+    }
+}
 
 TEST_CASE("MCP file search job: the tier decides, and no read or cancel needs a ticket",
           "[mcp][file_search_job]") {

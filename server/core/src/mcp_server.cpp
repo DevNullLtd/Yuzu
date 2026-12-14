@@ -1987,13 +1987,27 @@ static const ToolDef kTools[] = {
     {"list_pending_approvals", "List approval requests (REST v1 twin: GET /api/v1/approvals; "
      "also matches the legacy GET /api/approvals field set — #2146 A2-R4). Rows now also carry "
      "reviewed_by/reviewed_at/review_comment, reconciled onto the REST twins' fuller field set "
-     "(shared builder approval_row_json). A BOUND ticket (a request that freezes the exact "
+     "(shared builder approval_row_json). A row is REDUCED for a caller who is neither the "
+     "submitter nor able to approve (Approval:Approve for this credential: a readonly or operator "
+     "token is reduced even when its owner could approve): review_comment, scope_expression, "
+     "request and excluded_roots are absent, redacted is true, and a bound ticket carries "
+     "target_count (the size of the frozen request's targets array, null when it has none). "
+     "A BOUND ticket (a request that freezes the exact "
      "effect for a reviewer, e.g. a Guardian rule deploy) additionally carries request (the "
      "frozen request as a JSON object, null when there is no readable one), request_digest (SHA-256 of the "
      "exact stored bytes) and excluded_roots (principals barred from approving it); an unbound "
-     "ticket carries none of the three, so their ABSENCE means 'binds no request', never 'an empty "
-     "request was reviewed'. Same gate (Approval:Read) and same rows as before; this widens what "
-     "a reader sees of a bound row, not who may read it. "
+     "ticket carries none of the three, so on a full row their ABSENCE means 'binds no request', never "
+     "'an empty request was reviewed'. Approval:Read admits the list, and the tier changes what a "
+     "row shows, never which rows are listed. A caller without Approval:Read is listed only the "
+     "tickets they submitted, in full (owner admission: a signed-in session or an ordinary user API "
+     "or MCP token; a service-scoped or engine token is refused; a submitted_by naming anyone else "
+     "is refused). An owner-admitted answer carries admission:\"owner\" in structuredContent, "
+     "and an EMPTY approvals list for such a caller means they have submitted no ticket matching "
+     "the filter, NOT that the queue is empty: it is never the whole queue. A caller holding "
+     "Approval:Read gets no admission field. content[].text stays the bare approvals array, so "
+     "read admission from structuredContent. If the "
+     "tier or the owner admission cannot be decided (the permission store cannot be read) the "
+     "call fails with a retryable internal error (retry_after_ms 5000) and lists no rows. "
      "Gated on query_checked: a store/pool failure never "
      "presents as a false empty list -- retry_after_ms is a concrete hint on a transient "
      "failure, null on a permanent one that will NOT clear on retry. The underlying query is hard-capped at "
@@ -2001,16 +2015,22 @@ static const ToolDef kTools[] = {
      "sets result_truncated_by_cap:true rather than presenting a partial list as complete -- "
      "exactly 100 matching rows is a complete, non-truncated result.",
      R"({"type":"object","properties":{"status":{"type":"string","enum":["pending","approved","rejected","expired"],"default":"pending","description":"Omitting this defaults to \"pending\" here -- unlike the REST v1/legacy twins, which default to ALL statuses when omitted"},"submitted_by":{"type":"string","maxLength":256,"description":"Exact-match filter on the submitting principal"}}})",
-     R"j({"type":"object","properties":{"approvals":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"definition_id":{"type":"string"},"status":{"type":"string"},"submitted_by":{"type":"string"},"submitted_at":{"type":"integer"},"reviewed_by":{"type":"string"},"reviewed_at":{"type":"integer"},"review_comment":{"type":"string"},"scope_expression":{"type":"string"},"request":{"type":["object","null"],"description":"Bound tickets only: the frozen request the reviewer approves, parsed. null when there is no readable request (request_unreadable is true when one is stored but cannot be read; absent when none is stored at all)."},"request_digest":{"type":"string","description":"Bound tickets only: lowercase hex SHA-256 of the exact stored request bytes."},"excluded_roots":{"type":"array","items":{"type":"string"},"description":"Bound tickets only: principals barred from approving this request."},"request_unreadable":{"type":"boolean","description":"Present (true) only when request is null because the stored request could not be read."},"excluded_roots_unreadable":{"type":"boolean","description":"Present (true) only when the stored excluded roots could not be read; such a ticket cannot be approved."}},"required":["id","definition_id","status","submitted_by","submitted_at","reviewed_by","reviewed_at","review_comment","scope_expression"]}},"result_truncated_by_cap":{"type":"boolean","description":"Present (true) only when the 100-row cap dropped rows; absent otherwise."}},"required":["approvals"]})j"},
+     R"j({"type":"object","properties":{"approvals":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"definition_id":{"type":"string"},"status":{"type":"string"},"submitted_by":{"type":"string"},"submitted_at":{"type":"integer"},"reviewed_by":{"type":"string"},"reviewed_at":{"type":"integer"},"review_comment":{"type":"string","description":"Absent on a reduced row."},"scope_expression":{"type":"string","description":"Absent on a reduced row."},"redacted":{"type":"boolean","description":"Present (true) only on a reduced row."},"target_count":{"type":["integer","null"],"description":"Reduced bound tickets only: size of the frozen request's targets array, null when it has no readable one."},"request":{"type":["object","null"],"description":"Bound tickets only (absent on a reduced row): the frozen request the reviewer approves, parsed. null when there is no readable request (request_unreadable is true when one is stored but cannot be read; absent when none is stored at all)."},"request_digest":{"type":"string","description":"Bound tickets only: lowercase hex SHA-256 of the exact stored request bytes."},"excluded_roots":{"type":"array","items":{"type":"string"},"description":"Bound tickets only (absent on a reduced row): principals barred from approving this request."},"request_unreadable":{"type":"boolean","description":"Present (true) only when the stored request could not be read: request is null, or absent on a reduced row, which keeps this flag because it names no content."},"excluded_roots_unreadable":{"type":"boolean","description":"Present (true) only when the stored excluded roots could not be read; such a ticket cannot be approved. Kept on a reduced row, which names no content."}},"required":["id","definition_id","status","submitted_by","submitted_at","reviewed_by","reviewed_at"]}},"result_truncated_by_cap":{"type":"boolean","description":"Present (true) only when the 100-row cap dropped rows; absent otherwise."},"admission":{"type":"string","enum":["owner"],"description":"Present (owner) only when the caller lacks Approval:Read and was listed only their own tickets; absent for an Approval:Read holder."}},"required":["approvals"]})j"},
 
     {"get_pending_approval_count", "Count pending approval requests (REST v1 twin: GET "
      "/api/v1/approvals/pending/count; also matches the legacy GET "
-     "/api/approvals/pending/count — #2146 A2-R4). Gated on pending_count_checked: a "
-     "store/pool failure never presents as a false zero count -- retry_after_ms is a "
-     "concrete hint on a transient failure, null on a permanent one that will NOT clear "
-     "on retry.",
+     "/api/approvals/pending/count, #2146 A2-R4). Approval:Read admits the fleet count "
+     "(pending_count_checked); a caller without it is answered their "
+     "own pending count, counted the same way (owner admission: a signed-in session or an ordinary "
+     "user API or MCP token; a service-scoped or engine token is refused). An owner-admitted "
+     "count carries admission:\"owner\", and a count of 0 for such a caller means THEY have no "
+     "pending ticket, not that the queue is empty; a caller holding Approval:Read gets no "
+     "admission field. A store/pool failure, or a tier or "
+     "owner-admission check that cannot be decided, never presents as a false zero count -- "
+     "retry_after_ms is a concrete hint on a transient failure, null on a permanent one that "
+     "will NOT clear on retry.",
      R"({"type":"object","properties":{}})",
-     R"j({"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]})j"},
+     R"j({"type":"object","properties":{"count":{"type":"integer"},"admission":{"type":"string","enum":["owner"],"description":"Present (owner) only when the caller lacks Approval:Read and count is their own pending count; absent for an Approval:Read holder."}},"required":["count"]})j"},
 
     // ── #4031: AD/Entra directory-sync read twins — parity with GET
     // /api/v1/directory/users and /directory/status. NOT the OIDC SSO config
@@ -21170,8 +21190,21 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                if (!perm_fn(req, res, "Approval", "Read"))
+                // Admission (#4654 R8): the caller holds Approval:Read, or reads only their OWN
+                // tickets (approval_read_admission.hpp).
+                const auto admission = admit_approval_read(
+                    req, res, &*session, perm_fn, approval_read_probe_fn_,
+                    [&](httplib::Response& r) {
+                        mcp_audit("failure", "read tier unavailable; list_pending_approvals");
+                        r.set_content(
+                            a4_error(kInternalError, "approval read tier unavailable",
+                                     "retry shortly; if this persists, escalate to an operator",
+                                     5000),
+                            "application/json");
+                    });
+                if (admission == ApprovalReadAdmission::kRefused)
                     return;
+                const bool owner_mode = admission == ApprovalReadAdmission::kOwner;
                 if (!approval_manager) {
                     res.set_content(
                         error_response(id, kInternalError, "Approval manager unavailable"),
@@ -21212,7 +21245,22 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 aq.status = *status_opt;
-                aq.submitted_by = *submitted_by_opt;
+                if (owner_mode) {
+                    // Owner mode (R8a): the caller's own tickets only, forced in the QUERY. An
+                    // argument naming anyone else is the gate's standard refusal.
+                    if (!submitted_by_opt->empty() && *submitted_by_opt != session->username) {
+                        refuse_owner_request(req, res, perm_fn, [&](httplib::Response& r) {
+                            r.set_content(
+                                a4_error(kPermissionDenied, "permission denied: Approval:Read",
+                                         "you may read only tickets you submitted"),
+                                "application/json");
+                        });
+                        return;
+                    }
+                    aq.submitted_by = session->username;
+                } else {
+                    aq.submitted_by = *submitted_by_opt;
+                }
                 // #2146 A2-R4 review finding: was the unchecked query(), which
                 // silently returned an empty list on pool exhaustion / a
                 // failed query, indistinguishable from a genuinely empty
@@ -21239,13 +21287,39 @@ McpServer::HandlerFn McpServer::build_handler(
                 // same JSON shape as GET /api/v1/approvals and the single-
                 // fetch GET /api/v1/approvals/{id}, so the three cannot
                 // drift from each other.
+                //
+                // Read tier (#4654), resolved ONCE per request before any row is built: the
+                // credential's own Approval:Approve answer (a readonly or operator token is
+                // denied the pair even when its owner holds it) plus the submitter match. An
+                // outage or an unwired probe is an error with no rows, never a silent tier.
+                // An owner-mode caller reads only their own tickets, full by the submitter rule
+                // whatever the Approve answer is, so the tier probe is not consulted for them.
+                const auto authority =
+                    owner_mode ? std::optional<TierAuthority>{TierAuthority::kApproveDenied}
+                               : resolve_tier_authority(approval_tier_fn_, req);
+                if (!authority) {
+                    mcp_audit("failure", "read tier unavailable; list_pending_approvals");
+                    res.set_content(
+                        a4_error(kInternalError, "approval read tier unavailable",
+                                 "retry shortly; if this persists, escalate to an operator", 5000),
+                        "application/json");
+                    return;
+                }
                 JArr arr;
-                for (const auto& a : list_result->approvals)
-                    arr.add_raw(approval_row_json(a).dump());
+                TierTally tally;
+                for (const auto& a : list_result->approvals) {
+                    const auto row_tier =
+                        approval_read_tier(a.submitted_by, session->username, *authority);
+                    tally.add(row_tier);
+                    arr.add_raw(approval_row_json(a, row_tier).dump());
+                }
                 // compliance-officer governance finding (#2146 A2-R4):
                 // detail content, matching the REST twin's audit posture
-                // (surface=list count=N) rather than an empty detail string.
-                mcp_audit("success", "surface=list count=" + std::to_string(arr.size()));
+                // (surface=list count=N full=F reduced=R) rather than an empty detail string.
+                mcp_audit("success", "surface=list count=" + std::to_string(arr.size()) +
+                                         tally.detail() +
+                                         (owner_mode ? std::string(kOwnerAdmissionDetail)
+                                                     : std::string{}));
                 // result_truncated_by_cap (declared in the output schema
                 // above, precedent: list_schedules): the underlying query is
                 // hard-capped at 100 rows with no limit/cursor parameter on
@@ -21258,6 +21332,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 structured.raw("approvals", arr.str());
                 if (list_result->truncated)
                     structured.add("result_truncated_by_cap", true);
+                // Owner admission marker (#4654 arch-1): in structuredContent only, because the
+                // content[].text channel is the bare `approvals` array and keeps that shape.
+                if (owner_mode)
+                    structured.add(kAdmissionField, kAdmissionOwner);
                 res.set_content(
                     success_response(
                         id, tool_result_split(arr.str(), structured.str(), kObjectOutputSchema)),
@@ -21273,8 +21351,20 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                if (!perm_fn(req, res, "Approval", "Read"))
+                // Admission (#4654 R8): see list_pending_approvals above.
+                const auto admission = admit_approval_read(
+                    req, res, &*session, perm_fn, approval_read_probe_fn_,
+                    [&](httplib::Response& r) {
+                        mcp_audit("failure", "read tier unavailable; get_pending_approval_count");
+                        r.set_content(
+                            a4_error(kInternalError, "approval read tier unavailable",
+                                     "retry shortly; if this persists, escalate to an operator",
+                                     5000),
+                            "application/json");
+                    });
+                if (admission == ApprovalReadAdmission::kRefused)
                     return;
+                const bool owner_mode = admission == ApprovalReadAdmission::kOwner;
                 if (!approval_manager) {
                     res.set_content(
                         error_response(id, kInternalError, "Approval manager unavailable"),
@@ -21287,7 +21377,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 // false-negative a maker-checker backlog monitor cannot
                 // tolerate. Same checked/a4_error shape as list_pending_approvals
                 // above.
-                auto count_result = approval_manager->pending_count_checked();
+                // Owner mode (R8a): the caller's OWN pending count, never the fleet's.
+                auto count_result = owner_mode
+                                        ? own_pending_count(*approval_manager, session->username)
+                                        : approval_manager->pending_count_checked();
                 if (!count_result) {
                     mcp_audit("failure", "store degraded; get_pending_approval_count");
                     // review finding (PR #4656): same permanent-vs-transient
@@ -21300,11 +21393,15 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 // compliance-officer governance finding (#2146 A2-R4): detail
                 // content, matching the REST twin's audit posture.
-                mcp_audit("success", "surface=count count=" + std::to_string(*count_result));
+                mcp_audit("success", "surface=count count=" + std::to_string(*count_result) +
+                                         (owner_mode ? std::string(kOwnerAdmissionDetail)
+                                                     : std::string{}));
+                JObj count_body;
+                count_body.add("count", *count_result);
+                if (owner_mode) // #4654 arch-1: in both the text and the structuredContent
+                    count_body.add(kAdmissionField, kAdmissionOwner);
                 res.set_content(
-                    success_response(
-                        id, tool_result(JObj().add("count", *count_result).str(),
-                                        kObjectOutputSchema)),
+                    success_response(id, tool_result(count_body.str(), kObjectOutputSchema)),
                     "application/json");
                 return;
             }
