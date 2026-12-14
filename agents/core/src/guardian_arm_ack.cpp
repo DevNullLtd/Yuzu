@@ -712,8 +712,7 @@ GuardianArmAckLedger::RetryDecision GuardianArmAckLedger::decide_retry(
 
     // Safety valve (#5459, #10432): a decision-count and an age bound on wedge/compensation
     // suppression. See kWedgeSuppressMaxDecisions for what it does and does not buy.
-    // The counter is
-    // incremented ONLY here, and reset only by begin_*_application()/retire().
+    // The counter is incremented ONLY here, and reset only by begin_*_application()/retire().
     if (app.wedge_suppress_count >= kWedgeSuppressMaxDecisions ||
         clock_() - app.opened_at >= kWedgeSuppressMaxAge)
         return RetryDecision::Reapply;

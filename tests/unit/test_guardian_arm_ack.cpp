@@ -1448,8 +1448,8 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): safety valve - kWedgeSuppressMa
 TEST_CASE("GuardianArmAckLedger::decide_retry(): safety valve - a push kWedgeSuppressMaxAge "
           "after the application opened is a Reapply whatever the count (#10432)",
           "[spark][ack][5459]") {
-    Rig5459 f;
     std::chrono::steady_clock::time_point now{std::chrono::hours{1}};
+    Rig5459 f; // after `now`: its ledger's clock refers to it
     f.ledger.set_clock_for_test([&now] { return now; });
     auto w = f.wedge("r1", "/a");
     f.open_app();
