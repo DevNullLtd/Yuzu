@@ -6,12 +6,17 @@
 /// closed set of `OutcomeReason`s, each of which implies exactly one outcome (`outcome_of`).
 ///
 ///  - `NotSent`: no byte of the request can have reached the peer. Reasons set before any client
-///    exists, `LocalResourceUnavailable` (set outside classify: a guard that is not ready before
-///    any client exists, or a failed adopt, which happens inside the client's connect loop after
-///    the socket exists but is refused, so no byte leaves), `PreWriteError` (an allow-listed
-///    connect-class error while the header writer never fired, spike-plan §0 C5) and
-///    `DeadlineDuringConnect` (that same state at the end of the address loop, with the
-///    watchdog's cut). A caller may retry a `NotSent` freely.
+///    exists, `LocalResourceUnavailable` (set outside classify: a guard that is not ready, before
+///    any client exists, or a failed adopt on a ready guard, which happens inside the client's
+///    connect loop after the socket exists and is refused: the guard puts its refusal socket under
+///    the library's number, and if that `dup3` fails it shuts the library's socket down instead
+///    (`ReleaseRecord::refusal_failed`), so no byte leaves in either case (after the shutdown the
+///    connect can still complete, but the first send fails with EPIPE; observed on Linux 7.0); the
+///    refusal works only on a ready guard, and the caller must build no client on a guard that is
+///    not ready), `PreWriteError` (an allow-listed connect-class error while
+///    the header writer never fired, spike-plan §0 C5) and `DeadlineDuringConnect` (that same
+///    state at the end of the address loop, with the watchdog's cut). A caller may retry a
+///    `NotSent` freely.
 ///  - `Ambiguous`: request bytes may have left; the effect is unknown.
 ///  - `EffectAssumed`: a 2xx status line was read after the whole request body was written, but the
 ///    response did not complete (§0 C6 / Q1), or its body was not identity-encoded.

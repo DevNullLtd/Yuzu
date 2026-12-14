@@ -44,8 +44,11 @@ namespace yuzu::server::outbound {
     }
 }
 
-/// Pre-write errors caused by this host, not by the destination: a second address would fail the
-/// same way, so the address loop stops on them (R4, N6).
+/// Pre-write errors caused by this host, not by the destination. `InvalidHeaders` and
+/// `SSLLoadingCerts` do not depend on the address, so a second address would fail the same way.
+/// `BindIPAddress` may not repeat on an address of another family (the source address has one
+/// family). The address loop is to stop on all three (R4, N6), which can skip an address of
+/// another family that would have worked.
 [[nodiscard]] constexpr bool local_failure(httplib::Error e) noexcept {
     using E = httplib::Error;
     return e == E::InvalidHeaders || e == E::SSLLoadingCerts || e == E::BindIPAddress;
@@ -88,7 +91,8 @@ struct SendFacts {
 }
 
 /// A complete response. A-NB1: a close-delimited body ended by our own watchdog's shutdown reads as
-/// a clean EOF, so a `true` from `send()` is not a complete response then. A-S4 (fail closed): the
+/// a clean EOF over plain HTTP; over TLS the read fails instead. Either way it is not complete, so
+/// a `true` from `send()` is not a complete response then. A-S4 (fail closed): the
 /// facts must also agree with it (A-S4 rev 2). A `true` with no final status (below 200: httplib's
 /// "none" is -1, ours is 0, and a 1xx, 101..199, is interim and never final: A-S4 rev 3), or with a
 /// body flag saying the body was over the cap, cut short or unreadable, is inconsistent and never

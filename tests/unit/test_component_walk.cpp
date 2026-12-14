@@ -324,6 +324,25 @@ TEST_CASE("component walk: an unreadable root is dir_unreadable", "[runtime][com
     CHECK(paths(r) == std::vector<std::string>{"/ok/a.jar"});
 }
 
+TEST_CASE("component walk: an entry whose name the leg cannot spell is dir_unreadable, never entered or a candidate",
+          "[runtime][component_walk][component_inventory]") {
+    MemTree fs;
+    DirEntry bad_jar{"bad.jar", T::file};
+    bad_jar.gap = yuzu::shared::file_search::GapCause::name_too_long;
+    DirEntry bad_dir{"bad", T::dir};
+    bad_dir.gap = yuzu::shared::file_search::GapCause::name_too_long;
+    dir(fs, "/r", {bad_jar, bad_dir, D("open"), F("top.jar")});
+    dir(fs, "/r/bad", {F("hidden.jar")});
+    dir(fs, "/r/open", {F("a.jar")});
+
+    const auto r = run(fs, {}, {"/r"});
+
+    CHECK(r.stop == Stop::dir_unreadable);
+    CHECK(paths(r) == std::vector<std::string>{"/r/top.jar", "/r/open/a.jar"});
+    CHECK(fs.listed == std::vector<std::string>{"/r", "/r/open"});
+    CHECK(r.stats.entries == 4 + 1);
+}
+
 TEST_CASE("component walk: a listing cut at max_dir_entries is dir_truncated with the rest intact",
           "[runtime][component_walk][component_inventory]") {
     MemTree fs;
@@ -538,4 +557,22 @@ TEST_CASE("component walk: the default policy is the Java scan's; a policy chang
         CHECK(paths(r) == std::vector<std::string>{"/opt/app/Cellar/y.jar"});
         CHECK(r.stats.dirs_excluded == 1);
     }
+}
+
+TEST_CASE("component walk: every Stop reports its one fixed token",
+          "[runtime][component_walk][component_inventory]") {
+    const std::pair<Stop, std::string_view> table[] = {
+        {Stop::complete, "complete"},
+        {Stop::budget_entries, "budget_entries"},
+        {Stop::budget_time, "budget_time"},
+        {Stop::anchor_rows, "anchor_rows"},
+        {Stop::section_rows, "section_rows"},
+        {Stop::depth, "depth"},
+        {Stop::dir_unreadable, "dir_unreadable"},
+        {Stop::dir_truncated, "dir_truncated"},
+        {Stop::archive_unenumerated, "archive_unenumerated"},
+        {Stop::archive_changed, "archive_changed"},
+    };
+    for (const auto& [stop, token] : table)
+        CHECK(to_token(stop) == token);
 }

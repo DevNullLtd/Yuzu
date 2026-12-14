@@ -10,8 +10,6 @@
 
 #if !defined(_WIN32)
 
-#include <macos_network_mounts.hpp> // self-gated to __APPLE__
-
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
@@ -39,26 +37,11 @@ namespace {
     return p;
 }
 
-#if defined(__APPLE__)
-
+// The shared reader's network mounts. A table it could not read in full, or a line it could not parse, is a mount this
+// plan did not see, so the plan refuses the table instead of walking with part of a guard.
 [[nodiscard]] std::optional<std::vector<std::string>> read_network_mounts() {
-    return shared::read_macos_network_mounts();
+    return shared::fs_walk::whole_mounts(shared::fs_walk::read_network_mounts());
 }
-
-#else
-
-// /proc/<pid>/mountinfo, reached hop by hop (/proc/self is itself a link) and streamed.
-[[nodiscard]] std::optional<std::vector<std::string>> read_network_mounts() {
-    const Acquired proc = PosixFs{}.acquire("/proc/" + std::to_string(::getpid()));
-    if (!proc.opened())
-        return std::nullopt;
-    const shared::FileOpen f = shared::open_file_no_follow_at(proc.fd(), "mountinfo");
-    if (!f.opened())
-        return std::nullopt;
-    return read_mountinfo_stream([fd = f.file.fd()](char* buf, std::size_t len) { return ::read(fd, buf, len); });
-}
-
-#endif
 
 } // namespace
 

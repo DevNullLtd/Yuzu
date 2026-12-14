@@ -288,6 +288,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"network_config", "dns_cache", kWin | kLin},
     {"network_config", "arp", kWin | kLin | kMac},
     {"network_config", "routes", kWin | kLin | kMac},
+    {"network_config", "mapped_drives", kWin},
     {"network_diag", "listening", kWin | kLin | kMac},
     {"network_diag", "connections", kWin | kLin | kMac},
     {"os_info", "os_name", kWin | kLin | kMac},
@@ -311,6 +312,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"printing", "printers", kWin | kLin | kMac},
     {"printing", "jobs", kWin | kLin | kMac},
     {"printing", "clear_queue", kWin | kLin | kMac},
+    {"printing", "printer_connections", kWin},
     {"privacy_permissions", "permissions", kWin | kLin | kMac},
     {"processes", "list", kWin | kLin | kMac},
     {"processes", "list_hashed", kWin | kLin | kMac},
@@ -337,6 +339,8 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     // san_inventory: planned on every leg (applicable).
     {"san_inventory", "fc_hba", kWin | kLin | kMac},
     {"san_inventory", "iscsi", kWin | kLin | kMac},
+    // imprint: configure is supported on every leg (the store and the switch).
+    {"imprint", "configure", kWin | kLin | kMac},
     {"sccm", "client_version", kWin},
     {"sccm", "site", kWin},
     {"script_exec", "exec", kWin | kLin | kMac},

@@ -12,6 +12,8 @@
 
 #include "remote_access_audit_legs.hpp"
 
+#include <network_fstype.hpp>
+
 #include <algorithm>
 #include <map>
 #include <string>
@@ -665,7 +667,7 @@ TEST_CASE("remote_access_audit legs: the config half honours the same run-start 
     // a glob Include whose DIRECTORY is a link to a whole-directory mount: the directory compare on
     // the resolved spelling fires, nothing is listed. The resolver answers `//mnt/shares`, so the
     // helper's normalisation is what lets the byte compare see it.
-    // MUTATION: under_prefix(dir_resolved) -> dir_norm lists the directory; dropping lexical_normal
+    // MUTATION: under_network_mount(dir_resolved) -> dir_norm lists the directory; dropping lexical_normal
     // from one_hop misses the `//` spelling.
     f = healthy();
     f.prefixes = std::vector<std::string>{"/mnt/shares"};
@@ -775,32 +777,21 @@ TEST_CASE("remote_access_audit legs: the config half honours the same run-start 
     CHECK(l.reason.find(unreadable) == l.reason.rfind(unreadable));
 }
 
-TEST_CASE("remote_access_audit legs: add_data_volume_aliases adds the other spelling of every mount prefix",
-          "[remote_access_audit][legs]") {
-    std::vector<std::string> p{"/System/Volumes/Data/Users/alice", "/Users/bob", "/"};
-    add_data_volume_aliases(p);
-    CHECK(p == std::vector<std::string>{"/System/Volumes/Data/Users/alice", "/Users/bob", "/", "/Users/alice",
-                                        "/System/Volumes/Data/Users/bob"});
-
-    // the Data volume's own root, a relative or empty entry and an empty table add nothing
-    std::vector<std::string> none{"/System/Volumes/Data", "relative/path", ""};
-    add_data_volume_aliases(none);
-    CHECK(none.size() == 3);
-
-    // a sibling directory that merely shares the name prefix is aliased as an ordinary path
-    std::vector<std::string> sibling{"/System/Volumes/DataX/y"};
-    add_data_volume_aliases(sibling);
-    REQUIRE(sibling.size() == 2);
-    CHECK(sibling[1] == "/System/Volumes/Data/System/Volumes/DataX/y");
+namespace {
+// The list the macOS reader hands list_posix: each mount in both Data-volume spellings.
+std::vector<std::string> both_spellings(std::vector<std::string> mounts) {
+    yuzu::shared::add_macos_data_volume_aliases(mounts);
+    return mounts;
 }
+} // namespace
 
 TEST_CASE("remote_access_audit legs: a mount recorded under the macOS Data volume covers the firmlinked spelling",
           "[remote_access_audit][legs]") {
-    // The fake hands list_posix the table as the kernel lists it (RAW): the macOS alias expansion
-    // is list_posix's own step, so deleting it from the production path turns this test red.
-    // The mount is named /System/Volumes/Data/Users/alice, the home is walked as /Users/alice. personal-data-ok: synthetic fixture account
+    // The fake hands list_posix the list the macOS reader makes (both spellings of each mount); list_posix
+    // judges that list as it is. The mount is named /System/Volumes/Data/Users/alice, the home is walked as
+    // /Users/alice. personal-data-ok: synthetic fixture account
     auto f = healthy_macos();
-    f.prefixes = std::vector<std::string>{"/System/Volumes/Data/Users/alice"};
+    f.prefixes = both_spellings({"/System/Volumes/Data/Users/alice"});
     f.homes = {HomeEntry{"alice", "/Users/alice"}, HomeEntry{"bob", "/Users/bob"}};
     f.account_probe = [](const HomeEntry&) { return true; };
     f.key_files["/Users/alice/.ssh/authorized_keys"] = ok(kAliceKey);
@@ -814,7 +805,8 @@ TEST_CASE("remote_access_audit legs: a mount recorded under the macOS Data volum
     CHECK(has_token(l, "macos:remote_access_audit:keys:network_mount_skipped"));
     CHECK(row_with(l.rows, "key|bob|") != "");     // the local home is still audited
 
-    // negative control: the same RAW table on the Linux leg (no alias expansion) lets the home open
+    // negative control: the same single spelling, with no alias made, lets the home open: list_posix adds no
+    // spelling of its own
     f = healthy();
     f.roots = {"/Users"};
     f.prefixes = std::vector<std::string>{"/System/Volumes/Data/Users/alice"};
@@ -828,7 +820,7 @@ TEST_CASE("remote_access_audit legs: a mount recorded under the macOS Data volum
     // entry spelled through the Data volume, and the entry's reader is never called
     f = healthy_macos();
     f.config_files["/etc/ssh/sshd_config"] = ok("AuthorizedKeysFile /System/Volumes/Data/Users/alice/.ssh/k\n");
-    f.prefixes = std::vector<std::string>{"/Users/alice"};
+    f.prefixes = both_spellings({"/Users/alice"});
     f.homes = {HomeEntry{"bob", "/Users/bob"}};
     f.abs_files["/System/Volumes/Data/Users/alice/.ssh/k"] = ok(kAliceKey);
     l = list_posix(f.build());
@@ -842,7 +834,7 @@ TEST_CASE("remote_access_audit legs: a mount recorded under the macOS Data volum
     f = healthy_macos();
     f.config_files["/etc/ssh/sshd_config"] = ok("Include /System/Volumes/Data/net/ssh.conf\n");
     f.config_files["/System/Volumes/Data/net/ssh.conf"] = ok("PermitRootLogin yes\n");
-    f.prefixes = std::vector<std::string>{"/net"};
+    f.prefixes = both_spellings({"/net"});
     l = list_posix(f.build());
     CHECK_FALSE(f.touched_under("/System/Volumes/Data/net"));
     CHECK(has_token(l, "macos:remote_access_audit:include:network_mount_skipped"));

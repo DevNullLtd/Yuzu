@@ -36,12 +36,15 @@
 
 #include "printing_ipp.hpp"
 #include "printing_parsers.hpp"
+#include <session_bridge_wire.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <optional>
 #include <span>
 #include <string>
@@ -1113,4 +1116,52 @@ TEST_CASE("encode_request refuses a value that does not fit the 16-bit IPP lengt
     CHECK_FALSE(ipp::encode_request(ipp::kGetJobs, 1, {{ipp::kTagUri, "printer-uri", edge, {}}}).empty());
     CHECK(ipp::encode_request(ipp::kGetJobs, 1, {{ipp::kTagKeyword, "requested-attributes", "job-id", {big}}}).empty());
     CHECK(ipp::encode_request(ipp::kGetJobs, 1, {{ipp::kTagUri, big, "v", {}}}).empty());
+}
+
+// ──────────────────────────────────────────── printer enumeration readers ──
+
+TEST_CASE("printer_connections rows survive the daemon's reduction of helper output",
+          "[printing][format][session]") {
+    namespace wire = yuzu::shared::session_wire;
+    PrinterRow p;
+    p.name = "\\\\printsrv\\Office|East"; // a connection name with backslashes and a pipe
+    p.state = "idle";
+    p.state_reasons = "-";
+    p.make_model = "-";
+    p.uri = "-";
+    p.queued_jobs = 0;
+
+    const std::string rows[] = {
+        format_printer_row(p),
+        "printer|none",
+        format_printer_unavailable_row("windows:winspool:enum_printers_failed"),
+    };
+    std::string output;
+    for (const auto& r : rows) {
+        INFO(r);
+        CHECK(r.starts_with("printer|"));
+        CHECK(wire::helper_row_key_allowed(r));
+        output += r;
+        output += '\n';
+    }
+    const auto reduced = wire::sanitize_output(output);
+    CHECK(reduced.dropped == 0);
+    REQUIRE(reduced.lines.size() == std::size(rows));
+    for (std::size_t i = 0; i < std::size(rows); ++i)
+        CHECK(reduced.lines[i] == rows[i]);
+
+    // A control byte in a printer name is erased by the reduction; the row stays one printer row.
+    p.name = "Front\tDesk";
+    const auto tabbed = wire::sanitize_output(format_printer_row(p));
+    CHECK(tabbed.dropped == 0);
+    REQUIRE(tabbed.lines.size() == 1);
+    CHECK(tabbed.lines[0].starts_with("printer|FrontDesk|"));
+}
+
+TEST_CASE("a failed printer enumeration is printer|unavailable|<token>, never zero rows with an OK "
+          "status; macOS and Linux answer printer|unsupported",
+          "[printing][format]") {
+    CHECK(format_printer_unavailable_row("windows:winspool:enum_printers_failed") ==
+          "printer|unavailable|windows:winspool:enum_printers_failed");
+    CHECK(kPrinterConnectionsUnsupportedRow == "printer|unsupported|windows_only");
 }

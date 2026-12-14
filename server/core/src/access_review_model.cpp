@@ -6,6 +6,7 @@
 #include "data_export.hpp"
 #include "directory_sync.hpp"
 #include "engine_principal_store.hpp"
+#include "management_group_store.hpp"
 #include "mgmt_group_limits.hpp"
 #include "rbac_store.hpp"
 
@@ -206,6 +207,10 @@ build_access_review(AuthDB* users, RbacStore* rbac, EnginePrincipalStore* engine
         // re-querying `role_permissions` per role per principal.
         std::unordered_set<std::string> distinct;
         for (const auto& role_name : role_names) {
+            // A role the group store refuses grants nothing on a group (#7858): it stays listed
+            // in `roles` and is not counted. Fleet-wide rows count every role.
+            if (!scope_id.empty() && ManagementGroupStore::role_refused_at_group_scope(role_name))
+                continue;
             auto it = role_perm_memo.find(role_name);
             if (it != role_perm_memo.end())
                 distinct.insert(it->second.begin(), it->second.end());

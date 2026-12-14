@@ -21,13 +21,9 @@
  *     reading the unpacked layout silently pulls quota/reserved from the
  *     wrong offset. Verified by compilation on this host 2026-09-02.
  *
- * getmntinfo(3) returns a process-wide STATIC buffer and is documented
- * not-thread-safe; every call below goes through snapshot_mounts(), which
- * serializes the call behind a mutex and copies the array out before
- * releasing the lock. The libc-owned buffer itself is never released (the
- * thread-safe alternative, getmntinfo_r_np, would require the caller to
- * release its caller-owned result -- serializing plain getmntinfo avoids
- * that entirely).
+ * Every call below goes through snapshot_mounts(), which reads the kernel's cached mount table through the shared
+ * snapshot call (macos_network_mounts.hpp: getmntinfo_r_np, an allocation the caller owns from the moment it is
+ * acquired) and copies the array out, so no two workers share a buffer and no lock is needed.
  *
  * Volume-lineage duplication note: a single APFS volume can appear at
  * multiple mount points (e.g. `/` and `/System/Volumes/Update/mnt1` are the
@@ -42,6 +38,8 @@
 
 #include <yuzu/agent/scoped_fd.hpp>
 
+#include <macos_network_mounts.hpp> // yuzu::shared::with_macos_mount_table
+
 #include <sys/param.h>
 #include <sys/mount.h>
 #include <sys/attr.h>
@@ -53,7 +51,7 @@
 #include <cstring>
 #include <cstdint>
 #include <limits>
-#include <mutex>
+#include <optional>
 #include <span>
 #include <string> // std::string -- denied_detail; previously transitive
 #include <vector>
@@ -62,11 +60,8 @@ namespace yuzu::filesystem_posture {
 
 namespace {
 
-// getmntinfo(3) writes to a static per-process buffer and is NOT
-// thread-safe; every entry point below calls getmntinfo on a bounded
-// dispatch-pool thread, so serialize the call and copy the array out while
-// still holding the lock -- no caller ever sees a bare pointer into the
-// shared static buffer.
+// The mount table as a copy: the shared snapshot call answers MNT_NOWAIT (the kernel's cache, never blocking on a
+// wedged remote mount) into an allocation it owns.
 struct MntSnapshot {
     std::vector<struct statfs> entries;
     bool ok = false;
@@ -74,21 +69,14 @@ struct MntSnapshot {
 };
 
 MntSnapshot snapshot_mounts() {
-    static std::mutex mutex;
-    std::lock_guard<std::mutex> lock(mutex);
-
-    struct statfs* mnt = nullptr;
-    const int n = ::getmntinfo(&mnt, MNT_NOWAIT); // MNT_NOWAIT: return the kernel's
-                                                   // cached statfs, never block on a
-                                                   // wedged remote mount.
     MntSnapshot out;
-    if (n <= 0) {
+    const auto copied = yuzu::shared::with_macos_mount_table([&out](const struct statfs* table, int n) {
+        out.entries.assign(table, table + n);
+        return std::optional{true};
+    });
+    out.ok = copied.has_value();
+    if (!out.ok)
         out.err = errno;
-        return out;
-    }
-    out.entries.assign(mnt, mnt + n); // copy under the lock; mnt is libc-owned,
-                                      // never freed.
-    out.ok = true;
     return out;
 }
 
