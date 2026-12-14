@@ -264,6 +264,9 @@ struct DirTally {
     bool capped{false};
 };
 
+// A declared product name that was kept fits the matcher's name cap, so product_matches always answers.
+static_assert(yuzu::shared::binary_version::kMaxProductNameBytes <= fsr::kMaxCanonicalNameBytes);
+
 /// What one file's header read means for a search that carries a version or product filter.
 enum class VersionVerdict {
     report,    ///< every filter that is set holds: the file is a match
@@ -273,7 +276,9 @@ enum class VersionVerdict {
 
 /// ONE rule for the whole filter. A recognised binary that parsed is judged field by field: each filter that is
 /// set is tested against its own field, and a field the file does not declare fails that filter only. A file that
-/// is no binary is a clean non-match. Anything else, and a read that did not complete, is `unreadable`.
+/// is no binary is a clean non-match. Anything else, and a read that did not complete, is `unreadable`. So is a
+/// product name too long to have been kept (`product_name_over`) under a product filter: a pattern with a `*` may
+/// match it, so it is a gap, never a miss. The product filter is a pattern over the ASCII-folded declared name.
 [[nodiscard]] inline VersionVerdict judge_version(const std::optional<fsr::VersionFilter>& want_version,
                                                   const std::string& want_product, const VersionFacts& v) {
     namespace bv = yuzu::shared::binary_version;
@@ -285,9 +290,12 @@ enum class VersionVerdict {
         return VersionVerdict::unreadable;
     if (want_version && (v.facts.version.empty() || !want_version->matches(v.facts.version)))
         return VersionVerdict::skip;
-    if (!want_product.empty() &&
-        (v.facts.product_name.empty() || fsr::fold_ascii(v.facts.product_name) != want_product))
-        return VersionVerdict::skip;
+    if (!want_product.empty()) {
+        if (v.facts.product_name_over)
+            return VersionVerdict::unreadable;
+        if (v.facts.product_name.empty() || !fsr::product_matches(want_product, v.facts.product_name))
+            return VersionVerdict::skip;
+    }
     return VersionVerdict::report;
 }
 

@@ -288,6 +288,13 @@ VersionFacts declares(std::vector<std::uint32_t> version, std::string product = 
     return v;
 }
 
+/// The same, for a file whose declared ProductName was over the bound and so was not kept.
+VersionFacts declares_over(std::vector<std::uint32_t> version) {
+    VersionFacts v = declares(std::move(version));
+    v.facts.product_name_over = true;
+    return v;
+}
+
 VersionFacts answers(bv::Outcome o) {
     return {true, {.outcome = o}};
 }
@@ -3112,6 +3119,66 @@ TEST_CASE("file_search driver: a cursor is bound to the filter it was issued und
     const auto added = parse_request("/r", kCtl, "files", unfiltered.cursor, fsr::byte_exact(), &normalise_root, ">=5", "", true);
     REQUIRE(added.has_value());
     CHECK(checked_slice(*added, plain.b).reason == "bad_cursor");
+}
+
+TEST_CASE("file_search driver: a product filter is a glob over the declared name, through the walk",
+          "[file_search][file_search_driver][product]") {
+    const auto rig_of = [] {
+        auto rig = std::make_unique<Rig>();
+        for (const char* n : {"a", "b", "c", "d"})
+            rig->fs.add_file(std::string("/r/yuzu-fs-control-") + n + ".bin", "");
+        rig->version_override = [](const std::string& p) {
+            if (p.ends_with("-a.bin"))
+                return declares({1}, "Microsoft Office Professional");
+            if (p.ends_with("-b.bin"))
+                return declares({1}, "Microsoft Word");
+            if (p.ends_with("-c.bin"))
+                return declares({1}, "OFFICE");
+            return declares({1}); // no product
+        };
+        return rig;
+    };
+    const auto names_for = [&](const std::string& product) {
+        const auto rig = rig_of();
+        const Run run = search_filtered(*rig, kCtl, "", product);
+        CHECK(count_rows(run, "gap|") == 0);
+        CHECK(complete(run));
+        return found(run);
+    };
+    CHECK(names_for("*OFFICE*") == Strs{"/r/yuzu-fs-control-a.bin", "/r/yuzu-fs-control-c.bin"});
+    CHECK(names_for("office") == Strs{"/r/yuzu-fs-control-c.bin"}); // no wildcard: equal, not a fragment
+    CHECK(names_for("Microsoft ?ord") == Strs{"/r/yuzu-fs-control-b.bin"});
+    CHECK(names_for("microsoft*") == Strs{"/r/yuzu-fs-control-a.bin", "/r/yuzu-fs-control-b.bin"});
+    CHECK(names_for("*").size() == 3); // every file that declares a product; the one that declares none is no match
+}
+
+TEST_CASE("file_search driver: a product name too long to judge is a gap, never a miss",
+          "[file_search][file_search_driver][product]") {
+    Rig rig;
+    for (const char* n : {"over", "hit", "miss", "stale"})
+        rig.fs.add_file(std::string("/r/yuzu-fs-control-") + n + ".bin", "");
+    rig.version_override = [](const std::string& p) {
+        if (p.ends_with("-over.bin"))
+            return declares_over({1});
+        if (p.ends_with("-hit.bin"))
+            return declares({1}, "Microsoft Office");
+        if (p.ends_with("-miss.bin"))
+            return declares({1}, "Microsoft Word");
+        return declares_over({2}); // over-long too, but its version fails first
+    };
+    const Run run = search_filtered(rig, kCtl, "=1", "*office*");
+    CHECK(found(run) == Strs{"/r/yuzu-fs-control-hit.bin"});
+    CHECK(count_rows(run, "gap|/r/yuzu-fs-control-over.bin|version_unreadable") == 1);
+    CHECK(count_rows(run, "gap|") == 1); // not the miss, and not the file whose version is no match
+    CHECK_FALSE(complete(run));
+    // a search with no product filter does not judge the product: the version alone reports the over-long file
+    Rig plain;
+    plain.fs.add_file("/r/yuzu-fs-control-over.bin", "");
+    plain.version_override = [](const std::string&) { return declares_over({1}); };
+    const Run no_product = search_filtered(plain, kCtl, "=1");
+    CHECK(found(no_product) == Strs{"/r/yuzu-fs-control-over.bin"});
+    CHECK(count_rows(no_product, "gap|") == 0);
+    CHECK(complete(no_product));
 }
 
 // ---- the device load check ----
