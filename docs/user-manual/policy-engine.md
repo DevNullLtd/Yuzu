@@ -526,8 +526,7 @@ that use it first.
 
 Retained `policy_status` rows hold only the verdict and the token for such a check, so there is nothing to clean up
 for it; deleting a policy (`DELETE /api/policies/{id}`, `Policy:Delete`) removes its status rows. The deployment
-assumption behind this is the hard-cutover contract in the [upgrade guide](upgrading.md): a fresh database with no
-data imported from earlier builds.
+assumption behind this is the hard-cutover contract in the [upgrade guide](upgrading.md): a fresh database.
 
 Implementation/lifecycle: the thread is `PolicyEvaluator`
 (`policy_evaluator.{hpp,cpp}`), wired in `server.cpp` against a hoisted shared
