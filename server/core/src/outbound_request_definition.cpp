@@ -61,10 +61,11 @@ bool within(const OutcomeRule& r, unsigned lo, unsigned hi) noexcept {
 }
 
 /// Does the status range `lo` to `hi` (inclusive) hold a status that, on a mutation, can only be
-/// read as ambiguous: 100-199, 408 or 500-599? A rule that meets one must be `Ambiguous`, and the
-/// not-processed list may not hold one. The one definition both checks use.
+/// read as ambiguous: 100-199, 408, 425, 499 or 500-599? A rule that meets one must be
+/// `Ambiguous`, and the not-processed list may not hold one. The one definition both checks use.
 constexpr bool meets_ambiguous_only(unsigned lo, unsigned hi) noexcept {
-    return (lo <= 199 && hi >= 100) || (lo <= 408 && hi >= 408) || (lo <= 599 && hi >= 500);
+    return (lo <= 199 && hi >= 100) || (lo <= 408 && hi >= 408) || (lo <= 425 && hi >= 425) ||
+           (lo <= 499 && hi >= 499) || (lo <= 599 && hi >= 500);
 }
 
 /// The variables of a definition by name.
@@ -452,7 +453,7 @@ Check check_rule(const OutcomeRule& r, bool mutation, const std::string& where) 
     }
     if (!mutation)
         return std::nullopt;
-    // On a mutation, 1xx, 408, 5xx and 3xx are never read as "it did not happen".
+    // On a mutation, 1xx, 408, 425, 499, 5xx and 3xx are never read as "it did not happen".
     const bool maybe_effect =
         r.outcome == RuleOutcome::Ambiguous || r.outcome == RuleOutcome::EffectAssumed;
     if (meets(r, 300, 399) && !maybe_effect)

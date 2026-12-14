@@ -17,11 +17,11 @@
 ///     needs no encoding and cannot spell a dot segment.
 ///   - none of the reserved headers can be set, and no header name or query name repeats
 ///     (ignoring ASCII case).
-///   - on a mutation, an outcome rule cannot read 100 to 199, 408, 500 to 599 or a redirect as a
-///     no-effect verdict: those statuses can only be ambiguous and a redirect only ambiguous or an
-///     assumed effect. The not-processed list may not hold any such status. A "rejected" verdict
-///     on a success status needs a pointer into the body to justify it: not the empty root
-///     pointer, unless the rule also compares a literal.
+///   - on a mutation, an outcome rule cannot read 100 to 199, 408, 425, 499, 500 to 599 or a
+///     redirect as a no-effect verdict: those statuses can only be ambiguous and a redirect only
+///     ambiguous or an assumed effect. The not-processed list may not hold any such status. A
+///     "rejected" verdict on a success status needs a pointer into the body to justify it: not
+///     the empty root pointer, unless the rule also compares a literal.
 ///   - the wire key (the key a receiver-dedup mutation sends so the vendor can recognise a
 ///     repeat) appears only in a receiver-dedup mutation whose key is carried in the body: as a
 ///     whole path segment and once in the body at the declared pointer. A header-carrier
@@ -97,7 +97,8 @@ enum class DefinitionFaultCode : std::uint8_t {
     LiteralWithoutPointer,  ///< a rule compares a literal but names no pointer
     RejectedOn2xxNeedsPointer, ///< "rejected" on a success status with no pointer, or the root one
                                ///< and no literal
-    RuleOnAmbiguousOnlyStatus, ///< a mutation rule on 100-199, 408 or 500-599 that is not ambiguous
+    RuleOnAmbiguousOnlyStatus, ///< a mutation rule on 100-199, 408, 425, 499 or 500-599, not
+                               ///< ambiguous
     RuleOnRedirect,            ///< a mutation rule on 3xx that is neither ambiguous nor assumed
     EffectAssumedRange,        ///< "effect assumed" outside 300-399 or off a mutation
     TooManyEntries,            ///< more than kMaxTemplateEntries path segments, params or headers
