@@ -537,7 +537,7 @@ def changed_files(base, head, root=ROOT):
             # "unavailable" only when git ran and exited with an error; a signal, an overrun or a
             # start failure is git's own failure, named as such.
             cause = e.__cause__
-            what = (f"commit {ref} unavailable" if isinstance(cause, subprocess.CalledProcessError)
+            what = (f"commit {ref} unavailable ({e})" if isinstance(cause, subprocess.CalledProcessError)
                     and cause.returncode > 0 else f"cannot check commit {ref}: {e}")
             raise RuntimeError(f"{what} - cannot evaluate, failing closed") from e
     out = bounded_git.run_repo_git(root, "diff", "--name-only", "--no-renames", base, head, "--")

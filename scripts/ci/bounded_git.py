@@ -63,7 +63,12 @@ GIT_CONFIG_ARGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null
 
 
 class OutputReadError(OSError):
-    """An OSError raised while the child ran (reading its pipes), not while starting it."""
+    """An OSError raised while the child ran (reading its pipes), not while starting it.
+
+    `killed` says whether run_bounded() killed the child (it had not exited when the read failed).
+    """
+
+    killed = True
 
 
 def _abandon(proc, drain):
@@ -105,7 +110,10 @@ def run_bounded(argv, env=None, timeout=GIT_TIMEOUT, drain=GIT_DRAIN, input=None
     try:
         out, err = proc.communicate(input=input, timeout=timeout)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        try:
+            proc.kill()
+        except OSError:
+            pass  # it exited, or cannot be killed: the drain and wait below are bounded either way
         try:
             _, err = proc.communicate(timeout=drain)
         except subprocess.TimeoutExpired as e2:
@@ -138,7 +146,9 @@ def run_bounded(argv, env=None, timeout=GIT_TIMEOUT, drain=GIT_DRAIN, input=None
     if out is None or err is None:
         # On Windows communicate() reads the pipes in threads, and a failed read there is printed,
         # not raised: the output comes back as None. Name it like any other failed read.
-        raise OutputReadError(errno.EIO, "a read of the child's output failed, and the output was lost")
+        lost = OutputReadError(errno.EIO, "a read of the child's output failed, and the output was lost")
+        lost.killed = False  # the child had already exited
+        raise lost
     if proc.returncode:
         raise subprocess.CalledProcessError(proc.returncode, argv, out, err)
     return (out, err) if with_stderr else out
@@ -210,9 +220,9 @@ def run_git(root, *args, env=None, note="", timeout=GIT_TIMEOUT, input=None, wit
         raise RuntimeError(f"git {args[0]} failed in {root} (exit status {e.returncode}){detail}{note}; this lint "
                            f"needs a git checkout") from e
     except OutputReadError as e:
-        raise RuntimeError(f"git {args[0]} started in {root}, but reading its output failed: {e}{note}; it was "
-                           f"killed, but a process it started (on Windows, the git under Git for Windows' "
-                           f"launcher) may still be running") from e
+        after = ("; it was killed, but a process it started (on Windows, the git under Git for Windows' launcher) "
+                 "may still be running") if e.killed else ""
+        raise RuntimeError(f"git {args[0]} started in {root}, but reading its output failed: {e}{note}{after}") from e
     except OSError as e:
         if e.errno in SYSTEM_ERRNOS or getattr(e, "winerror", None) in SYSTEM_WINERRORS:
             raise RuntimeError(f"git could not be started for `git {args[0]}` in {root}: {e}; the system could "
@@ -236,7 +246,11 @@ def run_git(root, *args, env=None, note="", timeout=GIT_TIMEOUT, input=None, wit
 # so a listing could match nothing and a lint pass by checking nothing (UP-9637-3, sec-9637-g8-1).
 KEPT_VARS = ("GIT_CEILING_DIRECTORIES", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_SYSTEM")
 # Set on every call made with repo_env(); see its docstring.
-SET_VARS = {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+SET_VARS = {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0",
+            "GIT_TRACE2": "0", "GIT_TRACE2_EVENT": "0", "GIT_TRACE2_PERF": "0"}
+# The `-t` tags `git ls-files` writes (cached, skip-worktree, unmerged, removed, changed,
+# to be killed, other). An entry with any other shape is refused as malformed.
+LS_FILES_TAGS = b"HSMRCK?"
 
 
 def repo_env(root=None):
@@ -246,13 +260,22 @@ def repo_env(root=None):
     set (a hook's GIT_DIR or GIT_INDEX_FILE, `rebase -x`, a trace or redirect switch) reaches
     the call, and no git call is needed to decide. Removing GIT_CONFIG_PARAMETERS and
     GIT_CONFIG_COUNT also drops `-c` settings passed through the environment (safe.directory in
-    a container, say). The note is empty when nothing was removed. Windows environment names are
-    case-insensitive, so `Git_Dir` is removed there too.
+    a container, say). The note names every caller variable removed, SET_VARS aside, and is
+    empty when there is none. Windows environment names are case-insensitive, so `Git_Dir` is
+    removed there too.
 
     SET_VARS: GIT_OPTIONAL_LOCKS=0, so a call killed at its bound leaves no index.lock behind;
     GIT_NO_LAZY_FETCH=1 (git 2.45 and later), so a partial clone never fetches a missing object
     (and runs core.sshCommand) during a listing or a read; GIT_TERMINAL_PROMPT=0, so a fetch
-    never waits for a password. `root` is unused, kept so callers read the same either way.
+    never waits for a password; GIT_TRACE2, GIT_TRACE2_EVENT and GIT_TRACE2_PERF set to "0",
+    which overrides the trace2.normalTarget, eventTarget and perfTarget settings of any config
+    file git still reads (an empty value would not), so a trace cannot be written into the
+    output (sec-9637-g8b-1). The config files themselves are still read: KEPT_VARS choose them.
+
+    With `root`, `dirname(root)` is added to GIT_CEILING_DIRECTORIES, so git never looks above
+    root for a repository: a root that is not itself a repository (a source tarball unpacked
+    inside another checkout, say) fails instead of listing the outer repository's files
+    there, which are none, and passing.
     """
     def name(k):  # the name as git reads it
         return k.upper() if os.name == "nt" else k
@@ -262,6 +285,12 @@ def repo_env(root=None):
     note = f" (run without the caller's {', '.join(shown)})" if shown else ""
     env = {k: v for k, v in os.environ.items() if k not in removed}
     env.update(SET_VARS)
+    if root is not None:
+        top = os.path.realpath(str(root))
+        parent = os.path.dirname(top)
+        if parent != top:
+            ceiling = next((k for k in env if name(k) == "GIT_CEILING_DIRECTORIES"), "GIT_CEILING_DIRECTORIES")
+            env[ceiling] = os.pathsep.join(x for x in (parent, env.get(ceiling, "")) if x)
     return env, note
 
 
@@ -308,7 +337,12 @@ def ls_files(root, *args, reads=None, timeout=GIT_TIMEOUT):
     out = run_git(root, "ls-files", "-z", "-t", *args, env=env, note=note, timeout=timeout)
     # Each entry is "<status> <path>"; S marks a skip-worktree entry (a sparse checkout, or
     # `update-index --skip-worktree`), whose work-tree copy is absent or not what git tracks.
-    entries = [(e[:1], os.fsdecode(e[2:])) for e in out.split(b"\0") if e]
+    raw = [e for e in out.split(b"\0") if e]
+    malformed = [e[:40] for e in raw if len(e) < 3 or e[1:2] != b" " or e[:1] not in LS_FILES_TAGS]
+    if malformed:
+        raise RuntimeError(f"git ls-files in {root} wrote output that is not its `-t` listing (a trace or a "
+                           f"wrapper writing to stdout?): {malformed[:3]}{note}")
+    entries = [(e[:1], os.fsdecode(e[2:])) for e in raw]
     skipped = sorted(p for status, p in entries if status == b"S" and (reads is None or reads(p)))
     if skipped:
         raise SkipWorktreeError(f"skip-worktree entries in {root} (a sparse checkout?): {skipped}; this lint reads "

@@ -25,6 +25,7 @@ What this file proves:
   entry of a caller leaves room for one listing's worst case.
 
 The fsmonitor case needs git 2.36 or later (an older git reads core.fsmonitor as a hook path).
+The Callers checks list this repository, so the file needs a git checkout (a source tarball errors).
 The script exits non-zero unless every test ran and passed, and none was skipped.
 """
 import errno
@@ -136,7 +137,6 @@ class SelfTest(unittest.TestCase):
     def test_listing_environment_fsmonitor_and_skip_worktree(self):
         """repo_env() and ls_files() against scratch repositories (see the module docstring)."""
         saved = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith("GIT_")}
-        saved_lc_all = os.environ.get("LC_ALL")
         try:
             with tempfile.TemporaryDirectory(prefix="yuzu_test_bounded_git_") as tmp:
                 os.environ["GIT_CEILING_DIRECTORIES"] = str(Path(tmp).parent)
@@ -167,7 +167,8 @@ class SelfTest(unittest.TestCase):
                 self.assertEqual(bounded_git.KEPT_VARS, ("GIT_CEILING_DIRECTORIES", "GIT_CONFIG_GLOBAL",
                                                          "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_SYSTEM"))
                 self.assertEqual(bounded_git.SET_VARS, {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1",
-                                                        "GIT_TERMINAL_PROMPT": "0"})
+                                                        "GIT_TERMINAL_PROMPT": "0", "GIT_TRACE2": "0",
+                                                        "GIT_TRACE2_EVENT": "0", "GIT_TRACE2_PERF": "0"})
                 trace = Path(tmp) / "trace.out"
                 redirect = Path(tmp) / "redirect.out"
                 cases = {
@@ -197,20 +198,55 @@ class SelfTest(unittest.TestCase):
                             self.assertEqual(bounded_git.run_repo_git(Path(tmp), "ls-files", "-z"),
                                              b"a/x.txt\0b/y.txt\0")
                             self.assertFalse(trace.exists() or redirect.exists(), "a bounded call wrote a trace")
+                            named = sorted(k for k in setting if k not in bounded_git.SET_VARS)
                             self.assertEqual(repo_env(Path(tmp))[1], f" (run without the caller's "
-                                                                     f"{', '.join(sorted(setting))})")
+                                                                     f"{', '.join(named)})")
                         finally:
                             for key in setting:
                                 del os.environ[key]
                 self.assertEqual(repo_env(Path(tmp))[1], "")
                 # SET_VARS are always set, whatever the caller had, and never named as removed.
-                os.environ.update(GIT_OPTIONAL_LOCKS="1", GIT_NO_LAZY_FETCH="0", GIT_TERMINAL_PROMPT="1")
+                os.environ.update({k: "1" if v == "0" else "0" for k, v in bounded_git.SET_VARS.items()})
                 try:
                     env, note = repo_env(Path(tmp))
                     self.assertEqual(({k: env[k] for k in bounded_git.SET_VARS}, note), (bounded_git.SET_VARS, ""))
                 finally:
-                    for key in ("GIT_OPTIONAL_LOCKS", "GIT_NO_LAZY_FETCH", "GIT_TERMINAL_PROMPT"):
+                    for key in bounded_git.SET_VARS:
                         del os.environ[key]
+
+                # A config file git still reads (KEPT_VARS choose it) cannot send a trace2 trace
+                # into the output or anywhere else (sec-9637-g8b-1). Plain git proves each setting
+                # works: to a file on every system, and to /dev/stdout on POSIX, where it splices
+                # trace lines into the listing.
+                trace2_file = Path(tmp) / "trace2.out"
+                targets = [trace2_file.as_posix()] + (["/dev/stdout"] if os.name != "nt" else [])
+                for key in ("normalTarget", "eventTarget", "perfTarget"):
+                    for target in targets:
+                        with self.subTest(trace2=key, target=target):
+                            config = Path(tmp) / "trace2.gitconfig"
+                            config.write_text(f"[trace2]\n\t{key} = {target}\n", encoding="utf-8")
+                            os.environ["GIT_CONFIG_GLOBAL"] = str(config)
+                            try:
+                                plain = git("ls-files", "-z")
+                                if target == "/dev/stdout":
+                                    self.assertNotEqual(plain, b"a/x.txt\0b/y.txt\0", "the trace did not reach stdout")
+                                else:
+                                    self.assertTrue(trace2_file.exists(), f"trace2.{key} did not write its file")
+                                    trace2_file.unlink()
+                                self.assertEqual(ls_files(Path(tmp)), ["a/x.txt", "b/y.txt"])
+                                self.assertEqual(bounded_git.run_repo_git(Path(tmp), "ls-files", "-z"),
+                                                 b"a/x.txt\0b/y.txt\0")
+                                self.assertFalse(trace2_file.exists(), "a bounded call wrote a trace2 trace")
+                            finally:
+                                os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
+
+                # git never looks above root for a repository: a directory that is not one fails,
+                # where plain git would find the outer repository and list nothing (chaos-9637-g8b-2).
+                inner = Path(tmp) / "inner"
+                inner.mkdir()
+                self.assertEqual(git("ls-files", cwd=str(inner)), b"")
+                with self.assertRaisesRegex(RuntimeError, r"git ls-files failed in .*inner"):
+                    ls_files(inner)
 
                 # A configured core.fsmonitor hook runs on a plain `ls-files` (proved first, so
                 # the case cannot pass vacuously), but never on ls_files() or run_repo_git().
@@ -295,10 +331,17 @@ class SelfTest(unittest.TestCase):
             for k in [k for k in os.environ if k.startswith("GIT_")]:
                 del os.environ[k]
             os.environ.update(saved)
-            if saved_lc_all is None:
-                os.environ.pop("LC_ALL", None)
-            else:
-                os.environ["LC_ALL"] = saved_lc_all
+
+    def test_ls_files_refuses_output_that_is_not_a_listing(self):
+        """An entry without a `-t` tag and a space (a trace or a wrapper writing to stdout) is refused."""
+        for out in (b"H a\0trace: something\0", b"H a\0X b\0", b"H\0", b"Hab\0"):
+            with self.subTest(out=out), mock.patch("bounded_git.repo_env", return_value=({}, "")), \
+                    mock.patch("bounded_git.run_git", return_value=out), \
+                    self.assertRaisesRegex(RuntimeError, "not its `-t` listing"):
+                ls_files(ROOT)
+        with mock.patch("bounded_git.repo_env", return_value=({}, "")), \
+                mock.patch("bounded_git.run_git", return_value=b"H a\0? b c\0S d\0"):
+            self.assertEqual(ls_files(ROOT, reads=lambda p: False), ["a", "b c", "d"])
 
     def test_ls_files_returns_each_path_once(self):
         """A conflicted path, listed once per stage (`M` three times), comes back once, in order (UP-9637-5)."""
@@ -338,9 +381,9 @@ class SelfTest(unittest.TestCase):
                "git_config_global": "/g"}
         with mock.patch.object(os, "environ", env):
             with mock.patch.object(os, "name", "nt"):
-                on_windows = repo_env(ROOT)
+                on_windows = repo_env()
             with mock.patch.object(os, "name", "posix"):
-                on_posix = repo_env(ROOT)
+                on_posix = repo_env()
         added = bounded_git.SET_VARS
         self.assertEqual(on_windows, ({"PATH": "/bin", "git_config_global": "/g", **added},
                                       " (run without the caller's GIT_WORK_TREE, Git_Dir, git_config_count)"))
@@ -665,8 +708,13 @@ class SelfTest(unittest.TestCase):
         # output comes back as None; that is a failed read too, not an empty success (xp-9637-g8-3).
         py = sys.executable
         with mock.patch.object(subprocess.Popen, "communicate", autospec=True, return_value=(None, b"")), \
-                self.assertRaises(bounded_git.OutputReadError):
+                self.assertRaises(bounded_git.OutputReadError) as lost:
             run_bounded([py, "-c", "pass"])
+        self.assertFalse(lost.exception.killed)  # the child had exited: nothing was killed
+        with mock.patch("bounded_git.run_bounded", side_effect=lost.exception), self.assertRaises(RuntimeError) as cm:
+            run_git(ROOT, "ls-files")
+        self.assertEqual(str(cm.exception), f"git ls-files started in {ROOT}, but reading its output failed: "
+                                            f"{lost.exception}")
         missing = FileNotFoundError(2, "No such file or directory", "git")
         with mock.patch("bounded_git.run_bounded", side_effect=missing):
             with self.assertRaisesRegex(RuntimeError, r"git could not be started for `git ls-files` in .*No such "

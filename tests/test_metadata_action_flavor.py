@@ -269,8 +269,8 @@ def is_scanned(rel):
 def discover(root=ROOT):
     """Repo-relative paths of every scanned file that git lists (tracked or new, not ignored).
 
-    RuntimeError when git fails or overruns its bound, or lists a scanned path as skip-worktree
-    (scripts/ci/bounded_git.py's ls_files()).
+    RuntimeError when git fails or overruns its bound; SkipWorktreeError when it lists a scanned
+    path as skip-worktree (scripts/ci/bounded_git.py's ls_files()).
     """
     listed = ls_files(root, "--cached", "--others", "--exclude-standard", reads=is_scanned)
     return sorted({p for p in listed if is_scanned(p) and (Path(root) / p).is_file()})
