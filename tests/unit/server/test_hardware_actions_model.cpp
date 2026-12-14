@@ -536,6 +536,32 @@ ActionFormSpec bundled_manifest_form(const std::string& plugin, const std::strin
 
 } // namespace
 
+// The registry plugin reads a missing `name` as the key's default value, and Run refuses a blank
+// required field. So `name` is optional for the reads and required for the writes, whether the form
+// comes from the bundled definition or from the plugin's documented inputs.
+TEST_CASE("hw actions model: registry reads allow a blank value name, registry writes do not",
+          "[hardware][actions]") {
+    const auto [action, required] =
+        GENERATE(table<std::string, bool>({{"get_value", false},
+                                           {"get_user_value", false},
+                                           {"set_value", true},
+                                           {"delete_value", true},
+                                           {"set_user_value", true},
+                                           {"delete_user_value", true}}));
+    INFO(action);
+    std::vector<HwDefinitionSchema> definitions;
+    for (const auto& raw : kBundledDefinitions) {
+        const auto envelope = nlohmann::json::parse(raw);
+        if (envelope.value("plugin", "") == "registry" && envelope.value("action", "") == action)
+            definitions.push_back({action, envelope.value("parameter_schema", "{}")});
+    }
+    const auto schemas = agreed_hw_action_schemas(definitions);
+    REQUIRE(schemas.contains(action));
+
+    CHECK(field_named(parse_action_form_spec(schemas.at(action)), "name").required == required);
+    CHECK(field_named(bundled_manifest_form("registry", action), "name").required == required);
+}
+
 TEST_CASE("hw actions model: manifest rows that agree keep default, required and enum",
           "[hardware][actions]") {
     const std::string row =

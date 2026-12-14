@@ -1,0 +1,1 @@
+- **`windows.registry.get_value` no longer requires `name` (definition 1.2.0, #2146).** Left out or blank, it reads the key's default value, so the Actions tab of the Hardware record runs it with the field empty. The registry value writes and deletes still require `name`. A server that has already stored the definition keeps the old one.

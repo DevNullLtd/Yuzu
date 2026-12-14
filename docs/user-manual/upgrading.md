@@ -19,7 +19,9 @@ Running `dev` between releases? Some entries below describe changes on `dev` tha
 
 **What to do.** Give a fleet-wide role with `InstructionDefinition:Read` to anyone who should keep seeing this deployment's definition parameters on the tab. Running an action is checked as before.
 
-**Also on the tab.** Run now stops, with a message and before the confirm prompt, when a required field is blank. It used to leave the parameter out and send the command. This includes a field the definition marks required although the plugin also accepts it missing: the `registry` actions read an omitted `name` as the key's default value, so act on a default value with `POST /api/command` and leave `name` out of `params`.
+**Also on the tab.** Run now stops, with a message and before the confirm prompt, when a required field is blank. It used to leave the parameter out and send the command. `windows.registry.get_value` (definition 1.2.0) no longer marks `name` required, so a blank `name` reads the key's default value. `name` stays required on `set_value`, `delete_value`, `set_user_value` and `delete_user_value`: to write or delete a default value, use `POST /api/command` and leave `name` out of `params`.
+
+A server that has already stored `windows.registry.get_value` keeps the old definition, because the load at start-up only adds definitions that are missing. There a caller with `InstructionDefinition:Read` still has to fill in `name` on the tab, and the REST and MCP action lists still report it as required; read a default value with `POST /api/command` and leave `name` out of `params`. Without that grant the tab uses the built-in documentation and accepts a blank `name`.
 
 ## ⚠️ Breaking: a group row of a built-in role other than `Operator` or `Viewer` confers nothing, and group roles and service-token minting need the fleet-wide permission (#7858)
 
