@@ -206,9 +206,11 @@ struct KindAt {
     std::uint32_t anchor{kNone}; // the depth-1 ancestor's node below that root, kNone at the root itself
 };
 
+using At = std::array<KindAt, kMaxWalkKinds>;
+
 struct Slot {
     std::uint32_t node{0};
-    std::array<KindAt, kMaxWalkKinds> at;
+    At at;
 };
 static_assert(std::is_trivially_copyable_v<Slot> && sizeof(Slot) <= 64,
               "a queue slot holds indices only; a queued path brings back the per-entry full-path cost");
@@ -218,6 +220,111 @@ struct Root {
     std::string path;
     std::array<std::uint32_t, kMaxWalkKinds> index{kNone, kNone, kNone, kNone}; // into each kind's roots
     bool started{false};
+};
+
+/// Why a kind that is active in a directory did not go into one of its children.
+enum class Cut : std::uint8_t { none, depth, excluded };
+
+/// What a child directory is for each kind: its state there, and why a kind active in its parent did not
+/// enter it.
+struct Descent {
+    At at;
+    std::array<Cut, kMaxWalkKinds> cut{};
+    bool queued{false}; // some kind is active in the child
+};
+
+/// The rules a shared walk judges its directories by, and what it has recorded so far.
+class Rules {
+public:
+    SharedWalkResult out;
+    std::array<std::size_t, kMaxWalkKinds> work{}; // unstarted roots plus current and queued directories
+    std::array<bool, kMaxWalkKinds> open{};
+
+    explicit Rules(std::span<const KindWalk> kinds)
+        : kinds_(kinds), count_((std::min)(kinds.size(), kMaxWalkKinds)) {}
+
+    [[nodiscard]] std::size_t count() const noexcept { return count_; }
+
+    /// Whether kind `k`, still open, is active in a directory whose state is `at`.
+    [[nodiscard]] bool live(const At& at, std::size_t k) const noexcept {
+        return open[k] && at[k].root != kNone;
+    }
+    template <class Fn>
+    void each_live(const At& at, Fn&& fn) const {
+        for (std::size_t k = 0; k < count_; ++k)
+            if (live(at, k))
+                fn(k);
+    }
+    [[nodiscard]] bool any_live(const At& at) const {
+        for (std::size_t k = 0; k < count_; ++k)
+            if (live(at, k))
+                return true;
+        return false;
+    }
+
+    /// First cause wins, per kind.
+    void record(std::size_t k, Stop s) {
+        if (out.kinds[k].stop == Stop::complete)
+            out.kinds[k].stop = s;
+    }
+    /// A shared budget ends the walk: the cause goes to every kind that still has work.
+    void trip(Stop s) {
+        out.shared_stop = s;
+        for (std::size_t k = 0; k < count_; ++k)
+            if (work[k] > 0)
+                record(k, s);
+    }
+
+    /// What a listing of a directory records for the kinds active in it: it failed, or it was cut at
+    /// `max_dir_entries`.
+    void note_listing(const At& at, const ListResult& listing, std::size_t max_dir_entries) {
+        if (listing.error)
+            each_live(at, [&](std::size_t k) { record(k, Stop::dir_unreadable); });
+        else if (listing.truncated || listing.entries.size() > max_dir_entries)
+            each_live(at, [&](std::size_t k) { record(k, Stop::dir_truncated); });
+    }
+
+    /// The state of the child directory `child_path` (`child_id` names its node) for each kind. A kind
+    /// active in `parent` goes on into it unless it is too deep there or its skip_dir excludes it; a
+    /// root that starts at the child (`own_root`) activates its kinds there at depth 0.
+    [[nodiscard]] Descent descend(const At& parent, std::uint32_t child_id, const std::string& child_path,
+                                  const Root* own_root) const {
+        Descent d;
+        for (std::size_t k = 0; k < count_; ++k) {
+            if (live(parent, k)) {
+                const KindAt& at = parent[k];
+                const bool deep = at.depth >= kinds_[k].max_depth;
+                if (!deep && !(kinds_[k].policy.skip_dir && kinds_[k].policy.skip_dir(child_path))) {
+                    d.at[k] = {at.root, at.depth + 1, at.anchor == kNone ? child_id : at.anchor};
+                    d.queued = true;
+                    continue;
+                }
+                d.cut[k] = deep ? Cut::depth : Cut::excluded;
+            }
+            if (own_root != nullptr && own_root->index[k] != kNone) {
+                d.at[k].root = own_root->index[k];
+                d.queued = true;
+            }
+        }
+        return d;
+    }
+
+    /// Records what `descend` cut: a depth cause, or a counted exclusion. A kind whose own root starts at
+    /// the child is not cut there: it goes on from the root.
+    void note_cuts(const Descent& d, const Root* own_root) {
+        for (std::size_t k = 0; k < count_; ++k) {
+            if (d.cut[k] == Cut::none || (own_root != nullptr && own_root->index[k] != kNone))
+                continue;
+            if (d.cut[k] == Cut::depth)
+                record(k, Stop::depth);
+            else
+                ++out.kinds[k].stats.dirs_excluded;
+        }
+    }
+
+private:
+    std::span<const KindWalk> kinds_;
+    std::size_t count_;
 };
 
 } // namespace walk_shared_detail
@@ -251,17 +358,20 @@ struct Root {
                                                   const FsOps& fs, std::chrono::steady_clock::time_point deadline,
                                                   const CandidateSink& sink) {
     using Type = DirEntry::Type;
+    using walk_shared_detail::Descent;
     using walk_shared_detail::KindAt;
     using walk_shared_detail::kNone;
     using walk_shared_detail::Root;
+    using walk_shared_detail::Rules;
     using walk_shared_detail::Slot;
-    SharedWalkResult out;
-    const std::size_t count = (std::min)(kinds.size(), kMaxWalkKinds);
+    Rules rules(kinds);
+    SharedWalkResult& out = rules.out;
+    const std::size_t count = rules.count();
 
     std::vector<Root> roots; // distinct, in kind order
     std::unordered_map<std::string, std::size_t> root_ids;
-    std::array<std::size_t, kMaxWalkKinds> work{}; // unstarted roots plus current and queued directories
-    std::array<bool, kMaxWalkKinds> open{};
+    auto& work = rules.work;
+    auto& open = rules.open;
     std::array<std::size_t, kMaxWalkKinds> offered{};
     // Per kind and root.
     std::array<std::vector<std::unordered_map<std::string, std::size_t>>, kMaxWalkKinds> anchor_rows;
@@ -312,19 +422,6 @@ struct Root {
         return std::tie(a.named, a.rank, roots[a.id].path) < std::tie(b.named, b.rank, roots[b.id].path);
     });
 
-    // First cause wins, per kind.
-    const auto record = [&out](std::size_t k, Stop s) {
-        if (out.kinds[k].stop == Stop::complete)
-            out.kinds[k].stop = s;
-    };
-    // A shared budget ends the walk: the caller returns at once.
-    const auto trip = [&](Stop s) {
-        out.shared_stop = s;
-        for (std::size_t k = 0; k < count; ++k)
-            if (work[k] > 0)
-                record(k, s);
-    };
-
     // One per directory queued under the current start: its parent and its own name (the first one's
     // name is the root path as given). Slots refer to these by index.
     struct Node {
@@ -363,22 +460,13 @@ struct Root {
 
         while (!queue.empty()) {
             const Slot cur = queue.front();
-            const auto live = [&](std::size_t k) { return open[k] && cur.at[k].root != kNone; };
-            const auto each_live = [&](const auto& fn) {
-                for (std::size_t k = 0; k < count; ++k)
-                    if (live(k))
-                        fn(k);
-            };
-            const auto any_live = [&] {
-                for (std::size_t k = 0; k < count; ++k)
-                    if (live(k))
-                        return true;
-                return false;
-            };
+            const auto live = [&](std::size_t k) { return rules.live(cur.at, k); };
+            const auto each_live = [&](const auto& fn) { rules.each_live(cur.at, fn); };
+            const auto any_live = [&] { return rules.any_live(cur.at); };
             // A directory only closed kinds wanted is dropped unlisted, whatever the clock says.
             const bool wanted_here = any_live();
             if (wanted_here && fs.now() >= deadline) {
-                trip(Stop::budget_time);
+                rules.trip(Stop::budget_time);
                 return out;
             }
             queue.pop_front();
@@ -387,11 +475,8 @@ struct Root {
 
             const std::string cur_path = path_of(cur.node);
             const ListResult listing = fs.list(cur_path, max_dir_entries);
-            if (listing.error) {
-                each_live([&](std::size_t k) { record(k, Stop::dir_unreadable); });
-            } else {
-                if (listing.truncated || listing.entries.size() > max_dir_entries)
-                    each_live([&](std::size_t k) { record(k, Stop::dir_truncated); });
+            rules.note_listing(cur.at, listing, max_dir_entries);
+            if (!listing.error) {
                 const std::size_t n = (std::min)(listing.entries.size(), max_dir_entries);
 
                 for (std::size_t i = 0; i < n; ++i) {
@@ -401,13 +486,13 @@ struct Root {
                     if (!any_live())
                         break; // every kind active here has closed
                     if (out.entries >= max_entries) {
-                        trip(Stop::budget_entries);
+                        rules.trip(Stop::budget_entries);
                         return out;
                     }
                     ++out.entries;
                     each_live([&](std::size_t k) { ++out.kinds[k].stats.entries; });
                     if (e.gap) { // a name the leg cannot spell: not entered, not a candidate, and the kind says so
-                        each_live([&](std::size_t k) { record(k, Stop::dir_unreadable); });
+                        each_live([&](std::size_t k) { rules.record(k, Stop::dir_unreadable); });
                         continue;
                     }
 
@@ -424,39 +509,18 @@ struct Root {
                         Root* own_root = nullptr; // `child` is a root not started yet
                         if (const auto it = root_ids.find(child); it != root_ids.end() && !roots[it->second].started)
                             own_root = &roots[it->second];
-                        Slot next{static_cast<std::uint32_t>(nodes.size()), {}};
-                        bool queued = false;
-                        for (std::size_t k = 0; k < count; ++k) {
-                            const bool starts_here = own_root != nullptr && own_root->index[k] != kNone;
-                            if (live(k)) {
-                                const KindAt& at = cur.at[k];
-                                const bool deep = at.depth >= kinds[k].max_depth;
-                                if (!deep && !(kinds[k].policy.skip_dir && kinds[k].policy.skip_dir(child))) {
-                                    next.at[k] = {at.root, at.depth + 1, at.anchor == kNone ? next.node : at.anchor};
-                                    queued = true;
-                                    continue;
-                                }
-                                if (!starts_here) {
-                                    if (deep)
-                                        record(k, Stop::depth);
-                                    else
-                                        ++out.kinds[k].stats.dirs_excluded;
-                                }
-                            }
-                            if (starts_here) {
-                                next.at[k].root = own_root->index[k];
-                                queued = true;
-                            }
-                        }
+                        const auto child_node = static_cast<std::uint32_t>(nodes.size());
+                        const Descent next = rules.descend(cur.at, child_node, child, own_root);
+                        rules.note_cuts(next, own_root);
                         if (own_root != nullptr) {
                             own_root->started = true;
                             for (std::size_t k = 0; k < count; ++k)
                                 if (own_root->index[k] != kNone)
                                     --work[k];
                         }
-                        if (queued) {
+                        if (next.queued) {
                             nodes.push_back({cur.node, e.name});
-                            enqueue(next);
+                            enqueue({child_node, next.at});
                         }
                         continue;
                     }
@@ -470,11 +534,11 @@ struct Root {
                         const std::string& anchor = at.anchor == kNone ? e.name : nodes[at.anchor].name;
                         std::size_t& rows = anchor_rows[k][at.root][anchor];
                         if (rows >= kinds[k].max_rows_per_anchor) {
-                            record(k, Stop::anchor_rows);
+                            rules.record(k, Stop::anchor_rows);
                             continue;
                         }
                         if (offered[k] >= kinds[k].max_rows) {
-                            record(k, Stop::section_rows);
+                            rules.record(k, Stop::section_rows);
                             open[k] = false;
                             continue;
                         }
@@ -483,10 +547,10 @@ struct Root {
                         switch (sink(k, Candidate{walk_detail::join(cur_path, e.name), anchor, at.root})) {
                         case SinkVerdict::more: break;
                         case SinkVerdict::kind_full:
-                            record(k, Stop::section_rows);
+                            rules.record(k, Stop::section_rows);
                             open[k] = false;
                             break;
-                        case SinkVerdict::stop_time: trip(Stop::budget_time); return out;
+                        case SinkVerdict::stop_time: rules.trip(Stop::budget_time); return out;
                         }
                     }
                 }
