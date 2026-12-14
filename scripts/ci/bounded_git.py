@@ -18,16 +18,17 @@ subprocess itself. Every call made through run_git():
   git could not be started (and whether that was git's fault, the system's or the file
   system's), git failed (its stderr kept, first line and tail), or git overran.
 
-repo_env() gives the environment to pass: the caller's, without the variables git treats as
-repository-local (`git rev-parse --local-env-vars`: GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE,
-GIT_CONFIG_PARAMETERS and the rest), so a hook or `rebase -x` that left one set cannot point the
-call at another repository or index. A checkout that works only with GIT_DIR or GIT_WORK_TREE
-set, or with `-c` settings passed through the environment (safe.directory in a container, say),
-fails instead, and the message names what was removed. One consequence: inside a commit hook,
-GIT_INDEX_FILE names the index about to be committed, and removing it makes a caller read the
-repository's own index instead (no hook in this repository runs a caller; CI reads a fresh
-checkout). repo_env() also removes the variables that change what a pathspec matches, and sets
-GIT_OPTIONAL_LOCKS=0 and GIT_NO_LAZY_FETCH=1 (see its docstring).
+repo_env() gives the environment to pass: the caller's, with every GIT_* variable removed but
+KEPT_VARS (which only choose the global or system config file, and where repository discovery
+stops). So a hook or `rebase -x` that left GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE set cannot
+point the call at another repository or index, a GIT_*_PATHSPECS variable cannot change what a
+pathspec matches, and a trace or redirect switch cannot bend the output. A checkout that works
+only with GIT_DIR or GIT_WORK_TREE set, or with `-c` settings passed through the environment
+(safe.directory in a container, say), fails instead, and the message names what was removed.
+One consequence: inside a commit hook, GIT_INDEX_FILE names the index about to be committed,
+and removing it makes a caller read the repository's own index instead (no hook in this
+repository runs a caller; CI reads a fresh checkout). repo_env() also sets GIT_OPTIONAL_LOCKS=0,
+GIT_NO_LAZY_FETCH=1 and GIT_TERMINAL_PROMPT=0 (see its docstring).
 
 ls_files() is the listing: `git ls-files -z -t` with the caller's arguments, run with
 repo_env(), refusing any entry the caller reads from the work tree that is marked
@@ -112,8 +113,11 @@ def run_bounded(argv, env=None, timeout=GIT_TIMEOUT, drain=GIT_DRAIN, input=None
             # (POSIX carries it on the exception; Windows does not).
             err = e2.stderr or b""
             if os.name != "nt":  # on Windows, communicate()'s reader threads still own them
-                proc.stdout.close()
-                proc.stderr.close()
+                for pipe in (proc.stdout, proc.stderr):
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass  # given up on anyway; the overrun is what is reported
             try:
                 proc.wait(timeout=drain)
             except subprocess.TimeoutExpired:
@@ -131,6 +135,10 @@ def run_bounded(argv, env=None, timeout=GIT_TIMEOUT, drain=GIT_DRAIN, input=None
     except BaseException:
         _abandon(proc, drain)
         raise
+    if out is None or err is None:
+        # On Windows communicate() reads the pipes in threads, and a failed read there is printed,
+        # not raised: the output comes back as None. Name it like any other failed read.
+        raise OutputReadError(errno.EIO, "a read of the child's output failed, and the output was lost")
     if proc.returncode:
         raise subprocess.CalledProcessError(proc.returncode, argv, out, err)
     return (out, err) if with_stderr else out
@@ -197,12 +205,14 @@ def run_git(root, *args, env=None, note="", timeout=GIT_TIMEOUT, input=None, wit
     except subprocess.CalledProcessError as e:
         err = stderr_tail(e.stderr)
         detail = f": {err}" if err else ""
-        status = f"killed by signal {-e.returncode}" if e.returncode < 0 else f"exit status {e.returncode}"
-        raise RuntimeError(f"git {args[0]} failed in {root} ({status}){detail}{note}; this lint needs a git "
-                           f"checkout") from e
+        if e.returncode < 0:  # killed by a signal (the OOM killer, say): not a checkout problem
+            raise RuntimeError(f"git {args[0]} failed in {root} (killed by signal {-e.returncode}){detail}{note}") from e
+        raise RuntimeError(f"git {args[0]} failed in {root} (exit status {e.returncode}){detail}{note}; this lint "
+                           f"needs a git checkout") from e
     except OutputReadError as e:
         raise RuntimeError(f"git {args[0]} started in {root}, but reading its output failed: {e}{note}; it was "
-                           f"killed") from e
+                           f"killed, but a process it started (on Windows, the git under Git for Windows' "
+                           f"launcher) may still be running") from e
     except OSError as e:
         if e.errno in SYSTEM_ERRNOS or getattr(e, "winerror", None) in SYSTEM_WINERRORS:
             raise RuntimeError(f"git could not be started for `git {args[0]}` in {root}: {e}; the system could "
@@ -218,34 +228,38 @@ def run_git(root, *args, env=None, note="", timeout=GIT_TIMEOUT, input=None, wit
                            f"environment value cannot be passed to a process") from e
 
 
-# Variables that change what a pathspec matches (literal, no globs, globs only, any case).
-PATHSPEC_VARS = ("GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS")
+# The caller's GIT_* variables a call keeps: the ones that only choose which global or system
+# config file git reads, and where repository discovery stops. Every other GIT_* variable is
+# removed. git reads dozens (GIT_DIR, GIT_INDEX_FILE, GIT_CONFIG_COUNT, the GIT_*_PATHSPECS,
+# GIT_TRACE, GIT_REDIRECT_STDOUT on Windows, ...), and each one that a call let through could
+# point it at another repository or index, change what a pathspec matches, or bend its output,
+# so a listing could match nothing and a lint pass by checking nothing (UP-9637-3, sec-9637-g8-1).
+KEPT_VARS = ("GIT_CEILING_DIRECTORIES", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_SYSTEM")
 # Set on every call made with repo_env(); see its docstring.
-SET_VARS = {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"}
+SET_VARS = {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
 
 
-def repo_env(root):
-    """(os.environ without the variables git treats as repository-local, a note naming the ones removed).
+def repo_env(root=None):
+    """(os.environ without the caller's GIT_* variables but KEPT_VARS, plus SET_VARS; a note naming what was removed).
 
-    The variables are git's own list (`git rev-parse --local-env-vars`). A GIT_DIR,
-    GIT_WORK_TREE or GIT_INDEX_FILE left set by a hook or `rebase -x` would otherwise
-    point the call at another repository or index. The list needs no repository, so
-    it is read in `root` with the caller's environment. Dropping GIT_CONFIG_PARAMETERS
-    and GIT_CONFIG_COUNT also drops `-c` settings passed through the environment
-    (safe.directory in a container, say). The note is empty when nothing was removed.
+    An allowlist, not git's own list of repository-local variables: nothing the caller left
+    set (a hook's GIT_DIR or GIT_INDEX_FILE, `rebase -x`, a trace or redirect switch) reaches
+    the call, and no git call is needed to decide. Removing GIT_CONFIG_PARAMETERS and
+    GIT_CONFIG_COUNT also drops `-c` settings passed through the environment (safe.directory in
+    a container, say). The note is empty when nothing was removed. Windows environment names are
+    case-insensitive, so `Git_Dir` is removed there too.
 
-    PATHSPEC_VARS are removed too: they change what a pathspec such as `*meson.build`
-    matches, so a listing could match nothing and a lint pass by checking nothing. And two
-    variables are set: GIT_OPTIONAL_LOCKS=0, so a call killed at its bound leaves no
-    index.lock behind, and GIT_NO_LAZY_FETCH=1 (git 2.44 and later), so a partial clone
-    never fetches a missing object (and runs core.sshCommand) during a listing or a read.
+    SET_VARS: GIT_OPTIONAL_LOCKS=0, so a call killed at its bound leaves no index.lock behind;
+    GIT_NO_LAZY_FETCH=1 (git 2.45 and later), so a partial clone never fetches a missing object
+    (and runs core.sshCommand) during a listing or a read; GIT_TERMINAL_PROMPT=0, so a fetch
+    never waits for a password. `root` is unused, kept so callers read the same either way.
     """
-    local = set(run_git(root, "rev-parse", "--local-env-vars").decode("utf-8", "replace").split())
-    local |= set(PATHSPEC_VARS) | set(SET_VARS)
-    # Windows environment names are case-insensitive; elsewhere git reads only the exact name.
-    removed = sorted(k for k in os.environ if (k.upper() if os.name == "nt" else k) in local)
-    shown = [k for k in removed if (k.upper() if os.name == "nt" else k) not in SET_VARS]
-    note = f" (run without the caller's repository-local {', '.join(shown)})" if shown else ""
+    def name(k):  # the name as git reads it
+        return k.upper() if os.name == "nt" else k
+
+    removed = sorted(k for k in os.environ if name(k).startswith("GIT_") and name(k) not in KEPT_VARS)
+    shown = [k for k in removed if name(k) not in SET_VARS]
+    note = f" (run without the caller's {', '.join(shown)})" if shown else ""
     env = {k: v for k, v in os.environ.items() if k not in removed}
     env.update(SET_VARS)
     return env, note
@@ -272,20 +286,23 @@ SKIP_WORKTREE_REMEDY = (
     "extensions.worktreeConfig must stay set")
 
 
-class SkipWorktreeError(RuntimeError):
-    """ls_files() found a skip-worktree entry the caller reads. A caller that falls back to a
-    directory walk when git fails must not fall back on this one: the walk would read the
-    absent or stale work-tree copy the refusal is about."""
+class SkipWorktreeError(Exception):
+    """ls_files() found a skip-worktree entry the caller reads.
+
+    Not a RuntimeError, so a caller that handles a git failure with `except RuntimeError` (by
+    walking the directory tree, or skipping) does not handle this: the walk would read the
+    absent or stale work-tree copy the refusal is about, and a skip would read as a pass.
+    """
 
 
 def ls_files(root, *args, reads=None, timeout=GIT_TIMEOUT):
     """Paths `git ls-files -z -t *args` lists in root, in git's order, as str (os.fsdecode).
 
     `reads(path)` says whether the caller reads that path from the work tree (default: every
-    path); a skip-worktree entry it reads is refused with SkipWorktreeError (a RuntimeError), and
-    any failure or overrun of git with a RuntimeError. Pass only options that keep git's one-entry-per-path `-t` output (not `-s`,
-    `-u`, `--format` or `--debug`). A path git lists more than once (a merge conflict lists
-    one entry per stage) is returned once.
+    path); a skip-worktree entry it reads raises SkipWorktreeError, and any failure or overrun
+    of git a RuntimeError. Pass only options that keep `-t`'s "<tag> <path>" entries (not `-s`,
+    `-u`, `--format` or `--debug`). git lists a conflicted path once per stage; each path is
+    returned once.
     """
     env, note = repo_env(root)
     out = run_git(root, "ls-files", "-z", "-t", *args, env=env, note=note, timeout=timeout)

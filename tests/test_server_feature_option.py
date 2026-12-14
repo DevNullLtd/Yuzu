@@ -149,12 +149,15 @@ class ServerFeatureOptionLexical(unittest.TestCase):
     def test_listing_failure_fails_in_a_checkout_only(self):
         """A failed listing in a checkout raises; only a tree with no .git checks no other meson.build."""
         failure = RuntimeError("git ls-files did not finish within 10 s")
-        with unittest.mock.patch.object(bounded_git, "ls_files", side_effect=failure):
-            with self.assertRaises(RuntimeError):
-                other_meson_builds()
-            with tempfile.TemporaryDirectory(prefix="yuzu_test_server_opt_") as tmp, \
-                    unittest.mock.patch.object(sys.modules[__name__], "ROOT", Path(tmp)):
-                self.assertEqual(other_meson_builds(), {})
+        module = sys.modules[__name__]
+        with unittest.mock.patch.object(bounded_git, "ls_files", side_effect=failure), \
+                tempfile.TemporaryDirectory(prefix="yuzu_test_server_opt_") as tmp:
+            # Both halves use a scratch ROOT, so the test holds in a source tarball too.
+            with unittest.mock.patch.object(module, "ROOT", Path(tmp)):
+                self.assertEqual(other_meson_builds(), {})  # no .git: not a checkout
+                (Path(tmp) / ".git").mkdir()
+                with self.assertRaises(RuntimeError):
+                    other_meson_builds()
 
     def test_mutations_are_caught(self):
         mutations = {

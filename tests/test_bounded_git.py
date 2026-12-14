@@ -2,7 +2,7 @@
 """Self-tests for scripts/ci/bounded_git.py, and the check that the lints use it (#9637).
 
 bounded_git.py is the one bounded way the lints run git on the real repository: every call is
-bounded, runs without the caller's repository-local GIT_* variables, overrides core.fsmonitor
+bounded, runs without the caller's GIT_* variables (but KEPT_VARS), overrides core.fsmonitor
 and core.hooksPath, and a listing refuses a skip-worktree entry the caller reads. Moved here from
 tests/test_metadata_action_flavor.py, where the helper began (#9074 to #9728).
 
@@ -159,39 +159,58 @@ class SelfTest(unittest.TestCase):
                 self.assertEqual(sorted(ls_files(Path(tmp), "--cached", "--others", "--exclude-standard")),
                                  ["a/x.txt", "b/y.txt", "new.txt"])
                 self.assertEqual(ls_files(Path(tmp), "--", "b"), ["b/y.txt"])
-                # The variables that change what a pathspec matches do not reach the listing
-                # (UP-9637-3). Each one, set alone, makes plain git list nothing for this glob
-                # (proved first, so the case cannot pass vacuously; ICASE changes nothing here).
-                for var in bounded_git.PATHSPEC_VARS:
-                    with self.subTest(var=var):
-                        os.environ[var] = "1"
+                # Every GIT_* variable but KEPT_VARS is removed (an allowlist: sec-9637-g8-1). Each
+                # case is proved first on plain git, so it cannot pass vacuously, and its listing
+                # must come back whole. The pathspec switches make `*.txt` match nothing (UP-9637-3;
+                # ICASE changes nothing here); the repository-local ones point git elsewhere; a trace
+                # writes into the output; GIT_REDIRECT_STDOUT (read on Windows) sends it to a file.
+                self.assertEqual(bounded_git.KEPT_VARS, ("GIT_CEILING_DIRECTORIES", "GIT_CONFIG_GLOBAL",
+                                                         "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_SYSTEM"))
+                self.assertEqual(bounded_git.SET_VARS, {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1",
+                                                        "GIT_TERMINAL_PROMPT": "0"})
+                trace = Path(tmp) / "trace.out"
+                redirect = Path(tmp) / "redirect.out"
+                cases = {
+                    "GIT_LITERAL_PATHSPECS": {"GIT_LITERAL_PATHSPECS": "1"},
+                    "GIT_NOGLOB_PATHSPECS": {"GIT_NOGLOB_PATHSPECS": "1"},
+                    "GIT_GLOB_PATHSPECS": {"GIT_GLOB_PATHSPECS": "1"},
+                    "GIT_ICASE_PATHSPECS": {"GIT_ICASE_PATHSPECS": "1"},
+                    "repository-local": {"GIT_DIR": str(Path(tmp) / "nowhere"), "GIT_WORK_TREE": str(Path(tmp) / "b"),
+                                         "GIT_INDEX_FILE": str(Path(tmp) / "no-index")},
+                    "trace": {"GIT_TRACE": str(trace), "GIT_TRACE2_EVENT": str(trace)},
+                    "redirect": {"GIT_REDIRECT_STDOUT": str(redirect)},
+                }
+                for name, setting in cases.items():
+                    with self.subTest(case=name):
+                        os.environ.update(setting)
                         try:
-                            if var != "GIT_ICASE_PATHSPECS":
-                                self.assertEqual(git("ls-files", "*.txt"), b"", var)
+                            plain = subprocess.run(["git", "-C", tmp, "ls-files", "*.txt"],  # scratch repository
+                                                   capture_output=True, timeout=GIT_TIMEOUT).stdout
+                            if name == "trace":  # it writes to its file, not the output
+                                self.assertTrue(trace.exists(), "GIT_TRACE did not affect plain git")
+                            elif name not in ("GIT_ICASE_PATHSPECS", "redirect") or os.name == "nt":
+                                self.assertNotEqual(plain, b"a/x.txt\nb/y.txt\n", f"{name} did not affect plain git")
+                            for f in (trace, redirect):
+                                if f.exists():
+                                    f.unlink()
                             self.assertEqual(ls_files(Path(tmp), "*.txt"), ["a/x.txt", "b/y.txt"])
-                            self.assertEqual(repo_env(Path(tmp))[1], f" (run without the caller's repository-local "
-                                                                     f"{var})")
+                            self.assertEqual(bounded_git.run_repo_git(Path(tmp), "ls-files", "-z"),
+                                             b"a/x.txt\0b/y.txt\0")
+                            self.assertFalse(trace.exists() or redirect.exists(), "a bounded call wrote a trace")
+                            self.assertEqual(repo_env(Path(tmp))[1], f" (run without the caller's "
+                                                                     f"{', '.join(sorted(setting))})")
                         finally:
-                            del os.environ[var]
-                # GIT_OPTIONAL_LOCKS=0 and GIT_NO_LAZY_FETCH=1 are always set, whatever the caller
-                # had, and never named as removed.
-                os.environ.update(GIT_OPTIONAL_LOCKS="1", GIT_NO_LAZY_FETCH="0")
-                env, note = repo_env(Path(tmp))
-                self.assertEqual((env["GIT_OPTIONAL_LOCKS"], env["GIT_NO_LAZY_FETCH"], note), ("0", "1", ""))
-                del os.environ["GIT_OPTIONAL_LOCKS"], os.environ["GIT_NO_LAZY_FETCH"]
-
-                # The caller's repository-local variables (a hook's GIT_DIR, GIT_WORK_TREE,
-                # GIT_INDEX_FILE) must not redirect the listing.
-                os.environ.update(GIT_DIR=str(Path(tmp) / "nowhere"), GIT_WORK_TREE=str(Path(tmp) / "b"),
-                                  GIT_INDEX_FILE=str(Path(tmp) / "no-index"))
-                self.assertEqual(ls_files(Path(tmp)), ["a/x.txt", "b/y.txt"])
-                self.assertEqual(bounded_git.run_repo_git(Path(tmp), "ls-files", "-z"), b"a/x.txt\0b/y.txt\0")
-                # A failure message names what was removed, and only then.
-                self.assertEqual(repo_env(Path(tmp))[1], " (run without the caller's repository-local GIT_DIR, "
-                                                         "GIT_INDEX_FILE, GIT_WORK_TREE)")
-                for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
-                    del os.environ[k]
+                            for key in setting:
+                                del os.environ[key]
                 self.assertEqual(repo_env(Path(tmp))[1], "")
+                # SET_VARS are always set, whatever the caller had, and never named as removed.
+                os.environ.update(GIT_OPTIONAL_LOCKS="1", GIT_NO_LAZY_FETCH="0", GIT_TERMINAL_PROMPT="1")
+                try:
+                    env, note = repo_env(Path(tmp))
+                    self.assertEqual(({k: env[k] for k in bounded_git.SET_VARS}, note), (bounded_git.SET_VARS, ""))
+                finally:
+                    for key in ("GIT_OPTIONAL_LOCKS", "GIT_NO_LAZY_FETCH", "GIT_TERMINAL_PROMPT"):
+                        del os.environ[key]
 
                 # A configured core.fsmonitor hook runs on a plain `ls-files` (proved first, so
                 # the case cannot pass vacuously), but never on ls_files() or run_repo_git().
@@ -209,35 +228,35 @@ class SelfTest(unittest.TestCase):
                 self.assertFalse(marker.exists(), "a bounded listing ran the configured fsmonitor hook")
                 git("config", "--unset", "core.fsmonitor")
 
-                # `-c` settings passed through the environment are dropped with the repository-local
-                # variables, so a safe.directory supplied that way (in a container, say) does not reach
-                # the listing, and the failure names what was removed. git's test switch makes this
-                # repository look owned by another user; the plain listing first proves the setting
-                # works when it is passed through, so the case cannot pass vacuously.
-                # LC_ALL=C: the regex reads git's English message, which a translated git would not print.
-                os.environ.update(GIT_TEST_ASSUME_DIFFERENT_OWNER="1", GIT_CONFIG_COUNT="1",
-                                  GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="*", LC_ALL="C")
-                git("ls-files")
-                with self.assertRaisesRegex(RuntimeError, r"(?s)git ls-files failed in .*dubious ownership.*\(run "
-                                                          r"without the caller's repository-local GIT_CONFIG_COUNT\); "
-                                                          r"this lint needs a git checkout$"):
-                    ls_files(Path(tmp))
-                for k in ("GIT_TEST_ASSUME_DIFFERENT_OWNER", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0",
-                          "LC_ALL"):
-                    del os.environ[k]  # the finally below restores the caller's own LC_ALL
+                # `-c` settings passed through the environment (GIT_CONFIG_COUNT and its pairs, or
+                # GIT_CONFIG_PARAMETERS) are dropped, and named. Here one excludes new.txt: plain git
+                # proves it applies, the bounded listing still lists the file.
+                excludes = Path(tmp) / "excludes"
+                excludes.write_bytes(b"new.txt\n")
+                setting = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.excludesFile",
+                           "GIT_CONFIG_VALUE_0": excludes.as_posix()}
+                os.environ.update(setting)
+                try:
+                    self.assertNotIn(b"new.txt", git("ls-files", "--others", "--exclude-standard"))
+                    self.assertIn("new.txt", ls_files(Path(tmp), "--others", "--exclude-standard"))
+                    self.assertEqual(repo_env(Path(tmp))[1], f" (run without the caller's {', '.join(sorted(setting))})")
+                finally:
+                    for key in setting:
+                        del os.environ[key]
 
                 # A skip-worktree entry is refused, not read as absent, when the caller reads it, and
                 # only then. The bit is set by hand here; the sparse-index case below gets it from a
                 # sparse checkout.
                 git("update-index", "--skip-worktree", "a/x.txt")
-                with self.assertRaisesRegex(RuntimeError, r"skip-worktree entries .*'a/x\.txt'") as cm:
+                with self.assertRaisesRegex(bounded_git.SkipWorktreeError, r"skip-worktree entries .*'a/x\.txt'") as cm:
                     ls_files(Path(tmp))
                 self.assert_remedy(str(cm.exception))
                 # Its own type, so a caller that walks the tree when git fails can refuse to walk here.
                 self.assertIs(type(cm.exception), bounded_git.SkipWorktreeError)
-                self.assertTrue(issubclass(bounded_git.SkipWorktreeError, RuntimeError))
+                # Not a RuntimeError, so `except RuntimeError: walk()` or `skipTest` cannot swallow it.
+                self.assertFalse(issubclass(bounded_git.SkipWorktreeError, RuntimeError))
                 self.assertEqual(ls_files(Path(tmp), reads=lambda p: p.startswith("b/")), ["a/x.txt", "b/y.txt"])
-                with self.assertRaisesRegex(RuntimeError, r"skip-worktree entries .*'a/x\.txt'"):
+                with self.assertRaisesRegex(bounded_git.SkipWorktreeError, r"skip-worktree entries .*'a/x\.txt'"):
                     ls_files(Path(tmp), reads=lambda p: p.startswith("a/"))
 
                 # The same with the repository's git directory kept apart from its work tree.
@@ -248,7 +267,7 @@ class SelfTest(unittest.TestCase):
                 git("add", "a/x.txt", cwd=sep)
                 self.assertEqual(ls_files(Path(sep)), ["a/x.txt"])
                 git("update-index", "--skip-worktree", "a/x.txt", cwd=sep)
-                with self.assertRaisesRegex(RuntimeError, r"skip-worktree entries .*'a/x\.txt'") as cm:
+                with self.assertRaisesRegex(bounded_git.SkipWorktreeError, r"skip-worktree entries .*'a/x\.txt'") as cm:
                     ls_files(Path(sep))
                 self.assert_remedy(str(cm.exception))
 
@@ -266,7 +285,7 @@ class SelfTest(unittest.TestCase):
                 self.assertFalse((Path(sparse) / "a/x.txt").exists())
                 # The index really is sparse: the directory is one collapsed entry.
                 self.assertIn(b"S a/\n", git("ls-files", "--sparse", "-t", cwd=sparse))
-                with self.assertRaisesRegex(RuntimeError, r"skip-worktree entries .*'a/x\.txt'") as cm:
+                with self.assertRaisesRegex(bounded_git.SkipWorktreeError, r"skip-worktree entries .*'a/x\.txt'") as cm:
                     ls_files(Path(sparse))
                 self.assert_remedy(str(cm.exception))
                 self.assertEqual(ls_files(Path(sparse), reads=lambda p: p.startswith("docs/")),
@@ -315,18 +334,19 @@ class SelfTest(unittest.TestCase):
 
     def test_repo_env_folds_case_only_on_windows(self):
         """Windows reads environment names in any case, so `Git_Dir` is removed there; POSIX git ignores it."""
-        env = {"Git_Dir": "/elsewhere", "git_config_count": "1", "GIT_WORK_TREE": "/w", "PATH": "/bin"}
-        with mock.patch("bounded_git.run_git", return_value=b"GIT_CONFIG_COUNT\nGIT_DIR\nGIT_WORK_TREE\n"), \
-                mock.patch.object(os, "environ", env):
+        env = {"Git_Dir": "/elsewhere", "git_config_count": "1", "GIT_WORK_TREE": "/w", "PATH": "/bin",
+               "git_config_global": "/g"}
+        with mock.patch.object(os, "environ", env):
             with mock.patch.object(os, "name", "nt"):
                 on_windows = repo_env(ROOT)
             with mock.patch.object(os, "name", "posix"):
                 on_posix = repo_env(ROOT)
         added = bounded_git.SET_VARS
-        self.assertEqual(on_windows, ({"PATH": "/bin", **added}, " (run without the caller's repository-local "
-                                                                 "GIT_WORK_TREE, Git_Dir, git_config_count)"))
-        self.assertEqual(on_posix, ({"Git_Dir": "/elsewhere", "git_config_count": "1", "PATH": "/bin", **added},
-                                    " (run without the caller's repository-local GIT_WORK_TREE)"))
+        self.assertEqual(on_windows, ({"PATH": "/bin", "git_config_global": "/g", **added},
+                                      " (run without the caller's GIT_WORK_TREE, Git_Dir, git_config_count)"))
+        self.assertEqual(on_posix, ({"Git_Dir": "/elsewhere", "git_config_count": "1", "PATH": "/bin",
+                                     "git_config_global": "/g", **added},
+                                    " (run without the caller's GIT_WORK_TREE)"))
 
     def assert_remedy(self, message):
         """The skip-worktree remedy: what it must say, and no command that discards the edits a bit can hide."""
@@ -633,14 +653,20 @@ class SelfTest(unittest.TestCase):
         killed = subprocess.CalledProcessError(-9, ["git"], stderr=b"")
         with mock.patch("bounded_git.run_bounded", side_effect=killed), self.assertRaises(RuntimeError) as cm:
             run_git(ROOT, "ls-files")
-        self.assertEqual(str(cm.exception), f"git ls-files failed in {ROOT} (killed by signal 9); this lint needs a "
-                                            f"git checkout")
+        self.assertEqual(str(cm.exception), f"git ls-files failed in {ROOT} (killed by signal 9)")
         # An OSError while git ran (reading its pipes) is not a failure to start it (con-9637-2).
         read_error = bounded_git.OutputReadError(errno.EIO, "Input/output error")
         with mock.patch("bounded_git.run_bounded", side_effect=read_error), self.assertRaises(RuntimeError) as cm:
             run_git(ROOT, "ls-files", note=" (NOTE)")
         self.assertEqual(str(cm.exception), f"git ls-files started in {ROOT}, but reading its output failed: "
-                                            f"{read_error} (NOTE); it was killed")
+                                            f"{read_error} (NOTE); it was killed, but a process it started (on "
+                                            f"Windows, the git under Git for Windows' launcher) may still be running")
+        # On Windows a failed pipe read inside communicate() is printed by its reader thread and the
+        # output comes back as None; that is a failed read too, not an empty success (xp-9637-g8-3).
+        py = sys.executable
+        with mock.patch.object(subprocess.Popen, "communicate", autospec=True, return_value=(None, b"")), \
+                self.assertRaises(bounded_git.OutputReadError):
+            run_bounded([py, "-c", "pass"])
         missing = FileNotFoundError(2, "No such file or directory", "git")
         with mock.patch("bounded_git.run_bounded", side_effect=missing):
             with self.assertRaisesRegex(RuntimeError, r"git could not be started for `git ls-files` in .*No such "
@@ -822,8 +848,10 @@ SCRATCH_ONLY = {
 # Callers with no tests/meson.build entry, with where they run instead. Any other caller without
 # an entry fails, so the meson timeout check cannot skip one silently.
 NO_MESON_ENTRY = {
-    "scripts/ci/check-portable-paths.sh": "run only by .github/workflows/ci.yml, which bounds the job",
-    "tests/shell/test_vcpkg_baseline_bump.sh": "run only by .github/workflows/ci.yml and vcpkg-baseline-update.yml",
+    "scripts/ci/check-portable-paths.sh": "not a meson test: run directly by the preflight job of "
+                                          ".github/workflows/ci.yml, under that job's timeout",
+    "tests/shell/test_vcpkg_baseline_bump.sh": "not a meson test: run directly by the preflight job of "
+                                               ".github/workflows/ci.yml, under that job's timeout",
 }
 # Callers that walk the directory tree when the git listing fails. Each must re-raise
 # SkipWorktreeError before that fallback: the walk would read the absent or stale copy.
@@ -853,10 +881,10 @@ def unguarded_fallbacks(texts):
 SCRATCH_MARKER = "scratch repository"
 # A Python argv list that starts with git: `["git", ...` or `("git", ...`.
 GIT_ARGV_RE = re.compile(r"""[\[(]\s*["']git["']\s*[,\])]""")
-# One listing's worst case, in seconds: repo_env()'s `git rev-parse` finishing just inside the
-# bound, then the listing overrunning it and both drains. A caller's meson timeout must leave
+# One listing's worst case, in seconds: it overruns its bound, then both drains run (repo_env()
+# makes no git call of its own). A caller's meson timeout must leave
 # MESON_MARGIN more, so the first hung call is named before meson kills the test.
-LISTING_WORST_CASE = 2 * GIT_TIMEOUT + 2 * GIT_DRAIN
+LISTING_WORST_CASE = GIT_TIMEOUT + 2 * GIT_DRAIN
 MESON_MARGIN = 5
 MESON_DEFAULT_TIMEOUT = 30
 
@@ -893,8 +921,9 @@ def meson_entries():
         # The entry without its # comments (a `#` inside a '...' string is kept), so a timeout
         # named in a comment is not read as the entry's.
         block = re.sub(r"(?m)^((?:[^'#\n]|'(?:[^'\\\n]|\\.)*')*)#.*$", r"\1", text[m.end():i - 1])
-        t = re.search(r"\btimeout\s*:\s*([^,)\s]+)", block)
-        timeout = (int(t.group(1)) if t.group(1).isdigit() else t.group(1)) if t else MESON_DEFAULT_TIMEOUT
+        t = re.search(r"\btimeout\s*:\s*([^,)\n]+)", block)
+        value = t.group(1).strip() if t else ""
+        timeout = (int(value) if value.isdigit() else value) if t else MESON_DEFAULT_TIMEOUT
         for f in re.findall(r"files\('([^']+)'\)", block):
             entries.setdefault(f, []).append(timeout)
     return entries
@@ -1002,6 +1031,26 @@ class Callers(unittest.TestCase):
         self.assertEqual(unguarded_fallbacks(self.texts), [])
         self.assertTrue(set(WALK_FALLBACK) <= set(self.callers), sorted(set(WALK_FALLBACK) - set(self.callers)))
 
+    def test_listing_failure_is_never_a_skip(self):
+        """The two `*meson.build` listers fail, never skip, when the listing fails in a checkout (UP-9637-1).
+
+        Each test module is loaded from its file and run with ls_files() raising: an overrun (a
+        RuntimeError) and a skip-worktree refusal. Its result must be an error, with no skip.
+        """
+        import importlib.util
+        for rel in ("tests/test_meson_python_lookup.py", "tests/test_docker_context_embeds_lexical.py"):
+            spec = importlib.util.spec_from_file_location(f"yuzu_listing_{Path(rel).stem}", ROOT / rel)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            for failure in (RuntimeError("git ls-files did not finish within 10 s"),
+                            bounded_git.SkipWorktreeError("skip-worktree entries")):
+                with self.subTest(file=rel, failure=type(failure).__name__), \
+                        mock.patch.object(module.bounded_git, "ls_files", side_effect=failure):
+                    result = unittest.TestResult()
+                    unittest.defaultTestLoader.loadTestsFromModule(module).run(result)
+                    self.assertEqual((result.testsRun, len(result.errors), len(result.skipped)), (1, 1, 0),
+                                     [str(e) for _, e in result.errors] + [r for _, r in result.skipped])
+
     def test_checks_catch_their_mutations(self):
         """Each check, on in-memory texts: a clean fixture passes, and each mutation is caught."""
         lister = 'import bounded_git\npaths = bounded_git.ls_files(ROOT)  # was `git ls-files`\n'
@@ -1058,8 +1107,9 @@ class Callers(unittest.TestCase):
         with mock.patch.object(Path, "read_text", return_value=text):
             self.assertEqual(meson_entries(), {"a.py": [45], "b.py": [60], "c.py": [MESON_DEFAULT_TIMEOUT],
                                                "d.py": [40]})
-        with mock.patch.object(Path, "read_text", return_value="test('e', py, args: [files('e.py')], timeout: t)\n"):
-            self.assertEqual(meson_entries(), {"e.py": ["t"]})
+        with mock.patch.object(Path, "read_text", return_value="test('e', py, args: [files('e.py')], timeout: t)\n"
+                                                                "test('f', py, args: [files('f.py')], timeout: 30 * m)\n"):
+            self.assertEqual(meson_entries(), {"e.py": ["t"], "f.py": ["30 * m"]})
         self.assertEqual(short_meson_timeouts(["tests/e.py"], {"e.py": ["t"]}),
                          ["tests/e.py: meson timeout 't' is not a number this check can read"])
 

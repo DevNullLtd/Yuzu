@@ -534,9 +534,11 @@ def changed_files(base, head, root=ROOT):
         try:
             bounded_git.run_repo_git(root, "cat-file", "-e", f"{ref}^{{commit}}")
         except RuntimeError as e:
-            # "unavailable" only when git ran and said no; otherwise git's own failure is the cause.
-            what = (f"commit {ref} unavailable" if isinstance(e.__cause__, subprocess.CalledProcessError)
-                    else f"cannot check commit {ref}: {e}")
+            # "unavailable" only when git ran and exited with an error; a signal, an overrun or a
+            # start failure is git's own failure, named as such.
+            cause = e.__cause__
+            what = (f"commit {ref} unavailable" if isinstance(cause, subprocess.CalledProcessError)
+                    and cause.returncode > 0 else f"cannot check commit {ref}: {e}")
             raise RuntimeError(f"{what} - cannot evaluate, failing closed") from e
     out = bounded_git.run_repo_git(root, "diff", "--name-only", "--no-renames", base, head, "--")
     return [l for l in out.decode("utf-8", "surrogateescape").splitlines() if l]

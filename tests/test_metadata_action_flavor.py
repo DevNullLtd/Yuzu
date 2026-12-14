@@ -37,8 +37,9 @@ that `git ls-files` lists as tracked or untracked-and-not-ignored, and that
 still exists in the work tree. So a local, untracked action.yml can fail the
 lint on a developer's machine but not in CI. The listing is
 scripts/ci/bounded_git.py's ls_files() (#9637): bounded, without the caller's
-repository-local GIT_* variables, with core.fsmonitor and core.hooksPath
-overridden; that module's docstring says what each means. If git cannot be
+GIT_* variables (but a few that only choose config files), with
+core.fsmonitor and core.hooksPath overridden; that module's docstring says
+what each means. If git cannot be
 started, cannot list the files, overruns its bound, or lists a scanned file as
 skip-worktree (a sparse checkout, or a bit set by hand, whose work-tree copy is
 absent or not what git tracks), the test fails. The work-tree reads that
@@ -192,7 +193,7 @@ except ImportError:  # handled in __main__
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts" / "ci"))  # run as `python3 -I`, which leaves it off
-from bounded_git import GIT_TIMEOUT, SKIP_WORKTREE_REMEDY, ls_files  # noqa: E402
+from bounded_git import GIT_TIMEOUT, SKIP_WORKTREE_REMEDY, SkipWorktreeError, ls_files  # noqa: E402
 RELEASE_NAME = ".github/workflows/release.yml"
 PUBLISH_JOBS = ("docker-publish", "docker-publish-postgres", "docker-publish-chisel")
 # Jobs that run `image-publish.sh tag` with a tag set by hand, on purpose: the agent
@@ -1047,7 +1048,7 @@ class SelfTest(unittest.TestCase):
                 os.environ["GIT_CEILING_DIRECTORIES"] = str(Path(tmp).parent)
                 # The developer's own git config, default excludes file (~/.config/git/ignore)
                 # and template info/exclude must not hide a fixture path. discover() drops
-                # GIT_CONFIG_COUNT (a repository-local variable), so the excludes file is
+                # GIT_CONFIG_COUNT (as it does every GIT_* variable but a few), so the excludes file is
                 # moved through XDG_CONFIG_HOME, which it keeps.
                 os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
                 os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
@@ -1108,7 +1109,7 @@ class SelfTest(unittest.TestCase):
                 # A skip-worktree entry on a scanned path is refused, not read as absent (the
                 # refusal, and the sparse-checkout cases, are tests/test_bounded_git.py's).
                 git("update-index", "--skip-worktree", ".github/workflows/a.yml")
-                with self.assertRaisesRegex(RuntimeError, r"skip-worktree entries .*\.github/workflows/a\.yml") as cm:
+                with self.assertRaisesRegex(SkipWorktreeError, r"skip-worktree entries .*\.github/workflows/a\.yml") as cm:
                     discover(Path(tmp))
                 self.assertIn(SKIP_WORKTREE_REMEDY, str(cm.exception))
         finally:
