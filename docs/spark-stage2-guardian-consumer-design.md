@@ -2100,7 +2100,7 @@ consumer of `inert` needs and two further recorded limits.
    every agent with no systemd system bus. A brief single-agent episode can be missed by one-minute
    sampling, a flapping worker or bus restarts the hold on each healthy sample, and the alert hold
    applies to the fleet deficit, not to one endpoint.
-   Accepted limits: a worker that dies or wedges while parked in its idle wait is not detected;
+   Accepted limits: a worker that wedges while parked in its idle wait is not detected;
    the wire carries no cause, so the fleet series cannot tell dead from stalled from bus-lost
    (#8987); a dead Service worker is log-only for Guardian (the rule stays supported while `watch()`
    refuses, and where a refused arm lands is a flip-time check); on Windows (and, unverified, macOS) a

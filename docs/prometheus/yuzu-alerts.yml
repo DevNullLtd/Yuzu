@@ -8336,8 +8336,8 @@ groups:
   # Linux rule stays firing, and silencing it also hides real Linux Service failures. A bus or
   # worker that flaps produces healthy samples that restart the hold, so a flapping fleet may
   # never fire (SV9 pins this; hysteresis is #9508). A worker that wedges in its idle wait, or a
-  # Windows thread that another component terminates, is not reported inert; a failed wait or an
-  # exception is (worker_dead).
+  # Windows thread that another component terminates while parked there, is not reported inert; a
+  # failed wait or an exception is (worker_dead).
   #
   # YuzuSparkRegistryVerifyLaneSaturated (#7658, cases RV1 to RV17) is a different shape: it reads
   # ONE MAX gauge, yuzu_fleet_spark_registry_verify_workers_active_max (the largest verification

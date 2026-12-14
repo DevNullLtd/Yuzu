@@ -9998,8 +9998,10 @@ tests:
   # rule per OS. The SM cases select only the File and Registry alerts, so they pin nothing in
   # the Service rules' text. These cases pin the Service rules' own selectors, threshold, hold,
   # subquery and aggregation, the two OSes kept apart, macOS never selected, an all-absent
-  # Linux fleet (the container case) and the flapping limit. Replica moves, a server restart and
-  # a partial gap are pinned for File and Registry only (SM10 to SM12, SM21, SM23a, SM23b).
+  # Linux fleet (the container case), a container baseline that leaves and returns (SV12), and
+  # three limits of a fleet count: flapping (SV9), a coinciding change (SV13) and overlapping short
+  # drops (SV14). Replica moves, a server restart and a partial gap are pinned for File and
+  # Registry only (SM10 to SM12, SM21, SM23a, SM23b).
   # Unless a case isolates one OS, it feeds both OSes a deficit and selects both alerts at once.
   #
   # Boundaries measured with promtool 3.13.1 (the digest-pinned image) at a 1m sample and
