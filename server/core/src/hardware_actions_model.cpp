@@ -75,16 +75,19 @@ nlohmann::json parameter_signature(const nlohmann::json& schema) {
         return out;
     for (auto it = properties->begin(); it != properties->end(); ++it) {
         const nlohmann::json& property = it.value();
-        const auto read = [&property](const char* key) -> nlohmann::json {
-            const auto* value = schema_keyword(property, key);
-            return value ? *value : nlohmann::json(nullptr);
+        const auto flat = [&property](const char* key) -> nlohmann::json {
+            if (!property.is_object())
+                return nullptr;
+            const auto value = property.find(key);
+            return value == property.end() ? nlohmann::json(nullptr) : *value;
         };
         const bool is_required = schema_requires(schema, it.key(), property);
-        nlohmann::json allowed = read("enum");
+        const auto* listed = schema_keyword(property, "enum");
+        nlohmann::json allowed = listed ? *listed : nlohmann::json(nullptr);
         if (allowed.is_array() && allowed.empty())
             allowed = nullptr;
         out[it.key()] =
-            nlohmann::json::array({read("type"), is_required, read("default"), std::move(allowed)});
+            nlohmann::json::array({flat("type"), is_required, flat("default"), std::move(allowed)});
     }
     return out;
 }

@@ -342,7 +342,6 @@ TEST_CASE("hw actions model: any difference between definitions drops the action
         one_param("a", R"({"type":"string","default":"y","enum":["x","y"]})"), // default
         one_param("a", R"({"type":"string","default":"x","enum":["x"]})"),     // enum
         one_param("a", R"({"type":"string","default":"x","validation":{"enum":["x"]}})"),
-        one_param("a", R"({"type":"string","validation":{"default":"y","enum":["x","y"]}})"),
         one_param("a", R"({"type":"string","default":"x","enum":["x","y"],"required":true})"),
         one_param("a", R"({"type":"string","default":"x","enum":["z"],)"
                        R"("validation":{"enum":["x","y"]}})"), // the flat enum is the one read
@@ -370,6 +369,9 @@ TEST_CASE("hw actions model: two spellings of one constraint agree", "[hardware]
     CHECK(agree(flat, one_param("a", R"({"type":"string","enum":["x","y"],)"
                                      R"("validation":{"enum":["z"]}})")));
     CHECK_FALSE(agree(nested, one_param("a", R"({"type":"string","validation":{"enum":["x"]}})")));
+    // `default` is read flat only, as the execute validator accepts it.
+    CHECK(agree(one_param("a", R"({"type":"string"})"),
+                one_param("a", R"({"type":"string","validation":{"default":"y"}})")));
     CHECK(agree(one_param("a", R"({"type":"string"})", R"("required":["p"])"),
                 one_param("a", R"({"type":"string","required":true})")));
 }
@@ -399,18 +401,18 @@ TEST_CASE("hw actions model: more definitions than the cap are not compared",
     CHECK_FALSE(hw_action_schemas_from_read(read).has_value());
 }
 
-TEST_CASE("hw actions model: a definition form reads validation keywords and inline required",
+TEST_CASE("hw actions model: a definition form reads a nested enum and inline required",
           "[hardware][actions]") {
     const auto form = parse_action_form_spec(
         R"({"type":"object","required":["a"],"properties":{)"
-        R"("a":{"type":"string","validation":{"enum":["x","y"],"default":"y"}},)"
+        R"("a":{"type":"string","validation":{"enum":["x","y"],"default":"y"}},)" // not a default"
         R"("b":{"type":"string","enum":["f"],"default":"f","validation":{"enum":["n"],"default":"n"}},)"
         R"("c":{"type":"string","required":true},)"
         R"("d":{"type":"string","required":false}}})");
     const auto& a = field_named(form, "a");
     CHECK(a.kind == ActionFormField::Kind::Enum);
     CHECK(a.enum_values == std::vector<std::string>{"x", "y"});
-    CHECK(a.default_value == "y");
+    CHECK(a.default_value.empty());
     CHECK(a.required);
     const auto& b = field_named(form, "b");
     CHECK(b.enum_values == std::vector<std::string>{"f"});

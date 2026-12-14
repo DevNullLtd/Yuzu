@@ -53,8 +53,9 @@ struct ActionFormSpec {
     bool manifest_known{false};    // the plugin has a manifest at all
 };
 
-/// The `key` of one stored property as the execute validator reads it: the flat key, else the one
-/// under `validation{}` (instruction_param_schema.hpp). nullptr = neither declares it.
+/// A constraint keyword of one stored property: the flat key, else the one under `validation{}`,
+/// as the execute validator reads it (instruction_param_schema.hpp). Only for keywords the
+/// validator accepts there, such as `enum`; `default` is not one. nullptr = neither declares it.
 [[nodiscard]] inline const nlohmann::json* schema_keyword(const nlohmann::json& property,
                                                           const char* key) {
     if (!property.is_object())
@@ -84,10 +85,10 @@ struct ActionFormSpec {
 
 /// Fold the plugin-docs manifest's knowledge of ONE action into `spec`:
 ///   * `inputs[]` rows whose `definition_id` is listed in this action's
-///     `actions[].definition_ids` become `spec.inputs`, one per name. Where rows of one name
-///     differ, nothing one definition says is shown as the action's: no default, not required,
-///     and no description, type or constraint (`enum` included) that they do not all share.
-///     An input that not every listed definition declares is not required and has no default;
+///     `actions[].definition_ids` become `spec.inputs`, one per name. Each of default,
+///     description, type and each constraint (`enum` included) is kept only where the rows agree
+///     on it (a dropped description is empty). An input is required only if every listed
+///     definition declares and requires it, and one that only some declare has no default;
 ///   * a string input whose agreed `enum` is a non-empty list of strings becomes a dropdown
 ///     field; any other shape of `enum` stays a text field;
 ///   * when the store schema produced no fields (`!schema_usable`) but the
@@ -290,7 +291,8 @@ inline void apply_manifest_hints(ActionFormSpec& spec, std::string_view manifest
             else f.kind = ActionFormField::Kind::Text; // string, object, array, or unspecified
         }
 
-        if (const auto* d = schema_keyword(p, "default"); d && !d->is_null()) {
+        // Flat only: the execute validator refuses `default` under `validation{}`.
+        if (auto d = p.find("default"); d != p.end() && !d->is_null()) {
             f.default_value = d->is_string() ? d->get<std::string>() : d->dump();
         }
         spec.fields.push_back(std::move(f));
