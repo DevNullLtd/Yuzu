@@ -690,8 +690,8 @@ TEST_CASE("GuardianReconcileFlow: an agent that re-registers during the load get
     CHECK(rig.gate.claims_size() == 1);  // KEPT, like every other post-admission exit
     CHECK(rig.gate.in_flight() == 0);
     CHECK(rig.duration_count() == 1);
-    // One read at the start, one before the send, both for the agent under test.
-    REQUIRE(rig.session_id_agents.size() == 2);
+    // One read for the gate, one at the start, one before the send, all for this agent.
+    REQUIRE(rig.session_id_agents.size() == 3);
     for (const auto& id : rig.session_id_agents)
         CHECK(id == agent);
     // The log names both causes: a re-registration and a removed session look the same here.
@@ -704,7 +704,7 @@ TEST_CASE("GuardianReconcileFlow: an unchanged session still sends, and asks abo
     steady.run("agent-under-test", 3);
     CHECK(steady.sent.size() == 1);
     CHECK(steady.count("sent") == 1.0);
-    REQUIRE(steady.session_id_agents.size() == 2);
+    REQUIRE(steady.session_id_agents.size() == 3);
     for (const auto& id : steady.session_id_agents)
         CHECK(id == "agent-under-test");
 }
@@ -2144,4 +2144,28 @@ TEST_CASE("GuardianReconcileFlow: audit and now are optional and default", "[gua
     flow.run("agent-1", 3);  // a full successful reconcile with the defaults
     CHECK(rig.sent.size() == 1);
     CHECK(rig.audits.empty());
+}
+
+TEST_CASE("GuardianReconcileFlow: only a delivered push backs the agent off, and a new session undoes it",
+          "[guardian][reconcile_flow][backoff]") {
+    Rig rig;
+    rig.send_result = false;  // nothing reaches the agent: the 25 s slot stays 25 s
+    for (int i = 0; i < 3; ++i) {
+        rig.run();
+        rig.clock.advance(25s);
+    }
+    CHECK(rig.count("undelivered") == 3.0);
+
+    rig.send_result = true;
+    rig.run();  // first delivery
+    rig.clock.advance(25s);
+    rig.run();  // second delivery: now 50 s
+    rig.clock.advance(25s);
+    rig.run();
+    CHECK(rig.count("sent") == 2.0);
+    CHECK(rig.count("rate_limited") == 1.0);
+
+    rig.set_session("sess-2");  // the agent restarted; the claim is past the 25 s floor
+    rig.run();
+    CHECK(rig.count("sent") == 3.0);
 }

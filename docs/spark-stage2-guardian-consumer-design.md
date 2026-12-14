@@ -897,7 +897,10 @@ decision-count bound, not a wall-clock one: `decide_retry()` has one production 
 number of heartbeats), so at the 30 s default heartbeat the forced Reapply is about 330 s
 (eleven pushes) after the hold starts, about 275 s at a 25 s heartbeat (later if jitter
 delays a push to the next heartbeat), and other
-heartbeat intervals scale. The forced Reapply re-arms every
+heartbeat intervals scale. Since #5612 the server also backs off an agent that stays behind
+(25 s doubling to 300 s), so these figures apply only while the interval is at 25 s; at
+the 30 s heartbeat the first forced Reapply of a continuous hold is about 42 minutes in and
+later ones about 55 minutes apart (arithmetic). The forced Reapply re-arms every
 rule in the push that is not healthy and unchanged (#4415, flip gate AC-18; every rule before
 it) but does NOT unstick the wedged claim (an identical re-observation
 returns the existing claim); it bounds the dependence on the suppress classification

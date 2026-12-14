@@ -7,6 +7,7 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -914,4 +915,227 @@ TEST_CASE("GuardianReconcileGate: begin_admitted without an agent id, or for an 
     CHECK(gate.claims_size() == 0);
     CHECK(gate.in_flight() == 2);
     CHECK(gate.decide("never-decided", kBehind, kCurrent) == Decision::Admit);
+}
+
+// ---------------------------------------------------------------------------------------
+// #5612: per-agent back-off while delivered pushes do not bring the agent up to date.
+// ---------------------------------------------------------------------------------------
+
+namespace {
+
+// One stuck heartbeat that is admitted and whose push is delivered.
+void deliver(GuardianReconcileGate& gate, const std::string& id = "a",
+             std::uint64_t current = kCurrent, const std::string& session = "s1") {
+    REQUIRE(gate.decide(id, kBehind, current, nullptr, session) == Decision::Admit);
+    gate.record_delivered(id, current, session);
+}
+
+// The claim for `id` limits for exactly `interval` from now.
+void require_interval(ManualClock& clk, GuardianReconcileGate& gate, std::chrono::seconds interval,
+                      const std::string& id = "a", const std::string& session = "s1") {
+    clk.advance(interval - 1ns);
+    REQUIRE(gate.decide(id, kBehind, kCurrent, nullptr, session) == Decision::RateLimited);
+    clk.advance(1ns);
+}
+
+struct BackoffRig {
+    ManualClock clk;
+    GuardianReconcileBudget budget{roomy(), clk.fn()};
+    GuardianReconcileGate gate{budget, clk.fn(), 25s, small_table()};
+
+    // Deliver until the interval is at the cap, leaving the clock just past the last one.
+    void drive_to_cap(const std::string& id = "a") {
+        deliver(gate, id);
+        for (const auto wait : {25s, 50s, 100s, 200s}) {
+            require_interval(clk, gate, wait, id);
+            deliver(gate, id);
+        }
+    }
+};
+
+}  // namespace
+
+TEST_CASE("GuardianReconcileGate: each delivered push doubles the interval up to the cap",
+          "[guardian][reconcile_gate][backoff]") {
+    BackoffRig r;
+    deliver(r.gate);
+    for (const auto wait : {25s, 50s, 100s, 200s, 300s, 300s, 300s}) {
+        require_interval(r.clk, r.gate, wait);
+        deliver(r.gate);
+    }
+}
+
+TEST_CASE("GuardianReconcileGate: an admit that delivered nothing does not advance the back-off",
+          "[guardian][reconcile_gate][backoff]") {
+    BackoffRig r;
+    for (int i = 0; i < 6; ++i) {
+        REQUIRE(r.gate.decide("a", kBehind, kCurrent, nullptr, "s1") == Decision::Admit);
+        require_interval(r.clk, r.gate, 25s);
+    }
+    // After two delivered pushes, a failed third one leaves the 50 s interval as it was.
+    deliver(r.gate);
+    require_interval(r.clk, r.gate, 25s);
+    deliver(r.gate);
+    require_interval(r.clk, r.gate, 50s);
+    REQUIRE(r.gate.decide("a", kBehind, kCurrent, nullptr, "s1") == Decision::Admit);
+    require_interval(r.clk, r.gate, 50s);
+}
+
+TEST_CASE("GuardianReconcileGate: a shed does not advance the back-off",
+          "[guardian][reconcile_gate][backoff]") {
+    ManualClock clk;
+    GuardianReconcileBudget budget(small_budget(), clk.fn());
+    GuardianReconcileGate gate(budget, clk.fn(), 25s, small_table());
+    deliver(gate);
+    budget.debit(5000ms);
+    clk.advance(25s);
+    REQUIRE(gate.decide("a", kBehind, kCurrent, nullptr, "s1") == Decision::Shed);
+    clk.advance(10s);
+    deliver(gate);  // the second delivery: 50 s, not 100 s
+    require_interval(clk, gate, 50s);
+    CHECK(gate.decide("a", kBehind, kCurrent, nullptr, "s1") == Decision::Admit);
+}
+
+TEST_CASE("GuardianReconcileGate: a newer server generation returns the interval to the floor",
+          "[guardian][reconcile_gate][backoff]") {
+    BackoffRig r;
+    r.drive_to_cap();
+    // A lower cached value (a lagging refresh) changes nothing.
+    r.clk.advance(30s);
+    CHECK(r.gate.decide("a", kBehind, kCurrent - 1, nullptr, "s1") == Decision::RateLimited);
+    CHECK(r.gate.persistently_behind() == 1);
+    // A bump clears the back-off; the claim is 30 s old, past the 25 s floor.
+    CHECK(r.gate.decide("a", kBehind, kCurrent + 1, nullptr, "s1") == Decision::Admit);
+    CHECK(r.gate.persistently_behind() == 0);
+
+    // A bump inside the floor is still rate-limited.
+    r.gate.record_delivered("a", kCurrent + 1, "s1");
+    r.clk.advance(24s);
+    CHECK(r.gate.decide("a", kBehind, kCurrent + 2, nullptr, "s1") == Decision::RateLimited);
+    r.clk.advance(1s);
+    CHECK(r.gate.decide("a", kBehind, kCurrent + 2, nullptr, "s1") == Decision::Admit);
+}
+
+TEST_CASE("GuardianReconcileGate: a new agent session returns the interval to the floor",
+          "[guardian][reconcile_gate][backoff]") {
+    BackoffRig r;
+    r.drive_to_cap();
+    r.clk.advance(10s);
+    CHECK(r.gate.decide("a", kBehind, kCurrent, nullptr, "s2") == Decision::RateLimited);  // floor
+    CHECK(r.gate.persistently_behind() == 0);
+    r.clk.advance(15s);
+    CHECK(r.gate.decide("a", kBehind, kCurrent, nullptr, "s2") == Decision::Admit);
+}
+
+TEST_CASE("GuardianReconcileGate: an unknown session does not clear the back-off",
+          "[guardian][reconcile_gate][backoff]") {
+    BackoffRig r;
+    r.drive_to_cap();
+    r.clk.advance(30s);
+    CHECK(r.gate.decide("a", kBehind, kCurrent, nullptr, "") == Decision::RateLimited);
+    CHECK(r.gate.persistently_behind() == 1);
+}
+
+TEST_CASE("GuardianReconcileGate: two converged reports in a row clear the back-off",
+          "[guardian][reconcile_gate][backoff]") {
+    BackoffRig r;
+    r.drive_to_cap();
+    r.clk.advance(300s);
+    CHECK(r.gate.decide("a", kCurrent, kCurrent) == Decision::Converged);
+    CHECK(r.gate.claims_size() == 1);
+    r.clk.advance(30s);
+    CHECK(r.gate.decide("a", kCurrent, kCurrent) == Decision::Converged);
+    CHECK(r.gate.claims_size() == 0);
+    CHECK(r.gate.persistently_behind() == 0);
+}
+
+TEST_CASE("GuardianReconcileGate: alternating 0 / current at heartbeat cadence still backs off",
+          "[guardian][reconcile_gate][backoff]") {
+    BackoffRig r;
+    int admits = 0;
+    for (int beat = 0; beat < 120; ++beat) {  // one hour of 30 s heartbeats
+        const std::uint64_t reported = (beat % 2 == 0) ? 0 : kCurrent;
+        if (r.gate.decide("a", reported, kCurrent, nullptr, "s1") == Decision::Admit) {
+            r.gate.record_delivered("a", kCurrent, "s1");
+            ++admits;
+        }
+        r.clk.advance(30s);
+    }
+    CHECK(admits <= 16);  // without the back-off: 60
+}
+
+TEST_CASE("GuardianReconcileGate: the sweep keeps a claim for twice its backed-off interval",
+          "[guardian][reconcile_gate][backoff]") {
+    BackoffRig r;
+    r.drive_to_cap();
+    CHECK(r.gate.persistently_behind() == 1);
+    r.clk.advance(600s);
+    CHECK(r.gate.sweep() == 0);
+    CHECK(r.gate.persistently_behind() == 1);
+    r.clk.advance(1ns);
+    CHECK(r.gate.sweep() == 1);  // a disconnected agent leaves the count here
+    CHECK(r.gate.claims_size() == 0);
+    CHECK(r.gate.persistently_behind() == 0);
+}
+
+TEST_CASE("GuardianReconcileGate: the persistently-behind count matches the table",
+          "[guardian][reconcile_gate][backoff]") {
+    BackoffRig r;
+    for (const auto* id : {"a", "b", "c", "d"})
+        r.drive_to_cap(id);
+    const auto check = [&](std::size_t n) {
+        CHECK(r.gate.persistently_behind() == n);
+        CHECK(r.gate.persistently_behind_recount_for_test() == n);
+    };
+    // "a" was last delivered longest ago, "d" most recently.
+    check(4);
+    r.clk.advance(300s);
+    deliver(r.gate, "a");  // already counted: no double count
+    check(4);
+    (void)r.gate.decide("b", kCurrent, kCurrent);
+    (void)r.gate.decide("b", kCurrent, kCurrent);  // converged
+    check(3);
+    (void)r.gate.decide("c", kBehind, kCurrent, nullptr, "s2");  // restarted
+    check(2);
+    r.clk.advance(1000s);
+    (void)r.gate.sweep();
+    check(0);
+}
+
+TEST_CASE("GuardianReconcileGate: stuck agents do not starve an agent that needs one push",
+          "[guardian][reconcile_gate][backoff]") {
+    // 120 stuck agents, 30 s heartbeats (4 a second), one admission a second. The newcomer
+    // heartbeats LAST in its second, the worst case. `delivers` false models the pre-#5612
+    // cadence (no back-off), where it is never admitted.
+    const bool delivers = GENERATE(true, false);
+    ManualClock clk;
+    GuardianReconcileBudget budget(
+        {.budget_ms_per_s = 1'000'000.0, .burst_ms = 3'600'000.0, .max_per_s = 1}, clk.fn());
+    GuardianReconcileGate gate(budget, clk.fn());
+    const auto stuck_beats = [&](int second) {
+        for (int i = second % 30; i < 120; i += 30) {
+            const auto id = "stuck-" + std::to_string(i);
+            if (gate.decide(id, kBehind, kCurrent, nullptr, "s1") == Decision::Admit && delivers)
+                gate.record_delivered(id, kCurrent, "s1");
+        }
+    };
+    int second = 0;
+    for (; second < 6000; ++second) {
+        stuck_beats(second);
+        clk.advance(1s);
+    }
+    int attempts = 0;
+    bool admitted = false;
+    for (; second < 6000 + 20 * 30 && !admitted; ++second) {
+        stuck_beats(second);
+        if (second % 30 == 0) {
+            ++attempts;
+            admitted = gate.decide("newcomer", kBehind, kCurrent, nullptr, "s1") == Decision::Admit;
+        }
+        clk.advance(1s);
+    }
+    CAPTURE(delivers, attempts);
+    CHECK(admitted == delivers);
+    if (delivers)
+        CHECK(attempts <= 6);
 }

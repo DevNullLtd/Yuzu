@@ -7646,8 +7646,9 @@ public:
             // audit row (the counter and a once-a-minute log line are its whole signal).
             metrics_.describe("yuzu_server_guardian_reconciles_total",
                               "Guardian heartbeat reconcile outcomes by result: sent (re-push "
-                              "dispatched), rate_limited (per-agent 25 s slot, or an earlier "
-                              "push still in flight), shed (admission "
+                              "dispatched), rate_limited (the agent's slot, 25 s growing to "
+                              "300 s while pushes do not bring it up to date, or an earlier push "
+                              "still in flight), shed (admission "
                               "budget or per-second ceiling exhausted, or in-flight cap reached, "
                               "nothing sent, no audit row), degraded "
                               "(a store read failed, re-push aborted, incl. the route directory), "
@@ -7723,6 +7724,12 @@ public:
                               "agent has at most one; bounded by the claim sweep)",
                               "gauge");
             metrics_.gauge("yuzu_server_guardian_reconcile_claims").set(0.0);
+            metrics_.describe("yuzu_server_guardian_agents_persistently_behind",
+                              "Agents on this replica that were re-pushed until their back-off "
+                              "reached its 300 s cap and have not caught up with the Guardian "
+                              "policy generation",
+                              "gauge");
+            metrics_.gauge("yuzu_server_guardian_agents_persistently_behind").set(0.0);
             yuzu::Histogram* const reconcile_duration = &metrics_.histogram(
                 "yuzu_server_guardian_reconcile_duration_seconds",
                 std::vector<double>{0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0,
@@ -11679,6 +11686,8 @@ public:
                         .set(guardian_reconcile_budget_.balance_ms());
                     metrics_.gauge("yuzu_server_guardian_reconcile_claims")
                         .set(static_cast<double>(guardian_reconcile_gate_.claims_size()));
+                    metrics_.gauge("yuzu_server_guardian_agents_persistently_behind")
+                        .set(static_cast<double>(guardian_reconcile_gate_.persistently_behind()));
                 } catch (const std::exception& e) {
                     spdlog::warn("Guardian reconcile gauge publish failed: {}", e.what());
                 } catch (...) {
@@ -11687,8 +11696,8 @@ public:
                 // Reap Subscribe streams for agents that missed heartbeats
                 registry_.reap_stale_sessions(cfg_.session_timeout);
                 // #5513: bound the Guardian reconcile per-agent claim map. In-memory,
-                // steady_clock cutoff over no store: a claim older than the 25 s
-                // rate-limit interval with no push in flight can no longer limit
+                // steady_clock cutoff over no store: a claim older than its interval
+                // (25 s, up to 300 s under back-off) with no push in flight no longer limits
                 // anything, so an entry older than twice that is erased unless its push
                 // is in flight (retention reasoning and the per-call erase
                 // and scan caps are in guardian_reconcile_gate.hpp). Not a retention pass
@@ -28352,10 +28361,11 @@ private:
     // policy bump makes a large share of the fleet eligible at once. Three bounds, all
     // decided inside `guardian_reconcile_gate_.decide()` under one mutex (the order is the
     // safety invariant, see guardian_reconcile_gate.hpp): a per-agent claim (at most one
-    // re-push per agent per 25 s, and at most one in flight: the claim is kept while it is
-    // younger than 25 s or its push is in flight even if the agent converges meanwhile, and
-    // erased on convergence after that; a genuinely-once-lagging agent still converges on its
-    // first heartbeat), an in-flight cap and a per-replica leaky-bucket budget debited by the
+    // re-push per agent per interval, 25 s doubling to 300 s while delivered pushes do not
+    // bring it up to date (#5612), and at most one in flight: the claim is kept while it is
+    // younger than its interval or its push is in flight even if the agent converges
+    // meanwhile, and erased on convergence after that; a genuinely-once-lagging agent still
+    // converges on its first push), an in-flight cap and a per-replica leaky-bucket budget debited by the
     // charged time of each admitted push (its wall time less the wait on another thread's
     // rule-set load and the time inside the send to its agent) (`guardian_reconcile_budget_`,
     // the three --guardian-reconcile-* flags). In memory and per replica: it protects per-replica

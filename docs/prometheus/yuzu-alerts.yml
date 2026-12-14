@@ -6154,6 +6154,46 @@ groups:
       # operator push that skipped agents rises once: `for: 15m` over a [10m] window leaves that
       # one-off pending and never firing. The counter is pre-seeded to 0 at boot, so the first
       # refusal after boot is an increase. sum() makes a multi-replica fleet one signal.
+      # #5612. Both thresholds are first guesses with no fleet data behind them: after a large
+      # policy bump shed is expected while the replica budget drains, so this waits 30 minutes.
+      - alert: YuzuGuardianReconcileShedding
+        expr: sum(increase(yuzu_server_guardian_reconciles_total{result="shed"}[10m])) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Guardian reconcile re-pushes are being shed: the server cannot keep up"
+          description: >-
+            yuzu_server_guardian_reconciles_total{result="shed"} has kept rising for 30
+            minutes: replicas are declining heartbeat reconciles (admission budget or
+            per-second ceiling exhausted, or in-flight cap reached), so agents that are behind
+            the policy generation stay behind longer. A short burst after a large policy change
+            is normal; this is a sustained one. Compare
+            yuzu_server_guardian_reconcile_budget_balance_ms (negative: the budget is in debt),
+            yuzu_server_guardian_reconcile_in_flight (near 256: pushes are stuck in a store call
+            or a send) and yuzu_server_guardian_agents_persistently_behind.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/server-admin.md#sizing-the-guardian-reconcile-budget"
+
+      - alert: YuzuGuardianAgentsPersistentlyBehind
+        expr: sum(yuzu_server_guardian_agents_persistently_behind) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Agents are not catching up with the Guardian policy generation"
+          description: >-
+            yuzu_server_guardian_agents_persistently_behind has been above 0 for 30 minutes:
+            at least one agent has been re-pushed until the server slowed it to one push every
+            300 s, and it still reports an older Guardian policy generation, so it is not
+            enforcing the current rule set. The usual cause is a rule that fails to arm on that
+            endpoint. The gauge does not name agents: find them in the
+            guaranteed_state.reconcile success audit rows that repeat for the same agent and
+            target generation, then read that agent's log. Restarting the agent, or changing
+            policy, returns it to the 25 s cadence. The gauge is per replica and falls a few
+            minutes (up to about 10, longer on a very large claim table) after an agent
+            disconnects.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#agents-that-stay-behind"
+
       - alert: YuzuGuardianPushWithheld
         expr: sum(increase(yuzu_guardian_push_refused_total{reason="too_large"}[10m])) > 0
         for: 15m

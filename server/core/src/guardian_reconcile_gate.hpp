@@ -10,11 +10,13 @@
 /// ORDER of the checks inside `decide()` is the safety invariant, and it only holds if the
 /// whole sequence runs under ONE mutex:
 ///
-///     1. converged?    agent_gen >= current          -> Converged (a claim at least
-///                                                       min_interval old is erased; a
+///     0. reset?        the server generation rose above the one last delivered, or the agent's
+///                       session changed               -> the claim's back-off is cleared
+///     1. converged?    agent_gen >= current          -> Converged (a claim older than its
+///                                                       interval may be erased, see below; a
 ///                                                       younger one, or one whose push is
 ///                                                       in flight, is KEPT)
-///     2. peek claim    claim younger than min_interval -> RateLimited (budget NOT consulted)
+///     2. peek claim    claim younger than its interval -> RateLimited (budget NOT consulted)
 ///     2b. push in flight  an earlier push for the agent has not finished
 ///                                                    -> RateLimited (budget NOT consulted)
 ///     3. in-flight cap in_flight >= max_in_flight      -> Shed (claim NOT written)
@@ -30,28 +32,46 @@
 /// consulted between peek and write, inside the gate's mutex. Lock order is
 /// gate mutex -> budget mutex; the budget never calls back into the gate.
 ///
+/// BACK-OFF (#5612). A claim counts the pushes DELIVERED to its agent (`record_delivered`)
+/// without the agent catching up. Its interval is `min_interval` for none or one, then doubles
+/// per delivered push up to `max_backoff` (25, 50, 100, 200, 300 s by default). Only a delivered
+/// push counts: an Admit that sent nothing (unreadable store, no session, over-size rule set,
+/// failed send) and a Shed leave the count alone, so an outage cannot drive the fleet to the cap.
+/// The count is cleared by a server generation higher than the last delivered one, by a changed
+/// agent session, or by convergence (below). Clearing it never touches the claim's time, so the
+/// `min_interval` floor still holds. The state is per replica and in memory: an agent that moves
+/// replicas, or a restarted server, starts again at `min_interval`.
+///
+/// NO ADMISSION PRIORITY (#5612 asked for one, or a reason). The back-off already takes a stuck
+/// agent from one push per 25 s to one per 300 s, so it takes about a twelfth of the budget it
+/// did; a priority queue would add ordering state to this mutex for what is left. The
+/// no-starvation case is pinned in test_guardian_reconcile_gate.cpp.
+///
 /// WHY A CONVERGED HEARTBEAT KEEPS A YOUNG CLAIM. The pre-#5513 map was never erased, so an
 /// agent got at most one push per `min_interval`. An agent that alternates between
 /// reporting generation 0 (the boot re-arm catch-up report, see the agent's back-off) and
 /// the current generation would, if every converged heartbeat erased its claim, be admitted
 /// on every second heartbeat: a rate-limit bypass that floods the audit log and starves the
 /// budget of honest agents. So a converged heartbeat erases the claim only once it is at
-/// least `min_interval` old and no push for the agent is in flight (it can no longer limit
-/// anything), and a claim younger than that stays so a later regression is still RateLimited.
+/// least its interval old and no push for the agent is in flight, and a claim younger than that
+/// stays so a later regression is still RateLimited. Once a push has been delivered, erasing
+/// additionally needs the PREVIOUS report from the agent to have been converged too: otherwise
+/// an agent alternating 0 / current at heartbeat cadence would clear its back-off every time.
 ///
 /// BOUNDED MEMORY. The map was never erased (unbounded over agent-id churn). It is now
-/// bounded two ways: `decide()` erases an expired claim as soon as the agent reports a
+/// bounded two ways: `decide()` erases an expired claim when the agent reports a
 /// generation at or ahead of the server's (one map operation per converged heartbeat; this
-/// does the bulk), and `sweep()` erases entries older than `2 * min_interval`, called from
+/// does the bulk), and `sweep()` erases entries older than twice their interval, called from
 /// an existing maintenance tick; neither erases a claim whose push is in flight. The sweep is
 /// a backstop, not a fast path: one bounded call scans about 16384 units and a full cycle over
 /// ~500k claims therefore takes ~90 ticks (~20 minutes at a 15 s tick), so a stale claim can
-/// outlive `2 * min_interval` by a long way. Memory stays bounded by fleet size either way.
+/// outlive twice its interval by a long way. Memory stays bounded by fleet size either way.
 /// RETENTION REASONING (recorded because the clock-guarded-retention row may route here):
 /// this is an in-memory `steady_clock` cutoff over no store and no durable data. A claim
-/// older than `min_interval` with no push in flight can no longer rate-limit anything, so
-/// deleting it changes no decision (one with a push in flight is kept); the `2x` margin only
-/// keeps an entry visible slightly longer than it is useful. A clock that jumps cannot cause a
+/// older than its interval with no push in flight no longer rate-limits anything (one with a
+/// push in flight is kept). The `2x` margin is what lets a back-off count survive until the
+/// agent's next admissible heartbeat; an agent silent, or shed, for longer than that starts
+/// again at `min_interval`. A clock that jumps cannot cause a
 /// wrong bulk delete of live state: `steady_clock` is monotonic, an entry that appears older than
 /// it is is merely re-claimed on its next heartbeat, and a clock moving backwards yields a negative
 /// age which is never swept. Each `sweep()` call is bounded (entries erased AND units scanned) and
@@ -62,9 +82,8 @@
 /// CLOCK INJECTION. `Clock` is a `std::function<steady_clock::time_point()>`; null selects
 /// the real steady clock. The clock is called under the internal mutex (`decide`, `sweep`)
 /// and, in `begin_admitted()`/`Scoped`, without it, so it must be thread-safe and must not
-/// call back into this object. The rate-limit comparison is exactly the pre-extraction one:
-/// `(now - last) < min_interval` is rate-limited, so a claim exactly `min_interval` old is
-/// no longer limiting.
+/// call back into this object. The rate-limit comparison is `(now - last) < interval`, so a
+/// claim exactly its interval old is no longer limiting.
 ///
 /// IN-FLIGHT CAP. `begin_admitted()` counts a push as in flight until its `Scoped` is
 /// destroyed; `decide()` sheds while that count is at `max_in_flight` so a slow store or a
@@ -94,7 +113,7 @@
 /// at the pure count ceiling and bounds the rate of ABORTED audit rows.
 ///
 /// A CLAIM IS NEVER RELEASED. An Admit writes the claim and nothing here removes it except
-/// convergence (once at least `min_interval` old) and the sweep. In particular a push that
+/// convergence (once at least its interval old) and the sweep. In particular a push that
 /// ends without sending (the session is gone, or a store read failed) keeps its claim: an
 /// agent heartbeating generation 0 in a loop would, with a "forget the claim when nothing was
 /// sent" API, turn every heartbeat into a fresh admission and let one credential drain the
@@ -120,6 +139,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -136,6 +156,9 @@ struct GuardianReconcileGateOptions {
     /// Upper bound on the constructor's `claims_.reserve()`; 2^20 entries (about 8 MiB of
     /// buckets). Tests that exercise `sweep()` set 0 so the bucket count tracks the table.
     std::size_t max_reserve{std::size_t{1} << 20};
+    /// Longest interval the back-off reaches (#5612); never below `min_interval`. It is also the
+    /// longest extra delay before a recovered agent is pushed again.
+    std::chrono::seconds max_backoff{300};
 };
 
 class GuardianReconcileGate {
@@ -173,14 +196,16 @@ public:
                                    Options opts = {})
         : budget_(budget),
           clock_(clock ? std::move(clock) : Clock{[] { return ClockType::now(); }}),
-          min_interval_(sanitize_interval(min_interval)), opts_(opts) {
-        // Sized for the steady state (admissions per second over two intervals, the sweep
+          min_interval_(sanitize_interval(min_interval)),
+          max_interval_(std::max(min_interval_, sanitize_interval(opts.max_backoff))),
+          opts_(opts) {
+        // Sized for the steady state (admissions per second over two capped intervals, the sweep
         // horizon) so the table does not rehash under mu_ on the heartbeat path; a rehash of
         // a 500k-entry table is a ~50 ms stall with the mutex held.
         const auto per_s = static_cast<std::size_t>(budget_.config().max_per_s);
-        // `min_interval_` is already clamped, so the doubling cannot overflow.
+        // `max_interval_` is already clamped, so the doubling cannot overflow.
         const auto horizon = static_cast<std::size_t>(
-            std::max<long long>(1, 2 * static_cast<long long>(min_interval_.count())));
+            std::max<long long>(1, 2 * static_cast<long long>(max_interval_.count())));
         claims_.reserve(std::min<std::size_t>(per_s * horizon, opts_.max_reserve));
     }
 
@@ -247,10 +272,11 @@ public:
 
     /// Decide what to do with a heartbeat from `agent_id` reporting `agent_gen` against the
     /// server's `current`. See the class comment for the ordering invariant.
-    ///   Converged   agent_gen >= current: erases the agent's claim IF it is at least
-    ///               min_interval old and its push is not in flight (otherwise it is kept,
-    ///               see the class comment); touches nothing else.
-    ///   RateLimited a claim younger than min_interval exists, or an earlier push for the
+    /// `session_id` is the agent's current session ("" = not known, which changes nothing).
+    ///   Converged   agent_gen >= current: erases the agent's claim IF it is at least its
+    ///               interval old, its push is not in flight and, once a push has been
+    ///               delivered, the previous report was converged too (see the class comment).
+    ///   RateLimited a claim younger than its interval exists, or an earlier push for the
     ///               agent has not finished; budget NOT consulted.
     ///   Shed        the in-flight cap or the budget refused; the claim is NOT written, no
     ///               other state changes. `cause`, when given, is set to which one (it is
@@ -258,20 +284,37 @@ public:
     ///   Admit       the claim is written (now); the caller must now run the push and debit it
     ///               (`begin_admitted(agent_id)` / `complete()`).
     [[nodiscard]] Decision decide(const std::string& agent_id, std::uint64_t agent_gen,
-                                  std::uint64_t current, ShedCause* cause = nullptr) {
+                                  std::uint64_t current, ShedCause* cause = nullptr,
+                                  std::string_view session_id = {}) {
         if (cause != nullptr)
             *cause = ShedCause::None;
         std::lock_guard lk(mu_);
         const auto now = clock_();
         auto it = claims_.find(agent_id);
-        const bool limiting = it != claims_.end() && (now - it->second.at) < min_interval_;
+        if (it != claims_.end()) {
+            Claim& c = it->second;
+            // `>` only: the cached `current` can be served older during a refresh.
+            if (c.delivered != 0 &&
+                (current > c.generation ||
+                 (!session_id.empty() && session_key(session_id) != c.session)))
+                set_delivered(c, 0);
+        }
+        const bool limiting =
+            it != claims_.end() && (now - it->second.at) < interval_for(it->second.delivered);
         // A push for this agent that has not finished: its Scoped still holds the token.
         const bool pushing = it != claims_.end() && !it->second.push.expired();
         if (agent_gen >= current) {
-            if (it != claims_.end() && !limiting && !pushing)
-                claims_.erase(it);
+            if (it != claims_.end()) {
+                Claim& c = it->second;
+                if (!limiting && !pushing && (c.delivered == 0 || c.converged_last))
+                    erase_claim(it);
+                else
+                    c.converged_last = true;
+            }
             return Decision::Converged;
         }
+        if (it != claims_.end())
+            it->second.converged_last = false;
         if (limiting || pushing)
             return Decision::RateLimited;
         if (in_flight_.load(std::memory_order_relaxed) >= opts_.max_in_flight) {
@@ -288,8 +331,38 @@ public:
         if (it != claims_.end())
             it->second.at = now;  // find() result is still valid: nothing inserted since
         else
-            claims_.emplace(agent_id, Claim{now, {}});
+            claims_.emplace(agent_id, Claim{.at = now});
         return Decision::Admit;
+    }
+
+    /// The admitted push for `agent_id` reached its agent (or its gateway queue): count it
+    /// towards the back-off. `generation` is the label the push carried and `session_id` the
+    /// session it was prepared for. A no-op without a claim.
+    void record_delivered(const std::string& agent_id, std::uint64_t generation,
+                          std::string_view session_id) {
+        std::lock_guard lk(mu_);
+        const auto it = claims_.find(agent_id);
+        if (it == claims_.end())
+            return;
+        Claim& c = it->second;
+        c.generation = std::max(c.generation, generation);
+        c.session = session_key(session_id);
+        c.converged_last = false;
+        set_delivered(c, std::min(c.delivered + 1, kMaxDelivered));
+    }
+
+    /// Claims whose back-off has reached the cap (#5612). Maintained on every change, so reading
+    /// it scans nothing. An agent that disconnects leaves it when the sweep erases its claim.
+    [[nodiscard]] std::size_t persistently_behind() const {
+        return behind_.load(std::memory_order_relaxed);
+    }
+    /// The same figure counted from the table (tests only: it scans under the mutex).
+    [[nodiscard]] std::size_t persistently_behind_recount_for_test() const {
+        std::lock_guard lk(mu_);
+        std::size_t n = 0;
+        for (const auto& [id, c] : claims_)
+            n += at_cap(c.delivered) ? 1 : 0;
+        return n;
     }
 
     /// Debit the admitted push's measured wall time into the budget (exactly as given;
@@ -326,11 +399,11 @@ public:
         return in_flight_shed_.load(std::memory_order_relaxed);
     }
 
-    /// Erase claim entries older than `2 * min_interval`. Bounded per call: at most
+    /// Erase claim entries older than twice their interval. Bounded per call: at most
     /// `max_erase` entries erased and about `max_scan` units scanned (one per bucket visited
     /// plus one per entry examined; the final bucket's chain may overshoot). Resumes from a
     /// persistent bucket cursor, so repeated calls cover the whole table. Returns the number
-    /// erased. An entry whose age is not strictly greater than `2 * min_interval` (including
+    /// erased. An entry whose age is not strictly greater than twice its interval (including
     /// a negative age from a backwards clock) is kept, and so is one whose push is in flight.
     std::size_t sweep(std::size_t max_erase = kDefaultSweepMaxErase,
                       std::size_t max_scan = kDefaultSweepMaxScan) {
@@ -341,7 +414,6 @@ public:
         if (claims_.empty() || nb == 0)
             return 0;
         const auto now = clock_();
-        const auto max_age = 2 * min_interval_;
 
         std::vector<std::string> stale;
         std::size_t units = 0;
@@ -352,7 +424,8 @@ public:
             bool complete_bucket = true;
             for (auto it = claims_.cbegin(b); it != claims_.cend(b); ++it) {
                 ++units;
-                if ((now - it->second.at) > max_age && it->second.push.expired()) {
+                if ((now - it->second.at) > 2 * interval_for(it->second.delivered) &&
+                    it->second.push.expired()) {
                     if (stale.size() >= max_erase) {
                         complete_bucket = false;  // revisit this bucket on the next call
                         break;
@@ -367,8 +440,10 @@ public:
         }
         cursor_ = b;
         // Erase never rehashes, so the bucket count and the cursor stay meaningful.
-        for (const auto& id : stale)
-            claims_.erase(id);
+        for (const auto& id : stale) {
+            if (const auto it = claims_.find(id); it != claims_.end())
+                erase_claim(it);
+        }
         return stale.size();
     }
 
@@ -383,18 +458,55 @@ public:
     }
 
 private:
-    GuardianReconcileBudget& budget_;
-    const Clock clock_;
-    const std::chrono::seconds min_interval_;
-    const Options opts_;
-    std::atomic<std::size_t> in_flight_{0};
-    std::atomic<std::uint64_t> in_flight_shed_{0};
-    mutable std::mutex mu_;
     struct Claim {
         ClockType::time_point at;  // the last Admit
         // The token of that agent's admitted push; expired once the push's Scoped is gone.
-        std::weak_ptr<void> push;
+        std::weak_ptr<void> push{};
+        std::uint64_t generation{0};  // highest label delivered
+        std::size_t session{0};       // key of the session the last delivered push was for
+        unsigned delivered{0};        // pushes delivered without the agent catching up
+        bool converged_last{false};   // the previous report was converged
     };
+    /// Saturation point of `Claim::delivered`; far past where any interval reaches the cap.
+    static constexpr unsigned kMaxDelivered = 64;
+
+    static std::size_t session_key(std::string_view session_id) {
+        return std::hash<std::string_view>{}(session_id);
+    }
+    std::chrono::seconds interval_for(unsigned delivered) const {
+        std::chrono::seconds v = min_interval_;
+        for (unsigned i = 1; i < delivered && v.count() > 0 && v < max_interval_; ++i)
+            v *= 2;
+        return std::min(v, max_interval_);
+    }
+    bool at_cap(unsigned delivered) const {
+        return delivered != 0 && interval_for(delivered) == max_interval_;
+    }
+    // Both need mu_ held; every change of a delivered count goes through one of them.
+    void set_delivered(Claim& c, unsigned n) {
+        const bool was = at_cap(c.delivered);
+        c.delivered = n;
+        if (at_cap(n) == was)
+            return;
+        if (was)
+            behind_.fetch_sub(1, std::memory_order_relaxed);
+        else
+            behind_.fetch_add(1, std::memory_order_relaxed);
+    }
+    template <typename It> void erase_claim(It it) {
+        set_delivered(it->second, 0);
+        claims_.erase(it);
+    }
+
+    GuardianReconcileBudget& budget_;
+    const Clock clock_;
+    const std::chrono::seconds min_interval_;
+    const std::chrono::seconds max_interval_;
+    const Options opts_;
+    std::atomic<std::size_t> in_flight_{0};
+    std::atomic<std::uint64_t> in_flight_shed_{0};
+    std::atomic<std::size_t> behind_{0};
+    mutable std::mutex mu_;
     std::unordered_map<std::string, Claim> claims_;
     std::size_t cursor_{0};
 };
