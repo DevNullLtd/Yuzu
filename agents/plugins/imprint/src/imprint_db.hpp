@@ -354,6 +354,22 @@ public:
 private:
     ImprintDb(std::unique_ptr<sqlite3, DbCloser> db, std::filesystem::path path);
 
+    /// Runs `body` (which assumes the lock and an open transaction) as one BEGIN IMMEDIATE
+    /// transaction under mu_: committed when it answers a value, dropped unwritten when it answers an
+    /// error, so the `_locked` entry writers below compose into one transaction.
+    template <class Body>
+    auto in_write_txn(Body&& body) -> decltype(body());
+    std::expected<void, std::string> record_coverage_locked(int64_t volume_id,
+                                                            std::string_view scope_path,
+                                                            CoverageKind kind,
+                                                            std::string_view reason,
+                                                            int64_t entries, int64_t now);
+    std::expected<int64_t, std::string>
+    ensure_dir_locked(int64_t volume_id, std::optional<int64_t> parent_dir_row, std::string_view name,
+                      int64_t depth, int64_t newest_change_at);
+    std::expected<int64_t, std::string> put_file_locked(const FileInfo& f);
+    std::expected<int64_t, std::string> add_path_locked(int64_t file_row, int64_t dir_row,
+                                                        std::string_view name);
     std::expected<Settings, std::string> settings_locked();
     StorageBytes storage_bytes_locked();
     std::expected<void, std::string> set_volume_state_locked(int64_t volume_id, VolumeState state,

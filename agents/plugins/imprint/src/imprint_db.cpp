@@ -584,6 +584,20 @@ std::expected<bool, std::string> read_flag(sqlite3* db, const char* key) {
 
 } // namespace
 
+template <class Body>
+auto ImprintDb::in_write_txn(Body&& body) -> decltype(body()) {
+    std::lock_guard lock(mu_);
+    auto txn = Txn::begin(db_.get());
+    if (!txn)
+        return std::unexpected(std::move(txn.error()));
+    auto result = body();
+    if (!result)
+        return result; // the transaction rolls back: nothing is kept
+    if (auto c = txn->commit(); !c)
+        return std::unexpected(std::move(c.error()));
+    return result;
+}
+
 std::expected<Settings, std::string> ImprintDb::settings() {
     std::lock_guard lock(mu_);
     return settings_locked();
@@ -823,7 +837,14 @@ std::expected<void, std::string> ImprintDb::record_coverage(int64_t volume_id,
                                                             CoverageKind kind,
                                                             std::string_view reason,
                                                             int64_t entries, int64_t now) {
-    std::lock_guard lock(mu_);
+    return in_write_txn([&] {
+        return record_coverage_locked(volume_id, scope_path, kind, reason, entries, now);
+    });
+}
+
+std::expected<void, std::string>
+ImprintDb::record_coverage_locked(int64_t volume_id, std::string_view scope_path, CoverageKind kind,
+                                  std::string_view reason, int64_t entries, int64_t now) {
     auto stmt = prepare(
         db_.get(),
         "INSERT INTO coverage(volume_id, scope_path, kind, reason, entries, recorded_at) "
@@ -868,10 +889,13 @@ std::expected<int64_t, std::string> ImprintDb::ensure_dir(int64_t volume_id,
                                                           std::optional<int64_t> parent_dir_row,
                                                           std::string_view name, int64_t depth,
                                                           int64_t newest_change_at) {
-    std::lock_guard lock(mu_);
-    auto txn = Txn::begin(db_.get());
-    if (!txn)
-        return std::unexpected(std::move(txn.error()));
+    return in_write_txn(
+        [&] { return ensure_dir_locked(volume_id, parent_dir_row, name, depth, newest_change_at); });
+}
+
+std::expected<int64_t, std::string>
+ImprintDb::ensure_dir_locked(int64_t volume_id, std::optional<int64_t> parent_dir_row,
+                             std::string_view name, int64_t depth, int64_t newest_change_at) {
     // `IS`, not `=`: a NULL parent (the volume root) never equals itself in the UNIQUE index, so
     // the lookup is what keeps one root row per volume.
     auto found = prepare(db_.get(), "UPDATE dirs SET newest_change_at = MAX(newest_change_at, ?4) "
@@ -900,8 +924,6 @@ std::expected<int64_t, std::string> ImprintDb::ensure_dir(int64_t volume_id,
     }
     if (rc != SQLITE_DONE)
         return std::unexpected(std::format("ensure dir: {}", sqlite3_errmsg(db_.get())));
-    if (auto c = txn->commit(); !c)
-        return std::unexpected(std::move(c.error()));
     return dir_row;
 }
 
@@ -977,10 +999,10 @@ std::expected<void, std::string> rekey_unknown_row(sqlite3* db, const FileInfo& 
 } // namespace
 
 std::expected<int64_t, std::string> ImprintDb::put_file(const FileInfo& f) {
-    std::lock_guard lock(mu_);
-    auto txn = Txn::begin(db_.get());
-    if (!txn)
-        return std::unexpected(std::move(txn.error()));
+    return in_write_txn([&] { return put_file_locked(f); });
+}
+
+std::expected<int64_t, std::string> ImprintDb::put_file_locked(const FileInfo& f) {
     FileInfo seen = f;
     if (!seen.incarnation_known) {
         // A sighting with no incarnation of a file that has exactly one known row is that row.
@@ -1029,17 +1051,16 @@ std::expected<int64_t, std::string> ImprintDb::put_file(const FileInfo& f) {
     const int64_t file_row = sqlite3_column_int64(stmt->get(), 0);
     if (sqlite3_step(stmt->get()) != SQLITE_DONE)
         return std::unexpected(std::format("put file: {}", sqlite3_errmsg(db_.get())));
-    if (auto c = txn->commit(); !c)
-        return std::unexpected(std::move(c.error()));
     return file_row;
 }
 
 std::expected<int64_t, std::string> ImprintDb::add_path(int64_t file_row, int64_t dir_row,
                                                         std::string_view name) {
-    std::lock_guard lock(mu_);
-    auto txn = Txn::begin(db_.get());
-    if (!txn)
-        return std::unexpected(std::move(txn.error()));
+    return in_write_txn([&] { return add_path_locked(file_row, dir_row, name); });
+}
+
+std::expected<int64_t, std::string> ImprintDb::add_path_locked(int64_t file_row, int64_t dir_row,
+                                                              std::string_view name) {
     // The file the name pointed at, if any: a name taken over by another file leaves that file
     // with one name fewer, and a file with none is dropped (as remove_path drops it).
     auto held = select_pairs(db_.get(), "SELECT file_row, 0 FROM paths WHERE dir_row = ?1 AND name = ?2",
@@ -1066,8 +1087,6 @@ std::expected<int64_t, std::string> ImprintDb::add_path(int64_t file_row, int64_
             !r)
             return std::unexpected(std::move(r.error()));
     }
-    if (auto c = txn->commit(); !c)
-        return std::unexpected(std::move(c.error()));
     return path_row;
 }
 
