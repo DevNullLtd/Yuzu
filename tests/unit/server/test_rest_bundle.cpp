@@ -77,8 +77,10 @@ struct BundleHarness {
     /// #4990: when set, the audit write for THIS verb fails (returns false); others persist.
     std::string fail_audit_verb;
     std::string principal = "alice";
-    /// #7815: false = the gates admit but the handler's own look-up yields no session (401).
-    bool caller_resolves = true;
+    /// #7815: when >= 0, only the first `auth_live_calls` look-ups counted in `auth_calls` resolve
+    /// (401 after that): a credential that stops resolving part-way through a request.
+    int auth_live_calls = -1;
+    int auth_calls = 0;
     bool is_admin = true;
     /// #9162: non-empty makes the harness session a service-scoped API token.
     std::string token_scope_service;
@@ -124,7 +126,8 @@ struct BundleHarness {
 
         auto auth_fn = [this](const httplib::Request&,
                               httplib::Response& res) -> std::optional<auth::Session> {
-            if (!caller_resolves) {
+            ++auth_calls;
+            if (auth_live_calls >= 0 && auth_calls > auth_live_calls) {
                 res.status = 401;
                 return std::nullopt;
             }
@@ -1043,12 +1046,18 @@ TEST_CASE("bundle routes stop when the caller no longer resolves", "[pg][bundle]
         h.post("/api/v1/bundles", body, status)["data"]["bundle_id"].get<std::string>();
     REQUIRE(status == 202);
     h.calls.clear();
-    h.caller_resolves = false;
 
+    h.auth_calls = 0;
+    h.auth_live_calls =
+        1; // the POST route's first look-up resolves; the one it dispatches as does not
     (void)h.post("/api/v1/bundles", body, status);
+    CHECK(h.auth_calls == 2);
     CHECK(status == 401);
     CHECK(h.calls.empty());
 
+    h.auth_calls = 0;
+    h.auth_live_calls = 0;
     (void)h.get("/api/v1/bundles/" + exec_id, status);
+    CHECK(h.auth_calls == 1);
     CHECK(status == 401);
 }
