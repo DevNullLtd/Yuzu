@@ -834,7 +834,8 @@ TEST_CASE("fake_vendor: an endless body runs until the client closes", "[fake_ve
     CHECK(c->status_sent == 200);
     CHECK(c->app_bytes_sent >= 256 * 1024);
     CHECK_FALSE(c->response_complete);
-    CHECK((c->end_reason == "peer-closed" || c->end_reason == "write-failed"));
+    CHECK((c->end_reason == "peer-closed" || c->end_reason == "peer-reset" ||
+           c->end_reason == "write-failed"));
 }
 
 // T7a (an honest length over the cap), here 4 MiB so the self-test stays fast; Part B sets 64 MiB.

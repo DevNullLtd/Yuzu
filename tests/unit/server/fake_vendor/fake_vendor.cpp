@@ -908,6 +908,21 @@ private:
         return (p.revents & (POLLRDHUP | POLLHUP | POLLERR)) != 0;
     }
 
+    /// Records how the client ended the connection after a poll showed RDHUP, HUP or ERR, without
+    /// reading: a reset that came with no FIN before it (SO_ERROR is ECONNRESET) is `peer_reset`;
+    /// anything else, a FIN or a FIN followed by a reset (EPIPE), is `peer_closed`.
+    void note_peer_end() {
+        int e = 0;
+        socklen_t len = sizeof e;
+        if (::getsockopt(fd_, SOL_SOCKET, SO_ERROR, &e, &len) == 0 && e == ECONNRESET) {
+            rec_.peer_reset = true;
+            end("peer-reset");
+            return;
+        }
+        rec_.peer_closed = true;
+        end("peer-closed");
+    }
+
     /// Sleeps `d` (bounded by the cap), reading nothing. False when stopped.
     bool pause(Ms d) {
         const auto until = std::min(Clock::now() + d, cap_);
@@ -937,8 +952,7 @@ private:
                 (p.revents & (POLLRDHUP | POLLHUP | POLLERR)) != 0) {
                 if (stopping())
                     continue; // our own SHUT_RDWR; the loop head records "stop"
-                rec_.peer_closed = true;
-                end("peer-closed");
+                note_peer_end();
                 return;
             }
         }
@@ -1169,8 +1183,7 @@ private:
                 return false;
             }
             if (peer_gone()) {
-                rec_.peer_closed = true;
-                end("peer-closed");
+                note_peer_end();
                 return false;
             }
             std::this_thread::sleep_for(Ms(std::min(slice_ms(drip_next_), 10)));
@@ -1208,8 +1221,7 @@ private:
                 unit += r.raw_repeat;
         for (;;) {
             if (peer_gone()) {
-                rec_.peer_closed = true;
-                end("peer-closed");
+                note_peer_end();
                 return false;
             }
             if (!emit(unit.data(), unit.size(), r, drip))
@@ -1242,8 +1254,7 @@ private:
         if (r.endless) {
             for (;;) {
                 if (peer_gone()) {
-                    rec_.peer_closed = true;
-                    end("peer-closed");
+                    note_peer_end();
                     return false;
                 }
                 if (!piece(filler.data(), filler.size(), r, drip))
@@ -1713,6 +1724,7 @@ std::vector<ConnectionSnapshot> Listener::snapshot_now() const {
             s.app_bytes_received = core_->app_rx[r.index - 1]->load();
         if (r.finished) {
             s.kernel_bytes_received = r.kernel_bytes_received; // the end sample, taken before close
+            s.kernel_bytes_received_raw = r.kernel_bytes_received_raw;
             s.kernel_fin_counted = r.kernel_fin_counted;
             s.kernel_tcp_state = r.kernel_tcp_state;
         } else {
@@ -1728,6 +1740,7 @@ std::vector<ConnectionSnapshot> Listener::snapshot_now() const {
         KernelSample ks;
         if (kernel_sample(fd, core_->records[idx - 1].peer_closed, ks)) {
             out[idx - 1].kernel_bytes_received = ks.payload;
+            out[idx - 1].kernel_bytes_received_raw = ks.raw;
             out[idx - 1].kernel_fin_counted = ks.fin;
             out[idx - 1].kernel_tcp_state = ks.state;
         }

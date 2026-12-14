@@ -346,8 +346,9 @@ struct ConnectionRecord {
 /// The state of one connection at the instant of `Listener::snapshot_now()`: the spike's
 /// "snapshot at the client's return" (Stage 2 J4, the T5b / no-go 8 rule "no payload arrived after
 /// return"). Compare it with the final `ConnectionRecord` of the same index: a final
-/// `kernel_bytes_received` (or `app_bytes_received`) above the snapshot's means bytes reached the
-/// server after the snapshot.
+/// `kernel_bytes_received_raw` (or `app_bytes_received`) above the snapshot's means bytes reached
+/// the server after the snapshot; a growth of one in the raw count can be the client's FIN alone
+/// (see `check_no_payload_after_return` in outbound_test_support.hpp).
 struct ConnectionSnapshot {
     std::size_t index = 0;
     Clock::time_point taken_at{};
@@ -356,6 +357,10 @@ struct ConnectionSnapshot {
     /// (see ConnectionRecord::kernel_bytes_received); unset if the sample failed.
     std::optional<std::uint64_t> kernel_bytes_received;
     bool kernel_fin_counted = false; ///< the client's FIN had arrived (and was subtracted)
+    /// The same sample as the kernel reported it, the FIN's sequence byte included when it had
+    /// arrived. In state CLOSE the FIN cannot be told from an RST, so `kernel_fin_counted` may be
+    /// false there although the raw count holds it; the raw count is exact.
+    std::optional<std::uint64_t> kernel_bytes_received_raw;
     int kernel_tcp_state = -1;
     std::uint64_t app_bytes_received = 0; ///< application bytes read by the server so far
 };

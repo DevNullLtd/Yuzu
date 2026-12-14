@@ -34,6 +34,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -269,6 +270,14 @@ inline void check_kernel_view_plain(const fv::ConnectionRecord& c) {
 /// `Listener::snapshot_now()` taken right after `send()` returned (never inside a wait_until
 /// predicate: same lock); `final_records` is `Listener::records()` after the connections
 /// finished. The kernel's tcpi_bytes_received of every connection must not have grown.
+///
+/// The raw counts are compared, not the fixture's payload figures. The fixture subtracts the
+/// client's FIN (one byte of sequence space) by the socket state, and in state CLOSE it cannot
+/// tell an RST from a FIN followed by an RST until the server thread has read the end of the
+/// stream, so a snapshot in that state could read one byte above the end figure. The raw count is
+/// exact. The one growth allowed is that single FIN byte: it needs a snapshot taken in a state
+/// before the FIN (ESTABLISHED, FIN_WAIT1, FIN_WAIT2) and a final record that shows the client's
+/// FIN arrived. Any other growth, a payload byte included, fails.
 inline void check_no_payload_after_return(const std::vector<fv::ConnectionSnapshot>& at_return,
                                           const std::vector<fv::ConnectionRecord>& final_records) {
     for (const auto& s : at_return) {
@@ -276,9 +285,23 @@ inline void check_no_payload_after_return(const std::vector<fv::ConnectionSnapsh
         REQUIRE(s.index >= 1);
         REQUIRE(s.index <= final_records.size());
         const auto& f = final_records[s.index - 1];
-        REQUIRE(s.kernel_bytes_received.has_value());
-        REQUIRE(f.kernel_bytes_received.has_value());
-        CHECK(*f.kernel_bytes_received == *s.kernel_bytes_received);
+        REQUIRE(s.kernel_bytes_received_raw.has_value());
+        REQUIRE(f.kernel_bytes_received_raw.has_value());
+        const auto raw_s = *s.kernel_bytes_received_raw;
+        const auto raw_f = *f.kernel_bytes_received_raw;
+        INFO("snapshot raw " << raw_s << " state " << s.kernel_tcp_state << ", final raw " << raw_f
+                             << " state " << f.kernel_tcp_state << " peer_closed " << f.peer_closed
+                             << " fin_counted " << f.kernel_fin_counted);
+        REQUIRE(raw_f >= raw_s);
+        if (raw_f == raw_s)
+            continue;
+        const bool before_fin = s.kernel_tcp_state == TCP_ESTABLISHED ||
+                                s.kernel_tcp_state == TCP_FIN_WAIT1 ||
+                                s.kernel_tcp_state == TCP_FIN_WAIT2;
+        const bool fin_seen = f.peer_closed || f.kernel_fin_counted;
+        CHECK(raw_f - raw_s == 1);
+        CHECK(before_fin);
+        CHECK(fin_seen);
     }
 }
 
@@ -354,7 +377,15 @@ private:
 /// address got 0 connections and 0 bytes (T1e iii, S12, SSLLoadingCerts).
 class PendingCounter {
 public:
-    PendingCounter(const char* ip, int port) { fd_ = detail::bind_listen(ip, port, 16); }
+    PendingCounter(const char* ip, int port) {
+        fd_ = detail::bind_listen(ip, port, 16);
+        // SOCK_NONBLOCK on accept4 applies to the accepted socket, not to the listener: without
+        // this the second accept4 in drain() would block for ever on an empty queue.
+        if (fd_ >= 0 && ::fcntl(fd_, F_SETFL, ::fcntl(fd_, F_GETFL, 0) | O_NONBLOCK) != 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+    }
     ~PendingCounter() {
         if (fd_ >= 0)
             ::close(fd_);
