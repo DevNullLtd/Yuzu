@@ -451,6 +451,26 @@ TEST_CASE("imprint db (Windows): a world-readable store is re-secured on open",
         wa::assert_owner_only(d.file(sfx));
 }
 
+TEST_CASE("imprint db (Windows): a store that withholds WRITE_DAC is refused and stays in place",
+          "[imprint][db][open][hardening]") {
+    // Class 1: the pass cannot re-secure the file, and Imprint fails closed on that (the shared
+    // pass reports hardening_incomplete; KvStore and Echo open such a store as they always did).
+    AclStore d;
+    wa::ShutOutGuard guard{d.dir.path};
+    { REQUIRE(ImprintDb::open(d.db).has_value()); } // created, then closed
+    wa::set_only_dacl(d.db, FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                      {wa::kSystem, wa::token_user_sid(), "S-1-3-4"});
+    REQUIRE(wa::open_error(d.db, READ_CONTROL) == ERROR_SUCCESS);
+    REQUIRE(wa::open_error(d.db, WRITE_DAC) == ERROR_ACCESS_DENIED);
+
+    auto refused = ImprintDb::open(d.db);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("owner-only") != std::string::npos);
+    CHECK(fs::exists(d.db));
+    CHECK(quarantined_copies(d.db).empty());
+    CHECK(wa::open_error(d.db, WRITE_DAC) == ERROR_ACCESS_DENIED); // it kept its ACL
+}
+
 TEST_CASE("imprint db (Windows): a foreign-owned store refuses the open and nothing is moved",
           "[imprint][db][open][hardening]") {
     AclStore d;

@@ -307,16 +307,25 @@ ImprintDb::open(const std::filesystem::path& path, const OpenSeams& seams) {
 #ifdef _WIN32
     // Create or re-secure imprint.db, -wal, -shm and -journal BEFORE SQLite touches them, and
     // refuse a planted file (foreign owner or extra hard link).
+    // Fail closed: a store the pass cannot show to be owner-only is not opened (Alex 2026-12-14).
     yuzu::win::OwnerOnlyDbDacl dacl;
     if (!dacl.ok()) {
-        spdlog::warn("Imprint: owner-only DACL not built (error {}); imprint.db keeps the "
-                     "directory's inherited ACL, and the owner and hard-link checks are skipped",
-                     dacl.build_error());
+        return std::unexpected(std::format(
+            "the owner-only DACL for imprint.db was not built (error {}); imprint.db was not "
+            "opened",
+            dacl.build_error()));
     }
     const auto secure = [&]() -> std::optional<std::string> {
         auto secured = yuzu::win::secure_db_files(path, dacl, "imprint.db");
         for (const auto& note : secured.notes)
             spdlog::warn("Imprint: {}", note);
+        if (!secured.refusal && secured.hardening_incomplete) {
+            return std::format("imprint.db at {} could not be shown to be owner-only ({}); it was "
+                               "not opened",
+                               path.string(),
+                               secured.notes.empty() ? std::string{"see the log"}
+                                                     : secured.notes.front());
+        }
         return std::move(secured.refusal);
     };
     if (auto refusal = secure())
