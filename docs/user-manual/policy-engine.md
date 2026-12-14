@@ -350,7 +350,9 @@ What this means in use:
   the next manual evaluate; re-approving does not start one.
 - **Who may run the fix.** A manual remediation runs the fix as the server, so it also checks
   the person who asked: they must be authorised for the fix instruction's `plugin.action` as an
-  interactive dispatch would require, and the fix reaches only the devices they may execute on.
+  interactive dispatch would require, and, when that action belongs to a Forensics-tier plugin,
+  they also need global `Forensics:Read` (without it the answer is `403`; if the grant cannot be
+  read, a retryable `503`). The fix reaches only the devices they may execute on.
   Devices the person cannot see are dropped from the request; if none is left the route answers
   `409`. If the person's visible devices cannot be read the route answers `503` (A4 `reason`
   `visibility_unavailable`, retry after 5 seconds), audited as `error`, and nothing is claimed.
@@ -523,6 +525,11 @@ While RBAC is off, only an administrator holds it. A service-scoped token is ref
 `403` (`forensics_read_required`); if the grant cannot be read the answer is a retryable `503`. A policy that
 already uses a fragment is not asked again when that fragment is approved again; the approver reviews the policies
 that use it first.
+
+A manual remediation (`POST /api/policies/{id}/remediate`, `Policy:Execute`) whose fix runs an action of a
+Forensics-tier plugin needs global `Forensics:Read` as well, because the fix is authorised through the same check:
+without it the route answers `403` (`error.reason` `fix_instruction_not_authorized`, the message names the
+permission), and if the grant cannot be read, a retryable `503` (`fix_instruction_authorization_unavailable`).
 
 Retained `policy_status` rows hold only the verdict and the token for such a check, so there is nothing to clean up
 for it; deleting a policy (`DELETE /api/policies/{id}`, `Policy:Delete`) removes its status rows. The deployment

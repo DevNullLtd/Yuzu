@@ -6364,8 +6364,9 @@ requested.
 **Response (401):** the authoriser found no signed-in principal for the request (`error.reason`
 `fix_instruction_unauthenticated`); nothing is claimed or sent.
 **Response (403):** the caller is not authorised to run the fix instruction's
-`plugin.action` (the same per-action check an interactive dispatch makes; the fix itself is
-sent by the server, so it is checked here). The authoriser's own message is the body, no
+`plugin.action` (the same per-action check an interactive dispatch makes, plus global `Forensics:Read`
+when the action belongs to a Forensics-tier plugin; the fix itself is sent by the server, so it is
+checked here). The authoriser's own message is the body, no
 device status is written and the claims are released. It is decided after the dispatch gate
 (a gated or destructive fix is still the `409` below) and before the stored-pair check below.
 **Response (404):** policy not found. **Response (409):** the fix names an action
@@ -6389,8 +6390,8 @@ policy"`.
 not available"), the caller's visible devices could not be read (`error.reason`
 `visibility_unavailable`, `retry_after_ms` 5000; nothing was claimed), the caller authorisation
 could not be answered (`error.reason` `fix_instruction_authorization_unavailable`,
-`retry_after_ms` 5000 when the instruction store, or the RBAC or plugin-configuration store behind a
-refusal, could not be read; `retry_after_ms` `null` when no authoriser is wired, which a retry cannot
+`retry_after_ms` 5000 when the instruction store, the `Forensics:Read` grant of a Forensics-tier fix, or the
+RBAC or plugin-configuration store behind a refusal, could not be read; `retry_after_ms` `null` when no authoriser is wired, which a retry cannot
 clear), or a genuine internal store failure occurred while resolving
 the policy or its remediation targets, including (ADR-0058) InstructionStore
 resolving the fix instruction ("policy store degraded" / "policy store
