@@ -1,6 +1,6 @@
 /**
  * test_component_walk.cpp -- tests for the component_inventory bounded walk
- * (agents/plugins/component_inventory/src/component_walk.hpp). The walk is driven over an in-memory
+ * (agents/plugins/components/src/component_walk.hpp). The walk is driven over an in-memory
  * tree and a fake clock; no test touches a disk, a process or the wall clock, and the seam's
  * open_file is never called by the walk (asserted).
  *

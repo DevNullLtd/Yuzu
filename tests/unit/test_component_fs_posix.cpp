@@ -1,6 +1,6 @@
 /**
  * test_component_fs_posix.cpp -- tests for what the POSIX leg of the component_inventory plugin walks
- * (agents/plugins/component_inventory/src/component_fs_posix.cpp, component_legs.hpp): the candidate roots,
+ * (agents/plugins/components/src/component_fs_posix.cpp, component_legs.hpp): the candidate roots,
  * the mount-table planning, the link refusal on a root and the scan and sweep targets. The filesystem
  * itself (PosixFs, the mount-table streams, classify_dirent, the search leg) is tested in
  * test_fs_walk_posix.cpp. Real syscalls against a real temporary tree only: no process spawn, no sleeps,

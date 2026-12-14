@@ -32,7 +32,7 @@ endif
 component_inventory_plugin_lib = shared_library(
   'component_inventory',
   files(
-    'src/component_inventory_plugin.cpp',
+    'src/components_plugin.cpp',
     'src/component_fs_posix.cpp',
     'src/component_fs_win.cpp',
   ),

@@ -1009,7 +1009,7 @@ PR-scoped libFuzzer fuzzing of the untrusted-input parsers (target
 inventory: `.clusterfuzzlite/README.md`). Not a required status check, and
 deliberately path-gated to the fuzzed compile closure — the parser families under
 `server/core/src/` and `agents/shared/` (the ordered walker is `agents/shared/fs_walk*.hpp`, the mount-table parser `agents/shared/network_fstype*.hpp` and its reader `agents/shared/mount_table_read*.hpp` with `agents/shared/posix_secure_read*.hpp`), the component_inventory
-ZIP reader and native-library adapter under `agents/plugins/component_inventory/src/`, and the file_search sources under
+ZIP reader and native-library adapter under `agents/plugins/components/src/`, and the file_search sources under
 `agents/plugins/file_search/src/`, plus `tests/fuzz/` and `.clusterfuzzlite/` — so
 "why did the fuzz check not run on my PR" is almost always "the PR touches
 nothing a harness compiles". The two workflows share one paths list;

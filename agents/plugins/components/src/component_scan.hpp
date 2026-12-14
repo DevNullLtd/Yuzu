@@ -601,7 +601,7 @@ template <class Targets, class MakeFs>
  * context). `wrote` goes true only after a row has really been written, so the caller's catch-all
  * knows whether its own single status row is still owed. Rows found are written at both levels.
  * `wrote` is an output parameter on purpose: this function can throw part-way, and a return value
- * would not survive the throw, while the caller's catch (component_inventory_plugin.cpp) must know
+ * would not survive the throw, while the caller's catch (components_plugin.cpp) must know
  * whether a row already went out.
  */
 template <class Ctx, class Kv>

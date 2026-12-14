@@ -1694,7 +1694,7 @@ TEST_CASE("plan_component_section: a delta past the byte budget falls back to fu
 namespace {
 
 // The `comp` rows of a committed plugin sample (the plugin's REAL CAPTURE under
-// agents/plugins/component_inventory/docs/samples), read through the plugins' source root the
+// agents/plugins/components/docs/samples), read through the plugins' source root the
 // suite already defines for its capture tests. Split test-locally: an unescaped pipe, nine
 // fields (`comp`, then the eight of an SwComponent).
 std::vector<SwComponent> sample_comp_rows(const char* sample) {

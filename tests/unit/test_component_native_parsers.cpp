@@ -1,7 +1,7 @@
 /**
  * test_component_native_parsers.cpp -- tests for the adapter over the shared binary_header readers
  * and the name and version rules of the component_inventory `native` action
- * (agents/plugins/component_inventory/src/component_native_parsers.hpp).
+ * (agents/plugins/components/src/component_native_parsers.hpp).
  *
  * The readers' own parsing, bounds and fuzz fixtures live with the shared readers; these cases pin
  * what the plugin adds: the mapping of their results onto value / not_library / unreadable, the

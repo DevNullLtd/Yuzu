@@ -9,7 +9,7 @@
 /// @file plugin_action_catalogue_component_inventory.hpp
 /// One fragment of the command capability catalogue: the four operator-dispatchable read-only
 /// actions of `component_inventory`
-/// (`agents/plugins/component_inventory/src/component_inventory_plugin.cpp`); the fifth, `sweep`,
+/// (`agents/plugins/components/src/components_plugin.cpp`); the fifth, `sweep`,
 /// is system-reserved and its row is in core_dispatch_capabilities.hpp. Classified by READING the
 /// implementation.
 ///

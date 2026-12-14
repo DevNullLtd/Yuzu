@@ -1,6 +1,6 @@
 /**
  * test_component_fs_win.cpp -- tests for the Windows binding of the component_inventory plugin
- * (agents/plugins/component_inventory/src/component_fs_win.cpp, component_legs_win.hpp): the Program Files
+ * (agents/plugins/components/src/component_fs_win.cpp, component_legs_win.hpp): the Program Files
  * roots, the WindowsApps exclusion, the planning of the targets and the scan that uses them. The shared
  * Windows leg itself (names, paths, the volume rule, records, ranged reads, the no-reparse listing and
  * open) is tested in test_fs_walk_win.cpp.
@@ -13,7 +13,7 @@
  *     over a real salted temporary tree.
  *
  * PROVENANCE. SYNTHETIC: the fixtures in this file are built here, and no test loads a capture. The
- * plugin's real capture is agents/plugins/component_inventory/docs/samples/windows.txt.
+ * plugin's real capture is agents/plugins/components/docs/samples/windows.txt.
  *
  * MUTATION NOTES (each assertion below FAILS if the named wiring is removed):
  *  - accepting a drive root, a UNC path or a repeated root in windows_candidate_roots fails the roots

@@ -798,19 +798,19 @@ Every number in this document, with the named constant it comes from, where the 
 | 30 days, the `app_usage` window | `kDefaultDays` | `agents/plugins/app_usage/src/app_usage_parsers.hpp` |
 | 1 MiB, the `app_perf` report; 2 completed UTC days | `kMaxBlobBytes`; `window_start = today_start - 2 * 86400` | `agents/core/src/sync_source_app_perf.cpp` |
 | 10,000 records and 1 MiB, the `software_licensing` report | `kMaxRecords`, `kMaxBlobBytes` | `agents/core/src/sync_source_software_licensing.cpp` |
-| 45 seconds, one cycle | `SweepLimits::max_wall` | `agents/plugins/component_inventory/src/component_sweep.hpp` |
-| 400,000 directory entries, one cycle | `SweepLimits::max_entries` | `agents/plugins/component_inventory/src/component_sweep.hpp` |
-| 50,000 entries read from one directory | `SweepLimits::max_dir_entries`, `WalkLimits::max_dir_entries` | `agents/plugins/component_inventory/src/component_sweep.hpp`, `component_walk.hpp` |
-| 20,000 rows, one cycle and per kind | `SweepLimits::max_rows`, `WalkLimits::max_rows` | `agents/plugins/component_inventory/src/component_sweep.hpp`, `component_walk.hpp` |
-| 3 MiB of row text, one cycle | `SweepLimits::max_output_bytes` | `agents/plugins/component_inventory/src/component_sweep.hpp` |
-| A sixteenth of each budget kept for every walked kind; with n kinds walked one dense kind gets at most (17 - n)/16: 13/16 with four kinds walked (16,250 rows and 2.4375 MiB), 15/16 with two | `SharedBudget::floor` (`cap / 16`), `SharedBudget::pool` (`cap - walked * floor`) | `agents/plugins/component_inventory/src/component_sweep.hpp` |
+| 45 seconds, one cycle | `SweepLimits::max_wall` | `agents/plugins/components/src/component_sweep.hpp` |
+| 400,000 directory entries, one cycle | `SweepLimits::max_entries` | `agents/plugins/components/src/component_sweep.hpp` |
+| 50,000 entries read from one directory | `SweepLimits::max_dir_entries`, `WalkLimits::max_dir_entries` | `agents/plugins/components/src/component_sweep.hpp`, `component_walk.hpp` |
+| 20,000 rows, one cycle and per kind | `SweepLimits::max_rows`, `WalkLimits::max_rows` | `agents/plugins/components/src/component_sweep.hpp`, `component_walk.hpp` |
+| 3 MiB of row text, one cycle | `SweepLimits::max_output_bytes` | `agents/plugins/components/src/component_sweep.hpp` |
+| A sixteenth of each budget kept for every walked kind; with n kinds walked one dense kind gets at most (17 - n)/16: 13/16 with four kinds walked (16,250 rows and 2.4375 MiB), 15/16 with two | `SharedBudget::floor` (`cap / 16`), `SharedBudget::pool` (`cap - walked * floor`) | `agents/plugins/components/src/component_sweep.hpp` |
 | 60 seconds, the hard stop of the sweep call | `kComponentLimit` | `agents/core/src/sync_source_installed_software.cpp` |
-| 32 levels of depth | `WalkLimits::max_depth` | `agents/plugins/component_inventory/src/component_walk.hpp` |
-| 8 levels of depth for Python | `python_limits()` | `agents/plugins/component_inventory/src/component_pkg_scan.hpp` |
-| At most 8 nested `node_modules` | `kMaxNodeNesting` | `agents/plugins/component_inventory/src/component_node_parsers.hpp` |
-| 3,000 rows per application folder | `WalkLimits::max_rows_per_anchor` | `agents/plugins/component_inventory/src/component_walk.hpp` |
-| 5,000 rows for native | `native_limits()` | `agents/plugins/component_inventory/src/component_native_scan.hpp` |
+| 32 levels of depth | `WalkLimits::max_depth` | `agents/plugins/components/src/component_walk.hpp` |
+| 8 levels of depth for Python | `python_limits()` | `agents/plugins/components/src/component_pkg_scan.hpp` |
+| At most 8 nested `node_modules` | `kMaxNodeNesting` | `agents/plugins/components/src/component_node_parsers.hpp` |
+| 3,000 rows per application folder | `WalkLimits::max_rows_per_anchor` | `agents/plugins/components/src/component_walk.hpp` |
+| 5,000 rows for native | `native_limits()` | `agents/plugins/components/src/component_native_scan.hpp` |
 | `budget_time`, `budget_entries`, `lim=1` | `kComponentBudgetTime`, `kComponentBudgetEntries` | `agents/core/src/sync_source_installed_software.hpp` |
-| `cycle_entries`, `cycle_ms` | `heartbeat.cycle_entries`, `heartbeat.cycle_ms`, published as `yuzu.plugin.component_inventory.*` | `agents/plugins/component_inventory/src/component_sweep.hpp`; `agents/core/src/plugin_heartbeat_tags.hpp` |
+| `cycle_entries`, `cycle_ms` | `heartbeat.cycle_entries`, `heartbeat.cycle_ms`, published as `yuzu.plugin.component_inventory.*` | `agents/plugins/components/src/component_sweep.hpp`; `agents/core/src/plugin_heartbeat_tags.hpp` |
 | 8 heartbeat keys a plugin may publish | `kPluginHeartbeatMaxKeys` | `agents/core/src/plugin_heartbeat_tags.hpp` |
 | 5%, 20 devices, 24 hours, the alert | `> 0.05`, `>= 20`, `for: 24h` of `YuzuInventoryComponentCycleAtLimit` | `docs/prometheus/yuzu-alerts.yml` |

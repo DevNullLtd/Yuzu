@@ -1,4 +1,4 @@
-// libFuzzer harness for agents/plugins/component_inventory/src/component_native_parsers.hpp
+// libFuzzer harness for agents/plugins/components/src/component_native_parsers.hpp
 // - the adapter over the shared binary_header readers and the naming rules behind the `native`
 // action. The readers have their own fuzz targets; this one covers what the plugin adds. Every byte
 // of a library is attacker-chosen (any file under a scanned root), so every entry point must be
@@ -11,7 +11,7 @@
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh - keep the two in sync when
 // adding sources.
 
-#include "../../agents/plugins/component_inventory/src/component_native_parsers.hpp"
+#include "../../agents/plugins/components/src/component_native_parsers.hpp"
 
 #include <cstddef>
 #include <cstdint>

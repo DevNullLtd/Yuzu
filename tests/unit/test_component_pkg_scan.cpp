@@ -1,6 +1,6 @@
 /**
  * test_component_pkg_scan.cpp -- tests for the component_inventory `python` and `node` actions
- * (agents/plugins/component_inventory/src/component_pkg_scan.hpp). Driven over an in-memory tree and a
+ * (agents/plugins/components/src/component_pkg_scan.hpp). Driven over an in-memory tree and a
  * fake clock (component_fixture_tree.hpp); nothing here touches the host. The roots are pinned with an
  * injected lister (POSIX only: the root functions live in the POSIX leg).
  *

@@ -1,6 +1,6 @@
 /**
  * test_component_scan.cpp -- tests for the component_inventory scan
- * (agents/plugins/component_inventory/src/component_scan.hpp). The scan is driven over an in-memory
+ * (agents/plugins/components/src/component_scan.hpp). The scan is driven over an in-memory
  * tree and a fake clock, with archives built as bytes by component_fixture_tree.hpp; nothing here
  * touches the host except the one POSIX-only case at the end, which materialises a small tree under
  * a yuzu_test_ temporary directory and runs the real filesystem leg over it.

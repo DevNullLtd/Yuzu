@@ -1,5 +1,5 @@
 /**
- * component_inventory_plugin.cpp -- installed software components found by reading application
+ * components_plugin.cpp -- installed software components found by reading application
  * trees: Java archives (.jar/.war/.ear) and the libraries nested inside them, the versioned
  * shared libraries (ELF .so, Mach-O .dylib, PE .dll) shipped inside applications, and the Python
  * distributions and Node packages installed outside a package manager. A software-inventory fact read
@@ -93,7 +93,7 @@ constexpr std::string_view kInternalError = "linux:component_inventory:internal_
 constexpr std::string_view kOs = "macos";
 constexpr std::string_view kInternalError = "macos:component_inventory:internal_error";
 #else
-#error "component_inventory_plugin.cpp: unsupported host OS"
+#error "components_plugin.cpp: unsupported host OS"
 #endif
 
 // The literal above is hand-typed per OS: it must be exactly <os>:component_inventory:internal_error.
