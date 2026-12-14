@@ -4220,6 +4220,115 @@ tests:
         eval_time: 30m
         exp_samples: []
 
+  - interval: 1m
+    name: guardian reconcile shed - sustained pages
+    input_series:
+      - series: 'yuzu_server_guardian_reconciles_total{result="shed",job="yuzu",instance="s1"}'
+        values: "0+5x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianReconcileShedding", alertstate="firing"}'
+        eval_time: 29m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianReconcileShedding", alertstate="firing"}'
+        eval_time: 45m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianReconcileShedding", alertstate="firing", severity="warning"}'
+            value: 1
+
+  - interval: 1m
+    name: guardian reconcile shed - a ten minute burst stays quiet
+    input_series:
+      - series: 'yuzu_server_guardian_reconciles_total{result="shed",job="yuzu",instance="s1"}'
+        values: "0+50x10 500x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianReconcileShedding", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianReconcileShedding", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianReconcileShedding", alertstate="firing"}'
+        eval_time: 60m
+        exp_samples: []
+
+  - interval: 1m
+    name: guardian reconcile shed - a lone shed every nine minutes stays quiet
+    input_series:
+      - series: 'yuzu_server_guardian_reconciles_total{result="shed",job="yuzu",instance="s1"}'
+        values: "0x8 1x8 2x8 3x8 4x8 5x8 6x8 7x8"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianReconcileShedding", alertstate="firing"}'
+        eval_time: 45m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianReconcileShedding", alertstate="firing"}'
+        eval_time: 65m
+        exp_samples: []
+
+  - interval: 1m
+    name: guardian reconcile shed - exactly thirty per ten minutes stays quiet
+    input_series:
+      - series: 'yuzu_server_guardian_reconciles_total{result="shed",job="yuzu",instance="s1"}'
+        values: "0+3x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianReconcileShedding", alertstate="firing"}'
+        eval_time: 50m
+        exp_samples: []
+
+  - interval: 1m
+    name: guardian reconcile shed - ordinary sent traffic stays quiet
+    input_series:
+      - series: 'yuzu_server_guardian_reconciles_total{result="sent",job="yuzu",instance="s1"}'
+        values: "0+500x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianReconcileShedding", alertstate="firing"}'
+        eval_time: 45m
+        exp_samples: []
+
+  - interval: 1m
+    name: guardian agents persistently behind - one agent on one of two replicas pages
+    input_series:
+      - series: 'yuzu_server_guardian_agents_persistently_behind{job="yuzu",instance="s1"}'
+        values: "0x60"
+      - series: 'yuzu_server_guardian_agents_persistently_behind{job="yuzu",instance="s2"}'
+        values: "1x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianAgentsPersistentlyBehind", alertstate="firing"}'
+        eval_time: 29m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianAgentsPersistentlyBehind", alertstate="firing"}'
+        eval_time: 31m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianAgentsPersistentlyBehind", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  - interval: 1m
+    name: guardian agents persistently behind - a short gap in the count does not restart the hold
+    input_series:
+      - series: 'yuzu_server_guardian_agents_persistently_behind{job="yuzu",instance="s1"}'
+        values: "1x20 0x2 1x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianAgentsPersistentlyBehind", alertstate="firing"}'
+        eval_time: 31m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianAgentsPersistentlyBehind", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  - interval: 1m
+    name: guardian agents persistently behind - zero and a recovery inside the hold stay quiet
+    input_series:
+      - series: 'yuzu_server_guardian_agents_persistently_behind{job="yuzu",instance="s1"}'
+        values: "0x5 1x20 0x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianAgentsPersistentlyBehind", alertstate="firing"}'
+        eval_time: 29m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianAgentsPersistentlyBehind", alertstate="firing"}'
+        eval_time: 37m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianAgentsPersistentlyBehind", alertstate="firing"}'
+        eval_time: 45m
+        exp_samples: []
+
   # CASE: a multi-replica fleet is one signal: the ahead agent heartbeats
   # to one replica, the other stays at its pre-seeded 0, and the alert
   # fires once with no per-instance label.

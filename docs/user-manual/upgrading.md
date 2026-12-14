@@ -23,6 +23,15 @@ Running `dev` between releases? Some entries below describe changes on `dev` tha
 
 A server that has already stored `windows.registry.get_value` keeps the old definition, because the load at start-up only adds definitions that are missing. There a caller with `InstructionDefinition:Read` still has to fill in `name` on the tab, and the REST and MCP action lists still report it as required; read a default value with `POST /api/command` and leave `name` out of `params`. Without that grant the tab uses the built-in documentation and accepts a blank `name`.
 
+## Behaviour change: an agent that stays behind the Guardian policy is re-pushed less often (#5612)
+
+The server used to re-push to a behind agent about once per heartbeat for as long as it stayed behind. It now doubles the minimum spacing between pushes with each delivered one, from 25 s to at most 300 s. See [Agents that stay behind](guaranteed-state.md#agents-that-stay-behind).
+
+- A rule that starts arming again can wait up to 300 s longer for its next push.
+- The agent's forced re-apply, which counts pushes, moves from about 330 s to about 42 minutes after the agent falls behind, then about every 55 minutes (arithmetic at the 30 s heartbeat, not measured).
+- New gauge `yuzu_server_guardian_agents_persistently_behind` and two warning alerts, `YuzuGuardianAgentsPersistentlyBehind` and `YuzuGuardianReconcileShedding`. Load the updated `docs/prometheus/yuzu-alerts.yml` to get them.
+- Nothing to configure. Statements further down this page about one re-push per 25 s, about there being no back-off, or about no alert for shed reconciles, describe earlier behaviour.
+
 ## ⚠️ Breaking: approval reads answer 503 when the approval store fails (#4654)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version deployment.
