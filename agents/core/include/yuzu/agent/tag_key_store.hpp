@@ -52,6 +52,8 @@
 
 #include <yuzu/plugin.h> // YUZU_EXPORT
 
+#include <secret_bytes.hpp>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -112,7 +114,7 @@ inline constexpr std::string_view kTagKeyFileName = "tag.key";
 struct TagKeyFileRead {
     TagKeyReason reason = TagKeyReason::none; ///< why the file was refused, else none
     bool absent = false;                      ///< nothing exists at the name (reason is none)
-    std::string bytes;                        ///< the file's bytes, at most kMaxFileBytes, when read
+    yuzu::shared::SecretBytes bytes;          ///< the file's bytes, at most kMaxFileBytes, when read
 };
 
 /// A temporary file the write operation made: its path, or why none was made.
@@ -134,7 +136,7 @@ struct TagKeyOps {
     std::function<TagKeyFileRead(const std::filesystem::path& file)> read_file;
     /// Windows: the DPAPI blob's plaintext, or nullopt when it does not unwrap on this machine.
     /// Empty when the file holds the payload as it is (macOS).
-    std::function<std::optional<std::string>(std::string_view blob)> unwrap;
+    std::function<std::optional<yuzu::shared::SecretBytes>(std::string_view blob)> unwrap;
     /// Windows: the payload wrapped by DPAPI with the machine scope, or nullopt. Empty when `unwrap` is.
     std::function<std::optional<std::string>(std::string_view payload)> wrap;
     /// Fills `n` bytes from the operating system's CSPRNG; false when it fails.

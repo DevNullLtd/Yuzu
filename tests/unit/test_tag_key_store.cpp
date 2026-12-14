@@ -53,6 +53,8 @@
 #include <base64.hpp>
 #include <tag_key_format.hpp>
 
+#include "secret_wipe_probe.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -120,6 +122,7 @@ struct FakeFiles {
     TagKeyReason write_fails = TagKeyReason::none;
     ag::TagKeyPublish publish_answers_failed = ag::TagKeyPublish::published; ///< `failed` forces a failure
     std::function<void()> before_publish;                                    ///< runs once, when the next publish starts
+    std::vector<const void*> blocks; ///< every secret block this fake handed out (a file read, an unwrap result)
     int reads = 0;
     int volume_checks = 0;
     int writes = 0;
@@ -149,15 +152,22 @@ struct FakeFiles {
                 return out;
             }
             out.reason = it->second.refuse;
-            if (out.reason == TagKeyReason::none)
-                out.bytes = it->second.bytes;
+            if (out.reason == TagKeyReason::none) {
+                out.bytes.assign(it->second.bytes);
+                if (out.bytes.data() != nullptr)
+                    blocks.push_back(out.bytes.data());
+            }
             return out;
         };
         if (wrapped) {
-            o.unwrap = [this](std::string_view blob) -> std::optional<std::string> {
+            o.unwrap = [this](std::string_view blob) -> std::optional<yuzu::shared::SecretBytes> {
                 if (unwrap_fails)
                     return std::nullopt;
-                return xor_all(blob);
+                yuzu::shared::SecretBytes plain;
+                plain.assign(xor_all(blob));
+                if (plain.data() != nullptr)
+                    blocks.push_back(plain.data());
+                return plain;
             };
             o.wrap = [this](std::string_view payload) -> std::optional<std::string> {
                 if (wrap_fails)
@@ -455,6 +465,48 @@ TEST_CASE("tag key store: a short, long, corrupt or mis-versioned file is unavai
         CHECK_FALSE(opened.key.has_value());
         CHECK(fs.snapshot() == before);
         CHECK(fs.writes + fs.removes + fs.publishes == 0);
+    }
+}
+
+TEST_CASE("tag key store: every block the load path holds is wiped, whatever the file was",
+          "[tag_key][store][wipe]") {
+    const std::string good = tk::encode_payload(1, key_of(2));
+    std::string bad_magic = good;
+    bad_magic[0] = 'Z';
+    std::string bad_generation = good;
+    bad_generation[tk::kMagic.size() + 1] = 4;
+    const std::string envelope = tk::encode_envelope(FakeFiles::xor_all(good));
+    struct Case {
+        const char* name;
+        bool wrapped;
+        bool unwrap_fails;
+        std::string bytes;
+        TagKeyReason refuse;
+    };
+    const std::vector<Case> cases = {
+        {"a good file", false, false, good, TagKeyReason::none},
+        {"a refused open", false, false, good, TagKeyReason::foreign_owner},
+        {"a short file", false, false, good.substr(0, tk::kPayloadBytes - 1), TagKeyReason::none},
+        {"an oversize file", false, false, std::string(tk::kMaxFileBytes + 1, 'a'), TagKeyReason::none},
+        {"a bad magic", false, false, bad_magic, TagKeyReason::none},
+        {"a bad generation", false, false, bad_generation, TagKeyReason::none},
+        {"a wrapped good file", true, false, envelope, TagKeyReason::none},
+        {"a wrapped file that does not unwrap", true, true, envelope, TagKeyReason::none},
+        {"a cut envelope", true, false, envelope.substr(0, envelope.size() - 1), TagKeyReason::none},
+    };
+    for (const auto& c : cases) {
+        const yuzu::test::WipeProbe probe;
+        FakeFiles fs;
+        fs.wrapped = c.wrapped;
+        fs.unwrap_fails = c.unwrap_fails;
+        fs.put(c.bytes, c.refuse);
+        (void)ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+        CAPTURE(c.name);
+        // a refused open hands out no block: the table only holds blocks that carried file bytes
+        CHECK(fs.blocks.empty() == (c.refuse != TagKeyReason::none));
+        for (const void* block : fs.blocks)
+            CHECK(yuzu::test::WipeProbe::wiped(block));
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
     }
 }
 

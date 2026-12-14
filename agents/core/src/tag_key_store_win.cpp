@@ -68,6 +68,10 @@ public:
     [[nodiscard]] std::string copy() const {
         return std::string(reinterpret_cast<const char*>(blob_.pbData), blob_.cbData);
     }
+    [[nodiscard]] yuzu::shared::SecretBytes secret_copy() const {
+        return yuzu::shared::SecretBytes(
+            std::string_view(reinterpret_cast<const char*>(blob_.pbData), blob_.cbData));
+    }
 
 private:
     DATA_BLOB blob_{};
@@ -166,7 +170,7 @@ TagKeyFileRead read_file(const std::filesystem::path& file) {
     if (out.reason != TagKeyReason::none)
         return out;
     // One byte past the cap: a longer file is oversize without being read to its end.
-    out.bytes.assign(tk::kMaxFileBytes + 1, '\0');
+    out.bytes.resize(tk::kMaxFileBytes + 1);
     std::size_t total = 0;
     while (total < out.bytes.size()) {
         DWORD got = 0;
@@ -196,13 +200,13 @@ std::optional<std::string> wrap(std::string_view payload) {
     return out.copy();
 }
 
-std::optional<std::string> unwrap(std::string_view blob) {
+std::optional<yuzu::shared::SecretBytes> unwrap(std::string_view blob) {
     DATA_BLOB in = input_blob(blob);
     DpapiBlob out;
     if (!::CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN,
                               out.receive()))
         return std::nullopt;
-    return out.copy();
+    return out.secret_copy();
 }
 
 TagKeyTempWrite write_temp(const std::filesystem::path& data_dir, std::string_view bytes) {

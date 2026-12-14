@@ -49,7 +49,6 @@ TagKeyOpen unavailable(TagKeyReason reason) {
 /// could.
 Loaded load(const TagKeyOps& ops, const std::filesystem::path& file) {
     TagKeyFileRead read = ops.read_file(file);
-    const tk::WipeOnExit wipe_read{read.bytes};
     if (read.absent)
         return Loaded{TagKeyReason::none, true, {}};
     if (read.reason != TagKeyReason::none)
@@ -57,18 +56,17 @@ Loaded load(const TagKeyOps& ops, const std::filesystem::path& file) {
     if (read.bytes.size() > tk::kMaxFileBytes)
         return refused(TagKeyReason::oversize);
 
-    std::string unwrapped;
-    const tk::WipeOnExit wipe_unwrapped{unwrapped};
-    std::string_view payload_bytes = read.bytes;
+    yuzu::shared::SecretBytes unwrapped;
+    std::string_view payload_bytes = read.bytes.view();
     if (ops.unwrap) {
-        const auto blob = tk::decode_envelope(read.bytes);
+        const auto blob = tk::decode_envelope(read.bytes.view());
         if (!blob)
             return refused(reason_of(blob.error()));
         auto plain = ops.unwrap(*blob);
         if (!plain)
             return refused(TagKeyReason::unwrap_failed);
         unwrapped = std::move(*plain);
-        payload_bytes = unwrapped;
+        payload_bytes = unwrapped.view();
     }
     const auto decoded = tk::decode_payload(payload_bytes);
     if (!decoded)
