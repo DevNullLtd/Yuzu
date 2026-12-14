@@ -4219,13 +4219,26 @@ test('agent-only release lint',
 # already requires PyYAML at configure (server/core/meson.build), so the SKIP is
 # reached only where the server is not built, or where PyYAML was removed after
 # configure. Docs Lint runs it with
-# YUZU_REQUIRE_PYYAML=1, so the gating copy cannot skip. It takes about 9 s on
-# Linux and 17 s on Windows; the timeout leaves room for its overrun self-tests
-# to retry under load, and the file checks that
-# (test_overrun_budget_fits_meson_timeout).
+# YUZU_REQUIRE_PYYAML=1, so the gating copy cannot skip. Its git listing goes
+# through scripts/ci/bounded_git.py (#9637). It takes about 1 s on Linux and
+# 4 to 6 s on Windows; the timeout leaves room for one hung listing to be named
+# (tests/test_bounded_git.py checks that).
 test('metadata-action latest flavor lint',
   _python3_test,
   args: [files('test_metadata_action_flavor.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# The one bounded way the lints run git on the real repository (#9637):
+# scripts/ci/bounded_git.py's self-tests (overrun, environment, fsmonitor,
+# skip-worktree), and the check that every lint listing files with
+# `git ls-files` uses it or records why not. The timeout leaves room for its
+# overrun self-tests to retry under load, and the file checks that
+# (test_overrun_budget_fits_meson_timeout).
+test('bounded git helper',
+  _python3_test,
+  args: [files('test_bounded_git.py')],
   suite: 'docs',
   timeout: 60,
 )
@@ -6519,7 +6532,7 @@ test('issue lifecycle docs',
   _python3_test,
   args: [files('test_issue_docs.py')],
   suite: 'docs',
-  timeout: 10,
+  timeout: 30,  # room for one bounded git listing (tests/test_bounded_git.py)
 )
 
 # The old standalone containment agent plugin is removed and nothing names it again (device
