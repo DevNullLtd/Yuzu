@@ -1740,7 +1740,7 @@ A repeat by a different operator is refused with 409 (see Errors).
 | Two active tokens in the rotation group exist but are not a recognized predecessor/successor pair | `400` — resolve via revoke, not rotate |
 | More than two active tokens in the rotation group | `400` — resolve manually before rotating |
 | A rotation already in flight, initiated by a **different** operator | `409` |
-| Grace window elapsed with no confirm, or the repeat reached a server replica that does not hold the secret (another replica, or after a restart) | `409` — `rotation grace window elapsed; confirm or revoke` |
+| Grace window elapsed with no confirm, or the repeat reached a server replica that does not hold the secret (another replica, or after a restart), or the earlier rotate's commit landed but its acknowledgement was lost | `409` — `rotation grace window elapsed; confirm or revoke` |
 | No active credential found to rotate | `503` — deliberately conflated with a transient read failure, same rationale as the engine-principal rotate route above |
 | The rotation itself succeeded (a successor token now exists) but the follow-up read that locates it for the response came back empty | `503` — fails CLOSED rather than return a raw one-time secret with no `token_id` to ever confirm it against; retry, or check `GET /api/v1/tokens` |
 | Advisory-lock acquire failure, CSPRNG failure, or a mint/stamp write that did not persist | `503` — retryable store failure |
