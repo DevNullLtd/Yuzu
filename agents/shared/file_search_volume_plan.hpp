@@ -312,6 +312,14 @@ inline constexpr const char* kMacosDataVolume = "/System/Volumes/Data";
 /// fstype_token): not on the allow-list, and the one drive-type token the plan reads as a network mount.
 inline constexpr std::string_view kWindowsRemoteDrive = "remote";
 
+/// Whether a mount-table entry is kept for the plan of `root` (the reader's keep rule, so the table is never held
+/// whole): in scope of the root (at or under it, or containing it), any entry for the all-volumes root, and every
+/// network-type mount, which the plan never walks but which the judgement of an overlay's layers reads.
+[[nodiscard]] inline bool kept_for_plan(const yuzu::shared::MountEntry& e, std::string_view root) {
+    return root == kAllVolumesRoot || under(e.mount_point, root) || under(root, e.mount_point) ||
+           yuzu::shared::is_network_mount_fstype(e.fstype);
+}
+
 /// Plans the search of `requested` over `table`. `requested` is absolute and normalised (request parser), or
 /// kAllVolumesRoot.
 [[nodiscard]] inline VolumePlan build_plan(const yuzu::shared::MountTable& table, const std::string& requested, Os os) {

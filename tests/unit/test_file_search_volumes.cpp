@@ -999,3 +999,25 @@ TEST_CASE("file_search volumes: past kMaxVolumes an all-volumes plan keeps units
     CHECK(b.refused.size() == kMaxVolumes - 60);
     CHECK(b.volumes_dropped == 10 - (kMaxVolumes - 60));
 }
+
+TEST_CASE("file_search volumes: the keep rule reads the mounts in scope, every mount for the all-volumes root and every network mount",
+          "[file_search][file_search_volumes]") {
+    Mounts m;
+    m.add("/", "ext4", "8:1").add("/home", "ext4", "8:2").add("/home2", "ext4", "8:3").add("/srv/nfs", "nfs4", "0:40")
+        .add("/proc", "proc", "0:5", "/", "proc");
+    const auto kept = [&](std::string_view root) {
+        Strs out;
+        for (const auto& e : m.table().entries)
+            if (fsr::kept_for_plan(e, root))
+                out.push_back(e.mount_point);
+        return out;
+    };
+    // at or under the root, or containing it, on a component boundary; the network mount is kept wherever it is
+    CHECK(kept("/home") == Strs{"/", "/home", "/srv/nfs"});
+    CHECK(kept("/home/user") == Strs{"/", "/home", "/srv/nfs"});
+    CHECK(kept("/srv") == Strs{"/", "/srv/nfs"});
+    CHECK(kept("/") == Strs{"/", "/home", "/home2", "/srv/nfs", "/proc"});
+    CHECK(kept(fsr::kAllVolumesRoot) == Strs{"/", "/home", "/home2", "/srv/nfs", "/proc"});
+    // a network mount kept out of scope never changes the plan of a root it does not touch
+    CHECK(mount_points(build_plan(m.table(), "/home", Os::linux_os)) == Strs{"/home"});
+}

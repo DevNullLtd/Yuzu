@@ -86,9 +86,10 @@ const std::string_view kExceptionProvenance = "linux:file_search:exception";
 
 namespace {
 
-/// The mounts one search reads: those at or under the root and those that contain it.
+/// The mounts one search reads (fsr::kept_for_plan): those in scope of the root, every mount for the all-volumes
+/// root, and every network-type mount.
 [[nodiscard]] fsw::MountKeep keep_for(const std::string& root) {
-    return [&root](const yuzu::shared::MountEntry& e) { return under(e.mount_point, root) || under(root, e.mount_point); };
+    return [&root](const yuzu::shared::MountEntry& e) { return fsr::kept_for_plan(e, root); };
 }
 
 } // namespace
