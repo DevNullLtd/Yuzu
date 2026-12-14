@@ -382,12 +382,17 @@ TEST_CASE("a never-returning query times out, then Abandoned, then recovers",
     REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
 
     HandleHashResult second;
+    auto never_run = stalled_ops(calls, opened, entered);
+    const auto where = own_a_sentinel(*never_run, slot);
     yuzu::test::must_return_within(10s, "handle hash on an abandoned slot", [&] {
-        second = hash_file_handle_for_test(slot, stalled_ops(calls, opened, entered), 100, kNeverHit, nullptr);
+        second = hash_file_handle_for_test(slot, std::move(never_run), 100, kNeverHit, nullptr);
     });
     CHECK(second.status == BoundedStatus::Abandoned);
     CHECK(second.hex.empty());
     CHECK(calls->held == 1); // the second call started no worker
+    // The call never ran, so its unused ops end on the calling thread (ADR-3008 D3).
+    REQUIRE(where->done.load());
+    CHECK(where->thread == std::this_thread::get_id());
 
     release();
     REQUIRE(slot_recovered(slot));
@@ -430,10 +435,14 @@ TEST_CASE("a budget that is not positive is TimedOut at once: no op runs and the
         INFO(budget.count());
         auto& slot = fresh_slot();
         auto calls = std::make_shared<Calls>();
-        const auto r = hash_file_handle_for_test(slot, counted_ops(calls, regular_file(1)), 100, budget, nullptr);
+        auto ops = counted_ops(calls, regular_file(1));
+        const auto where = own_a_sentinel(*ops, slot);
+        const auto r = hash_file_handle_for_test(slot, std::move(ops), 100, budget, nullptr);
         CHECK(r.status == BoundedStatus::TimedOut);
         CHECK(r.hex.empty());
         CHECK(calls->held == 0);
+        REQUIRE(where->done.load()); // never admitted: the unused ops end on the calling thread
+        CHECK(where->thread == std::this_thread::get_id());
         CHECK(slot.try_acquire().result == SingleFlightSlot::Acquire::acquired);
         slot.release();
     }
