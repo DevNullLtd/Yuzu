@@ -9,6 +9,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "protocols_legs.hpp"
+#include "secret_wipe_probe.hpp"
 
 #include <fs_walk_win.hpp> // the pure part: the rule a Windows leg lists a root by (a Windows build adds the leg)
 #include <mount_table_read.hpp>
@@ -47,6 +48,7 @@ struct Fake {
     std::map<std::string, yuzu::agent::BoundedStatus> dir_answer; ///< how an `unanswered` listing's call ended
     std::map<std::string, std::vector<SkippedEntry>> skipped; ///< entries a listing names but never enters
     std::vector<std::string> truncated_dirs;
+    std::vector<const void*> text_blocks; ///< the block of every file text handed out
     std::map<std::string, win::RegRead> regs;   ///< by subkey, the 64-bit view
     std::map<std::string, win::RegRead> regs32; ///< by subkey, the 32-bit view (an absent key answers ERROR_FILE_NOT_FOUND)
     Bounded reg_status = Bounded::Completed; ///< how a registry call ends; anything else answers nothing
@@ -74,6 +76,7 @@ struct Fake {
             }
             r.status = ReadStatus::ok;
             r.text = yuzu::shared::SecretBytes(std::string_view(it->second));
+            text_blocks.push_back(r.text.data());
             return r;
         };
         b.list_dir = [this](const std::string& dir, std::size_t) {
@@ -197,6 +200,7 @@ struct FakeReader {
     std::vector<std::string> paths;
     std::vector<std::vector<std::string>> mounts_seen;
     std::vector<std::pair<std::uint64_t, std::size_t>> asked;
+    std::vector<const void*> blocks; ///< the block of every chunk handed out
 
     [[nodiscard]] ReaderFn fn() {
         return [this](const std::string& path, const std::vector<std::string>& mounts, std::uint64_t offset,
@@ -217,10 +221,13 @@ struct FakeReader {
             c.chunk.stamp.size = bytes.size();
             if (endless) {
                 c.chunk.bytes = yuzu::shared::SecretBytes(max, 'x');
+                blocks.push_back(c.chunk.bytes.data());
                 return c;
             }
             c.chunk.bytes = yuzu::shared::SecretBytes(std::string_view(bytes.substr((std::min)(static_cast<std::size_t>(offset), bytes.size()), max)));
             c.chunk.eof = c.chunk.bytes.size() < max;
+            if (c.chunk.bytes.data() != nullptr) // a chunk that reached the end with no byte holds no block
+                blocks.push_back(c.chunk.bytes.data());
             return c;
         };
     }
@@ -1884,8 +1891,9 @@ TEST_CASE("protocols legs: mac.profiles is unsupported and makes no call, and th
     CHECK(find(plan_macos(), "mac.managed_prefs").source_kind == "unsupported");
 }
 
-TEST_CASE("protocols legs: a parser that throws propagates out of the file read",
-          "[protocols][legs]") {
+TEST_CASE("protocols legs: a parser that throws propagates out of the file read, and the text is wiped",
+          "[protocols][legs][wipe]") {
+    yuzu::test::WipeProbe probe;
     Fake f;
     f.files["/etc/gnutls/config"] = "[priorities]\nSYSTEM=NORMAL\n";
     auto spec = detail::file_source("t.throws", Family::tls, "t", {"/etc/gnutls/config"},
@@ -1894,6 +1902,72 @@ TEST_CASE("protocols legs: a parser that throws propagates out of the file read"
                                     });
     CHECK_THROWS_AS(collect(spec, f), std::runtime_error);
     CHECK(f.calls == std::vector<std::string>{"read /etc/gnutls/config"});
+    REQUIRE(f.text_blocks.size() == 1);
+    CHECK(yuzu::test::WipeProbe::wiped_once(f.text_blocks[0], 27));
+}
+
+TEST_CASE("protocols legs: a file read hands every chunk block and its own block back wiped, whatever answer it maps",
+          "[protocols][legs][wipe]") {
+    using S = fr::ReadStatus;
+    using yuzu::test::WipeProbe;
+    struct Exit {
+        const char* what;
+        std::function<void(FakeReader&)> shape;
+        TimePoint deadline;
+        ReadStatus status;
+    };
+    const auto set_bytes = [](std::size_t n) { return [n](FakeReader& r) { r.bytes.assign(n, 'x'); }; };
+    const auto failing = [](S s) {
+        return [s](FakeReader& r) {
+            r.bytes.assign(600 * 1024, 'x');
+            r.status = s;
+            r.ok_calls = 1; // a good chunk first, then the refusal
+        };
+    };
+    const std::vector<Exit> exits{
+        {"a whole file", set_bytes(1000), kNever, ReadStatus::ok},
+        {"a file of several chunks", set_bytes(600 * 1024), kNever, ReadStatus::ok},
+        {"a file exactly at the bound", set_bytes(kMaxConfigBytes), kNever, ReadStatus::ok},
+        {"a file one byte past the bound", set_bytes(kMaxConfigBytes + 1), kNever, ReadStatus::over_bound},
+        {"a file that never ends", [](FakeReader& r) { r.endless = true; }, kNever, ReadStatus::over_bound},
+        {"a refusal after a good chunk: io", failing(S::io), kNever, ReadStatus::unreadable},
+        {"a refusal after a good chunk: changed", failing(S::changed), kNever, ReadStatus::changed},
+        {"a refusal after a good chunk: permission_denied", failing(S::permission_denied), kNever,
+         ReadStatus::permission_denied},
+        {"a refusal after a good chunk: link", failing(S::link), kNever, ReadStatus::link},
+        {"a call that is not answered after a good chunk", [](FakeReader& r) {
+             r.bytes.assign(600 * 1024, 'x');
+             r.call = Bounded::TimedOut;
+             r.ok_calls = 1;
+         }, kNever, ReadStatus::unanswered},
+        {"a deadline that passes between two chunks", set_bytes(600 * 1024), TimePoint{} + std::chrono::seconds(5),
+         ReadStatus::out_of_time},
+    };
+    for (const Exit& e : exits) {
+        INFO(e.what);
+        WipeProbe probe;
+        FakeReader r;
+        e.shape(r);
+        int asks = 0;
+        const Clock ticking = [&] { return asks++ < 2 ? TimePoint{} : TimePoint{} + std::chrono::seconds(10); };
+        const void* kept = nullptr;
+        {
+            const auto got = read_config_file("/etc/ssh/sshd_config", std::vector<std::string>{}, e.deadline, r.fn(),
+                                              e.deadline == kNever ? kFrozenClock : ticking);
+            CHECK(got.status == e.status);
+            if (e.status == ReadStatus::ok)
+                kept = got.text.data();
+            else
+                CHECK(got.text.empty());
+        }
+        REQUIRE_FALSE(r.blocks.empty());
+        for (const void* b : r.blocks)
+            CHECK(WipeProbe::wiped(b)); // every chunk the reader handed out
+        if (kept != nullptr)
+            CHECK(WipeProbe::wiped(kept)); // and the text the caller was given
+        CHECK(WipeProbe::every_record_zero());
+        CHECK(WipeProbe::count() >= r.blocks.size() + 1); // the control: the assembled block was held too
+    }
 }
 
 TEST_CASE("protocols legs: a file read maps every reader answer to one leg status", "[protocols][legs][boundary]") {
