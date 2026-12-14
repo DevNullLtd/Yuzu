@@ -572,9 +572,9 @@ implementation is.
 | http_client | head | linux | supported | 1 | cpp-httplib (native sockets) | - |
 | http_client | head | macos | supported | 1 | cpp-httplib (native sockets) | - |
 | http_client | head | windows | supported | 1 | cpp-httplib (native sockets) | - |
-| imprint | configure | linux | supported | 1 | sqlite | - |
-| imprint | configure | macos | supported | 1 | sqlite | - |
-| imprint | configure | windows | supported | 1 | sqlite | - |
+| imprint | configure | linux | supported | 1 | sqlite | the baseline reads the directories and files of the local filesystems on the allow-list from /proc/self/mountinfo through no-follow opens and hashes regular files under a held descriptor |
+| imprint | configure | macos | supported | 1 | sqlite | the baseline reads the directories and files of the local filesystems from the mount table through no-follow opens and hashes regular files under a held descriptor, never a dataless file |
+| imprint | configure | windows | supported | 1 | sqlite | the baseline reads the directories and files of the fixed NTFS drives through handle-relative opens and hashes regular files under a held handle, never a cloud placeholder |
 | installed_apps | list | linux | supported | 2 | dpkg status and rpm database (sqlite, ndb, bdb) read in-process; pacman via bounded argv runner | - |
 | installed_apps | list | macos | supported | 2 | system_profiler via bounded argv runner + native CFBundle enrichment | - |
 | installed_apps | list | windows | supported | 1 | Reg*W enumeration of the Uninstall key(s) | - |
