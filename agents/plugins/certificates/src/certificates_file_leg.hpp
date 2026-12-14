@@ -115,6 +115,9 @@ namespace yuzu::certificates_discover {
 /// judges a bare drive root as well as a path below one; the `scan` plan and the `walk` shell (certificates_walk_win.cpp)
 /// build their legs from it too.
 [[nodiscard]] FileLeg make_win_file_leg(std::function<bool()> stop);
+/// The same leg over the volume legs walk_held_leg() keeps between slices (one set for the whole walk: every volume's
+/// directory leg, and the pass a slice cut in one of them).
+[[nodiscard]] FileLeg make_held_win_file_leg(std::function<bool()> stop);
 [[nodiscard]] std::optional<std::string> known_folder_program_data();
 
 } // namespace yuzu::certificates_discover
