@@ -7,9 +7,13 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -628,6 +632,239 @@ TEST_CASE("ntfs_volume_name: the reads are bound to the volume GUID name, never 
     for (const std::string& bad : {std::string("C:\\"), std::string("\\\\?\\C:\\"), guid, "\\\\?\\" + guid,
                                    std::string("-"), std::string(), std::string("\\\\?\\Volume{x}\\")})
         CHECK(ntfs_volume_name(bad).empty());
+}
+
+// ---- the volumes of an all-volumes search ----
+
+namespace {
+
+using std::chrono_literals::operator""ms;
+using std::chrono_literals::operator""s;
+using yuzu::agent::BoundedStatus;
+using yuzu::agent::win::VolumeEnumEnd;
+using yuzu::agent::win::Volumes;
+
+/// `\\?\Volume{...}\` for volume number `n`; the GUID is upper case, the label is lower.
+std::string volume_name(unsigned n) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string tail(12, '0');
+    for (int i = 11; i >= 0 && n != 0; --i, n /= 16)
+        tail[static_cast<std::size_t>(i)] = kHex[n % 16];
+    return "\\\\?\\Volume{0000AAAA-0000-0000-0000-" + tail + "}\\";
+}
+
+std::string label_guid(unsigned n) {
+    auto g = volume_name(n).substr(4, 7 + 36 + 1); // Volume{guid}
+    for (std::size_t i = 7; i < g.size(); ++i)
+        g[i] = static_cast<char>(g[i] >= 'A' && g[i] <= 'F' ? g[i] - 'A' + 'a' : g[i]);
+    return g;
+}
+
+Volumes listing_of(const std::vector<std::vector<std::string>>& mounts_per_volume) {
+    Volumes v;
+    v.status = BoundedStatus::Completed;
+    for (std::size_t i = 0; i < mounts_per_volume.size(); ++i) {
+        yuzu::agent::win::VolumeFacts f;
+        f.name = volume_name(static_cast<unsigned>(i));
+        f.mount_points = mounts_per_volume[i];
+        v.volumes.push_back(std::move(f));
+    }
+    return v;
+}
+
+/// A fake clock and an `ask` over it: each volume takes `takes` (default 10 ms) and answers a fixed NTFS volume; a
+/// volume in `blocked` answers at once as still blocked; a query that takes longer than its allowance is blocked
+/// when the allowance ends. Every allowance and every ask is recorded.
+struct FakeVolumes {
+    Clock::time_point t{Clock::time_point{} + 1000s};
+    Clock::time_point start{t};
+    std::chrono::milliseconds takes{10ms};
+    std::set<std::string> blocked;
+    bool not_asked{false};
+    std::vector<std::string> asked;
+    std::vector<std::chrono::milliseconds> allowances;
+    std::function<void(std::size_t asks)> after_ask;
+
+    VolumeAsk ask() {
+        return [this](const std::string& volume, std::chrono::milliseconds allowance) {
+            asked.push_back(volume);
+            allowances.push_back(allowance);
+            Asked a;
+            if (not_asked)
+                return a;
+            if (blocked.contains(volume)) {
+                a.status = AskStatus::blocked;
+            } else if (takes > allowance) {
+                t += allowance;
+                a.status = AskStatus::blocked;
+            } else {
+                t += takes;
+                a.status = AskStatus::answered;
+                a.facts.has_guid = true;
+                a.facts.guid_path = "\\\\?\\" + (volume.starts_with("Volume{") ? volume : "Volume{" + volume + "}") + "\\";
+                a.facts.drive_type = kDriveFixed;
+                a.facts.fs_name = "NTFS";
+                a.facts.info_ok = true;
+                a.facts.serial = 7;
+            }
+            if (after_ask)
+                after_ask(asked.size());
+            return a;
+        };
+    }
+    std::optional<yuzu::shared::MountTable> table(const Volumes& listing, std::chrono::milliseconds budget = 10s,
+                                                  const std::function<bool()>& stop = [] { return false; }) {
+        return windows_mount_table(listing, ask(), 5s, [this] { return t; }, start + budget, stop);
+    }
+};
+
+std::vector<std::string> mount_points_of(const std::optional<yuzu::shared::MountTable>& table) {
+    std::vector<std::string> out;
+    REQUIRE(table.has_value());
+    for (const auto& e : table->entries)
+        out.push_back(e.mount_point);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("volume_label: the lowest drive letter, else the lower-cased GUID, never a folder mount, nullopt for a bad name",
+          "[file_search][win_rules]") {
+    const auto label = [](const std::string& name, std::vector<std::string> mounts) {
+        return volume_label(name, mounts);
+    };
+    CHECK(label(volume_name(1), {"C:\\"}) == "C:");
+    CHECK(label(volume_name(1), {"E:\\", "d:\\", "Z:\\"}) == "D:");
+    CHECK(label(volume_name(1), {}) == label_guid(1)); // no mount point: the GUID, lower-cased
+    CHECK(label(volume_name(1), {"C:\\mnt\\disk\\", "D:\\data\\"}) == label_guid(1)); // folder mounts name nothing
+    CHECK(label(volume_name(1), {"C:", "C:\\\\", "1:\\"}) == label_guid(1));           // not a drive-letter root
+    CHECK(label(volume_name(1), {"C:\\mnt\\", "F:\\"}) == "F:");
+    for (const char* bad : {"", "C:\\", "\\\\?\\C:\\", "Volume{0000AAAA-0000-0000-0000-000000000001}\\",
+                            "\\\\?\\Volume{x}\\", "\\\\?\\Volume{0000AAAA-0000-0000-0000-000000000001}"})
+        CHECK_FALSE(label(bad, {"C:\\"}).has_value());
+}
+
+TEST_CASE("windows_mount_table: lettered, drive-less, folder-mounted and double-lettered volumes each get one entry",
+          "[file_search][win_rules]") {
+    FakeVolumes world;
+    const Volumes listing = listing_of({{"C:\\"}, {}, {"E:\\mnt\\"}, {"G:\\", "F:\\"}});
+    const auto table = world.table(listing);
+    REQUIRE(table.has_value());
+    CHECK(mount_points_of(table) == std::vector<std::string>{"/C:", "/" + label_guid(1), "/" + label_guid(2), "/F:"});
+    CHECK(world.asked == std::vector<std::string>{"C:", label_guid(1), label_guid(2), "F:"});
+    for (const auto& e : table->entries) {
+        CHECK(e.fstype == "NTFS");
+        CHECK(e.dev_minor == 7);
+    }
+    // the plan reads each entry as a unit of its own, walked from its label, with none containing another
+    const VolumePlan plan = build_plan(*table, std::string(fsr::kAllVolumesRoot), Os::windows);
+    REQUIRE(plan.valid);
+    CHECK(plan.units.size() == 4);
+    CHECK(plan.refused.empty());
+}
+
+TEST_CASE("windows_mount_table: a listing that did not complete is never a table", "[file_search][win_rules]") {
+    FakeVolumes world;
+    for (const VolumeEnumEnd end : {VolumeEnumEnd::Capped, VolumeEnumEnd::FirstFailed, VolumeEnumEnd::NextFailed,
+                                    VolumeEnumEnd::Threw}) {
+        Volumes listing = listing_of({{"C:\\"}, {"D:\\"}});
+        listing.enum_end = end;
+        CHECK_FALSE(world.table(listing).has_value());
+    }
+    for (const BoundedStatus status : {BoundedStatus::TimedOut, BoundedStatus::Busy, BoundedStatus::Abandoned,
+                                       BoundedStatus::Rejected}) {
+        Volumes listing = listing_of({{"C:\\"}});
+        listing.status = status;
+        CHECK_FALSE(world.table(listing).has_value());
+    }
+    CHECK(world.asked.empty());
+}
+
+TEST_CASE("windows_mount_table: a blocked volume is reported unreadable and the answered ones are kept",
+          "[file_search][win_rules]") {
+    FakeVolumes world;
+    world.blocked = {"D:"};
+    const auto table = world.table(listing_of({{"C:\\"}, {"D:\\"}, {"E:\\"}}));
+    REQUIRE(table.has_value());
+    REQUIRE(table->entries.size() == 3);
+    CHECK(table->entries[0].fstype == "NTFS");
+    CHECK(table->entries[1].mount_point == "/D:");
+    CHECK(table->entries[1].fstype == std::string(fsr::kUnreadableVolume));
+    CHECK(table->entries[2].fstype == "NTFS");
+
+    // a volume whose mount points could not be read is reported by its GUID, never asked, never silently lost
+    Volumes unread = listing_of({{"C:\\"}, {"D:\\"}});
+    unread.volumes[1].mounts_error = 5;
+    FakeVolumes other;
+    const auto partial = other.table(unread);
+    REQUIRE(partial.has_value());
+    REQUIRE(partial->entries.size() == 2);
+    CHECK(partial->entries[1].mount_point == "/" + label_guid(1));
+    CHECK(partial->entries[1].fstype == std::string(fsr::kUnreadableVolume));
+    CHECK(other.asked == std::vector<std::string>{"C:"});
+}
+
+TEST_CASE("windows_mount_table: no worker to ask, a malformed name or a label shared by two volumes is no table",
+          "[file_search][win_rules]") {
+    FakeVolumes none;
+    none.not_asked = true;
+    CHECK_FALSE(none.table(listing_of({{"C:\\"}, {"D:\\"}})).has_value());
+    CHECK(none.asked.size() == 1); // the first ask found no worker: the rest are not tried
+
+    Volumes malformed = listing_of({{"C:\\"}, {"D:\\"}});
+    malformed.volumes[1].name = "\\\\?\\NotAVolume\\";
+    FakeVolumes bad;
+    CHECK_FALSE(bad.table(malformed).has_value());
+
+    // two volumes that both claim drive C: would be one label
+    FakeVolumes twins;
+    CHECK_FALSE(twins.table(listing_of({{"C:\\"}, {"C:\\"}})).has_value());
+}
+
+TEST_CASE("windows_mount_table: 64 and 256 volumes that answer in 4 s end inside one 10 s budget with three asks at most",
+          "[file_search][win_rules]") {
+    for (const std::size_t count : {std::size_t{64}, std::size_t{256}}) {
+        INFO(count);
+        FakeVolumes world;
+        world.takes = 4s;
+        const auto table = world.table(listing_of(std::vector<std::vector<std::string>>(count)));
+        CHECK_FALSE(table.has_value());
+        CHECK(world.asked.size() <= 3);
+        CHECK(world.t - world.start <= 10s); // the budget, whatever the volume count
+        // each allowance is min(the per-volume bound, the time left)
+        std::chrono::milliseconds spent{0};
+        for (const auto allowance : world.allowances) {
+            CHECK(allowance == (std::min)(std::chrono::milliseconds{5s}, std::chrono::milliseconds{10s} - spent));
+            spent += (std::min)(allowance, std::chrono::milliseconds{4s});
+        }
+    }
+}
+
+TEST_CASE("windows_mount_table: a stop after the second ask makes no third ask", "[file_search][win_rules]") {
+    FakeVolumes world;
+    std::size_t asks = 0;
+    world.after_ask = [&asks](std::size_t n) { asks = n; };
+    const auto table = world.table(listing_of(std::vector<std::vector<std::string>>(10)), 10s, [&asks] { return asks >= 2; });
+    CHECK_FALSE(table.has_value());
+    CHECK(world.asked.size() == 2);
+    // a stop that is set before the first ask makes none
+    FakeVolumes early;
+    CHECK_FALSE(early.table(listing_of({{"C:\\"}}), 10s, [] { return true; }).has_value());
+    CHECK(early.asked.empty());
+}
+
+TEST_CASE("windows_mount_table: a budget spent by a blocked query is no table, one with time left is an unreadable volume",
+          "[file_search][win_rules]") {
+    FakeVolumes spent; // C: answers in 10 ms, D: takes longer than its allowance of the whole budget
+    spent.takes = 6s;
+    CHECK_FALSE(spent.table(listing_of({{"C:\\"}, {"D:\\"}}), 8s).has_value());
+
+    FakeVolumes inside;
+    inside.takes = 6s;
+    const auto table = inside.table(listing_of({{"C:\\"}}), 20s);
+    REQUIRE(table.has_value()); // 6 s is over the 5 s bound but the budget is not spent: the volume is unreadable
+    CHECK(table->entries.at(0).fstype == std::string(fsr::kUnreadableVolume));
+    CHECK(inside.allowances == std::vector<std::chrono::milliseconds>{5s});
 }
 
 // ---- the refusal maps ----

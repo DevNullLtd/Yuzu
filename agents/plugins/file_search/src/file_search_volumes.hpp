@@ -72,6 +72,7 @@ using yuzu::shared::file_search::Refused;
 using yuzu::shared::file_search::VolumePlan;
 using yuzu::shared::file_search::kNtfsEnumSource;
 using yuzu::shared::file_search::kWindowsRemoteDrive;
+using yuzu::shared::file_search::kUnreadableVolume;
 using yuzu::shared::file_search::other_source_hash;
 using yuzu::shared::file_search::refused_hash;
 using yuzu::shared::file_search::strictly_under;

@@ -312,6 +312,10 @@ inline constexpr const char* kMacosDataVolume = "/System/Volumes/Data";
 /// fstype_token): not on the allow-list, and the one drive-type token the plan reads as a network mount.
 inline constexpr std::string_view kWindowsRemoteDrive = "remote";
 
+/// The `fstype` a Windows volume carries when it could not be read: its facts query did not answer, or the
+/// volume answered and its filesystem could not be named (file_search_win_rules.hpp). Not on the allow-list.
+inline constexpr std::string_view kUnreadableVolume = "unreadable";
+
 /// Whether a mount-table entry is kept for the plan of `root` (the reader's keep rule, so the table is never held
 /// whole): in scope of the root (at or under it, or containing it), any entry for the all-volumes root, and every
 /// network-type mount, which the plan never walks but which the judgement of an overlay's layers reads.

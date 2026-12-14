@@ -61,11 +61,16 @@
 
 #include <yuzu/agent/confined_fs_rules.hpp> // Reason, ReparseDirs and the cloud tag family: one definition
 #include <yuzu/agent/win_ntfs_enum.hpp>     // NtfsVolume: the facts the source rule reads (no OS header)
+#include <yuzu/agent/win_volumes.hpp>      // Volumes: the listing the volume table is built from (no OS header)
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -514,7 +519,7 @@ inline constexpr std::uint32_t kDriveRamdisk = 6;
     case kDriveFixed:
         if (!has_volume_guid)
             return "not_a_volume"; // a SUBST drive
-        return info_ok ? std::string(fs_name) : "unreadable";
+        return info_ok ? std::string(fs_name) : std::string(kUnreadableVolume);
     case kDriveRemovable:
         return "removable";
     case kDriveCdrom:
@@ -580,6 +585,127 @@ inline constexpr std::string_view kNoteDatalessFolder = "dataless_folder";
     const std::string_view name = guid_path.substr(kPrefix.size(), guid_path.size() - kPrefix.size() - 1);
     return name.starts_with("Volume{") && yuzu::shared::ntfs::valid_volume_name(name) ? std::string(name)
                                                                                       : std::string{};
+}
+
+// ---- the volumes of an all-volumes search ----
+
+/// What one bounded volume query learns: strings and numbers only, because the closure that fills it outlives its
+/// caller when the bound passes. `source` is enum_source_token's answer (empty is the walk).
+struct VolumeFacts {
+    bool has_guid{false};
+    std::string guid_path; // `\\?\Volume{guid}\`
+    std::uint32_t drive_type{kDriveUnknown};
+    std::string fs_name;
+    bool info_ok{false};
+    std::uint32_t serial{0};
+    std::string source;
+};
+
+/// The mount entry of the volume `volume` (`C:` or `Volume{guid}`) that answered `v`: the one place facts become an
+/// entry. The plan reads `root` and `dev_minor` as the identity of the volume, and `source` only for its token.
+[[nodiscard]] inline yuzu::shared::MountEntry mount_entry_of(const std::string& volume, const VolumeFacts& v) {
+    yuzu::shared::MountEntry e;
+    e.mount_point = "/" + volume;
+    e.root = v.has_guid ? v.guid_path : "-";
+    e.fstype = fstype_token(v.drive_type, v.fs_name, v.has_guid, v.info_ok);
+    e.source = v.source.empty() ? e.root : v.source;
+    e.dev_major = 0;
+    e.dev_minor = v.serial;
+    return e;
+}
+
+/// The entry of a volume that could not be read: nothing is known of it but its label, and its filesystem is the
+/// unreadable token, which the plan reports as volume_unreadable.
+[[nodiscard]] inline yuzu::shared::MountEntry unreadable_entry_of(const std::string& volume) {
+    yuzu::shared::MountEntry e;
+    e.mount_point = "/" + volume;
+    e.root = "-";
+    e.fstype = std::string(kUnreadableVolume);
+    e.source = e.root;
+    return e;
+}
+
+/// The label of a volume the system lists as `name` (`\\?\Volume{guid}\`) with `mount_points` (`C:\`, `D:\dir\`):
+/// `C:` for its lowest drive-letter mount, else `Volume{guid}` with the GUID lower-cased. A folder mount is never a
+/// label. nullopt for a name that is not a volume GUID path.
+[[nodiscard]] inline std::optional<std::string> volume_label(std::string_view name,
+                                                             std::span<const std::string> mount_points) {
+    std::string guid = ntfs_volume_name(name);
+    if (guid.empty())
+        return std::nullopt;
+    char lowest = 0;
+    for (const std::string& mp : mount_points)
+        if (mp.size() == 3 && detail::is_ascii_letter(mp[0]) && mp[1] == ':' && mp[2] == '\\') {
+            const char letter = static_cast<char>(ascii_lower(mp[0]) - 'a' + 'A');
+            if (lowest == 0 || letter < lowest)
+                lowest = letter;
+        }
+    if (lowest != 0)
+        return std::string{lowest, ':'};
+    for (std::size_t i = std::string_view{"Volume{"}.size(); i < guid.size(); ++i)
+        guid[i] = ascii_lower(guid[i]); // the GUID only: the prefix keeps its spelling
+    return guid;
+}
+
+/// What asking about one volume came to: its facts, a query that is blocked (it timed out, or an earlier attempt's
+/// is still in the system), or no query at all (no worker to run it on).
+enum class AskStatus { answered, blocked, not_asked };
+
+struct Asked {
+    AskStatus status{AskStatus::not_asked};
+    VolumeFacts facts;
+};
+
+/// Asks about the volume `volume` (a label's volume) and returns inside `allowance`.
+using VolumeAsk = std::function<Asked(const std::string& volume, std::chrono::milliseconds allowance)>;
+using Clock = std::chrono::steady_clock;
+
+/// The mount table of every volume of the host, from the listing and one bounded query per volume, all inside ONE
+/// budget that ends at `until`. nullopt, never a partial table, when: the listing did not complete or was capped;
+/// a volume name is malformed or two volumes would share a label; `stop` is set or no time is left before a
+/// volume is asked about; no worker could be asked; or the budget is spent when a blocked query returns. Each ask
+/// is given min(`per_volume`, the time left), so the bound does not grow with the number of volumes. A volume
+/// whose mount points could not be read, or whose query blocked with time left, is an entry of the unreadable
+/// token, which the plan reports while the others are searched.
+[[nodiscard]] inline std::optional<yuzu::shared::MountTable>
+windows_mount_table(const yuzu::agent::win::Volumes& listing, const VolumeAsk& ask, std::chrono::milliseconds per_volume,
+                    const std::function<Clock::time_point()>& now, Clock::time_point until,
+                    const std::function<bool()>& stop) {
+    if (listing.status != yuzu::agent::BoundedStatus::Completed ||
+        listing.enum_end != yuzu::agent::win::VolumeEnumEnd::Complete)
+        return std::nullopt;
+    yuzu::shared::MountTable table;
+    std::set<std::string> labels;
+    for (const auto& listed : listing.volumes) {
+        if (stop())
+            return std::nullopt;
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - now());
+        if (left <= std::chrono::milliseconds{0})
+            return std::nullopt;
+        const bool readable = !listed.unread && !listed.mounts_error;
+        const auto label = volume_label(listed.name, readable ? std::span<const std::string>{listed.mount_points}
+                                                              : std::span<const std::string>{});
+        if (!label || !labels.insert(*label).second)
+            return std::nullopt;
+        if (!readable) {
+            table.entries.push_back(unreadable_entry_of(*label));
+            continue;
+        }
+        const Asked asked = ask(*label, (std::min)(per_volume, left));
+        switch (asked.status) {
+        case AskStatus::answered:
+            table.entries.push_back(mount_entry_of(*label, asked.facts));
+            break;
+        case AskStatus::blocked:
+            if (now() >= until)
+                return std::nullopt;
+            table.entries.push_back(unreadable_entry_of(*label));
+            break;
+        case AskStatus::not_asked:
+            return std::nullopt;
+        }
+    }
+    return table;
 }
 
 } // namespace yuzu::file_search::win_rules
