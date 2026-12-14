@@ -68,6 +68,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -404,7 +405,8 @@ def manifest_errors(rules, files, exists):
 def repo_files(root=ROOT):
     # Only matched against the rules' globs, never read from the work tree, so a
     # skip-worktree entry is listed like any other (reads: none). bounded_git keeps
-    # a tree's own .git/config from running anything (core.fsmonitor, hooks).
+    # a tree's own .git/config from running its fsmonitor or hooks, and sets
+    # GIT_NO_LAZY_FETCH so a partial clone does not fetch (and run core.sshCommand).
     return bounded_git.ls_files(root, reads=lambda _rel: False)
 
 
@@ -532,7 +534,10 @@ def changed_files(base, head, root=ROOT):
         try:
             bounded_git.run_repo_git(root, "cat-file", "-e", f"{ref}^{{commit}}")
         except RuntimeError as e:
-            raise RuntimeError(f"commit {ref} unavailable ({e}) - cannot evaluate, failing closed") from e
+            # "unavailable" only when git ran and said no; otherwise git's own failure is the cause.
+            what = (f"commit {ref} unavailable" if isinstance(e.__cause__, subprocess.CalledProcessError)
+                    else f"cannot check commit {ref}: {e}")
+            raise RuntimeError(f"{what} - cannot evaluate, failing closed") from e
     out = bounded_git.run_repo_git(root, "diff", "--name-only", "--no-renames", base, head, "--")
     return [l for l in out.decode("utf-8", "surrogateescape").splitlines() if l]
 

@@ -24,10 +24,11 @@ class MesonPythonLookup(unittest.TestCase):
     def test_no_ad_hoc_python_lookup_in_any_meson_build(self):
         # Tracked files only: walking the tree would also scan build dirs and
         # vcpkg_installed (third-party meson.build files, minutes of I/O).
-        try:
-            files = bounded_git.ls_files(REPO, "*meson.build")
-        except RuntimeError as e:
-            self.skipTest(f"cannot list tracked meson.build files: {e}")
+        # Skipped only outside a git checkout (a source tarball). In a checkout a failed or
+        # overrun listing fails the test: skipping would read as a pass (#9637, UP-9637-1).
+        if not os.path.exists(os.path.join(REPO, ".git")):
+            self.skipTest("not a git checkout: cannot list tracked meson.build files")
+        files = bounded_git.ls_files(REPO, "*meson.build")
         offenders, installations = [], []
         for rel in files:
             with open(os.path.join(REPO, rel), encoding="utf-8") as f:

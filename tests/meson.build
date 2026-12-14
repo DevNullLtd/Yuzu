@@ -4215,7 +4215,9 @@ test('agent-only release lint',
 # reached only where the server is not built, or where PyYAML was removed after
 # configure. Docs Lint runs it with
 # YUZU_REQUIRE_PYYAML=1, so the gating copy cannot skip. Its git listing goes
-# through scripts/ci/bounded_git.py (#9637).
+# through scripts/ci/bounded_git.py (#9637). It takes about 1 s on Linux and
+# 4 s on Windows; the timeout leaves room for one hung listing to be named
+# (tests/test_bounded_git.py checks that).
 test('metadata-action latest flavor lint',
   _python3_test,
   args: [files('test_metadata_action_flavor.py')],

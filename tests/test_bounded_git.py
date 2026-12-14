@@ -159,6 +159,26 @@ class SelfTest(unittest.TestCase):
                 self.assertEqual(sorted(ls_files(Path(tmp), "--cached", "--others", "--exclude-standard")),
                                  ["a/x.txt", "b/y.txt", "new.txt"])
                 self.assertEqual(ls_files(Path(tmp), "--", "b"), ["b/y.txt"])
+                # The variables that change what a pathspec matches do not reach the listing
+                # (UP-9637-3). Each one, set alone, makes plain git list nothing for this glob
+                # (proved first, so the case cannot pass vacuously; ICASE changes nothing here).
+                for var in bounded_git.PATHSPEC_VARS:
+                    with self.subTest(var=var):
+                        os.environ[var] = "1"
+                        try:
+                            if var != "GIT_ICASE_PATHSPECS":
+                                self.assertEqual(git("ls-files", "*.txt"), b"", var)
+                            self.assertEqual(ls_files(Path(tmp), "*.txt"), ["a/x.txt", "b/y.txt"])
+                            self.assertEqual(repo_env(Path(tmp))[1], f" (run without the caller's repository-local "
+                                                                     f"{var})")
+                        finally:
+                            del os.environ[var]
+                # GIT_OPTIONAL_LOCKS=0 and GIT_NO_LAZY_FETCH=1 are always set, whatever the caller
+                # had, and never named as removed.
+                os.environ.update(GIT_OPTIONAL_LOCKS="1", GIT_NO_LAZY_FETCH="0")
+                env, note = repo_env(Path(tmp))
+                self.assertEqual((env["GIT_OPTIONAL_LOCKS"], env["GIT_NO_LAZY_FETCH"], note), ("0", "1", ""))
+                del os.environ["GIT_OPTIONAL_LOCKS"], os.environ["GIT_NO_LAZY_FETCH"]
 
                 # The caller's repository-local variables (a hook's GIT_DIR, GIT_WORK_TREE,
                 # GIT_INDEX_FILE) must not redirect the listing.
@@ -261,6 +281,12 @@ class SelfTest(unittest.TestCase):
             else:
                 os.environ["LC_ALL"] = saved_lc_all
 
+    def test_ls_files_returns_each_path_once(self):
+        """A conflicted path, listed once per stage (`M` three times), comes back once, in order (UP-9637-5)."""
+        with mock.patch("bounded_git.repo_env", return_value=({}, "")), \
+                mock.patch("bounded_git.run_git", return_value=b"H a\0M f\0M f\0M f\0H g\0"):
+            self.assertEqual(ls_files(ROOT), ["a", "f", "g"])
+
     def test_input_and_an_exception_while_git_runs(self):
         """`input` reaches stdin; an exception while the child runs kills and reaps it (UP-9728-5)."""
         py = sys.executable
@@ -279,10 +305,13 @@ class SelfTest(unittest.TestCase):
             with self.subTest(exc=type(exc).__name__), \
                     mock.patch.object(subprocess.Popen, "communicate", autospec=True, side_effect=exc), \
                     mock.patch.object(subprocess, "Popen", side_effect=popen_spy), \
-                    self.assertRaises(type(exc)):
+                    self.assertRaises(type(exc)) as cm:
                 run_bounded([py, "-c", "import time; time.sleep(60)"], drain=5)
             self.assertEqual(len(started), 1)
             self.assertIsNotNone(started[0].returncode, "the child was left running or unreaped")
+            if isinstance(exc, OSError):
+                self.assertIsInstance(cm.exception, bounded_git.OutputReadError)
+                self.assertEqual(cm.exception.errno, errno.EBADF)
 
     def test_repo_env_folds_case_only_on_windows(self):
         """Windows reads environment names in any case, so `Git_Dir` is removed there; POSIX git ignores it."""
@@ -293,9 +322,10 @@ class SelfTest(unittest.TestCase):
                 on_windows = repo_env(ROOT)
             with mock.patch.object(os, "name", "posix"):
                 on_posix = repo_env(ROOT)
-        self.assertEqual(on_windows, ({"PATH": "/bin"}, " (run without the caller's repository-local GIT_WORK_TREE, "
-                                                        "Git_Dir, git_config_count)"))
-        self.assertEqual(on_posix, ({"Git_Dir": "/elsewhere", "git_config_count": "1", "PATH": "/bin"},
+        added = bounded_git.SET_VARS
+        self.assertEqual(on_windows, ({"PATH": "/bin", **added}, " (run without the caller's repository-local "
+                                                                 "GIT_WORK_TREE, Git_Dir, git_config_count)"))
+        self.assertEqual(on_posix, ({"Git_Dir": "/elsewhere", "git_config_count": "1", "PATH": "/bin", **added},
                                     " (run without the caller's repository-local GIT_WORK_TREE)"))
 
     def assert_remedy(self, message):
@@ -593,12 +623,24 @@ class SelfTest(unittest.TestCase):
         with mock.patch("bounded_git.run_bounded", side_effect=failed):
             with self.assertRaisesRegex(RuntimeError, "git ls-files failed in .*: fatal: not a git repository; this") as cm:
                 run_git(ROOT, "ls-files")
-            self.assertEqual(str(cm.exception), f"git ls-files failed in {ROOT}: fatal: not a git repository; this "
-                                                f"lint needs a git checkout")
+            self.assertEqual(str(cm.exception), f"git ls-files failed in {ROOT} (exit status 128): fatal: not a git "
+                                                f"repository; this lint needs a git checkout")
             self.assertNotIn("repository-local", str(cm.exception))
             with self.assertRaisesRegex(RuntimeError, r"not a git repository \(run without the caller's "
                                                       r"repository-local GIT_DIR\); this"):
                 run_git(ROOT, "ls-files", note=" (run without the caller's repository-local GIT_DIR)")
+        # A git killed by a signal (the OOM killer, say) is named as that (UP-9637-4).
+        killed = subprocess.CalledProcessError(-9, ["git"], stderr=b"")
+        with mock.patch("bounded_git.run_bounded", side_effect=killed), self.assertRaises(RuntimeError) as cm:
+            run_git(ROOT, "ls-files")
+        self.assertEqual(str(cm.exception), f"git ls-files failed in {ROOT} (killed by signal 9); this lint needs a "
+                                            f"git checkout")
+        # An OSError while git ran (reading its pipes) is not a failure to start it (con-9637-2).
+        read_error = bounded_git.OutputReadError(errno.EIO, "Input/output error")
+        with mock.patch("bounded_git.run_bounded", side_effect=read_error), self.assertRaises(RuntimeError) as cm:
+            run_git(ROOT, "ls-files", note=" (NOTE)")
+        self.assertEqual(str(cm.exception), f"git ls-files started in {ROOT}, but reading its output failed: "
+                                            f"{read_error} (NOTE); it was killed")
         missing = FileNotFoundError(2, "No such file or directory", "git")
         with mock.patch("bounded_git.run_bounded", side_effect=missing):
             with self.assertRaisesRegex(RuntimeError, r"git could not be started for `git ls-files` in .*No such "
@@ -772,10 +814,40 @@ class SelfTest(unittest.TestCase):
 # of their own, or not at all, with why they need no bounded_git. A stale entry (the file is gone,
 # or no longer names `ls-files`) fails, so the list cannot grow silently.
 SCRATCH_ONLY = {
-    "tests/test_docs_drift_selftest.py": "runs git only in scratch repositories it creates; its fsmonitor case "
-                                         "proves scripts/ci/check-docs-drift.py's listing, which uses bounded_git",
+    "tests/test_docs_drift_selftest.py": "its own git calls run only in scratch repositories it creates; the "
+                                         "real-repository listing it triggers runs inside "
+                                         "scripts/ci/check-docs-drift.py, which uses bounded_git",
     "tests/shell/test_lint_exit_status.sh": "names `ls-files` only in a comment and runs no git",
 }
+# Callers with no tests/meson.build entry, with where they run instead. Any other caller without
+# an entry fails, so the meson timeout check cannot skip one silently.
+NO_MESON_ENTRY = {
+    "scripts/ci/check-portable-paths.sh": "run only by .github/workflows/ci.yml, which bounds the job",
+    "tests/shell/test_vcpkg_baseline_bump.sh": "run only by .github/workflows/ci.yml and vcpkg-baseline-update.yml",
+}
+# Callers that walk the directory tree when the git listing fails. Each must re-raise
+# SkipWorktreeError before that fallback: the walk would read the absent or stale copy.
+WALK_FALLBACK = (
+    "tests/shell/test_vcpkg_baseline_bump.sh",
+    "tests/test_compose_certs_volume.py",
+    "tests/test_legacy_quarantine_plugin_removed_lexical.py",
+    "tests/test_vendored_notice_hashes.py",
+)
+RERAISE_RE = re.compile(r"except bounded_git\.SkipWorktreeError:\s*\n\s*raise\b")
+FALLBACK_EXCEPT_RE = re.compile(r"except (?:RuntimeError|Exception)\b")
+
+
+def unguarded_fallbacks(texts):
+    """WALK_FALLBACK files whose first broad `except` around the listing is not preceded by a SkipWorktreeError re-raise."""
+    bad = []
+    for rel in WALK_FALLBACK:
+        text = texts.get(rel, "")
+        reraise, broad = RERAISE_RE.search(text), FALLBACK_EXCEPT_RE.search(text)
+        if not reraise or (broad and broad.start() < reraise.start()):
+            bad.append(rel)
+    return bad
+
+
 # The marker a caller puts on (or on the line before) a git call it makes in a scratch repository
 # of its own, which is not the real repository and so needs no bounded_git.
 SCRATCH_MARKER = "scratch repository"
@@ -792,13 +864,14 @@ MESON_DEFAULT_TIMEOUT = 30
 def meson_entries():
     """{file name as files() names it: [timeout, ...]} for every test() entry in tests/meson.build.
 
-    Each entry runs from `test(` at the start of a line to its matching `)`, counted over the
-    text outside meson's '...' strings and # comments, so a one-line entry and a nested call
-    both end in the right place.
+    Each entry runs from `test(` at the start of a line (after any indentation) to its matching
+    `)`, counted over the text outside meson's '...' strings and # comments, so a one-line entry
+    and a nested call both end in the right place. A timeout that is not a number (a variable)
+    is kept as its text, never read as the default; short_meson_timeouts() refuses it.
     """
     text = (ROOT / "tests/meson.build").read_text(encoding="utf-8")
     entries = {}
-    for m in re.finditer(r"(?m)^test\(", text):
+    for m in re.finditer(r"(?m)^[ \t]*test\(", text):
         depth, i, quoted = 1, m.end(), False
         while depth and i < len(text):
             c = text[i]
@@ -817,10 +890,13 @@ def meson_entries():
             i += 1
         if depth:
             raise AssertionError(f"tests/meson.build: the test( at offset {m.start()} is not closed")
-        block = text[m.end():i - 1]
-        t = re.search(r"\btimeout:\s*(\d+)", block)
+        # The entry without its # comments (a `#` inside a '...' string is kept), so a timeout
+        # named in a comment is not read as the entry's.
+        block = re.sub(r"(?m)^((?:[^'#\n]|'(?:[^'\\\n]|\\.)*')*)#.*$", r"\1", text[m.end():i - 1])
+        t = re.search(r"\btimeout\s*:\s*([^,)\s]+)", block)
+        timeout = (int(t.group(1)) if t.group(1).isdigit() else t.group(1)) if t else MESON_DEFAULT_TIMEOUT
         for f in re.findall(r"files\('([^']+)'\)", block):
-            entries.setdefault(f, []).append(int(t.group(1)) if t else MESON_DEFAULT_TIMEOUT)
+            entries.setdefault(f, []).append(timeout)
     return entries
 
 
@@ -856,12 +932,19 @@ def unmarked_git_calls(texts):
 
 
 def short_meson_timeouts(callers, entries):
-    """Callers whose meson test() timeout leaves no room for one listing's worst case and MESON_MARGIN."""
+    """Callers whose meson test() timeout leaves no room for one listing's worst case and MESON_MARGIN,
+    or that have no entry and are not in NO_MESON_ENTRY."""
     need = LISTING_WORST_CASE + MESON_MARGIN
     short = []
     for rel in callers:
         name = rel[len("tests/"):] if rel.startswith("tests/") else "../" + rel
-        short += [f"{rel}: meson timeout {t} s, under {need} s" for t in entries.get(name, []) if t < need]
+        if name not in entries and rel not in NO_MESON_ENTRY:
+            short.append(f"{rel}: no tests/meson.build entry, and not in NO_MESON_ENTRY")
+        for t in entries.get(name, []):
+            if not isinstance(t, int):
+                short.append(f"{rel}: meson timeout {t!r} is not a number this check can read")
+            elif t < need:
+                short.append(f"{rel}: meson timeout {t} s, under {need} s")
     return short
 
 
@@ -906,11 +989,18 @@ class Callers(unittest.TestCase):
     def test_callers_meson_timeouts_leave_room_for_one_listing(self):
         entries = meson_entries()
         self.assertEqual(short_meson_timeouts(self.callers, entries), [])
+        self.assertEqual(sorted(rel for rel in NO_MESON_ENTRY if rel not in self.callers), [],
+                         "NO_MESON_ENTRY names files that no longer use bounded_git")
+
         # The parser found real entries, so the check above is not vacuous.
         self.assertIn("test_bounded_git.py", entries)
         found = [rel for rel in self.callers
                  if ("../" + rel if rel.startswith("scripts/") else rel[len("tests/"):]) in entries]
         self.assertGreaterEqual(len(found), 15, found)
+
+    def test_walk_fallbacks_refuse_skip_worktree(self):
+        self.assertEqual(unguarded_fallbacks(self.texts), [])
+        self.assertTrue(set(WALK_FALLBACK) <= set(self.callers), sorted(set(WALK_FALLBACK) - set(self.callers)))
 
     def test_checks_catch_their_mutations(self):
         """Each check, on in-memory texts: a clean fixture passes, and each mutation is caught."""
@@ -938,7 +1028,19 @@ class Callers(unittest.TestCase):
         for name, (change, check, expected) in mutations.items():
             with self.subTest(name):
                 self.assertEqual(check({**texts, **change}), expected)
+        guarded = ("try:\n    x = bounded_git.ls_files(R)\nexcept bounded_git.SkipWorktreeError:\n    raise\n"
+                   "except RuntimeError:\n    x = walk()\n")
+        fallback = {rel: guarded for rel in WALK_FALLBACK}
+        self.assertEqual(unguarded_fallbacks(fallback), [])
+        first = WALK_FALLBACK[0]
+        for name, text in {"no re-raise": guarded.replace("except bounded_git.SkipWorktreeError:\n    raise\n", ""),
+                           "broad except first": "try:\n    x = 1\nexcept Exception:\n    pass\n" + guarded,
+                           "re-raise swallowed": guarded.replace("    raise\n", "    pass\n", 1)}.items():
+            with self.subTest(name):
+                self.assertEqual(unguarded_fallbacks({**fallback, first: text}), [first])
         need = LISTING_WORST_CASE + MESON_MARGIN
+        self.assertEqual(short_meson_timeouts(["tests/zz.py"], {}),
+                         ["tests/zz.py: no tests/meson.build entry, and not in NO_MESON_ENTRY"])
         self.assertEqual(short_meson_timeouts(["tests/a.py", "scripts/ci/c.py"],
                                               {"a.py": [need], "../scripts/ci/c.py": [need]}), [])
         self.assertEqual(short_meson_timeouts(["tests/a.py", "scripts/ci/c.py"],
@@ -949,10 +1051,17 @@ class Callers(unittest.TestCase):
     def test_meson_entries_parses_each_shape(self):
         """meson_entries() on the shapes tests/meson.build uses: multi-line, one-line, nested, no timeout."""
         text = ("test('a', py, args: [files('a.py')], suite: 'docs', timeout: 45)\n"
-                "test('b',\n  py,\n  args: [files('b.py'), '--x'],  # a (comment\n  env: env(),\n  timeout: 60,\n)\n"
-                "test('c', py, args: [files('c.py')])\n")
+                "test('b',\n  py,\n  args: [files('b.py'), '--x'],  # a (comment, timeout: 99\n  env: env(),\n"
+                "  timeout : 60,\n)\n"
+                "test('c', py, args: [files('c.py')])  # timeout: 5\n"
+                "foreach x : xs\n  test('d', py, args: [files('d.py'), '#not-a-comment'], timeout: 40)\nendforeach\n")
         with mock.patch.object(Path, "read_text", return_value=text):
-            self.assertEqual(meson_entries(), {"a.py": [45], "b.py": [60], "c.py": [MESON_DEFAULT_TIMEOUT]})
+            self.assertEqual(meson_entries(), {"a.py": [45], "b.py": [60], "c.py": [MESON_DEFAULT_TIMEOUT],
+                                               "d.py": [40]})
+        with mock.patch.object(Path, "read_text", return_value="test('e', py, args: [files('e.py')], timeout: t)\n"):
+            self.assertEqual(meson_entries(), {"e.py": ["t"]})
+        self.assertEqual(short_meson_timeouts(["tests/e.py"], {"e.py": ["t"]}),
+                         ["tests/e.py: meson timeout 't' is not a number this check can read"])
 
 
 if __name__ == "__main__":

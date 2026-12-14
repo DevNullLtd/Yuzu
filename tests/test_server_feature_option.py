@@ -39,6 +39,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -144,6 +145,16 @@ class ServerFeatureOptionLexical(unittest.TestCase):
 
     def test_source_is_clean(self):
         self.assertEqual(problems(self.options, self.build, self.others), [])
+
+    def test_listing_failure_fails_in_a_checkout_only(self):
+        """A failed listing in a checkout raises; only a tree with no .git checks no other meson.build."""
+        failure = RuntimeError("git ls-files did not finish within 10 s")
+        with unittest.mock.patch.object(bounded_git, "ls_files", side_effect=failure):
+            with self.assertRaises(RuntimeError):
+                other_meson_builds()
+            with tempfile.TemporaryDirectory(prefix="yuzu_test_server_opt_") as tmp, \
+                    unittest.mock.patch.object(sys.modules[__name__], "ROOT", Path(tmp)):
+                self.assertEqual(other_meson_builds(), {})
 
     def test_mutations_are_caught(self):
         mutations = {

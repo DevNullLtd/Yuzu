@@ -8,7 +8,8 @@ subprocess itself. Every call made through run_git():
   configured fsmonitor hook (seen on git 2.53, with or without the index extension; a git
   older than 2.36 reads the value as a hook path and runs `false`, which only makes it scan
   the work tree), and `-c core.hooksPath=/dev/null`, so a tree's own hooks never run;
-- is bounded: past its timeout (GIT_TIMEOUT unless the caller passes another) git is killed,
+- is bounded: past its timeout (GIT_TIMEOUT unless the caller passes another) git is killed
+  (on Windows, the process started, which for Git for Windows is a launcher: see run_bounded),
   its pipes are drained for at most GIT_DRAIN seconds more and it is waited for at most
   GIT_DRAIN seconds after that, so neither a process it started that keeps the pipes open nor
   a git that does not exit (stuck in uninterruptible I/O, say) holds the call; a git that does
@@ -22,7 +23,11 @@ repository-local (`git rev-parse --local-env-vars`: GIT_DIR, GIT_WORK_TREE, GIT_
 GIT_CONFIG_PARAMETERS and the rest), so a hook or `rebase -x` that left one set cannot point the
 call at another repository or index. A checkout that works only with GIT_DIR or GIT_WORK_TREE
 set, or with `-c` settings passed through the environment (safe.directory in a container, say),
-fails instead, and the message names what was removed.
+fails instead, and the message names what was removed. One consequence: inside a commit hook,
+GIT_INDEX_FILE names the index about to be committed, and removing it makes a caller read the
+repository's own index instead (no hook in this repository runs a caller; CI reads a fresh
+checkout). repo_env() also removes the variables that change what a pathspec matches, and sets
+GIT_OPTIONAL_LOCKS=0 and GIT_NO_LAZY_FETCH=1 (see its docstring).
 
 ls_files() is the listing: `git ls-files -z -t` with the caller's arguments, run with
 repo_env(), refusing any entry the caller reads from the work tree that is marked
@@ -43,14 +48,21 @@ import os
 import subprocess
 
 # Bound on each git call, in seconds. A listing takes milliseconds, so a call that needs more
-# than this is itself the fault worth reporting. A caller whose meson timeout is shorter than
-# its calls' worst case passes a smaller timeout (tests/test_bounded_git.py checks this).
+# than this is itself the fault worth reporting. It bounds every call made through run_git(),
+# not only listings: check-personal-data's `cat-file --batch` (at most about 64 MiB a call) and
+# `diff -M` took under 0.3 s each on the CI runner (December 2026). tests/test_bounded_git.py
+# checks that each caller's meson timeout leaves room for one listing's worst case; a caller
+# that makes several calls, or passes a longer timeout, is not covered by that check.
 GIT_TIMEOUT = 10
 # After a timeout the child is killed, and its pipes are drained for at most this long: a
 # process the child started (on Windows as on POSIX) can hold them open after the kill.
 GIT_DRAIN = 2
 # Passed to every git call; see the module docstring.
 GIT_CONFIG_ARGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+
+
+class OutputReadError(OSError):
+    """An OSError raised while the child ran (reading its pipes), not while starting it."""
 
 
 def _abandon(proc, drain):
@@ -82,7 +94,10 @@ def run_bounded(argv, env=None, timeout=GIT_TIMEOUT, drain=GIT_DRAIN, input=None
     reads its pipes with no bound, so a process the child started that still holds them
     would block the call. Here the pipes are drained for at most `drain` seconds more. Any
     other exception raised while the child runs (an OSError reading a pipe, an interrupt)
-    kills it and waits for it, bounded by `drain`, before it propagates.
+    kills it and waits for it, bounded by `drain`, before it propagates; an OSError comes
+    back as OutputReadError, so it is not taken for a failure to start the child. On
+    Windows the kill reaches the process started, which for Git for Windows' `git.exe` is a
+    launcher: the git it runs is not killed, and its pipes are given up after the drain.
     """
     proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
@@ -103,10 +118,16 @@ def run_bounded(argv, env=None, timeout=GIT_TIMEOUT, drain=GIT_DRAIN, input=None
                 proc.wait(timeout=drain)
             except subprocess.TimeoutExpired:
                 pass  # not reaped (uninterruptible I/O): best effort, see the module docstring
+        except OSError as e:
+            _abandon(proc, drain)
+            raise OutputReadError(e.errno, e.strerror or str(e)) from e
         except BaseException:
             _abandon(proc, drain)
             raise
         raise subprocess.TimeoutExpired(argv, timeout, stderr=err) from None
+    except OSError as e:
+        _abandon(proc, drain)
+        raise OutputReadError(e.errno, e.strerror or str(e)) from e
     except BaseException:
         _abandon(proc, drain)
         raise
@@ -176,7 +197,12 @@ def run_git(root, *args, env=None, note="", timeout=GIT_TIMEOUT, input=None, wit
     except subprocess.CalledProcessError as e:
         err = stderr_tail(e.stderr)
         detail = f": {err}" if err else ""
-        raise RuntimeError(f"git {args[0]} failed in {root}{detail}{note}; this lint needs a git checkout") from e
+        status = f"killed by signal {-e.returncode}" if e.returncode < 0 else f"exit status {e.returncode}"
+        raise RuntimeError(f"git {args[0]} failed in {root} ({status}){detail}{note}; this lint needs a git "
+                           f"checkout") from e
+    except OutputReadError as e:
+        raise RuntimeError(f"git {args[0]} started in {root}, but reading its output failed: {e}{note}; it was "
+                           f"killed") from e
     except OSError as e:
         if e.errno in SYSTEM_ERRNOS or getattr(e, "winerror", None) in SYSTEM_WINERRORS:
             raise RuntimeError(f"git could not be started for `git {args[0]}` in {root}: {e}; the system could "
@@ -192,6 +218,12 @@ def run_git(root, *args, env=None, note="", timeout=GIT_TIMEOUT, input=None, wit
                            f"environment value cannot be passed to a process") from e
 
 
+# Variables that change what a pathspec matches (literal, no globs, globs only, any case).
+PATHSPEC_VARS = ("GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS")
+# Set on every call made with repo_env(); see its docstring.
+SET_VARS = {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"}
+
+
 def repo_env(root):
     """(os.environ without the variables git treats as repository-local, a note naming the ones removed).
 
@@ -201,12 +233,22 @@ def repo_env(root):
     it is read in `root` with the caller's environment. Dropping GIT_CONFIG_PARAMETERS
     and GIT_CONFIG_COUNT also drops `-c` settings passed through the environment
     (safe.directory in a container, say). The note is empty when nothing was removed.
+
+    PATHSPEC_VARS are removed too: they change what a pathspec such as `*meson.build`
+    matches, so a listing could match nothing and a lint pass by checking nothing. And two
+    variables are set: GIT_OPTIONAL_LOCKS=0, so a call killed at its bound leaves no
+    index.lock behind, and GIT_NO_LAZY_FETCH=1 (git 2.44 and later), so a partial clone
+    never fetches a missing object (and runs core.sshCommand) during a listing or a read.
     """
     local = set(run_git(root, "rev-parse", "--local-env-vars").decode("utf-8", "replace").split())
+    local |= set(PATHSPEC_VARS) | set(SET_VARS)
     # Windows environment names are case-insensitive; elsewhere git reads only the exact name.
     removed = sorted(k for k in os.environ if (k.upper() if os.name == "nt" else k) in local)
-    note = f" (run without the caller's repository-local {', '.join(removed)})" if removed else ""
-    return {k: v for k, v in os.environ.items() if k not in removed}, note
+    shown = [k for k in removed if (k.upper() if os.name == "nt" else k) not in SET_VARS]
+    note = f" (run without the caller's repository-local {', '.join(shown)})" if shown else ""
+    env = {k: v for k, v in os.environ.items() if k not in removed}
+    env.update(SET_VARS)
+    return env, note
 
 
 def run_repo_git(root, *args, timeout=GIT_TIMEOUT, input=None, with_stderr=False):
@@ -242,7 +284,8 @@ def ls_files(root, *args, reads=None, timeout=GIT_TIMEOUT):
     `reads(path)` says whether the caller reads that path from the work tree (default: every
     path); a skip-worktree entry it reads is refused with SkipWorktreeError (a RuntimeError), and
     any failure or overrun of git with a RuntimeError. Pass only options that keep git's one-entry-per-path `-t` output (not `-s`,
-    `-u`, `--format` or `--debug`).
+    `-u`, `--format` or `--debug`). A path git lists more than once (a merge conflict lists
+    one entry per stage) is returned once.
     """
     env, note = repo_env(root)
     out = run_git(root, "ls-files", "-z", "-t", *args, env=env, note=note, timeout=timeout)
@@ -253,4 +296,5 @@ def ls_files(root, *args, reads=None, timeout=GIT_TIMEOUT):
     if skipped:
         raise SkipWorktreeError(f"skip-worktree entries in {root} (a sparse checkout?): {skipped}; this lint reads "
                            f"the work tree, so run it in a full checkout. {SKIP_WORKTREE_REMEDY}")
-    return [p for _, p in entries]
+    # A conflicted path is listed once per stage; each path is returned once, in git's order.
+    return list(dict.fromkeys(p for _, p in entries))

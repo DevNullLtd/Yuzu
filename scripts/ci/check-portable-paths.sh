@@ -243,7 +243,7 @@ def scan_tracked(root):
         # bounded_git's message names the command, the repository and the
         # cause (git's stderr, an overrun, or git missing).
         print(f"::error::check-portable-paths: could not list tracked paths "
-              f"(git ls-files failed: {exc}); the scan did not run.")
+              f"({exc}); the scan did not run.")
         return 1
     return run_full_scan(paths)
 
