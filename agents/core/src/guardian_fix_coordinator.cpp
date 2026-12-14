@@ -92,6 +92,7 @@ struct Job {
     std::optional<ResilienceStrategy> prior_strategy;
     std::optional<TimePoint> prior_last_write;
     bool reserved{false}; ///< a queued write: the two above are to give back
+    std::optional<TimePoint> admitted; ///< the `last_write` this queued write set
 };
 
 using FixReport = std::function<void(const FixPreRead&)>;
@@ -459,6 +460,8 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         Job& j = it->second;
         if (std::exchange(j.counted, false))
             stalled.fetch_sub(1);
+        if (j.overdue)
+            drop_stall_report(j);
         // The deadline has already passed, so fire_due() will not look at this job again.
         if (!j.overdue || j.recorded || !j.result.attempted)
             return;
@@ -480,6 +483,13 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         try {
             port->mark_fixed(rule_id, generation);
         } catch (...) {}
+    }
+
+    /// Under state_mu.
+    void drop_stall_report(const Job& j) noexcept {
+        std::erase_if(pending, [&j](const Record& r) {
+            return r.stalled && r.rule_id == j.rule_id && r.generation == j.generation;
+        });
     }
 
     /// A write of this target has not come back, whichever path started it. Under state_mu.
@@ -782,7 +792,12 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             } catch (...) {}
             state.lock();
             if (!stored) {
-                pending.push_front(std::move(r));
+                // A stall report whose write came back while it was being offered is done.
+                if (!r.stalled || std::any_of(jobs.begin(), jobs.end(), [&r](const auto& e) {
+                        return !e.second.returned && e.second.rule_id == r.rule_id &&
+                               e.second.generation == r.generation;
+                    }))
+                    pending.push_front(std::move(r));
                 report_retry_at = now + cfg.retry_delay;
                 trim_pending();
                 return;
@@ -924,6 +939,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             it->second.prior_strategy = strategy_before;
             it->second.prior_last_write = write_before;
             it->second.reserved = true;
+            it->second.admitted = r.last_write;
         }
     }
 
@@ -988,9 +1004,14 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                     !self->port->still_current(rule_id, generation))
                     return FixOutcome{};
                 // And again between the read and the write: the read can block for long.
+                // A registry value that could not be read is not written blind. A service
+                // that could not be opened is let through: nothing is controlled, and the
+                // failure is what gets reported.
                 FixOutcome done = self->actions->apply(
-                    spec, desired, [&](const FixObservation&) {
-                        return !self->stopping.load() && self->enabled.load() &&
+                    spec, desired, [&](const FixObservation& seen) {
+                        return (desired.kind != AssertionKind::RegistryEquals ||
+                                seen.verdict == ComplianceVerdict::Drifted) &&
+                               !self->stopping.load() && self->enabled.load() &&
                                self->port->still_current(rule_id, generation);
                     });
                 if (done.success)
@@ -1064,13 +1085,12 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             stalled.fetch_sub(1);
 
         const FixOutcome& out = c.outcome;
-        if (j.overdue && !out.attempted) {
-            // No result record follows to replace "errored", so the runtime must send the
-            // rule's verdict again, and a stall report not yet stored is not wanted.
-            std::erase_if(pending, [&j](const Record& r) {
-                return r.stalled && r.rule_id == j.rule_id && r.generation == j.generation;
-            });
-            restate(j.rule_id, j.generation);
+        if (j.overdue) {
+            // The write is back, so a stall report not yet stored is no longer true. With
+            // no result record to replace "errored", the runtime sends the verdict again.
+            drop_stall_report(j);
+            if (!out.attempted)
+                restate(j.rule_id, j.generation);
         }
         // After any write, or a value found already right, re-read: a write that raises
         // no event would otherwise leave the rule Drifted, and a later drift unfixed.
@@ -1080,6 +1100,11 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         // A queued write can run long after it was admitted: space from its return.
         if (out.attempted && !j.returned && rit != rules.end())
             rit->second.last_write = clock();
+        // The rule was edited while this write was queued and it wrote nothing: the new
+        // generation inherited its spacing, which is given back too.
+        if (!out.attempted && j.reserved && rit != rules.end() && rit->second.job != c.job &&
+            rit->second.last_write == j.admitted)
+            rit->second.last_write = j.prior_last_write;
         if (rit != rules.end() && rit->second.job == c.job) {
             Rule& r = rit->second;
             r.job = 0;

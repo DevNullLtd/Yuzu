@@ -464,8 +464,9 @@ public:
     /// (it observes the stopping flag and commits nothing).
     void on_event(const SparkEvent& ev);
 
-    /// Evaluate every active rule on `key` against a single live re-read. The sole
-    /// eval path for all reasons. Serialised per key; commits a verdict to the
+    /// Evaluate every active rule on `key` against a single live re-read. A rule that `pre`
+    /// (used only during the call) says wrote is judged by its read from before that write,
+    /// and if every rule has one there is no live read. The sole eval path for all reasons. Serialised per key; commits a verdict to the
     /// outbox (or a health event on Unknown). No-op if stopping or the key is gone.
     /// `trigger` (#4606 criterion-10): the T_mechanism/T_handler context this pass was
     /// invoked with, when it was invoked from on_event() for a real Fired SparkEvent;

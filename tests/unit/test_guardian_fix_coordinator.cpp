@@ -1577,3 +1577,79 @@ TEST_CASE("fix coordinator: no attempt is charged when neither the job nor its a
     rig.rest();
     CHECK(rig.actions->count() == 1);
 }
+
+TEST_CASE("fix coordinator: an edit does not inherit the spacing of a write that was skipped",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->hold_read.store(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->reading.load() == 1; }));
+    auto edited = drift(rig, "a", EvalReason::Initial);
+    edited.generation = 2;
+    on_key(edited, "key2");
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->current["a"] = 2;
+    }
+    rig.send(edited);
+    rig.actions->hold_read.store(false);
+    rig.rest();
+    CHECK(rig.actions->count() == 0); // the old generation is not written
+    edited.reason = EvalReason::Event;
+    rig.send(edited); // same instant: nothing was written, so nothing to space from
+    rig.rest();
+    CHECK(rig.actions->count() == 1);
+}
+
+TEST_CASE("fix coordinator: a stall report is dropped once its write is back", "[guardian][fix]") {
+    Rig rig{GuardianFixCoordinator::Config{.max_pending_records = 1}};
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = true;
+    }
+    for (int i = 0; i < 4; ++i) {
+        rig.actions->set_hold(true);
+        rig.send(drift(rig, "a", EvalReason::Event, false));
+        REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == std::size_t(i) + 1; }));
+        rig.advance(10s);
+        CHECK(rig.co->stalled_writes() == 1);
+        rig.actions->set_hold(false);
+        rig.rest();
+        rig.advance(6s);
+    }
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = false;
+    }
+    rig.advance(10s);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->record_count() >= 1; }));
+    rig.settle();
+    CHECK(rig.port->stall_count() == 0); // none of the four is still true
+}
+
+TEST_CASE("fix coordinator: a queued registry write does not go ahead on an unreadable value",
+          "[guardian][fix]") {
+    struct Unreadable final : IFixActions {
+        std::atomic<int> asked{0};
+        std::atomic<bool> admitted{false};
+        FixOutcome apply(const SparkSpec&, const RuleAssertion&,
+                         const FixGate& gate) noexcept override {
+            const bool go = !gate || gate({ComplianceVerdict::Unknown, {}});
+            admitted.store(go);
+            ++asked;
+            return {.attempted = go};
+        }
+    };
+    const bool service = GENERATE(false, true);
+    Rig rig;
+    auto actions = std::make_shared<Unreadable>();
+    GuardianFixCoordinator co{actions, rig.port};
+    auto s = drift(rig, "a");
+    if (service)
+        s.assertion.kind = AssertionKind::ServiceRunning;
+    co.observer()({s});
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return actions->asked.load() == 1 && co.active_workers() == 0; }));
+    // A service that cannot be opened is still asked for, so its failure is reported.
+    CHECK(actions->admitted.load() == service);
+}
