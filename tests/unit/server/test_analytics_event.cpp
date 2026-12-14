@@ -13,6 +13,7 @@
  */
 
 #include "analytics_event.hpp"
+#include "analytics_event_redaction.hpp"
 #include "analytics_event_store.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
@@ -717,4 +718,131 @@ TEST_CASE("AnalyticsEventStore: stop_drain() latches shutdown -- emit/start_drai
     store.start_drain();
     CHECK_FALSE(store.drain_running_for_test());
     CHECK(sink_ptr->received().empty());
+}
+
+// ── Withholding approval review content on read-back (#4654, "strip on read") ──────────────────
+//
+// The approval routes never write the reviewer's comment (`attributes.comment`) or the approval id
+// (`payload.approval_id`) into an event. As a further guard, every read-back path strips them through
+// ONE helper; these tests store events that carry them and check that the keys do not come back.
+
+namespace {
+
+// An approval.rejected event carrying the review fields: attrs {reviewer, comment},
+// payload {approval_id}.
+AnalyticsEvent carrying_rejected_event() {
+    AnalyticsEvent e;
+    e.event_type = "approval.rejected";
+    e.principal = "alice";
+    e.correlation_id = "keep-corr";
+    e.attributes = {{"reviewer", "alice"}, {"comment", "secret rationale"}};
+    e.payload = {{"approval_id", "0123abcd"}, {"definition", "keep-me"}};
+    return e;
+}
+
+} // namespace
+
+TEST_CASE("withhold_approval_review_fields: strips only the review comment and approval id of an "
+          "approval.* event",
+          "[analytics_event][redaction]") {
+    auto e = carrying_rejected_event();
+    e.attributes["review_comment"] = "also secret";
+    withhold_approval_review_fields(e);
+    CHECK_FALSE(e.attributes.contains("comment"));
+    CHECK_FALSE(e.attributes.contains("review_comment"));
+    CHECK_FALSE(e.payload.contains("approval_id"));
+    // Everything else is kept.
+    CHECK(e.attributes["reviewer"] == "alice");
+    CHECK(e.payload["definition"] == "keep-me");
+    CHECK(e.event_type == "approval.rejected");
+    CHECK(e.principal == "alice");
+    CHECK(e.correlation_id == "keep-corr");
+
+    // An approved event that carries the id too: reviewer only in attributes, the id in payload.
+    AnalyticsEvent a;
+    a.event_type = "approval.approved";
+    a.attributes = {{"reviewer", "bob"}};
+    a.payload = {{"approval_id", "ffff"}};
+    withhold_approval_review_fields(a);
+    CHECK(a.attributes["reviewer"] == "bob");
+    CHECK_FALSE(a.payload.contains("approval_id"));
+}
+
+TEST_CASE("withhold_approval_review_fields: leaves every other event type alone, and tolerates "
+          "non-object sections",
+          "[analytics_event][redaction]") {
+    AnalyticsEvent other;
+    other.event_type = "instruction.executed"; // not approval.*
+    other.attributes = {{"comment", "kept"}};
+    other.payload = {{"approval_id", "kept"}};
+    withhold_approval_review_fields(other);
+    CHECK(other.attributes["comment"] == "kept");
+    CHECK(other.payload["approval_id"] == "kept");
+
+    AnalyticsEvent lookalike; // a prefix match must be on the dot: "approvals.x" is not "approval."
+    lookalike.event_type = "approvals.count";
+    lookalike.attributes = {{"comment", "kept"}};
+    withhold_approval_review_fields(lookalike);
+    CHECK(lookalike.attributes["comment"] == "kept");
+
+    AnalyticsEvent odd;
+    odd.event_type = "approval.rejected";
+    odd.attributes = nlohmann::json::array();
+    odd.payload = nullptr;
+    withhold_approval_review_fields(odd); // must not throw
+    CHECK(odd.attributes.is_array());
+}
+
+TEST_CASE("AnalyticsEventStore: a stored approval event carrying review fields is stripped on query_recent and "
+          "on the drain to a sink, and the stored row is not rewritten",
+          "[pg][analytics_store][redaction]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, analytics_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    AnalyticsEventStore store(pool, /*drain_interval=*/1, /*batch_size=*/100);
+    REQUIRE(store.is_open());
+    auto sink = std::make_unique<MockSink>();
+    auto* sink_ptr = sink.get();
+    store.add_sink(std::move(sink));
+
+    store.emit(carrying_rejected_event()); // emit() stores it exactly as given
+    AnalyticsEvent other;
+    other.event_type = "instruction.executed";
+    other.attributes = {{"comment", "kept"}};
+    store.emit(other);
+
+    // Read-back path 1: query_recent.
+    auto recent = store.query_recent(10);
+    REQUIRE(recent.has_value());
+    REQUIRE(recent->size() == 2);
+    for (const auto& e : *recent) {
+        if (e.event_type == "approval.rejected") {
+            CHECK_FALSE(e.attributes.contains("comment"));
+            CHECK_FALSE(e.payload.contains("approval_id"));
+            CHECK(e.attributes["reviewer"] == "alice");
+            CHECK(e.payload["definition"] == "keep-me");
+        } else {
+            CHECK(e.attributes["comment"] == "kept");
+        }
+    }
+
+    // Read-back path 2: the drain, which is what the JSONL and ClickHouse sinks receive.
+    store.drain_once_for_test();
+    const auto received = sink_ptr->received();
+    REQUIRE(received.size() == 2);
+    for (const auto& e : received) {
+        if (e.event_type == "approval.rejected") {
+            CHECK_FALSE(e.attributes.contains("comment"));
+            CHECK_FALSE(e.payload.contains("approval_id"));
+            CHECK(e.attributes["reviewer"] == "alice");
+        }
+    }
+
+    // The strip does not modify the stored row.
+    PgConn conn{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult raw{PQexec(conn.get(),
+                        "SELECT count(*) FROM analytics_event_store.analytics_buffer "
+                        "WHERE event_json LIKE '%secret rationale%' AND event_json LIKE '%0123abcd%'")};
+    REQUIRE(raw.ok());
+    CHECK(std::string(PQgetvalue(raw.get(), 0, 0)) == "1");
 }

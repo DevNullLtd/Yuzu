@@ -4592,7 +4592,7 @@ groups:
       # AS INTENDED, not store unhealth -- a single hostile/misbehaving agent
       # sending malformed command_ids would otherwise page this "store
       # degraded"-flavored alert for its own bad input, exactly the false-page
-      # class the inventory sibling's reason!="stale" exclusion exists to
+      # class the inventory sibling's reason exclusions exist to
       # avoid (yuzu_inventory_ingest_dropped_total, above). Excluded here the
       # same way; by (reason) so a genuine store_not_open/pool_acquire_timeout/
       # query_error drop stays distinguishable from a benign malformed-input
@@ -7221,10 +7221,13 @@ groups:
         # Generic InventoryStore ingest is intentionally fail-soft. Alert on a
         # sustained rate, not a single event: transient pool pressure can
         # self-heal on a later changed/full report. reason="stale" is excluded
-        # because clock-step suppression is expected to self-clear. The reason
-        # dimension is pre-seeded, so absent() remains a scrape/config signal.
+        # because clock-step suppression is expected to self-clear; reason="invalid_key"
+        # and reason="source_limit" because they are refusals of an entry, not a
+        # persistence fault, and YuzuInventoryReportEntriesRefused covers them.
+        # The reason dimension is pre-seeded, so absent() remains a scrape/config
+        # signal.
         expr: |
-          sum(rate(yuzu_inventory_ingest_dropped_total{reason!="stale"}[15m])) by (reason) > 0
+          sum(rate(yuzu_inventory_ingest_dropped_total{reason!~"stale|invalid_key|source_limit"}[15m])) by (reason) > 0
         for: 15m
         labels:
           severity: warning
@@ -7233,8 +7236,36 @@ groups:
           description: >-
             Generic inventory writes have been dropped for 15 minutes. Check
             yuzu_pg_pool_* for saturation or connection failures and the server
-            InventoryStore warnings. The alert excludes reason="stale"; firing
-            reasons indicate unavailable storage, bad keys, or query failures.
+            InventoryStore warnings. Firing reasons indicate unavailable storage,
+            query failures or pool exhaustion. reason="stale" is excluded, and so
+            are reason="invalid_key" and reason="source_limit", which
+            YuzuInventoryReportEntriesRefused reports.
+          runbook_url: "https://docs.yuzu.io/runbooks/inventory-ingest"
+      - alert: YuzuInventoryReportEntriesRefused
+        # A generic report entry the store REFUSES (a blank or over-bound key, or a new source
+        # name from an agent at the source limit) is acknowledged,
+        # not stored and not retried until the entry changes or the weekly full report, so it
+        # is too sparse for the sustained rate above ever to see. increase over a day with NO
+        # hold (the YuzuCertInventoryReportsRejected shape): one refusal a day is enough. The
+        # reason series is pre-seeded at 0.
+        expr: |
+          sum by (reason) (increase(yuzu_inventory_ingest_dropped_total{reason=~"invalid_key|source_limit"}[1d])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Generic inventory report entries refused ({{ $labels.reason }})"
+          description: >-
+            The generic inventory store refused at least one report entry in the last
+            day. invalid_key is a blank source name or agent id, a source name over 128
+            bytes or an agent id over 256 bytes. source_limit is a new source name from a
+            device that already holds 1000: find what is producing new source names
+            there and stop it; stored rows go only with a device decommission, which
+            is irreversible. Find the agent in the server log, in the InventoryStore:
+            upsert rejected WARN. A blank key is logged every time. The other two
+            WARNs are sampled; only debug logging names every such refusal
+            (InventoryStore: upsert refused (key over the bound), upsert refused
+            (source limit)). The alert clearing does not mean the cause is fixed: an entry
+            re-sent only with the weekly full report is still refused.
           runbook_url: "https://docs.yuzu.io/runbooks/inventory-ingest"
       - alert: YuzuInventoryReadDegraded
         # An AUTHORITATIVE inventory read (query_software / get_agent_software)
@@ -7389,6 +7420,8 @@ groups:
         # list, the MCP list and update, the Settings page, the dashboard scope
         # picker and the DEX, Pre-flight and VERIFY pickers read through the
         # checked twins and report the degrade instead.
+        # The group-ROLE listing (REST and MCP) counts here too, through
+        # get_group_roles_checked, and answers 503 / a retryable error.
         # reason = store_not_open | pool_acquire_timeout | query_error.
         expr: |
           sum(rate(yuzu_server_mgmt_group_read_degrade_total[5m])) by (reason) > 0
@@ -7405,7 +7438,9 @@ groups:
             caller (e.g. the DEX app-perf group trend, /auto VERIFY compare,
             or GET /api/v1/management-groups/{id} and its MCP twin — both now
             on get_group_checked for the group row as well as
-            get_members_checked for the member list), or — for the legacy
+            get_members_checked for the member list, and the group-role
+            listing GET /api/v1/management-groups/{id}/roles and MCP
+            list_management_group_roles, on get_group_roles_checked), or — for the legacy
             get_group()/get_members() wrappers' remaining callers (#4907) —
             received a flat not-found / an empty member list rather than the
             real row/membership, which for the dashboard scope picker is a
@@ -8261,12 +8296,13 @@ groups:
   #           sweep stopped. Correlate with yuzu_fleet_net_*/agent-online gauges before
   #           reading this as a spark problem.
 
-  # ── yuzu-fleet-spark-mechanism: ACTIVE, Windows File and Registry only (#2084) ──
+  # ── yuzu-fleet-spark-mechanism: ACTIVE, Windows File and Registry (#2084), Windows and Linux Service (#8988) ──
   # A fleet CAPABILITY DEFICIT: agents reporting the Spark engine running, minus agents listing
   # the mechanism in yuzu.spark_mechs (an agent leaves out a mechanism that is inert or was
   # never registered). Both are server gauges rebuilt each sweep on each core replica.
   #
-  # WHY THIS QUERY SHAPE (cases SM1 to SM23b in tests/prometheus/yuzu-alerts.test.yml):
+  # WHY THIS QUERY SHAPE (cases SM1 to SM23b in tests/prometheus/yuzu-alerts.test.yml; the
+  # Service rules copy the shape and carry their own cases, SV1 to SV14):
   #  - The deficit is computed from one evaluation instant, THEN carried. A max_over_time on
   #    each operand instead subtracts peaks taken at different times: while one inert agent's
   #    counts move between two replicas it reads 0 and the alert does not fire (SM10).
@@ -8290,6 +8326,18 @@ groups:
   #
   # severity=warning: both inputs are agent-self-reported inside the heartbeat trust boundary.
   # The threshold, window and hold are not derived from fleet data.
+  #
+  # The Service rules (#8988) are two rules, one per OS, so that the Linux one can be silenced
+  # on its own. Service is registered on Windows and Linux (macOS has no mechanism: never select
+  # it, the rule would fire for as long as macOS agents report). The Linux rule also counts every
+  # agent that never offers `service`: an agent with no systemd system bus (typically a
+  # container), a host with a bus but no systemd owner, and an agent built with
+  # -Dsystemd_guard=auto or disabled where libsystemd was absent. Where such agents report, the
+  # Linux rule stays firing, and silencing it also hides real Linux Service failures. A bus or
+  # worker that flaps produces healthy samples that restart the hold, so a flapping fleet may
+  # never fire (SV9 pins this; hysteresis is #9508). A worker that wedges in its idle wait, or a
+  # Windows thread that another component terminates while parked there, is not reported inert; a
+  # failed wait or an exception is (worker_dead).
   #
   # YuzuSparkRegistryVerifyLaneSaturated (#7658, cases RV1 to RV17) is a different shape: it reads
   # ONE MAX gauge, yuzu_fleet_spark_registry_verify_workers_active_max (the largest verification
@@ -8371,6 +8419,60 @@ groups:
             by this (prefer_spark is off). A resolved alert is not proof of repair: a server restart, even
             with only one server, can reset the 10 minute hold or resolve the alert.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
+      - alert: YuzuSparkServiceMechanismInertWindows
+        expr: |
+          last_over_time((
+            sum by (job, os) (yuzu_fleet_spark_reporting{os="windows"})
+            - (
+              sum by (job, os) (yuzu_fleet_spark_mechanisms{os="windows",mechanism="service"})
+              or sum by (job, os) (yuzu_fleet_spark_reporting{os="windows"}) * 0
+            )
+          )[5m:1m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+          mechanism: service
+        annotations:
+          summary: "SparkEngine service mechanism missing on about {{ $value }} {{ $labels.os }} agent(s) in job {{ $labels.job }} (last computed)"
+          description: >-
+            As last computed, about {{ $value }} agent(s) reported SparkEngine running without listing
+            the service mechanism. That can include a double count or a value carried after reporting
+            stops. No endpoint and no cause are named: check the {{ $labels.os }} agent logs (the
+            runbook lists the log lines and the limits). Legacy Guardian does not enforce through
+            Spark (prefer_spark is off) and its service guard runs its own worker, but it needs the
+            same service manager access: an agent refused that access at start is degraded in both.
+            A resolved alert is not proof of repair: a server restart, even with only one server,
+            can reset the 10 minute hold or resolve the alert, and a worker that flaps can keep
+            restarting the hold.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#a-dead-bus-less-or-stalled-service-worker-linux-and-windows"
+      - alert: YuzuSparkServiceMechanismInertLinux
+        expr: |
+          last_over_time((
+            sum by (job, os) (yuzu_fleet_spark_reporting{os="linux"})
+            - (
+              sum by (job, os) (yuzu_fleet_spark_mechanisms{os="linux",mechanism="service"})
+              or sum by (job, os) (yuzu_fleet_spark_reporting{os="linux"}) * 0
+            )
+          )[5m:1m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+          mechanism: service
+        annotations:
+          summary: "SparkEngine service mechanism missing on about {{ $value }} {{ $labels.os }} agent(s) in job {{ $labels.job }} (last computed)"
+          description: >-
+            As last computed, about {{ $value }} agent(s) reported SparkEngine running without listing
+            the service mechanism. That can include a double count or a value carried after reporting
+            stops. Every agent that never lists the service mechanism is counted too: one with no
+            systemd system bus (typically a container), a bus without systemd, or a build without
+            libsystemd. This stays firing while such agents report, and silencing it also hides real
+            Linux Service failures. No endpoint and no cause are named: check the {{ $labels.os }}
+            agent logs (the runbook lists the log lines and the limits). Legacy Guardian does not
+            enforce through Spark (prefer_spark is off), but its Linux service guard uses the same
+            bus and libsystemd, so it cannot watch units on those agents either. A resolved alert is
+            not proof of repair: a server restart, even with only one server, can reset the 10
+            minute hold or resolve the alert, and a worker that flaps can keep restarting the hold.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#a-dead-bus-less-or-stalled-service-worker-linux-and-windows"
       - alert: YuzuSparkRegistryVerifyLaneSaturated
         expr: |
           last_over_time((
@@ -8576,8 +8678,8 @@ groups:
   #     #  3. Slow-but-alive: a fleet under moderate KV contention (passes ~minutes,
   #     #     phase-staggered) can hold the MAX above threshold continuously while
   #     #     every worker is healthy. Confirm via maint_exceptions (flat = hung or
-  #     #     died-earlier; climbing = throwing) AND agent uptime/restart state before
-  #     #     paging.
+  #     #     loop ended at the last-resort catch; climbing = throwing, ~1/s = a caught
+  #     #     loop fault every cycle) AND agent uptime/restart state before paging.
   #     # FLIP-DAY BOOTSTRAP: this is a hard cutover - the family goes from absent
   #     # everywhere to present everywhere in one release. Pre-provisioned dashboard
   #     # panels referencing these series show "No Data" pre-flip (expected, not an
@@ -8596,9 +8698,10 @@ groups:
   #           The worst endpoint's time since its last replay page pass that made
   #           progress or verified a clean idle backlog exceeds 10x the 30 s cadence
   #           (#2452). The worker there is dead/hung/throwing (climbing maint_exceptions
-  #           means throwing NOW; a flat value means hung, OR the loop died earlier -
-  #           loop death increments that counter once and logs a `critical` line, check
-  #           the agent log) - OR its passes are stalling short of progress:
+  #           means throwing NOW - about 1/s is a caught loop fault every cycle, #2469; a
+  #           flat value means hung, OR the loop ended at its last-resort catch - one
+  #           increment and a `critical` line, check the agent log) - OR its passes are
+  #           stalling short of progress:
   #           token-starved, read-failing, boot-barrier-stalled, window-blocked
   #           (headroom), or quarantining every candidate. Correlate with
   #           page_read_failures / headroom_blocked_seconds / quarantined to tell which;

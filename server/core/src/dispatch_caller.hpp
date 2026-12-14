@@ -114,6 +114,8 @@ struct DispatchCaller {
     ///      for the same principal, the same canonical arguments minus the continuation
     ///      parameter, and a bounded window after the ticket's first use, so the pair dispatched
     ///      is still the one the human approved. No other stamping site reads that flag.
+    ///      That handler is also the ONLY site that sets `continuation_binding` (below), beside
+    ///      this stamp and only when it is `Ticket`.
     ///      Each is safe because the (plugin, action) pair(s) it dispatches are
     ///      bound by the ticket: `execute_instruction` takes them from its own
     ///      arguments, `execute_bundle` from its `steps` argument (the C8 canon
@@ -180,6 +182,15 @@ struct DispatchCaller {
     /// against this stated list, not a silent addition — if you are adding
     /// one, update this comment too.
     ApprovalProvenance approval_provenance = ApprovalProvenance::None;
+
+    /// The approval binding (`approval_continuation::approval_binding`): a digest of the spent
+    /// approval id and the approved principal, set ONLY by the MCP `execute_instruction` handler
+    /// beside the `Ticket` stamp above and empty everywhere else. The chokepoint
+    /// (`finalize_classified_command`) sets it as the reserved `approval_binding` parameter of a
+    /// covered row (`CommandCapability::continuation_param`) and erases any caller-typed value; a
+    /// row that is not covered never carries it. A rebuilt caller that drops this field sends no
+    /// binding, so the device answers no start token (fail closed).
+    std::string continuation_binding;
 
     /// #9162: true when the caller's session is a SERVICE-SCOPED API token. The dispatch chokepoint
     /// decides a pair on the MINTER's grant (`principal`) and cannot see the token's scope, so this

@@ -2218,7 +2218,8 @@ After upgrading, refusals are counted by
 (`detail=reason=<reason>`) or `result_set.create|denied`
 (`detail=reason=<reason> source_kind=<kind>`). The same action's `failure` result (#4496 + follow-up, the
 `POST /api/v1/result-sets/from-inventory-query` producer and its MCP twin) carries
-`detail=reason=store_degraded|query_truncated|poison_excluded|parse_error_excluded source_kind=inventory_query` - only
+`detail=reason=store_degraded|query_truncated|poison_excluded|parse_error_excluded source_kind=inventory_query` (a
+`query_truncated` row ends with `cap=row_cap` or `cap=byte_cap`) - only
 the latter three of those four are counted on `yuzu_server_dispatch_target_rejected_total`
 (`route="result_set_inventory_query"`); `store_degraded` is a store-availability failure, not a
 targeting-shape refusal, so it is not on this series. The
@@ -2232,16 +2233,22 @@ step separately from `poison_excluded`/`parse_error_excluded`.** `poison_exclude
 excluded - they are DIFFERENT causes (over-nested `data_json` vs. `data_json` that fails to parse
 as JSON at all), each with its own reason so an operator can tell which guard excluded a record,
 but the same "per-record, self-healing" runbook shape applies to both. `query_truncated` fires
-whenever the generic-inventory read backing both producer routes exceeds the hard-coded 5,000-row
-cap or the 8 MiB aggregate payload cap - there is no pagination on this path today. On a fleet
-whose inventory has grown past either cap, EVERY subsequent call to
-`POST /api/v1/result-sets/from-inventory-query` or its MCP twin refuses with `query_truncated`,
-and the alert never clears on its own. If you need to silence `YuzuDispatchTargetRejected` on such
-a fleet before the fix lands, scope the Alertmanager silence to `reason="query_truncated"` AND
-`route="result_set_inventory_query"` specifically - never the bare alertname, which would also
-hide `poison_excluded`/`parse_error_excluded`, genuine near-miss signals that must stay visible.
-Tracked fix: **#2633** (`InventoryStore::query` row cap (5000): keyset pagination +
-`limit+1` truncation probe).
+whenever the generic-inventory read backing both producer routes is cut at the hard-coded 5,000-row
+cap or the 8 MiB aggregate payload cap (a read of exactly 5,000 rows is whole and does not fire: the
+read asks for one row more than the cap to tell the two apart). The refusal message starts with
+`INVENTORY_QUERY_TRUNCATED: row_cap` or `INVENTORY_QUERY_TRUNCATED: byte_cap`, naming which cap, and
+carries no retry hint. The read covers every generic inventory record the caller may see, before the
+request's conditions or parent set apply, and these two routes do not page, so changing the request
+does not shorten it (a set can still be created from explicit device ids: `POST /api/v1/result-sets`
+with `device_ids`, MCP `create_result_set`). On a fleet whose inventory has grown past either cap, EVERY call to
+`POST /api/v1/result-sets/from-inventory-query` or its MCP twin by a caller who may see that much
+refuses with `query_truncated`, and the alert does not clear while such calls continue. If you need
+to silence `YuzuDispatchTargetRejected` on such a fleet, scope the Alertmanager silence to
+`reason="query_truncated"` AND `route="result_set_inventory_query"` specifically - never the bare
+alertname, which would also hide `poison_excluded`/`parse_error_excluded`, genuine near-miss signals
+that must stay visible. Tracked as **#2633** (`InventoryStore::query` row cap (5000): keyset
+pagination + `limit+1` truncation probe): the probe is in this build and the paged query reads use
+keyset paging, but these two producer routes do not page.
 
 ### vNEXT - result-set `instruction_id`/`params` fields are now bound-checked (#4373) (intentional compatibility break, no supported flow affected)
 
@@ -2680,9 +2687,9 @@ pending full status ingest, tracked separately.
   (this is a SEPARATE outcome from the narrower-count case above — a
   confined grant that resolves to at least a scope, even an empty one,
   never gets a `403` from the confinement decision itself; a `403` from
-  this route means either a service-scoped token, no usable grant, or,
-  rarer, a fail-closed authorization-store fault, which denies even a
-  caller who otherwise holds a resolvable confined grant — see
+  this route means either a service-scoped token or no usable grant; an
+  authorization store that cannot be read is a retryable `503` instead,
+  even for a caller who holds a confined grant — see
   `rest-api.md` for the full 4xx taxonomy). A caller whose grant is confined to specific management groups now sees
   `errored_rules` scoped to their **visible agents only**, not the whole
   fleet — including `0` if their groups contain no agents at all, which is
@@ -3437,9 +3444,9 @@ capability; each will start receiving `403` the moment this release is live, wit
 warning from the caller's own side.
 
 **What to do.** Of the 7 fleet-wide-assignable built-in roles, only `Administrator` holds
-`Infrastructure:Read` — `ITServiceOwner` (the 8th, management-group-scoped-only) also holds it. A
-principal who needs to keep creating result sets with `device_ids` after this release needs one of
-those two roles; per `rbac.md`'s own current state, there is **no REST API or Settings UI yet for
+`Infrastructure:Read` — `ITServiceOwner` (the 8th) also holds it, but it cannot be assigned to a
+person, so it is no remedy. A principal who needs to keep creating result sets with `device_ids`
+after this release needs `Administrator`; per `rbac.md`'s own current state, there is **no REST API or Settings UI yet for
 creating a custom role or editing an existing role's permission set** (tracked as planned, not
 implemented) — the only way to grant `Infrastructure:Read` to a role that doesn't already hold it
 is a direct `RbacStore::set_permission()` call against the shared Postgres `rbac_store` schema (see
@@ -5959,12 +5966,20 @@ was shown, frozen at submission. It is stored in the `request_json` column as cl
   your data inventory and in any subject-access or erasure process; there is no per-row delete
   route.
 - **Who can read it.** Every principal holding `Approval:Read` (the seeded `Viewer`, `Operator`,
-  `PlatformEngineer`, `ITServiceOwner` and `Administrator` roles; with RBAC off, every
+  `PlatformEngineer` and `Administrator` roles, and `ITServiceOwner`, which cannot be assigned
+  to a person; with RBAC off, every
   authenticated session) can
   read it, on the Approvals page and in every approval read response: `GET /api/v1/approvals`,
   `GET /api/v1/approvals/{id}`, the legacy `GET /api/approvals`, and MCP
   (`list_pending_approvals`). A service-scoped API token is refused on all of them, even one whose
-  `ITServiceOwner` ceiling includes `Approval:Read`.
+  `ITServiceOwner` ceiling includes `Approval:Read`. Since #4654 a reader sees the parameters
+  (the scope and the frozen request) only at the full read tier: a caller whose credential passes
+  `Approval:Approve`, or the submitter. Every other reader gets a reduced row without them. A
+  global approver still reads every row in full. A caller without `Approval:Read` also reads their
+  own tickets through the JSON surfaces (owner admission), and a caller who submitted nothing gets
+  an empty list or a zero count there rather than a refusal; service-scoped tokens and engine
+  principals never do. See
+  [`docs/security-reviews/approval-queue-read-scope-2026-12.md`](../security-reviews/approval-queue-read-scope-2026-12.md).
 - **Retention.** It is kept as long as its row, and rows are not pruned. Any future prune is a
   bulk delete on a wall-clock cutoff and falls under the clock-guarded retention rules
   ([`docs/clock-guarded-retention.md`](../clock-guarded-retention.md)).
@@ -6372,6 +6387,98 @@ Every figure is a typed read of an existing source and keeps its own gate. A fig
 | `GET` | `/fragments/dashboard/health` | Server health (HTMX): overall status, database reachability, uptime, version, agents connected to this server and, for an account with unscoped `Execution:Read`, executions running. A signed-in session is required; a service-scoped token gets a note first. Notes answer `200`; a request with no session gets `401`. |
 
 ---
+
+## Generic inventory per-device read limit
+
+Two reads cover the whole fleet in one pass: `POST /api/v1/inventory/evaluate` and
+`POST /api/v1/result-sets/from-inventory-query` (MCP
+`create_result_set_from_inventory_query`). In them, a device whose generic records visible to that read are more than 32, or more than 1 MiB (each record counting its data, both ids and 8 bytes, the same measure the 8 MiB read budget uses), is left out of the read whole, before the 5000-record and
+8 MiB limits of the read are applied. The limits are fixed; there is no server flag. They limit
+these reads only: nothing already stored is deleted (what ingest refuses is under "The most
+sources one device can hold" below), and the paged reads (`/api/v1/inventory/query`, `query_inventory`,
+`get_agent_inventory`) still return the device's rows. Several devices that are each under the
+limit can together still reach the 5000-record or 8 MiB limit of a read.
+
+**Which device is left out.** Both answers carry `excluded_agents` (agent ids in byte order, at
+most 100) and `excluded_agent_count` (exact). The list holds only devices the caller may read.
+The successful `result_set.create` audit row carries `excluded_agent_count=N` in its detail, not
+the ids. An excluded device is not judged: it is absent from `evaluate` results and from the new
+set whether or not it would have matched. `excluded_agents` and `excluded_agent_count` in the
+response, and the count in the audit row, are those of the read, so with a `parent_id` they can
+include devices outside the parent set.
+
+**What it does to the new set.** While a device stays over a limit, every set a caller who may
+read it builds from an inventory query with no `parent_id`, or under a parent that holds it (under
+any parent when more than 100 devices are left out), reads `partial`, so a scope using `NOT`, `LEN` or `STARTSWITH` on that set aborts with `result_set_unusable`, and
+running the query again does not clear it. The left-out devices are added to the set's
+`agents_unanswered`: all of them with no `parent_id`, only the members of the parent with one
+(all of them when more than 100 were left out, because the ids are then not all known), on top of
+any count inherited from the parent. The set does not keep the ids, so keep the create response if
+you need them later.
+
+**A complete set while a device stays over a limit.** Create a set from explicit device ids that
+leaves out the over-limit devices (`POST /api/v1/result-sets` with `device_ids`, or MCP
+`create_result_set`), then pass it as `parent_id` to the inventory query. None of the left-out
+devices is a member of that parent, so the new set reads complete on their account, as long as at
+most 100 devices are left out (above that the full count is kept). It still omits them, so `NOT`
+over it matches them: handle those devices separately. Creating the explicit set needs no RBAC
+write permission. It needs a signed-in caller, `Infrastructure:Read` over every listed device when
+`device_ids` is not empty, and for an MCP token the tier check for `Infrastructure:Write`; a
+service-scoped token is refused. Every listed id must be a connected agent at that moment, or the
+whole request is refused, so a device that is offline then is in neither set and `NOT` over the
+new set matches it too.
+
+**Noticing it.** `yuzu_inventory_bulk_read_excluded_devices_total` adds the number of devices
+each such read left out, and a sampled `WARN` (`InventoryStore: fleet-wide read left out`) names
+the count and the first id.
+
+**Why.** Page the device's records with `POST /api/v1/inventory/query` and
+`{"agent_id": "<id>"}`, following `next_cursor`: the number of records and their sizes show which
+limit it is over. Over the whole database, read-only:
+
+```sql
+SELECT left(regexp_replace(agent_id, '[^ -~]', '?', 'g'), 60) AS agent_name,
+       COUNT(*) AS sources,
+       SUM(octet_length(data_json) + octet_length(agent_id) + octet_length(plugin) + 8) AS bytes
+FROM inventory_store.inventory_data
+WHERE plugin NOT IN ('installed_software', 'app_perf', 'device_ci', 'software_licensing',
+                     'app_usage', 'certificate_inventory')
+GROUP BY agent_id
+HAVING COUNT(*) > 32
+    OR SUM(octet_length(data_json) + octet_length(agent_id) + octet_length(plugin) + 8) > 1048576
+ORDER BY bytes DESC
+LIMIT 100;
+```
+
+The query lists the 100 largest, and running it again returns the same ones until they change:
+raise or remove the `LIMIT` to list them all.
+
+**Bringing a device back.** It is read again as soon as its stored records are within both
+limits. A source that reports less replaces its row, which can bring a device under 1 MiB. The
+server does not delete the row of a source a device stops reporting and has no route that deletes
+one source's row, so a device over 32 records stays excluded. Only a device decommission
+(`DELETE /api/v1/sle/agents/{agent_id}`) removes the rows, and it is not a repair step: it is
+irreversible and only for a device being retired. It also erases the device's data in the other
+per-device stores and removes the device from every management group, which ends its coverage by
+group-targeted compliance policy, Guardian and collection settings (see that route in the REST
+API reference). Decommission does not unenrol the agent: the same id can reconnect and report
+again, and is left out again if it then holds more than 32 sources or more than 1 MiB.
+
+**The most sources one device can hold.** At ingest, a device that already holds 1,000 generic
+records cannot add a new source name: that report entry is dropped, with a sampled `WARN`
+(`InventoryStore: upsert rejected: the agent already holds`), counted in
+`yuzu_inventory_ingest_dropped_total{reason="source_limit"}`, and the
+`YuzuInventoryReportEntriesRefused` alert fires. A name the device already holds is still written.
+The limit is fixed and is checked inside the write statement without a lock, so entries for one
+device written at the same moment can pass it by the number in flight. Rows of sources a device
+stops reporting are never removed, so a device whose source names keep changing collects them up
+to the limit. The `WARN` is sampled; every refused entry is named only at debug level
+(`InventoryStore: upsert refused (source limit)`). To deal with
+it, find what is producing new source names on that device and stop it. A name the device does not
+hold stays refused while it holds 1,000 records, and stored records go only with a device
+decommission, which is irreversible (see "Bringing a device back" above). The refused source has no row, so a read filtered to it returns nothing for the
+device; a device at the limit holds more than 32 records, so the two fleet-wide reads leave it
+out.
 
 ## Agent OTA pull bounds
 

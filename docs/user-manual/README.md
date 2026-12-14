@@ -26,6 +26,7 @@ All `curl` examples assume a running Yuzu server at `https://localhost:8080` (HT
 | [Software Licence Detection (SLE)](software-licensing.md) | Daily detection of installed software licences — type, channel, status, expiry — across Windows/Linux/macOS; the `/api/v1/sle/*` read surface + audited erasure; per-user `user_ref` privacy controls |
 | [Agent Plugins](agent-plugins.md) | Plugin architecture, available plugins, and plugin development |
 | [Shared walker](../shared-walker.md) | How a disk is searched: which action answers which question, root, filters, slices and cursors, coverage words, estate jobs, Windows paths, and the framework's layers and consumers |
+| [Imprint](../imprint.md) | The retained file identity index: its owner-only store, the byte budget and free-disk floor, the per-device switch, the one `imprint.configure` action, the indexing states and the setting, indexing and store rows it answers (this build stores no file) |
 | [Autoruns](autoruns.md) | Persistence-source enumeration ("what starts automatically") across Windows (Run keys, Scheduled Tasks, WMI subscriptions), Linux (cron/systemd timers, XDG autostart), and macOS (launchd, Login Items) — the versioned 34-source catalog, row/status semantics, and real-hardware verification |
 | [Cookbook](cookbook.md) | Practical examples for every plugin -- YAML, Python, CEL, Dashboard UI, and instruction chaining |
 | [Policy Engine](policy-engine.md) | Desired-state rules, triggers, compliance checks, and auto-remediation |

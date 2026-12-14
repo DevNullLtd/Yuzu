@@ -53,6 +53,7 @@
 #include "certificates_scan.hpp"
 
 #include <base64.hpp>
+#include <mount_table_read.hpp>
 
 #include "cert_corpus_fixtures.hpp"
 #include "cert_request_fixtures.hpp"
@@ -77,6 +78,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#if !defined(_WIN32)
+#include <cstring>
+#endif
 #include <functional>
 #include <map>
 #include <new>
@@ -4360,7 +4364,7 @@ TEST_CASE("scan plan: the delivered password reaches a machine root of the plan 
     };
     scan::ScanInputs linux_in;
     linux_in.os = scan::fsr::Os::linux_os;
-    linux_in.mountinfo = "";
+    linux_in.network_mounts = std::vector<std::string>{};
     linux_in.passwd = "root:x:0:0:root:/root:/bin/sh\n";
     scan::ScanInputs macos_in;
     macos_in.os = scan::fsr::Os::macos;
@@ -4394,7 +4398,7 @@ TEST_CASE("scan plan: a passwd with a line that cannot be read withholds the pas
         FakeTree tree;
         tree.files["/opt/app/k.p12"] = sealed;
         const auto make_leg = [&tree](std::vector<std::string>) { return tree.leg(); };
-        std::vector<cd::Source> plan = scan::linux_scan_plan("", read_whole ? whole : partly, make_leg, op::kPassword);
+        std::vector<cd::Source> plan = scan::linux_scan_plan(std::vector<std::string>{}, read_whole ? whole : partly, make_leg, op::kPassword);
         CHECK(std::ranges::count_if(plan, [](const cd::Source& src) { return src.id == "scan:users"; }) == (read_whole ? 0 : 1));
         const Slice slice = run_slice_rows(std::move(plan), request_with({}, cd::kScanSourceKinds));
         CHECK(any_row_has(slice, "operator_password") == read_whole); // the password reaches no directory of a list that is not whole
@@ -4403,11 +4407,26 @@ TEST_CASE("scan plan: a passwd with a line that cannot be read withholds the pas
     }
 }
 
+#if !defined(_WIN32)
+namespace {
+// The strict mount read the Linux shell makes (read_strict_network_mounts), over a table served in one read.
+[[nodiscard]] std::optional<std::vector<std::string>> strict_mounts_of(std::string table) {
+    return yuzu::shared::fs_walk::read_strict_network_mounts_stream(
+        [table = std::move(table), pos = std::size_t{0}](char* buf, std::size_t len) mutable -> ssize_t {
+            const std::size_t n = std::min(len, table.size() - pos);
+            std::memcpy(buf, table.data() + pos, n);
+            pos += n;
+            return static_cast<ssize_t>(n);
+        });
+}
+} // namespace
+#endif
+
 TEST_CASE("scan plan: a mount table that cannot be read fails every root and both container stores",
           "[certificates_scan][roots][mount_table]") {
     // ADR-3010 D10a. The Linux plan is built from the two tables its shell read, so the rule runs here with no /proc.
     const std::string passwd = "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\n";
-    const std::string mountinfo = "36 35 0:30 / /mnt/nfs rw - nfs4 srv:/x rw\n";
+    const std::vector<std::string> nfs_mounts{"/mnt/nfs"};
     std::vector<std::vector<std::string>> mounts_seen;
     const auto make_leg = [&](std::vector<std::string> mounts) {
         mounts_seen.push_back(std::move(mounts));
@@ -4420,9 +4439,21 @@ TEST_CASE("scan plan: a mount table that cannot be read fails every root and bot
     for (const scan::LayerStore& s : scan::kLayerStores)
         expected.emplace_back(s.id);
     REQUIRE(expected.size() > scan::kLayerStores.size());
+    // every source of a plan that refuses its table: its read fails, inaccessible with read_failed; the ids it gives
+    const auto refused_ids = [](const std::vector<cd::Source>& plan) {
+        std::vector<std::string> ids;
+        for (const cd::Source& s : plan) {
+            ids.push_back(s.id);
+            const cd::Chunk c = s.read("", 256, 1u << 20);
+            CHECK_FALSE(c.ok);
+            CHECK(c.failure.state == "inaccessible");
+            CHECK(c.failure.reason == "read_failed");
+        }
+        return ids;
+    };
 
     SECTION("a table that was read gives the plan, and its network mounts reach the leg") {
-        const auto plan = scan::linux_scan_plan(mountinfo, passwd, make_leg, nullptr);
+        const auto plan = scan::linux_scan_plan(nfs_mounts, passwd, make_leg, nullptr);
         std::vector<std::string> ids;
         for (const cd::Source& s : plan)
             ids.push_back(s.id);
@@ -4433,27 +4464,37 @@ TEST_CASE("scan plan: a mount table that cannot be read fails every root and bot
 
     SECTION("a table that was not read: every root and both stores answer inaccessible, read_failed") {
         const auto plan = scan::linux_scan_plan(std::nullopt, passwd, make_leg, nullptr);
-        std::vector<std::string> ids;
-        for (const cd::Source& s : plan) {
-            ids.push_back(s.id);
-            const cd::Chunk c = s.read("", 256, 1u << 20);
-            CHECK_FALSE(c.ok);
-            CHECK(c.failure.state == "inaccessible");
-            CHECK(c.failure.reason == "read_failed");
-        }
-        CHECK(ids == expected); // the same ids as a good plan: a cursor names the plan
+        CHECK(refused_ids(plan) == expected); // the same ids as a good plan: a cursor names the plan
         REQUIRE(mounts_seen.size() == 1);
         CHECK(mounts_seen[0].empty()); // never read as "no network mounts" by a leg that is then used
     }
 
     SECTION("an unreadable passwd is one failed users source after a good table's sources") {
-        const auto plan = scan::linux_scan_plan(mountinfo, std::nullopt, make_leg, nullptr);
+        const auto plan = scan::linux_scan_plan(nfs_mounts, std::nullopt, make_leg, nullptr);
         REQUIRE_FALSE(plan.empty());
         CHECK(plan.back().id == "scan:users");
         const cd::Chunk c = plan.back().read("", 256, 1u << 20);
         CHECK_FALSE(c.ok);
         CHECK(c.failure.reason == "read_failed");
     }
+
+#if !defined(_WIN32)
+    SECTION("a table served through the strict reader: a row that does not parse refuses every source, the rest of it "
+            "hands the leg its network mounts") {
+        const std::string table = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                                  "36 22 0:30 / /mnt/nfs rw - nfs4 srv:/x rw\n"
+                                  "40 22 0:35 / /mnt/fuse rw - fuse.unknownfs unknown rw\n"
+                                  "41 22 0:36 / /var/lib/overlay rw - overlay overlay rw,lowerdir=/mnt/nfs/lower,upperdir=/var/u,"
+                                  "workdir=/var/w\n";
+        const auto refused = scan::linux_scan_plan(strict_mounts_of(table + "no separator here\n"), passwd, make_leg, nullptr);
+        CHECK(refused_ids(refused) == expected);
+        const auto read = scan::linux_scan_plan(strict_mounts_of(table), passwd, make_leg, nullptr);
+        REQUIRE(read.size() == expected.size());
+        REQUIRE(mounts_seen.size() == 2);
+        CHECK(mounts_seen[0].empty()); // never read as "no network mounts" by a leg that is then used
+        CHECK(mounts_seen[1] == std::vector<std::string>{"/mnt/nfs", "/mnt/fuse", "/var/lib/overlay"});
+    }
+#endif
 }
 
 // ---- the relatives of the certificate: a revocation list, a request, an attribute certificate, an OCSP response, a

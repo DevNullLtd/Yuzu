@@ -2321,7 +2321,7 @@ Approval base_approval() {
 
 TEST_CASE("approval_row_json: an unbound row is the nine legacy fields and nothing else",
           "[approval_manager][bound][a4]") {
-    const auto row = approval_row_json(base_approval());
+    const auto row = approval_row_json(base_approval(), ApprovalReadTier::kFull);
     CHECK(row.size() == 9);
     for (const char* key : {"request", "request_digest", "excluded_roots", "request_unreadable",
                             "excluded_roots_unreadable"})
@@ -2340,7 +2340,7 @@ TEST_CASE("approval_row_json: a bound row carries the request as an OBJECT, its 
     a.request_json = R"({"definition":{"name":"Block RDP","hash":"abc"},"targets":["host-1"]})";
     a.request_digest = *sha256_hex(a.request_json);
     a.excluded_roots = {"carol", "dave"};
-    const auto row = approval_row_json(a);
+    const auto row = approval_row_json(a, ApprovalReadTier::kFull);
     CHECK(row.size() == 12);
     REQUIRE(row["request"].is_object());
     CHECK(row["request"]["definition"]["name"] == "Block RDP");
@@ -2356,7 +2356,7 @@ TEST_CASE("approval_row_json: a bound row with no excluded roots still shows an 
     auto a = base_approval();
     a.request_json = R"({"k":1})";
     a.request_digest = *sha256_hex(a.request_json);
-    const auto row = approval_row_json(a);
+    const auto row = approval_row_json(a, ApprovalReadTier::kFull);
     REQUIRE(row.contains("excluded_roots"));
     CHECK(row["excluded_roots"].is_array());
     CHECK(row["excluded_roots"].empty());
@@ -2371,7 +2371,7 @@ TEST_CASE("approval_row_json: an unreadable stored request is null + request_unr
         auto a = base_approval();
         a.request_json = bad;
         a.request_digest = std::string(64, 'a');
-        const auto row = approval_row_json(a);
+        const auto row = approval_row_json(a, ApprovalReadTier::kFull);
         CHECK(row["request"].is_null());
         CHECK(row["request_unreadable"] == true);
         CHECK(row["request_digest"] == a.request_digest);
@@ -2385,7 +2385,7 @@ TEST_CASE("approval_row_json: an unreadable excluded_roots list is flagged, not 
     a.request_json = R"({"k":1})";
     a.request_digest = *sha256_hex(a.request_json);
     a.excluded_roots_unreadable = true;
-    const auto row = approval_row_json(a);
+    const auto row = approval_row_json(a, ApprovalReadTier::kFull);
     CHECK(row["excluded_roots_unreadable"] == true);
     CHECK(row["excluded_roots"].empty());
 }
@@ -2394,10 +2394,140 @@ TEST_CASE("approval_row_json: a digest with no request (an inconsistent row) is 
           "[approval_manager][bound][a4]") {
     auto a = base_approval();
     a.request_digest = std::string(64, 'b');
-    const auto row = approval_row_json(a);
+    const auto row = approval_row_json(a, ApprovalReadTier::kFull);
     CHECK(row["request"].is_null());
     CHECK_FALSE(row.contains("request_unreadable")); // there was no request to be unreadable
     CHECK(row["request_digest"] == a.request_digest);
+}
+
+// -- approval_row_json: the REDUCED tier (#4654) ----------------------------------------
+
+TEST_CASE("approval_row_json: a reduced bound row withholds the four content fields and adds "
+          "redacted + target_count",
+          "[approval_manager][bound][a4][read_tier]") {
+    auto a = base_approval();
+    a.reviewed_by = "erin";
+    a.reviewed_at = 200;
+    a.review_comment = "private reviewer note";
+    a.scope_expression = "ostype = 'windows'";
+    a.request_json = R"({"definition":{"name":"Block RDP"},"targets":["h1","h2","h3"]})";
+    a.request_digest = *sha256_hex(a.request_json);
+    a.excluded_roots = {"carol"};
+    const auto row = approval_row_json(a, ApprovalReadTier::kReduced);
+    for (const char* key :
+         {"request", "scope_expression", "excluded_roots", "review_comment"})
+        CHECK_FALSE(row.contains(key));
+    CHECK(row["redacted"] == true);
+    CHECK(row["target_count"] == 3);
+    CHECK(row["request_digest"] == a.request_digest);
+    CHECK(row["id"] == "id1");
+    CHECK(row["definition_id"] == "guardian.d");
+    CHECK(row["status"] == "pending");
+    CHECK(row["submitted_by"] == "alice");
+    CHECK(row["submitted_at"] == 100);
+    CHECK(row["reviewed_by"] == "erin");
+    CHECK(row["reviewed_at"] == 200);
+    CHECK(row.size() == 10);
+    // The exact bytes, so a refactor that leaks a field or drops one fails here.
+    CHECK(row.dump() ==
+          R"({"definition_id":"guardian.d","id":"id1","redacted":true,"request_digest":")" +
+              a.request_digest +
+              R"(","reviewed_at":200,"reviewed_by":"erin","status":"pending","submitted_at":100,)"
+              R"("submitted_by":"alice","target_count":3})");
+}
+
+TEST_CASE("approval_row_json: a reduced unbound row is the legacy row minus the two content "
+          "fields, with redacted and no target_count",
+          "[approval_manager][bound][a4][read_tier]") {
+    auto a = base_approval();
+    a.scope_expression = "tag:prod";
+    a.review_comment = "note";
+    const auto row = approval_row_json(a, ApprovalReadTier::kReduced);
+    CHECK(row.dump() ==
+          R"({"definition_id":"guardian.d","id":"id1","redacted":true,"reviewed_at":0,)"
+          R"("reviewed_by":"","status":"pending","submitted_at":100,"submitted_by":"alice"})");
+    CHECK_FALSE(row.contains("target_count"));
+    CHECK_FALSE(row.contains("request_digest"));
+}
+
+TEST_CASE("approval_row_json: target_count is the frozen request's targets array size, else null "
+          "(never a false 0)",
+          "[approval_manager][bound][a4][read_tier]") {
+    const auto count_of = [](const std::string& request) {
+        auto a = base_approval();
+        a.request_json = request;
+        a.request_digest = std::string(64, 'c');
+        return approval_row_json(a, ApprovalReadTier::kReduced)["target_count"];
+    };
+    CHECK(count_of(R"({"targets":["a","b"]})") == 2);
+    CHECK(count_of(R"({"targets":[]})") == 0); // an empty array is a real zero
+    CHECK(count_of(R"({"targets":"a,b"})").is_null());       // not an array
+    CHECK(count_of(R"({"targets":{"a":1}})").is_null());     // not an array
+    CHECK(count_of(R"({"targets":null})").is_null());
+    CHECK(count_of(R"({"other":1})").is_null());             // missing
+    CHECK(count_of(R"([1,2])").is_null());                   // the document is not an object
+    CHECK(count_of("not json").is_null());                   // unreadable
+    // A bound row with no request at all (digest only) is null too.
+    auto digest_only = base_approval();
+    digest_only.request_digest = std::string(64, 'd');
+    const auto row = approval_row_json(digest_only, ApprovalReadTier::kReduced);
+    CHECK(row["target_count"].is_null());
+    CHECK_FALSE(row.contains("request_unreadable"));
+}
+
+TEST_CASE("approval_row_json: a reduced row keeps the two unreadable flags, which name no content",
+          "[approval_manager][bound][a4][read_tier]") {
+    auto a = base_approval();
+    a.request_json = "not json";
+    a.request_digest = std::string(64, 'e');
+    a.excluded_roots_unreadable = true;
+    const auto row = approval_row_json(a, ApprovalReadTier::kReduced);
+    CHECK(row["request_unreadable"] == true);
+    CHECK(row["excluded_roots_unreadable"] == true);
+    CHECK_FALSE(row.contains("request"));
+    CHECK_FALSE(row.contains("excluded_roots"));
+    CHECK(row["target_count"].is_null());
+}
+
+TEST_CASE("reduced_bound_facts: is the projection the reduced JSON row is built from, and an "
+          "unbound row is not bound (#4654 C2)",
+          "[approval_manager][bound][a4][read_tier]") {
+    const auto check_matches_json = [](const Approval& a) {
+        const auto facts = reduced_bound_facts(a);
+        const auto row = approval_row_json(a, ApprovalReadTier::kReduced);
+        REQUIRE(facts.bound == row.contains("request_digest"));
+        if (!facts.bound)
+            return;
+        CHECK(row["request_digest"] == facts.request_digest);
+        if (facts.target_count)
+            CHECK(row["target_count"] == *facts.target_count);
+        else
+            CHECK(row["target_count"].is_null());
+        CHECK(row.contains("request_unreadable") == facts.request_unreadable);
+        CHECK(row.contains("excluded_roots_unreadable") == facts.excluded_roots_unreadable);
+    };
+    auto two = base_approval();
+    two.request_json = R"({"targets":["a","b"]})";
+    two.request_digest = std::string(64, 'a');
+    check_matches_json(two);
+    CHECK(reduced_bound_facts(two).target_count == 2);
+
+    auto none = base_approval();
+    none.request_json = R"({"other":1})";
+    none.request_digest = std::string(64, 'b');
+    check_matches_json(none);
+    CHECK_FALSE(reduced_bound_facts(none).target_count.has_value());
+
+    auto unreadable = base_approval();
+    unreadable.request_json = "not json";
+    unreadable.request_digest = std::string(64, 'c');
+    unreadable.excluded_roots_unreadable = true;
+    check_matches_json(unreadable);
+    CHECK(reduced_bound_facts(unreadable).request_unreadable);
+
+    auto unbound = base_approval();
+    check_matches_json(unbound);
+    CHECK_FALSE(reduced_bound_facts(unbound).bound);
 }
 
 // -- server.cpp wiring ------------------------------------------------------------

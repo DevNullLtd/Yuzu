@@ -1720,16 +1720,11 @@ TEST_CASE("OutputBudget: counts the formatted row, escapes and separator include
     CHECK_FALSE(OutputBudget{}.exhausted());
 }
 
-TEST_CASE("macos::path_under_network_mount: a network mount at or above the path refuses it, on a "
-          "segment boundary only",
+TEST_CASE("macos: a network mount at or above the path refuses it, on a segment boundary only",
           "[privacy_permissions][macos_parsers]") {
-    const std::vector<macos::MountEntry> mounts{{"/", "apfs"},
-                                                {"/Users/alice", "nfs"},
-                                                {"/Users/carol", "smbfs"},
-                                                {"/Volumes/web", "webdav"},
-                                                {"/Users/dave", "apfs"}};
+    const std::vector<std::string> mounts{"/Users/alice", "/Users/carol", "/Volumes/web"};
     const auto refused = [&](std::string_view path) {
-        return macos::path_under_network_mount(path, mounts);
+        return yuzu::shared::under_network_mount(path, mounts);
     };
     CHECK(refused("/Users/alice"));
     CHECK(refused("/Users/alice/Library/Application Support/com.apple.TCC/TCC.db"));
@@ -1737,23 +1732,25 @@ TEST_CASE("macos::path_under_network_mount: a network mount at or above the path
     CHECK(refused("/Volumes/web/x"));
     CHECK_FALSE(refused("/Users/alicia"));   // prefix of the name, not of a segment  // personal-data-ok: synthetic test path
     CHECK_FALSE(refused("/Users/al"));  // personal-data-ok: synthetic test path
-    CHECK_FALSE(refused("/Users/dave/Library")); // a local mount is never a reason
+    CHECK_FALSE(refused("/Users/dave/Library")); // no mount of dave's is listed
     CHECK_FALSE(refused("/Library/Application Support/com.apple.TCC/TCC.db"));
-    CHECK_FALSE(macos::path_under_network_mount("/Users/alice", {}));
+    CHECK_FALSE(yuzu::shared::under_network_mount("/Users/alice", {}));
     // The shapes the kernel really reports: a mount the system creates on the firmlinked volume
-    // (autofs's /home, captured on macOS 26.6.2) carries the /System/Volumes/Data prefix.
-    const std::vector<macos::MountEntry> real{{"/", "apfs"},
-                                              {"/System/Volumes/Data", "apfs"},
-                                              {"/System/Volumes/Data/home", "autofs"},
-                                              {"/System/Volumes/Data/Users/carol", "smbfs"}};
-    CHECK(macos::path_under_network_mount("/home/dave/Library", real));
-    CHECK(macos::path_under_network_mount("/Users/carol/Library/x", real));
-    CHECK(macos::path_under_network_mount("/System/Volumes/Data/home/dave", real));
-    CHECK_FALSE(macos::path_under_network_mount("/Users/carolyn/Library", real));  // personal-data-ok: synthetic test path
-    CHECK_FALSE(macos::path_under_network_mount("/Users/jsmith/Library", real));
-    CHECK_FALSE(macos::path_under_network_mount("/homework", real));
+    // (autofs's /home, captured on macOS 26.6.2) carries the /System/Volumes/Data prefix, and the
+    // shared list holds both spellings of every mount.
+    std::vector<std::string> real{"/System/Volumes/Data/home", "/System/Volumes/Data/Users/carol"};
+    yuzu::shared::add_macos_data_volume_aliases(real);
+    const auto real_refused = [&](std::string_view path) {
+        return yuzu::shared::under_network_mount(path, real);
+    };
+    CHECK(real_refused("/home/dave/Library"));
+    CHECK(real_refused("/Users/carol/Library/x"));
+    CHECK(real_refused("/System/Volumes/Data/home/dave"));
+    CHECK_FALSE(real_refused("/Users/carolyn/Library"));  // personal-data-ok: synthetic test path
+    CHECK_FALSE(real_refused("/Users/jsmith/Library"));
+    CHECK_FALSE(real_refused("/homework"));
     // A network root covers every path.
-    CHECK(macos::path_under_network_mount("/Users/x", std::vector<macos::MountEntry>{{"/", "nfs"}}));
+    CHECK(yuzu::shared::under_network_mount("/Users/x", std::vector<std::string>{"/"}));
     CHECK(macos::is_network_mount_fstype("nfs"));
     CHECK(macos::is_network_mount_fstype("smbfs"));
     CHECK(macos::is_network_mount_fstype("webdav"));

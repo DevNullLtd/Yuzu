@@ -866,7 +866,7 @@ Not implemented. List all active survey/question responses waiting for user inpu
 
 ### 15.3 Inventory Table Enumeration :white_check_mark: `T2`
 
-`InventoryStore::list_tables()` returns all distinct inventory "tables" (one per plugin) with agent count and last collection timestamp. REST API endpoint and MCP `list_inventory_tables` tool expose this data.
+`InventoryStore::list_tables()` returns all distinct inventory "tables" (one per plugin) with agent count and last collection timestamp, counted over an agent set the caller supplies (every device, or only the devices a management-group-confined caller may read). REST API endpoint and MCP `list_inventory_tables` tool expose this data through the fleet-read check on `Inventory:Read`; a service-scoped token is refused.
 
 ### 15.4 Inventory Evaluation (Item Lookup) :white_check_mark: `T2`
 
@@ -1867,6 +1867,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | disk_actions | Y | - | 🟡 | Disk |
 | disk_space | Y | Y | Y | Disk |
 | san_inventory | - | - | - | Disk |
+| imprint | Y | Y | Y | File System |
 | processes | Y | Y | Y | Process/Service |
 | procfetch | Y | Y | Y | Process/Service |
 | services | Y | Y | Y | Process/Service |
@@ -1935,7 +1936,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | chargen | Y | Y | Y | Test/Debug |
 | example | Y | Y | Y | Test/Debug |
 
-**76 plugin directories: 74 production plugins plus the two test/debug plugins (`chargen`, `example`)**, which appear in the table but are excluded from the headline count (`ls -d agents/plugins/*/` = 76 at HEAD, 2026-12-11; device containment is the `firewall` plugin's four actions). Coverage spans hardware, peripherals, network, security posture, filesystem, registry, WMI, WiFi, WoL, IOC, device containment, certificates, content distribution, user interaction and more, across cross-platform and Windows-only plugins. `pkg_inventory` Windows is supported, constrained legs are shown `🟡`, and usage metering is `app_usage` (§27.2, §35.6). The recount history (51 → 71 between 2026-09-15 and 2026-11) is in git history.
+**77 plugin directories: 75 production plugins plus the two test/debug plugins (`chargen`, `example`)**, which appear in the table but are excluded from the headline count (`ls -d agents/plugins/*/` = 77 at HEAD, 2026-12-13; device containment is the `firewall` plugin's four actions). Coverage spans hardware, peripherals, network, security posture, filesystem, registry, WMI, WiFi, WoL, IOC, device containment, certificates, content distribution, user interaction and more, across cross-platform and Windows-only plugins. `pkg_inventory` Windows is supported, constrained legs are shown `🟡`, and usage metering is `app_usage` (§27.2, §35.6). The recount history (51 → 71 between 2026-09-15 and 2026-11) is in git history.
 ---
 
 ## Appendix B: Foundation Tier Status

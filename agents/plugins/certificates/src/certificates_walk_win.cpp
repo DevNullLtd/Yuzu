@@ -4,8 +4,8 @@
 // too doubtful to walk any drive. The facts are read by certificates_scan_win.cpp's read_windows_facts, the one function
 // the scan shares, which copies them over whole and filters nothing: the ProfileList read as win_profiles.hpp made it (its
 // three registry codes, the cap and truncated flags, the count of failed reads, every record), and for each record with a
-// path the root state of its profile directory, asked of the one Windows leg (cd::make_win_file_leg: the no-reparse open
-// of the directory, nothing listed), and the drives with the type the shared leg asks (fsw::live_drive_class). No
+// path the root state of its profile directory, asked of the one Windows leg (cd::make_win_file_leg: the directory leg's open of it, no link
+// followed, nothing listed), and the drives with the type the shared leg asks (fsw::live_drive_class). No
 // privilege is taken and no thread is started.
 
 #include "certificates_file_leg.hpp"
