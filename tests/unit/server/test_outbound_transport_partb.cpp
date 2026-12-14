@@ -10,12 +10,12 @@
  *
  * Ground truth: the fake vendor's server-side record per connection (application bytes, the
  * kernel's tcpi_bytes_received, connections per listener), and `snapshot_now()` at the return for
- * "nothing after return". The captured run for the record (Justin's tcpdump) is outside this file.
+ * "nothing after return". The captured run for the record (the owner's tcpdump) is outside this
+ * file.
  *
- * Tag [outbound_transport_partb] and hidden ([.]): these cases take minutes, so they run in their
- * own meson test, never in the default server shards.
- *
- * RED until outbound_transport.cpp exists (link error).
+ * Tag [outbound_transport_partb] and hidden ([.]): these cases take minutes, so the default run of
+ * the server test binary skips them and CI does not run them. Run them by tag, for example
+ * `yuzu_server_tests "[outbound_transport_partb]"`, with YUZU_TEST_OUTBOUND_PARTB_N=1 first.
  */
 
 #include "../../../server/core/src/outbound_transport.hpp"

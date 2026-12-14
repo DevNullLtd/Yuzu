@@ -180,8 +180,9 @@ If the deadline has already passed when `send` is called, the outcome is `not_se
 ## Metric
 
 `yuzu_server_outbound_send_outcomes_total{outcome}` counts one outcome per `send` call, not per
-address tried. The four `outcome` values are pre-seeded to 0. The reason is in the log only, not in
-a label. See [Prometheus Metrics](user-manual/metrics.md#outbound-transport-metrics).
+address tried. The four `outcome` values are created at 0 when a transport is constructed with a
+metrics registry; nothing in the server constructs one yet, so a running server does not expose
+the metric today. The reason is in the log only, not in a label. See [Prometheus Metrics](user-manual/metrics.md#outbound-transport-metrics).
 
 ## Known limits
 

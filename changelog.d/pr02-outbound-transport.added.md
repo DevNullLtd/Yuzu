@@ -10,6 +10,7 @@
   address, never follows a redirect, and verifies the server certificate with TLS 1.2 as the
   lowest version. It is Linux only, like the rest of the server (ADR-0035). No existing
   delivery path uses it yet and operators cannot configure it. A new counter,
-  `yuzu_server_outbound_send_outcomes_total{outcome}`, is pre-seeded to 0 for all four
-  outcomes and stays at 0 until a feature uses the transport. The design and its known limits
-  are in `docs/outbound-transport.md`.
+  `yuzu_server_outbound_send_outcomes_total{outcome}`, is created at 0 for all four outcomes
+  when an `OutboundTransport` is constructed with a metrics registry. Nothing in the server
+  constructs one yet, so a running server does not expose this metric today. The design and its
+  known limits are in `docs/outbound-transport.md`.
