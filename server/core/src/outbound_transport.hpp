@@ -6,26 +6,42 @@
 /// whether the request reached the peer. Linux only (ADR-0035).
 ///
 /// LAYERING (EC6). The transport reports transport facts only: no packs, vendors, outcome rules,
-/// guarantee classes or retry policy. `SendOutcome::Definite` means a complete response (status,
-/// headers, identity-encoded body within the cap) was received; it means "every byte reached the
-/// server host", not "the server acted on the body" (known limit, spike verdict requirement 12).
-/// Rule matching on the status is the sender's (Stage 1).
+/// guarantee classes or retry policy. `SendOutcome::Definite` is reason `Complete`: a final
+/// response (status >= 200) was read to its end with a body within the cap and no error. For a 2xx
+/// the classifier also requires that the request body was fully written and acknowledged by the
+/// server host's kernel (or was empty) and that the response body was identity-encoded. For a
+/// non-2xx it requires neither: bytes may still be unacknowledged (an early 413 answered over an
+/// unread body is `Definite`) and a non-identity body is dropped. `Definite` never means "the
+/// server acted on the body" (known limit, spike verdict requirement 12). Rule matching on the
+/// status is the sender's (Stage 1).
 ///
 /// INTERFACE TYPES ARE PLAIN. No httplib type appears here and this header does not include
 /// httplib.h or outbound_send_classify.hpp (tests/test_outbound_transport_lexical.py). The
 /// implementation, its single client construction site and the classification are in
 /// outbound_transport.cpp.
 ///
-/// DEADLINE. Every path of `send` returns by `Deadline::at + 500 ms` (EC2). The destination lookup,
-/// the connect, the exchange and the close guard's drain wait all count against the same deadline.
+/// DEADLINE. The design is that `send` returns by `Deadline::at + 500 ms` (EC2): the destination
+/// lookup, the connect, the exchange and the close guard's drain wait all count against the same
+/// deadline, a watchdog cuts each attempt's socket at D (and every 50 ms after), and the guard's
+/// wait is cut to D + 500 ms. The tests assert D + 750 ms (the 500 ms plus 250 ms of scheduling
+/// slack) on the paths they time; it is not asserted for every path. Work the watchdog cannot cut,
+/// such as httplib loading a CA file before any socket exists, is not bounded by it.
 ///
-/// PRECONDITION. SIGPIPE is ignored process-wide (the server's httplib::Server constructor does
-/// it; every test binary does it too). The watchdog cuts a stalled call with
-/// `shutdown(SHUT_RDWR)`, and a later library write to that socket must fail with EPIPE.
+/// PRECONDITION. SIGPIPE is ignored process-wide. The transport does not set it: the server's
+/// httplib::Server constructor does, and so do the test fixtures that load
+/// outbound_test_support.hpp or construct a fake vendor Listener. The watchdog cuts a stalled call
+/// with `shutdown(SHUT_RDWR)`, and a later library write to that socket must fail with EPIPE.
 ///
-/// THREADS. `HttplibOutboundTransport::send` may be called from several threads at once; all
-/// state is per call (A-NN9). Each call runs one watchdog thread of its own and joins it before
-/// it returns.
+/// THREADS. `HttplibOutboundTransport::send` may be called from several threads at once; the
+/// transport keeps no per-call state in the object (A-NN9). Each guarded attempt (up to
+/// `kMaxDeliveryConnectAddresses` in one call, one after another) runs one watchdog thread of its
+/// own and joins it before the attempt ends; a call that builds no guard-ready attempt runs none.
+///
+/// CALLER OBLIGATIONS. The transport must outlive every `send` in flight: destroying it while a
+/// `send` runs is not supported. The `MetricsRegistry` passed to the constructor, and every
+/// function a `TransportConfig` or the constructor supplied (`lookup`, `fault_hook`), must outlive
+/// the transport, and those functions must be safe to call from several threads at once, because
+/// concurrent `send` calls share them.
 
 #include "bounded_resolver.hpp"
 #include "outbound_close_guard.hpp"
@@ -103,7 +119,10 @@ struct SendResult {
     ///    kernel RST the SHUT_RDWR known limit describes (verdict requirement 8); the decision
     ///    stays CLEAN and the outcome is unchanged.
     ReleaseRecord release;
-    /// Destination addresses tried (one per guarded attempt). 0 when no client was constructed.
+    /// Attempts for which the transport began building an httplib client (a throw from the
+    /// client's own constructor still counts). 0 when none was: an invalid request, a refused or
+    /// unresolved destination, a deadline already reached, a close guard that was not ready, or a
+    /// watchdog thread that could not start.
     std::uint8_t attempts = 0;
 };
 

@@ -19,8 +19,10 @@
 ///  4. The loop advances only on `PreWriteError` that is not a local failure (R4, N6).
 ///  5. The result is logged (outcome, reason, guard code) and counted once.
 ///
-/// WHAT IS SENT. The request target is sent exactly as `PreparedRequest::url` carries it
-/// (`set_path_encode(false)`, A-PE1). httplib is given the vetted IP literal for a name
+/// WHAT IS SENT. The request target is the URL's path and query as `url_delivery_parts` returns
+/// them (a missing path becomes "/", a fragment is dropped), not re-encoded
+/// (`set_path_encode(false)`, A-PE1); httplib sends a query only when it is non-empty, so a lone
+/// trailing "?" is not sent. httplib is given the vetted IP literal for a name
 /// (`set_hostname_addr_map`, S11), so it never resolves; a literal host needs no map (N11).
 
 #include "outbound_transport.hpp"
