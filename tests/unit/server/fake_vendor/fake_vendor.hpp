@@ -22,16 +22,19 @@
 /// SIGPIPE. Every Listener constructor sets SIGPIPE to SIG_IGN process-wide
 /// (`ignore_sigpipe_process_wide`), exactly what httplib::Server's constructor already does in this
 /// binary, so neither the fixture nor a transport writing to a closed fixture socket can kill the
-/// test process. The fixture threads also block SIGPIPE for themselves.
+/// test process. That is a process-wide change of signal disposition, made by every Listener
+/// constructor and left in place. The fixture threads also block SIGPIPE for themselves.
 ///
 /// THREADING. One accept thread per listener plus one thread per accepted connection. No Catch2
 /// assertion runs on those threads; the test thread reads snapshots (`connections()`), which are
-/// copied under the listener's mutex. Every wait has a timeout; every server-side loop checks the
-/// stop flag at least every 20 ms and is bounded by `ListenerOptions::connection_cap`. `stop()`
-/// shuts every live socket down (SHUT_RDWR), waits at most `stop_join_timeout` and detaches a
-/// thread that has not finished by then (memory-safe: each thread holds the shared state), so a
-/// failing test cannot hang the binary in teardown. The fixture threads block SIGPIPE for
-/// themselves; nothing here changes the process-wide signal disposition.
+/// copied under the listener's mutex. Every wait has a timeout. The server-side read, write, drip
+/// and hold loops wait in slices of at most 20 ms and check the stop flag between slices, and they
+/// are bounded by `ListenerOptions::connection_cap`; the one longer wait is the ClientHello read
+/// of the DripServerHello handshake fault, a single poll of up to 2 s that `stop()`'s socket
+/// shutdown also ends. `stop()` shuts every live socket down (SHUT_RDWR), waits at most
+/// `stop_join_timeout` and detaches a thread that has not finished by then (memory-safe: each
+/// thread holds the shared state, and the detach is reported on stderr, with `stop()` returning
+/// false), so a failing test cannot hang the binary in teardown.
 ///
 /// TLS PKI. Generated at test time, never read from the repository (`make_test_pki`): a CA and
 /// leaves built with the server's own x509_ca primitives, through `gwpeer::make_ca`
@@ -40,6 +43,7 @@
 /// that take a CA file path; the file is removed when the last copy of the TestPki goes away.
 
 #include <signal.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cstddef>
@@ -62,6 +66,41 @@ struct TempFileGuard;
 
 using Ms = std::chrono::milliseconds;
 using Clock = std::chrono::steady_clock;
+
+/// A move-only owner of one POSIX descriptor: closed exactly once, by `reset()` or the destructor.
+/// File-local to the test fixtures (the agent-side `ScopedFd` is not reachable from the server
+/// tests). `release()` hands the number to the caller, who must name its new owner at once.
+class OwnedFd {
+public:
+    OwnedFd() noexcept = default;
+    explicit OwnedFd(int fd) noexcept : fd_(fd) {}
+    OwnedFd(const OwnedFd&) = delete;
+    OwnedFd& operator=(const OwnedFd&) = delete;
+    OwnedFd(OwnedFd&& o) noexcept : fd_(o.release()) {}
+    OwnedFd& operator=(OwnedFd&& o) noexcept {
+        if (this != &o)
+            reset(o.release());
+        return *this;
+    }
+    ~OwnedFd() { reset(); }
+
+    [[nodiscard]] int get() const noexcept { return fd_; }
+    [[nodiscard]] bool valid() const noexcept { return fd_ >= 0; }
+    [[nodiscard]] int release() noexcept {
+        const int f = fd_;
+        fd_ = -1;
+        return f;
+    }
+    /// Closes the held descriptor (if any) and takes `fd` (or none).
+    void reset(int fd = -1) noexcept {
+        if (fd_ >= 0)
+            ::close(fd_);
+        fd_ = fd;
+    }
+
+private:
+    int fd_ = -1;
+};
 
 /// The name the valid leaf is issued for (RFC 6761 reserves `.test`). Clients map it to
 /// 127.0.0.1 themselves (for httplib: `set_hostname_addr_map`); no resolver is involved.

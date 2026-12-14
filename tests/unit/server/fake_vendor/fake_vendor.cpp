@@ -9,9 +9,10 @@
  *  - the head is read exactly (MSG_PEEK / SSL_peek up to the blank line), so "the body was never
  *    read" is a fact the record can state; the spike read the head with 4 KiB reads and counted
  *    the over-read as body;
- *  - every read and write is bounded by a 20 ms slice, the stop flag and a per-connection cap, and
- *    stop() shuts live sockets down and detaches a thread it cannot join in time (the spike's
- *    finish() joined unbounded).
+ *  - the read, write, drip and hold loops wait in slices of at most 20 ms (the handshake-fault
+ *    ClientHello read is one poll of up to 2 s), check the stop flag and are bounded by a
+ *    per-connection cap, and stop() shuts live sockets down and detaches a thread it cannot join in
+ *    time (the spike's finish() joined unbounded).
  */
 
 #include "fake_vendor.hpp"
@@ -48,7 +49,9 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
+#include <iostream>
 #include <mutex>
 #include <random>
 #include <map>
@@ -305,9 +308,46 @@ struct SslCtxDel {
     void operator()(SSL_CTX* c) const noexcept { SSL_CTX_free(c); }
 };
 
+struct SslDel {
+    void operator()(SSL* s) const noexcept { SSL_free(s); }
+};
+
+/// A connection thread and its owner: a joinable thread never reaches a destructor or an
+/// assignment unretired (`std::terminate` otherwise). `retire()` joins a thread that has set `done`
+/// and detaches one that has not; only `Listener::stop()` calls it on a thread it waited for, so
+/// the detach is the bounded-stop fallback described there.
 struct ConnThread {
     std::thread th;
     std::shared_ptr<std::atomic<bool>> done;
+
+    ConnThread(std::thread t, std::shared_ptr<std::atomic<bool>> d) noexcept
+        : th(std::move(t)), done(std::move(d)) {}
+    ConnThread(ConnThread&&) noexcept = default;
+    ConnThread& operator=(ConnThread&& o) noexcept {
+        if (this != &o) {
+            retire();
+            th = std::move(o.th);
+            done = std::move(o.done);
+        }
+        return *this;
+    }
+    ConnThread(const ConnThread&) = delete;
+    ConnThread& operator=(const ConnThread&) = delete;
+    ~ConnThread() { retire(); }
+
+    /// True when the thread was joined (or there was none); false when it was detached.
+    bool retire() noexcept {
+        if (!th.joinable())
+            return true;
+        if (done != nullptr && done->load()) {
+            try {
+                th.join();
+                return true;
+            } catch (...) {}
+        }
+        th.detach(); // it holds the shared core, so detaching is memory-safe
+        return false;
+    }
 };
 
 /// Everything the accept thread and the connection threads touch. Held by shared_ptr from every
@@ -613,11 +653,15 @@ enum class Rd { Data, Eof, Reset, Error, Timeout, Stopped };
 
 class Session {
 public:
-    Session(std::shared_ptr<ListenerCore> core, int fd, std::size_t index, int script_index,
+    /// Takes ownership of the accepted descriptor `fd`: closed in `finish()` (at the point the
+    /// record needs the close to have happened) or, if `run()` never gets that far, by the
+    /// destructor. `fd_` is the same number, kept as a plain int for the many read sites; it is
+    /// not used after `finish()` has closed it.
+    Session(std::shared_ptr<ListenerCore> core, OwnedFd fd, std::size_t index, int script_index,
             Script script, std::shared_ptr<std::atomic<bool>> done,
             std::shared_ptr<std::atomic<std::uint64_t>> app_rx)
-        : core_(std::move(core)), fd_(fd), script_(std::move(script)), done_(std::move(done)),
-          app_rx_(std::move(app_rx)) {
+        : core_(std::move(core)), fd_owner_(std::move(fd)), fd_(fd_owner_.get()),
+          script_(std::move(script)), done_(std::move(done)), app_rx_(std::move(app_rx)) {
         rec_.index = index;
         rec_.script_index = script_index;
         rec_.accepted_at = Clock::now();
@@ -685,9 +729,7 @@ private:
             std::lock_guard lk(core_->mu);
             core_->live_fds.erase(fd_); // before close(): stop() must never shut a reused number
         }
-        if (ssl_ != nullptr)
-            SSL_free(ssl_); // never writes: a TLS shutdown is only ever an explicit step
-        ssl_ = nullptr;
+        ssl_.reset(); // SSL_free never writes: a TLS shutdown is only ever an explicit step
         {
             KernelSample ks;
             if (kernel_sample(fd_, rec_.peer_closed, ks)) {
@@ -703,7 +745,7 @@ private:
                     rec_.peer_reset = true;
             }
         }
-        ::close(fd_);
+        fd_owner_.reset();
         rec_.client_alert = alerts_.read_alert;
         rec_.server_alert = alerts_.write_alert;
         rec_.client_close_notify = alerts_.read_close_notify;
@@ -791,21 +833,22 @@ private:
                 return Rd::Stopped;
             if (Clock::now() >= until)
                 return Rd::Timeout;
-            if (ssl_ == nullptr || SSL_pending(ssl_) == 0) {
+            if (!ssl_ || SSL_pending(ssl_.get()) == 0) {
                 pollfd p{fd_, POLLIN, 0};
                 if (::poll(&p, 1, slice_ms(until)) <= 0)
                     continue;
             }
             if (ssl_ != nullptr) {
                 ERR_clear_error();
-                const int r = peek ? SSL_peek(ssl_, buf, want) : SSL_read(ssl_, buf, want);
+                const int r =
+                    peek ? SSL_peek(ssl_.get(), buf, want) : SSL_read(ssl_.get(), buf, want);
                 if (r > 0) {
                     n = static_cast<std::size_t>(r);
                     if (!peek)
                         account_in(buf, n);
                     return Rd::Data;
                 }
-                const int e = SSL_get_error(ssl_, r);
+                const int e = SSL_get_error(ssl_.get(), r);
                 if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE)
                     continue;
                 if (e == SSL_ERROR_ZERO_RETURN) {
@@ -857,13 +900,13 @@ private:
             const std::size_t len = std::min<std::size_t>(n - off, 1u << 20);
             if (ssl_ != nullptr) {
                 ERR_clear_error();
-                const int r = SSL_write(ssl_, d + off, static_cast<int>(len));
+                const int r = SSL_write(ssl_.get(), d + off, static_cast<int>(len));
                 if (r > 0) {
                     off += static_cast<std::size_t>(r);
                     rec_.app_bytes_sent += static_cast<std::uint64_t>(r);
                     continue;
                 }
-                const int e = SSL_get_error(ssl_, r);
+                const int e = SSL_get_error(ssl_.get(), r);
                 if (e == SSL_ERROR_WANT_WRITE || e == SSL_ERROR_WANT_READ ||
                     (e == SSL_ERROR_SYSCALL &&
                      (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))) {
@@ -966,23 +1009,24 @@ private:
 
     // ── phases ──
     bool tls_accept() {
-        ssl_ = SSL_new(core_->ctx.get());
-        if (ssl_ == nullptr) {
+        ssl_.reset(SSL_new(core_->ctx.get()));
+        if (!ssl_) {
             rec_.tls_error = last_ssl_error("SSL_new failed");
             end("handshake-failed");
             return false;
         }
-        SSL_set_fd(ssl_, fd_);
-        SSL_set_app_data(ssl_, &alerts_);
-        SSL_set_info_callback(ssl_, alert_cb);
-        SSL_set_mode(ssl_, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+        SSL_set_fd(ssl_.get(), fd_);
+        SSL_set_app_data(ssl_.get(), &alerts_);
+        SSL_set_info_callback(ssl_.get(), alert_cb);
+        SSL_set_mode(ssl_.get(),
+                     SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
         const auto until = std::min(Clock::now() + core_->opts.handshake_timeout, cap_);
         for (;;) {
             ERR_clear_error();
-            const int r = SSL_accept(ssl_);
+            const int r = SSL_accept(ssl_.get());
             if (r == 1)
                 break;
-            const int e = SSL_get_error(ssl_, r);
+            const int e = SSL_get_error(ssl_.get(), r);
             const bool retry = e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE ||
                                (e == SSL_ERROR_SYSCALL &&
                                 (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR));
@@ -1004,8 +1048,8 @@ private:
             return false;
         }
         rec_.tls_handshake_done = true;
-        rec_.tls_version = SSL_get_version(ssl_);
-        const SSL_CIPHER* c = SSL_get_current_cipher(ssl_);
+        rec_.tls_version = SSL_get_version(ssl_.get());
+        const SSL_CIPHER* c = SSL_get_current_cipher(ssl_.get());
         rec_.tls_cipher = c != nullptr ? SSL_CIPHER_get_name(c) : "";
         publish();
         return true;
@@ -1204,9 +1248,8 @@ private:
     bool piece(const char* d, std::size_t n, const Response& r, bool drip) {
         if (r.framing != Framing::Chunked)
             return emit(d, n, r, drip);
-        char sz[32];
-        const int k = std::snprintf(sz, sizeof(sz), "%zx\r\n", n);
-        return emit(sz, static_cast<std::size_t>(k), r, drip) && emit(d, n, r, drip) &&
+        const std::string sz = std::format("{:x}\r\n", n);
+        return emit(sz.data(), sz.size(), r, drip) && emit(d, n, r, drip) &&
                emit("\r\n", 2, r, drip);
     }
 
@@ -1276,17 +1319,17 @@ private:
 
     // ── closes ──
     void send_close_notify() {
-        if (ssl_ == nullptr) {
+        if (!ssl_) {
             ::shutdown(fd_, SHUT_WR);
             rec_.fin_sent = true;
             return;
         }
         for (int i = 0; i < 50; ++i) {
             ERR_clear_error();
-            const int r = SSL_shutdown(ssl_);
+            const int r = SSL_shutdown(ssl_.get());
             if (r >= 0)
                 break;
-            const int e = SSL_get_error(ssl_, r);
+            const int e = SSL_get_error(ssl_.get(), r);
             if (e != SSL_ERROR_WANT_WRITE && e != SSL_ERROR_WANT_READ)
                 break;
             pollfd p{fd_, POLLOUT, 0};
@@ -1507,8 +1550,10 @@ private:
     }
 
     std::shared_ptr<ListenerCore> core_;
-    int fd_;
-    SSL* ssl_ = nullptr;
+    OwnedFd fd_owner_;
+    int fd_; ///< fd_owner_'s number; declared after it, so it is set from the owner
+    std::unique_ptr<SSL, detail::SslDel>
+        ssl_; ///< freed in finish(), before the descriptor is closed
     Script script_;
     std::shared_ptr<std::atomic<bool>> done_;
     std::shared_ptr<std::atomic<std::uint64_t>> app_rx_;
@@ -1532,19 +1577,23 @@ void close_listening_socket(ListenerCore& core) {
     core.listener_closed = true;
 }
 
-void spawn_connection(const std::shared_ptr<ListenerCore>& core, int fd) {
+/// Takes ownership of `fd` and keeps it until the connection thread has started: it is then in
+/// the thread's Session, which closes it exactly once (a refused or failed spawn closes it here, in
+/// the owner's destructor). Every allocation that can throw happens before anything shared is
+/// changed or the thread exists, so a throw leaves the listener's records as they were; the
+/// `threads` slot is reserved first, so adding the started thread to it cannot throw. Only the
+/// thread's own construction can still fail, and that is rolled back below.
+void spawn_connection(const std::shared_ptr<ListenerCore>& core, OwnedFd fd) {
     // The response head and body are separate writes. With Nagle on, the body waits for the
     // client's delayed ACK (about 40 ms on Linux), which makes every timed script run late and
     // lets a later write (a "late" close_notify) overtake the client's own close. Observed on the
     // R8 case: the late close_notify arrived with the body, before the client closed.
     const int one = 1;
-    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    (void)::setsockopt(fd.get(), IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     std::unique_lock lk(core->mu);
     if (core->records.size() >= core->opts.max_connections) {
         ++core->rejected;
-        lk.unlock();
-        ::close(fd);
-        return;
+        return; // the owner `fd` closes the descriptor on return
     }
     const std::size_t idx = core->records.size() + 1;
     const int sidx = idx - 1 < core->scripts.size() ? static_cast<int>(idx - 1) : -1;
@@ -1554,25 +1603,36 @@ void spawn_connection(const std::shared_ptr<ListenerCore>& core, int fd) {
     rec.script_index = sidx;
     rec.accepted_at = Clock::now();
     rec.tls = core->ctx != nullptr;
-    core->records.push_back(rec);
-    core->live_fds.emplace(fd, idx);
     auto app_rx = std::make_shared<std::atomic<std::uint64_t>>(0);
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    // Reserve first: these three can throw (bad_alloc) and leave the listener unchanged; after
+    // them the push_backs below do not reallocate.
+    core->records.reserve(idx);
+    core->app_rx.reserve(idx);
+    core->threads.reserve(idx);
+    const int raw = fd.get();
+    core->live_fds.emplace(raw, idx); // strong guarantee: a throw changes nothing
+    core->records.push_back(std::move(rec));
     core->app_rx.push_back(app_rx);
     ++core->running;
-    auto done = std::make_shared<std::atomic<bool>>(false);
     try {
-        std::thread th([core, fd, idx, sidx, sc = std::move(sc), done, app_rx]() mutable {
-            Session s(core, fd, idx, sidx, std::move(sc), done, app_rx);
-            s.run();
-        });
-        core->threads.push_back(detail::ConnThread{std::move(th), done});
+        // The OwnedFd is moved into the thread's callable: if the thread cannot be created the
+        // callable is destroyed with it and closes the descriptor; if it starts, the Session owns
+        // it.
+        std::thread th(
+            [core, fd = std::move(fd), idx, sidx, sc = std::move(sc), done, app_rx]() mutable {
+                Session s(core, std::move(fd), idx, sidx, std::move(sc), done, app_rx);
+                s.run();
+            });
+        core->threads.emplace_back(std::move(th), done); // reserved above: cannot reallocate
     } catch (...) {
-        core->live_fds.erase(fd);
+        // Only a failed thread construction gets here (std::system_error); no Session exists, so
+        // nothing else decrements `running` or closes the descriptor.
+        core->live_fds.erase(raw);
         --core->running;
         core->records.back().finished = true;
         core->records.back().end_reason = "exception";
         lk.unlock();
-        ::close(fd);
         core->cv.notify_all();
         return;
     }
@@ -1599,10 +1659,10 @@ void accept_loop(std::shared_ptr<ListenerCore> core) {
         pollfd p{core->lfd, POLLIN, 0};
         if (::poll(&p, 1, kSliceMs) <= 0)
             continue;
-        const int fd = ::accept4(core->lfd, nullptr, nullptr, SOCK_CLOEXEC);
-        if (fd < 0)
+        OwnedFd fd{::accept4(core->lfd, nullptr, nullptr, SOCK_CLOEXEC)};
+        if (!fd.valid())
             continue;
-        spawn_connection(core, fd);
+        spawn_connection(core, std::move(fd));
     }
     close_listening_socket(*core);
     core->cv.notify_all();
@@ -1817,22 +1877,21 @@ bool Listener::stop() {
         threads = std::move(core_->threads);
         core_->threads.clear();
     }
+    // Join every thread that finished. One that did not finish within stop_join_timeout is
+    // detached rather than joined: joining it could block the test process for ever, and it is
+    // memory-safe because the thread holds the shared core (its own shared_ptr) and nothing else of
+    // the Listener. That is the fixture's only detach; it is reported below and stop() returns
+    // false, so a test that depends on a clean stop fails visibly. ConnThread::retire() does the
+    // join-or-detach, and its destructor does the same for a thread this loop never reached.
     std::size_t stuck = 0;
     for (auto& t : threads) {
-        if (!t.th.joinable())
-            continue;
-        if (t.done->load()) {
-            t.th.join();
-        } else {
-            t.th.detach(); // it holds the shared core, so detaching is memory-safe
+        if (t.th.joinable() && !t.retire())
             ++stuck;
-        }
     }
     if (stuck != 0)
-        std::fprintf(
-            stderr,
-            "fake_vendor: %zu connection thread(s) did not finish within %lld ms; detached\n",
-            stuck, static_cast<long long>(core_->opts.stop_join_timeout.count()));
+        std::cerr << std::format(
+            "fake_vendor: {} connection thread(s) did not finish within {} ms; detached\n", stuck,
+            core_->opts.stop_join_timeout.count());
     stop_result_ = stuck == 0;
     return stop_result_;
 }

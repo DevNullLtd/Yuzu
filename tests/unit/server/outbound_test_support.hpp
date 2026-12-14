@@ -45,9 +45,9 @@
 #include <condition_variable>
 #include <csignal>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
@@ -91,14 +91,22 @@ inline constexpr long kB5LimitKb = 1024 + 8 * 1024;
 /// VmSize growth too (two new 8392704-byte stack mappings per judged request, observed with
 /// strace). `check_b5` in the Part B file allows exactly that one stack on top of `kB5LimitKb`.
 [[nodiscard]] inline long thread_stack_vsz_kb() {
-    pthread_attr_t a;
+    // pthread_getattr_default_np initialises the attribute; the guard destroys it on every path.
+    struct Attr {
+        pthread_attr_t a;
+        bool live = false;
+        ~Attr() {
+            if (live)
+                (void)::pthread_attr_destroy(&a);
+        }
+    } attr;
     std::size_t stack = 0;
     std::size_t guard = 0;
-    if (::pthread_getattr_default_np(&a) != 0)
+    if (::pthread_getattr_default_np(&attr.a) != 0)
         return 8196;
-    const bool ok = ::pthread_attr_getstacksize(&a, &stack) == 0 &&
-                    ::pthread_attr_getguardsize(&a, &guard) == 0;
-    (void)::pthread_attr_destroy(&a);
+    attr.live = true;
+    const bool ok = ::pthread_attr_getstacksize(&attr.a, &stack) == 0 &&
+                    ::pthread_attr_getguardsize(&attr.a, &guard) == 0;
     return ok ? static_cast<long>((stack + guard) / 1024) : 8196;
 }
 /// How long a test waits for the fixture to settle (connections finished, threads gone).
@@ -335,21 +343,22 @@ inline void check_no_payload_after_return(const std::vector<fv::ConnectionSnapsh
 // ── Raw-socket helpers the fixture does not offer ────────────────────────────
 
 namespace detail {
-inline int bind_listen(const char* ip, int port, int backlog, int* bound_port = nullptr) {
-    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0)
-        return -1;
+/// A listening IPv4 socket on `ip:port`; an invalid OwnedFd on any failure (the socket is closed
+/// by its owner on those paths).
+inline fv::OwnedFd bind_listen(const char* ip, int port, int backlog, int* bound_port = nullptr) {
+    fv::OwnedFd fd{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    if (!fd.valid())
+        return {};
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons(static_cast<std::uint16_t>(port));
     if (::inet_pton(AF_INET, ip, &a.sin_addr) != 1 ||
-        ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || ::listen(fd, backlog) != 0) {
-        ::close(fd);
-        return -1;
-    }
+        ::bind(fd.get(), reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 ||
+        ::listen(fd.get(), backlog) != 0)
+        return {};
     if (bound_port) {
         socklen_t len = sizeof a;
-        ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len);
+        ::getsockname(fd.get(), reinterpret_cast<sockaddr*>(&a), &len);
         *bound_port = ntohs(a.sin_port);
     }
     return fd;
@@ -363,30 +372,25 @@ class BlackHoleAt {
 public:
     BlackHoleAt(const char* ip, int port) {
         lfd_ = detail::bind_listen(ip, port, 0);
-        if (lfd_ < 0)
+        if (!lfd_.valid())
             return;
-        filler_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        filler_.reset(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_port = htons(static_cast<std::uint16_t>(port));
         ::inet_pton(AF_INET, ip, &a.sin_addr);
-        ok_ = filler_ >= 0 && ::connect(filler_, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0;
+        ok_ = filler_.valid() &&
+              ::connect(filler_.get(), reinterpret_cast<sockaddr*>(&a), sizeof a) == 0;
         // Let the filler's handshake complete so the queue is full before the test connects.
         std::this_thread::sleep_for(Ms(20));
-    }
-    ~BlackHoleAt() {
-        if (filler_ >= 0)
-            ::close(filler_);
-        if (lfd_ >= 0)
-            ::close(lfd_);
     }
     BlackHoleAt(const BlackHoleAt&) = delete;
     BlackHoleAt& operator=(const BlackHoleAt&) = delete;
     [[nodiscard]] bool ok() const { return ok_; }
 
 private:
-    int lfd_ = -1;
-    int filler_ = -1;
+    fv::OwnedFd lfd_;
+    fv::OwnedFd filler_;
     bool ok_ = false;
 };
 
@@ -399,18 +403,13 @@ public:
         fd_ = detail::bind_listen(ip, port, 16);
         // SOCK_NONBLOCK on accept4 applies to the accepted socket, not to the listener: without
         // this the second accept4 in drain() would block for ever on an empty queue.
-        if (fd_ >= 0 && ::fcntl(fd_, F_SETFL, ::fcntl(fd_, F_GETFL, 0) | O_NONBLOCK) != 0) {
-            ::close(fd_);
-            fd_ = -1;
-        }
-    }
-    ~PendingCounter() {
-        if (fd_ >= 0)
-            ::close(fd_);
+        if (fd_.valid() &&
+            ::fcntl(fd_.get(), F_SETFL, ::fcntl(fd_.get(), F_GETFL, 0) | O_NONBLOCK) != 0)
+            fd_.reset();
     }
     PendingCounter(const PendingCounter&) = delete;
     PendingCounter& operator=(const PendingCounter&) = delete;
-    [[nodiscard]] bool ok() const { return fd_ >= 0; }
+    [[nodiscard]] bool ok() const { return fd_.valid(); }
 
     struct Seen {
         int connections = 0;
@@ -418,24 +417,24 @@ public:
     };
     [[nodiscard]] Seen drain() {
         for (;;) {
-            const int c = ::accept4(fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-            if (c < 0)
+            const fv::OwnedFd c{
+                ::accept4(fd_.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC)};
+            if (!c.valid())
                 break;
             ++seen_.connections;
             char buf[4096];
             for (;;) {
-                const ssize_t n = ::recv(c, buf, sizeof buf, MSG_DONTWAIT);
+                const ssize_t n = ::recv(c.get(), buf, sizeof buf, MSG_DONTWAIT);
                 if (n <= 0)
                     break;
                 seen_.bytes += static_cast<std::uint64_t>(n);
             }
-            ::close(c);
         }
         return seen_;
     }
 
 private:
-    int fd_ = -1;
+    fv::OwnedFd fd_;
     Seen seen_{};
 };
 
@@ -444,32 +443,32 @@ private:
 class Ipv6OneShot {
 public:
     Ipv6OneShot() {
-        fd_ = ::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (fd_ < 0)
+        fd_.reset(::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        if (!fd_.valid())
             return;
         sockaddr_in6 a{};
         a.sin6_family = AF_INET6;
         a.sin6_addr = in6addr_loopback;
         socklen_t len = sizeof a;
-        if (::bind(fd_, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || ::listen(fd_, 4) != 0 ||
-            ::getsockname(fd_, reinterpret_cast<sockaddr*>(&a), &len) != 0) {
-            ::close(fd_);
-            fd_ = -1;
+        if (::bind(fd_.get(), reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 ||
+            ::listen(fd_.get(), 4) != 0 ||
+            ::getsockname(fd_.get(), reinterpret_cast<sockaddr*>(&a), &len) != 0) {
+            fd_.reset();
             return;
         }
         port_ = ntohs(a.sin6_port);
+        // fd_ is an owner member, so if this constructor throws the already-built members (fd_)
+        // are destroyed and the descriptor closes; the destructor below joins the thread first.
         th_ = std::thread([this] { serve(); });
     }
     ~Ipv6OneShot() {
         stop_ = true;
         if (th_.joinable())
             th_.join();
-        if (fd_ >= 0)
-            ::close(fd_);
     }
     Ipv6OneShot(const Ipv6OneShot&) = delete;
     Ipv6OneShot& operator=(const Ipv6OneShot&) = delete;
-    [[nodiscard]] bool ok() const { return fd_ >= 0 && port_ > 0; }
+    [[nodiscard]] bool ok() const { return fd_.valid() && port_ > 0; }
     [[nodiscard]] int port() const { return port_; }
     [[nodiscard]] int accepted() const { return accepted_.load(); }
     [[nodiscard]] std::string head() const {
@@ -481,20 +480,23 @@ private:
     void serve() {
         const auto end = Clock::now() + Ms(5000);
         while (!stop_ && Clock::now() < end) {
-            pollfd p{fd_, POLLIN, 0};
+            pollfd p{fd_.get(), POLLIN, 0};
             if (::poll(&p, 1, 20) <= 0)
                 continue;
-            const int c = ::accept4(fd_, nullptr, nullptr, SOCK_CLOEXEC);
-            if (c < 0)
+            // Owned from the accept: every exit below (including a throw out of the appends)
+            // closes it. A throw still ends the process (an exception out of the thread function
+            // is std::terminate), but no descriptor is leaked on the way.
+            const fv::OwnedFd c{::accept4(fd_.get(), nullptr, nullptr, SOCK_CLOEXEC)};
+            if (!c.valid())
                 continue;
             accepted_.fetch_add(1);
             std::string got;
             char buf[2048];
             while (got.find("\r\n\r\n") == std::string::npos && Clock::now() < end) {
-                pollfd q{c, POLLIN, 0};
+                pollfd q{c.get(), POLLIN, 0};
                 if (::poll(&q, 1, 20) <= 0)
                     continue;
-                const ssize_t n = ::recv(c, buf, sizeof buf, 0);
+                const ssize_t n = ::recv(c.get(), buf, sizeof buf, 0);
                 if (n <= 0)
                     break;
                 got.append(buf, static_cast<std::size_t>(n));
@@ -505,14 +507,13 @@ private:
             }
             static constexpr std::string_view kResp =
                 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
-            (void)::send(c, kResp.data(), kResp.size(), MSG_NOSIGNAL);
-            ::shutdown(c, SHUT_WR);
+            (void)::send(c.get(), kResp.data(), kResp.size(), MSG_NOSIGNAL);
+            ::shutdown(c.get(), SHUT_WR);
             std::this_thread::sleep_for(Ms(50));
-            ::close(c);
-            return;
+            return; // `c` closes here, after the 50 ms the client needs to read the answer
         }
     }
-    int fd_ = -1;
+    fv::OwnedFd fd_; // declared before th_: destroyed after the thread has been joined
     int port_ = 0;
     std::thread th_;
     std::atomic<bool> stop_{false};
@@ -553,16 +554,13 @@ private:
 /// `/proc/self/statm` fields 1 (VmSize) and 2 (RSS), in KiB.
 inline void statm_kb(long& size_kb, long& rss_kb) {
     size_kb = rss_kb = 0;
-    FILE* f = std::fopen("/proc/self/statm", "r");
-    if (!f)
-        return;
+    std::ifstream f("/proc/self/statm"); // closed by its destructor on every path
     long s = 0, r = 0;
-    if (std::fscanf(f, "%ld %ld", &s, &r) == 2) {
+    if (f >> s >> r) {
         const long pg = ::sysconf(_SC_PAGESIZE) / 1024;
         size_kb = s * pg;
         rss_kb = r * pg;
     }
-    std::fclose(f);
 }
 
 /// The spike's MemSampler (harness_s2.cpp:134-153), with the v5.4.1 rule: the sampler thread is
