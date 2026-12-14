@@ -741,6 +741,36 @@ TEST_CASE("T-VAL rule table on a mutation", "[outbound_definition]") {
              Code::RejectedOn2xxNeedsPointer},
             {"Rejected on 2xx with a pointer", with_rule(rule(201, 201, R::Rejected, true)),
              std::nullopt},
+            {"Rejected on 2xx with an empty pointer and no literal",
+             [](auto& d) {
+                 auto r = rule(200, 299, R::Rejected);
+                 r.pointer = ptr("");
+                 d.rules = {r};
+             },
+             Code::RejectedOn2xxNeedsPointer},
+            {"Rejected on 2xx with an empty pointer and a literal",
+             [](auto& d) {
+                 auto r = rule(200, 299, R::Rejected);
+                 r.pointer = ptr("");
+                 r.literal = RuleLiteral{std::string{"failed"}};
+                 d.rules = {r};
+             },
+             std::nullopt},
+            {"Rejected on 2xx with an empty pointer and a null literal",
+             [](auto& d) {
+                 auto r = rule(200, 299, R::Rejected);
+                 r.pointer = ptr("");
+                 r.literal = RuleLiteral{std::monostate{}};
+                 d.rules = {r};
+             },
+             std::nullopt},
+            {"Rejected on 2xx with a non-root pointer and no literal",
+             [](auto& d) {
+                 auto r = rule(200, 299, R::Rejected);
+                 r.pointer = ptr("/error");
+                 d.rules = {r};
+             },
+             std::nullopt},
             {"Rejected 400-499 meets 408", with_rule(rule(400, 499, R::Rejected)),
              Code::RuleOnAmbiguousOnlyStatus},
             {"Rejected 400-407", with_rule(rule(400, 407, R::Rejected)), std::nullopt},
