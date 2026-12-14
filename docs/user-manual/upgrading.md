@@ -71,6 +71,38 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **What to do.** Send the documented types and values. To keep a stored value, omit the field or send it back unchanged: a field that is absent keeps its stored value, and a present field equal to the stored value is not re-checked on a REST group update or a Guardian rule update on REST or MCP (a different present value is checked). An MCP group update is different: its input schema refuses an out-of-set or over-bound `membership_type`, `description` or `scope_expression` before the handler runs, so omit the field there. For a GET-modify-PUT, drop the read-only fields and every field you did not change. A Guardian rule with an empty `scope_expr` applies to every agent of its OS target: that is a legitimate choice (send `""` or omit the field), and it is also what a wrong-typed scope sent through MCP used to produce, so review rules with an empty scope. To find stored rules with a `scope_expr` that this build would refuse (they keep being stored; one that did not parse was never armed, one that names an unknown attribute under `!=` or `NOT` was armed on every agent of its OS target), work through them one by one: (1) `GET /api/v1/guaranteed-state/rules` and take every rule whose `scope_expr` is non-empty. (2) `POST /api/v1/scope/validate` with `{"expression": "<scope_expr>"}` (for example `curl -sS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"expression":"tag:env=prod"}' https://<server>/api/v1/scope/validate`); `data.valid` of `false` is a scope that does not parse. This checks syntax only and passes `from_result_set:<id>`, unknown attributes, bad `ostype` values and a `MATCHES` pattern that does not compile. (3) For each scope that parses, compare every attribute with the `kind` of the `attribute_kinds` entries of `GET /api/v1/discover/scope-kinds` (`tag:<key>` and `props.<key>` match by prefix); an attribute that matches none is unknown. (4) Look specifically for: a `from_result_set:<id>` atom; an `ostype` value other than `windows`, `linux` or `darwin` (checked for `==`, `!=` and `IN` only, case-insensitively; `ostype == "macos"` never matched, because agents report `darwin`, and `ostype != "macos"` matched every agent); a `MATCHES` pattern that does not compile (it never matches); and `!=` or `NOT` over an unknown attribute. A GET-modify-PUT of such a rule keeps working while it leaves `scope_expr` unchanged; sending a different unresolvable scope answers `400`. (5) Compare every stored `name` with the 256-byte bound: an update that CHANGES the name to an over-long one is `400` on REST and MCP, whereas a name sent back unchanged is accepted on a Guardian rule update, and the dashboard edit form refuses an over-long name only when the edit changes it. A stored rule with an unpublished type or a pair the agent does not arm together is not found by these steps: `yuzu_guardian_push_rule_unarmable_total` rises each time a push carries one. No single call lists the rules this build would refuse; these steps are the procedure provided.
 
+## ⚠️ Breaking: a `REG_DWORD` or `REG_QWORD` Guardian rule with an unwritable `expected` is refused (#10159)
+
+**What changed.** For a `registry-value-equals` assertion with `value_type` `REG_DWORD` or `REG_QWORD`, `expected` must be a plain unsigned decimal in the type's range (0 to 4294967295, or 0 to 18446744073709551615): no `0x` prefix, sign, space, leading zero or trailing text. Anything else is now refused by:
+
+- REST create, and REST `PUT` that sends the `spark` and `assertion` blocks (`400`), **including a `PUT` that re-sends an unchanged assertion block**, so a GET-edit-PUT that sends back the stored blocks is refused;
+- MCP `create_guardian_rule` and `update_guardian_rule` with those blocks (`-32602`);
+- the dashboard Guard create form.
+
+A metadata-only update (REST, MCP or the dashboard Guard edit dialog) and enable/disable do not re-check the stored assertion, so they succeed and **keep the bad value**.
+
+**What an agent does with a stored bad value.** An agent with the strict parse (#8421, not in v0.16.0 or earlier) does not write it: the rule drifts and, in enforce mode, each fix fails. An agent at v0.16.0 or earlier writes the leading digits in enforce mode: `0x10` as 0, `007` as 7, `12abc` as 12.
+
+**Find affected rules.** List every rule (`GET /api/v1/guaranteed-state/rules`, or MCP `list_guardian_rules`) and check `assertion.params` inside each rule's `spec_json`. With `curl` and `jq`, this prints the `rule_id`, `enforcement_mode`, `value_type` and `expected` of each affected rule:
+
+```bash
+curl -sS -H "Authorization: Bearer $TOKEN" https://<server>/api/v1/guaranteed-state/rules |
+  jq -r '.data[] | . as $r
+    | (.spec_json | select(. != "") | fromjson | .assertion)
+    | select(.type == "registry-value-equals") | .params
+    | select(.value_type == "REG_DWORD" or .value_type == "REG_QWORD")
+    | (.expected | tostring) as $e
+    | (if .value_type == "REG_DWORD" then "4294967295" else "18446744073709551615" end) as $max
+    | select(($e | test("^(0|[1-9][0-9]*)$") | not)
+        or ($e | length) > ($max | length)
+        or (($e | length) == ($max | length) and $e > $max))
+    | [$r.rule_id, $r.enforcement_mode, .value_type, $e] | @tsv'
+```
+
+**What to do.** Fix each rule, or upgrade the agents to a build with the strict parse, which stops the wrong write but leaves the rule drifting until it is fixed. To fix a rule, send `spark`, `assertion` and `remediation` together with the corrected `expected` (`PUT` or `update_guardian_rule`), copying the other blocks from `spec_json`: a re-author that omits `remediation` replaces it with alert-only. The dashboard edit dialog cannot change `expected`.
+
+**Upgrading does not repair values already written.** Check the registry values named by the affected rules on the devices they reached. After the rule is corrected, an enforce rule writes the intended value where it is armed; an audit rule, a disabled rule or a deleted one writes nothing.
+
 ## ⚠️ Breaking: the generic inventory reads are confined to the caller's own devices, the MCP inventory tools move to `Inventory:Read` and answer in a new shape, and a refused service-scoped token has a new audit action
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer and every replica runs this build, and this page is not a procedure for a rolling or mixed-version upgrade. There is no supported rollback (see "Deployment contract (hard cutover)"); if a build is reverted anyway, each change below reverses: `POST /api/v1/inventory/evaluate` admits a service-scoped token again (narrowed to its service), the three MCP tools return to `Infrastructure:Read` (a role that gained them through `Inventory:Read` loses them), and a caller whose grant is held through a management group is refused again. A mixed fleet disagrees on the MCP `data` type (string or JSON value), on `results` or `records`, on the outer `result_truncated_by_cap`, and on paging (an earlier build ignores `cursor` and sends no `next_cursor`).
