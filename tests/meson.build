@@ -2162,6 +2162,7 @@ if build_server
       'unit/server/test_checked_pending_count.cpp', # #2146 D7: MCP approval mint pending-count throw-folding wrapper
 
       'unit/server/test_execution_event_bus.cpp',
+      'unit/server/test_sse_blocked_writer.cpp', # a slow SSE client's socket write must not hold a publisher: shared provider, take_queued_events, execution bus sweep
       'unit/server/test_approval_manager.cpp',
       'unit/server/test_approval_manager_bound.cpp', # #6062: origin-declared consume, bound request, excluded roots
       'unit/server/test_approval_read_tier.cpp', # #4654: the approval read tier (full vs reduced) pure rule

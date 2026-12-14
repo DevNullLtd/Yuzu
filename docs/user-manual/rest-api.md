@@ -16071,6 +16071,15 @@ event: command_response
 data: {"agent_id":"agent-01","command_id":"cmd-abc","status":"COMPLETED"}
 ```
 
+**Slow clients.** The server keeps at most 500 events, and at most 8 MiB, queued per connection. A client that reads more slowly than events are published has the oldest queued events discarded (an event larger than 8 MiB is discarded on its own), and the stream carries a frame that reports the gap before the events that follow it:
+
+```
+event: events-dropped
+data: {"type":"events-dropped","dropped_count":12,"reason":"per-connection queue cap exceeded"}
+```
+
+`GET /events` has no replay. After an `events-dropped` frame, re-read current state through the REST list routes.
+
 #### `GET /sse/executions/{id}`
 
 Per-execution Server-Sent Events stream introduced in v0.12.0. Backs the
@@ -16080,6 +16089,7 @@ inline drawer's live updates on the **Instructions → Executions** tab.
 - **`{id}`:** the execution id returned by `POST /api/instructions/:id/execute` or visible in the executions list (regex: `[A-Za-z0-9_-]{1,128}`).
 - **Content-Type:** `text/event-stream`
 - **Headers:** `Cache-Control: no-cache`, `X-Accel-Buffering: no` (so reverse proxies don't buffer the stream into chunks).
+- **Slow clients:** at most 500 events, and 8 MiB, stay queued per connection. When the oldest are discarded, the stream carries the same `events-dropped` frame as `GET /events` ahead of the events that follow the gap; reconnect with `Last-Event-ID` to replay what the ring buffer still holds.
 
 **Forensics-tier output is not published (#4990).** The live output events never carry a row written by a Forensics-tier plugin (`app_usage`, `browser_inventory`, `certificates`, `execution_artifacts`, `file_search`, `interaction`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), whoever is subscribed, and the failure text in the execution events of such a command is a short machine token or the fixed value `forensics_error`. Read the rows through the response routes, which require `Forensics:Read`. Such a frame publishes nothing to the live output stream, not even a notice (the timing and command-status events, which carry no plugin output, still go out), so the dashboard Console's results table stays on its "Waiting for results..." placeholder for such an action; open the execution results instead.
 
