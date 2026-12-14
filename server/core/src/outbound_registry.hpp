@@ -195,7 +195,8 @@ template <class E>
 }
 
 // --- bounds ------------------------------------------------------------------------------------
-// The numeric bounds the validator reads from here. The contract doc lists these and the rest.
+// The numeric bounds the validator, the renderer and the Retry-After reader read from here. The
+// contract doc lists these and the rest.
 // Not here, as literals in outbound_request_definition.cpp: the 64-byte name length, the 20 and 5
 // byte worst cases of an Integer and a Boolean in a header value, and the 100 to 599 status range.
 

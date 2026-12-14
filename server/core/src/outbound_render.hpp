@@ -10,8 +10,11 @@
 /// Pure: no I/O, no clock, no store, no transport and no secret type. `render` holds no
 /// credential: it checks the name of the auth header and copies it into the result, and a later
 /// step applies the credential. `render` does not validate the definition (that is a load-time
-/// cost, validate_definition); it is total on a definition that was never validated, and a
-/// definition it cannot render faithfully gives `BadDefinition`, never a request.
+/// cost, validate_definition). On a definition that was never validated it does not throw, and
+/// it refuses with `BadDefinition` what it cannot render safely: a variable, header name or
+/// guarantee the template misuses, a bound on the template itself, a wire key where validation
+/// would refuse one. It does not check what only validation checks, such as the outcome rules,
+/// the extraction specs and whether the body holds the wire key at its declared pointer.
 ///
 /// What render() and canonical_variable_bytes() check about the values first (both do):
 ///   - every declared variable has a value (MissingVariable) and nothing else has one
@@ -55,7 +58,8 @@
 /// allocation failure (`std::bad_alloc`) can escape.
 ///
 /// The enum dispatches of this file, encode_for and content_type_of, are exhaustive switches with
-/// no default: a new enumerator is a compiler warning and a failing sweep test (kRows tables).
+/// no default: a new enumerator is a compiler warning (-Wswitch) and a failed static_assert on
+/// its kRows table.
 
 #include <cstdint>
 #include <expected>
@@ -75,8 +79,8 @@ using HeaderList = std::vector<std::pair<std::string, std::string>>;
 
 /// What a request needs to attach the connection's credential, and no more. `header_name` is
 /// meaningful for ApiKeyHeader only (the header that carries the key) and is empty for None,
-/// Basic and BearerStatic, which use the Authorization header the injector owns. It holds no
-/// secret: the credential itself is never part of a definition, a render input or a result.
+/// Basic and BearerStatic, which use the reserved Authorization header. It holds no secret: the
+/// credential itself is never part of a definition, a render input or a result.
 struct AuthInjection {
     AuthScheme scheme = AuthScheme::None;
     std::string header_name;
@@ -95,8 +99,8 @@ struct RenderedRequest {
 /// The value of every variable, by name. Every value is text, whatever the variable's type.
 using VariableValues = std::map<std::string, std::string, std::less<>>;
 
-/// What render() needs besides the definition. Call-time only: it borrows its members and must
-/// not outlive them or be stored.
+/// What render() needs besides the definition. Call-time only: it borrows the value map and the
+/// two string views and must not outlive them or be stored.
 struct RenderInput {
     std::string_view path_prefix; ///< the connection's path prefix ("" or "/" is the root)
     AuthInjection auth;

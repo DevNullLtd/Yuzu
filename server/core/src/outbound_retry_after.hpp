@@ -9,7 +9,7 @@
 /// cut down to the horizon.
 ///
 /// Pure: `now` and the request's expiry are passed in (EvalContext); nothing reads a clock, sends
-/// anything or keeps state. Header-only declarations here, the parsing in outbound_retry_after.cpp.
+/// anything or keeps state. The declarations are here, the parsing is in outbound_retry_after.cpp.
 ///
 /// Rules for one header value (parse_retry_after):
 ///   - SP and HTAB are trimmed at both ends. A value that is empty after the trim, or longer than

@@ -6,7 +6,7 @@
 /// body of one vendor call as templates, the variables that fill them, and how a response is to
 /// be read. Nothing here sends anything, renders anything or reads a response.
 ///
-/// What validation guarantees, and the renderer (next PR) relies on:
+/// What validation guarantees, and the renderer (outbound_render.hpp) relies on:
 ///   - a variable can land only where a position encoder handles it: a whole path segment, a
 ///     query value, part of a header value, or a whole JSON leaf of the body. It cannot reach the
 ///     method, a header name, a query name, a JSON key or any structure; those are constants.
