@@ -287,13 +287,15 @@ TEST_CASE("fix wiring: a stale drift is dropped, a write already made is still r
     const auto sent = drain_all(*j.rt);
     REQUIRE(sent.size() == 1);
     CHECK(sent[0].drift.remediation_attempted);
+    CHECK(j.rt->report_fix("nope", 1, d, 1)); // the rule is gone, the write was made
+    CHECK(drain_all(*j.rt).size() == 1);
     j.rt->begin_stop();
     CHECK(j.rt->report_fix("r1", held[0].generation, d, 1));
     CHECK(drain_all(*j.rt).empty());
     j.rt->set_fix_observer({});
 }
 
-TEST_CASE("fix wiring: a re-attached unchanged rule is marked on its next signal only",
+TEST_CASE("fix wiring: a re-pushed rule is marked on its next signal only",
           "[guardian][fix]") {
     Joined j;
     std::vector<FixSignal> held;
@@ -301,7 +303,7 @@ TEST_CASE("fix wiring: a re-attached unchanged rule is marked on its next signal
         held.insert(held.end(), batch.begin(), batch.end());
     });
     j.rt->evaluate_key(j.key, EvalReason::Initial);
-    REQUIRE(j.rt->attach_rule("r1", reg_spec(), reg_rule(), true).has_value());
+    j.rt->mark_repushed("r1");
     j.rt->evaluate_key(j.key, EvalReason::Convergence);
     j.rt->evaluate_key(j.key, EvalReason::Convergence);
     REQUIRE(held.size() == 3);
@@ -352,6 +354,71 @@ TEST_CASE("fix wiring: a drift sent after a newer compliant edge is followed by 
     REQUIRE_FALSE(sent.empty());
     CHECK(sent.back().drift.compliant);
     j.rt->set_fix_observer({});
+}
+
+TEST_CASE("fix wiring: a late result of a replaced rule is followed by the live verdict",
+          "[guardian][fix]") {
+    for (const bool live_is_compliant : {true, false}) {
+        CAPTURE(live_is_compliant);
+        Joined j;
+        std::vector<FixSignal> held;
+        j.rt->set_fix_observer([&held](const std::vector<FixSignal>& batch) {
+            held.insert(held.end(), batch.begin(), batch.end());
+        });
+        j.rt->evaluate_key(j.key, EvalReason::Initial);
+        REQUIRE(held.size() == 1);
+        const std::uint64_t old_generation = held[0].generation;
+        auto edited = reg_rule();
+        edited.enforce = false; // audit: the evaluation reports by itself
+        edited.expected_value = live_is_compliant ? "bad" : "other";
+        {
+            std::lock_guard<std::mutex> lk{j.world->mu};
+            j.world->value = "bad";
+        }
+        REQUIRE(j.rt->attach_rule("r1", reg_spec(), edited, true).has_value());
+        j.rt->evaluate_key(j.key, EvalReason::Initial);
+        const auto before = drain_all(*j.rt);
+        REQUIRE_FALSE(before.empty());
+        REQUIRE(before.back().drift.compliant == live_is_compliant);
+
+        GuardDrift late = held[0].drift;
+        late.remediation_attempted = true;
+        late.remediation_success = !live_is_compliant; // the opposite of the live verdict
+        REQUIRE(j.rt->report_fix("r1", old_generation, late, 1));
+        j.rt->evaluate_key(j.key, EvalReason::Convergence);
+        const auto sent = drain_all(*j.rt);
+        REQUIRE(sent.size() == 2);
+        CHECK(sent.back().drift.compliant == live_is_compliant);
+        CHECK_FALSE(sent.back().drift.remediation_attempted);
+        j.rt->set_fix_observer({});
+    }
+}
+
+TEST_CASE("fix wiring: a service that leaves a pending state starts its hold again",
+          "[guardian][fix]") {
+    auto world = std::make_shared<World>();
+    GuardianSparkRuntime::Config cfg;
+    cfg.service_pending_hold_ms = 200;
+    auto rt = std::make_shared<GuardianSparkRuntime>(std::make_shared<Reader>(world),
+                                                     std::make_shared<Backend>(), cfg);
+    const SparkSpec spec{SparkType::Service, ServiceSparkParams{"spooler"}};
+    RuleAssertion a;
+    a.kind = AssertionKind::ServiceRunning;
+    a.rule_id = "s1";
+    REQUIRE(rt->attach_rule("s1", spec, a, true).has_value());
+    const auto read = [&](ReadResult<ServiceRunState> state) {
+        {
+            std::lock_guard<std::mutex> lk{world->mu};
+            world->svc = std::move(state);
+        }
+        rt->evaluate_key(spark_key(spec), EvalReason::Convergence);
+    };
+    read(read_pending<ServiceRunState>());
+    read(read_known(ServiceRunState::Running));
+    std::this_thread::sleep_for(250ms);
+    (void)drain_all(*rt);
+    read(read_pending<ServiceRunState>());
+    CHECK(drain_all(*rt).empty());
 }
 
 TEST_CASE("fix wiring: a service between states gives no verdict and no event", "[guardian][fix]") {

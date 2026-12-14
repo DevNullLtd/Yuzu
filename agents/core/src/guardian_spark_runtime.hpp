@@ -1321,13 +1321,18 @@ public:
     /// record says so when it is stored; this covers the time until then.
     void mark_fixed(const std::string& rule_id, std::uint64_t generation);
 
+    /// A push re-delivered this unchanged rule on purpose: its next fix signal says so, and
+    /// the fix path restarts its retry policy.
+    void mark_repushed(const std::string& rule_id);
+
     /// True while `generation` is the active generation of `rule_id`.
     [[nodiscard]] bool still_current(const std::string& rule_id, std::uint64_t generation) const;
 
     /// Buffer the fix observer's record for an armed generation: a fix result, or the
     /// plain drift. For a signalled drift this is the only drift report, because the
     /// evaluation does not enqueue its own. False = the outbox is full, try again.
-    /// True otherwise, including a stale generation or a stopping runtime (dropped).
+    /// True otherwise. A record of a write already made is buffered even for a stale
+    /// generation; any other stale record, and anything while stopping, is dropped.
     [[nodiscard]] bool report_fix(const std::string& rule_id, std::uint64_t generation,
                                   const GuardDrift& record, std::int64_t detected_wall_ns);
     /// Test seam: the next signal build fails as an allocation failure would.

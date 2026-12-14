@@ -46,7 +46,7 @@ struct Actions : IFixActions {
         std::unique_lock<std::mutex> lk{mu};
         wrote.push_back(a.value_name);
         wrote_on = std::this_thread::get_id();
-        cv.wait_for(lk, 30s, [this, &a] {
+        cv.wait_for(lk, 300s, [this, &a] { // outlasts a scaled spin_until
             return !hold || (!hold_only.empty() && hold_only != a.value_name);
         });
         return result;
@@ -145,6 +145,12 @@ struct Rig {
     }
     void settle() {
         REQUIRE(yuzu::test::spin_until([this] { return co->idle_for_test(); }));
+    }
+    /// settle() does not wait for a write that is running.
+    void rest() {
+        settle();
+        REQUIRE(yuzu::test::spin_until([this] { return co->active_workers() == 0; }));
+        settle();
     }
     void advance(std::chrono::milliseconds d) {
         ms->fetch_add(d.count());
@@ -706,7 +712,7 @@ TEST_CASE("fix coordinator: a quiet reset below the write spacing still lets bou
     Rig rig;
     for (int i = 0; i < 4; ++i) {
         rig.send(bounded(rig, "a", 2, 3000));
-        rig.settle();
+        rig.rest();
         rig.advance(6s); // past the spacing, and longer than the authored quiet reset
     }
     CHECK(rig.actions->count() == 2);
@@ -717,6 +723,7 @@ TEST_CASE("fix coordinator: a re-delivered unchanged rule restarts a given-up po
     Rig rig;
     for (int i = 0; i < 3; ++i) {
         rig.send(bounded(rig, "a", 1, 60000));
+        rig.rest();
         rig.advance(6s);
     }
     CHECK(rig.actions->count() == 1);
@@ -775,6 +782,20 @@ TEST_CASE("fix coordinator: a batch larger than the record cap is not trimmed un
     rig.feed(batch);
     rig.expect(0, 5);
     CHECK(rig.co->dropped_records() == 0);
+}
+
+TEST_CASE("fix coordinator: records the port refuses are trimmed to the cap", "[guardian][fix]") {
+    Rig rig{GuardianFixCoordinator::Config{.max_pending_records = 2}};
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = true;
+    }
+    rig.co->set_enabled(false);
+    std::vector<FixSignal> batch;
+    for (const char* id : {"a", "b", "c", "d", "e"})
+        batch.push_back(drift(rig, id));
+    rig.feed(batch);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.co->dropped_records() == 3; }));
 }
 
 TEST_CASE("fix coordinator: stop while a fix pass returns from its write", "[guardian][fix]") {

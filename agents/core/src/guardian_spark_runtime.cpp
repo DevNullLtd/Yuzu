@@ -3392,8 +3392,6 @@ GuardianSparkRuntime::attach_core(const std::string& key, std::string rule_id, S
         auto reuse = reuse_existing_locked(key, rule_id, spec, *rg, health_probe);
         if (reuse) {
             reuse->skipped = true; // reported up so apply_rules can name the preserved rule
-            if (const auto live = rules_.find(rule_id); live != rules_.end())
-                live->second->fix_repushed = true; // taken by the next fix signal
             // #5718: a push carrying emit_verdicts asks a healthy, unchanged, COMMITTED rule for a
             // fresh verdict. Only the Armed skip qualifies: a Reobserved skip (this rule's own
             // identical arm still in flight, or a retained wedge re-observed above) sets no bit,
@@ -6110,7 +6108,12 @@ bool GuardianSparkRuntime::report_fix(const std::string& rule_id, std::uint64_t 
         // A successful write restored the value: the result already says so, so the
         // compliant read that follows is not a second edge (as the legacy guards do).
         if (!current) {
-            // nothing of this generation's eval state is left to correct
+            // The server now holds the old rule's result as this rule id's last word. Make the
+            // live rule say its own verdict again, compliant or drifted, on its next pass.
+            if (it != rules_.end() && it->second->active) {
+                it->second->eval.emit.last_compliant.reset();
+                it->second->eval.emit.last_emit.reset();
+            }
         } else if (record.remediation_attempted && record.remediation_success)
             it->second->eval.emit.last_compliant = true;
         // A drift record can arrive after a newer pass committed compliant. Note that the
@@ -6127,6 +6130,12 @@ bool GuardianSparkRuntime::report_fix(const std::string& rule_id, std::uint64_t 
 void GuardianSparkRuntime::set_fix_observer(FixObserver observer) {
     std::lock_guard<std::mutex> lk{registry_mu_};
     fix_observer_ = std::move(observer);
+}
+
+void GuardianSparkRuntime::mark_repushed(const std::string& rule_id) {
+    std::lock_guard<std::mutex> lk{registry_mu_};
+    if (const auto it = rules_.find(rule_id); it != rules_.end())
+        it->second->fix_repushed = true; // taken by the next fix signal
 }
 
 void GuardianSparkRuntime::mark_fixed(const std::string& rule_id, std::uint64_t generation) {

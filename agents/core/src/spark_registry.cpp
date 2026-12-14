@@ -48,10 +48,10 @@
  *   - unwatch(): mark inactive, disarm the wait, hand the whole RegWatch to a
  *     detached drain worker (`drain_lane_`) that performs the blocking callback
  *     drain and closes the handles. O(microseconds) on the control path.
- *   - on_fire(): records the observation gap and launches the re-arm probe
- *     (launch-and-poll, never a bounded wait on the pool thread - amendment
- *     8), then emits the known-good fire with mu_ released; a timed retry
- *     backstop replaces the old code's deaf-forever failure.
+ *   - on_fire(): records the observation gap, emits the known-good fire with
+ *     mu_ released, then launches the re-arm probe (launch-and-poll, never a
+ *     bounded wait on the pool thread - amendment 8); a timed retry backstop
+ *     replaces the old code's deaf-forever failure.
  *   - a joined `sweeper_` thread polls outstanding probes/drains, commits late
  *     results, retries on a schedule, and is the SINGLE producer of fault()
  *     edges and synthetic fires (dispatched with mu_ released).

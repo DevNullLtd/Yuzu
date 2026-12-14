@@ -21,7 +21,8 @@
  * returns holds its own key, which is not written again until it does; after 5 s
  * that key's events are no longer dispatched to it, and one already waiting goes
  * to the recheck thread. Past max_fixers keys share one overflow thread, which is
- * replaced (up to 8 times) if a write on it stalls while others wait.
+ * replaced if a write on it stalls while others wait, with at most 8 stalled
+ * threads alive at a time.
  * While any key has a thread the policy thread wakes at least once a second: a
  * job's deadline is seen then, and withdrawn rules are dropped.
  *

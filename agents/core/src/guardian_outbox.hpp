@@ -28,8 +28,8 @@
  *     per rule independently; a health event never overwrites a pending compliance
  *     event for the same rule. Lifecycle is NOT a domain this class accepts - see
  *     GuardianLifecycleLog below and enqueue()'s rejection of it.
- *   - generation-tagged, purged on rule update/disable. A stale entry from a
- *     superseded generation is dropped, never sent.
+ *   - generation-tagged, purged on rule update/disable: a stale verdict from a
+ *     superseded generation is dropped. The result of a fix write is kept and sent.
  *   - event_id + timestamp fixed at ENQUEUE (the caller sets them; this stays free
  *     of clock/randomness). Coalescing replaces with the latest observation's id+ts.
  *   - full-cap => reject (caller leaves the eval pending) + bump the backpressure
@@ -290,7 +290,7 @@ public:
     }
 
     /// Pop the head IFF it is STILL the entry with `event_id` - i.e. a coalesce (which
-    /// replaces the node in place with a fresh event_id) or a drop_rule/purge_stale
+    /// gives the entry a fresh event_id) or a drop_rule/purge_stale
     /// during the unlocked send did not replace/remove it. Returns true iff popped.
     /// event_id is globally unique per enqueue, so it pins the exact sent entry.
     bool pop_front_if(std::string_view event_id) {
@@ -382,8 +382,8 @@ private:
 /// APPEND-ONLY audit log for Lifecycle (guard.armed / guard.disarmed / guard.errored)
 /// entries (ADR-0021 Stage 2 rung 7, audit-on-arm). Deliberately NOT the same
 /// structure as GuardianOutbox: that class coalesces per (domain, rule_id) -
-/// latest wins - and its drop_rule()/purge_stale() erase every domain for a
-/// rule, INCLUDING Lifecycle. Both are correct and desired for a live
+/// latest wins - and its drop_rule()/purge_stale() erase a rule's entries
+/// (drop_rule keeps fix results). Both are correct and desired for a live
 /// compliance/health verdict (only the latest matters, and a withdrawn rule's
 /// stale verdict must not send) but WRONG for an audit trail: a rule armed then
 /// quickly disabled must not have its "armed" evidence silently coalesced away

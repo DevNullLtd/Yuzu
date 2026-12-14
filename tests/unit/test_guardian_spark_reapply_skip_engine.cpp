@@ -784,6 +784,36 @@ TEST_CASE("#4415 PR-A (1): an identical full_sync re-push of R healthy rules tou
     CHECK(r.engine->policy_generation() == kGen);
 }
 
+TEST_CASE("fix path: a push restarts a rule's fix policy, the server's retry of it does not",
+          "[spark][guardian][reconcile][fix]") {
+    constexpr int R = 2;
+    Rig r;
+    r.open();
+    std::vector<gpb::GuaranteedStateRule> rules;
+    std::vector<std::string> ids;
+    for (int i = 0; i < R; ++i) {
+        ids.push_back("r" + std::to_string(i));
+        rules.push_back(file_rule(ids.back(), r.make_file("t" + std::to_string(i))));
+    }
+    r.dispatch(push_bytes(rules, kGen));
+    REQUIRE(r.wait_armed(R));
+    REQUIRE(r.wait_generation(kGen));
+    CHECK(r.engine->last_fix_repush_marks_for_test() == 0); // first arm
+
+    r.dispatch(push_bytes(rules, kGen)); // an operator re-push to a converged agent
+    CHECK(r.engine->last_fix_repush_marks_for_test() == R);
+
+    r.fm->hang_next_watch(); // the added rule never arms, so the new generation is held
+    rules.push_back(file_rule("held", r.make_file("held")));
+    r.dispatch(push_bytes(rules, kGen + 1));
+    CHECK(r.engine->last_fix_repush_marks_for_test() == R);
+    REQUIRE(r.engine->policy_generation() == kGen);
+
+    // The same push again (emit_verdicts so the ledger does not suppress it).
+    r.dispatch(push_bytes(rules, kGen + 1, /*full_sync=*/true, /*emit_verdicts=*/true));
+    CHECK(r.engine->last_fix_repush_marks_for_test() == 0);
+}
+
 // =================================================================================================
 // 2. full_sync OMITTING a rule detaches exactly that rule's key, including the shared-key case.
 //    RED-BY-DESIGN. Mutations: delete the scoped full_sync filter (re-introduces the global

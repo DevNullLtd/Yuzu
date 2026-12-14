@@ -240,7 +240,9 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             return;
         it->second.strategy.emplace(policy_of(s.assertion));
         it->second.act_on_next_drift = true;
-        it->second.wake_at.reset();
+        // A write already queued must not put the old policy back if it is skipped.
+        if (const auto job = jobs.find(it->second.job); job != jobs.end())
+            job->second.prior_strategy.reset();
     }
 
     /// decide() sees only admitted writes, min_write_spacing apart, so a shorter quiet
@@ -269,7 +271,8 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 return true;
             }
         }
-        if (s.verdict != ComplianceVerdict::Drifted || !t_pass->judged.contains(s.rule_id))
+        if (s.verdict != ComplianceVerdict::Drifted || s.repushed || // judge it afresh
+            !t_pass->judged.contains(s.rule_id))
             return false;
         alert_if_due(s); // the gate refused it, and has set any wake
         return true;
@@ -352,6 +355,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             if (wrote)
                 mark_fixed(t.rule_id, t.generation);
             pass.done.back().outcome = out; // admit_write added this job's entry
+            log_write(t.rule_id, out);
             if (wrote)
                 pre.fixed.insert(t.rule_id);
             // What was read before a write of this pass is handed on, so the evaluation
@@ -363,8 +367,6 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             if (out.service_seen && !pre.service)
                 pre.service = out.service_seen;
         }
-        for (const Pass::Done& d : pass.done)
-            log_write(d.rule_id, d.outcome);
         t_pass = &pass;
         try {
             report(pre);
@@ -902,7 +904,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 continue;
             j.overdue = true;
             try {
-                spdlog::warn("Guardian: a write for rule '{}' has not returned; its key is not "
+                spdlog::warn("Guardian: a write for rule '{}' has not finished; its key is not "
                              "written again until it does",
                              yuzu::log_id_token(j.rule_id));
             } catch (...) {}
@@ -1005,10 +1007,10 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         const std::shared_ptr<Fixer> old = it->second;
         if (!old->running || old->writes.empty() || now - old->busy_since <= cfg.fixer_stall)
             return;
-        fixers.erase(it);
+        auto node = fixers.extract(it); // putting it back allocates nothing
         const std::shared_ptr<Fixer> next = ensure_fixer_locked(std::string{});
         if (!next) {
-            fixers.emplace(std::string{}, old);
+            fixers.insert(std::move(node));
             return;
         }
         next->writes.swap(old->writes);

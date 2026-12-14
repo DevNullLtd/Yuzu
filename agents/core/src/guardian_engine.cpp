@@ -2428,6 +2428,15 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
                                   *spark_runtime_) == GuardianArmAckLedger::RetryDecision::Suppress)
         return ack_ledger_->applied_count();
 
+    // A push identical to the last one applied, while this agent still reports another
+    // generation, is the server retrying: it must not restart a given-up fix policy.
+    repush_is_retry_ = !content_id.empty() && content_id == last_applied_content_id_ &&
+                       push.policy_generation() == last_applied_generation_ &&
+                       (boot_unresolved_ || policy_generation_ != push.policy_generation());
+    last_applied_content_id_ = content_id;
+    last_applied_generation_ = push.policy_generation();
+    fix_repush_marks_ = 0;
+
     // Supersedes whatever the previous push's application still had pending (a stale
     // receipt from a superseded generation can never satisfy this one - see
     // GuardianArmAckLedger's own doc). `applied` is a placeholder here - the real
@@ -3186,6 +3195,11 @@ std::string GuardianEngine::last_full_sync_preserved_line_for_test() const {
 std::string GuardianEngine::last_full_sync_rebuild_line_for_test() const {
     std::lock_guard lock(mtx_);
     return last_full_sync_rebuild_line_for_test_;
+}
+
+std::size_t GuardianEngine::last_fix_repush_marks_for_test() const {
+    std::lock_guard lock(mtx_);
+    return fix_repush_marks_;
 }
 
 std::size_t GuardianEngine::last_verdict_resync_marked_for_test() const {
@@ -4045,6 +4059,10 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
             if (res->verdict_forced)
                 ++verdict_resync_marked_; // #5718: mtx_ held; reset at the top of apply_rules' loop
             if (res->skipped) {
+                if (!repush_is_retry_) {
+                    spark_runtime_->mark_repushed(rule.rule_id());
+                    ++fix_repush_marks_;
+                }
                 if (res->kind == GuardianSparkRuntime::ArmOutcomeKind::Armed) {
                     preserved_tally_.note(rule.rule_id());
                     // #7658: the CONFIRMED skip only; the pending skip below is not counted.

@@ -1105,6 +1105,8 @@ public:
     /// at the start of every apply_rules' rule loop, so it reads 0 after an unflagged push.
     /// Locked. No production caller.
     [[nodiscard]] std::size_t last_verdict_resync_marked_for_test() const;
+    /// Unchanged rules the last applied push marked to restart their fix policy.
+    [[nodiscard]] std::size_t last_fix_repush_marks_for_test() const;
 
     /// TEST-ONLY (#5718): the exact `Guardian: census resync requested (marked=N, full_sync=B,
     /// path=P)` line the most recent FLAGGED apply_rules emitted (empty before the first). Recorded
@@ -1697,6 +1699,11 @@ private:
     /// preserved_tally_ at the start of each apply_rules' rule loop, incremented by
     /// reconcile_rule_locked when attach_rule reports an Armed skip it marked).
     std::size_t verdict_resync_marked_{0};
+    // mtx_. Spark fix path: an automatic retry of a push must not restart a retry policy.
+    bool repush_is_retry_{false};
+    std::string last_applied_content_id_;
+    std::uint64_t last_applied_generation_{0};
+    std::size_t fix_repush_marks_{0};
     /// TEST-ONLY (see last_census_resync_line_for_test); empty = none emitted yet.
     std::string last_census_resync_line_for_test_;
     /// TEST-ONLY (see census_resync_line_count_for_test).
