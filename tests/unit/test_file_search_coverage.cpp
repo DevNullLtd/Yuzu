@@ -212,6 +212,17 @@ TEST_CASE("coverage: a not_searched volume with the volume_unreadable reason is 
     CHECK(fs::format_coverage_rows(e)[1] == "volume|/D:|ext4|not_searched|volume_unreadable|extents=not_collected|entries=0");
 }
 
+TEST_CASE("coverage: a not_searched volume with the snapshot reason is valid and never complete",
+          "[file_search][coverage]") {
+    fs::CoverageEnvelope e;
+    e.volumes = {vol("/", fs::VolumeState::complete, fs::Reason::none),
+                 vol("/Volumes/snap", fs::VolumeState::not_searched, fs::Reason::snapshot)};
+    CHECK(e.valid());
+    CHECK_FALSE(e.complete());
+    CHECK(fs::format_coverage_rows(e)[1] ==
+          "volume|/Volumes/snap|ext4|not_searched|snapshot|extents=not_collected|entries=0");
+}
+
 TEST_CASE("coverage: every reason and gap cause is spelled, and the shared tokens are equal",
           "[file_search][coverage]") {
     using fs::GapCause;
