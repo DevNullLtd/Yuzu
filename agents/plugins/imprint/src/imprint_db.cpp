@@ -1002,7 +1002,7 @@ std::expected<int64_t, std::string> ImprintDb::put_file(const FileInfo& f) {
     return in_write_txn([&] { return put_file_locked(f); });
 }
 
-std::expected<int64_t, std::string> ImprintDb::put_file_locked(const FileInfo& f) {
+std::expected<FileInfo, std::string> ImprintDb::resolve_sighting_locked(const FileInfo& f) {
     FileInfo seen = f;
     if (!seen.incarnation_known) {
         // A sighting with no incarnation of a file that has exactly one known row is that row.
@@ -1021,30 +1021,46 @@ std::expected<int64_t, std::string> ImprintDb::put_file_locked(const FileInfo& f
         if (auto r = rekey_unknown_row(db_.get(), seen); !r)
             return std::unexpected(std::move(r.error()));
     }
-    auto stmt = prepare(
-        db_.get(),
+    return seen;
+}
+
+namespace {
+
+// A refresh drops the digest, its continuity and its reason when it changes the size or the time
+// (the stored digest describes other bytes) and when the row reads skipped as a placeholder (a file
+// seen as a local file has bytes to read). An unchanged refresh keeps them. Every right-hand side
+// reads the row as it was before the update.
+constexpr const char* kRearm = "(files.size <> excluded.size OR files.mtime_ns <> excluded.mtime_ns OR "
+                               "(files.hash_state = 'skipped' AND files.hash_reason = 'placeholder'))";
+
+std::string put_file_sql() {
+    const std::string rearm = kRearm;
+    const auto keep = [&](const char* column, const char* when_rearmed) {
+        return std::format("{0} = CASE WHEN {1} THEN {2} ELSE files.{0} END", column, rearm,
+                           when_rearmed);
+    };
+    return std::format(
         "INSERT INTO files(volume_id, file_id, incarnation, incarnation_known, stream, size, "
         "mtime_ns, hash_state, changed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8) "
         "ON CONFLICT(volume_id, file_id, incarnation, stream) DO UPDATE SET size = excluded.size, "
-        "mtime_ns = excluded.mtime_ns, changed_at = excluded.changed_at, "
-        // A refresh that changes the size or the time drops the digest and its continuity: the
-        // stored digest describes other bytes. An unchanged refresh keeps them.
-        // Every right-hand side reads the row as it was before this update.
-        "hash_state = CASE WHEN files.size <> excluded.size OR files.mtime_ns <> excluded.mtime_ns "
-        "THEN 'pending' ELSE files.hash_state END, "
-        "sha256 = CASE WHEN files.size <> excluded.size OR files.mtime_ns <> excluded.mtime_ns "
-        "THEN NULL ELSE files.sha256 END, "
-        "continuity = CASE WHEN files.size <> excluded.size OR files.mtime_ns <> excluded.mtime_ns "
-        "THEN NULL ELSE files.continuity END, "
-        "hashed_at = CASE WHEN files.size <> excluded.size OR files.mtime_ns <> excluded.mtime_ns "
-        "THEN 0 ELSE files.hashed_at END, "
-        "hash_reason = CASE WHEN files.size <> excluded.size OR files.mtime_ns <> excluded.mtime_ns "
-        "THEN '' ELSE files.hash_reason END RETURNING file_row");
+        "mtime_ns = excluded.mtime_ns, changed_at = excluded.changed_at, {}, {}, {}, {}, {} "
+        "RETURNING file_row",
+        keep("hash_state", "'pending'"), keep("sha256", "NULL"), keep("continuity", "NULL"),
+        keep("hashed_at", "0"), keep("hash_reason", "''"));
+}
+
+} // namespace
+
+std::expected<int64_t, std::string> ImprintDb::put_file_locked(const FileInfo& f) {
+    const auto seen = resolve_sighting_locked(f);
+    if (!seen)
+        return std::unexpected(std::move(seen.error()));
+    auto stmt = prepare(db_.get(), put_file_sql().c_str());
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
-    if (!bind_all(stmt->get(), seen.volume_id, seen.file_id, seen.incarnation,
-                  int64_t{seen.incarnation_known ? 1 : 0}, std::string_view{seen.stream},
-                  seen.size, seen.mtime_ns, seen.changed_at))
+    if (!bind_all(stmt->get(), seen->volume_id, seen->file_id, seen->incarnation,
+                  int64_t{seen->incarnation_known ? 1 : 0}, std::string_view{seen->stream},
+                  seen->size, seen->mtime_ns, seen->changed_at))
         return std::unexpected(std::format("put file: bind: {}", sqlite3_errmsg(db_.get())));
     if (sqlite3_step(stmt->get()) != SQLITE_ROW)
         return std::unexpected(std::format("put file: {}", sqlite3_errmsg(db_.get())));

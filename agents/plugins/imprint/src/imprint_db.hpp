@@ -383,6 +383,10 @@ private:
     std::expected<int64_t, std::string>
     ensure_dir_locked(int64_t volume_id, std::optional<int64_t> parent_dir_row, std::string_view name,
                       int64_t depth, int64_t newest_change_at);
+    /// The row a sighting of `f` is stored under: a sighting with no incarnation of a file that has
+    /// exactly one known row takes that row's incarnation, and a known sighting re-keys the unknown
+    /// row of the same file.
+    std::expected<FileInfo, std::string> resolve_sighting_locked(const FileInfo& f);
     std::expected<int64_t, std::string> put_file_locked(const FileInfo& f);
     std::expected<int64_t, std::string> add_path_locked(int64_t file_row, int64_t dir_row,
                                                         std::string_view name);

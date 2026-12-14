@@ -910,6 +910,34 @@ TEST_CASE("imprint db: a changed refresh re-arms pending, an unchanged one keeps
     }
 }
 
+TEST_CASE("imprint db: a row skipped as a placeholder is re-armed by a local sighting",
+          "[imprint][db][files]") {
+    // A file seen again with bytes to read goes back to pending whatever its size and time say; a
+    // row skipped for another reason stays as it is while nothing about the file changes.
+    Store s{"yuzu_test_imprint_placeholder_rearm_"};
+    FileInfo f;
+    f.volume_id = s.volume;
+    f.file_id[0] = 12;
+    f.incarnation_known = true;
+    f.incarnation = 2;
+    f.size = 100;
+    f.mtime_ns = 5000;
+    const auto row = *s.db->put_file(f);
+    const std::string where = " FROM files WHERE file_row = " + std::to_string(row);
+    const auto skip_as = [&](const char* reason) {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), (std::string{"UPDATE files SET hash_state = 'skipped', hash_reason = '"} +
+                             reason + "' WHERE file_row = " + std::to_string(row))
+                                .c_str());
+    };
+    skip_as("link");
+    REQUIRE(*s.db->put_file(f) == row);
+    CHECK(count_of(s, "SELECT hash_state || '/' || hash_reason" + where) == "skipped/link");
+    skip_as("placeholder");
+    REQUIRE(*s.db->put_file(f) == row);
+    CHECK(count_of(s, "SELECT hash_state || '/' || '[' || hash_reason || ']'" + where) == "pending/[]");
+}
+
 TEST_CASE("imprint db: a known incarnation replaces an unknown one, and an unknown sighting never "
           "alters a known row",
           "[imprint][db][files]") {
