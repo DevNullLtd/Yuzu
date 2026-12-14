@@ -248,8 +248,8 @@ TEST_CASE("T6r render path: constants . .. ... a..b refused, variable segments r
     RequestDefinition v = bare();
     v.path_segments = {Constant{"records"}, VariableRef{"item"}};
     v.variables = {string_var("item")};
-    for (const std::string bad : {"/"s, "a/b"s, "\\"s, "."s, ".."s, "a..b"s, "%41"s, "a%2Fb"s, ""s,
-                                  "\x01"s, "a\nb"s, "a\r\nb"s, "a\x7F"s}) {
+    for (const std::string& bad : {"/"s, "a/b"s, "\\"s, "."s, ".."s, "a..b"s, "%41"s, "a%2Fb"s, ""s,
+                                   "\x01"s, "a\nb"s, "a\r\nb"s, "a\x7F"s}) {
         INFO("value of " << bad.size() << " bytes");
         CHECK(fault_of(v, Vals{{"item", bad}}) == Fault::Encode);
     }
@@ -461,7 +461,7 @@ TEST_CASE("T9r render body: bad text refused without a throw", "[outbound_render
     RequestDefinition d = bare();
     d.body_template = json::parse(R"({"v":{"$var":"item"}})");
     d.variables = {string_var("item", 256)};
-    for (const std::string bad :
+    for (const std::string& bad :
          {"\xC0\xAF"s, "a\xFF"s, "\xED\xA0\x80"s, "\xF4\x90\x80\x80"s, "\xC3"s, "a\0b"s, "\0"s}) {
         INFO("value of " << bad.size() << " bytes");
         std::optional<RenderFault> f;
@@ -469,7 +469,7 @@ TEST_CASE("T9r render body: bad text refused without a throw", "[outbound_render
         CHECK(f == Fault::BadValue);
     }
     // Text that is not UTF-8, or holds NUL, in the template itself (an unvalidated definition).
-    for (const std::string bad : {"\xC0\xAF"s, "a\xFF"s, "a\0b"s}) {
+    for (const std::string& bad : {"\xC0\xAF"s, "a\xFF"s, "a\0b"s}) {
         RequestDefinition c = bare();
         c.body_template = json::array({json(bad)});
         INFO("constant of " << bad.size() << " bytes");
@@ -689,7 +689,7 @@ TEST_CASE("T33r render wire key: path, body pointer, header carrier", "[outbound
     // An unkeyed definition ignores the key and never echoes it, valid or not.
     const RequestDefinition d = mutation_d();
     const std::string sentinel = "ZZ-sentinel-key"; // a valid key
-    for (const std::string key : {""s, sentinel, "not a valid key!"s}) {
+    for (const std::string& key : {""s, sentinel, "not a valid key!"s}) {
         const auto r = go(d, kHello, "", key);
         REQUIRE(r.has_value());
         CHECK(r->path_and_query == "/records/hello?mode=strict");
@@ -703,8 +703,8 @@ TEST_CASE("T33r render wire key: path, body pointer, header carrier", "[outbound
 TEST_CASE("T33r render wire key: refusals", "[outbound_render]") {
     // A keyed definition needs a well-formed key: 1 to 64 bytes of A-Za-z0-9-_.
     for (const RequestDefinition& d : {mutation_a_body(), mutation_a_header()}) {
-        for (const std::string bad : {""s, std::string(65, 'a'), "a^b"s, "a b"s, "a/b"s, "a.b"s,
-                                      "a\n"s, "caf\xC3\xA9"s, "a\0b"s}) {
+        for (const std::string& bad : {""s, std::string(65, 'a'), "a^b"s, "a b"s, "a/b"s, "a.b"s,
+                                       "a\n"s, "caf\xC3\xA9"s, "a\0b"s}) {
             INFO(d.id << " key of " << bad.size() << " bytes");
             CHECK(fault_of(d, kHello, "", bad) == Fault::BadWireKey);
         }
