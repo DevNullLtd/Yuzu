@@ -1489,14 +1489,19 @@ place, **Hardware** and **Software**, each its own page:
     for a slow action and for an unbound poll. After an upgrade, if results never appear,
     confirm that every server replica runs this build.
 
+    **Parameter fields.** A dropdown starts blank unless its default is one of its choices. A
+    blank choice is not sent, and Run refuses a required dropdown left blank (unless blank is one
+    of its choices) and a number field holding text that is not a number.
+
     **Actions with several instruction definitions.** When the enabled definitions for one action
     disagree on parameters (names, types, required, default or enum), the form on the Actions tab,
     and the REST and MCP lists, show the plugin's own documented inputs instead of any one
-    definition's. In those documented inputs, one that the plugin's definitions describe
-    differently has no default, is not marked required unless all of them require it, and offers no
-    list of choices unless all of them list the same ones. A dropdown with no declared default
-    starts blank, and a blank choice is not sent. Among the built-in definitions this applies to `echo.sql`,
-    `filesystem.get_version_info`, `filesystem.replace` and `windows_updates.patch_connectivity`.
+    definition's. A definition that stores no parameter schema is not compared. In those
+    documented inputs, one that the plugin's definitions describe differently has no default and
+    no description, is not marked required unless all of them require it, and offers no list of
+    choices unless all of them list the same ones. Among the built-in definitions this applies to
+    `echo.sql`, `filesystem.get_version_info`, `filesystem.replace` and
+    `windows_updates.patch_connectivity`.
 
     **The action list over REST and MCP.** `GET /api/v1/hardware/{id}/actions`
     ([REST API](rest-api.md)) and the MCP tool `list_device_actions` ([MCP](mcp.md)) return the

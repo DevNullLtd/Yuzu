@@ -6364,9 +6364,10 @@ static const ToolDef kTools[] = {
      "with an empty actions array, when this server holds no live agent session for the id (an "
      "unknown id reads the same): offline does not mean the device has no actions. The full list "
      "is large; pass plugin to narrow it. definition_parameters_included false means parameters "
-     "derived from instruction definitions were left out: they need a global "
-     "InstructionDefinition:Read grant and are never given to a service-scoped token, the "
-     "definitions could not be read, or the answer is offline. An action whose definitions "
+     "derived from instruction definitions were left out: the caller lacks a global "
+     "InstructionDefinition:Read grant or uses a service-scoped token, the definitions could not "
+     "be read (or one plugin has more than 500 enabled), or the answer is offline. An action "
+     "whose definitions "
      "disagree on parameters shows the plugin's own documented inputs instead. Listing an "
      "action does not mean you may run it: execute_instruction needs a global Execution:Execute "
      "grant, the run path also checks the classification's securable:operation, and its "
@@ -25124,7 +25125,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // Not the shared tier remediation: it offers a supervised token, which this tool
                 // refuses below.
                 constexpr std::string_view kOperatorOnly =
-                    "use an operator-tier token for this tool";
+                    "use an operator-tier token for this tool; an engine credential uses the REST route";
                 if (!tier_allows(tier, "Inventory", "Read") ||
                     !tier_allows(tier, "Execution", "Execute")) {
                     mcp_audit("denied", "tier=" + std::string(tier) + " cid=" + cid);
