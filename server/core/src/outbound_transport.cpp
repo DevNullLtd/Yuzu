@@ -605,6 +605,14 @@ void log_result(const PreparedRequest& request, const SendResult& r) {
                 reason_name(r.core.reason), r.core.status, static_cast<int>(r.attempts),
                 clean_reason_name(r.release.decision.reason), annotation_name(r.release.annotation),
                 drain_end_name(r.release.drain_end));
+    // A-G7: the guard could not put its refusal socket under the library's and shut the socket
+    // down instead. No byte can leave, but a connection may exist. The outcome is unchanged and
+    // the metric is not labelled by it: this line is the whole record.
+    if (r.release.refusal_failed)
+        spdlog::warn("OutboundTransport: send to {}: the guard's refusal failed (errno {}); the "
+                     "library's socket was shut down instead: no request byte can leave, a "
+                     "connection may exist",
+                     url_log_host(request.url), r.release.refusal_errno);
     // TCP_INFO figures: debug only.
     spdlog::debug("OutboundTransport: release detail: abortive {} unacked_at_mark {} recvq_at_mark "
                   "{} wait_us {} drained {}",
