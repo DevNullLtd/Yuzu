@@ -338,7 +338,7 @@ Check BodyWriter::placeholder(const Json& j) {
     if (it.key() == "$var") {
         if (!it->is_string())
             return Fault::BadDefinition;
-        const std::string& name = it->get_ref<const std::string&>();
+        const auto& name = it->get_ref<const std::string&>();
         const auto spec = env_.vars.find(name);
         if (spec == env_.vars.end())
             return Fault::BadDefinition;
