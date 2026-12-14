@@ -5,9 +5,9 @@
 /// values of its variables become the bytes of one request, the path and query, the headers and
 /// the JSON body. It is the first caller of the position encoders (outbound_encoders.hpp): every
 /// variable goes through the encoder for the place it lands in, except an Integer or Boolean body
-/// value, which is written as its canonical text (checked before rendering), and nothing a pack
-/// or a caller supplies can reach the method, a header name, a query name, a JSON key or the
-/// body's structure.
+/// value, which is written as its canonical text (checked before rendering), and no variable
+/// value or wire key can reach the method, a header name, a query name, a JSON key or the body's
+/// structure.
 ///
 /// Pure: no I/O, no clock, no store, no transport and no secret type. `render` holds no
 /// credential: it checks the name of the auth header and copies it into the result, and a later
