@@ -1,0 +1,263 @@
+#pragma once
+
+/// @file outbound_registry.hpp
+/// The closed, versioned vocabulary of the outbound REST engine (PR 1.1b): the enums a request
+/// definition may use, their stable names, the numeric bounds every definition is held to, and
+/// the reserved header list. Pure and header-only: no I/O, no store, no transport, no secret type.
+///
+/// Closed means closed. Each enum below has a fixed number of enumerators, ending in `kCount`
+/// (the count, not a value). A pack names an enumerator by its `name()` text, so adding one is a
+/// registry change that raises `kOutboundRegistryVersion` and gives the new enumerator an
+/// implementation and a contract row in the PR that adds it. Nothing outside this file defines
+/// another spelling of an enumerator or another copy of a bound.
+///
+/// What this registry leaves out on purpose: a lookup or probe read role, an equality filter
+/// dialect, a response-cardinality check and the two guarantee classes that need a lookup or a
+/// probe to resolve an uncertain send (a unique-key class and a probe-and-reconcile class). None
+/// has a caller in the first release; each arrives with its caller, as new enumerators, under a
+/// new registry version.
+///
+/// Used so far by the definition model (outbound_request_definition.hpp). `AuthScheme`,
+/// `BodyEncoding`, `EncoderPosition` and `ThrottleSource` are declarations only in this PR: the
+/// renderer and the response evaluator that act on them arrive in the next one.
+
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string_view>
+#include <type_traits>
+
+namespace yuzu::server::outbound {
+
+/// Version of this vocabulary. A change to any enum below or to a bound raises it.
+inline constexpr std::uint32_t kOutboundRegistryVersion = 1;
+
+/// Whether a request may change the vendor's state.
+enum class Effect : std::uint8_t { Read, Mutation, kCount };
+
+enum class HttpMethod : std::uint8_t { Get, Post, Put, Patch, Delete, Head, kCount };
+
+/// How the connection's credential is attached. `None` is no auth. A definition never names a
+/// credential: the connection supplies it.
+enum class AuthScheme : std::uint8_t { None, Basic, BearerStatic, ApiKeyHeader, kCount };
+
+/// The body encoding. Only JSON, content type application/json.
+enum class BodyEncoding : std::uint8_t { Json, kCount };
+
+/// What protects a mutation from being applied twice after an uncertain send.
+///   ReceiverDedup: the vendor deduplicates on a key we send (the wire key).
+///   None: nothing; an uncertain send waits for an operator.
+enum class GuaranteeClass : std::uint8_t { ReceiverDedup, None, kCount };
+
+/// Where a receiver-dedup mutation carries its wire key.
+enum class KeyCarrier : std::uint8_t { Header, BodyPointer, kCount };
+
+/// The scope in which the vendor treats a key as the same key.
+enum class DedupScope : std::uint8_t { Credential, Account, Endpoint, kCount };
+
+/// What the vendor does when the same key arrives with a different payload.
+enum class SameKeyDifferentPayload : std::uint8_t {
+    Refused,
+    ReturnsOriginal,
+    Undocumented,
+    kCount
+};
+
+/// What a rule says a matching response means.
+///   Delivered: the request took effect and is complete.
+///   Rejected: the vendor refused it; no effect.
+///   AuthFailed: the credential was refused.
+///   Throttled: the vendor asked us to slow down.
+///   Ambiguous: the response does not settle whether the request took effect.
+///   EffectAssumed: a redirect-class response on a mutation: assume the effect happened.
+enum class RuleOutcome : std::uint8_t {
+    Delivered,
+    Rejected,
+    AuthFailed,
+    Throttled,
+    Ambiguous,
+    EffectAssumed,
+    kCount
+};
+
+/// Where a value is read from in a response.
+enum class ExtractionSource : std::uint8_t { JsonPointer, ResponseHeader, kCount };
+
+/// Where a vendor's request to slow down is read from.
+enum class ThrottleSource : std::uint8_t { RetryAfter, kCount };
+
+/// The place in a request a variable lands; each position has its own encoder.
+enum class EncoderPosition : std::uint8_t {
+    PathSegment,
+    QueryValue,
+    HeaderValue,
+    JsonValue,
+    kCount
+};
+
+enum class VariableType : std::uint8_t { String, Integer, Boolean, kCount };
+
+/// How a variable's value is treated downstream.
+enum class DataClass : std::uint8_t { Operational, Personal, kCount };
+
+/// The names of one enum's enumerators, in enumerator order.
+template <class E, std::size_t N> struct NameTable {
+    std::array<std::string_view, N> names;
+    static_assert(N == static_cast<std::size_t>(E::kCount),
+                  "one name per enumerator, no more and no fewer");
+    [[nodiscard]] constexpr std::string_view operator()(E v) const noexcept {
+        const auto i = static_cast<std::size_t>(v);
+        return i < N ? names[i] : std::string_view{"unknown"};
+    }
+};
+
+/// Stable snake_case name of an enumerator: the spelling a pack uses. "unknown" for kCount and
+/// for any value outside the enum.
+[[nodiscard]] constexpr std::string_view name(Effect v) noexcept {
+    return NameTable<Effect, 2>{{"read", "mutation"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(HttpMethod v) noexcept {
+    return NameTable<HttpMethod, 6>{{"get", "post", "put", "patch", "delete", "head"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(AuthScheme v) noexcept {
+    return NameTable<AuthScheme, 4>{{"none", "basic", "bearer_static", "api_key_header"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(BodyEncoding v) noexcept {
+    return NameTable<BodyEncoding, 1>{{"json"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(GuaranteeClass v) noexcept {
+    return NameTable<GuaranteeClass, 2>{{"receiver_dedup", "none"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(KeyCarrier v) noexcept {
+    return NameTable<KeyCarrier, 2>{{"header", "body_pointer"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(DedupScope v) noexcept {
+    return NameTable<DedupScope, 3>{{"credential", "account", "endpoint"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(SameKeyDifferentPayload v) noexcept {
+    return NameTable<SameKeyDifferentPayload, 3>{{"refused", "returns_original", "undocumented"}}(
+        v);
+}
+[[nodiscard]] constexpr std::string_view name(RuleOutcome v) noexcept {
+    return NameTable<RuleOutcome, 6>{
+        {"delivered", "rejected", "auth_failed", "throttled", "ambiguous", "effect_assumed"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(ExtractionSource v) noexcept {
+    return NameTable<ExtractionSource, 2>{{"json_pointer", "response_header"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(ThrottleSource v) noexcept {
+    return NameTable<ThrottleSource, 1>{{"retry_after"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(EncoderPosition v) noexcept {
+    return NameTable<EncoderPosition, 4>{
+        {"path_segment", "query_value", "header_value", "json_value"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(VariableType v) noexcept {
+    return NameTable<VariableType, 3>{{"string", "integer", "boolean"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(DataClass v) noexcept {
+    return NameTable<DataClass, 2>{{"operational", "personal"}}(v);
+}
+
+/// One contract row: an enumerator and the titles of the unit tests that exercise it, one that
+/// shows it working and one that shows it refused. A swept enum has a table of these next to the
+/// code that implements it; the seam lexical gate checks each title is a real test case.
+struct ContractRow {
+    std::uint8_t enumerator;
+    std::string_view positive_test;
+    std::string_view negative_test;
+};
+
+/// True when `rows` holds exactly one row for every enumerator of E (0 up to kCount, no gaps, no
+/// repeats, nothing past kCount), every row names both tests, and every enumerator has a name.
+template <class E>
+    requires std::is_enum_v<E>
+[[nodiscard]] constexpr bool rows_complete(std::span<const ContractRow> rows) noexcept {
+    constexpr std::size_t kN = static_cast<std::size_t>(E::kCount);
+    if (rows.size() != kN)
+        return false;
+    std::array<bool, kN> seen{};
+    for (const auto& r : rows) {
+        if (r.enumerator >= kN || seen[r.enumerator] || r.positive_test.empty() ||
+            r.negative_test.empty() || name(static_cast<E>(r.enumerator)) == "unknown")
+            return false;
+        seen[r.enumerator] = true;
+    }
+    return true;
+}
+
+// --- bounds ------------------------------------------------------------------------------------
+// Every number a definition is held to. The contract doc lists the same numbers.
+
+/// Largest request body a rendered definition may produce, and so the largest body template.
+inline constexpr std::size_t kMaxRequestBodyBytes = 256 * 1024;
+/// Longest value a String variable may declare as its own bound.
+inline constexpr std::size_t kMaxStringVariableBytes = 4096;
+/// Longest constant: one pack-authored text in a path, query, header or body template.
+inline constexpr std::size_t kMaxConstantBytes = 256;
+/// Longest header value a definition may build, at worst case.
+inline constexpr std::size_t kMaxHeaderValueBytes = 4096;
+inline constexpr std::size_t kMaxRulesPerDefinition = 32;
+inline constexpr std::size_t kMaxVariablesPerDefinition = 32;
+/// Most status codes in a definition's list of "the vendor did not process this" statuses.
+inline constexpr std::size_t kMaxNotProcessed = 16;
+inline constexpr std::size_t kMaxExtractionsPerDefinition = 16;
+/// Most path segments, query parameters or headers in one definition.
+inline constexpr std::size_t kMaxTemplateEntries = 32;
+/// Shortest and longest window in which a vendor treats a repeated key as a repeat.
+inline constexpr std::chrono::seconds kMinDedupWindow{1};
+inline constexpr std::chrono::seconds kMaxDedupWindow{30 * 24 * 3600};
+
+// --- reserved headers --------------------------------------------------------------------------
+
+/// Header names a definition may never set, compared without regard to case. The engine or the
+/// transport owns each: framing, connection management, the credential, the body's content type.
+/// Any name starting "Proxy-" is reserved as well (see header_reserved).
+inline constexpr std::array<std::string_view, 13> kReservedHeaders{"Host",
+                                                                   "Content-Length",
+                                                                   "Transfer-Encoding",
+                                                                   "Connection",
+                                                                   "Expect",
+                                                                   "Accept-Encoding",
+                                                                   "Authorization",
+                                                                   "Cookie",
+                                                                   "Content-Type",
+                                                                   "TE",
+                                                                   "Upgrade",
+                                                                   "Keep-Alive",
+                                                                   "Trailer"};
+
+namespace detail {
+
+[[nodiscard]] constexpr char ascii_lower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+[[nodiscard]] constexpr bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size())
+        return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (ascii_lower(a[i]) != ascii_lower(b[i]))
+            return false;
+    }
+    return true;
+}
+
+} // namespace detail
+
+/// True when `header` is on kReservedHeaders or starts with "Proxy-", in any letter case.
+[[nodiscard]] constexpr bool header_reserved(std::string_view header) noexcept {
+    constexpr std::string_view kProxyPrefix = "Proxy-";
+    if (header.size() >= kProxyPrefix.size() &&
+        detail::ascii_iequals(header.substr(0, kProxyPrefix.size()), kProxyPrefix))
+        return true;
+    for (const auto reserved : kReservedHeaders) {
+        if (detail::ascii_iequals(header, reserved))
+            return true;
+    }
+    return false;
+}
+
+} // namespace yuzu::server::outbound
