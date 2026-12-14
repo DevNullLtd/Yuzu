@@ -504,9 +504,9 @@ class Walker {
 public:
     Walker(const std::string& root, const fsr::Position& resume, const WalkLimits& limits, const FsOps& fs,
            std::chrono::steady_clock::time_point deadline, const OrderedVisit& visit,
-           std::size_t max_retained, const std::function<bool()>& rows_full)
+           std::size_t max_retained, const std::function<bool()>& stop_requested)
         : root_(root), original_(resume), resume_(resume), limits_(limits), fs_(fs), deadline_(deadline),
-          visit_(visit), max_retained_(max_retained), rows_full_(rows_full),
+          visit_(visit), max_retained_(max_retained), stop_requested_(stop_requested),
           // A Position cannot name deeper than this, so nothing deeper is entered either.
           max_depth_((std::min)(limits.max_depth, fsr::kMaxPositionDepth)) {
         stack_.reserve(max_depth_ + 1);
@@ -535,7 +535,7 @@ private:
     std::chrono::steady_clock::time_point deadline_;
     const OrderedVisit& visit_;
     std::size_t max_retained_;
-    const std::function<bool()>& rows_full_;
+    const std::function<bool()>& stop_requested_;
     std::size_t max_depth_;
 
     OrderedResult out_;
@@ -555,7 +555,7 @@ private:
     // The row cap: max_rows reached, or the caller's own hook (a byte budget, a cancel, a device-load yield
     // or a slice given up on) says to stop. All end the slice the same way, at the same position.
     [[nodiscard]] bool rows_capped() const {
-        return out_.rows >= limits_.max_rows || (rows_full_ && rows_full_());
+        return out_.rows >= limits_.max_rows || (stop_requested_ && stop_requested_());
     }
 
     bool stop(Stop s) {
@@ -712,7 +712,7 @@ private:
                 // hook (a yield) can turn true and back, so only a walk with no hook can tell a cut nobody asked for:
                 // its deadline and its row cap only ever turn true. That leg broke the contract: the page is
                 // rejected as an unreadable directory, never taken as a stop.
-                if (time_up() || rows_capped() || rows_full_)
+                if (time_up() || rows_capped() || stop_requested_)
                     return stop(time_up() ? Stop::budget_time : Stop::section_rows);
                 return skip_dir(path, Cause::dir_unreadable);
             }
@@ -953,11 +953,11 @@ private:
  * and the deadline and the row cap before every page after the first, a restart included; the leg checks
  * the deadline and the row cap again while it reads a page (see PAGED DIRECTORIES). rows reaching
  * limits.max_rows ends the slice immediately after the visit that produced the last row: Stop::section_rows.
- * `rows_full`, when set, is a second row cap the caller
+ * `stop_requested`, when set, is a second row cap the caller
  * owns (a byte budget, a cancel, a device-load yield or a slice given up on). It and max_rows are asked
  * before every listing, before every new entry and after every visit; once true the slice ends with that
  * stop at the position it has reached (while a resume path is being re-read: `resume` itself, advanced
- * false). Unset, rows_full changes nothing. A zero max_entries or max_rows admits nothing: the slice
+ * false). Unset, stop_requested changes nothing. A zero max_entries or max_rows admits nothing: the slice
  * returns `resume` itself, advanced false, without listing anything. Stop takes no other value; the other
  * causes are gaps.
  *
@@ -1079,9 +1079,9 @@ private:
 walk_ordered(const std::string& root, const yuzu::shared::file_search::Position& resume,
              const WalkLimits& limits, const FsOps& fs, std::chrono::steady_clock::time_point deadline,
              const OrderedVisit& visit, std::size_t max_retained_bytes = kMaxOrderedRetainedBytes,
-             const std::function<bool()>& rows_full = {}) {
+             const std::function<bool()>& stop_requested = {}) {
     return walk_ordered_detail::Walker(root, resume, limits, fs, deadline, visit, max_retained_bytes,
-                                       rows_full)
+                                       stop_requested)
         .run();
 }
 

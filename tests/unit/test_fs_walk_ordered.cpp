@@ -40,8 +40,8 @@
  *    the position instead of reporting it fails the name_too_long case.
  *  - listing cause: reading every failed listing as dir_unreadable fails the permission_denied and dataless
  *    gaps; a cause that is not none on a SUCCESSFUL listing must never matter (the first case).
- *  - rows_full: not asking the predicate at both row-cap points, or ending the slice at another stop or
- *    position than the row cap does, fails the rows_full cases; a predicate that is unset changing
+ *  - stop_requested: not asking the predicate at both row-cap points, or ending the slice at another stop or
+ *    position than the row cap does, fails the stop_requested cases; a predicate that is unset changing
  *    anything fails the unset half.
  *  - resume-path faults: restarting on a listing fault, charging the fault to the cursor twice, or
  *    visiting the entries of a faulted listing fails the resume-path fault case; a root fault on a resumed
@@ -1250,7 +1250,7 @@ TEST_CASE("walk_ordered: a refused listing reports its cause, any other failure 
     CHECK(slice(ok, {}, {}).gaps.empty());
 }
 
-TEST_CASE("walk_ordered: rows_full ends the slice with the same stop at the same position the row cap gives",
+TEST_CASE("walk_ordered: stop_requested ends the slice with the same stop at the same position the row cap gives",
           "[fs_walk][walk_ordered][file_search]") {
     const auto build = [](Rig& r) {
         r.dir("/r", {D("a"), F("b"), F("c")});
@@ -1263,7 +1263,7 @@ TEST_CASE("walk_ordered: rows_full ends the slice with the same stop at the same
     };
 
     for (const std::size_t after : {std::size_t{1}, std::size_t{2}, std::size_t{3}}) {
-        INFO("rows_full true after visit " << after);
+        INFO("stop_requested true after visit " << after);
         Rig capped;
         build(capped);
         WalkLimits by_cap;
