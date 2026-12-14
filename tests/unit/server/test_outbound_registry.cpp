@@ -119,7 +119,7 @@ TEST_CASE("registry: rows_complete accepts a complete table and refuses every de
 
 TEST_CASE("registry: header_reserved covers every reserved name, any case, and Proxy-*",
           "[outbound_registry]") {
-    STATIC_REQUIRE(kReservedHeaders.size() == 13);
+    STATIC_REQUIRE(kReservedHeaders.size() == 18);
     std::set<std::string> lowered;
     for (const auto h : kReservedHeaders) {
         std::string lower(h);
@@ -142,14 +142,23 @@ TEST_CASE("registry: header_reserved covers every reserved name, any case, and P
     for (const std::string_view h :
          {"Authorization", "Cookie", "Content-Type", "TE", "Upgrade", "Keep-Alive", "Trailer"})
         CHECK(header_reserved(h));
+    // The five added by the owner ruling of 2026-12-14, by their own spelling and in mixed case.
+    for (const std::string_view h :
+         {"X-HTTP-Method-Override", "Content-Encoding", "Via", "Forwarded", "X-Api-Key",
+          "x-http-method-override", "X-Http-Method-Override", "cOnTeNt-EnCoDiNg", "vIa",
+          "FORWARDED", "forwarded", "x-API-key", "X-API-KEY"})
+        CHECK(header_reserved(h));
     // The whole Proxy- family, in any case, including a bare prefix.
     for (const std::string_view h :
          {"Proxy-Authorization", "proxy-authenticate", "PROXY-X", "Proxy-", "Proxy-Foo"})
         CHECK(header_reserved(h));
     // Near misses and ordinary names are not reserved.
     for (const std::string_view h :
-         {"", "X-Request-Id", "Accept", "Hostess", "Host2", "Content-Typ", "Content-Types", "Proxy",
-          "Proxies", "XProxy-Foo", "Tea", "T"})
+         {"",           "X-Request-Id",      "Accept",        "Hostess",
+          "Host2",      "Content-Typ",       "Content-Types", "Proxy",
+          "Proxies",    "XProxy-Foo",        "Tea",           "T",
+          "Vial",       "Forward",           "Forwarded-For", "X-Api-Keys",
+          "X-Api-Key2", "Content-Encodings", "X-HTTP-Method", "X-HTTP-Method-Overrides"})
         CHECK_FALSE(header_reserved(h));
 }
 
