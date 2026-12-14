@@ -138,35 +138,17 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 ## ⚠️ Breaking: a `REG_DWORD` or `REG_QWORD` Guardian rule with an unwritable `expected` is refused (#10159)
 
-**What changed.** For a `registry-value-equals` assertion with `value_type` `REG_DWORD` or `REG_QWORD`, `expected` must be a plain unsigned decimal in the type's range (0 to 4294967295, or 0 to 18446744073709551615): no `0x` prefix, sign, space, leading zero or trailing text. Anything else is now refused by:
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version deployment.
 
-- REST create, and REST `PUT` that sends the `spark` and `assertion` blocks (`400`), **including a `PUT` that re-sends an unchanged assertion block**, so a GET-edit-PUT that sends back the stored blocks is refused;
+**What changed.** For a `registry-value-equals` assertion with `value_type` `REG_DWORD` or `REG_QWORD`, `expected` must be a plain unsigned decimal in the type's range (0 to 4294967295, or 0 to 18446744073709551615): no `0x` prefix, sign, space, leading zero or trailing text. Anything else is refused by:
+
+- REST create, and REST `PUT` that sends the `spark` and `assertion` blocks (`400`);
 - MCP `create_guardian_rule` and `update_guardian_rule` with those blocks (`-32602`);
 - the dashboard Guard create form.
 
-A metadata-only update (REST, MCP or the dashboard Guard edit dialog) and enable/disable do not re-check the stored assertion, so they succeed and **keep the bad value**.
+The agent parses `expected` the same way and does not write a value that fails.
 
-**What an agent does with a stored bad value.** An agent with the strict parse (#8421, not in v0.16.0 or earlier) does not write it: the rule drifts and, in enforce mode, each fix fails. An agent at v0.16.0 or earlier writes the leading digits in enforce mode: `0x10` as 0, `007` as 7, `12abc` as 12.
-
-**Find affected rules.** List every rule (`GET /api/v1/guaranteed-state/rules`, or MCP `list_guardian_rules`) and check `assertion.params` inside each rule's `spec_json`. With `curl` and `jq`, this prints the `rule_id`, `enforcement_mode`, `value_type` and `expected` of each affected rule:
-
-```bash
-curl -sS -H "Authorization: Bearer $TOKEN" https://<server>/api/v1/guaranteed-state/rules |
-  jq -r '.data[] | . as $r
-    | (.spec_json | select(. != "") | fromjson | .assertion)
-    | select(.type == "registry-value-equals") | .params
-    | select(.value_type == "REG_DWORD" or .value_type == "REG_QWORD")
-    | (.expected | tostring) as $e
-    | (if .value_type == "REG_DWORD" then "4294967295" else "18446744073709551615" end) as $max
-    | select(($e | test("\\A(0|[1-9][0-9]*)\\z") | not)
-        or ($e | length) > ($max | length)
-        or (($e | length) == ($max | length) and $e > $max))
-    | [$r.rule_id, $r.enforcement_mode, .value_type, $e] | @tsv'
-```
-
-**What to do.** Fix each rule, or upgrade the agents to a build with the strict parse, which stops the wrong write but leaves the rule drifting until it is fixed. To fix a rule, send `spark`, `assertion` and `remediation` together with the corrected `expected` (`PUT` or `update_guardian_rule`), copying the other blocks from `spec_json`: a re-author that omits `remediation` replaces it with alert-only. The dashboard edit dialog cannot change `expected`.
-
-**Upgrading does not repair values already written.** Check the registry values named by the affected rules on the devices they reached. After the rule is corrected, an enforce rule writes the intended value where it is armed; an audit rule, a disabled rule or a deleted one writes nothing.
+**What to do.** Write the number in decimal: `16`, not `0x10`; `7`, not `007`. Change any script or client that sends another form.
 
 ## ⚠️ Breaking: the generic inventory reads are confined to the caller's own devices, the MCP inventory tools move to `Inventory:Read` and answer in a new shape, and a refused service-scoped token has a new audit action
 
