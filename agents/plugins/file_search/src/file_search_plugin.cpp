@@ -3,7 +3,7 @@
  * package's files are.
  *
  * Actions:
- *   "search" -- root (mandatory, absolute), pattern (mandatory, leaf-name glob), kinds (files, directories
+ *   "search" -- root (mandatory: an absolute path, or * for every local volume), pattern (mandatory, leaf-name glob), kinds (files, directories
  *               or both), cursor (the token of the previous slice; empty for the first), and the optional
  *               filters version and product. One call is one slice of the search: the caller loops on the
  *               cursor until a slice answers with none.
@@ -99,7 +99,8 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "resumable sorted depth-first search of the requested root, one slice per call, through no-follow "
-         "directory opens; the mount table from getmntinfo_r_np decides which mounts are searched; the "
+         "directory opens; the mount table from getmntinfo_r_np decides which mounts are searched, and a "
+         "root of / or * adds one bounded agent-core read of the verified firmlinks; the "
          "extents of every matched regular file from F_LOG2PHYS_EXT; dataless files are never "
          "materialised; matched files are opened and read only when a version filter asks, by one bounded "
          "agent-core read of the executable header",
@@ -115,7 +116,9 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "searched"},
         /* .windows_leg = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
-         "resumable search of one fixed volume, one slice per call: a whole-volume search of an NTFS volume by "
+         "resumable search of one fixed volume, or of every fixed volume in turn for a root of * (the volumes "
+         "listed by one bounded agent-core read of their names, each queried by a bounded read of its facts), "
+         "one slice per call: a whole-volume search of an NTFS volume by "
          "an elevated agent, on a device that reports no seek penalty and a bus that is reported and is not USB, "
          "FireWire, SD or MMC, enumerates the volume's NTFS file records through agent core and resolves every "
          "name of each match by file id; every other search is a sorted "
