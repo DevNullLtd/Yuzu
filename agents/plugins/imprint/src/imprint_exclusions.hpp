@@ -12,10 +12,14 @@
  * the Windows ASCII case fold, byte-exact on Linux. A path reached through a link excludes nothing:
  * only the spelling the walker lists is compared (macOS /var, /tmp and /etc are also stored as their
  * /private spelling, since the walker reaches them there).
+ *
+ * `excluding` puts the policy in front of a walk leg: an excluded directory is never listed and is
+ * reported once to the caller's note sink, so the walk neither enters it nor stores anything below it.
  */
 #pragma once
 
 #include <file_search_volume_plan.hpp> // Os, under(), ascii_lower()
+#include <fs_walk.hpp>                  // FsOps, DirEntry, ListResult, join
 
 #if defined(__APPLE__)
 #include <macos_name_fold.hpp>
@@ -200,6 +204,12 @@ public:
         corrupt_prefix_ = fold_("imprint.db.corrupt-");
     }
 
+    /// Whether the store's own files can sit in `dir`: only an entry of that directory needs the
+    /// store-file test, so a listing of any other directory tests its subdirectories only.
+    [[nodiscard]] bool holds_store(std::string_view dir) const {
+        return !store_dir_.empty() && fold_(dir) == store_dir_;
+    }
+
     /// kReasonOperator when the operator named `path` or an ancestor of it, kReasonOwnStore when it
     /// is one of the store's files (or a quarantined copy), else nothing. `path` is absolute in the
     /// walker's spelling.
@@ -240,5 +250,45 @@ private:
     std::vector<std::string> store_names_;
     std::string corrupt_prefix_;
 };
+
+/// Told once per excluded entry the walk meets: its path and the reason token.
+using NoteFn = std::function<void(std::string_view scope, std::string_view reason)>;
+
+/// `inner` with the exclusions applied. A listed directory the policy excludes, and one of the store's own
+/// files, comes back typed `other`, so the walk neither enters nor visits it, and is passed to `note`; a
+/// file open of an excluded path is refused. The stop hook a paged listing is given, and an interrupted
+/// page, reach and leave the inner leg unchanged. `policy` must outlive the result.
+[[nodiscard]] inline yuzu::shared::fs_walk::FsOps excluding(yuzu::shared::fs_walk::FsOps inner,
+                                                           const ExclusionPolicy& policy, NoteFn note) {
+    namespace fsw = yuzu::shared::fs_walk;
+    const auto hide = [&policy, note = std::move(note)](const std::string& dir, fsw::ListResult r) {
+        const bool store_here = policy.holds_store(dir);
+        for (auto& e : r.entries) {
+            if (e.type != fsw::DirEntry::Type::dir && !store_here)
+                continue;
+            const std::string path = fsw::walk_detail::join(dir, e.name);
+            if (const auto reason = policy.reason_for(path)) {
+                e.type = fsw::DirEntry::Type::other;
+                note(path, *reason);
+            }
+        }
+        return r;
+    };
+    fsw::FsOps out = inner;
+    out.list = [list = std::move(inner.list), hide](const std::string& dir, std::size_t cap) {
+        return hide(dir, list(dir, cap));
+    };
+    if (inner.list_page)
+        out.list_page = [page = std::move(inner.list_page), hide](const std::string& dir, const fsw::ListFloor& floor,
+                                                                  std::size_t cap, const std::function<bool()>& stop) {
+            return hide(dir, page(dir, floor, cap, stop));
+        };
+    out.open_file = [open = std::move(inner.open_file), &policy](const std::string& path) -> std::optional<fsw::FileView> {
+        if (policy.reason_for(path))
+            return std::nullopt;
+        return open(path);
+    };
+    return out;
+}
 
 } // namespace yuzu::imprint

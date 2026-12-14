@@ -5,6 +5,7 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include "fs_walk_fixture_tree.hpp"
 #include "imprint_exclusions.hpp"
 
 #include <string>
@@ -151,4 +152,132 @@ TEST_CASE("imprint exclusions: Imprint's own store files in its directory are ex
     const ExclusionPolicy both{{"/var"}, "/var/agent", no_fold};
     CHECK(both.reason_for("/var/agent/imprint.db") == kReasonOwnStore);
     CHECK(both.reason_for("/var/agent/other") == kReasonOperator);
+}
+
+// ---- the decorator in front of a walk leg ----
+
+namespace {
+
+namespace fsw = yuzu::shared::fs_walk;
+using Type = fsw::DirEntry::Type;
+
+struct Noted {
+    std::vector<std::pair<std::string, std::string>> rows;
+    NoteFn fn() {
+        return [this](std::string_view scope, std::string_view reason) {
+            rows.emplace_back(std::string{scope}, std::string{reason});
+        };
+    }
+};
+
+Type type_in(const fsw::ListResult& r, const std::string& name) {
+    for (const auto& e : r.entries)
+        if (e.name == name)
+            return e.type;
+    FAIL("no entry " << name);
+    return Type::other;
+}
+
+} // namespace
+
+TEST_CASE("imprint exclusions: a walk never lists or visits an excluded directory and notes it once",
+          "[imprint][exclusions]") {
+    fsw::fixture::MemTree tree;
+    tree.add_file("/r/keep/a.txt", "a");
+    tree.add_file("/r/skip/b.txt", "b");
+    tree.add_file("/r/skip/deep/c.txt", "c");
+    tree.add_dir("/r/skipper"); // shares a prefix with an excluded name: a different directory
+    const ExclusionPolicy policy{{"/r/skip"}, "", no_fold};
+    Noted noted;
+    const fsw::FsOps ops = excluding(tree.ops(), policy, noted.fn());
+
+    std::vector<std::string> visited;
+    const auto result = fsw::walk_ordered(
+        "/r", {}, fsw::WalkLimits{}, ops, tree.clock + std::chrono::hours{1},
+        [&visited](const std::string& dir, const fsw::DirEntry& e, std::uint64_t) {
+            visited.push_back(fsw::walk_detail::join(dir, e.name));
+            return true;
+        });
+    CHECK(result.stop == fsw::Stop::complete);
+    CHECK(std::ranges::find(tree.listed, "/r/skip") == tree.listed.end());
+    CHECK(std::ranges::find(tree.listed, "/r/skip/deep") == tree.listed.end());
+    CHECK(std::ranges::find(tree.listed, "/r/keep") != tree.listed.end());
+    CHECK(std::ranges::find(tree.listed, "/r/skipper") != tree.listed.end());
+    for (const auto& path : visited)
+        CHECK_FALSE(path.starts_with("/r/skip/"));
+    CHECK(std::ranges::find(visited, "/r/keep/a.txt") != visited.end());
+    REQUIRE(noted.rows.size() == 1);
+    CHECK(noted.rows[0].first == "/r/skip");
+    CHECK(noted.rows[0].second == kReasonOperator);
+}
+
+TEST_CASE("imprint exclusions: the store's own files are hidden in the store's directory only",
+          "[imprint][exclusions]") {
+    fsw::fixture::MemTree tree;
+    tree.add_file("/var/agent/imprint.db", "x");
+    tree.add_file("/var/agent/imprint.db-wal", "x");
+    tree.add_file("/var/agent/other.db", "x");
+    tree.add_file("/var/other/imprint.db", "x");
+    const ExclusionPolicy policy{{}, "/var/agent", no_fold};
+    Noted noted;
+    const fsw::FsOps ops = excluding(tree.ops(), policy, noted.fn());
+
+    const auto here = ops.list("/var/agent", 100);
+    CHECK(type_in(here, "imprint.db") == Type::other);
+    CHECK(type_in(here, "imprint.db-wal") == Type::other);
+    CHECK(type_in(here, "other.db") == Type::file);
+    CHECK(type_in(ops.list("/var/other", 100), "imprint.db") == Type::file);
+    REQUIRE(noted.rows.size() == 2);
+    CHECK(noted.rows[0].second == kReasonOwnStore);
+    // an open of one is refused, and never reaches the inner leg
+    CHECK_FALSE(ops.open_file("/var/agent/imprint.db").has_value());
+    CHECK(tree.total_opens == 0);
+    CHECK(ops.open_file("/var/agent/other.db").has_value());
+    CHECK(tree.total_opens == 1);
+}
+
+TEST_CASE("imprint exclusions: a paged listing is decorated the same way and its stop hook passes through",
+          "[imprint][exclusions]") {
+    fsw::fixture::MemTree tree;
+    tree.add_dir("/r/skip");
+    tree.add_dir("/r/keep");
+    fsw::FsOps base = tree.ops();
+    const std::function<bool()>* seen = nullptr;
+    const auto inner_page = base.list_page;
+    base.list_page = [&](const std::string& d, const fsw::ListFloor& f, std::size_t cap,
+                         const std::function<bool()>& stop) {
+        seen = &stop;
+        return inner_page(d, f, cap, stop);
+    };
+    const ExclusionPolicy policy{{"/r/skip"}, "", no_fold};
+    Noted noted;
+    const fsw::FsOps ops = excluding(std::move(base), policy, noted.fn());
+
+    const std::function<bool()> stop = [] { return false; };
+    const auto page = ops.list_page("/r", {}, 10, stop);
+    CHECK(type_in(page, "skip") == Type::other);
+    CHECK(type_in(page, "keep") == Type::dir);
+    CHECK(seen == &stop);
+    CHECK(noted.rows.size() == 1);
+}
+
+TEST_CASE("imprint exclusions: an interrupted page is returned as it came, and a leg without paging stays so",
+          "[imprint][exclusions]") {
+    fsw::FsOps base;
+    base.list = [](const std::string&, std::size_t) { return fsw::ListResult{}; };
+    base.list_page = [](const std::string&, const fsw::ListFloor&, std::size_t, const std::function<bool()>&) {
+        return fsw::interrupted_page();
+    };
+    const ExclusionPolicy policy{{"/r/skip"}, "", no_fold};
+    Noted noted;
+    const fsw::FsOps ops = excluding(base, policy, noted.fn());
+    const auto page = ops.list_page("/r", {}, 10, [] { return true; });
+    CHECK(page.error);
+    CHECK(page.cause == fsw::ListError::interrupted);
+    CHECK(page.entries.empty());
+    CHECK(noted.rows.empty());
+
+    fsw::FsOps no_paging;
+    no_paging.list = base.list;
+    CHECK_FALSE(excluding(no_paging, policy, noted.fn()).list_page);
 }
