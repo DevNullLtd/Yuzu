@@ -4459,6 +4459,51 @@ TEST_CASE("REST gs.rules: PUT re-authors structured spec (no silent drop)",
     CHECK((*stored)->version == 2);
 }
 
+// #10159. A structured body re-authors the Guard, so it is re-checked; a metadata-only body keeps
+// the stored spec, so a rule stored by an older build can still be edited.
+TEST_CASE("REST gs.rules: unwritable DWORD expected is refused on create and re-authoring, a stored "
+          "one stays editable",
+          "[pg][rest][guaranteed_state][crud][validation]") {
+    RestGsHarness h;
+    auto body = [](const std::string& id, const std::string& expected) {
+        auto j = nlohmann::json::parse(make_structured_body(id, id + "-guard", "enforce", {{"mode", "persist"}}));
+        j["assertion"]["params"]["expected"] = expected;
+        return j.dump();
+    };
+
+    auto refused = h.sink.Post("/api/v1/guaranteed-state/rules", body("r-hex", "0x10"));
+    REQUIRE(refused);
+    CHECK(refused->status == 400);
+    CHECK(refused->body.find("assertion.params.expected") != std::string::npos);
+    auto none = h.store->get_rule("r-hex");
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->has_value());
+
+    REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", body("r-dec", "16"))->status == 201);
+    auto upd = h.sink.Put("/api/v1/guaranteed-state/rules/r-dec", body("r-dec", "0x10"));
+    REQUIRE(upd);
+    CHECK(upd->status == 400);
+    auto kept = h.store->get_rule("r-dec");
+    REQUIRE(kept.has_value());
+    REQUIRE(kept->has_value());
+    CHECK((*kept)->version == 1);
+
+    GuaranteedStateRuleRow row;
+    row.rule_id = "r-old";
+    row.name = "old-guard";
+    row.yaml_source = "name: example\n";
+    row.enforcement_mode = "audit";
+    row.severity = "high";
+    row.spec_json =
+        R"({"spark":{"type":"registry-change"},"assertion":{"type":"registry-value-equals",)"
+        R"("params":{"value_type":"REG_DWORD","expected":"0x10"}}})";
+    REQUIRE(h.store->create_rule(row).has_value());
+    auto meta = h.sink.Put("/api/v1/guaranteed-state/rules/r-old",
+                           nlohmann::json{{"name", "old-guard-renamed"}}.dump());
+    REQUIRE(meta);
+    CHECK(meta->status == 200);
+}
+
 TEST_CASE("REST gs.rules: PUT with an incomplete structured body → 400 (not silently dropped)",
           "[pg][rest][guaranteed_state][crud][resilience]") {
     RestGsHarness h;

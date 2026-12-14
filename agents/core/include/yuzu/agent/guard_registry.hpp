@@ -16,18 +16,17 @@
  */
 
 #include <yuzu/plugin.h>  // YUZU_EXPORT
+#include <yuzu/guardian_registry_value_parse.hpp> // parse_registry_dword / qword
 #include <yuzu/agent/guard.hpp>                 // IGuard, GuardDrift, GuardSink
 #include <yuzu/agent/resilience_strategy.hpp>  // ResilienceConfig (C3 retry policy)
 
 #include <atomic>
-#include <charconv>
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
-#include <type_traits>
 
 namespace yuzu::agent {
 
@@ -47,30 +46,9 @@ inline constexpr std::string_view kHives[] = {"HKLM", "HKCU", "HKCR", "HKU"};
 inline constexpr std::string_view kValueTypes[] = {"REG_DWORD", "REG_QWORD", "REG_SZ",
                                                    "REG_EXPAND_SZ"};
 
-/// Strict decimal parse of a rule's `expected` for REG_DWORD / REG_QWORD. The whole
-/// string must be consumed: no sign, no space, no `0x` prefix, no trailing text,
-/// no empty input, no leading zero (the read-back is canonical decimal, so `007`
-/// would never compare equal to its own write), and the value must fit the type.
-/// nullopt means refuse the write.
-/// Header-only and OS-neutral so the parse is unit-testable off Windows.
-template <typename T>
-inline std::optional<T> parse_registry_uint(std::string_view s) {
-    static_assert(std::is_unsigned_v<T>);
-    if (s.empty() || (s.size() > 1 && s.front() == '0'))
-        return std::nullopt;
-    T v{};
-    const char* end = s.data() + s.size();
-    auto [ptr, ec] = std::from_chars(s.data(), end, v, 10);
-    if (ec != std::errc{} || ptr != end)
-        return std::nullopt;
-    return v;
-}
-inline std::optional<std::uint32_t> parse_registry_dword(std::string_view s) {
-    return parse_registry_uint<std::uint32_t>(s);
-}
-inline std::optional<std::uint64_t> parse_registry_qword(std::string_view s) {
-    return parse_registry_uint<std::uint64_t>(s);
-}
+// The numeric parse is shared with the server's authoring check (#10159).
+using yuzu::guardian::parse_registry_dword;
+using yuzu::guardian::parse_registry_qword;
 
 /// True when write_registry_value() can encode `expected` for `value_type`: a numeric
 /// type needs a plain unsigned decimal in range (the strict parse above), REG_SZ and
