@@ -292,12 +292,19 @@ struct Rig {
     std::function<bool()> stop = [] { return false; };
     std::vector<std::chrono::milliseconds> naps;
     std::vector<std::string> cursors_at_release;
+    std::vector<std::size_t> pending_at_release;
+    /// What a hash answers; the default is the file as stamped, read through unchanged.
+    std::function<HashAnswer(const std::string&, std::chrono::milliseconds, const std::function<bool()>&)> hasher;
+    std::vector<std::string> hashed_paths;
+    std::vector<std::chrono::milliseconds> deadlines;
+    std::unique_ptr<fsr::LoadTracker> load;
     int stamp_calls{0};
     int scope_held{0};
     int calls_outside_scope{0};
     int releases{0};
     int64_t volume_id{0};
     ImprintUnit unit{"ext4\x1f/\x1f/r", "/r", "ext4", "/r", {}};
+    ImprintPlan plan;
     WriteFence fence{canonical_text({})};
     ExclusionPolicy policy{{}, "", fold_for(Os::linux_os)};
     fsr::GovernorLimits limits;
@@ -314,6 +321,20 @@ struct Rig {
         boundary.open_unit = [this](const ImprintUnit&) { return open_unit(); };
         boundary.now = [this] { return tree.clock; };
         boundary.fs_scope = [this] { return scope(); };
+        boundary.nap = [this](std::chrono::milliseconds d) {
+            naps.push_back(d);
+            tree.clock += d;
+        };
+        plan.ok = true;
+        plan.inventory_complete = true;
+        plan.units.push_back(unit);
+        hasher = [this](const std::string& path, std::chrono::milliseconds, const std::function<bool()>&) {
+            HashAnswer a;
+            a.kind = HashKind::ok;
+            a.sha256.fill(0x11);
+            a.before = a.after = stamps.at(path);
+            return a;
+        };
     }
     void open() {
         auto opened = ImprintDb::open(dir.path / "imprint.db");
@@ -350,6 +371,8 @@ struct Rig {
             ++releases;
             if (const auto p = db->progress(volume_id); p && *p)
                 cursors_at_release.push_back((*p)->walk_cursor);
+            if (const auto pending = db->pending_batch(-1, 0, 1000))
+                pending_at_release.push_back(pending->size());
         });
     }
     UnitFs open_unit() {
@@ -386,6 +409,13 @@ struct Rig {
             }
             return a;
         };
+        u.hash = [this](const std::string& path, std::chrono::milliseconds deadline, const std::function<bool()>& between) {
+            if (scope_held == 0)
+                ++calls_outside_scope;
+            hashed_paths.push_back(path);
+            deadlines.push_back(deadline);
+            return hasher(path, deadline, between);
+        };
         return u;
     }
 
@@ -402,6 +432,16 @@ struct Rig {
         auto gov = governor();
         return enumerate_slice(*db, fence, volume_id, unit, policy, boundary, gov, stop, now);
     }
+    BatchOutcome batch() {
+        return digest_batch(*db, fence, plan, policy, boundary, limits, load.get(), stop, now);
+    }
+    /// Walks the whole volume, so every file is a pending row.
+    void enumerate_all() {
+        for (int i = 0; i < 20 && progress().phase == BaselinePhase::enumerating; ++i)
+            REQUIRE(slice() != SliceOutcome::store_error);
+    }
+    /// One text value of the store (see raw_text), read while no write is open.
+    std::string text(const char* sql) const { return raw_text(db_path(), sql); }
     BaselineProgress progress() { return **db->progress(volume_id); }
     std::vector<std::string> coverage_of_volume() {
         std::vector<std::string> out;
@@ -725,4 +765,192 @@ TEST_CASE("imprint baseline: a paced hash gets the unscaled deadline at full dut
     CHECK(paced_hash_deadline(1ull << 40, 1) == cap);
     // a duty of zero is read as the gentlest setting, never divided by
     CHECK(paced_hash_deadline(1, 0) == paced_hash_deadline(1, 1));
+}
+
+// ---- digesting what was enumerated ----
+
+namespace {
+
+/// "state/reason/sha256-is-null" of the file with this one name.
+std::string file_state(Rig& r, const std::string& name) {
+    return r.text(("SELECT f.hash_state || '/' || f.hash_reason || '/' || (f.sha256 IS NULL) FROM files f "
+                   "JOIN paths p ON p.file_row = f.file_row WHERE p.name = '" + name + "'")
+                      .c_str());
+}
+
+} // namespace
+
+TEST_CASE("imprint baseline: a batch hashes pending files smallest first and records each digest",
+          "[imprint][baseline][digest]") {
+    Rig r;
+    r.add_file("/r/big", 1, 300);
+    r.add_file("/r/small", 2, 5);
+    r.add_file("/r/mid", 3, 40);
+    r.enumerate_all();
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(r.hashed_paths == std::vector<std::string>{"/r/small", "/r/mid", "/r/big"});
+    for (const char* name : {"big", "small", "mid"})
+        CHECK(file_state(r, name) == "hashed//0");
+    CHECK(r.text("SELECT hex(sha256) FROM files LIMIT 1") == std::string(64, '1'));
+    CHECK(r.text("SELECT length(continuity) FROM files LIMIT 1") == "41");
+    CHECK(r.text("SELECT hashed_at FROM files LIMIT 1") == "1000");
+    // the position is back at the start and the pass is stamped
+    CHECK(*r.db->digest_cursor() == DigestCursor{0, 0, 1000, 1000});
+    // a hash is paced by its own size, at the governor's duty, and runs under the scope guard
+    REQUIRE(r.deadlines.size() == 3);
+    CHECK(r.deadlines[0] == paced_hash_deadline(5, r.limits.duty_percent));
+    CHECK(r.deadlines[2] == paced_hash_deadline(300, r.limits.duty_percent));
+    CHECK(r.calls_outside_scope == 0);
+}
+
+TEST_CASE("imprint baseline: a pass over nothing pending still begins and ends", "[imprint][baseline][digest]") {
+    Rig r;
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(*r.db->digest_cursor() == DigestCursor{0, 0, 1000, 1000});
+}
+
+TEST_CASE("imprint baseline: a pass of more files than a batch is stamped once, from its first batch",
+          "[imprint][baseline][digest]") {
+    Rig r;
+    for (int i = 0; i < 40; ++i)
+        r.add_file("/r/f" + std::to_string(i), 100 + static_cast<std::uint64_t>(i), 10 + static_cast<std::uint64_t>(i));
+    r.enumerate_all();
+    CHECK(r.batch() == BatchOutcome::more);
+    CHECK(r.hashed_paths.size() == static_cast<std::size_t>(kDigestBatchFiles));
+    r.now = 2'000;
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(r.hashed_paths.size() == 40);
+    CHECK(std::set<std::string>(r.hashed_paths.begin(), r.hashed_paths.end()).size() == 40); // none twice
+    CHECK(*r.db->digest_cursor() == DigestCursor{0, 0, 1000, 2000});
+}
+
+TEST_CASE("imprint baseline: a file that changed under the hash stays pending, with no digest, pass after pass",
+          "[imprint][baseline][digest]") {
+    Rig r;
+    r.add_file("/r/a", 1, 10);
+    r.enumerate_all();
+    r.hasher = [&r](const std::string& path, std::chrono::milliseconds, const std::function<bool()>&) {
+        HashAnswer a;
+        a.kind = HashKind::ok;
+        a.sha256.fill(0x22);
+        a.before = a.after = r.stamps.at(path);
+        a.after.mtime_ns += 1;
+        return a;
+    };
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(file_state(r, "a") == "pending/changed/1");
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(file_state(r, "a") == "pending/changed/1");
+    CHECK(r.hashed_paths.size() == 2);
+}
+
+TEST_CASE("imprint baseline: a row re-armed between the hash and the record is not given the digest",
+          "[imprint][baseline][digest]") {
+    Rig r;
+    r.add_file("/r/a", 1, 10);
+    r.enumerate_all();
+    r.hasher = [&r](const std::string& path, std::chrono::milliseconds, const std::function<bool()>&) {
+        FileInfo moved = file_info_of(r.volume_id, r.stamps.at(path));
+        moved.size += 1; // another sighting stored other bytes' metadata for the row
+        REQUIRE(r.db->put_file(moved).has_value());
+        HashAnswer a;
+        a.kind = HashKind::ok;
+        a.before = a.after = r.stamps.at(path);
+        return a;
+    };
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(file_state(r, "a") == "pending//1");
+    CHECK(r.text("SELECT size FROM files") == "11");
+}
+
+TEST_CASE("imprint baseline: a row whose metadata differs from the file is refreshed and hashed on the next pass",
+          "[imprint][baseline][digest]") {
+    Rig r;
+    r.add_file("/r/a", 1, 10);
+    r.enumerate_all();
+    r.stamps["/r/a"].size = 11; // the file grew after it was enumerated
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(r.text("SELECT size FROM files") == "11");
+    CHECK(file_state(r, "a") == "pending//1");
+    CHECK(r.db->digest_cursor()->after_size == 0); // the pass ended, but the file was not hashed
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(r.hashed_paths.size() == 2);
+}
+
+TEST_CASE("imprint baseline: a refused, skipped or failed read is stored with its reason and no digest",
+          "[imprint][baseline][digest]") {
+    Rig r;
+    r.add_file("/r/t", 1, 1);
+    r.add_file("/r/l", 2, 2);
+    r.add_file("/r/d", 3, 3);
+    r.enumerate_all();
+    r.hasher = [&r](const std::string& path, std::chrono::milliseconds, const std::function<bool()>&) {
+        HashAnswer a;
+        a.kind = path == "/r/t" ? HashKind::timeout : path == "/r/l" ? HashKind::link : HashKind::access_denied;
+        a.before = a.after = r.stamps.at(path);
+        return a;
+    };
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(file_state(r, "t") == "pending/timeout/1");
+    CHECK(file_state(r, "l") == "skipped/link/1");
+    CHECK(file_state(r, "d") == "unreadable/access_denied/1");
+}
+
+TEST_CASE("imprint baseline: a stop between files commits what is hashed, and a reopened store resumes after it",
+          "[imprint][baseline][digest]") {
+    Rig r;
+    for (int i = 1; i <= 4; ++i)
+        r.add_file("/r/f" + std::to_string(i), static_cast<std::uint64_t>(i), static_cast<std::uint64_t>(i));
+    r.enumerate_all();
+    const auto plain = r.hasher;
+    r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d, const std::function<bool()>& b) {
+        if (path == "/r/f2")
+            r.stop = [] { return true; };
+        return plain(path, d, b);
+    };
+    CHECK(r.batch() == BatchOutcome::more);
+    CHECK(r.hashed_paths == std::vector<std::string>{"/r/f1", "/r/f2"});
+    CHECK(r.db->digest_cursor()->after_size == 2);
+
+    r.reopen();
+    r.stop = [] { return false; };
+    r.hasher = plain;
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(r.hashed_paths == std::vector<std::string>{"/r/f1", "/r/f2", "/r/f3", "/r/f4"});
+}
+
+TEST_CASE("imprint baseline: an excluded file and a file of a volume the plan does not walk are passed over",
+          "[imprint][baseline][digest]") {
+    Rig r;
+    r.add_file("/r/keep/a", 1, 10);
+    r.add_file("/r/skip/b", 2, 20);
+    r.enumerate_all();
+    r.policy = ExclusionPolicy{{"/r/skip"}, "", fold_for(Os::linux_os)};
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(r.hashed_paths == std::vector<std::string>{"/r/keep/a"});
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(file_state(r, "b") == "pending/excluded/1");
+
+    r.plan.units.clear();
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(r.hashed_paths.size() == 1); // nothing was opened or hashed
+    CHECK(file_state(r, "b") == "pending/volume_not_walked/1");
+}
+
+TEST_CASE("imprint baseline: settings changed during a hash store no digest and leave the position",
+          "[imprint][baseline][digest]") {
+    Rig r;
+    r.add_file("/r/a", 1, 10);
+    r.enumerate_all();
+    const auto plain = r.hasher;
+    r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d, const std::function<bool()>& b) {
+        SettingsChange list;
+        list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+        REQUIRE(r.db->update_settings(list).has_value());
+        return plain(path, d, b);
+    };
+    CHECK(r.batch() == BatchOutcome::stale);
+    CHECK(file_state(r, "a") == "pending//1");
+    CHECK(r.db->digest_cursor()->after_size == 0);
 }

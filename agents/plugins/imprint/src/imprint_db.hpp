@@ -249,8 +249,8 @@ struct FileInfo {
     int64_t changed_at{0};
 };
 
-/// A file waiting for its digest, with one name to read it by (`path`, '/'-separated, below the
-/// volume's mount).
+/// A file waiting for its digest, with one name to read it by (`path`, '/'-separated, in the walk's
+/// own spelling: the volume's mount path followed by the names under it).
 struct PendingFile {
     int64_t file_row{0};
     int64_t volume_id{0};

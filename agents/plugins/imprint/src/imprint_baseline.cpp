@@ -4,7 +4,10 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <expected>
 #include <map>
+#include <optional>
 #include <unordered_set>
 #include <utility>
 
@@ -180,6 +183,140 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
     if (const auto counted = db.apply_enumeration(fence, volume_id, {}, ended, held, now); !counted)
         spdlog::warn("Imprint: a stalled slice could not be counted: {}", counted.error());
     return SliceOutcome::no_space;
+}
+
+BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const ImprintPlan& plan,
+                          const ExclusionPolicy& policy, const Boundary& boundary,
+                          const fsr::GovernorLimits& limits, fsr::LoadTracker* load,
+                          const std::function<bool()>& stop, int64_t now) {
+    if (stop())
+        return BatchOutcome::more;
+    const auto cursor = db.digest_cursor();
+    if (!cursor) {
+        spdlog::warn("Imprint: the digest position could not be read: {}", cursor.error());
+        return BatchOutcome::store_error;
+    }
+    // A pass begins at the smallest pending file; its start is stamped once, however many batches it takes.
+    if (cursor->after_size == 0 && cursor->after_row == 0 && cursor->pass_started_at <= cursor->pass_completed_at) {
+        const auto began = db.mark_digest_pass(fence, DigestPass::started, now);
+        if (!began) {
+            spdlog::warn("Imprint: a digest pass could not be stamped: {}", began.error());
+            return BatchOutcome::store_error;
+        }
+        if (*began == FencedWrite::stale)
+            return BatchOutcome::stale;
+    }
+    const auto pending = db.pending_batch(cursor->after_size, cursor->after_row, kDigestBatchFiles);
+    if (!pending) {
+        spdlog::warn("Imprint: the pending files could not be read: {}", pending.error());
+        return BatchOutcome::store_error;
+    }
+    const auto finish_pass = [&] {
+        const auto done = db.mark_digest_pass(fence, DigestPass::completed, now);
+        if (!done) {
+            spdlog::warn("Imprint: a digest pass could not be ended: {}", done.error());
+            return BatchOutcome::store_error;
+        }
+        return *done == FencedWrite::stale ? BatchOutcome::stale : BatchOutcome::pass_done;
+    };
+    if (pending->empty())
+        return finish_pass();
+
+    fsr::GovernorLimits paced_limits = limits;
+    paced_limits.slice = fsr::kMaxSlice; // a hash can outlast a listing slice, and pace() does nothing past its deadline
+    fsr::SliceGovernor governor(paced_limits, {boundary.now, boundary.nap}, load);
+    const auto begun = boundary.now();
+    const std::function<bool()> between_reads = [&] {
+        governor.pace();
+        return !stop();
+    };
+
+    struct Volume {
+        const ImprintUnit* unit{nullptr};
+        std::optional<UnitFs> fs;
+    };
+    std::map<int64_t, Volume> volumes;
+    for (const PendingFile& file : *pending) {
+        governor.pace();
+        if (stop())
+            return BatchOutcome::more;
+        if (governor.yield_due())
+            return BatchOutcome::yielded;
+        if (boundary.now() - begun >= kDigestBatchWindow)
+            return BatchOutcome::more;
+
+        auto at = volumes.find(file.volume_id);
+        if (at == volumes.end()) {
+            Volume found;
+            const auto record = db.volume(file.volume_id);
+            if (!record) {
+                spdlog::warn("Imprint: a volume could not be read: {}", record.error());
+                return BatchOutcome::store_error;
+            }
+            const auto unit = std::ranges::find(plan.units, record->volume_key, &ImprintUnit::volume_key);
+            if (unit != plan.units.end()) {
+                found.unit = &*unit;
+                found.fs = boundary.open_unit(*unit);
+            }
+            at = volumes.emplace(file.volume_id, std::move(found)).first;
+        }
+        const DigestPosition next{file.size, file.file_row};
+        const std::string& path = file.path; // in the walk's own spelling: the volume's mount and the names under it
+
+        HashAnswer answer;
+        Verdict verdict{Verdict::Kind::pending, "volume_not_walked", {}};
+        if (at->second.unit && policy.reason_for(path)) {
+            verdict.reason = "excluded";
+        } else if (at->second.unit) {
+            {
+                const ScopeGuard hold = boundary.fs_scope();
+                answer = at->second.fs->hash(
+                    path, paced_hash_deadline(static_cast<uint64_t>(file.size), paced_limits.duty_percent), between_reads);
+            }
+            verdict = classify(file, answer);
+        }
+        if (verdict.kind == Verdict::Kind::interrupted)
+            return BatchOutcome::more; // nothing was hashed to the end: store nothing, keep the position
+
+        // One fenced transaction: the result and the position. `true` is a stale fence.
+        const auto stored = [&]() -> std::expected<bool, std::string> {
+            const auto stale_of = [](const auto& r) -> std::expected<bool, std::string> {
+                if (!r)
+                    return std::unexpected(r.error());
+                return *r == FencedWrite::stale;
+            };
+            switch (verdict.kind) {
+            case Verdict::Kind::hashed: {
+                const auto r = db.record_digest(fence, file.file_row, file.size, file.mtime_ns, answer.sha256,
+                                                continuity_of(answer.before), next, now);
+                if (!r)
+                    return std::unexpected(r.error());
+                return *r == DigestRecord::stale;
+            }
+            case Verdict::Kind::refresh:
+                return stale_of(db.refresh_file(fence, file_info_of(file.volume_id, verdict.stamp), next));
+            case Verdict::Kind::pending:
+                return stale_of(db.set_hash_state(fence, file.file_row, DigestState::pending, verdict.reason, next));
+            case Verdict::Kind::skipped:
+                return stale_of(db.set_hash_state(fence, file.file_row, DigestState::skipped, verdict.reason, next));
+            case Verdict::Kind::unreadable:
+                return stale_of(db.set_hash_state(fence, file.file_row, DigestState::unreadable, verdict.reason, next));
+            case Verdict::Kind::interrupted:
+                break;
+            }
+            return false;
+        }();
+        if (!stored) {
+            spdlog::warn("Imprint: a digest result could not be stored: {}", stored.error());
+            return BatchOutcome::store_error;
+        }
+        if (*stored)
+            return BatchOutcome::stale;
+    }
+    // Fewer files than the batch holds: the pass has run off the end of the pending files.
+    if (static_cast<int64_t>(pending->size()) < kDigestBatchFiles)
+        return finish_pass();
+    return BatchOutcome::more;
 }
 
 } // namespace yuzu::imprint
