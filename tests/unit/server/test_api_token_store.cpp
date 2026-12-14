@@ -4716,8 +4716,10 @@ TEST_CASE("ApiTokenStore: concurrent rotate_token calls for the SAME "
     // return DIFFERENT raw values — that would mean a second successor was
     // minted, which the ceiling check below would also catch.
     REQUIRE(results.size() == static_cast<std::size_t>(kThreads));
-    for (const auto& r : results)
+    for (const auto& r : results) {
+        INFO("rotate_token error: " << (r.has_value() ? std::string{"<none>"} : r.error()));
         REQUIRE(r.has_value());
+    }
     for (const auto& r : results)
         CHECK(*r == *results.front());
 
