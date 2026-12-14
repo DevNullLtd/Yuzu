@@ -2113,6 +2113,30 @@ TEST_CASE("POST /api/policies (#9402): an unwired binding function refuses a fra
     CHECK_FALSE(asked);
 }
 
+TEST_CASE("POST /api/policies (#9402): an unknown fragment is a 400 as the store words it, nothing is "
+          "stored and the binding function is not asked",
+          "[compliance][admin][pg][authoring]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+    PolicyAdminHarness h{&store};
+    bool asked = false;
+    h.routes.set_policy_binding_refusal_fn(
+        [&](const httplib::Request&, const std::string&) -> std::optional<InstructionAuthority> {
+            asked = true;
+            return std::nullopt;
+        });
+
+    auto res = h.sink.Post("/api/policies", policy_on("no-such-fragment"), "text/plain");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    CHECK(nlohmann::json::parse(res->body)["error"] == "fragment 'no-such-fragment' not found");
+    CHECK_FALSE(asked);
+    CHECK(stored_policy_count(store) == 0);
+    CHECK(h.audit_calls.empty()); // a validation failure leaves no audit row
+}
+
 TEST_CASE("POST /api/policies (#9402): through the production decision, Denied is 403, Unknown is 503, the "
           "global grant is 201, and an ordinary fragment is 201 under a Denied answer",
           "[compliance][admin][pg][authoring]") {

@@ -9302,6 +9302,29 @@ TEST_CASE("POST /api/product-packs (#9402): with no binding decision wired, a Po
     CHECK(row->detail.find("reason=authorize_unwired") != std::string::npos);
 }
 
+TEST_CASE("POST /api/product-packs (#9402): a Policy document on an unknown fragment is a 400 as the store "
+          "words it, nothing is stored and the binding decision is not asked",
+          "[pg][workflow][product_pack][authoring]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    bool asked = false;
+    h.policy_binding_refusal_fn =
+        [&](const httplib::Request&, const std::string&) -> std::optional<yuzu::server::InstructionAuthority> {
+        asked = true;
+        return std::nullopt;
+    };
+    const std::string yaml =
+        "apiVersion: yuzu.io/v1alpha1\nkind: ProductPack\nname: pack-policy-only\nversion: 1.0.0\n"
+        "description: pack containing one policy\n---\n" +
+        policy_using("no-such-fragment");
+    auto res = h.sink.Post("/api/product-packs", yaml, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    CHECK(res->body.find("fragment 'no-such-fragment' not found") != std::string::npos);
+    CHECK_FALSE(asked);
+    CHECK(stored_policies(policies) == 0);
+    CHECK(find_audit(h.audit_calls, "policy.create") == nullptr); // a validation failure leaves no row
+}
+
 TEST_CASE("POST /api/product-packs (#9402): an admitted principal installs the Policy document",
           "[pg][workflow][product_pack][authoring]") {
     WP06_PACK_FRAGMENT_HARNESS(h, policies);

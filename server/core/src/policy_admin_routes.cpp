@@ -586,8 +586,10 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                 yaml_source = req.body;
             }
 
-            // G01: the same advisory check through the policy's fragment. An unknown fragment is
-            // left to the store's own create below; a fragment that cannot be read is refused.
+            // G01: the same advisory check through the policy's fragment. A fragment that cannot
+            // be read is refused; an unknown one is refused as the store would answer it, never
+            // left to create_policy, which would bind a fragment committed after this lookup
+            // without the Forensics:Read decision having been asked.
             if (const auto fragment_ref = PolicyStore::peek_policy_fragment(yaml_source);
                 !fragment_ref.empty()) {
                 auto frag = policy_store_->get_fragment(fragment_ref);
@@ -610,7 +612,14 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                                    "reason=authorization_unavailable", true);
                     return;
                 }
-                if (*frag && !(*frag)->instruction_pairs.empty()) {
+                if (!*frag) {
+                    res.status = 400;
+                    res.set_content(
+                        nlohmann::json({{"error", "fragment '" + fragment_ref + "' not found"}}).dump(),
+                        "application/json");
+                    return;
+                }
+                if (!(*frag)->instruction_pairs.empty()) {
                     if (!policy_binding_refusal_fn_) {
                         refuse_binding(503, "policy authorization is not available", "error",
                                        "reason=authorize_unwired", false);
@@ -625,16 +634,14 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                         return;
                     }
                 }
-                if (frag && *frag) {
-                    std::vector<std::string> ids;
-                    for (const auto* instr : {&(*frag)->check_instruction, &(*frag)->fix_instruction,
-                                              &(*frag)->post_check_instruction})
-                        if (!instr->empty())
-                            ids.push_back(*instr);
-                    if (refuse_unusable_instructions(req, res, ids, "policy.create", "policy",
-                                                     PolicyStore::peek_fragment_name(yaml_source)))
-                        return;
-                }
+                std::vector<std::string> ids;
+                for (const auto* instr : {&(*frag)->check_instruction, &(*frag)->fix_instruction,
+                                          &(*frag)->post_check_instruction})
+                    if (!instr->empty())
+                        ids.push_back(*instr);
+                if (refuse_unusable_instructions(req, res, ids, "policy.create", "policy",
+                                                 PolicyStore::peek_fragment_name(yaml_source)))
+                    return;
             }
 
             auto result = policy_store_->create_policy(yaml_source);

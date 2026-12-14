@@ -4657,8 +4657,11 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     return std::unexpected("policy store not available");
                 // #9402: a Policy document is asked the same Forensics:Read decision as
                 // POST /api/policies, over its fragment's stored pair snapshot, before it is stored.
-                // An unreadable fragment and an unwired function refuse. Each refusal leaves one
-                // `policy.create` audit row with the route's result and reason tokens.
+                // An unreadable fragment and an unwired function refuse, and an unknown fragment
+                // is refused as the store would answer it, never left to create_policy (a fragment
+                // committed after this lookup would be bound with no decision asked). Each refusal
+                // but the unknown fragment leaves one `policy.create` audit row with the route's
+                // result and reason tokens.
                 if (const auto fragment_ref = PolicyStore::peek_policy_fragment(yaml_source);
                     !fragment_ref.empty()) {
                     const auto name = PolicyStore::peek_fragment_name(yaml_source);
@@ -4673,7 +4676,9 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                         return std::unexpected(std::string(kProductPackDbErrorPrefix) +
                                                "policy " + name + ": its fragment could not be read");
                     }
-                    if (*frag && !(*frag)->instruction_pairs.empty()) {
+                    if (!*frag)
+                        return std::unexpected("fragment '" + fragment_ref + "' not found");
+                    if (!(*frag)->instruction_pairs.empty()) {
                         if (!policy_binding_refusal_fn) {
                             audit_refused("error", "reason=authorize_unwired");
                             return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
