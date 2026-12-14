@@ -73,24 +73,13 @@ nlohmann::json parameter_signature(const nlohmann::json& schema) {
     const auto properties = schema.find("properties");
     if (properties == schema.end() || !properties->is_object())
         return out;
-    const auto required = schema.find("required");
     for (auto it = properties->begin(); it != properties->end(); ++it) {
         const nlohmann::json& property = it.value();
-        // A flat key beats the nested `validation` one (instruction_param_schema.hpp).
         const auto read = [&property](const char* key) -> nlohmann::json {
-            if (!property.is_object())
-                return nullptr;
-            if (const auto flat = property.find(key); flat != property.end())
-                return *flat;
-            if (const auto nested = property.find("validation");
-                nested != property.end() && nested->is_object())
-                if (const auto value = nested->find(key); value != nested->end())
-                    return *value;
-            return nullptr;
+            const auto* value = schema_keyword(property, key);
+            return value ? *value : nlohmann::json(nullptr);
         };
-        const bool is_required = required != schema.end() && required->is_array() &&
-                                 std::find(required->begin(), required->end(),
-                                           nlohmann::json(it.key())) != required->end();
+        const bool is_required = schema_requires(schema, it.key(), property);
         nlohmann::json allowed = read("enum");
         if (allowed.is_array() && allowed.empty())
             allowed = nullptr;
@@ -155,6 +144,11 @@ agreed_hw_action_schemas(const std::vector<HwDefinitionSchema>& definitions) {
     std::unordered_map<std::string, Seen> by_action;
     for (const auto& def : definitions) {
         const auto parsed = nlohmann::json::parse(def.parameter_schema, nullptr, false);
+        // Empty text, whitespace or `{}` is "no schema stored" (instruction_param_schema.hpp, what
+        // a definition authored without one holds): it has no say.
+        if (def.parameter_schema.find_first_not_of(" \t\r\n") == std::string::npos ||
+            (parsed.is_object() && parsed.empty()))
+            continue;
         const bool usable = !parsed.is_discarded() && parsed.is_object();
         const nlohmann::json signature =
             usable ? parameter_signature(parsed) : nlohmann::json::object();
@@ -173,6 +167,13 @@ agreed_hw_action_schemas(const std::vector<HwDefinitionSchema>& definitions) {
         if (seen.agree && !seen.schema.empty())
             out.emplace(action, std::move(seen.schema));
     return out;
+}
+
+std::optional<std::unordered_map<std::string, std::string>>
+hw_action_schemas_from_read(const std::vector<HwDefinitionSchema>& definitions) {
+    if (definitions.size() > kHwDefinitionReadCap)
+        return std::nullopt;
+    return agreed_hw_action_schemas(definitions);
 }
 
 bool bad_hw_ident(std::string_view v) {
@@ -245,6 +246,8 @@ std::optional<HwActionCatalogue> read_hw_action_catalogue(const std::string& age
                                                           const HwActionQuery& query) {
     if (!sources.actions_fn)
         return std::nullopt;
+    // Declared before `used`: its schema_fn refers to this map.
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> schemas;
     HwActionSources used = sources;
     if (!query.include_definition_parameters)
         used.schema_fn = nullptr;
@@ -259,7 +262,6 @@ std::optional<HwActionCatalogue> read_hw_action_catalogue(const std::string& age
 
     // Every definition read happens before any row is built: the flag speaks for the whole answer,
     // so one failed read drops the definition parameters of every row, and no further read is made.
-    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> schemas;
     out.definition_parameters_included = static_cast<bool>(used.schema_fn);
     if (used.schema_fn) {
         for (const auto& plugin : *plugins) {

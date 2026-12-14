@@ -23755,6 +23755,7 @@ private:
         };
         // Enabled definitions' parameter_schema for one plugin, keyed by action; an action whose
         // definitions disagree has none (agreed_hw_action_schemas).
+        // One past the cap is read, so a set too large to compare is told apart.
         // A read that cannot be made answers nullopt, never an empty map. The catalogue makes no
         // further call after one, so each warning below is at most one line per request.
         const HardwareRoutes::SchemaFn hw_action_schema_fn = [this](const std::string& plugin)
@@ -23768,7 +23769,7 @@ private:
             InstructionQuery q;
             q.plugin_filter = plugin;
             q.enabled_only = true;
-            q.limit = 500;
+            q.limit = static_cast<int>(kHwDefinitionReadCap) + 1;
             auto defs = instruction_store_->query_definitions(q);
             if (!defs) {
                 spdlog::warn("hardware actions: definition read failed, definition parameters left "
@@ -23780,7 +23781,12 @@ private:
             read.reserve(defs->size());
             for (const auto& d : *defs)
                 read.push_back({d.action, d.parameter_schema});
-            return agreed_hw_action_schemas(read);
+            auto schemas = hw_action_schemas_from_read(read);
+            if (!schemas)
+                spdlog::warn("hardware actions: more than {} enabled definitions, definition "
+                             "parameters left out (plugin {})",
+                             kHwDefinitionReadCap, ::yuzu::log_key_token(plugin));
+            return schemas;
         };
         // Parameter hints: the embedded plugin-docs manifest (pre-serialised, byte-identical to
         // /api/v1/discover/plugin-docs/{name}).

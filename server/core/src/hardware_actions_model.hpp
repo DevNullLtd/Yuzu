@@ -75,17 +75,28 @@ struct HwDefinitionSchema {
 /// An action whose definitions disagree on parameters has no entry, so its form comes from the
 /// plugin's own manifest inputs: no definition's parameters or defaults are picked over another's.
 /// Disagreeing means any difference in the parameter names, or in a parameter's type, required
-/// flag, default or enum; a definition with no parameters differs from one with some. Key order,
-/// descriptions and other keywords do not count. The answer does not depend on the input order.
-/// Text that is not a JSON object counts as no parameters and is never returned.
+/// flag, default or enum. A definition with no schema stored (empty text, whitespace or `{}`) has
+/// no say; an object schema that declares no parameters (`{"type":"object"}`) differs from one
+/// with some. Key order, descriptions and other keywords do not count. The answer does not depend
+/// on the input order. Other text that is not a JSON object counts as no parameters and is never
+/// returned.
 ///
 /// `GET /api/v1/discover/plugins` does not use this: it joins definitions its own way.
 [[nodiscard]] std::unordered_map<std::string, std::string>
 agreed_hw_action_schemas(const std::vector<HwDefinitionSchema>& definitions);
 
+/// The most enabled definitions of one plugin the catalogue compares.
+inline constexpr std::size_t kHwDefinitionReadCap = 500;
+
+/// `agreed_hw_action_schemas` of one plugin's definition read, which asks for one more than the
+/// cap: past it the answer is nullopt, so a partial set is never compared.
+[[nodiscard]] std::optional<std::unordered_map<std::string, std::string>>
+hw_action_schemas_from_read(const std::vector<HwDefinitionSchema>& definitions);
+
 /// `agreed_hw_action_schemas` of the enabled definitions for one plugin, keyed by action name.
 /// An action with no entry falls back to the manifest hints. nullopt = the definitions could not
-/// be read (no store, or a failed query), which is not the same as a plugin with none.
+/// be read (no store, a failed query, or more than kHwDefinitionReadCap of them), which is not
+/// the same as a plugin with none.
 using HwSchemaFn = std::function<std::optional<std::unordered_map<std::string, std::string>>(
     const std::string& plugin)>;
 

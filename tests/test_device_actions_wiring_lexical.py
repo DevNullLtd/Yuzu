@@ -14,8 +14,10 @@ Required statements (each is one requirement id below):
   * that closure reaches HardwareRoutes::Deps and, with the providers, the MCP server, and the MCP
     setter runs before register_routes;
   * the schema provider answers nullopt, never an empty map, when it cannot read;
-  * it returns agreed_hw_action_schemas of the definitions, never one definition of several that
-    disagree.
+  * it reads only enabled definitions, one more than the cap, and returns
+    hw_action_schemas_from_read of them, never one definition of several that disagree;
+  * the classification, definition-parameter and manifest providers reach HardwareRoutes::Deps, and
+    they and the device-OS provider reach the MCP server.
 
 The gate then deletes each required statement in memory, and swaps the securable pair, and requires
 the matching row to fail, so a stale pattern cannot pass vacuously.
@@ -70,8 +72,37 @@ REQUIRED: list[tuple[str, str, str]] = [
      "a failed definition read is reported, not an empty map"),
     ("schema-agreement",
      r"for\(const auto&d:\*defs\)read\.push_back\(\{d\.action,d\.parameter_schema\}\);"
-     r"(?P<k>return agreed_hw_action_schemas\(read\);)",
+     r"(?P<k>auto schemas=hw_action_schemas_from_read\(read\);).{0,300}?return schemas;",
      "the provider shows only the parameters an action's definitions agree on"),
+    ("schema-enabled-only",
+     r"InstructionQuery q;q\.plugin_filter=plugin;(?P<k>q\.enabled_only=true;)",
+     "a disabled definition has no say in the parameters"),
+    ("schema-read-limit",
+     r"(?P<k>q\.limit=static_cast<int>\(kHwDefinitionReadCap\)\+ ?1;)"
+     r"auto defs=instruction_store_->query_definitions\(q\);",
+     "the read asks for one more than the cap, so a truncated set is told apart"),
+    ("routes-classify",
+     r"\.actions_fn=hw_actions_fn,(?P<k>\.classify_fn=hw_action_classify_fn,)",
+     "HardwareRoutes::Deps receives the classification provider"),
+    ("routes-schema",
+     r"\.actions_fn=hw_actions_fn,\.classify_fn=hw_action_classify_fn,"
+     r"(?P<k>\.schema_fn=hw_action_schema_fn,)",
+     "HardwareRoutes::Deps receives the definition-parameter provider"),
+    ("routes-manifest",
+     r"(?P<k>\.manifest_fn=hw_action_manifest_fn,)\.definition_read_fn=",
+     "HardwareRoutes::Deps receives the manifest provider"),
+    ("mcp-agent-os",
+     r"set_hardware_action_sources\(HwActionSources\{.{0,100}?"
+     r"(?P<k>\.agent_os_fn=HardwareRoutes::agent_os_from_ci\(hw_ci_detail_fn\),)",
+     "the MCP tool picks examples by the device OS"),
+    ("mcp-classify",
+     r"set_hardware_action_sources\(HwActionSources\{.{0,250}?"
+     r"(?P<k>\.classify_fn=hw_action_classify_fn,)",
+     "the MCP tool receives the classification provider"),
+    ("mcp-manifest",
+     r"set_hardware_action_sources\(HwActionSources\{.{0,350}?"
+     r"(?P<k>\.manifest_fn=hw_action_manifest_fn,)",
+     "the MCP tool receives the manifest provider"),
 ]
 
 

@@ -292,6 +292,14 @@ TEST_CASE("hw actions model: definition parameters need the grant and no service
 
 namespace {
 
+const ActionFormField& field_named(const ActionFormSpec& form, const std::string& name) {
+    for (const auto& f : form.fields)
+        if (f.name == name)
+            return f;
+    FAIL("no field " << name);
+    return form.fields.front();
+}
+
 /// A definition of `action` whose schema has one parameter `p` with the given body.
 HwDefinitionSchema one_param(const std::string& action, const std::string& body,
                              const std::string& required = "") {
@@ -334,8 +342,12 @@ TEST_CASE("hw actions model: any difference between definitions drops the action
         one_param("a", R"({"type":"string","default":"y","enum":["x","y"]})"), // default
         one_param("a", R"({"type":"string","default":"x","enum":["x"]})"),     // enum
         one_param("a", R"({"type":"string","default":"x","validation":{"enum":["x"]}})"),
-        HwDefinitionSchema{"a", "{}"}, // no parameters
-        HwDefinitionSchema{"a", ""}, HwDefinitionSchema{"a", "not json"});
+        one_param("a", R"({"type":"string","validation":{"default":"y","enum":["x","y"]}})"),
+        one_param("a", R"({"type":"string","default":"x","enum":["x","y"],"required":true})"),
+        one_param("a", R"({"type":"string","default":"x","enum":["z"],)"
+                       R"("validation":{"enum":["x","y"]}})"), // the flat enum is the one read
+        HwDefinitionSchema{"a", R"({"type":"object"})"},       // declares no parameters
+        HwDefinitionSchema{"a", "not json"});
     INFO(other.parameter_schema);
     const auto unrelated = one_param("b", R"({"type":"string"})");
     for (const auto& order :
@@ -345,6 +357,87 @@ TEST_CASE("hw actions model: any difference between definitions drops the action
         CHECK_FALSE(agreed.contains("a"));
         CHECK(agreed.contains("b"));
     }
+}
+
+TEST_CASE("hw actions model: two spellings of one constraint agree", "[hardware][actions]") {
+    const auto agree = [](const HwDefinitionSchema& a, const HwDefinitionSchema& b) {
+        return agreed_hw_action_schemas({a, b}).contains("a") &&
+               agreed_hw_action_schemas({b, a}).contains("a");
+    };
+    const auto flat = one_param("a", R"({"type":"string","enum":["x","y"]})");
+    const auto nested = one_param("a", R"({"type":"string","validation":{"enum":["x","y"]}})");
+    CHECK(agree(flat, nested));
+    CHECK(agree(flat, one_param("a", R"({"type":"string","enum":["x","y"],)"
+                                     R"("validation":{"enum":["z"]}})")));
+    CHECK_FALSE(agree(nested, one_param("a", R"({"type":"string","validation":{"enum":["x"]}})")));
+    CHECK(agree(one_param("a", R"({"type":"string"})", R"("required":["p"])"),
+                one_param("a", R"({"type":"string","required":true})")));
+}
+
+TEST_CASE("hw actions model: a definition with no stored schema has no say",
+          "[hardware][actions]") {
+    const auto base = one_param("a", R"({"type":"string","default":"x"})");
+    const std::string blank = GENERATE(as<std::string>{}, "", "{}", " { } ", " \n\t");
+    INFO('[' << blank << ']');
+    const HwDefinitionSchema other{"a", blank};
+    for (const auto& order : {std::vector{base, other}, std::vector{other, base}}) {
+        const auto agreed = agreed_hw_action_schemas(order);
+        REQUIRE(agreed.contains("a"));
+        CHECK(agreed.at("a") == base.parameter_schema);
+    }
+    CHECK_FALSE(agreed_hw_action_schemas({other}).contains("a"));
+}
+
+TEST_CASE("hw actions model: more definitions than the cap are not compared",
+          "[hardware][actions]") {
+    std::vector<HwDefinitionSchema> read(kHwDefinitionReadCap,
+                                         one_param("a", R"({"type":"string"})"));
+    const auto within = hw_action_schemas_from_read(read);
+    REQUIRE(within.has_value());
+    CHECK(within->contains("a"));
+    read.push_back(read.front());
+    CHECK_FALSE(hw_action_schemas_from_read(read).has_value());
+}
+
+TEST_CASE("hw actions model: a definition form reads validation keywords and inline required",
+          "[hardware][actions]") {
+    const auto form = parse_action_form_spec(
+        R"({"type":"object","required":["a"],"properties":{)"
+        R"("a":{"type":"string","validation":{"enum":["x","y"],"default":"y"}},)"
+        R"("b":{"type":"string","enum":["f"],"default":"f","validation":{"enum":["n"],"default":"n"}},)"
+        R"("c":{"type":"string","required":true},)"
+        R"("d":{"type":"string","required":false}}})");
+    const auto& a = field_named(form, "a");
+    CHECK(a.kind == ActionFormField::Kind::Enum);
+    CHECK(a.enum_values == std::vector<std::string>{"x", "y"});
+    CHECK(a.default_value == "y");
+    CHECK(a.required);
+    const auto& b = field_named(form, "b");
+    CHECK(b.enum_values == std::vector<std::string>{"f"});
+    CHECK(b.default_value == "f");
+    CHECK_FALSE(b.required);
+    CHECK(field_named(form, "c").required);
+    CHECK_FALSE(field_named(form, "d").required);
+}
+
+TEST_CASE("hw actions model: bundled nested enums are published as choices",
+          "[hardware][actions]") {
+    const auto [id, name, values] =
+        GENERATE(table<std::string, std::string, std::vector<std::string>>(
+            {{"device.filesystem.file_hash", "algorithm", {"sha256", "sha1"}},
+             {"security.firewall.quarantine_allow", "op", {"add", "remove"}},
+             {"windows.rdp.set_state", "state", {"enable", "disable"}}}));
+    INFO(id);
+    std::string schema;
+    for (const auto& raw : kBundledDefinitions) {
+        const auto envelope = nlohmann::json::parse(raw);
+        if (envelope.value("id", "") == id)
+            schema = envelope.value("parameter_schema", "");
+    }
+    const auto form = parse_action_form_spec(schema);
+    const auto& f = field_named(form, name);
+    CHECK(f.kind == ActionFormField::Kind::Enum);
+    CHECK(f.enum_values == values);
 }
 
 TEST_CASE("hw actions model: an echo.sql-shaped family shows the manifest inputs",
@@ -431,14 +524,6 @@ ActionFormSpec merged_form(const std::vector<std::string>& rows) {
     return form;
 }
 
-const ActionFormField& field_named(const ActionFormSpec& form, const std::string& name) {
-    for (const auto& f : form.fields)
-        if (f.name == name)
-            return f;
-    FAIL("no field " << name);
-    return form.fields.front();
-}
-
 ActionFormSpec bundled_manifest_form(const std::string& plugin, const std::string& action) {
     const auto* manifest = plugin_docs_manifest(plugin);
     REQUIRE(manifest != nullptr);
@@ -513,4 +598,43 @@ TEST_CASE("hw actions model: the bundled filesystem.replace fallback keeps its d
         CHECK(f.default_value == fallback);
     }
     CHECK_FALSE(field_named(form, "replacement").required);
+}
+
+TEST_CASE("hw actions model: manifest rows that differ only in type give a text field",
+          "[hardware][actions]") {
+    const std::string as_int = R"("type":"int32","constraints":{"maxLength":4})";
+    const std::string as_text = R"("type":"string","constraints":{"maxLength":4})";
+    for (const auto& rows : {std::vector{as_int, as_text}, std::vector{as_text, as_int}}) {
+        const auto form = merged_form(rows);
+        CHECK(form.inputs[0].type.empty());
+        CHECK(form.fields[0].kind == ActionFormField::Kind::Text);
+        CHECK(form.inputs[0].constraints == R"({"maxLength":4})"); // shared by both
+    }
+    CHECK(merged_form({R"("type":"array","constraints":{"enum":["a"]})"}).fields[0].kind ==
+          ActionFormField::Kind::Text);
+}
+
+TEST_CASE("hw actions model: a manifest description shows only when every row agrees",
+          "[hardware][actions]") {
+    const std::string one = R"("type":"string","description":"one")";
+    CHECK(merged_form({one, one}).fields[0].description == "one");
+    CHECK(
+        merged_form({one, R"("type":"string","description":"two")"}).fields[0].description.empty());
+    CHECK(merged_form({one, R"("type":"string")"}).inputs[0].description.empty());
+
+    const auto echo = bundled_manifest_form("echo", "sql");
+    CHECK(field_named(echo, "sql").description.empty());
+}
+
+TEST_CASE("hw actions model: an input some definitions do not declare is optional with no default",
+          "[hardware][actions]") {
+    ActionFormSpec form;
+    apply_manifest_hints(
+        form,
+        R"({"actions":[{"action":"x","definition_ids":["d0","d1"]}],"inputs":[)"
+        R"({"definition_id":"d0","name":"p","type":"string","required":true,"default":"a"}]})",
+        "x", "linux");
+    REQUIRE(form.fields.size() == 1);
+    CHECK_FALSE(form.fields[0].required);
+    CHECK(form.fields[0].default_value.empty());
 }
