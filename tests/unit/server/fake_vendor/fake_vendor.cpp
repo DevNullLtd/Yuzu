@@ -8,11 +8,14 @@
  *  - the head is read exactly (MSG_PEEK / SSL_peek up to the blank line), so "the body was never
  *    read" is a fact the record can state; the spike read the head with 4 KiB reads and counted
  *    the over-read as body;
- *  - the read, write, drip and hold loops wait in slices of at most 20 ms, check the stop flag and
- *    are bounded by a per-connection cap (longer waits: the handshake-fault ClientHello read, one
- *    poll of up to 2 s; the listening-socket close, up to 1 s; and send_close_notify, up to 50
- *    polls of 20 ms, about 1 s, with no stop-flag check); stop() shuts live sockets down and
- *    detaches a thread it cannot join in time (the spike's finish() joined unbounded).
+ *  - the read, write, drip and hold loops check the stop flag between waits and are bounded by a
+ *    per-connection cap; each wait is bounded: polls and sleeps in slices of at most 20 ms,
+ *    blocking socket and TLS calls on an accepted socket by its 50 ms send and receive timeouts,
+ *    and a few waits are longer (the handshake-fault ClientHello poll, up to 2 s; the
+ *    listening-socket close, up to 1 s; send_close_notify, up to 50 rounds of one SSL_shutdown
+ *    call and a poll of at most 20 ms, with no stop-flag check on the way round); stop() shuts
+ *    live sockets down and detaches a thread it cannot join in time (the spike's finish() joined
+ *    unbounded).
  */
 
 #include "fake_vendor.hpp"
@@ -1470,8 +1473,9 @@ private:
     }
 
     void body() {
-        // Short socket timeouts: a blocking OpenSSL call returns WANT_READ / WANT_WRITE within one
-        // slice, so every loop above re-checks the stop flag and its deadline.
+        // Short socket timeouts (50 ms): a blocking socket or OpenSSL call on this socket returns
+        // (WANT_READ / WANT_WRITE for OpenSSL) within one timeout, so the loops re-check the stop
+        // flag and their deadlines between calls.
         timeval tv{0, 50 * 1000};
         ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         ::setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
