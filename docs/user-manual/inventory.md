@@ -1495,8 +1495,9 @@ place, **Hardware** and **Software**, each its own page:
     confirm that every server replica runs this build.
 
     **Parameter fields.** A dropdown starts blank unless its default is one of its choices. A
-    blank choice is not sent, and Run refuses a required dropdown left blank (unless blank is one
-    of its choices) and a number field holding text that is not a number.
+    blank choice is not sent, and Run refuses a required field left blank, typed or dropdown
+    (unless blank is one of the dropdown's choices), and a number field holding text that is not
+    a number.
 
     **Actions with several instruction definitions.** When the enabled definitions for one action
     disagree on parameters (names, types, required, default or enum), the form on the Actions tab,

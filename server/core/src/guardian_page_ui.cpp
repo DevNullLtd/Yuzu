@@ -448,7 +448,7 @@ const char* const kGuardianDetailPageTemplate =
     // hwRunAction(btn): reads the enclosing <form>'s data-plugin/data-action/
     // data-agent/data-host/data-class + its p_*/kv inputs, refuses a number
     // input the browser cannot read (it would report '' and be left out) and a
-    // blank `data-required` dropdown, confirms (message
+    // blank `data-required` field, confirms (message
     // keyed by data-class), then POSTs straight to the EXISTING /api/command
     // route (no new dispatch endpoint -- that route's classify/authorize/
     // destructive-gate/audit/executions-tracking all apply unmodified). On
@@ -472,7 +472,7 @@ const char* const kGuardianDetailPageTemplate =
         var key = inp.name.replace(/^p_/, '');
         var refused = '';
         if (inp.validity && inp.validity.badInput) refused = key + ' is not a number';
-        else if (inp.value === '' && inp.hasAttribute('data-required')) refused = 'Choose a value for ' + key;
+        else if (inp.value === '' && inp.hasAttribute('data-required')) refused = 'A value is required for ' + key;
         if (refused) {
           if (typeof showToast === 'function') showToast(refused, 'error');
           else window.alert(refused);

@@ -4400,7 +4400,7 @@ test('shell bell script behaviour',
 
 # Hardware Actions tab Run button: runs hwRunAction (cut from
 # server/core/src/guardian_page_ui.cpp) under node against a fake form and asserts the two
-# refusals (unreadable number, blank required dropdown) and what is sent; skips (77) without node.
+# refusals (unreadable number, blank required field) and what is sent; skips (77) without node.
 test('hardware action run behaviour',
   _python3_test,
   args: [files('test_hw_run_action_behaviour.py')],

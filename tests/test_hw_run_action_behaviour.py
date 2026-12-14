@@ -4,8 +4,9 @@
 test_hardware_ui.cpp pins the form markup; this runs the script that reads it. The function is cut
 out of server/core/src/guardian_page_ui.cpp and executed under node against a fake form, then this
 asserts what an operator would see: a number field holding text the browser cannot read and a blank
-`data-required` dropdown are each refused with a message before the confirm prompt and send
-nothing, and good values are sent to /api/command with the blank optional one left out.
+`data-required` field (dropdown, text or number) are each refused with a message before the confirm
+prompt and send nothing, and good values are sent to /api/command with the blank optional one left
+out.
 
 Skips cleanly (exit 77) when `node` is not on PATH, unless YUZU_REQUIRE_NODE=1 is set, in which case
 a missing node fails (exit 1); docs-lint.yml sets it. Stdlib only.
@@ -51,7 +52,16 @@ run([field('p_count', '', { badInput: true }), field('p_mode', 'x', required)]);
 refused('bad number', 'count is not a number');
 
 run([field('p_count', '7'), field('p_mode', '', required)]);
-refused('blank required dropdown', 'Choose a value for mode');
+refused('blank required dropdown', 'A value is required for mode');
+
+run([field('p_targets', '', required), field('p_opt', '')]);
+refused('blank required text', 'A value is required for targets');
+
+run([field('p_targets', 'host'), field('p_count', '', required)]);
+refused('blank required number', 'A value is required for count');
+
+run([field('p_count', '', { badInput: true, attrs: ['data-required'] })]);
+refused('unreadable required number', 'count is not a number');
 
 run([field('p_count', '7'), field('p_mode', 'x', required), field('p_opt', '')]);
 ok(confirms === 1, 'good values: one confirm prompt');

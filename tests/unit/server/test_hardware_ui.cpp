@@ -1318,6 +1318,43 @@ TEST_CASE("hardware overview: goldens", "[hardware][ui][golden]") {
     check_golden("record_overview__linux_unavailable", render(lin_detail));
 }
 
+// Run refuses a blank `data-required` field, so every required typed input carries the mark and no
+// optional one does.
+TEST_CASE("hardware actions lens: required typed inputs are marked for Run", "[hardware][ui]") {
+    HwActionRow row;
+    row.plugin = "p";
+    row.action = "a";
+    row.cap = CommandCapability{.plugin = "p", .action = "a"};
+    row.form.schema_usable = true;
+
+    using Kind = ActionFormField::Kind;
+    struct Widget {
+        Kind kind;
+        bool sensitive;
+        const char* type;
+    };
+    for (const Widget w : {Widget{Kind::Text, false, "text"}, Widget{Kind::Integer, false, "number"},
+                           Widget{Kind::Number, false, "number"},
+                           Widget{Kind::Text, true, "password"}}) {
+        for (const bool required : {true, false}) {
+            ActionFormField f;
+            f.name = "v";
+            f.kind = w.kind;
+            f.sensitive = w.sensitive;
+            f.required = required;
+            row.form.fields = {f};
+            const auto html =
+                render_hardware_actions_lens("agent-1", "host", {row}, HwActionsState::Ready);
+            const std::string tag = std::string("<input type=\"") + w.type +
+                                    "\" name=\"p_v\" value=\"\" placeholder=\"\" "
+                                    "autocomplete=\"off\"" +
+                                    (required ? " data-required>" : ">");
+            INFO(tag);
+            CHECK(html.find(tag) != std::string::npos);
+        }
+    }
+}
+
 // A select with no blank choice submits its first value, so a required enum without a usable
 // default starts blank (the Run helper leaves an empty value out of the request).
 TEST_CASE("hardware actions lens: a dropdown never preselects a value nobody declared",
