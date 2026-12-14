@@ -169,10 +169,12 @@ struct FakeFiles {
                     blocks.push_back(plain.data());
                 return plain;
             };
-            o.wrap = [this](std::string_view payload) -> std::optional<std::string> {
+            o.wrap = [this](std::string_view payload) -> std::optional<yuzu::shared::SecretBytes> {
                 if (wrap_fails)
                     return std::nullopt;
-                return xor_all(payload);
+                yuzu::shared::SecretBytes blob;
+                blob.assign(xor_all(payload));
+                return blob;
             };
         }
         o.random = [this](unsigned char* out, std::size_t n) {
@@ -347,18 +349,6 @@ TEST_CASE("tag key format: mac_equal compares every byte", "[tag_key][format]") 
         b[i] = static_cast<unsigned char>(b[i] ^ 0x01);
         CHECK_FALSE(tk::mac_equal(a, b));
     }
-}
-
-TEST_CASE("tag key format: WipeOnExit zeroes its buffer when the scope ends", "[tag_key][format]") {
-    tk::Key key = key_of(9);
-    std::string text = "secret-bytes";
-    {
-        const tk::WipeOnExit wipe_key{key};
-        const tk::WipeOnExit wipe_text{text};
-        REQUIRE(key[0] == 9);
-    }
-    CHECK(key == tk::Key{});
-    CHECK(text.find_first_not_of('\0') == std::string::npos);
 }
 
 // verify has two answers and neither means "trusted": a third enumerator is a decision for the owner. The
@@ -779,6 +769,35 @@ TEST_CASE("tag key store: a failed draw, wrap, write or publish is unavailable a
         CHECK(opened.reason == TagKeyReason::io_error);
         CHECK(fs.files.empty()); // the temporary file was removed, nothing was published
         CHECK(fs.removes == 1);
+    }
+}
+
+TEST_CASE("tag key store: the create path holds its payload, wrapped blob and envelope in the wiping type",
+          "[tag_key][store][wipe]") {
+    struct Case {
+        const char* name;
+        bool wrapped;
+        bool wrap_fails;
+        TagKeyReason write_fails;
+        std::size_t blocks; ///< payload; wrapped adds blob and envelope; a created key is read back (and unwrapped)
+    };
+    const std::vector<Case> cases = {
+        {"created, unwrapped", false, false, TagKeyReason::none, 2},
+        {"created, wrapped", true, false, TagKeyReason::none, 5},
+        {"a failed wrap", true, true, TagKeyReason::none, 1},
+        {"a failed write, unwrapped", false, false, TagKeyReason::io_error, 1},
+        {"a failed write, wrapped", true, false, TagKeyReason::io_error, 3},
+    };
+    for (const auto& c : cases) {
+        const yuzu::test::WipeProbe probe;
+        FakeFiles fs;
+        fs.wrapped = c.wrapped;
+        fs.wrap_fails = c.wrap_fails;
+        fs.write_fails = c.write_fails;
+        (void)ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+        CAPTURE(c.name);
+        CHECK(yuzu::test::WipeProbe::count() == c.blocks);
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
     }
 }
 

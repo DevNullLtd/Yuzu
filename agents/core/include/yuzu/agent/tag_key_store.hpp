@@ -138,7 +138,7 @@ struct TagKeyOps {
     /// Empty when the file holds the payload as it is (macOS).
     std::function<std::optional<yuzu::shared::SecretBytes>(std::string_view blob)> unwrap;
     /// Windows: the payload wrapped by DPAPI with the machine scope, or nullopt. Empty when `unwrap` is.
-    std::function<std::optional<std::string>(std::string_view payload)> wrap;
+    std::function<std::optional<yuzu::shared::SecretBytes>(std::string_view payload)> wrap;
     /// Fills `n` bytes from the operating system's CSPRNG; false when it fails.
     std::function<bool(unsigned char* out, std::size_t n)> random;
     /// Creates a randomly named file in `data_dir` that did not exist, exclusively and with owner-only

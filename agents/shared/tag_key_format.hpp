@@ -11,9 +11,8 @@
  *   mac16      the first 16 bytes of HMAC-SHA-256 (hmac_sha256.hpp) over the message under the key.
  *   mac_equal  sealed_token::mac_equal over the raw bytes: every byte compared, no early exit.
  *
- * A decode answers a typed FormatError and never reads past the bytes it was given. A buffer holding the
- * key is wiped by WipeOnExit, which the caller builds on the line after the buffer is acquired; a Payload
- * wipes its own key when it is destroyed.
+ * A decode answers a typed FormatError and never reads past the bytes it was given. The encoders return the
+ * wiping type (secret_bytes.hpp), and a Payload wipes its own key when it is destroyed.
  */
 #pragma once
 
@@ -67,20 +66,6 @@ struct Payload {
     Payload(const Payload&) = default;
     Payload& operator=(const Payload&) = default;
     ~Payload() { wipe(key.data(), key.size()); }
-};
-
-/// Wipes `buffer` (a std::string or a std::array of bytes) when the scope ends, by return or by an
-/// exception. Build it on the line after the buffer is acquired.
-template <typename Buffer>
-class WipeOnExit {
-public:
-    explicit WipeOnExit(Buffer& buffer) noexcept : buffer_(buffer) {}
-    WipeOnExit(const WipeOnExit&) = delete;
-    WipeOnExit& operator=(const WipeOnExit&) = delete;
-    ~WipeOnExit() { wipe(buffer_.data(), buffer_.size()); }
-
-private:
-    Buffer& buffer_;
 };
 
 /// The generation after `old`: 0 when there is none to follow, else one step, wrapping at kGenerations.

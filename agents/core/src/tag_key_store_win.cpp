@@ -65,9 +65,6 @@ public:
         }
     }
     DATA_BLOB* receive() noexcept { return &blob_; }
-    [[nodiscard]] std::string copy() const {
-        return std::string(reinterpret_cast<const char*>(blob_.pbData), blob_.cbData);
-    }
     [[nodiscard]] yuzu::shared::SecretBytes secret_copy() const {
         return yuzu::shared::SecretBytes(
             std::string_view(reinterpret_cast<const char*>(blob_.pbData), blob_.cbData));
@@ -191,13 +188,13 @@ TagKeyFileRead read_file(const std::filesystem::path& file) {
     return out;
 }
 
-std::optional<std::string> wrap(std::string_view payload) {
+std::optional<yuzu::shared::SecretBytes> wrap(std::string_view payload) {
     DATA_BLOB in = input_blob(payload);
     DpapiBlob out;
     if (!::CryptProtectData(&in, nullptr, nullptr, nullptr, nullptr,
                             CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, out.receive()))
         return std::nullopt;
-    return out.copy();
+    return out.secret_copy();
 }
 
 std::optional<yuzu::shared::SecretBytes> unwrap(std::string_view blob) {
