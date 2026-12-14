@@ -112,7 +112,8 @@ inline constexpr std::size_t kWedgeSuppressMaxDecisions = 10;
 
 /// #10432: the age bound of the same valve, measured from the application's opening. Under
 /// the server's 300 s re-push cap by a margin, so that pushes at the cap are not left
-/// Suppressed by a few seconds of delivery jitter.
+/// Suppressed by a few seconds of delivery jitter. Nothing in code links the two: at or past
+/// this age every push is a Reapply.
 inline constexpr std::chrono::seconds kWedgeSuppressMaxAge{270};
 
 /// Content identity for a push: a rule_id, its enabled flag, enforcement_mode,
