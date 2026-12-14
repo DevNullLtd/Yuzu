@@ -291,6 +291,11 @@ struct MountEntry {
     /// that read them (StrictNetworkMounts, overlay_backing). A reader that keeps a table drops them (keep_mounts),
     /// except those of an overlay mounted at `/`.
     std::string super_options;
+    /// macOS only, from the kernel's mount flags (macos_mount_entries): the kernel marks the volume removable
+    /// (MNT_REMOVABLE: removable media, and every attached disk image measured), and keeps it out of the user's
+    /// view (MNT_DONTBROWSE: the system-role volumes). Both false from every other reader.
+    bool removable{false};
+    bool hidden{false};
 };
 
 /// One firmlink of macOS (a line of /usr/share/firmlinks): a directory of the system volume and the directory of the

@@ -65,10 +65,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -725,8 +727,10 @@ void fill_field(char* field, std::size_t size, const char* text) {
     std::strncpy(field, text, size - 1);
 }
 
-struct statfs entry(const char* on, const char* type, const char* from, std::int32_t fsid0, std::int32_t fsid1) {
+struct statfs entry(const char* on, const char* type, const char* from, std::int32_t fsid0, std::int32_t fsid1,
+                    std::uint32_t flags = 0) {
     struct statfs s {};
+    s.f_flags = flags;
     fill_field(s.f_mntonname, sizeof s.f_mntonname, on);
     fill_field(s.f_fstypename, sizeof s.f_fstypename, type);
     fill_field(s.f_mntfromname, sizeof s.f_mntfromname, from);
@@ -784,6 +788,80 @@ TEST_CASE("file_search macOS mounts: a realistic table plans the system volume a
         else
             CHECK(r.reason == fsr::Reason::fstype_not_allowed);
     }
+}
+
+TEST_CASE("file_search macOS mounts: the removable and do-not-browse flags of the kernel become the entry's two booleans",
+          "[file_search][file_search_shell][file_search_mounts]") {
+    struct statfs t[3] = {entry("/", "apfs", "/dev/disk3s1s1", 1, 1, 0x4480d001),
+                          entry("/System/Volumes/Hardware", "apfs", "/dev/disk1s3", 2, 1, MNT_DONTBROWSE | MNT_LOCAL),
+                          entry("/Volumes/img", "apfs", "/dev/disk6s1", 3, 1, MNT_REMOVABLE | MNT_LOCAL)};
+    const yuzu::shared::MountTable m = yuzu::shared::macos_mount_entries(t, 3);
+    REQUIRE(m.entries.size() == 3);
+    CHECK_FALSE(m.entries[0].removable);
+    CHECK_FALSE(m.entries[0].hidden);
+    CHECK_FALSE(m.entries[1].removable);
+    CHECK(m.entries[1].hidden);
+    CHECK(m.entries[2].removable);
+    CHECK_FALSE(m.entries[2].hidden);
+}
+
+TEST_CASE("file_search macOS mounts: the table measured on a Mac with two APFS containers and two attached disk images "
+          "plans the boot container as one unit and refuses the rest",
+          "[file_search][file_search_shell][file_search_mounts]") {
+    // Every field is as getmntinfo_r_np(MNT_NOWAIT) answered: the mount-from and mount-on names, the type, the id and
+    // the flags. Container 3 holds the sealed system volume and Data; container 1 is the firmware container; the hfs
+    // volume is an installer image and the last apfs volume an image attached with hdiutil.
+    constexpr std::uint32_t kSystem = 0x4480d001, kHiddenVolume = 0x04909000, kHiddenNoExec = 0x14909004,
+                            kData = 0x04909080, kHiddenAuto = 0x04500000, kImageHfs = 0x04309219, kImageApfs = 0x04a09218;
+    struct statfs t[13] = {
+        entry("/", "apfs", "/dev/disk3s1s1", 16777235, 26, kSystem),
+        entry("/dev", "devfs", "devfs", -697486939, 19, 0x04101000),
+        entry("/System/Volumes/VM", "apfs", "/dev/disk3s6", 16777231, 26, kHiddenNoExec),
+        entry("/System/Volumes/Preboot", "apfs", "/dev/disk3s2", 16777230, 26, kHiddenVolume),
+        entry("/System/Volumes/Update", "apfs", "/dev/disk3s4", 16777234, 26, kHiddenVolume),
+        entry("/System/Volumes/xarts", "apfs", "/dev/disk1s2", 16777221, 26, kHiddenNoExec),
+        entry("/System/Volumes/iSCPreboot", "apfs", "/dev/disk1s1", 16777222, 26, kHiddenVolume),
+        entry("/System/Volumes/Hardware", "apfs", "/dev/disk1s3", 16777224, 26, kHiddenVolume),
+        entry("/System/Volumes/Data", "apfs", "/dev/disk3s5", 16777233, 26, kData),
+        entry("/System/Volumes/Data/home", "autofs", "map auto_home", 889192451, 29, kHiddenAuto),
+        entry("/Volumes/Recovery", "apfs", "/dev/disk3s3", 16777232, 26, kHiddenVolume),
+        entry("/private/var/folders/hq/T/com.docker.install/DockerDesktop-1", "hfs", "/dev/disk4s2", 16777238, 25, kImageHfs),
+        entry("/Volumes/YzProbeA", "apfs", "/dev/disk6s1", 16777242, 26, kImageApfs)};
+    yuzu::shared::MountTable table = yuzu::shared::macos_mount_entries(t, 13);
+    REQUIRE(table.entries.size() == 13);
+    for (const std::string root : {std::string("/"), std::string(fsr::kAllVolumesRoot)}) {
+        const VolumePlan plan = build_plan(table, root, Os::macos);
+        REQUIRE(plan.valid);
+        REQUIRE(plan.units.size() == 1); // the boot container; no other volume is a unit of its own
+        CHECK(plan.units[0].mount_point == "/");
+        CHECK(plan.units[0].container == "apfs:3");
+        std::vector<std::string> more;
+        for (const Unit& u : plan.units[0].more)
+            more.push_back(u.mount_point);
+        CHECK(more == std::vector<std::string>{"/System/Volumes/Preboot", "/System/Volumes/Update", "/System/Volumes/VM",
+                                               "/Volumes/Recovery"});
+        std::map<std::string, std::pair<fsr::Reason, std::string>> why;
+        for (const auto& r : plan.refused)
+            why[r.mount_point] = {r.reason, r.fstype};
+        // the data volume is refused here only because the fixture carries no verified firmlinks
+        CHECK(why.at("/System/Volumes/Data").first == fsr::Reason::firmlinks_only);
+        CHECK(why.at("/dev").first == fsr::Reason::fstype_not_allowed);
+        CHECK(why.at("/System/Volumes/Data/home").first == fsr::Reason::network_mount);
+        for (const char* other : {"/System/Volumes/xarts", "/System/Volumes/iSCPreboot", "/System/Volumes/Hardware"}) {
+            CHECK(why.at(other).first == fsr::Reason::fstype_not_allowed);
+            CHECK(why.at(other).second == "nobrowse");
+        }
+        for (const char* image : {"/private/var/folders/hq/T/com.docker.install/DockerDesktop-1", "/Volumes/YzProbeA"}) {
+            CHECK(why.at(image).first == fsr::Reason::fstype_not_allowed);
+            CHECK(why.at(image).second == "removable");
+        }
+        CHECK(plan.refused.size() == 8);
+    }
+    // a root the operator names on an image is searched: the mount that holds the root is never refused for what it is
+    const VolumePlan named = build_plan(table, "/Volumes/YzProbeA/work", Os::macos);
+    REQUIRE(named.units.size() == 1);
+    CHECK(named.units[0].mount_point == "/Volumes/YzProbeA");
+    CHECK(named.refused.empty());
 }
 
 namespace {

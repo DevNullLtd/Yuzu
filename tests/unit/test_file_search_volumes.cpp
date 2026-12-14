@@ -1345,6 +1345,68 @@ TEST_CASE("file_search volumes: the mounts of one APFS container are one unit of
         CHECK(u.more.empty());
 }
 
+namespace {
+
+/// `table` with the kernel's removable and do-not-browse marks set on the entry at `mount_point`.
+yuzu::shared::MountTable marked(yuzu::shared::MountTable table, const std::string& mount_point, bool removable, bool hidden) {
+    for (auto& e : table.entries)
+        if (e.mount_point == mount_point) {
+            e.removable = removable;
+            e.hidden = hidden;
+        }
+    return table;
+}
+
+} // namespace
+
+TEST_CASE("file_search volumes: a macOS volume that is not a fixed disk is refused, and the mount that holds the root never is",
+          "[file_search][file_search_volumes]") {
+    Mounts m;
+    m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1")
+        .add("/System/Volumes/VM", "apfs", "1:6", "/", "/dev/disk3s6")
+        .add("/System/Volumes/xarts", "apfs", "1:12", "/", "/dev/disk1s2")
+        .add("/Volumes/data2", "apfs", "1:13", "/", "/dev/disk7s1")
+        .add("/Volumes/img", "apfs", "1:20", "/", "/dev/disk6s1");
+    auto t = marked(m.table(), "/System/Volumes/VM", false, true);
+    t = marked(std::move(t), "/System/Volumes/xarts", false, true);
+    t = marked(std::move(t), "/Volumes/img", true, false);
+
+    const VolumePlan p = build_plan(t, "/", Os::macos);
+    REQUIRE(p.valid);
+    // the hidden volume of the root's container is a tree of its unit, a browsable volume of another container is a
+    // unit of its own, and the other two are refused rows that name why in their fstype column
+    CHECK(mount_points(p) == Strs{"/", "/System/Volumes/VM", "/Volumes/data2"});
+    REQUIRE(p.units.size() == 2);
+    CHECK(reason_at(p, "/System/Volumes/xarts") == fsr::Reason::fstype_not_allowed);
+    CHECK(refused_at(p, "/System/Volumes/xarts")->fstype == "nobrowse");
+    CHECK(reason_at(p, "/Volumes/img") == fsr::Reason::fstype_not_allowed);
+    CHECK(refused_at(p, "/Volumes/img")->fstype == "removable");
+    CHECK(p.refused.size() == 2);
+    CHECK(build_plan(t, std::string(fsr::kAllVolumesRoot), Os::macos).units_hash == p.units_hash);
+
+    // a root named on a refused volume is searched: that mount is the one that holds it
+    const VolumePlan on_image = build_plan(t, "/Volumes/img/work", Os::macos);
+    REQUIRE(on_image.units.size() == 1);
+    CHECK(on_image.units[0].mount_point == "/Volumes/img");
+    CHECK(on_image.refused.empty());
+    const VolumePlan on_hidden = build_plan(t, "/System/Volumes/xarts", Os::macos);
+    REQUIRE(on_hidden.units.size() == 1);
+    CHECK(on_hidden.units[0].mount_point == "/System/Volumes/xarts");
+
+    // a hidden volume whose source does not name an APFS container belongs to no container the root holds
+    Mounts odd;
+    odd.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1").add("/Volumes/odd", "apfs", "1:2", "/", "odd-source");
+    const VolumePlan o = build_plan(marked(odd.table(), "/Volumes/odd", false, true), "/", Os::macos);
+    CHECK(mount_points(o) == Strs{"/"});
+    CHECK(refused_at(o, "/Volumes/odd")->fstype == "nobrowse");
+
+    // another OS reads neither mark
+    Mounts lin;
+    lin.add("/", "ext4", "8:1").add("/data", "ext4", "8:2");
+    const VolumePlan l = build_plan(marked(marked(lin.table(), "/data", true, true), "/", false, true), "/", Os::linux_os);
+    CHECK(mount_points(l) == Strs{"/", "/data"});
+}
+
 TEST_CASE("file_search volumes: the volume cap counts trees, so a container does not hide extra volumes behind itself",
           "[file_search][file_search_volumes]") {
     Mounts m;

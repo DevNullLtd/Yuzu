@@ -40,7 +40,9 @@
  * decided in this order: network type, or the overlay root over a network mount -> network_mount; a /tmp or
  * /var/tmp bind from a private namespace -> private_namespace; a Windows volume that could not be read
  * (kUnreadableVolume) -> volume_unreadable; not on the allow-list -> fstype_not_allowed; an APFS snapshot that does
- * not contain the root -> snapshot; macOS data volume under a root of "/" and no verified firmlinks in the table ->
+ * not contain the root -> snapshot; a macOS volume that is not a fixed local disk, which does not contain the root
+ * (NOT FIXED DISKS below) -> fstype_not_allowed; macOS data volume under a root of "/" and no verified firmlinks in
+ * the table ->
  * firmlinks_only (the system volume reaches it through its firmlinks; walking its mount point too would find
  * everything twice; see DATA VOLUME below); beneath a network
  * mount -> behind_network_mount (reaching it would open a directory on that mount); equal identity to a
@@ -72,6 +74,15 @@
  * so a worker abandoned in one tree stalls every tree of its container (Unit::key). The cap counts trees
  * (tree_count) and a volume cursor's index counts them too (trees); grouping comes after the cap, so a container
  * never hides volumes behind itself.
+ *
+ * NOT FIXED DISKS (macOS). The root `*` is every fixed local disk, and the kernel's mount record names two kinds of
+ * volume that are not one: a volume the kernel marks removable (MountEntry::removable: removable media, and every
+ * attached disk image measured), and a volume it keeps out of the user's view (MountEntry::hidden) in an APFS
+ * container other than the one that holds the root, which is a system-role volume of the firmware container (the
+ * volumes under /System/Volumes that are not of the boot container). Neither is a unit; each is a refused row
+ * (fstype_not_allowed) whose fstype column reads `removable` or `nobrowse`, as a Windows removable drive reads
+ * `removable`. The mount that contains the root is never refused for what it is, so a root named on such a volume
+ * is searched. The hidden volumes of the root's own container stay trees of its unit (CONTAINERS).
  *
  * DATA VOLUME (macOS). The system volume reaches the directories of the Data volume that a firmlink names, so a search
  * of `/` walks those through it. With the table's verified firmlinks (MountTable::firmlinks: only a reader that made
@@ -299,6 +310,12 @@ struct VolumePlan {
     return trees(plan.units);
 }
 
+/// The fstype column of a refused row whose volume the kernel marks removable (a Windows removable drive reads the same).
+inline constexpr std::string_view kRemovableVolume = "removable";
+
+/// The fstype column of a refused row whose volume is hidden (mounted nobrowse) in another APFS container than the root's.
+inline constexpr std::string_view kHiddenVolume = "nobrowse";
+
 namespace detail {
 
 [[nodiscard]] inline std::string label_of(const yuzu::shared::MountEntry& e) {
@@ -454,6 +471,12 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
         return plan; // the table does not describe the root
     plan.valid = true;
 
+    // The APFS container of the mount that holds the root: the one container whose hidden volumes are trees of its unit.
+    std::optional<std::uint32_t> root_container;
+    if (!every_volume)
+        if (const auto apfs = detail::apfs_source_of(*containing, os); apfs && apfs->bound)
+            root_container = apfs->container;
+
     const auto behind_network = [&](const MountEntry& m) {
         for (const auto& point : by_point)
             if (strictly_under(m.mount_point, point.first) && yuzu::shared::is_network_mount_fstype(point.second->fstype))
@@ -473,8 +496,12 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
             ++plan.volumes_dropped;
             continue;
         }
-        const auto refuse = [&refused, &mp, e](Reason why) {
-            refused.push_back({mp, e->fstype.substr(0, kMaxFstypeBytes), why});
+        const auto refuse = [&refused, &mp, e](Reason why, std::string_view column = {}) {
+            refused.push_back({mp, column.empty() ? e->fstype.substr(0, kMaxFstypeBytes) : std::string(column), why});
+        };
+        const auto hidden_elsewhere = [&] {
+            const auto apfs = detail::apfs_source_of(*e, os);
+            return e->hidden && !(apfs && apfs->bound && root_container && apfs->container == *root_container);
         };
         const bool overlay_root = os == Os::linux_os && e->fstype == "overlay" && mp == "/";
         const auto backing = overlay_root ? yuzu::shared::overlay_backing(*e, table) : yuzu::shared::OverlayBacking::unjudged;
@@ -490,6 +517,10 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
             refuse(Reason::fstype_not_allowed);
         else if (!is_containing && detail::apfs_source_of(*e, os).value_or(yuzu::shared::ApfsSource{}).snapshot)
             refuse(Reason::snapshot);
+        else if (!is_containing && os == Os::macos && e->removable)
+            refuse(Reason::fstype_not_allowed, kRemovableVolume);
+        else if (!is_containing && os == Os::macos && hidden_elsewhere())
+            refuse(Reason::fstype_not_allowed, kHiddenVolume);
         else if (os == Os::macos && root == "/" && mp == detail::kMacosDataVolume && !has_verified_firmlinks)
             refuse(Reason::firmlinks_only);
         else if (behind_network(*e))
