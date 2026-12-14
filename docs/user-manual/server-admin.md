@@ -5966,12 +5966,20 @@ was shown, frozen at submission. It is stored in the `request_json` column as cl
   your data inventory and in any subject-access or erasure process; there is no per-row delete
   route.
 - **Who can read it.** Every principal holding `Approval:Read` (the seeded `Viewer`, `Operator`,
-  `PlatformEngineer`, `ITServiceOwner` and `Administrator` roles; with RBAC off, every
+  `PlatformEngineer` and `Administrator` roles, and `ITServiceOwner`, which cannot be assigned
+  to a person; with RBAC off, every
   authenticated session) can
   read it, on the Approvals page and in every approval read response: `GET /api/v1/approvals`,
   `GET /api/v1/approvals/{id}`, the legacy `GET /api/approvals`, and MCP
   (`list_pending_approvals`). A service-scoped API token is refused on all of them, even one whose
-  `ITServiceOwner` ceiling includes `Approval:Read`.
+  `ITServiceOwner` ceiling includes `Approval:Read`. Since #4654 a reader sees the parameters
+  (the scope and the frozen request) only at the full read tier: a caller whose credential passes
+  `Approval:Approve`, or the submitter. Every other reader gets a reduced row without them. A
+  global approver still reads every row in full. A caller without `Approval:Read` also reads their
+  own tickets through the JSON surfaces (owner admission), and a caller who submitted nothing gets
+  an empty list or a zero count there rather than a refusal; service-scoped tokens and engine
+  principals never do. See
+  [`docs/security-reviews/approval-queue-read-scope-2026-12.md`](../security-reviews/approval-queue-read-scope-2026-12.md).
 - **Retention.** It is kept as long as its row, and rows are not pruned. Any future prune is a
   bulk delete on a wall-clock cutoff and falls under the clock-guarded retention rules
   ([`docs/clock-guarded-retention.md`](../clock-guarded-retention.md)).
