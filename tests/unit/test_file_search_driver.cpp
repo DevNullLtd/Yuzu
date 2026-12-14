@@ -362,6 +362,15 @@ std::vector<std::string> found(const Run& run) {
     return out;
 }
 
+std::vector<std::string> rows_of_kind(const Run& run, const std::string& prefix) {
+    std::vector<std::string> out;
+    for (const auto& s : run.slices)
+        for (const auto& row : s.rows)
+            if (starts(row, prefix))
+                out.push_back(row);
+    return out;
+}
+
 std::size_t count_rows(const Run& run, const std::string& prefix) {
     std::size_t n = 0;
     for (const auto& s : run.slices)
@@ -2047,6 +2056,83 @@ TEST_CASE("file_search driver: a gap path over the bound is counted, never emitt
     CHECK_FALSE(complete(run));
 }
 
+namespace {
+
+/// `base` and `levels` nested directories of `name` beneath it, each added to the tree; the deepest path.
+std::string nest(Rig& rig, std::string base, std::size_t levels, const std::string& name) {
+    for (std::size_t i = 0; i < levels; ++i) {
+        base += "/" + name;
+        rig.fs.add_dir(base);
+    }
+    return base;
+}
+
+} // namespace
+
+TEST_CASE("file_search driver: an entry at the depth limit is visited and one depth gap names it, a walk or a records read alike",
+          "[file_search][file_search_driver][depth]") {
+    Rig rig;
+    const std::string deepest = nest(rig, "/r", fsr::kMaxPositionDepth, "d"); // the deepest folder the walk enters
+    rig.fs.add_file(deepest + "/yuzu-fs-control-1.bin", "");
+    rig.fs.add_dir(deepest + "/yuzu-fs-control-2.bin"); // a folder named like a control: one level past the limit
+    rig.fs.add_file(deepest + "/yuzu-fs-control-2.bin/yuzu-fs-control-3.bin", "");
+    const Run run = search(rig, kCtl, "/r", "both");
+    CHECK(sorted(found(run)) == Strs{deepest + "/yuzu-fs-control-1.bin", deepest + "/yuzu-fs-control-2.bin"});
+    CHECK(rows_of_kind(run, "gap|") == Strs{"gap|" + deepest + "/yuzu-fs-control-2.bin|depth"});
+    CHECK_FALSE(complete(run));
+    CHECK(starts(row_of(run.last(), "coverage|"), "coverage|partial|"));
+}
+
+TEST_CASE("file_search driver: more than a thousand depth gaps end partial with the overflow counted, never emitted",
+          "[file_search][file_search_driver][depth]") {
+    Rig rig;
+    const std::string deepest = nest(rig, "/r", fsr::kMaxPositionDepth, "d");
+    constexpr std::size_t kFolders = fsr::kMaxGaps + 50;
+    for (std::size_t i = 0; i < kFolders; ++i)
+        rig.fs.add_dir(deepest + "/e" + std::to_string(i));
+    rig.fs.add_file(deepest + "/yuzu-fs-control-1.bin", "");
+    const Run run = search(rig, kCtl, "/r");
+    CHECK(found(run) == Strs{deepest + "/yuzu-fs-control-1.bin"});
+    CHECK(count_rows(run, "gap|") == fsr::kMaxGaps);
+    CHECK(count_rows(run, "gaps_dropped|50") == 1);
+    CHECK_FALSE(complete(run));
+    CHECK(starts(row_of(run.last(), "coverage|"), "coverage|partial|"));
+}
+
+TEST_CASE("file_search driver: a depth gap path over the row bound is counted, never emitted",
+          "[file_search][file_search_driver][depth]") {
+    Rig rig;
+    const std::string name(24, 'n');
+    const std::string deepest = nest(rig, "/r", fsr::kMaxPositionDepth, name);
+    rig.fs.add_dir(deepest + "/past");
+    REQUIRE(deepest.size() + 5 > kMaxGapPathBytes);
+    const Run run = search(rig, kCtl, "/r");
+    CHECK(count_rows(run, "gap|") == 0);
+    CHECK(count_rows(run, "gaps_dropped|1") == 1);
+    CHECK_FALSE(complete(run));
+}
+
+TEST_CASE("file_search driver: a depth gap in the first unit of an all-volumes plan keeps the final verdict partial",
+          "[file_search][file_search_driver][depth]") {
+    Rig rig;
+    rig.mounts = Mounts{};
+    rig.mounts.add("/", "ext4", "8:1").add("/data", "ext4", "8:2");
+    rig.fs.dirs["/"] = {{"d", Type::dir}, {"data", Type::dir}};
+    rig.fs.add_dir("/data");
+    const std::string deepest = nest(rig, "", fsr::kMaxPositionDepth, "d");
+    rig.fs.add_dir(deepest + "/past");
+    rig.fs.add_file("/data/yuzu-fs-control-1.bin", "");
+    const Run run = search(rig, kCtl, std::string{fsr::kAllVolumesRoot});
+    REQUIRE(run.slices.size() == 2); // one unit per slice
+    CHECK(found(run) == Strs{"/data/yuzu-fs-control-1.bin"});
+    CHECK(rows_of_kind(Run{{run.slices[0]}}, "gap|") == Strs{"gap|" + deepest + "/past|depth"});
+    CHECK(rows_of_kind(Run{{run.slices[1]}}, "gap|").empty()); // the last unit has none of its own
+    CHECK_FALSE(complete(run));
+    const std::string coverage = row_of(run.last(), "coverage|");
+    CHECK(starts(coverage, "coverage|partial|"));
+    CHECK(coverage.find("prior_gaps=1") != std::string::npos);
+}
+
 TEST_CASE("file_search driver: the byte budget ends a slice before a row would overflow, trailer and cursor intact",
           "[file_search][file_search_driver]") {
     Rig rig;
@@ -2484,15 +2570,6 @@ RunOutcome<WorkResult> bounded_100ms(std::chrono::milliseconds, std::function<Wo
         out.status = RunStatus::rejected;
         break;
     }
-    return out;
-}
-
-std::vector<std::string> rows_of_kind(const Run& run, const std::string& prefix) {
-    std::vector<std::string> out;
-    for (const auto& s : run.slices)
-        for (const auto& row : s.rows)
-            if (starts(row, prefix))
-                out.push_back(row);
     return out;
 }
 
