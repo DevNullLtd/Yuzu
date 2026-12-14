@@ -461,6 +461,45 @@ struct HeldPages {
     }
 };
 
+/// A directory pass the stop hook cut (a leg's list_page): the names it has taken so far (`set`), what the leg reads
+/// the rest from (`state`: its stream or its scan position), and the key that tells the call that continues it from
+/// any other call: the path and the opened directory (device, file id and creation stamp, equal exactly, as
+/// HeldPages::serves reads them) and the floor.
+template <class State>
+struct KeptPass {
+    std::string dir;
+    std::uint64_t dev{0};
+    std::uint64_t file_id{0};
+    std::uint64_t birth{0};
+    ListFloor floor;
+    PageSet set;
+    State state;
+};
+
+/// The one cut pass a leg keeps between two list_page calls. A pass is taken out of the slot by every call and put
+/// back only by the call that cuts it again, so whatever the leg does with the call (continue, serve a page, fail)
+/// leaves the slot empty or holding the newest cut. Only a call for the same path, the same opened directory and the
+/// same floor continues the pass; any other call's take() destroys it (a stream closes with its State).
+template <class State>
+class KeptPassSlot {
+public:
+    [[nodiscard]] std::optional<KeptPass<State>> take(const std::string& path, const ListResult& opened,
+                                                      const ListFloor& floor) {
+        std::optional<KeptPass<State>> p;
+        p.swap(pass_);
+        if (p && !(p->dir == path && p->dev == opened.dev && p->file_id == opened.file_id && p->birth == opened.birth &&
+                   p->floor.name == floor.name && p->floor.inclusive == floor.inclusive))
+            p.reset();
+        return p;
+    }
+    void keep(KeptPass<State>&& pass) { pass_.emplace(std::move(pass)); }
+    void drop() { pass_.reset(); }
+    [[nodiscard]] bool holds() const noexcept { return pass_.has_value(); }
+
+private:
+    std::optional<KeptPass<State>> pass_;
+};
+
 // ---- ordered walk (the on-demand file search) ----
 
 /// A place the ordered walk could not search: the path of the directory (or mount entry) and why.

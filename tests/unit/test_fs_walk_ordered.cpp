@@ -69,6 +69,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <utility>
@@ -1259,6 +1260,52 @@ TEST_CASE("walk_ordered: a listing refused for its device is one other_device ga
     CHECK(res.stop == Stop::complete);
     CHECK(tokens(res) == Strs{"other_device /r/a"});
     CHECK(r.visits == Strs{"/r/a", "/r/f"}); // the entries of /r only: nothing under /r/a
+}
+
+TEST_CASE("KeptPassSlot: only the same path, opened directory and floor continue a cut pass",
+          "[fs_walk][kept][file_search]") {
+    ListResult opened; // the directory a later call just opened
+    opened.dev = 1;
+    opened.file_id = 2;
+    opened.birth = 3;
+    const ListFloor floor{"m", false};
+    const auto token = std::make_shared<int>(7); // the pass's state: use_count() tells whether the pass still lives
+    KeptPassSlot<std::shared_ptr<int>> slot;
+    const auto cut = [&](const std::string& dir, ListResult at, ListFloor f) {
+        slot.keep(KeptPass<std::shared_ptr<int>>{dir, at.dev, at.file_id, at.birth, std::move(f), PageSet(floor), token});
+    };
+
+    cut("/d", opened, floor);
+    REQUIRE(slot.holds());
+    {
+        const auto same = slot.take("/d", opened, floor);
+        REQUIRE(same);
+        CHECK(same->state == token);
+        CHECK_FALSE(slot.holds()); // a pass is taken out by the call that continues it
+    }
+
+    // Each call below differs from the cut pass in one part of its key: the pass is gone and its state destroyed.
+    ListResult other_dev = opened, other_id = opened, other_birth = opened;
+    other_dev.dev = 9;
+    other_id.file_id = 9;
+    other_birth.birth = 9;
+    const std::pair<std::string, ListResult> calls[] = {
+        {"/e", opened}, {"/d", other_dev}, {"/d", other_id}, {"/d", other_birth}};
+    for (const auto& [dir, at] : calls) {
+        cut("/d", opened, floor);
+        CHECK_FALSE(slot.take(dir, at, floor));
+        CHECK(token.use_count() == 1);
+    }
+    for (const ListFloor& f : {ListFloor{"n", false}, ListFloor{"m", true}, ListFloor{}}) {
+        cut("/d", opened, floor);
+        CHECK_FALSE(slot.take("/d", opened, f));
+        CHECK(token.use_count() == 1);
+        CHECK_FALSE(slot.holds());
+    }
+    cut("/d", opened, floor);
+    slot.drop();
+    CHECK_FALSE(slot.holds());
+    CHECK(token.use_count() == 1);
 }
 
 TEST_CASE("gap_cause_of: every ListError enumerator maps to a gap cause", "[fs_walk][walk_ordered][file_search]") {
