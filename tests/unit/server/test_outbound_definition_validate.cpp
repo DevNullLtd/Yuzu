@@ -641,6 +641,11 @@ TEST_CASE("T33d wire key: only where a class A mutation carries it", "[outbound_
     run(
         {
             {"header carrier", [](auto&) {}, std::nullopt},
+            {"wire key as a path segment of a header carrier",
+             [](auto& d) { d.path_segments.push_back(WireKeyRef{}); }, Code::WireKeyWithoutClass},
+            {"wire key between two path segments of a header carrier",
+             [](auto& d) { d.path_segments.insert(d.path_segments.begin() + 1, WireKeyRef{}); },
+             Code::WireKeyWithoutClass},
             {"reserved carrier header", [](auto& d) { decl_of(d).header = "Content-Length"; },
              Code::ReservedHeader},
             {"reserved carrier header X-HTTP-Method-Override",
