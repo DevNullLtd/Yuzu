@@ -471,6 +471,41 @@ TEST_CASE("fix coordinator: a write that is back is not stalled by a later one o
     CHECK(rig.port->record(4).rule_id == "b");
 }
 
+TEST_CASE("fix coordinator: an early result not yet stored holds back its rule's recheck",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    rig.send(drift(rig, "b"));
+    rig.expect(2, 2);
+    rig.advance(10s);
+    {
+        std::lock_guard<std::mutex> lk{rig.actions->mu};
+        rig.actions->hold = true;
+        rig.actions->hold_only = "b";
+    }
+    REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead&) {}));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 4; }));
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = true;
+    }
+    const std::size_t rechecks = rig.port->recheck_count();
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until([&] { return rig.co->stalled_writes() == 1; }));
+    rig.actions->set_hold(false);
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rig.co->stalled_writes() == 0 && rig.co->idle_for_test(); }));
+    CHECK(rig.port->recheck_count() == rechecks); // nothing is stored yet
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = false;
+    }
+    rig.advance(10s); // past the retry delay
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->recheck_count() > rechecks; }));
+}
+
 TEST_CASE("fix coordinator: a stalled write that wrote nothing has its rule's verdict sent again",
           "[guardian][fix]") {
     Rig rig;

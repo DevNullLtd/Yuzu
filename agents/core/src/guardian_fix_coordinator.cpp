@@ -391,7 +391,8 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             return;
         it->second.returned = true;
         try {
-            it->second.result = out;
+            FixOutcome copy = out; // whole or not at all
+            it->second.result = std::move(copy);
         } catch (...) {} // no result: the deadline sends the plain drift
         if (std::exchange(it->second.counted, false))
             stalled.fetch_sub(1);
@@ -932,7 +933,16 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         } else if (j.owes_alert) {
             queue_record(j.rule_id, j.generation, std::move(j.drift), j.detected_wall_ns, key);
         } else if (recheck) {
-            post_recheck(j.key);
+            // An early result still waiting to be stored takes the recheck with it, so
+            // the re-read's verdict does not get ahead of it.
+            const auto waiting = std::find_if(pending.rbegin(), pending.rend(), [&j](const Record& r) {
+                return r.rule_id == j.rule_id && r.generation == j.generation &&
+                       r.drift.remediation_attempted;
+            });
+            if (j.recorded && waiting != pending.rend())
+                waiting->recheck_key = j.key;
+            else
+                post_recheck(j.key);
         }
         for (auto& [rule_id, other] : rules) {
             if (other.waiting) {
@@ -1016,10 +1026,10 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                     signals.clear();
                 }
                 unsent = pending.size();
-                unrecorded = jobs.size();
-                std::size_t named = 0;
                 for (const auto& [id, j] : jobs) {
-                    if (++named > 5)
+                    if (j.recorded)
+                        continue;
+                    if (++unrecorded > 5)
                         break;
                     rule_names += " '" + std::string{yuzu::log_id_token(j.rule_id)} + "'";
                 }
