@@ -244,6 +244,11 @@ FixSignal drift(Rig& rig, const std::string& id, EvalReason reason = EvalReason:
     rig.port->current.emplace(id, 1);
     return s;
 }
+/// Another watched key, so another registry path too.
+void on_key(FixSignal& s, const std::string& key) {
+    s.key = key;
+    s.spec = SparkSpec{SparkType::Registry, RegistrySparkParams{"HKLM", key}};
+}
 FixSignal sweep(Rig& rig, const std::string& id, bool would_report = false) {
     return drift(rig, id, EvalReason::Convergence, would_report);
 }
@@ -514,7 +519,7 @@ TEST_CASE("fix coordinator: a key that left the overflow thread is not written w
     rig.send(drift(rig, "a"));
     rig.expect(1, 1);
     auto x = drift(rig, "x");
-    x.key = "keyx";
+    on_key(x, "keyx");
     rig.send(x);
     rig.expect(2, 2); // "key" and "keyx" have the two threads
     {
@@ -523,7 +528,7 @@ TEST_CASE("fix coordinator: a key that left the overflow thread is not written w
     }
     rig.actions->set_hold(true);
     auto b = drift(rig, "b");
-    b.key = "key2";
+    on_key(b, "key2");
     rig.feed({b});
     REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 3; }));
     rig.ms->fetch_add(after_ms);
@@ -536,7 +541,7 @@ TEST_CASE("fix coordinator: a key that left the overflow thread is not written w
         rig.port->current.erase("x");
     }
     auto c = sweep(rig, "c");
-    c.key = "key2";
+    on_key(c, "key2");
     auto passed = std::make_shared<std::atomic<bool>>(false);
     REQUIRE(yuzu::test::spin_until([&] {
         rig.feed({c}); // never idle: a write is stuck
@@ -939,7 +944,7 @@ TEST_CASE("fix coordinator: keys past the thread cap still write, without dispat
     rig.send(drift(rig, "a"));
     rig.expect(1, 1);
     auto other = drift(rig, "b");
-    other.key = "key2";
+    on_key(other, "key2");
     rig.send(other);
     rig.expect(2, 2);
     CHECK_FALSE(rig.co->dispatcher()("key2", [](const FixPreRead&) {}));
@@ -984,7 +989,7 @@ TEST_CASE("fix coordinator: a successful write is marked fixed, a failed one is 
     rig.expect(1, 1);
     CHECK(rig.port->marked == std::vector<std::string>{"a"}); // the queued write
     rig.advance(6s);
-    REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead& pre) { CHECK(pre.fixed.contains("a")); }));
+    REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead& pre) { CHECK(pre.written.at("a").fixed); }));
     rig.expect(2, 2);
     CHECK(rig.port->marked == std::vector<std::string>{"a", "a"}); // the fix pass
 }
@@ -1081,11 +1086,11 @@ TEST_CASE("fix coordinator: a stalled overflow thread does not hold the other ov
     }
     rig.actions->set_hold(true);
     auto b = drift(rig, "b");
-    b.key = "key2";
+    on_key(b, "key2");
     rig.feed({b});
     REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 2; }));
     auto c = drift(rig, "c");
-    c.key = "key3";
+    on_key(c, "key3");
     rig.feed({c});
     REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 3; }));
     rig.actions->set_hold(false);
@@ -1168,7 +1173,7 @@ TEST_CASE("fix coordinator: an edited rule keeps the write spacing", "[guardian]
     }
     if (pruned) {
         auto other = drift(rig, "b");
-        other.key = "key2";
+        on_key(other, "key2");
         rig.send(other);
         rig.expect(2, 2);
     }
@@ -1230,10 +1235,10 @@ TEST_CASE("fix coordinator: a rule edited under a long write is spaced from its 
     // Moved to another key, or the same key with another rule's signal pruning the old entry.
     const bool moved = GENERATE(false, true);
     if (moved) {
-        edited.key = "key2";
+        on_key(edited, "key2");
     } else {
         auto other = drift(rig, "b");
-        other.key = "key3";
+        on_key(other, "key3");
         rig.send(other);
         REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 2; }));
     }
@@ -1343,7 +1348,7 @@ TEST_CASE("fix coordinator: two writes stalled at once are both counted", "[guar
     rig.actions->set_hold(true);
     rig.send(drift(rig, "a"));
     auto b = drift(rig, "b");
-    b.key = "key2";
+    on_key(b, "key2");
     rig.send(b);
     REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 2; }));
     rig.ms->fetch_add(10'000);
@@ -1375,12 +1380,12 @@ TEST_CASE("fix coordinator: pruning keeps the overflow thread its rules use", "[
     rig.send(drift(rig, "a"));
     rig.expect(1, 1);
     auto b = drift(rig, "b");
-    b.key = "key2";
+    on_key(b, "key2");
     rig.send(b); // the overflow thread
     rig.expect(2, 2);
     rig.rest();
     auto c = drift(rig, "c"); // a new rule: withdrawn rules and idle threads are pruned
-    c.key = "key3";
+    on_key(c, "key3");
     rig.send(c);
     rig.expect(3, 3);
     rig.rest();
@@ -1389,4 +1394,186 @@ TEST_CASE("fix coordinator: pruning keeps the overflow thread its rules use", "[
     rig.expect(4, 4);
     std::lock_guard<std::mutex> lk{rig.actions->mu};
     CHECK(rig.actions->on_that_thread == 3); // b, c and b again
+}
+
+TEST_CASE("fix coordinator: a rule moved while its event write is being reported is spaced",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    rig.advance(10s);
+    auto reporting = std::make_shared<std::atomic<bool>>(false);
+    auto release = std::make_shared<std::atomic<bool>>(false);
+    rig.actions->set_hold(true);
+    REQUIRE(rig.co->dispatcher()("key", [reporting, release](const FixPreRead&) {
+        reporting->store(true);
+        yuzu::test::spin_until([&] { return release->load(); });
+    }));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 2; }));
+    rig.ms->fetch_add(6'000); // past the spacing from admission
+    rig.actions->set_hold(false);
+    REQUIRE(yuzu::test::spin_until([&] { return reporting->load(); }));
+    auto moved = drift(rig, "a");
+    moved.generation = 2;
+    on_key(moved, "key2");
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->current["a"] = 2;
+    }
+    rig.feed({moved});
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->record_count() >= 2; }));
+    CHECK(rig.actions->count() == 2); // the write returned just now: 5 s from here
+    release->store(true);
+    rig.rest();
+}
+
+TEST_CASE("fix coordinator: another spelling of a stuck target is not written",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.ms->fetch_add(10'000); // overdue: only the target's own hold is left
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 1; }));
+    auto edited = drift(rig, "a");
+    edited.generation = 2;
+    on_key(edited, "key2");
+    edited.spec = SparkSpec{SparkType::Registry, RegistrySparkParams{"HKLM", "\\K\\"}};
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->current["a"] = 2;
+    }
+    rig.feed({edited});
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->record_count() >= 2; }));
+    CHECK(rig.actions->count() == 1);
+    rig.actions->set_hold(false);
+    rig.rest();
+}
+
+TEST_CASE("fix coordinator: a full backlog never drops a stall report", "[guardian][fix]") {
+    Rig rig{GuardianFixCoordinator::Config{.max_pending_records = 1}};
+    {
+        std::lock_guard<std::mutex> lk{rig.actions->mu};
+        rig.actions->hold_only = "a";
+    }
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a", EvalReason::Event, false));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = true;
+    }
+    rig.advance(10s);
+    REQUIRE(yuzu::test::spin_until([&] {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        return rig.port->refusals > 0;
+    }));
+    for (const char* id : {"b", "c", "d"}) { // newer drifts push older records out
+        auto s = drift(rig, id);
+        on_key(s, std::string{"key-"} + id);
+        rig.send(s);
+    }
+    REQUIRE(yuzu::test::spin_until([&] { return rig.co->dropped_records() > 0; }));
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = false;
+    }
+    rig.advance(10s);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 1; }));
+    rig.actions->set_hold(false);
+}
+
+TEST_CASE("fix coordinator: a moved rule is rechecked when the write it waits on goes overdue",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    auto moved = drift(rig, "a");
+    moved.generation = 2;
+    on_key(moved, "key2");
+    moved.spec = SparkSpec{SparkType::Registry, RegistrySparkParams{"HKLM", "k2"}};
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->current["a"] = 2;
+    }
+    rig.feed({moved});
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->record_count() >= 1; }));
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until([&] {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        return std::count(rig.port->rechecks.begin(), rig.port->rechecks.end(), "key2") == 1;
+    }));
+    rig.actions->set_hold(false);
+    rig.rest();
+}
+
+TEST_CASE("fix coordinator: a generation armed during a pass gets its own gate",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.send(bounded(rig, "a", 1, 600'000));
+    rig.expect(1, 1);
+    rig.advance(10s);
+    auto edited = bounded(rig, "a", 1, 600'000);
+    edited.generation = 2;
+    auto feed = rig.feed;
+    auto port = rig.port;
+    // The pass's gate refuses generation 1 (given up); the evaluation then sees generation 2.
+    REQUIRE(rig.co->dispatcher()("key", [feed, port, edited](const FixPreRead&) {
+        {
+            std::lock_guard<std::mutex> lk{port->mu};
+            port->current["a"] = 2;
+        }
+        feed({edited});
+    }));
+    rig.rest();
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 2; }));
+    rig.rest();
+}
+
+TEST_CASE("fix coordinator: a re-push during a queued read still gives back the spacing",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->hold_read.store(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->reading.load() == 1; }));
+    auto again = drift(rig, "a");
+    again.repushed = true;
+    rig.send(again);
+    rig.actions->right.store(true);
+    rig.actions->hold_read.store(false);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->found_right.load() == 1; }));
+    rig.rest();
+    rig.actions->right.store(false);
+    rig.send(drift(rig, "a")); // same instant: nothing was written, so nothing to space
+    rig.rest();
+    CHECK(rig.actions->count() == 1);
+}
+
+TEST_CASE("fix coordinator: a result that cannot be queued is counted and read again",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.co->fail_next_record_for_test();
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.co->dropped_records() == 1; }));
+    rig.rest();
+    CHECK(rig.port->record_count() == 0);
+    CHECK(rig.port->restated_ids() == std::vector<std::string>{"a"});
+    CHECK(rig.port->recheck_count() >= 1);
+}
+
+TEST_CASE("fix coordinator: no attempt is charged when neither the job nor its alert can be made",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.co->fail_next_job_for_test();
+    rig.co->fail_next_record_for_test();
+    rig.send(bounded(rig, "a", 1, 60'000));
+    rig.rest();
+    CHECK(rig.actions->count() == 0);
+    rig.advance(1s);
+    rig.send(bounded(rig, "a", 1, 60'000));
+    rig.rest();
+    CHECK(rig.actions->count() == 1);
 }

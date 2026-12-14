@@ -150,7 +150,14 @@ TEST_CASE("fix actions: a key that refuses the write is a failed write, not a cr
         return ok;
     };
     REQUIRE(set_dacl(L"D:P(A;;KR;;;WD)")); // everyone may only read
-    const FixOutcome refused = actions->apply(key.spec(), reg_rule("REG_SZ", "other"));
+    // Gated, as the fix pass calls it: a gate admits only a value it read as drifted.
+    int asked = 0;
+    const FixGate gate = [&asked](const FixObservation& seen) {
+        ++asked;
+        return seen.verdict == ComplianceVerdict::Drifted;
+    };
+    const FixOutcome refused = actions->apply(key.spec(), reg_rule("REG_SZ", "other"), gate);
+    CHECK(asked == 1);
     CHECK(set_dacl(L"D:P(A;;KA;;;WD)")); // so the scratch key can be deleted
     RegCloseKey(h);
     CHECK(refused.attempted);

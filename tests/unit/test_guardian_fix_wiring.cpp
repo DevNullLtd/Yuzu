@@ -750,21 +750,66 @@ TEST_CASE("fix wiring: the engine builds the fix path only for an active spark p
 TEST_CASE("fix wiring: a compliant read after a successful write is not a change of its own",
           "[guardian][fix]") {
     Joined j;
-    j.rt->set_fix_observer({}); // the drift goes out plainly, nothing is written
+    std::uint64_t generation = 0;
+    j.rt->set_fix_observer([&generation](const std::vector<FixSignal>& batch) {
+        generation = batch.front().generation;
+    });
     {
         std::lock_guard<std::mutex> lk{j.world->mu};
         j.world->value = "good"; // as the write leaves it
     }
+    j.rt->evaluate_key(j.key, EvalReason::Initial); // compliant: to learn the generation
+    (void)drain_all(*j.rt);
+    j.rt->set_fix_observer({}); // the drift goes out plainly, nothing is written
     FixPreRead pre;
-    pre.registry.emplace("v",
-                         read_known(RegistrySnapshot{.present = true, .value = "worse"}));
-    pre.fixed.insert("r1");
+    pre.written["r1"] = {generation,
+                         read_known(RegistrySnapshot{.present = true, .value = "worse"}),
+                         std::nullopt, 0, true};
     j.rt->evaluate_key(j.key, EvalReason::Event, std::nullopt, &pre);
     const auto first = drain_all(*j.rt);
     REQUIRE(first.size() == 1);
     CHECK(first[0].drift.detected_value == "worse");
     j.rt->evaluate_key(j.key, EvalReason::Convergence); // reads the written value
     CHECK(drain_all(*j.rt).empty());
+}
+
+TEST_CASE("fix wiring: only the rule that wrote is judged by the read before its write",
+          "[guardian][fix]") {
+    Joined j;
+    std::uint64_t generation = 0;
+    j.rt->set_fix_observer([&generation](const std::vector<FixSignal>& batch) {
+        generation = batch.front().generation;
+    });
+    {
+        std::lock_guard<std::mutex> lk{j.world->mu};
+        j.world->value = "good";
+    }
+    j.rt->evaluate_key(j.key, EvalReason::Initial);
+    (void)drain_all(*j.rt);
+    j.rt->set_fix_observer({});
+    auto other = reg_rule(); // audit only, and wants what was there before r1's write
+    other.rule_id = "r2";
+    other.expected_value = "worse";
+    other.enforce = false;
+    REQUIRE(j.rt->attach_rule("r2", reg_spec(), other, true).has_value());
+    FixPreRead pre;
+    pre.written["r1"] = {generation,
+                         read_known(RegistrySnapshot{.present = true, .value = "worse"}),
+                         std::nullopt, 0, true};
+    j.rt->evaluate_key(j.key, EvalReason::Event, std::nullopt, &pre);
+    bool saw_r2 = false;
+    for (const auto& e : drain_all(*j.rt)) {
+        if (e.domain != OutboxDomain::Compliance)
+            continue;
+        if (e.rule_id == "r1")
+            CHECK(e.drift.detected_value == "worse");
+        if (e.rule_id == "r2") {
+            saw_r2 = true;
+            CHECK_FALSE(e.drift.compliant); // the live value is "good"
+            CHECK(e.drift.detected_value == "good");
+        }
+    }
+    CHECK(saw_r2);
 }
 
 TEST_CASE("fix wiring: the engine reports stalled writes and stops with a write in flight",
@@ -831,6 +876,7 @@ TEST_CASE("fix wiring: the engine reports the fix switch only when Spark is the 
                                      [](const OutboxEntry&) { return SendResult::Sent; });
             out = engine.spark_fix_stats();
             engine.stop();
+            CHECK_FALSE(engine.spark_fix_stats()); // a stopped producer is not reporting
         }
         spark.stop();
         return out;

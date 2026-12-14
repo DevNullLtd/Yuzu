@@ -2076,7 +2076,6 @@ void GuardianSparkRuntime::commit_new_generation_locked(
     const std::string& rule_name, const std::shared_ptr<PerKey>& pk,
     std::shared_ptr<RuleGeneration> rg, std::chrono::steady_clock::time_point attach_now,
     std::function<void()>& waker, std::function<void()>& outbox_waker, CommitPath via) {
-    rg->committed_at = ++commit_counter_;
     rules_.insert_or_assign(rule_id, std::move(rg));
     pk->pending_initial.insert_or_assign(rule_id, PendingState{attach_now, 0, false});
     // Copy the wakers (throwing std::function copies) BEFORE the lifecycle enqueue so
@@ -4477,7 +4476,6 @@ bool GuardianSparkRuntime::dispatch_event(const std::string& key,
                                           const std::optional<EvalTrigger>& trigger) {
     try {
         FixDispatch dispatch;
-        std::uint64_t commits = 0;
         {
             std::lock_guard<std::mutex> lk{registry_mu_};
             const auto kit = keys_.find(key);
@@ -4485,11 +4483,10 @@ bool GuardianSparkRuntime::dispatch_event(const std::string& key,
                                                     kit->second->spec.type != SparkType::Service))
                 return false;
             dispatch = fix_dispatch_;
-            commits = commit_counter_;
         }
         return dispatch && dispatch(key, [self = shared_from_this(), key,
-                                          trigger, commits](const FixPreRead& pre) {
-                   self->evaluate_key(key, EvalReason::Event, trigger, &pre, commits);
+                                          trigger](const FixPreRead& pre) {
+                   self->evaluate_key(key, EvalReason::Event, trigger, &pre);
                });
     } catch (...) {
         return false;
@@ -4503,8 +4500,7 @@ void GuardianSparkRuntime::set_fix_dispatcher(FixDispatch dispatcher) {
 
 void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reason,
                                         std::optional<EvalTrigger> trigger,
-                                        const FixPreRead* pre,
-                                        std::uint64_t pre_commits) {
+                                        const FixPreRead* pre) {
     std::shared_ptr<PerKey> pk;
     SparkSpec spec;
     {
@@ -4560,12 +4556,6 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
                 reg_values.insert(rg->assertion.value_name);
         }
         rplan.value_names.assign(reg_values.begin(), reg_values.end());
-        // A rule armed since the event was dispatched was not what the pass read and wrote
-        // for: judge the whole key on a live read.
-        if (pre && std::any_of(planned.begin(), planned.end(), [pre_commits](const auto& g) {
-                return g->committed_at > pre_commits;
-            }))
-            pre = nullptr;
         agent_id = agent_id_fn_ ? agent_id_fn_() : std::string{}; // snapshot here, not post-read
     }
     if (planned.empty())
@@ -4597,26 +4587,18 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
     ReadResult<ServiceRunState> svc_read;
     if (is_file)
         file_read = reader_->read_file(std::get<FileSparkParams>(spec.params), fplan);
-    else if (is_reg) {
-        const bool covered = pre && std::all_of(rplan.value_names.begin(), rplan.value_names.end(),
-                                                [pre](const std::string& name) {
-                                                    return pre->registry.contains(name);
-                                                });
-        if (covered) {
-            for (const std::string& name : rplan.value_names)
-                reg_read.values.emplace(name, pre->registry.at(name));
-            reg_read.latency_us = pre->registry_latency_us;
-        } else {
+    else if (is_reg || is_svc) {
+        // No read when every rule brings its own from before its write: a read that
+        // blocks must not hold their report.
+        const bool own = pre && std::all_of(planned.begin(), planned.end(), [&](const auto& g) {
+            const auto* mine = pre->of(g->assertion.rule_id, g->generation);
+            return mine && (is_reg ? mine->registry.has_value() : mine->service.has_value());
+        });
+        if (!own && is_reg)
             reg_read = reader_->read_registry(std::get<RegistrySparkParams>(spec.params), rplan);
-            if (pre) // what was there before the write wins over what is there now
-                for (const auto& [name, seen] : pre->registry)
-                    if (const auto it = reg_read.values.find(name); it != reg_read.values.end())
-                        it->second = seen;
-        }
-    } else if (is_svc)
-        svc_read = pre && pre->service
-                       ? *pre->service
-                       : reader_->read_service(std::get<ServiceSparkParams>(spec.params));
+        else if (!own)
+            svc_read = reader_->read_service(std::get<ServiceSparkParams>(spec.params));
+    }
     else
         return; // non-event-driven type is never armed here
 
@@ -4660,7 +4642,10 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             // A service between two states: no verdict, no event, eval state untouched.
             // The rule's initial evaluation stays owed, and still leaves the priority
             // lane by the same demotion bounds as an unreadable one.
-            if (svc_hold) {
+            // A rule that wrote in this pass is judged by what it read before its write.
+            const FixPreRead::Written* mine =
+                pre ? pre->of(rg->assertion.rule_id, rg->generation) : nullptr;
+            if (svc_hold && !(mine && mine->service)) {
                 note_unanswered_initial_locked(*pk, rg->assertion.rule_id, reason, now);
                 if (rg->force_verdict)
                     rg->force_verdict_deferred = true;
@@ -4687,6 +4672,14 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             // the request is refused at the set site, and this commit can only consume a bit
             // that a verdict-capable generation was given.
             const bool forced = rg->force_verdict;
+            RegistryRead rule_reg = reg_read;
+            ReadResult<ServiceRunState> rule_svc = svc_read;
+            if (mine && mine->registry) {
+                rule_reg.values.insert_or_assign(rg->assertion.value_name, *mine->registry);
+                rule_reg.latency_us = mine->latency_us;
+            }
+            if (mine && mine->service)
+                rule_svc = *mine->service;
             RuleEvalState scratch = rg->eval;
             if (forced) {
                 scratch.emit.last_compliant.reset();
@@ -4694,8 +4687,8 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             }
             const EvalOutcome out =
                 eval_rule(spec, rg->assertion, scratch, now, rg->emit_compliant_edge,
-                          is_file ? &file_read : nullptr, is_reg ? &reg_read : nullptr,
-                          is_svc ? &svc_read : nullptr);
+                          is_file ? &file_read : nullptr, is_reg ? &rule_reg : nullptr,
+                          is_svc ? &rule_svc : nullptr);
             // #4606 criterion-10: T_detect — the REAL clock, never clock_() (that's the
             // injected eval-window seam for debounce logic, not a latency measurement).
             const auto detect_wall = std::chrono::system_clock::now();
@@ -4890,8 +4883,7 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             rg->eval = std::move(scratch); // COMMIT
             rg->unhealthy_resend = false;  // this pass has had its say
             // This drift was read before a write that succeeded: the target is compliant now.
-            if (pre && out.verdict == ComplianceVerdict::Drifted &&
-                pre->fixed.contains(rg->assertion.rule_id))
+            if (mine && mine->fixed && out.verdict == ComplianceVerdict::Drifted)
                 rg->eval.emit.last_compliant = true;
             // #5718: any committed pass satisfies the request: a Known compliant read (the
             // guard.compliant entry), a Known drifted read (drift.detected) or an Unknown edge

@@ -121,6 +121,8 @@ public:
     void fail_next_job_for_test();
     /// Test seam: the next stall report cannot be queued.
     void fail_next_stall_report_for_test();
+    /// Test seam: the next result or drift record cannot be queued.
+    void fail_next_record_for_test();
     /// Test seam: count one stalled write.
     void add_stalled_for_test();
     /// Test seam: make the policy thread re-read the clock.

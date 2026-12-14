@@ -2265,7 +2265,7 @@ std::optional<GuardianSparkFixStats> GuardianEngine::spark_fix_stats() const { /
     if (!prefer_spark_)
         return std::nullopt;
     std::lock_guard lock(mtx_);
-    if (!spark_runtime_)
+    if (!spark_runtime_ || stopped_ || spark_availability_ != SparkAvailability::Available)
         return std::nullopt;
     return GuardianSparkFixStats{spark_fix_disabled_,
                                  fix_coordinator_ ? fix_coordinator_->dropped_records() : 0};

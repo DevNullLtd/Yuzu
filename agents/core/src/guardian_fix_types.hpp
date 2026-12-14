@@ -20,7 +20,6 @@
 #include <functional>
 #include <map>
 #include <optional>
-#include <set>
 #include <string>
 
 namespace yuzu::agent {
@@ -54,13 +53,24 @@ struct FixOutcome {
     std::uint64_t read_latency_us{0}; ///< how long the registry read took
 };
 
-/// The pre-write reads of one fix pass. The evaluation that follows uses them in place
-/// of reading again, so it judges and reports what was there before the write.
+/// The pre-write reads of one fix pass. The evaluation that follows judges and reports
+/// each rule that wrote by what it read before its own write; every other rule of the key,
+/// and a generation armed since, by a live read.
 struct FixPreRead {
-    std::map<std::string, ReadResult<RegistrySnapshot>> registry; ///< by value name
-    std::optional<ReadResult<ServiceRunState>> service;
-    std::uint64_t registry_latency_us{0}; ///< reported as the drift's detection latency
-    std::set<std::string> fixed;          ///< rules whose write succeeded
+    struct Written {
+        std::uint64_t generation{0};
+        std::optional<ReadResult<RegistrySnapshot>> registry;
+        std::optional<ReadResult<ServiceRunState>> service;
+        std::uint64_t latency_us{0}; ///< reported as the drift's detection latency
+        bool fixed{false};           ///< the write succeeded
+    };
+    std::map<std::string, Written> written; ///< by rule id
+
+    /// Null unless this generation of the rule wrote in this pass.
+    [[nodiscard]] const Written* of(const std::string& rule_id, std::uint64_t generation) const {
+        const auto it = written.find(rule_id);
+        return it != written.end() && it->second.generation == generation ? &it->second : nullptr;
+    }
 };
 
 /// What the pre-write read found.
