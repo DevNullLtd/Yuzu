@@ -11,13 +11,12 @@
  * It depends on agents/shared only (file_search_position.hpp for the resume Position) and on no plugin.
  * The OS legs that fill FsOps are fs_walk_posix.hpp and fs_walk_win.hpp; the Java-specific breadth-first
  * walk and its candidate rules stay in the component_inventory plugin (component_walk.hpp), which
- * re-exports these names so its code is unchanged.
+ * re-exports the seam types and owns its own Stop, WalkLimits and WalkStats.
  *
  * COMPLETENESS RULE. Nothing that hides rows may read as complete. Every directory the ordered walk
  * could not search (a bound, a read failure, a mount, a device change) is an OrderedGap, never a silent
  * cut; links are skipped and counted, not followed, and what a resume cannot see is listed under NOT
- * DETECTED on walk_ordered(). Stop is the vocabulary of both walks; archive_unenumerated and
- * archive_changed are set by the component scan, never by a walk.
+ * DETECTED on walk_ordered().
  *
  * Paths are joined with '/' on every leg; the Windows leg converts at its own seam (fs_walk_win.hpp).
  * Links and network mounts are never listed; each is counted in its own stat. Any other entry type is
@@ -59,31 +58,46 @@ struct DirEntry {
 };
 
 /// Why a directory could not be listed. `error` stays the plain flag the breadth-first walk() reads;
-/// the ordered walk reads the cause to report a refused directory as such.
-enum class ListError { none, unreadable, permission_denied, dataless };
+/// the ordered walk reads the cause to report a refused directory as such. `interrupted` is a paged read the stop
+/// hook cut (interrupted_page): it is an `error` too, so a caller that does not read the cause sees a listing that
+/// failed, never an empty one that finished.
+enum class ListError { none, unreadable, permission_denied, dataless, interrupted };
 
 struct ListResult {
     std::vector<DirEntry> entries;
     bool error{false};                // the directory could not be listed
     ListError cause{ListError::none}; // meaningful only when `error`; none reads as unreadable
     bool truncated{false};            // the listing was cut at the cap the caller passed
-    // A paged read (FsOps::list_page) stopped part-way because its stop hook said so: no entries, no error, no
-    // identity. Never set by list().
-    bool interrupted{false};
     // Identity of the LISTED directory (0 = unknown): the device and the inode or file reference number.
     std::uint64_t dev{0};
     std::uint64_t file_id{0};
+    // The creation time of the LISTED directory in microseconds since the epoch, from the same open as its identity
+    // (0 = unknown: the volume records none, the leg cannot read it, or it does not fit kBirthMicrosMax). It joins the
+    // identity (identity_changed) so a directory made again under a recycled inode is not taken for the old one.
+    std::uint64_t birth{0};
     // The POSIX uid of the LISTED directory, from the same fstat as its identity. Information only: absent where the
     // leg reports none (the Windows leg, an injected test leg) and when the listing failed, so a caller that needs
     // it must treat an absent value as unknown.
     std::optional<std::uint64_t> owner{};
 };
 
-// The page a stop hook cut: no entries, no error, no identity, `interrupted` set. Built field by field so the
-// aggregate needs no designated initialiser (-Wmissing-field-initializers, warning_level=3).
+/// A creation time as the microseconds a directory identity carries: 0 (unknown) for a time at or before the epoch, for
+/// a fraction that is not a valid count of nanoseconds, and for one that does not fit kBirthMicrosMax.
+[[nodiscard]] constexpr std::uint64_t birth_micros_of(std::int64_t sec, std::int64_t nsec) noexcept {
+    constexpr std::int64_t kMaxSec = static_cast<std::int64_t>(yuzu::shared::file_search::kBirthMicrosMax / 1'000'000);
+    if (sec <= 0 || sec > kMaxSec || nsec < 0 || nsec >= 1'000'000'000)
+        return 0;
+    const auto micros = static_cast<std::uint64_t>(sec) * 1'000'000 + static_cast<std::uint64_t>(nsec) / 1'000;
+    return micros <= yuzu::shared::file_search::kBirthMicrosMax ? micros : 0;
+}
+
+// The page a stop hook cut (FsOps::list_page, never list()): no entries, no identity, `error` with the cause
+// `interrupted`. Built field by field so the aggregate needs no designated initialiser
+// (-Wmissing-field-initializers, warning_level=3).
 inline ListResult interrupted_page() {
     ListResult r;
-    r.interrupted = true;
+    r.error = true;
+    r.cause = ListError::interrupted;
     return r;
 }
 
@@ -136,8 +150,9 @@ struct FsOps {
     /// walker tells a replaced directory from its identity, and refuses to page a directory it cannot tell
     /// (see PAGED DIRECTORIES on walk_ordered). `truncated` means at least one further entry exists. A page never
     /// ends inside a run of entries with equal names (the run is left whole for the next page), and a run
-    /// longer than `cap` is an EMPTY truncated page. Every page is a fresh listing: nothing is held between
-    /// pages, so memory is bounded by `cap` whatever the directory holds (PageSelector). The names rules of
+    /// longer than `cap` is an EMPTY truncated page. A leg keeps the names of ONE pass over the directory for its
+    /// later pages (PageSet, bounded in bytes whatever the directory holds) and serves a page from them only while
+    /// the directory still reports the identity the pass read. The names rules of
     /// `list` apply unchanged. `stop` (may be empty) is asked while the page is read; true abandons it as an
     /// `interrupted` page (see PAGED DIRECTORIES on walk_ordered, and each leg for how often it asks).
     std::function<ListResult(const std::string& dir, const ListFloor& floor, std::size_t cap,
@@ -174,7 +189,6 @@ FsOps deadline_bounded(const FsOps&&, std::chrono::steady_clock::time_point) = d
 struct WalkLimits {
     std::size_t max_entries{400000};
     std::chrono::seconds max_wall{45}; // the scan turns this into the deadline it passes to walk()
-    std::size_t max_rows_per_anchor{3000};
     std::size_t max_rows{20000};
     std::size_t max_depth{32};
     std::size_t max_dir_entries{50000};
@@ -188,22 +202,16 @@ struct WalkStats {
     std::size_t entries{0};
     std::size_t links_skipped{0};
     std::size_t mounts_skipped{0};
-    std::size_t dirs_excluded{0}; // directories a WalkPolicy::skip_dir kept the walk out of
 };
 
-// archive_unenumerated and archive_changed are set by the scan, never by the walk; the enum lives
-// here so both share one vocabulary.
 enum class Stop {
     complete,
     budget_entries,
     budget_time,
-    anchor_rows,
     section_rows,
     depth,
     dir_unreadable,
     dir_truncated,
-    archive_unenumerated,
-    archive_changed,
 };
 
 [[nodiscard]] constexpr std::string_view to_token(Stop s) noexcept {
@@ -211,13 +219,10 @@ enum class Stop {
     case Stop::complete: return "complete";
     case Stop::budget_entries: return "budget_entries";
     case Stop::budget_time: return "budget_time";
-    case Stop::anchor_rows: return "anchor_rows";
     case Stop::section_rows: return "section_rows";
     case Stop::depth: return "depth";
     case Stop::dir_unreadable: return "dir_unreadable";
     case Stop::dir_truncated: return "dir_truncated";
-    case Stop::archive_unenumerated: return "archive_unenumerated";
-    case Stop::archive_changed: return "archive_changed";
     }
     return "complete"; // unreachable for a valid enumerator
 }
@@ -267,6 +272,9 @@ public:
         return heap_.size() <= cap_ || name <= heap_.front().name;
     }
 
+    /// The floor this page starts above, for a leg that tests it before it has a string.
+    [[nodiscard]] const ListFloor& floor() const noexcept { return floor_; }
+
     void add(DirEntry entry) {
         if (!wants(entry.name))
             return;
@@ -296,6 +304,159 @@ private:
     ListFloor floor_;
     std::size_t cap_;
     std::vector<DirEntry> heap_; // a max-heap in listing order; the root is the largest kept entry
+};
+
+/// The most one PageSet keeps: names and entries of one directory pass, counted as a name's bytes plus an entry's.
+inline constexpr std::size_t kPageSetBytes = 8 * 1024 * 1024;
+static_assert(kPageSetBytes >= yuzu::shared::file_search::kMaxNameBytes + sizeof(DirEntry),
+              "a page set must hold the longest name a listing can carry");
+
+/// The names of ONE directory pass, kept so the pages after the first need no second pass: a bounded window of the
+/// smallest entries above the floor the pass started at, in listing order, held until the leg drops it. Pure and fed
+/// like a PageSelector (`offer`, `add`, then seal()), but bounded by BYTES, not by the page: when the directory holds
+/// more than fits, the set keeps the smallest entries it can and remembers that it was cut. page() is the page above
+/// any floor the set covers, with the same rules as PageSelector::finish (the `cap` first entries in listing order,
+/// `truncated` when an entry remains, a run of equal names never split by the page). can_answer() says whether the
+/// set can give that page without another pass: the floor is at or above the pass's, and either the pass saw every
+/// entry above it or more than `cap` entries are held. A set that cannot answer is exhausted for that floor, and the
+/// leg makes a new pass and serves the page from its fresh set (page() of a cut set with fewer than `cap` entries
+/// left is a SHORT page that still says more follows, so every pass makes progress).
+///
+/// What is held is always a PREFIX of the entries above the floor: once the budget forces a name out, `limit_` is the
+/// smallest name left out and nothing above it is accepted, so no entry between two held names is ever missing. The
+/// smallest entry is always held, whatever the budget, so every pass makes progress.
+class PageSet {
+public:
+    PageSet(ListFloor floor, std::size_t byte_budget = kPageSetBytes)
+        : floor_(std::move(floor)), budget_(byte_budget) {}
+
+    /// Whether a leg should type this name and `add` it. A name above the floor that cannot be held is left out HERE
+    /// (and remembered as left out), so a leg skips typing the names that cannot enter the set and the set still
+    /// knows it was cut.
+    [[nodiscard]] bool offer(std::string_view name) {
+        if (!eligible(name))
+            return false;
+        if (held_.empty() || bytes_ + cost(name) <= budget_ || name <= held_.front().name)
+            return true;
+        left_out(name); // it would not displace anything held
+        return false;
+    }
+
+    void add(DirEntry entry) {
+        if (!eligible(entry.name))
+            return;
+        bytes_ += cost(entry.name);
+        held_.push_back(std::move(entry));
+        std::push_heap(held_.begin(), held_.end(), walk_detail::sorts_before);
+        while (bytes_ > budget_ && held_.size() > 1) { // the largest entries go first: what stays is a prefix
+            std::pop_heap(held_.begin(), held_.end(), walk_detail::sorts_before);
+            bytes_ -= cost(held_.back().name);
+            left_out(held_.back().name);
+            held_.pop_back();
+        }
+    }
+
+    /// Ends the pass. A cut set whose last name is the smallest name left out drops that run: the budget may have
+    /// split it.
+    void seal() {
+        std::sort_heap(held_.begin(), held_.end(), walk_detail::sorts_before);
+        if (limit_ && !held_.empty() && held_.back().name == *limit_) {
+            const std::string last = *limit_;
+            while (!held_.empty() && held_.back().name == last) {
+                bytes_ -= cost(held_.back().name);
+                held_.pop_back();
+            }
+        }
+    }
+
+    [[nodiscard]] bool can_answer(const ListFloor& floor, std::size_t cap) const {
+        return covers(floor) && (!cut() || remaining(floor) > cap);
+    }
+
+    /// The page above `floor` (which the set must cover). `entries` are copies: the set stays whole for the next page.
+    [[nodiscard]] ListResult page(const ListFloor& floor, std::size_t cap) const {
+        ListResult out;
+        const auto first = std::partition_point(held_.begin(), held_.end(),
+                                                [&](const DirEntry& e) { return !above(floor, e.name); });
+        const std::size_t left = static_cast<std::size_t>(held_.end() - first);
+        std::size_t take = (std::min)(left, cap);
+        if (left > cap) {
+            out.truncated = true;
+            while (take > 0 &&
+                   first[static_cast<std::ptrdiff_t>(take) - 1].name == first[static_cast<std::ptrdiff_t>(take)].name)
+                --take; // never end inside a run of equal names
+        } else {
+            out.truncated = cut(); // the set holds everything above `floor` it was offered; the directory has more
+        }
+        out.entries.assign(first, first + static_cast<std::ptrdiff_t>(take));
+        return out;
+    }
+
+    [[nodiscard]] bool cut() const noexcept { return limit_.has_value(); }
+    [[nodiscard]] std::size_t size() const noexcept { return held_.size(); }
+    [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
+    [[nodiscard]] const ListFloor& floor() const noexcept { return floor_; }
+
+private:
+    [[nodiscard]] static std::size_t cost(std::string_view name) noexcept { return name.size() + sizeof(DirEntry); }
+
+    /// Whether `name` is above `floor`: an empty floor name is no floor, and an inclusive floor admits its own name.
+    [[nodiscard]] static bool above(const ListFloor& floor, std::string_view name) {
+        return floor.name.empty() || name > floor.name || (name == floor.name && floor.inclusive);
+    }
+
+    /// A name the set may hold: above the floor of the pass, not a dot entry, and not above a name already left out.
+    [[nodiscard]] bool eligible(std::string_view name) const {
+        return !name.empty() && name != "." && name != ".." && above(floor_, name) && (!limit_ || name <= *limit_);
+    }
+
+    void left_out(std::string_view name) {
+        if (!limit_ || name < *limit_)
+            limit_ = std::string(name);
+    }
+
+    /// Whether every name above `floor` is above the floor the pass started at (so the pass was offered all that the
+    /// set could be asked for).
+    [[nodiscard]] bool covers(const ListFloor& floor) const {
+        if (floor_.name.empty())
+            return true;
+        if (floor.name.empty())
+            return false;
+        return floor.name > floor_.name || (floor.name == floor_.name && (floor_.inclusive || !floor.inclusive));
+    }
+
+    [[nodiscard]] std::size_t remaining(const ListFloor& floor) const {
+        const auto first = std::partition_point(held_.begin(), held_.end(),
+                                                [&](const DirEntry& e) { return !above(floor, e.name); });
+        return static_cast<std::size_t>(held_.end() - first);
+    }
+
+    ListFloor floor_;
+    std::size_t budget_;
+    std::size_t bytes_{0};
+    std::optional<std::string> limit_; // the smallest name left out for want of room: nothing above it is held
+    std::vector<DirEntry> held_;       // a max-heap in listing order while the pass runs, sorted after seal()
+};
+
+/// What a leg keeps between two pages (FsOps::list_page): the PageSet of its last pass and the directory reading it
+/// was made from. The ONE hit rule of both legs: the set answers a page only when the path, the device, the file id
+/// AND the creation stamp of the directory just opened each equal what the pass recorded, and the set can answer the
+/// floor. Exact equality is the cache key, and it is stricter than identity_changed: an unknown half on either side
+/// is a miss too, so every reading the walker calls changed is a miss, and an unknown creation stamp against a known
+/// one costs one more pass, never an omission (a directory made again under a recycled inode answers from its own
+/// names, never the old set's).
+struct HeldPages {
+    std::string dir;
+    std::uint64_t dev{0};
+    std::uint64_t file_id{0};
+    std::uint64_t birth{0};
+    PageSet set;
+
+    [[nodiscard]] bool serves(const std::string& path, const ListResult& opened, const ListFloor& floor,
+                              std::size_t cap) const {
+        return dir == path && dev == opened.dev && file_id == opened.file_id && birth == opened.birth &&
+               set.can_answer(floor, cap);
+    }
 };
 
 // ---- ordered walk (the on-demand file search) ----
@@ -360,7 +521,7 @@ public:
             return std::move(out_);
         }
         const bool complete = walk_dir(root_, 0, nullptr);
-        out_.position = moved_ ? fsr::Position{pos_root_dev_, pos_root_id_, stack_, after_} : original_;
+        out_.position = moved_ ? fsr::Position{pos_root_dev_, pos_root_id_, stack_, after_, pos_root_birth_} : original_;
         out_.advanced = complete || std::is_gt(fsr::walk_order(out_.position, original_));
         return std::move(out_);
     }
@@ -386,6 +547,7 @@ private:
     std::uint64_t root_dev_{0};
     std::uint64_t pos_root_dev_{0};
     std::uint64_t pos_root_id_{0};
+    std::uint64_t pos_root_birth_{0};
     std::size_t retained_{0};
 
     [[nodiscard]] bool time_up() const { return fs_.now() >= deadline_; }
@@ -452,8 +614,7 @@ private:
         if (charge > max_retained_ - retained_)
             return skip_dir(path, Cause::memory_cap);
 
-        bool replaced = false;
-        const bool on_path = settle_identity(depth, recorded, lr, replaced);
+        const bool on_path = settle_identity(depth, recorded, lr).on_path;
 
         retained_ += charge;
         out_.retained_bytes_peak = (std::max)(out_.retained_bytes_peak, retained_);
@@ -462,36 +623,46 @@ private:
         return done;
     }
 
-    /// The identity of a listing against what the resume position (the root) or the frame (an entered
-    /// directory) recorded. Returns whether the directory is still on the resume path; `replaced` is set when its
-    /// identity changed, which has restarted that subtree (or the root).
-    bool settle_identity(std::size_t depth, const fsr::Frame* recorded, const ListResult& lr, bool& replaced) {
+    /// What settle_identity decided: whether the directory is still on the resume path, and whether its identity
+    /// changed (which restarted that subtree, or the root).
+    struct IdentityVerdict {
         bool on_path = true;
+        bool replaced = false;
+    };
+
+    /// The identity of a listing against what the resume position (the root) or the frame (an entered
+    /// directory) recorded.
+    IdentityVerdict settle_identity(std::size_t depth, const fsr::Frame* recorded, const ListResult& lr) {
+        IdentityVerdict v;
         if (depth == 0) {
             // The RAW reading is compared: a half the record knows that now reads as unknown is a
             // change (a replaced root whose identity cannot be read), not a half to keep.
-            if (identity_changed(resume_.root_dev, resume_.root_file_id, lr.dev, lr.file_id)) {
+            if (identity_changed(resume_.root_dev, resume_.root_file_id, lr.dev, lr.file_id, resume_.root_birth,
+                                 lr.birth)) {
                 restart();
                 resume_ = fsr::Position{}; // the whole root starts again
-                replaced = true;
+                v.replaced = true;
             }
             pos_root_dev_ = known(lr.dev, resume_.root_dev);
             pos_root_id_ = known(lr.file_id, resume_.root_file_id);
+            pos_root_birth_ = known(lr.birth, resume_.root_birth);
         } else {
             fsr::Frame& f = stack_.back();
-            if (recorded != nullptr && identity_changed(f.dev, f.file_id, lr.dev, lr.file_id)) {
+            if (recorded != nullptr && identity_changed(f.dev, f.file_id, lr.dev, lr.file_id, f.birth, lr.birth)) {
                 restart();
                 f.dev = lr.dev;
                 f.file_id = lr.file_id;
-                on_path = false; // the replaced subtree starts from its first entry
-                replaced = true;
+                f.birth = lr.birth;
+                v.on_path = false; // the replaced subtree starts from its first entry
+                v.replaced = true;
             } else {
                 f.dev = known(lr.dev, f.dev);
                 f.file_id = known(lr.file_id, f.file_id);
-                on_path = recorded != nullptr;
+                f.birth = known(lr.birth, f.birth);
+                v.on_path = recorded != nullptr;
             }
         }
-        return on_path;
+        return v;
     }
 
     /// Where the first page of a directory starts when it is resumed: at the frame name (inclusive: the entry is
@@ -518,6 +689,7 @@ private:
         bool on_path = false;        // only the first page can still be on the resume path
         std::uint64_t dev0 = 0;      // the identity the first page reported
         std::uint64_t id0 = 0;
+        std::uint64_t birth0 = 0;
         bool listed = false;         // a page has been asked for: every pass after that is a further page
         for (;;) {
             // Before every page: the entry budget, so a directory entered with the budget already spent (its own
@@ -535,8 +707,15 @@ private:
             listed = true;
             ListResult lr = fs_.list_page(path, floor, limits_.max_dir_entries,
                                           [this] { return time_up() || rows_capped(); });
-            if (lr.interrupted) // cut by the deadline or the row cap part-way through the page: nothing of it was used
-                return stop(time_up() ? Stop::budget_time : Stop::section_rows);
+            if (lr.cause == ListError::interrupted) { // read before `error`: a cut page is both
+                // Cut by the deadline or the row cap part-way through the page: nothing of it was used. A caller's
+                // hook (a yield) can turn true and back, so only a walk with no hook can tell a cut nobody asked for:
+                // its deadline and its row cap only ever turn true. That leg broke the contract: the page is
+                // rejected as an unreadable directory, never taken as a stop.
+                if (time_up() || rows_capped() || rows_full_)
+                    return stop(time_up() ? Stop::budget_time : Stop::section_rows);
+                return skip_dir(path, Cause::dir_unreadable);
+            }
             if (lr.error)
                 return skip_dir(path, lr.cause == ListError::permission_denied ? Cause::permission_denied
                                       : lr.cause == ListError::dataless        ? Cause::dataless
@@ -550,7 +729,7 @@ private:
                 lr.entries.size() > limits_.max_dir_entries)
                 return skip_dir(path, Cause::dir_truncated);
 
-            if (!first && identity_changed(dev0, id0, lr.dev, lr.file_id)) {
+            if (!first && identity_changed(dev0, id0, lr.dev, lr.file_id, birth0, lr.birth)) {
                 // Replaced between two pages: this page is another directory's. Start the directory again
                 // (duplicates are possible; replacement never causes an omission).
                 restart();
@@ -558,9 +737,11 @@ private:
                     resume_ = fsr::Position{};
                     pos_root_dev_ = lr.dev;
                     pos_root_id_ = lr.file_id;
+                    pos_root_birth_ = lr.birth;
                 } else {
                     stack_.back().dev = lr.dev;
                     stack_.back().file_id = lr.file_id;
+                    stack_.back().birth = lr.birth;
                 }
                 after_.clear();
                 floor = {};
@@ -580,9 +761,9 @@ private:
                 return skip_dir(path, Cause::memory_cap);
 
             if (first) {
-                bool replaced = false;
-                on_path = settle_identity(depth, recorded, lr, replaced);
-                if (replaced && !floor.name.empty()) {
+                const IdentityVerdict settled = settle_identity(depth, recorded, lr);
+                on_path = settled.on_path;
+                if (settled.replaced && !floor.name.empty()) {
                     // The page was cut from the stale resume position of a directory that was replaced: list
                     // it from its start instead.
                     floor = {};
@@ -591,6 +772,7 @@ private:
                 }
                 dev0 = lr.dev;
                 id0 = lr.file_id;
+                birth0 = lr.birth;
                 first = false;
             }
 
@@ -700,7 +882,7 @@ private:
                 complete(e.name);
             } else {
                 // Entered: from here the position is INSIDE the directory, at its start.
-                stack_.push_back({e.name, 0, 0});
+                stack_.push_back({e.name, 0, 0, 0});
                 after_.clear();
                 moved_ = true;
                 if (row_cap)
@@ -780,7 +962,8 @@ private:
  * causes are gaps.
  *
  * POSITION. position is the last completed point: dirs = the directories currently entered, each Frame
- * carrying that directory's name and the dev/file_id its listing reported, after = the last completed
+ * carrying that directory's name and the dev, file_id and creation time (microseconds, 0 unknown) its listing
+ * reported, as the root does, after = the last completed
  * entry name in the innermost one. A file, a link, a skipped entry and a directory recorded as a gap are
  * completed by their own step; an entered directory is completed only when its whole subtree is. So a
  * slice that ends after a directory's own visit and before its entries are consumed (the row cap on the
@@ -797,11 +980,14 @@ private:
  * is missing or no longer a directory the remaining frames are dropped and the walk continues with the first
  * entry >= the name, treated as new. A cursor name is never joined into a path that is listed unless that exact
  * name appeared as a Type::dir entry of the parent's real listing in this call. When a frame's recorded
- * identity half (device or file id) is known and the listing reads it as another value OR as unknown (0) (the
- * directory was replaced), or the same holds for resume.root_dev/root_file_id against the root listing,
+ * identity half (device or file id) is known and the listing reads it as another value OR as unknown (0), or its
+ * recorded creation time is known and the listing reads another known one (the directory was replaced), or the
+ * same holds for resume.root_dev, root_file_id and root_birth against the root listing,
  * `restarted` is set and that subtree (or the root) starts from its first entry: duplicates are possible, a
  * silent skip is not. The RAW reading is compared, so a half that was known never survives an unknown reading;
- * a half that was unknown and is now known is refinement, never a restart. A name a Position cannot hold
+ * a half unknown at the earlier reading and known at the later one is refinement, never a restart. The creation
+ * time is the one half compared only when both readings know it: a filesystem that keeps none, or a read that
+ * fails once, is the ids' decision, and the recorded time is kept. A name a Position cannot hold
  * (valid_component false) is reported as a name_too_long gap, and an entry that carries DirEntry::gap as a gap
  * with the leg's cause; neither costs entry budget, is visited or entered, or is placed in the position, and
  * neither is ever matched against a resume frame: a gap-bearing entry that carries the frame's name leaves the
@@ -816,41 +1002,59 @@ private:
  * change between slices that moves neither is not seen and leaves no gap: an entry added at or before
  * the resume point of a directory that kept its identity, a completed directory swapped for another of
  * the same name, and a replacement that reports the same identity as the directory it replaced (a
- * filesystem may reuse one), or differs from it only in halves (device, file id) that the RECORD left
- * unreported. Entries missed that way are not visited. (The rule is per half: a half the record knows
- * that the replacement does not report IS a change, and is detected.) A walk of more than one slice is
- * not a snapshot.
+ * filesystem may reuse one) and, where the volume keeps a creation time, was made in the same microsecond (or
+ * the volume keeps none, so the ids alone decide), or differs from it only in halves (device, file id, creation
+ * time) that the RECORD left unreported. Entries missed that way are not visited. (The rule is per half: a half
+ * the record knows that the replacement does not report IS a change, and is detected, except the creation
+ * time, which is compared only when both readings know it.) A walk of more than one slice is not a snapshot.
  *
  * PAGED DIRECTORIES (opt-in: WalkLimits::paged_dirs AND FsOps::list_page; off for every consumer that does not
  * ask, and then a directory over max_dir_entries is the dir_truncated gap above, exactly as before). A directory
- * is listed in sorted pages of max_dir_entries names: each page is a FRESH listing of the names above a floor (the
- * resume position's frame name or `after` for the first page of a resumed directory, then the last name of the
- * page before), so nothing is held between pages. In a directory that keeps its identity an entry that exists
- * throughout is visited once, but an entry CREATED below the floor between two pages is never visited and nothing
- * reports a gap (the restart test compares only (device, file id); the NOT DETECTED paragraph above says the same
- * of resumed slices). The Position is unchanged: its `after` and frame names are the floor, so there is no cursor
- * or wire change. A slice may end between two pages, at
+ * is listed in sorted pages of max_dir_entries names: each page is the names above a floor (the resume position's
+ * frame name or `after` for the first page of a resumed directory, then the last name of the page before). Each
+ * leg (PosixFs, WinDirLeg) answers a page from the names of ONE pass over the directory that it kept (PageSet: the
+ * smallest names above the floor, within the leg's page_set_bytes, 8 MiB by default), while the directory reports
+ * the identity the pass read; a page the set cannot give is the next pass, which refills it. What the paged mode
+ * guarantees, and what it does not:
+ *   - a directory that keeps its identity and takes no rename across the floor omits no entry that exists throughout
+ *     the walk, and visits each once; an entry CREATED below the floor between two pages is never visited and
+ *     nothing reports a gap, and an entry created after the pass that filled the set is not in the pages it serves;
+ *   - a directory whose identity changes between two pages is restarted from its first entry: duplicates are
+ *     possible, an omission is not;
+ *   - the entries visited before a fault on page k stay visited, and the fault is one gap with the leg's cause;
+ *   - the names and types of a page are those of the pass that read them, not of the moment the page is used;
+ *   - the identity is (device, file id, creation time in microseconds): two directories made in the same microsecond
+ *     under one device and file id are not told apart, and a filesystem that reports no creation time (every read
+ *     answers 0) compares on the ids only;
+ *   - a directory whose one pass outlasts the slice budget makes no progress in that slice (the next slice makes the
+ *     same pass), which the caller's stall governor counts.
+ * The Position is unchanged in kind: its `after` and frame names are the floor. A slice may end between two pages, at
  * the position of the last completed entry; the next slice resumes above it. It may also end inside the read of
  * a page: the leg asks the stop hook while it enumerates (POSIX: on the first name and every 1,024 names, wanted
  * or not; Windows: before each 64 KiB directory batch, so at most one batch, about 600 records at the smallest
- * record size, is read after it turns true) and answers `interrupted` with no entries. The walk then drops the
+ * record size, is read after it turns true) and answers interrupted_page(): no entries, an error whose cause is
+ * ListError::interrupted, so a caller that reads no cause sees a failed listing, never an empty finished one. The
+ * walk reads that cause before anything else, then drops the
  * page, visits none of it, records no gap and ends the slice at the last completed entry: Stop::budget_time when
  * the deadline is up at that moment, else Stop::section_rows (the row cap). The next slice re-reads that page. A
  * single call already in flight (one readdir or stat, one batch read) is never interrupted, and a leg given an
- * empty hook is never cut part-way. A page that does not fit
+ * empty hook is never cut part-way. A walk given no row hook whose deadline and row cap are both still short
+ * (so nothing asked for the cut) rejects a cut page as a leg that broke the contract: one dir_unreadable gap. A
+ * page that does not fit
  * max_retained_bytes is a memory_cap gap, a page fault is one gap with the leg's cause (the directory counts as
  * completed), and a run of entries with equal names longer than a page is a dir_truncated gap, never a silent cut.
- * IDENTITY: a replaced directory is told by the (device, file id) its pages report, which is the identity the
- * NOT DETECTED paragraph above limits: a replacement that reports the identity of the directory it replaced
- * (an inode a filesystem reuses, a file index a volume does not keep unique) is not seen, and entries it holds
- * below the floor are then missed. A directory whose page says
+ * IDENTITY: a replaced directory is told by the (device, file id, creation time) its pages report, which is the
+ * identity the NOT DETECTED paragraph above limits: a replacement that reports the identity of the directory it
+ * replaced is not seen, and entries it holds below the floor are then missed. A directory whose page says
  * more follows but reports NO file id is never paged: it is the dir_truncated gap above, none of its entries
  * visited and no further page fetched (a replacement could not be told, and the resume would silently skip or
  * repeat). When a later page reports another identity than the first, `restarted` is set and the directory
- * starts again from its first entry (duplicates are possible; a replacement omits nothing, though an entry created below the floor can be missed: see above); the same holds when the
- * first page was cut from a stale resume position of a directory that turns out to be replaced, which is
- * discarded and listed from the start. Paging costs one full enumeration of the directory per page (a
- * million-entry directory is twenty passes): bounded, never silent. A slice cut inside a page it
+ * starts again from its first entry (duplicates are possible; a replacement omits nothing, though an entry created
+ * below the floor can be missed: see above); the same holds when the first page was cut from a stale resume
+ * position of a directory that turns out to be replaced, which is
+ * discarded and listed from the start. A pass is one full enumeration of the directory: a directory whose names
+ * fit the set takes one pass for all its pages, a larger one takes a pass per refill (a million names of 12 bytes
+ * take about ten with the default set and a 56-byte DirEntry): bounded, never silent. A slice cut inside a page it
  * reads, before it has entered a directory, completed an entry or restarted, returns `resume`
  * itself with advanced false and restarted false, which the caller's stall governor counts: a
  * deadline or row cap that falls inside one pass over that page does this, and so does a run of

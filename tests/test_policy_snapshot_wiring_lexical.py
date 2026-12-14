@@ -45,6 +45,20 @@ REQUIRED = [
      "the re-approve route authorises the caller for every instruction before it stores"),
     ("policy_admin_routes.cpp", "reapprove_fragment(id, ",
      "the re-approve route is the writer of a snapshot after creation"),
+    ("server.cpp", "restricted_verdict_refusal(",
+     "the authoriser asks the Forensics:Read decision for a check on a restricted action"),
+    ("server.cpp", "restricted_binding_refusal(",
+     "policy creation asks the Forensics:Read decision over the fragment's snapshot"),
+    ("server.cpp", "set_policy_binding_refusal_fn(policy_binding_refusal)",
+     "the policy routes are handed the binding decision"),
+    ("policy_admin_routes.cpp", "policy_binding_refusal_fn_(req, (*frag)->instruction_pairs)",
+     "policy create asks before it stores"),
+    ("server.cpp", "wf_deps.policy_binding_refusal_fn = policy_binding_refusal;",
+     "pack install is handed the binding decision"),
+    ("workflow_routes.cpp", "policy_binding_refusal_fn(req, (*frag)->instruction_pairs)",
+     "pack install asks before it stores a policy"),
+    ("server.cpp", "[&] { return forensics_visibility_fn(req); }",
+     "the decision is given the one production resolver, unmapped"),
 ]
 
 # `PolicyStore::reapprove_fragment` replaces a stored snapshot. It runs from the authorised

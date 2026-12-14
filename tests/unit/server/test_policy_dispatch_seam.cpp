@@ -13,6 +13,7 @@
 #include "capability_fragments.hpp"
 #include "command_capability.hpp"
 #include "dispatch_caller.hpp"
+#include "forensics_plugin_set.hpp"
 #include "instruction_definition_model.hpp"
 #include "policy_dispatch.hpp"
 #include "test_policy_capability_fixture.hpp"
@@ -393,4 +394,46 @@ TEST_CASE("policy dispatch seam: a DispatchClass value no branch names is refuse
     }}};
     const CommandCapabilityRegistry reg{std::span<const CommandCapability>(kRows)};
     CHECK(refusal(reg, "futurep", "run") == Reason::Unclassified);
+}
+
+// #9402: a policy check on an ungated Forensics-tier action is scored for its verdict
+// (policy_restricted_verdict.hpp), so the set of such pairs is a reviewed list. A new ungated
+// Forensics-tier row is a new verdict path: it joins this list on purpose, or it carries a gate.
+TEST_CASE("policy dispatch seam: the Forensics-tier pairs a policy may dispatch are exactly the reviewed list",
+          "[policy][dispatch_seam]") {
+    const auto& reg = full_registry();
+    const auto set = derive_forensics_plugin_set(reg);
+    REQUIRE(set.has_value());
+
+    std::set<std::pair<std::string, std::string>> allowed;
+    reg.for_each_row([&](const CommandCapability& cap) {
+        if (!set->contains(cap.plugin))
+            return;
+        if (authorize_policy_dispatch(reg, cap.plugin, cap.action, "auto"))
+            allowed.emplace(std::string(cap.plugin), std::string(cap.action));
+    });
+    const std::set<std::pair<std::string, std::string>> reviewed{
+        {"certificates", "list"},     {"certificates", "details"}, {"certificates", "discover"},
+        {"certificates", "protocols"}, {"interaction", "survey_result"}};
+    CHECK(allowed == reviewed);
+}
+
+TEST_CASE("policy dispatch seam: scan, walk and delete are gated, survey_cancel is refused as destructive, "
+          "and every row on the Forensics securable is gated",
+          "[policy][dispatch_seam]") {
+    const auto& reg = full_registry();
+    CHECK(refusal(reg, "certificates", "scan") == Reason::Gated);
+    CHECK(refusal(reg, "certificates", "walk") == Reason::Gated);
+    CHECK(refusal(reg, "certificates", "delete") == Reason::Gated);
+    CHECK(refusal(reg, "interaction", "survey_cancel") == Reason::Destructive);
+
+    std::size_t forensics_rows = 0;
+    reg.for_each_row([&](const CommandCapability& cap) {
+        if (cap.securable != kForensicsSecurable)
+            return;
+        ++forensics_rows;
+        INFO(cap.plugin << "." << cap.action);
+        CHECK(refusal(reg, cap.plugin, cap.action) == Reason::Gated);
+    });
+    CHECK(forensics_rows > 0);
 }
