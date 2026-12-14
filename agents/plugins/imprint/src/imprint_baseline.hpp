@@ -387,4 +387,40 @@ enum class BatchOutcome {
                                         yuzu::shared::file_search::LoadTracker* load,
                                         const std::function<bool()>& stop, int64_t now);
 
+// ---- keeping the volumes ----
+
+/// Names removed from an emptied volume per call, so a stop is read between batches.
+inline constexpr int64_t kPurgeBatchRows = 500;
+
+enum class SyncOutcome {
+    synced,      // every volume the plan names is stored
+    more,        // a stop arrived: what was stored stands and the next sync carries on
+    idle,        // the device's volumes could not be read: nothing was changed
+    stale,       // the settings changed under the sync: the last write stored nothing
+    store_error, // the store failed
+};
+
+/// A unit the sync stored and left walkable this step.
+struct SyncedUnit {
+    const ImprintUnit* unit{nullptr};
+    int64_t volume_id{0};
+};
+
+struct SyncResult {
+    SyncOutcome outcome{SyncOutcome::idle};
+    std::vector<SyncedUnit> units;
+};
+
+/// Brings the store's volumes to the plan's: each unit is added or refreshed, with the walk position
+/// and coverage rows its situation calls for (a volume seen again under another root is emptied by row
+/// and restarted; one the operator's list covers whole reads enumerated with nothing listed); an
+/// unsupported volume gets its own row; a mount the plan refuses becomes an excluded row on the unit that
+/// holds it; a partial plan is a gap row on the first unit. A unit whose root cannot be read is left
+/// exactly as stored. A stored volume the plan does not name is detached only when the plan's inventory is
+/// complete. A plan that is not ok changes nothing.
+[[nodiscard]] SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPlan& plan,
+                                      const std::vector<std::string>& excluded_dirs, const FoldFn& fold,
+                                      const Boundary& boundary, const std::function<bool()>& stop, int64_t now);
+
+
 } // namespace yuzu::imprint

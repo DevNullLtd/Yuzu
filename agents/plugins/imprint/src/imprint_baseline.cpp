@@ -319,4 +319,171 @@ BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const ImprintP
     return BatchOutcome::more;
 }
 
+SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPlan& plan,
+                        const std::vector<std::string>& excluded_dirs, const FoldFn& fold,
+                        const Boundary& boundary, const std::function<bool()>& stop, int64_t now) {
+    SyncResult out;
+    if (!plan.ok) {
+        spdlog::warn("Imprint: the device's volumes could not be read; no volume was changed");
+        return out;
+    }
+    const auto stored = db.volumes();
+    if (!stored) {
+        spdlog::warn("Imprint: the stored volumes could not be read: {}", stored.error());
+        out.outcome = SyncOutcome::store_error;
+        return out;
+    }
+    const auto failed = [&](const std::string& what) {
+        spdlog::warn("Imprint: a volume could not be synced: {}", what);
+        out.outcome = SyncOutcome::store_error;
+        return out;
+    };
+
+    // Coverage rows the plan itself names, by the unit that holds them.
+    std::map<std::string, std::vector<CoverageNote>> plan_notes;
+    for (const auto& refusal : plan.refusals) {
+        const auto parts = detail::components_of(refusal.scope);
+        const ImprintUnit* holder = nullptr;
+        std::size_t depth = 0;
+        for (const auto& unit : plan.units) {
+            const auto root = detail::components_of(unit.walk_root);
+            if (detail::starts_with_components(parts, root, fold) && (holder == nullptr || root.size() >= depth)) {
+                holder = &unit;
+                depth = root.size();
+            }
+        }
+        if (holder != nullptr)
+            plan_notes[holder->volume_key].push_back({refusal.scope, CoverageKind::excluded, refusal.reason, 1});
+    }
+    if (plan.partial && !plan.units.empty())
+        plan_notes[plan.units.front().volume_key].push_back(
+            {plan.units.front().mount_path, CoverageKind::gap, "plan_partial", 0});
+
+    for (const ImprintUnit& unit : plan.units) {
+        if (stop()) {
+            out.outcome = SyncOutcome::more;
+            return out;
+        }
+        const auto known = std::ranges::find(*stored, unit.volume_key, &VolumeRecord::volume_key);
+        std::optional<BaselineProgress> held;
+        if (known != stored->end()) {
+            auto progress = db.progress(known->volume_id);
+            if (!progress)
+                return failed(progress.error());
+            held = std::move(*progress);
+        }
+        fsw::ListResult root;
+        {
+            const UnitFs fs = boundary.open_unit(unit);
+            const ScopeGuard hold = boundary.fs_scope();
+            root = fs.ops.list(unit.walk_root, 1);
+        }
+        const Continuity continuity = volume_continuity(held ? held->volume_identity : std::string{}, root);
+        if (continuity == Continuity::unknown) {
+            spdlog::info("Imprint: the root of a volume could not be read; the volume was left as stored");
+            continue;
+        }
+        const std::string identity = volume_identity_of(root);
+
+        VolumeSync sync;
+        sync.volume_key = unit.volume_key;
+        sync.mount_path = unit.mount_path;
+        sync.fs_type = unit.fs_type;
+        sync.retract_plan_partial = !plan.partial;
+        if (const auto noted = plan_notes.find(unit.volume_key); noted != plan_notes.end())
+            sync.notes = noted->second;
+
+        const bool whole = std::ranges::any_of(excluded_dirs, [&](const std::string& dir) {
+            return scope_on(dir, unit.walk_root, unit.prune, fold).kind == ExclusionScope::Kind::whole_volume;
+        });
+        if (whole)
+            sync.notes.push_back({unit.mount_path, CoverageKind::excluded, std::string{kReasonOperator}, 1});
+
+        bool restart = !held;
+        if (continuity == Continuity::replaced) {
+            // Another volume answers to this key: what the store holds of the old one is emptied by row.
+            if (known != stored->end()) {
+                const auto root_row = db.root_dir(known->volume_id);
+                if (!root_row)
+                    return failed(root_row.error());
+                for (bool done = !root_row->has_value(); !done;) {
+                    if (stop()) {
+                        out.outcome = SyncOutcome::more;
+                        return out;
+                    }
+                    const auto step = db.purge_dir(fence, known->volume_id, **root_row, true, kPurgeBatchRows);
+                    if (!step)
+                        return failed(step.error());
+                    if (step->stale) {
+                        out.outcome = SyncOutcome::stale;
+                        return out;
+                    }
+                    done = step->done;
+                }
+            }
+            sync.notes.push_back({unit.mount_path, CoverageKind::gap, "volume_replaced", 0});
+            restart = true;
+        }
+        if (restart) {
+            BaselineProgress fresh;
+            fresh.phase = whole ? BaselinePhase::enumerated : BaselinePhase::enumerating;
+            fresh.policy = fence.policy;
+            fresh.volume_identity = identity;
+            sync.progress = std::move(fresh);
+        } else if (whole && held && held->policy == fence.policy && held->phase != BaselinePhase::enumerated) {
+            BaselineProgress covered = *held;
+            covered.phase = BaselinePhase::enumerated;
+            covered.walk_cursor.clear();
+            sync.progress = std::move(covered);
+        }
+        const auto synced = db.apply_volume_sync(fence, sync, now);
+        if (!synced)
+            return failed(synced.error());
+        if (synced->stale) {
+            out.outcome = SyncOutcome::stale;
+            return out;
+        }
+        out.units.push_back({&unit, synced->volume_id});
+    }
+
+    for (const auto& entry : plan.unsupported) {
+        VolumeSync sync;
+        sync.role = VolumeRole::unsupported;
+        sync.volume_key = entry.volume_key;
+        sync.mount_path = entry.mount_path;
+        sync.fs_type = entry.fs_type;
+        sync.notes.push_back({entry.mount_path,
+                              entry.reason == kReasonNotFixed ? CoverageKind::excluded : CoverageKind::gap,
+                              entry.reason, 1});
+        const auto synced = db.apply_volume_sync(fence, sync, now);
+        if (!synced)
+            return failed(synced.error());
+        if (synced->stale) {
+            out.outcome = SyncOutcome::stale;
+            return out;
+        }
+    }
+
+    // A volume the plan does not name has gone only when the plan says it listed everything.
+    if (plan.inventory_complete) {
+        for (const VolumeRecord& volume : *stored) {
+            const auto named = [&](const auto& list) { return std::ranges::any_of(list, [&](const auto& e) { return e.volume_key == volume.volume_key; }); };
+            if (volume.state == VolumeState::detached || named(plan.units) || named(plan.unsupported))
+                continue;
+            VolumeSync sync;
+            sync.role = VolumeRole::detached;
+            sync.volume_key = volume.volume_key;
+            const auto synced = db.apply_volume_sync(fence, sync, now);
+            if (!synced)
+                return failed(synced.error());
+            if (synced->stale) {
+                out.outcome = SyncOutcome::stale;
+                return out;
+            }
+        }
+    }
+    out.outcome = SyncOutcome::synced;
+    return out;
+}
+
 } // namespace yuzu::imprint

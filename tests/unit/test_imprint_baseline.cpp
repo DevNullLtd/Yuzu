@@ -333,6 +333,9 @@ struct Rig {
     std::map<std::string, fsd::FileStamp> stamps;      // path -> what a stamp answers
     std::set<std::string> placeholders;                 // paths a stamp answers as a placeholder
     std::map<std::string, std::uint64_t> listing_ids;   // path -> the file id its listing reports
+    std::map<std::string, std::uint64_t> listing_births; // path -> the creation time its listing reports
+    std::vector<std::string> excluded;                   // the operator's list, as the settings hold it
+    int opened_units{0};
     std::function<bool()> stop = [] { return false; };
     std::vector<std::chrono::milliseconds> naps;
     std::vector<std::string> cursors_at_release;
@@ -420,6 +423,7 @@ struct Rig {
         });
     }
     UnitFs open_unit() {
+        ++opened_units;
         UnitFs u;
         u.ops = tree.ops();
         const auto decorate = [this](const std::string& dir, fsw::ListResult r) {
@@ -427,6 +431,8 @@ struct Rig {
                 ++calls_outside_scope;
             if (const auto it = listing_ids.find(dir); it != listing_ids.end())
                 r.file_id = it->second;
+            if (const auto it = listing_births.find(dir); it != listing_births.end())
+                r.birth = it->second;
             for (auto& e : r.entries)
                 if (const auto it = listing_ids.find(fsw::walk_detail::join(dir, e.name)); it != listing_ids.end())
                     e.file_id = it->second;
@@ -475,6 +481,15 @@ struct Rig {
     SliceOutcome slice() {
         auto gov = governor();
         return enumerate_slice(*db, fence, volume_id, unit, policy, boundary, gov, stop, now);
+    }
+    SyncResult sync() {
+        return sync_volumes(*db, fence, plan, excluded, fold_for(Os::linux_os), boundary, stop, now);
+    }
+    std::string volume_state(const std::string& key) {
+        for (const auto& v : *db->volumes())
+            if (v.volume_key == key)
+                return to_string(v.state);
+        return "absent";
     }
     BatchOutcome batch() {
         return digest_batch(*db, fence, plan, policy, boundary, limits, load.get(), stop, now);
@@ -1106,4 +1121,188 @@ TEST_CASE("imprint baseline: the scope guard is released before the digest is st
     CHECK(r.pending_at_release == std::vector<std::size_t>{1}); // the file still read pending when the guard went
     CHECK(file_state(r, "a") == "hashed//0");
     CHECK(r.scope_held == 0);
+}
+
+// ---- keeping the volumes ----
+
+TEST_CASE("imprint baseline: a new unit is stored building with a position that carries its identity",
+          "[imprint][baseline][volumes]") {
+    Rig r;
+    ImprintUnit second{"ext4\x1f/\x1f/r/data", "/r/data", "ext4", "/r/data", {}};
+    r.plan.units.push_back(second);
+    r.listing_ids["/r"] = 77;
+    r.listing_ids["/r/data"] = 88;
+    r.tree.add_dir("/r/data");
+    r.listing_births["/r/data"] = 5;
+    const auto result = r.sync();
+    CHECK(result.outcome == SyncOutcome::synced);
+    REQUIRE(result.units.size() == 2);
+    CHECK(r.volume_state(second.volume_key) == "building");
+    const int64_t id = result.units[1].volume_id;
+    const auto progress = *r.db->progress(id);
+    REQUIRE(progress.has_value());
+    CHECK(progress->phase == BaselinePhase::enumerating);
+    CHECK(progress->policy == r.fence.policy);
+    CHECK(progress->volume_identity == "88:5");
+    // the volume the rig already held, seen again as the same volume, is not restarted
+    CHECK(r.db->progress(r.volume_id)->value().volume_identity == "");
+}
+
+TEST_CASE("imprint baseline: an unreadable root leaves a stored volume as it is and adds no new one",
+          "[imprint][baseline][volumes]") {
+    Rig r;
+    ImprintUnit fresh{"ext4\x1f/\x1f/r/new", "/r/new", "ext4", "/r/new", {}};
+    r.plan.units.push_back(fresh);
+    r.tree.add_dir("/r/new"); // both roots answer with no file id
+    const auto before = *r.db->progress(r.volume_id);
+    const auto result = r.sync();
+    CHECK(result.outcome == SyncOutcome::synced);
+    CHECK(result.units.empty());
+    CHECK(r.volume_state(fresh.volume_key) == "absent");
+    CHECK(*r.db->progress(r.volume_id) == before);
+}
+
+TEST_CASE("imprint baseline: a plan that could not be read changes nothing and opens nothing",
+          "[imprint][baseline][volumes]") {
+    Rig r;
+    r.plan = ImprintPlan{};
+    const auto before = r.db->volumes()->size();
+    CHECK(r.sync().outcome == SyncOutcome::idle);
+    CHECK(r.opened_units == 0);
+    CHECK(r.db->volumes()->size() == before);
+    CHECK(r.volume_state(r.unit.volume_key) == "building");
+}
+
+TEST_CASE("imprint baseline: a volume the plan does not name is detached only by a complete inventory, and keeps its rows",
+          "[imprint][baseline][volumes]") {
+    Rig r;
+    r.add_file("/r/a", 1);
+    r.enumerate_all();
+    const auto rows = *r.db->entry_count();
+    REQUIRE(rows == 1);
+    r.plan.units.clear();
+    r.plan.inventory_complete = false;
+    CHECK(r.sync().outcome == SyncOutcome::synced);
+    CHECK(r.volume_state(r.unit.volume_key) == "building"); // an incomplete inventory detaches nothing
+    r.plan.inventory_complete = true;
+    CHECK(r.sync().outcome == SyncOutcome::synced);
+    CHECK(r.volume_state(r.unit.volume_key) == "detached");
+    CHECK(*r.db->entry_count() == rows);
+    // back in the plan, it reads building again
+    r.plan.units.push_back(r.unit);
+    r.listing_ids["/r"] = 77;
+    CHECK(r.sync().outcome == SyncOutcome::synced);
+    CHECK(r.volume_state(r.unit.volume_key) == "building");
+}
+
+TEST_CASE("imprint baseline: an unsupported volume, a refused mount and a partial plan each leave their own row",
+          "[imprint][baseline][volumes]") {
+    Rig r;
+    r.tree.add_dir("/r/x");
+    r.listing_ids["/r"] = 77;
+    r.plan.partial = true;
+    r.plan.unsupported.push_back({"vfat\x1f/\x1f/usb", "/usb", "vfat", "no_stable_file_id"});
+    r.plan.unsupported.push_back({"ntfs\x1f/\x1f/d", "/d", "ntfs", "not_fixed"});
+    r.plan.refusals.push_back({"/r/net", "network_mount"});
+    r.plan.refusals.push_back({"/elsewhere", "network_mount"}); // no unit holds it: no row
+    CHECK(r.sync().outcome == SyncOutcome::synced);
+    CHECK(r.volume_state("vfat\x1f/\x1f/usb") == "unsupported");
+    CHECK(r.volume_state("ntfs\x1f/\x1f/d") == "unsupported");
+    const auto rows = [&](const std::string& key) {
+        std::vector<std::string> out;
+        for (const auto& v : *r.db->volumes())
+            if (v.volume_key == key)
+                for (const auto& c : *r.db->coverage(v.volume_id))
+                    out.push_back(c.kind + " " + c.reason + " " + c.scope_path);
+        return out;
+    };
+    CHECK(rows("vfat\x1f/\x1f/usb") == std::vector<std::string>{"gap no_stable_file_id /usb"});
+    CHECK(rows("ntfs\x1f/\x1f/d") == std::vector<std::string>{"excluded not_fixed /d"});
+    const auto on_unit = r.coverage_of_volume();
+    CHECK(has(on_unit, "excluded network_mount /r/net"));
+    CHECK(has(on_unit, "gap plan_partial /r"));
+    CHECK_FALSE(has(on_unit, "excluded network_mount /elsewhere"));
+    // a whole plan retracts the partial row and no other
+    r.plan.partial = false;
+    CHECK(r.sync().outcome == SyncOutcome::synced);
+    CHECK_FALSE(has(r.coverage_of_volume(), "gap plan_partial /r"));
+    CHECK(has(r.coverage_of_volume(), "excluded network_mount /r/net"));
+}
+
+TEST_CASE("imprint baseline: a unit the operator's list covers whole reads enumerated with nothing to list",
+          "[imprint][baseline][volumes]") {
+    Rig r;
+    r.tree.add_dir("/r/x");
+    r.listing_ids["/r"] = 77;
+    r.excluded = {"/r"};
+    CHECK(r.sync().outcome == SyncOutcome::synced);
+    CHECK(r.progress().phase == BaselinePhase::enumerated);
+    CHECK(has(r.coverage_of_volume(), "excluded operator_excluded /r"));
+    // a volume whose walk had begun under the same list is marked, with its position cleared
+    Rig walking;
+    walking.listing_ids["/r"] = 77;
+    walking.add_file("/r/a", 1);
+    walking.stop = [&walking] { return walking.stamp_calls >= 1; };
+    REQUIRE(walking.slice() == SliceOutcome::more);
+    walking.stop = [] { return false; };
+    walking.excluded = {"/r"};
+    CHECK(walking.sync().outcome == SyncOutcome::synced);
+    CHECK(walking.progress().phase == BaselinePhase::enumerated);
+    CHECK(walking.progress().walk_cursor.empty());
+}
+
+TEST_CASE("imprint baseline: a root that is another volume is emptied by row, restarted and recorded as replaced",
+          "[imprint][baseline][volumes]") {
+    Rig r;
+    for (int i = 0; i < 1100; ++i)
+        r.add_file("/r/d/f" + std::to_string(i), 1000 + static_cast<std::uint64_t>(i));
+    r.enumerate_all();
+    REQUIRE(*r.db->entry_count() == 1100);
+    REQUIRE(r.db->reset_progress(r.fence, r.volume_id, "99:0", r.now).value() == FencedWrite::stored); // the old volume
+    r.listing_ids["/r"] = 77; // the volume the device shows now
+
+    // a stop between purge batches leaves the old identity, so the next sync empties the rest
+    r.stop = [&r] {
+        const auto left = *r.db->entry_count();
+        return left > 0 && left < 1100;
+    };
+    CHECK(r.sync().outcome == SyncOutcome::more);
+    CHECK(*r.db->entry_count() > 0);
+    CHECK(*r.db->entry_count() < 1100);
+    CHECK(r.progress().volume_identity == "99:0");
+
+    r.stop = [] { return false; };
+    const auto result = r.sync();
+    CHECK(result.outcome == SyncOutcome::synced);
+    CHECK(*r.db->entry_count() == 0);
+    CHECK(r.progress().volume_identity == "77:0");
+    CHECK(r.progress().phase == BaselinePhase::enumerating);
+    CHECK(r.progress().walk_cursor.empty());
+    CHECK(has(r.coverage_of_volume(), "gap volume_replaced /r"));
+}
+
+TEST_CASE("imprint baseline: a root with no creation time on either side is the same volume",
+          "[imprint][baseline][volumes]") {
+    Rig r;
+    r.add_file("/r/a", 1);
+    r.enumerate_all();
+    REQUIRE(r.db->reset_progress(r.fence, r.volume_id, "77:1600000000000000", r.now).value() == FencedWrite::stored);
+    r.listing_ids["/r"] = 77; // no birth reported: no evidence of change
+    CHECK(r.sync().outcome == SyncOutcome::synced);
+    CHECK(*r.db->entry_count() == 1);
+    CHECK(r.progress().volume_identity == "77:1600000000000000");
+}
+
+TEST_CASE("imprint baseline: a sync under settings that have changed stores nothing", "[imprint][baseline][volumes]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    ImprintUnit second{"ext4\x1f/\x1f/r/data", "/r/data", "ext4", "/r/data", {}};
+    r.plan.units.push_back(second);
+    r.tree.add_dir("/r/data");
+    r.listing_ids["/r/data"] = 88;
+    SettingsChange list;
+    list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+    REQUIRE(r.db->update_settings(list).has_value());
+    CHECK(r.sync().outcome == SyncOutcome::stale);
+    CHECK(r.volume_state(second.volume_key) == "absent");
 }
