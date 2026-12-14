@@ -9,7 +9,9 @@
   deadline, which includes the destination check and its name lookup; no request head is written
   once it has been reached (a watchdog covers a deadline that passes later). A response whose
   `Transfer-Encoding` has a final coding other than `chunked` and that also carries a
-  `Content-Length` is never reported as complete. The transport vets the
+  `Content-Length` is never reported as complete (a 204 response and a response to a `HEAD`
+  request are the exception: they have no body, and httplib does not run the response handler
+  for them, so that check does not apply). The transport vets the
   destination with the existing outbound destination guard, connects only to the vetted
   address, never follows a redirect, and verifies the server certificate with TLS 1.2 as the
   lowest version. It is Linux only, like the rest of the server (ADR-0035). No existing

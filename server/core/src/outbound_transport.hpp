@@ -138,7 +138,7 @@ public:
 /// Points inside one attempt where `TransportConfig::fault_hook` is called (test seam).
 enum class TransportHook : std::uint8_t {
     SocketOptions,   ///< set_socket_options, before the guard's adopt
-    HeaderWriter,    ///< on entry to the header writer, before any byte is written
+    HeaderWriter,    ///< in the header writer after its deadline check, before any byte is written
     UploadProgress,  ///< req.upload_progress
     ResponseHandler, ///< req.response_handler
     ContentReceiver, ///< the content receiver
