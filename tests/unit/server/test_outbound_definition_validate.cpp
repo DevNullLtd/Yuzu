@@ -413,6 +413,22 @@ TEST_CASE("T7d query: a constant name, a clean value, no repeats", "[outbound_de
              [](auto& d) {
                  d.query.push_back(QueryParam{"Mode", Constant{"x"}});
              },
+             Code::DuplicateQueryName},
+            {"names differ by case, all upper",
+             [](auto& d) {
+                 d.query.push_back(QueryParam{"MODE", Constant{"x"}});
+             },
+             Code::DuplicateQueryName},
+            {"names differ by case, not adjacent",
+             [](auto& d) {
+                 d.query.push_back(QueryParam{"other", Constant{"x"}});
+                 d.query.push_back(QueryParam{"mOdE", Constant{"x"}});
+             },
+             Code::DuplicateQueryName},
+            {"names that only share a prefix",
+             [](auto& d) {
+                 d.query.push_back(QueryParam{"model", Constant{"x"}});
+             },
              std::nullopt},
             {"constant with a control byte", [](auto& d) { d.query[0].value = Constant{"a\nb"}; },
              Code::BadConstant},
