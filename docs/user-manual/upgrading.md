@@ -13,6 +13,8 @@ Running `dev` between releases? Some entries below describe changes on `dev` tha
 
 ## The Actions tab shows definition parameters only with `InstructionDefinition:Read`, and Run refuses blank required fields
 
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version deployment.
+
 **What changed.** The **Actions** tab on a device's Hardware record now takes parameters from instruction definitions only for a caller with a global `InstructionDefinition:Read` grant, the rule `GET /api/v1/hardware/{id}/actions` and the MCP tool `list_device_actions` apply. A management-group role does not count, and with RBAC off a user with no role assignment does not have the grant either.
 
 **What you see.** Without the grant, the forms come from the plugin documentation built into the server (an action it does not document gets the free-form `key=value` box), and the tab says that the definition details are not shown.
@@ -20,8 +22,6 @@ Running `dev` between releases? Some entries below describe changes on `dev` tha
 **What to do.** Give a fleet-wide role with `InstructionDefinition:Read` to anyone who should keep seeing this deployment's definition parameters on the tab. Definition read cannot be granted on its own: the roles that can be assigned fleet-wide are the built-in ones, and even `Viewer` also grants fleet-wide reads of other data (responses, inventory, audit log). For an operator limited to a management group, weigh that first; the tab still works without the grant. A service-scoped token is never shown these parameters, with or without the grant. Running an action is checked as before.
 
 **Also on the tab.** Run now stops, with a message and before the confirm prompt, when a required field is blank. It used to leave the parameter out and send the command. A required dropdown with no default now starts blank; it used to send its first choice. An integer field now takes a whole number only: Run stops on `1e1` or `1.5`, which used to be sent as typed. The tab cannot send a deliberately empty value for a required field (for example the `value` of `agent.storage.set`): use `POST /api/command` for that. `windows.registry.get_value` (definition 1.2.0) no longer marks `name` required, so a blank `name` reads the key's default value. `name` stays required on `set_value`, `delete_value`, `set_user_value` and `delete_user_value`: to write or delete a default value, use `POST /api/command` and leave `name` out of `params`.
-
-A server that has already stored `windows.registry.get_value` keeps the old definition, because the load at start-up only adds definitions that are missing. There a caller with `InstructionDefinition:Read` still has to fill in `name` on the tab, and the REST and MCP action lists still report it as required; read a default value with `POST /api/command` and leave `name` out of `params`. Without that grant the tab uses the built-in documentation and accepts a blank `name`.
 
 ## Behaviour change: an agent that stays behind the Guardian policy is re-pushed less often (#5612)
 
