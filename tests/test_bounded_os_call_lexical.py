@@ -33,7 +33,10 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
   (h) no spelling of `read_efi_variable` (agents/core/include/yuzu/agent/efi_variable_read.hpp) in a plugin except
       certificates/src/certificates_discover_linux.cpp, the one caller: it reads firmware variables, which have no
       timeout of their own, so a plugin reaches them through the bounded agent-core function and a second caller
-      is added to ALLOWED here, on purpose, in the change that adds it.
+      is added to ALLOWED here, on purpose, in the change that adds it;
+  (i) no spelling of `read_volume_names` (agents/core/include/yuzu/agent/win_volumes.hpp) in a plugin except
+      file_search/src/file_search_win.cpp, the one caller: the listing of every Windows volume for the all-volumes
+      root, which a plugin reaches only through the bounded agent-core function.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -70,7 +73,9 @@ ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            ("certificates/src/certificates_scan_win.cpp", "read_file_content_chunk"),
            ("certificates/src/protocols_reader.cpp", "read_file_content_chunk"),
            # the one consumer of the bounded firmware variable read (ADR-3010 D5: the Secure Boot and MOK sources of `discover` on Linux)
-           ("certificates/src/certificates_discover_linux.cpp", "read_efi_variable")}
+           ("certificates/src/certificates_discover_linux.cpp", "read_efi_variable"),
+           # the one consumer of the bounded Windows volume-names listing (the all-volumes root of file_search)
+           ("file_search/src/file_search_win.cpp", "read_volume_names")}
 
 # Frozen plugin-local sites, relative to agents/plugins: definitions of bounded_call* wrappers
 # count too. Lower a number when a site moves to agent-core; never raise one (ADR-3008 D7 repeats
@@ -157,7 +162,7 @@ BANNED_CODE = re.compile(r"\b(" + "|".join(BANNED_CODES) + r")\b")
 DETACH = re.compile(r"\.\s*detach\s*\(")
 UNBOUNDED_PKGDB = re.compile(r"\b(read_package_files|read_host_packages)\b")
 CONTENT_READ = re.compile(r"\b(read_file_content_chunk)\b")
-EFI_READ = re.compile(r"\b(read_efi_variable)\b")
+ONE_CALLER_READ = re.compile(r"\b(read_efi_variable|read_volume_names)\b")
 INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\b", re.M)
 DRIVER = re.compile(r'[ \t]*[<"][^<>"\n]*\bbounded_single_flight\.hpp[>"]')
 TOKEN = re.compile(
@@ -217,11 +222,12 @@ def scan(name, raw, seam):
             found.append(f"{name}: names {m[1]}, the bounded file content read: only the files in ALLOWED "
                          "here may (today the certificates file legs of `discover` and `scan`, and the protocols report); a new "
                          "consumer adds its file to ALLOWED here, on purpose (ADR-3008)")
-    for m in EFI_READ.finditer(code):
+    for m in ONE_CALLER_READ.finditer(code):
         if (name, m[1]) not in ALLOWED:
-            found.append(f"{name}: names {m[1]}, the bounded firmware variable read: only the files in ALLOWED "
-                         "here may (today the Linux shell of the certificates `discover` action); a new consumer adds "
-                         "its file to ALLOWED here, on purpose (ADR-3008)")
+            found.append(f"{name}: names {m[1]}, a bounded agent-core read with one allowed plugin caller: only the "
+                         "files in ALLOWED here may (the Linux shell of the certificates `discover` action for the "
+                         "firmware variable read, the Windows shell of file_search for the volume names); a new "
+                         "consumer adds its file to ALLOWED here, on purpose (ADR-3008)")
     return tuple(found), len(SITE.findall(code))
 
 
@@ -381,6 +387,18 @@ class BoundedOsCall(unittest.TestCase):
             with self.subTest(file=other):
                 self.assert_flagged(other, "names read_efi_variable", edits=self.append(other, line))
 
+    def test_selftest_the_volume_names_read_has_one_allowed_caller(self):
+        win = "file_search/src/file_search_win.cpp"
+        self.assertIn(win, self.srcs)  # else the allowance below is vacuous
+        line = "auto r = yuzu::agent::win::read_volume_names(d);"
+        self.assertEqual(self.run_gate(edits=self.append(win, line)), [])
+        # the same line anywhere else in the plugin tree is the planted second caller
+        for other in ("file_search/src/file_search_posix.cpp", "disk_actions/src/disk_actions_win.cpp"):
+            with self.subTest(file=other):
+                self.assert_flagged(other, "names read_volume_names", edits=self.append(other, line))
+        self.assert_flagged("file_search/src/file_search_win.cpp", "seam for test binaries",
+                            edits=self.append(win, "auto r = yuzu::agent::win::read_volume_names_for_test(d, l, f);"))
+
     def test_selftest_the_table_only_ratchets_down(self):
         name = "processes/src/processes_plugin.cpp"
         self.assert_flagged(name, "lower GRANDFATHERED", table={**GRANDFATHERED, name: 3})
@@ -402,7 +420,9 @@ class BoundedOsCall(unittest.TestCase):
                 '// read_file_content_chunk(p, {}, 0, 4, d)\nauto w = "read_file_content_chunk(";\n'
                 'void i() { read_file_content_chunks(); my_read_file_content_chunk(); }\n'
                 '// read_efi_variable(v, d)\nauto x = "read_efi_variable(";\n'
-                'void j() { read_efi_variables(); my_read_efi_variable(); }\n')
+                'void j() { read_efi_variables(); my_read_efi_variable(); }\n'
+                '// read_volume_names(d)\nauto y = "read_volume_names(";\n'
+                'void k() { read_volume_names_for_x(); my_read_volume_names(); }\n')
         self.assertEqual(self.run_gate(edits={"shares/src/planted.cpp": text}), [])
 
 

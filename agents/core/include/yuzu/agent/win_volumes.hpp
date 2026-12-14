@@ -90,14 +90,30 @@ inline constexpr std::uint32_t kMaxVolumeExtents = 32;
 /// measured on a real host.
 inline constexpr std::chrono::milliseconds kVolumesDeadline{15000};
 
+/// The longest the names-only listing is given by its own bound. A caller with less time left passes less.
+inline constexpr std::chrono::milliseconds kVolumeNamesDeadline{5000};
+
 /// Reads every volume in ONE bounded call. Non-Windows builds answer Completed with no volume.
 /// Out-of-line (agent-core only).
 YUZU_EXPORT Volumes read_volumes(std::chrono::milliseconds deadline);
 
-/// Test seam: same driver, slot and loops, injected listing and per-volume reader. `list` answers
+/// Lists every volume's name and mount points in ONE bounded call, behind a slot of its own. It opens no volume:
+/// no zero-access handle, no extents control and no filesystem query, so a dead volume cannot hold it. The
+/// answer is the names and mount points (VolumeFacts::name, ::mount_points, ::mounts_error); more than
+/// kMaxVolumes volumes end Capped, a failed listing ends FirstFailed or NextFailed, and any status but Completed
+/// keeps no volume. The worker owns the FindFirstVolumeW handle and closes it. Out-of-line (agent-core only);
+/// non-Windows builds answer Completed with no volume.
+YUZU_EXPORT Volumes read_volume_names(std::chrono::milliseconds deadline);
+
+/// Test seam of read_volumes: same driver, slot and loops, injected listing and per-volume reader. `list` answers
 /// the enum end and the names (each in a VolumeFacts::name); more than kMaxVolumes names end Capped.
 /// Both must own everything they touch. No default arguments (see keychain_read.hpp).
 YUZU_EXPORT Volumes read_volumes_for_test(
+    std::chrono::milliseconds deadline, const std::function<Volumes()>& list,
+    const std::function<VolumeFacts(const std::string&)>& read);
+
+/// Test seam of read_volume_names: its own slot, the same loops, an injected listing and per-name reader.
+YUZU_EXPORT Volumes read_volume_names_for_test(
     std::chrono::milliseconds deadline, const std::function<Volumes()>& list,
     const std::function<VolumeFacts(const std::string&)>& read);
 
