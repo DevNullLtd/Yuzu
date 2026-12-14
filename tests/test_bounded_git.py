@@ -188,7 +188,7 @@ class SelfTest(unittest.TestCase):
                                                    capture_output=True, timeout=GIT_TIMEOUT).stdout
                             if name == "trace":  # it writes to its file, not the output
                                 self.assertTrue(trace.exists(), "GIT_TRACE did not affect plain git")
-                            elif name not in ("GIT_ICASE_PATHSPECS", "redirect") or os.name == "nt":
+                            elif name != "GIT_ICASE_PATHSPECS" and (name != "redirect" or os.name == "nt"):
                                 self.assertNotEqual(plain, b"a/x.txt\nb/y.txt\n", f"{name} did not affect plain git")
                             for f in (trace, redirect):
                                 if f.exists():
