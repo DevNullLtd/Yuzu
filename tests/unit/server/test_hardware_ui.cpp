@@ -1332,7 +1332,8 @@ TEST_CASE("hardware actions lens: a dropdown never preselects a value nobody dec
     f.enum_values = {"x", "y"};
     row.form.schema_usable = true;
 
-    const std::string open = "<select name=\"p_mode\">";
+    const std::string open = "<select name=\"p_mode\" data-required>";
+    const std::string optional_open = "<select name=\"p_mode\">";
     const std::string blank = "<option value=\"\"></option>";
     const auto render = [&](const ActionFormField& field) {
         row.form.fields = {field};
@@ -1351,5 +1352,16 @@ TEST_CASE("hardware actions lens: a dropdown never preselects a value nobody dec
     f.default_value.clear();
     f.enum_values = {"x", ""}; // an empty member is the blank choice, not a second one
     const std::string html = render(f);
-    CHECK(html.find(open + blank + "<option value=\"x\">x</option></select>") != std::string::npos);
+    CHECK(html.find(optional_open + blank + "<option value=\"x\">x</option></select>") !=
+          std::string::npos);
+
+    f.required = true; // "" is one of the values, so a blank choice is a valid answer
+    CHECK(render(f).find(optional_open) != std::string::npos);
+    CHECK(render(f).find("<option value=\"\" selected></option>") != std::string::npos);
+
+    f.kind = ActionFormField::Kind::Boolean;
+    f.enum_values.clear();
+    CHECK(render(f).find(open + blank) != std::string::npos);
+    f.required = false;
+    CHECK(render(f).find(optional_open + blank) != std::string::npos);
 }

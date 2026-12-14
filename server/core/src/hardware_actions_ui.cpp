@@ -63,7 +63,13 @@ std::string field_html(const ActionFormField& f) {
     std::string h = "<div class=\"hw-fld\"><label>" + esc(f.name) + esc(req) + "</label>";
     const std::string input_name = "p_" + f.name;
     if (f.kind == ActionFormField::Kind::Enum) {
-        h += "<select name=\"" + esc(input_name) + "\">";
+        // hwRunAction refuses a blank choice on a required dropdown, unless "" is one of its
+        // values.
+        const bool refuse_blank =
+            f.required &&
+            std::find(f.enum_values.begin(), f.enum_values.end(), "") == f.enum_values.end();
+        h += "<select name=\"" + esc(input_name) + "\"" + (refuse_blank ? " data-required" : "") +
+             ">";
         // A select with no blank choice submits its first value, so only a required field whose
         // default is one of the values goes without one.
         const bool blank = !f.required || std::find(f.enum_values.begin(), f.enum_values.end(),
@@ -79,11 +85,14 @@ std::string field_html(const ActionFormField& f) {
         }
         h += "</select>";
     } else if (f.kind == ActionFormField::Kind::Boolean) {
-        h += "<select name=\"" + esc(input_name) + "\">"
+        h += "<select name=\"" + esc(input_name) + "\"" + (f.required ? " data-required" : "") +
+             ">"
              "<option value=\"\"></option>"
-             "<option value=\"true\"" + std::string(f.default_value == "true" ? " selected" : "") +
+             "<option value=\"true\"" +
+             std::string(f.default_value == "true" ? " selected" : "") +
              ">true</option>"
-             "<option value=\"false\"" + std::string(f.default_value == "false" ? " selected" : "") +
+             "<option value=\"false\"" +
+             std::string(f.default_value == "false" ? " selected" : "") +
              ">false</option></select>";
     } else {
         const char* type = f.sensitive ? "password"
