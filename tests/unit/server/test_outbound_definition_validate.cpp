@@ -258,7 +258,12 @@ TEST_CASE("T-SHP variables: names, count, type bounds and use", "[outbound_defin
     run(
         {
             {"max_len 1", [](auto& d) { d.variables[0].max_len = 1; }, std::nullopt},
-            {"max_len 4096", [](auto& d) { d.variables[0].max_len = 4096; }, std::nullopt},
+            {"max_len 4096",
+             [](auto& d) {
+                 d.variables[0].max_len = 4096;
+                 d.headers[0].value = {Constant{"req"}}; // the header would be over its own bound
+             },
+             std::nullopt},
             {"max_len 0", [](auto& d) { d.variables[0].max_len = 0; }, Code::BoundOutOfRange},
             {"max_len 4097", [](auto& d) { d.variables[0].max_len = 4097; }, Code::BoundOutOfRange},
             {"bad name: upper", [](auto& d) { d.variables[0].name = "Item"; }, Code::BadVariable},
@@ -740,6 +745,27 @@ TEST_CASE("T-VAL rule table on a mutation", "[outbound_definition]") {
                  d.rules = {a, b, c};
              },
              std::nullopt},
+            {"string literal of 256 bytes",
+             [](auto& d) {
+                 auto r = rule(200, 299, R::Delivered, true);
+                 r.literal = RuleLiteral{std::string(256, 'x')};
+                 d.rules = {r};
+             },
+             std::nullopt},
+            {"string literal of 257 bytes",
+             [](auto& d) {
+                 auto r = rule(200, 299, R::Delivered, true);
+                 r.literal = RuleLiteral{std::string(257, 'x')};
+                 d.rules = {r};
+             },
+             Code::BadConstant},
+            {"string literal with a control byte",
+             [](auto& d) {
+                 auto r = rule(200, 299, R::Delivered, true);
+                 r.literal = RuleLiteral{std::string{"a\nb"}};
+                 d.rules = {r};
+             },
+             Code::BadConstant},
             {"pointer whose text and parsed form disagree",
              [](auto& d) {
                  auto r = rule(200, 299, R::Delivered, true);
