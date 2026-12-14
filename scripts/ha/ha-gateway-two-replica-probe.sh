@@ -1053,7 +1053,8 @@ cmd_chaos() {
         note "burst $r: $bsize agents restarted together; watching the gateways for ${gap}s"
         sleep "$gap"
     done
-    v1="$(gw_trigger_all)"; [ "$v1" != unreadable ] && [ "$base" != unreadable ] && nat=$((v1 - base))
+    v1="$(gw_trigger_all)"
+    if [ "$v1" != unreadable ] && [ "$base" != unreadable ]; then nat=$((v1 - base)); else fail "the gateways' trigger counters could not be read around the bursts"; fi
     # -- harness validity and integrity
     [ "$(gw_started)" = "$gw_before" ] && [ "${gw_before#*unreadable}" = "$gw_before" ] \
         || fail "a gateway restarted (or its start time was unreadable) during the run: its counters reset, so every count above is void"
@@ -1078,7 +1079,7 @@ cmd_chaos() {
     { cat "$out/meta.txt"
       echo "induced outside the cooldown: fired=$fired not_fired=$not_fired void=$void (of $trials)"
       echo "induced inside the cooldown: held=$held broke=$broke void=$ivoid (of $inside)"
-      echo "natural: $nat full replay(s) from $bursts burst(s) of $bsize simultaneous agent restarts"
+      echo "natural: $nat full replay(s) from $bursts burst(s) of $bsize simultaneous agent restarts (a restart makes a new session: this does not construct the heartbeat-races-ProxyRegister interleaving)"
       echo "harness failures: $FAILS"
       echo "lab rig, $total agents, one host: this does not lift the #5649 / ADR-2002 §7g gate; deleting a route row is an injected fault, not a deployment event"; } | tee "$out/summary.txt"
     if [ "$FAILS" -eq 0 ]; then

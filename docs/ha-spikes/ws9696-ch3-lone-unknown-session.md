@@ -32,8 +32,8 @@ heartbeats in the `BatchHeartbeat` request.
   source only in two comment lines [code]. The mixed build is a lab artefact: it is NOT evidence that servers and
   gateways of different builds are supported together.
 - **Run [measured].** `chaos ch3 --trials 10` (defaults: 3 inside-cooldown trials, 3 bursts of 6 agents, 45 s wait,
-  70 s gap), the scenario this change adds to `scripts/ha/ha-gateway-two-replica-probe.sh`, on a clean tree. Two
-  earlier runs of a less careful version of the scenario (5 and 10 outside-cooldown trials) started a full
+  70 s gap), the scenario this change adds to `scripts/ha/ha-gateway-two-replica-probe.sh`, on a clean tree (commit `48e897b106`; later commits only make an unreadable counter read after the bursts
+  fail the run, and reword). Two earlier runs of a less careful version of the scenario (5 and 10 outside-cooldown trials) started a full
   replay in 2 of 5 and 6 of 10 trials and are not used below. Review of that version found that it could read an
   unreadable counter as "held", could not see a gateway restart and could start its second drop while the first
   replay was still walking.
@@ -47,8 +47,8 @@ real deployment loses one.
 
 | Phase | Result |
 |---|---|
-| Induced, outside the cooldown (10 trials, 70 s apart) | a full replay started in **6**; in **4** the session was replayed by id and no full replay started |
-| Induced, inside the 60 s cooldown (3 trials) | the cooldown held in **1** (a second unknown, dropped after the first replay finished, was replayed by id and started no second full replay); **2** void (the first drop started no full replay, so there was no cooldown to test) |
+| Induced, outside the cooldown (10 trials, 70 s apart) | a full replay started in **6** of 10 (not a rate); in **4** the session was replayed by id and no full replay started |
+| Induced, inside the 60 s cooldown (3 trials) | the cooldown held in **1** (a second unknown, dropped 8 s after the first replay started, was replayed by id and started no second full replay); **2** void (the first drop started no full replay, so there was no cooldown to test) |
 | Reconnect bursts: 3 bursts, 18 agent restarts in all, no server restart, nothing injected | **0** full replays on any gateway; this does not construct the heartbeat-races-`ProxyRegister` interleaving, because a restart makes a new session |
 | End of run | 0 harness failures; every agent dispatchable through both replicas (40 of 40 probes on each) |
 
@@ -71,7 +71,9 @@ open circuit, a walk still running, a verdict never produced) and were not exclu
   one [code]. The cost seen was one gateway's own share of the fleet re-proxied (7 agents), with every replay
   adopted and every agent still dispatchable.
 - **[measured]** The one trial that could test the 60 s cooldown held it. That is one trial, not a finding that
-  the cooldown is sound.
+  the cooldown is sound: about 4 in 10 drops start no full replay even with no cooldown running, so one
+  "held" trial cannot be told from one that simply did not fire, and the trial cannot tell a replay by id from
+  the agent re-registering itself.
 - **Not shown:** the natural race CH-3 is named for (a heartbeat racing an in-flight `ProxyRegister`). The bursts
   did not construct that interleaving, so "0" is the absence of a test and not a clean negative.
 - **Not measured:** a fleet of 128 or more agents, where the floor is 2 or more and one unknown session should no
@@ -82,6 +84,11 @@ open circuit, a walk still running, a verdict never produced) and were not exclu
   and the info log "the route directory does not know N of the M session(s) of a heartbeat batch" at
   `yuzu_gw_upstream.erl:4260`. No shipped alert covers `server_lost_state`, and this record proposes no threshold.
 - It does not decide whether any #5649 gate item is met; that is the project lead's call.
+
+## Follow-up
+
+A follow-up issue for the lone-unknown-session full replay (and for logging the batch size when a verdict starts no
+full replay) is NOT yet filed; it awaits the project lead. Do not read its absence as a decision that none is needed.
 
 ## Evidence kept
 
