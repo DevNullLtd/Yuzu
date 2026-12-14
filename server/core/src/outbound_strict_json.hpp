@@ -19,8 +19,9 @@
 ///   2. structural value count, `json_exceeds_value_count` (`TooManyValues`)
 ///   3. nesting depth, `mcp::json_exceeds_depth` (`TooDeep`)
 ///   4. UTF-8 well-formedness of every byte, and pairing of every `\u` surrogate escape inside a
-///      string (`NotUtf8`); a raw NUL byte (0x00) anywhere in the text is refused (`Malformed`,
-///      unless step 4 also finds a bad sequence, which is `NotUtf8`).
+///      string (`NotUtf8`); a raw NUL byte (0x00) anywhere in the text, and an escaped NUL
+///      (\u0000) in a string, are refused (`Malformed`, unless step 4 also finds a bad sequence,
+///      which is `NotUtf8`).
 ///      On text that is not valid JSON the scan can lose track of where a string starts, and an
 ///      unpaired surrogate escape is then refused by step 5 as `Malformed`.
 ///   A leading byte-order mark is refused (`Malformed`) after step 4 and before step 5.
