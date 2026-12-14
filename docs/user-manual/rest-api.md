@@ -609,7 +609,7 @@ existence-oracle closure exactly).
 
 ### Hardware
 
-The Hardware CI list, the single-device CI record and the bulk CI page: the three read routes of the OpenAPI tag `Hardware`, followed by short entries for the on-demand syncs `POST /api/v1/hardware/{id}/sync` (one device) and `POST /api/v1/hardware/sync` (a scope or the fleet) and for `GET /api/v1/hardware/sync/{execution_id}` (how a fan-out run is going). All three read routes are audited on a served read, and with `result=failure` when the device roster (or, for the bulk page, the CI store) could not be read.
+The Hardware CI list, the single-device CI record, the list of actions that device can be asked to run and the bulk CI page: read routes of the OpenAPI tag `Hardware`, followed by short entries for the on-demand syncs `POST /api/v1/hardware/{id}/sync` (one device) and `POST /api/v1/hardware/sync` (a scope or the fleet) and for `GET /api/v1/hardware/sync/{execution_id}` (how a fan-out run is going). The list, the record and the bulk page are audited on a served read, and with `result=failure` when the device roster (or, for the bulk page, the CI store) could not be read; the action list's audit is described in its own entry.
 
 #### `GET /api/v1/hardware`
 
@@ -653,6 +653,34 @@ One device's CI record: identity, device-CI blob, the per-section hardware recor
 | `503` | Route misconfigured, audit row not persisted, the authorization store unavailable (`retry_after_ms` 5000), or the device's stored record could not be read (`retry_after_ms` set) and the device was not otherwise found (CI record readable-and-absent, no software, no tags), or the record's hardware sections could not be read after the record itself was read (message `hardware sections unavailable`, `retry_after_ms` 5000; a failure at or before the record read is a `200` with `ci: null` instead). The unreadable-record case is never a `404`, and a failed sections read is never a `200` with an empty sections list (an empty list with `sections_state` `absent` is a different answer: nothing is stored). |
 
 **Audit:** `inventory.device.ci`; `result=failure` when the roster read or the sections read failed (detail `state=roster unreadable` or `state=sections unreadable` on the `503`, `state=<...> identity=roster unreadable` on a served `200`).
+
+---
+
+#### `GET /api/v1/hardware/{id}/actions`
+
+The actions one connected device can be asked to run: every plugin action its agent reports, with the action's classification in the capability catalogue and parameter hints. It is the REST form of the **Actions** tab on the device's Hardware record. It is a read: nothing is dispatched.
+
+**Permission:** `Inventory:Read` **and** `Execution:Execute`, both checked for this device, so a management-group grant counts for the devices in the group. With RBAC off, `Execution:Execute` needs the admin role. An MCP token is served only at the `operator` tier: `readonly` and `supervised` tokens are refused with `403`. MCP twin: `list_device_actions` (see `docs/user-manual/mcp.md`).
+
+**Query parameters:** `plugin` (optional): only the actions of the plugin with exactly this name.
+
+**Response:** `{ "data": { "agent_id", "state", "definition_parameters_included", "actions" }, "meta" }`.
+
+- `state` is `ready`, or `offline` with an empty `actions` array when the answering server holds no live agent session for the id. An unknown id that passes both permission checks reads the same.
+- Each entry of `actions` is `{ plugin, plugin_version, action, description, dispatchable, classification, parameters, example }`. `classification` is `{ dispatch_class, mutability, securable, operation, risk_tier, execute_gate }`, or `null` when the pair is not in the capability catalogue. `dispatchable` is `false` when `POST /api/command` would refuse the pair as unclassified, ambiguous or a bad name. `parameters` entries are `{ name, type, description, required, sensitive, default, enum }`. The firewall containment actions are listed here even where the tab hides them.
+- `definition_parameters_included` says whether parameters taken from instruction definitions are in the answer. They are included only for a caller holding a global `InstructionDefinition:Read` grant (a management-group role does not count). They are omitted, and the field is `false`, for a caller without that grant and for every service-scoped token; with RBAC off, a user with no role assignment also gets `false`. Without them, parameters come from the plugin documentation built into the server.
+
+**A listed action is not necessarily one you may run.** `POST /api/command`, `POST /api/v1/commands`, the instruction execute routes and the MCP tools `execute_instruction` and `execute_instruction_definition` check `Execution:Execute` as a **global** grant, so a caller whose grant is only a management-group role can list a device's actions and is refused (`403`) on those. The bundle surfaces (`POST /api/v1/bundles`, MCP `execute_bundle`) make their first check per device, but each step is still authorized at dispatch against a global grant of the step's own permission.
+
+| Status | Meaning |
+|---|---|
+| `200` | The action list, or `state: offline`. |
+| `400` | Device id longer than 256 bytes or containing a byte below `0x20`. |
+| `401` | Not authenticated. |
+| `403` | Caller lacks `Inventory:Read` or `Execution:Execute` for this device, or the token's tier or service scope does not admit it. |
+| `503` | Route not configured; or, for an engine or service-scoped caller, a store the permission check needs is unavailable. |
+
+**Audit:** `hardware.actions.view`, `target_type=Agent`, `target_id` the device id, detail `actions catalogue: <n> rows (REST)`. An `offline` answer serves no list and writes no such row. A failed audit write does not refuse the request; the response carries `Sec-Audit-Failed: true`.
 
 ---
 

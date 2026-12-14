@@ -551,7 +551,10 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # BASELINE_GENERIC_PLANNED moves by the same three.
 # The two 196-origin steps above ran on separate branches. Merged: the file search tools retire 4 rows
 # and the generic inventory reads flip 3, the sets are disjoint, so 196 - 4 - 3 = 189.
-BASELINE_UNTWINNED = 189
+# 189 -> 188 (hardware actions read twins): get.fragments-hardware-ci-actions is twinned
+# (GET /api/v1/hardware/{id}/actions, list_device_actions). It was the generic placeholder, so
+# BASELINE_GENERIC_PLANNED moves by the same one.
+BASELINE_UNTWINNED = 188
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only
 # SHRINK (a row flipped to a specific issue, a twin, or an exception); a new row names a specific
@@ -571,7 +574,8 @@ GENERIC_PLANNED_ISSUE = 2146
 # and get.fragments-dex-device-procperf became twinned.
 # 66 -> 63 (generic inventory reads, see the BASELINE_UNTWINNED note): the three legacy /api/inventory
 # rows became twinned.
-BASELINE_GENERIC_PLANNED = 63
+# 63 -> 62 (hardware actions read twins): get.fragments-hardware-ci-actions became twinned.
+BASELINE_GENERIC_PLANNED = 62
 
 # A revisit date outside this window is a typo (9999-12-31), a shape error. A date at or before
 # today + REVISIT_WARN_DAYS only produces ONE aggregated warning, never a failure.
