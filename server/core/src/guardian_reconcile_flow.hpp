@@ -235,6 +235,7 @@ public:
                 .counter("yuzu_server_guardian_reconciles_total",
                          {{"result", "degraded"}})
                 .increment();
+            guardian_reconcile_gate_.keep_alive(std::string(agent_id_sv));
             return;
         }
         const std::uint64_t current = *current_res;

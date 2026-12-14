@@ -37,7 +37,8 @@
 /// without the agent catching up. Its interval is `min_interval` for none or one, then doubles
 /// per delivered push up to `max_backoff` (25, 50, 100, 200, 300 s by default). Only a delivered
 /// push counts: an Admit that sent nothing (unreadable store, no session, over-size rule set,
-/// failed send) and a Shed leave the count alone. "Delivered" means written to the agent's
+/// failed send) and a Shed leave the count alone. The interval runs from the last Admit, not
+/// from the end of the delivery. "Delivered" means written to the agent's
 /// stream or queued for its gateway: a gateway forward that fails afterwards still counts, so a
 /// forwarding outage can take gateway agents to the cap.
 /// The count is cleared by a server generation higher than the last delivered one, by a changed
@@ -72,8 +73,8 @@
 /// bounded two ways: `decide()` erases an expired claim when the agent reports a
 /// generation at or ahead of the server's (one map operation per converged heartbeat; this
 /// does the bulk), and `sweep()` erases entries older than twice `min_interval`, or,
-/// for a claim carrying a back-off count or stuck mark, not seen behind for twice
-/// `max_backoff`; it is called from
+/// for a claim carrying a back-off count or stuck mark, not seen behind (or reporting
+/// while the generation could not be read) for twice `max_backoff`; it is called from
 /// an existing maintenance tick; neither erases a claim whose push is in flight. The sweep is
 /// a backstop, not a fast path: one bounded call scans about 16384 units and a full cycle over
 /// ~500k claims therefore takes ~90 ticks (~20 minutes at a 15 s tick), so a stale claim can
@@ -83,7 +84,8 @@
 /// older than its interval with no push in flight no longer rate-limits anything (one with a
 /// push in flight is kept). Erasing one that carries a count or mark WOULD change a decision, so
 /// those are held until the agent has not been seen behind for twice `max_backoff` (600 s by
-/// default): a shed or rate-limited agent that still heartbeats keeps its back-off; one silent
+/// default; a report that could not be judged because the generation read failed counts):
+/// a shed or rate-limited agent that still heartbeats keeps its back-off; one silent
 /// for longer starts again. A clock that jumps cannot cause a
 /// wrong bulk delete of live state: `steady_clock` is monotonic, an entry that appears older than
 /// it is is merely re-claimed on its next heartbeat, and a clock moving backwards yields a negative
@@ -307,11 +309,7 @@ public:
         auto it = claims_.find(agent_id);
         if (it != claims_.end()) {
             Claim& c = it->second;
-            // `>` only: the cached `current` can be served older during a refresh.
-            if (c.delivered != 0 &&
-                (current > c.generation ||
-                 (!session_id.empty() && session_key(session_id) != c.session)))
-                c.delivered = 0;  // the stuck mark stays
+            reset_if_superseded(c, current, session_id);
         }
         const bool limiting =
             it != claims_.end() && (now - it->second.at) < interval_for(it->second.delivered);
@@ -364,6 +362,8 @@ public:
         if (it == claims_.end())
             return false;
         Claim& c = it->second;
+        // The push can carry a newer generation or session than `decide()` saw.
+        reset_if_superseded(c, generation, session_id);
         c.generation = std::max(c.generation, generation);
         c.session = session_key(session_id);
         c.converged_last = false;
@@ -372,6 +372,14 @@ public:
             return false;
         set_stuck(c, true);
         return true;
+    }
+
+    /// A heartbeat from `agent_id` that could not be judged (the generation read failed): its
+    /// back-off and stuck mark must not age out while it still reports. Changes nothing else.
+    void keep_alive(const std::string& agent_id) {
+        std::lock_guard lk(mu_);
+        if (const auto it = claims_.find(agent_id); it != claims_.end())
+            it->second.seen = clock_();
     }
 
     /// Agents marked stuck (#5612): they reached the capped wait and have not caught up since.
@@ -484,7 +492,7 @@ public:
 private:
     struct Claim {
         ClockType::time_point at;  // the last Admit
-        ClockType::time_point seen{};  // the last Admit or behind report (ages a backed-off claim)
+        ClockType::time_point seen{};  // last Admit, behind or unjudged report (ages back-off)
         // The token of that agent's admitted push; expired once the push's Scoped is gone.
         std::weak_ptr<void> push{};
         std::uint64_t generation{0};  // highest label delivered
@@ -507,6 +515,15 @@ private:
     }
     bool at_cap(unsigned delivered) const {
         return delivered != 0 && interval_for(delivered) == max_interval_;
+    }
+    // A back-off belongs to one generation and session; the stuck mark is not cleared here.
+    // `>` only: the cached generation can be served older during a refresh.
+    static void reset_if_superseded(Claim& c, std::uint64_t generation,
+                                    std::string_view session_id) {
+        if (c.delivered != 0 &&
+            (generation > c.generation ||
+             (!session_id.empty() && session_key(session_id) != c.session)))
+            c.delivered = 0;
     }
     static bool backed_off(const Claim& c) { return c.delivered != 0 || c.stuck; }
     std::chrono::seconds keep_for(const Claim& c) const {

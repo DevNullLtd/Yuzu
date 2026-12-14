@@ -2201,6 +2201,47 @@ TEST_CASE("GuardianReconcileFlow: a gateway-routed push backs off too, and a stu
                           "server 7)") != std::string::npos);
 }
 
+TEST_CASE("GuardianReconcileFlow: a push built under a newer generation than the cache showed "
+          "restarts the back-off",
+          "[guardian][reconcile_flow][backoff]") {
+    Rig rig;
+    for (const auto wait : {25s, 50s, 100s}) {
+        rig.run();
+        rig.clock.advance(wait);
+    }
+    rig.run();  // fourth delivery under generation 7
+    rig.clock.advance(200s);
+    REQUIRE(rig.gen_cache.get().value() == 7);  // the replica's cache is warm
+    rig.store_generation = 8;                   // a commit the cache has not seen
+    rig.run();
+    REQUIRE(rig.count("sent") == 5.0);
+    REQUIRE(rig.audits.back().detail.find("3 -> 8") != std::string::npos);
+    CHECK(rig.gate.persistently_behind() == 0);
+    rig.clock.advance(25s);
+    rig.run();
+    CHECK(rig.count("sent") == 6.0);
+}
+
+TEST_CASE("GuardianReconcileFlow: a generation read outage does not drop a stuck agent from the "
+          "count",
+          "[guardian][reconcile_flow][backoff]") {
+    Rig rig;
+    for (const auto wait : {25s, 50s, 100s, 200s}) {
+        rig.run();
+        rig.clock.advance(wait);
+    }
+    rig.run();
+    REQUIRE(rig.gate.persistently_behind() == 1);
+    rig.gen_error = "generation read outage";
+    for (int beat = 0; beat < 40; ++beat) {
+        rig.clock.advance(30s);
+        rig.run();
+        rig.gate.sweep();
+    }
+    CHECK(rig.count("degraded") > 0.0);
+    CHECK(rig.gate.persistently_behind() == 1);
+}
+
 TEST_CASE("GuardianReconcileFlow: the stuck-agent warning is logged at most once a minute",
           "[guardian][reconcile_flow][backoff]") {
     Rig rig;

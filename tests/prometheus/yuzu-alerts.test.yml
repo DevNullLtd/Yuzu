@@ -4298,7 +4298,19 @@ tests:
       - expr: 'ALERTS{alertname="YuzuGuardianAgentsPersistentlyBehind", alertstate="firing"}'
         eval_time: 31m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuGuardianAgentsPersistentlyBehind", alertstate="firing", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuGuardianAgentsPersistentlyBehind", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  - interval: 1m
+    name: guardian agents persistently behind - a short gap in the count does not restart the hold
+    input_series:
+      - series: 'yuzu_server_guardian_agents_persistently_behind{job="yuzu",instance="s1"}'
+        values: "1x20 0x2 1x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianAgentsPersistentlyBehind", alertstate="firing"}'
+        eval_time: 31m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianAgentsPersistentlyBehind", alertstate="firing", job="yuzu", severity="warning"}'
             value: 1
 
   - interval: 1m

@@ -1177,6 +1177,55 @@ TEST_CASE("GuardianReconcileGate: one converged report does not uncount a restar
     CHECK(r.gate.claims_size() == 1);
 }
 
+TEST_CASE("GuardianReconcileGate: a delivery under a new generation or session restarts the "
+          "back-off",
+          "[guardian][reconcile_gate][backoff]") {
+    ManualClock clk;
+    GuardianReconcileBudget budget(roomy(), clk.fn());
+    GuardianReconcileGate gate(budget, clk.fn(), 25s, small_table());
+    deliver(gate);
+    for (const auto wait : {25s, 50s, 100s}) {
+        clk.advance(wait);
+        deliver(gate);
+    }
+    clk.advance(200s);
+    // Admitted under (kCurrent, s1); the fifth delivery would reach the cap.
+    REQUIRE(gate.decide("a", kBehind, kCurrent, nullptr, "s1") == Decision::Admit);
+    SECTION("the push carried a newer generation") {
+        CHECK_FALSE(gate.record_delivered("a", kCurrent + 1, "s1"));
+        require_interval(clk, gate, 25s);
+    }
+    SECTION("the push was prepared for another session") {
+        CHECK_FALSE(gate.record_delivered("a", kCurrent, "s2"));
+        require_interval(clk, gate, 25s, "a", "s2");
+    }
+    CHECK(gate.persistently_behind() == 0);
+}
+
+TEST_CASE("GuardianReconcileGate: keep_alive holds a stuck claim and creates none",
+          "[guardian][reconcile_gate][backoff]") {
+    ManualClock clk;
+    GuardianReconcileBudget budget(roomy(), clk.fn());
+    GuardianReconcileGate gate(budget, clk.fn(), 25s, small_table());
+    deliver(gate);
+    for (const auto wait : {25s, 50s, 100s, 200s}) {
+        clk.advance(wait);
+        deliver(gate);
+    }
+    REQUIRE(gate.persistently_behind() == 1);
+    gate.keep_alive("unknown");
+    CHECK(gate.claims_size() == 1);
+    for (int beat = 0; beat < 40; ++beat) {  // 20 minutes of 30 s heartbeats
+        clk.advance(30s);
+        gate.keep_alive("a");
+        CHECK(gate.sweep() == 0);
+    }
+    CHECK(gate.persistently_behind() == 1);
+    clk.advance(600s + 1ns);
+    CHECK(gate.sweep() == 1);
+    CHECK(gate.persistently_behind() == 0);
+}
+
 TEST_CASE("GuardianReconcileGate: a stuck agent that is shed but still reporting stays counted",
           "[guardian][reconcile_gate][backoff]") {
     ManualClock clk;

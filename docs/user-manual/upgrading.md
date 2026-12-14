@@ -13,7 +13,7 @@ Running `dev` between releases? Some entries below describe changes on `dev` tha
 
 ## Behaviour change: an agent that stays behind the Guardian policy is re-pushed less often (#5612)
 
-The server used to re-push to a behind agent about once per heartbeat, without limit. It now doubles the wait after each delivered push, from 25 s to at most 300 s. See [Agents that stay behind](guaranteed-state.md#agents-that-stay-behind).
+The server used to re-push to a behind agent about once per heartbeat for as long as it stayed behind. It now doubles the minimum spacing between pushes with each delivered one, from 25 s to at most 300 s. See [Agents that stay behind](guaranteed-state.md#agents-that-stay-behind).
 
 - A rule that starts arming again can wait up to 300 s longer for its next push.
 - The agent's forced re-apply, which counts pushes, moves from about 330 s to about 42 minutes after the agent falls behind, then about every 55 minutes (arithmetic at the 30 s heartbeat, not measured).

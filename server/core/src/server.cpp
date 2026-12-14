@@ -11699,7 +11699,7 @@ public:
                 // #5513: bound the Guardian reconcile per-agent claim map. In-memory,
                 // steady_clock cutoff over no store: an entry is erased once older than 50 s, or,
                 // when it carries a back-off count or stuck mark, once 600 s have passed since
-                // the agent was last seen behind, unless its push is in flight (retention reasoning and the per-call erase
+                // the agent was last seen behind or could not be judged, unless its push is in flight (retention reasoning and the per-call erase
                 // and scan caps are in guardian_reconcile_gate.hpp). Not a retention pass
                 // over durable data, and it adds no thread.
                 try {
