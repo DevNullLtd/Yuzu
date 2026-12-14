@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+"""PR 0.2 lexical gate: the outbound transport's include boundaries and its response-cap tie.
+
+The transport is server/core/src/outbound_transport.{hpp,cpp}. What it checks (comments and string
+literals are blanked first, offsets preserved; an include is read only where the blanked text still
+holds the `#include` directive, so a commented-out include neither satisfies nor trips a rule):
+
+  1. N10 / A-NS6. outbound_transport.hpp does not include httplib.h, directly or through any
+     server/core/src header it includes (transitive closure over quoted includes), and does not
+     include outbound_send_classify.hpp.
+  2. A-NS6. outbound_send_classify.hpp is included only by outbound_transport.cpp and by its unit
+     test, tests/unit/server/test_outbound_send_outcome.cpp (workstream A; there is no separate
+     classify test file).
+  3. R5.2 / EC6. outbound_transport.hpp and .cpp include no pack, vendor or store header, directly
+     or transitively through server/core/src.
+  4. R5.1 / EC5. No file under server/core/src other than outbound_transport.cpp includes
+     outbound_transport.hpp (no call site uses the new transport in PR 0.2); webhook_store.cpp and
+     offload_target_store.cpp are named in the message.
+  5. A-NS5. outbound_transport.cpp holds exactly one `harden_outbound_client(<var>,
+     OutboundBodyCap::<Name>)` call and exactly one `kTransportBodyCap = OutboundBodyCap::<Name>`
+     initialiser, with the same <Name>, and <Name> is a member of the closed enum in
+     outbound_http_client.hpp.
+  6. S3 / requirement 9. outbound_http_client.hpp contains no `set_logger(`: httplib has no
+     logger getter, so the transport must be the only logger installer on its client.
+  7. A-PE1. outbound_transport.cpp constructs exactly one `httplib::Client <var>(...)`, and the
+     innermost brace scope holding that construction calls `<var>.set_path_encode(false)` after
+     it. The file has no other `set_path_encode(` call. httplib 0.59.0 defaults path_encode_ =
+     true (httplib.h:3000) and would re-encode the already-encoded target (httplib.h:9069-9098).
+     The behavioural proof is the "an encoded path and a non-empty query go on the wire
+     unchanged" case in test_outbound_transport.cpp.
+
+  8. A-G2 / A-G5. The Watchdog class calls `cut()` and nothing else on the guard: no `shutdown(`
+     anywhere in outbound_transport.cpp, and no `fd()` call inside the Watchdog class.
+  9. A-G4 rev 1, M2. The transport has no refusal path of its own (no `refuse_connect`, `dup2(`,
+     `dup3(`); the `set_header_writer` lambda starts with the deadline check `if (Clock::now() >=
+     <deadline>) { ...; return ...; }` (no `.write(` and no `mark_request_written(` in it), and
+     its next statement is `<guard>.mark_request_written()`, before `header_writer_fired` is set
+     and before any `.write(`.
+ 10. A-G6 / A-NN10. Exactly one `mark_clean(` call; it passes `.response_complete =
+     response_complete(...)`; a `<wd>.stop()` precedes it in the same function.
+ 11. A-G3 / S4. Every call of `exchange(` (the function that constructs the client) lies inside an
+     `if (<guard>.reserved()) {` block: an unready guard builds no client.
+ 12. A-NS0. `status_fact(` is defined once and called once, and httplib's `res.status` is read
+     only as its argument: "no status" becomes 0 in exactly one place.
+ 13. EC1. Exactly one `set_follow_location(` call in outbound_transport.cpp, with `false`.
+
+Red until outbound_transport.cpp exists (rules 4, 5 and 7 report it missing). The self-test mutates
+in-memory copies (of the real tree, plus a synthetic transport .cpp while the real one is absent)
+and requires each rule to fire, and a comment to satisfy nothing. The single-site gate count is
+the coordinator's (tests/test_server_http_no_decompress_lexical.py); this file does not repeat it.
+"""
+import functools
+import pathlib
+import re
+import sys
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SRC_DIR = ROOT / "server" / "core" / "src"
+UNIT_DIR = ROOT / "tests" / "unit"
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import test_agent_http_no_decompress_lexical as nd  # noqa: E402  (blank(): shared helper)
+
+SRC = "server/core/src/"
+HPP = SRC + "outbound_transport.hpp"
+CPP = SRC + "outbound_transport.cpp"
+CLASSIFY = "outbound_send_classify.hpp"
+HELPER = SRC + "outbound_http_client.hpp"
+CLASSIFY_ALLOWED = {
+    CPP,
+    "tests/unit/server/test_outbound_send_outcome.cpp",
+}
+NAMED_CALLERS = (SRC + "webhook_store.cpp", SRC + "offload_target_store.cpp")
+# A pack, vendor or store header: the transport reports transport facts only (EC6).
+FORBIDDEN_DEP = re.compile(r"(^|/)(packs?|vendors?)(/|[^/]*\.h(pp)?$)|_store\.h(pp)?$|(^|/)store[^/]*\.h(pp)?$")
+
+INCLUDE = re.compile(r"^[ \t]*#[ \t]*include[ \t]*([<\"])([^>\"\n]*)[>\"]", re.M)
+DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*include\b", re.M)
+HARDEN = re.compile(r"\bharden_outbound_client\s*\(\s*\*?\s*\w+\s*,\s*OutboundBodyCap\s*::\s*(\w+)\s*\)")
+HARDEN_ANY = re.compile(r"\bharden_outbound_client\s*\(")
+CAP_INIT = re.compile(r"\bkTransportBodyCap\s*(?:=|\{)\s*OutboundBodyCap\s*::\s*(\w+)")
+CAP_INIT_ANY = re.compile(r"\bkTransportBodyCap\s*(?:=|\{)")
+CLIENT_CTOR = re.compile(r"\bhttplib\s*::\s*Client\s+(\w+)\s*[({]")
+PATH_ENCODE_ANY = re.compile(r"\bset_path_encode\s*\(")
+
+
+def enclosing_scope(b, pos):
+    """(start, end) of the innermost {...} of blanked text `b` that contains offset `pos`;
+    (0, len(b)) at file scope."""
+    depth, i = 0, pos
+    while i > 0:
+        i -= 1
+        if b[i] == "}":
+            depth += 1
+        elif b[i] == "{":
+            if depth == 0:
+                break
+            depth -= 1
+    else:
+        return 0, len(b)
+    start, depth, j = i, 0, i
+    while j < len(b):
+        if b[j] == "{":
+            depth += 1
+        elif b[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return start, j + 1
+        j += 1
+    return start, len(b)
+
+
+def path_encode_problems(b):
+    """Rule 7 over the blanked transport .cpp."""
+    found = []
+    ctors = list(CLIENT_CTOR.finditer(b))
+    if len(ctors) != 1:
+        return [f"{CPP}: expected exactly one httplib::Client construction, found {len(ctors)} (A-NB3)"]
+    var = ctors[0].group(1)
+    _, end = enclosing_scope(b, ctors[0].start())
+    after = b[ctors[0].end():end]
+    if not re.search(r"\b" + re.escape(var) + r"\s*\.\s*set_path_encode\s*\(\s*false\s*\)", after):
+        found.append(f"{CPP}: the scope constructing `{var}` does not call {var}.set_path_encode(false) (A-PE1)")
+    if len(PATH_ENCODE_ANY.findall(b)) != 1:
+        found.append(f"{CPP}: expected exactly one set_path_encode( call, found {len(PATH_ENCODE_ANY.findall(b))}")
+    return found
+
+
+def brace_scope(b, open_pos):
+    """(start, end) of the {...} whose '{' is at `open_pos` of blanked text `b`."""
+    depth = 0
+    for j in range(open_pos, len(b)):
+        if b[j] == "{":
+            depth += 1
+        elif b[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return open_pos, j + 1
+    return open_pos, len(b)
+
+
+def function_scope(b, pos):
+    """The outermost {...} around `pos` that is not a namespace body (a function or class body)."""
+    best = None
+    while True:
+        start, end = enclosing_scope(b, pos)
+        if start == 0 and end == len(b):
+            return best
+        if re.search(r"\bnamespace\b[^{;]*$", b[max(0, start - 200):start]):
+            return best
+        best = (start, end)
+        pos = start
+
+
+# M2: the first statement of the header writer, before mark_request_written(). The block holds no
+# braces of its own.
+DEADLINE_CHECK = r"\s*if\s*\(\s*(?:\w+::)?now\s*\(\s*\)\s*>=\s*\w+\s*\)\s*\{[^{}]*\}"
+
+
+def interface_problems(b):
+    """Rules 8-13 over the blanked transport .cpp."""
+    found = []
+    # 8. watchdog: cut() only
+    if re.search(r"\bshutdown\s*\(", b):
+        found.append(f"{CPP}: calls shutdown( (the watchdog calls CloseGuard::cut() only, A-G2)")
+    m = re.search(r"\bclass\s+Watchdog\b[^{;]*\{", b)
+    if not m:
+        found.append(f"{CPP}: no Watchdog class")
+    else:
+        s0, e0 = brace_scope(b, m.end() - 1)
+        body = b[s0:e0]
+        if not re.search(r"\.\s*cut\s*\(\s*\)", body):
+            found.append(f"{CPP}: the Watchdog does not call <guard>.cut() (A-G2)")
+        if re.search(r"\bfd\s*\(|\bfd_\b|\bguard_fd\b", body):
+            found.append(f"{CPP}: the Watchdog uses the guard's descriptor number (A-G2)")
+    # 9. no refusal of its own; mark_request_written first in the header writer
+    for pat in (r"\brefuse_connect\b", r"\bdup2\s*\(", r"\bdup3\s*\("):
+        if re.search(pat, b):
+            found.append(f"{CPP}: has its own refusal path ({pat}): the close guard refuses (A-G4 rev 1)")
+    hw = re.search(r"\bset_header_writer\s*\(", b)
+    if not hw:
+        found.append(f"{CPP}: no set_header_writer( call")
+    else:
+        brace = b.find("{", b.find("->", hw.end()) if "->" in b[hw.end():hw.end() + 200] else hw.end())
+        s1, e1 = brace_scope(b, brace)
+        body = b[s1 + 1:e1 - 1]
+        chk = re.match(DEADLINE_CHECK, body)
+        if (not chk or not re.search(r"\breturn\b", chk.group())
+                or re.search(r"\.\s*write\s*\(|mark_request_written", chk.group())):
+            found.append(f"{CPP}: the set_header_writer lambda must start with the deadline check "
+                         "`if (Clock::now() >= <deadline>) { ...; return ...; }`, which writes nothing "
+                         "and does not call mark_request_written() (M2)")
+        first = re.match(DEADLINE_CHECK + r"\s*\w+\s*\.\s*mark_request_written\s*\(\s*\)\s*;", body)
+        if not first:
+            found.append(f"{CPP}: the set_header_writer lambda must call <guard>.mark_request_written() "
+                         "right after the deadline check, before any byte (A-G4 rev 1)")
+        else:
+            flag = re.search(r"header_writer_fired\s*=\s*true", body)
+            wr = re.search(r"\.\s*write\s*\(", body)
+            if not flag or flag.start() < first.end():
+                found.append(f"{CPP}: header_writer_fired must be set after mark_request_written()")
+            if not wr or wr.start() < first.end():
+                found.append(f"{CPP}: the header writer must write after mark_request_written()")
+    # 10. mark_clean: one call, the real response_complete, the watchdog already stopped
+    mcs = list(re.finditer(r"\bmark_clean\s*\(", b))
+    if len(mcs) != 1:
+        found.append(f"{CPP}: expected exactly one mark_clean( call, found {len(mcs)}")
+    else:
+        pos = mcs[0].start()
+        depth, j = 0, mcs[0].end() - 1
+        while j < len(b):
+            if b[j] == "(":
+                depth += 1
+            elif b[j] == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        args = b[mcs[0].end():j]
+        if not re.search(r"\.\s*response_complete\s*=\s*response_complete\s*\(", args):
+            found.append(f"{CPP}: mark_clean must pass .response_complete = response_complete(<facts>) (A-G6)")
+        fs = function_scope(b, pos)
+        before = b[fs[0]:pos] if fs else ""
+        if not re.search(r"\b\w+\s*\.\s*stop\s*\(\s*\)", before):
+            found.append(f"{CPP}: the watchdog must be stopped before mark_clean in the same function (A-G5)")
+    # 11. an unready guard builds no client
+    rs = re.search(r"\bif\s*\(\s*\w+\s*\.\s*reserved\s*\(\s*\)\s*\)\s*\{", b)
+    calls = [m for m in re.finditer(r"\bexchange\s*\(", b)
+             if not re.search(r"\bvoid\s+$", b[max(0, m.start() - 8):m.start()])]
+    if not rs:
+        found.append(f"{CPP}: no `if (<guard>.reserved()) {{` block (A-G3)")
+    elif not calls:
+        found.append(f"{CPP}: no call of exchange(")
+    else:
+        s2, e2 = brace_scope(b, rs.end() - 1)
+        for c in calls:
+            if not (s2 < c.start() < e2):
+                found.append(f"{CPP}: exchange( is called outside the reserved() block (A-G3)")
+    # 12. one place for "no status"
+    sf_calls = re.findall(r"\bstatus_fact\s*\(", b)
+    if len(sf_calls) != 2:  # the definition and exactly one call
+        found.append(f"{CPP}: status_fact( must be defined once and called once, found {len(sf_calls)} (A-NS0)")
+    res_reads = re.findall(r"\bres\s*\.\s*status\b", b)
+    in_arg = re.findall(r"\bstatus_fact\s*\([^;]*\bres\s*\.\s*status\b", b)
+    if len(res_reads) != len(in_arg) or len(res_reads) != 1:
+        found.append(f"{CPP}: httplib's res.status must be read once, as the argument of status_fact (A-NS0)")
+    # 13. no redirect
+    fl = re.findall(r"\bset_follow_location\s*\(\s*(\w*)\s*\)", b)
+    if fl != ["false"] or len(re.findall(r"\bset_follow_location\s*\(", b)) != 1:
+        found.append(f"{CPP}: expected exactly one set_follow_location(false) (EC1)")
+    return found
+
+
+ENUM_BODY = re.compile(r"enum\s+class\s+OutboundBodyCap\b[^{]*\{(.*?)\};", re.S)
+
+
+@functools.lru_cache(maxsize=None)
+def blank(text):
+    return nd.blank(text)
+
+
+def sources():
+    out = {}
+    for base in (SRC_DIR, UNIT_DIR):
+        for ext in ("*.cpp", "*.hpp", "*.h"):
+            for p in base.rglob(ext):
+                out[str(p.relative_to(ROOT))] = p.read_text(encoding="utf-8", errors="replace")
+    return out
+
+
+def includes(text):
+    """(kind, target) of every live include directive: the directive must survive blanking (not a
+    comment); the target is read from the raw text at the same offset (blank() empties quotes)."""
+    b = blank(text)
+    live = {m.start() for m in DIRECTIVE.finditer(b)}
+    return [(m.group(1), m.group(2).strip()) for m in INCLUDE.finditer(text) if m.start() in live]
+
+
+def resolve(srcs, from_name, target):
+    """The tree path a quoted include names, when it is a file we hold."""
+    base = pathlib.PurePosixPath(from_name).parent
+    cand = str((base / target).as_posix())
+    parts = []
+    for p in cand.split("/"):
+        if p == "..":
+            if parts:
+                parts.pop()
+        elif p not in (".", ""):
+            parts.append(p)
+    cand = "/".join(parts)
+    if cand in srcs:
+        return cand
+    if (SRC + target) in srcs:
+        return SRC + target
+    return None
+
+
+def closure(srcs, start):
+    """Every include target reachable from `start` through quoted includes of files we hold:
+    returns (set of (file, target) edges, set of files visited)."""
+    edges, seen, todo = set(), {start}, [start]
+    while todo:
+        name = todo.pop()
+        for kind, target in includes(srcs[name]):
+            edges.add((name, target))
+            if kind != '"':
+                continue
+            nxt = resolve(srcs, name, target)
+            if nxt and nxt not in seen:
+                seen.add(nxt)
+                todo.append(nxt)
+    return edges, seen
+
+
+def basename(target):
+    return target.rsplit("/", 1)[-1]
+
+
+def problems(srcs):
+    found = []
+    if HPP not in srcs:
+        return [f"{HPP}: missing"]
+    # 1. no httplib, no classify header behind the interface header
+    edges, _ = closure(srcs, HPP)
+    for name, target in sorted(edges):
+        if basename(target) == "httplib.h":
+            found.append(f"{HPP}: reaches httplib.h through {name}")
+        if basename(target) == CLASSIFY:
+            found.append(f"{HPP}: reaches {CLASSIFY} through {name}")
+    # 2. classify header users
+    for name, text in sorted(srcs.items()):
+        if CLASSIFY not in text:  # raw prefilter: a file that never names it cannot include it
+            continue
+        for _, target in includes(text):
+            if basename(target) == CLASSIFY and name not in CLASSIFY_ALLOWED:
+                found.append(f"{name}: includes {CLASSIFY} (only {CPP} and its unit test may)")
+    # 3. no pack / vendor / store header behind the transport
+    for start in (HPP, CPP):
+        if start not in srcs:
+            continue
+        edges, _ = closure(srcs, start)
+        for name, target in sorted(edges):
+            if FORBIDDEN_DEP.search(target):
+                found.append(f"{start}: reaches pack/vendor/store header {target} through {name}")
+    # 4. no call site in server/core/src
+    for name, text in sorted(srcs.items()):
+        if not name.startswith(SRC) or name in (HPP, CPP) or "outbound_transport.hpp" not in text:
+            continue
+        for _, target in includes(text):
+            if basename(target) == "outbound_transport.hpp":
+                tag = " (a named delivery caller)" if name in NAMED_CALLERS else ""
+                found.append(f"{name}: includes outbound_transport.hpp{tag}; no call site in PR 0.2 (EC5)")
+    if CPP not in srcs:
+        found.append(f"{CPP}: missing (the transport is not implemented yet)")
+    else:
+        # 5. the cap tie
+        b = blank(srcs[CPP])
+        calls = HARDEN.findall(b)
+        any_calls = HARDEN_ANY.findall(b)
+        inits = CAP_INIT.findall(b)
+        any_inits = CAP_INIT_ANY.findall(b)
+        if len(any_calls) != 1 or len(calls) != 1:
+            found.append(f"{CPP}: expected exactly one harden_outbound_client(<var>, OutboundBodyCap::<Name>) "
+                         f"call, found {len(any_calls)} call(s), {len(calls)} in that form")
+        if len(any_inits) != 1 or len(inits) != 1:
+            found.append(f"{CPP}: expected exactly one kTransportBodyCap = OutboundBodyCap::<Name> "
+                         f"initialiser, found {len(any_inits)}")
+        if len(calls) == 1 and len(inits) == 1:
+            if calls[0] != inits[0]:
+                found.append(f"{CPP}: harden_outbound_client uses OutboundBodyCap::{calls[0]} but "
+                             f"kTransportBodyCap is OutboundBodyCap::{inits[0]}")
+            members = cap_members(srcs)
+            if calls[0] not in members:
+                found.append(f"{CPP}: OutboundBodyCap::{calls[0]} is not a member of the closed set {sorted(members)}")
+        # 7. the target is sent as given
+        found.extend(path_encode_problems(b))
+        # 8-13. the 0.2a interface
+        found.extend(interface_problems(b))
+    # 6. the helper installs no logger
+    if HELPER not in srcs:
+        found.append(f"{HELPER}: missing")
+    elif re.search(r"\bset_logger\s*\(", blank(srcs[HELPER])):
+        found.append(f"{HELPER}: contains set_logger( (the transport must be the only logger installer)")
+    return found
+
+
+def cap_members(srcs):
+    m = ENUM_BODY.search(blank(srcs.get(HELPER, "")))
+    if not m:
+        return set()
+    return set(re.findall(r"^\s*(\w+)\s*=", m.group(1), re.M))
+
+
+# A minimal transport .cpp that satisfies every rule, for the self-test while the real one is absent.
+GOOD_CPP = """#include "outbound_transport.hpp"
+#include "outbound_send_classify.hpp"
+#include "outbound_http_client.hpp"
+#include <httplib.h>
+namespace yuzu::server::outbound {
+inline constexpr OutboundBodyCap kTransportBodyCap = OutboundBodyCap::StatusOnly;
+class Watchdog {
+public:
+    explicit Watchdog(CloseGuard& g) : guard_(g) {}
+    void run() { if (guard_.cut()) cut_ = true; }
+private:
+    CloseGuard& guard_;
+    bool cut_ = false;
+};
+constexpr int status_fact(int s) noexcept { return s < 100 ? 0 : s; }
+void exchange(CloseGuard& guard, Watchdog& wd, const std::string& base) {
+    httplib::Client cli(base);
+    harden_outbound_client(cli, OutboundBodyCap::StatusOnly);
+    cli.set_path_encode(false);
+    cli.set_follow_location(false);
+    cli.set_header_writer([&guard, deadline](httplib::Stream& s, httplib::Headers& h) -> ssize_t {
+        if (Clock::now() >= deadline) {
+            st.header_refused_at_deadline = true;
+            return -1;
+        }
+        guard.mark_request_written();
+        st.header_writer_fired = true;
+        return s.write("x", 1);
+    });
+    httplib::Response res;
+    const int status = status_fact(res.status);
+    wd.stop();
+    if (ok) {
+        (void)guard.mark_clean(DrainParams{.response_complete = response_complete(f)});
+    }
+}
+void attempt(CloseGuard& guard, Watchdog& wd, const std::string& base) {
+    if (guard.reserved()) {
+        exchange(guard, wd, base);
+    }
+}
+}
+"""
+
+
+class OutboundTransportLexical(unittest.TestCase):
+    def setUp(self):
+        self.srcs = sources()
+
+    def test_tree_has_no_problems(self):
+        self.assertEqual(problems(self.srcs), [])
+
+    def test_transport_header_exists(self):
+        self.assertIn(HPP, self.srcs)
+
+
+class SelfTest(unittest.TestCase):
+    def setUp(self):
+        self.srcs = dict(sources())
+        if CPP not in self.srcs:
+            self.srcs[CPP] = GOOD_CPP
+        self.base = problems(self.srcs)
+
+    def mutated(self, name, text):
+        m = dict(self.srcs)
+        m[name] = text
+        return problems(m)
+
+    def assertNew(self, found):
+        self.assertTrue([p for p in found if p not in self.base], found)
+
+    def test_baseline_with_a_good_cpp_is_clean_for_the_rules_it_covers(self):
+        m = dict(self.srcs)
+        m[CPP] = GOOD_CPP
+        self.assertEqual([p for p in problems(m) if CPP in p and "missing" not in p and HPP not in p], [])
+
+    def test_httplib_in_the_header_is_caught_direct_and_transitive(self):
+        hpp = self.srcs[HPP]
+        self.assertNew(self.mutated(HPP, "#include <httplib.h>\n" + hpp))
+        self.assertNew(self.mutated(HPP, '#include "outbound_http_client.hpp"\n' + hpp))
+        self.assertNew(self.mutated(HPP, '#include "outbound_send_classify.hpp"\n' + hpp))
+
+    def test_a_commented_include_satisfies_and_trips_nothing(self):
+        hpp = self.srcs[HPP]
+        self.assertEqual(self.mutated(HPP, "// #include <httplib.h>\n/* #include \"webhook_store.hpp\" */\n" + hpp),
+                         self.base)
+
+    def test_classify_header_elsewhere_is_caught(self):
+        name = SRC + "webhook_store.cpp"
+        self.assertNew(self.mutated(name, '#include "outbound_send_classify.hpp"\n' + self.srcs[name]))
+        self.assertNew(self.mutated("tests/unit/server/test_other.cpp", '#include "../../../server/core/src/outbound_send_classify.hpp"\n'))
+        # a classify test file of its own is not on the allow-list
+        self.assertNew(self.mutated("tests/unit/server/test_outbound_send_classify.cpp",
+                                    '#include "../../../server/core/src/outbound_send_classify.hpp"\n'))
+        # the one allowed unit test stays quiet
+        self.assertEqual(self.mutated("tests/unit/server/test_outbound_send_outcome.cpp",
+                                      '#include "../../../server/core/src/outbound_send_classify.hpp"\n'), self.base)
+
+    def test_store_pack_vendor_headers_are_caught(self):
+        for inc in ('"webhook_store.hpp"', '"pack_registry.hpp"', '"vendor_catalog.hpp"', '"packs/servicenow.hpp"'):
+            self.assertNew(self.mutated(CPP, f"#include {inc}\n" + self.srcs[CPP]))
+            self.assertNew(self.mutated(HPP, f"#include {inc}\n" + self.srcs[HPP]))
+
+    def test_a_transitive_store_header_is_caught(self):
+        m = dict(self.srcs)
+        m[SRC + "yuzu_test_middle.hpp"] = '#include "offload_target_store.hpp"\n'
+        m[HPP] = '#include "yuzu_test_middle.hpp"\n' + self.srcs[HPP]
+        self.assertTrue([p for p in problems(m) if p not in self.base])
+
+    def test_a_call_site_is_caught(self):
+        for name in NAMED_CALLERS + (SRC + "server.cpp",):
+            if name not in self.srcs:
+                continue
+            found = self.mutated(name, '#include "outbound_transport.hpp"\n' + self.srcs[name])
+            self.assertNew(found)
+
+    def test_cap_tie(self):
+        good = GOOD_CPP
+        self.assertEqual([p for p in self.mutated(CPP, good) if p.startswith(CPP)], [])
+        # mismatched names
+        self.assertNew(self.mutated(CPP, good.replace("kTransportBodyCap = OutboundBodyCap::StatusOnly",
+                                                      "kTransportBodyCap = OutboundBodyCap::Token")))
+        # a second harden call
+        self.assertNew(self.mutated(CPP, good.replace("}\n}\n", "    harden_outbound_client(cli, OutboundBodyCap::StatusOnly);\n}\n}\n")))
+        # a second initialiser
+        self.assertNew(self.mutated(CPP, good + "constexpr OutboundBodyCap kTransportBodyCap = OutboundBodyCap::StatusOnly;\n"))
+        # no initialiser / no call
+        self.assertNew(self.mutated(CPP, good.replace("kTransportBodyCap = OutboundBodyCap::StatusOnly", "kOther = OutboundBodyCap::StatusOnly")))
+        self.assertNew(self.mutated(CPP, good.replace("harden_outbound_client(cli, OutboundBodyCap::StatusOnly);", "")))
+        # a name outside the closed set
+        self.assertNew(self.mutated(CPP, good.replace("OutboundBodyCap::StatusOnly", "OutboundBodyCap::Huge")))
+        # a call in a comment does not count
+        self.assertNew(self.mutated(CPP, good.replace("    harden_outbound_client(cli, OutboundBodyCap::StatusOnly);",
+                                                      "    // harden_outbound_client(cli, OutboundBodyCap::StatusOnly);")))
+
+    def test_set_logger_in_the_helper_is_caught_but_not_in_a_comment(self):
+        h = self.srcs[HELPER]
+        self.assertNew(self.mutated(HELPER, h.replace("client.set_decompress(false);",
+                                                      "client.set_decompress(false);\n    client.set_logger(nullptr);")))
+        self.assertEqual(self.mutated(HELPER, "// client.set_logger(x);\n" + h), self.base)
+
+    def test_path_encode_off_at_the_construction_site(self):
+        good = GOOD_CPP
+        self.assertEqual([p for p in self.mutated(CPP, good) if p.startswith(CPP)], [])
+        line = "    cli.set_path_encode(false);\n"
+        # removed
+        self.assertNew(self.mutated(CPP, good.replace(line, "")))
+        # left on
+        self.assertNew(self.mutated(CPP, good.replace(line, "    cli.set_path_encode(true);\n")))
+        # in a comment
+        self.assertNew(self.mutated(CPP, good.replace(line, "    // cli.set_path_encode(false);\n")))
+        # on another variable
+        self.assertNew(self.mutated(CPP, good.replace(line, "    other.set_path_encode(false);\n")))
+        # moved out of the construction scope into another function
+        moved = good.replace(line, "") + "void configure(httplib::Client& cli) { cli.set_path_encode(false); }\n"
+        self.assertNew(self.mutated(CPP, moved))
+        # a second call that switches it back on
+        self.assertNew(self.mutated(CPP, good.replace(line, line + "    cli.set_path_encode(true);\n")))
+        # a second construction site
+        self.assertNew(self.mutated(CPP, good + "void g() { httplib::Client c2(\"x\"); c2.set_path_encode(false); }\n"))
+
+    def test_interface_rules_8_to_13_each_fire(self):
+        # Mutations of the transport (the real one, or GOOD_CPP while it is absent).
+        src = self.srcs[CPP]
+        def probs(text):
+            return [p for p in self.mutated(CPP, text) if p.startswith(CPP) and p not in self.base]
+        def sub(old, new, count=1):
+            self.assertIn(old, src)
+            return src.replace(old, new, count)
+        # 8. a raw shutdown, or the descriptor number, in the watchdog
+        self.assertTrue(probs(src + "\nvoid f(int fd) { ::shutdown(fd, 2); }\n"))
+        self.assertTrue(probs(sub("guard_.cut()", "guard_.fd()")))
+        # 9. an own refusal path; mark_request_written missing or late (in the header writer, the
+        # last of the transport's calls; the first is the test seam's refusal)
+        self.assertTrue(probs(src + "\nvoid g(int a, int b) { dup3(a, b, 0); }\n"))
+        call = "guard.mark_request_written();"
+        i = src.rindex(call)
+        self.assertTrue(probs(src[:i] + src[i + len(call):]))
+        self.assertTrue(probs(src[:i] + "// " + call + src[i + len(call):]))
+        flag = "st.header_writer_fired = true;"
+        j = src.index(flag, i)
+        self.assertTrue(probs(src[:i] + src[i + len(call):j + len(flag)] + "\n" + call + src[j + len(flag):]))
+        # M2: the deadline check removed, writing, marking or not returning, or placed after the call
+        chk = re.search(r"if \(Clock::now\(\) >= deadline\) \{[^{}]*\}", src[:i])
+        self.assertTrue(chk)
+        self.assertTrue(probs(src[:chk.start()] + src[chk.end():]))
+        self.assertTrue(probs(src[:chk.start()] + "if (Clock::now() >= deadline) { st.x = true; }"
+                              + src[chk.end():]))
+        self.assertTrue(probs(src[:chk.start()] + "if (Clock::now() >= deadline) { guard.mark_request_written(); return -1; }"
+                              + src[chk.end():]))
+        self.assertTrue(probs(src[:chk.start()] + src[chk.end():i] + call + chk.group() + src[i + len(call):]))
+        # 10. a constant instead of the real value, a second call, a late stop
+        self.assertTrue(probs(src.replace("response_complete(f)", "true", 1)
+                              if "response_complete(f)" in src else src))
+        self.assertTrue(probs(src + "\nvoid h(CloseGuard& g) { g.mark_clean({}); }\n"))
+        self.assertTrue(probs(sub("wd.stop();", "")) )
+        # 11. exchange called outside the reserved() block
+        self.assertTrue(probs(src + "\nvoid k(CloseGuard& g, Watchdog& w) { exchange(g, w, \"x\"); }\n"))
+        self.assertTrue(probs(sub("guard.reserved()", "true")))
+        # 12. a second place reading httplib's status; the single place removed
+        self.assertTrue(probs(src + "\nint z(const httplib::Response& res) { return std::max(res.status, 0); }\n"))
+        self.assertTrue(probs(sub("status_fact(", "status_fac2(", 1)))
+        # 13. redirects
+        self.assertTrue(probs(sub("set_follow_location(false)", "set_follow_location(true)")))
+        self.assertTrue(probs(sub("set_follow_location(false);", "")))
+        # a comment satisfies nothing
+        self.assertTrue(probs(sub("cli.set_follow_location(false);", "// cli.set_follow_location(false);")))
+
+    def test_missing_cpp_is_reported(self):
+        m = dict(self.srcs)
+        m.pop(CPP, None)
+        self.assertIn(f"{CPP}: missing (the transport is not implemented yet)", problems(m))
+
+
+if __name__ == "__main__":
+    unittest.main()
