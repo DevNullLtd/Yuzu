@@ -253,7 +253,7 @@ history:
     The Linux rule also counts every agent that never lists `service` (no systemd system bus, a bus
     without systemd, or a build without libsystemd), so it stays firing where such agents report. A
     flapping worker or bus restarts the hold on each healthy sample and may never fire (no
-    hysteresis, #9508); a worker parked in its idle wait is still not detected.
+    hysteresis, #9508); a worker that wedges in its idle wait is still not detected.
 
 ---
 

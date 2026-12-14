@@ -2482,7 +2482,7 @@ until the reporting agent restarts — the shipped **counter** alert templates
 (disabled until rung 2) use `increase(...[15m]) > 0` instead. `_unsupported` (F7,
 #2298 rung 2) is the other gauge exception: a **live current gauge**, not a
 counter - it can legally decrease, so it must never be alerted on with
-`increase()`/latching logic; see its own row below. Five rules ship
+`increase()`/latching logic; see its own row below. Seven rules ship
 **active** today, all in `docs/prometheus/yuzu-alerts.yml`. In group `yuzu-fleet-spark-rung1`:
 `YuzuSparkBootFailed` on `_failed` (a per-sweep state gauge,
 latch-free; warning severity, 30m hold) and `YuzuGuardianBaselineUnpersisted` on
@@ -2538,7 +2538,7 @@ The fleet series cannot tell a boot-time inert from a runtime one (a File worker
 
 The shipped File, Registry and Service alerts do not use the query above as written. The query compares each replica (`instance`) separately, so when an affected agent moves to another replica a different result goes above zero, and a `for:` hold on the query starts again; the rules add up all replicas of a scrape `job` first, which keeps one alert and its hold while the agent stays counted. A plain subtraction also returns nothing while the reporting series is missing, which restarts a hold; the rules carry the last computed figure for under 5 minutes. A restart of the server, even with only one server, can still reset the hold or resolve a firing alert (see [the runbook](guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows)). Use the query for a current reading per replica.
 
-No shipped alert covers macOS, or the File and Registry mechanisms on an operating system other than Windows. An alert you write yourself against a runtime-capable mechanism needs a `for:` hold of at least two heartbeats (60 s at the default 30 s heartbeat) or a self-clearing episode will fire it, and a paging alert wants at least 10 minutes, tuned on fleet data. A `_reporting` minus mechanism comparison is above zero while any one agent is in an episode, so a `for:` hold protects against one agent's short episode, not against many independent short ones across a large fleet: tune the hold and a fleet-fraction threshold on fleet data.
+No shipped alert covers macOS, which has no mechanism (File and Registry exist only on Windows). An alert you write yourself against a runtime-capable mechanism needs a `for:` hold of at least two heartbeats (60 s at the default 30 s heartbeat) or a self-clearing episode will fire it, and a paging alert wants at least 10 minutes, tuned on fleet data. A `_reporting` minus mechanism comparison is above zero while any one agent is in an episode, so a `for:` hold protects against one agent's short episode, not against many independent short ones across a large fleet: tune the hold and a fleet-fraction threshold on fleet data.
 
 See [Guaranteed State → SparkEngine](guaranteed-state.md#sparkengine--the-next-generation-detection-engine-observe-only)
 for the observe-only migration, the `--spark-disable` flag, and the per-rung
