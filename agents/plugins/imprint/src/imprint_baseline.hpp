@@ -234,8 +234,9 @@ struct Boundary {
     std::function<void(std::chrono::milliseconds)> nap;
     std::function<std::optional<int64_t>()> free_disk;
     std::function<ScopeGuard()> fs_scope;
-    /// The directory holding imprint.db, in the walk's spelling: the baseline never indexes the store's own files.
-    std::string store_dir;
+    /// The directory holding imprint.db in every spelling the store is reached by, in the walk's spelling:
+    /// the baseline never indexes the store's own directory.
+    std::vector<std::string> store_dirs;
 };
 
 // ---- what a hash answer means ----

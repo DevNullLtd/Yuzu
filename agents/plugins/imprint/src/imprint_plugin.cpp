@@ -37,6 +37,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -47,6 +48,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -128,16 +130,22 @@ imprint::TickOutcome run_baseline_tick(imprint::ImprintDb& db, BaselineRun& run,
     if (outcome != imprint::TickOutcome::idle || env.stop_requested())
         return outcome;
     if (!run.boundary) {
-        // The store's own directory is never indexed, so a store that cannot be named in the walk's
-        // spelling leaves the baseline off rather than running without that rule.
-        auto store_dir = imprint::normalise_dir(db.path().parent_path().string());
-        if (!store_dir) {
-            spdlog::warn("Imprint: the baseline is off: the store's directory cannot be named: {}",
-                         store_dir.error());
-            return imprint::TickOutcome::store_error;
+        // The store's own directory is never indexed, in the spelling the store was opened through and in
+        // the spelling it was configured under, so a store that cannot be named in the walk's spelling
+        // leaves the baseline off rather than running without that rule.
+        std::vector<std::string> store_dirs;
+        for (const auto& dir : {db.resolved_dir(), db.path().parent_path()}) {
+            auto named = imprint::normalise_dir(dir.string());
+            if (!named) {
+                spdlog::warn("Imprint: the baseline is off: the store's directory cannot be named: {}",
+                             named.error());
+                return imprint::TickOutcome::store_error;
+            }
+            if (std::ranges::find(store_dirs, *named) == store_dirs.end())
+                store_dirs.push_back(std::move(*named));
         }
         run.boundary = imprint::make_boundary(
-            std::move(*store_dir), [env](std::chrono::milliseconds time) { (void)env.nap(time); },
+            std::move(store_dirs), [env](std::chrono::milliseconds time) { (void)env.nap(time); },
             [path = db.path()] { return free_disk_bytes(path); }, cancel);
     }
     return imprint::baseline_step(db, *run.boundary, run.step, env.stop_requested, now);

@@ -98,7 +98,7 @@ TEST_CASE("imprint exclusions: the wire spelling holds no pipe and reads back to
 
 TEST_CASE("imprint exclusions: a directory matches itself and what is below it, not a longer name",
           "[imprint][exclusions]") {
-    const ExclusionPolicy policy{{"/a/b"}, "", no_fold};
+    const ExclusionPolicy policy{{"/a/b"}, {}, no_fold};
     CHECK(policy.reason_for("/a/b") == kReasonOperator);
     CHECK(policy.reason_for("/a/b/c") == kReasonOperator);
     CHECK(policy.reason_for("/a/b/c/d/e") == kReasonOperator);
@@ -106,28 +106,28 @@ TEST_CASE("imprint exclusions: a directory matches itself and what is below it, 
     CHECK_FALSE(policy.reason_for("/a").has_value());
     CHECK_FALSE(policy.reason_for("/x/a/b").has_value());
     // The root of the volume covers every path on it.
-    const ExclusionPolicy all{{"/"}, "", no_fold};
+    const ExclusionPolicy all{{"/"}, {}, no_fold};
     CHECK(all.reason_for("/") == kReasonOperator);
     CHECK(all.reason_for("/any/thing") == kReasonOperator);
     // Windows: the drive root is one entry and the others do not match across drives.
-    const ExclusionPolicy drive{{"C:/", "D:/x"}, "", fold_for(Os::windows)};
+    const ExclusionPolicy drive{{"C:/", "D:/x"}, {}, fold_for(Os::windows)};
     CHECK(drive.reason_for("C:/") == kReasonOperator);
     CHECK(drive.reason_for("c:/Windows/System32") == kReasonOperator);
     CHECK(drive.reason_for("D:/X/y") == kReasonOperator);
     CHECK_FALSE(drive.reason_for("D:/y").has_value());
     CHECK_FALSE(drive.reason_for("E:/x").has_value());
-    const ExclusionPolicy none{{}, "", no_fold};
+    const ExclusionPolicy none{{}, {}, no_fold};
     CHECK_FALSE(none.reason_for("/a/b").has_value());
 }
 
 TEST_CASE("imprint exclusions: the fold is applied to the stored directory and the candidate",
           "[imprint][exclusions]") {
-    const ExclusionPolicy folded{{"/Users/Alex/Cache"}, "", toy_fold};
+    const ExclusionPolicy folded{{"/Users/Alex/Cache"}, {}, toy_fold};
     CHECK(folded.reason_for("/users/alex/cache/x") == kReasonOperator);
     CHECK(folded.reason_for("/USERS/ALEX/CACHE") == kReasonOperator);
     CHECK_FALSE(folded.reason_for("/users/alex/cachex").has_value());
     // With no fold the spelling must match byte for byte.
-    const ExclusionPolicy exact{{"/Users/Alex/Cache"}, "", no_fold};
+    const ExclusionPolicy exact{{"/Users/Alex/Cache"}, {}, no_fold};
     CHECK_FALSE(exact.reason_for("/users/alex/cache/x").has_value());
     CHECK(exact.reason_for("/Users/Alex/Cache/x") == kReasonOperator);
 }
@@ -139,32 +139,35 @@ TEST_CASE("imprint exclusions: the Windows fold treats a letter outside ASCII in
     const std::string lower = "C:/caf\xC3\xA9"; // ends in U+00E9
     const std::string upper = "C:/CAF\xC3\x89"; // ends in U+00C9
     CHECK(fold(lower) == fold(upper));
-    const ExclusionPolicy policy{{lower}, "", fold};
+    const ExclusionPolicy policy{{lower}, {}, fold};
     CHECK(policy.reason_for(upper + "/x") == kReasonOperator);
     CHECK_FALSE(policy.reason_for("C:/cafe/x").has_value());
 }
 #endif
 
-TEST_CASE("imprint exclusions: Imprint's own store files in its directory are excluded, nothing else there",
+TEST_CASE("imprint exclusions: Imprint's own store directory is excluded with everything in it",
           "[imprint][exclusions]") {
-    const ExclusionPolicy policy{{}, "/var/agent", no_fold};
-    for (const char* name : {"imprint.db", "imprint.db-wal", "imprint.db-shm", "imprint.db-journal",
-                             "imprint.db.corrupt-1797266223", "imprint.db.corrupt-1797266223-wal"}) {
-        INFO(name);
-        CHECK(policy.reason_for(std::string{"/var/agent/"} + name) == kReasonOwnStore);
+    const ExclusionPolicy policy{{}, {"/var/agent"}, no_fold};
+    for (const char* path : {"/var/agent", "/var/agent/imprint.db", "/var/agent/imprint.db-wal",
+                             "/var/agent/imprint.db.corrupt-1797266223", "/var/agent/other.db",
+                             "/var/agent/agent.key", "/var/agent/sub/deep/file"}) {
+        INFO(path);
+        CHECK(policy.reason_for(path) == kReasonOwnStore);
     }
-    CHECK_FALSE(policy.reason_for("/var/agent/other.db").has_value());
-    CHECK_FALSE(policy.reason_for("/var/agent/imprint.dbx").has_value());
-    CHECK_FALSE(policy.reason_for("/var/agent/sub/imprint.db").has_value());
+    CHECK_FALSE(policy.reason_for("/var/agentx/other.db").has_value());
     CHECK_FALSE(policy.reason_for("/var/other/imprint.db").has_value());
-    CHECK_FALSE(policy.reason_for("/var/agent").has_value());
-    // The fold applies to the store's names too.
-    const ExclusionPolicy folded{{}, "C:/ProgramData/Yuzu", fold_for(Os::windows)};
+    CHECK_FALSE(policy.reason_for("/var").has_value());
+    // Every spelling the store is reached by is excluded, and the fold applies to each.
+    const ExclusionPolicy spellings{{}, {"/real/data", "/link/data"}, no_fold};
+    CHECK(spellings.reason_for("/real/data/kv_store.db") == kReasonOwnStore);
+    CHECK(spellings.reason_for("/link/data/kv_store.db") == kReasonOwnStore);
+    const ExclusionPolicy folded{{}, {"C:/ProgramData/Yuzu"}, fold_for(Os::windows)};
     CHECK(folded.reason_for("c:/programdata/yuzu/IMPRINT.DB-WAL") == kReasonOwnStore);
-    // An operator entry and the store's rule are separate reasons.
-    const ExclusionPolicy both{{"/var"}, "/var/agent", no_fold};
+    CHECK(folded.reason_for("c:/programdata/YUZU/key.bin") == kReasonOwnStore);
+    // An operator entry and the store's rule are separate reasons, and the store's wins where both hold.
+    const ExclusionPolicy both{{"/var"}, {"/var/agent"}, no_fold};
     CHECK(both.reason_for("/var/agent/imprint.db") == kReasonOwnStore);
-    CHECK(both.reason_for("/var/agent/other") == kReasonOperator);
+    CHECK(both.reason_for("/var/other") == kReasonOperator);
 }
 
 // ---- the decorator in front of a walk leg ----
@@ -200,7 +203,7 @@ TEST_CASE("imprint exclusions: a walk never lists or visits an excluded director
     tree.add_file("/r/skip/b.txt", "b");
     tree.add_file("/r/skip/deep/c.txt", "c");
     tree.add_dir("/r/skipper"); // shares a prefix with an excluded name: a different directory
-    const ExclusionPolicy policy{{"/r/skip"}, "", no_fold};
+    const ExclusionPolicy policy{{"/r/skip"}, {}, no_fold};
     Noted noted;
     const fsw::FsOps ops = excluding(tree.ops(), policy, noted.fn());
 
@@ -224,28 +227,37 @@ TEST_CASE("imprint exclusions: a walk never lists or visits an excluded director
     CHECK(noted.rows[0].second == kReasonOperator);
 }
 
-TEST_CASE("imprint exclusions: the store's own files are hidden in the store's directory only",
+TEST_CASE("imprint exclusions: a walk never lists the store's directory, and a listing inside it hides every entry",
           "[imprint][exclusions]") {
     fsw::fixture::MemTree tree;
     tree.add_file("/var/agent/imprint.db", "x");
-    tree.add_file("/var/agent/imprint.db-wal", "x");
-    tree.add_file("/var/agent/other.db", "x");
+    tree.add_file("/var/agent/kv_store.db", "x");
+    tree.add_file("/var/agent/sub/token", "x");
     tree.add_file("/var/other/imprint.db", "x");
-    const ExclusionPolicy policy{{}, "/var/agent", no_fold};
+    tree.add_file("/var/agentx/file", "x");
+    const ExclusionPolicy policy{{}, {"/var/agent"}, no_fold};
     Noted noted;
     const fsw::FsOps ops = excluding(tree.ops(), policy, noted.fn());
 
-    const auto here = ops.list("/var/agent", 100);
-    CHECK(type_in(here, "imprint.db") == Type::other);
-    CHECK(type_in(here, "imprint.db-wal") == Type::other);
-    CHECK(type_in(here, "other.db") == Type::file);
-    CHECK(type_in(ops.list("/var/other", 100), "imprint.db") == Type::file);
-    REQUIRE(noted.rows.size() == 2);
+    // Listed from above, the directory is one excluded entry; its neighbours are untouched.
+    const auto var = ops.list("/var", 100);
+    CHECK(type_in(var, "agent") == Type::other);
+    CHECK(type_in(var, "other") == Type::dir);
+    CHECK(type_in(var, "agentx") == Type::dir);
+    REQUIRE(noted.rows.size() == 1);
+    CHECK(noted.rows[0].first == "/var/agent");
     CHECK(noted.rows[0].second == kReasonOwnStore);
-    // an open of one is refused, and never reaches the inner leg
+    // A listing taken inside it (a nested mount point under the directory) hides files as well.
+    const auto inside = ops.list("/var/agent", 100);
+    CHECK(type_in(inside, "imprint.db") == Type::other);
+    CHECK(type_in(inside, "kv_store.db") == Type::other);
+    CHECK(type_in(inside, "sub") == Type::other);
+    CHECK(type_in(ops.list("/var/other", 100), "imprint.db") == Type::file);
+    // An open of any file under it is refused, and never reaches the inner leg.
     CHECK_FALSE(ops.open_file("/var/agent/imprint.db").has_value());
+    CHECK_FALSE(ops.open_file("/var/agent/sub/token").has_value());
     CHECK(tree.total_opens == 0);
-    CHECK(ops.open_file("/var/agent/other.db").has_value());
+    CHECK(ops.open_file("/var/other/imprint.db").has_value());
     CHECK(tree.total_opens == 1);
 }
 
@@ -262,7 +274,7 @@ TEST_CASE("imprint exclusions: a paged listing is decorated the same way and its
         seen = &stop;
         return inner_page(d, f, cap, stop);
     };
-    const ExclusionPolicy policy{{"/r/skip"}, "", no_fold};
+    const ExclusionPolicy policy{{"/r/skip"}, {}, no_fold};
     Noted noted;
     const fsw::FsOps ops = excluding(std::move(base), policy, noted.fn());
 
@@ -281,7 +293,7 @@ TEST_CASE("imprint exclusions: an interrupted page is returned as it came, and a
     base.list_page = [](const std::string&, const fsw::ListFloor&, std::size_t, const std::function<bool()>&) {
         return fsw::interrupted_page();
     };
-    const ExclusionPolicy policy{{"/r/skip"}, "", no_fold};
+    const ExclusionPolicy policy{{"/r/skip"}, {}, no_fold};
     Noted noted;
     const fsw::FsOps ops = excluding(base, policy, noted.fn());
     const auto page = ops.list_page("/r", {}, 10, [] { return true; });

@@ -392,6 +392,11 @@ TEST_CASE("imprint db: a data directory reached through a link is opened through
     REQUIRE(opened.has_value());
     CHECK(fs::exists(real / "imprint.db"));
     CHECK((*opened)->settings().has_value());
+#ifndef _WIN32
+    // The store names the directory it opened through, which is what the walk reaches the files under.
+    CHECK((*opened)->resolved_dir() == fs::canonical(real));
+    CHECK((*opened)->path().parent_path() == link);
+#endif
 }
 
 TEST_CASE("imprint db: a store that cannot be made owner-only is not opened",

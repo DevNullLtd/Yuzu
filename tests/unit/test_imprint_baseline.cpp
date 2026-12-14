@@ -355,7 +355,7 @@ struct Rig {
     ImprintUnit unit{"ext4\x1f/\x1f/r", "/r", "ext4", "/r", {}};
     ImprintPlan plan;
     WriteFence fence{canonical_text({})};
-    ExclusionPolicy policy{{}, "", fold_for(Os::linux_os)};
+    ExclusionPolicy policy{{}, {}, fold_for(Os::linux_os)};
     fsr::GovernorLimits limits;
     int64_t now{1'000};
     Boundary boundary;
@@ -538,6 +538,25 @@ TEST_CASE("imprint baseline: a slice stores every name, a hard link as two names
     CHECK(r.calls_outside_scope == 0);
     CHECK(r.releases == 1);
     CHECK(r.scope_held == 0);
+}
+
+TEST_CASE("imprint baseline: nothing in the store's own directory is stored, whatever its name",
+          "[imprint][baseline]") {
+    Rig r;
+    r.policy = ExclusionPolicy{{}, {"/r/data"}, fold_for(Os::linux_os)};
+    r.add_file("/r/data/kv_store.db", 21);
+    r.add_file("/r/data/agent.key", 22);
+    r.add_file("/r/data/sub/token", 23);
+    r.add_file("/r/keep/a", 24);
+    CHECK(r.slice() == SliceOutcome::finished);
+    CHECK(*r.db->entry_count() == 1);
+    CHECK(r.hashed_paths.empty());
+    CHECK(has(r.coverage_of_volume(), "excluded own_store /r/data"));
+    // A stored name under it is passed over by the digest pass as well.
+    r.enumerate_all();
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(has(r.hashed_paths, "/r/keep/a"));
+    CHECK_FALSE(has(r.hashed_paths, "/r/data/kv_store.db"));
 }
 
 TEST_CASE("imprint baseline: a stop commits the position and the next slice resumes after a reopen",
@@ -994,7 +1013,7 @@ TEST_CASE("imprint baseline: an excluded file and a file of a volume the plan do
     r.add_file("/r/keep/a", 1, 10);
     r.add_file("/r/skip/b", 2, 20);
     r.enumerate_all();
-    r.policy = ExclusionPolicy{{"/r/skip"}, "", fold_for(Os::linux_os)};
+    r.policy = ExclusionPolicy{{"/r/skip"}, {}, fold_for(Os::linux_os)};
     CHECK(r.batch() == BatchOutcome::pass_done);
     CHECK(r.hashed_paths == std::vector<std::string>{"/r/keep/a"});
     CHECK(file_state(r, "a") == "hashed//0");

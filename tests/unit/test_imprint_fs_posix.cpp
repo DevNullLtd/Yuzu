@@ -191,12 +191,12 @@ TEST_CASE("imprint fs posix: the scope lowers the disk priority and gives it bac
 
 TEST_CASE("imprint fs posix: the boundary plans this device and carries its own clock and load reader",
           "[imprint][fs]") {
-    const Boundary b = make_boundary("/store", [](std::chrono::milliseconds) {}, [] { return std::optional<int64_t>{1}; },
+    const Boundary b = make_boundary({"/store"}, [](std::chrono::milliseconds) {}, [] { return std::optional<int64_t>{1}; },
                                      nullptr);
     REQUIRE(b.plan);
     const ImprintPlan plan = b.plan();
     CHECK(plan.ok);
-    CHECK(b.store_dir == "/store");
+    CHECK(b.store_dirs == std::vector<std::string>{"/store"});
     CHECK(static_cast<bool>(b.load));
     CHECK(static_cast<bool>(b.fs_scope));
     CHECK(b.free_disk().value_or(0) == 1);

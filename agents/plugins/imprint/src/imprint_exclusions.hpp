@@ -6,7 +6,7 @@
  * parse_excluded_dirs validates and normalises it to the spelling the walker reports (`/a/b`, or
  * `X:/a` on Windows), canonical_text writes it back in one stable spelling (sorted, no duplicates),
  * and ExclusionPolicy answers, for one walked path, why it is excluded: the operator named it or one
- * of its ancestors, or it is one of Imprint's own store files.
+ * of its ancestors, or it lies in Imprint's own store directory.
  *
  * Matching is on component boundaries in the FOLDED spelling: the macOS name fold (NFC plus case),
  * the Windows upper-case fold, byte-exact on Linux. A path reached through a link excludes nothing:
@@ -195,67 +195,58 @@ parse_excluded_dirs(std::string_view json_text, Os os = kHostOs) {
     return out;
 }
 
-/// Why a walked path is excluded: the operator's list and Imprint's own store files.
+/// Why a walked path is excluded: the operator's list and Imprint's own store directory.
 class ExclusionPolicy {
 public:
-    /// `dirs` are normalised (parse_excluded_dirs); `store_dir` is the normalised directory holding
-    /// imprint.db (empty for none). Both are compared in the spelling `fold` gives.
-    ExclusionPolicy(const std::vector<std::string>& dirs, std::string_view store_dir, FoldFn fold)
+    /// `dirs` are normalised (parse_excluded_dirs); `store_dirs` are the normalised directories holding
+    /// imprint.db, in every spelling the store is reached by (none for an empty list). A directory is
+    /// excluded with everything below it. Both are compared in the spelling `fold` gives.
+    ExclusionPolicy(const std::vector<std::string>& dirs, const std::vector<std::string>& store_dirs, FoldFn fold)
         : fold_{std::move(fold)} {
         for (const auto& d : dirs)
             dirs_.insert(fold_(d));
-        store_dir_ = store_dir.empty() ? std::string{} : fold_(store_dir);
-        for (const std::string_view name : {"imprint.db", "imprint.db-wal", "imprint.db-shm",
-                                            "imprint.db-journal"})
-            store_names_.push_back(fold_(name));
-        corrupt_prefix_ = fold_("imprint.db.corrupt-");
+        for (const auto& d : store_dirs)
+            store_dirs_.insert(fold_(d));
     }
 
-    /// Whether the store's own files can sit in `dir`: only an entry of that directory needs the
-    /// store-file test, so a listing of any other directory tests its subdirectories only.
-    [[nodiscard]] bool holds_store(std::string_view dir) const {
-        return !store_dir_.empty() && fold_(dir) == store_dir_;
-    }
+    /// Whether `dir` is the store's directory or lies below it: every entry of such a directory is the
+    /// store's own, a file as much as a subdirectory, so a listing of any other directory tests its
+    /// subdirectories only.
+    [[nodiscard]] bool holds_store(std::string_view dir) const { return covered(store_dirs_, fold_(dir)); }
 
-    /// kReasonOperator when the operator named `path` or an ancestor of it, kReasonOwnStore when it
-    /// is one of the store's files (or a quarantined copy), else nothing. `path` is absolute in the
-    /// walker's spelling.
+    /// kReasonOwnStore when `path` is the store's directory or below it, kReasonOperator when the
+    /// operator named `path` or an ancestor of it, else nothing. `path` is absolute in the walker's spelling.
     [[nodiscard]] std::optional<std::string_view> reason_for(std::string_view path) const {
         const std::string folded = fold_(path);
-        if (!store_dir_.empty()) {
-            const std::size_t cut = folded.rfind('/');
-            if (cut != std::string::npos) {
-                const std::string_view parent = cut == 0 ? "/" : std::string_view{folded}.substr(0, cut);
-                const std::string_view leaf = std::string_view{folded}.substr(cut + 1);
-                if (parent == store_dir_ &&
-                    (std::ranges::find(store_names_, leaf) != store_names_.end() ||
-                     leaf.starts_with(corrupt_prefix_)))
-                    return kReasonOwnStore;
-            }
-        }
-        if (dirs_.empty())
-            return std::nullopt;
-        // The volume root ("/" or "X:/"), then every ancestor on a component boundary, shortest
-        // first, and the path itself last.
-        const std::size_t root_len =
-            folded.size() >= 3 && folded[1] == ':' && folded[2] == '/' ? 3 : 1;
-        if (folded.size() >= root_len && dirs_.contains(folded.substr(0, root_len)))
+        if (covered(store_dirs_, folded))
+            return kReasonOwnStore;
+        if (covered(dirs_, folded))
             return kReasonOperator;
-        for (std::size_t cut = folded.find('/', root_len);; cut = folded.find('/', cut + 1)) {
-            if (dirs_.contains(folded.substr(0, cut == std::string::npos ? folded.size() : cut)))
-                return kReasonOperator;
-            if (cut == std::string::npos)
-                break;
-        }
         return std::nullopt;
     }
 
 private:
+    /// `folded` is one of `dirs` or lies below one. Looked up on component boundaries: the volume root
+    /// ("/" or "X:/"), then every ancestor, shortest first, and the path itself last.
+    [[nodiscard]] static bool covered(const std::unordered_set<std::string>& dirs, const std::string& folded) {
+        if (dirs.empty())
+            return false;
+        const std::size_t root_len =
+            folded.size() >= 3 && folded[1] == ':' && folded[2] == '/' ? 3 : 1;
+        if (folded.size() >= root_len && dirs.contains(folded.substr(0, root_len)))
+            return true;
+        for (std::size_t cut = folded.find('/', root_len);; cut = folded.find('/', cut + 1)) {
+            if (dirs.contains(folded.substr(0, cut == std::string::npos ? folded.size() : cut)))
+                return true;
+            if (cut == std::string::npos)
+                break;
+        }
+        return false;
+    }
+
     FoldFn fold_;
     std::unordered_set<std::string> dirs_;
-    std::string store_dir_;
-    std::vector<std::string> store_names_;
-    std::string corrupt_prefix_;
+    std::unordered_set<std::string> store_dirs_;
 };
 
 /// Where an excluded directory falls on one volume's walk.
@@ -322,9 +313,9 @@ namespace detail {
 /// Told once per excluded entry the walk meets: its path and the reason token.
 using NoteFn = std::function<void(std::string_view scope, std::string_view reason)>;
 
-/// `inner` with the exclusions applied. A listed directory the policy excludes, and one of the store's own
-/// files, comes back typed `other`, so the walk neither enters nor visits it, and is passed to `note`; a
-/// file open of an excluded path is refused. The stop hook a paged listing is given, and an interrupted
+/// `inner` with the exclusions applied. A listed directory the policy excludes, and every entry of the
+/// store's own directory, comes back typed `other`, so the walk neither enters nor visits it, and is passed
+/// to `note`; a file open of an excluded path is refused. The stop hook a paged listing is given, and an interrupted
 /// page, reach and leave the inner leg unchanged. `policy` must outlive the result.
 [[nodiscard]] inline yuzu::shared::fs_walk::FsOps excluding(yuzu::shared::fs_walk::FsOps inner,
                                                            const ExclusionPolicy& policy, NoteFn note) {

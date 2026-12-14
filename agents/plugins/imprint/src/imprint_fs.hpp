@@ -22,6 +22,7 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace yuzu::imprint {
 
@@ -51,11 +52,12 @@ namespace yuzu::imprint {
 /// The guard held around a walk or a hash: the thread's disk priority and cloud-file view, put back on release.
 [[nodiscard]] ScopeGuard make_fs_scope();
 
-/// The Boundary of this device. `store_dir` is the directory holding imprint.db in the walk's spelling.
+/// The Boundary of this device. `store_dirs` are the directory holding imprint.db in the walk's spelling,
+/// once per spelling the store is reached by.
 /// `nap` waits (the worker passes a wait that a stop request ends), `free_disk` probes the volume holding the
 /// store, and `cancel` is the plugin's flag that a shutdown sets: a hash in flight stops at its next read.
 /// Nothing here is held between ticks: each tick copies the load reader and takes a fresh device-load baseline.
-[[nodiscard]] inline Boundary make_boundary(std::string store_dir, std::function<void(std::chrono::milliseconds)> nap,
+[[nodiscard]] inline Boundary make_boundary(std::vector<std::string> store_dirs, std::function<void(std::chrono::milliseconds)> nap,
                                             std::function<std::optional<int64_t>()> free_disk,
                                             std::shared_ptr<std::atomic<bool>> cancel) {
     Boundary b;
@@ -69,7 +71,7 @@ namespace yuzu::imprint {
     b.nap = std::move(nap);
     b.free_disk = std::move(free_disk);
     b.fs_scope = &make_fs_scope;
-    b.store_dir = std::move(store_dir);
+    b.store_dirs = std::move(store_dirs);
     return b;
 }
 

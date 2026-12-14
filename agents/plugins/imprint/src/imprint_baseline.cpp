@@ -597,7 +597,7 @@ TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& s
     const auto settings = settings_ptr;
     const WriteFence fence{canonical_text(settings->excluded_dirs)};
     const FoldFn fold = fold_for(kHostOs);
-    const ExclusionPolicy policy{settings->excluded_dirs, boundary.store_dir, fold};
+    const ExclusionPolicy policy{settings->excluded_dirs, boundary.store_dirs, fold};
 
     const ImprintPlan plan = boundary.plan();
     const SyncResult synced = sync_volumes(db, fence, plan, settings->excluded_dirs, fold, boundary, stop, now);

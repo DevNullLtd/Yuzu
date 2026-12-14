@@ -313,8 +313,9 @@ IntegrityVerdict classify_integrity_rc(int rc) noexcept {
     return IntegrityVerdict::unreadable;
 }
 
-ImprintDb::ImprintDb(std::unique_ptr<sqlite3, DbCloser> db, std::filesystem::path path)
-    : db_{std::move(db)}, path_{std::move(path)} {}
+ImprintDb::ImprintDb(std::unique_ptr<sqlite3, DbCloser> db, std::filesystem::path path,
+                     std::filesystem::path resolved_dir)
+    : db_{std::move(db)}, path_{std::move(path)}, resolved_dir_{std::move(resolved_dir)} {}
 
 ImprintDb::~ImprintDb() = default;
 
@@ -363,6 +364,11 @@ ImprintDb::open(const std::filesystem::path& path, const OpenSeams& seams) {
     if (auto refusal = secure())
         return std::unexpected(*refusal);
     const std::string open_name = path.string();
+    const fs::path resolved_dir = fs::absolute(path, ec).parent_path();
+    if (ec) {
+        return std::unexpected(std::format("cannot resolve the directory of {}: {}",
+                                           path.string(), ec.message()));
+    }
 #else
     // The name SQLite is given. SQLITE_OPEN_NOFOLLOW refuses a link in ANY component of it, and a
     // data directory legitimately sits behind a link on macOS (/var -> /private/var), so the
@@ -508,7 +514,7 @@ ImprintDb::open(const std::filesystem::path& path, const OpenSeams& seams) {
             return std::unexpected(std::format("failed to commit the schema: {}", r.error()));
     }
 
-    std::unique_ptr<ImprintDb> db{new ImprintDb(std::move(guard), path)};
+    std::unique_ptr<ImprintDb> db{new ImprintDb(std::move(guard), path, resolved_dir)};
     db->wal_bytes_ = seams.wal_bytes;
     if (seams.max_coverage_rows > 0)
         db->max_coverage_rows_ = seams.max_coverage_rows;

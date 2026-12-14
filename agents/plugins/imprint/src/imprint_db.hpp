@@ -394,6 +394,11 @@ public:
 
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
 
+    /// The directory the store was opened through: the data directory with every link in it resolved
+    /// (as given, on Windows, where the open does not resolve it). The walk reaches the store's files
+    /// under this spelling, not the configured one.
+    [[nodiscard]] const std::filesystem::path& resolved_dir() const noexcept { return resolved_dir_; }
+
     /// The stored settings. A missing or unparseable row is an error, never a default.
     [[nodiscard]] std::expected<Settings, std::string> settings();
     /// Writes the settings `change` names and answers the four settings as they stand after it, all
@@ -559,7 +564,8 @@ public:
     [[nodiscard]] std::expected<void, std::string> remove_path(int64_t path_row);
 
 private:
-    ImprintDb(std::unique_ptr<sqlite3, DbCloser> db, std::filesystem::path path);
+    ImprintDb(std::unique_ptr<sqlite3, DbCloser> db, std::filesystem::path path,
+              std::filesystem::path resolved_dir);
 
     /// Runs `body` (which assumes the lock and an open transaction) as one BEGIN IMMEDIATE
     /// transaction under mu_: committed when it answers a value, dropped unwritten when it answers an
@@ -628,6 +634,7 @@ private:
     std::mutex mu_;
     std::unique_ptr<sqlite3, DbCloser> db_;
     std::filesystem::path path_;
+    std::filesystem::path resolved_dir_;
     std::function<std::optional<int64_t>(const std::filesystem::path&)> wal_bytes_;
     int64_t max_coverage_rows_{kMaxCoverageRows};
 };
