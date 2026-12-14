@@ -11,6 +11,8 @@
 
 #include "imprint_baseline.hpp"
 
+#include <device_load_read.hpp>
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -18,21 +20,44 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace yuzu::imprint {
+
+// ---- the three things each OS shell defines ----
+
+/// The plan of this device: its mount table or volume list through plan_posix or plan_windows.
+[[nodiscard]] ImprintPlan plan_of_host();
+
+/// The filesystem of one unit, for the length of one slice or batch: listing, stamping and hashing through
+/// the OS leg. `cancel` is the plugin's flag that a shutdown sets (null: none); `on_access` is told every path
+/// the leg opens, for the shell's own tests (POSIX only; ignored elsewhere).
+[[nodiscard]] UnitFs make_unit_fs(const ImprintUnit& unit, std::shared_ptr<std::atomic<bool>> cancel,
+                                  std::function<void(const std::string&)> on_access = {});
+
+/// The guard held around a walk or a hash: the thread's disk priority and cloud-file view, put back on release.
+[[nodiscard]] ScopeGuard make_fs_scope();
 
 /// The Boundary of this device. `store_dir` is the directory holding imprint.db in the walk's spelling.
 /// `nap` waits (the worker passes a wait that a stop request ends), `free_disk` probes the volume holding the
 /// store, and `cancel` is the plugin's flag that a shutdown sets: a hash in flight stops at its next read.
 /// Nothing here is held between ticks except the device-load reader's own baseline.
-[[nodiscard]] Boundary make_boundary(std::string store_dir, std::function<void(std::chrono::milliseconds)> nap,
-                                     std::function<std::optional<int64_t>()> free_disk,
-                                     std::shared_ptr<std::atomic<bool>> cancel);
-
-/// The filesystem of one unit, and the guard held around its filesystem work: exposed so the shell's own
-/// tests drive them over a real directory with an injected access log (every path the leg opens).
-[[nodiscard]] UnitFs make_unit_fs(const ImprintUnit& unit, std::shared_ptr<std::atomic<bool>> cancel,
-                                  std::function<void(const std::string&)> on_access = {});
-[[nodiscard]] ScopeGuard make_fs_scope();
+[[nodiscard]] inline Boundary make_boundary(std::string store_dir, std::function<void(std::chrono::milliseconds)> nap,
+                                            std::function<std::optional<int64_t>()> free_disk,
+                                            std::shared_ptr<std::atomic<bool>> cancel) {
+    Boundary b;
+    b.plan = &plan_of_host;
+    b.open_unit = [cancel = std::move(cancel)](const ImprintUnit& unit) { return make_unit_fs(unit, cancel); };
+    b.load = [baseline = yuzu::agent::DeviceLoadBaseline{}]() mutable {
+        return yuzu::agent::keep_load_read(
+            baseline, yuzu::agent::read_device_load(baseline, yuzu::agent::kDeviceLoadDeadline));
+    };
+    b.now = [] { return yuzu::shared::file_search::Clock::now(); };
+    b.nap = std::move(nap);
+    b.free_disk = std::move(free_disk);
+    b.fs_scope = &make_fs_scope;
+    b.store_dir = std::move(store_dir);
+    return b;
+}
 
 } // namespace yuzu::imprint

@@ -22,7 +22,6 @@
 #include "imprint_fs.hpp"
 
 #include <bounded_file_hash.hpp>
-#include <device_load_read.hpp>
 #include <fs_walk_posix.hpp>
 
 #include <algorithm>
@@ -52,12 +51,6 @@ namespace {
 
 namespace fsw = yuzu::shared::fs_walk;
 namespace fsr = yuzu::shared::fs_read;
-
-/// Mounts are read whole: a table with more kept mounts than the reader's cap is a failed read, and a failed
-/// read is a plan that is not ok (nothing detached).
-ImprintPlan plan_of_host() {
-    return plan_posix(fsw::read_mount_table(fsw::MountKeep{}), kHostOs);
-}
 
 /// `list` and `list_page` of one unit. A pruned mount point is typed network_mount from its path alone and
 /// is dropped here: the plan's rows are the one record of a pruned mount (a nested unit by its own volume
@@ -240,6 +233,12 @@ private:
 
 } // namespace
 
+/// Mounts are read whole: a table with more kept mounts than the reader's cap is a failed read, and a failed
+/// read is a plan that is not ok (nothing detached).
+ImprintPlan plan_of_host() {
+    return plan_posix(fsw::read_mount_table(fsw::MountKeep{}), kHostOs);
+}
+
 ScopeGuard make_fs_scope() {
     return std::make_shared<FsScope>();
 }
@@ -255,24 +254,6 @@ UnitFs make_unit_fs(const ImprintUnit& unit, std::shared_ptr<std::atomic<bool>> 
         return hash_of(*posix, cancel.get(), path, deadline, between_reads);
     };
     return fs;
-}
-
-Boundary make_boundary(std::string store_dir, std::function<void(std::chrono::milliseconds)> nap,
-                       std::function<std::optional<int64_t>()> free_disk,
-                       std::shared_ptr<std::atomic<bool>> cancel) {
-    Boundary b;
-    b.plan = &plan_of_host;
-    b.open_unit = [cancel = std::move(cancel)](const ImprintUnit& unit) { return make_unit_fs(unit, cancel); };
-    b.load = [baseline = yuzu::agent::DeviceLoadBaseline{}]() mutable {
-        return yuzu::agent::keep_load_read(
-            baseline, yuzu::agent::read_device_load(baseline, yuzu::agent::kDeviceLoadDeadline));
-    };
-    b.now = [] { return yuzu::shared::file_search::Clock::now(); };
-    b.nap = std::move(nap);
-    b.free_disk = std::move(free_disk);
-    b.fs_scope = &make_fs_scope;
-    b.store_dir = std::move(store_dir);
-    return b;
 }
 
 } // namespace yuzu::imprint
