@@ -117,7 +117,8 @@ definition's id, but only when it is a valid identifier, and for a duplicate id 
   not-processed statuses, 16 extraction specs; a String variable's own bound is 1 to 4096 bytes.
 - Reserved headers (any letter case, plus every name starting `Proxy-`): Host, Content-Length,
   Transfer-Encoding, Connection, Expect, Accept-Encoding, Authorization, Cookie, Content-Type,
-  TE, Upgrade, Keep-Alive, Trailer.
+  TE, Upgrade, Keep-Alive, Trailer, X-HTTP-Method-Override, Content-Encoding, Via, Forwarded,
+  X-Api-Key.
 
 ### Outcome rules
 

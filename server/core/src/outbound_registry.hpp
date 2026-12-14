@@ -217,9 +217,10 @@ inline constexpr std::chrono::seconds kMaxDedupWindow{30 * 24 * 3600};
 // --- reserved headers --------------------------------------------------------------------------
 
 /// Header names a definition may never set, compared without regard to case: framing, connection
-/// management, the credential, cookies and the body's content type. Any name starting "Proxy-" is
-/// reserved as well (see header_reserved).
-inline constexpr std::array<std::string_view, 13> kReservedHeaders{"Host",
+/// management, the credential, cookies, the body's content type and encoding, the method override,
+/// the proxy hop headers (Via, Forwarded) and the API key. Any name starting "Proxy-" is reserved
+/// as well (see header_reserved).
+inline constexpr std::array<std::string_view, 18> kReservedHeaders{"Host",
                                                                    "Content-Length",
                                                                    "Transfer-Encoding",
                                                                    "Connection",
@@ -231,7 +232,12 @@ inline constexpr std::array<std::string_view, 13> kReservedHeaders{"Host",
                                                                    "TE",
                                                                    "Upgrade",
                                                                    "Keep-Alive",
-                                                                   "Trailer"};
+                                                                   "Trailer",
+                                                                   "X-HTTP-Method-Override",
+                                                                   "Content-Encoding",
+                                                                   "Via",
+                                                                   "Forwarded",
+                                                                   "X-Api-Key"};
 
 namespace detail {
 
