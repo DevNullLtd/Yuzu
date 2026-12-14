@@ -74,11 +74,20 @@ int execute_contained(yuzu::CommandContext& ctx, std::string_view token, Leg&& l
     });
 }
 
+/// What the worker gives a tick: the stop request, and a wait that a stop request ends. A tick that
+/// has to wait (the baseline's governor naps between reads) waits through `nap`, so a join never
+/// sits out a nap.
+struct TickEnv {
+    std::function<bool()> stop_requested;
+    /// Waits up to the given time; answers true when a stop request arrived, false when the time ran out.
+    std::function<bool(std::chrono::milliseconds)> nap;
+};
+
 /// The plugin's one worker thread. Runs `tick` at once, then again after each `interval` or sooner
 /// when woken, and at once again while the tick answers `more`.
 class MaintenanceWorker {
 public:
-    using Tick = std::function<TickOutcome(const std::function<bool()>& stop_requested)>;
+    using Tick = std::function<TickOutcome(const TickEnv& env)>;
 
     MaintenanceWorker(Tick tick, std::chrono::milliseconds interval);
     /// Signals the thread and joins it.

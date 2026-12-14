@@ -188,8 +188,8 @@ private:
         }
         db_ = std::shared_ptr<imprint::ImprintDb>{std::move(*opened)};
         worker_ = std::make_unique<imprint::MaintenanceWorker>(
-            [db = db_](const std::function<bool()>& stop) {
-                return imprint::run_tick(*db, stop, epoch_seconds_now());
+            [db = db_](const imprint::TickEnv& env) {
+                return imprint::run_tick(*db, env.stop_requested, epoch_seconds_now());
             },
             imprint::kTickInterval);
     }

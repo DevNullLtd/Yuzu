@@ -2548,8 +2548,8 @@ TEST_CASE("imprint worker: a stop request returns within the batch in flight",
     std::binary_semaphore entered{0};
     std::atomic<int> batches{0};
     MaintenanceWorker worker{
-        [&](const std::function<bool()>& stop) {
-            while (!stop()) {
+        [&](const TickEnv& env) {
+            while (!env.stop_requested()) {
                 ++batches;
                 entered.release();
                 gate.acquire();
@@ -2570,7 +2570,7 @@ TEST_CASE("imprint worker: it ticks at once, again when woken, and the destructo
     std::counting_semaphore<64> ran{0};
     std::atomic<int> ticks{0};
     {
-        MaintenanceWorker worker{[&](const std::function<bool()>&) {
+        MaintenanceWorker worker{[&](const TickEnv&) {
                                      ++ticks;
                                      ran.release();
                                      return TickOutcome::idle;
@@ -2588,7 +2588,7 @@ TEST_CASE("imprint worker: a tick that throws is contained and the worker keeps 
           "[imprint][db][worker]") {
     using namespace std::chrono_literals;
     std::counting_semaphore<64> ran{0};
-    MaintenanceWorker worker{[&](const std::function<bool()>&) -> TickOutcome {
+    MaintenanceWorker worker{[&](const TickEnv&) -> TickOutcome {
                                  ran.release();
                                  throw std::runtime_error("injected");
                              },
@@ -2596,4 +2596,21 @@ TEST_CASE("imprint worker: a tick that throws is contained and the worker keeps 
     yuzu::test::must_return_within(10s, "the throwing tick", [&] { ran.acquire(); });
     worker.wake();
     yuzu::test::must_return_within(10s, "the next tick", [&] { ran.acquire(); });
+}
+
+TEST_CASE("imprint worker: a tick that naps for an hour returns as soon as a stop is requested",
+          "[imprint][db][worker]") {
+    using namespace std::chrono_literals;
+    std::binary_semaphore napping{0};
+    std::atomic<bool> nap_saw_stop{false};
+    MaintenanceWorker worker{[&](const TickEnv& env) {
+                                 napping.release();
+                                 nap_saw_stop = env.nap(1h);
+                                 return TickOutcome::idle;
+                             },
+                             1h};
+    yuzu::test::must_return_within(10s, "the tick starts its nap", [&] { napping.acquire(); });
+    worker.request_stop();
+    yuzu::test::must_return_within(10s, "the worker joins out of the nap", [&] { worker.join(); });
+    CHECK(nap_saw_stop);
 }
