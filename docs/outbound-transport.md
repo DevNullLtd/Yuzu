@@ -130,10 +130,13 @@ Two cases where the guard's own reading would mislead are handled by the transpo
 - A socket the peer has already reset (kernel state `TCP_CLOSE`) reads 0 unacknowledged bytes
   whatever was queued, so it is never counted as "all acknowledged". At the acknowledgement sample
   it counts as not acknowledged, so an early 2xx answered and then reset over an unread body stays
-  `ambiguous` (`final_mid_body`), never `definite`. Before a release it is not offered to the guard
-  as a clean close: a complete response on such a socket stays `definite`, and the release is
-  abortive with the reason `ABORT_NOT_MARKED`. One reading is taken just before the clean-close
-  request, so a reset that arrives after it is not seen.
+  `ambiguous` (`final_mid_body`), never `definite`. If that sample found the socket in `TCP_CLOSE`
+  (or in `SYN_SENT`, or not a TCP socket), the socket is not offered to the guard as a clean close:
+  a complete response on such a socket stays `definite`, and the release is abortive with the
+  reason `ABORT_NOT_MARKED`. The state used is the one the sample read, before the library closed
+  its socket. A reading taken after that close cannot be used: `TCP_CLOSE` is also where an
+  orderly close ends once the peer has acknowledged our FIN. A reset that arrives after the sample
+  is not seen by this check.
 - If the guard cannot put its refusal socket under the library's socket (for example when the
   descriptor limit is lower than the socket's number), it shuts that socket down instead and
   records the failure. The transport treats this as: no request byte can leave, a connection may

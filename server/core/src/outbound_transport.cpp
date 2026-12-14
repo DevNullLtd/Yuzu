@@ -257,6 +257,8 @@ struct AttemptState {
     int handler_status = 0;
     bool ack_sampled = false;
     bool unacked_zero = false;
+    /// The sample found no connected socket: TCP_CLOSE, SYN_SENT or not a TCP socket.
+    bool sample_closed = false;
     bool body_not_identity = false;
     bool close_delimited = false;
     std::optional<std::uint64_t> declared_length;
@@ -297,7 +299,8 @@ void sample_ack(AttemptState& st, const CloseGuard& guard) noexcept {
         return;
     const UnackedReading u = read_unacked_payload(guard.fd());
     st.ack_sampled = true;
-    st.unacked_zero = u.settled && u.value == 0 && !u.no_socket && !never_connected(u.state);
+    st.sample_closed = u.no_socket || never_connected(u.state);
+    st.unacked_zero = u.settled && u.value == 0 && !st.sample_closed;
 }
 
 [[nodiscard]] std::optional<std::uint64_t> content_length(const httplib::Response& r) {
@@ -492,19 +495,6 @@ void configure(httplib::Client& cli, const Call& call, const std::string& ip, At
     return f;
 }
 
-/// A socket in TCP_CLOSE (for example after a peer reset), in SYN_SENT, or not a TCP socket reads
-/// 0 unacknowledged bytes whatever was queued, and the guard can then label its release
-/// CLEAN_IMMEDIATE (0.2a follow-up; its receive queue must also be within the drain cap). That
-/// reading is no acknowledgement, so the transport does not ask for a CLEAN close then: the
-/// release stays abortive (`NotMarked`) and the outcome, already fixed, does not change. An
-/// unsettled reading is not skipped here: the guard judges it itself (it waits to its deadline,
-/// then ABORT_UNSETTLED). This is one reading taken just before `mark_clean`: a reset that
-/// arrives between it and the guard's own reading is not seen.
-[[nodiscard]] bool socket_already_closed(const CloseGuard& guard) noexcept {
-    const UnackedReading u = read_unacked_payload(guard.fd());
-    return u.no_socket || never_connected(u.state);
-}
-
 /// The client scope: construction, configuration, send, facts, core, and (success only) the
 /// guard's mark_clean. The client is destroyed when this returns, before the guard is released
 /// (J.5, A-NN10).
@@ -557,7 +547,15 @@ void exchange(const Call& call, const std::string& ip, CloseGuard& guard, Watchd
         core.response_body = std::move(st.body);
     out.core = std::move(core); // R7: complete before the guard decides anything
 
-    if (out.core.reason == OutcomeReason::Complete && !socket_already_closed(guard)) {
+    // A socket the acknowledgement sample found in TCP_CLOSE (a reset before the sample), in
+    // SYN_SENT or not a TCP socket reads 0 unacknowledged bytes whatever was queued, and the guard
+    // would label its release CLEAN_IMMEDIATE (0.2a follow-up). That reading is no acknowledgement,
+    // so no CLEAN close is asked for then: the release stays abortive (`NotMarked`) and the
+    // outcome, already fixed, does not change. The state is the one the sample read, before the
+    // library closed its socket: after that close TCP_CLOSE is also what an orderly close ends in
+    // (our FIN acknowledged), so a reading taken here could not tell the two apart. A reset that
+    // arrives after the sample is not seen by this check.
+    if (out.core.reason == OutcomeReason::Complete && !st.sample_closed) {
         // The watchdog is joined (above). A-G6: the guard refuses CLEAN unless the classifier's own
         // `response_complete` holds, so the real value is passed, not a constant.
         (void)guard.mark_clean(DrainParams{.send_ok = send_ok,
