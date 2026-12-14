@@ -23755,18 +23755,28 @@ private:
         };
         // Enabled definitions' parameter_schema for one plugin, keyed by action: object-shaped
         // schemas only (mirrors discover_routes.cpp's catalogue join).
-        const HardwareRoutes::SchemaFn hw_action_schema_fn =
-            [this](const std::string& plugin) -> std::unordered_map<std::string, std::string> {
+        // A read that cannot be made answers nullopt, never an empty map. The catalogue makes no
+        // further call after one, so each warning below is at most one line per request.
+        const HardwareRoutes::SchemaFn hw_action_schema_fn = [this](const std::string& plugin)
+            -> std::optional<std::unordered_map<std::string, std::string>> {
             std::unordered_map<std::string, std::string> out;
-            if (!instruction_store_)
-                return out;
+            if (!instruction_store_) {
+                spdlog::warn("hardware actions: no instruction store, definition parameters left "
+                             "out (plugin {})",
+                             ::yuzu::log_key_token(plugin));
+                return std::nullopt;
+            }
             InstructionQuery q;
             q.plugin_filter = plugin;
             q.enabled_only = true;
             q.limit = 500;
             auto defs = instruction_store_->query_definitions(q);
-            if (!defs)
-                return out;
+            if (!defs) {
+                spdlog::warn("hardware actions: definition read failed, definition parameters left "
+                             "out (plugin {}): {}",
+                             ::yuzu::log_key_token(plugin), ::yuzu::log_key_token(defs.error()));
+                return std::nullopt;
+            }
             for (const auto& d : *defs) {
                 auto parsed = nlohmann::json::parse(d.parameter_schema, nullptr, false);
                 if (!parsed.is_discarded() && parsed.is_object())

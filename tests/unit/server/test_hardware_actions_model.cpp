@@ -2,9 +2,11 @@
 /// The pure action-catalogue model (hardware_actions_model.hpp): the row builder the Actions lens
 /// shares with its twins, and the twins' JSON. No store, no HTTP.
 
+#include "bundled_content.hpp" // kBundledDefinitions
 #include "hardware_actions_model.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <nlohmann/json.hpp>
 
 #include <string>
@@ -21,6 +23,7 @@ struct Fake {
         {.name = "demo", .version = "2.1", .actions = {"typed", "hinted", "twice", "unknown"}},
         {.name = "firewall", .version = "1", .actions = {"rules", "quarantine"}}}};
     int schema_calls = 0;
+    int failing_schema_call = 0; ///< 1-based call that answers "could not be read"; 0 = none
     int os_calls = 0;
     std::unordered_map<std::string, std::string> descriptions{{"demo.typed", "Typed action"}};
 
@@ -46,14 +49,16 @@ struct Fake {
                                      .risk_tier = authz::RiskTier::High,
                                      .execute_gate = ExecuteGate::AlwaysApproval};
         };
-        src.schema_fn = [this](const std::string& plugin) {
-            ++schema_calls;
+        src.schema_fn = [this](const std::string& plugin)
+            -> std::optional<std::unordered_map<std::string, std::string>> {
+            if (++schema_calls == failing_schema_call)
+                return std::nullopt;
             std::unordered_map<std::string, std::string> out;
             if (plugin == "demo")
                 out["typed"] =
                     R"({"type":"object","required":["mode"],"properties":{)"
                     R"("mode":{"type":"string","enum":["fast","full"],"default":"fast","description":"How"},)"
-                    R"("limit":{"type":"integer"},"client_secret":{"type":"string"}}})";
+                    R"("limit":{"type":"integer"},"client_secret":{"type":"string","default":"hunter2"}}})";
             return out;
         };
         src.manifest_fn = [](const std::string& plugin) -> std::optional<std::string> {
@@ -124,6 +129,61 @@ TEST_CASE("hw actions model: a classified action carries its classification and 
     CHECK(by_name.at("limit").at("default").is_null());
     CHECK(by_name.at("limit").at("enum") == nlohmann::json::array());
     CHECK(by_name.at("client_secret").at("sensitive") == true);
+    // A sensitive parameter's default is never served.
+    CHECK(by_name.at("client_secret").at("default").is_null());
+    CHECK(data.dump().find("hunter2") == std::string::npos);
+}
+
+TEST_CASE("hw actions model: bundled int32 and int64 parameters are published as integers",
+          "[hardware][actions]") {
+    const bool wide = GENERATE(false, true); // int32, then int64
+    const std::string definition_id =
+        wide ? "server.inventory.query" : "device.agent_logging.get_log";
+    const std::string parameter = wide ? "since" : "lines";
+    std::string schema;
+    for (const auto& raw : kBundledDefinitions) {
+        const auto envelope = nlohmann::json::parse(raw);
+        if (envelope.at("id") == definition_id)
+            schema = envelope.at("parameter_schema").get<std::string>();
+    }
+    INFO(definition_id << " " << schema);
+    const auto declared =
+        nlohmann::json::parse(schema).at("properties").at(parameter).at("type").get<std::string>();
+    CHECK(declared == (wide ? "int64" : "int32")); // still the spelling under test
+
+    const auto form = parse_action_form_spec(schema);
+    const auto field = std::find_if(form.fields.begin(), form.fields.end(),
+                                    [&](const ActionFormField& f) { return f.name == parameter; });
+    REQUIRE(field != form.fields.end());
+    CHECK(field->kind == ActionFormField::Kind::Integer);
+}
+
+TEST_CASE("hw actions model: one failed definition read drops them all and stops the reads",
+          "[hardware][actions]") {
+    Fake f;
+    f.plugins = std::vector<HwPluginActions>{
+        {.name = "demo", .version = "1", .actions = {"typed", "hinted"}},
+        {.name = "b", .version = "1", .actions = {"x"}},
+        {.name = "c", .version = "1", .actions = {"x"}},
+        {.name = "d", .version = "1", .actions = {"x"}}};
+    f.failing_schema_call = 3;
+
+    const auto data = read(f, {.include_definition_parameters = true});
+    CHECK(f.schema_calls == 3); // the fourth plugin is never asked
+    CHECK(data.at("definition_parameters_included") == false);
+    // demo was read before the failure, and its definition parameters are dropped too.
+    CHECK(action_of(data, "demo", "typed").at("parameters") == nlohmann::json::array());
+    CHECK(action_of(data, "demo", "hinted").at("parameters").size() == 1);
+    CHECK(data.at("actions").size() == 5);
+
+    // The lens builds rows as it reads: what was read stays, and nothing is asked after a failure.
+    f.schema_calls = 0;
+    f.failing_schema_call = 2;
+    const auto rows = build_hw_action_rows(*f.plugins, "linux", f.sources(),
+                                           /*include_containment=*/true);
+    CHECK(f.schema_calls == 2);
+    REQUIRE(rows.size() == 5);
+    CHECK(rows[0].form.fields.size() == 3);
 }
 
 TEST_CASE("hw actions model: manifest hints supply parameters and the example for the device OS",
@@ -202,7 +262,9 @@ TEST_CASE("hw actions model: offline is an explicit state, unwired is no answer"
     const auto data = read(f, {.include_definition_parameters = true});
     CHECK(data.at("state") == "offline");
     CHECK(data.at("actions") == nlohmann::json::array());
-    CHECK(data.at("definition_parameters_included") == true);
+    // Nothing was consulted, so nothing is reported as included.
+    CHECK(data.at("definition_parameters_included") == false);
+    CHECK(f.schema_calls == 0);
     CHECK(f.os_calls == 0); // no identity read for a device with no session
 
     CHECK_FALSE(read_hw_action_catalogue("agent-1", HwActionSources{}, {}).has_value());

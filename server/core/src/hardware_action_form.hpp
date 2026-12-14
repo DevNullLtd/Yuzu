@@ -201,7 +201,9 @@ inline void apply_manifest_hints(ActionFormSpec& spec, std::string_view manifest
             std::string type;
             if (auto t = p.find("type"); t != p.end() && t->is_string())
                 type = t->get<std::string>();
-            if (type == "integer") f.kind = ActionFormField::Kind::Integer;
+            // `int32` / `int64` are the DSL's integer spellings (instruction_param_schema.hpp).
+            if (type == "integer" || type == "int32" || type == "int64")
+                f.kind = ActionFormField::Kind::Integer;
             else if (type == "number") f.kind = ActionFormField::Kind::Number;
             else if (type == "boolean") f.kind = ActionFormField::Kind::Boolean;
             else f.kind = ActionFormField::Kind::Text; // string, object, array, or unspecified

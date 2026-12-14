@@ -6357,19 +6357,22 @@ static const ToolDef kTools[] = {
     {"list_device_actions",
      "List the actions one connected device can be asked to run: every plugin action its agent "
      "reports, with the classification in the capability catalogue and parameter hints. Read-only: "
-     "nothing is dispatched and no approval ticket is used. Get agent_id from list_agents. "
+     "nothing is dispatched and no approval ticket is used. Get agent_id from list_hardware_ci "
+     "(or list_agents). "
      "Requires Inventory:Read AND Execution:Execute on that device, with an operator-tier token "
      "(readonly and supervised tokens are refused). state is offline, "
      "with an empty actions array, when this server holds no live agent session for the id (an "
      "unknown id reads the same): offline does not mean the device has no actions. The full list "
      "is large; pass plugin to narrow it. definition_parameters_included false means parameters "
      "derived from instruction definitions were left out: they need a global "
-     "InstructionDefinition:Read grant and are never given to a service-scoped token. Listing an "
-     "action does not mean you may run it: the run path makes its own checks, and "
-     "execute_instruction needs a global Execution:Execute grant. Mirrors GET "
+     "InstructionDefinition:Read grant and are never given to a service-scoped token, the "
+     "definitions could not be read, or the answer is offline. Listing an "
+     "action does not mean you may run it: execute_instruction needs a global Execution:Execute "
+     "grant, the run path also checks the classification's securable:operation, and its "
+     "execute_gate can require an administrator or an approval. Mirrors GET "
      "/api/v1/hardware/{id}/actions. A served list is audited as hardware.actions.view.",
-     R"j({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"The device's agent_id, from list_agents"},"plugin":{"type":"string","maxLength":128,"description":"Only this plugin's actions (exact name); omitted or empty lists every plugin"}},"required":["agent_id"],"additionalProperties":false})j",
-     R"j({"type":"object","properties":{"agent_id":{"type":"string"},"state":{"type":"string","enum":["ready","offline"]},"definition_parameters_included":{"type":"boolean"},"actions":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string"},"plugin_version":{"type":"string"},"action":{"type":"string"},"description":{"type":"string"},"dispatchable":{"type":"boolean","description":"False when the pair would be refused as unclassified, ambiguous or a bad name"},"classification":{"type":["object","null"],"description":"null when the pair is not in the capability catalogue","properties":{"dispatch_class":{"type":"string","enum":["ReadOnly","Mutating","Destructive"]},"mutability":{"type":"string","enum":["None","Reversible","Irreversible"]},"securable":{"type":"string"},"operation":{"type":"string"},"risk_tier":{"type":"string","enum":["Low","Medium","High","Critical"]},"execute_gate":{"type":"string","enum":["None","AdminOrApproval","AlwaysApproval","Unspecified"]}},"required":["dispatch_class","mutability","securable","operation","risk_tier","execute_gate"]},"parameters":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"type":{"type":"string","enum":["string","integer","number","boolean"]},"description":{"type":"string"},"required":{"type":"boolean"},"sensitive":{"type":"boolean"},"default":{"type":["string","null"]},"enum":{"type":"array","items":{"type":"string"}}},"required":["name","type","description","required","sensitive","default","enum"]}},"example":{"type":["string","null"],"description":"A captured key=value invocation"}},"required":["plugin","plugin_version","action","description","dispatchable","classification","parameters","example"]}},"audit_persisted":{"type":"boolean","description":"Present (false) only when an audit row of this call could not be stored"}},"required":["agent_id","state","definition_parameters_included","actions"]})j"},
+     R"j({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"The device's agent_id, from list_hardware_ci or list_agents"},"plugin":{"type":"string","maxLength":128,"description":"Only this plugin's actions (exact name); omitted or empty lists every plugin"}},"required":["agent_id"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"agent_id":{"type":"string"},"state":{"type":"string","enum":["ready","offline"]},"definition_parameters_included":{"type":"boolean"},"actions":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string"},"plugin_version":{"type":"string"},"action":{"type":"string"},"description":{"type":"string"},"dispatchable":{"type":"boolean","description":"False when the pair would be refused as unclassified, ambiguous or a bad name"},"classification":{"type":["object","null"],"description":"null when the pair is not in the capability catalogue, is ambiguous or has a bad name","properties":{"dispatch_class":{"type":"string","enum":["ReadOnly","Mutating","Destructive"]},"mutability":{"type":"string","enum":["None","Reversible","Irreversible"]},"securable":{"type":"string"},"operation":{"type":"string"},"risk_tier":{"type":"string","enum":["Low","Medium","High","Critical"]},"execute_gate":{"type":"string","enum":["None","AdminOrApproval","AlwaysApproval","Unspecified"]}},"required":["dispatch_class","mutability","securable","operation","risk_tier","execute_gate"]},"parameters":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"type":{"type":"string","enum":["string","integer","number","boolean"]},"description":{"type":"string"},"required":{"type":"boolean"},"sensitive":{"type":"boolean"},"default":{"type":["string","null"]},"enum":{"type":"array","items":{"type":"string"}}},"required":["name","type","description","required","sensitive","default","enum"]}},"example":{"type":["string","null"],"description":"A captured key=value invocation"}},"required":["plugin","plugin_version","action","description","dispatchable","classification","parameters","example"]}},"audit_persisted":{"type":"boolean","description":"Present (false) only when an audit row of this call could not be stored"}},"required":["agent_id","state","definition_parameters_included","actions"]})j"},
 };
 #undef YUZU_MCP_RESULT_SET_ROW_PROPS
 #undef YUZU_MCP_RESULT_SET_ROW_REQUIRED
@@ -25109,16 +25112,23 @@ McpServer::HandlerFn McpServer::build_handler(
             // api-parity gate comparison reads. Order: tier (both pairs) -> strict arguments ->
             // scoped gates -> the supervised-tier refusal -> read. The scoped gate skips the
             // approval check on /mcp/v1/, so the refusal the route gets from it is made here: the
-            // two surfaces refuse the same tiers (/mcp/v1/ admission also refuses a tierless
-            // credential, which the route accepts). Nothing is dispatched, so there is no ticket
+            // two surfaces refuse the same tiers for a person's token. An engine credential (its
+            // tier is always `readonly`) differs: the route's scoped gate admits it by its RBAC
+            // grants before any tier check, and this handler's tier check refuses it.
+            // /mcp/v1/ admission also refuses a tierless
+            // credential, which the route accepts. Nothing is dispatched, so there is no ticket
             // and --mcp-read-only does not apply.
             if (tool_name == "list_device_actions") {
                 const std::string cid = yuzu::server::detail::ensure_correlation_id(res);
+                // Not the shared tier remediation: it offers a supervised token, which this tool
+                // refuses below.
+                constexpr std::string_view kOperatorOnly =
+                    "use an operator-tier token for this tool";
                 if (!tier_allows(tier, "Inventory", "Read") ||
                     !tier_allows(tier, "Execution", "Execute")) {
                     mcp_audit("denied", "tier=" + std::string(tier) + " cid=" + cid);
                     res.set_content(a4_error(kTierDenied, "MCP tier does not allow this operation",
-                                             kTierRemediation, -1, cid),
+                                             kOperatorOnly, -1, cid),
                                     "application/json");
                     return;
                 }
@@ -25178,7 +25188,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     res.set_content(
                         a4_error(kTierDenied,
                                  "a device's actions cannot be listed with an approval-gated token",
-                                 "use an operator-tier token for this tool", -1, cid),
+                                 kOperatorOnly, -1, cid),
                         "application/json");
                     return;
                 }

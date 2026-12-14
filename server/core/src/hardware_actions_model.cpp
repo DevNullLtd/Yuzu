@@ -84,13 +84,16 @@ nlohmann::json row_json(const HwActionRow& row) {
     }
     nlohmann::json parameters = nlohmann::json::array();
     for (const auto& f : row.form.fields) {
+        // A sensitive parameter's default is withheld: it can be a credential an author typed.
+        const nlohmann::json fallback =
+            f.sensitive ? nlohmann::json(nullptr) : string_or_null(f.default_value);
         parameters.push_back({
             {"name", f.name},
             {"type", field_type_name(f.kind)},
             {"description", f.description},
             {"required", f.required},
             {"sensitive", f.sensitive},
-            {"default", string_or_null(f.default_value)},
+            {"default", fallback},
             {"enum", f.enum_values},
         });
     }
@@ -123,10 +126,15 @@ std::vector<HwActionRow> build_hw_action_rows(const std::vector<HwPluginActions>
                                               const HwActionSources& sources,
                                               bool include_containment) {
     std::vector<HwActionRow> rows;
+    bool definitions_readable = true;
     for (const auto& plugin : plugins) {
-        const std::unordered_map<std::string, std::string> schemas =
-            sources.schema_fn ? sources.schema_fn(plugin.name)
-                              : std::unordered_map<std::string, std::string>{};
+        std::unordered_map<std::string, std::string> schemas;
+        if (sources.schema_fn && definitions_readable) {
+            if (auto read = sources.schema_fn(plugin.name))
+                schemas = std::move(*read);
+            else
+                definitions_readable = false;
+        }
         const std::optional<std::string> manifest =
             sources.manifest_fn ? sources.manifest_fn(plugin.name) : std::nullopt;
         for (const auto& action : plugin.actions) {
@@ -178,13 +186,35 @@ std::optional<HwActionCatalogue> read_hw_action_catalogue(const std::string& age
         used.schema_fn = nullptr;
 
     HwActionCatalogue out;
-    out.definition_parameters_included = static_cast<bool>(used.schema_fn);
     auto plugins = used.actions_fn(agent_id);
     if (!plugins)
-        return out;
+        return out; // offline: no definition was consulted, so none is reported as included
     if (!query.plugin.empty())
         std::erase_if(*plugins,
                       [&](const HwPluginActions& p) { return p.name != query.plugin; });
+
+    // Every definition read happens before any row is built: the flag speaks for the whole answer,
+    // so one failed read drops the definition parameters of every row, and no further read is made.
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> schemas;
+    out.definition_parameters_included = static_cast<bool>(used.schema_fn);
+    if (used.schema_fn) {
+        for (const auto& plugin : *plugins) {
+            if (schemas.contains(plugin.name))
+                continue;
+            auto read = used.schema_fn(plugin.name);
+            if (!read) {
+                out.definition_parameters_included = false;
+                break;
+            }
+            schemas.emplace(plugin.name, std::move(*read));
+        }
+    }
+    if (out.definition_parameters_included)
+        used.schema_fn = [&schemas](const std::string& plugin) {
+            return schemas[plugin];
+        };
+    else
+        used.schema_fn = nullptr;
     const std::string agent_os = used.agent_os_fn ? used.agent_os_fn(agent_id) : std::string{};
     out.rows = build_hw_action_rows(*plugins, agent_os, used, /*include_containment=*/true);
     return out;

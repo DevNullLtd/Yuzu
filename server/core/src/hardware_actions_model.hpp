@@ -16,6 +16,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstddef>
 #include <expected>
 #include <functional>
 #include <optional>
@@ -37,8 +38,9 @@ struct HwPluginActions {
 
 /// One row of the catalogue. `cap` is `nullopt` when `plugin.action` fails
 /// `CommandCapabilityRegistry::classify` (Unclassified, not in the compile-time catalogue, or
-/// Ambiguous, two fragments claiming the same pair). POST /api/command would 400 either case, so
-/// the lens renders the row disabled and the twins report `dispatchable: false`.
+/// Ambiguous, two fragments claiming the same pair) or either name is one `bad_hw_ident` refuses.
+/// POST /api/command would 400 each case, so the lens renders the row disabled and the twins
+/// report `dispatchable: false`, a null `classification` and no parameters.
 struct HwActionRow {
     std::string plugin;
     std::string action;
@@ -64,9 +66,10 @@ using HwClassifyFn = std::function<std::expected<CommandCapability, Classificati
 
 /// Enabled `InstructionDefinition`s' `parameter_schema` for one plugin, keyed by action name
 /// (object-shaped schemas only, the same filter `discover_routes.cpp`'s catalogue join applies).
-/// An action with no entry falls back to the manifest hints.
-using HwSchemaFn =
-    std::function<std::unordered_map<std::string, std::string>(const std::string& plugin)>;
+/// An action with no entry falls back to the manifest hints. nullopt = the definitions could not
+/// be read (no store, or a failed query), which is not the same as a plugin with none.
+using HwSchemaFn = std::function<std::optional<std::unordered_map<std::string, std::string>>(
+    const std::string& plugin)>;
 
 /// One plugin's pre-serialised plugin-docs manifest JSON (`plugin_docs_manifest`), nullopt when
 /// no manifest documents that plugin.
@@ -94,7 +97,9 @@ struct HwActionSources {
 
 /// The rows, in the agent's reported order. `include_containment == false` leaves out the four
 /// firewall containment actions (the lens does so while the containment UI is hidden); the twins
-/// pass true and list every action.
+/// pass true and list every action. After the first `schema_fn` call that answers nullopt no
+/// further call is made (each can wait on a saturated pool), and that plugin and the ones after it
+/// take their parameters from the manifest.
 [[nodiscard]] std::vector<HwActionRow>
 build_hw_action_rows(const std::vector<HwPluginActions>& plugins, std::string_view agent_os,
                      const HwActionSources& sources, bool include_containment);
@@ -110,6 +115,9 @@ struct HwActionQuery {
 /// The twins' answer for one device.
 struct HwActionCatalogue {
     std::optional<std::vector<HwActionRow>> rows; ///< nullopt = the agent has no live session
+    /// False when the caller may not see definition-derived parameters, when any definition read
+    /// of this request failed (then NO row carries them), and for an offline device (nothing was
+    /// consulted).
     bool definition_parameters_included{false};
 };
 
