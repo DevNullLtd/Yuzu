@@ -525,6 +525,16 @@ bool has(const std::vector<std::string>& v, const std::string& x) {
     return std::ranges::find(v, x) != v.end();
 }
 
+/// An absolute directory in the host's own spelling, for a list the store keeps: Windows takes only `X:/dir`.
+/// For a list whose content the case does not match against the Rig's tree.
+std::string host_dir(std::string posix) {
+#ifdef _WIN32
+    return "C:" + posix;
+#else
+    return posix;
+#endif
+}
+
 } // namespace
 
 TEST_CASE("imprint baseline: a slice stores every name, a hard link as two names of one file", "[imprint][baseline]") {
@@ -1055,7 +1065,7 @@ TEST_CASE("imprint baseline: settings changed during a hash store no digest and 
     const auto plain = r.hasher;
     r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d, const std::function<bool()>& b) {
         SettingsChange list;
-        list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+        list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
         REQUIRE(r.db->update_settings(list).has_value());
         return plain(path, d, b);
     };
@@ -1353,7 +1363,7 @@ TEST_CASE("imprint baseline: a sync under settings that have changed stores noth
     r.tree.add_dir("/r/data");
     r.listing_ids["/r/data"] = 88;
     SettingsChange list;
-    list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+    list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
     REQUIRE(r.db->update_settings(list).has_value());
     CHECK(r.sync().outcome == SyncOutcome::stale);
     CHECK(r.volume_state(second.volume_key) == "absent");
@@ -1611,7 +1621,7 @@ TEST_CASE("imprint baseline: a list changed mid-hash records no digest and leave
     const auto plain = r.hasher;
     r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d, const std::function<bool()>& b) {
         SettingsChange list;
-        list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+        list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
         REQUIRE(r.db->update_settings(list).has_value());
         return plain(path, d, b);
     };
@@ -1624,7 +1634,14 @@ TEST_CASE("imprint baseline: a list changed mid-hash records no digest and leave
 
 namespace {
 
+/// Sets the stored list. The Rig's tree is spelt in POSIX paths ("/r/..."), and the store keeps only the host's own
+/// spelling of a directory (Windows: X:/dir), so a case that stores a list naming that tree runs where the tree's
+/// spelling is the host's and is a visible skip on Windows. The rules it proves are host-independent; the Windows
+/// spelling is proved by test_imprint_exclusions.cpp and by the shell's own cases.
 void set_excluded(Rig& r, std::vector<std::string> dirs) {
+#ifdef _WIN32
+    SKIP("this case names the Rig's POSIX-spelt tree in the stored list, which Windows refuses");
+#endif
     SettingsChange list;
     list.excluded_dirs = std::move(dirs);
     REQUIRE(r.db->update_settings(list).has_value());

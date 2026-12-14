@@ -113,6 +113,15 @@ void plant_healthy_store(const fs::path& p) {
     raw_exec(d.get(), "CREATE TABLE marker(v TEXT); INSERT INTO marker VALUES ('healthy')");
 }
 
+/// An absolute directory in the host's own spelling, for a list the store keeps: Windows takes only `X:/dir`.
+std::string host_dir(std::string posix) {
+#ifdef _WIN32
+    return "C:" + posix;
+#else
+    return posix;
+#endif
+}
+
 } // namespace
 
 TEST_CASE("imprint db: a fresh open creates schema v1 with the ruled defaults, owner-only",
@@ -214,10 +223,10 @@ TEST_CASE("imprint db: the excluded directories are a stored setting that writes
     CHECK((*db)->settings()->excluded_dirs.empty()); // the default is no directory
 
     SettingsChange dirs_only;
-    dirs_only.excluded_dirs = std::vector<std::string>{"/b/two", "/a/one"};
+    dirs_only.excluded_dirs = std::vector<std::string>{host_dir("/b/two"), host_dir("/a/one")};
     const auto stored = (*db)->update_settings(dirs_only);
     REQUIRE(stored.has_value());
-    CHECK(stored->excluded_dirs == std::vector<std::string>{"/a/one", "/b/two"}); // the one spelling
+    CHECK(stored->excluded_dirs == std::vector<std::string>{host_dir("/a/one"), host_dir("/b/two")}); // the one spelling
     CHECK(*(*db)->settings() == *stored);
     CHECK(stored->enabled);
     CHECK(stored->budget_bytes == kDefaultBudgetBytes);
@@ -668,7 +677,7 @@ TEST_CASE("imprint db: a walk position is stored under the fence it was planned 
 
     // The list changed after the work was planned: the old fence stores nothing.
     SettingsChange list;
-    list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+    list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
     REQUIRE((*db)->update_settings(list).has_value());
     CHECK(*(*db)->reset_progress(fence, id, "ident-3", 40) == FencedWrite::stale);
     CHECK((*(*db)->progress(id))->volume_identity == "ident-2");
@@ -1034,7 +1043,7 @@ TEST_CASE("imprint db: a slice planned under settings that are gone stores nothi
 
     SECTION("the list changed") {
         SettingsChange list;
-        list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+        list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
         REQUIRE(s.db->update_settings(list).has_value());
     }
     SECTION("the switch is off") {
@@ -1447,7 +1456,7 @@ TEST_CASE("imprint db: admission reads the settings stored now and writes nothin
     }
     SECTION("the excluded list changed between the snapshot and the call") {
         SettingsChange list;
-        list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+        list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
         REQUIRE(s.db->update_settings(list).has_value());
         const auto answer = s.db->admit(fence, s.volume, 100 * kGiB, 50);
         REQUIRE(answer.has_value());
@@ -1460,7 +1469,7 @@ TEST_CASE("imprint db: admission reads the settings stored now and writes nothin
 
 namespace {
 
-std::string scope_of(const char* name) { return (fs::path("/vol/a") / name).string(); }
+std::string scope_of(const char* name) { return std::string{"/vol/a/"} + name; }
 
 std::string explain(const Store& s, const char* sql) {
     auto raw = raw_open(s.db_path());
@@ -1816,7 +1825,7 @@ TEST_CASE("imprint db: a digest planned under settings that are gone is not reco
                                      position(fence, "c"), 1) == EnumerationStore::stored);
     const auto f = (*s.db->pending_batch(-1, 0, 10))[0];
     SettingsChange list;
-    list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+    list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
     REQUIRE(s.db->update_settings(list).has_value());
     Sha256Digest sha{};
     CHECK(*s.db->record_digest(fence, f.file_row, f.size, f.mtime_ns, sha, {}, {f.size, f.file_row}, 5) ==
@@ -1842,7 +1851,7 @@ TEST_CASE("imprint db: a refreshed file keeps the stamp it holds and the pass mo
     CHECK(*s.db->digest_cursor() == DigestCursor{f.size, f.file_row, 0, 0});
 
     SettingsChange list;
-    list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+    list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
     REQUIRE(s.db->update_settings(list).has_value());
     seen.size = 99;
     CHECK(*s.db->refresh_file(fence, seen, {99, 7}) == FencedWrite::stale);
@@ -1866,7 +1875,7 @@ TEST_CASE("imprint db: a digest pass is stamped when it starts and when it ends"
     CHECK(s.db->pending_batch(0, 0, 10)->size() == 1);
 
     SettingsChange list;
-    list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+    list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
     REQUIRE(s.db->update_settings(list).has_value());
     CHECK(*s.db->mark_digest_pass(fence, DigestPass::started, 200) == FencedWrite::stale);
     CHECK(*s.db->mark_digest_pass(fence, DigestPass::completed, 200) == FencedWrite::stale);
@@ -1932,7 +1941,7 @@ TEST_CASE("imprint db: a volume sync adds, restores, marks and detaches volumes 
 
     // under a fence the settings have left, nothing is stored
     SettingsChange list;
-    list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+    list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
     REQUIRE(s.db->update_settings(list).has_value());
     unit.volume_key = "k3";
     CHECK(s.db->apply_volume_sync(fence, unit, 17)->stale);
@@ -1977,7 +1986,7 @@ TEST_CASE("imprint db: an exclusion change replaces the operator's rows and rest
     CHECK(progress->volume_identity == "id");
 
     SettingsChange list;
-    list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+    list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
     REQUIRE(s.db->update_settings(list).has_value());
     CHECK(*s.db->apply_exclusion_change(fence, s.volume, fresh, {}, 10) == FencedWrite::stale);
     CHECK(s.db->coverage(s.volume)->size() == 3);
@@ -2397,7 +2406,7 @@ TEST_CASE("imprint db: make_room reads the settings stored now, not the ones its
     }
     SECTION("the excluded list changed") {
         SettingsChange list;
-        list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+        list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
         REQUIRE(s.db->update_settings(list).has_value());
         CHECK(*s.db->make_room(fence, 100 * kGiB, 200, 2) == MakeRoom::stale);
     }
