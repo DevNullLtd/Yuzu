@@ -19,7 +19,7 @@
 /// reachable via an operator-attributable RBAC decision — they run on the
 /// server's own schedule/reconcile loops (or, for `__sync__.now`, behind a
 /// route that gates the operator itself and then dispatches as the system),
-/// or, for `component_inventory.sweep`, inside the agent:
+/// or, for `components.sweep`, inside the agent:
 ///
 ///   - `echo.fleet_snapshot` (`server.cpp:2427`) — the periodic fleet-wide
 ///     snapshot pull. Read-only: it asks agents to report, it does not
@@ -41,7 +41,7 @@
 ///   - `__sync__.settings` (SAM-39, heartbeat reconcile in server.cpp) — the effective software
 ///     collection settings sent to an agent whose reported version differs. Mutating-but-
 ///     reversible: a later push supersedes it and a replay is idempotent.
-///   - `component_inventory.sweep` — the one bounded walk for all component
+///   - `components.sweep` — the one bounded walk for all component
 ///     kinds. Read-only. For the agent's daily software sync, which calls it
 ///     in process once per collection; the server never sends it.
 namespace yuzu::server::capdecls {
@@ -120,7 +120,7 @@ inline constexpr std::array<CommandCapability, 6> kCoreDispatchCapabilities{{
         // sends it, and this row is what refuses an operator who tries. Read-only: nothing on the
         // endpoint changes but the plugin's own cost keys. The securable/operation never admit
         // anyone (system_reserved); they name the data the rows are.
-        .plugin = "component_inventory",
+        .plugin = "components",
         .action = "sweep",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,

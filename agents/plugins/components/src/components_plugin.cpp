@@ -300,7 +300,7 @@ yuzu::components::WalkPolicy native_policy([[maybe_unused]] const yuzu::componen
 
 class ComponentInventoryPlugin final : public yuzu::Plugin {
 public:
-    std::string_view name() const noexcept override { return "component_inventory"; }
+    std::string_view name() const noexcept override { return "components"; }
     std::string_view version() const noexcept override { return "1.3.0"; }
     std::string_view description() const noexcept override {
         return "Installed software components found in application trees (Java archives, native libraries, "

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""test_components_definition.py -- ties the C++ row grammar of the component_inventory
+"""test_components_definition.py -- ties the C++ row grammar of the components
 plugin (component_scan.hpp format_component_row:
 `comp|<java|native|python|node>|<name>|<version>|<version_source>|<path>|<size>|<mtime>|<anchor_app>`) to the
 definitions YAML that ships it (one per action: scan, native, python and node), so a reordered or renamed result column fails here rather than only in a
@@ -39,7 +39,7 @@ class ComponentInventoryDefinitionColumns(unittest.TestCase):
         for action in ACTIONS:
             d = _definition(action)
             self.assertEqual(d["metadata"]["id"], f"crossplatform.components.{action}")
-            self.assertEqual(d["spec"]["execution"]["plugin"], "component_inventory")
+            self.assertEqual(d["spec"]["execution"]["plugin"], "components")
             self.assertEqual(d["spec"]["parameters"]["properties"], {})
             # python and node have no Windows leg yet (planned, #8440): their definitions stay off Windows.
             want = ["darwin", "linux", "windows"] if action in ("scan", "native") else ["darwin", "linux"]
@@ -90,7 +90,7 @@ class ComponentInventoryDefinitionColumns(unittest.TestCase):
     def test_native_definition_states_the_on_by_default_contract_and_the_bounds(self):
         d = _definition("native")
         text = " ".join(d["metadata"]["description"].split())
-        for needle in ("on by default", "switches it off", "/api/v1/plugin-config/component_inventory/kill-switch",
+        for needle in ("on by default", "switches it off", "/api/v1/plugin-config/components/kill-switch",
                        "action=native", "5,000 rows", "package_tree_skipped", "/usr/local/lib"):
             self.assertIn(needle, text)
         self.assertNotIn("switched off until", text)

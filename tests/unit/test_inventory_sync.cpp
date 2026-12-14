@@ -1562,7 +1562,7 @@ int fake_component_execute(YuzuCommandContext* ctx, const char* action, const Yu
 
 const char* const kFakeComponentActions[] = {"scan", "native", "python", "node", "sweep", nullptr};
 const YuzuPluginDescriptor kFakeComponentDesc = {YUZU_PLUGIN_ABI_VERSION,
-                                                 "component_inventory",
+                                                 "components",
                                                  "1.0.0",
                                                  "test fake",
                                                  kFakeComponentActions,
@@ -1572,7 +1572,7 @@ const YuzuPluginDescriptor kFakeComponentDesc = {YUZU_PLUGIN_ABI_VERSION,
                                                  nullptr};
 
 SyncPluginMap with_component(SyncPluginMap m) {
-    m["component_inventory"] = &kFakeComponentDesc;
+    m["components"] = &kFakeComponentDesc;
     return m;
 }
 
@@ -7259,7 +7259,7 @@ namespace {
 // A source over installed_apps and the component plugin only, so a runner sees one call for each
 // per pass, apps first.
 SyncPluginMap apps_and_component() {
-    return {{"installed_apps", &kFakeIa}, {"component_inventory", &kFakeComponentDesc}};
+    return {{"installed_apps", &kFakeIa}, {"components", &kFakeComponentDesc}};
 }
 // A runner that ends every second call (the component's) with `outcome`, without running it.
 yuzu::agent::CollectorTuning component_call_ends(yuzu::shared::BoundedCallStatus outcome) {
@@ -7337,7 +7337,7 @@ TEST_CASE("component facet: every answer that is not a usable read is status-onl
         if (k.native_off)
             c.enabled->set({{"component_inventory_native", false}});
         if (k.busy)
-            REQUIRE(c.workers->try_begin("component_inventory"));
+            REQUIRE(c.workers->try_begin("components"));
         g_fake[0].out["list_inventory"] = "inv|alpha|1.0|Acme\ninv|beta|2.1|Acme\ninv|gamma|3.0|Acme\n";
         const auto run = run_cycle(c, true);
         REQUIRE(run.comp.has_value());
@@ -7352,7 +7352,7 @@ TEST_CASE("component facet: every answer that is not a usable read is status-onl
         CHECK(apps->status == "delta");
         CHECK(apps->adds.size() == 1);
         if (k.busy)
-            c.workers->end("component_inventory");
+            c.workers->end("components");
         fake_all_supported();
     }
 }
@@ -7883,7 +7883,7 @@ TEST_CASE("component facet: an acknowledged status-only section releases the hol
     fake_all_supported();
     // Only the component plugin is loaded: the eleven table facets are status-only (`not_loaded`),
     // so no acked set exists anywhere; the acknowledgement of those sections is the release.
-    Collector c({{"component_inventory", &kFakeComponentDesc}}, must_complete_tuning());
+    Collector c({{"components", &kFakeComponentDesc}}, must_complete_tuning());
     standard_rows();
     const auto first = run_cycle(c, true);
     CHECK(g_comp.calls == 0);
@@ -7896,7 +7896,7 @@ TEST_CASE("component facet: an acknowledged status-only section releases the hol
     CHECK(next.comp->status == "full");
     // Sync now after that acknowledgement does not hold it again: a forced send clears the
     // status bookkeeping, not the fact that the server has answered.
-    Collector sync_now({{"component_inventory", &kFakeComponentDesc}}, must_complete_tuning());
+    Collector sync_now({{"components", &kFakeComponentDesc}}, must_complete_tuning());
     REQUIRE(run_cycle(sync_now, true).comp.has_value());
     sync_now.ack();
     sync_now.pass_cooldown();
@@ -7909,7 +7909,7 @@ TEST_CASE("component facet: an acknowledged status-only section releases the hol
     REQUIRE(forced_comp != nullptr);
     CHECK(forced_comp->status == "full");
     // A nacked first report releases nothing.
-    Collector nacked({{"component_inventory", &kFakeComponentDesc}}, must_complete_tuning());
+    Collector nacked({{"components", &kFakeComponentDesc}}, must_complete_tuning());
     REQUIRE(run_cycle(nacked, true).comp.has_value());
     nacked.ack({"installed_software"});
     const int before = g_comp.calls;
@@ -7924,7 +7924,7 @@ TEST_CASE("component facet: a nack after the release leaves the hold released",
     fake_all_supported();
     // Only the component plugin is loaded: no table facet holds an acked set, so the release rests
     // on the acknowledgement this process has seen.
-    Collector c({{"component_inventory", &kFakeComponentDesc}}, must_complete_tuning());
+    Collector c({{"components", &kFakeComponentDesc}}, must_complete_tuning());
     standard_rows();
     REQUIRE(run_cycle(c, true).comp.has_value()); // held
     c.ack();
@@ -7944,7 +7944,7 @@ TEST_CASE("component facet: a restart whose only acknowledgements were status-on
           "one cycle",
           "[sync][collector][component]") {
     fake_all_supported();
-    Collector c({{"component_inventory", &kFakeComponentDesc}}, must_complete_tuning());
+    Collector c({{"components", &kFakeComponentDesc}}, must_complete_tuning());
     standard_rows();
     REQUIRE(run_cycle(c, true).comp.has_value());
     c.ack(); // status-only: the acked sets stay empty and the release lives in memory alone

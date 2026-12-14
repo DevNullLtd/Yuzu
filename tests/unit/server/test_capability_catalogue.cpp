@@ -175,7 +175,7 @@ struct LabeledSpan {
         {"update_source_trust", capdecls::plugin_action_catalogue_update_source_trust(), false},
         {"app_control", capdecls::plugin_action_catalogue_app_control(), false},
         {"firmware_posture", capdecls::plugin_action_catalogue_firmware_posture(), false},
-        {"component_inventory", capdecls::plugin_action_catalogue_components(), false},
+        {"components", capdecls::plugin_action_catalogue_components(), false},
         {"runtimes", capdecls::plugin_action_catalogue_runtimes(), false},
         {"platform_security", capdecls::plugin_action_catalogue_platform_security(), false},
         {"browser_inventory", capdecls::plugin_action_catalogue_browser_inventory(), false},
@@ -1257,12 +1257,12 @@ TEST_CASE("capability catalogue: runtimes.dotnet, runtimes.jvm and runtimes.pyth
     }
 }
 
-/// Exact-row pin for `component_inventory.scan`, `.native`, `.python` and `.node`, the four rows of
+/// Exact-row pin for `components.scan`, `.native`, `.python` and `.node`, the four rows of
 /// its fragment. `Inventory` (a software-inventory fact), not `Infrastructure`: all four are seeded
 /// securables, so the generic invariants accept either and only this pin catches a silent
 /// re-typing. `native` is on by default and switched off by the action-level kill switch, so its gate
 /// stays None: a gate here would be a second, different off-switch. `python` and `node` ship enabled, gate None.
-TEST_CASE("capability catalogue: component_inventory's four rows pin their exact classification",
+TEST_CASE("capability catalogue: components's four rows pin their exact classification",
           "[server][dispatch][capability]") {
     const auto rows = capdecls::plugin_action_catalogue_components();
     REQUIRE(rows.size() == 4);
@@ -1270,7 +1270,7 @@ TEST_CASE("capability catalogue: component_inventory's four rows pin their exact
     for (std::size_t i = 0; i < 4; ++i) {
         const auto& row = rows[i];
         INFO("action " << kActions[i]);
-        CHECK(row.plugin == "component_inventory");
+        CHECK(row.plugin == "components");
         CHECK(row.action == kActions[i]);
         CHECK(row.dispatch_class == DispatchClass::ReadOnly);
         CHECK(row.mutability == Mutability::None);

@@ -720,7 +720,7 @@ namespace {
 
 // The component facet's one dispatch and its kind table (the `kinds` words, and the status-row
 // action and switch suffix of each).
-constexpr std::string_view kComponentPlugin = "component_inventory";
+constexpr std::string_view kComponentPlugin = "components";
 // The plugin-wide collection switch and the prefix of the per-kind switches (`<prefix><action>`).
 constexpr std::string_view kComponentSwitch = "component_inventory";
 constexpr std::string_view kComponentSwitchPrefix = "component_inventory_";

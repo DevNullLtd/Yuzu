@@ -1479,31 +1479,31 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"sccm.site", "Get SCCM site assignment info"},
         // firmware_posture
         {"firmware_posture.firmware", "Report BIOS/firmware vendor, version, release date and update-pending posture"},
-        // component_inventory
-        {"component_inventory.scan",
+        // components
+        {"components.scan",
          "List Java archives (.jar/.war/.ear) and the libraries nested one level inside them "
          "under the machine-wide application roots, with name, version, version source, path, "
          "size and anchor application (Linux, macOS and Windows; read-only, no "
          "subprocess, machine roots only)"},
-        {"component_inventory.native",
+        {"components.native",
          "List versioned shared libraries (ELF .so on Linux, Mach-O .dylib on macOS, PE .dll "
          "on Windows) shipped inside applications under the machine-wide application roots, "
          "with name, version, version source, path, size and anchor application, at most "
          "5,000 rows (Linux, macOS and Windows; read-only, no subprocess; package-owned trees "
          "are not read; on by default; the kill switch with action=native switches it off)"},
-        {"component_inventory.python",
+        {"components.python",
          "List installed Python distributions (the METADATA, PKG-INFO or .egg-info file of each) "
          "under the machine-wide Python roots, with name, version, version source, path, size "
          "and anchor application, at most 20,000 rows (Linux and macOS; Windows planned; "
          "read-only, no subprocess, nothing is run; per-user installs are not read; enabled "
          "by default)"},
-        {"component_inventory.node",
+        {"components.node",
          "List installed Node packages (the package.json of each package under a node_modules "
          "directory) under the machine-wide Node roots, with name, version, version source, "
          "path, size and anchor application, at most 20,000 rows (Linux and macOS; Windows "
          "planned; read-only, no subprocess, nothing is run; per-user installs are not read; "
          "enabled by default)"},
-        {"component_inventory.sweep",
+        {"components.sweep",
          "One bounded walk for all component kinds (Java archives, Python distributions, Node "
          "packages, native libraries), for the agent's daily software sync; the server refuses "
          "an operator dispatch (read-only, no subprocess, machine roots only)"},

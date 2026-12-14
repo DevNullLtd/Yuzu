@@ -458,20 +458,20 @@ TEST_CASE("collection settings resolve: the kill fold ORs a key's entries and fa
         CHECK(std::ranges::none_of(*killed, [](const auto& kv) { return kv.second; }));
     }
     SECTION("the plugin-wide switch off and sweep on: the collector key reads off") {
-        off = {{"component_inventory", ""}};
+        off = {{"components", ""}};
         const auto killed = cs::fold_kill_switches(get);
         REQUIRE(killed.has_value());
         CHECK(killed->at("component_inventory"));
         CHECK_FALSE(killed->at("component_inventory_native"));
     }
     SECTION("sweep off and the plugin-wide switch on: the collector key reads off") {
-        off = {{"component_inventory", "sweep"}};
+        off = {{"components", "sweep"}};
         const auto killed = cs::fold_kill_switches(get);
         REQUIRE(killed.has_value());
         CHECK(killed->at("component_inventory"));
     }
     SECTION("one carried key that cannot be read answers nothing") {
-        broken = {"component_inventory", "native"};
+        broken = {"components", "native"};
         CHECK_FALSE(cs::fold_kill_switches(get).has_value());
     }
     SECTION("one collection plugin that cannot be read answers nothing") {

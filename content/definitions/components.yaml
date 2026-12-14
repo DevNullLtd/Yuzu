@@ -2,7 +2,7 @@
 ## Reports Java archives and the libraries nested inside them (action scan), versioned shared
 ## libraries (action native), installed Python distributions (action python) and Node packages
 ## (action node), found by reading application trees. Read-only, zero subprocess.
-## Plugin: component_inventory | Actions: scan, native, python, node (one definition each, in that order)
+## Plugin: components | Actions: scan, native, python, node (one definition each, in that order)
 ##
 ## ---- scan ----
 ##
@@ -89,7 +89,7 @@ spec:
   platforms: [darwin, linux, windows]
 
   execution:
-    plugin: component_inventory
+    plugin: components
     action: scan
     concurrency: per-device
 
@@ -163,7 +163,7 @@ spec:
 
   compatibility:
     minAgentVersion: 1.0.0
-    requiredPlugins: [component_inventory]
+    requiredPlugins: [components]
 
 status:
   phase: active
@@ -171,8 +171,8 @@ status:
 ## ---- native ----
 ## Versioned shared libraries shipped inside applications: ELF .so files on Linux, Mach-O .dylib
 ## files on macOS, PE .dll files on Windows. Read-only, no subprocess. ON BY DEFAULT: an operator
-## switches it off with PUT /api/v1/plugin-config/component_inventory/kill-switch and action=native
-## (an action-level row; component_inventory.scan is unaffected).
+## switches it off with PUT /api/v1/plugin-config/components/kill-switch and action=native
+## (an action-level row; components.scan is unaffected).
 ##
 ## SHIPPED LEGS: Linux, macOS and Windows, machine-wide roots only. The Windows leg is declared
 ## supported on the measured scope (one host, Windows 11 build 26200, elevated administrator session)
@@ -236,7 +236,7 @@ metadata:
     applications under the machine-wide application roots: one row per library (name, version and
     where the version came from, path, size, modification time and the application folder it sits
     under), at most 5,000 rows. This action is on by default; an operator switches it off with PUT
-    /api/v1/plugin-config/component_inventory/kill-switch and action=native. Linux reads /opt and /usr/local/lib and never the package manager's own trees;
+    /api/v1/plugin-config/components/kill-switch and action=native. Linux reads /opt and /usr/local/lib and never the package manager's own trees;
     macOS reads /Applications, /usr/local and /opt/homebrew and does not enter the Homebrew Cellar
     trees, naming that in the package_tree_skipped token; Windows reads Program Files and Program
     Files (x86) on fixed drives, takes the version from the file's fixed file version, does not
@@ -261,7 +261,7 @@ spec:
   platforms: [darwin, linux, windows]
 
   execution:
-    plugin: component_inventory
+    plugin: components
     action: native
     concurrency: per-device
 
@@ -335,7 +335,7 @@ spec:
 
   compatibility:
     minAgentVersion: 1.0.0
-    requiredPlugins: [component_inventory]
+    requiredPlugins: [components]
 
 status:
   phase: active
@@ -377,7 +377,7 @@ spec:
   platforms: [darwin, linux]
 
   execution:
-    plugin: component_inventory
+    plugin: components
     action: python
     concurrency: per-device
 
@@ -451,7 +451,7 @@ spec:
 
   compatibility:
     minAgentVersion: 1.0.0
-    requiredPlugins: [component_inventory]
+    requiredPlugins: [components]
 
 status:
   phase: active
@@ -492,7 +492,7 @@ spec:
   platforms: [darwin, linux]
 
   execution:
-    plugin: component_inventory
+    plugin: components
     action: node
     concurrency: per-device
 
@@ -566,7 +566,7 @@ spec:
 
   compatibility:
     minAgentVersion: 1.0.0
-    requiredPlugins: [component_inventory]
+    requiredPlugins: [components]
 
 status:
   phase: active

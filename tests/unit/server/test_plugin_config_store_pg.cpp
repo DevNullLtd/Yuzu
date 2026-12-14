@@ -736,8 +736,8 @@ TEST_CASE("component kill switches: precedence of the plugin row and the action 
     }
 
     SECTION("a plugin-wide off beside an operator's enabled native row") {
-        REQUIRE(w.store.set_kill_switch("component_inventory", "", false, "off", "bob").has_value());
-        REQUIRE(w.store.set_kill_switch("component_inventory", "native", true, "on", "bob")
+        REQUIRE(w.store.set_kill_switch("components", "", false, "off", "bob").has_value());
+        REQUIRE(w.store.set_kill_switch("components", "native", true, "on", "bob")
                     .has_value());
         const auto killed = component_killed(w.store);
         CHECK(killed.at("component_inventory"));
@@ -748,7 +748,7 @@ TEST_CASE("component kill switches: precedence of the plugin row and the action 
     }
 
     SECTION("a plugin-wide off with no action row: all five read off") {
-        REQUIRE(w.store.set_kill_switch("component_inventory", "", false, "off", "bob").has_value());
+        REQUIRE(w.store.set_kill_switch("components", "", false, "off", "bob").has_value());
         const auto killed = component_killed(w.store);
         CHECK(killed.size() == 5);
         for (const auto& [key, off] : killed)
@@ -756,35 +756,35 @@ TEST_CASE("component kill switches: precedence of the plugin row and the action 
     }
 
     SECTION("an action=native off row alone reads only native off") {
-        REQUIRE(w.store.set_kill_switch("component_inventory", "native", false, "off", "bob")
+        REQUIRE(w.store.set_kill_switch("components", "native", false, "off", "bob")
                     .has_value());
         for (const auto& [key, off] : component_killed(w.store))
             CHECK(off == (key == "component_inventory_native"));
     }
 
     SECTION("an action=sweep off row alone reads the collector off and every kind on") {
-        REQUIRE(w.store.set_kill_switch("component_inventory", "sweep", false, "off", "bob")
+        REQUIRE(w.store.set_kill_switch("components", "sweep", false, "off", "bob")
                     .has_value());
         for (const auto& [key, off] : component_killed(w.store))
             CHECK(off == (key == "component_inventory"));
     }
 
     SECTION("a plugin-wide off beside an enabled sweep row still reads the collector off") {
-        REQUIRE(w.store.set_kill_switch("component_inventory", "", false, "off", "bob").has_value());
-        REQUIRE(w.store.set_kill_switch("component_inventory", "sweep", true, "on", "bob")
+        REQUIRE(w.store.set_kill_switch("components", "", false, "off", "bob").has_value());
+        REQUIRE(w.store.set_kill_switch("components", "sweep", true, "on", "bob")
                     .has_value());
         CHECK(component_killed(w.store).at("component_inventory"));
     }
 
     SECTION("an enabled sweep row alone changes nothing") {
-        REQUIRE(w.store.set_kill_switch("component_inventory", "sweep", true, "on", "bob")
+        REQUIRE(w.store.set_kill_switch("components", "sweep", true, "on", "bob")
                     .has_value());
         for (const auto& [key, off] : component_killed(w.store))
             CHECK_FALSE(off);
     }
 }
 
-TEST_CASE("ServerImpl's boot sequence seeds no component_inventory kill switch, at either level "
+TEST_CASE("ServerImpl's boot sequence seeds no components kill switch, at either level "
           "— source tripwire against server.cpp, since a full ServerImpl construction is not "
           "practical at the unit level",
           "[server][killswitch][source_tripwire]") {
@@ -794,7 +794,7 @@ TEST_CASE("ServerImpl's boot sequence seeds no component_inventory kill switch, 
                              std::istreambuf_iterator<char>()};
 
     CHECK(source.find(std::string{"seed_action_kill_"} + "switch_default_off") == std::string::npos);
-    CHECK(source.find("seed_kill_switch_default_off(\n                    \"component_inventory\"") ==
+    CHECK(source.find("seed_kill_switch_default_off(\n                    \"components\"") ==
           std::string::npos);
 }
 

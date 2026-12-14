@@ -1628,9 +1628,9 @@ endforeach
 # --allow-running-no-tests, so a renamed tag fails loudly, as on 'agent tsan-heavy checkpoints'.
 if host_machine.system() == 'windows'
   test(
-    'component_inventory windows host walk',
+    'components windows host walk',
     agent_test_exe,
-    args: ['[component_inventory_host_walk]', '--durations=yes'],
+    args: ['[components_host_walk]', '--durations=yes'],
     suite: 'agent',
     timeout: 300,
     depends: agent_shard_deps,
@@ -4678,7 +4678,7 @@ test('runtimes definition columns',
 # component_inventory's definition-column contract (content/definitions/components.yaml):
 # row_kind first and the column order match the comp wire row component_scan.hpp emits; parses the
 # YAML directly.
-test('component_inventory definition columns',
+test('components definition columns',
   _python3_test,
   args: [files('test_components_definition.py')],
   suite: 'docs',

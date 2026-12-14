@@ -851,9 +851,9 @@ TEST_CASE("collection settings host route: effective settings over the pure reso
         CHECK(b["data"]["kill_switched"][0] == "runtimes");
     }
     SECTION("a component kill switch is carried: listed once and in the effective settings") {
-        REQUIRE(rig.plugins->set_kill_switch("component_inventory", "", false, "test", "tester")
+        REQUIRE(rig.plugins->set_kill_switch("components", "", false, "test", "tester")
                     .has_value());
-        REQUIRE(rig.plugins->set_kill_switch("component_inventory", "sweep", false, "test", "tester")
+        REQUIRE(rig.plugins->set_kill_switch("components", "sweep", false, "test", "tester")
                     .has_value());
         const auto b = rig.parse(*rig.call("GET", host1, boss));
         CHECK(b["data"]["effective"]["plugins"]["component_inventory"] == false);
@@ -864,7 +864,7 @@ TEST_CASE("collection settings host route: effective settings over the pure reso
         CHECK(b["data"]["kill_switched"][0] == "component_inventory");
     }
     SECTION("an action=sweep kill alone lists the collector key and nothing else") {
-        REQUIRE(rig.plugins->set_kill_switch("component_inventory", "sweep", false, "test", "tester")
+        REQUIRE(rig.plugins->set_kill_switch("components", "sweep", false, "test", "tester")
                     .has_value());
         const auto b = rig.parse(*rig.call("GET", host1, boss));
         REQUIRE(b["data"]["kill_switched"].size() == 1);

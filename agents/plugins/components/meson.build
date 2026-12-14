@@ -30,7 +30,7 @@ endif
 # Assigned (not anonymous) so tests/meson.build's link_depends can name this build output,
 # matching runtimes_plugin_lib.
 components_plugin_lib = shared_library(
-  'component_inventory',
+  'components',
   files(
     'src/components_plugin.cpp',
     'src/component_fs_posix.cpp',

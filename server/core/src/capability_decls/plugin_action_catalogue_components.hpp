@@ -8,7 +8,7 @@
 
 /// @file plugin_action_catalogue_components.hpp
 /// One fragment of the command capability catalogue: the four operator-dispatchable read-only
-/// actions of `component_inventory`
+/// actions of `components`
 /// (`agents/plugins/components/src/components_plugin.cpp`); the fifth, `sweep`,
 /// is system-reserved and its row is in core_dispatch_capabilities.hpp. Classified by READING the
 /// implementation.
@@ -21,7 +21,7 @@
 /// `native` is the same shape for shared libraries (ELF, Mach-O, PE): bounded, link-free, in-process
 /// reads of fixed machine roots, no subprocess, no parameter, nothing written. It is ReadOnly/None
 /// and `ExecuteGate::None` like `scan`; it is on by default, and an operator switches it off with
-/// PUT /api/v1/plugin-config/component_inventory/kill-switch with action=native, which the dispatch
+/// PUT /api/v1/plugin-config/components/kill-switch with action=native, which the dispatch
 /// gate honours.
 ///
 /// `python` and `node` are the same shape again, for interpreter installs and package trees
@@ -38,7 +38,7 @@ namespace detail {
 
 inline constexpr std::array<CommandCapability, 4> kPluginActionCatalogueComponents{{
     {
-        .plugin = "component_inventory",
+        .plugin = "components",
         .action = "scan",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
@@ -49,7 +49,7 @@ inline constexpr std::array<CommandCapability, 4> kPluginActionCatalogueComponen
         .execute_gate = ExecuteGate::None,
     },
     {
-        .plugin = "component_inventory",
+        .plugin = "components",
         .action = "native",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
@@ -60,7 +60,7 @@ inline constexpr std::array<CommandCapability, 4> kPluginActionCatalogueComponen
         .execute_gate = ExecuteGate::None,
     },
     {
-        .plugin = "component_inventory",
+        .plugin = "components",
         .action = "python",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
@@ -71,7 +71,7 @@ inline constexpr std::array<CommandCapability, 4> kPluginActionCatalogueComponen
         .execute_gate = ExecuteGate::None,
     },
     {
-        .plugin = "component_inventory",
+        .plugin = "components",
         .action = "node",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,

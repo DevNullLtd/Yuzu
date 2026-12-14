@@ -1700,7 +1700,7 @@ namespace {
 std::vector<SwComponent> sample_comp_rows(const char* sample) {
     namespace fs = std::filesystem;
     const fs::path p =
-        fs::path(YUZU_PLUGIN_SRC_DIR) / "component_inventory" / "docs" / "samples" / sample;
+        fs::path(YUZU_PLUGIN_SRC_DIR) / "components" / "docs" / "samples" / sample;
     REQUIRE(fs::exists(p));
     std::ifstream in(p);
     std::vector<SwComponent> rows;

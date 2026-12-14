@@ -1,6 +1,6 @@
 /**
- * test_components_local_dispatcher.cpp -- loads the ACTUAL built component_inventory
- * plugin (component_inventory.dylib / .so / .dll) via PluginHandle::load and drives it through
+ * test_components_local_dispatcher.cpp -- loads the ACTUAL built components
+ * plugin (components.dylib / .so / .dll) via PluginHandle::load and drives it through
  * yuzu::agent::LocalDispatcher.
  *
  * RUNS ON ALL THREE PLATFORMS, deliberately: no platform guard on this TU (a guarded dispatcher TU
@@ -11,8 +11,8 @@
  * the Program Files trees of the host, and the roots (from the shell's known-folder lookup) cannot be
  * pointed at a temporary tree, so the case costs three real walks, each ending only at the plugin's own
  * limits (45 s, 400,000 directory entries). That is more than any agent shard has room for, so the case
- * is hidden from every shard ([.]) and runs as its own entry, 'component_inventory windows host walk'
- * in tests/meson.build, selected by the tag [component_inventory_host_walk]; the descriptor,
+ * is hidden from every shard ([.]) and runs as its own entry, 'components windows host walk'
+ * in tests/meson.build, selected by the tag [components_host_walk]; the descriptor,
  * unknown-action and unknown-`kinds` cases stay in the shards on every OS. On Linux and macOS a dispatch would walk this
  * host's real application roots for the same bound, which the unit suites must not do, and the plugin
  * takes its roots from nothing a request or the environment can supply. The populated answers are
@@ -78,10 +78,10 @@ std::vector<std::string> captured_rows(const std::string& captured) {
 #endif
 void require_plugin_or_skip() {
     if (std::getenv("MESON_BUILD_ROOT") != nullptr) {
-        FAIL("component_inventory plugin library not found under meson test -- the plugin did not "
+        FAIL("components plugin library not found under meson test -- the plugin did not "
              "build, or link_depends is not forcing it to build before this test runs");
     }
-    WARN("component_inventory plugin library not found -- skipping the LocalDispatcher round-trip");
+    WARN("components plugin library not found -- skipping the LocalDispatcher round-trip");
 }
 #if defined(_MSC_VER)
 #pragma warning(pop)
@@ -96,7 +96,7 @@ constexpr const char* kPluginExt = ".so";
 #endif
 
 fs::path find_plugin() {
-    const std::string lib_name = std::string{"component_inventory"} + kPluginExt;
+    const std::string lib_name = std::string{"components"} + kPluginExt;
     std::vector<fs::path> candidates;
 #if defined(_MSC_VER)
 #pragma warning(push)
@@ -107,12 +107,12 @@ fs::path find_plugin() {
 #pragma warning(pop)
 #endif
     if (build_root)
-        candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "component_inventory" /
+        candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "components" /
                                 lib_name);
-    candidates.emplace_back(fs::path{"agents"} / "plugins" / "component_inventory" / lib_name);
-    candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "component_inventory" / lib_name);
+    candidates.emplace_back(fs::path{"agents"} / "plugins" / "components" / lib_name);
+    candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "components" / lib_name);
     for (const char* b : {"build-macos", "build-linux", "build-windows"})
-        candidates.emplace_back(fs::path{b} / "agents" / "plugins" / "component_inventory" / lib_name);
+        candidates.emplace_back(fs::path{b} / "agents" / "plugins" / "components" / lib_name);
     for (const auto& c : candidates)
         if (std::error_code ec; fs::exists(c, ec))
             return c;
@@ -140,15 +140,15 @@ std::optional<LoadedPlugin> load_plugin() {
 
 } // namespace
 
-TEST_CASE("component_inventory plugin: exactly five actions, `scan`, `native`, `python`, `node` and `sweep`, with "
+TEST_CASE("components plugin: exactly five actions, `scan`, `native`, `python`, `node` and `sweep`, with "
           "the declared legs",
-          "[runtime][component_inventory][descriptors]") {
+          "[runtime][components][descriptors]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
         return;
     }
-    CHECK(std::string_view{plugin->descriptor->name} == "component_inventory");
+    CHECK(std::string_view{plugin->descriptor->name} == "components");
     CHECK(std::string_view{plugin->descriptor->version} == "1.3.0");
 
     std::vector<std::string> actions;
@@ -187,8 +187,8 @@ TEST_CASE("component_inventory plugin: exactly five actions, `scan`, `native`, `
     }
 }
 
-TEST_CASE("component_inventory plugin: an unknown action is refused with one non-status line",
-          "[component_inventory][actions]") {
+TEST_CASE("components plugin: an unknown action is refused with one non-status line",
+          "[components][actions]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -209,9 +209,9 @@ TEST_CASE("component_inventory plugin: an unknown action is refused with one non
     CHECK(hrows[0] == "unknown action: no\\|such/");
 }
 
-TEST_CASE("component_inventory plugin: `sweep` with an unknown kind is refused with one non-status line and walks "
+TEST_CASE("components plugin: `sweep` with an unknown kind is refused with one non-status line and walks "
           "nothing",
-          "[component_inventory][actions]") {
+          "[components][actions]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -257,9 +257,9 @@ namespace {
 } // namespace
 
 // HIDDEN ([.]): three real walks of this host's Program Files, up to 45 s each, which no agent shard has
-// room for. It runs as the 'component_inventory windows host walk' entry (tests/meson.build).
-TEST_CASE("component_inventory plugin: on Windows scan, native and sweep answer a real status row, never unsupported",
-          "[.][component_inventory_host_walk]") {
+// room for. It runs as the 'components windows host walk' entry (tests/meson.build).
+TEST_CASE("components plugin: on Windows scan, native and sweep answer a real status row, never unsupported",
+          "[.][components_host_walk]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -350,8 +350,8 @@ TEST_CASE("component_inventory plugin: on Windows scan, native and sweep answer 
     CHECK((result.result_status == YUZU_RESULT_STATUS_OK || result.result_status == YUZU_RESULT_STATUS_CONSTRAINED));
 }
 
-TEST_CASE("component_inventory plugin: on Windows python and node answer the planned row at once",
-          "[component_inventory][actions]") {
+TEST_CASE("components plugin: on Windows python and node answer the planned row at once",
+          "[components][actions]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
