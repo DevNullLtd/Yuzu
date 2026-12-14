@@ -174,9 +174,9 @@ ceiling(Entry, Kind) ->
 %% (#10225: 484 of 600 streams still open at the client's deadline). A gateway
 %% with no margin still leaves every stream open at the client's deadline and
 %% fails the first assertion here; at 10 s that open count, not a closed
-%% connection, is what catches it, because Cowboy counts resets in fixed 10 s
-%% periods from the connection's start and a burst just after one period ends
-%% need not trip the limit.
+%% connection, is what catches it, because Cowboy counts resets in 10 s periods,
+%% the first starting with the connection, and a burst just after one period
+%% ends need not trip the limit.
 mgmt_deadline_before_caller_test_() ->
     {setup, fun setup/0, fun cleanup/1,
      {timeout, 60, fun mgmt_deadline_before_caller/0}}.
