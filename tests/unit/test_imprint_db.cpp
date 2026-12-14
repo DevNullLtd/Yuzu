@@ -302,6 +302,46 @@ TEST_CASE("imprint db: a planted symbolic link at the store is refused and its t
     CHECK(quarantined_copies(path).empty());
 }
 
+TEST_CASE("imprint db: a link at a sidecar name is refused and its target untouched",
+          "[imprint][db][open][hardening]") {
+    // Class 2: the final-name check covers imprint.db, and each of the three sidecar names too.
+    for (const char* sidecar : {"-wal", "-shm", "-journal"}) {
+        INFO(sidecar);
+        ScratchDir dir{"yuzu_test_imprint_sidelink_"};
+        const auto target = dir.path / "elsewhere.bin";
+        write_bytes(target, "not a store");
+        const auto path = dir.path / "imprint.db";
+        std::error_code ec;
+        fs::create_symlink(target, fs::path{path.string() + sidecar}, ec);
+        REQUIRE_FALSE(ec);
+
+        auto refused = ImprintDb::open(path);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().find("symbolic link") != std::string::npos);
+        CHECK(refused.error().find(sidecar) != std::string::npos);
+        CHECK(read_bytes(target) == "not a store");
+        CHECK(quarantined_copies(path).empty());
+    }
+}
+
+TEST_CASE("imprint db: a data directory reached through a link is opened through its target",
+          "[imprint][db][open][hardening]") {
+    // The documented rule (routed row clause 1): the directory is resolved once, so a link at the
+    // directory itself is followed, and only the final name is held to NOFOLLOW.
+    ScratchDir dir{"yuzu_test_imprint_dirlink_"};
+    const auto real = dir.path / "real";
+    fs::create_directories(real);
+    const auto link = dir.path / "linked";
+    std::error_code ec;
+    fs::create_directory_symlink(real, link, ec);
+    REQUIRE_FALSE(ec);
+
+    auto opened = ImprintDb::open(link / "imprint.db");
+    REQUIRE(opened.has_value());
+    CHECK(fs::exists(real / "imprint.db"));
+    CHECK((*opened)->settings().has_value());
+}
+
 TEST_CASE("imprint db: a store that cannot be made owner-only is not opened",
           "[imprint][db][open][hardening]") {
     // Class 1 (a hardening result is never discarded): the injected operation fails on the main
