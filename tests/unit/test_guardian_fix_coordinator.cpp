@@ -28,6 +28,9 @@ struct Actions : IFixActions {
     std::mutex mu;
     std::condition_variable cv;
     bool hold{false};
+    std::string hold_only; ///< hold just this value_name; empty = every write
+    std::atomic<bool> skip{false}; ///< an ungated write finds it cannot write yet
+    std::atomic<int> skipped{0};
     FixOutcome result{.attempted = true, .success = true, .action = "registry-write"};
     std::vector<std::string> wrote; ///< value_name of every apply
     std::thread::id wrote_on;       ///< thread of the latest apply
@@ -36,10 +39,16 @@ struct Actions : IFixActions {
                      const FixGate& may_write) noexcept override {
         if (may_write && !may_write({ComplianceVerdict::Drifted, "seen"}))
             return FixOutcome{};
+        if (!may_write && skip.load()) {
+            ++skipped;
+            return FixOutcome{};
+        }
         std::unique_lock<std::mutex> lk{mu};
         wrote.push_back(a.value_name);
         wrote_on = std::this_thread::get_id();
-        cv.wait_for(lk, 30s, [this] { return !hold; });
+        cv.wait_for(lk, 30s, [this, &a] {
+            return !hold || (!hold_only.empty() && hold_only != a.value_name);
+        });
         return result;
     }
     std::size_t count() {
@@ -472,7 +481,8 @@ TEST_CASE("fix coordinator: a refused record is kept and retried in order", "[gu
         rig.port->refuse = true;
     }
     rig.send(drift(rig, "a"));
-    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rig.actions->count() == 1 && rig.co->active_workers() == 0; }));
     rig.settle();
     rig.send(sweep(rig, "a", true));
     CHECK(rig.port->record_count() == 0);
@@ -610,12 +620,16 @@ TEST_CASE("fix coordinator: keys past the thread cap still write, without dispat
 
 TEST_CASE("fix coordinator: a stalled fixer is not given more events and does not hold up stop",
           "[guardian][fix]") {
-    Rig rig{GuardianFixCoordinator::Config{.fixer_stall = 20ms}};
+    Rig rig{GuardianFixCoordinator::Config{.fixer_stall = 500ms}};
     const auto dispatch = rig.co->dispatcher();
     rig.send(drift(rig, "a"));
     rig.expect(1, 1);
     auto release = std::make_shared<std::atomic<bool>>(false);
     auto entered = std::make_shared<std::atomic<bool>>(false);
+    struct Unblock { // a failed check must not leave the fixer spinning
+        std::shared_ptr<std::atomic<bool>> flag;
+        ~Unblock() { flag->store(true); }
+    } unblock{release};
     REQUIRE(dispatch("key", [release, entered](const FixPreRead&) {
         entered->store(true);
         while (!release->load())
@@ -674,4 +688,108 @@ TEST_CASE("fix coordinator: a withdrawn rule's thread goes without another rule 
     rig.advance(31s);
     REQUIRE(yuzu::test::spin_until(
         [&] { return !rig.co->dispatcher()("key", [](const FixPreRead&) {}); }));
+}
+
+namespace {
+FixSignal bounded(Rig& rig, const std::string& id, std::uint32_t attempts,
+                  std::uint64_t quiet_ms) {
+    FixSignal s = drift(rig, id);
+    s.assertion.resilience.mode = ResilienceMode::Bounded;
+    s.assertion.resilience.max_attempts = attempts;
+    s.assertion.resilience.quiet_reset_ms = quiet_ms;
+    return s;
+}
+} // namespace
+
+TEST_CASE("fix coordinator: a quiet reset below the write spacing still lets bounded give up",
+          "[guardian][fix]") {
+    Rig rig;
+    for (int i = 0; i < 4; ++i) {
+        rig.send(bounded(rig, "a", 2, 3000));
+        rig.settle();
+        rig.advance(6s); // past the spacing, and longer than the authored quiet reset
+    }
+    CHECK(rig.actions->count() == 2);
+}
+
+TEST_CASE("fix coordinator: a re-delivered unchanged rule restarts a given-up policy",
+          "[guardian][fix]") {
+    Rig rig;
+    for (int i = 0; i < 3; ++i) {
+        rig.send(bounded(rig, "a", 1, 60000));
+        rig.advance(6s);
+    }
+    CHECK(rig.actions->count() == 1);
+    auto again = bounded(rig, "a", 1, 60000);
+    again.reason = EvalReason::Convergence;
+    again.would_report = false;
+    again.repushed = true;
+    rig.send(again);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 2; }));
+    rig.settle();
+}
+
+TEST_CASE("fix coordinator: a write the worker skips costs no attempt", "[guardian][fix]") {
+    Rig rig;
+    rig.actions->skip.store(true);
+    rig.send(bounded(rig, "a", 1, 60000));
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rig.actions->skipped.load() == 1 && rig.co->active_workers() == 0; }));
+    rig.settle();
+    rig.actions->skip.store(false);
+    rig.send(bounded(rig, "a", 1, 60000));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.settle();
+}
+
+TEST_CASE("fix coordinator: a stalled overflow thread does not hold the other overflow keys",
+          "[guardian][fix]") {
+    Rig rig{GuardianFixCoordinator::Config{.fixer_stall = 200ms, .max_fixers = 1}};
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1); // "key" has the one thread
+    {
+        std::lock_guard<std::mutex> lk{rig.actions->mu};
+        rig.actions->hold_only = "b";
+    }
+    rig.actions->set_hold(true);
+    auto b = drift(rig, "b");
+    b.key = "key2";
+    rig.feed({b});
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 2; }));
+    auto c = drift(rig, "c");
+    c.key = "key3";
+    rig.feed({c});
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 3; }));
+    rig.actions->set_hold(false);
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rig.co->active_workers() == 0 && rig.co->idle_for_test(); }));
+}
+
+TEST_CASE("fix coordinator: a batch larger than the record cap is not trimmed unless refused",
+          "[guardian][fix]") {
+    Rig rig{GuardianFixCoordinator::Config{.max_pending_records = 2}};
+    rig.co->set_enabled(false);
+    std::vector<FixSignal> batch;
+    for (const char* id : {"a", "b", "c", "d", "e"})
+        batch.push_back(drift(rig, id));
+    rig.feed(batch);
+    rig.expect(0, 5);
+    CHECK(rig.co->dropped_records() == 0);
+}
+
+TEST_CASE("fix coordinator: stop while a fix pass returns from its write", "[guardian][fix]") {
+    // For the sanitizer legs: the returning pass and stop() touch the same job state.
+    for (int i = 0; i < 20; ++i) {
+        Rig rig;
+        rig.send(drift(rig, "a"));
+        rig.expect(1, 1);
+        rig.advance(6s);
+        rig.actions->set_hold(true);
+        REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead&) {}));
+        REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 2; }));
+        std::thread release{[&] { rig.actions->set_hold(false); }};
+        rig.co->stop();
+        release.join();
+        REQUIRE(yuzu::test::spin_until([&] { return rig.co->active_workers() == 0; }));
+    }
 }

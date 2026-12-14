@@ -343,6 +343,8 @@ public:
         /// Checked on every Unknown pass regardless of reason or enqueue outcome
         /// (#2992). 0 disables the elapsed-time demotion arm.
         std::uint64_t pending_demote_ms{120'000};
+        /// How long a service may stay between two states before it reads as unreadable.
+        std::uint64_t service_pending_hold_ms{30'000};
         /// UP-14: the engine-owned emit ordinal this runtime stamps OutboxEntry::seq /
         /// boot_epoch from, shared with the legacy sink executor so one sequence covers both
         /// emit paths. Null means a private epoch-0 source: seq is still drawn (the cross-lane
@@ -1418,6 +1420,8 @@ private:
         /// keys_with_forced_verdict(). force_verdict stays set; a pass that runs for another
         /// reason still serves it. Cleared with force_verdict, or by a new request (a new SET).
         bool force_verdict_deferred{false};
+        /// A push re-delivered this unchanged rule; the next fix signal says so.
+        bool fix_repushed{false};
     };
 
     /// M1 item (b) bookkeeping for one rule_id still awaiting its first Known eval.
@@ -1443,6 +1447,8 @@ private:
     /// evaluate_key pass (read + fan-out + commit) for this key. Heap-stable
     /// (shared_ptr) because it holds a mutex.
     struct PerKey {
+        /// First of an unbroken run of mid-transition service reads. registry_mu_.
+        std::optional<std::chrono::steady_clock::time_point> svc_pending_since;
         SparkSpec spec;
         std::uint64_t subscription{0};
         std::mutex eval_mu;

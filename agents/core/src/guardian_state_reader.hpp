@@ -42,7 +42,9 @@
 // evaluator turns into a real verdict; a TRANSIENT fault (EMFILE, ACCESS_DENIED,
 // a bus transport blip, a mid-transition *_PENDING / activating state, or a bounded
 // I/O failure from the executor) is UNKNOWN, so the evaluator leaves the compliance
-// verdict untouched and raises guard.unhealthy instead of a false drift.
+// verdict untouched and raises guard.unhealthy instead of a false drift. One
+// exception: a Windows SCM *_PENDING state is held with no event until it has lasted
+// Config::service_pending_hold_ms (systemd transitional states are not held).
 
 #include <yuzu/plugin.h> // YUZU_EXPORT
 

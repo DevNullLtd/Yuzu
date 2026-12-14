@@ -18,8 +18,10 @@
  * signal it failed to handle. A second owned thread makes every
  * IFixPort::request_recheck call, because a recheck performs a blocking read. No
  * mutex here is held across a report, a recheck, a read or a write. One that never
- * returns holds its own key's thread only; after 5 s that key's events are no
- * longer dispatched to it, and one already waiting goes to the recheck thread.
+ * returns holds its own key, which is not written again until it does; after 5 s
+ * that key's events are no longer dispatched to it, and one already waiting goes
+ * to the recheck thread. Past max_fixers keys share one overflow thread, which is
+ * replaced (up to 8 times) if a write on it stalls while others wait.
  * While any key has a thread the policy thread wakes at least once a second: a
  * job's deadline is seen then, and withdrawn rules are dropped.
  *
@@ -27,7 +29,10 @@
  * previous verdict for that generation was not Drifted, or when the coordinator
  * asked for it (a timed wake, a finished write that had to recheck, the off switch
  * having refused it). A repeat sweep of an unchanged drift does not reach the
- * ResilienceStrategy, so sweeps cannot reset a Bounded count.
+ * ResilienceStrategy, so sweeps cannot reset a Bounded count. A push that
+ * re-delivers an unchanged rule restarts its policy. A quiet reset shorter than
+ * twice min_write_spacing is read as that, because decide() sees only admitted
+ * writes. A write the worker skips costs no attempt.
  *
  * AFTER A WRITE (or a value found already right) the key is re-read once, after the
  * record is stored, so a write that raises no event still settles to Compliant and a

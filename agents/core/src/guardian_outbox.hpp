@@ -172,9 +172,11 @@ enum class SendResult {
 };
 
 /// FIFO, per-(domain,rule_id)-coalesced, capacity-bounded emit buffer. A Compliance
-/// entry that reports a fix attempt has a slot of its own, so a later drift or
-/// compliant entry of the rule does not overwrite it; two unsent fix results of one
-/// rule fold into the later one, which counts the earlier in collapsed_count.
+/// entry that reports a fix attempt has a slot of its own, one for success and one for
+/// failure, so neither a later verdict nor a result of the other outcome overwrites it.
+/// Two unsent results of one rule and outcome fold into the later one, which moves to
+/// the tail and counts the earlier in collapsed_count. drop_rule keeps fix results:
+/// the write they describe was made.
 /// Non-thread-safe by design: the runtime serialises access under its registry
 /// mutex. A std::list preserves enqueue order with O(1) coalesce-in-place (the
 /// index maps a key to the node, whose iterator stays valid across other edits)
@@ -200,9 +202,12 @@ public:
         const Key k = key_of(e);
         const auto it = index_.find(k);
         if (it != index_.end()) {
-            if (k.fix_result)
+            const bool fix = k.fix != 0;
+            if (fix)
                 e.drift.collapsed_count += it->second->drift.collapsed_count + 1;
-            *it->second = std::move(e); // coalesce: latest observation wins, keep position
+            *it->second = std::move(e); // coalesce: latest observation wins
+            if (fix) // a result keeps emit order: it must not be sent ahead of older entries
+                pending_.splice(pending_.end(), pending_, it->second);
             return true;
         }
         if (pending_.size() >= capacity_) {
@@ -298,11 +303,12 @@ public:
         return true;
     }
 
-    /// Drop every pending entry for a rule (used on disable / withdraw).
+    /// Drop every pending verdict for a rule (used on disable / withdraw). Fix results
+    /// stay: they are the record of a write already made.
     void drop_rule(const std::string& rule_id) {
         bool removed = false;
         for (auto it = pending_.begin(); it != pending_.end();) {
-            if (it->rule_id == rule_id) {
+            if (it->rule_id == rule_id && key_of(*it).fix == 0) {
                 index_.erase(key_of(*it));
                 it = pending_.erase(it);
                 removed = true;
@@ -347,20 +353,22 @@ private:
     struct Key {
         OutboxDomain domain;
         std::string rule_id;
-        bool fix_result{false};
+        std::uint8_t fix{0}; ///< 0 = a verdict, 1 = a successful fix, 2 = a failed one
         bool operator==(const Key& o) const {
-            return domain == o.domain && rule_id == o.rule_id && fix_result == o.fix_result;
+            return domain == o.domain && rule_id == o.rule_id && fix == o.fix;
         }
     };
     [[nodiscard]] static Key key_of(const OutboxEntry& e) {
-        return Key{e.domain, e.rule_id,
-                   e.domain == OutboxDomain::Compliance && e.drift.remediation_attempted};
+        std::uint8_t fix = 0;
+        if (e.domain == OutboxDomain::Compliance && e.drift.remediation_attempted)
+            fix = e.drift.remediation_success ? 1 : 2;
+        return Key{e.domain, e.rule_id, fix};
     }
     struct KeyHash {
         std::size_t operator()(const Key& k) const {
             return std::hash<std::string>{}(k.rule_id) ^
                    (static_cast<std::size_t>(k.domain) * 0x9e3779b97f4a7c15ull) ^
-                   (k.fix_result ? 0x517cc1b727220a95ull : 0ull);
+                   (static_cast<std::size_t>(k.fix) * 0x517cc1b727220a95ull);
         }
     };
 

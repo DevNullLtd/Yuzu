@@ -44,6 +44,10 @@ struct Job {
     TimePoint deadline;
     bool overdue{false};
     bool owes_alert{false}; ///< a would_report signal is waiting for this write's record
+    /// The policy as it was before this write was admitted: put back if the worker writes
+    /// nothing, so a skipped write costs no attempt.
+    std::optional<ResilienceStrategy> prior_strategy;
+    std::optional<TimePoint> prior_last_write;
 };
 
 using FixReport = std::function<void(const FixPreRead&)>;
@@ -59,6 +63,7 @@ struct Fixer {
     bool evaluating{false};
     bool running{false}; ///< inside an evaluation or a write
     bool retire{false};
+    bool abandoned{false}; ///< a stalled overflow thread that has been replaced
     TimePoint busy_since{};
 };
 
@@ -114,6 +119,22 @@ struct Record {
     std::string recheck_key; ///< re-read this key once the record is stored, or empty
 };
 
+/// Stalled overflow threads replaced and still inside their write.
+constexpr std::size_t kMaxAbandonedFixers = 8;
+
+/// The local record of a write, made where it happens: the outbox record can be folded,
+/// dropped or lost at stop.
+void log_write(const std::string& rule_id, const FixOutcome& out) noexcept {
+    if (!out.attempted)
+        return;
+    try {
+        spdlog::log(out.success ? spdlog::level::info : spdlog::level::warn,
+                    "Guardian: {} for rule '{}' {} ({} us)", out.action,
+                    yuzu::log_id_token(rule_id), out.success ? "succeeded" : "failed",
+                    out.latency_us);
+    } catch (...) {}
+}
+
 } // namespace
 
 struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCoordinator::Core> {
@@ -140,6 +161,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     std::condition_variable exit_cv;
     std::size_t fixers_alive{0};
     std::size_t fixers_running{0};
+    std::size_t abandoned_alive{0};
     std::condition_variable policy_cv;
     std::condition_variable recheck_cv;
     std::vector<FixSignal> signals;
@@ -194,6 +216,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                  {static_cast<const std::vector<FixSignal>*>(&earlier), &batch}) {
                 for (const FixSignal& s : *list) {
                     try {
+                        note_repush(s);
                         if (list != &batch || !report_pass(s))
                             on_signal(s);
                     } catch (...) {
@@ -207,6 +230,28 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         poke(); // new records, wake times and deadlines
     }
 
+    /// A push that re-delivered this unchanged rule restarts its retry policy, as a
+    /// re-push rebuilds a legacy guard. Under state_mu.
+    void note_repush(const FixSignal& s) {
+        if (!s.repushed)
+            return;
+        const auto it = rules.find(s.rule_id);
+        if (it == rules.end() || it->second.generation != s.generation)
+            return;
+        it->second.strategy.emplace(policy_of(s.assertion));
+        it->second.act_on_next_drift = true;
+        it->second.wake_at.reset();
+    }
+
+    /// decide() sees only admitted writes, min_write_spacing apart, so a shorter quiet
+    /// window would make every one of them look like a new fight.
+    [[nodiscard]] ResilienceConfig policy_of(const RuleAssertion& a) const {
+        ResilienceConfig out = a.resilience;
+        out.quiet_reset_ms = std::max<std::uint64_t>(
+            out.quiet_reset_ms, 2 * static_cast<std::uint64_t>(cfg.min_write_spacing.count()));
+        return out;
+    }
+
     /// The evaluation that follows a fix pass. True = this signal is spoken for. Under state_mu.
     bool report_pass(const FixSignal& s) {
         if (!t_pass)
@@ -217,8 +262,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             const auto job = jobs.find(done->job);
             if (job != jobs.end() && job->second.generation == s.generation &&
                 s.verdict == ComplianceVerdict::Drifted) {
-                job->second.drift = s.drift;
-                job->second.detected_wall_ns = s.detected_wall_ns;
+                job->second.drift = s.drift; // the time stays that of the pre-write read
                 const Pass::Done d = std::move(*done);
                 t_pass->done.erase(done);
                 on_completion(Completion{d.job, d.outcome});
@@ -310,8 +354,8 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             pass.done.back().outcome = out; // admit_write added this job's entry
             if (wrote)
                 pre.fixed.insert(t.rule_id);
-            // Only a written value is handed on: anything else is read again, under the
-            // evaluation's lock. The first read is the one from before any write.
+            // What was read before a write of this pass is handed on, so the evaluation
+            // reports it. The first read is the one from before any write.
             if (out.registry_seen) {
                 pre.registry.try_emplace(t.assertion.value_name, *out.registry_seen);
                 pre.registry_latency_us = std::max(pre.registry_latency_us, out.read_latency_us);
@@ -319,6 +363,8 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             if (out.service_seen && !pre.service)
                 pre.service = out.service_seen;
         }
+        for (const Pass::Done& d : pass.done)
+            log_write(d.rule_id, d.outcome);
         t_pass = &pass;
         try {
             report(pre);
@@ -489,15 +535,24 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         unwritten.clear();
         lk.lock();
         --fixers_alive;
+        if (f->abandoned)
+            --abandoned_alive;
         exit_cv.notify_all();
     }
 
     void post_completion(std::uint64_t job, FixOutcome outcome) {
         if (stopping.load())
             return;
-        {
+        Completion done{job, std::move(outcome)};
+        try {
             std::lock_guard<std::mutex> lk{mu};
-            completions.push_back(Completion{job, std::move(outcome)});
+            completions.push_back(std::move(done));
+        } catch (...) {
+            // Out of memory: complete it here, or the job holds its key for good.
+            try {
+                const std::lock_guard<std::mutex> state{state_mu};
+                on_completion(done);
+            } catch (...) {}
         }
         policy_cv.notify_one();
     }
@@ -529,7 +584,12 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         }
         pending.push_back(Record{rule_id, generation, std::move(drift), detected_wall_ns,
                                  std::move(recheck_key)});
-        if (pending.size() > cfg.max_pending_records) {
+    }
+
+    /// Bounds the records the port is refusing. One batch may be larger than the cap, so
+    /// it is not applied while queuing. Under state_mu.
+    void trim_pending() {
+        while (pending.size() > cfg.max_pending_records) {
             // A lost report is an audit gap: say so (first, then every 100th).
             if (dropped.fetch_add(1) % 100 == 0)
                 spdlog::warn("Guardian: fix report backlog is full; dropped the oldest record, "
@@ -548,8 +608,10 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     /// itself and releases it around report().
     void flush(TimePoint now) {
         std::unique_lock<std::mutex> state{state_mu};
-        if (report_retry_at && now < *report_retry_at)
+        if (report_retry_at && now < *report_retry_at) {
+            trim_pending();
             return;
+        }
         report_retry_at.reset();
         while (!pending.empty()) {
             Record r = std::move(pending.front());
@@ -563,6 +625,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             if (!stored) {
                 pending.push_front(std::move(r));
                 report_retry_at = now + cfg.retry_delay;
+                trim_pending();
                 return;
             }
             // Only now: the record must be in the outbox before the re-read's verdict.
@@ -584,11 +647,15 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         }
         std::lock_guard<std::mutex> lk{mu};
         for (auto& [key, f] : fixers) {
+            // The overflow thread ("") serves every key without a thread of its own.
+            const auto serves = [this, &key](const std::string& k) {
+                return key.empty() ? !fixers.contains(k) : k == key;
+            };
             const bool used =
                 std::any_of(rules.begin(), rules.end(),
-                            [&key](const auto& r) { return r.second.key == key; }) ||
+                            [&serves](const auto& r) { return serves(r.second.key); }) ||
                 std::any_of(jobs.begin(), jobs.end(),
-                            [&key](const auto& j) { return j.second.key == key; });
+                            [&serves](const auto& j) { return serves(j.second.key); });
             if (!used) {
                 f->retire = true;
                 f->cv.notify_one();
@@ -606,7 +673,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             targets.erase(r.key);
             r = Rule{};
             r.generation = s.generation;
-            r.strategy.emplace(s.assertion.resilience);
+            r.strategy.emplace(policy_of(s.assertion));
         }
         if (r.key != s.key) {
             targets.erase(r.key);
@@ -663,11 +730,17 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             alert_if_due(s);
             return;
         }
+        const auto strategy_before = r.strategy;
+        const auto write_before = r.last_write;
         if (!admit(r, now)) {
             alert_if_due(s);
             return;
         }
         submit(r, s, cls, now);
+        if (const auto it = jobs.find(r.job); it != jobs.end()) {
+            it->second.prior_strategy = strategy_before;
+            it->second.prior_last_write = write_before;
+        }
     }
 
     /// May this rule write now? Sets the wake a refusal needs.
@@ -729,6 +802,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 FixOutcome done = self->actions->apply(spec, desired);
                 if (done.success)
                     self->mark_fixed(rule_id, generation);
+                log_write(rule_id, done);
                 return done;
             };
             auto run = [self, id, write = std::move(write)] {
@@ -786,8 +860,13 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         if (rit != rules.end() && rit->second.job == c.job) {
             Rule& r = rit->second;
             r.job = 0;
-            if (!out.attempted && !out.already_compliant)
+            if (!out.attempted && !out.already_compliant) {
                 r.act_on_next_drift = true; // skipped on the worker: still owed a write
+                if (j.prior_strategy) {
+                    r.strategy = j.prior_strategy;
+                    r.last_write = j.prior_last_write;
+                }
+            }
             if (r.dirty) {
                 r.dirty = false;
                 r.act_on_next_drift = true;
@@ -822,6 +901,11 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             if (j.overdue || now < j.deadline)
                 continue;
             j.overdue = true;
+            try {
+                spdlog::warn("Guardian: a write for rule '{}' has not returned; its key is not "
+                             "written again until it does",
+                             yuzu::log_id_token(j.rule_id));
+            } catch (...) {}
             if (std::exchange(j.owes_alert, false))
                 queue_record(j.rule_id, j.generation, j.drift, j.detected_wall_ns);
         }
@@ -851,23 +935,38 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         return next;
     }
 
-    /// After the threads are joined: say what the stop leaves unreported.
+    /// After the owned threads are joined: say what the stop leaves unreported. A fixer
+    /// left inside a write still completes it, so the same locks apply.
     void log_unsent() noexcept {
         try {
             std::size_t signalled = 0;
+            std::size_t unsent = 0;
+            std::size_t unrecorded = 0;
+            std::string rule_names;
             {
-                std::lock_guard<std::mutex> lk{mu};
-                signalled = static_cast<std::size_t>(
-                    std::count_if(signals.begin(), signals.end(),
-                                  [](const FixSignal& s) { return s.would_report; }));
-                signals.clear();
+                const std::lock_guard<std::mutex> state{state_mu};
+                {
+                    std::lock_guard<std::mutex> lk{mu};
+                    signalled = static_cast<std::size_t>(
+                        std::count_if(signals.begin(), signals.end(),
+                                      [](const FixSignal& s) { return s.would_report; }));
+                    signals.clear();
+                }
+                unsent = pending.size();
+                unrecorded = jobs.size();
+                std::size_t named = 0;
+                for (const auto& [id, j] : jobs) {
+                    if (++named > 5)
+                        break;
+                    rule_names += " '" + std::string{yuzu::log_id_token(j.rule_id)} + "'";
+                }
+                pending.clear();
+                jobs.clear();
             }
-            if (!pending.empty() || !jobs.empty() || signalled != 0)
+            if (unsent != 0 || unrecorded != 0 || signalled != 0)
                 spdlog::warn("Guardian: fix path stopped with {} report(s) unsent, {} write(s) "
-                             "with no result recorded and {} drift(s) not yet handled",
-                             pending.size(), jobs.size(), signalled);
-            pending.clear();
-            jobs.clear();
+                             "with no result recorded{} and {} drift(s) not yet handled",
+                             unsent, unrecorded, rule_names, signalled);
         } catch (...) {}
     }
 
@@ -891,9 +990,32 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                         r.act_on_next_drift = true; // an event asked for a write
                 any = true;
             }
+            replace_stalled_overflow_locked(now);
         }
         if (any)
             recheck_cv.notify_one();
+    }
+
+    /// The overflow thread serves many keys, so one write that does not return must not
+    /// hold the others: a new thread takes its queue. Under state_mu and mu.
+    void replace_stalled_overflow_locked(TimePoint now) {
+        const auto it = fixers.find(std::string{});
+        if (it == fixers.end() || abandoned_alive >= kMaxAbandonedFixers)
+            return;
+        const std::shared_ptr<Fixer> old = it->second;
+        if (!old->running || old->writes.empty() || now - old->busy_since <= cfg.fixer_stall)
+            return;
+        fixers.erase(it);
+        const std::shared_ptr<Fixer> next = ensure_fixer_locked(std::string{});
+        if (!next) {
+            fixers.emplace(std::string{}, old);
+            return;
+        }
+        next->writes.swap(old->writes);
+        old->retire = true;
+        old->abandoned = true;
+        ++abandoned_alive;
+        next->cv.notify_one();
     }
 
     // ── threads ─────────────────────────────────────────────────────────────
@@ -954,6 +1076,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 }
                 for (const FixSignal& s : batch) {
                     try {
+                        note_repush(s);
                         on_signal(s);
                     } catch (...) {
                         unhandled.push_back(s);

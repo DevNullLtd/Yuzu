@@ -189,9 +189,17 @@ FixOutcome apply_registry(const RegistrySparkParams& p, const RuleAssertion& a,
         // No handle that can write (no key, access refused) or the key went away under the
         // held one: open or create afresh.
         KeyCloser again;
-        if (!at_root &&
-            RegOpenKeyExW(root, wkey.c_str(), 0, KEY_SET_VALUE, &again.h) != ERROR_SUCCESS) {
+        const LSTATUS reopened =
+            at_root ? ERROR_SUCCESS
+                    : RegOpenKeyExW(root, wkey.c_str(), 0, KEY_SET_VALUE, &again.h);
+        if (reopened != ERROR_SUCCESS) {
             again.h = nullptr;
+            // Only a missing key is created; one that refuses the write is a failed write.
+            if (reopened != ERROR_FILE_NOT_FOUND && reopened != ERROR_PATH_NOT_FOUND) {
+                out.action = "registry-write";
+                out.latency_us = micros_since(t0);
+                return out;
+            }
             out.action = "registry-create";
             // A value the write would refuse must not create the key chain first.
             if (!registry_support::expected_is_writable(a.value_type, a.expected_value) ||

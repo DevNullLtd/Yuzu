@@ -37,6 +37,7 @@ struct FixSignal {
     SparkSpec spec;           ///< the watch target: hive and key, or service name
     RuleAssertion assertion;  ///< the desired state and the retry policy
     std::int64_t detected_wall_ns{0}; ///< wall clock at this pass's verdict
+    bool repushed{false}; ///< a push re-delivered this unchanged rule since its last signal
 };
 
 /// What one fix attempt did.

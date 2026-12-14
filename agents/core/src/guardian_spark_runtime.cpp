@@ -3392,6 +3392,8 @@ GuardianSparkRuntime::attach_core(const std::string& key, std::string rule_id, S
         auto reuse = reuse_existing_locked(key, rule_id, spec, *rg, health_probe);
         if (reuse) {
             reuse->skipped = true; // reported up so apply_rules can name the preserved rule
+            if (const auto live = rules_.find(rule_id); live != rules_.end())
+                live->second->fix_repushed = true; // taken by the next fix signal
             // #5718: a push carrying emit_verdicts asks a healthy, unchanged, COMMITTED rule for a
             // fresh verdict. Only the Armed skip qualifies: a Reobserved skip (this rule's own
             // identical arm still in flight, or a retained wedge re-observed above) sets no bit,
@@ -4631,6 +4633,17 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
         } catch (...) {                   // no signals this pass; the events below are unaffected
         }
 
+        // A service that stays between two states past the hold is unreadable, not held.
+        bool svc_hold = false;
+        if (is_svc && !svc_read.known && svc_read.pending) {
+            if (!pk->svc_pending_since)
+                pk->svc_pending_since = now;
+            svc_hold = now - *pk->svc_pending_since <
+                       std::chrono::milliseconds(cfg_.service_pending_hold_ms);
+        } else if (is_svc) {
+            pk->svc_pending_since.reset();
+        }
+
         for (const std::shared_ptr<RuleGeneration>& rg : planned) {
             const auto rrit = rules_.find(rg->assertion.rule_id);
             if (rrit == rules_.end() || rrit->second.get() != rg.get() || !rg->active)
@@ -4639,7 +4652,7 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             // A service between two states: no verdict, no event, eval state untouched.
             // The rule's initial evaluation stays owed, and still leaves the priority
             // lane by the same demotion bounds as an unreadable one.
-            if (is_svc && !svc_read.known && svc_read.pending) {
+            if (svc_hold) {
                 note_unanswered_initial_locked(*pk, rg->assertion.rule_id, reason, now);
                 if (rg->force_verdict)
                     rg->force_verdict_deferred = true;
@@ -4697,6 +4710,7 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
                     sig.drift = out.drift;
                     sig.spec = spec;
                     sig.assertion = rg->assertion;
+                    sig.repushed = std::exchange(rg->fix_repushed, false);
                     sig.detected_wall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                detect_wall.time_since_epoch())
                                                .count();
@@ -6074,7 +6088,10 @@ bool GuardianSparkRuntime::report_fix(const std::string& rule_id, std::uint64_t 
         if (stopping_)
             return true;
         const auto it = rules_.find(rule_id);
-        if (it == rules_.end() || !it->second->active || it->second->generation != generation)
+        const bool current =
+            it != rules_.end() && it->second->active && it->second->generation == generation;
+        // A write that was made is reported even if its rule has since changed or gone.
+        if (!current && !record.remediation_attempted)
             return true;
         const std::string agent_id = agent_id_fn_ ? agent_id_fn_() : std::string{};
         const std::int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -6092,7 +6109,9 @@ bool GuardianSparkRuntime::report_fix(const std::string& rule_id, std::uint64_t 
         }
         // A successful write restored the value: the result already says so, so the
         // compliant read that follows is not a second edge (as the legacy guards do).
-        if (record.remediation_attempted && record.remediation_success)
+        if (!current) {
+            // nothing of this generation's eval state is left to correct
+        } else if (record.remediation_attempted && record.remediation_success)
             it->second->eval.emit.last_compliant = true;
         // A drift record can arrive after a newer pass committed compliant. Note that the
         // last word sent is now drifted, so the next compliant pass says compliant again.

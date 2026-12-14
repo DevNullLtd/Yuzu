@@ -267,17 +267,69 @@ TEST_CASE("fix wiring: a signal that cannot be built leaves the drift to the eva
     CHECK(j.world->writes.load() == 0);
 }
 
-TEST_CASE("fix wiring: a report for a stale generation or a stopped runtime is dropped",
+TEST_CASE("fix wiring: a stale drift is dropped, a write already made is still reported",
           "[guardian][fix]") {
     Joined j;
-    j.rt->set_fix_observer({});
+    std::vector<FixSignal> held;
+    j.rt->set_fix_observer([&held](const std::vector<FixSignal>& batch) {
+        held.insert(held.end(), batch.begin(), batch.end());
+    });
+    j.rt->evaluate_key(j.key, EvalReason::Initial);
+    REQUIRE(held.size() == 1);
     GuardDrift d;
     d.rule_id = "r1";
     CHECK(j.rt->report_fix("r1", 999, d, 1));
     CHECK(j.rt->report_fix("nope", 1, d, 1));
     CHECK(drain_all(*j.rt).empty());
+    d.remediation_attempted = true;
+    d.remediation_success = true;
+    CHECK(j.rt->report_fix("r1", 999, d, 1));
+    const auto sent = drain_all(*j.rt);
+    REQUIRE(sent.size() == 1);
+    CHECK(sent[0].drift.remediation_attempted);
     j.rt->begin_stop();
-    CHECK(j.rt->report_fix("r1", 1, d, 1));
+    CHECK(j.rt->report_fix("r1", held[0].generation, d, 1));
+    CHECK(drain_all(*j.rt).empty());
+    j.rt->set_fix_observer({});
+}
+
+TEST_CASE("fix wiring: a re-attached unchanged rule is marked on its next signal only",
+          "[guardian][fix]") {
+    Joined j;
+    std::vector<FixSignal> held;
+    j.rt->set_fix_observer([&held](const std::vector<FixSignal>& batch) {
+        held.insert(held.end(), batch.begin(), batch.end());
+    });
+    j.rt->evaluate_key(j.key, EvalReason::Initial);
+    REQUIRE(j.rt->attach_rule("r1", reg_spec(), reg_rule(), true).has_value());
+    j.rt->evaluate_key(j.key, EvalReason::Convergence);
+    j.rt->evaluate_key(j.key, EvalReason::Convergence);
+    REQUIRE(held.size() == 3);
+    CHECK_FALSE(held[0].repushed);
+    CHECK(held[1].repushed);
+    CHECK_FALSE(held[2].repushed);
+    j.rt->set_fix_observer({});
+}
+
+TEST_CASE("fix wiring: a service stuck between states past the hold reads as unhealthy",
+          "[guardian][fix]") {
+    auto world = std::make_shared<World>();
+    GuardianSparkRuntime::Config cfg;
+    cfg.service_pending_hold_ms = 0;
+    auto rt = std::make_shared<GuardianSparkRuntime>(std::make_shared<Reader>(world),
+                                                     std::make_shared<Backend>(), cfg);
+    const SparkSpec spec{SparkType::Service, ServiceSparkParams{"spooler"}};
+    RuleAssertion a;
+    a.kind = AssertionKind::ServiceRunning;
+    a.rule_id = "s1";
+    a.enforce = true;
+    REQUIRE(rt->attach_rule("s1", spec, a, true).has_value());
+    world->svc = read_pending<ServiceRunState>();
+    rt->evaluate_key(spark_key(spec), EvalReason::Initial);
+    const auto sent = drain_all(*rt);
+    REQUIRE(sent.size() == 1);
+    CHECK(sent[0].domain == OutboxDomain::Health);
+    CHECK_FALSE(sent[0].healthy);
 }
 
 TEST_CASE("fix wiring: a drift sent after a newer compliant edge is followed by compliant again",
@@ -331,36 +383,35 @@ TEST_CASE("fix wiring: a service between states gives no verdict and no event", 
     CHECK(sent[0].drift.compliant);
 }
 
-TEST_CASE("fix outbox: a result is not overwritten by a later drift or compliant entry",
-          "[guardian][fix]") {
+TEST_CASE("fix outbox: results keep their own slots and outlive the rule", "[guardian][fix]") {
     GuardianOutbox box{8};
-    const auto entry = [](const std::string& id, bool attempted, bool compliant) {
+    const auto entry = [](const std::string& id, bool attempted, bool success) {
         GuardDrift d;
         d.remediation_attempted = attempted;
-        d.compliant = compliant;
+        d.remediation_success = success;
         return OutboxEntry::compliance("r1", 1, id, 0, d);
     };
-    REQUIRE(box.enqueue(entry("result-1", true, false)));
+    REQUIRE(box.enqueue(entry("failed-1", true, false)));
     REQUIRE(box.enqueue(entry("drift", false, false)));
-    REQUIRE(box.enqueue(entry("compliant", false, true)));
-    CHECK(box.size() == 2); // the result, and the latest verdict
-    REQUIRE(box.enqueue(entry("result-2", true, false)));
+    REQUIRE(box.enqueue(entry("succeeded", true, true)));
+    REQUIRE(box.enqueue(entry("latest-drift", false, false)));
+    CHECK(box.size() == 3); // the failure, the success, and the latest verdict
+    REQUIRE(box.enqueue(entry("failed-2", true, false)));
+    CHECK(box.size() == 3);
+    CHECK(box.front_copy()->event_id == "latest-drift");
+    box.drop_rule("r1"); // the verdict goes; what was written stays
     CHECK(box.size() == 2);
-    const auto head = box.front_copy();
-    REQUIRE(head.has_value());
-    CHECK(head->event_id == "result-2");
-    CHECK(head->drift.collapsed_count == 1); // counts the result it replaced
-    REQUIRE(box.pop_front_if("result-2"));
-    CHECK(box.front_copy()->event_id == "compliant");
-    box.drop_rule("r1");
-    CHECK(box.empty());
-    REQUIRE(box.enqueue(entry("result-3", true, false))); // the slot was released
-    CHECK(box.size() == 1);
+    CHECK(box.front_copy()->event_id == "succeeded");
+    REQUIRE(box.pop_front_if("succeeded"));
+    const auto last = box.front_copy();
+    REQUIRE(last.has_value());
+    CHECK(last->event_id == "failed-2"); // moved to the tail: sends stay in emit order
+    CHECK(last->drift.collapsed_count == 1); // counts the failure it replaced
 }
 
 TEST_CASE("fix wiring: the engine builds the fix path only for an active spark path with actions",
           "[guardian][fix]") {
-    const auto wired = [](bool prefer_spark, bool with_actions) {
+    const auto wired = [](bool prefer_spark, bool with_actions, bool disabled = false) {
         yuzu::test::TempDbFile db{"yuzu_test_fixwire_"};
         auto opened = KvStore::open(db.path);
         REQUIRE(opened.has_value());
@@ -370,6 +421,7 @@ TEST_CASE("fix wiring: the engine builds the fix path only for an active spark p
         bool built = false;
         {
             GuardianEngine engine{&kv, "agent-test", prefer_spark};
+            engine.set_spark_fix_disabled(disabled);
             if (with_actions)
                 engine.set_fix_actions_for_test(
                     std::make_shared<Actions>(std::make_shared<World>()));
@@ -383,6 +435,7 @@ TEST_CASE("fix wiring: the engine builds the fix path only for an active spark p
         return built;
     };
     CHECK(wired(true, true));
+    CHECK_FALSE(wired(true, true, /*disabled=*/true)); // --spark-fix-disable
     CHECK_FALSE(wired(false, true)); // production today: prefer_spark is false
 #ifndef _WIN32
     CHECK_FALSE(wired(true, false)); // no platform fix actions

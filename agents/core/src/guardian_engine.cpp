@@ -4359,18 +4359,20 @@ void GuardianEngine::wire_spark_engine(SparkEngine* engine, bool spark_disabled_
             spark_drain_worker_->start();
             // The fix path, last so nothing after it can fail: no rule arms until this
             // function returns, so every enforce rule is signalled from its first pass.
-            auto actions = test_fix_actions_ ? test_fix_actions_ : make_platform_fix_actions();
+            // --spark-fix-disable builds no fix path at all: drifts are reported by the
+            // evaluation itself and no fixer thread exists.
+            auto actions = spark_fix_disabled_ ? nullptr
+                           : test_fix_actions_ ? test_fix_actions_
+                                               : make_platform_fix_actions();
+            if (spark_fix_disabled_)
+                spdlog::info("Guardian: spark fixing disabled by --spark-fix-disable - enforce "
+                             "rules on the spark path report drift and are not fixed");
             if (actions) {
                 fix_coordinator_ = std::make_unique<GuardianFixCoordinator>(
                     std::move(actions), std::make_shared<RuntimeFixPort>(spark_runtime_));
-                fix_coordinator_->set_enabled(!spark_fix_disabled_);
                 spark_runtime_->set_fix_observer(fix_coordinator_->observer());
                 spark_runtime_->set_fix_dispatcher(fix_coordinator_->dispatcher());
-                if (!spark_fix_disabled_)
-                    spdlog::info("Guardian: spark fixing enabled");
-                else
-                    spdlog::info("Guardian: spark fixing disabled by --spark-fix-disable - enforce "
-                                 "rules on the spark path report drift and are not fixed");
+                spdlog::info("Guardian: spark fixing enabled");
             }
         }
 
@@ -4458,7 +4460,7 @@ std::size_t GuardianEngine::active_io_workers() const {
     if (spark_drain_worker_)
         n += spark_drain_worker_->active_send_workers();
     n += legacy_sink_executor_->active_worker_count();
-    // Fifth: the fix coordinator's own executor, whose workers may be inside a write.
+    // Fifth: the fix coordinator's detached fixer threads, which may be inside a write.
     if (fix_coordinator_)
         n += fix_coordinator_->active_workers();
     return n;
