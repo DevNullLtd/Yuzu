@@ -344,6 +344,7 @@ struct Rig {
     std::vector<std::size_t> pending_at_release;
     /// What a hash answers; the default is the file as stamped, read through unchanged.
     std::function<HashAnswer(const std::string&, std::chrono::milliseconds, const std::function<bool()>&)> hasher;
+    OpenSeams seams; // the store's fault points: set one, then reopen()
     std::vector<std::string> hashed_paths;
     std::vector<std::chrono::milliseconds> deadlines;
     bool paces_hash{true}; // whether the fake hash asks between_reads between reads, as the POSIX one does
@@ -389,7 +390,7 @@ struct Rig {
         };
     }
     void open() {
-        auto opened = ImprintDb::open(dir.path / "imprint.db");
+        auto opened = ImprintDb::open(dir.path / "imprint.db", seams);
         REQUIRE(opened.has_value());
         db = std::move(*opened);
     }
@@ -1458,6 +1459,23 @@ TEST_CASE("imprint baseline: a store that does not admit stores nothing and make
         CHECK(r.stamp_calls == 0);
         CHECK(evicted_rows(r) == "0");
     }
+}
+
+TEST_CASE("imprint baseline: a store whose size cannot be read stores nothing and makes no room, never read as empty",
+          "[imprint][baseline][step]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 1);
+    fill_store(r, 2, 10, 100);
+    // The log file beside the store cannot be measured: the byte count is a failed read, not zero bytes.
+    r.seams.wal_bytes = [](const stdfs::path&) { return std::optional<int64_t>{}; };
+    r.reopen();
+    REQUIRE_FALSE(r.db->storage_bytes().ok);
+    const auto rows = *r.db->entry_count();
+    CHECK(r.step() == TickOutcome::idle);
+    CHECK(*r.db->entry_count() == rows);
+    CHECK(r.stamp_calls == 0);
+    CHECK(evicted_rows(r) == "0");
 }
 
 TEST_CASE("imprint baseline: a full store that also refuses the stall count ends the step idle, never re-listing the slice at once",
