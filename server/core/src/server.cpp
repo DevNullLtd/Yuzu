@@ -25008,6 +25008,7 @@ private:
             };
         if (policy_admin_routes_)
             policy_admin_routes_->set_policy_binding_refusal_fn(policy_binding_refusal);
+        wf_deps.policy_binding_refusal_fn = policy_binding_refusal;
         // The operator of a manual remediation reaches only the devices they may execute on: the
         // SAME `derive_dispatch_caller` the closure above authorises through, so the two cannot
         // disagree about who the operator is. No session means no devices (never unfiltered).
