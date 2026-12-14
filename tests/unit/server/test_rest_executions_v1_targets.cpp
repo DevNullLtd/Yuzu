@@ -64,6 +64,8 @@ struct TargetsHarness {
     std::string session_service_scope; // non-empty = a service-scoped credential
     std::vector<AuditRecord> audit_log;
     std::string audit_fail_action;
+    // Every (securable, operation) the fleet-read gate was asked for, so a test can pin the pair.
+    std::vector<std::pair<std::string, std::string>> gate_calls;
 
     RestApiV1 api;
 
@@ -88,8 +90,9 @@ struct TargetsHarness {
             return true;
         };
         auto fleet_read_fn = [this](const httplib::Request&, httplib::Response& res,
-                                    const std::string&,
-                                    const std::string&) -> authz::FleetReadGate {
+                                    const std::string& securable,
+                                    const std::string& operation) -> authz::FleetReadGate {
+            gate_calls.emplace_back(securable, operation);
             if (!perm_grant) {
                 res.status = 403;
                 res.set_content(R"({"error":"forbidden"})", "application/json");
@@ -638,4 +641,139 @@ TEST_CASE("GET /api/v1/executions/:id/targets: a run with no recorded list reads
     const auto reopened = h.get_json("/api/v1/executions/" + recorded + "/targets");
     CHECK(reopened["data"]["targets_state"] == "recorded");
     CHECK(reopened["data"]["targets_incomplete"] == true);
+}
+
+TEST_CASE("GET /api/v1/executions/:id/targets: the gate is asked for Execution:Read, and a "
+          "refusal audits nothing and serves nothing",
+          "[pg][rest][executions][v1][targets][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::execution_tracker_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    TargetsHarness h(pool);
+    const auto id = h.make_run("tester", {{"a", TargetDisposition::Offline}});
+
+    h.get_json("/api/v1/executions/" + id + "/targets");
+    REQUIRE(h.gate_calls.size() == 1);
+    CHECK(h.gate_calls[0] == std::make_pair(std::string("Execution"), std::string("Read")));
+}
+
+TEST_CASE("GET /api/v1/executions/:id/targets: a hidden run and an unknown run answer alike for "
+          "a bad parameter and for an unreadable target table",
+          "[pg][rest][executions][v1][targets][confinement][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::execution_tracker_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    TargetsHarness h(pool);
+    const auto hidden = h.make_run("carol", {{"z1", TargetDisposition::Offline}});
+    h.session_username = "bob";
+    h.fleet_read_scope = visible({"a1"});
+
+    // Parameters are validated before the run is looked at, so a bad one is a 400 for both.
+    for (const std::string id : {hidden, std::string("no-such-run")}) {
+        auto res = h.sink.Get("/api/v1/executions/" + id + "/targets?disposition=gone");
+        REQUIRE(res);
+        CHECK(res->status == 400);
+    }
+    CHECK(h.audit_log.empty()); // nothing was served, so a malformed request writes no row
+
+    // With the target table unreadable the two still answer alike.
+    exec_sql(db.dsn(), "ALTER TABLE execution_tracker.execution_target RENAME TO target_hidden");
+    auto hidden_res = h.sink.Get("/api/v1/executions/" + hidden + "/targets");
+    auto unknown_res = h.sink.Get("/api/v1/executions/no-such-run/targets");
+    exec_sql(db.dsn(), "ALTER TABLE execution_tracker.target_hidden RENAME TO execution_target");
+    REQUIRE(hidden_res);
+    REQUIRE(unknown_res);
+    CHECK(hidden_res->status == 503);
+    CHECK(unknown_res->status == 503);
+}
+
+TEST_CASE("GET /api/v1/executions/:id/targets: has_more ignores rows outside the caller's scope "
+          "after its last visible row",
+          "[pg][rest][executions][v1][targets][confinement][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::execution_tracker_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    TargetsHarness h(pool);
+    h.session_username = "bob";
+    h.fleet_read_scope = visible({"a1", "a2"});
+    const auto id = h.make_run("carol", {{"a1", TargetDisposition::Offline},
+                                         {"a2", TargetDisposition::Offline},
+                                         {"z1", TargetDisposition::Offline},
+                                         {"z2", TargetDisposition::Offline}});
+
+    const auto page = h.get_json("/api/v1/executions/" + id + "/targets?limit=2");
+    CHECK(agent_ids(page) == std::vector<std::string>{"a1", "a2"});
+    CHECK(page["data"]["has_more"] == false); // z1 and z2 are not the caller's to count
+    CHECK(page["data"]["next_cursor"] == "");
+}
+
+TEST_CASE("GET /api/v1/executions/:id/targets: disposition and outcome filters apply before the "
+          "page limit",
+          "[pg][rest][executions][v1][targets]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::execution_tracker_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    TargetsHarness h(pool);
+    std::vector<DispatchTarget> targets;
+    for (int i = 0; i < 5; ++i)
+        targets.push_back({"a-" + std::to_string(i), TargetDisposition::Contacted});
+    targets.push_back({"z-offline", TargetDisposition::Offline});
+    const auto id = h.make_run("tester", targets);
+    AgentExecStatus s;
+    s.agent_id = "a-0";
+    s.status = "success";
+    s.completed_at = 1;
+    REQUIRE(h.execution_tracker->update_agent_status(id, s));
+    const std::string base = "/api/v1/executions/" + id + "/targets";
+
+    // The only offline row sorts last behind five others: a post-limit filter would return none.
+    const auto offline = h.get_json(base + "?disposition=offline&limit=1");
+    CHECK(agent_ids(offline) == std::vector<std::string>{"z-offline"});
+    CHECK(offline["data"]["has_more"] == false);
+    // The only decided row sorts first, the only offline row last; one page of one row each.
+    CHECK(agent_ids(h.get_json(base + "?outcome=success&limit=1")) ==
+          std::vector<std::string>{"a-0"});
+    const auto undecided = h.get_json(base + "?outcome=none&limit=1");
+    CHECK(agent_ids(undecided) == std::vector<std::string>{"a-1"});
+    CHECK(undecided["data"]["has_more"] == true);
+}
+
+TEST_CASE("GET /api/v1/executions/:id/targets: a refused lookup writes exactly one denied row "
+          "and a failed one marks the 404",
+          "[pg][rest][executions][v1][targets][confinement][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::execution_tracker_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    TargetsHarness h(pool);
+    h.session_username = "bob";
+    h.fleet_read_scope = visible({"a1"});
+
+    auto first = h.sink.Get("/api/v1/executions/no-such-run/targets");
+    REQUIRE(first);
+    CHECK(first->status == 404);
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].action == "execution.targets.fetch");
+    CHECK(h.audit_log[0].result == "denied");
+    CHECK(h.audit_log[0].target_id == "no-such-run");
+    CHECK(first->get_header_value("Sec-Audit-Failed").empty());
+
+    h.audit_fail_action = "execution.targets.fetch";
+    auto second = h.sink.Get("/api/v1/executions/no-such-run/targets");
+    REQUIRE(second);
+    CHECK(second->status == 404); // the refusal stands
+    CHECK(second->get_header_value("Sec-Audit-Failed") == "true");
+}
+
+TEST_CASE("GET /api/v1/executions/:id/targets: an over-long stored id reads as a stand-in no "
+          "enrolled device can match",
+          "[pg][rest][executions][v1][targets][confinement][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::execution_tracker_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    TargetsHarness h(pool);
+    const auto id = h.make_run("carol", {{std::string(kMaxTargetIdBytes + 1, 'x'),
+                                          TargetDisposition::Offline}});
+
+    h.session_username = "bob";
+    h.fleet_read_scope = visible({"invalid-id:0", "invalid-id"});
+    CHECK(h.sink.Get("/api/v1/executions/" + id + "/targets")->status == 404);
+
+    h.fleet_read_scope = std::nullopt;
+    const auto rows = agent_ids(h.get_json("/api/v1/executions/" + id + "/targets"));
+    REQUIRE(rows.size() == 1);
+    CHECK_FALSE(auth::is_valid_new_agent_id(rows[0]));
 }
