@@ -1494,7 +1494,7 @@ private:
         std::string raw;
         // Hermes F4/F5: the operator (route-layer authenticated session)
         // who initiated this rotation via `rotate_engine_credential`'s
-        // 1-active mint arm. Binds both the grace-window re-serve (F4) and
+        // 1-active mint arm or `rotate_token`'s mint arm. Binds both the grace-window re-serve (F4) and
         // `confirm_rotation` (F5) to that SAME caller — never served to,
         // or confirmable by, a different operator.
         std::string requesting_user;
@@ -1575,7 +1575,8 @@ private:
     resolve_rotation_initiator(const ApiToken& successor) const;
 
     /// Removes a grace-cache entry outright, scrubbing its secret first.
-    /// Called once a rotation resolves (`confirm_rotation` on success; the
+    /// Called once a rotation resolves (`confirm_rotation` and
+    /// `confirm_token_rotation` on success; the
     /// T12 sweep's auto-revoke on the predecessor's window elapsing; the
     /// revoke paths' partner-clear and `revoke_for_principal`), and by
     /// `rotate_token`'s `evict_uncommitted_grace` guard when its mint did not
@@ -1645,11 +1646,12 @@ private:
     /// cache entry would be for was ALREADY resolved in the gap above.
     ///
     /// This check is itself a narrower instance of the SAME class of window
-    /// (a fresh, unlocked read followed by a decision) — it cannot close the
-    /// race outright without re-taking the advisory lock around the cache
-    /// write, which would reintroduce the very "cache write can outrun the
-    /// commit" ordering hazard `test_hook_before_mint_commit_` exists to
-    /// catch. Narrowing a residual window this far, rather than closing it
+    /// (a fresh, unlocked read followed by a decision). The human arm
+    /// (`rotate_token`) closes the race outright since #10225 by writing the
+    /// entry under the lock before COMMIT and evicting it if the commit does
+    /// not succeed (`evict_uncommitted_grace`); the engine arm still writes
+    /// after the commit and relies on this check until it adopts the same
+    /// pattern. Narrowing a residual window this far, rather than closing it
     /// with a lock, matches this file's existing posture on comparably
     /// narrow single-request races (see `revoke_generation_`'s own doc
     /// comment in the header above).

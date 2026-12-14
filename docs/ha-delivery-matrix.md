@@ -105,8 +105,9 @@ SPOF / RPO=0), not the second *server* replica (which is safe against a single P
 **Known replica-local state (not a gate item).** The API-token rotation grace cache
 (`ApiTokenStore::rotation_grace_cache_`, about two minutes; engine credentials and human-owned
 tokens alike) is held in the memory of the replica that served the rotate. A retry that lands on another replica, or after a restart, gets `409`
-instead of the re-served secret; the recovery is to revoke the successor (see
-`docs/ops-runbooks/engine-principal-store-recovery.md`). Behind a load balancer, pin the retry
+instead of the re-served secret; the recovery is to revoke the successor (for an engine
+credential, see `docs/ops-runbooks/engine-principal-store-recovery.md`; the owner of a
+human-owned token can revoke its own successor). Behind a load balancer, pin the retry
 to the same replica or expect that `409`.
 
 ## Is the presentation/core split a prerequisite? — RESOLVED: no, decoupled (ratified 2026-09-07)
