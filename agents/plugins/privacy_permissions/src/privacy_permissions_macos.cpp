@@ -79,6 +79,8 @@
 
 #include <sqlite3.h>
 
+#include <macos_network_mounts.hpp>
+#include <network_fstype.hpp>
 #include <posix_dir_walk.hpp>
 #include <row_byte_budget.hpp>
 #include <yuzu/agent/scoped_fd.hpp>
@@ -306,7 +308,7 @@ void read_tcc_source(std::string_view owner, const std::string& path, bool missi
     };
     constexpr auto unreadable = macos::SourceOutcome::unreadable;
     // Before ANY syscall on the path: a network-backed mount is never touched.
-    if (macos::path_under_network_mount(path, bounds.mounts))
+    if (yuzu::shared::under_network_mount(path, bounds.mounts))
         return fail({unreadable, "network_mount"});
     const auto now = std::chrono::steady_clock::now();
     if (now >= bounds.run_end) return fail({unreadable, std::string{macos::kCutTimeout}});
@@ -380,9 +382,9 @@ void read_tcc_source(std::string_view owner, const std::string& path, bool missi
 std::vector<std::string> enumerate_user_homes(std::vector<PermissionRow>& rows,
                                               yuzu::shared::ConstraintAccumulator& acc,
                                               const std::string& users_dir = std::string{kUsersDir},
-                                              std::span<const macos::MountEntry> mounts = {}) {
+                                              std::span<const std::string> mounts = {}) {
     std::vector<std::string> names;
-    if (macos::path_under_network_mount(users_dir, mounts)) {
+    if (yuzu::shared::under_network_mount(users_dir, mounts)) {
         rows.push_back(failure_row("macos", "-", "-", false, "users:network_mount", acc));
         return names;
     }
@@ -407,7 +409,7 @@ std::vector<std::string> enumerate_user_homes(std::vector<PermissionRow>& rows,
         const std::string name{e->d_name};
         if (!macos::home_name_eligible(name)) return true;
         // A home that is itself a network mount point: even the fstatat below would block on it.
-        if (macos::path_under_network_mount(users_dir + "/" + name, mounts)) {
+        if (yuzu::shared::under_network_mount(users_dir + "/" + name, mounts)) {
             rows.push_back(failure_row("macos", qualify_app_id(name, "-"), "-", false,
                                        macos::token_safe(name) + ":network_mount", acc));
             return true;
@@ -445,20 +447,16 @@ using MountFetch = int (*)(struct statfs**, int);
 /// The mount table, once per run, from the kernel's cache: MNT_NOWAIT never calls into a wedged
 /// remote server. If it cannot be read the sources are still read, unguarded, and the run says so
 /// (`mounts:getmntinfo_failed`, CONSTRAINED) rather than claiming a guard it did not have.
-std::vector<macos::MountEntry> snapshot_mounts(std::vector<PermissionRow>& rows,
-                                               yuzu::shared::ConstraintAccumulator& acc,
-                                               MountFetch fetch) {
-    std::vector<macos::MountEntry> out;
+std::vector<std::string> snapshot_mounts(std::vector<PermissionRow>& rows,
+                                         yuzu::shared::ConstraintAccumulator& acc, MountFetch fetch) {
     struct statfs* raw = nullptr;
     const int n = fetch(&raw, MNT_NOWAIT);
     const std::unique_ptr<struct statfs, decltype(&::free)> mnt{raw, &::free};
     if (n <= 0 || raw == nullptr) {
         rows.push_back(failure_row("macos", "-", "-", false, "mounts:getmntinfo_failed", acc));
-        return out;
+        return {};
     }
-    for (int i = 0; i < n; ++i)
-        out.push_back({mnt.get()[i].f_mntonname, mnt.get()[i].f_fstypename});
-    return out;
+    return yuzu::shared::macos_network_mount_points(mnt.get(), n);
 }
 
 /// The system db, then each home's db until the run-wide output budget is spent.

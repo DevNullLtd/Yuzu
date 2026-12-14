@@ -31,6 +31,7 @@ export const PLUGIN_ENTRIES = [
   { file: 'agents/plugins/firmware_posture/README', slug: 'plugins/firmware_posture', title: 'firmware_posture' },
   { file: 'agents/plugins/hardware/README', slug: 'plugins/hardware', title: 'hardware' },
   { file: 'agents/plugins/http_client/README', slug: 'plugins/http_client', title: 'http_client' },
+  { file: 'agents/plugins/imprint/README', slug: 'plugins/imprint', title: 'imprint' },
   { file: 'agents/plugins/installed_apps/README', slug: 'plugins/installed_apps', title: 'installed_apps' },
   { file: 'agents/plugins/interaction/README', slug: 'plugins/interaction', title: 'interaction' },
   { file: 'agents/plugins/ioc/README', slug: 'plugins/ioc', title: 'ioc' },

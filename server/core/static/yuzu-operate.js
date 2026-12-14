@@ -182,7 +182,10 @@
       at.textContent = d.age || '';
       at.title = isoUtc(d.at);
 
-      var scope = d.scope || '';
+      // A reduced row (#4654) carries no scope, comment or request: say so rather than reading
+      // as "none recorded", and offer no decision on what the reader cannot see.
+      var redacted = d.redacted === '1';
+      var scope = redacted ? '(redacted - confined view)' : (d.scope || '');
       var scopeEl = field(detail, 'scope');
       scopeEl.textContent = scope;
       scopeEl.hidden = !scope;
@@ -225,6 +228,7 @@
       // root (they may still Reject, which is how a designer withdraws a request), or the
       // stored request could not be read (Reject then clears the row).
       field(detail, 'actions').hidden = !(pending && !mine && canDecide);
+      if (redacted) field(detail, 'actions').hidden = true; // the reader cannot see what would be decided (#4654)
       // A scope the page clipped (only an unbound ticket from a tool without its own bound can
       // exceed the clip) cannot be read in full here: Approve is withheld and the notice says
       // where the full scope is. Reject stays, so the row can still be cleared.
@@ -239,7 +243,11 @@
       var approveBtn = $('button[data-act="approve"]', detail);
       if (approveBtn) approveBtn.hidden = excluded || d.unreadable === '1' || !!clipped;
       field(detail, 'n-mcp').hidden = !mcp;
-      field(detail, 'n-params').hidden = mcp || !!request;
+      // A reduced BOUND row (it keeps its digest) has a stored request the reader cannot see, so
+      // "not stored" would be false for it; say "withheld" instead (#4654 hp-2).
+      var withheld = redacted && !!d.digest;
+      field(detail, 'n-withheld').hidden = !withheld;
+      field(detail, 'n-params').hidden = mcp || !!request || withheld;
       field(detail, 'notes').hidden = !pending;
 
       field(detail, 'empty').hidden = true;

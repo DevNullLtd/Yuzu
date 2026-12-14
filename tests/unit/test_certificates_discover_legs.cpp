@@ -587,12 +587,12 @@ TEST_CASE("discover file leg: the POSIX leg's page listing is interrupted by the
     const cd::FileLeg leg = cd::make_posix_file_leg({}, {});
 
     const cd::fsw::ListResult stopped = leg.fs.list_page(dir, {}, 100, [] { return true; });
-    CHECK(stopped.interrupted); // the page the walker's deadline cut: nothing of it is used
+    CHECK(stopped.cause == cd::fsw::ListError::interrupted); // the page the walker's deadline cut: nothing of it is used
     CHECK(stopped.entries.empty());
-    CHECK_FALSE(stopped.error);
+    CHECK(stopped.error); // a cut page is a failed listing to a caller that reads no cause, never an empty complete one
 
     const cd::fsw::ListResult whole = leg.fs.list_page(dir, {}, 100, [] { return false; }); // the control
-    CHECK_FALSE(whole.interrupted);
+    CHECK(whole.cause == cd::fsw::ListError::none);
     CHECK_FALSE(whole.error);
     std::vector<std::string> names;
     for (const auto& e : whole.entries)

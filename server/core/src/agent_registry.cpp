@@ -1460,6 +1460,8 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         // san_inventory
         {"san_inventory.fc_hba", "Fibre Channel adapters with port and node WWN (planned on every OS; one unsupported status row)"},
         {"san_inventory.iscsi", "iSCSI sessions with initiator name, target and portal (planned on every OS; one unsupported status row)"},
+        // imprint
+        {"imprint.configure", "Read or set Imprint's local switch and byte budget (the retained file identity index on this device)"},
         // pkg_inventory
         {"pkg_inventory.managers",
          "List package managers present on the host with manager-level config facts "
@@ -2534,9 +2536,10 @@ static void collect_result_set_ids(const yuzu::scope::Expression& expr,
 
 // The from_result_set:<id> references whose result depends on the set being COMPLETE: every
 // use other than a plain membership test (the bare atom, which the parser lowers to EXISTS)
-// outside any NOT. An incomplete set (an agent failed or never answered) is missing members, so a
-// plain positive reference can only under-match, but under a NOT (or LEN, STARTSWITH ...) a
-// missing member evaluates as "matches". Such references must abort on an incomplete set.
+// outside any NOT. An incomplete set (an agent failed, never answered, or was left out of an
+// inventory read) may be missing members, so a plain positive reference can only under-match, but
+// under a NOT (or LEN, STARTSWITH ...) a missing member evaluates as "matches". Such references
+// must abort on an incomplete set.
 static void collect_completeness_dependent_result_set_ids(const yuzu::scope::Expression& expr,
                                                           bool negated,
                                                           std::vector<std::string>& out) {
