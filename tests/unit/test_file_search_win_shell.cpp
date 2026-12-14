@@ -26,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -589,6 +590,42 @@ TEST_CASE("file_search windows shell: the volume reader answers one entry for th
     REQUIRE(none->entries.size() == 1);
     CHECK(none->entries[0].fstype == "no_volume");
     CHECK(none->entries[0].root == "-");
+}
+
+TEST_CASE("file_search windows shell: the all-volumes root lists the volume that holds the temp tree, by label",
+          "[file_search][file_search_win_shell]") {
+    Fixture fx{"yuzu_test_fs_win_all_volumes_"};
+    const auto one = os_read_mounts(label_of(fx.root), &never_stop);
+    REQUIRE(one.has_value());
+    REQUIRE(one->entries.size() == 1);
+    const auto& mine = one->entries[0];
+
+    const auto all = os_read_mounts(std::string(fsr::kAllVolumesRoot), &never_stop);
+    REQUIRE(all.has_value());
+    REQUIRE_FALSE(all->entries.empty());
+    std::set<std::string> labels;
+    const yuzu::shared::MountEntry* found = nullptr;
+    for (const auto& e : all->entries) {
+        CHECK(labels.insert(e.mount_point).second); // one entry per label
+        CHECK(wr::split_label(e.mount_point).has_value()); // each is a label the root parser reads back
+        if (e.root == mine.root)
+            found = &e;
+    }
+    // The volume is found by its GUID path, never by the letter or label its entry carries: the drive layout of the
+    // host is not assumed.
+    REQUIRE(found != nullptr);
+    CHECK(found->fstype == mine.fstype);
+    CHECK(found->dev_minor == mine.dev_minor);
+
+    const VolumePlan plan = build_plan(*all, std::string(fsr::kAllVolumesRoot), Os::windows);
+    CHECK(plan.valid);
+    CHECK_FALSE(plan.units.empty());
+}
+
+TEST_CASE("file_search windows shell: the all-volumes root reads no table once the agent is stopping",
+          "[file_search][file_search_win_shell]") {
+    const auto stopped = os_read_mounts(std::string(fsr::kAllVolumesRoot), [] { return true; });
+    CHECK_FALSE(stopped.has_value());
 }
 
 TEST_CASE("file_search windows shell: a profile of the volume is a root in the unit's own label namespace, in either label form",
