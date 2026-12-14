@@ -2,8 +2,9 @@
 
 Routed doc for the **outbound REST engine** row in `.claude/routed-concerns-security-posture.md`
 (PR 1.1). Loaded by `security-guardian` + `architect` on the files that row names. This is the
-stub that PR 1.1a creates; PR 1.1b and PR 1.1c extend it. Every bound the engine enforces is
-listed here so the pack parser (PR 1.2) uses the same numbers and never restates them.
+stub that PR 1.1a creates; PR 1.1b (registry and definitions) and PR 1.1c extend it. Every bound
+the engine enforces is listed here so the pack parser (PR 1.2) uses the same numbers and never
+restates them.
 
 ## The rule
 
@@ -49,6 +50,103 @@ Owner: `server/core/src/outbound_encoders.hpp`.
   encoded control byte, any `%25HH`, lowercase hex, a needlessly encoded unreserved byte. The
   prefix is compared segment by segment and case-sensitively.
 
+## Registry
+
+Owner: `server/core/src/outbound_registry.hpp`. Registry version 1 (`kOutboundRegistryVersion`).
+Each enum is closed: a fixed number of enumerators, one stable snake_case `name()` each, and
+`"unknown"` for anything else. A pack names an enumerator by that text. Adding an enumerator
+raises the version and gives it an implementation and a contract row in the PR that adds it.
+
+| Enum | Enumerator names |
+|---|---|
+| `Effect` | `read`, `mutation` |
+| `HttpMethod` | `get`, `post`, `put`, `patch`, `delete`, `head` |
+| `AuthScheme` | `none`, `basic`, `bearer_static`, `api_key_header` |
+| `BodyEncoding` | `json` |
+| `GuaranteeClass` | `receiver_dedup`, `none` |
+| `KeyCarrier` | `header`, `body_pointer` |
+| `DedupScope` | `credential`, `account`, `endpoint` |
+| `SameKeyDifferentPayload` | `refused`, `returns_original`, `undocumented` |
+| `RuleOutcome` | `delivered`, `rejected`, `auth_failed`, `throttled`, `ambiguous`, `effect_assumed` |
+| `ExtractionSource` | `json_pointer`, `response_header` |
+| `ThrottleSource` | `retry_after` |
+| `EncoderPosition` | `path_segment`, `query_value`, `header_value`, `json_value` |
+| `VariableType` | `string`, `integer`, `boolean` |
+| `DataClass` | `operational`, `personal` |
+
+`AuthScheme`, `BodyEncoding`, `EncoderPosition` and `ThrottleSource` are declarations only in
+PR 1.1b: the renderer and the response evaluator that act on them arrive in PR 1.1c.
+
+Left out of the registry on purpose, because nothing in the first release calls them: a lookup
+or probe read role, an equality filter dialect, a response-cardinality check, and the two
+guarantee classes that resolve an uncertain send with a lookup or a probe. They arrive with
+their caller, as new enumerators under a new registry version. So the first release has two
+guarantee classes: `receiver_dedup` (the vendor deduplicates on a key we send) and `none` (an
+uncertain send waits for an operator).
+
+## Definition rules
+
+Owner: `server/core/src/outbound_request_definition.{hpp,cpp}` (`validate_definition`,
+`validate_definitions`). A definition that fails is refused whole; the fault names a place such
+as `rules[3]` and never a value from the pack.
+
+- Id, variable names and extraction names: `[a-z][a-z0-9_]{0,63}`.
+- Reads use GET or HEAD, carry no body, no guarantee and are not `repeat_safe`. Mutations use
+  POST, PUT, PATCH or DELETE; only POST, PUT and PATCH take a body. A mutation names a
+  guarantee class or says `repeat_safe`, never both and never neither.
+- A variable lands in one of four places only: a whole path segment, a query value, part of a
+  header value, or a whole JSON leaf of the body (`{"$var":"<name>"}`). Everything else
+  (method, header names, query names, JSON keys, JSON structure) is a constant. Every variable
+  is required.
+- A constant is at most 256 bytes of well-formed UTF-8 without control bytes. A path constant is
+  also unreserved bytes only, non-empty, and neither `.` nor `..`, so it needs no encoding.
+- Headers: a token name, at most 256 bytes; not on the reserved list (below); no repeat,
+  ignoring case; no wire key. A header value's worst-case length, counting a String variable at
+  its `max_len`, an Integer at 20 bytes and a Boolean at 5, is at most 4096 bytes, and a
+  constant may not start or end the value with a space.
+- Body template: JSON; depth at most 32 and at most 100,000 values (as for strict JSON); strings
+  and keys are constants; no non-finite number; at most 256 KiB when serialised. A key beginning
+  `$` is allowed only as a placeholder object with exactly that one key.
+- Bounds: 32 variables, 32 rules, 32 path segments, 32 query parameters, 32 headers, 16
+  not-processed statuses, 16 extraction specs; a String variable's own bound is 1 to 4096 bytes.
+- Reserved headers (any letter case, plus every name starting `Proxy-`): Host, Content-Length,
+  Transfer-Encoding, Connection, Expect, Accept-Encoding, Authorization, Cookie, Content-Type,
+  TE, Upgrade, Keep-Alive, Trailer.
+
+### Outcome rules
+
+Rules are ordered; a rule has a status range (100 to 599, inclusive), optionally a pointer into
+the JSON body and a literal to compare, and an outcome. A literal needs a pointer.
+
+| Rule | Refused when |
+|---|---|
+| `delivered` | the range is not wholly inside 200-299 |
+| `rejected` | the range meets 200-299 and has no pointer |
+| `auth_failed`, `throttled` | the range meets 200-299 |
+| `ambiguous` | on a read, or the range meets 200-299 |
+| `effect_assumed` | on a read, or (mutation) the range is not wholly inside 300-399 |
+| any outcome but `ambiguous` or `effect_assumed` | (mutation) the range meets 300-399 |
+| any outcome but `ambiguous` | (mutation) the range meets 408 or 502-504 |
+
+So a mutation that gets a gateway error, a request timeout or a redirect is never read as "it
+did not happen" by a pack rule. `400-499 -> rejected` is refused on a mutation because it meets
+408; write `400-407` and `409-499`. A "not processed" list (statuses that mean the vendor did
+not act) is for mutations only, each status 400-599 and not 408 or 502-504, at most 16.
+
+### Wire key placement
+
+The wire key is the key a `receiver_dedup` mutation sends so the vendor can recognise a repeat.
+It may appear only in a `receiver_dedup` mutation: as a whole path segment, and, depending on the
+declared carrier, either once in the body at exactly the declared pointer (carrier
+`body_pointer`, placeholder `{"$wire_key":true}`) or in a header the renderer adds (carrier
+`header`; the name must be a token, not reserved, and not among the definition's headers).
+A window of 1 second to 30 days is declared with it.
+
+### Extraction
+
+Mutations only. A spec reads a JSON pointer or a response header (kept as opaque text), has a
+unique name, and at most one spec is the reference to the vendor's record.
+
 ## Neutrality floor
 
 Code and tests of the engine (`server/core/src/outbound_*`, `tests/unit/server/test_outbound_*`,
@@ -69,5 +167,8 @@ and in the 1.11 contract suite, which are outside this floor.
 
 - `server/core/src/outbound_encoders.hpp`
 - `server/core/src/outbound_strict_json.hpp`, `server/core/src/outbound_strict_json.cpp`
+- `server/core/src/outbound_registry.hpp`
+- `server/core/src/outbound_request_definition.hpp`, `server/core/src/outbound_request_definition.cpp`
 - `tests/unit/server/test_outbound_encoders.cpp`, `tests/unit/server/test_outbound_strict_json.cpp`
+- `tests/unit/server/test_outbound_registry.cpp`, `tests/unit/server/test_outbound_definition_validate.cpp`
 - `tests/test_outbound_seam_lexical.py`
