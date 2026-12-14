@@ -122,7 +122,7 @@ KEYCHAIN_HPP = ROOT / "agents/core/include/yuzu/agent/keychain_read.hpp"
 SHARED_NAMES = ("cert_der.hpp", "cert_object.hpp", "cert_rows.hpp", "cert_filter.hpp", "cert_x509.hpp",
                 "cert_ssh_blob.hpp", "cert_ssh.hpp", "cert_openpgp.hpp", "cert_keybox.hpp",
                 "secret_bytes.hpp", "sealed_token.hpp", "cert_revocation.hpp", "cert_request.hpp", "cert_cvc.hpp", "cert_cms.hpp",
-                "cert_signed_relatives.hpp", "cert_efi_siglist.hpp", "cert_jwk.hpp")
+                "cert_signed_relatives.hpp", "cert_efi_siglist.hpp", "cert_jwk.hpp", "hmac_sha256.hpp")
 WIN_READ = WIN_READ_CPP.name
 
 # The SSH and OpenPGP fixtures hold PUBLIC material only and say where they came from.
@@ -643,6 +643,10 @@ def read_wipe_guard_findings(name: str, src: str) -> list[str]:
 RANGE_BLOB_NAMES = ("first", "second")
 
 LAYER_HEADER = "certificates_container_layers.hpp"
+HMAC_FILE = "hmac_sha256.hpp"
+SEAL_FILE = "sealed_token.hpp"
+HMAC_SCOPE = re.compile(r"\bhmac_sha256_raw\s*\([^)]*\)\s*\{")
+SEAL_SCOPE = re.compile(r"\binline\s+void\s+xor_keystream\s*\([^)]*\)\s*\{")
 HOLDER_ROWS = {  # file -> (what, the scope it is read in (None: the whole file), the spelling it must have)
     DISCOVER_FILE: (
         ("RangeReader::read_into's out parameter", None, re.compile(r"\bread_into\s*\([^)]*\bSecretBytes\s*&\s*out\s*\)")),
@@ -654,6 +658,21 @@ HOLDER_ROWS = {  # file -> (what, the scope it is read in (None: the whole file)
     ),
     KEYSTORE_FILE: (
         ("SafeCert::der", re.compile(r"\bstruct\s+SafeCert\s*\{"), re.compile(r"\bSecretOctets\s+der\s*;")),
+    ),
+    HMAC_FILE: tuple(
+        (f"the HMAC {what} `{name}`", HMAC_SCOPE, re.compile(need))
+        for what, name, need in (
+            ("key block", "k", r"\bSecretArray<kSha256BlockBytes>\s+k\b"),
+            ("inner pad", "ipad", r"\bSecretArray<kSha256BlockBytes>\s+ipad\b"),
+            ("outer pad", "opad", r"\bSecretArray<kSha256BlockBytes>\s+opad\b"),
+            ("long-key hash context", "kh", r"\bSecretValue<Sha256>\s+kh\b"),
+            ("long-key digest", "d", r"\bSecretArray<32>\s+d\b"),
+            ("inner hash context", "inner", r"\bSecretValue<Sha256>\s+inner\b"),
+            ("outer hash context", "outer", r"\bSecretValue<Sha256>\s+outer\b"),
+        )),
+    SEAL_FILE: (
+        ("the derived seal key `seal_key`", SEAL_SCOPE, re.compile(r"\bSecretArray<32>\s+seal_key\b")),
+        ("the keystream block `pad`", SEAL_SCOPE, re.compile(r"\bSecretArray<32>\s+pad\b")),
     ),
     LAYER_HEADER: (
         ("ReadSmall::bytes", re.compile(r"\bstruct\s+ReadSmall\s*\{"), re.compile(r"\bSecretBytes\s+bytes\s*;")),
@@ -1848,6 +1867,34 @@ def self_check() -> list[str]:
     for bad in (safe_good.replace("yuzu::shared::SecretOctets der", "std::string der"), "struct Other {};\n"):
         if not holder_type_findings(KEYSTORE_FILE, bad):
             errs.append(f"self-check: did not flag a mutated SafeCert: {bad!r}")
+    # the HMAC and the seal hold every key-derived copy in a wiping type
+    hmac_good = ("[[nodiscard]] inline std::array<unsigned char, 32> hmac_sha256_raw(std::string_view key, std::string_view msg) {\n"
+                 "  SecretArray<kSha256BlockBytes> k{};\n"
+                 "  SecretValue<Sha256> kh;\n"
+                 "  const SecretArray<32> d{kh.value.raw_digest()};\n"
+                 "  SecretArray<kSha256BlockBytes> ipad{};\n"
+                 "  SecretArray<kSha256BlockBytes> opad{};\n"
+                 "  SecretValue<Sha256> inner;\n"
+                 "  SecretValue<Sha256> outer;\n"
+                 "}\n")
+    seal_good = ("inline void xor_keystream(const Key& key, std::string_view label, std::string_view mac, std::string& body) {\n"
+                 "  const SecretArray<32> seal_key{hmac_sha256_raw(a, label)};\n"
+                 "  const SecretArray<32> pad{hmac_sha256_raw(k, m)};\n"
+                 "}\n")
+    for file, good, swaps in (
+            (HMAC_FILE, hmac_good, (("SecretArray<kSha256BlockBytes> k{}", "std::array<unsigned char, 64> k{}"),
+                                    ("SecretArray<kSha256BlockBytes> ipad", "std::array<unsigned char, 64> ipad"),
+                                    ("SecretArray<kSha256BlockBytes> opad", "std::array<unsigned char, 64> opad"),
+                                    ("SecretValue<Sha256> kh", "Sha256 kh"), ("SecretArray<32> d", "const auto d"),
+                                    ("SecretValue<Sha256> inner", "Sha256 inner"), ("SecretValue<Sha256> outer", "Sha256 outer"))),
+            (SEAL_FILE, seal_good, (("SecretArray<32> seal_key", "const auto seal_key"), ("SecretArray<32> pad", "const auto pad")))):
+        if holder_type_findings(file, good):
+            errs.append(f"self-check: flagged the good {file} holders: {holder_type_findings(file, good)}")
+        for old, new in swaps:
+            if not holder_type_findings(file, good.replace(old, new)):
+                errs.append(f"self-check: did not flag {old!r} -> {new!r} in {file}")
+        if not holder_type_findings(file, "#if 0\n" + good + "#endif\n"):
+            errs.append(f"self-check: the {file} holders were read out of a decoy")
     # a profile's plaintext: the unwrapped property list, each payload, the text gathered for a payload, the Decode alias
     # and the decoder parse_profile passes are all SecretBytes, and no guard of the earlier kind is named
     profile_good = {
