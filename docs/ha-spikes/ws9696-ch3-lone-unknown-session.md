@@ -33,8 +33,8 @@ heartbeats in the `BatchHeartbeat` request.
   gateways of different builds are supported together.
 - **Run [measured].** `chaos ch3 --trials 10` (defaults: 3 inside-cooldown trials, 3 bursts of 6 agents, 45 s wait,
   70 s gap), the scenario this change adds to `scripts/ha/ha-gateway-two-replica-probe.sh`, on a clean tree. Two
-  earlier runs of a less careful version of the scenario (5 and 10 outside-cooldown trials) started a full replay in 2 of 5
-  and 6 of 10 trials and are not used below; review of that version found it could read an unreadable counter as "held",
+  earlier runs of a less careful version of the scenario (5 and 10 outside-cooldown trials) started a full
+  replay in 2 of 5 and 6 of 10 trials and are not used below; review of that version found it could read an unreadable counter as "held",
   could not see a gateway restart and could start its second drop while the first replay was still walking.
 
 The induced trials delete one live row of `gateway_route_store.agent_routes` for an agent held by gateway-1, which
