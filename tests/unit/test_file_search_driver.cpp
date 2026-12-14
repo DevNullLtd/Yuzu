@@ -812,6 +812,38 @@ TEST_CASE("file_search driver: a unit nested in another is searched, never liste
     CHECK(row_of(run.slices[1], "volume|").find("volume|/r/data|ext4|complete|none|") == 0);
 }
 
+TEST_CASE("file_search driver: an all-volumes search walks one volume per slice and names each mount",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.b.os = Os::windows;
+    rig.mounts = Mounts{};
+    rig.mounts.add("/D:", "NTFS", "0:6").add("/C:", "NTFS", "0:5");
+    rig.fs.add_file("/C:/Windows/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/D:/data/yuzu-fs-control-2.bin", "");
+    const Run run = search(rig, kCtl, std::string(fsr::kAllVolumesRoot));
+    REQUIRE(run.slices.size() == 2); // slice 1 walks unit 0, slice 2 unit 1
+    CHECK(found(run) == Strs{"/C:/Windows/yuzu-fs-control-1.bin", "/D:/data/yuzu-fs-control-2.bin"});
+    CHECK(rig.legs == Strs{"/C:", "/D:"}); // each volume is walked from its own mount point
+    CHECK(row_of(run.slices[0], "volume|").find("volume|/C:|NTFS|complete|none|") == 0);
+    CHECK(row_of(run.slices[1], "volume|").find("volume|/D:|NTFS|complete|none|") == 0);
+    CHECK(complete(run));
+}
+
+TEST_CASE("file_search driver: an all-volumes unit whose root cannot be listed ends partial with a gap, the others are searched",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.b.os = Os::windows;
+    rig.mounts = Mounts{};
+    rig.mounts.add("/C:", "NTFS", "0:5").add("/D:", "NTFS", "0:6").add("/E:", "NTFS", "0:7");
+    rig.fs.add_file("/C:/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/E:/yuzu-fs-control-3.bin", ""); // /D: has no directory to list
+    const Run run = search(rig, kCtl, std::string(fsr::kAllVolumesRoot));
+    CHECK(found(run) == Strs{"/C:/yuzu-fs-control-1.bin", "/E:/yuzu-fs-control-3.bin"});
+    CHECK(count_rows(run, "gap|/D:") >= 1);
+    CHECK_FALSE(complete(run));
+    CHECK(run.last().status == Status::ok);
+}
+
 TEST_CASE("file_search driver: a refused mount beneath a unit is never listed, reported once with its own reason, and partial",
           "[file_search][file_search_driver]") {
     Rig rig;

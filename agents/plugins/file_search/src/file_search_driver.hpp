@@ -772,7 +772,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                    .now = b.now,
                    .sleep = b.sleep,
                    .stop = b.stop_requested,
-                   .check_root = !outer,
+                   .check_root = !outer && req.query.root != fsr::kAllVolumesRoot, // each unit's own walk opens its root
                    .os = b.os,
                    .done = done,
                    .given_up = given_up};
