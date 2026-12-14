@@ -49,8 +49,8 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      file_reader every buffer a read returns (the sniff, the read, the second read, and each read of a signed image's
      header or signature region) is followed, as the next statement, by its WipeOnExit guard, each signature region's
      two buffers are declared with their guard before they are filled, run_slice declares its per-object WipeBytesOnExit before the per-object
-     try, and parse_profile_file owns the unwrapped property list and the parsed profile by a guard that is the next statement
-     after each, WipeProfileOnExit cleansing every payload buffer of the profile in its destructor; the six shells that build a file leg for discover or scan (discover and scan on Linux, macOS and Windows)
+     try, and parse_profile_file holds the unwrapped property list in SecretBytes and owns the parsed profile by a guard that is the
+     next statement after it, WipeProfileOnExit cleansing every payload buffer of the profile in its destructor; the six shells that build a file leg for discover or scan (discover and scan on Linux, macOS and Windows)
      build it through `paced(..., ctx.pace)`; run_walk spells the one-walk slot, the stop, the pace hook taken
      from the governor, the busy answer and the walk's cursor label, and walk_stages applies the leg wrappers and the
      source pacing (no unit test links the plugin file);
@@ -83,8 +83,9 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      `operator_password` is named in the files that hand it down and read it, and no statement that names it (or
      the resolved `pw` of a reader) formats, logs, throws, stores or copies it; every OPENSSL_utf82uni call is
      owned on the next line by a PlainDeleter built with the length it returned; the digest of a Java store and the
-     derived key and HMAC of a BKS store are each owned by a cd::WipeOnExit bound to that buffer in the statement
-     after its declaration, and PlainDeleter cleanses the length it holds before it frees; and
+     derived key and HMAC of a BKS store are each a SecretArray, the file names no WipeOnExit, and PlainDeleter takes
+     its length from an explicit constructor, holds it with no default and cleanses it before it frees, under a null
+     check; and
      `run_slice_contained` has no catch of its own and one run_contained( call (the recovery whose log line a test
      captures).
 
@@ -475,35 +476,43 @@ def utf16_owner_findings(name: str, ident: str) -> list[str]:
     return out
 
 
-# What the keystore reader derives from the password and wipes (ADR-3010 D10c, "each digest and each derived key are
-# wiped on every exit, a throw included"): the SHA-1 digest of a Java store, the derived key and the HMAC of a BKS store.
-WIPED_BUFFERS = (("verify_java_integrity", "md"), ("budgeted_bks_mac", "key"), ("budgeted_bks_mac", "mac"))
+# What the keystore reader derives from the password (ADR-3010 D10c, "each digest and each derived key are wiped on
+# every exit, a throw included"): the SHA-1 digest of a Java store, the derived key and the HMAC of a BKS store. Each is
+# a SecretArray, the wiping type, so its block is zeroed by its destructor on every exit.
+WIPED_BUFFERS = (("verify_java_integrity", "md", "yuzu::shared::SecretArray<EVP_MAX_MD_SIZE>"),
+                 ("budgeted_bks_mac", "key", "yuzu::shared::SecretArray<20>"),
+                 ("budgeted_bks_mac", "mac", "yuzu::shared::SecretArray<EVP_MAX_MD_SIZE>"))
 PLAIN_DELETER = re.compile(r"\bstruct\s+PlainDeleter\s*\{")
 PLAIN_DELETER_CALL = re.compile(r"\boperator\(\)\s*\([^)]*\)[^{;]*\{")
-CLEANSE_THEN_FREE = re.compile(r"OPENSSL_cleanse\s*\(\s*p\s*,\s*length\s*\)\s*;\s*OPENSSL_free\s*\(\s*p\s*\)\s*;")
+CLEANSE_THEN_FREE = re.compile(r"if\s*\(\s*p\s*!=\s*nullptr\s*\)\s*\{\s*OPENSSL_cleanse\s*\(\s*p\s*,\s*length\s*\)\s*;\s*OPENSSL_free\s*\(\s*p\s*\)\s*;\s*\}")
+PLAIN_DELETER_LENGTH = re.compile(r"\bstd::size_t\s+length\s*;")
+PLAIN_DELETER_CTOR = re.compile(r"\bexplicit\s+PlainDeleter\s*\(\s*std::size_t\s+(\w+)\s*\)\s*noexcept\s*:\s*length\s*\(\s*\1\s*\)\s*\{\s*\}")
 
 
 def wipe_guard_findings(src: str) -> list[str]:
-    """The text the password derives is wiped by a destructor: each buffer of WIPED_BUFFERS is owned, in the statement
-    after its declaration, by a cd::WipeOnExit bound to that same buffer, and PlainDeleter's call operator cleanses the
-    length it holds before it frees."""
+    """What the password derives is held in the wiping type: each buffer of WIPED_BUFFERS is declared as the named
+    SecretArray, and no cd::WipeOnExit is named in the file. PlainDeleter (the deleter of the UTF-16 form and the
+    decrypted bytes OpenSSL hands back) takes its length from a constructor with no default, holds it in a member with no
+    initialiser, and its call operator cleanses that length and then frees, under a null check."""
     ident = lexh.lex(src, keep_strings=False)
     out = []
-    for fn, buf in WIPED_BUFFERS:
+    for fn, buf, spelling in WIPED_BUFFERS:
         body = _function_body(ident, re.compile(rf"\b{fn}\s*\([^)]*\)\s*\{{"))
-        decl = re.search(rf"\bstd::string\s+{buf}\s*\([^;]*;", body)
-        if not decl:
-            out.append(f"{KEYSTORE_FILE}: {fn} declares no std::string {buf} (the buffer the gate pins: update this gate)")
-            continue
-        end = body.find(";", decl.end())
-        following = body[decl.end():end] if end != -1 else ""
-        if not re.fullmatch(rf"\s*const\s+cd::WipeOnExit\s+\w+\s*\{{\s*{buf}\s*\}}\s*", following):
-            out.append(f"{KEYSTORE_FILE}: {fn}: {buf} is not owned by a cd::WipeOnExit bound to {buf} in the "
-                       "statement after its declaration (a digest or key derived from the password is wiped on every exit)")
-    call = _function_body(_function_body(ident, PLAIN_DELETER), PLAIN_DELETER_CALL)
+        if not re.search(rf"(?<![\w:]){re.escape(spelling)}\s+{buf}\s*;", body):
+            out.append(f"{KEYSTORE_FILE}: {fn}: {buf} is not declared as {spelling} (a digest or key derived from the "
+                       "password is wiped by the wiping type on every exit)")
+    if re.search(r"\bWipeOnExit\b", ident):
+        out.append(f"{KEYSTORE_FILE}: names WipeOnExit (a buffer is owned by the wiping type, not by a guard)")
+    struct = _function_body(ident, PLAIN_DELETER)
+    if not PLAIN_DELETER_LENGTH.search(struct) or not PLAIN_DELETER_CTOR.search(struct):
+        out.append(f"{KEYSTORE_FILE}: PlainDeleter does not hold `std::size_t length;` set by `explicit "
+                   "PlainDeleter(std::size_t n) noexcept : length(n) {}` (no default length: a deleter built without "
+                   "the length it cleanses cannot compile)")
+    call = _function_body(struct, PLAIN_DELETER_CALL)
     if not CLEANSE_THEN_FREE.search(call):
-        out.append(f"{KEYSTORE_FILE}: PlainDeleter's call operator does not OPENSSL_cleanse(p, length) and then "
-                   "OPENSSL_free(p) (the UTF-16 form and the decrypted bytes are cleansed to the length the owner holds)")
+        out.append(f"{KEYSTORE_FILE}: PlainDeleter's call operator is not `if (p != nullptr) {{ OPENSSL_cleanse(p, "
+                   "length); OPENSSL_free(p); }` (the UTF-16 form and the decrypted bytes are cleansed to the length "
+                   "the owner holds, and a null pointer is not cleansed)")
     return out
 
 
@@ -677,8 +686,6 @@ WIPE_PROFILE_STRUCT = re.compile(r"\bstruct\s+WipeProfileOnExit\s*\{")
 PROFILE_CLEANSE = re.compile(r"~WipeProfileOnExit\s*\(\s*\)\s*\{\s*for\s*\([^)]*?(\w+)\s*:\s*profile\.certs\s*\)\s*"
                              r"OPENSSL_cleanse\s*\(\s*\1\.bytes\.data\s*\(\s*\)\s*,\s*\1\.bytes\.size\s*\(\s*\)\s*\)\s*;\s*\}")
 PROFILE_BUFFERS = (  # (what it is, its declaration, the guard that must be the next statement)
-    ("the unwrapped property list of a signed profile", r"\bstd::string\s+unwrapped\s*;",
-     r"const\s+cd::WipeOnExit\s+\w+\s*\{\s*unwrapped\s*\}\s*;"),
     ("the parsed profile (every payload buffer)", r"\bprofiles::Profile\s+profile\s*=[^;]*;",
      r"const\s+WipeProfileOnExit\s+\w+\s*\{\s*profile\s*\}\s*;"),
 )
@@ -696,6 +703,9 @@ def profile_wipe_findings(name: str, src: str) -> list[str]:
     if not body:
         return [f"{name}: parse_profile_file is not found (renamed? update this gate)"]
     out = []
+    if not re.search(r"(?<![\w:])yuzu::shared::SecretBytes\s+unwrapped\s*;", body):
+        out.append(f"{name}: the unwrapped property list of a signed profile is not declared as yuzu::shared::SecretBytes "
+                   "(the wiping type owns it from its first byte)")
     for what, declaration, guard in PROFILE_BUFFERS:
         decl = re.search(declaration, body)
         if not decl or not re.match(guard, body[decl.end():].lstrip()):
@@ -1374,6 +1384,7 @@ def self_check() -> list[str]:
     wipe_good = ("namespace detail {\n"
                  "struct PlainDeleter {\n"
                  "  std::size_t length;\n"
+                 "  explicit PlainDeleter(std::size_t n) noexcept : length(n) {}\n"
                  "  void operator()(unsigned char* p) const noexcept {\n"
                  "    if (p != nullptr) {\n"
                  "      OPENSSL_cleanse(p, length);\n"
@@ -1383,33 +1394,32 @@ def self_check() -> list[str]:
                  "};\n"
                  "}\n"
                  "inline OpenedWith verify_java_integrity(const JavaStore& store, const char* operator_password) {\n"
-                 "  std::string md(EVP_MAX_MD_SIZE, '\\0'); // the digest\n"
-                 "  const cd::WipeOnExit wipe_md{md};\n"
+                 "  yuzu::shared::SecretArray<EVP_MAX_MD_SIZE> md; // the digest\n"
                  "  return OpenedWith::not_verified;\n"
                  "}\n"
                  "inline KdfBudget::Verdict budgeted_bks_mac(KdfBudget& budget, const BksStore& store, const char* pw,\n"
                  "                                           bool& matched) {\n"
-                 "  std::string key(key_len, '\\0');\n"
-                 "  const cd::WipeOnExit wipe_key{key};\n"
-                 "  std::string mac(EVP_MAX_MD_SIZE, '\\0');\n"
-                 "  const cd::WipeOnExit wipe_mac{mac};\n"
+                 "  yuzu::shared::SecretArray<20> key;\n"
+                 "  yuzu::shared::SecretArray<EVP_MAX_MD_SIZE> mac;\n"
                  "  return verdict;\n"
                  "}\n")
     if wipe_guard_findings(wipe_good):
-        errs.append(f"self-check: flagged the good wipe guards: {wipe_guard_findings(wipe_good)}")
-    for what, bad in (("the digest guard removed", wipe_good.replace("  const cd::WipeOnExit wipe_md{md};\n", "")),
-                      ("the derived key guard removed", wipe_good.replace("  const cd::WipeOnExit wipe_key{key};\n", "")),
-                      ("the MAC guard removed", wipe_good.replace("  const cd::WipeOnExit wipe_mac{mac};\n", "")),
-                      ("the digest guard bound to another buffer", wipe_good.replace("wipe_md{md}", "wipe_md{store}")),
-                      ("the derived key guard bound to the MAC", wipe_good.replace("wipe_key{key}", "wipe_key{mac}")),
-                      ("the MAC guard bound to the derived key", wipe_good.replace("wipe_mac{mac}", "wipe_mac{key}")),
-                      ("the digest guard moved off the declaration",
-                       wipe_good.replace("  const cd::WipeOnExit wipe_md{md};\n", "  use(md);\n  const cd::WipeOnExit wipe_md{md};\n")),
+        errs.append(f"self-check: flagged the good wipe shape: {wipe_guard_findings(wipe_good)}")
+    for what, bad in (("the digest a plain string", wipe_good.replace("yuzu::shared::SecretArray<EVP_MAX_MD_SIZE> md;", "std::string md(EVP_MAX_MD_SIZE, '\\0');")),
+                      ("the derived key a plain array", wipe_good.replace("yuzu::shared::SecretArray<20> key;", "unsigned char key[20];")),
+                      ("the MAC a plain string", wipe_good.replace("yuzu::shared::SecretArray<EVP_MAX_MD_SIZE> mac;", "std::string mac(EVP_MAX_MD_SIZE, '\\0');")),
+                      ("the key sized as another array", wipe_good.replace("SecretArray<20> key", "SecretArray<16> key")),
+                      ("the digest buffer renamed", wipe_good.replace(" md; // the digest", " digest; // the digest")),
+                      ("a guard named again", wipe_good.replace("  return OpenedWith::not_verified;\n", "  const cd::WipeOnExit wipe_md{md};\n  return OpenedWith::not_verified;\n")),
                       ("the cleanse removed", wipe_good.replace("      OPENSSL_cleanse(p, length);\n", "")),
                       ("a cleanse of another length", wipe_good.replace("OPENSSL_cleanse(p, length)", "OPENSSL_cleanse(p, 0)")),
                       ("the cleanse after the free", wipe_good.replace("      OPENSSL_cleanse(p, length);\n      OPENSSL_free(p);\n",
                                                                          "      OPENSSL_free(p);\n      OPENSSL_cleanse(p, length);\n")),
-                      ("the digest buffer renamed", wipe_good.replace("std::string md(", "std::string digest("))):
+                      ("the null check removed", wipe_good.replace("    if (p != nullptr) {\n", "    {\n")),
+                      ("a default length", wipe_good.replace("std::size_t length;", "std::size_t length = 0;")),
+                      ("the constructor removed", wipe_good.replace("  explicit PlainDeleter(std::size_t n) noexcept : length(n) {}\n", "")),
+                      ("an implicit constructor", wipe_good.replace("explicit PlainDeleter", "PlainDeleter")),
+                      ("a constructor that drops the length", wipe_good.replace("length(n)", "length(0)"))):
         if not wipe_guard_findings(bad):
             errs.append(f"self-check: did not flag the wipe mutation: {what}")
     # the one secret read: a positive control, then a second call, a call elsewhere and the wrapper
@@ -1821,9 +1831,8 @@ def self_check() -> list[str]:
                     "inline cd::ParsedFile parse_profile_file(const std::string& name, std::string& bytes, KdfBudget& budget,\n"
                     "                                         std::string& scratch) {\n"
                     "  cd::ParsedFile out;\n"
-                    "  std::string unwrapped;\n"
-                    "  const cd::WipeOnExit wipe_unwrapped{unwrapped};\n"
-                    "  unwrapped.assign(a, b);\n"
+                    "  yuzu::shared::SecretBytes unwrapped;\n"
+                    "  unwrapped.assign(a);\n"
                     "  profiles::Profile profile = profiles::parse_profile(plist);\n"
                     "  const WipeProfileOnExit wipe_profile{profile};\n"
                     "  if (profile.binary_plist) return out;\n"
@@ -1834,14 +1843,12 @@ def self_check() -> list[str]:
     if profile_wipe_findings("elsewhere.hpp", "int x;\n"):
         errs.append("self-check: the profile wipe rule was applied to a file it is not about")
     profile_bad = (
-        profile_good.replace("  const cd::WipeOnExit wipe_unwrapped{unwrapped};\n", ""),                         # a guard removed
+        profile_good.replace("yuzu::shared::SecretBytes unwrapped;", "std::string unwrapped;"),                          # a plain string
+        profile_good.replace("yuzu::shared::SecretBytes unwrapped;", "yuzu::shared::SecretBytes other;"),               # renamed
         profile_good.replace("  const WipeProfileOnExit wipe_profile{profile};\n", ""),
-        profile_good.replace("  const cd::WipeOnExit wipe_unwrapped{unwrapped};\n", "  // const cd::WipeOnExit wipe_unwrapped{unwrapped};\n"),  # a comment only
+        profile_good.replace("  yuzu::shared::SecretBytes unwrapped;\n", "  // yuzu::shared::SecretBytes unwrapped;\n"),          # a comment only
         profile_good.replace("  const WipeProfileOnExit wipe_profile{profile};\n", '  auto s = "const WipeProfileOnExit wipe_profile{profile};";\n'),  # a string only
-        profile_good.replace("wipe_unwrapped{unwrapped}", "wipe_unwrapped{scratch}"),                                 # bound to another buffer
         profile_good.replace("wipe_profile{profile}", "wipe_profile{out}"),
-        profile_good.replace("  std::string unwrapped;\n  const cd::WipeOnExit wipe_unwrapped{unwrapped};\n",
-                             "  std::string unwrapped;\n  if (a) return out;\n  const cd::WipeOnExit wipe_unwrapped{unwrapped};\n"),  # not the next statement
         profile_good.replace("  profiles::Profile profile = profiles::parse_profile(plist);\n  const WipeProfileOnExit wipe_profile{profile};\n",
                              "  profiles::Profile profile = profiles::parse_profile(plist);\n  if (a) return out;\n  const WipeProfileOnExit wipe_profile{profile};\n"),
         profile_good.replace("    for (profiles::ProfileCert& c : profile.certs)\n      OPENSSL_cleanse(c.bytes.data(), c.bytes.size());\n", ""),  # the cleanse removed

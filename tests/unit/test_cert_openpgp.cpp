@@ -231,7 +231,7 @@ TEST_CASE("cert_openpgp: armor: a public block decodes to the binary export; a b
           "[cert_openpgp]") {
     for (const fx::PgpKeyFixture* k : {&fx::kAlice, &fx::kBob, &fx::kCarol, &fx::kEveRevoked}) {
         CAPTURE(k->name);
-        std::string out;
+        yuzu::shared::SecretBytes out;
         std::vector<cert::ArmorBlock> blocks;
         CHECK(cert::dearmor_public_blocks(k->armored, out, blocks));
         REQUIRE(blocks.size() == 1);
@@ -240,7 +240,7 @@ TEST_CASE("cert_openpgp: armor: a public block decodes to the binary export; a b
     }
     const std::string good(fx::kAlice.armored);
     const auto run = [](const std::string& text, std::size_t& blocks_n, bool& refused) {
-        std::string out;
+        yuzu::shared::SecretBytes out;
         std::vector<cert::ArmorBlock> blocks;
         const bool clean = cert::dearmor_public_blocks(text, out, blocks);
         blocks_n = blocks.size();
@@ -274,7 +274,7 @@ TEST_CASE("cert_openpgp: armor: a public block decodes to the binary export; a b
     const std::string other =
         "-----BEGIN PGP MESSAGE-----\n\nAAAAAAAAAAAAAAAAAAAA\n-----END PGP MESSAGE-----\n"
         "-----BEGIN PGP SIGNATURE-----\n\nQUJDREVGR0hJSktM\n-----END PGP SIGNATURE-----\n";
-    std::string out;
+    yuzu::shared::SecretBytes out;
     std::vector<cert::ArmorBlock> blocks;
     CHECK(cert::dearmor_public_blocks(other, out, blocks));
     CHECK(blocks.empty());
@@ -383,7 +383,7 @@ TEST_CASE("cert_openpgp: the de-armor buffer is reserved up front, so it never r
     const std::string begin = "-----BEGIN PGP PUBLIC KEY BLOCK-----\n";
     REQUIRE(text.starts_with(begin));
     text.insert(begin.size(), "Comment: " + std::string(100000, 'x') + "\n");
-    std::string out;
+    yuzu::shared::SecretBytes out;
     std::vector<cert::ArmorBlock> blocks;
     CHECK(cert::dearmor_public_blocks(text, out, blocks));
     CHECK(out.size() < 4096);

@@ -576,12 +576,11 @@ struct WipeProfileOnExit {
 /// the file, never a silent miss, and a binary property list is `unsupported|format_unsupported`. A root, pkcs1, pem or
 /// developer payload is read by the certificate parser. A pkcs12 payload is read with NO delivered password (the profile's
 /// own password is never read, so a locked one is `keystore_locked`). A payload is a certificate to this reader, never a
-/// place: no object has an offset. The unwrapped plist, every payload buffer and `scratch` are wiped on every exit.
+/// place: no object has an offset. The unwrapped plist and `scratch` are wiping buffers; every payload buffer is wiped on every exit.
 [[nodiscard]] inline cd::ParsedFile parse_profile_file(const std::string& name, std::string_view bytes, KdfBudget& budget,
-                                                      std::string& scratch) {
+                                                      yuzu::shared::SecretBytes& scratch) {
     cd::ParsedFile out;
-    std::string unwrapped; // the property list of a signed profile
-    const cd::WipeOnExit wipe_unwrapped{unwrapped};
+    yuzu::shared::SecretBytes unwrapped; // the property list of a signed profile
     std::string_view plist = bytes;
     if (!bytes.empty() && static_cast<unsigned char>(bytes[0]) == 0x30) { // a DER SEQUENCE: the SignedData of a signed profile
         const auto signed_data = cms::read_signed_data(as_bytes(bytes));
@@ -589,8 +588,8 @@ struct WipeProfileOnExit {
             cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
             return out;
         }
-        unwrapped.assign(reinterpret_cast<const char*>(signed_data->econtent.data()), signed_data->econtent.size());
-        plist = unwrapped;
+        unwrapped.assign(std::string_view(reinterpret_cast<const char*>(signed_data->econtent.data()), signed_data->econtent.size()));
+        plist = unwrapped.view();
     }
     profiles::Profile profile = profiles::parse_profile(plist);
     const WipeProfileOnExit wipe_profile{profile};
@@ -640,12 +639,12 @@ struct WipeProfileOnExit {
 /// A candidate read in full, by its magic: PEM (certificate blocks, and PKCS#7 blocks), a DER certificate, a DER
 /// PKCS#7 or PKCS#12, a JKS or JCEKS file, or (by name, as it has no magic) a BKS file. Every other format, and a
 /// file that is none of these, is `unsupported|format_unsupported`, never a silent clean answer. One call reads one
-/// file: `budget` is that file's key-derivation budget. `scratch` holds a decrypted PKCS#12 safe and is zero on return.
+/// file: `budget` is that file's key-derivation budget. `scratch` holds a decrypted PKCS#12 safe, in a wiping buffer.
 /// `operator_password` is the one keystore password the action
 /// delivered (null when none was named, and for a per-user root): a pointer for this call only, handed to the three keystore readers and kept
 /// by nothing.
 [[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string_view bytes, KdfBudget& budget,
-                                                    std::string& scratch, const char* operator_password) {
+                                                    yuzu::shared::SecretBytes& scratch, const char* operator_password) {
     cd::ParsedFile out;
     // A tier 2 file is read only because its first bytes looked like something; when no reader claims it, it says
     // nothing (a binary file that merely starts with a SEQUENCE is not a finding). A tier 1 name is a promise of a
@@ -813,7 +812,7 @@ struct WipeProfileOnExit {
                                                     const std::function<bool()>& stop = {},
                                                     const char* operator_password = nullptr) {
     KdfBudget budget(stop);
-    std::string scratch;
+    yuzu::shared::SecretBytes scratch;
     return parse_scan_file(name, bytes, budget, scratch, operator_password);
 }
 

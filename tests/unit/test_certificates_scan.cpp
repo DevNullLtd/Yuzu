@@ -2874,13 +2874,19 @@ TEST_CASE("scan parser: an OpenPGP signature hash outside the table is format_un
     CHECK(has_gap(padded_n, "partial", "unreadable_file"));
 }
 
-TEST_CASE("scan parser: the de-armor buffer is zero after an OpenPGP parse", "[certificates_scan][wipe][openpgp]") {
-    const auto all_zero = [](const std::string& s) { return std::ranges::all_of(s, [](char c) { return c == '\0'; }); };
-    std::string scratch;
-    const auto parsed = yuzu::certificates_ssh_openpgp::parse_openpgp_file(sfx::kAlice.armored, false, scratch);
-    CHECK(parsed.objects.size() == 1);
-    CHECK_FALSE(scratch.empty());
-    CHECK(all_zero(scratch));
+TEST_CASE("scan parser: the de-armor buffer is wiped after an OpenPGP parse", "[certificates_scan][wipe][openpgp]") {
+    const yuzu::test::WipeProbe probe;
+    const void* block = nullptr;
+    std::size_t cap = 0;
+    {
+        yuzu::shared::SecretBytes scratch;
+        const auto parsed = yuzu::certificates_ssh_openpgp::parse_openpgp_file(sfx::kAlice.armored, false, scratch);
+        CHECK(parsed.objects.size() == 1);
+        REQUIRE(scratch.size() > 0); // the control: it held the armored text
+        block = scratch.data();
+        cap = scratch.capacity();
+    }
+    CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
 }
 
 TEST_CASE("scan parser: an armored block that opens with a marker packet is read, and a private key under an admitted name emits nothing",
@@ -2893,7 +2899,7 @@ TEST_CASE("scan parser: an armored block that opens with a marker packet is read
     for (std::size_t at = 0; at < b64.size(); at += 64)
         armored += b64.substr(at, 64) + "\n";
     armored += "-----END PGP PUBLIC KEY BLOCK-----\n";
-    std::string scratch;
+    yuzu::shared::SecretBytes scratch;
     const auto parsed = yuzu::certificates_ssh_openpgp::parse_openpgp_file(armored, false, scratch);
     CHECK(parsed.objects.size() == 1);
     CHECK(parsed.gaps.empty());

@@ -177,10 +177,9 @@ namespace detail {
     return out;
 }
 
-/// `scratch` receives the de-armored bytes of the public blocks and is wiped when this function ends.
-[[nodiscard]] inline cd::ParsedFile parse_openpgp_file(std::string_view bytes, bool by_name, std::string& scratch) {
+/// `scratch` receives the de-armored bytes of the public blocks, in a wiping buffer.
+[[nodiscard]] inline cd::ParsedFile parse_openpgp_file(std::string_view bytes, bool by_name, yuzu::shared::SecretBytes& scratch) {
     cd::ParsedFile out;
-    const cd::WipeOnExit wipe_scratch{scratch};
     const bool binary = sc::openpgp_public_magic(bytes);
     std::vector<std::span<const unsigned char>> streams;
     if (binary) {
@@ -191,7 +190,7 @@ namespace detail {
             cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"}); // a block refused: no object from it
         for (const auto& b : blocks)
             if (!b.refused)
-                streams.push_back(detail::bytes_of(scratch).subspan(b.begin, b.length));
+                streams.push_back(detail::bytes_of(scratch.view()).subspan(b.begin, b.length));
     }
     // every stream is framed BEFORE any object is taken from any of them: a secret packet anywhere is no object at all
     std::vector<bool> whole;
@@ -250,7 +249,7 @@ namespace detail {
     case KeyFormat::ssh:
         return parse_ssh_file(name, bytes, by_name);
     case KeyFormat::openpgp: {
-        std::string scratch;
+        yuzu::shared::SecretBytes scratch;
         return parse_openpgp_file(bytes, by_name, scratch);
     }
     case KeyFormat::keybox:

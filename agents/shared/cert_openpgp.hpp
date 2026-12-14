@@ -47,6 +47,7 @@
 
 #include <base64.hpp>
 #include <cert_object.hpp>
+#include <secret_bytes.hpp>
 
 #include <algorithm>
 #include <array>
@@ -98,10 +99,10 @@ struct ArmorBlock {
 /// such a block are not examined. A block is refused for a header line without a colon, a body line that is not
 /// strict base64 of whole groups, data after the padded last line, a CRC-24 line that does not match, or no END
 /// marker. A body is decoded a line at a time straight into `out`. Returns true when no block was refused.
-[[nodiscard]] inline bool dearmor_public_blocks(std::string_view text, std::string& out, std::vector<ArmorBlock>& blocks) {
+[[nodiscard]] inline bool dearmor_public_blocks(std::string_view text, SecretBytes& out, std::vector<ArmorBlock>& blocks) {
     constexpr std::string_view kBegin = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
     constexpr std::string_view kEnd = "-----END PGP PUBLIC KEY BLOCK-----";
-    out.reserve(out.size() + text.size()); // the decoded bytes are fewer than the text: `out` never reallocates, so no unwiped copy is freed
+    out.reserve(out.size() + text.size()); // the decoded bytes are fewer than the text: reserved once, so no append grows `out`
     const auto rtrim = [](std::string_view s) {
         while (!s.empty() && (s.back() == '\r' || s.back() == ' ' || s.back() == '\t'))
             s.remove_suffix(1);
@@ -171,7 +172,7 @@ struct ArmorBlock {
                 refused = true;
                 continue;
             }
-            out += *decoded;
+            out.append(std::string_view(*decoded));
             padded = line.back() == '=';
         }
         block.length = out.size() - block.begin;
