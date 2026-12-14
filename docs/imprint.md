@@ -111,7 +111,9 @@ reason: network mounts, cloud placeholders (a file or folder whose content is no
 pseudo-filesystems, and the macOS system and data volume duplicates. The operator adds directories with
 `excluded_dirs`, and the store's own directory, with everything below it, is always excluded under both the
 spelling the agent was given and the resolved one. An excluded directory is never listed or
-entered, and is reported by one `excluded` coverage row (`operator_excluded` for the operator's list).
+entered, and is reported by one `excluded` coverage row (`operator_excluded` for the operator's list). The
+one exception is a store directory that is itself a volume's root: that root is listed, each entry in it is
+reported as excluded under its own `own_store` row, and none is opened, stored or hashed.
 
 - **Matching.** On whole path components, in the spelling the walk reports and under the device's case rule:
   byte-exact on Linux, Unicode-normalised and case-folded on macOS, and upper-cased with the invariant
