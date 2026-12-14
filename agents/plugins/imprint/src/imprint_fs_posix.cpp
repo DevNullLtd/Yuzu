@@ -6,6 +6,12 @@
  * the descriptor of its own no-follow, non-blocking open, so a FIFO or device node swapped in after the
  * listing is refused on that descriptor and never waited on. Nothing is read from a file to stamp it.
  *
+ * A HASH reads through the same confined open (open_checked: no link followed, a non-regular leaf refused
+ * before it is opened, the filesystem of the open descriptor judged) and then reads the held descriptor, never
+ * the path again. The chunk loop is the shared bounded one (hash_stream_bounded) with a hook before every
+ * 64 KiB read, which is where the baseline's stop and pacing are asked; hash_fd_regular has no such hook and
+ * is not used. The file is stamped from the descriptor before the first read and after the last.
+ *
  * THE SCOPE of a walk or hash lowers the thread's disk priority (Linux: the idle class; macOS: throttled)
  * and, on macOS, keeps dataless files from being materialised by the walk. The worker thread outlives
  * every walk, so the guard restores what it set.
@@ -15,14 +21,21 @@
 
 #include "imprint_fs.hpp"
 
+#include <bounded_file_hash.hpp>
 #include <device_load_read.hpp>
 #include <fs_walk_posix.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
+
+#include <unistd.h>
 
 #if defined(__APPLE__)
 #include <macos_dataless_off.hpp>
@@ -31,7 +44,6 @@
 #include <sys/stat.h>
 #elif defined(__linux__)
 #include <sys/syscall.h>
-#include <unistd.h>
 #endif
 
 namespace yuzu::imprint {
@@ -68,6 +80,16 @@ fsw::FsOps ops_of(const std::shared_ptr<const fsw::PosixFs>& posix) {
     return ops;
 }
 
+/// A file whose bytes live in the cloud: macOS marks it dataless, and reading it would download it.
+[[nodiscard]] bool is_dataless(const struct stat& st) noexcept {
+#if defined(__APPLE__)
+    return (st.st_flags & SF_DATALESS) != 0;
+#else
+    (void)st;
+    return false;
+#endif
+}
+
 /// The stamp of the entry `name` of `dir`: read from the descriptor of the leaf's own open. Not opened (a
 /// link, a FIFO, a device node, gone, refused) is unreadable; a dataless file (macOS) is a placeholder.
 StampAnswer stamp_of(const fsw::PosixFs& posix, const std::string& dir, const fsw::DirEntry& entry) {
@@ -78,11 +100,7 @@ StampAnswer stamp_of(const fsw::PosixFs& posix, const std::string& dir, const fs
             out = st;
             return 0;
         });
-#if defined(__APPLE__)
-        dataless = (st.st_flags & SF_DATALESS) != 0;
-#else
-        (void)fd;
-#endif
+        dataless = is_dataless(st);
     });
     StampAnswer answer;
     if (!facts.opened || !stamp)
@@ -93,6 +111,93 @@ StampAnswer stamp_of(const fsw::PosixFs& posix, const std::string& dir, const fs
     }
     answer.kind = StampAnswer::Kind::stamped;
     answer.stamp = *stamp;
+    return answer;
+}
+
+/// What a refused open means for the file's row.
+[[nodiscard]] HashKind hash_kind_of(fsr::ReadStatus status) noexcept {
+    switch (status) {
+    case fsr::ReadStatus::link:
+        return HashKind::link;
+    case fsr::ReadStatus::not_regular:
+        return HashKind::not_regular;
+    case fsr::ReadStatus::placeholder:
+        return HashKind::placeholder;
+    case fsr::ReadStatus::mount_refused:
+        return HashKind::mount_refused;
+    case fsr::ReadStatus::permission_denied:
+        return HashKind::access_denied;
+    case fsr::ReadStatus::busy:
+        return HashKind::busy;
+    default: // not_found (gone since the walk), io, invalid: a read that could not be made
+        return HashKind::read_failure;
+    }
+}
+
+/// The 32 bytes of a lowercase hex digest; nullopt when it is not one.
+[[nodiscard]] std::optional<Sha256Digest> digest_of_hex(const std::string& hex) noexcept {
+    if (hex.size() != 2 * std::tuple_size_v<Sha256Digest>)
+        return std::nullopt;
+    const auto nibble = [](char c) { return c >= 'a' ? c - 'a' + 10 : c - '0'; };
+    Sha256Digest out{};
+    for (std::size_t i = 0; i < out.size(); ++i)
+        out[i] = static_cast<std::uint8_t>(nibble(hex[2 * i]) << 4 | nibble(hex[2 * i + 1]));
+    return out;
+}
+
+/// The hash of the file at `path` through its own confined open. `between_reads` and `cancel` are asked
+/// before every read; either one ends the hash as interrupted with nothing hashed to the end.
+HashAnswer hash_of(const fsw::PosixFs& posix, const std::atomic<bool>* cancel, const std::string& path,
+                   std::chrono::milliseconds deadline, const std::function<bool()>& between_reads) {
+    HashAnswer answer;
+    const auto opened = posix.open_checked(path);
+    if (!opened) {
+        answer.kind = hash_kind_of(opened.error());
+        return answer;
+    }
+    const int fd = opened->file.fd();
+    struct stat st {};
+    const auto before = fsw::content_stamp_with(fd, [&st, fd](struct stat& out) {
+        const int rc = ::fstat(fd, &out);
+        st = out;
+        return rc;
+    });
+    if (!before)
+        return answer; // read_failure
+    answer.before = *before;
+    if (is_dataless(st)) { // before any read: the read is what would download it
+        answer.kind = HashKind::placeholder;
+        return answer;
+    }
+    bool stopped = false;
+    const yuzu::shared::BoundedHash hashed = yuzu::shared::hash_stream_bounded(
+        [&](unsigned char* buf, std::size_t len) -> long long {
+            if (!between_reads() || (cancel != nullptr && cancel->load(std::memory_order_acquire))) {
+                stopped = true;
+                return -1;
+            }
+            for (;;) {
+                const ssize_t n = ::read(fd, buf, len);
+                if (n >= 0 || errno != EINTR)
+                    return static_cast<long long>(n);
+            }
+        },
+        std::numeric_limits<std::uint64_t>::max(), yuzu::shared::HashClock::now() + deadline);
+    if (stopped) {
+        answer.kind = HashKind::interrupted;
+        return answer;
+    }
+    if (hashed.status == yuzu::shared::HashStatus::timeout) {
+        answer.kind = HashKind::timeout;
+        return answer;
+    }
+    const auto digest = hashed.status == yuzu::shared::HashStatus::ok ? digest_of_hex(hashed.hex) : std::nullopt;
+    const auto after = fsw::content_stamp(fd);
+    if (!digest || !after)
+        return answer; // read_failure
+    answer.kind = HashKind::ok;
+    answer.sha256 = *digest;
+    answer.after = *after;
     return answer;
 }
 
@@ -139,12 +244,16 @@ ScopeGuard make_fs_scope() {
     return std::make_shared<FsScope>();
 }
 
-UnitFs make_unit_fs(const ImprintUnit& unit, std::shared_ptr<std::atomic<bool>> /*cancel*/,
+UnitFs make_unit_fs(const ImprintUnit& unit, std::shared_ptr<std::atomic<bool>> cancel,
                     std::function<void(const std::string&)> on_access) {
     const auto posix = std::make_shared<const fsw::PosixFs>(unit.prune, std::move(on_access));
     UnitFs fs;
     fs.ops = ops_of(posix);
     fs.stamp = [posix](const std::string& dir, const fsw::DirEntry& entry) { return stamp_of(*posix, dir, entry); };
+    fs.hash = [posix, cancel = std::move(cancel)](const std::string& path, std::chrono::milliseconds deadline,
+                                                  const std::function<bool()>& between_reads) {
+        return hash_of(*posix, cancel.get(), path, deadline, between_reads);
+    };
     return fs;
 }
 

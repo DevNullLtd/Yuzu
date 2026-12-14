@@ -27,7 +27,10 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <atomic>
+#include <format>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -202,6 +205,131 @@ TEST_CASE("imprint fs posix: the boundary plans this device and carries its own 
         CHECK(u.walk_root.starts_with('/'));
         CHECK_FALSE(u.volume_key.empty());
     }
+}
+
+// ---- hashing ----
+
+namespace {
+
+constexpr std::string_view kAbcSha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+constexpr std::size_t kChunk = 64 * 1024; // the shared hasher reads this much at a time
+
+std::string hex_of(const Sha256Digest& d) {
+    std::string out;
+    for (const auto b : d)
+        out += std::format("{:02x}", b);
+    return out;
+}
+
+const std::function<bool()> kAlways = [] { return true; };
+
+} // namespace
+
+TEST_CASE("imprint fs posix: the digest of a file is its SHA-256 and the stamps around the read are equal",
+          "[imprint][fs][hash]") {
+    RealTree t;
+    t.write("abc", "abc");
+    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const HashAnswer a = fs.hash(t.walk(t.root / "abc"), 10s, kAlways);
+    REQUIRE(a.kind == HashKind::ok);
+    CHECK(hex_of(a.sha256) == kAbcSha256);
+    CHECK(a.before == a.after);
+    CHECK(a.before.size == 3);
+    // the same file is stamped the same way by the enumeration's own stamp
+    CHECK(a.before == fs.stamp(t.walk(t.root), file_entry("abc")).stamp);
+}
+
+TEST_CASE("imprint fs posix: the hook is asked once per 64 KiB read, end of file included",
+          "[imprint][fs][hash]") {
+    RealTree t;
+    t.write("big", std::string(3 * kChunk + 1, 'z'));
+    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    int asked = 0;
+    const HashAnswer a = fs.hash(t.walk(t.root / "big"), 10s, [&] {
+        ++asked;
+        return true;
+    });
+    REQUIRE(a.kind == HashKind::ok);
+    CHECK(asked == 5); // four data reads and the read that answers end of file
+}
+
+TEST_CASE("imprint fs posix: a stop between reads ends a running hash at once with no digest",
+          "[imprint][fs][hash]") {
+    RealTree t;
+    t.write("big", std::string(8 * kChunk, 'z'));
+    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    int asked = 0;
+    const HashAnswer a = fs.hash(t.walk(t.root / "big"), 10s, [&] { return ++asked < 3; });
+    CHECK(a.kind == HashKind::interrupted);
+    CHECK(asked == 3); // no read after the third answer
+    CHECK(hex_of(a.sha256) == std::string(64, '0'));
+
+    // the plugin's cancel flag reaches a hash the same way, before its first read
+    const auto cancel = std::make_shared<std::atomic<bool>>(true);
+    const UnitFs cancelled = make_unit_fs(t.unit(), cancel);
+    int asked_again = 0;
+    CHECK(cancelled.hash(t.walk(t.root / "big"), 10s, [&] {
+        ++asked_again;
+        return true;
+    }).kind == HashKind::interrupted);
+    CHECK(asked_again <= 1);
+}
+
+TEST_CASE("imprint fs posix: a deadline that has passed answers timeout and reads nothing", "[imprint][fs][hash]") {
+    RealTree t;
+    t.write("abc", "abc");
+    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    int asked = 0;
+    const HashAnswer a = fs.hash(t.walk(t.root / "abc"), 0ms, [&] {
+        ++asked;
+        return true;
+    });
+    CHECK(a.kind == HashKind::timeout);
+    CHECK(asked == 0);
+}
+
+TEST_CASE("imprint fs posix: a file replaced after the enumeration stamp is a different file",
+          "[imprint][fs][hash]") {
+    RealTree t;
+    t.write("f", "first");
+    t.write("other", "second");
+    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const StampAnswer enumerated = fs.stamp(t.walk(t.root), file_entry("f"));
+    REQUIRE(enumerated.kind == StampAnswer::Kind::stamped);
+    stdfs::rename(t.root / "other", t.root / "f"); // the name belongs to another file from here on
+
+    const HashAnswer a = fs.hash(t.walk(t.root / "f"), 10s, kAlways);
+    REQUIRE(a.kind == HashKind::ok);
+    CHECK(a.before.id != enumerated.stamp.id);
+    PendingFile row;
+    row.file_id = file_id_of(enumerated.stamp.id);
+    row.size = static_cast<int64_t>(enumerated.stamp.size);
+    const Verdict v = classify(row, a);
+    CHECK(v.kind == Verdict::Kind::pending);
+    CHECK(v.reason == "identity_mismatch");
+}
+
+TEST_CASE("imprint fs posix: what is not a plain local file is refused with no read", "[imprint][fs][hash]") {
+    RealTree t;
+    t.write("target", "data");
+    t.write("mnt/inner", "data");
+    stdfs::create_symlink(t.root / "target", t.root / "link");
+    stdfs::create_directories(t.root / "dir");
+    REQUIRE(::mkfifo((t.root / "pipe").c_str(), 0600) == 0);
+    const UnitFs fs = make_unit_fs(t.unit({t.walk(t.root / "mnt")}), nullptr);
+    int asked = 0;
+    const auto hook = [&] {
+        ++asked;
+        return true;
+    };
+    yuzu::test::must_return_within(10s, "the refusals", [&] {
+        CHECK(fs.hash(t.walk(t.root / "link"), 10s, hook).kind == HashKind::link);
+        CHECK(fs.hash(t.walk(t.root / "pipe"), 10s, hook).kind == HashKind::not_regular);
+        CHECK(fs.hash(t.walk(t.root / "dir"), 10s, hook).kind == HashKind::not_regular);
+        CHECK(fs.hash(t.walk(t.root / "mnt" / "inner"), 10s, hook).kind == HashKind::mount_refused);
+        CHECK(fs.hash(t.walk(t.root / "gone"), 10s, hook).kind == HashKind::read_failure);
+    });
+    CHECK(asked == 0);
 }
 
 #endif // !_WIN32
