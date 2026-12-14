@@ -522,7 +522,7 @@ who do not hold it:
 - Creating a policy that uses such a fragment, by `POST /api/policies` or a product pack install.
 
 While RBAC is off, only an administrator holds it. A service-scoped token is refused. A caller without it receives
-`403` (`forensics_read_required`); if the grant cannot be read the answer is a retryable `503`. A policy that
+`403` (audit reason `forensics_read_required`); if the grant cannot be read the answer is a retryable `503`. A policy that
 already uses a fragment is not asked again when that fragment is approved again; the approver reviews the policies
 that use it first.
 
