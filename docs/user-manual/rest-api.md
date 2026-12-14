@@ -14299,7 +14299,7 @@ Starts a job, or asks for the approval it needs. MCP twin: `create_file_search_j
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `root` | string | Yes | The directory the search starts in: 1 to 4096 bytes, no control character. |
+| `root` | string | Yes | The directory the search starts in: 1 to 4096 bytes, no control character; or `*` alone, every eligible local volume of each device. |
 | `pattern` | string | Yes | The name pattern: 1 to 128 bytes, no control character. |
 | `kinds` | string | No | `files`, `directories` or `both`; `files` when omitted. |
 | `agent_ids` | array of strings | Yes | The devices to search: at most 10,000, each at most 256 bytes, used as given. There is no group, scope or all-devices form. An empty list is refused (`empty_targets`). |
