@@ -134,6 +134,7 @@ using namespace yuzu::certificates_linux;
 // builds it (the Windows leg links libcrypto for the same extractor).
 #include "certificates_contained.hpp"
 #include "certificates_discover.hpp"
+#include "certificates_file_leg.hpp" // the walker leg the `walk` action keeps between slices
 #include "protocols_action.hpp" // the `protocols` action (ADR-3010): its driver, over the three OS shells
 #include "certificates_scan.hpp" // the `scan` action: its candidate rule, readers and per-OS plan
 #include "certificates_ssh_openpgp.hpp" // the decode seam: one decoder per object kind
@@ -2369,6 +2370,13 @@ int run_slice_action(YuzuPluginContext* plugin_ctx, yuzu::CommandContext& ctx, y
     return cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
 }
 
+/// The one walk slot: a second call, or shutdown, takes it or answers busy. The walker leg kept between slices
+/// (cd::walk_held_leg) is touched only by whoever holds it.
+std::mutex& walk_slot() {
+    static std::mutex slot;
+    return slot;
+}
+
 /// One slice of `walk` (ADR-3010 D12): the same driver, cursor key and rows, over the stages of certificates_walk.hpp
 /// (discover's plan, scan's plan, the notes, the disks) under its own cursor label. One walk runs at a time per
 /// device: a second call, or a busy device, answers `busy` with the cursor it was given before any plan is built. The
@@ -2381,8 +2389,12 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
     namespace fsr = yuzu::shared::file_search;
     const cd::Request req = cd::parse_request([&](std::string_view name) { return std::string(params.get(name)); },
                                               std::span<const std::string_view>(cw::kWalkSourceKinds));
-    static std::mutex slot;
-    return cw::with_walk_slot(slot, [&](bool in_progress) {
+    return cw::with_walk_slot(walk_slot(), [&](bool in_progress) {
+        // A held leg is released by the first call that finds it expired, by one that starts a new pass, by a plan
+        // change (the key it was built for), by a slice that does not continue the pass, and at shutdown.
+        cd::HeldLeg& held = cd::walk_held_leg();
+        if (!in_progress && (req.cursor.empty() || held.expired(cd::HeldLeg::Clock::now())))
+            held.drop();
 #if defined(__APPLE__)
         const yuzu::shared::DatalessMaterializationOff dataless;
         const bool view_ok = dataless.engaged();
@@ -2429,7 +2441,10 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
             },
             volumes,
             [](const cw::WalkUnit& unit, const std::function<bool()>& unit_stop) { return cw::make_walk_leg(unit, unit_stop); });
-        return cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
+        const cd::SliceResult result = cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); });
+        if (!in_progress && (result.status == "invalid" || result.status == "internal_error"))
+            held.drop(); // a refused cursor or a failed slice has no pass to continue
+        return result.exit_code;
     });
 }
 
@@ -2755,7 +2770,11 @@ public:
         return {};
     }
     // `ctx_` is left alone: a write here would race an `execute` still running on a pool thread.
-    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {}
+    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {
+        // Only the slot's holder may touch the leg. A walk still running owns it and the leg ends with the process.
+        if (const std::unique_lock<std::mutex> lock(walk_slot(), std::try_to_lock); lock.owns_lock())
+            yuzu::certificates_discover::walk_held_leg().drop();
+    }
 
     int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
 
