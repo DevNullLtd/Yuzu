@@ -6,7 +6,7 @@
 #include "../authz_model.hpp"
 #include "../command_capability.hpp"
 
-/// @file plugin_action_catalogue_component_inventory.hpp
+/// @file plugin_action_catalogue_components.hpp
 /// One fragment of the command capability catalogue: the four operator-dispatchable read-only
 /// actions of `component_inventory`
 /// (`agents/plugins/components/src/components_plugin.cpp`); the fifth, `sweep`,
@@ -36,7 +36,7 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 4> kPluginActionCatalogueComponentInventory{{
+inline constexpr std::array<CommandCapability, 4> kPluginActionCatalogueComponents{{
     {
         .plugin = "component_inventory",
         .action = "scan",
@@ -83,14 +83,14 @@ inline constexpr std::array<CommandCapability, 4> kPluginActionCatalogueComponen
     },
 }};
 
-// #1398: every row in kPluginActionCatalogueComponentInventory must author
+// #1398: every row in kPluginActionCatalogueComponents must author
 // .execute_gate — an omission would value-initialize to
 // ExecuteGate::Unspecified (the zero enumerator), which is a genuine compile
 // failure here rather than a silent runtime gap. See ExecuteGate's doc
 // comment in command_capability.hpp.
 static_assert(
-    ::yuzu::server::detail::all_gates_specified(kPluginActionCatalogueComponentInventory),
-    "every row in kPluginActionCatalogueComponentInventory must author .execute_gate");
+    ::yuzu::server::detail::all_gates_specified(kPluginActionCatalogueComponents),
+    "every row in kPluginActionCatalogueComponents must author .execute_gate");
 
 } // namespace detail
 
@@ -99,8 +99,8 @@ static_assert(
 /// over file-scope `constexpr` storage: this header only DECLARES rows, it
 /// never aggregates or singleton-owns a registry.
 [[nodiscard]] inline std::span<const CommandCapability>
-plugin_action_catalogue_component_inventory() noexcept {
-    return detail::kPluginActionCatalogueComponentInventory;
+plugin_action_catalogue_components() noexcept {
+    return detail::kPluginActionCatalogueComponents;
 }
 
 } // namespace yuzu::server::capdecls

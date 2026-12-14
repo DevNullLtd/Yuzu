@@ -453,7 +453,7 @@ comp|node|abbrev|2.0.0|package_json|/usr/local/lib/node_modules/npm/node_modules
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
 - Plugin: `agents/plugins/components/src/component_fs_posix.cpp` · `agents/plugins/components/src/component_fs_win.cpp` · `agents/plugins/components/src/components_plugin.cpp` · `agents/plugins/components/src/component_java_parsers.hpp` · `agents/plugins/components/src/component_legs.hpp` · `agents/plugins/components/src/component_legs_win.hpp` · `agents/plugins/components/src/component_native_parsers.hpp` · `agents/plugins/components/src/component_native_scan.hpp` · `agents/plugins/components/src/component_node_parsers.hpp` · `agents/plugins/components/src/component_pkg_scan.hpp` · `agents/plugins/components/src/component_python_parsers.hpp` · `agents/plugins/components/src/component_scan.hpp` · `agents/plugins/components/src/component_sweep.hpp` · `agents/plugins/components/src/component_walk.hpp`
 - Definitions: `content/definitions/components.yaml`
-- Capability rows: `server/core/src/capability_decls/core_dispatch_capabilities.hpp` · `server/core/src/capability_decls/plugin_action_catalogue_component_inventory.hpp`
+- Capability rows: `server/core/src/capability_decls/core_dispatch_capabilities.hpp` · `server/core/src/capability_decls/plugin_action_catalogue_components.hpp`
 - Tests: `tests/test_components_definition.py` · `tests/unit/test_components_local_dispatcher.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
 <!-- END GENERATED -->
