@@ -8,7 +8,8 @@ The code lives in `server/core/src/`:
 
 | File | Holds |
 |---|---|
-| `outbound_send_outcome.hpp` | `SendOutcome`, `OutcomeReason`, `SendFacts` and `classify`. Pure, no I/O |
+| `outbound_send_outcome.hpp` | `SendOutcome`, `OutcomeReason`, `outcome_of`, `reason_name` and the outcome label table. Pure, no I/O |
+| `outbound_send_classify.hpp` | `SendFacts`, `classify`, `response_complete`, `pre_write_allow_listed` and `local_failure`. It includes `httplib.h` (for `httplib::Error`), so only `outbound_transport.cpp` and the outcome unit test include it; `outbound_transport.hpp` does not |
 | `outbound_close_guard.hpp` | `CloseGuard`, which decides how the socket is released |
 | `outbound_transport.hpp`, `outbound_transport.cpp` | `OutboundTransport` and `HttplibOutboundTransport` |
 
@@ -35,21 +36,29 @@ reason maps to exactly one outcome. The metric label and the log value use the s
 |---|---|---|---|
 | `NotSent` | `not_sent` | No request byte could have left this host | Retry, or try the next address |
 | `Ambiguous` | `ambiguous` | Some or all of the request may have reached the server, and no complete answer that settles it came back | Must not retry blindly. Treat the effect as unknown |
-| `Definite` | `definite` | Every request byte reached the server host, and a complete response came back (status line, headers, and a body within the cap). Any status, including a non-2xx early answer | Read the response and decide |
-| `EffectAssumed` | `effect_assumed` | The server answered 2xx, but the response body could not be used (over the cap, truncated, or the read failed) | Treat the request as having taken effect |
+| `Definite` | `definite` | A complete response came back: a final status (200 or above), headers, and a body within the cap that was read to its end. For a 2xx answer, the request body was also fully written and acknowledged by the server host (or was empty) and the response body was identity-encoded. A non-2xx answer needs neither: it can come with request bytes still unacknowledged, and a non-identity body is dropped | Read the response and decide |
+| `EffectAssumed` | `effect_assumed` | The server answered 2xx and the request body was fully written, but the response could not be used: over the cap, truncated, the read failed, the deadline cut it, or the body was not identity-encoded | Treat the request as having taken effect |
 
 ### `not_sent`: the header-writer rule
 
-`not_sent` is the only outcome after which a resend is safe, so it has the strictest rule. The
-transport reports it in only these cases:
+`not_sent` is the only outcome after which a resend is safe, so it has the strictest rule. These
+are all the reasons the transport reports it for:
 
-- the destination check refused the URL, could not resolve the name, or its resolver pool was
-  full (`destination_refused`, `destination_unresolved`, `destination_resolver_busy`). No client
+- `invalid_request`: the request failed validation (method, URL, headers). No client object is
+  built;
+- `deadline_before_connect`: the deadline had already been reached on entry, or ran out during
+  the destination check, or none was left before the first attempt. No client object is built;
+- `destination_refused`, `destination_unresolved`, `destination_resolver_busy`: the destination
+  check refused the URL, could not resolve the name, or its resolver pool was full. No client
   object is built;
-- the deadline ran out during the destination check, before any client object was built
-  (`deadline_before_connect`);
-- the call failed with an allow-listed pre-write error **and** the request's header writer never
-  fired (`pre_write_error`).
+- `local_resource_unavailable`: the close guard could not reserve its descriptors, the watchdog
+  thread could not start, the guard could not adopt the socket before the header writer fired, or
+  an exception was thrown before the transport began building the client. No request byte left;
+- `pre_write_error`: the call failed with an allow-listed pre-write error **and** the request's
+  header writer never fired (and no status was read, no progress hook ran, no body was handed and
+  no acknowledgement was sampled);
+- `deadline_during_connect`: the address loop ended on a `pre_write_error` attempt that the
+  watchdog had cut.
 
 The second condition is the rule that matters. The header writer is the httplib hook that runs
 when the request starts to be written. The transport sets a flag on entry to it. If the flag is
@@ -60,9 +69,10 @@ the packet capture showed request bytes.
 The allow-list of pre-write errors is closed. A change to it needs review. It is exactly these
 `httplib::Error` values: `Connection`, `ConnectionTimeout`, `BindIPAddress`, `SSLConnection`,
 `SSLServerVerification`, `SSLServerHostnameVerification`, `SSLLoadingCerts`, `InvalidHeaders`.
-Any other error is `ambiguous` (`error_not_allow_listed`), with or without the header writer. An
-allow-listed error after the header writer fired is also `ambiguous`
-(`error_after_header_writer`).
+An error outside the list is never `not_sent`; what it becomes depends on the rest of the call (see
+the tables below). An allow-listed error that does not meet the `pre_write_error` conditions, for
+example because the header writer fired, is `ambiguous` (`error_after_header_writer`) unless an
+earlier rule in the tables below matches.
 
 A bare `Connection` or `ConnectionTimeout` error is not enough on its own. httplib can reconnect
 inside one `send`, and the second connect can fail with a connect-class error after the first
@@ -75,21 +85,38 @@ transport has no refusal path of its own. That refused connect reads as `ambiguo
 
 ### `ambiguous`
 
-The reasons are:
+These are all the reasons. The classifier tries its rules in this order and the first match wins;
+`exception_during_send` is set by the attempt boundary, not by the classifier.
 
 | Reason | When |
 |---|---|
-| `error_after_header_writer` | Any error once the header writer fired, allow-listed ones included |
-| `reconnect_refused` | The close guard refused a reconnect after the header writer fired (M4) |
-| `error_not_allow_listed` | An error outside the allow-list, such as a read, write or cancel error, or a read that returned no final status (below 200: an interim 1xx is never final) |
-| `deadline_exceeded` | The deadline ended the call after the first connect began |
-| `final_before_body` | A 2xx final answer arrived with 0 body bytes written (see below) |
-| `final_mid_body` | A 2xx final answer arrived with some, but not all, body bytes written and acknowledged |
+| `final_before_body` | A 2xx final answer arrived before the request body was handed to the library, with no progress callback run and no write error (see below) |
+| `final_mid_body` | A 2xx final answer arrived while the request body was only partly handed, or handed but not all acknowledged |
+| `final_ack_unsampled` | A 2xx final answer arrived with the body handed, but no acknowledgement sample was taken, so "fully written" is unknown |
+| `reconnect_refused` | The close guard refused a reconnect after the header writer fired (M4), and no rule above matched |
+| `deadline_exceeded` | The deadline or the watchdog cut the call, the response was not complete, and no rule above matched |
+| `error_after_header_writer` | The response was not complete, nothing above matched, and the error is on the allow-list (so it did not qualify as `pre_write_error`, for example because the header writer fired) |
+| `error_not_allow_listed` | The response was not complete, nothing above matched, and the error is not on the allow-list: a read, write or cancel error, a `send` that reported success with no usable final status (below 200: an interim 1xx is never final), or a non-2xx response over the cap, truncated or unreadable |
+| `exception_during_send` | An exception was caught at the attempt boundary after the transport had begun building a client, including a throw from a test hook |
+
+### `effect_assumed`
+
+These are all the reasons. Each is a failure after a 2xx status line with the request body fully
+written and acknowledged:
+
+| Reason | When |
+|---|---|
+| `success_body_encoded` | The response body was not identity-encoded (its bytes are discarded) |
+| `success_deadline` | The deadline or the watchdog cut the call before the response was complete |
+| `success_over_cap` | The response body was over the cap |
+| `success_truncated` | Fewer body bytes arrived than the framing promised |
+| `success_body_read_failed` | The body read failed otherwise, or any other failure came after the 2xx |
 
 ### `definite` does not mean the server acted on the body (R12)
 
-`definite` means "every request byte reached the server host and a complete response came back".
-It does not mean "the server read the body" or "the server acted on it".
+`definite` means "a complete response came back" (reason `complete`). For a 2xx answer it also
+means every request byte had been acknowledged by the server host's kernel. It does not mean "the
+server read the body" or "the server acted on it".
 
 The reason is a case no client can detect. With `Expect` off and a body that fits the server's TCP
 receive window, the server's kernel can acknowledge every byte, and the server application can
@@ -114,8 +141,10 @@ written, and `final_mid_body` otherwise.
 
 The transport samples the acknowledgement state when the final answer arrives. It does this in
 `response_handler`, and through `set_logger` for the responses where `response_handler` does not
-run (204, and any answer to `HEAD`). The logger hook chains to any logger already set and never
-replaces it (R9).
+run (204, and any answer to `HEAD`). The client is built by the transport and hardened by
+`harden_outbound_client`, which installs no logger; the transport installs its own logger on it
+and does not chain to another one, because httplib has no logger getter and the transport is the
+only installer (R9; the lexical gate checks that the hardening header never calls `set_logger`).
 
 ### The outcome is fixed before the socket is released (R7)
 
@@ -154,8 +183,13 @@ Two cases where the guard's own reading would mislead are handled by the transpo
 
 httplib is given the vetted IP literal for the host, so it never resolves names itself (R2). The
 request's start time is set to the call's entry time, so httplib's own timeout counts from the
-start of the call (R3). A watchdog cuts the connection at the deadline. Every path returns by the
-deadline plus 500 ms.
+start of the call (R3). A watchdog cuts the connection at the deadline, and the close guard's drain wait is cut to the
+deadline plus 500 ms. The design is that `send` returns by the deadline plus 500 ms. The tests
+assert the deadline plus 750 ms (the 500 ms plus 250 ms of scheduling slack) on the paths they
+time, which are the lookup, connect, response, upload and drain cases in
+`tests/unit/server/test_outbound_transport.cpp` and `test_outbound_transport_partb.cpp`; the bound
+is not asserted for every path. Work the watchdog cannot cut, such as httplib loading a CA file
+before any socket exists, is not covered by it.
 
 If the deadline has already passed when `send` is called, the outcome is `not_sent`
 (`deadline_before_connect`).
@@ -166,14 +200,19 @@ If the deadline has already passed when `send` is called, the outcome is `not_se
   with the policy the caller passes. There is no default policy.
 - The transport tries at most `kMaxDeliveryConnectAddresses` (4) vetted addresses.
 - It moves to the next address **only** when the outcome is `not_sent` with reason
-  `pre_write_error`. Any other outcome ends the loop (R4). The whole loop stays inside the deadline.
+  `pre_write_error` and the error is not a local failure (`InvalidHeaders`, `SSLLoadingCerts` or
+  `BindIPAddress`: these do not depend on the address, or may not repeat on one of another
+  family). Any other outcome, and any local failure, ends the loop (R4). The whole loop stays
+  inside the deadline.
 
 ## Redirects and TLS
 
 - **No redirects.** The client never follows a redirect (`set_follow_location(false)`). A 3xx is a
   complete response like any other, so it is `definite`, and the caller decides what to do with it.
-- **TLS.** The server certificate and host name are verified, with the same CA bundle as the
-  server's other outbound clients. TLS 1.2 is the lowest version accepted.
+- **TLS.** The server certificate and host name are verified, against the
+  PEM bundle in `TransportConfig::ca_cert_path` when it is set, and otherwise against the
+  operating system trust store (httplib's default). Nothing in the server sets `ca_cert_path`
+  yet. TLS 1.2 is the lowest version accepted (httplib 0.59.0's default; the transport sets none).
 - **Hardened client.** Each client is passed to `harden_outbound_client` right after it is built
   (R1), so the response is never decompressed and its body is bounded by a named `OutboundBodyCap`.
 

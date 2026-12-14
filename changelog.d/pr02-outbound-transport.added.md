@@ -1,9 +1,10 @@
-- **An internal outbound HTTP transport for the server, not yet used by any feature (pr02).**
+- **An internal outbound HTTP transport for the server, not yet used by any feature (#9380).**
   `OutboundTransport` sends one prepared HTTP or HTTPS request and reports one of four
   outcomes: `not_sent`, `ambiguous`, `definite` or `effect_assumed`. It says `not_sent` only
   when no request byte could have left, so a caller can retry safely on that outcome and on no
-  other. `definite` means every request byte reached the server host and a complete response
-  came back. It does not mean the server acted on the body. A 2xx answer that arrives before
+  other. `definite` means a complete response came back; for a 2xx answer it also means every
+  request byte was acknowledged by the server host, while a non-2xx answer can come with request
+  bytes still unacknowledged. It never means the server acted on the body. A 2xx answer that arrives before
   the request body was fully written and acknowledged is `ambiguous`. Each call has one total
   deadline, which includes the destination check and its name lookup. The transport vets the
   destination with the existing outbound destination guard, connects only to the vetted
