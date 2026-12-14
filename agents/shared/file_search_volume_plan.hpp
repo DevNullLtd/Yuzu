@@ -363,11 +363,10 @@ inline void group_by_container(std::vector<Unit>& units) {
 
 } // namespace detail
 
-/// Covers the trees only: mount point, label, root field and fstype of each, in order, and the source of a
-/// tree that is not walked (so a cursor is bound to the source that issued it, and a walk-only plan hashes as
-/// it did before there was a second source), and, after those, the firmlink prune of a tree that has one (a marker
-/// part, the count and each path in order: a tree with none adds nothing, so a plan without one hashes as it
-/// did before there was one). Nothing about a refused mount changes it.
+/// Covers the trees only: mount point, label, root field and fstype of each, in order. A tree that is not walked adds
+/// its source (so a cursor is bound to the source that issued it); a walked tree adds no source part. A tree with a
+/// firmlink prune adds, after those, a marker part, the count and each path in order; a tree with none adds no prune
+/// part. Nothing about a refused mount changes it.
 [[nodiscard]] inline std::string units_hash(const std::vector<Unit>& units) {
     std::vector<std::string> parts;
     for (const Unit* u : trees(units)) {
