@@ -15,9 +15,12 @@
 #include "secret_wipe_probe.hpp"
 
 #include <secret_bytes.hpp>
+#include <sha256.hpp>
 
+#include <array>
 #include <cstddef>
 #include <limits>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -217,4 +220,44 @@ TEST_CASE("SecretBuffer: equality against the same type and against a view", "[s
     SecretOctets o(3, 1);
     const unsigned char want[] = {1, 1, 1};
     CHECK(o == std::span<const unsigned char>(want));
+}
+
+namespace {
+
+// Placement into test-owned storage, an explicit destructor call, then a read of that storage: the one way to see
+// a by-value secret after its destructor ran.
+template <typename T, typename Fill>
+bool storage_zero_after_destroy(Fill&& fill) {
+    alignas(T) unsigned char storage[sizeof(T)];
+    T* p = new (storage) T{};
+    fill(*p);
+    bool dirty = false;
+    for (const unsigned char b : storage)
+        dirty = dirty || b != 0;
+    p->~T();
+    for (const unsigned char b : storage)
+        if (b != 0)
+            return false;
+    return dirty; // the fill must have written something, or the case proves nothing
+}
+
+} // namespace
+
+TEST_CASE("SecretValue: the storage is zero after the destructor", "[secret_bytes]") {
+    CHECK(storage_zero_after_destroy<yuzu::shared::SecretArray<32>>(
+        [](yuzu::shared::SecretArray<32>& v) { v.value.fill(0xA5); }));
+    CHECK(storage_zero_after_destroy<yuzu::shared::SecretValue<yuzu::shared::Sha256>>(
+        [](yuzu::shared::SecretValue<yuzu::shared::Sha256>& v) { v.value.update("key-bytes", 9); }));
+}
+
+TEST_CASE("SecretValue: aggregate initialisation from a returned array, and a copy wipes itself", "[secret_bytes]") {
+    const auto make = [] {
+        std::array<unsigned char, 4> a{1, 2, 3, 4};
+        return a;
+    };
+    yuzu::shared::SecretArray<4> k{make()};
+    CHECK(k.value[3] == 4);
+    CHECK(storage_zero_after_destroy<yuzu::shared::SecretArray<4>>([&](yuzu::shared::SecretArray<4>& v) {
+        v = k; // the copy is a SecretValue, destroyed by the helper
+    }));
 }

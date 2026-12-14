@@ -20,6 +20,7 @@
 #pragma once
 
 #include <atomic>
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <limits>
@@ -197,6 +198,19 @@ private:
     std::size_t size_{0};
     std::size_t cap_{0};
 };
+
+/// A fixed-size secret held by value: a key copy, a pad, a hash context that absorbed key bytes. The destructor
+/// wipes the value, and a copy is a SecretValue too, so it wipes itself. It stays an aggregate (no constructor), so
+/// `SecretArray<32> k{f()}` initialises `value` straight from the returned array with no temporary of its own.
+template <typename T>
+struct SecretValue {
+    static_assert(std::is_trivially_copyable_v<T>, "SecretValue wipes by byte: T must be trivially copyable");
+    T value{};
+    ~SecretValue() { detail::zero_fill(&value, 0, sizeof(T)); }
+};
+
+template <std::size_t N>
+using SecretArray = SecretValue<std::array<unsigned char, N>>;
 
 /// File and text bytes.
 using SecretBytes = SecretBuffer<char>;
