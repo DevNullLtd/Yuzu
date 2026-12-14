@@ -588,16 +588,21 @@ TEST_CASE("outbound_transport: a 2xx after the kernel ACKed an unread body is De
 
 namespace {
 
-/// A config whose response handler waits `pause` before the transport takes its ack sample
-/// (the hook runs ahead of the sample), so a reset the server sent with the answer has been
-/// processed by then: the sample sees the socket as the kernel left it.
-ob::TransportConfig config_pausing_at_response_handler(Ms pause) {
+/// A config whose hook `hook` waits `pause` (and does nothing else).
+ob::TransportConfig config_pausing_at(ob::TransportHook hook, Ms pause) {
     auto c = test_config();
-    c.fault_hook = [pause](ob::TransportHook h) {
-        if (h == ob::TransportHook::ResponseHandler)
+    c.fault_hook = [hook, pause](ob::TransportHook h) {
+        if (h == hook)
             std::this_thread::sleep_for(pause);
     };
     return c;
+}
+
+/// The response handler waits `pause` before the transport takes its ack sample (the hook runs
+/// ahead of the sample), so a reset the server sent with the answer has been processed by then:
+/// the sample sees the socket as the kernel left it.
+ob::TransportConfig config_pausing_at_response_handler(Ms pause) {
+    return config_pausing_at(ob::TransportHook::ResponseHandler, pause);
 }
 
 } // namespace
@@ -855,27 +860,34 @@ TEST_CASE("outbound_transport: a resend is never made and never reads as NotSent
         std::size_t body;
         int rcvbuf;
         bool request_bytes_expected;
+        /// Wait this long in the header writer, before the first request byte is written. T8d is
+        /// about a peer whose close_notify is already there when the request is written. With
+        /// TLS 1.3 the client finishes its handshake first, so without the wait the first write
+        /// races the alert and wins (measured: the request head, or the whole request, goes out
+        /// on every run). The spike's TLS runs were pinned to TLS 1.2.
+        Ms alert_settle;
     };
     auto t8b = fv::Script::close_notify_after(fv::Read::Request);
     t8b.max_body = 64 * 1024;
     auto t8c = fv::Script::close_notify_after(fv::Read::Request);
     t8c.close_listener_after_read = true;
-    const auto c =
-        GENERATE_COPY(Case{"T8a close_notify after the request", true,
-                           fv::Script::close_notify_after(fv::Read::Request), 512, 0, true},
-                      Case{"T8b close_notify mid-body", true, t8b, 512 * 1024, 16384, true},
-                      Case{"T8c reconnect refused", true, t8c, 512, 0, true},
-                      Case{"T8d close_notify before the request", true,
-                           fv::Script::close_notify_after(fv::Read::Nothing), 512, 0, false},
-                      Case{"T8f plain FIN after the request", false,
-                           fv::Script::fin_after(fv::Read::Request), 512, 0, true});
+    const auto c = GENERATE_COPY(
+        Case{"T8a close_notify after the request", true,
+             fv::Script::close_notify_after(fv::Read::Request), 512, 0, true, Ms(0)},
+        Case{"T8b close_notify mid-body", true, t8b, 512 * 1024, 16384, true, Ms(0)},
+        Case{"T8c reconnect refused", true, t8c, 512, 0, true, Ms(0)},
+        Case{"T8d close_notify before the request", true,
+             fv::Script::close_notify_after(fv::Read::Nothing), 512, 0, false, Ms(200)},
+        Case{"T8f plain FIN after the request", false, fv::Script::fin_after(fv::Read::Request),
+             512, 0, true, Ms(0)});
     CAPTURE(c.name);
     fv::ListenerOptions o = scripted({c.script}, c.tls);
     o.rcvbuf = c.rcvbuf;
     fv::Listener l{o};
     REQUIRE(l.ok());
-    ob::HttplibOutboundTransport t(test_config(), fixed_lookup({"127.0.0.1"}),
-                                   std::make_shared<net::ResolverPool>());
+    ob::HttplibOutboundTransport t(
+        config_pausing_at(ob::TransportHook::HeaderWriter, c.alert_settle),
+        fixed_lookup({"127.0.0.1"}), std::make_shared<net::ResolverPool>());
     const auto d = deadline_in(3000ms);
     const auto tr = timed_send(t, post(l.host_url(), body_of_size(c.body)), d);
     CHECK(tr.r.core.outcome == O::Ambiguous);
@@ -886,10 +898,16 @@ TEST_CASE("outbound_transport: a resend is never made and never reads as NotSent
     INFO(describe(cs));
     CHECK(l.accepted() == 1); // the request was on the wire at most once
     REQUIRE(cs.size() == 1);
-    if (c.request_bytes_expected)
+    if (c.request_bytes_expected) {
         CHECK(cs[0].app_bytes_received > 0);
-    else
+    } else {
+        // The stage-1 result: OpenSSL refuses the write once the peer's close_notify has arrived,
+        // so no byte of the request leaves. (The spec requires only one connection and an
+        // Ambiguous result: d2 section 3, the M4 / T8a-d row. This line is the spike's
+        // observation.)
         CHECK(cs[0].app_bytes_received == 0);
+        CHECK(cs[0].app_bytes_at_action == 0);
+    }
 }
 
 // ── A-G4 rev 1: the guard refuses every adopt after the header writer ───────────
@@ -1028,18 +1046,18 @@ TEST_CASE("outbound_transport: a socket that read data and is already in TCP_CLO
           "[outbound_transport]") {
     // The guard's J.3 reading treats TCP_SYN_SENT and TCP_CLOSE as "never connected" and reads 0
     // unacked payload, so a socket the peer reset after the response would be released as
-    // CLEAN_IMMEDIATE. The server answers 200 and RSTs at once. Where the response was still read
-    // completely, the transport must not ask for a CLEAN close when it sees the socket in
-    // TCP_CLOSE (a fix in outbound_transport.cpp, never in the guard): mark_clean is not called
-    // and the release is NotMarked and abortive. Only runs whose response completed are judged.
-    // One reading is taken just before mark_clean, so a reset arriving after it but before the
-    // guard's own reading is the one case this cannot see. The response handler waits 300 ms, so
-    // the reset has normally been processed before the answer is judged; a run where it was not
-    // only warns.
+    // CLEAN_IMMEDIATE. The server answers 404 (a non-2xx final stays Definite whatever the ack
+    // sample says, T9e) and RSTs at once; the response handler waits 300 ms, so the reset has been
+    // processed and the ack sample reads TCP_CLOSE. The transport must then not ask for a CLEAN
+    // close (a fix in outbound_transport.cpp, never in the guard): mark_clean is not called, the
+    // release is NotMarked and abortive, and the outcome stays Definite. A 2xx here would end
+    // FinalMidBody (A-NS2 rev 1) and judge nothing. A reset that arrives after the ack sample is
+    // not seen by the transport's check and is not tested here.
     const int run = GENERATE(0, 1, 2, 3, 4);
     CAPTURE(run);
     fv::Response r;
-    r.body = "ok";
+    r.status = 404;
+    r.body = "no";
     auto s = fv::Script::respond(r);
     s.after = fv::After::Reset;
     fv::Listener l{scripted({s})};
@@ -1052,23 +1070,12 @@ TEST_CASE("outbound_transport: a socket that read data and is already in TCP_CLO
                     << ob::clean_reason_name(dec.reason) << " state at mark " << dec.at_mark.state
                     << " outq " << dec.at_mark.outq << " state at release "
                     << tr.r.release.at_release.state);
-    if (tr.r.core.reason != R::Complete) {
-        WARN("the reset beat the read: no complete response in this run, nothing to judge");
-        return;
-    }
-    if (ob::never_connected(dec.at_mark.state)) {
-        // The reset arrived between the transport's reading and the guard's own: the guard saw
-        // TCP_CLOSE. That must still never be CLEAN.
-        CHECK_FALSE(dec.clean());
-    } else if (dec.reason == ob::CleanReason::NotMarked) {
-        // The transport skipped mark_clean: the release saw the socket in TCP_CLOSE, and abortive.
-        CHECK(ob::never_connected(tr.r.release.at_release.state));
-        CHECK(tr.r.release.abortive);
-        CHECK_FALSE(dec.clean());
-    } else {
-        // The socket was not yet reset when the transport read it: the guard decided on a live one.
-        WARN("the reset had not arrived when the transport read the socket: nothing to judge");
-    }
+    YUZU_CHECK_SEND(tr.r, O::Definite, R::Complete);
+    CHECK(tr.r.core.status == 404);
+    CHECK(dec.reason == ob::CleanReason::NotMarked);
+    CHECK_FALSE(dec.clean());
+    CHECK(ob::never_connected(tr.r.release.at_release.state));
+    CHECK(tr.r.release.abortive);
 }
 
 // ── S8, NB2: encoded bodies ──────────────────────────────────────────────────
