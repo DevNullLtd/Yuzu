@@ -89,6 +89,9 @@ CursorKey test_key(unsigned char fill = 0x42) {
 struct Rig {
     MemTree fs;
     Mounts mounts;
+    /// The verified firmlinks the mount reader hands back with the table; absent is what the macOS shell returns
+    /// when the bounded read did not complete.
+    std::optional<std::vector<yuzu::shared::Firmlink>> firmlinks;
     SearchState state;
     std::atomic<bool> slot{false};
     Boundaries b;
@@ -126,7 +129,7 @@ struct Rig {
     Rig() : b{.state = state, .slot = slot} {
         b.read_mounts = [this](const std::string&) {
             ++mount_reads;
-            return std::optional<yuzu::shared::MountTable>(mounts.table());
+            return std::optional<yuzu::shared::MountTable>(table());
         };
         b.make_leg = [this](const Unit& u) { return leg_for(u); };
         b.read_user_roots = [this](const Unit& u) {
@@ -250,8 +253,13 @@ struct Rig {
         std::erase_if(list, [&](const DirEntry& e) { return e.name == path.substr(slash + 1); });
         fs.files.erase(path);
     }
+    [[nodiscard]] yuzu::shared::MountTable table() const {
+        auto t = mounts.table();
+        t.firmlinks = firmlinks;
+        return t;
+    }
     [[nodiscard]] VolumePlan plan(const std::string& root = "/r", Os os = Os::linux_os) const {
-        return build_plan(mounts.table(), root, os);
+        return build_plan(table(), root, os);
     }
 };
 
@@ -1017,6 +1025,112 @@ TEST_CASE("file_search driver: on macOS a search from '/' reports the data volum
     CHECK(starts(row_of(run.last(), "coverage|"), "coverage|partial|"));
     CHECK(std::ranges::find(rig.fs.listed, "/System/Volumes/Data") == rig.fs.listed.end());
     CHECK(rig.pruned_erased.contains("/System/Volumes/Data")); // listed in its parent, removed by the leg
+}
+
+namespace {
+
+/// A macOS host whose system volume (`/`) and Data volume share one container: `/Users` is a firmlink, so the same
+/// directory is listed under both mount points, and `/System/Volumes/Data/opt` is a directory no firmlink exposes.
+void macos_data_volume_fixture(Rig& rig) {
+    rig.b.os = Os::macos;
+    rig.mounts = Mounts{};
+    rig.mounts.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1").add("/System/Volumes/Data", "apfs", "1:2", "/", "/dev/disk3s5");
+    rig.firmlinks = std::vector<yuzu::shared::Firmlink>{{"/Users", "Users"}};
+    rig.fs.dirs["/"] = {{"Users", Type::dir}, {"System", Type::dir}};
+    rig.fs.add_dir("/Users");
+    rig.fs.add_dir("/Users/alex");
+    rig.fs.add_file("/Users/alex/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/Users/alex/yuzu-fs-control-3.bin", "");
+    rig.fs.add_dir("/System/Volumes/Data");
+    rig.fs.add_dir("/System/Volumes/Data/Users");
+    rig.fs.add_dir("/System/Volumes/Data/Users/alex");
+    rig.fs.add_file("/System/Volumes/Data/Users/alex/yuzu-fs-control-1.bin", ""); // the firmlink's twin
+    rig.fs.add_file("/System/Volumes/Data/Users/alex/yuzu-fs-control-3.bin", "");
+    rig.fs.add_dir("/System/Volumes/Data/opt");
+    rig.fs.add_dir("/System/Volumes/Data/opt/x");
+    rig.fs.add_file("/System/Volumes/Data/opt/x/yuzu-fs-control-2.bin", "");
+}
+
+} // namespace
+
+TEST_CASE("file_search driver: with verified firmlinks a search of '/' finds each file once, through the firmlink or the data tree",
+          "[file_search][file_search_driver][firmlinks]") {
+    Rig rig;
+    macos_data_volume_fixture(rig);
+    const Run run = search(rig, kCtl, "/");
+    REQUIRE(run.slices.size() == 2); // the system volume, then the data volume as the next tree of its container
+    CHECK(sorted(found(run)) == Strs{"/System/Volumes/Data/opt/x/yuzu-fs-control-2.bin", "/Users/alex/yuzu-fs-control-1.bin",
+                                     "/Users/alex/yuzu-fs-control-3.bin"});
+    CHECK(rig.legs == Strs{"/", "/System/Volumes/Data"});
+    CHECK(count_rows(run, "volume|/|apfs|complete|none|") == 1);
+    CHECK(count_rows(run, "volume|/System/Volumes/Data|apfs|complete|none|") == 1);
+    CHECK(count_rows(run, "volume|/System/Volumes/Data|apfs|partial|firmlinks_only|") == 0);
+    CHECK(complete(run));
+    // the twin of the firmlink's directory is never listed through the data tree
+    CHECK(std::ranges::find(rig.fs.listed, "/System/Volumes/Data/Users") == rig.fs.listed.end());
+    CHECK(rig.pruned_erased.contains("/System/Volumes/Data/Users"));
+    CHECK(rig.pruned_erased.contains("/System/Volumes/Data")); // and the system volume never lists the data volume
+
+    // the token plans the same trees
+    Rig token;
+    macos_data_volume_fixture(token);
+    const Run all = search(token, kCtl, std::string{fsr::kAllVolumesRoot});
+    CHECK(sorted(found(all)) == sorted(found(run)));
+}
+
+TEST_CASE("file_search driver: a firmlink set that changes between slices ends the search as mount_table_changed",
+          "[file_search][file_search_driver][firmlinks]") {
+    using Links = std::vector<yuzu::shared::Firmlink>;
+    const int which = GENERATE(0, 1, 2);
+    const char* const what = which == 0 ? "a pair gained" : which == 1 ? "a pair lost" : "the list lost";
+    CAPTURE(what);
+    Rig rig;
+    macos_data_volume_fixture(rig);
+    rig.b.limits.max_rows = 1; // the first slice stops inside the system volume's tree and carries a cursor
+    const SliceResult first = checked_slice(make_request(kCtl, "/"), rig.b);
+    REQUIRE_FALSE(first.cursor.empty());
+
+    if (which == 0)
+        rig.firmlinks = Links{{"/Users", "Users"}, {"/opt", "opt"}};
+    else if (which == 1)
+        rig.firmlinks = Links{};
+    else
+        rig.firmlinks.reset();
+    const SliceResult next = checked_slice(make_request(kCtl, "/", "files", first.cursor), rig.b);
+    CHECK(next.status == Status::failed);
+    CHECK(next.reason == "mount_table_changed");
+    CHECK(next.cursor.empty());
+}
+
+TEST_CASE("file_search driver: a list gained between slices ends the search as mount_table_changed",
+          "[file_search][file_search_driver][firmlinks]") {
+    Rig rig;
+    macos_data_volume_fixture(rig);
+    rig.firmlinks.reset(); // the first slice runs on a table the shell could not verify
+    rig.b.limits.max_rows = 1;
+    const SliceResult first = checked_slice(make_request(kCtl, "/"), rig.b);
+    REQUIRE_FALSE(first.cursor.empty());
+
+    rig.firmlinks = std::vector<yuzu::shared::Firmlink>{{"/Users", "Users"}};
+    const SliceResult next = checked_slice(make_request(kCtl, "/", "files", first.cursor), rig.b);
+    CHECK(next.status == Status::failed);
+    CHECK(next.reason == "mount_table_changed");
+    CHECK(next.cursor.empty());
+}
+
+TEST_CASE("file_search driver: a table with no verified firmlinks searches '/', reads the data volume firmlinks_only and frees the slot",
+          "[file_search][file_search_driver][firmlinks]") {
+    Rig rig;
+    macos_data_volume_fixture(rig);
+    rig.firmlinks.reset();
+    const Run run = search(rig, kCtl, "/");
+    REQUIRE(run.slices.size() == 1);
+    CHECK(sorted(found(run)) == Strs{"/Users/alex/yuzu-fs-control-1.bin", "/Users/alex/yuzu-fs-control-3.bin"});
+    CHECK(count_rows(run, "volume|/System/Volumes/Data|apfs|partial|firmlinks_only|") == 1);
+    CHECK_FALSE(complete(run));
+    CHECK_FALSE(rig.slot.load()); // nothing is left held: the next call is admitted
+    const Run again = search(rig, kCtl, "/");
+    CHECK(sorted(found(again)) == sorted(found(run)));
 }
 
 // ---- single flight, stall and abandonment ----
