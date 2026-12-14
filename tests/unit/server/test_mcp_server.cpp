@@ -73638,6 +73638,7 @@ TEST_CASE("MCP Guardian: status tools split online from offline errored rules an
         INFO(body.dump());
         CHECK(body["error"]["data"]["retry_after_ms"] == 5000);
     }
+}
 
 // #10159: the MCP twins refuse a REG_DWORD/REG_QWORD `expected` the agent cannot write.
 TEST_CASE("MCP Guardian: create and update refuse a non-writable REG_DWORD/REG_QWORD expected",

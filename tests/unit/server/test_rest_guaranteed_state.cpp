@@ -14616,6 +14616,7 @@ TEST_CASE("REST gs.status: a confined caller counts neither offline nor out-of-s
     j = fleet();
     CHECK(j["errored_rules"].get<int>() == 1);
     CHECK(j["offline_errored_rules"].get<int>() == 0);
+}
 
 // #10159: REST create and update refuse a REG_DWORD/REG_QWORD `expected` the agent cannot write.
 TEST_CASE("REST gs.rules: create and update refuse a non-writable REG_DWORD/REG_QWORD expected; "

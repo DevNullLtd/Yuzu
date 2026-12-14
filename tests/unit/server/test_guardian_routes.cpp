@@ -2874,6 +2874,7 @@ TEST_CASE("dashboard and GuardianApi::status agree on errored rules when an agen
     CHECK(has(all_online->body, "<div class=\"stat-num bad\">2</div><div class=\"stat-label\">"
                                 "Unhealthy Guards</div>"));
     CHECK_FALSE(has(all_online->body, "offline agents only"));
+}
 
 // #10159: the dashboard create form goes through the same validator. The edit form posts only
 // metadata fields and never re-derives the structured spec, so it has no `expected` to check.
