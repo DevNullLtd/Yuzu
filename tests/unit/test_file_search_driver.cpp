@@ -1911,10 +1911,10 @@ TEST_CASE("file_search driver: an all-volumes volume that appears, vanishes or i
         case Change::vanishes:
             rig.mounts.add("/C:", "NTFS", "0:5");
             break;
-        case Change::repointed: // D: now names another volume
+        case Change::repointed: // D: is a different volume on the second read
             rig.mounts.add("/C:", "NTFS", "0:5").add("/D:", "NTFS", "0:60");
             break;
-        case Change::unreadable: // D: was identified, now its facts did not answer: never read as unchanged
+        case Change::unreadable: // D: identified on the first read, its facts do not answer on the second: never read as unchanged
             rig.mounts.add("/C:", "NTFS", "0:5").add("/D:", "unreadable", "0:6");
             break;
         }
