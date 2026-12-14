@@ -9,6 +9,7 @@
 #include <cmath>
 #include <expected>
 #include <format>
+#include <ranges>
 #include <set>
 #include <unordered_map>
 
@@ -252,13 +253,19 @@ Check check_headers(const Ctx& ctx) {
             else
                 worst += worst_case_bytes(*ctx.vars.at(std::get<VariableRef>(h.value[j]).name));
         }
-        // The value as a whole may not start or end with a space; a constant at either end is
-        // the only place that can be seen here (a variable is checked when it is rendered).
-        if (!h.value.empty()) {
-            const auto* first = std::get_if<Constant>(&h.value.front());
-            const auto* last = std::get_if<Constant>(&h.value.back());
-            if ((first && !first->text.empty() && first->text.front() == ' ') ||
-                (last && !last->text.empty() && last->text.back() == ' '))
+        // The value as concatenated may not start or end with a space. The first and last parts
+        // that are not an empty constant decide: a constant there is checked here, a variable
+        // is checked when it is rendered.
+        const auto not_empty = [](const TemplatePart& part) {
+            const auto* c = std::get_if<Constant>(&part);
+            return c == nullptr || !c->text.empty();
+        };
+        const auto first = std::ranges::find_if(h.value, not_empty);
+        const auto last = std::ranges::find_if(h.value | std::views::reverse, not_empty);
+        if (first != h.value.end()) {
+            const auto* head = std::get_if<Constant>(&*first);
+            const auto* tail = std::get_if<Constant>(&*last);
+            if ((head && head->text.front() == ' ') || (tail && tail->text.back() == ' '))
                 return fail(Code::BadConstant, where + ".value");
         }
         if (worst > kMaxHeaderValueBytes)
