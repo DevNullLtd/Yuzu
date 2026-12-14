@@ -2076,6 +2076,7 @@ void GuardianSparkRuntime::commit_new_generation_locked(
     const std::string& rule_name, const std::shared_ptr<PerKey>& pk,
     std::shared_ptr<RuleGeneration> rg, std::chrono::steady_clock::time_point attach_now,
     std::function<void()>& waker, std::function<void()>& outbox_waker, CommitPath via) {
+    rg->committed_at = ++commit_counter_;
     rules_.insert_or_assign(rule_id, std::move(rg));
     pk->pending_initial.insert_or_assign(rule_id, PendingState{attach_now, 0, false});
     // Copy the wakers (throwing std::function copies) BEFORE the lifecycle enqueue so
@@ -4476,6 +4477,7 @@ bool GuardianSparkRuntime::dispatch_event(const std::string& key,
                                           const std::optional<EvalTrigger>& trigger) {
     try {
         FixDispatch dispatch;
+        std::uint64_t commits = 0;
         {
             std::lock_guard<std::mutex> lk{registry_mu_};
             const auto kit = keys_.find(key);
@@ -4483,10 +4485,11 @@ bool GuardianSparkRuntime::dispatch_event(const std::string& key,
                                                     kit->second->spec.type != SparkType::Service))
                 return false;
             dispatch = fix_dispatch_;
+            commits = commit_counter_;
         }
         return dispatch && dispatch(key, [self = shared_from_this(), key,
-                                          trigger](const FixPreRead& pre) {
-                   self->evaluate_key(key, EvalReason::Event, trigger, &pre);
+                                          trigger, commits](const FixPreRead& pre) {
+                   self->evaluate_key(key, EvalReason::Event, trigger, &pre, commits);
                });
     } catch (...) {
         return false;
@@ -4500,7 +4503,8 @@ void GuardianSparkRuntime::set_fix_dispatcher(FixDispatch dispatcher) {
 
 void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reason,
                                         std::optional<EvalTrigger> trigger,
-                                        const FixPreRead* pre) {
+                                        const FixPreRead* pre,
+                                        std::uint64_t pre_commits) {
     std::shared_ptr<PerKey> pk;
     SparkSpec spec;
     {
@@ -4556,6 +4560,12 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
                 reg_values.insert(rg->assertion.value_name);
         }
         rplan.value_names.assign(reg_values.begin(), reg_values.end());
+        // A rule armed since the event was dispatched was not what the pass read and wrote
+        // for: judge the whole key on a live read.
+        if (pre && std::any_of(planned.begin(), planned.end(), [pre_commits](const auto& g) {
+                return g->committed_at > pre_commits;
+            }))
+            pre = nullptr;
         agent_id = agent_id_fn_ ? agent_id_fn_() : std::string{}; // snapshot here, not post-read
     }
     if (planned.empty())

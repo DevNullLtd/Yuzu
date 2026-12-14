@@ -33,6 +33,8 @@ struct Actions : IFixActions {
     std::atomic<bool> skip{false}; ///< the write finds it cannot write yet
     std::atomic<bool> hold_read{false}; ///< block in the read, before the gate
     std::atomic<int> reading{0};
+    std::atomic<bool> right{false}; ///< the read finds the target already right
+    std::atomic<int> found_right{0};
     std::atomic<int> skipped{0};
     FixOutcome result{.attempted = true, .success = true, .action = "registry-write"};
     std::vector<std::string> wrote; ///< value_name of every apply
@@ -43,6 +45,10 @@ struct Actions : IFixActions {
         if (hold_read.load()) {
             ++reading;
             yuzu::test::spin_until([this] { return !hold_read.load(); }, 300s);
+        }
+        if (right.load()) {
+            ++found_right;
+            return FixOutcome{.already_compliant = true};
         }
         if (skip.load()) {
             ++skipped;
@@ -1185,4 +1191,89 @@ TEST_CASE("fix coordinator: a write that cannot launch costs no bounded attempt"
     rig.send(bounded(rig, "a", 1, 60000));
     REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
     rig.rest();
+}
+
+TEST_CASE("fix coordinator: a rule edited under a long write is spaced from its return",
+          "[guardian][fix]") {
+    Rig rig;
+    {
+        std::lock_guard<std::mutex> lk{rig.actions->mu};
+        rig.actions->hold_only = "a";
+    }
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.advance(6s); // past the spacing from admission, short of the write deadline
+    auto edited = drift(rig, "a");
+    edited.generation = 2;
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->current["a"] = 2;
+    }
+    // Moved to another key, or the same key with another rule's signal pruning the old entry.
+    const bool moved = GENERATE(false, true);
+    if (moved) {
+        edited.key = "key2";
+    } else {
+        auto other = drift(rig, "b");
+        other.key = "key3";
+        rig.send(other);
+        REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 2; }));
+    }
+    const std::size_t writes = rig.actions->count();
+    if (moved) { // unmoved, the new generation is first seen after the old write is back
+        rig.send(edited);
+        CHECK(rig.actions->count() == writes);
+    }
+    rig.actions->set_hold(false);
+    rig.rest();
+    rig.send(edited);
+    rig.rest();
+    CHECK(rig.actions->count() == writes);
+    rig.advance(5s);
+    edited.reason = EvalReason::Convergence;
+    rig.send(edited);
+    rig.rest();
+    CHECK(rig.actions->count() == writes + 1);
+}
+
+TEST_CASE("fix coordinator: a read that finds the value right costs no attempt or spacing",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->right.store(true);
+    rig.send(bounded(rig, "a", 1, 60000));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->found_right.load() == 1; }));
+    rig.rest();
+    rig.actions->right.store(false);
+    rig.send(bounded(rig, "a", 1, 60000));
+    rig.rest();
+    CHECK(rig.actions->count() == 1);
+}
+
+TEST_CASE("fix coordinator: a job that cannot be made costs no bounded attempt",
+          "[guardian][fix]") {
+    Rig rig;
+    const bool on_event = GENERATE(false, true);
+    auto s = bounded(rig, "a", 1, 60000);
+    if (on_event) { // the rule is known and compliant before the event's fix pass
+        s.verdict = ComplianceVerdict::Compliant;
+        rig.send(s);
+        s.verdict = ComplianceVerdict::Drifted;
+    }
+    const auto attempt = [&] {
+        if (on_event) {
+            REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead&) {}));
+            rig.rest();
+        } else {
+            rig.send(s);
+        }
+    };
+    rig.co->fail_next_job_for_test();
+    attempt();
+    rig.rest();
+    CHECK(rig.actions->count() == 0);
+    rig.advance(1s);
+    attempt();
+    rig.rest();
+    CHECK(rig.actions->count() == 1);
 }

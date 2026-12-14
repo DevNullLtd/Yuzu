@@ -473,7 +473,8 @@ public:
     /// never consulted by any eval/dispatch/commit decision.
     void evaluate_key(const std::string& key, EvalReason reason,
                        std::optional<EvalTrigger> trigger = std::nullopt,
-                      const FixPreRead* pre = nullptr);
+                      const FixPreRead* pre = nullptr,
+                      std::uint64_t pre_commits = std::numeric_limits<std::uint64_t>::max());
 
     /// #2818 poll backstop: scan every armed key and query the backend's
     /// subscription_health() for it, cheaply (no I/O). A Dead subscription is
@@ -1434,6 +1435,7 @@ private:
         /// A fix record or an old generation's result was sent over an unreadable rule:
         /// the next Unknown pass sends guard.unhealthy again, whatever the refresh clock.
         bool unhealthy_resend{false};
+        std::uint64_t committed_at{0}; ///< commit_counter_ when this generation was committed
         /// A push re-delivered this unchanged rule; the next fix signal says so.
         bool fix_repushed{false};
     };
@@ -3019,6 +3021,7 @@ private:
     /// outbox_/lifecycle_log_ and is kept here only so the whole Config need not be
     /// re-threaded piecemeal.
     const Config cfg_;
+    std::uint64_t commit_counter_{0}; ///< registry_mu_-guarded count of committed generations
     std::uint64_t gen_counter_{0};   ///< registry_mu_-guarded monotonic generation source
     /// registry_mu_-guarded; +1 as the FIRST statement of detach_all()'s locked
     /// block, which detach_rules_except() shares (#4415: bumped on every full_sync, even

@@ -418,6 +418,51 @@ TEST_CASE("fix wiring: a result over an unreadable rule is followed by unreadabl
     }));
 }
 
+TEST_CASE("fix wiring: a rule edited during an event's write is judged on a live read",
+          "[guardian][fix]") {
+    std::mutex sent_mu;
+    std::vector<OutboxEntry> sent; // before `j`: the waker writes here until the threads stop
+    Joined j;
+    j.rt->set_fix_dispatcher(j.co.dispatcher());
+    j.co.set_enabled(false);
+    j.rt->evaluate_key(j.key, EvalReason::Initial); // the key gets its thread
+    j.settle();
+    (void)drain_all(*j.rt);
+    j.co.set_enabled(true);
+    j.world->hold_write.store(true);
+    GuardianSparkRuntime::make_handler(j.rt)(fired(j.key));
+    const bool held = yuzu::test::spin_until([&] { return j.world->write_held.load(); });
+    // Taken as each entry is queued: a later one of the rule would replace it in the outbox.
+    j.rt->set_outbox_enqueue_waker([&sent, &sent_mu, rt = j.rt.get()] {
+        auto got = drain_all(*rt);
+        const std::lock_guard<std::mutex> lk{sent_mu};
+        for (auto& e : got)
+            sent.push_back(std::move(e));
+    });
+    auto edited = reg_rule(); // now audit only, and wants what was there before the write
+    edited.expected_value = "bad";
+    edited.enforce = false;
+    const bool attached = j.rt->attach_rule("r1", reg_spec(), edited, true).has_value();
+    j.world->hold_write.store(false);
+    REQUIRE(held);
+    REQUIRE(attached);
+    REQUIRE(yuzu::test::spin_until([&] {
+        const std::lock_guard<std::mutex> lk{sent_mu};
+        return std::any_of(sent.begin(), sent.end(), [](const OutboxEntry& e) {
+            return e.domain == OutboxDomain::Compliance && !e.drift.remediation_attempted;
+        });
+    }));
+    j.settle();
+    {
+        const std::lock_guard<std::mutex> lk{sent_mu};
+        CHECK(std::none_of(sent.begin(), sent.end(), [](const OutboxEntry& e) {
+            return e.domain == OutboxDomain::Compliance && e.drift.compliant;
+        }));
+    }
+    j.rt->set_fix_dispatcher({});
+    j.rt->set_outbox_enqueue_waker({});
+}
+
 TEST_CASE("fix wiring: a stale drift is dropped, a write already made is still reported",
           "[guardian][fix]") {
     Joined j;

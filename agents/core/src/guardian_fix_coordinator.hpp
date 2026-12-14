@@ -26,7 +26,8 @@
  * replaced if a write on it stalls while others wait, with at most 8 stalled
  * threads alive at a time.
  * While any key has a thread the policy thread wakes at least once a second: a
- * job's deadline is seen then, and withdrawn rules are dropped.
+ * job's deadline is seen then, and withdrawn rules are dropped. A rule written within
+ * min_write_spacing, or with a write still out, keeps only the time of its write.
  *
  * WHEN IT ACTS. A Drifted signal is acted on when its reason is Event, when the
  * previous verdict for that generation was not Drifted, or when the coordinator
@@ -116,6 +117,8 @@ public:
 
     /// Test seam: make every write launch fail until reset.
     void fail_launch_for_test(bool fail);
+    /// Test seam: the next job cannot be allocated, on either path.
+    void fail_next_job_for_test();
     /// Test seam: make the policy thread re-read the clock.
     void wake_for_test();
     /// Test seam: nothing queued and both owned threads waiting.
