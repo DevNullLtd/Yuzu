@@ -107,7 +107,9 @@ void warn_if_snapshot_unreadable(const BaselineSummary& s) {
 /// SAME `std::optional`/`std::expected`/plain-vector shape to its pre-seam
 /// REST v1/MCP/dashboard callers, so this seam introduces no new
 /// honest-empty-vs-failure distinction anywhere — it only removes the
-/// direct presentation -> store reach.
+/// direct presentation -> store reach. #7553 later added the online-agent
+/// list to `status`/`agent_status`, which therefore also degrade when that
+/// list cannot be read.
 ///
 /// `store_`/`baseline_store_` are NULLABLE (see `guardian_api_local.hpp`'s
 /// factory doc comment for why) — every method null-guards its OWN
@@ -134,8 +136,10 @@ void warn_if_snapshot_unreadable(const BaselineSummary& s) {
 /// are always live.
 class LocalGuardianApi final : public GuardianApi {
 public:
-    LocalGuardianApi(GuaranteedStateStore* store, BaselineStore* baseline_store)
-        : store_(store), baseline_store_(baseline_store) {}
+    LocalGuardianApi(GuaranteedStateStore* store, BaselineStore* baseline_store,
+                     GuardianOnlineAgentsFn online_agents_fn)
+        : store_(store), baseline_store_(baseline_store),
+          online_agents_fn_(std::move(online_agents_fn)) {}
 
     LocalGuardianApi(const LocalGuardianApi&) = delete;
     LocalGuardianApi& operator=(const LocalGuardianApi&) = delete;
@@ -158,14 +162,23 @@ public:
     status(const std::optional<std::vector<std::string>>& agent_scope) const override {
         if (!store_)
             return std::nullopt;
-        return guardian_status_rollup(*store_, agent_scope);
+        const auto online = online_agents();
+        if (!online)
+            return std::nullopt;
+        return guardian_status_rollup(*store_, agent_scope, *online);
     }
 
     [[nodiscard]] std::optional<GuardianAgentStatusRollup>
     agent_status(const std::string& agent_id) const override {
         if (!store_)
             return std::nullopt;
-        return guardian_agent_status_rollup(*store_, agent_id);
+        const auto online = online_agents();
+        if (!online)
+            return std::nullopt;
+        auto rollup = guardian_agent_status_rollup(*store_, agent_id);
+        if (rollup)
+            rollup->agent_online = std::ranges::find(*online, agent_id) != online->end();
+        return rollup;
     }
 
     [[nodiscard]] std::optional<std::vector<GuardianRuleAgentStatusRow>>
@@ -340,13 +353,25 @@ public:
     }
 
 private:
+    // An unset provider degrades like a failed read, never "everyone is offline".
+    [[nodiscard]] std::optional<std::vector<std::string>> online_agents() const {
+        auto online = online_agents_fn_ ? online_agents_fn_() : std::nullopt;
+        if (!online)
+            spdlog::warn("GuardianApi: online-agent list unavailable (agent presence read degraded or "
+                         "unwired); see yuzu_server_agent_presence_store_failed_total"
+                         "{op=\"query_live_ids\"}");
+        return online;
+    }
+
     GuaranteedStateStore* store_;
     BaselineStore* baseline_store_;
+    GuardianOnlineAgentsFn online_agents_fn_;
 };
 
 std::shared_ptr<GuardianApi> make_local_guardian_api(GuaranteedStateStore* store,
-                                                      BaselineStore* baseline_store) {
-    return std::make_shared<LocalGuardianApi>(store, baseline_store);
+                                                     BaselineStore* baseline_store,
+                                                     GuardianOnlineAgentsFn online_agents_fn) {
+    return std::make_shared<LocalGuardianApi>(store, baseline_store, std::move(online_agents_fn));
 }
 
 } // namespace yuzu::server
