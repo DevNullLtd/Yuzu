@@ -2299,6 +2299,7 @@ if build_server
       'unit/server/test_policy_evaluator.cpp',
       # G01: the refusal seam policy evaluation applies before it dispatches a pair (pure, no store, no [pg])
       'unit/server/test_policy_dispatch_seam.cpp',
+      'unit/server/test_policy_restricted_verdict.cpp', # #9402: restricted-row predicate, fixed token, authoring decision (pure, no store, no [pg])
       'unit/server/test_guaranteed_state_store.cpp',
       'unit/server/test_census_ordering_store.cpp', # #5690 PR2a-1: census ordering key, durable pending evidence, schema v4
       'unit/server/test_census_pair_order.cpp', # #5690 UP-14 PR B: census order decision on the agent's (boot_epoch, emit_seq) pair
