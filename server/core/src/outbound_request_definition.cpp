@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <expected>
 #include <format>
 #include <set>
 #include <unordered_map>
@@ -58,9 +59,12 @@ bool within(const OutcomeRule& r, unsigned lo, unsigned hi) noexcept {
     return r.status_lo >= lo && r.status_hi <= hi;
 }
 
+/// The variables of a definition by name.
+using VarTable = std::unordered_map<std::string_view, const VariableSpec*>;
+
 /// What validation knows about the definition while it checks one part of it.
 struct Ctx {
-    explicit Ctx(const RequestDefinition& d) : def(d) {
+    Ctx(const RequestDefinition& d, VarTable v) : def(d), vars(std::move(v)) {
         if (d.guarantee.has_value() && std::holds_alternative<ReceiverDedupDecl>(*d.guarantee)) {
             keyed = true;
             key_in_body =
@@ -69,7 +73,7 @@ struct Ctx {
     }
 
     const RequestDefinition& def;
-    std::unordered_map<std::string_view, const VariableSpec*> vars;
+    VarTable vars;
     /// A receiver-dedup mutation: the only kind that may carry a wire key (as a whole path
     /// segment, or in the body when the key is carried there).
     bool keyed = false;
@@ -172,22 +176,24 @@ Check check_variable_type(const VariableSpec& v, const std::string& where) {
     return fail(Code::Unimplemented, where + ".type");
 }
 
-Check check_variables(Ctx& ctx) {
-    const auto& vars = ctx.def.variables;
+/// Checks the variables and returns them by name.
+std::expected<VarTable, Fail> check_variables(const RequestDefinition& d) {
+    const auto& vars = d.variables;
     if (vars.size() > kMaxVariablesPerDefinition)
-        return fail(Code::TooManyVariables, "variables");
+        return std::unexpected(Fail{Code::TooManyVariables, "variables"});
+    VarTable table;
     for (std::size_t i = 0; i < vars.size(); ++i) {
         const auto& v = vars[i];
         const auto where = std::format("variables[{}]", i);
         if (!is_identifier(v.name) || v.type >= VariableType::kCount ||
             v.data_class >= DataClass::kCount)
-            return fail(Code::BadVariable, where);
-        if (!ctx.vars.emplace(v.name, &v).second)
-            return fail(Code::DuplicateVariable, where + ".name");
+            return std::unexpected(Fail{Code::BadVariable, where});
+        if (!table.emplace(v.name, &v).second)
+            return std::unexpected(Fail{Code::DuplicateVariable, where + ".name"});
         if (auto f = check_variable_type(v, where))
-            return f;
+            return std::unexpected(std::move(*f));
     }
-    return std::nullopt;
+    return table;
 }
 
 // --- path, query, headers --------------------------------------------------------------------
@@ -285,8 +291,16 @@ Json::json_pointer pointer_of(const std::vector<std::string>& tokens) {
     return Json::json_pointer{text};
 }
 
-Check walk_body(const Json& j, std::size_t depth, std::vector<std::string>& at, const Ctx& ctx,
-                BodyFacts& facts) {
+/// Walks the body template once, counting its values and noting where each wire key sits.
+struct BodyWalker {
+    const Ctx& ctx;
+    BodyFacts facts;
+    std::vector<std::string> at; ///< the tokens of the pointer to the value being visited
+
+    Check walk(const Json& j, std::size_t depth);
+};
+
+Check BodyWalker::walk(const Json& j, std::size_t depth) {
     constexpr auto kWhere = "body_template";
     if (++facts.values > kMaxJsonValues)
         return fail(Code::BodyTemplateFault, kWhere);
@@ -305,7 +319,7 @@ Check walk_body(const Json& j, std::size_t depth, std::vector<std::string>& at, 
             return fail(Code::BodyTemplateFault, kWhere);
         for (std::size_t i = 0; i < j.size(); ++i) {
             at.push_back(std::to_string(i));
-            auto f = walk_body(j[i], depth + 1, at, ctx, facts);
+            auto f = walk(j[i], depth + 1);
             at.pop_back();
             if (f)
                 return f;
@@ -343,7 +357,7 @@ Check walk_body(const Json& j, std::size_t depth, std::vector<std::string>& at, 
         if (kv.key().size() > kMaxConstantBytes || !is_clean_text(kv.key()))
             return fail(Code::BodyTemplateFault, kWhere);
         at.push_back(kv.key());
-        auto f = walk_body(kv.value(), depth + 1, at, ctx, facts);
+        auto f = walk(kv.value(), depth + 1);
         at.pop_back();
         if (f)
             return f;
@@ -351,20 +365,21 @@ Check walk_body(const Json& j, std::size_t depth, std::vector<std::string>& at, 
     return std::nullopt;
 }
 
-Check check_body(const Ctx& ctx, BodyFacts& facts) {
+/// Checks the body template and returns what the walk found.
+std::expected<BodyFacts, Fail> check_body(const Ctx& ctx) {
     if (!ctx.def.body_template.has_value())
-        return std::nullopt;
-    std::vector<std::string> at;
-    if (auto f = walk_body(*ctx.def.body_template, 0, at, ctx, facts))
-        return f;
+        return BodyFacts{};
+    BodyWalker walker{ctx, {}, {}};
+    if (auto f = walker.walk(*ctx.def.body_template, 0))
+        return std::unexpected(std::move(*f));
     // Every string and key was checked as clean UTF-8 above, so dump() cannot refuse the text.
     try {
         if (ctx.def.body_template->dump().size() > kMaxRequestBodyBytes)
-            return fail(Code::BodyTemplateFault, "body_template");
+            return std::unexpected(Fail{Code::BodyTemplateFault, "body_template"});
     } catch (const Json::exception&) {
-        return fail(Code::BodyTemplateFault, "body_template");
+        return std::unexpected(Fail{Code::BodyTemplateFault, "body_template"});
     }
-    return std::nullopt;
+    return std::move(walker.facts);
 }
 
 // --- outcome rules, not-processed statuses, extraction ---------------------------------------
@@ -533,23 +548,24 @@ Check check_guarantee(const Ctx& ctx, const BodyFacts& facts) {
 Check check_all(const RequestDefinition& d) {
     if (auto f = check_shape(d))
         return f;
-    Ctx ctx{d};
-    BodyFacts facts;
-    if (auto f = check_variables(ctx))
-        return f;
+    auto vars = check_variables(d);
+    if (!vars)
+        return vars.error();
+    const Ctx ctx{d, std::move(*vars)};
     if (auto f = check_path(ctx))
         return f;
     if (auto f = check_query(ctx))
         return f;
     if (auto f = check_headers(ctx))
         return f;
-    if (auto f = check_body(ctx, facts))
-        return f;
+    const auto facts = check_body(ctx);
+    if (!facts)
+        return facts.error();
     if (auto f = check_rules(d))
         return f;
     if (auto f = check_extraction(d))
         return f;
-    return check_guarantee(ctx, facts);
+    return check_guarantee(ctx, *facts);
 }
 
 } // namespace
