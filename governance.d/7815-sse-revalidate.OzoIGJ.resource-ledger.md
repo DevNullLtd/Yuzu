@@ -1,7 +1,7 @@
 # Resource ledger: #7815 (SSE stream revalidation)
 
-Base: Gate 1 table at 485b02f0e7, updated for the fix commits up to 86fd1fc44d.
-cpp-safety judged the ledger complete at 485b02f0e7 and reported no new raw resources in its later passes (a472aae6c3, 2c31dbfe01, and at 954dd971bb: no new raw resource boundary).
+Base: Gate 1 table at 485b02f0e7, updated for the fix commits up to 52538d8609.
+cpp-safety judged the ledger complete at 485b02f0e7 and reported no new raw resources in its later passes (a472aae6c3, 2c31dbfe01, and at 954dd971bb: no new raw resource boundary; at 551e580772: ledger unchanged, session copies and credential ids owned by value).
 
 | Resource | Owner | Acquire | Release |
 |---|---|---|---|
@@ -20,4 +20,4 @@ cpp-safety judged the ledger complete at 485b02f0e7 and reported no new raw reso
 
 No new thread, file descriptor, handle, SQLite or OpenSSL object, or subprocess.
 
-Sanitizers: cpp-safety asked for ASan/UBSan and TSan on the stream suites at head. No result is recorded here.
+Sanitizers: cpp-safety asked for ASan/UBSan and TSan on the stream suites at head. The sanitizer runs ran at or before e55917512e, not on 551e580772 or 52538d8609; no result is recorded here.
