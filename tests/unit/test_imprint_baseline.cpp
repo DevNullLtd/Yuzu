@@ -798,6 +798,7 @@ TEST_CASE("imprint baseline: every way a hash can end has its own verdict", "[im
         const char* reason;
     };
     for (const Case& c : {Case{HashKind::interrupted, Kind::interrupted, ""},
+                          Case{HashKind::changed, Kind::pending, "changed"},
                           Case{HashKind::timeout, Kind::pending, "timeout"},
                           Case{HashKind::busy, Kind::pending, "busy"},
                           Case{HashKind::sharing_violation, Kind::pending, "sharing_violation"},

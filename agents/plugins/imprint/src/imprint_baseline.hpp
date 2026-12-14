@@ -181,9 +181,12 @@ struct StampAnswer {
 };
 
 /// How a hash ended. `interrupted`: a stop arrived between reads, nothing was hashed to the end.
+/// `changed`: the shell itself saw the file move under the read (a shell that returns the stamps around
+/// the read leaves that to `classify`) and holds no digest.
 enum class HashKind {
     ok,
     interrupted,
+    changed,
     timeout,
     busy,
     sharing_violation,
@@ -249,6 +252,8 @@ struct Verdict {
     switch (answer.kind) {
     case HashKind::interrupted:
         return {Kind::interrupted, {}, {}};
+    case HashKind::changed:
+        return {Kind::pending, "changed", {}};
     case HashKind::timeout:
         return {Kind::pending, "timeout", {}};
     case HashKind::busy:
