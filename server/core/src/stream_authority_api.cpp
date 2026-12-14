@@ -136,6 +136,7 @@ StreamAuthorityApi::RecheckFn recheck_via_auth_routes(AuthRoutes& auth) {
         StreamRecheck out{answers.front().credential, std::move(scopes)};
         out.confirmation_age = answers.front().confirmation_age;
         out.credential_id = std::move(answers.front().credential_id);
+        out.unread_cookie_age = answers.front().unread_cookie_age;
         return out;
     };
 }
@@ -199,8 +200,17 @@ StreamAuthorityWatch make_stream_watch(std::shared_ptr<const StreamAuthorityApi>
             // The request is read again, so another credential of the same
             // user can answer for a dead one. That is not the credential
             // this stream was admitted on.
-            if (!attach.empty() && !out.credential_id.empty() && out.credential_id != attach)
+            if (!attach.empty() && !out.credential_id.empty() && out.credential_id != attach) {
+                // The cookie could not be read, so nothing says it was
+                // revoked. The other credential confirms nothing either:
+                // unknown, on the stream's grace.
+                if (out.unread_cookie_age) {
+                    StreamRecheck unknown;
+                    unknown.confirmation_age = *out.unread_cookie_age;
+                    return unknown;
+                }
                 out.credential = auth::CredentialCheck::kRevoked;
+            }
             return out;
         });
 }

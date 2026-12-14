@@ -14,6 +14,7 @@
 #include "test_principal_lock_gate.hpp"
 
 #include "session_store.hpp"
+#include "stream_attach.hpp"
 #include "stream_authority_api.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -731,4 +732,78 @@ TEST_CASE("stream_authority: an engine token is valid while its principal is Act
     const auto gone = recheck(r, token, "engine:rig");
     CHECK(gone.credential == auth::CredentialCheck::kRevoked);
     CHECK_FALSE(gone.scope.has_value());
+}
+
+// A recheck reads the request again, so a token beside an unreadable cookie answers for it. That is
+// neither a confirmation of the cookie stream nor evidence that anything was revoked.
+TEST_CASE("stream_authority: a token answering for a cookie that cannot be read rides the grace",
+          "[pg][stream_authority][7815]") {
+    namespace sr = yuzu::server::stream_revalidate;
+    using namespace std::chrono_literals;
+    using Act = sr::StreamAuthorityWatch::Action;
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig r{db.dsn()};
+    SessionStore sessions{r.pool};
+    REQUIRE(sessions.is_open());
+    r.auth_mgr.set_session_store(&sessions);
+
+    const auto token = r.cookie_session("mina");
+    auto both = ExecutionOwnerRig::cookie(token);
+    both["Authorization"] = "Bearer " + r.creds.mina;
+    const auto req = std::make_shared<const httplib::Request>(request_with(both));
+    const auto admitted = r.session_of(both);
+    REQUIRE(admitted);
+    REQUIRE(admitted->api_token_id.empty()); // the attach is on the cookie
+
+    std::chrono::steady_clock::time_point now{std::chrono::steady_clock::time_point{} + 1h};
+    sr::StreamAuthorityWatch::Config cfg; // production tick, grace and lifetime
+    cfg.tick_jitter_max = 0ms;
+    cfg.grace_jitter_max = 0ms;
+    auto api = sr::make_stream_authority_api(
+        sr::recheck_via_auth_routes(*r.auth), {}, nullptr, [&now] { return now; }, cfg);
+    auto watch = sr::make_stream_watch(api, req, "mina", {{"Execution", "Read"}}, {std::nullopt},
+                                       {}, stream_attach::credential_id(*admitted));
+
+    // Both credentials alive: the recheck is answered by the admitted one and the stream goes on.
+    now += cfg.tick;
+    REQUIRE(watch.on_pass().action == Act::kContinue);
+    const auto confirmed = now;
+
+    // The cache is dropped (a newer write generation) and the session rows cannot be read.
+    yuzu::test::SqlFault no_sessions{r.pool,
+                                     "ALTER TABLE session_store.sessions RENAME TO sessions_gone",
+                                     "ALTER TABLE session_store.sessions_gone RENAME TO sessions"};
+    r.exec_sql("UPDATE session_store.session_meta SET value = (value::bigint + 1)::text "
+               "WHERE key = 'write_generation'");
+    no_sessions.arm();
+    r.auth_mgr.expire_session_generation_poll_for_test();
+    const auto read = recheck(r, both, "mina");
+    REQUIRE(read.credential == auth::CredentialCheck::kValid); // the token answers
+    REQUIRE(read.unread_cookie_age.has_value());
+
+    now += cfg.tick;
+    REQUIRE(watch.on_pass().action == Act::kContinue);
+
+    SECTION("the token never resets the grace") {
+        now = confirmed + cfg.grace + 1s;
+        const auto closed = watch.on_pass();
+        CHECK(closed.action == Act::kClose);
+        CHECK(closed.reason == sr::StreamCloseReason::kAuthUnavailable);
+    }
+    SECTION("the cookie is confirmed again, then ends for good") {
+        no_sessions.repair();
+        r.auth_mgr.expire_session_generation_poll_for_test();
+        now += cfg.tick;
+        REQUIRE(watch.on_pass().action == Act::kContinue);
+        now += cfg.tick; // past the first grace deadline: the confirmation reset it
+        REQUIRE(watch.on_pass().action == Act::kContinue);
+
+        r.sign_out(token);
+        CHECK_FALSE(recheck(r, both, "mina").unread_cookie_age.has_value());
+        now += cfg.tick;
+        const auto closed = watch.on_pass();
+        CHECK(closed.action == Act::kClose);
+        CHECK(closed.reason == sr::StreamCloseReason::kCredentialRevoked);
+    }
+    r.auth_mgr.set_session_store(nullptr);
 }

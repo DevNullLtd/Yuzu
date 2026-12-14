@@ -747,7 +747,8 @@ auth::CredentialCheck AuthRoutes::revalidate_stream(const httplib::Request& req,
 auth::CredentialCheck AuthRoutes::stream_credential_core(
     const httplib::Request& req, const std::string& expected_principal,
     auth::CredentialReadMode mode, auth::SessionTouch touch, UnreadableCookie unreadable_cookie,
-    std::optional<auth::Session>* resolved, std::chrono::milliseconds* confirmation_age) {
+    std::optional<auth::Session>* resolved, std::chrono::milliseconds* confirmation_age,
+    std::optional<std::chrono::milliseconds>* unread_cookie_age) {
     using R = auth::CredentialCheck;
     std::chrono::milliseconds cookie_age{0};
     if (confirmation_age)
@@ -797,6 +798,8 @@ auth::CredentialCheck AuthRoutes::stream_credential_core(
         // Cookie present but dead — fall through to the token headers, exactly as
         // resolve_session does.
     }
+    if (unread_cookie_age && cookie_unreadable)
+        *unread_cookie_age = cookie_age;
 
     // 2. Authorization: Bearer <token>, then 3. X-Yuzu-Token — resolve_session's order.
     // Both are tried: a request may carry a dead Bearer and a live X-Yuzu-Token.
@@ -1054,18 +1057,29 @@ AuthRoutes::stream_authorities(const httplib::Request& req, const std::string& e
     std::optional<auth::Session> session;
     auth::CredentialCheck credential = auth::CredentialCheck::kIndeterminate;
     std::chrono::milliseconds confirmation_age{0};
+    std::optional<std::chrono::milliseconds> unread_cookie_age;
     try {
         credential = stream_credential_core(
             req, expected_principal, auth::CredentialReadMode::kAuthoritative,
             auth::SessionTouch::kNone, UnreadableCookie::kIndeterminate, &session,
-            &confirmation_age);
+            &confirmation_age, &unread_cookie_age);
         if (after_stream_credential_read_for_test_)
             after_stream_credential_read_for_test_();
+        // Here, not in the loop below: building it allocates, and a throw must read as unknown.
+        if (session) {
+            const auto id = stream_attach::credential_id(*session);
+            for (auto& answer : answers)
+                answer.credential_id = id;
+        }
     } catch (const std::exception& e) {
         spdlog::warn("stream_authority: recheck threw ({})", e.what());
+        for (auto& answer : answers)
+            answer.credential_id.clear();
         return answers;
     } catch (...) {
         spdlog::warn("stream_authority: recheck threw (unknown exception)");
+        for (auto& answer : answers)
+            answer.credential_id.clear();
         return answers;
     }
     const bool valid = credential == auth::CredentialCheck::kValid ||
@@ -1074,8 +1088,7 @@ AuthRoutes::stream_authorities(const httplib::Request& req, const std::string& e
         auto& out = answers[i];
         out.credential = credential;
         out.confirmation_age = confirmation_age;
-        if (session)
-            out.credential_id = stream_attach::credential_id(*session);
+        out.unread_cookie_age = unread_cookie_age;
         if (credential == auth::CredentialCheck::kRevoked) {
             out.scope = std::unexpected(authz::GateFailure::Unauthenticated);
             continue;

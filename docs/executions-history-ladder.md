@@ -842,7 +842,9 @@ admitted serves ownership, the stream lease, the route's own audit rows and the 
 lookup on the attach path, the legacy route's second gate included, must answer with the same
 credential (user, credential kind, token, MCP tier, service scope and principal kind), or the attach is
 refused with a 503 before the lease and the bus subscription. A recheck answered by another credential,
-the same user's included, closes the stream as `credential_revoked`. A gate's own refusal row still
+the same user's included, closes the stream as `credential_revoked`. If a session cookie on the request
+could not be read, such an answer is unknown instead: it confirms nothing and the stream rides the
+outage grace. A gate's own refusal row still
 resolves the request for its actor.
 
 **One exception to "any difference closes it".** With RBAC enforcement off, a replica whose cached view

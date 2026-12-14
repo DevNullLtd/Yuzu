@@ -313,6 +313,9 @@ struct StreamAuthority {
     bool narrowed_on_stale_view = false;
     /// Which credential answered (`stream_attach::credential_id`); empty when no session was read.
     std::string credential_id{};
+    /// Engaged when a session cookie on the request could not be read, with the age of the
+    /// database confirmation behind that: another credential may then be answering for it.
+    std::optional<std::chrono::milliseconds> unread_cookie_age{};
 };
 
 /// Extracted auth helpers and route handlers (Phase 2 of god-object decomposition).
@@ -1258,7 +1261,8 @@ private:
     [[nodiscard]] auth::CredentialCheck stream_credential_core(
         const httplib::Request& req, const std::string& expected_principal,
         auth::CredentialReadMode mode, auth::SessionTouch touch, UnreadableCookie unreadable_cookie,
-        std::optional<auth::Session>* resolved, std::chrono::milliseconds* confirmation_age);
+        std::optional<auth::Session>* resolved, std::chrono::milliseconds* confirmation_age,
+        std::optional<std::chrono::milliseconds>* unread_cookie_age = nullptr);
 
     /// `require_fleet_read` for a stream recheck: the gate runs unchanged against `session`,
     /// which it receives through the probe scope instead of resolving `req` itself, and every

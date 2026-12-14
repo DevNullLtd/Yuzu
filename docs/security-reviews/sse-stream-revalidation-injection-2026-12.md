@@ -45,7 +45,8 @@ carries the credential verdict together with the visible set or the gate failure
 outer one on exit. `AuthRoutes::stream_authority` is the single-pair wrapper over the same entry point.
 
 The answer also names the credential that was read (`stream_attach::credential_id`). The stream's watch
-compares it with the credential of the session admitted at attach and treats a different one as revoked.
+compares it with the credential of the session admitted at attach and treats a different one as revoked,
+or as unknown when a session cookie on the request could not be read.
 
 ## Why the gate is not edited instead
 

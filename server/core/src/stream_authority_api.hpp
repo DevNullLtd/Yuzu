@@ -149,8 +149,8 @@ void describe_and_seed_stream_close_metrics(yuzu::MetricsRegistry& metrics);
 /// principal, targets)` with the stream's own copy of the request. `attach_scopes[i]` is the
 /// scope the stream was admitted with on `targets[i]`. `api` is kept alive by the callable.
 /// `attach_credential` is `stream_attach::credential_id` of the admitted session; a recheck
-/// answered by another credential reads as revoked. Every route passes it (a lexical test pins
-/// this); empty compares nothing.
+/// answered by another credential reads as revoked, or as unknown when a cookie on the request
+/// could not be read. Every route passes it (a lexical test pins this); empty compares nothing.
 /// `api` must be non-null (a null seam is refused at attach, before this is reached).
 [[nodiscard]] StreamAuthorityWatch
 make_stream_watch(std::shared_ptr<const StreamAuthorityApi> api,

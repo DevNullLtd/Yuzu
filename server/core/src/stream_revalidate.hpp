@@ -202,6 +202,9 @@ struct StreamRecheck {
     std::chrono::milliseconds confirmation_age{0};
     /// Which credential answered (`stream_attach::credential_id`); empty when no session was read.
     std::string credential_id{};
+    /// Engaged when a session cookie on the request could not be read, with the age of the
+    /// database confirmation behind that: another credential may then be answering for it.
+    std::optional<std::chrono::milliseconds> unread_cookie_age{};
 };
 
 /// The closed set of reasons a server-initiated close names on the wire (the final frame's
