@@ -188,6 +188,11 @@ filesystem mounted at the same place) has its entries removed by row and is walk
   can outlast the agent's grace. On Windows a hash in flight runs on to its own deadline (at most 30
   minutes), and a file whose hash timed out stays pending.
 - A file whose hash timed out is pending and is retried by the hourly rule above.
+- A stored name that names another object after the walk (a file replaced by a rename-save or a package
+  update) stays pending as `identity_mismatch`, and the pass hashes it in full again each hour: nothing in
+  this build walks the volume again to store the other object.
+- On Windows a directory junction at a file's name is refused by the open, so that file is `unreadable`
+  (`access_denied`) and not skipped as `link`; a file symbolic link is `link`.
 - A plan holds at most 64 volumes, in byte order of the mount path. On a Linux or macOS device with more,
   the rest are not walked and the first volume walked carries one `plan_partial` gap row.
 - A Windows placeholder row carries no size and no time: the file is never opened.
