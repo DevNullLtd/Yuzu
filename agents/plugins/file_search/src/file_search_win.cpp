@@ -279,7 +279,8 @@ BlockedQueries g_blocked_queries;
 /// as an unreadable table. A query that timed out is not asked again until it returns: each retry would
 /// leave one more thread, and one more of the module's bounded-call slots, behind. Another volume is
 /// unaffected. The rule is driver_detail::bounded_blockable_query, pinned by a portable test.
-std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) {
+std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root,
+                                                       const std::function<bool()>& /*stop*/) {
     const auto label = wr::split_label(root);
     if (!label)
         return std::nullopt;

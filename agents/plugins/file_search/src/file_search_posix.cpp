@@ -96,7 +96,8 @@ namespace {
 
 /// The host's mount table (fsw::read_mount_table: /proc/<pid>/mountinfo on Linux, getmntinfo_r_np on macOS), streamed
 /// through the keep rule: the table is never held whole. nullopt when it cannot be had in full.
-std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) {
+std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root,
+                                                       const std::function<bool()>& /*stop*/) {
     return fsw::read_mount_table(keep_for(root));
 }
 
