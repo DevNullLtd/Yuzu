@@ -954,3 +954,112 @@ TEST_CASE("imprint baseline: settings changed during a hash store no digest and 
     CHECK(file_state(r, "a") == "pending//1");
     CHECK(r.db->digest_cursor()->after_size == 0);
 }
+
+// ---- pacing a hash ----
+
+TEST_CASE("imprint baseline: the governor naps while a hash runs, once per work quantum of reads",
+          "[imprint][baseline][digest][pacing]") {
+    Rig r;
+    r.add_file("/r/a", 1, 10);
+    r.enumerate_all();
+    r.naps.clear();
+    r.hasher = [&r](const std::string& path, std::chrono::milliseconds, const std::function<bool()>& between) {
+        for (int read = 0; read < 4; ++read) {
+            r.tree.clock += 60ms; // a read that took longer than the work quantum
+            REQUIRE(between());
+        }
+        HashAnswer a;
+        a.kind = HashKind::ok;
+        a.before = a.after = r.stamps.at(path);
+        return a;
+    };
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(r.naps == std::vector<std::chrono::milliseconds>(4, 60ms)); // 50 percent duty: a nap as long as the work
+    CHECK(file_state(r, "a") == "hashed//0");
+}
+
+TEST_CASE("imprint baseline: a device that turns busy during a hash is read then and ends the batch after that file",
+          "[imprint][baseline][digest][pacing]") {
+    Rig r;
+    r.add_file("/r/a", 1, 10);
+    r.add_file("/r/b", 2, 20);
+    r.enumerate_all();
+    r.limits.load.interval = 100ms;
+    r.limits.load.yield_after = 1;
+    bool busy = false;
+    int reads = 0;
+    r.load = std::make_unique<fsr::LoadTracker>(
+        r.limits.load,
+        [&] {
+            ++reads;
+            yuzu::shared::DeviceLoadReading reading;
+            reading.cpu_pct = busy ? 99.0 : 1.0;
+            reading.disk_ms = busy ? 100.0 : 1.0;
+            return reading;
+        },
+        0);
+    r.hasher = [&](const std::string& path, std::chrono::milliseconds, const std::function<bool()>& between) {
+        CHECK(reads == 0); // nothing read the device before this hash began
+        busy = true;       // the load rises after it has begun
+        r.tree.clock += 150ms;
+        REQUIRE(between());
+        HashAnswer a;
+        a.kind = HashKind::ok;
+        a.before = a.after = r.stamps.at(path);
+        return a;
+    };
+    CHECK(r.batch() == BatchOutcome::yielded);
+    CHECK(reads >= 1);
+    CHECK(r.hashed_paths == std::vector<std::string>{"/r/a"});
+    CHECK(file_state(r, "a") == "hashed//0"); // the file read under load is kept
+    CHECK(file_state(r, "b") == "pending//1");
+}
+
+TEST_CASE("imprint baseline: a stop read mid-hash stores nothing and leaves the position",
+          "[imprint][baseline][digest][pacing]") {
+    Rig r;
+    r.add_file("/r/a", 1, 10);
+    r.add_file("/r/b", 2, 20);
+    r.enumerate_all();
+    r.hasher = [&r](const std::string& path, std::chrono::milliseconds, const std::function<bool()>& between) {
+        r.stop = [] { return true; };
+        HashAnswer a;
+        a.kind = between() ? HashKind::ok : HashKind::interrupted;
+        a.before = a.after = r.stamps.at(path);
+        return a;
+    };
+    CHECK(r.batch() == BatchOutcome::more);
+    CHECK(r.hashed_paths.size() == 1);
+    CHECK(file_state(r, "a") == "pending//1");
+    CHECK(r.db->digest_cursor()->after_size == 0);
+}
+
+TEST_CASE("imprint baseline: a batch of fast files ends at the ten second window", "[imprint][baseline][digest][pacing]") {
+    Rig r;
+    for (int i = 1; i <= 5; ++i)
+        r.add_file("/r/f" + std::to_string(i), static_cast<std::uint64_t>(i), static_cast<std::uint64_t>(i));
+    r.enumerate_all();
+    r.limits.duty_percent = 100; // no duty nap: only the window ends the batch
+    const auto plain = r.hasher;
+    r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d, const std::function<bool()>& b) {
+        r.tree.clock += 4s;
+        return plain(path, d, b);
+    };
+    CHECK(r.batch() == BatchOutcome::more);
+    CHECK(r.hashed_paths == std::vector<std::string>{"/r/f1", "/r/f2", "/r/f3"}); // 0 s, 4 s, 8 s; not 12 s
+    CHECK(r.db->digest_cursor()->after_size == 3);
+    // at full duty the deadline of a hash is the unscaled rule
+    CHECK(r.deadlines.front() == paced_hash_deadline(1, 100));
+    CHECK(r.deadlines.front() == yuzu::agent::win::handle_hash_deadline(1));
+}
+
+TEST_CASE("imprint baseline: the scope guard is released before the digest is stored", "[imprint][baseline][digest]") {
+    Rig r;
+    r.add_file("/r/a", 1, 10);
+    r.enumerate_all();
+    r.pending_at_release.clear();
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(r.pending_at_release == std::vector<std::size_t>{1}); // the file still read pending when the guard went
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(r.scope_held == 0);
+}
