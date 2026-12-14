@@ -458,6 +458,15 @@ enum class PolicyChange {
                                                const std::vector<std::string>& excluded_dirs, const FoldFn& fold,
                                                const std::function<bool()>& stop, int64_t now);
 
+/// Brings every stored volume whose walk position holds an older list's text to the fence's list, by row:
+/// nothing is opened or listed, so a volume the plan does not name (detached) and one whose root cannot be
+/// read are brought up like the rest. A unit the plan names is mapped with its nested mounts; any other
+/// stored volume is taken to span everything below its mount. `applied` when none is left; a stop, a
+/// settings change or a store error ends it with the volumes done so far brought up.
+[[nodiscard]] PolicyChange apply_policy_changes(ImprintDb& db, const WriteFence& fence, const ImprintPlan& plan,
+                                                const std::vector<std::string>& excluded_dirs, const FoldFn& fold,
+                                                const std::function<bool()>& stop, int64_t now);
+
 // ---- one step of the baseline ----
 
 /// A digest pass that ended with files still pending is not begun again for this long, unless a slice

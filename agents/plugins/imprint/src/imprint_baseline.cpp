@@ -372,18 +372,27 @@ SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPla
                 return failed(progress.error());
             held = std::move(*progress);
         }
-        fsw::ListResult root;
-        {
-            const UnitFs fs = boundary.open_unit(unit);
-            const ScopeGuard hold = boundary.fs_scope();
-            root = fs.ops.list(unit.walk_root, 1);
+        // A unit the operator's list holds whole is decided from the plan alone: nothing of it is opened or
+        // listed, so its identity is the one already stored.
+        const bool whole = std::ranges::any_of(excluded_dirs, [&](const std::string& dir) {
+            return scope_on(dir, unit.walk_root, unit.prune, fold).kind == ExclusionScope::Kind::whole_volume;
+        });
+        Continuity continuity = Continuity::same;
+        std::string identity = held ? held->volume_identity : std::string{};
+        if (!whole) {
+            fsw::ListResult root;
+            {
+                const UnitFs fs = boundary.open_unit(unit);
+                const ScopeGuard hold = boundary.fs_scope();
+                root = fs.ops.list(unit.walk_root, 1);
+            }
+            continuity = volume_continuity(identity, root);
+            if (continuity == Continuity::unknown) {
+                spdlog::info("Imprint: the root of a volume could not be read; the volume was left as stored");
+                continue;
+            }
+            identity = volume_identity_of(root);
         }
-        const Continuity continuity = volume_continuity(held ? held->volume_identity : std::string{}, root);
-        if (continuity == Continuity::unknown) {
-            spdlog::info("Imprint: the root of a volume could not be read; the volume was left as stored");
-            continue;
-        }
-        const std::string identity = volume_identity_of(root);
 
         VolumeSync sync;
         sync.volume_key = unit.volume_key;
@@ -393,9 +402,6 @@ SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPla
         if (const auto noted = plan_notes.find(unit.volume_key); noted != plan_notes.end())
             sync.notes = noted->second;
 
-        const bool whole = std::ranges::any_of(excluded_dirs, [&](const std::string& dir) {
-            return scope_on(dir, unit.walk_root, unit.prune, fold).kind == ExclusionScope::Kind::whole_volume;
-        });
         if (whole)
             sync.notes.push_back({unit.mount_path, CoverageKind::excluded, std::string{kReasonOperator}, 1});
 
@@ -435,6 +441,11 @@ SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPla
             covered.phase = BaselinePhase::enumerated;
             covered.walk_cursor.clear();
             sync.progress = std::move(covered);
+        } else if (!whole && held && held->volume_identity.empty()) {
+            // Held while the list covered it whole, so its identity was never read: the position stands.
+            BaselineProgress learned = *held;
+            learned.volume_identity = identity;
+            sync.progress = std::move(learned);
         }
         const auto synced = db.apply_volume_sync(fence, sync, now);
         if (!synced)
@@ -566,6 +577,34 @@ PolicyChange apply_policy_change(ImprintDb& db, const WriteFence& fence, const S
     return *written == FencedWrite::stale ? PolicyChange::stale : PolicyChange::applied;
 }
 
+PolicyChange apply_policy_changes(ImprintDb& db, const WriteFence& fence, const ImprintPlan& plan,
+                                  const std::vector<std::string>& excluded_dirs, const FoldFn& fold,
+                                  const std::function<bool()>& stop, int64_t now) {
+    const auto stored = db.volumes();
+    if (!stored) {
+        spdlog::warn("Imprint: the stored volumes could not be read for an exclusion change: {}", stored.error());
+        return PolicyChange::store_error;
+    }
+    for (const VolumeRecord& volume : *stored) {
+        const auto held = db.progress(volume.volume_id);
+        if (!held) {
+            spdlog::warn("Imprint: a walk position could not be read for an exclusion change: {}", held.error());
+            return PolicyChange::store_error;
+        }
+        if (!*held || (*held)->policy == fence.policy)
+            continue;
+        // The plan's unit knows the mounts nested below it; a stored volume the plan does not name is
+        // taken to span everything below its mount.
+        const auto planned = std::ranges::find(plan.units, volume.volume_key, &ImprintUnit::volume_key);
+        const ImprintUnit recorded{volume.volume_key, volume.mount_path, volume.fs_type, volume.mount_path, {}};
+        const SyncedUnit target{planned != plan.units.end() ? &*planned : &recorded, volume.volume_id};
+        if (const PolicyChange done = apply_policy_change(db, fence, target, **held, excluded_dirs, fold, stop, now);
+            done != PolicyChange::applied)
+            return done;
+    }
+    return PolicyChange::applied;
+}
+
 namespace {
 
 /// Makes room while the store reads capped: up to kMaxBatchesPerTick batches, a stop read between them.
@@ -593,14 +632,24 @@ std::optional<TickOutcome> make_room_for(ImprintDb& db, const WriteFence& fence,
 namespace {
 
 TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& state, fsr::LoadTracker& load,
-                           const Settings* settings_ptr, const std::function<bool()>& stop, int64_t now) {
-    const auto settings = settings_ptr;
-    const WriteFence fence{canonical_text(settings->excluded_dirs)};
+                           const Settings& settings, const std::function<bool()>& stop, int64_t now) {
+    const WriteFence fence{canonical_text(settings.excluded_dirs)};
     const FoldFn fold = fold_for(kHostOs);
-    const ExclusionPolicy policy{settings->excluded_dirs, boundary.store_dirs, fold};
+    const ExclusionPolicy policy{settings.excluded_dirs, boundary.store_dirs, fold};
 
     const ImprintPlan plan = boundary.plan();
-    const SyncResult synced = sync_volumes(db, fence, plan, settings->excluded_dirs, fold, boundary, stop, now);
+    // Nothing is walked until what the list covers is removed, from every stored volume: one the device no
+    // longer shows, or whose root cannot be read this step, is brought to the list by row like any other.
+    switch (apply_policy_changes(db, fence, plan, settings.excluded_dirs, fold, stop, now)) {
+    case PolicyChange::applied:
+        break;
+    case PolicyChange::more:
+    case PolicyChange::stale:
+        return TickOutcome::more;
+    case PolicyChange::store_error:
+        return TickOutcome::store_error;
+    }
+    const SyncResult synced = sync_volumes(db, fence, plan, settings.excluded_dirs, fold, boundary, stop, now);
     switch (synced.outcome) {
     case SyncOutcome::idle:
         return TickOutcome::idle;
@@ -613,30 +662,13 @@ TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& s
         break;
     }
 
-    // The first volume still being walked; with none, the digest pass. A volume whose walk was planned under
-    // another list is brought to this one first: nothing is walked until what the list covers is removed.
+    // The first volume still being walked; with none, the digest pass.
     const SyncedUnit* walking = nullptr;
     for (const SyncedUnit& unit : synced.units) {
-        auto progress = db.progress(unit.volume_id);
+        const auto progress = db.progress(unit.volume_id);
         if (!progress) {
             spdlog::warn("Imprint: a walk position could not be read: {}", progress.error());
             return TickOutcome::store_error;
-        }
-        if (*progress && (*progress)->policy != fence.policy) {
-            switch (apply_policy_change(db, fence, unit, **progress, settings->excluded_dirs, fold, stop, now)) {
-            case PolicyChange::applied:
-                progress = db.progress(unit.volume_id);
-                if (!progress || !*progress) {
-                    spdlog::warn("Imprint: a walk position could not be read after an exclusion change");
-                    return TickOutcome::store_error;
-                }
-                break;
-            case PolicyChange::more:
-            case PolicyChange::stale:
-                return TickOutcome::more;
-            case PolicyChange::store_error:
-                return TickOutcome::store_error;
-            }
         }
         if (*progress && (*progress)->phase == BaselinePhase::enumerating && walking == nullptr)
             walking = &unit;
@@ -651,7 +683,7 @@ TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& s
     const int64_t asking = walking ? walking->volume_id : synced.units.front().volume_id;
 
     // Only an active store takes more. A capped one is given room first; every other state waits.
-    const auto decide = [&] { return db.admit(asking, *settings, boundary.free_disk(), now); };
+    const auto decide = [&] { return db.admit(asking, settings, boundary.free_disk(), now); };
     auto decision = decide();
     if (decision && *decision == IndexingState::capped) {
         if (const auto ended = make_room_for(db, fence, boundary, stop, now))
@@ -721,7 +753,7 @@ TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, StepState& st
     fsr::LoadTracker load(limits.load, boundary.load, state.latched);
     TickOutcome outcome = TickOutcome::idle;
     if (!load.precheck(boundary.nap))
-        outcome = step_with_load(db, boundary, state, load, &*settings, stop, now);
+        outcome = step_with_load(db, boundary, state, load, *settings, stop, now);
     state.latched = load.report().latched;
     return outcome;
 }

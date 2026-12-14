@@ -1172,8 +1172,10 @@ TEST_CASE("imprint baseline: a new unit is stored building with a position that 
     CHECK(progress->phase == BaselinePhase::enumerating);
     CHECK(progress->policy == r.fence.policy);
     CHECK(progress->volume_identity == "88:5");
-    // the volume the rig already held, seen again as the same volume, is not restarted
-    CHECK(r.db->progress(r.volume_id)->value().volume_identity == "");
+    // the volume the rig already held, seen again as the same volume, is not restarted: its identity, which
+    // the rig stored empty, is read now, and the position stands
+    CHECK(r.db->progress(r.volume_id)->value().volume_identity == "77:0");
+    CHECK(r.db->progress(r.volume_id)->value().phase == BaselinePhase::enumerating);
 }
 
 TEST_CASE("imprint baseline: an unreadable root leaves a stored volume as it is and adds no new one",
@@ -1492,6 +1494,7 @@ TEST_CASE("imprint baseline: a switch turned off mid-slice commits nothing and k
     r.listing_ids["/r"] = 77;
     r.add_file("/r/a", 1);
     r.add_file("/r/b", 2);
+    REQUIRE(r.sync().outcome == SyncOutcome::synced); // reads the identity the rig left empty
     r.on_stamp = [&r] {
         SettingsChange off;
         off.enabled = false;
@@ -1651,6 +1654,75 @@ TEST_CASE("imprint baseline: a switch turned off during a purge ends it with not
     CHECK(r.progress().policy == canonical_text({})); // the new list was never stored
     CHECK(r.step() == TickOutcome::idle);             // off: nothing at all
     CHECK(*r.db->entry_count() == left);
+}
+
+TEST_CASE("imprint baseline: a unit the list holds whole is recorded from the plan, with nothing opened or listed",
+          "[imprint][baseline][policy]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 1);
+    r.enumerate_all();
+    REQUIRE(*r.db->entry_count() == 1);
+    r.tree.listed.clear();
+    r.opened_units = 0;
+    r.boundary.open_unit = [&r](const ImprintUnit&) -> UnitFs {
+        FAIL("a unit the operator's list holds whole was opened");
+        return {};
+    };
+    set_excluded(r, {"/r"});
+    (void)r.step();
+    (void)r.step();
+    CHECK(r.tree.listed.empty());
+    CHECK(r.opened_units == 0);
+    CHECK(*r.db->entry_count() == 0); // what the list covers is still removed, by row
+    CHECK(r.progress().phase == BaselinePhase::enumerated);
+    CHECK(r.progress().policy == canonical_text({"/r"}));
+    CHECK(has(r.coverage_of_volume(), "excluded operator_excluded /r"));
+    // The list is lifted: the volume's identity, never read while it was covered, is read, and it is walked again.
+    r.boundary.open_unit = [&r](const ImprintUnit&) { return r.open_unit(); };
+    set_excluded(r, {});
+    (void)r.step();
+    CHECK(r.progress().volume_identity == "77:0");
+    CHECK(*r.db->entry_count() == 1);
+}
+
+TEST_CASE("imprint baseline: an exclusion added while a volume is detached removes what it covers by row",
+          "[imprint][baseline][policy]") {
+    for (const bool plan_ok : {true, false}) { // a plan that does not name the volume, and no plan at all
+        Rig r;
+        r.listing_ids["/r"] = 77;
+        r.add_file("/r/keep/a", 1);
+        r.add_file("/r/skip/b", 2);
+        r.enumerate_all();
+        REQUIRE(names_in(r) == "a,b");
+        r.plan.units.clear();
+        r.plan.ok = plan_ok;
+        r.tree.listed.clear();
+        r.opened_units = 0;
+        set_excluded(r, {"/r/skip"});
+        INFO(plan_ok);
+        (void)r.step();
+        CHECK(names_in(r) == "a");
+        CHECK(r.progress().policy == canonical_text({"/r/skip"}));
+        CHECK(has(r.coverage_of_volume(), "excluded operator_excluded /r/skip"));
+        CHECK(r.tree.listed.empty()); // by row: nothing of the device was read
+        CHECK(r.opened_units == 0);
+    }
+}
+
+TEST_CASE("imprint baseline: an exclusion added while a volume's root cannot be listed removes what it covers",
+          "[imprint][baseline][policy]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/keep/a", 1);
+    r.add_file("/r/skip/b", 2);
+    r.enumerate_all();
+    REQUIRE(names_in(r) == "a,b");
+    r.listing_ids.erase("/r"); // the root now answers with no file id: the volume cannot be told
+    set_excluded(r, {"/r/skip"});
+    (void)r.step();
+    CHECK(names_in(r) == "a");
+    CHECK(r.progress().policy == canonical_text({"/r/skip"}));
 }
 
 // ---- yielding to the device ----
