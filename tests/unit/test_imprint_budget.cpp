@@ -200,7 +200,7 @@ TEST_CASE("imprint budget: a scope path is joined and split on '/' as plain byte
     CHECK(join_scope("/vol/a", "d") == "/vol/a/d");
     CHECK(join_scope("/", "usr") == "/usr");
     CHECK(join_scope("C:/", "Users") == "C:/Users");
-    CHECK(join_scope("C:/Users", "caf\xC3\xA9") == "C:/Users/caf\xC3\xA9");
+    CHECK(join_scope("C:/data", "caf\xC3\xA9") == "C:/data/caf\xC3\xA9");
     CHECK(names_below("/vol/a/x/y", "/vol/a") == std::vector<std::string>{"x", "y"});
     CHECK(names_below("/vol/a/x", "/vol/a/") == std::vector<std::string>{"x"});
     CHECK(names_below("/usr/lib", "/") == std::vector<std::string>{"usr", "lib"});
