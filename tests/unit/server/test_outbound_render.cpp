@@ -338,7 +338,8 @@ TEST_CASE("T8r render headers: parts concatenate and the whole value is checked"
     CHECK(hdr({VariableRef{"v"}}, " ").error() == Fault::HeaderValue);
     CHECK(hdr({Constant{"a"}, VariableRef{"v"}, Constant{" "}}, "b").error() == Fault::HeaderValue);
     CHECK(hdr({Constant{" a"}, VariableRef{"v"}}, "b").error() == Fault::HeaderValue);
-    // Control bytes (CR, LF, NUL excluded by BadValue, HTAB, DEL) and every byte >= 0x80.
+    // Control bytes (CR, LF, HTAB, DEL) and every byte >= 0x80. NUL is refused earlier, as
+    // BadValue.
     CHECK(hdr({Constant{"a"}, VariableRef{"v"}}, "b\r\nX-Evil: 1").error() == Fault::HeaderValue);
     CHECK(hdr({VariableRef{"v"}}, "a\nb").error() == Fault::HeaderValue);
     CHECK(hdr({VariableRef{"v"}}, "a\tb").error() == Fault::HeaderValue);
@@ -506,7 +507,8 @@ TEST_CASE("T17r render bounds: rendered body, path and query", "[outbound_render
     CHECK(fault_of(padded(kCap - 3), {}) == Fault::BodyTooLarge);
     CHECK(fault_of(padded(kCap + 1000), {}) == Fault::BodyTooLarge);
 
-    // A template of a few hundred bytes that repeats a 4096-byte value many times: refused.
+    // A template that repeats a 4096-byte value 20,000 times: refused (an unvalidated definition;
+    // the validator would refuse the template on its own size).
     RequestDefinition rep = bare();
     json one = json::parse(R"({"$var":"v"})");
     json arr = json::array();
@@ -900,7 +902,8 @@ TEST_CASE("T12r render auth: checked, never applied", "[outbound_render]") {
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "X-REQUEST-ID").error() == Fault::AuthHeaderClash);
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "idempotency-key").error() == Fault::AuthHeaderClash);
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "X-Request-Id2").has_value());
-    // The other schemes carry no header name here: Authorization is the injector's.
+    // The other schemes carry no header name here: they use the reserved Authorization header,
+    // which a later step sets.
     for (const AuthScheme s : {AuthScheme::None, AuthScheme::Basic, AuthScheme::BearerStatic}) {
         const auto r = go_auth(s, "");
         REQUIRE(r.has_value());
@@ -1047,8 +1050,8 @@ TEST_CASE("T19 render faults carry no input", "[outbound_render]") {
     }
     CHECK(render_fault_name(Fault::kCount) == "unknown");
     CHECK(render_fault_name(static_cast<RenderFault>(99)) == "unknown");
-    // A sentinel fed to every path that refuses a value, a key, a header name and a prefix: no
-    // fault name holds any of it.
+    // A sentinel fed to paths that refuse a value, a wire key, an auth header name, a variable
+    // name, text that is not UTF-8 and a header name: no fault name holds any of it.
     const std::string sentinel = "SENTINEL-4c1f!";
     std::vector<std::optional<RenderFault>> faults;
     faults.push_back(fault_of(mutation_d(), Vals{{"item", sentinel + "/"}}));    // path
