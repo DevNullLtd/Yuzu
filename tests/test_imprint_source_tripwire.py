@@ -28,7 +28,13 @@ home file, named below; a call anywhere else is a finding.
       opened through sqlite and no other file is read;
   (e) the worker joins in its destructor: the maintenance header holds a `join` call;
   (f) the two entries the agent calls, `init` and `execute`, each run their body inside the shared
-      containment (`contained(` or `execute_contained(`), so no exception crosses the C ABI.
+      containment (`contained(` or `execute_contained(`), so no exception crosses the C ABI;
+  (g) no write to a file's mode, owner, flags, security descriptor, attributes, extended attributes or
+      times: chmod, fchmod*, lchmod, chown*, chflags*, SetFileSecurity, Set*SecurityInfo, SetFileAttributes,
+      SetFileTime, SetFileInformationByHandle, NtSetInformationFile, NtSetEaFile, *setxattr, *removexattr,
+      setattrlist*, utime*, futimes, futimens, utimensat. A walk that indexes a device changes none of what
+      it reads; the plugin's own store is made owner-only by ONE `fs::permissions` call, whose only home is
+      imprint_db.cpp (a read of a mode, `.permissions()`, is not a write).
 
 Stated limits: lexical only. A call through a wrapper with another name is not seen; (d) does not
 see sqlite's own opens. The self-tests plant each violation in memory and require it flagged, and
@@ -61,6 +67,14 @@ FILE_OPEN = re.compile(
     r"\b(std::[iow]?fstream|[iow]?fstream|fopen|_wfopen|freopen|openat|creat|CreateFile(?:2|[AW])?|mmap"
     r"|read_file_content_chunk)\b|(?<![\w>)\]])::\s*open\s*\(")
 JOIN = re.compile(r"\bjoin\s*\(")
+META_WRITE = re.compile(
+    r"\b(chmod|fchmod(?:at)?|lchmod|chown|fchown(?:at)?|lchown|chflags|fchflags|lchflags"
+    r"|SetFileSecurity[AW]?|SetNamedSecurityInfo[AW]?|SetKernelObjectSecurity|SetSecurityInfo"
+    r"|SetFileAttributes(?:Transacted)?[AW]?|SetFileTime|SetFileInformationByHandle|NtSetInformationFile|NtSetEaFile"
+    r"|[fl]?setxattr|[fl]?removexattr|setattrlist\w*|fsetattrlist|utimes?|futimes|lutimes|futimens|utimensat)\s*\(")
+# `fs::permissions(` writes a mode; `.permissions()` and `->permissions()` read one. Its one home is the store's file securing.
+PERMISSIONS_WRITE = re.compile(r"(?<![.>\w])permissions\s*\(")
+PERMISSIONS_HOME = "imprint_db.cpp"
 # Names with one home file each. A name is a site wherever it is spelled in code, other than its home.
 HOMES = (
     ("walk_ordered", "imprint_baseline.cpp"),
@@ -137,6 +151,11 @@ def problems(srcs):
             found.append(f"{name}: names std::thread outside {THREAD_HOME}")
         for m in FILE_OPEN.finditer(code):
             found.append(f"{name}: names {(m[1] or '::open')}: Imprint opens no file but its store")
+        for m in META_WRITE.finditer(code):
+            found.append(f"{name}: calls {m[1]}: Imprint changes no mode, owner, flag, security descriptor, "
+                         "attribute or time of any file")
+        if name != PERMISSIONS_HOME and PERMISSIONS_WRITE.search(code):
+            found.append(f"{name}: calls permissions(, which only {PERMISSIONS_HOME} may call (the store's owner-only mode)")
         for ident, home in HOMES:
             if name != home and HOME_NAME[ident].search(code):
                 found.append(f"{name}: names {ident}, which only {home} may name")
@@ -204,10 +223,45 @@ class ImprintSourceTripwire(unittest.TestCase):
             ("imprint_db.cpp", "void f(){ mmap(0, n, 1, 2, fd, 0); }", "mmap"),
             ("imprint_db.cpp", "void f(){ read_file_content_chunk(p, {}, 0, 4, d); }",
              "read_file_content_chunk"),
+            ("imprint_db.cpp", "void f(){ ::chmod(p, 0644); }", "calls chmod"),
+            ("imprint_db.cpp", "void f(){ fchmod(fd, 0644); }", "calls fchmod"),
+            ("imprint_db.cpp", "void f(){ fchmodat(d, p, 0644, 0); }", "calls fchmodat"),
+            ("imprint_db.cpp", "void f(){ lchmod(p, 0644); }", "calls lchmod"),
+            ("imprint_db.cpp", "void f(){ fchown(fd, 0, 0); }", "calls fchown"),
+            ("imprint_db.cpp", "void f(){ chflags(p, 0); }", "calls chflags"),
+            ("imprint_db.cpp", "void f(){ SetFileSecurityW(p, 4, sd); }", "calls SetFileSecurityW"),
+            ("imprint_db.cpp", "void f(){ SetNamedSecurityInfoW(p, 1, 4, 0, 0, a, 0); }", "calls SetNamedSecurityInfoW"),
+            ("imprint_db.cpp", "void f(){ SetSecurityInfo(h, 1, 4, 0, 0, a, 0); }", "calls SetSecurityInfo"),
+            ("imprint_db.cpp", "void f(){ SetFileAttributesW(p, 2); }", "calls SetFileAttributesW"),
+            ("imprint_db.cpp", "void f(){ SetFileTime(h, 0, 0, 0); }", "calls SetFileTime"),
+            ("imprint_db.cpp", "void f(){ SetFileInformationByHandle(h, 4, b, 8); }", "calls SetFileInformationByHandle"),
+            ("imprint_db.cpp", "void f(){ NtSetEaFile(h, io, b, 8); }", "calls NtSetEaFile"),
+            ("imprint_db.cpp", "void f(){ NtSetInformationFile(h, io, b, 8, 4); }", "calls NtSetInformationFile"),
+            ("imprint_db.cpp", "void f(){ setxattr(p, n, v, 1, 0, 0); }", "calls setxattr"),
+            ("imprint_db.cpp", "void f(){ lsetxattr(p, n, v, 1, 0); }", "calls lsetxattr"),
+            ("imprint_db.cpp", "void f(){ fsetxattr(fd, n, v, 1, 0); }", "calls fsetxattr"),
+            ("imprint_db.cpp", "void f(){ removexattr(p, n); }", "calls removexattr"),
+            ("imprint_db.cpp", "void f(){ setattrlist(p, &a, b, 8, 0); }", "calls setattrlist"),
+            ("imprint_db.cpp", "void f(){ utime(p, &t); }", "calls utime"),
+            ("imprint_db.cpp", "void f(){ utimes(p, t); }", "calls utimes"),
+            ("imprint_db.cpp", "void f(){ futimens(fd, t); }", "calls futimens"),
+            ("imprint_db.cpp", "void f(){ utimensat(d, p, t, 0); }", "calls utimensat"),
+            ("imprint_fs_win.cpp", "void f(){ fs::permissions(p, fs::perms::none); }", "calls permissions("),
+            ("imprint_fs_posix.cpp", "void f(){ std::filesystem::permissions(p, m, ec); }", "calls permissions("),
+            ("imprint_baseline.cpp", "void f(){ permissions(p, m); }", "calls permissions("),
         )
         for name, text, needle in plants:
             with self.subTest(plant=needle):
                 self.assert_flagged(name, text, needle)
+
+    def test_selftest_the_store_securing_is_the_one_permissions_call(self):
+        home = PERMISSIONS_HOME
+        self.assertIn("permissions(", blank(self.srcs[home]))  # else the home below is vacuous
+        self.assertEqual(self.run_gate(edits={home: self.srcs[home] + "\nvoid g(){ fs::permissions(p, m, ec); }\n"}), [])
+        # a mode READ is no write, wherever it is
+        for text in ("void f(){ auto m = fs::status(p).permissions(); }", "void f(){ auto m = st->permissions(); }"):
+            with self.subTest(read=text):
+                self.assertEqual(self.run_gate(edits={"imprint_baseline.cpp": self.srcs["imprint_baseline.cpp"] + "\n" + text}), [])
 
     def test_selftest_each_homed_name_is_caught_away_from_its_home(self):
         for ident, home in HOMES:
@@ -256,7 +310,10 @@ class ImprintSourceTripwire(unittest.TestCase):
                 '// #include <subprocess_runner.hpp>\n'
                 'auto t = "#include <subprocess_runner.hpp>";\n'
                 'void f() { my_system(); Imprint::open(p); db.open(p); auto d = std::string("detached"); }\n'
-                'enum class S { detached };\n')
+                'enum class S { detached };\n'
+                '// chmod(p, 0) SetFileSecurityW( setxattr( utimes( fs::permissions(\n'
+                'auto m = "fchmod( SetFileAttributesW( NtSetEaFile( futimens( permissions(";\n'
+                'void g() { my_chmod(); set_utime(); mode.permissions(); }\n')
         self.assertEqual(self.run_gate(edits={"imprint_db.cpp": self.srcs["imprint_db.cpp"] + "\n" + text}), [])
 
 
