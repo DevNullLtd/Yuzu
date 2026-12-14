@@ -371,6 +371,60 @@ TEST_CASE("file_search volumes: macOS prunes the data volume under '/' as firmli
     CHECK(mount_points(build_plan(real.table(), "/", Os::linux_os)) == Strs{"/", "/System/Volumes/Data"});
 }
 
+TEST_CASE("file_search volumes: an APFS snapshot away from the root is declined and its base volume is searched once",
+          "[file_search][file_search_volumes]") {
+    // the system snapshot at `/`, its base volume mounted elsewhere under another device label, and a named snapshot
+    // of the data volume
+    Mounts m;
+    m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1")
+        .add("/System/Volumes/Update/mnt1", "apfs", "1:9", "/", "/dev/disk3s1")
+        .add("/Volumes/snap", "apfs", "1:7", "/", "com.apple.TimeMachine.2026-12-01@/dev/disk3s5")
+        .add("/Volumes/ext", "apfs", "1:3", "/", "/dev/disk4s2");
+    const VolumePlan p = build_plan(m.table(), "/", Os::macos);
+    CHECK(mount_points(p) == Strs{"/", "/Volumes/ext"});
+    CHECK(reason_at(p, "/System/Volumes/Update/mnt1") == fsr::Reason::duplicate_mount); // the snapshot's own volume
+    CHECK(reason_at(p, "/Volumes/snap") == fsr::Reason::snapshot);
+    CHECK(std::string(fsr::to_token(fsr::Reason::snapshot)) == "snapshot");
+
+    // the system snapshot mounted at `/` contains the root `/` and `*`, so it is a unit
+    Mounts root_snapshot;
+    root_snapshot.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1");
+    CHECK(mount_points(build_plan(root_snapshot.table(), "/", Os::macos)) == Strs{"/"});
+    CHECK(mount_points(build_plan(root_snapshot.table(), "*", Os::macos)) == Strs{"/"});
+
+    // a root that names the snapshot mount is searched: the snapshot contains it
+    const VolumePlan named = build_plan(m.table(), "/Volumes/snap/Users", Os::macos);
+    CHECK(mount_points(named) == Strs{"/Volumes/snap"});
+    CHECK(named.units[0].walk_root == "/Volumes/snap/Users");
+    CHECK(named.refused.empty());
+
+    // an unreadable device part after the `@` is a snapshot with no identity: declined, never searched
+    Mounts odd;
+    odd.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1").add("/Volumes/odd", "apfs", "1:8", "/", "snap@garbage");
+    const VolumePlan o = build_plan(odd.table(), "/", Os::macos);
+    CHECK(mount_points(o) == Strs{"/"});
+    CHECK(reason_at(o, "/Volumes/odd") == fsr::Reason::snapshot);
+}
+
+TEST_CASE("file_search volumes: an APFS source that does not parse keeps the device label as its identity",
+          "[file_search][file_search_volumes]") {
+    // equal label and root are one subtree mounted twice; a different label is another volume; neither reads the
+    // mount point
+    Mounts m;
+    m.add("/", "apfs", "1:1", "/", "odd-source")
+        .add("/Volumes/twin", "apfs", "1:1", "/", "odd-source")
+        .add("/Volumes/other", "apfs", "1:2", "/", "/dev/disk3s1");
+    const VolumePlan p = build_plan(m.table(), "/", Os::macos);
+    CHECK(mount_points(p) == Strs{"/", "/Volumes/other"});
+    CHECK(reason_at(p, "/Volumes/twin") == fsr::Reason::duplicate_mount);
+
+    // only macOS reads the source of an APFS mount: the same table plans by label elsewhere
+    Mounts same_source;
+    same_source.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1").add("/x", "apfs", "1:2", "/", "/dev/disk3s1");
+    CHECK(mount_points(build_plan(same_source.table(), "/", Os::linux_os)) == Strs{"/", "/x"});
+    CHECK(mount_points(build_plan(same_source.table(), "/", Os::macos)) == Strs{"/"});
+}
+
 TEST_CASE("file_search volumes: no mount containing the root is not a plan", "[file_search][file_search_volumes]") {
     Mounts m;
     m.add("/home", "ext4", "8:2");

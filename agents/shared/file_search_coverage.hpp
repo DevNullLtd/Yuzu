@@ -61,7 +61,10 @@ enum class Reason {
     source_changed,
     // a Windows volume the search could not read: its facts query did not answer inside its bound, is still blocked
     // from an earlier attempt, or could not be read at all. Not searched; the other volumes are
-    volume_unreadable
+    volume_unreadable,
+    // an APFS snapshot mounted away from the root: a read-only past state of a volume, never searched beside the
+    // volume itself
+    snapshot
 };
 
 // Whether a volume's matches carry extents; `unsupported` says a volume cannot report them.
@@ -127,6 +130,8 @@ enum class Extents { not_collected, collected, unsupported };
         return "source_changed";
     case Reason::volume_unreadable:
         return "volume_unreadable";
+    case Reason::snapshot:
+        return "snapshot";
     }
     return "unknown";
 }

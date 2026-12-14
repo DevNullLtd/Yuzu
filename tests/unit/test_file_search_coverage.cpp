@@ -240,6 +240,7 @@ TEST_CASE("coverage: every reason and gap cause is spelled, and the shared token
         {Reason::ntfs_read_failed, "ntfs_read_failed"},
         {Reason::source_changed, "source_changed"},
         {Reason::volume_unreadable, "volume_unreadable"},
+        {Reason::snapshot, "snapshot"},
     };
     std::set<std::string> seen;
     for (const auto& [r, token] : reasons) {

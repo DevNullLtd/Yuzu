@@ -25,7 +25,9 @@
  * reader). The mount that contains the root is the longest of the latter.
  * Without one the table does not describe the root and the plan is not valid.
  *
- * IDENTITY. A mount is its device label ("major:minor") and its root field. Two in-scope mounts with
+ * IDENTITY. A mount is its device label ("major:minor") and its root field, except an APFS mount whose source
+ * parses (parse_apfs_source): that is its container and volume, so a snapshot and the volume it was taken of
+ * are one identity whatever their device labels. Two in-scope mounts with
  * EQUAL identity are one subtree mounted twice: one stays (the mount containing the root if it is one of
  * them, else the first by mount-point bytes) and the other is not_searched/duplicate_mount. Mounts that
  * share a label but differ in root are separate units (btrfs subvolume mounts, a ReadWritePaths
@@ -36,7 +38,8 @@
  * WHICH MOUNTS ARE SEARCHED. The allow-list (is_searchable_local_fstype). Every other in-scope mount is a
  * refused row with its own reason, decided in this order: network type -> network_mount; a /tmp or
  * /var/tmp bind from a private namespace -> private_namespace; a Windows volume that could not be read
- * (kUnreadableVolume) -> volume_unreadable; not on the allow-list -> fstype_not_allowed; macOS data volume under a root of "/" -> firmlinks_only (the system volume reaches
+ * (kUnreadableVolume) -> volume_unreadable; not on the allow-list -> fstype_not_allowed; an APFS snapshot that does
+ * not contain the root -> snapshot; macOS data volume under a root of "/" -> firmlinks_only (the system volume reaches
  * it through its firmlinks; walking its mount point too would find everything twice); beneath a network
  * mount -> behind_network_mount (reaching it would open a directory on that mount); equal identity to a
  * kept mount -> duplicate_mount. A mount that is only an ANCESTOR of a unit and is of another refused type
@@ -241,6 +244,14 @@ namespace detail {
     return std::to_string(e.dev_major) + ":" + std::to_string(e.dev_minor);
 }
 
+/// What the source of a macOS APFS mount names; nullopt for every other mount and for a source that is not an APFS
+/// spelling.
+[[nodiscard]] inline std::optional<yuzu::shared::ApfsSource> apfs_source_of(const yuzu::shared::MountEntry& e, Os os) {
+    if (os != Os::macos || e.fstype != "apfs")
+        return std::nullopt;
+    return yuzu::shared::parse_apfs_source(e.source);
+}
+
 /// A /tmp or /var/tmp mount that a service manager bound in from a private per-service directory. The
 /// root field is relative to the SOURCE filesystem, so what precedes the directory depends on the layout
 /// (/tmp/..., /..., /@/tmp/... on a subvolume): the rule reads the last two components only. The root's
@@ -383,6 +394,8 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
             refuse(Reason::volume_unreadable);
         else if (!yuzu::shared::is_searchable_local_fstype(e->fstype))
             refuse(Reason::fstype_not_allowed);
+        else if (!is_containing && detail::apfs_source_of(*e, os).value_or(yuzu::shared::ApfsSource{}).snapshot)
+            refuse(Reason::snapshot);
         else if (os == Os::macos && root == "/" && mp == detail::kMacosDataVolume)
             refuse(Reason::firmlinks_only);
         else if (behind_network(*e))
@@ -394,7 +407,11 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
     // Equal identity is one subtree mounted twice: keep the mount containing the root, else the first.
     std::vector<const MountEntry*> kept;
     std::unordered_map<std::string, const MountEntry*> by_identity;
-    const auto identity_of = [](const MountEntry& e) { return detail::label_of(e) + '\x1f' + e.root; };
+    const auto identity_of = [os](const MountEntry& e) {
+        if (const auto apfs = detail::apfs_source_of(e, os); apfs && apfs->bound)
+            return "apfs:" + std::to_string(apfs->container) + ':' + std::to_string(apfs->volume);
+        return detail::label_of(e) + '\x1f' + e.root;
+    };
     for (const auto* e : candidates) { // byte order of the mount point
         const auto [it, inserted] = by_identity.try_emplace(identity_of(*e), e);
         if (!inserted && e == containing)
