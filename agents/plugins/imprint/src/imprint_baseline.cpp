@@ -683,7 +683,9 @@ TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& s
     const int64_t asking = walking ? walking->volume_id : synced.units.front().volume_id;
 
     // Only an active store takes more. A capped one is given room first; every other state waits.
-    const auto decide = [&] { return db.admit(asking, settings, boundary.free_disk(), now); };
+    // Admission is decided on the settings stored now, behind the fence: none means a switch or a list changed
+    // since this step read them, which ends it like a stale slice.
+    const auto decide = [&] { return db.admit(fence, asking, boundary.free_disk(), now); };
     auto decision = decide();
     if (decision && *decision == IndexingState::capped) {
         if (const auto ended = make_room_for(db, fence, boundary, stop, now))
@@ -694,7 +696,9 @@ TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& s
         spdlog::warn("Imprint: admission could not be decided: {}", decision.error());
         return TickOutcome::store_error;
     }
-    if (*decision != IndexingState::active)
+    if (!*decision)
+        return TickOutcome::more;
+    if (**decision != IndexingState::active)
         return TickOutcome::idle;
 
     const fsr::GovernorLimits limits;

@@ -419,11 +419,14 @@ public:
     [[nodiscard]] std::expected<int64_t, std::string> pragma_value(std::string_view name);
 
     /// May `volume_id` admit one more entry? The budget decision (imprint_budget.hpp) for the
-    /// store's bytes now, `free_disk_bytes` being the injected probe of the volume holding the store
-    /// (nullopt when it failed). A refusal at the admission target sets the volume `capped`; the
-    /// floor pauses admission only and never sets a state. Eviction and trim never ask this.
-    [[nodiscard]] std::expected<IndexingState, std::string>
-    admit(int64_t volume_id, const Settings& settings, std::optional<int64_t> free_disk_bytes,
+    /// store's bytes now, under the settings stored now, `free_disk_bytes` being the injected probe
+    /// of the volume holding the store (nullopt when it failed). A refusal at the admission target
+    /// sets the volume `capped`, in the same transaction behind the fence; the floor pauses
+    /// admission only and never sets a state. Answers none, and writes nothing, when `fence` no
+    /// longer describes the stored settings (the switch is off or the list changed). Eviction and
+    /// trim never ask this.
+    [[nodiscard]] std::expected<std::optional<IndexingState>, std::string>
+    admit(const WriteFence& fence, int64_t volume_id, std::optional<int64_t> free_disk_bytes,
           int64_t now);
 
     /// Removes up to `batch_rows` names of the coldest directory of `volume_id` (the smallest

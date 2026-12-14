@@ -1839,25 +1839,33 @@ IndexingState ImprintDb::indexing_state_now(const Settings& settings,
     return indexing_state_locked(settings, free_disk_bytes);
 }
 
-std::expected<IndexingState, std::string>
-ImprintDb::admit(int64_t volume_id, const Settings& settings, std::optional<int64_t> free_disk_bytes,
+std::expected<std::optional<IndexingState>, std::string>
+ImprintDb::admit(const WriteFence& fence, int64_t volume_id, std::optional<int64_t> free_disk_bytes,
                  int64_t now) {
-    std::lock_guard lock(mu_);
-    const IndexingState decision = indexing_state_locked(settings, free_disk_bytes);
+    return in_write_txn([&]() -> std::expected<std::optional<IndexingState>, std::string> {
+        // The decision is made on the settings stored now, inside the transaction that writes the
+        // volume state: a switch turned off or a list changed since the step read them is stale.
+        const auto settings = fenced_settings_locked(fence);
+        if (!settings)
+            return std::unexpected(std::move(settings.error()));
+        if (!*settings)
+            return std::optional<IndexingState>{};
+        const IndexingState decision = indexing_state_locked(**settings, free_disk_bytes);
 
-    // The volume reads `capped` while the cap holds and `building` once admission resumes: the
-    // evicted scopes keep every answer partial either way (coverage), so `current` is not claimed.
-    auto volume = volume_locked(volume_id);
-    if (!volume)
-        return std::unexpected(std::move(volume.error()));
-    if (decision == IndexingState::capped && volume->state != VolumeState::capped) {
-        if (auto r = set_volume_state_locked(volume_id, VolumeState::capped, now); !r)
-            return std::unexpected(std::move(r.error()));
-    } else if (decision == IndexingState::active && volume->state == VolumeState::capped) {
-        if (auto r = set_volume_state_locked(volume_id, VolumeState::building, now); !r)
-            return std::unexpected(std::move(r.error()));
-    }
-    return decision;
+        // The volume reads `capped` while the cap holds and `building` once admission resumes: the
+        // evicted scopes keep every answer partial either way (coverage), so `current` is not claimed.
+        auto volume = volume_locked(volume_id);
+        if (!volume)
+            return std::unexpected(std::move(volume.error()));
+        if (decision == IndexingState::capped && volume->state != VolumeState::capped) {
+            if (auto r = set_volume_state_locked(volume_id, VolumeState::capped, now); !r)
+                return std::unexpected(std::move(r.error()));
+        } else if (decision == IndexingState::active && volume->state == VolumeState::capped) {
+            if (auto r = set_volume_state_locked(volume_id, VolumeState::building, now); !r)
+                return std::unexpected(std::move(r.error()));
+        }
+        return std::optional<IndexingState>{decision};
+    });
 }
 
 std::expected<int64_t, std::string> ImprintDb::evict_batch_locked(int64_t dir_row,

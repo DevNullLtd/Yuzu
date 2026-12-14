@@ -1443,6 +1443,36 @@ TEST_CASE("imprint baseline: a store that does not admit stores nothing and make
     }
 }
 
+TEST_CASE("imprint baseline: a switch turned off between the step's snapshot and its admission leaves the volume as it was",
+          "[imprint][baseline][step][fence]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    SettingsChange budget;
+    budget.budget_bytes = kMinBudgetBytes;
+    REQUIRE(r.db->update_settings(budget).has_value());
+    REQUIRE(r.db->apply_budget(kMinBudgetBytes).has_value());
+    const int64_t target = admission_target_pages(kMinBudgetBytes, 4096);
+    for (int next = 0; r.db->storage_bytes().used_pages() < target && next < 500; next += 5)
+        fill_store(r, 5, 100, 3000, next);
+    REQUIRE(r.db->storage_bytes().used_pages() >= target); // a store that would read capped
+    r.add_file("/r/new", 5000);
+    const auto before = r.db->volume(r.volume_id);
+    REQUIRE(before.has_value());
+
+    // The disk probe is read as admission is asked: the switch is turned off right there.
+    r.boundary.free_disk = [&r] {
+        SettingsChange off;
+        off.enabled = false;
+        (void)r.db->update_settings(off);
+        return r.free_bytes;
+    };
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(r.db->volume(r.volume_id)->state == before->state);
+    CHECK(r.db->volume(r.volume_id)->state_changed_at == before->state_changed_at);
+    CHECK(evicted_rows(r) == "0");
+    CHECK(r.text("SELECT count(*) FROM paths WHERE name = 'new'") == "0");
+}
+
 TEST_CASE("imprint baseline: at the admission target a step evicts the coldest directory and goes on storing entries",
           "[imprint][baseline][step]") {
     Rig r;

@@ -1342,7 +1342,8 @@ TEST_CASE("imprint db: the largest budget an operator can state is applied, neve
     Settings settings;
     settings.budget_bytes = kMax;
     CHECK(s.db->indexing_state_now(settings, 100 * kGiB) == IndexingState::active);
-    CHECK(*s.db->admit(s.volume, settings, 100 * kGiB, 1) == IndexingState::active);
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
+    CHECK(*s.db->admit(fence_now(*s.db), s.volume, 100 * kGiB, 1) == IndexingState::active);
 }
 
 TEST_CASE("imprint db: byte accounting reads used pages plus the log, and a failed read is not zero",
@@ -1382,9 +1383,11 @@ TEST_CASE("imprint db: admission refuses at the admission target and the volume 
     settings.budget_bytes = kMinBudgetBytes; // the smallest workable store: 16 MiB admission target
     settings.free_disk_floor_bytes = kGiB;
     const int64_t plenty = 100 * kGiB;
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
     REQUIRE(s.db->apply_budget(settings.budget_bytes).has_value());
+    const auto fence = fence_now(*s.db);
 
-    CHECK(*s.db->admit(s.volume, settings, plenty, 10) == IndexingState::active);
+    CHECK(*s.db->admit(fence, s.volume, plenty, 10) == IndexingState::active);
     CHECK(s.db->volume(s.volume)->state == VolumeState::building);
 
     // 40 directories x 100 names of 3000 bytes: past the 4096-page admission target.
@@ -1394,7 +1397,7 @@ TEST_CASE("imprint db: admission refuses at the admission target and the volume 
     REQUIRE(bytes.used_pages() >= admission_target_pages(settings.budget_bytes, bytes.page_size));
     REQUIRE(bytes.page_count <= hard_ceiling_pages(settings.budget_bytes, bytes.page_size));
 
-    CHECK(*s.db->admit(s.volume, settings, plenty, 20) == IndexingState::capped);
+    CHECK(*s.db->admit(fence, s.volume, plenty, 20) == IndexingState::capped);
     CHECK(s.db->volume(s.volume)->state == VolumeState::capped);
 
     // Maintenance writes still succeed in the headroom: a coverage row and a directory.
@@ -1407,17 +1410,52 @@ TEST_CASE("imprint db: the free-disk floor pauses admission and sets no volume s
     Store s{"yuzu_test_imprint_floor_"};
     Settings settings;
     settings.budget_bytes = kMinBudgetBytes;
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
     REQUIRE(s.db->apply_budget(settings.budget_bytes).has_value());
-    CHECK(*s.db->admit(s.volume, settings, settings.free_disk_floor_bytes - 1, 10) ==
+    const auto fence = fence_now(*s.db);
+    CHECK(*s.db->admit(fence, s.volume, settings.free_disk_floor_bytes - 1, 10) ==
           IndexingState::paused_low_disk);
-    CHECK(*s.db->admit(s.volume, settings, std::nullopt, 10) == IndexingState::paused_low_disk);
+    CHECK(*s.db->admit(fence, s.volume, std::nullopt, 10) == IndexingState::paused_low_disk);
     CHECK(s.db->volume(s.volume)->state == VolumeState::building);
-    settings.enabled = false;
-    CHECK(*s.db->admit(s.volume, settings, 100 * kGiB, 10) == IndexingState::off);
-    settings.enabled = true;
     settings.budget_bytes = kMinBudgetBytes - 1;
-    CHECK(*s.db->admit(s.volume, settings, 100 * kGiB, 10) == IndexingState::disabled_budget_too_small);
-    CHECK_FALSE(s.db->admit(12345, settings, 100 * kGiB, 10).has_value()); // no such volume
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
+    CHECK(*s.db->admit(fence, s.volume, 100 * kGiB, 10) == IndexingState::disabled_budget_too_small);
+    CHECK_FALSE(s.db->admit(fence, 12345, 100 * kGiB, 10).has_value()); // no such volume
+}
+
+TEST_CASE("imprint db: admission reads the settings stored now and writes nothing once the fence is stale",
+          "[imprint][db][budget][fence]") {
+    Store s{"yuzu_test_imprint_admit_now_"};
+    SettingsChange budget;
+    budget.budget_bytes = kMinBudgetBytes;
+    budget.free_disk_floor_bytes = 0;
+    REQUIRE(s.db->update_settings(budget).has_value());
+    REQUIRE(s.db->apply_budget(kMinBudgetBytes).has_value());
+    const auto fence = fence_now(*s.db);
+    fill(s, 40, 100, 3000); // past the admission target: the store would read capped
+    const auto before = s.db->volume(s.volume);
+    REQUIRE(before.has_value());
+    REQUIRE(before->state == VolumeState::building);
+
+    SECTION("the switch was turned off between the snapshot and the call") {
+        SettingsChange off;
+        off.enabled = false;
+        REQUIRE(s.db->update_settings(off).has_value());
+        const auto answer = s.db->admit(fence, s.volume, 100 * kGiB, 50);
+        REQUIRE(answer.has_value());
+        CHECK_FALSE(answer->has_value());
+    }
+    SECTION("the excluded list changed between the snapshot and the call") {
+        SettingsChange list;
+        list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+        REQUIRE(s.db->update_settings(list).has_value());
+        const auto answer = s.db->admit(fence, s.volume, 100 * kGiB, 50);
+        REQUIRE(answer.has_value());
+        CHECK_FALSE(answer->has_value());
+    }
+    // Either way the volume is exactly as it was: no state and no stamp was written.
+    CHECK(s.db->volume(s.volume)->state == VolumeState::building);
+    CHECK(s.db->volume(s.volume)->state_changed_at == before->state_changed_at);
 }
 
 namespace {
@@ -2224,12 +2262,14 @@ TEST_CASE("imprint db: at the cap with the disk under its floor, eviction and tr
     Store s{"yuzu_test_imprint_atcap_"};
     Settings settings;
     settings.budget_bytes = kMinBudgetBytes;
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
+    const auto fence = fence_now(*s.db);
     const int64_t low_disk = settings.free_disk_floor_bytes - 1;
     const int64_t ceiling = *s.db->apply_budget(settings.budget_bytes);
     fill_until_full(s, ceiling);
     REQUIRE(s.db->storage_bytes().page_count == ceiling); // full: SQLite refused the next page
 
-    REQUIRE(*s.db->admit(s.volume, settings, low_disk, 1) == IndexingState::capped);
+    REQUIRE(*s.db->admit(fence, s.volume, low_disk, 1) == IndexingState::capped);
     const auto used_before = s.db->storage_bytes().data_bytes();
 
     // Evict until the store is under its admission target again; every call must succeed.
@@ -2250,8 +2290,8 @@ TEST_CASE("imprint db: at the cap with the disk under its floor, eviction and tr
     CHECK(s.db->storage_bytes().page_count == file_before - *freed);
 
     // Below the cap but under the floor: admission is paused, never active.
-    CHECK(*s.db->admit(s.volume, settings, low_disk, 2) == IndexingState::paused_low_disk);
-    CHECK(*s.db->admit(s.volume, settings, 100 * kGiB, 3) == IndexingState::active);
+    CHECK(*s.db->admit(fence, s.volume, low_disk, 2) == IndexingState::paused_low_disk);
+    CHECK(*s.db->admit(fence, s.volume, 100 * kGiB, 3) == IndexingState::active);
 }
 
 TEST_CASE("imprint db: make_room evicts the coldest directory only while the store reads capped",
@@ -2278,12 +2318,12 @@ TEST_CASE("imprint db: make_room evicts the coldest directory only while the sto
     // Admission reads capped, then, call by call, the store gets under the target and admit reads
     // active again with the volume building.
     int calls = 1;
-    while (*s.db->admit(s.volume, settings, plenty, 10 + calls) == IndexingState::capped && calls < 2000) {
+    while (*s.db->admit(fence, s.volume, plenty, 10 + calls) == IndexingState::capped && calls < 2000) {
         CHECK(s.db->volume(s.volume)->state == VolumeState::capped);
         REQUIRE(*s.db->make_room(fence, plenty, 200, 10 + calls) == MakeRoom::evicted);
         ++calls;
     }
-    CHECK(*s.db->admit(s.volume, settings, plenty, 3000) == IndexingState::active);
+    CHECK(*s.db->admit(fence, s.volume, plenty, 3000) == IndexingState::active);
     CHECK(s.db->volume(s.volume)->state == VolumeState::building);
     // Below the target the call evicts nothing and says why.
     const auto names = count_of(s, "SELECT count(*) FROM paths");
@@ -2306,7 +2346,7 @@ TEST_CASE("imprint db: make_room reads the settings stored now, not the ones its
     const auto fence = fence_now(*s.db);
     fill(s, 40, 100, 3000);
     const auto names = count_of(s, "SELECT count(*) FROM paths");
-    REQUIRE(*s.db->admit(s.volume, *s.db->settings(), 100 * kGiB, 1) == IndexingState::capped);
+    REQUIRE(*s.db->admit(fence, s.volume, 100 * kGiB, 1) == IndexingState::capped);
 
     SECTION("the switch was turned off") {
         SettingsChange off;
@@ -2346,7 +2386,7 @@ TEST_CASE("imprint db: make_room with a capped store and nothing indexed evicts 
         raw_exec(raw.get(), "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 130) "
                             "INSERT INTO pad SELECT zeroblob(131072) FROM n");
     }
-    REQUIRE(*s.db->admit(s.volume, *s.db->settings(), 100 * kGiB, 1) == IndexingState::capped);
+    REQUIRE(*s.db->admit(fence, s.volume, 100 * kGiB, 1) == IndexingState::capped);
     CHECK(*s.db->make_room(fence, 100 * kGiB, 200, 2) == MakeRoom::nothing_to_evict);
 }
 
