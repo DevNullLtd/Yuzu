@@ -527,7 +527,7 @@ TEST_CASE("pkcs12 resume: a resume inside a file parses it again with a fresh bu
     root.root = "/r";
     root.store_id = "/r";
     root.admit = yuzu::certificates_scan::candidate;
-    root.parse = [&](const std::string& name, std::string& file_bytes) {
+    root.parse = [&](const std::string& name, std::string_view file_bytes) {
         ks::KdfBudget budget; // what scan_parser builds per call: a fresh one for each parse of a file
         std::string scratch;
         auto parsed = yuzu::certificates_scan::parse_scan_file(name, file_bytes, budget, scratch, nullptr);

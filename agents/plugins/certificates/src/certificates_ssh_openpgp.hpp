@@ -114,7 +114,7 @@ namespace detail {
     return out;
 }
 
-[[nodiscard]] inline std::span<const unsigned char> bytes_of(const std::string& s) noexcept {
+[[nodiscard]] inline std::span<const unsigned char> bytes_of(std::string_view s) noexcept {
     return {reinterpret_cast<const unsigned char*>(s.data()), s.size()};
 }
 
@@ -122,7 +122,7 @@ namespace detail {
     return sc::Prop{std::string(kContainerFormatKey), sc::FieldType::text, std::string(format), format.size(), false};
 }
 
-[[nodiscard]] inline cd::FileObject object_of(const std::string& der, sc::Kind kind, std::optional<std::uint64_t> offset,
+[[nodiscard]] inline cd::FileObject object_of(std::string_view der, sc::Kind kind, std::optional<std::uint64_t> offset,
                                               std::optional<std::size_t> index, std::string_view format, bool whole_file) {
     cd::FileObject o;
     o.der.assign(der.begin(), der.end());
@@ -134,7 +134,7 @@ namespace detail {
     return o;
 }
 
-[[nodiscard]] inline bool has_content(const std::string& bytes) {
+[[nodiscard]] inline bool has_content(std::string_view bytes) {
     return std::ranges::any_of(bytes, [](char c) { return c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '\0'; });
 }
 
@@ -152,7 +152,7 @@ namespace detail {
     return std::nullopt;
 }
 
-[[nodiscard]] inline cd::ParsedFile parse_ssh_file(const std::string& name, const std::string& bytes, bool by_name) {
+[[nodiscard]] inline cd::ParsedFile parse_ssh_file(const std::string& name, std::string_view bytes, bool by_name) {
     cd::ParsedFile out;
     const sc::SshGrammar grammar = ssh_grammar_of(detail::ascii_lower(name)).value_or(sc::SshGrammar::bare_keys);
     const std::string_view format = grammar == sc::SshGrammar::authorized_keys ? "ssh_authorized_keys"
@@ -178,7 +178,7 @@ namespace detail {
 }
 
 /// `scratch` receives the de-armored bytes of the public blocks and is wiped when this function ends.
-[[nodiscard]] inline cd::ParsedFile parse_openpgp_file(const std::string& bytes, bool by_name, std::string& scratch) {
+[[nodiscard]] inline cd::ParsedFile parse_openpgp_file(std::string_view bytes, bool by_name, std::string& scratch) {
     cd::ParsedFile out;
     const cd::WipeOnExit wipe_scratch{scratch};
     const bool binary = sc::openpgp_public_magic(bytes);
@@ -226,7 +226,7 @@ namespace detail {
     return out;
 }
 
-[[nodiscard]] inline cd::ParsedFile parse_keybox_file(const std::string& bytes) {
+[[nodiscard]] inline cd::ParsedFile parse_keybox_file(std::string_view bytes) {
     cd::ParsedFile out;
     const auto split = sc::split_keybox(detail::bytes_of(bytes), cd::kMaxCertsPerContainer);
     if (split.secret_seen) {
@@ -245,7 +245,7 @@ namespace detail {
 }
 
 /// The parser of a key file. The format is the caller's: it is never guessed from the name here.
-[[nodiscard]] inline cd::ParsedFile parse_key_file(const std::string& name, std::string& bytes, KeyFormat format, bool by_name) {
+[[nodiscard]] inline cd::ParsedFile parse_key_file(const std::string& name, std::string_view bytes, KeyFormat format, bool by_name) {
     switch (format) {
     case KeyFormat::ssh:
         return parse_ssh_file(name, bytes, by_name);
@@ -284,7 +284,7 @@ namespace detail {
 /// keyring), and a file opened by name that holds no key and is not blank is `unsupported`, except a keybox that frames
 /// whole with no key blob (the file GnuPG writes on its first use), which says nothing.
 [[nodiscard]] inline cd::FileParser key_dir_parser() {
-    return [](const std::string& name, std::string& bytes) {
+    return [](const std::string& name, std::string_view bytes) {
         const std::string lower = detail::ascii_lower(name);
         const KeyFormat format = ssh_grammar_of(lower) ? KeyFormat::ssh : lower.ends_with(".kbx") ? KeyFormat::keybox : KeyFormat::openpgp;
         return parse_key_file(name, bytes, format, true);

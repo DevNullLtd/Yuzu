@@ -326,7 +326,7 @@ inline constexpr std::array<shc::Kind, 6> kRelativeKinds = {shc::Kind::crl,     
                                                             shc::Kind::ocsp_response, shc::Kind::ctl, shc::Kind::timestamp_token};
 
 /// The first of `kinds` whose decoder accepts `bytes` (decode_object: `walked_as_certificate` is the acceptance), or none.
-[[nodiscard]] inline std::optional<shc::Kind> first_accepting(const std::string& bytes, std::span<const shc::Kind> kinds) {
+[[nodiscard]] inline std::optional<shc::Kind> first_accepting(std::string_view bytes, std::span<const shc::Kind> kinds) {
     for (const shc::Kind kind : kinds)
         if (ssh::decode_object(kind, as_bytes(bytes), std::nullopt).walked_as_certificate)
             return kind;
@@ -337,7 +337,7 @@ inline constexpr std::array<shc::Kind, 6> kRelativeKinds = {shc::Kind::crl,     
 /// after the certificate blocks of `out`. A block whose body is not base64, or that its decoder does not accept, is a gap
 /// and no object. Every other label is counted by the framing and never decoded. The decoded bodies are wiped on every
 /// exit; each object holds its own copy of its body (object_of), which the driver wipes when it is done with the item.
-inline void add_pem_relatives(const std::string& text, cd::ParsedFile& out) {
+inline void add_pem_relatives(std::string_view text, cd::ParsedFile& out) {
     shc::PemScan scan = shc::scan_pem_relatives(text);
     const cd::WipePemBodiesOnExit wipe_bodies{scan}; // the decoded bodies: every exit below, a throw included
     for (const shc::PemBlock& block : scan.blocks) {
@@ -462,7 +462,7 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
 }
 
 /// A `.cat` catalogue: a PKCS#7 SignedData, so every certificate it carries with its role, and `container.format` `pkcs7`.
-[[nodiscard]] inline cd::ParsedFile parse_catalogue(const std::string& bytes) {
+[[nodiscard]] inline cd::ParsedFile parse_catalogue(std::string_view bytes) {
     cd::ParsedFile out = signed_data_objects(bytes, "catalogue");
     set_format(out, "pkcs7");
     return out;
@@ -487,7 +487,7 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
 /// file in which an entry or an `x5c` entry did not read (jwk::JwkFile::dropped) is `partial|format_unsupported` with the keys
 /// and certificates that did. The canonical bytes and the certificates are derived from the text, so no object has an
 /// offset in the file.
-[[nodiscard]] inline cd::ParsedFile parse_jwk_text(const std::string& bytes) {
+[[nodiscard]] inline cd::ParsedFile parse_jwk_text(std::string_view bytes) {
     cd::ParsedFile out;
     const jwk::JwkFile file = jwk::parse_jwk_file(bytes);
     if (file.private_seen) {
@@ -577,7 +577,7 @@ struct WipeProfileOnExit {
 /// developer payload is read by the certificate parser. A pkcs12 payload is read with NO delivered password (the profile's
 /// own password is never read, so a locked one is `keystore_locked`). A payload is a certificate to this reader, never a
 /// place: no object has an offset. The unwrapped plist, every payload buffer and `scratch` are wiped on every exit.
-[[nodiscard]] inline cd::ParsedFile parse_profile_file(const std::string& name, std::string& bytes, KdfBudget& budget,
+[[nodiscard]] inline cd::ParsedFile parse_profile_file(const std::string& name, std::string_view bytes, KdfBudget& budget,
                                                       std::string& scratch) {
     cd::ParsedFile out;
     std::string unwrapped; // the property list of a signed profile
@@ -644,7 +644,7 @@ struct WipeProfileOnExit {
 /// The caller wipes `bytes` (cd::parse_and_wipe). `operator_password` is the one keystore password the action
 /// delivered (null when none was named, and for a per-user root): a pointer for this call only, handed to the three keystore readers and kept
 /// by nothing.
-[[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string& bytes, KdfBudget& budget,
+[[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string_view bytes, KdfBudget& budget,
                                                     std::string& scratch, const char* operator_password) {
     cd::ParsedFile out;
     // A tier 2 file is read only because its first bytes looked like something; when no reader claims it, it says
@@ -809,7 +809,7 @@ struct WipeProfileOnExit {
 
 /// The same, for one file with a fresh budget that asks `stop` before every derivation. `scan_parser` calls it with the
 /// delivered password, or none for a per-user root; a test may leave both defaults.
-[[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string& bytes,
+[[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string_view bytes,
                                                     const std::function<bool()>& stop = {},
                                                     const char* operator_password = nullptr) {
     KdfBudget budget(stop);
@@ -820,7 +820,7 @@ struct WipeProfileOnExit {
 /// The FileParser of a scan root: each file is parsed with a budget of its own and the action's stop predicate. The
 /// closure holds `operator_password` for as long as the plan lives, which is the execute call that read it.
 [[nodiscard]] inline cd::FileParser scan_parser(std::function<bool()> stop, const char* operator_password) {
-    return [stop = std::move(stop), operator_password](const std::string& name, std::string& bytes) {
+    return [stop = std::move(stop), operator_password](const std::string& name, std::string_view bytes) {
         return parse_scan_file(name, bytes, stop, operator_password);
     };
 }
@@ -829,7 +829,7 @@ struct WipeProfileOnExit {
 /// Mach-O image, each with its role and `authenticode` or `macho` as the format. A PE blob is read without the zero
 /// padding of its table entry (detail::without_pe_padding); a Mach-O blob is read as it is. Nothing is verified.
 [[nodiscard]] inline cd::SignatureParser signature_parser() {
-    return [](const std::string&, cd::BinaryFormat format, std::string& blob) {
+    return [](const std::string&, cd::BinaryFormat format, std::string_view blob) {
         if (format == cd::BinaryFormat::pe)
             return detail::signed_data_objects(detail::without_pe_padding(blob), "authenticode");
         return detail::signed_data_objects(blob, "macho");

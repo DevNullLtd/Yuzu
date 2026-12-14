@@ -395,7 +395,7 @@ struct Tree {
 /// The parser of a signature blob in the ranged cases: one object, the blob's own bytes, so that only the reads are under
 /// test. The cases that read a real signature use scan::signature_parser, through scan::scan_source.
 cd::SignatureParser blob_parser() {
-    return [](const std::string&, cd::BinaryFormat, std::string& blob) {
+    return [](const std::string&, cd::BinaryFormat, std::string_view blob) {
         cd::ParsedFile out;
         cd::FileObject o;
         o.der.assign(blob.begin(), blob.end());
@@ -411,7 +411,7 @@ cd::FileRoot carried_root(const std::string& root, const cd::FileLeg&) {
     r.kind = "file";
     r.root = root;
     r.store_id = root;
-    r.parse = [](const std::string&, std::string&) { return cd::ParsedFile{}; };
+    r.parse = [](const std::string&, std::string_view) { return cd::ParsedFile{}; };
     r.parse_signature = blob_parser();
     r.admit = [](const std::string&) { return cd::Admit::sniff; };
     r.sniff_hit = [](std::string_view) { return false; };
@@ -460,11 +460,11 @@ Walked walk_root_parsed(Tree& tree, cd::SignatureParser parser) {
 
 /// A stand-in signature parser that yields `n` objects from every blob, each its own (a SignedData holding many certificates).
 cd::SignatureParser many_objects_parser(std::size_t n) {
-    return [n](const std::string&, cd::BinaryFormat, std::string& blob) {
+    return [n](const std::string&, cd::BinaryFormat, std::string_view blob) {
         cd::ParsedFile out;
         for (std::size_t i = 0; i < n; ++i) {
             cd::FileObject o;
-            const std::string text = blob + "#" + std::to_string(i);
+            const std::string text = std::string(blob) + "#" + std::to_string(i);
             o.der.assign(text.begin(), text.end());
             o.offset = i;
             out.objects.push_back(std::move(o));

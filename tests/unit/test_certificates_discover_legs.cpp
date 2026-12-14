@@ -132,7 +132,7 @@ cd::FileLeg real_leg() {
 cd::FileRoot root_of(const fs::path& path) {
     const std::string p = path.string();
     return cd::FileRoot{"test:" + p, "trust", p, p,
-                        [](const std::string& name, std::string& bytes) { return cd::parse_cert_file(name, bytes); }};
+                        [](const std::string& name, std::string_view bytes) { return cd::parse_cert_file(name, bytes); }};
 }
 
 struct Walked {
@@ -605,7 +605,7 @@ TEST_CASE("discover file leg: the POSIX leg's page listing is interrupted by the
 
 TEST_CASE("discover certificate files: a DER key file is not a certificate and the buffer of every file is wiped",
           "[certificates_discover_legs]") {
-    const cd::FileParser parse = [](const std::string& name, std::string& bytes) { return cd::parse_cert_file(name, bytes); };
+    const cd::FileParser parse = [](const std::string& name, std::string_view bytes) { return cd::parse_cert_file(name, bytes); };
     const auto all_zero = [](const std::string& s) { return std::ranges::all_of(s, [](char c) { return c == '\0'; }); };
     // a PKCS#8-shaped DER (SEQUENCE { INTEGER 0, SEQUENCE { OID }, OCTET STRING }): it frames as one object, but
     // it does not walk as a certificate
@@ -682,7 +682,7 @@ TEST_CASE("discover file leg: file.birth comes from the creation time the read s
         leg.now = [] { return std::chrono::steady_clock::now(); };
         leg.fs.now = leg.now;
         const cd::FileRoot root{"test:/certs", "trust", "/certs", "/certs",
-                                [](const std::string& name, std::string& bytes) { return cd::parse_cert_file(name, bytes); }};
+                                [](const std::string& name, std::string_view bytes) { return cd::parse_cert_file(name, bytes); }};
         const cd::Chunk chunk = cd::file_reader(root, leg)("", 256, 1u << 24);
         REQUIRE(chunk.items.size() == 1);
         std::vector<std::string> out;
@@ -729,7 +729,7 @@ TEST_CASE("discover file leg: a directory over the listing cap is skipped whole 
     leg.now = [] { return std::chrono::steady_clock::now(); };
     leg.fs.now = leg.now;
     const cd::FileRoot root{"test:/certs", "trust", "/certs", "/certs",
-                            [](const std::string& name, std::string& bytes) { return cd::parse_cert_file(name, bytes); }};
+                            [](const std::string& name, std::string_view bytes) { return cd::parse_cert_file(name, bytes); }};
     const cd::Chunk chunk = cd::file_reader(root, leg)("", 256, 1u << 24);
     CHECK(chunk.ok);
     CHECK(chunk.items.empty());
@@ -745,7 +745,7 @@ TEST_CASE("discover file leg: a directory over the listing cap is skipped whole 
 TEST_CASE("discover certificate files: a parser that throws still leaves the buffer wiped", "[certificates_discover_legs]") {
     std::string bytes = "-----BEGIN PRIVATE KEY-----\nTOPSECRETKEYMATERIAL\n-----END PRIVATE KEY-----\n";
     const auto size = bytes.size();
-    const cd::FileParser throws = [](const std::string&, std::string&) -> cd::ParsedFile { throw std::bad_alloc(); };
+    const cd::FileParser throws = [](const std::string&, std::string_view) -> cd::ParsedFile { throw std::bad_alloc(); };
     CHECK_THROWS_AS(cd::parse_and_wipe(throws, "k.pem", bytes), std::bad_alloc);
     CHECK(bytes.size() == size);
     CHECK(std::ranges::all_of(bytes, [](char c) { return c == '\0'; }));

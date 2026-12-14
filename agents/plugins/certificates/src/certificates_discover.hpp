@@ -607,7 +607,7 @@ struct ParsedFile {
 }
 
 /// Reads `bytes`; the caller wipes them (parse_and_wipe), so a parser has nothing to remember.
-using FileParser = std::function<ParsedFile(const std::string& name, std::string& bytes)>;
+using FileParser = std::function<ParsedFile(const std::string& name, std::string_view bytes)>;
 
 /// Zeroes a buffer when it goes out of scope, a throw included: THE wipe guard of the file path. Every buffer a read
 /// returns, every decrypted safe and every derived key is wiped through one of these, declared where the buffer is, so
@@ -734,7 +734,7 @@ enum class BinaryFormat : std::uint8_t {
 /// The certificates one signature blob of an image carries, in the form of a file parse. `blob` is the bytes of ONE range;
 /// the reader wipes them (a guard declared with the buffer), so the parser keeps nothing. Offsets of the objects it
 /// returns are relative to the blob: the reader adds the blob's place in the file.
-using SignatureParser = std::function<ParsedFile(const std::string& name, BinaryFormat format, std::string& blob)>;
+using SignatureParser = std::function<ParsedFile(const std::string& name, BinaryFormat format, std::string_view blob)>;
 
 /// What a root does in one directory below itself (FileRoot::dir_rule): the verdict of the one classifier, as the file source
 /// consumes it. `skip`: the directory is another source's, or is never entered, so no file in it is opened, sniffed or
@@ -1506,9 +1506,9 @@ struct Located {
 /// any other label is counted by scan_pem and never decoded. A DER file is accepted only when its opening walks
 /// as a certificate (CertWalk::certificate_shaped), so a DER key, request or CRL is not one. The caller wipes
 /// `bytes` (parse_and_wipe).
-[[nodiscard]] inline ParsedFile parse_cert_file(const std::string& name, std::string& bytes, bool p11kit_only = false) {
+[[nodiscard]] inline ParsedFile parse_cert_file(const std::string& name, std::string_view bytes, bool p11kit_only = false) {
     ParsedFile out;
-    const auto as_span = [](const std::string& s) {
+    const auto as_span = [](std::string_view s) {
         return std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(s.data()), s.size());
     };
     if (name.ends_with(".p11-kit")) {

@@ -217,7 +217,7 @@ cd::FileRoot root_over(const std::string& root, std::function<cd::Admit(const st
     r.kind = "file";
     r.root = root;
     r.store_id = root;
-    r.parse = [](const std::string& name, std::string& bytes) { return cd::parse_cert_file(name, bytes); };
+    r.parse = [](const std::string& name, std::string_view bytes) { return cd::parse_cert_file(name, bytes); };
     r.admit = std::move(admit);
     return r;
 }
@@ -337,7 +337,7 @@ TEST_CASE("scan file source: a container's alias and key answer reach the occurr
     FakeTree tree;
     tree.files["/r/a.pem"] = pem_of(der);
     cd::FileRoot root = root_over("/r");
-    root.parse = [&](const std::string&, std::string&) {
+    root.parse = [&](const std::string&, std::string_view) {
         cd::ParsedFile p;
         cd::FileObject o;
         o.der.assign(der.begin(), der.end());
@@ -522,7 +522,7 @@ std::shared_ptr<const scan::Accounts> accounts_for(const std::vector<scan::Local
 cd::FileRoot scan_root(const std::string& root, std::size_t* parsed_size = nullptr, int* parse_calls = nullptr) {
     cd::FileRoot r = root_over(root, scan::candidate);
     r.sniff_hit = scan::sniff_hit;
-    r.parse = [parsed_size, parse_calls](const std::string& name, std::string& bytes) {
+    r.parse = [parsed_size, parse_calls](const std::string& name, std::string_view bytes) {
         if (parsed_size)
             *parsed_size = bytes.size();
         if (parse_calls)
@@ -818,7 +818,7 @@ TEST_CASE("scan stop: a parse the stop cut is parsed whole by the next slice, an
     bool cut_parse = true;
     int parses = 0;
     cd::FileRoot root = root_over("/r");
-    root.parse = [&](const std::string& name, std::string& bytes) {
+    root.parse = [&](const std::string& name, std::string_view bytes) {
         cd::ParsedFile parsed = cd::parse_cert_file(name, bytes);
         if (name == "store.pem") {
             ++parses;
@@ -908,7 +908,7 @@ TEST_CASE("scan throw: a throw from the reader or the parser of one file is that
             tree.files["/r/b.pem"] = leaf;
             tree.files["/r/c.pem"] = leaf;
             cd::FileRoot root = scan_root("/r");
-            root.parse = [&](const std::string& name, std::string& bytes) -> cd::ParsedFile {
+            root.parse = [&](const std::string& name, std::string_view bytes) -> cd::ParsedFile {
                 if (name == "b.pem")
                     throw_kind(kind);
                 return cd::parse_cert_file(name, bytes);
@@ -1292,7 +1292,7 @@ TEST_CASE("scan occurrences: equal bytes held twice in a container are two occur
     CHECK(walked.items[0].occ.discriminator != walked.items[2].occ.discriminator);
     // a container object with no file offset leaves the offset empty (`-`), and its discriminator says so
     cd::FileRoot root = scan_root("/r");
-    root.parse = [&](const std::string&, std::string&) {
+    root.parse = [&](const std::string&, std::string_view) {
         cd::ParsedFile p;
         for (int i = 0; i < 2; ++i) {
             cd::FileObject o;
@@ -1362,13 +1362,13 @@ TEST_CASE("scan parser: the file buffer is zero after the parse, and after a thr
     std::string bytes = text;
     REQUIRE_FALSE(all_zero(bytes)); // the control: it held something
     const auto parsed = cd::parse_and_wipe(
-        [](const std::string& name, std::string& b) { return scan::parse_scan_file(name, b); }, "c.pem", bytes);
+        [](const std::string& name, std::string_view b) { return scan::parse_scan_file(name, b); }, "c.pem", bytes);
     CHECK(parsed.objects.size() == 1);
     CHECK(bytes.size() == text.size());
     CHECK(all_zero(bytes));
     // throws: the same, observed in the buffer after the exception left the function
     std::string thrown = text;
-    CHECK_THROWS_AS(cd::parse_and_wipe([](const std::string&, std::string&) -> cd::ParsedFile { throw std::runtime_error("x"); },
+    CHECK_THROWS_AS(cd::parse_and_wipe([](const std::string&, std::string_view) -> cd::ParsedFile { throw std::runtime_error("x"); },
                                        "c.pem", thrown),
                     std::runtime_error);
     CHECK(thrown.size() == text.size());
@@ -1935,7 +1935,7 @@ TEST_CASE("scan rows: a parser that throws is one partial gap on its root, the s
     tree.files["/r/b.pem"] = leaf;
     tree.files["/r/c.pem"] = leaf;
     cd::FileRoot root = scan_root("/r");
-    root.parse = [&](const std::string& name, std::string& bytes) -> cd::ParsedFile {
+    root.parse = [&](const std::string& name, std::string_view bytes) -> cd::ParsedFile {
         if (name == "b.pem")
             throw std::runtime_error("parser failed");
         return cd::parse_cert_file(name, bytes);
@@ -2383,7 +2383,7 @@ TEST_CASE("scan log: an exception whose what() holds a path and a subject reache
     tree.files["/r/a.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
     tree.files["/r/b.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
     cd::FileRoot root = root_over("/r");
-    root.parse = [&](const std::string& name, std::string& bytes) -> cd::ParsedFile {
+    root.parse = [&](const std::string& name, std::string_view bytes) -> cd::ParsedFile {
         if (name == "a.pem")
             throw std::runtime_error(secret);
         return cd::parse_cert_file(name, bytes);
@@ -2901,7 +2901,7 @@ TEST_CASE("scan parser: the de-armor buffer and the file buffer are zero after a
     REQUIRE_FALSE(all_zero(bytes));
     std::string scratch;
     const auto parsed = cd::parse_and_wipe(
-        [&scratch](const std::string&, std::string& b) {
+        [&scratch](const std::string&, std::string_view b) {
             return yuzu::certificates_ssh_openpgp::parse_openpgp_file(b, false, scratch);
         },
         "k.asc", bytes);
@@ -2940,7 +2940,7 @@ TEST_CASE("scan whole file: an object that needs the whole file is not delivered
     tree.files["/r/cut.dat"] = cut;
     tree.files["/r/whole.dat"] = whole;
     cd::FileRoot root = root_over("/r");
-    root.parse = [](const std::string&, std::string&) {
+    root.parse = [](const std::string&, std::string_view) {
         cd::ParsedFile p;
         for (const bool marked : {true, false}) {
             cd::FileObject o;
@@ -3137,7 +3137,7 @@ cd::Source counted_source(const scan::ScanRoot& root, FakeTree& tree, std::size_
     fr.root = root.path;
     fr.store_id = root.path;
     const auto real = yuzu::certificates_ssh_openpgp::key_dir_parser();
-    fr.parse = [&parser_calls, real](const std::string& name, std::string& bytes) {
+    fr.parse = [&parser_calls, real](const std::string& name, std::string_view bytes) {
         ++parser_calls;
         return real(name, bytes);
     };
@@ -3364,7 +3364,7 @@ TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line w
     constexpr const char* kStopMarker = "stop-marker-4417";
     const auto make_plan = [&] {
         cd::FileRoot root = scan_root("/r");
-        root.parse = [](const std::string& name, std::string& bytes) {
+        root.parse = [](const std::string& name, std::string_view bytes) {
             // the real parser; one file's stop predicate throws while the delivered password is the live candidate
             const std::function<bool()> stop = name == "c_throws.p12" ? std::function<bool()>([]() -> bool {
                 throw std::runtime_error(kStopMarker);
@@ -4225,7 +4225,7 @@ TEST_CASE("scan key directories: the owner and link rule is applied before a sni
     fr.kind = "file";
     fr.root = "/home/alice/.ssh";
     fr.store_id = fr.root;
-    fr.parse = [](const std::string& name, std::string& bytes) { return scan::parse_scan_file(name, bytes); };
+    fr.parse = [](const std::string& name, std::string_view bytes) { return scan::parse_scan_file(name, bytes); };
     fr.admit = [](const std::string&) { return cd::Admit::sniff; };
     fr.sniff_hit = [&hits_asked](std::string_view bytes) {
         ++hits_asked;
