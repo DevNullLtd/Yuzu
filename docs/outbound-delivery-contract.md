@@ -143,10 +143,13 @@ not act) is for mutations only, each status 400-599 and not 408 or 502-504, at m
 ### Wire key placement
 
 The wire key is the key a `receiver_dedup` mutation sends so the vendor can recognise a repeat.
-It may appear only in a `receiver_dedup` mutation: as a whole path segment, and, depending on the
-declared carrier, either once in the body at exactly the declared pointer (carrier
-`body_pointer`, placeholder `{"$wire_key":true}`) or in a header the renderer adds (carrier
-`header`; the name must be a token, not reserved, and not among the definition's headers).
+It may appear only in a `receiver_dedup` mutation, and where it appears depends on the declared
+carrier. With carrier `body_pointer` it may be a whole path segment and must appear once in the
+body at exactly the declared pointer (placeholder `{"$wire_key":true}`). With carrier `header` the
+renderer adds the header (the name must be a token, not reserved, and not among the definition's
+headers) and the wire key may not appear anywhere in the definition, path included. Refusing a
+wire key in the path of a header-carrier mutation is a deliberate fail-closed rule, kept until a
+pack needs it. The refusal code is `WireKeyWithoutClass`.
 A window of 1 second to 30 days is declared with it.
 
 ### Extraction

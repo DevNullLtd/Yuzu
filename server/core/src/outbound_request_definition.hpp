@@ -20,8 +20,9 @@
 ///     assumed effect. Other statuses (500, 501, 505, 1xx) are not guarded. A "rejected" verdict
 ///     on a success status needs a pointer into the body to justify it.
 ///   - the wire key (the key a receiver-dedup mutation sends so the vendor can recognise a
-///     repeat) appears only in a receiver-dedup mutation: as a whole path segment, and, when the
-///     key is carried in the body, once in the body at the declared pointer.
+///     repeat) appears only in a receiver-dedup mutation whose key is carried in the body: as a
+///     whole path segment and once in the body at the declared pointer. A header-carrier
+///     mutation may not put it in the path (refused until a pack needs it).
 ///   - a fault names the place that failed ("headers[2].name"), and that place never holds a
 ///     value from the pack. The fault also carries the definition's id, but only when it is a
 ///     valid identifier, and for a duplicate id that id.

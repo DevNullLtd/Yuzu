@@ -67,7 +67,6 @@ using VarTable = std::unordered_map<std::string_view, const VariableSpec*>;
 struct Ctx {
     Ctx(const RequestDefinition& d, VarTable v) : def(d), vars(std::move(v)) {
         if (d.guarantee.has_value() && std::holds_alternative<ReceiverDedupDecl>(*d.guarantee)) {
-            keyed = true;
             key_in_body =
                 std::get<ReceiverDedupDecl>(*d.guarantee).carrier == KeyCarrier::BodyPointer;
         }
@@ -75,9 +74,9 @@ struct Ctx {
 
     const RequestDefinition& def;
     VarTable vars;
-    /// A receiver-dedup mutation: the only kind that may carry a wire key (as a whole path
-    /// segment, or in the body when the key is carried there).
-    bool keyed = false;
+    /// A receiver-dedup mutation whose key is carried in the body: the only kind that may hold a
+    /// wire key, as a whole path segment or at the declared body pointer. A header-carrier
+    /// mutation may not (refused until a pack needs it).
     bool key_in_body = false;
 };
 
@@ -125,8 +124,10 @@ Check check_part(const TemplatePart& part, Pos pos, const Ctx& ctx, const std::s
         return check_constant(*c, pos, where);
     if (const auto* v = std::get_if<VariableRef>(&part))
         return ctx.vars.contains(v->name) ? std::nullopt : fail(Code::BadPlaceholder, where);
-    // WireKeyRef: only as a whole path segment of a receiver-dedup mutation.
-    return (pos == Pos::Path && ctx.keyed) ? std::nullopt : fail(Code::WireKeyWithoutClass, where);
+    // WireKeyRef: only as a whole path segment of a receiver-dedup mutation whose key is carried
+    // in the body. Deliberately refused for the header carrier until a pack needs it.
+    return (pos == Pos::Path && ctx.key_in_body) ? std::nullopt
+                                                 : fail(Code::WireKeyWithoutClass, where);
 }
 
 // --- identity, shape and variables -----------------------------------------------------------
