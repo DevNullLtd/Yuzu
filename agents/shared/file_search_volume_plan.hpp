@@ -35,8 +35,8 @@
  *
  * WHICH MOUNTS ARE SEARCHED. The allow-list (is_searchable_local_fstype). Every other in-scope mount is a
  * refused row with its own reason, decided in this order: network type -> network_mount; a /tmp or
- * /var/tmp bind from a private namespace -> private_namespace; not on the allow-list ->
- * fstype_not_allowed; macOS data volume under a root of "/" -> firmlinks_only (the system volume reaches
+ * /var/tmp bind from a private namespace -> private_namespace; a Windows volume that could not be read
+ * (kUnreadableVolume) -> volume_unreadable; not on the allow-list -> fstype_not_allowed; macOS data volume under a root of "/" -> firmlinks_only (the system volume reaches
  * it through its firmlinks; walking its mount point too would find everything twice); beneath a network
  * mount -> behind_network_mount (reaching it would open a directory on that mount); equal identity to a
  * kept mount -> duplicate_mount. A mount that is only an ANCESTOR of a unit and is of another refused type
@@ -379,6 +379,8 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
             refuse(Reason::network_mount);
         else if (detail::is_private_tmp_bind(*e))
             refuse(Reason::private_namespace);
+        else if (os == Os::windows && e->fstype == kUnreadableVolume)
+            refuse(Reason::volume_unreadable);
         else if (!yuzu::shared::is_searchable_local_fstype(e->fstype))
             refuse(Reason::fstype_not_allowed);
         else if (os == Os::macos && root == "/" && mp == detail::kMacosDataVolume)

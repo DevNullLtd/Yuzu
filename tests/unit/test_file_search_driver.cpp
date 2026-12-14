@@ -1928,6 +1928,21 @@ TEST_CASE("file_search driver: an all-volumes volume that appears, vanishes or i
     }
 }
 
+TEST_CASE("file_search driver: an unreadable Windows volume is reported volume_unreadable and the others are searched, partial",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    two_volume_world(rig);
+    rig.mounts = Mounts{};
+    rig.mounts.add("/C:", "NTFS", "0:5").add("/D:", std::string(fsr::kUnreadableVolume), "0:0").add("/E:", "NTFS", "0:7");
+    rig.fs.add_file("/E:/yuzu-fs-control-3.bin", "");
+    const Run run = search(rig, kCtl, kAllVolumes);
+    CHECK(found(run) == Strs{"/C:/yuzu-fs-control-1.bin", "/E:/yuzu-fs-control-3.bin"});
+    CHECK(count_rows(run, "volume|/D:|unreadable|not_searched|volume_unreadable|") == 1);
+    CHECK(rig.legs == Strs{"/C:", "/E:"}); // D: is never walked
+    CHECK_FALSE(complete(run));
+    CHECK(run.last().status == Status::ok);
+}
+
 TEST_CASE("file_search driver: a refused volume appearing mid all-volumes search is re-reported and the search continues",
           "[file_search][file_search_driver]") {
     Rig rig;

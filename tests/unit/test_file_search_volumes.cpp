@@ -866,7 +866,7 @@ TEST_CASE("file_search volumes: one fixed NTFS volume is one unit walked from th
 
 TEST_CASE("file_search volumes: a drive type that is not a fixed volume is refused fstype_not_allowed",
           "[file_search][file_search_volumes]") {
-    for (const char* token : {"removable", "cdrom", "ramdisk", "no_volume", "not_a_volume", "unreadable", "unknown"}) {
+    for (const char* token : {"removable", "cdrom", "ramdisk", "no_volume", "not_a_volume", "unknown"}) {
         INFO(token);
         Mounts m;
         m.add("/D:", token, "0:7");
@@ -875,6 +875,21 @@ TEST_CASE("file_search volumes: a drive type that is not a fixed volume is refus
         CHECK(p.units.empty());
         CHECK(reason_at(p, "/D:") == fsr::Reason::fstype_not_allowed);
     }
+}
+
+TEST_CASE("file_search volumes: a Windows volume that did not answer is volume_unreadable, the others stay units",
+          "[file_search][file_search_volumes]") {
+    Mounts m;
+    m.add("/C:", "NTFS", "0:5").add("/D:", std::string(fsr::kUnreadableVolume), "0:0").add("/E:", "NTFS", "0:6");
+    const VolumePlan p = build_plan(m.table(), std::string(fsr::kAllVolumesRoot), Os::windows);
+    REQUIRE(p.valid);
+    CHECK(mount_points(p) == Strs{"/C:", "/E:"});
+    CHECK(reason_at(p, "/D:") == fsr::Reason::volume_unreadable);
+    CHECK(refused_at(p, "/D:")->fstype == "unreadable");
+    // the token means nothing off Windows: it is just a filesystem that is not on the allow-list
+    Mounts lin;
+    lin.add("/", "ext4", "8:1").add("/mnt/d", std::string(fsr::kUnreadableVolume), "0:7");
+    CHECK(reason_at(build_plan(lin.table(), "/mnt/d", Os::linux_os), "/mnt/d") == fsr::Reason::fstype_not_allowed);
 }
 
 TEST_CASE("file_search volumes: a network drive is network_mount on Windows and not allowed elsewhere",

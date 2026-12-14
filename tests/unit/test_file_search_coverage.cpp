@@ -202,6 +202,16 @@ TEST_CASE("coverage: volumes the plan dropped make the verdict partial and are c
     CHECK(fs::format_coverage_rows(e).size() == 2); // no row for none
 }
 
+TEST_CASE("coverage: a not_searched volume with the volume_unreadable reason is valid and never complete",
+          "[file_search][coverage]") {
+    fs::CoverageEnvelope e;
+    e.volumes = {vol("/C:", fs::VolumeState::complete, fs::Reason::none),
+                 vol("/D:", fs::VolumeState::not_searched, fs::Reason::volume_unreadable)};
+    CHECK(e.valid());
+    CHECK_FALSE(e.complete());
+    CHECK(fs::format_coverage_rows(e)[1] == "volume|/D:|ext4|not_searched|volume_unreadable|extents=not_collected|entries=0");
+}
+
 TEST_CASE("coverage: every reason and gap cause is spelled, and the shared tokens are equal",
           "[file_search][coverage]") {
     using fs::GapCause;
@@ -229,6 +239,7 @@ TEST_CASE("coverage: every reason and gap cause is spelled, and the shared token
         {Reason::device_busy, "device_busy"},
         {Reason::ntfs_read_failed, "ntfs_read_failed"},
         {Reason::source_changed, "source_changed"},
+        {Reason::volume_unreadable, "volume_unreadable"},
     };
     std::set<std::string> seen;
     for (const auto& [r, token] : reasons) {

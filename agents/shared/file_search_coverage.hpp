@@ -58,7 +58,10 @@ enum class Reason {
     ntfs_read_failed,
     // the cursor was issued under the other volume source (the NTFS file records or the walk) for the same
     // mounts: retryable with the same cursor once the choice is the same again
-    source_changed
+    source_changed,
+    // a Windows volume the search could not read: its facts query did not answer inside its bound, is still blocked
+    // from an earlier attempt, or could not be read at all. Not searched; the other volumes are
+    volume_unreadable
 };
 
 // Whether a volume's matches carry extents; `unsupported` says a volume cannot report them.
@@ -122,6 +125,8 @@ enum class Extents { not_collected, collected, unsupported };
         return "ntfs_read_failed";
     case Reason::source_changed:
         return "source_changed";
+    case Reason::volume_unreadable:
+        return "volume_unreadable";
     }
     return "unknown";
 }
