@@ -930,7 +930,8 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      as the gate the helper's body makes and as a further gate the twin must match by calling
      the same helper; its entries are `admit_approval_read`, owner ruling 2026-12-13, and
      `refuse_owner_request`, which refuses an owner-mode request through the same
-     `Approval:Read` gate and never admits, owner ruling 2026-12-14, both #4654;
+     `Approval:Read` gate and never admits (on its own it does not count as a route's gate),
+     owner ruling 2026-12-14, both #4654;
      raising the pin needs a ruling recorded here) and
      each further gate call must agree or be matched, one to one, by a gate call the MCP
      handler makes, and, for a row with a REST object twin whose MCP handler body can be

@@ -114,7 +114,8 @@ WHAT IT CHECKS
      trailing `_`), taking its `"Securable", "Operation"` literals; plain perm vs
      scoped vs fleet-read is the gate kind. A helper on the closed _FIXED_PAIR_GATES list
      (`admit_approval_read(` and `refuse_owner_request(`, #4654) carries no pair literal and is read as the gate its body
-     makes, checked against that body by fixed_pair_gate_errors(). The FIRST call is the route's gate; a plain
+     makes, checked against that body by fixed_pair_gate_errors(); a helper that only refuses
+     (_REFUSAL_ONLY_GATES) does not on its own count as a route's gate. The FIRST call is the route's gate; a plain
      gate that comes after an unconditional service-scope refusal (`if (deny_fleet_wide_
      service_scoped(...)) return;` or `deny_service_scoped_schedule_list`, directly in the
      handler body, the call being the whole condition and the branch returning) has kind
