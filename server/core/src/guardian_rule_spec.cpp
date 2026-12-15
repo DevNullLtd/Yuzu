@@ -8,6 +8,7 @@
 #include "guardian_schema_registry.hpp" // supported_registry_hives / value_types
 
 #include <yuzu/guardian_file_hash_limits.hpp> // kMaxFileHashBytes (#2233 item 6)
+#include <yuzu/guardian_registry_value_parse.hpp> // parse_registry_dword / qword (#10159)
 
 #include <nlohmann/json.hpp>
 
@@ -130,6 +131,19 @@ validate_assertion_params(const std::string& assertion_type, const nlohmann::jso
                 "unsupported registry value_type '" + value_type + "'",
                 "use a value type published by GET /api/v1/guaranteed-state/schemas "
                 "(REG_DWORD, REG_QWORD, REG_SZ, REG_EXPAND_SZ)"};
+        // A numeric `expected` the agent cannot write would drift on every cycle and fail
+        // every fix, so refuse it here with the agent's own parse (#10159).
+        const std::string expected = str_param(params, "expected");
+        if (value_type == "REG_DWORD" && !yuzu::guardian::parse_registry_dword(expected))
+            return ResilienceParamError{
+                "assertion.params.expected must be a plain decimal number from 0 to 4294967295 "
+                "for REG_DWORD",
+                "write it in decimal with no 0x prefix, sign or leading zero (16, not 0x10)"};
+        if (value_type == "REG_QWORD" && !yuzu::guardian::parse_registry_qword(expected))
+            return ResilienceParamError{
+                "assertion.params.expected must be a plain decimal number from 0 to "
+                "18446744073709551615 for REG_QWORD",
+                "write it in decimal with no 0x prefix, sign or leading zero (16, not 0x10)"};
         if (enforcement_mode == "enforce")
             if (std::string why = dangerous_enforce_registry_key(key); !why.empty())
                 return ResilienceParamError{

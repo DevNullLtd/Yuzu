@@ -49,6 +49,8 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include "secret_wipe_probe.hpp"
+
 #include <fs_walk_win.hpp>
 #include <win_no_reparse_open.hpp>
 
@@ -66,6 +68,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -89,6 +92,7 @@
 
 using namespace yuzu::shared::fs_walk;
 namespace fs_read = yuzu::shared::fs_read;
+using yuzu::test::WipeProbe;
 using Type = DirEntry::Type;
 
 namespace {
@@ -521,6 +525,55 @@ TEST_CASE("fs_walk_win decoder: read_range serves exact ranges and a short answe
         return std::nullopt;
     };
     CHECK_FALSE(read_range(0, 10, fails_second).has_value());
+}
+
+TEST_CASE("fs_walk_win decoder: every exit of read_range<SecretBytes> wipes the buffer it filled",
+          "[fs_walk][fs_win][wipe]") {
+    using yuzu::shared::SecretBytes;
+    const std::string file = "0123456789abcdefghij";
+    WipeProbe probe;
+    const void* block = nullptr;
+    // Four bytes a call; `fail_at` > 0 fails the read at that offset, `throw_at` > 0 throws there.
+    const auto reader = [&](std::uint64_t fail_at, std::uint64_t throw_at) -> ReadOnce {
+        return [&file, &block, fail_at, throw_at](std::uint64_t off, char* buf, std::size_t len) -> std::optional<std::size_t> {
+            if (block == nullptr)
+                block = buf;
+            if (throw_at > 0 && off >= throw_at)
+                throw std::runtime_error("read");
+            if (fail_at > 0 && off >= fail_at)
+                return std::nullopt;
+            if (off >= file.size())
+                return std::size_t{0};
+            const std::size_t n = std::min({std::size_t{4}, len, file.size() - static_cast<std::size_t>(off)});
+            std::memcpy(buf, file.data() + off, n);
+            return n;
+        };
+    };
+    SECTION("an exact range is wiped when its owner ends") {
+        {
+            const auto got = read_range<SecretBytes>(0, 20, reader(0, 0));
+            REQUIRE(got.has_value());
+            CHECK(*got == file);
+            CHECK(WipeProbe::count() == 0);
+        }
+        CHECK(WipeProbe::wiped_once(block, 20));
+    }
+    SECTION("a short answer at end of file wipes the whole capacity it asked for") {
+        {
+            const auto got = read_range<SecretBytes>(15, 100, reader(0, 0));
+            REQUIRE(got.has_value());
+            CHECK(*got == file.substr(15));
+        }
+        CHECK(WipeProbe::wiped_once(block, 100));
+    }
+    SECTION("an OS failure after partial bytes answers nothing and wipes what it held") {
+        CHECK_FALSE(read_range<SecretBytes>(0, 20, reader(8, 0)).has_value());
+        CHECK(WipeProbe::wiped_once(block, 20));
+    }
+    SECTION("a read that throws wipes what it held") {
+        CHECK_THROWS(read_range<SecretBytes>(0, 20, reader(0, 8)));
+        CHECK(WipeProbe::wiped_once(block, 20));
+    }
 }
 
 TEST_CASE("fs_walk_win decoder: read_range refuses what it cannot serve whole instead of cutting it",

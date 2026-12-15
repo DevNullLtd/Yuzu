@@ -6,7 +6,7 @@
 /// body of one vendor call as templates, the variables that fill them, and how a response is to
 /// be read. Nothing here sends anything, renders anything or reads a response.
 ///
-/// What validation guarantees, and the renderer (next PR) relies on:
+/// What validation guarantees, and the renderer (outbound_render.hpp) relies on:
 ///   - a variable can land only where a position encoder handles it: a whole path segment, a
 ///     query value, part of a header value, or a whole JSON leaf of the body. It cannot reach the
 ///     method, a header name, a query name, a JSON key or any structure; those are constants.
@@ -240,6 +240,12 @@ struct DefinitionFault {
     DefinitionFaultCode code;
     std::string where;
 };
+
+/// A request header name that a definition may declare, and that the renderer sends: a token
+/// (1 to 256 bytes, RFC 9110 tchar) without `_`. Some receivers fold `_` to `-` (CGI-style
+/// gateways read X_Api_Key as X-Api-Key), so a name with `_` could reach a header the reserved
+/// list refuses. Response header names that an extraction reads are not held to this.
+[[nodiscard]] bool is_request_header_name(std::string_view name) noexcept;
 
 /// The first fault in `def`, or nullopt when it is valid. Never throws a JSON error.
 [[nodiscard]] std::optional<DefinitionFault> validate_definition(const RequestDefinition& def);

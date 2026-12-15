@@ -148,7 +148,7 @@ struct VariableResult {
         std::map<std::string, std::size_t> met; // owner + object id (fixed widths) -> entries of this variable already met
         for (const sc::efi::SigEntry& e : lists.x509) {
             cd::Item item;
-            item.bytes.assign(e.der.begin(), e.der.end()); // a copy: the entry is a view into `got.data`
+            item.bytes.assign(e.der); // a copy: the entry is a view into `got.data`
             item.id = sc::object_id(e.der);
             item.der_len = item.bytes.size();
             item.over_object_bound = item.bytes.size() > sc::kMaxObjectBytes;

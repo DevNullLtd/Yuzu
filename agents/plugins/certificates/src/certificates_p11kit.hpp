@@ -22,6 +22,7 @@
 #pragma once
 
 #include <cert_object.hpp>
+#include <secret_bytes.hpp>
 
 #include <cstddef>
 #include <optional>
@@ -37,7 +38,7 @@ inline constexpr std::size_t kMaxObjectsPerFile = 4096;
 inline constexpr std::string_view kStanza = "[p11-kit-object-v1]";
 
 struct Object {
-    std::string der;                 ///< the certificate block's decoded body
+    yuzu::shared::SecretBytes der;   ///< the certificate block's decoded body
     std::size_t offset = 0;          ///< of the block's BEGIN line in the file
     std::vector<sc::Prop> props;
     bool malformed = false;          ///< a block with no END line or a body that is not base64: `der` is empty
@@ -141,13 +142,13 @@ namespace detail {
             obj.props.push_back(detail::bool_prop("p11kit.trusted", trusted));
         if (have_distrusted)
             obj.props.push_back(detail::bool_prop("p11kit.distrusted", distrusted));
-        const sc::PemScan scan = sc::scan_pem(stanza);
+        sc::PemScan scan = sc::scan_pem(stanza);
         if (scan.blocks.empty())
             continue; // an object with no certificate: nothing to report
-        const sc::PemBlock& block = scan.blocks.front();
+        sc::PemBlock& block = scan.blocks.front();
         obj.offset = body + block.offset;
         if (block.der)
-            obj.der = *block.der;
+            obj.der = std::move(*block.der);
         else
             obj.malformed = true;
         out.objects.push_back(std::move(obj));

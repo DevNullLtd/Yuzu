@@ -44,6 +44,9 @@
 #include "cert_corpus_fixtures.hpp"
 #include "certificates_keystore_fixtures.hpp"
 #include "certificates_operator_password_fixtures.hpp"
+#include "secret_wipe_probe.hpp"
+
+#include <base64.hpp>
 
 #include <openssl/evp.h>
 #include <openssl/pkcs12.h>
@@ -95,15 +98,11 @@ bool has_gap(const cd::ParsedFile& f, std::string_view state, std::string_view r
     return std::ranges::any_of(f.gaps, [&](const cd::SourceStatus& g) { return g.state == state && g.reason == reason; });
 }
 
-bool all_zero(const std::string& s) {
-    return std::ranges::all_of(s, [](char c) { return c == '\0'; });
-}
-
 struct Read {
     cd::ParsedFile file;
     std::size_t derivations = 0;
     std::optional<ks::KdfBudget::Verdict> refused;
-    std::string scratch;
+    yuzu::shared::SecretBytes scratch;
 };
 
 Read read_p12(const std::string& bytes, std::function<bool()> stop = {}, const char* operator_password = nullptr) {
@@ -141,9 +140,8 @@ TEST_CASE("pkcs12 fixtures: a modern export opens with the default password and 
     REQUIRE(id != nullptr);
     CHECK(id->type == sc::FieldType::bytes);
     CHECK_FALSE(id->value.empty());
-    // the decrypted safe was held in the scratch buffer and is zero now (the control: it held something)
+    // the decrypted safe was held in the scratch buffer (the control: it held something)
     CHECK(r.scratch.size() > 100);
-    CHECK(all_zero(r.scratch));
 }
 
 TEST_CASE("pkcs12 fixtures: a 3DES export with the empty password opens and is flagged how it opened",
@@ -512,7 +510,7 @@ TEST_CASE("pkcs12 resume: a resume inside a file parses it again with a fresh bu
         c.status = cd::rd::ReadStatus::ok;
         const std::size_t at = static_cast<std::size_t>(std::min<std::uint64_t>(offset, bytes.size()));
         const std::size_t n = std::min(max_bytes, bytes.size() - at);
-        c.bytes = bytes.substr(at, n);
+        c.bytes = yuzu::shared::SecretBytes(std::string_view(bytes.substr(at, n)));
         c.eof = n < max_bytes;
         c.stamp.size = bytes.size();
         c.stamp.mtime_s = 1;
@@ -527,9 +525,9 @@ TEST_CASE("pkcs12 resume: a resume inside a file parses it again with a fresh bu
     root.root = "/r";
     root.store_id = "/r";
     root.admit = yuzu::certificates_scan::candidate;
-    root.parse = [&](const std::string& name, std::string& file_bytes) {
+    root.parse = [&](const std::string& name, std::string_view file_bytes) {
         ks::KdfBudget budget; // what scan_parser builds per call: a fresh one for each parse of a file
-        std::string scratch;
+        yuzu::shared::SecretBytes scratch;
         auto parsed = yuzu::certificates_scan::parse_scan_file(name, file_bytes, budget, scratch, nullptr);
         ++parses;
         derivations += budget.derivations();
@@ -556,27 +554,28 @@ TEST_CASE("pkcs12 resume: a resume inside a file parses it again with a fresh bu
 
 TEST_CASE("pkcs12 hardening: truncated and corrupted input ends as a gap or a miss, never a crash", "[certificates_keystore][pkcs12]") {
     const std::string whole = fx::kP12ModernKey;
+    const yuzu::test::WipeProbe probe;
     int parsed = 0;
     // sampled, not every prefix: a cut that still decodes runs the real key derivations, so each cut costs a MAC check
     for (std::size_t cut = 0; cut < whole.size(); cut += whole.size() / 24) {
         ks::KdfBudget budget;
-        std::string scratch;
+        yuzu::shared::SecretBytes scratch;
         if (ks::parse_pkcs12(std::string_view(whole).substr(0, cut), budget, scratch, nullptr))
             ++parsed;
-        CHECK(all_zero(scratch));
     }
     CHECK(parsed < 24); // a cut file is, for the most part, not a PKCS#12 at all
     for (std::size_t at = 0; at < whole.size(); at += 37) {
         std::string flipped = whole;
         flipped[at] = static_cast<char>(flipped[at] ^ 0x5a);
         ks::KdfBudget budget;
-        std::string scratch;
+        yuzu::shared::SecretBytes scratch;
         (void)ks::parse_pkcs12(flipped, budget, scratch, nullptr);
-        CHECK(all_zero(scratch));
     }
+    // every scratch block the loops held left all zero (a cut or flipped file mostly ends before a safe is decrypted)
+    CHECK(yuzu::test::WipeProbe::every_record_zero());
     // the control: the whole file reads
     ks::KdfBudget budget;
-    std::string scratch;
+    yuzu::shared::SecretBytes scratch;
     const auto ok = ks::parse_pkcs12(whole, budget, scratch, nullptr);
     REQUIRE(ok.has_value());
     CHECK(ok->objects.size() == 1);
@@ -659,26 +658,65 @@ TEST_CASE("pkcs12 certificates of another type: an sdsi certificate bag is a gap
     CHECK(has_gap(r.file, "partial", "format_unsupported"));
 }
 
-TEST_CASE("pkcs12 wipe: the scratch buffer is zero after a normal exit and after a throw", "[certificates_keystore][wipe]") {
-    const std::string secret = "decrypted safe contents";
-    const auto fill = [&](std::string& b) { b = secret; };
-    std::string normal;
+TEST_CASE("pkcs12 wipe: the scratch block is wiped after a normal exit, a refusal and a throw", "[certificates_keystore][wipe]") {
+    const std::string whole = fx::kP12ModernKey;
     {
-        fill(normal);
-        REQUIRE_FALSE(all_zero(normal)); // the control: it held something
-        const cd::WipeOnExit guard{normal};
+        const yuzu::test::WipeProbe probe;
+        const void* block = nullptr;
+        std::size_t cap = 0;
+        {
+            ks::KdfBudget budget;
+            yuzu::shared::SecretBytes scratch;
+            REQUIRE(ks::parse_pkcs12(whole, budget, scratch, nullptr).has_value());
+            REQUIRE(scratch.size() > 100); // the control: it held the decrypted safe
+            block = scratch.data();
+            cap = scratch.capacity();
+        }
+        CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
     }
-    CHECK(normal.size() == secret.size());
-    CHECK(all_zero(normal));
-    std::string thrown;
-    try {
-        fill(thrown);
-        const cd::WipeOnExit guard{thrown};
-        throw std::runtime_error("x");
-    } catch (const std::runtime_error&) {
+    {
+        // an early exit inside parse_pkcs12: the stop answers true at its third ask, after the first safe was held
+        const yuzu::test::WipeProbe probe;
+        const void* block = nullptr;
+        std::size_t cap = 0;
+        {
+            ks::KdfBudget budget([asked = 0]() mutable { return ++asked >= 3; });
+            yuzu::shared::SecretBytes scratch;
+            (void)ks::parse_pkcs12(whole, budget, scratch, nullptr);
+            block = scratch.data();
+            cap = scratch.capacity();
+        }
+        if (block != nullptr)
+            CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
     }
-    CHECK(thrown.size() == secret.size());
-    CHECK(all_zero(thrown));
+    {
+        // a throw out of the parse: the buffer, owned by the caller's scope, is wiped when the stack unwinds
+        const yuzu::test::WipeProbe probe;
+        const void* block = nullptr;
+        std::size_t cap = 0;
+        try {
+            ks::KdfBudget budget([asked = 0]() mutable -> bool {
+                if (++asked == 3)
+                    throw std::runtime_error("stop");
+                return false;
+            });
+            yuzu::shared::SecretBytes scratch;
+            struct Notes {
+                const yuzu::shared::SecretBytes& s;
+                const void*& block;
+                std::size_t& cap;
+                ~Notes() {
+                    block = s.data();
+                    cap = s.capacity();
+                }
+            } notes{scratch, block, cap};
+            (void)ks::parse_pkcs12(whole, budget, scratch, nullptr);
+        } catch (const std::runtime_error&) {
+        }
+        if (block != nullptr)
+            CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
+    }
 }
 
 TEST_CASE("pkcs12 occurrences: one certificate in two bags is two places, told apart by position and not by name",
@@ -856,28 +894,42 @@ TEST_CASE("pkcs12 operator password: every attempt is charged to the budget befo
     CHECK(*over.refused == ks::KdfBudget::Verdict::over_bound);
 }
 
-TEST_CASE("pkcs12 operator password: scratch is zero after a normal exit and after a throw while the delivered password is live",
+TEST_CASE("pkcs12 operator password: scratch is wiped after a normal exit and after a throw while the delivered password is live",
           "[certificates_keystore][wipe][operator]") {
     const std::vector<SafeSpec> safes = {{kLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC},
                                          {kCa, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}};
     const std::string bytes = build_p12(op::kPassword, 2048, safes);
     {
-        const Read r = read_p12(bytes, {}, op::kPassword);
-        REQUIRE(r.file.objects.size() == 2);
-        CHECK(r.scratch.size() > 100); // the control: a decrypted safe was held in it
-        CHECK(all_zero(r.scratch));
+        const yuzu::test::WipeProbe probe;
+        const void* block = nullptr;
+        std::size_t cap = 0;
+        {
+            const Read r = read_p12(bytes, {}, op::kPassword);
+            REQUIRE(r.file.objects.size() == 2);
+            CHECK(r.scratch.size() > 100); // the control: a decrypted safe was held in it
+            block = r.scratch.data();
+            cap = r.scratch.capacity();
+        }
+        CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
     }
     // the stop throws at its third ask: the MAC (delivered password) and the first safe were derived, the second throws
-    ks::KdfBudget budget([asked = 0]() mutable -> bool {
-        if (++asked == 3)
-            throw std::runtime_error("stop");
-        return false;
-    });
-    std::string scratch;
-    CHECK_THROWS_AS(ks::parse_pkcs12(bytes, budget, scratch, op::kPassword), std::runtime_error);
-    CHECK(budget.derivations() == 2);
-    CHECK(scratch.size() > 100); // the control: the first safe had been held in it
-    CHECK(all_zero(scratch));
+    const yuzu::test::WipeProbe probe;
+    const void* block = nullptr;
+    std::size_t cap = 0;
+    {
+        ks::KdfBudget budget([asked = 0]() mutable -> bool {
+            if (++asked == 3)
+                throw std::runtime_error("stop");
+            return false;
+        });
+        yuzu::shared::SecretBytes scratch;
+        CHECK_THROWS_AS(ks::parse_pkcs12(bytes, budget, scratch, op::kPassword), std::runtime_error);
+        CHECK(budget.derivations() == 2);
+        CHECK(scratch.size() > 100); // the control: the first safe had been held in it
+        block = scratch.data();
+        cap = scratch.capacity();
+    }
+    CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
 }
 
 TEST_CASE("pkcs12 operator password: a legacy-cipher safe whose MAC the delivered password verifies is never decrypted",
@@ -887,4 +939,58 @@ TEST_CASE("pkcs12 operator password: a legacy-cipher safe whose MAC the delivere
     REQUIRE(r.file.gaps.size() == 1);
     CHECK(r.file.gaps[0].reason == "legacy_cipher_unavailable");
     CHECK(r.derivations == 1); // the MAC verified by the first candidate, and the legacy safe was never derived
+}
+
+TEST_CASE("pkcs7 pem: the base64 text and the decoded body of a block are each wiped, a refused one included",
+          "[certificates_keystore][pkcs7][wipe]") {
+    const auto block = [](const std::string& body) { return "-----BEGIN PKCS7-----\n" + body + "\n-----END PKCS7-----\n"; };
+    {
+        // base64 of bytes that are no SignedData: the text and the decoded body are held, then refused
+        const yuzu::test::WipeProbe probe;
+        const auto parsed = ks::parse_pkcs7_pem(block(yuzu::shared::base64_encode(std::string(64, 'Q'))));
+        CHECK(has_gap(parsed, "partial", "unreadable_file"));
+        CHECK(yuzu::test::WipeProbe::count() == 2);
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+    }
+    {
+        // a body that is not base64: the text, and the block the refused decode had reserved
+        const yuzu::test::WipeProbe probe;
+        const auto parsed = ks::parse_pkcs7_pem(block("@@@@"));
+        CHECK(has_gap(parsed, "partial", "unreadable_file"));
+        CHECK(yuzu::test::WipeProbe::count() == 2);
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+    }
+}
+
+TEST_CASE("pkcs12 wipe: a safe's certificate DER is one block that moves into its object and is wiped once, with the result",
+          "[certificates_keystore][pkcs12][wipe]") {
+    using yuzu::test::WipeProbe;
+    // `bytes` is read in the scope; the block of its first object is wiped exactly once, when the result goes out of scope
+    const auto object_block_is_wiped_once = [](const std::string& bytes, const char* password, bool decrypts) {
+        const WipeProbe probe;
+        const void* block = nullptr;
+        std::size_t cap = 0;
+        std::size_t records_before = 0;
+        {
+            const Read r = read_p12(bytes, {}, password);
+            REQUIRE_FALSE(r.file.objects.empty());
+            CHECK(r.scratch.empty() == !decrypts); // the control: a safe was or was not decrypted into the scratch buffer
+            const yuzu::shared::SecretOctets& der = r.file.objects[0].der;
+            REQUIRE_FALSE(der.empty());
+            block = der.data();
+            cap = der.capacity();
+            CHECK(cap == der.size()); // built at its size once, then only moved: no copy was ever grown
+            records_before = WipeProbe::records_of(block).size();
+        }
+        const auto records = WipeProbe::records_of(block);
+        REQUIRE(records.size() == records_before + 1); // the object's end wiped it, and nothing wiped it earlier
+        CHECK(records.back().capacity == cap);
+        CHECK(records.back().all_zero);
+        CHECK(WipeProbe::every_record_zero());
+    };
+    SECTION("a decrypted safe") { object_block_is_wiped_once(fx::kP12ModernKey, nullptr, true); }
+    SECTION("a file no candidate password opens: its plain safe is read and no safe is decrypted") {
+        object_block_is_wiped_once(build_p12("not-a-candidate", 2048, {{kLeaf, -1}, {kCa, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}}),
+                                   nullptr, false);
+    }
 }
