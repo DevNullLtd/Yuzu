@@ -41,6 +41,7 @@
 #include "certificates_operator_password_fixtures.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -69,6 +70,20 @@ std::span<const unsigned char> span_of(const std::string& s) {
 /// The file through the scan parser: its objects in file order and its gaps.
 cd::ParsedFile read(const std::string& name, std::string bytes) {
     return scan::parse_scan_file(name, bytes);
+}
+
+/// How many times the stop is asked while `bytes` is read under `operator_password`, for a stop that never fires: the
+/// last of them are the key derivations' own asks, so a stop that fires from `asks - derivations` on leaves the layout
+/// read whole and refuses every derivation.
+int stop_asks(const std::string& name, std::string bytes, const char* operator_password) {
+    int asks = 0;
+    auto budget = sc::production_budget({}, [&] {
+        ++asks;
+        return false;
+    });
+    yuzu::shared::SecretBytes scratch;
+    (void)scan::parse_scan_file(name, bytes, budget, scratch, operator_password);
+    return asks;
 }
 
 /// The same, with the one keystore password a scan delivered (null: none).
@@ -222,7 +237,10 @@ TEST_CASE("bks budget: an integrity iteration count above the limit is kdf_over_
 }
 
 TEST_CASE("bks budget: the stop predicate is asked before the derivation", "[certificates_keystore][kdf_budget]") {
-    auto budget = sc::production_budget({}, [] { return true; });
+    // the empty password, then the default one: two derivations, each asked first
+    const int fires_from = stop_asks("a.bks", fx::kBks2Changeit, nullptr) - 2;
+    int asked = 0;
+    auto budget = sc::production_budget({}, [&] { return ++asked > fires_from; });
     yuzu::shared::SecretBytes scratch;
     std::string bytes = fx::kBks2Changeit;
     const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, nullptr);
@@ -279,11 +297,11 @@ TEST_CASE("keystore bounds: a length or count past the bytes that remain is a ga
     CHECK(cut_short->entries.empty());
 }
 
-TEST_CASE("keystore bounds: more certificates than the cap is partial with walk_budget", "[certificates_keystore][bounds]") {
+TEST_CASE("keystore bounds: more certificates than the cap is partial with resource_exhausted", "[certificates_keystore][bounds]") {
     const std::string whole = fx::kJksChangeit;
     const auto capped = ks::read_java_store(span_of(whole), 2); // three certificates, room for two
     REQUIRE(capped.has_value());
-    CHECK(capped->end == ks::StoreEnd::over_cap);
+    CHECK(capped->end == ks::StoreEnd::budget);
     std::size_t taken = 0;
     for (const auto& e : capped->entries)
         taken += e.certs.size();
@@ -292,6 +310,14 @@ TEST_CASE("keystore bounds: more certificates than the cap is partial with walk_
     const auto exact = ks::read_java_store(span_of(whole), 3);
     REQUIRE(exact.has_value());
     CHECK(exact->end == ks::StoreEnd::complete);
+    // through the scan parser the refusal is the budget's reason, once
+    auto budget = sc::budget_with_cap(2);
+    yuzu::shared::SecretBytes scratch;
+    const auto got = scan::parse_scan_file("a.jks", whole, budget, scratch, nullptr);
+    CHECK(got.objects.size() == 2);
+    REQUIRE(got.gaps.size() == 1);
+    CHECK(got.gaps[0].state == "partial");
+    CHECK(got.gaps[0].reason == "resource_exhausted");
 }
 
 TEST_CASE("keystore decode: a certificate that does not decode is delivered with its exact bytes, never dropped or read as valid",
@@ -312,35 +338,79 @@ TEST_CASE("keystore decode: a certificate that does not decode is delivered with
     CHECK((record.not_after.empty() || record.not_after == "unknown")); // no validity: nothing a filter can match as valid
 }
 
-TEST_CASE("keystore bounds: more entries than the cap end the read over_cap even when no entry holds a certificate",
+TEST_CASE("keystore bounds: an entry that holds no certificate is read past and not kept, and the step limit ends the read",
           "[certificates_keystore][bounds]") {
-    const std::uint32_t cap = static_cast<std::uint32_t>(sc::kMaxCertsPerSource);
-    // JKS: 22 bytes of file per entry, no certificate in any
-    const std::string exact_jks = jks_of_empty_key_entries(cap);
-    const auto at_cap = ks::read_java_store(span_of(exact_jks), sc::kMaxCertsPerSource);
-    REQUIRE(at_cap.has_value());
-    CHECK(at_cap->end == ks::StoreEnd::complete); // the control: exactly the cap is whole
-    CHECK(at_cap->entries.size() == cap);
-    const std::string over_jks = jks_of_empty_key_entries(cap + 1);
-    const auto over = ks::read_java_store(span_of(over_jks), sc::kMaxCertsPerSource);
-    REQUIRE(over.has_value());
-    CHECK(over->end == ks::StoreEnd::over_cap);
-    CHECK(over->entries.size() == cap); // none past the cap was retained
-    const auto got = read("a.jks", over_jks);
-    CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "walk_budget"; }));
-    // BKS: the same rule
-    const std::string exact_bks = bks_of_empty_entries(cap);
-    const auto bks_at_cap = ks::read_bks_store(span_of(exact_bks), sc::kMaxCertsPerSource);
-    REQUIRE(bks_at_cap.has_value());
-    CHECK(bks_at_cap->end == ks::StoreEnd::complete);
-    CHECK(bks_at_cap->entries.size() == cap);
-    const std::string over_bks = bks_of_empty_entries(cap + 1);
-    const auto bks_over = ks::read_bks_store(span_of(over_bks), sc::kMaxCertsPerSource);
-    REQUIRE(bks_over.has_value());
-    CHECK(bks_over->end == ks::StoreEnd::over_cap);
-    CHECK(bks_over->entries.size() == cap);
-    const auto bks_got = read("a.bks", over_bks);
-    CHECK(std::ranges::any_of(bks_got.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "walk_budget"; }));
+    // memory follows the certificates the budget admitted, not the entry count the file claims
+    const std::uint32_t many = static_cast<std::uint32_t>(sc::kMaxCertsPerSource) + 1;
+    const std::string jks = jks_of_empty_key_entries(many);
+    const auto whole_jks = ks::read_java_store(span_of(jks), sc::kMaxCertsPerSource);
+    REQUIRE(whole_jks.has_value());
+    CHECK(whole_jks->end == ks::StoreEnd::complete); // the one cap counts certificates: none here
+    CHECK(whole_jks->entries.empty());               // no StoreEntry was retained for an entry with nothing in it
+    const std::string bks = bks_of_empty_entries(many);
+    const auto whole_bks = ks::read_bks_store(span_of(bks), sc::kMaxCertsPerSource);
+    REQUIRE(whole_bks.has_value());
+    CHECK(whole_bks->end == ks::StoreEnd::complete);
+    CHECK(whole_bks->entries.empty());
+    // the step limit is what bounds the entries read: one step each
+    const auto steps = [](std::uint64_t n) { return sc::Budget(sc::BudgetLimits{.steps = n}, {}, std::nullopt, {}); };
+    auto jks_budget = steps(5);
+    const auto cut_jks = ks::read_java_store(span_of(jks), jks_budget);
+    REQUIRE(cut_jks.has_value());
+    CHECK(cut_jks->end == ks::StoreEnd::budget);
+    CHECK(jks_budget.stopped() == sc::BudgetStop::steps);
+    CHECK(jks_budget.steps() == 5);
+    auto bks_budget = steps(5);
+    const auto cut_bks = ks::read_bks_store(span_of(bks), bks_budget);
+    REQUIRE(cut_bks.has_value());
+    CHECK(cut_bks->end == ks::StoreEnd::budget);
+    CHECK(bks_budget.stopped() == sc::BudgetStop::steps);
+    // through the scan parser the refusal is resource_exhausted, once
+    yuzu::shared::SecretBytes scratch;
+    auto scan_budget = steps(5);
+    const auto got = scan::parse_scan_file("a.jks", jks, scan_budget, scratch, nullptr);
+    REQUIRE(got.gaps.size() == 1);
+    CHECK(got.gaps[0].state == "partial");
+    CHECK(got.gaps[0].reason == "resource_exhausted");
+    auto bks_scan_budget = steps(5);
+    const auto bks_got = scan::parse_scan_file("a.bks", bks, bks_scan_budget, scratch, nullptr);
+    REQUIRE(bks_got.gaps.size() == 1);
+    CHECK(bks_got.gaps[0].reason == "resource_exhausted");
+}
+
+TEST_CASE("jks: a stop or an expired deadline ends the integrity check between candidates, and the certificates are kept",
+          "[certificates_keystore][integrity][bounds]") {
+    const std::string bytes = fx::kJksChangeit; // verifies under the default password, the third candidate
+    yuzu::shared::SecretBytes scratch;
+    // the control: a delivered password that matches nothing, then the empty and the default one: three candidates
+    {
+        auto budget = sc::production_budget({}, {});
+        const auto got = scan::parse_scan_file("a.jks", bytes, budget, scratch, "wrong");
+        REQUIRE(got.objects.size() == 3);
+        CHECK(prop(got.objects.at(0), "ks.opened_with") == "default_password");
+        CHECK(got.gaps.empty());
+    }
+    const int asks = stop_asks("a.jks", bytes, "wrong"); // the last three are the candidates' own asks
+    REQUIRE(asks >= 3);
+    // the stop turns true on the ask before the second candidate: it is never hashed, so the default one that would
+    // have matched is never tried either
+    int asked = 0;
+    sc::Budget stopped(sc::BudgetLimits{}, {}, std::nullopt, [&] { return ++asked > asks - 2; });
+    const auto got = scan::parse_scan_file("a.jks", bytes, stopped, scratch, "wrong");
+    CHECK(stopped.stopped() == sc::BudgetStop::stop);
+    REQUIRE(got.objects.size() == 3); // the certificates are still read
+    for (const cd::FileObject& o : got.objects)
+        CHECK(prop(o, "ks.opened_with") == "not_verified");
+    REQUIRE(got.gaps.size() == 1);
+    CHECK(got.gaps[0].state == "partial");
+    CHECK(got.gaps[0].reason == "deadline_exceeded");
+    // a deadline that has passed on the injected clock reads nothing at all
+    const auto t0 = std::chrono::steady_clock::now();
+    sc::Budget late(sc::BudgetLimits{}, [t0] { return t0 + std::chrono::seconds(1); }, t0, {});
+    const auto none = scan::parse_scan_file("a.jks", bytes, late, scratch, "wrong");
+    CHECK(none.objects.empty());
+    REQUIRE(none.gaps.size() == 1);
+    CHECK(none.gaps[0].reason == "deadline_exceeded");
 }
 
 TEST_CASE("keystore bounds: a certificate of a type other than X.509 is a gap, never a clean empty answer",
@@ -469,9 +539,11 @@ TEST_CASE("bks budget: the operator attempt asks the budget first; a stop or an 
         CHECK(budget.derivations() == 3);
         CHECK(prop(got.objects.at(0), "ks.opened_with") == "default_password");
     }
-    // a stop that answers true at its first ask: not verified, deadline_exceeded, zero derivations
+    // a stop that answers true at the ask before the derivation: not verified, deadline_exceeded, zero derivations
     {
-        auto budget = sc::production_budget({}, [] { return true; });
+        const int fires_from = stop_asks("a.bks", sealed, op::kPassword) - 1;
+        int asked = 0;
+        auto budget = sc::production_budget({}, [&] { return ++asked > fires_from; });
         yuzu::shared::SecretBytes scratch;
         std::string bytes = sealed;
         const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kPassword);

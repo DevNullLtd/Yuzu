@@ -278,7 +278,7 @@ inline void gap_of_end(cd::ParsedFile& out, keystore::StoreEnd end, bool foreign
     case keystore::StoreEnd::complete: break;
     case keystore::StoreEnd::truncated: cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"}); break;
     case keystore::StoreEnd::unsupported_entry: cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"}); break;
-    case keystore::StoreEnd::over_cap: cd::detail::push_unique(out.gaps, {"partial", "walk_budget"}); break;
+    case keystore::StoreEnd::budget: break; // the budget names its own reason: gap_of_budget
     }
 }
 
@@ -734,18 +734,19 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     }
     case Magic::jks:
     case Magic::jceks: {
-        const auto store = keystore::read_java_store(detail::as_bytes(bytes), shc::kMaxCertsPerSource);
+        const auto store = keystore::read_java_store(detail::as_bytes(bytes), budget);
         if (!store) {
             unsupported();
             return out;
         }
-        out = detail::java_objects(store->entries, keystore::verify_java_integrity(*store, operator_password));
+        out = detail::java_objects(store->entries, keystore::verify_java_integrity(budget, *store, operator_password));
         detail::set_format(out, store->jceks ? "jceks" : "jks");
         detail::gap_of_end(out, store->end, store->tally.foreign);
+        detail::gap_of_budget(out, budget);
         return out;
     }
     case Magic::sqlite: {
-        const auto nss = keystore::read_cert9(bytes, shc::kMaxCertsPerSource, [&budget] { return budget.halted(); });
+        const auto nss = keystore::read_cert9(bytes, budget);
         if (!nss) {
             unsupported();
             return out;
@@ -770,8 +771,9 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         case keystore::NssEnd::complete: break;
         case keystore::NssEnd::unreadable: cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"}); break;
         case keystore::NssEnd::stopped: cd::detail::push_unique(out.gaps, {"partial", "deadline_exceeded"}); break;
-        case keystore::NssEnd::over_cap: cd::detail::push_unique(out.gaps, {"partial", "walk_budget"}); break;
+        case keystore::NssEnd::over_cap: cd::detail::push_unique(out.gaps, {"partial", "resource_exhausted"}); break;
         }
+        detail::gap_of_budget(out, budget);
         return out;
     }
     case Magic::pe:
@@ -781,7 +783,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     case Magic::none: break;
     }
     if (detail::has_keystore_extension(name)) {
-        if (const auto store = keystore::read_bks_store(detail::as_bytes(bytes), shc::kMaxCertsPerSource)) {
+        if (const auto store = keystore::read_bks_store(detail::as_bytes(bytes), budget)) {
             const keystore::OpenedWith opened = keystore::verify_bks_integrity(budget, *store, operator_password);
             out = detail::java_objects(store->entries, opened);
             detail::set_format(out, "bks");

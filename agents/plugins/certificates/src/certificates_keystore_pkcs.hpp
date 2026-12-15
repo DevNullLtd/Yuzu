@@ -246,17 +246,22 @@ struct PlainDeleter {
 
 /// JKS and JCEKS: SHA-1 over the password as UTF-16BE, the fixed string "Mighty Aphrodite" and everything before
 /// the stored value, equal to it. One pass of SHA-1 over a file that is at most the 16 MiB window per candidate:
-/// no derivation, so no budget. The candidates are tried in order, none skipped (a Java store has no "none"), and
+/// no derivation, so no KDF charge. The candidates are tried in order, none skipped (a Java store has no "none"), and
 /// the UTF-16BE form comes from OpenSSL's own conversion, so a non-ASCII password reads as it does for a PKCS#12
 /// (a byte string that is not valid UTF-8 is read as Latin-1 by that conversion, the same letters as for a PKCS#12:
-/// test_certificates_keystore_java.cpp pins it; agreement with keytool is not measured).
+/// test_certificates_keystore_java.cpp pins it; agreement with keytool is not measured). The budget is asked before
+/// each candidate, so a stop or an expired deadline hashes no further candidate (the file is not_verified, its
+/// certificates are still read, and the caller reports the refusal).
 /// Returns the candidate that matched, or not_verified.
-[[nodiscard]] inline OpenedWith verify_java_integrity(const JavaStore& store, const char* operator_password) {
+[[nodiscard]] inline OpenedWith verify_java_integrity(sc::Budget& budget, const JavaStore& store,
+                                                      const char* operator_password) {
     if (store.digest.size() != kJavaDigestBytes)
         return OpenedWith::not_verified;
     for (const OpenedWith candidate : candidates(operator_password)) {
         if (candidate == OpenedWith::no_password)
             continue;
+        if (budget.halted())
+            return OpenedWith::not_verified;
         unsigned char* raw = nullptr;
         int len = 0; // the bytes the conversion returned: the password's UTF-16BE form and its two-byte terminator
         OPENSSL_utf82uni(password_of(candidate, operator_password), -1, &raw, &len);

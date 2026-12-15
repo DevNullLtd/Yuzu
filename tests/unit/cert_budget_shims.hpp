@@ -136,3 +136,26 @@ namespace yuzu::certificates_profiles {
 }
 
 } // namespace yuzu::certificates_profiles
+
+namespace yuzu::certificates_keystore {
+
+/// A JKS or JCEKS file whose cap on certificates is `max_certs`.
+[[nodiscard]] inline std::optional<JavaStore> read_java_store(std::span<const unsigned char> bytes, std::size_t max_certs) {
+    auto budget = ::yuzu::shared::cert::budget_with_cap(max_certs);
+    return read_java_store(bytes, budget);
+}
+
+/// A BKS file whose cap on certificates is `max_certs`.
+[[nodiscard]] inline std::optional<BksStore> read_bks_store(std::span<const unsigned char> bytes, std::size_t max_certs) {
+    auto budget = ::yuzu::shared::cert::budget_with_cap(max_certs);
+    return read_bks_store(bytes, budget);
+}
+
+/// A cert9 image whose cap on certificates is `max_certs`, and whose read the action's `stop` can end.
+[[nodiscard]] inline std::optional<NssRead> read_cert9(std::string_view bytes, std::size_t max_certs,
+                                                       const std::function<bool()>& stop = {}) {
+    ::yuzu::shared::cert::Budget budget(::yuzu::shared::cert::BudgetLimits{.objects = max_certs}, {}, std::nullopt, stop);
+    return read_cert9(bytes, budget);
+}
+
+} // namespace yuzu::certificates_keystore

@@ -187,6 +187,36 @@ TEST_CASE("cert9: the stop predicate ends the read and what was read is kept", "
     CHECK(thrown->end == ks::NssEnd::stopped);
 }
 
+TEST_CASE("cert9: the read budget's stop is the scan's deadline_exceeded, with the rows read so far kept",
+          "[certificates_keystore][cert9][bounds][budget]") {
+    const std::string& whole = cert9();
+    const auto reasons = [](const cd::ParsedFile& f) {
+        std::vector<std::string> out;
+        for (const cd::SourceStatus& g : f.gaps)
+            out.push_back(g.state + "|" + g.reason);
+        return out;
+    };
+    // the control: no stop reads the three rows and says nothing
+    const auto whole_file = scan::parse_scan_file("cert9.db", whole);
+    CHECK(whole_file.objects.size() == 3);
+    CHECK(whole_file.gaps.empty());
+    // a stop from the start reads nothing, and the reason is the budget's, not a read fault
+    const auto at_once = scan::parse_scan_file("cert9.db", whole, [] { return true; });
+    CHECK(at_once.objects.empty());
+    CHECK(reasons(at_once) == std::vector<std::string>{"partial|deadline_exceeded"});
+    // a stop after the second ask keeps the rows already read
+    int asked = 0;
+    const auto partway = scan::parse_scan_file("cert9.db", whole, [&] { return ++asked > 2; });
+    CHECK(partway.objects.size() < 3);
+    CHECK(reasons(partway) == std::vector<std::string>{"partial|deadline_exceeded"});
+    // the cap is the budget's one cap on objects: its refusal names resource_exhausted and no other reason
+    auto budget = sc::budget_with_cap(2);
+    yuzu::shared::SecretBytes scratch;
+    const auto capped = scan::parse_scan_file("cert9.db", whole, budget, scratch, nullptr);
+    CHECK(capped.objects.size() == 2);
+    CHECK(reasons(capped) == std::vector<std::string>{"partial|resource_exhausted"});
+}
+
 TEST_CASE("cert9: more certificates than the cap is over_cap, and a SQLite file that is not NSS is a gap", "[certificates_keystore][cert9][bounds]") {
     const auto capped = ks::read_cert9(cert9(), 2);
     REQUIRE(capped.has_value());
@@ -256,7 +286,7 @@ TEST_CASE("cert9: values larger than the image itself end the read over_cap with
     CHECK(got->end == ks::NssEnd::over_cap);
     CHECK(got->certs.empty()); // not one 1 MiB value was copied
     std::string bytes = big;
-    CHECK(has_gap(scan::parse_scan_file("cert9.db", bytes), "walk_budget"));
+    CHECK(has_gap(scan::parse_scan_file("cert9.db", bytes), "resource_exhausted"));
     // the control: the same table with small computed values reads in full
     const std::string small = hostile("16");
     const auto fine = ks::read_cert9(small, sc::kMaxCertsPerSource);
@@ -310,7 +340,7 @@ TEST_CASE("cert9: certificates and trust rows past the cap end the read over_cap
     std::string over = image_of(certificate_rows(cap + 1).c_str());
     const auto past = scan::parse_scan_file("cert9.db", over);
     CHECK(past.objects.size() == sc::kMaxCertsPerSource);
-    CHECK(has_gap(past, "walk_budget"));
+    CHECK(has_gap(past, "resource_exhausted"));
     // a trust row past the cap is no silent drop: it could be the row that distrusts a certificate
     const std::string trust_rows = std::string(kNssPublic) +
                                    "INSERT INTO nssPublic VALUES (1, x'0000000b', NULL, NULL, x'01', x'01', x'00000002', "
