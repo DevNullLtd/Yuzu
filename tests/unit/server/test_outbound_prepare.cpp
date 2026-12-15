@@ -1,0 +1,500 @@
+/**
+ * test_outbound_prepare.cpp -- PR 1.1c-2 (outbound REST engine): the adapter between the engine
+ * and the outbound transport, outbound_prepare.hpp. to_prepared_request() makes the transport's
+ * request from a rendered one; classify_send_result() makes the engine's verdict from the
+ * transport's result. Each case below is a request that must not be built, or a transport result
+ * that must not be read as more than it says (a send that may have reached the vendor read as "no
+ * effect", a result that disagrees with itself read as a success). Two end-to-end cases send a
+ * rendered request to the fake vendor fixture over loopback and read the answer back through the
+ * evaluator.
+ *
+ * Loopback only (127.0.0.1, a fixed lookup); no PostgreSQL. Linux, like the server (ADR-0035).
+ * Expected values are written out by hand, never derived from the code under test.
+ */
+#include "outbound_prepare.hpp"
+
+#include "outbound_credential_injection.hpp"
+#include "outbound_http_client.hpp" // OutboundBodyCap, for the cap tie
+#include "outbound_test_support.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+using namespace yuzu::server::outbound;
+using namespace std::chrono_literals;
+namespace tst = yuzu::test::outbound;
+namespace fv = yuzu::test::fake_vendor;
+using nlohmann::json;
+using namespace std::string_literals;
+using Out = ContractOutcome;
+using Reason = OutcomeReason;
+
+namespace {
+
+PackPointer ptr(std::string_view text) {
+    auto p = parse_pack_pointer(text);
+    REQUIRE(p.has_value());
+    return *p;
+}
+
+VariableSpec string_var(std::string name) {
+    VariableSpec v;
+    v.name = std::move(name);
+    v.type = VariableType::String;
+    v.max_len = 64;
+    return v;
+}
+
+/// POST /items/{item}?mode=strict, a header, a JSON body; 2xx is delivered; the vendor's id is the
+/// reference and its Location header is kept.
+RequestDefinition create_item() {
+    RequestDefinition d;
+    d.id = "create_item";
+    d.effect = Effect::Mutation;
+    d.method = HttpMethod::Post;
+    d.path_segments = {Constant{"items"}, VariableRef{"item"}};
+    d.query = {QueryParam{"mode", Constant{"strict"}}};
+    d.headers = {HeaderTemplate{"X-Request-Id", {Constant{"req-"}, VariableRef{"item"}}}};
+    d.body_template = json::parse(R"({"name":{"$var":"item"},"kind":"fixed","n":3})");
+    d.variables = {string_var("item")};
+    d.rules = {OutcomeRule{200, 299, std::nullopt, std::nullopt, RuleOutcome::Delivered},
+               OutcomeRule{429, 429, std::nullopt, std::nullopt, RuleOutcome::Throttled}};
+    ExtractionSpec id;
+    id.name = "id";
+    id.source = ExtractionSource::JsonPointer;
+    id.pointer = ptr("/id");
+    id.is_reference = true;
+    ExtractionSpec where;
+    where.name = "where";
+    where.source = ExtractionSource::ResponseHeader;
+    where.header = "Location";
+    d.extraction = {id, where};
+    d.guarantee = NoGuaranteeDecl{};
+    const auto fault = validate_definition(d);
+    INFO("fixture fault at " << (fault ? fault->where : ""));
+    REQUIRE_FALSE(fault.has_value());
+    return d;
+}
+
+RequestDefinition get_item() {
+    RequestDefinition d;
+    d.id = "get_item";
+    d.effect = Effect::Read;
+    d.method = HttpMethod::Get;
+    d.path_segments = {Constant{"items"}};
+    REQUIRE_FALSE(validate_definition(d).has_value());
+    return d;
+}
+
+EvalContext ctx() {
+    const std::chrono::system_clock::time_point now{std::chrono::seconds{1'000'000'000}};
+    return EvalContext{now, now + std::chrono::hours{1}};
+}
+
+RenderedRequest rendered(HttpMethod m = HttpMethod::Post) {
+    RenderedRequest r;
+    r.method = m;
+    r.path_and_query = "/api/v1/items/a%20b?mode=strict";
+    r.headers = {{"X-Request-Id", "req-a b"}, {"X-Other", "1"}};
+    r.body = R"({"kind":"fixed","n":3,"name":"a b"})";
+    r.content_type = "application/json";
+    r.auth = AuthInjection{AuthScheme::ApiKeyHeader, "X-Service-Key"};
+    return r;
+}
+
+std::string lower(std::string s) {
+    std::ranges::transform(s, s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+} // namespace
+
+TEST_CASE("T-0.2c the response cap constant equals OutboundBodyCap::StatusOnly",
+          "[outbound_prepare]") {
+    STATIC_REQUIRE(kMaxResponseBodyBytes == static_cast<std::size_t>(yuzu::server::OutboundBodyCap::StatusOnly));
+    STATIC_REQUIRE(kMaxResponseBodyBytes == 1024 * 1024);
+}
+
+TEST_CASE("T-0.2b to_prepared_request: url, upper-case method, headers, body, content_type, "
+          "policy, auth carried",
+          "[outbound_prepare]") {
+    const std::pair<HttpMethod, const char*> methods[] = {
+        {HttpMethod::Get, "GET"},       {HttpMethod::Post, "POST"}, {HttpMethod::Put, "PUT"},
+        {HttpMethod::Patch, "PATCH"},   {HttpMethod::Delete, "DELETE"}, {HttpMethod::Head, "HEAD"},
+    };
+    static_assert(std::size(methods) == static_cast<std::size_t>(HttpMethod::kCount));
+    for (const auto& [m, name] : methods) {
+        auto r = to_prepared_request(rendered(m), "https", "host.example:8443",
+                                     yuzu::server::DestinationPolicy::legacy_delivery());
+        INFO(name);
+        REQUIRE(r.has_value());
+        CHECK(r->request.method == name);
+    }
+    auto r = to_prepared_request(rendered(), "https", "host.example:8443",
+                                 yuzu::server::DestinationPolicy::legacy_delivery());
+    REQUIRE(r.has_value());
+    // The url is scheme, "://", host and port, then the rendered target exactly as it is.
+    CHECK(r->request.url == "https://host.example:8443/api/v1/items/a%20b?mode=strict");
+    CHECK(r->request.method == "POST");
+    const std::vector<std::pair<std::string, std::string>> headers = {{"X-Request-Id", "req-a b"},
+                                                                       {"X-Other", "1"}};
+    CHECK(r->request.headers == headers);
+    CHECK(r->request.body == R"({"kind":"fixed","n":3,"name":"a b"})");
+    CHECK(r->request.content_type == "application/json");
+    CHECK(r->request.policy.tier() == yuzu::server::DestinationPolicy::AddressTier::LegacyDelivery);
+    // The auth record rides beside the request; the request holds no credential.
+    CHECK(r->auth.scheme == AuthScheme::ApiKeyHeader);
+    CHECK(r->auth.header_name == "X-Service-Key");
+    for (const auto& h : r->request.headers)
+        CHECK(lower(h.first) != "x-service-key");
+    // http, an IPv4 address with a port, an IPv6 literal, a bare name.
+    for (const char* hp : {"127.0.0.1:8080", "[::1]:8080", "host.example", "h"}) {
+        auto ok = to_prepared_request(rendered(), "http", hp,
+                                      yuzu::server::DestinationPolicy::legacy_delivery());
+        INFO(hp);
+        REQUIRE(ok.has_value());
+        CHECK(ok->request.url == "http://"s + hp + "/api/v1/items/a%20b?mode=strict");
+    }
+}
+
+TEST_CASE("T-0.2b to_prepared_request faults: scheme, host_port, method", "[outbound_prepare]") {
+    const auto policy = yuzu::server::DestinationPolicy::legacy_delivery();
+    const auto refuse = [&](RenderedRequest r, std::string_view scheme, std::string_view hp,
+                            PrepareFault want) {
+        const auto before = r;
+        const auto res = to_prepared_request(std::move(r), scheme, hp, policy);
+        INFO(scheme << " " << hp);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error() == want);
+        // Nothing was moved out of the input.
+        CHECK(r.path_and_query == before.path_and_query);
+        CHECK(r.headers == before.headers);
+        CHECK(r.body == before.body);
+        CHECK(r.content_type == before.content_type);
+        CHECK(r.auth.header_name == before.auth.header_name);
+    };
+    for (const auto bad : {HttpMethod::kCount, static_cast<HttpMethod>(99)})
+        refuse(rendered(bad), "https", "host.example", PrepareFault::BadMethod);
+    for (const char* scheme : {"", "HTTP", "Https", "ftp", "http ", " http", "https:", "httpss", "ws",
+                               "http://"})
+        refuse(rendered(), scheme, "host.example", PrepareFault::BadScheme);
+    for (const char* hp : {"", "a b", "a/b", "/a", "a?b", "a#b", "u@h", "u:p@h", "a\\b", "a\tb",
+                           "a\r\nb", "a\x7F", "a\x01", "h\xC3\xA9", "\xFF", " h", "h ", "h/"})
+        refuse(rendered(), "https", hp, PrepareFault::BadHostPort);
+    // The order: method, then scheme, then host and port.
+    refuse(rendered(HttpMethod::kCount), "ftp", "a b", PrepareFault::BadMethod);
+    refuse(rendered(), "ftp", "a b", PrepareFault::BadScheme);
+}
+
+namespace {
+
+struct ReasonRow {
+    Reason reason;
+    SendOutcome outcome;
+    Out mutation; ///< what a mutation reads it as (Definite rows: see the response)
+};
+
+/// Every OutcomeReason with the outcome it implies and what a mutation makes of it, by hand.
+const ReasonRow kReasons[] = {
+    {Reason::InvalidRequest, SendOutcome::NotSent, Out::NoEffect},
+    {Reason::DestinationRefused, SendOutcome::NotSent, Out::NoEffect},
+    {Reason::DestinationUnresolved, SendOutcome::NotSent, Out::NoEffect},
+    {Reason::DestinationResolverBusy, SendOutcome::NotSent, Out::NoEffect},
+    {Reason::DeadlineBeforeConnect, SendOutcome::NotSent, Out::NoEffect},
+    {Reason::LocalResourceUnavailable, SendOutcome::NotSent, Out::NoEffect},
+    {Reason::PreWriteError, SendOutcome::NotSent, Out::NoEffect},
+    {Reason::DeadlineDuringConnect, SendOutcome::NotSent, Out::NoEffect},
+    {Reason::FinalBeforeBody, SendOutcome::Ambiguous, Out::Ambiguous},
+    {Reason::FinalMidBody, SendOutcome::Ambiguous, Out::Ambiguous},
+    {Reason::FinalAckUnsampled, SendOutcome::Ambiguous, Out::Ambiguous},
+    {Reason::ReconnectRefused, SendOutcome::Ambiguous, Out::Ambiguous},
+    {Reason::DeadlineExceeded, SendOutcome::Ambiguous, Out::Ambiguous},
+    {Reason::ErrorAfterHeaderWriter, SendOutcome::Ambiguous, Out::Ambiguous},
+    {Reason::ErrorNotAllowListed, SendOutcome::Ambiguous, Out::Ambiguous},
+    {Reason::ExceptionDuringSend, SendOutcome::Ambiguous, Out::Ambiguous},
+    {Reason::SuccessOverCap, SendOutcome::EffectAssumed, Out::EffectAssumed},
+    {Reason::SuccessTruncated, SendOutcome::EffectAssumed, Out::EffectAssumed},
+    {Reason::SuccessBodyReadFailed, SendOutcome::EffectAssumed, Out::EffectAssumed},
+    {Reason::SuccessDeadline, SendOutcome::EffectAssumed, Out::EffectAssumed},
+    {Reason::SuccessBodyEncoded, SendOutcome::EffectAssumed, Out::EffectAssumed},
+    {Reason::Complete, SendOutcome::Definite, Out::Delivered}, // a 200 and the rule says so
+};
+
+SendResult result_of(const ReasonRow& row) {
+    SendResult r;
+    r.core.reason = row.reason;
+    r.core.outcome = row.outcome;
+    r.core.status = 200;
+    r.core.response_headers = {{"Retry-After", "30"}, {"Location", "/items/x"}};
+    r.core.response_body = R"({"id":"abc"})";
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("T-0.2a classify_send_result: mapping table, mutation and read, over every "
+          "OutcomeReason",
+          "[outbound_prepare]") {
+    static_assert(std::size(kReasons) == kOutcomeReasonCount);
+    const auto m = create_item();
+    const auto rd = get_item();
+    for (const auto& row : kReasons) {
+        const auto result = result_of(row);
+        INFO(reason_name(row.reason));
+        // A mutation.
+        const auto v = classify_send_result(m, result, ctx());
+        CHECK(v.transport_reason == row.reason);
+        CHECK(v.verdict.evaluation.outcome == row.mutation);
+        CHECK_FALSE(v.verdict.evaluation.undecidable);
+        if (row.outcome == SendOutcome::Definite) {
+            // The evaluator ran: a 200, the rule decided, the reference and the header were read,
+            // and the Retry-After fact is there.
+            CHECK(v.verdict.evaluation.by_rule);
+            CHECK(v.verdict.extracted.reference == std::optional<std::string>{"abc"});
+            REQUIRE(v.verdict.extracted.values.size() == 1);
+            CHECK(v.verdict.extracted.values[0] ==
+                  std::pair<std::string, std::string>{"where", "/items/x"});
+            REQUIRE(v.verdict.evaluation.retry_after.has_value());
+            CHECK(v.verdict.evaluation.retry_after->delay == 30s);
+        } else {
+            // Not a complete response: no rule, no Retry-After fact, no extracted value, even
+            // though the result holds headers and a body.
+            CHECK_FALSE(v.verdict.evaluation.by_rule);
+            CHECK_FALSE(v.verdict.evaluation.rule_index.has_value());
+            CHECK_FALSE(v.verdict.evaluation.retry_after.has_value());
+            CHECK_FALSE(v.verdict.extracted.reference.has_value());
+            CHECK(v.verdict.extracted.values.empty());
+            CHECK(v.verdict.extracted.faults.empty());
+        }
+        // A read: the evaluator for a complete response, ReadFailed for everything else.
+        const auto r = classify_send_result(rd, result, ctx());
+        CHECK(r.transport_reason == row.reason);
+        CHECK(r.verdict.evaluation.outcome ==
+              (row.outcome == SendOutcome::Definite ? Out::Delivered : Out::ReadFailed));
+        CHECK_FALSE(r.verdict.evaluation.undecidable);
+        CHECK(r.verdict.extracted.reference == std::nullopt);
+    }
+    // A complete response reads as the response says: a mutation's 429 is Throttled by rule, a 500
+    // is Ambiguous, a 404 is Rejected.
+    const auto with_status = [&](int status) {
+        auto r = result_of(kReasons[std::size(kReasons) - 1]);
+        r.core.status = status;
+        return classify_send_result(m, r, ctx()).verdict.evaluation;
+    };
+    CHECK(with_status(429).outcome == Out::Throttled);
+    CHECK(with_status(500).outcome == Out::Ambiguous);
+    CHECK(with_status(404).outcome == Out::Rejected);
+    // The body the transport dropped (not identity) is unusable, not parsed.
+    auto dropped = result_of(kReasons[std::size(kReasons) - 1]);
+    dropped.core.body_not_identity = true;
+    dropped.core.response_body.clear();
+    const auto d = classify_send_result(m, dropped, ctx());
+    // The status-only rule needs no body and decides; the reference needs it, so it is a fault
+    // and the success becomes an assumed effect (the Location header alone is not the reference).
+    CHECK(d.verdict.evaluation.by_rule);
+    CHECK(d.verdict.evaluation.outcome == Out::EffectAssumed);
+    REQUIRE(d.verdict.extracted.faults.size() == 1);
+    CHECK(d.verdict.extracted.faults[0] ==
+          std::pair<std::string, ExtractFault>{"id", ExtractFault::Absent});
+    CHECK_FALSE(d.verdict.extracted.reference.has_value());
+}
+
+TEST_CASE("T-0.2a an inconsistent outcome and reason fails closed", "[outbound_prepare]") {
+    // Each pair disagrees with outcome_of(reason): written out, not derived.
+    const std::pair<SendOutcome, Reason> pairs[] = {
+        {SendOutcome::Definite, Reason::InvalidRequest},
+        {SendOutcome::Definite, Reason::FinalMidBody},
+        {SendOutcome::Definite, Reason::SuccessTruncated},
+        {SendOutcome::NotSent, Reason::Complete},
+        {SendOutcome::NotSent, Reason::FinalBeforeBody},
+        {SendOutcome::Ambiguous, Reason::Complete},
+        {SendOutcome::Ambiguous, Reason::InvalidRequest},
+        {SendOutcome::EffectAssumed, Reason::Complete},
+        {SendOutcome::EffectAssumed, Reason::DeadlineExceeded},
+        {static_cast<SendOutcome>(9), Reason::Complete},
+        {static_cast<SendOutcome>(9), Reason::InvalidRequest},
+    };
+    const auto m = create_item();
+    const auto rd = get_item();
+    for (const auto& [outcome, reason] : pairs) {
+        SendResult r;
+        r.core.outcome = outcome;
+        r.core.reason = reason;
+        r.core.status = 200; // a 200 the rule would deliver, were the result believed
+        r.core.response_headers = {{"Location", "/items/x"}};
+        r.core.response_body = R"({"id":"abc"})";
+        INFO(reason_name(reason));
+        const auto v = classify_send_result(m, r, ctx());
+        CHECK(v.verdict.evaluation.outcome == Out::Ambiguous);
+        CHECK(v.verdict.evaluation.undecidable);
+        CHECK_FALSE(v.verdict.evaluation.by_rule);
+        CHECK_FALSE(v.verdict.extracted.reference.has_value());
+        CHECK(v.transport_reason == reason);
+        const auto rv = classify_send_result(rd, r, ctx());
+        CHECK(rv.verdict.evaluation.outcome == Out::ReadFailed);
+        CHECK(rv.verdict.evaluation.undecidable);
+    }
+    // A definition whose effect is outside the enum: Ambiguous and undecidable, never a verdict.
+    auto odd = create_item();
+    odd.effect = Effect::kCount;
+    for (const auto& row : kReasons) {
+        const auto v = classify_send_result(odd, result_of(row), ctx());
+        CHECK(v.verdict.evaluation.outcome == Out::Ambiguous);
+        CHECK(v.verdict.evaluation.undecidable);
+    }
+}
+
+TEST_CASE("T-0.2d the transport refuses each of its six names and the registry reserves each",
+          "[outbound_prepare]") {
+    // A send with one of these headers is NotSent InvalidRequest before the destination is looked
+    // up, so no listener is needed and the lookup is never called.
+    auto lookups = std::make_shared<std::atomic<int>>(0);
+    const tst::net::LookupFn counting = [lookups](const std::string&) {
+        lookups->fetch_add(1);
+        return tst::net::ResolveResult{tst::net::ResolveStatus::kNotFound, {}};
+    };
+    HttplibOutboundTransport t(tst::test_config(), counting,
+                               std::make_shared<tst::net::ResolverPool>());
+    const auto send_with = [&](std::string name) {
+        auto req = tst::request("http://127.0.0.1:9/x", "POST", "{}", "application/json");
+        req.headers.emplace_back(std::move(name), "x");
+        return t.send(req, tst::deadline_in(2s));
+    };
+    for (const char* name : {"Expect", "Accept-Encoding", "Host", "Content-Length",
+                             "Transfer-Encoding", "Connection"}) {
+        for (const std::string& spelling : {std::string(name), lower(name)}) {
+            INFO(spelling);
+            const auto res = send_with(spelling);
+            CHECK(res.core.outcome == SendOutcome::NotSent);
+            CHECK(res.core.reason == Reason::InvalidRequest);
+            CHECK(header_reserved(spelling)); // a definition cannot set it either
+        }
+    }
+    CHECK(lookups->load() == 0);
+    // The positive twin: an ordinary header gets past validation and reaches the lookup, which
+    // answers "not found".
+    const auto ok = send_with("X-Request-Id");
+    CHECK(ok.core.reason == Reason::DestinationUnresolved);
+    CHECK(lookups->load() == 1);
+    CHECK_FALSE(header_reserved("X-Request-Id"));
+}
+
+TEST_CASE("T-E2E a rendered request reaches the fake vendor: request line byte for byte, each "
+          "header with its exact value, the body's length",
+          "[outbound_prepare]") {
+    fv::Listener l;
+    REQUIRE(l.ok());
+    const auto def = create_item();
+    VariableValues vars{{"item", "a b"}};
+    auto r = render(def, RenderInput{"/api/v1", AuthInjection{AuthScheme::BearerStatic, ""}, vars, ""});
+    REQUIRE(r.has_value());
+    const std::string expected_body = R"({"kind":"fixed","n":3,"name":"a b"})";
+    REQUIRE(r->body == expected_body);
+
+    auto prepared = to_prepared_request(std::move(*r), "http", "127.0.0.1:" + std::to_string(l.port()),
+                                        yuzu::server::DestinationPolicy::legacy_delivery());
+    REQUIRE(prepared.has_value());
+    const std::string token = "tok-0123456789";
+    const std::vector<std::uint8_t> secret(token.begin(), token.end());
+    REQUIRE(inject_credential(prepared->request, prepared->auth,
+                              CredentialView{{}, std::span<const std::uint8_t>{secret}})
+                .has_value());
+
+    HttplibOutboundTransport t(tst::test_config(), tst::fixed_lookup({"127.0.0.1"}),
+                               std::make_shared<tst::net::ResolverPool>());
+    const auto res = t.send(prepared->request, tst::deadline_in(3s));
+    CHECK(res.core.outcome == SendOutcome::Definite);
+    CHECK(res.core.reason == Reason::Complete);
+    CHECK(res.core.status == 200);
+
+    const auto cs = tst::settled(l, 1);
+    INFO(tst::describe(cs));
+    REQUIRE(cs.size() == 1);
+    const auto& head = cs[0].request_head;
+    const auto eol = head.find("\r\n");
+    REQUIRE(eol != std::string::npos);
+    // The request line is the rendered target, byte for byte: the transport added no encoding.
+    CHECK(head.substr(0, eol) == "POST /api/v1/items/a%20b?mode=strict HTTP/1.1");
+    // Each rendered header, the credential header and the content headers arrive with their exact
+    // values (the transport and httplib add others of their own).
+    const auto lowered = lower(head);
+    CHECK(lowered.find("\r\nx-request-id: req-a b\r\n") != std::string::npos);
+    CHECK(lowered.find("\r\nauthorization: bearer tok-0123456789\r\n") != std::string::npos);
+    CHECK(lowered.find("\r\ncontent-type: application/json\r\n") != std::string::npos);
+    CHECK(lowered.find("\r\ncontent-length: " + std::to_string(expected_body.size()) + "\r\n") !=
+          std::string::npos);
+    // The body arrives whole. The fixture records its length, not its bytes.
+    CHECK(cs[0].body_complete);
+    CHECK(cs[0].body_bytes_received == expected_body.size());
+    CHECK(cs[0].declared_content_length == std::optional<std::uint64_t>{expected_body.size()});
+}
+
+TEST_CASE("T-E2E a 200 from the fake vendor evaluates to Delivered through classify_send_result",
+          "[outbound_prepare]") {
+    fv::Response answer;
+    answer.status = 200;
+    answer.headers = {{"Location", "/items/abc"}};
+    answer.body = R"({"id":"abc"})";
+    fv::ListenerOptions opts;
+    opts.fallback = fv::Script::respond(answer);
+    fv::Listener l{opts};
+    REQUIRE(l.ok());
+
+    const auto def = create_item();
+    VariableValues vars{{"item", "abc"}};
+    auto r = render(def, RenderInput{"", AuthInjection{AuthScheme::None, ""}, vars, ""});
+    REQUIRE(r.has_value());
+    auto prepared = to_prepared_request(std::move(*r), "http", "127.0.0.1:" + std::to_string(l.port()),
+                                        yuzu::server::DestinationPolicy::legacy_delivery());
+    REQUIRE(prepared.has_value());
+    HttplibOutboundTransport t(tst::test_config(), tst::fixed_lookup({"127.0.0.1"}),
+                               std::make_shared<tst::net::ResolverPool>());
+    const auto res = t.send(prepared->request, tst::deadline_in(3s));
+    REQUIRE(res.core.outcome == SendOutcome::Definite);
+
+    const auto v = classify_send_result(def, res, ctx());
+    CHECK(v.transport_reason == Reason::Complete);
+    CHECK(v.verdict.evaluation.outcome == Out::Delivered);
+    CHECK(v.verdict.evaluation.by_rule);
+    CHECK(v.verdict.evaluation.rule_index == std::optional<std::size_t>{0});
+    CHECK(v.verdict.extracted.reference == std::optional<std::string>{"abc"});
+    REQUIRE(v.verdict.extracted.values.size() == 1);
+    CHECK(v.verdict.extracted.values[0] ==
+          std::pair<std::string, std::string>{"where", "/items/abc"});
+    CHECK(v.verdict.extracted.faults.empty());
+
+    // A 429 with Retry-After from a second listener: Throttled by rule, the fact filled.
+    fv::Response slow;
+    slow.status = 429;
+    slow.headers = {{"Retry-After", "30"}};
+    fv::ListenerOptions slow_opts;
+    slow_opts.fallback = fv::Script::respond(slow);
+    fv::Listener l2{slow_opts};
+    REQUIRE(l2.ok());
+    auto r2 = render(def, RenderInput{"", AuthInjection{AuthScheme::None, ""}, vars, ""});
+    REQUIRE(r2.has_value());
+    auto p2 = to_prepared_request(std::move(*r2), "http", "127.0.0.1:" + std::to_string(l2.port()),
+                                  yuzu::server::DestinationPolicy::legacy_delivery());
+    REQUIRE(p2.has_value());
+    const auto res2 = t.send(p2->request, tst::deadline_in(3s));
+    REQUIRE(res2.core.outcome == SendOutcome::Definite);
+    const auto v2 = classify_send_result(def, res2, ctx());
+    CHECK(v2.verdict.evaluation.outcome == Out::Throttled);
+    CHECK(v2.verdict.evaluation.by_rule);
+    REQUIRE(v2.verdict.evaluation.retry_after.has_value());
+    CHECK(v2.verdict.evaluation.retry_after->delay == 30s);
+}
