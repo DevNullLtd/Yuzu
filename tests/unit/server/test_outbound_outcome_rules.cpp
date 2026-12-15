@@ -1030,10 +1030,12 @@ TEST_CASE("T-OUT evaluator validates the definition on entry (G8-B1..B3)", "[out
     // validator refuses. The verdict must be Ambiguous (a mutation) or ReadFailed (a read), with
     // undecidable set, no rule named, and nothing extracted.
     const auto broken_mutation = [](std::vector<OutcomeRule> rules,
-                                    std::vector<std::uint16_t> not_processed = {}) {
+                                    std::vector<std::uint16_t> not_processed = {},
+                                    std::vector<ExtractionSpec> extraction = {}) {
         auto m = mutation({status_rule(204, 204, RuleOutcome::Delivered)});
         m.rules = std::move(rules);
         m.not_processed = std::move(not_processed);
+        m.extraction = std::move(extraction);
         const auto fault = validate_definition(m);
         INFO("the broken definition must fail validation");
         REQUIRE(fault.has_value());
@@ -1056,6 +1058,15 @@ TEST_CASE("T-OUT evaluator validates the definition on entry (G8-B1..B3)", "[out
     // rule matching, the response at that status: not "NoEffect".
     for (const int s : {500, 408, 409, 302, 200, 150, 600, 0})
         check_closed(broken_mutation({}, {static_cast<std::uint16_t>(s)}), s);
+
+    // The same refusal with a rule that would deliver and extractions that would read: a reference,
+    // a header value and a value the response does not hold (a fault). Nothing is extracted, so the
+    // reference, the values and the faults are each empty (they would not be if the definition were
+    // validated after the extraction instead of before).
+    check_closed(broken_mutation({status_rule(200, 299, RuleOutcome::Delivered)}, {500},
+                                 {json_spec("id", "/id", true), header_spec("where", "Location"),
+                                  json_spec("missing", "/missing")}),
+                 200);
 
     // G8-B2: a 2xx rule that says Rejected, AuthFailed or Throttled with no pointer.
     for (const auto o : {RuleOutcome::Rejected, RuleOutcome::AuthFailed, RuleOutcome::Throttled}) {

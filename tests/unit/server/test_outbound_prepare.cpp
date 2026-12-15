@@ -397,11 +397,16 @@ TEST_CASE("T-0.2a classify_send_result reads a definition the validator refuses 
     auto assumed = create_item();
     assumed.rules = {OutcomeRule{404, 404, std::nullopt, std::nullopt, RuleOutcome::EffectAssumed}};
     REQUIRE(validate_definition(assumed).has_value());
-    for (const auto* def : {&np, &assumed}) {
+    // The same {500} list on create_item(), which delivers a 200 and extracts a reference and a
+    // header: the response is a 200 the rule would deliver, and nothing is extracted.
+    auto extracting = create_item();
+    extracting.not_processed = {500};
+    REQUIRE(validate_definition(extracting).has_value());
+    for (const auto* def : {&np, &assumed, &extracting}) {
         SendResult r;
         r.core.outcome = SendOutcome::Definite;
         r.core.reason = Reason::Complete;
-        r.core.status = def == &np ? 500 : 404;
+        r.core.status = def == &np ? 500 : def == &assumed ? 404 : 200;
         r.core.response_headers = {{"Location", "/items/x"}};
         r.core.response_body = R"({"id":"abc"})";
         const auto v = classify_send_result(*def, r, ctx());
@@ -409,6 +414,8 @@ TEST_CASE("T-0.2a classify_send_result reads a definition the validator refuses 
         CHECK(v.verdict.evaluation.undecidable);
         CHECK_FALSE(v.verdict.evaluation.by_rule);
         CHECK_FALSE(v.verdict.extracted.reference.has_value());
+        CHECK(v.verdict.extracted.values.empty());
+        CHECK(v.verdict.extracted.faults.empty());
     }
 }
 
