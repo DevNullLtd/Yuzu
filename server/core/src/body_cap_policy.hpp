@@ -546,8 +546,9 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     {"POST", "/fragments/instructions/yaml-preview", 3149824u, false, "instruction_yaml", kJsonValuesOff},
 
     // /api/v1/hardware — the Hardware CI list/record/sync REST v1 twin
-    // (hardware_routes.cpp). ANY method: GET /api/v1/hardware and
-    // GET /api/v1/hardware/{id} are bodyless list/record reads; only
+    // (hardware_routes.cpp). ANY method: GET /api/v1/hardware,
+    // GET /api/v1/hardware/{id} and GET /api/v1/hardware/{id}/actions are
+    // bodyless reads; only
     // POST /api/v1/hardware/{id}/sync and the fleet fan-out POST
     // /api/v1/hardware/sync carry a body. The first is a single JSON object
     // with one short "source" token (one of 5 fixed literals, e.g.

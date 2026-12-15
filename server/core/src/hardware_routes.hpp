@@ -27,7 +27,7 @@
 #include "dex_routes.hpp"            // DexAgentResponse (ResponsesFn return type)
 #include "execution_tracker.hpp"     // Execution (the sync status read)
 #include "forensics_visibility.hpp"  // ForensicsVisibilityFn (#4990)
-#include "hardware_action_form.hpp"  // ActionFormSpec
+#include "hardware_actions_model.hpp" // HwPluginActions, HwActionRow, the catalogue providers
 #include "hardware_ci_page_model.hpp" // hardware_ci_page::Reader (the bulk CI page)
 #include "device_removals_epoch_bump.hpp" // EpochBumpFn + the shared bump body/audit/result text
 #include "device_removals_page_model.hpp" // device_removals_page::Reader (the removals feed)
@@ -157,31 +157,6 @@ std::string render_hardware_not_found(const std::string& agent_id);
 /// distinct from `render_hardware_not_found`.
 std::string render_hardware_roster_unreadable(const std::string& agent_id);
 
-/// One plugin's advertised actions, as reported by a connected agent — a light
-/// mirror of `AgentRegistry::PluginMeta` that keeps gRPC/registry headers out of
-/// this header (only the .cpp wiring in server.cpp touches `AgentRegistry`
-/// directly). Populated by `Deps::ActionsFn`.
-struct HwPluginActions {
-    std::string name;
-    std::string version;
-    std::vector<std::string> actions;
-};
-
-/// One row of the Actions lens's generic action runner. `cap` is `nullopt` when
-/// `plugin.action` fails `CommandCapabilityRegistry::classify` (Unclassified —
-/// not in the compile-time catalogue — or Ambiguous, two fragments claiming the
-/// same pair) — POST /api/command would 400 either case, so the row renders
-/// disabled rather than offering a Run button that can only fail.
-struct HwActionRow {
-    std::string plugin;
-    std::string action;
-    std::string description;
-    std::optional<CommandCapability> cap;
-    bool ambiguous{false};
-    bool bad_ident{false};
-    ActionFormSpec form;
-};
-
 enum class HwActionsState { Ready, Offline, NoExecute, Unavailable };
 
 /// The Actions lens: every `plugin.action` the connected agent reports, grouped by
@@ -190,8 +165,11 @@ enum class HwActionsState { Ready, Offline, NoExecute, Unavailable };
 /// session (actions dispatch to a connected agent only); `NoExecute` = the caller
 /// lacks Execution:Execute for this device (the list/CI-record Read gate already
 /// passed — this is a stricter probe, same idiom as the Live-info panel).
+/// `definitions_refused` adds a note to a Ready list: the caller may not see the parameters
+/// taken from instruction definitions.
 std::string render_hardware_actions_lens(const std::string& agent_id, const std::string& hostname,
-                                         const std::vector<HwActionRow>& rows, HwActionsState state);
+                                         const std::vector<HwActionRow>& rows, HwActionsState state,
+                                         bool definitions_refused = false);
 
 /// The Run button's dispatch result panel. Ordering here matches
 /// `device_routes.cpp`'s live-info result idiom: Pending polls again via
@@ -270,20 +248,11 @@ public:
     /// for rows they do not render.
     using CiDetailFn = std::function<HardwareCiDetail(const std::string& agent_id, CiRead read)>;
 
-    /// One connected agent's advertised plugins/actions — `nullopt` when the agent
-    /// has no live session (actions are dispatch-to-a-connected-agent only, unlike
-    /// the CI record which is offline-survivable).
-    using ActionsFn = std::function<std::optional<std::vector<HwPluginActions>>(const std::string& agent_id)>;
-
-    using ClassifyFn = std::function<std::expected<CommandCapability, ClassificationError>(
-        std::string_view plugin, std::string_view action)>;
-
-    /// Enabled `InstructionDefinition`s' `parameter_schema` for one plugin, keyed by
-    /// action name (object-shaped schemas only — the same filter
-    /// `discover_routes.cpp`'s catalogue join applies). An action with no entry
-    /// renders the free-form key=value textarea.
-    using SchemaFn =
-        std::function<std::unordered_map<std::string, std::string>(const std::string& plugin)>;
+    /// The catalogue providers of the Actions lens and its REST twin (see
+    /// `hardware_actions_model.hpp` for each contract).
+    using ActionsFn = HwActionsFn;
+    using ClassifyFn = HwClassifyFn;
+    using SchemaFn = HwSchemaFn;
 
     /// Reads the replies to `command_id` from `agent_id`. The `ResponseTierFilter` is REQUIRED
     /// (#4990): the caller names what it may read with respect to the Forensics tier, the store
@@ -319,9 +288,17 @@ public:
     /// process (sessions are per process, so a device attached to another replica reads the same
     /// as a disconnected one).
     using AgentVersionFn = std::function<std::optional<std::string>(const std::string& agent_id)>;
-    /// One plugin's pre-serialised plugin-docs manifest JSON (`plugin_docs_manifest`),
-    /// nullopt when no manifest documents that plugin.
-    using ManifestFn = std::function<std::optional<std::string>(const std::string& plugin)>;
+    /// One plugin's plugin-docs manifest JSON (see `HwManifestFn`).
+    using ManifestFn = HwManifestFn;
+    /// May this session be shown parameters derived from an instruction definition by the Actions
+    /// lens and its twins? Production wires one closure in server.cpp:
+    /// `may_read_hw_definition_parameters` over the RBAC store.
+    using DefinitionReadFn = HwDefinitionReadFn;
+
+    /// The catalogue's agent-OS provider over the CI record's identity (`CiRead::RecordOnly`),
+    /// "" when unknown. `action_sources()` and the MCP `list_device_actions` wiring both build
+    /// theirs here. An empty `ci_detail_fn` gives an empty provider.
+    [[nodiscard]] static HwAgentOsFn agent_os_from_ci(CiDetailFn ci_detail_fn);
 
     /// DEX experience score 0-100 for one device (`dex_device_score`, one GROUP-BY
     /// query); -1 = not scored / store unwired. Called ONLY on the page's rendered
@@ -418,6 +395,9 @@ public:
         ScopedProbeFn scoped_probe_fn;
         const std::unordered_map<std::string, std::string>* action_descriptions{nullptr};
         ManifestFn manifest_fn;           // parameter hints (R2.5)
+        /// Who sees definition-derived parameters, on the Actions lens and on
+        /// GET /api/v1/hardware/{id}/actions: empty omits them for every caller.
+        DefinitionReadFn definition_read_fn;
         SyncDispatchFn sync_dispatch_fn;  // Sync now (R2.3)
         AgentVersionFn agent_version_fn;  // Sync now version floor (R2.3)
         DexScoreFn dex_score_fn;          // Devices-page merge (round 3)
@@ -480,6 +460,9 @@ private:
     /// Counts a lookup DEGRADE (only) on `hardware_ci`.
     [[nodiscard]] bool poll_binds_(const auth::Session& session, const std::string& command_id,
                                    const std::string& plugin) const;
+
+    /// The catalogue providers, assembled from `deps_` for the lens and the REST twin.
+    [[nodiscard]] HwActionSources action_sources() const;
 
     /// What the CI record may offer THIS caller for THIS device (sync button state,
     /// tag controls) — probes run here, in the route layer, never in a renderer.

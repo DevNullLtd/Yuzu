@@ -67,11 +67,12 @@ It scans string literals only (a small tokenizer skips `//` and `/* */` comments
 comment cannot trip it. Wired into tests/meson.build (suite 'docs') and docs-lint.yml.
 """
 import re
-import subprocess
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts" / "ci"))
+import bounded_git  # noqa: E402  (bounded git listing, #9637)
 STORE = "server/core/src/rbac_store.cpp"
 OWNER = "server/core/src/rbac_admin_authority_owner.cpp"
 FRAGMENT = "kAuthenticatableAdminGrantsFrom"
@@ -498,10 +499,9 @@ def main() -> int:
     _selfcheck()
     failures = []
 
-    files = subprocess.run(
-        ["git", "ls-files", "--", "server/core/src"],
-        cwd=REPO_ROOT, capture_output=True, text=True, check=True,
-    ).stdout.splitlines()
+    # Each listing refuses a skip-worktree entry only among the files its rule reads.
+    files = bounded_git.ls_files(REPO_ROOT, "--", "server/core/src",
+                                 reads=lambda rel: rel.endswith((".cpp", ".hpp", ".h", ".cc")))
     store_files = [f for f in files if f.startswith(STORE_PREFIX) and f.endswith((".cpp", ".hpp"))]
     if STORE not in store_files:
         failures.append(f"{STORE} is not tracked; the seam scan has nothing to check")
@@ -516,10 +516,10 @@ def main() -> int:
                 )
     # Rule 2: the mirror of rule 1. Also scans the public header, which lives outside src/.
     auth_files = [
-        f for f in subprocess.run(
-            ["git", "ls-files", "--", "server/core/src", "server/core/include"],
-            cwd=REPO_ROOT, capture_output=True, text=True, check=True,
-        ).stdout.splitlines()
+        f for f in bounded_git.ls_files(
+            REPO_ROOT, "--", "server/core/src", "server/core/include",
+            reads=lambda rel: rel.startswith(AUTH_PREFIXES) and rel.endswith((".cpp", ".hpp")),
+        )
         if f.startswith(AUTH_PREFIXES) and f.endswith((".cpp", ".hpp"))
     ]
     if "server/core/src/auth_db.cpp" not in auth_files:
@@ -537,10 +537,8 @@ def main() -> int:
     pred_sites = []
     unguarded_calls = []
     population_writes = []
-    for rel in subprocess.run(
-        ["git", "ls-files", "--", "server"],
-        cwd=REPO_ROOT, capture_output=True, text=True, check=True,
-    ).stdout.splitlines():
+    for rel in bounded_git.ls_files(REPO_ROOT, "--", "server",
+                                    reads=lambda rel: rel.endswith((".cpp", ".hpp", ".h", ".cc"))):
         if not rel.endswith((".cpp", ".hpp", ".h", ".cc")):
             continue
         text = (REPO_ROOT / rel).read_text(encoding="utf-8", errors="replace")

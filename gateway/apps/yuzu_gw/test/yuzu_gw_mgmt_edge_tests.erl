@@ -153,7 +153,7 @@ ceiling(Entry, Kind) ->
 %%% 2. The deadline hierarchy
 %%%-------------------------------------------------------------------
 
-%% 600 SendCommand streams on one connection share one client deadline, 2 s
+%% 600 SendCommand streams on one connection share one client deadline, 10 s
 %% out, and every handler blocks (agents that never answer): the shape of a
 %% mass dispatch whose agents are gone, the server's calls all expiring
 %% together. The client does what a gRPC client does at its deadline: it resets
@@ -163,6 +163,20 @@ ceiling(Entry, Kind) ->
 %% client's the gateway answers too late and the client cancels; answered a
 %% margin early, every stream ends DEADLINE_EXCEEDED before the client's
 %% deadline, the client has nothing to cancel, and the connection still serves.
+%%
+%% 10 s, not less: it is the shortest timeout whose margin is about the full
+%% second a production call gets (deadline_ms/1 caps the margin at 1 s, reached
+%% at 10 s; the server's calls are 300 s; each stream's grpc-timeout is the time
+%% left when it is sent, so later streams get slightly less). The client, the
+%% gateway and every handler share one VM here, so the margin must also absorb
+%% the time a starved VM takes to receive 600 requests and to write and read 600
+%% statuses. At 2 s (a 200 ms margin) a CPU-starved CI box ran out of it
+%% (#10225: 484 of 600 streams still open at the client's deadline). A gateway
+%% with no margin still leaves every stream open at the client's deadline and
+%% fails the first assertion here; at 10 s that open count, not a closed
+%% connection, is what catches it, because Cowboy counts resets in 10 s periods,
+%% the first starting with the connection, and a burst just after one period
+%% ends need not trip the limit.
 mgmt_deadline_before_caller_test_() ->
     {setup, fun setup/0, fun cleanup/1,
      {timeout, 60, fun mgmt_deadline_before_caller/0}}.
@@ -172,7 +186,7 @@ mgmt_deadline_before_caller() ->
     {C, Mon} = open(Port),
     try
         N = 600,
-        Deadline = erlang:monotonic_time(microsecond) + 2000 * 1000,
+        Deadline = erlang:monotonic_time(microsecond) + 10000 * 1000,
         Refs = [send_command(C, <<"sleep">>, <<>>,
                              [{<<"grpc-timeout">>, timeout_header(Deadline)}]) ||
                    _ <- lists:seq(1, N)],
@@ -353,42 +367,51 @@ await_waiting(N, Deadline, Acc) ->
 %% Every stream's outcome as {GrpcStatus, DataBytes}, and whether the
 %% connection is still `alive' or went `down' first. A stream the connection
 %% took with it reads {down, _}.
+%%
+%% The streams still pending are counted, not found by a scan of every stream
+%% per message (600 scans of 600 streams in the deadline test, client work a
+%% starved VM takes out of the gateway's margin).
 collect(C, Mon, Refs, Timeout) ->
     Deadline = erlang:monotonic_time(millisecond) + Timeout,
-    collect(C, Mon, maps:from_list([{R, {pending, 0}} || R <- Refs]), Deadline, alive).
+    Acc = maps:from_list([{R, {pending, 0}} || R <- Refs]),
+    collect(C, Mon, Acc, map_size(Acc), Deadline, alive).
 
-collect(C, Mon, Acc, Deadline, Down) ->
-    case [R || {R, {pending, _}} <- maps:to_list(Acc)] of
-        [] ->
-            {Acc, Down};
-        _ when Down =/= alive ->
-            {maps:map(fun(_, {pending, D}) -> {down, D}; (_, V) -> V end, Acc), Down};
-        _ ->
-            Left = max(0, Deadline - erlang:monotonic_time(millisecond)),
-            receive
-                {gun_response, C, R, fin, _, H} when is_map_key(R, Acc) ->
-                    collect(C, Mon, done(R, H, Acc), Deadline, Down);
-                {gun_response, C, _R, nofin, _, _} ->
-                    collect(C, Mon, Acc, Deadline, Down);
-                {gun_data, C, R, _, Data} when is_map_key(R, Acc) ->
-                    {pending, D} = maps:get(R, Acc),
-                    collect(C, Mon, Acc#{R := {pending, D + byte_size(Data)}}, Deadline, Down);
-                {gun_trailers, C, R, H} when is_map_key(R, Acc) ->
-                    collect(C, Mon, done(R, H, Acc), Deadline, Down);
-                {gun_error, C, R, Reason} when is_map_key(R, Acc) ->
-                    {_, D} = maps:get(R, Acc),
-                    collect(C, Mon, Acc#{R := {{error, Reason}, D}}, Deadline, Down);
-                {gun_error, C, _Reason} ->
-                    collect(C, Mon, Acc, Deadline, connection_error);
-                {gun_down, C, _, Reason, _} ->
-                    collect(C, Mon, Acc, Deadline, {gun_down, Reason});
-                {'DOWN', Mon, process, C, Reason} ->
-                    collect(C, Mon, Acc, Deadline, {down, Reason})
-            after Left ->
-                {Acc, Down}
-            end
+collect(_C, _Mon, Acc, 0, _Deadline, Down) ->
+    {Acc, Down};
+collect(_C, _Mon, Acc, _Pending, _Deadline, Down) when Down =/= alive ->
+    {maps:map(fun(_, {pending, D}) -> {down, D}; (_, V) -> V end, Acc), Down};
+collect(C, Mon, Acc, Pending, Deadline, Down) ->
+    Left = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    receive
+        {gun_response, C, R, fin, _, H} when is_map_key(R, Acc) ->
+            ended(C, Mon, R, proplists:get_value(<<"grpc-status">>, H), Acc, Pending,
+                  Deadline, Down);
+        {gun_response, C, _R, nofin, _, _} ->
+            collect(C, Mon, Acc, Pending, Deadline, Down);
+        {gun_data, C, R, _, Data} when is_map_key(R, Acc) ->
+            {pending, D} = maps:get(R, Acc),
+            collect(C, Mon, Acc#{R := {pending, D + byte_size(Data)}}, Pending, Deadline,
+                    Down);
+        {gun_trailers, C, R, H} when is_map_key(R, Acc) ->
+            ended(C, Mon, R, proplists:get_value(<<"grpc-status">>, H), Acc, Pending,
+                  Deadline, Down);
+        {gun_error, C, R, Reason} when is_map_key(R, Acc) ->
+            ended(C, Mon, R, {error, Reason}, Acc, Pending, Deadline, Down);
+        {gun_error, C, _Reason} ->
+            collect(C, Mon, Acc, Pending, Deadline, connection_error);
+        {gun_down, C, _, Reason, _} ->
+            collect(C, Mon, Acc, Pending, Deadline, {gun_down, Reason});
+        {'DOWN', Mon, process, C, Reason} ->
+            collect(C, Mon, Acc, Pending, Deadline, {down, Reason})
+    after Left ->
+        {Acc, Down}
     end.
 
-done(R, Headers, Acc) ->
-    {_, D} = maps:get(R, Acc),
-    Acc#{R := {proplists:get_value(<<"grpc-status">>, Headers), D}}.
+%% Stream R ended with Outcome (a grpc-status, or {error, Reason}).
+ended(C, Mon, R, Outcome, Acc, Pending, Deadline, Down) ->
+    {Was, D} = maps:get(R, Acc),
+    Pending1 = case Was of
+                   pending -> Pending - 1;
+                   _ -> Pending
+               end,
+    collect(C, Mon, Acc#{R := {Outcome, D}}, Pending1, Deadline, Down).

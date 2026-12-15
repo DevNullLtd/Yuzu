@@ -977,6 +977,7 @@ yuzu_server_core_lib = static_library(
     'src/offline_endpoint_store.cpp',
     'src/notification_store.cpp',
     'src/webhook_store.cpp',
+    'src/outbound_transport.cpp',   # #9380: outbound HTTP transport (no caller yet; the sender lands later)
     'src/offload_target_store.cpp',
     'src/directory_sync.cpp',
     'src/patch_manager.cpp',
@@ -1102,6 +1103,7 @@ yuzu_server_routes_lib = static_library(
     'src/device_estate_routes.cpp',
     'src/hardware_routes.cpp',
     'src/hardware_ui.cpp',
+    'src/hardware_actions_model.cpp',
     'src/hardware_actions_ui.cpp',
     'src/sle_routes.cpp',
     'src/crypto_routes.cpp',  # /crypto slice 1: page + fragments + REST v1 route owner
