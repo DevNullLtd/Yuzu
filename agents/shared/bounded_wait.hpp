@@ -142,6 +142,10 @@ private:
 
 } // namespace detail
 
+/// How long a wait goes on once its `give_up` flag is set: long enough for a healthy call that reads the same
+/// flag to answer, short enough that a stalled one holds no shutdown.
+inline constexpr std::chrono::milliseconds kGiveUpGrace{2000};
+
 /// Why a caller sometimes needs more than `std::nullopt`.
 ///
 /// bounded_call() collapses two very different outcomes into one empty
@@ -171,8 +175,11 @@ struct BoundedCallResult {
 
 /// bounded_call() with the outcome distinguished. bounded_call() below is a
 /// thin wrapper over this, so the two can never diverge in behaviour.
+/// `give_up` (may be null; read by the calling thread only): once it is set the wait ends within kGiveUpGrace
+/// and the call reads TimedOut, as one past its deadline.
 template <typename Fn>
-auto bounded_call_ex(std::chrono::milliseconds timeout, Fn fn) -> BoundedCallResult<Fn> {
+auto bounded_call_ex(std::chrono::milliseconds timeout, Fn fn, const std::atomic<bool>* give_up = nullptr)
+    -> BoundedCallResult<Fn> {
     using Result = std::invoke_result_t<Fn>;
 
     auto guard = detail::OutstandingCallGuard::try_acquire();
@@ -232,7 +239,27 @@ auto bounded_call_ex(std::chrono::milliseconds timeout, Fn fn) -> BoundedCallRes
     }
 
     std::unique_lock<std::mutex> lock(state->mtx);
-    if (state->cv.wait_for(lock, timeout, [&] { return state->done; })) {
+    const auto done = [&] { return state->done; };
+    bool finished = false;
+    if (give_up == nullptr) {
+        finished = state->cv.wait_for(lock, timeout, done);
+    } else {
+        constexpr std::chrono::milliseconds kPoll{100};
+        auto until = std::chrono::steady_clock::now() + timeout;
+        bool stopping = false;
+        for (;;) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!stopping && give_up->load(std::memory_order_acquire)) {
+                stopping = true;
+                if (now + kGiveUpGrace < until)
+                    until = now + kGiveUpGrace;
+            }
+            finished = state->cv.wait_until(lock, now + kPoll < until ? now + kPoll : until, done);
+            if (finished || std::chrono::steady_clock::now() >= until)
+                break;
+        }
+    }
+    if (finished) {
         if (state->threw)
             return {std::nullopt, BoundedCallStatus::TimedOut}; // threw: ended at once, no value
         return {std::move(state->value), BoundedCallStatus::Completed};

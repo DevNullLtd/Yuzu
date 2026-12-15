@@ -65,7 +65,9 @@
  * `cancel` is a flag from make_hash_cancel_flag(), read before the first query, before the data-right open and before every chunk; the
  * call's own stop point (its deadline) is read before the data-right open and before every chunk. Once
  * `cancel` is set the call ends with `cancelled` at the next of those points, with no digest; a cancel
- * that comes after the last chunk does not discard a digest that is finished and stamp-verified. A null
+ * that comes after the last chunk does not discard a digest that is finished and stamp-verified. A worker
+ * still blocked in the OS yuzu::shared::kGiveUpGrace after `cancel` was set is left behind: the call answers
+ * `TimedOut`. A null
  * `cancel` is never cancelled.
  *
  * THE RESULT. `status` says whether the call completed (BoundedStatus); every other field is empty

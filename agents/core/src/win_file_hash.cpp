@@ -267,16 +267,18 @@ HandleHashResult run(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops,
     const auto stop_at = yuzu::shared::HashClock::now() + deadline;
     // The worker owns its copies of everything it touches: it can outlive this call. One call in flight:
     // a second answers Busy at once and starts no worker.
+    // `cancel` also ends the wait: a read stalled in the OS never looks at the flag.
     auto flight = ::yuzu::agent::detail::bounded_single_flight(
         slot, deadline, SlotWait::none,
-        [ops = std::move(ops), max_bytes, stop_at, cancel = std::move(cancel), io_mode]() mutable {
+        [ops = std::move(ops), max_bytes, stop_at, cancel, io_mode]() mutable {
             // Moved into a local: the ops (and with them both handles) end with this body, before the driver
             // frees the slot, however late the OS returns. A moved-from unique_ptr is empty, so no other copy
             // of the closures is left to close them later or elsewhere.
             const std::unique_ptr<HandleHashOps> mine = std::move(ops);
             const BackgroundIo mode{io_mode}; // for the worker thread only, ended when the worker returns
             return hash_open_file(*mine, max_bytes, stop_at, cancel.get());
-        });
+        },
+        cancel.get());
     HandleHashResult out = flight.value ? std::move(*flight.value) : HandleHashResult{};
     out.status = flight.status; // a call that did not complete keeps no answer
     return out;
