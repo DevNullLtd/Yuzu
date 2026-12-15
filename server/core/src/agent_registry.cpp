@@ -1219,7 +1219,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "repeat with the cursor row until a slice answers without one, and read the coverage row "
          "(an empty result is never confusable with a partial or failed one); a busy answer has "
          "neither and does not end the search. The root is an absolute path, or on Windows a volume label "
-         "such as /C:, or * alone for every local volume of the device (on Linux and macOS it plans as /, and a "
+         "such as /C:, or * alone for every local volume of the device, at most 64 (on Linux and macOS it plans as /, and a "
          "container's overlay root is searched when every layer it names is a local directory; "
          "a mount that is not searched has its own row, and snapshot (an APFS snapshot mounted away "
          "from the root, a past state of a volume the search already covers: to search it, name its mount "

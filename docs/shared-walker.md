@@ -53,7 +53,7 @@ answers with, are in the plugin's
   cloud placeholder it would have to recall. What it skips is named in the answer (section 5).
 - Roots on Windows are a drive path, a volume GUID path or the label spelling the rows carry (`/C:/dir`,
   `/Volume{guid}/dir`); section 9 shows how the paths in the rows map back to them.
-- The root `*` alone is every eligible local volume of the device. It is not a path on any OS: on Linux and
+- The root `*` alone is every eligible local volume of the device, at most 64 per search. It is not a path on any OS: on Linux and
   macOS it plans exactly as `/`, and on Windows every volume the system lists is its own unit, discovered
   inside one 10 second budget. A container's overlay root, the volumes of one macOS container, the
   macOS data volume and a snapshot follow the volume plan's rules in the
@@ -91,7 +91,7 @@ row; repeat the same call with that token as `cursor` until a slice answers with
   repeat the same call later.
 - A slice that fails without a cursor is retried with the previous cursor, a bounded number of times by the
   caller. After an agent restart no earlier cursor works.
-- A plan of more than 64 volumes reports the rest in `volumes_dropped` and reads `partial`; the cursor carries only the volumes the plan kept, so a resumed search never reaches a dropped volume.
+- A plan of more than 64 volumes reports the rest in `volumes_dropped` and reads `partial`; the cursor carries only the volumes the plan kept, so a resumed search never reaches a dropped volume, and every later slice reads `partial`.
 - The search is not a snapshot. An entry created behind the resume point between two slices can be missed
   without a gap (section 5, `consistency`).
 

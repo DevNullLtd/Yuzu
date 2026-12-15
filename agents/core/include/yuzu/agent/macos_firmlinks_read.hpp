@@ -26,7 +26,7 @@
  * WHAT IS READ AND WHAT IS ANSWERED
  * ---------------------------------
  * Nothing is read unless the longest mount point at or above the list's path is `/` (a list that lies on another
- * mount is never opened). Then: one no-follow bounded read of /usr/share/firmlinks, parse_firmlinks, the pairs
+ * mount is never opened). Mount paths compare in macos_mount_fold. Then: one no-follow bounded read of /usr/share/firmlinks, parse_firmlinks, the pairs
  * probeable_firmlinks keeps (a side on any other mount than `/` and the Data volume is never looked up), and one
  * open of both sides of each kept pair, with no link followed at any hop, whose device and inode must be equal (verified_firmlinks). The answer is
  * the status plus the verified pairs, and `verified` is set ONLY for a Completed read of a list that parsed: a list
@@ -61,7 +61,7 @@ struct FirmlinksRead {
 };
 
 /// Reads the verified firmlinks in ONE bounded call. `mount_points` are the mount points of the host as the caller
-/// read them; the worker copies them. Out-of-line (agent-core only). No default arguments (see keychain_read.hpp).
+/// read them, with both spellings of every share (file_search::firmlink_probe_mounts); the worker copies them. Out-of-line (agent-core only). No default arguments (see keychain_read.hpp).
 YUZU_EXPORT FirmlinksRead read_macos_firmlinks(const std::vector<std::string>& mount_points,
                                                std::chrono::milliseconds deadline);
 

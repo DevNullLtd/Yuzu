@@ -116,7 +116,7 @@ spec:
         type: string
         displayName: Search Root
         description: >
-          The absolute directory to search from, or * alone for every local volume of the device. On Linux
+          The absolute directory to search from, or * alone for every local volume of the device, at most 64 per search. On Linux
           and macOS a root of / is the whole filesystem and * plans exactly as /. A
           trailing slash is ignored; empty, . and .. components, a doubled slash and a NUL
           byte are refused. On Windows the root is a drive path (C:\Users or C:/Users), a
