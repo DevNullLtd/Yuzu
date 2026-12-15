@@ -361,15 +361,6 @@ inline void wipe(std::string& s) {
     return names("pin-value") || names("pin-source");
 }
 
-/// Wipes a buffer when the scope ends, by return or by an exception.
-struct WipeOnExit {
-    std::string& s;
-    explicit WipeOnExit(std::string& buffer) : s(buffer) {}
-    WipeOnExit(const WipeOnExit&) = delete;
-    WipeOnExit& operator=(const WipeOnExit&) = delete;
-    ~WipeOnExit() { wipe(s); }
-};
-
 // Replaces an over-bound field with `-` and notes its byte length in `scope`. True when replaced. The
 // replacement is swapped in, not assigned: an assignment keeps the old heap capacity (it only shrinks size()),
 // so a row a parser retains would still hold the whole token.

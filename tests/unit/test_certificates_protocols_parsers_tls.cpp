@@ -198,19 +198,10 @@ TEST_CASE("protocols model: a sink that answers false stops the emitter at once"
     CHECK(out.rows() == 0);
 }
 
-TEST_CASE("protocols model: wipe empties a buffer, also when the scope that held it ends by an exception",
-          "[protocols][model]") {
+TEST_CASE("protocols model: wipe empties a text buffer", "[protocols][model]") {
     std::string s(64, 'k');
     detail::wipe(s);
     CHECK(s.empty());
-
-    std::string t = "secret";
-    try {
-        const detail::WipeOnExit guard{t};
-        throw std::runtime_error("a parser threw");
-    } catch (const std::runtime_error&) {
-    }
-    CHECK(t.empty());
 }
 
 TEST_CASE("protocols model: a parsed object's DER is a wiping block, wiped when the object goes, a throw included",

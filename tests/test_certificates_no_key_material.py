@@ -493,15 +493,13 @@ def wipe_guard_findings(src: str) -> list[str]:
     SecretArray, and no cd::WipeOnExit is named in the file. PlainDeleter (the deleter of the UTF-16 form and the
     decrypted bytes OpenSSL hands back) takes its length from a constructor with no default, holds it in a member with no
     initialiser, and its call operator cleanses that length and then frees, under a null check."""
-    ident = lexh.lex(src, keep_strings=False)
+    ident = lexh.code_only(src)
     out = []
     for fn, buf, spelling in WIPED_BUFFERS:
         body = _function_body(ident, re.compile(rf"\b{fn}\s*\([^)]*\)\s*\{{"))
         if not re.search(rf"(?<![\w:]){re.escape(spelling)}\s+{buf}\s*;", body):
             out.append(f"{KEYSTORE_FILE}: {fn}: {buf} is not declared as {spelling} (a digest or key derived from the "
                        "password is wiped by the wiping type on every exit)")
-    if re.search(r"\bWipeOnExit\b", ident):
-        out.append(f"{KEYSTORE_FILE}: names WipeOnExit (a buffer is owned by the wiping type, not by a guard)")
     struct = _function_body(ident, PLAIN_DELETER)
     if not PLAIN_DELETER_LENGTH.search(struct) or not PLAIN_DELETER_CTOR.search(struct):
         out.append(f"{KEYSTORE_FILE}: PlainDeleter does not hold `std::size_t length;` set by `explicit "
@@ -629,14 +627,12 @@ def read_wipe_guard_findings(name: str, src: str) -> list[str]:
     text is the pin."""
     if name != DISCOVER_FILE:
         return []
-    ident = lexh.lex(src, keep_strings=False)
+    ident = lexh.code_only(src)
     out = []
     decls = list(READ_RESULT_DECL.finditer(ident))
     if len(decls) != 4:
         out.append(f"{name}: expected 4 read results in file_reader (the sniff, the read, the second read and the "
                    f"range read of a signed image), found {len(decls)} (update this gate)")
-    if re.search(r"\bWipe\w*OnExit\b", ident):
-        out.append(f"{name}: names a wipe guard (a found item's bytes are owned by the wiping type, not by a guard)")
     return out
 
 
@@ -706,10 +702,37 @@ def holder_type_findings(name: str, src: str) -> list[str]:
     return out
 
 
+DELETED_GUARDS = re.compile(r"\b(?:Wipe\w*On(?:Exit|Throw)|wipe_text|wipe_again|parse_and_wipe)\b")
+CLEANSE_CALL = re.compile(r"\bOPENSSL_cleanse\b")
+CLEANSE_OCTETS = re.compile(r"\binline\s+void\s+cleanse_octets\s*\([^)]*\)\s*noexcept\s*\{")
+
+
+def deleted_wipe_findings(name: str, src: str) -> list[str]:
+    """ADR-3010 D10c, the whole of it: a buffer that holds a secret is owned by the wiping type, so no file the gate reads
+    names a guard of the earlier kind (WipeOnExit, WipeBytesOnExit, WipeObjectsOnExit, WipePemBodiesOnExit,
+    WipePemBodiesOnThrow, WipeTextOnExit, WipeProfileOnExit, wipe_text, wipe_again, parse_and_wipe), and none calls
+    OPENSSL_cleanse on a buffer: the one deleter of the keystore file that cleanses (PlainDeleter) and the helper that
+    zeroes the octets OpenSSL keeps of a plaintext safe (cleanse_octets) are the two sites. A comment, a string and an
+    `#if 0` branch are not live text."""
+    code = lexh.code_only(src)
+    out = []
+    named = DELETED_GUARDS.search(code)
+    if named:
+        out.append(f"{name}: names {named.group(0)}, a hand-written wipe guard (a buffer that holds a secret is owned by "
+                   "the wiping type, which wipes it when it is destroyed)")
+    if name == KEYSTORE_FILE:
+        spans = sorted((sp for header in (PLAIN_DELETER, CLEANSE_OCTETS) if (sp := _function_span(code, header))), reverse=True)
+        for start, end in spans:
+            code = code[:start] + code[end:]
+    if CLEANSE_CALL.search(code):
+        out.append(f"{name}: calls OPENSSL_cleanse outside PlainDeleter and cleanse_octets (a buffer that holds a secret is "
+                   "owned by the wiping type, not cleansed by hand)")
+    return out
+
+
 PROFILE_SCAN_FILE = "certificates_scan.hpp"
 PROFILE_READER_FILE = "certificates_profiles.hpp"
 PARSE_PROFILE_FILE = re.compile(r"\bparse_profile_file\s*\([^)]*\)\s*\{")
-PROFILE_GUARDS = re.compile(r"\bWipeProfileOnExit\b")
 PROFILE_ROWS = (  # (what it is, the scope it sits in (None: the file), the spelling it must have)
     ("the unwrapped property list of a signed profile", PARSE_PROFILE_FILE, re.compile(r"(?<![\w:])yuzu::shared::SecretBytes\s+unwrapped\s*;")),
     ("ProfileCert::bytes", re.compile(r"\bstruct\s+ProfileCert\s*\{"), re.compile(r"(?<![\w:])yuzu::shared::SecretBytes\s+bytes\s*;")),
@@ -729,10 +752,8 @@ def profile_wipe_findings(name: str, src: str) -> list[str]:
     parse_profile passes all spell SecretBytes. Neither file names WipeProfileOnExit."""
     if name not in PROFILE_ROW_FILES:
         return []
-    ident = lexh.lex(src, keep_strings=False)
+    ident = lexh.code_only(src)
     out = []
-    if PROFILE_GUARDS.search(ident):
-        out.append(f"{name}: names WipeProfileOnExit (a profile's payloads are owned by the wiping type)")
     for at in PROFILE_ROW_FILES[name]:
         what, scope, need = PROFILE_ROWS[at]
         body = ident if scope is None else _function_body(ident, scope)
@@ -748,7 +769,6 @@ PEM_SCAN_FILE = "certificates_scan.hpp"
 PEM_STRIP_FILE = "cert_object.hpp"
 PEM_INTO_HEADER = re.compile(r"\bvoid\s+scan_pem_labelled_into\s*\(\s*PemScan\s*&\s*(\w+)\s*,[^)]*\)\s*\{")
 PEM_BLOCK_STRUCT = re.compile(r"\bstruct\s+PemBlock\s*\{")
-PEM_GUARDS = re.compile(r"\b(?:WipePemBodiesOnExit|WipePemBodiesOnThrow|WipeTextOnExit)\b")
 
 
 def pem_wipe_guard_findings(name: str, src: str) -> list[str]:
@@ -759,10 +779,8 @@ def pem_wipe_guard_findings(name: str, src: str) -> list[str]:
     emplace_back();`). Neither file names a wipe guard of the earlier kind."""
     if name not in (PEM_SCAN_FILE, PEM_STRIP_FILE):
         return []
-    ident = lexh.lex(src, keep_strings=False)
+    ident = lexh.code_only(src)
     out = []
-    if PEM_GUARDS.search(ident):
-        out.append(f"{name}: names a PEM wipe guard (the decoded body and its text are owned by the wiping type)")
     if name == PEM_STRIP_FILE:
         out.extend(pem_scan_into_findings(name, ident))
     return out
@@ -1114,7 +1132,7 @@ def base64_decode_findings(name: str, src: str) -> list[str]:
     the reason. A mention in a comment or a string is not a call."""
     if name in BASE64_ALLOWED:
         return []
-    code = lexh.lex(src, keep_strings=False)
+    code = lexh.code_only(src)
     plain = [m for m in BASE64_DECODE.finditer(code)
              if not BASE64_SECRET_DECODE.match(code, m.start())]
     return [f"{name}: base64_decode is called without the SecretBytes instantiation (`base64_decode<SecretBytes>(`): "
@@ -1160,6 +1178,7 @@ def scan() -> list[str]:
         out.extend(walk_file_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(read_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(holder_type_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(deleted_wipe_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(profile_wipe_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(pem_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(shell_pace_findings(path.name, path.read_text(encoding="utf-8")))
@@ -1457,7 +1476,6 @@ def self_check() -> list[str]:
                       ("the MAC a plain string", wipe_good.replace("yuzu::shared::SecretArray<EVP_MAX_MD_SIZE> mac;", "std::string mac(EVP_MAX_MD_SIZE, '\\0');")),
                       ("the key sized as another array", wipe_good.replace("SecretArray<20> key", "SecretArray<16> key")),
                       ("the digest buffer renamed", wipe_good.replace(" md; // the digest", " digest; // the digest")),
-                      ("a guard named again", wipe_good.replace("  return OpenedWith::not_verified;\n", "  const cd::WipeOnExit wipe_md{md};\n  return OpenedWith::not_verified;\n")),
                       ("the cleanse removed", wipe_good.replace("      OPENSSL_cleanse(p, length);\n", "")),
                       ("a cleanse of another length", wipe_good.replace("OPENSSL_cleanse(p, length)", "OPENSSL_cleanse(p, 0)")),
                       ("the cleanse after the free", wipe_good.replace("      OPENSSL_cleanse(p, length);\n      OPENSSL_free(p);\n",
@@ -1563,8 +1581,6 @@ def self_check() -> list[str]:
     if read_wipe_guard_findings("certificates_scan.hpp", "int x;\n"):
         errs.append("self-check: applied the read rule to another file")
     wipe_bad = (
-        wipe_good.replace("    try { decode(item); } catch (...) {}\n",
-                          "    const WipeBytesOnExit wipe_item{item.bytes};\n    try { decode(item); } catch (...) {}\n"),  # a guard named
         wipe_good.replace("    rd::ReadResult again = read_whole();\n", ""),                                    # a read result gone
         wipe_good.replace("    rd::ReadResult r = rd::read_bounded(a, offset, b, leg_.now, leg_.stop, stamp_);\n", ""),  # the range read gone
     )
@@ -1591,7 +1607,6 @@ def self_check() -> list[str]:
     if pem_wipe_guard_findings("certificates_discover.hpp", "int x;\n"):
         errs.append("self-check: applied the PEM wipe rule to another file")
     pem_bad = (
-        (PEM_SCAN_FILE, scan_good.replace("  const shc::PemScan scan", "  const cd::WipePemBodiesOnExit wipe_bodies{scan};\n  const shc::PemScan scan")),  # a guard named
         (PEM_STRIP_FILE, strip_good.replace("std::optional<SecretBytes> der;", "std::optional<std::string> der;")),         # the body a string
         (PEM_STRIP_FILE, strip_good.replace("std::optional<SecretBytes> der;", "std::string der;")),
         (PEM_STRIP_FILE, strip_good.replace("  SecretBytes stripped;\n", "  std::string stripped;\n")),                  # the text a string
@@ -1600,7 +1615,6 @@ def self_check() -> list[str]:
         (PEM_STRIP_FILE, strip_good.replace("base64_decode<SecretBytes>(", "base64_decode(")),                               # a plain decode
         (PEM_STRIP_FILE, strip_good.replace("base64_decode<SecretBytes>(", "base64_decode<std::string>(")),
         (PEM_STRIP_FILE, strip_good.replace("  stripped.reserve(end - body_start);\n", "  stripped.reserve(end - body_start);\n  auto again = base64_decode(x);\n")),  # a second, plain decode
-        (PEM_STRIP_FILE, strip_good.replace("  SecretBytes stripped;\n", "  SecretBytes stripped;\n  const WipeTextOnExit wipe_stripped{stripped};\n")),  # a guard named
         (PEM_STRIP_FILE, strip_good.replace("  PemBlock& block = scan.blocks.emplace_back();\n",
                                             "  PemBlock block;\n  scan.blocks.push_back(std::move(block));\n")),                # a by-value block
         (PEM_STRIP_FILE, strip_good.replace("  PemBlock& block = scan.blocks.emplace_back();\n",
@@ -1946,18 +1960,41 @@ def self_check() -> list[str]:
         (PROFILE_SCAN_FILE, scan_good.replace("yuzu::shared::SecretBytes unwrapped;", "std::string unwrapped;")),     # a plain string
         (PROFILE_SCAN_FILE, scan_good.replace("  yuzu::shared::SecretBytes unwrapped;\n", "  // yuzu::shared::SecretBytes unwrapped;\n")),  # a comment only
         (PROFILE_SCAN_FILE, scan_good.replace("SecretBytes unwrapped;", "SecretBytes other;")),                         # renamed
-        (PROFILE_SCAN_FILE, scan_good + "struct WipeProfileOnExit { profiles::Profile& profile; };\n"),             # the guard named
         (PROFILE_SCAN_FILE, scan_good.replace("parse_profile_file", "parse_profile_text")),                           # the function renamed
         (PROFILE_READER_FILE, reader_good.replace("yuzu::shared::SecretBytes bytes;", "std::string bytes;")),         # the payload a string
         (PROFILE_READER_FILE, reader_good.replace("std::optional<yuzu::shared::SecretBytes> (*)", "std::optional<std::string> (*)")),  # the alias
         (PROFILE_READER_FILE, reader_good.replace("yuzu::shared::SecretBytes b64;", "std::string b64;")),             # the gathered text
         (PROFILE_READER_FILE, reader_good.replace("base64_decode<yuzu::shared::SecretBytes>", "base64_decode")),      # a plain decoder
         (PROFILE_READER_FILE, reader_good.replace("struct ProfileCert", "struct ProfilePart")),                       # the struct renamed
-        (PROFILE_READER_FILE, reader_good + "struct WipeProfileOnExit {};\n"),
     )
     for file, bad in profile_bad:
         if not profile_wipe_findings(file, bad):
             errs.append(f"self-check: did not flag a mutated profile shape of {file}: {bad!r}")
+    # no guard of the earlier kind and no hand cleanse: each spelling is named in live code, and is not named in a
+    # comment, a string or an `#if 0` branch (the decoy); the two cleansing sites of the keystore file are the only ones
+    for guard in ("WipeOnExit", "WipeBytesOnExit", "WipeObjectsOnExit", "WipePemBodiesOnExit", "WipePemBodiesOnThrow",
+                  "WipeTextOnExit", "WipeProfileOnExit", "wipe_text", "wipe_again", "parse_and_wipe"):
+        live = f"void f() {{ const {guard} g{{buffer}}; }}\n"
+        if not deleted_wipe_findings("certificates_scan.hpp", live):
+            errs.append(f"self-check: did not flag {guard} in live code")
+        for hidden in (f"// {guard}\n", f"/* {guard} */\n", f'auto s = "{guard}";\n', "#if 0\n" + live + "#endif\n"):
+            if deleted_wipe_findings("certificates_scan.hpp", hidden):
+                errs.append(f"self-check: flagged {guard} in a comment, a string or a dead branch: {hidden!r}")
+    cleanse = "void f(unsigned char* p) { OPENSSL_cleanse(p, 4); }\n"
+    if not deleted_wipe_findings("certificates_scan.hpp", cleanse):
+        errs.append("self-check: did not flag OPENSSL_cleanse in live code")
+    for hidden in ("// OPENSSL_cleanse(p, 4);\n", '/* OPENSSL_cleanse */\n', "#if 0\n" + cleanse + "#endif\n"):
+        if deleted_wipe_findings("certificates_scan.hpp", hidden):
+            errs.append(f"self-check: flagged OPENSSL_cleanse in a comment or a dead branch: {hidden!r}")
+    keystore_ok = ("struct PlainDeleter {\n  std::size_t length;\n  void operator()(unsigned char* p) const noexcept {\n"
+                   "    if (p != nullptr) { OPENSSL_cleanse(p, length); OPENSSL_free(p); }\n  }\n};\n"
+                   "inline void cleanse_octets(ASN1_OCTET_STRING* o) noexcept {\n  OPENSSL_cleanse(o->data, 1);\n}\n")
+    if deleted_wipe_findings(KEYSTORE_FILE, keystore_ok):
+        errs.append(f"self-check: flagged the two cleansing sites: {deleted_wipe_findings(KEYSTORE_FILE, keystore_ok)}")
+    if not deleted_wipe_findings(KEYSTORE_FILE, keystore_ok + "void g(unsigned char* p) { OPENSSL_cleanse(p, 1); }\n"):
+        errs.append("self-check: did not flag a third cleansing site in the keystore file")
+    if not deleted_wipe_findings("certificates_scan.hpp", keystore_ok):
+        errs.append("self-check: allowed the keystore file's cleansing sites in another file")
     # no object is fetched: each spelling is named in a plugin source and in a shared header (a later object type's
     # header is read by name, so a new header must be listed in SHARED_NAMES: the non-vacuity check names a missing one)
     fetch_plants = ("curl_easy_perform(h);", "CURLcode rc = curl_global_init(0);", "yuzu::http_client c;", "HttpClient c;",
