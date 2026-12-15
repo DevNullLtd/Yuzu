@@ -2395,9 +2395,12 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
         // too. The Windows legs are one set under one key, so there a changed plan is a refused cursor, which ends the
         // call with `invalid`.
         cd::HeldLeg& held = cd::walk_held_leg();
-        if (cd::release_before_slice(in_progress, req.cursor.empty(), held.expired(cd::HeldLeg::Clock::now())))
-            held.drop();
-        cd::HeldLegRelease release(held, !in_progress); // the end of the call: a refused cursor or a failed slice drops it
+        // the guard drops the leg at its construction when this call must release it, and again at the end of the
+        // call unless a slice left a pass to continue: a refused cursor or a failed slice drops it
+        cd::HeldLegRelease release(held, !in_progress,
+                                   cd::release_before_slice(in_progress, req.cursor.empty(), [&held] {
+                                       return held.expired(cd::HeldLeg::Clock::now());
+                                   }));
 #if defined(__APPLE__)
         const yuzu::shared::DatalessMaterializationOff dataless;
         const bool view_ok = dataless.engaged();

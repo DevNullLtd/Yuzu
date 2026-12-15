@@ -33,8 +33,11 @@ inline constexpr std::chrono::minutes kWalkHeldIdleLimit{5};
 
 /// Whether a walk call drops the held leg before its slice runs: it owns the walk slot (`slot_busy` false) and starts a
 /// new pass (no cursor) or finds the leg unused past the idle limit. A call refused the slot touches nothing.
-[[nodiscard]] constexpr bool release_before_slice(bool slot_busy, bool cursor_empty, bool leg_expired) noexcept {
-    return !slot_busy && (cursor_empty || leg_expired);
+/// The expiry is asked only of a call that owns the slot: a refused call must not read a leg the slot's owner is
+/// changing, so it is a callable that is never invoked for a busy slot.
+template <class Expired>
+[[nodiscard]] constexpr bool release_before_slice(bool slot_busy, bool cursor_empty, Expired&& leg_expired) {
+    return !slot_busy && (cursor_empty || static_cast<bool>(leg_expired()));
 }
 
 /// Whether a slice that answered `status` leaves the held leg for the next call: a refused cursor (`invalid`) and a
@@ -49,7 +52,12 @@ inline constexpr std::chrono::minutes kWalkHeldIdleLimit{5};
 /// the leg (certificates_plugin.cpp), and shutdown builds one with no slice to settle.
 class HeldLegRelease {
 public:
-    HeldLegRelease(HeldLeg& held, bool owns_slot) noexcept : held_(held), owns_(owns_slot) {}
+    /// `drop_now`: the call that found the held leg expired, or that starts a new pass, drops it here, at
+    /// construction, so no hand-written release stands beside the guard.
+    HeldLegRelease(HeldLeg& held, bool owns_slot, bool drop_now = false) noexcept : held_(held), owns_(owns_slot) {
+        if (drop_now)
+            held_.drop();
+    }
     HeldLegRelease(const HeldLegRelease&) = delete;
     HeldLegRelease& operator=(const HeldLegRelease&) = delete;
     ~HeldLegRelease() {

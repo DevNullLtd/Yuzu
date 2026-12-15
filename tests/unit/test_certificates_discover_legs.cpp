@@ -1233,7 +1233,7 @@ struct HeldRig {
     [[nodiscard]] bool alive() const { return !leg.expired(); }
     /// What run_walk does before a slice: the entry rule, over the holder's own expiry.
     void enter(bool slot_busy, bool cursor_empty) {
-        if (cd::release_before_slice(slot_busy, cursor_empty, held.expired(now)))
+        if (cd::release_before_slice(slot_busy, cursor_empty, [this] { return held.expired(now); }))
             held.drop();
     }
 };
@@ -1242,12 +1242,19 @@ struct HeldRig {
 
 TEST_CASE("held leg: the entry rule releases a leg for a new pass or an expired one, never for a call refused the slot",
           "[certificates_discover_legs][held_leg]") {
-    CHECK(cd::release_before_slice(false, true, false));          // no cursor: a new pass
-    CHECK(cd::release_before_slice(false, false, true));          // unused past the idle limit
-    CHECK(cd::release_before_slice(false, true, true));
-    CHECK_FALSE(cd::release_before_slice(false, false, false));   // a slice that continues a pass
-    CHECK_FALSE(cd::release_before_slice(true, true, true));      // refused the slot: it does not own the leg
-    CHECK_FALSE(cd::release_before_slice(true, false, true));
+    CHECK(cd::release_before_slice(false, true, [] { return false; }));          // no cursor: a new pass
+    CHECK(cd::release_before_slice(false, false, [] { return true; }));          // unused past the idle limit
+    CHECK(cd::release_before_slice(false, true, [] { return true; }));
+    CHECK_FALSE(cd::release_before_slice(false, false, [] { return false; }));   // a slice that continues a pass
+    CHECK_FALSE(cd::release_before_slice(true, true, [] { return true; }));      // refused the slot: it does not own the leg
+    CHECK_FALSE(cd::release_before_slice(true, false, [] { return true; }));
+
+    // A call refused the slot never asks whether the leg expired: the slot's owner is changing it.
+    int asked = 0;
+    CHECK_FALSE(cd::release_before_slice(true, false, [&asked] { ++asked; return true; }));
+    CHECK(asked == 0);
+    CHECK(cd::release_before_slice(false, false, [&asked] { ++asked; return true; }));
+    CHECK(asked == 1);
 
     HeldRig r;
     r.take("plan");
