@@ -3994,9 +3994,11 @@ if build_server
     outbound_injection_freed_exe = executable(
       'yuzu_outbound_injection_freed_tests',
       files('unit/server/test_outbound_injection_freed.cpp'),
+      include_directories: [include_directories('../server/core/src')],  # private header (outbound_credential_injection.hpp)
       cpp_args: https_cpp_args + test_partial_init_args +
                 (cxx.get_id() == 'msvc' ? ['/bigobj'] : []),
-      dependencies: [yuzu_server_core_dep, catch2_dep,
+      # yuzu_sdk_dep: outbound_credential_injection.hpp includes <yuzu/secure_zero.hpp>
+      dependencies: [yuzu_server_core_dep, yuzu_sdk_dep, catch2_dep,
                      dependency('openssl', required: true, include_type: 'system')],
     )
     test(
