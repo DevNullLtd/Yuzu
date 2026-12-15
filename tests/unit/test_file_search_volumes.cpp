@@ -453,6 +453,25 @@ TEST_CASE("file_search volumes: a share on a firmlinked directory stays pruned f
     }
 }
 
+TEST_CASE("file_search volumes: a share listed with a trailing slash or in another case is judged as the same mount on macOS",
+          "[file_search][file_search_volumes][firmlinks]") {
+    Mounts m = boot_container();
+    m.add("/Usr/Local/", "nfs4", "9:9", "/", "server:/share");
+    m.add("/System/Volumes/Data/MNT/share", "smbfs", "9:8", "/", "//host/share");
+    const VolumePlan p = build_plan(with_firmlinks(m, {kLinks[1], kLinks[2]}), "/", Os::macos);
+    REQUIRE(p.valid);
+    const Unit& data = unit_at(p, "/System/Volumes/Data");
+    const auto pruned = [&](const char* part) {
+        return std::ranges::any_of(data.prune, [&](const std::string& s) { return s.find(part) != std::string::npos; });
+    };
+    CHECK(pruned("/System/Volumes/Data/Usr/Local")); // the Data spelling of the share
+    CHECK(pruned("/System/Volumes/Data/MNT/share")); // listed under the Data volume: pruned as listed
+    // a root typed in another case reaches the same Data volume and prunes the same share
+    const VolumePlan named = build_plan(with_firmlinks(m, {kLinks[1], kLinks[2]}), "/system/volumes/data/usr", Os::macos);
+    REQUIRE(named.valid);
+    CHECK_FALSE(named.units.empty());
+}
+
 TEST_CASE("file_search volumes: a local mount outside every firmlink keeps its own directory in the data tree",
           "[file_search][file_search_volumes][firmlinks]") {
     Mounts m = boot_container();

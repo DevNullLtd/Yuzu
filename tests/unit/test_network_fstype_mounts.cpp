@@ -568,6 +568,20 @@ TEST_CASE("probeable_firmlinks: a pair on or under any mount but / and the data 
     CHECK(probeable_firmlinks(list, std::vector<std::string>{"/System/Volumes/Data"}).empty());
 }
 
+TEST_CASE("probeable_firmlinks: a mount listed with a trailing slash or in another case is the same mount",
+          "[network_fstype][firmlinks]") {
+    const auto list = *parse_firmlinks(kMeasuredFirmlinks);
+    // the root and the Data volume listed in other spellings are still the two mounts the pairs lie on
+    CHECK(probeable_firmlinks(list, std::vector<std::string>{"/", "/System/Volumes/Data/"}).size() == 19);
+    CHECK(probeable_firmlinks(list, std::vector<std::string>{"/", "/system/volumes/DATA"}).size() == 19);
+    // a share listed as `/USERS/` still holds the pair at /Users
+    const auto kept = probeable_firmlinks(list, std::vector<std::string>{"/", "/System/Volumes/Data", "/USERS/"});
+    CHECK(kept.size() == 18);
+    CHECK_FALSE(has_system_side(kept, "/Users"));
+    CHECK(macos_mount_spelling("/Volumes/NAS//") == "/volumes/nas");
+    CHECK(macos_mount_spelling("/") == "/");
+}
+
 TEST_CASE("verified_firmlinks: only a pair whose two sides are one directory is kept, and each side is asked about once",
           "[network_fstype][firmlinks]") {
     const auto list = *parse_firmlinks("/Users\tUsers\n/opt\topt\n/Library\tLibrary\n");

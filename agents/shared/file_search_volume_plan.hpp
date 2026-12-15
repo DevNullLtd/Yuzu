@@ -108,6 +108,10 @@
 #include <network_fstype.hpp>
 #include <sha256.hpp>
 
+#if defined(__APPLE__)
+#include <macos_name_fold.hpp>
+#endif
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -446,6 +450,21 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
            yuzu::shared::is_network_mount_fstype(e.fstype) || yuzu::shared::is_strict_network_fstype(e.fstype);
 }
 
+namespace detail {
+/// The spelling the plan compares mount paths in. macOS: macos_mount_spelling (trailing slashes dropped, ASCII case
+/// folded) and, on Apple builds, the NFC-plus-case fold of macos_name_fold.hpp, the rule the checked file read judges a
+/// refused mount by; every other OS: as given. Comparison only: a unit keeps the mount point as the table lists it.
+[[nodiscard]] inline std::string plan_spelling(Os os, std::string_view path) {
+    if (os != Os::macos)
+        return std::string{path};
+    std::string spelled = yuzu::shared::macos_mount_spelling(path);
+#if defined(__APPLE__)
+    spelled = yuzu::shared::macos_canonical_name(spelled);
+#endif
+    return spelled;
+}
+} // namespace detail
+
 /// Plans the search of `requested` over `table`. `requested` is absolute and normalised (request parser), or
 /// kAllVolumesRoot.
 [[nodiscard]] inline VolumePlan build_plan(const yuzu::shared::MountTable& table, const std::string& requested, Os os) {
@@ -457,18 +476,29 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
     const std::string root = token && !every_volume ? "/" : requested;
     const bool has_verified_firmlinks = table.firmlinks && !table.firmlinks->empty();
 
+    // Mount paths compare in one spelling (detail::plan_spelling); each is folded once.
+    std::unordered_map<std::string, std::string> spelled;
+    const auto fold = [&](std::string_view path) -> const std::string& {
+        const auto it = spelled.find(std::string{path});
+        return it != spelled.end() ? it->second : spelled.emplace(std::string{path}, detail::plan_spelling(os, path)).first->second;
+    };
+    const auto in = [&](std::string_view path, std::string_view prefix) { return under(fold(path), fold(prefix)); };
+    const auto strictly_in = [&](std::string_view path, std::string_view prefix) {
+        return fold(path) != fold(prefix) && under(fold(path), fold(prefix));
+    };
+
     // In scope: at or under the root, or containing it. One entry per mount point, the last one wins.
     std::map<std::string, const MountEntry*> by_point; // byte order
     for (const auto& e : table.entries) {
         if (e.mount_point.empty() || e.mount_point.front() != '/' || e.mount_point.find('\0') != std::string::npos)
             continue;
-        if (every_volume || under(e.mount_point, root) || under(root, e.mount_point))
+        if (every_volume || in(e.mount_point, root) || in(root, e.mount_point))
             by_point[e.mount_point] = &e;
     }
 
     const MountEntry* containing = nullptr;
     for (const auto& point : by_point)
-        if (!every_volume && under(root, point.first) &&
+        if (!every_volume && in(root, point.first) &&
             (containing == nullptr || point.first.size() > containing->mount_point.size()))
             containing = point.second;
     if (every_volume ? by_point.empty() : containing == nullptr)
@@ -483,7 +513,7 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
 
     const auto behind_network = [&](const MountEntry& m) {
         for (const auto& point : by_point)
-            if (strictly_under(m.mount_point, point.first) &&
+            if (strictly_in(m.mount_point, point.first) &&
                 (yuzu::shared::is_network_mount_fstype(point.second->fstype) ||
                  yuzu::shared::is_strict_network_fstype(point.second->fstype) ||
                  (os == Os::linux_os && point.second->fstype == "overlay" && point.first == "/" &&
@@ -498,7 +528,7 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
         const std::string& mp = point.first;
         const MountEntry* e = point.second;
         const bool is_containing = e == containing;
-        if (!every_volume && !under(mp, root) && !is_containing)
+        if (!every_volume && !in(mp, root) && !is_containing)
             continue; // an ancestor of the root that does not contain it: never searched, never reported
         if (mp.size() > kMaxVolumePathBytes) {
             ++plan.volumes_dropped;
@@ -529,7 +559,7 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
             refuse(Reason::fstype_not_allowed, kRemovableVolume);
         else if (!is_containing && os == Os::macos && hidden_elsewhere())
             refuse(Reason::fstype_not_allowed, kHiddenVolume);
-        else if (os == Os::macos && root == "/" && mp == detail::kMacosDataVolume && !has_verified_firmlinks)
+        else if (os == Os::macos && root == "/" && fold(mp) == fold(detail::kMacosDataVolume) && !has_verified_firmlinks)
             refuse(Reason::firmlinks_only);
         else if (behind_network(*e))
             refuse(Reason::behind_network_mount);
@@ -575,9 +605,9 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
         if (os == Os::windows && e->source == kNtfsEnumSource)
             u.source = UnitSource::ntfs_enum;
         for (const auto& point : by_point)
-            if (strictly_under(point.first, u.walk_root))
+            if (strictly_in(point.first, u.walk_root))
                 u.prune.push_back(point.first);
-        const bool data_unit = os == Os::macos && e->mount_point == detail::kMacosDataVolume;
+        const bool data_unit = os == Os::macos && fold(e->mount_point) == fold(detail::kMacosDataVolume);
         if (data_unit && root == "/" && has_verified_firmlinks) {
             for (const yuzu::shared::Firmlink& link : *table.firmlinks)
                 u.firmlink_prune.push_back(yuzu::shared::firmlink_data_path(link));
@@ -594,7 +624,7 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
             // firmlink, since a mount elsewhere (/mnt) has its own local directory under the Data tree.
             std::vector<std::string> mount_spellings;
             const auto add_alias = [&](const std::string& mp) {
-                if (mp.size() > 1 && !under(mp, "/System/Volumes"))
+                if (mp.size() > 1 && !in(mp, "/System/Volumes"))
                     mount_spellings.push_back(std::string{detail::kMacosDataVolume} + mp);
             };
             for (const auto& entry : table.entries)
@@ -604,10 +634,10 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
             if (table.firmlinks)
                 for (const auto& point : by_point)
                     for (const yuzu::shared::Firmlink& link : *table.firmlinks)
-                        if (under(point.first, link.system))
+                        if (in(point.first, link.system))
                             add_alias(point.first);
             for (std::string& spelling : mount_spellings)
-                if (strictly_under(spelling, u.walk_root))
+                if (strictly_in(spelling, u.walk_root))
                     u.prune.push_back(std::move(spelling));
             std::ranges::sort(u.prune);
             const auto dup_prune = std::ranges::unique(u.prune);
