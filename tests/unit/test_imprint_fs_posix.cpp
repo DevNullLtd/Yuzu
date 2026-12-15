@@ -172,7 +172,7 @@ TEST_CASE("imprint fs posix: a pruned mount point is not listed and nothing unde
         REQUIRE(r->entries.size() == 1);
         CHECK(r->entries.front().name == "keep.txt"); // the pruned point is the plan's to record, not the walk's
     }
-    CHECK(fs.stamp(pruned, file_entry("inner.txt")).kind != StampAnswer::Kind::placeholder);
+    CHECK(fs.stamp(pruned, file_entry("inner.txt")).kind == StampAnswer::Kind::unreadable);
     CHECK_FALSE(fs.unanswered());
 }
 
