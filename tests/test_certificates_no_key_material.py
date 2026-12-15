@@ -61,16 +61,15 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      `ssh_key_line_start` (cert_ssh.hpp) and `sniff_magic` (certificates_scan.hpp) name no decoder, parser,
      splitter or base64 decode;
   7. the bytes of a file the owner and link rule refuses are wiped (ADR-3010 D4: "held in a buffer that is wiped and
-     never parsed"): in file_reader's `process` (certificates_discover.hpp) the guard `WipeOnExit wipe_sniff{sniff.bytes}`
-     is declared after the sniff read and before the first `stamp_refused(sniff.stamp)` refusal, and `WipeOnExit
-     wipe_read{read.bytes}` after the whole read and before `stamp_refused(f.stamp)`. The buffers are locals of
-     `process`, so no behavioural test can read them after the return: the order is pinned on the text;
+     never parsed"): in file_reader (certificates_discover.hpp) the four read results (the sniff, the read, the second
+     read and the range read of a signed image) are SecretBytes, which fs_read.hpp pins, so a refusal, a return and a
+     throw alike leave the bytes to the destructor of the wiping type and no guard is looked for. The buffers are locals
+     of `process`, so no behavioural test can read them after the return: the text is the pin;
   7b. the decoded body of a PEM relative block (a request's can hold a challenge password) and the base64 text it
      was decoded from are held in the wiping type (ADR-3010 D10c): in cert_object.hpp `PemBlock::der` is
      `std::optional<SecretBytes>`, scan_pem_labelled_into declares `SecretBytes stripped;`, decodes with
      `base64_decode<SecretBytes>(` and frames every block in place (`PemBlock& b = scan.blocks.emplace_back();` exactly
-     once), and neither cert_object.hpp nor certificates_scan.hpp names WipePemBodiesOnExit, WipePemBodiesOnThrow or
-     WipeTextOnExit;
+     once), and neither cert_object.hpp nor certificates_scan.hpp names a hand-wipe guard;
   7c. no runtime socket (ADR-3010 container source): no file under the plugin source names `docker.sock`,
      `containerd.sock`, `podman.sock`, `sockaddr_un` or `AF_UNIX`, in code or in a string. A container store is read from
      its own metadata files (certificates_container_layers.hpp), never by asking a daemon.
@@ -80,14 +79,15 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      `operator_password` is named in the files that hand it down and read it, and no statement that names it (or
      the resolved `pw` of a reader) formats, logs, throws, stores or copies it; every OPENSSL_utf82uni call is
      owned on the next line by a PlainDeleter built with the length it returned; the digest of a Java store and the
-     derived key and HMAC of a BKS store are each a SecretArray, the file names no WipeOnExit, and PlainDeleter takes
+     derived key and HMAC of a BKS store are each a SecretArray, the file names no hand-wipe guard, and PlainDeleter takes
      its length from an explicit constructor, holds it with no default and cleanses it before it frees, under a null
      check; and
      `run_slice_contained` has no catch of its own and one run_contained( call (the recovery whose log line a test
      captures).
 
   9. one wiping type (agents/shared/secret_bytes.hpp): SecretBuffer's destructor wipes the whole capacity under a null
-     check, its copy operations are deleted, `zero_fill` is named only in the two destructors (anywhere under
+     check, SecretValue's destructor wipes the whole value, `zero_fill` is a const volatile function pointer to
+     memset, SecretBuffer's copy operations are deleted, `zero_fill` is named only in the two destructors (anywhere under
      agents/), and the test hook `wiped_hook` is loaded only in SecretBuffer's destructor and stored nowhere under
      agents/ (a decoy inside `#if 0` does not count: the rule reads the live text);
   9b. the bounded reader holds what it reads in that type (fs_read.hpp): `Chunk::bytes` and the buffer of
@@ -772,21 +772,21 @@ def holder_type_findings(name: str, src: str) -> list[str]:
     return out
 
 
-DELETED_GUARDS = re.compile(r"\b(?:Wipe\w*On(?:Exit|Throw)|wipe_text|wipe_again|parse_and_wipe)\b")
+HAND_WIPE_GUARDS = re.compile(r"\b(?:Wipe\w*On(?:Exit|Throw)|wipe_text|wipe_again|parse_and_wipe)\b")
 CLEANSE_CALL = re.compile(r"\bOPENSSL_cleanse\b")
 CLEANSE_OCTETS = re.compile(r"\binline\s+void\s+cleanse_octets\s*\([^)]*\)\s*noexcept\s*\{")
 
 
-def deleted_wipe_findings(name: str, src: str) -> list[str]:
+def hand_wipe_findings(name: str, src: str) -> list[str]:
     """ADR-3010 D10c, the whole of it: a buffer that holds a secret is owned by the wiping type, so no file the gate reads
-    names a guard of the earlier kind (WipeOnExit, WipeBytesOnExit, WipeObjectsOnExit, WipePemBodiesOnExit,
+    names a hand-wipe guard (WipeOnExit, WipeBytesOnExit, WipeObjectsOnExit, WipePemBodiesOnExit,
     WipePemBodiesOnThrow, WipeTextOnExit, WipeProfileOnExit, wipe_text, wipe_again, parse_and_wipe), and none calls
     OPENSSL_cleanse on a buffer: the one deleter of the keystore file that cleanses (PlainDeleter) and the helper that
     zeroes the octets OpenSSL keeps of a plaintext safe (cleanse_octets) are the two sites. A comment, a string and an
     `#if 0` branch are not live text."""
     code = lexh.code_only(src)
     out = []
-    named = DELETED_GUARDS.search(code)
+    named = HAND_WIPE_GUARDS.search(code)
     if named:
         out.append(f"{name}: names {named.group(0)}, a hand-written wipe guard (a buffer that holds a secret is owned by "
                    "the wiping type, which wipes it when it is destroyed)")
@@ -846,7 +846,7 @@ def pem_wipe_guard_findings(name: str, src: str) -> list[str]:
     wiping type, so a return, a cut, a refusal or a throw wipes them. cert_object.hpp: `PemBlock::der` is
     `std::optional<SecretBytes>`, scan_pem_labelled_into declares `SecretBytes stripped;` and decodes with
     `base64_decode<SecretBytes>(`, and frames every block in place (exactly one `PemBlock& b = <scan>.blocks.
-    emplace_back();`). Neither file names a wipe guard of the earlier kind."""
+    emplace_back();`). Neither file names a hand-wipe guard."""
     if name not in (PEM_SCAN_FILE, PEM_STRIP_FILE):
         return []
     ident = lexh.code_only(src)
@@ -1269,7 +1269,7 @@ def scan() -> list[str]:
         out.extend(walk_file_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(read_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(holder_type_findings(path.name, path.read_text(encoding="utf-8")))
-        out.extend(deleted_wipe_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(hand_wipe_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(profile_wipe_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(pem_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(shell_pace_findings(path.name, path.read_text(encoding="utf-8")))
@@ -2062,7 +2062,7 @@ def self_check() -> list[str]:
         if not holder_type_findings(file, "#if 0\n" + good + "#endif\n"):
             errs.append(f"self-check: the {file} holders were read out of a decoy")
     # a profile's plaintext: the unwrapped property list, each payload, the text gathered for a payload, the Decode alias
-    # and the decoder parse_profile passes are all SecretBytes, and no guard of the earlier kind is named
+    # and the decoder parse_profile passes are all SecretBytes, and no hand-wipe guard is named
     profile_good = {
         PROFILE_SCAN_FILE: ("inline cd::ParsedFile parse_profile_file(const std::string& name, std::string_view bytes, KdfBudget& budget,\n"
                             "                                         yuzu::shared::SecretBytes& scratch) {\n"
@@ -2100,30 +2100,30 @@ def self_check() -> list[str]:
     for file, bad in profile_bad:
         if not profile_wipe_findings(file, bad):
             errs.append(f"self-check: did not flag a mutated profile shape of {file}: {bad!r}")
-    # no guard of the earlier kind and no hand cleanse: each spelling is named in live code, and is not named in a
+    # no hand-wipe guard and no hand cleanse: each spelling is named in live code, and is not named in a
     # comment, a string or an `#if 0` branch (the decoy); the two cleansing sites of the keystore file are the only ones
     for guard in ("WipeOnExit", "WipeBytesOnExit", "WipeObjectsOnExit", "WipePemBodiesOnExit", "WipePemBodiesOnThrow",
                   "WipeTextOnExit", "WipeProfileOnExit", "wipe_text", "wipe_again", "parse_and_wipe"):
         live = f"void f() {{ const {guard} g{{buffer}}; }}\n"
-        if not deleted_wipe_findings("certificates_scan.hpp", live):
+        if not hand_wipe_findings("certificates_scan.hpp", live):
             errs.append(f"self-check: did not flag {guard} in live code")
         for hidden in (f"// {guard}\n", f"/* {guard} */\n", f'auto s = "{guard}";\n', "#if 0\n" + live + "#endif\n"):
-            if deleted_wipe_findings("certificates_scan.hpp", hidden):
+            if hand_wipe_findings("certificates_scan.hpp", hidden):
                 errs.append(f"self-check: flagged {guard} in a comment, a string or a dead branch: {hidden!r}")
     cleanse = "void f(unsigned char* p) { OPENSSL_cleanse(p, 4); }\n"
-    if not deleted_wipe_findings("certificates_scan.hpp", cleanse):
+    if not hand_wipe_findings("certificates_scan.hpp", cleanse):
         errs.append("self-check: did not flag OPENSSL_cleanse in live code")
     for hidden in ("// OPENSSL_cleanse(p, 4);\n", '/* OPENSSL_cleanse */\n', "#if 0\n" + cleanse + "#endif\n"):
-        if deleted_wipe_findings("certificates_scan.hpp", hidden):
+        if hand_wipe_findings("certificates_scan.hpp", hidden):
             errs.append(f"self-check: flagged OPENSSL_cleanse in a comment or a dead branch: {hidden!r}")
     keystore_ok = ("struct PlainDeleter {\n  std::size_t length;\n  void operator()(unsigned char* p) const noexcept {\n"
                    "    if (p != nullptr) { OPENSSL_cleanse(p, length); OPENSSL_free(p); }\n  }\n};\n"
                    "inline void cleanse_octets(ASN1_OCTET_STRING* o) noexcept {\n  OPENSSL_cleanse(o->data, 1);\n}\n")
-    if deleted_wipe_findings(KEYSTORE_FILE, keystore_ok):
-        errs.append(f"self-check: flagged the two cleansing sites: {deleted_wipe_findings(KEYSTORE_FILE, keystore_ok)}")
-    if not deleted_wipe_findings(KEYSTORE_FILE, keystore_ok + "void g(unsigned char* p) { OPENSSL_cleanse(p, 1); }\n"):
+    if hand_wipe_findings(KEYSTORE_FILE, keystore_ok):
+        errs.append(f"self-check: flagged the two cleansing sites: {hand_wipe_findings(KEYSTORE_FILE, keystore_ok)}")
+    if not hand_wipe_findings(KEYSTORE_FILE, keystore_ok + "void g(unsigned char* p) { OPENSSL_cleanse(p, 1); }\n"):
         errs.append("self-check: did not flag a third cleansing site in the keystore file")
-    if not deleted_wipe_findings("certificates_scan.hpp", keystore_ok):
+    if not hand_wipe_findings("certificates_scan.hpp", keystore_ok):
         errs.append("self-check: allowed the keystore file's cleansing sites in another file")
     # no object is fetched: each spelling is named in a plugin source and in a shared header (a later object type's
     # header is read by name, so a new header must be listed in SHARED_NAMES: the non-vacuity check names a missing one)
