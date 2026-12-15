@@ -888,7 +888,7 @@ TEST_CASE("pkcs12 operator password: every attempt is charged to the budget befo
     CHECK(over.refused == sc::BudgetStop::kdf_call);
 }
 
-TEST_CASE("pkcs12 operator password: scratch is wiped after a normal exit and after a throw while the delivered password is live",
+TEST_CASE("pkcs12 operator password: scratch is wiped after a normal exit and after a stop that throws while the delivered password is live",
           "[certificates_keystore][wipe][operator]") {
     const std::vector<SafeSpec> safes = {{kLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC},
                                          {kCa, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}};
@@ -906,7 +906,7 @@ TEST_CASE("pkcs12 operator password: scratch is wiped after a normal exit and af
         }
         CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
     }
-    // the stop throws at its third ask: the MAC (delivered password) and the first safe were derived, the second throws
+    // the stop throws at its third ask: the MAC (delivered password) and the first safe were derived, the second ask is a stop
     const yuzu::test::WipeProbe probe;
     const void* block = nullptr;
     std::size_t cap = 0;
@@ -917,7 +917,8 @@ TEST_CASE("pkcs12 operator password: scratch is wiped after a normal exit and af
             return false;
         });
         yuzu::shared::SecretBytes scratch;
-        CHECK_THROWS_AS(ks::parse_pkcs12(bytes, budget, scratch, op::kPassword), std::runtime_error);
+        CHECK_NOTHROW(ks::parse_pkcs12(bytes, budget, scratch, op::kPassword)); // a stop that throws is contained in the budget
+        CHECK(budget.stopped() == sc::BudgetStop::stop);
         CHECK(budget.derivations() == 2);
         CHECK(scratch.size() > 100); // the control: the first safe had been held in it
         block = scratch.data();

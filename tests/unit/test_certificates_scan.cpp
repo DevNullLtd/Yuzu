@@ -1482,15 +1482,14 @@ TEST_CASE("scan budget: the action's stop raised inside a file reaches the decod
     CHECK(last == 6);
 }
 
-TEST_CASE("scan parser: an allocation failure in the signature walk is partial|resource_exhausted, never unreadable_file",
+TEST_CASE("scan parser: a stop that throws in the signature walk is partial|deadline_exceeded, never unreadable_file",
           "[certificates_scan][parser][budget]") {
     std::string two = pkcs7_of(2);
     const auto got = scan::parse_scan_file("two.cat", two, [] { return true; });
     CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "deadline_exceeded"; }));
-    const auto bad_alloc = scan::parse_scan_file("two.cat", two, []() -> bool { throw std::bad_alloc(); });
-    CHECK(bad_alloc.objects.size() == 2); // the outer set the PKCS#7 reader enumerated
-    CHECK(std::ranges::any_of(bad_alloc.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "resource_exhausted"; }));
-    CHECK_FALSE(std::ranges::any_of(bad_alloc.gaps, [](const cd::SourceStatus& g) { return g.reason == "unreadable_file"; }));
+    const auto thrown = scan::parse_scan_file("two.cat", two, []() -> bool { throw std::bad_alloc(); });
+    CHECK(std::ranges::any_of(thrown.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "deadline_exceeded"; }));
+    CHECK_FALSE(std::ranges::any_of(thrown.gaps, [](const cd::SourceStatus& g) { return g.reason == "unreadable_file"; }));
 }
 
 TEST_CASE("scan parser: an unknown or unreadable format is format_unsupported, never a clean answer",
@@ -3763,11 +3762,12 @@ TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line w
     const auto make_plan = [&] {
         cd::FileRoot root = scan_root("/r");
         root.parse = [](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) {
-            // the real parser; one file's stop predicate throws while the delivered password is the live candidate
-            const std::function<bool()> stop = name == "c_throws.p12" ? std::function<bool()>([]() -> bool {
+            // the real parser with the delivered password; one file's parse then throws (a stop that throws is contained in
+            // the budget, so the throw is made by the parse itself)
+            auto parsed = scan::parse_scan_file(name, bytes, {}, op::kPassword);
+            if (name == "c_throws.p12")
                 throw std::runtime_error(kStopMarker);
-            }) : std::function<bool()>{};
-            return scan::parse_scan_file(name, bytes, stop, op::kPassword);
+            return parsed;
         };
         std::vector<cd::Source> plan;
         plan.push_back(source_of(std::move(root), tree));

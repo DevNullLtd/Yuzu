@@ -15,6 +15,8 @@
  *    a refusal that is not sticky, fails the KDF case.
  *  - reason table: a stop with no reason, or a reason outside the three table tokens, fails the table case.
  *  - nesting: a decoder that builds its own budget instead of taking the caller's fails the two-decoder case.
+ *  - a stop or a clock that throws: a call that lets it out, or that is not recorded as a stop with the reason
+ *    `deadline_exceeded`, fails the throwing case; a budget that can be copied or moved fails the trait case.
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -22,7 +24,9 @@
 #include <cert_budget.hpp>
 
 #include <chrono>
+#include <stdexcept>
 #include <string_view>
+#include <type_traits>
 
 namespace cert = yuzu::shared::cert;
 
@@ -251,4 +255,36 @@ TEST_CASE("cert budget: one budget passed through two nested decoders stops at t
     // the outer decoder runs the inner one twice with 8 items each: 16 asked, 10 allowed in total
     REQUIRE(outer_decoder(b, 8) == 10);
     REQUIRE(b.stopped() == cert::BudgetStop::steps);
+}
+
+TEST_CASE("cert budget: a stop or a clock that throws is a stop with the reason deadline_exceeded", "[cert][budget]") {
+    cert::Budget by_stop(cert::BudgetLimits{}, {}, std::nullopt, []() -> bool { throw 1; });
+    STATIC_REQUIRE(noexcept(by_stop.step()));
+    STATIC_REQUIRE(noexcept(by_stop.admit_kdf(1)));
+    STATIC_REQUIRE(noexcept(by_stop.halted()));
+    REQUIRE_FALSE(by_stop.step());
+    REQUIRE(by_stop.stopped() == cert::BudgetStop::stop);
+    REQUIRE(cert::budget_reason(by_stop.stopped()) == "deadline_exceeded");
+    REQUIRE_FALSE(by_stop.step()); // sticky
+
+    cert::Budget by_kdf(cert::BudgetLimits{}, {}, std::nullopt, []() -> bool { throw std::runtime_error("stop"); });
+    REQUIRE_FALSE(by_kdf.admit_kdf(1));
+    REQUIRE(by_kdf.stopped() == cert::BudgetStop::stop);
+    REQUIRE(by_kdf.derivations() == 0);
+
+    cert::Budget by_halted(cert::BudgetLimits{}, {}, std::nullopt, []() -> bool { throw 1; });
+    REQUIRE(by_halted.halted());
+    REQUIRE(by_halted.stopped() == cert::BudgetStop::stop);
+
+    const TimePoint deadline{};
+    cert::Budget by_clock(cert::BudgetLimits{}, []() -> TimePoint { throw 1; }, deadline, {});
+    REQUIRE_FALSE(by_clock.step());
+    REQUIRE(by_clock.stopped() == cert::BudgetStop::stop);
+}
+
+TEST_CASE("cert budget: a budget is neither copied nor moved, so it cannot be forked", "[cert][budget]") {
+    STATIC_REQUIRE_FALSE(std::is_copy_constructible_v<cert::Budget>);
+    STATIC_REQUIRE_FALSE(std::is_copy_assignable_v<cert::Budget>);
+    STATIC_REQUIRE_FALSE(std::is_move_constructible_v<cert::Budget>);
+    STATIC_REQUIRE_FALSE(std::is_move_assignable_v<cert::Budget>);
 }

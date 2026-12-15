@@ -19,8 +19,9 @@
  *    container's running total, the encrypted-safe count, then the stop.
  *  - memory has no number: it is a caught allocation failure, recorded with `note_memory()`.
  *
- * A STOP THAT THROWS propagates out of `step()`, `admit_kdf()` and `halted()` (the three calls that ask it): it is the
- * action's own callback and the plugin's ABI seam contains it, so a reader's wiping buffers unwind with it.
+ * A STOP THAT THROWS IS A STOP. The three calls that ask the stop and the clock (`step()`, `admit_kdf()` and `halted()`)
+ * are noexcept: a stop or a clock that throws is recorded as `BudgetStop::stop` and answers like any other stop, so a
+ * reader's `noexcept` caller never sees it and a reader's catch-all only ever sees an allocation failure.
  *
  * STICKY. The first refusal is final: every later call answers it again, so a reader that goes on after a refusal
  * still reads and derives nothing, and `stopped()` names the one cause.
@@ -121,7 +122,7 @@ public:
     Budget& operator=(const Budget&) = delete;
 
     /// One nested read. False once the budget has stopped, for any cause.
-    [[nodiscard]] bool step() {
+    [[nodiscard]] bool step() noexcept {
         if (stopped_ != BudgetStop::none)
             return false;
         if (steps_ >= limits_.steps)
@@ -146,7 +147,7 @@ public:
     }
 
     /// One key derivation of `iterations` iteration units, asked BEFORE the derivation runs.
-    [[nodiscard]] bool admit_kdf(std::uint64_t iterations, KdfUse use = KdfUse::check) {
+    [[nodiscard]] bool admit_kdf(std::uint64_t iterations, KdfUse use = KdfUse::check) noexcept {
         if (stopped_ != BudgetStop::none)
             return false;
         if (iterations > limits_.kdf_call)
@@ -172,7 +173,7 @@ public:
 
     /// True once the budget has stopped for any cause. Asks the stop and the deadline without charging a step, so a read
     /// that is not a nested decode (a SQLite progress handler) can end between two statements.
-    [[nodiscard]] bool halted() { return stopped_ != BudgetStop::none || !time_left(); }
+    [[nodiscard]] bool halted() noexcept { return stopped_ != BudgetStop::none || !time_left(); }
 
     [[nodiscard]] BudgetStop stopped() const noexcept { return stopped_; }
     [[nodiscard]] bool ok() const noexcept { return stopped_ == BudgetStop::none; }
@@ -191,12 +192,17 @@ private:
         return false;
     }
 
-    /// The stop callback, then the deadline on the injected clock. False (and recorded) when either fires.
-    bool time_left() {
-        if (stop_ && stop_())
+    /// The stop callback, then the deadline on the injected clock. False (and recorded) when either fires. A stop or a
+    /// clock that throws is a stop.
+    bool time_left() noexcept {
+        try {
+            if (stop_ && stop_())
+                return refuse(BudgetStop::stop);
+            if (deadline_ && now_ && now_() >= *deadline_)
+                return refuse(BudgetStop::deadline);
+        } catch (...) {
             return refuse(BudgetStop::stop);
-        if (deadline_ && now_ && now_() >= *deadline_)
-            return refuse(BudgetStop::deadline);
+        }
         return true;
     }
 
