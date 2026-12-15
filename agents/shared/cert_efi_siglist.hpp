@@ -28,9 +28,9 @@
  *   S5 an X.509 entry with no certificate octets after its owner GUID;
  * A list is read whole or not at all: a list that fails S2 to S5 gives no entry. Each list is at least 28 octets,
  * so the walk always advances; the work is bounded by the input, a hash list is counted and not walked, and an
- * X.509 list by kMaxSigListCerts. An empty input is `ok` with nothing in it.
+ * X.509 list by kMaxCertsPerSource. An empty input is `ok` with nothing in it.
  *
- * THE CAP. A 4,097th certificate (kMaxSigListCerts) stops the walk: the first 4,096 are kept and `capped` is set.
+ * THE CAP. A 4,097th certificate (kMaxCertsPerSource) stops the walk: the first 4,096 are kept and `capped` is set.
  * `ok` stays true, because what was read is well formed; `capped` says that the rest of the input was not read, so
  * a caller never takes the answer for the whole variable.
  *
@@ -39,6 +39,8 @@
  * key is ever framed here.
  */
 #pragma once
+
+#include <cert_budget.hpp>
 
 #include <algorithm>
 #include <array>
@@ -50,10 +52,6 @@
 
 namespace yuzu::shared::cert::efi {
 
-/// The most certificates one variable gives. It mirrors kMaxCertsPerContainer (certificates_discover.hpp, namespace
-/// yuzu::certificates_discover), which is plugin-layer and cannot be named from agents/shared: change both together.
-inline constexpr std::size_t kMaxSigListCerts = 4096;
-
 /// One X.509 entry of a signature list: its owner GUID as text and its certificate bytes, a view into the input.
 struct SigEntry {
     std::string owner;
@@ -64,7 +62,7 @@ struct SigLists {
     std::vector<SigEntry> x509;
     std::size_t hashes{};        ///< entries in lists of a hash type
     std::size_t unknown_lists{}; ///< lists of any other type, never read
-    bool capped{};               ///< the walk stopped at kMaxSigListCerts with input left unread (see THE CAP)
+    bool capped{};               ///< the walk stopped at kMaxCertsPerSource with input left unread (see THE CAP)
     bool ok{};                   ///< every list read was framed (see TOTALITY); stays true when `capped`
 };
 
@@ -154,7 +152,7 @@ inline constexpr std::array<Guid, 8> kHashTypes = {
             if (count != 0 && sig_size == kGuidBytes) // S5
                 return out;
             for (std::uint64_t i = 0; i < count; ++i) {
-                if (out.x509.size() == kMaxSigListCerts) { // the cap
+                if (out.x509.size() == kMaxCertsPerSource) { // the cap
                     out.capped = true;
                     out.ok = true;
                     return out;

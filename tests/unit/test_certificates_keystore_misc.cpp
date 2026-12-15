@@ -141,12 +141,12 @@ TEST_CASE("cert9: the trust values certutil wrote map to its flag letters", "[ce
 TEST_CASE("cert9: a WAL-mode header is partial, whatever SQLite then reads of the image", "[certificates_keystore][cert9][bounds]") {
     // the control: the untouched file says rollback mode and is clean
     std::string clean = cert9();
-    CHECK_FALSE(ks::read_cert9(clean, cd::kMaxCertsPerContainer)->wal_mode);
+    CHECK_FALSE(ks::read_cert9(clean, sc::kMaxCertsPerSource)->wal_mode);
     CHECK_FALSE(has_gap(scan::parse_scan_file("cert9.db", clean), "format_unsupported"));
     std::string bytes = cert9();
     bytes[18] = 2; // file format write version: WAL
     bytes[19] = 2; // file format read version: WAL
-    const auto read = ks::read_cert9(bytes, cd::kMaxCertsPerContainer);
+    const auto read = ks::read_cert9(bytes, sc::kMaxCertsPerSource);
     REQUIRE(read.has_value());
     CHECK(read->wal_mode);
     const auto got = scan::parse_scan_file("cert9.db", bytes);
@@ -156,11 +156,11 @@ TEST_CASE("cert9: a WAL-mode header is partial, whatever SQLite then reads of th
 
 TEST_CASE("cert9: a cut image is a gap, never a clean answer", "[certificates_keystore][cert9][bounds]") {
     const std::string& whole = cert9();
-    const auto whole_read = ks::read_cert9(whole, cd::kMaxCertsPerContainer);
+    const auto whole_read = ks::read_cert9(whole, sc::kMaxCertsPerSource);
     REQUIRE(whole_read.has_value());
     CHECK(whole_read->end == ks::NssEnd::complete); // the control
     for (const std::size_t cut : {whole.size() / 2, whole.size() * 3 / 4, whole.size() - 512}) {
-        const auto got = ks::read_cert9(std::string_view(whole).substr(0, cut), cd::kMaxCertsPerContainer);
+        const auto got = ks::read_cert9(std::string_view(whole).substr(0, cut), sc::kMaxCertsPerSource);
         CHECK((!got.has_value() || got->end != ks::NssEnd::complete)); // refused outright, or not complete: never clean
     }
 }
@@ -168,20 +168,20 @@ TEST_CASE("cert9: a cut image is a gap, never a clean answer", "[certificates_ke
 TEST_CASE("cert9: the stop predicate ends the read and what was read is kept", "[certificates_keystore][cert9][bounds]") {
     const std::string& whole = cert9();
     // the control: no stop, everything
-    CHECK(ks::read_cert9(whole, cd::kMaxCertsPerContainer)->certs.size() == 3);
+    CHECK(ks::read_cert9(whole, sc::kMaxCertsPerSource)->certs.size() == 3);
     // stop from the start: nothing is read, and the answer says it was stopped
-    const auto at_once = ks::read_cert9(whole, cd::kMaxCertsPerContainer, [] { return true; });
+    const auto at_once = ks::read_cert9(whole, sc::kMaxCertsPerSource, [] { return true; });
     REQUIRE(at_once.has_value());
     CHECK(at_once->end == ks::NssEnd::stopped);
     CHECK(at_once->certs.empty());
     // stop after one row: that row is kept
     int asked = 0;
-    const auto partway = ks::read_cert9(whole, cd::kMaxCertsPerContainer, [&] { return ++asked > 2; });
+    const auto partway = ks::read_cert9(whole, sc::kMaxCertsPerSource, [&] { return ++asked > 2; });
     REQUIRE(partway.has_value());
     CHECK(partway->end == ks::NssEnd::stopped);
     CHECK(partway->certs.size() < 3);
     // a predicate that throws is a stop, never an escape from the C callback
-    const auto thrown = ks::read_cert9(whole, cd::kMaxCertsPerContainer, []() -> bool { throw 1; });
+    const auto thrown = ks::read_cert9(whole, sc::kMaxCertsPerSource, []() -> bool { throw 1; });
     REQUIRE(thrown.has_value());
     CHECK(thrown->end == ks::NssEnd::stopped);
 }
@@ -216,7 +216,7 @@ TEST_CASE("cert9: more certificates than the cap is over_cap, and a SQLite file 
 TEST_CASE("cert9: a view over a computed table is refused and no value it would compute is copied", "[certificates_keystore][cert9][bounds]") {
     // the control: the same rows as a plain table read clean
     const std::string honest = image_of(certificate_rows(64).c_str());
-    const auto ok = ks::read_cert9(honest, cd::kMaxCertsPerContainer);
+    const auto ok = ks::read_cert9(honest, sc::kMaxCertsPerSource);
     REQUIRE(ok.has_value());
     CHECK(ok->certs.size() == 64);
     CHECK(ok->end == ks::NssEnd::complete);
@@ -226,7 +226,7 @@ TEST_CASE("cert9: a view over a computed table is refused and no value it would 
         "SELECT i AS id, x'00000001' AS a0, x'6e' AS a3, zeroblob(1048576) AS a11, x'aa' AS a81, x'bb' AS a82, "
         "NULL AS a62c, NULL AS a62d, NULL AS a62e, NULL AS a62f FROM n;");
     CHECK(view.size() < 64 * 1024);
-    const auto got = ks::read_cert9(view, cd::kMaxCertsPerContainer);
+    const auto got = ks::read_cert9(view, sc::kMaxCertsPerSource);
     REQUIRE(got.has_value());
     CHECK(got->certs.empty());
     CHECK(got->end == ks::NssEnd::unreadable);
@@ -250,7 +250,7 @@ TEST_CASE("cert9: values larger than the image itself end the read over_cap with
     };
     const std::string big = hostile("1048576");
     CHECK(big.size() < 64 * 1024);
-    const auto got = ks::read_cert9(big, cd::kMaxCertsPerContainer);
+    const auto got = ks::read_cert9(big, sc::kMaxCertsPerSource);
     REQUIRE(got.has_value());
     CHECK(got->end == ks::NssEnd::over_cap);
     CHECK(got->certs.empty()); // not one 1 MiB value was copied
@@ -258,7 +258,7 @@ TEST_CASE("cert9: values larger than the image itself end the read over_cap with
     CHECK(has_gap(scan::parse_scan_file("cert9.db", bytes), "walk_budget"));
     // the control: the same table with small computed values reads in full
     const std::string small = hostile("16");
-    const auto fine = ks::read_cert9(small, cd::kMaxCertsPerContainer);
+    const auto fine = ks::read_cert9(small, sc::kMaxCertsPerSource);
     REQUIRE(fine.has_value());
     CHECK(fine->end == ks::NssEnd::complete);
     CHECK(fine->certs.size() == 8);
@@ -301,14 +301,14 @@ TEST_CASE("cert9: the same certificate in two rows is two places, with no file o
 
 TEST_CASE("cert9: certificates and trust rows past the cap end the read over_cap through the scan parser",
           "[certificates_keystore][cert9][bounds]") {
-    const int cap = static_cast<int>(cd::kMaxCertsPerContainer);
+    const int cap = static_cast<int>(sc::kMaxCertsPerSource);
     std::string exact = image_of(certificate_rows(cap).c_str());
     const auto at_cap = scan::parse_scan_file("cert9.db", exact);
-    CHECK(at_cap.objects.size() == cd::kMaxCertsPerContainer);
+    CHECK(at_cap.objects.size() == sc::kMaxCertsPerSource);
     CHECK(at_cap.gaps.empty()); // the control: exactly the cap is complete
     std::string over = image_of(certificate_rows(cap + 1).c_str());
     const auto past = scan::parse_scan_file("cert9.db", over);
-    CHECK(past.objects.size() == cd::kMaxCertsPerContainer);
+    CHECK(past.objects.size() == sc::kMaxCertsPerSource);
     CHECK(has_gap(past, "walk_budget"));
     // a trust row past the cap is no silent drop: it could be the row that distrusts a certificate
     const std::string trust_rows = std::string(kNssPublic) +

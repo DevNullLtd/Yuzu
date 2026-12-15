@@ -21,6 +21,7 @@
 // written when it does not parse).
 #pragma once
 
+#include <cert_budget.hpp>
 #include <cert_object.hpp>
 #include <secret_bytes.hpp>
 
@@ -34,7 +35,6 @@ namespace yuzu::certificates_p11kit {
 
 namespace sc = ::yuzu::shared::cert;
 
-inline constexpr std::size_t kMaxObjectsPerFile = 4096;
 inline constexpr std::string_view kStanza = "[p11-kit-object-v1]";
 
 struct Object {
@@ -46,7 +46,7 @@ struct Object {
 
 struct Parsed {
     std::vector<Object> objects;
-    bool cut = false; ///< more than kMaxObjectsPerFile stanzas: the rest were not read
+    bool cut = false; ///< more than sc::kMaxCertsPerSource stanzas: the rest were not read
 };
 
 namespace detail {
@@ -106,7 +106,7 @@ namespace detail {
         const std::size_t next = text.find(kStanza, body);
         const std::string_view stanza = text.substr(body, (next == std::string_view::npos ? text.size() : next) - body);
         at = next == std::string_view::npos ? text.size() : next;
-        if (out.objects.size() >= kMaxObjectsPerFile) {
+        if (out.objects.size() >= sc::kMaxCertsPerSource) {
             out.cut = true;
             break;
         }

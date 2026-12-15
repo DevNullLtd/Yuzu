@@ -158,7 +158,7 @@ namespace detail {
     const std::string_view format = grammar == sc::SshGrammar::authorized_keys ? "ssh_authorized_keys"
                                     : grammar == sc::SshGrammar::known_hosts   ? "ssh_known_hosts"
                                                                                 : "ssh_public_key";
-    auto parsed = sc::parse_ssh_text(bytes, grammar, cd::kMaxCertsPerContainer);
+    auto parsed = sc::parse_ssh_text(bytes, grammar, sc::kMaxCertsPerSource);
     for (auto& o : parsed.objects) {
         cd::FileObject f = detail::object_of(o.blob, o.kind, o.offset, std::nullopt, format, false);
         for (auto& p : o.props)
@@ -208,7 +208,7 @@ namespace detail {
             cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
             continue;
         }
-        const auto split = sc::split_openpgp_keyring(streams[i], cd::kMaxCertsPerContainer - std::min(index, cd::kMaxCertsPerContainer));
+        const auto split = sc::split_openpgp_keyring(streams[i], sc::kMaxCertsPerSource - std::min(index, sc::kMaxCertsPerSource));
         for (const auto& c : split.certs)
             out.objects.push_back(detail::object_of(c.bytes, sc::Kind::openpgp,
                                                     binary ? std::optional<std::uint64_t>(c.offset) : std::nullopt, index++,
@@ -227,7 +227,7 @@ namespace detail {
 
 [[nodiscard]] inline cd::ParsedFile parse_keybox_file(std::string_view bytes) {
     cd::ParsedFile out;
-    const auto split = sc::split_keybox(detail::bytes_of(bytes), cd::kMaxCertsPerContainer);
+    const auto split = sc::split_keybox(detail::bytes_of(bytes), sc::kMaxCertsPerSource);
     if (split.secret_seen) {
         cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
         return out;

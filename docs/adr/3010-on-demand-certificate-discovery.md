@@ -293,8 +293,8 @@ operating system.
   note `prop_over_bound`, and makes coverage `partial`.
 - A firmware variable is read whole, at most 1 MiB of data after its four attribute octets (`kMaxEfiVariableBytes`): a
   larger one is `too_large`, gives no row and makes its source `partial` with `walk_budget`, and is never a truncated
-  read. The signature lists of one variable give at most 4,096 certificates (`kMaxSigListCerts`, the same number as
-  the cap of one container); past it the walk stops, the first 4,096 are kept and the source is `partial` with
+  read. The signature lists of one variable give at most 4,096 certificates (`kMaxCertsPerSource`, the one cap of a
+  container); past it the walk stops, the first 4,096 are kept and the source is `partial` with
   `walk_budget`.
 - A slice is 8 MiB less a 1 MiB tail reserve (`kSliceBytes`, `kTailReserve`); the largest row is
   192 KiB, and a `static_assert` proves a fresh slice always writes at least one row, so no

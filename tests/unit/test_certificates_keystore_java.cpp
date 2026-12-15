@@ -155,7 +155,7 @@ TEST_CASE("jceks: the same layout, verified the same way, and a secret-key entry
     const std::string whole = fx::kJceksChangeit;
     expect_entries(read("a.jceks", whole), {"jceks", "default_password"});
     // splice: the header and the first entry of the real file, then an entry tagged 3 (a Java-serialised secret key)
-    const auto store = ks::read_java_store(span_of(whole), cd::kMaxCertsPerContainer);
+    const auto store = ks::read_java_store(span_of(whole), sc::kMaxCertsPerSource);
     REQUIRE(store.has_value());
     const auto& first = store->entries.at(0).certs.at(0);
     const std::size_t first_end = static_cast<std::size_t>(first.offset) + first.der.size();
@@ -177,8 +177,8 @@ TEST_CASE("bks: version 2 and version 1 from real BouncyCastle writers, key and 
     // version 1: its integrity key is two bytes long (the 2011 writer asked for 20 bits), a rule version 2 does not share
     expect_entries(read("a.bks", fx::kBks1Changeit), {"bks", "default_password"});
     expect_entries(read("a.bks", fx::kBks1Empty), {"bks", "empty_password"});
-    const auto v1 = ks::read_bks_store(span_of(fx::kBks1Changeit), cd::kMaxCertsPerContainer);
-    const auto v2 = ks::read_bks_store(span_of(fx::kBks2Changeit), cd::kMaxCertsPerContainer);
+    const auto v1 = ks::read_bks_store(span_of(fx::kBks1Changeit), sc::kMaxCertsPerSource);
+    const auto v2 = ks::read_bks_store(span_of(fx::kBks2Changeit), sc::kMaxCertsPerSource);
     REQUIRE((v1 && v2));
     CHECK(v1->version == 1);
     CHECK(v2->version == 2);
@@ -248,24 +248,24 @@ TEST_CASE("keystore bounds: a length or count past the bytes that remain is a ga
                     for (const auto& c : e.certs)
                         CHECK(within(bytes, c.der));
             };
-            if (const auto j = ks::read_java_store(span_of(bytes), cd::kMaxCertsPerContainer)) {
+            if (const auto j = ks::read_java_store(span_of(bytes), sc::kMaxCertsPerSource)) {
                 check_entries(j->entries);
                 CHECK(j->end != ks::StoreEnd::complete);
             }
-            if (const auto b = ks::read_bks_store(span_of(bytes), cd::kMaxCertsPerContainer)) {
+            if (const auto b = ks::read_bks_store(span_of(bytes), sc::kMaxCertsPerSource)) {
                 check_entries(b->entries);
                 CHECK(b->end != ks::StoreEnd::complete);
             }
         }
         // the control: the whole file is complete under its own reader
-        const auto j = ks::read_java_store(span_of(whole), cd::kMaxCertsPerContainer);
-        const auto b = ks::read_bks_store(span_of(whole), cd::kMaxCertsPerContainer);
+        const auto j = ks::read_java_store(span_of(whole), sc::kMaxCertsPerSource);
+        const auto b = ks::read_bks_store(span_of(whole), sc::kMaxCertsPerSource);
         CHECK(((j && j->end == ks::StoreEnd::complete) || (b && b->end == ks::StoreEnd::complete)));
     }
     // a hostile entry count on a small file allocates nothing from it and ends truncated
     std::string jks = fx::kJksChangeit;
     jks.replace(8, 4, std::string("\xFF\xFF\xFF\xFF", 4));
-    const auto hostile = ks::read_java_store(span_of(jks), cd::kMaxCertsPerContainer);
+    const auto hostile = ks::read_java_store(span_of(jks), sc::kMaxCertsPerSource);
     REQUIRE(hostile.has_value());
     CHECK(hostile->end == ks::StoreEnd::truncated);
     CHECK(hostile->entries.size() == 2);
@@ -273,7 +273,7 @@ TEST_CASE("keystore bounds: a length or count past the bytes that remain is a ga
     std::string longer = fx::kJksChangeit;
     const std::size_t len_at = 12 + 4 + 2 + 11 + 8 + 2 + 5; // header, tag, alias (11), date, type name ("X.509")
     longer.replace(len_at, 4, std::string("\x7F\xFF\xFF\xFF", 4));
-    const auto cut_short = ks::read_java_store(span_of(longer), cd::kMaxCertsPerContainer);
+    const auto cut_short = ks::read_java_store(span_of(longer), sc::kMaxCertsPerSource);
     REQUIRE(cut_short.has_value());
     CHECK(cut_short->end == ks::StoreEnd::truncated);
     CHECK(cut_short->entries.empty());
@@ -297,7 +297,7 @@ TEST_CASE("keystore bounds: more certificates than the cap is partial with walk_
 TEST_CASE("keystore decode: a certificate that does not decode is delivered with its exact bytes, never dropped or read as valid",
           "[certificates_keystore][decode]") {
     std::string bytes = fx::kJksChangeit;
-    const auto good = ks::read_java_store(span_of(bytes), cd::kMaxCertsPerContainer);
+    const auto good = ks::read_java_store(span_of(bytes), sc::kMaxCertsPerSource);
     REQUIRE(good.has_value());
     const std::size_t cert_at = static_cast<std::size_t>(good->entries.at(0).certs.at(0).offset);
     // the control: as written it decodes
@@ -314,15 +314,15 @@ TEST_CASE("keystore decode: a certificate that does not decode is delivered with
 
 TEST_CASE("keystore bounds: more entries than the cap end the read over_cap even when no entry holds a certificate",
           "[certificates_keystore][bounds]") {
-    const std::uint32_t cap = static_cast<std::uint32_t>(cd::kMaxCertsPerContainer);
+    const std::uint32_t cap = static_cast<std::uint32_t>(sc::kMaxCertsPerSource);
     // JKS: 22 bytes of file per entry, no certificate in any
     const std::string exact_jks = jks_of_empty_key_entries(cap);
-    const auto at_cap = ks::read_java_store(span_of(exact_jks), cd::kMaxCertsPerContainer);
+    const auto at_cap = ks::read_java_store(span_of(exact_jks), sc::kMaxCertsPerSource);
     REQUIRE(at_cap.has_value());
     CHECK(at_cap->end == ks::StoreEnd::complete); // the control: exactly the cap is whole
     CHECK(at_cap->entries.size() == cap);
     const std::string over_jks = jks_of_empty_key_entries(cap + 1);
-    const auto over = ks::read_java_store(span_of(over_jks), cd::kMaxCertsPerContainer);
+    const auto over = ks::read_java_store(span_of(over_jks), sc::kMaxCertsPerSource);
     REQUIRE(over.has_value());
     CHECK(over->end == ks::StoreEnd::over_cap);
     CHECK(over->entries.size() == cap); // none past the cap was retained
@@ -330,12 +330,12 @@ TEST_CASE("keystore bounds: more entries than the cap end the read over_cap even
     CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "walk_budget"; }));
     // BKS: the same rule
     const std::string exact_bks = bks_of_empty_entries(cap);
-    const auto bks_at_cap = ks::read_bks_store(span_of(exact_bks), cd::kMaxCertsPerContainer);
+    const auto bks_at_cap = ks::read_bks_store(span_of(exact_bks), sc::kMaxCertsPerSource);
     REQUIRE(bks_at_cap.has_value());
     CHECK(bks_at_cap->end == ks::StoreEnd::complete);
     CHECK(bks_at_cap->entries.size() == cap);
     const std::string over_bks = bks_of_empty_entries(cap + 1);
-    const auto bks_over = ks::read_bks_store(span_of(over_bks), cd::kMaxCertsPerContainer);
+    const auto bks_over = ks::read_bks_store(span_of(over_bks), sc::kMaxCertsPerSource);
     REQUIRE(bks_over.has_value());
     CHECK(bks_over->end == ks::StoreEnd::over_cap);
     CHECK(bks_over->entries.size() == cap);

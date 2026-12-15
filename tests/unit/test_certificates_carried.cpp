@@ -902,9 +902,9 @@ TEST_CASE("carried ranged: a certificate table of 17 PKCS#7 entries yields the f
     CHECK(tree.reads_at(img.blob_offs[16]) == 0);
 }
 
-TEST_CASE("carried ranged: the objects of every signature region together are at most kMaxCertsPerContainer",
+TEST_CASE("carried ranged: the objects of every signature region together are at most kMaxCertsPerSource",
           "[certificates_carried][ranged][cert_bounds]") {
-    constexpr std::size_t kCap = cd::kMaxCertsPerContainer;
+    constexpr std::size_t kCap = sc::kMaxCertsPerSource;
     const auto blob = [](std::size_t i) { return kBlob + std::to_string(i); };
     Tree tree;
     SECTION("two regions that fill the bound exactly are complete") {

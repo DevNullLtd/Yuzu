@@ -604,12 +604,12 @@ TEST_CASE("pkcs12 key answer: a key bag with no localKeyID, a safe of another ty
 }
 
 TEST_CASE("pkcs12 cap: the certificate cap holds across safes and exactly the cap is complete", "[certificates_keystore][pkcs12][cap]") {
-    const int cap = static_cast<int>(cd::kMaxCertsPerContainer);
+    const int cap = static_cast<int>(sc::kMaxCertsPerSource);
     // the control: exactly the cap in one safe is complete and every key answer is `none`
     SafeSpec exact{kLeaf, -1};
     exact.bags = cap;
     const Read at_cap = read_p12(build_p12("changeit", 2048, {exact}));
-    CHECK(at_cap.file.objects.size() == cd::kMaxCertsPerContainer);
+    CHECK(at_cap.file.objects.size() == sc::kMaxCertsPerSource);
     CHECK_FALSE(has_gap(at_cap.file, "partial", "walk_budget"));
     CHECK(at_cap.file.objects.at(0).key_association == "none");
     // one more is left out, the file says so, and no key answer claims `none` for what was never read
@@ -618,7 +618,7 @@ TEST_CASE("pkcs12 cap: the certificate cap holds across safes and exactly the ca
     SafeSpec key_after{kCa, -1};
     key_after.key_bag = true; // a key safe the capped walk never reaches
     const Read capped = read_p12(build_p12("changeit", 2048, {over, key_after}));
-    CHECK(capped.file.objects.size() == cd::kMaxCertsPerContainer);
+    CHECK(capped.file.objects.size() == sc::kMaxCertsPerSource);
     CHECK(has_gap(capped.file, "partial", "walk_budget"));
     CHECK(capped.file.objects.at(0).key_association == "unknown");
     // the cap is for the whole file, not each safe: 4095 and 2 certificates in two encrypted safes emit 4096, not 4097
@@ -627,12 +627,12 @@ TEST_CASE("pkcs12 cap: the certificate cap holds across safes and exactly the ca
     SafeSpec small{kCa, NID_pbe_WithSHA1And3_Key_TripleDES_CBC};
     small.bags = 2;
     const Read two_safes = read_p12(build_p12("changeit", 2048, {big, small}));
-    CHECK(two_safes.file.objects.size() == cd::kMaxCertsPerContainer);
+    CHECK(two_safes.file.objects.size() == sc::kMaxCertsPerSource);
     CHECK(has_gap(two_safes.file, "partial", "walk_budget"));
     // the control: 4095 and 1 fit exactly and are complete
     small.bags = 1;
     const Read fits = read_p12(build_p12("changeit", 2048, {big, small}));
-    CHECK(fits.file.objects.size() == cd::kMaxCertsPerContainer);
+    CHECK(fits.file.objects.size() == sc::kMaxCertsPerSource);
     CHECK_FALSE(has_gap(fits.file, "partial", "walk_budget"));
 }
 

@@ -64,7 +64,8 @@
 
 namespace yuzu::shared::cert {
 
-/// The most packets one certificate may hold; a longer one is refused.
+/// The most packets one certificate may hold; a longer one is refused. A count of packets of ONE certificate, a different
+/// quantity from the certificates of a source (kMaxCertsPerSource).
 inline constexpr std::size_t kMaxCertPackets = 4096;
 
 /// SHA-1 of the bytes as 40 lowercase hex digits, or nullopt when the library cannot (injected: no libcrypto here).

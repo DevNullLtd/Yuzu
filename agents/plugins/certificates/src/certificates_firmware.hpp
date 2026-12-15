@@ -28,7 +28,7 @@
 //   ok, every list framed, none of another type        read: complete (a hash-only dbx is complete with no rows)
 //   ok, a list that does not frame to the end, or a list of a type this build does not read
 //                                                       partial, `format_unsupported`; the certificates framed are kept
-//   ok, more than kMaxSigListCerts certificates         partial, `walk_budget`; the first kMaxSigListCerts are kept
+//   ok, more than kMaxCertsPerSource certificates       partial, `walk_budget`; the first kMaxCertsPerSource are kept
 //   absent                                              no row and no gap
 //   permission_denied                                   inaccessible, `permission_denied`
 //   surface_unavailable (efivars is not efivarfs, or /sys/firmware is not sysfs or cannot be examined)
@@ -67,10 +67,6 @@ namespace yuzu::certificates_firmware {
 namespace sc = ::yuzu::shared::cert;
 namespace cd = ::yuzu::certificates_discover;
 namespace ya = ::yuzu::agent;
-
-// The framing's certificate cap (agents/shared cannot name the plugin's constant) and the cap of one container are one
-// number: a change to one that is not made to the other must fail the build, not drift.
-static_assert(sc::efi::kMaxSigListCerts == cd::kMaxCertsPerContainer, "a signature list and a container are bounded alike");
 
 /// The reader of one variable: agent core's bounded read in the Linux shell, a fake handing in fixture bytes in a test.
 using EfiReadFn = std::function<ya::EfiVariableRead(ya::EfiVar)>;

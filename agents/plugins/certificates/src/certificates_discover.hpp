@@ -47,6 +47,7 @@
 
 #include <binary_header_macho.hpp>
 #include <binary_header_pe.hpp>
+#include <cert_budget.hpp>
 #include <cert_filter.hpp>
 #include <cert_object.hpp>
 #include <cert_rows.hpp>
@@ -147,6 +148,7 @@ inline constexpr std::array<std::string_view, 38> kCoverageReasons = {
     return r.empty() || std::ranges::find(kCoverageReasons, r) != kCoverageReasons.end();
 }
 
+/// Bytes one cursor position may take (not a count of certificates).
 inline constexpr std::size_t kMaxPositionBytes = 4096;
 inline constexpr std::size_t kMaxCursorBytes = 12 * 1024;
 inline constexpr std::size_t kChunkItems = 256;
@@ -559,6 +561,9 @@ namespace rd = ::yuzu::shared::fs_read;
 namespace bh = ::yuzu::shared::binary_header;
 
 inline constexpr std::uint64_t kFileWindowBytes = 16u * 1024 * 1024;
+// One container is read inside one window: its nested reads are at most one per octet and its delivered objects are
+// at most the window, so the two budget limits are the window and a change to either moves with the other.
+static_assert(sc::kMaxDecodeSteps == kFileWindowBytes && sc::kMaxDecodedBytes == kFileWindowBytes);
 inline constexpr std::size_t kFileChunkBytes = 1024 * 1024;
 /// The time one file's sniff or whole read may take before the read itself stops.
 inline constexpr std::chrono::seconds kFileReadDeadline{30};
@@ -568,8 +573,6 @@ inline constexpr std::size_t kWalkDepth = 2;
 inline constexpr std::chrono::seconds kListDeadline{20};
 /// A tier 2 candidate (certificates_scan.hpp) is first read this far to decide whether it is read at all.
 inline constexpr std::size_t kSniffBytes = 64 * 1024;
-/// The most certificates one container file (a PKCS#7, a keystore) delivers; past it the file is partial.
-inline constexpr std::size_t kMaxCertsPerContainer = 4096;
 /// One position is tried this often before what is in the way is given up: a read the action's stop cut is read again
 /// by the next slice, and the third cut consumes the file with a gap.
 inline constexpr std::uint32_t kMaxReadTries = 3;
@@ -1119,7 +1122,7 @@ struct Located {
         // An image with no signature or an ad hoc one has no region, so it yields nothing and no gap. A certificate table
         // with an entry of another type than PKCS#7 is partial|format_unsupported, and one with more PKCS#7 entries than the
         // locator lists is partial|walk_budget with the listed ones read. The objects of every region together are at most
-        // kMaxCertsPerContainer: the one that would pass it ends the file's read as partial|walk_budget. True: the walk
+        // sc::kMaxCertsPerSource: the one that would pass it ends the file's read as partial|walk_budget. True: the walk
         // stops at this file.
         const auto read_signatures = [&](const std::string& name, const std::string& path, BinaryFormat format,
                                          const rd::FileStamp& stamp) -> bool {
@@ -1155,7 +1158,7 @@ struct Located {
                     detail::push_unique(f.parsed.gaps, {"partial", "over_object_bound"});
                     continue;
                 }
-                if (f.parsed.objects.size() >= kMaxCertsPerContainer) { // the bound is the file's, not each blob's
+                if (f.parsed.objects.size() >= sc::kMaxCertsPerSource) { // the bound is the file's, not each blob's
                     detail::push_unique(f.parsed.gaps, {"partial", "walk_budget"});
                     break; // no further region is read
                 }
@@ -1171,7 +1174,7 @@ struct Located {
                     return emit_gap(path, {"partial", "store_changed_during_read"});
                 ParsedFile parsed = root.parse_signature(name, format, first.view());
                 for (FileObject& o : parsed.objects) {
-                    if (f.parsed.objects.size() >= kMaxCertsPerContainer) {
+                    if (f.parsed.objects.size() >= sc::kMaxCertsPerSource) {
                         detail::push_unique(f.parsed.gaps, {"partial", "walk_budget"});
                         break;
                     }

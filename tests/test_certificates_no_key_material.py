@@ -125,7 +125,7 @@ KEYCHAIN_HPP = ROOT / "agents/core/include/yuzu/agent/keychain_read.hpp"
 SHARED_NAMES = ("cert_der.hpp", "cert_object.hpp", "cert_rows.hpp", "cert_filter.hpp", "cert_x509.hpp",
                 "cert_ssh_blob.hpp", "cert_ssh.hpp", "cert_openpgp.hpp", "cert_keybox.hpp",
                 "secret_bytes.hpp", "sealed_token.hpp", "cert_revocation.hpp", "cert_request.hpp", "cert_cvc.hpp", "cert_cms.hpp",
-                "cert_signed_relatives.hpp", "cert_efi_siglist.hpp", "cert_jwk.hpp", "hmac_sha256.hpp")
+                "cert_signed_relatives.hpp", "cert_efi_siglist.hpp", "cert_jwk.hpp", "hmac_sha256.hpp", "cert_budget.hpp")
 WIN_READ = WIN_READ_CPP.name
 
 # The SSH and OpenPGP fixtures hold PUBLIC material only and say where they came from.
@@ -1266,6 +1266,41 @@ def base64_decode_findings(name: str, src: str) -> list[str]:
             "what a certificate file decodes is held in the wiping type" for _ in plain[:1]]
 
 
+# ---- the one cap on certificates per source (ADR-3010 D7) ----
+# `kMaxCertsPerSource` is defined once, in cert_budget.hpp, and every reader of a container takes it from there. Every
+# other constant of the value 4096 in the files this gate reads counts something else and is named here with what: a
+# new one fails until its author says what it counts, so a second certificate cap cannot appear under another name.
+CAP_FILE = "cert_budget.hpp"
+CAP_NAME = "kMaxCertsPerSource"
+OTHER_4096 = {
+    "kMaxCertPackets": "packets of ONE certificate",
+    "kMaxCalls": "ranged read calls of one file",
+    "kMaxPositionBytes": "bytes of one cursor position",
+    "kListCap": "names one directory listing is asked for",
+    "kMaxWhereBytes": "bytes of a where clause",
+    "kInlineValueBytes": "bytes of an inline row value",
+    "kMaxIdentityFieldBytes": "bytes of a place column",
+}
+CAP_4096 = re.compile(r"\b(k[A-Za-z0-9_]+)\s*(?:=|\{)\s*4'?096\s*[;}]")
+
+
+def one_cap_findings(name: str, src: str) -> list[str]:
+    code = lexh.code_only(src)
+    out = []
+    for m in CAP_4096.finditer(code):
+        ident = m.group(1)
+        if ident == CAP_NAME and name == CAP_FILE or ident in OTHER_4096:
+            continue
+        out.append(f"{name}: defines {ident} = 4096, a second cap on certificates or an unnamed quantity (the one cap is "
+                   f"{CAP_NAME} in {CAP_FILE}; a constant that counts something else is named in OTHER_4096)")
+    defined = len(re.findall(rf"\b{CAP_NAME}\s*(?:=|\{{)", code))
+    if name == CAP_FILE and defined != 1:
+        out.append(f"{name}: defines {CAP_NAME} {defined} times (exactly one)")
+    if name != CAP_FILE and defined:
+        out.append(f"{name}: defines {CAP_NAME} (it is defined once, in {CAP_FILE})")
+    return out
+
+
 def scanned_files() -> list[pathlib.Path]:
     plugin = sorted(p for p in PLUGIN_DIR.rglob("*") if p.is_file())
     return plugin + [WIN_READ_CPP, WIN_READ_HPP, KEYCHAIN_CPP, KEYCHAIN_HPP] + [ROOT / "agents/shared" / n for n in SHARED_NAMES]
@@ -1315,6 +1350,7 @@ def scan() -> list[str]:
         out.extend(sniff_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(fetch_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(base64_decode_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(one_cap_findings(path.name, path.read_text(encoding="utf-8")))
         if path.name == KEYSTORE_FILE:
             out.extend(password_constant_findings(path.read_text(encoding="utf-8")))
             out.extend(wipe_guard_findings(path.read_text(encoding="utf-8")))
@@ -2273,6 +2309,23 @@ def self_check() -> list[str]:
             ("a renamed stamped_chunk", fs_read_good.replace("stamped_chunk", "stamped_chunk_x"))):
         if not fs_read_type_findings(bad):
             errs.append(f"self-check: did not flag the reader types with {what}")
+    # the one cap: its own definition and every named other quantity pass; a second certificate cap does not
+    cap_good = "inline constexpr std::size_t kMaxCertsPerSource = 4096;\n"
+    if one_cap_findings(CAP_FILE, cap_good):
+        errs.append(f"self-check: flagged the one cap in {CAP_FILE}: {one_cap_findings(CAP_FILE, cap_good)}")
+    for ident in OTHER_4096:
+        if one_cap_findings("other.hpp", f"inline constexpr std::size_t {ident} = 4096;\n"):
+            errs.append(f"self-check: flagged the named quantity {ident}")
+    for what, name, bad in (
+            ("a cap under another name", "cert_cms.hpp", "inline constexpr std::size_t kMaxCmsCerts = 4096;\n"),
+            ("a cap spelled with a digit separator", "p.hpp", "inline constexpr std::size_t kMaxFooCerts = 4'096;\n"),
+            ("a brace-initialised cap", "p.hpp", "inline constexpr std::size_t kMaxFooCerts{4096};\n"),
+            ("the cap name defined in a second file", "p.hpp", cap_good),
+            ("the cap defined twice", CAP_FILE, cap_good + cap_good.replace("4096", "4097"))):
+        if not one_cap_findings(name, bad):
+            errs.append(f"self-check: did not flag {what}")
+    if one_cap_findings("p.hpp", "// kMaxFooCerts = 4096;\nconstexpr auto s = \"kMaxBar = 4096;\";\n"):
+        errs.append("self-check: flagged a comment or a string that names a 4096 constant")
     return errs
 
 

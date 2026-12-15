@@ -386,12 +386,12 @@ TEST_CASE("profiles: a data element over the object bound is not taken and the r
 
 TEST_CASE("profiles: payloads past the cap end the read at the cap, not ok", "[certificates][profiles]") {
     std::string p;
-    for (std::size_t i = 0; i < kMaxProfilePayloads + 1; ++i)
+    for (std::size_t i = 0; i < yuzu::shared::cert::kMaxCertsPerSource + 1; ++i)
         p += "<dict><key>PayloadContent</key><data>QUJDRA==</data>"
              "<key>PayloadType</key><string>com.apple.security.pem</string></dict>\n";
     const auto r = parse_profile(configuration(p));
     CHECK_FALSE(r.ok);
-    CHECK(r.certs.size() == kMaxProfilePayloads);
+    CHECK(r.certs.size() == yuzu::shared::cert::kMaxCertsPerSource);
 }
 
 TEST_CASE("profiles: payload dictionaries nested past the depth bound are not followed", "[certificates][profiles]") {

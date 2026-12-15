@@ -1325,16 +1325,16 @@ TEST_CASE("scan occurrences: equal bytes held twice in a container are two occur
 
 TEST_CASE("scan parser: more certificates than the cap is partial with walk_budget, never an over-read",
           "[certificates_scan][parser]") {
-    std::string big = pkcs7_of(cd::kMaxCertsPerContainer + 1);
+    std::string big = pkcs7_of(sc::kMaxCertsPerSource + 1);
     const auto got = scan::parse_scan_file("big.p7b", big);
-    CHECK(got.objects.size() == cd::kMaxCertsPerContainer);
+    CHECK(got.objects.size() == sc::kMaxCertsPerSource);
     REQUIRE(got.gaps.size() == 1);
     CHECK(got.gaps[0].state == "partial");
     CHECK(got.gaps[0].reason == "walk_budget");
     // the control: exactly the cap is complete
-    std::string exact = pkcs7_of(cd::kMaxCertsPerContainer);
+    std::string exact = pkcs7_of(sc::kMaxCertsPerSource);
     const auto full = scan::parse_scan_file("exact.p7b", exact);
-    CHECK(full.objects.size() == cd::kMaxCertsPerContainer);
+    CHECK(full.objects.size() == sc::kMaxCertsPerSource);
     CHECK(full.gaps.empty());
 }
 
@@ -3050,11 +3050,11 @@ TEST_CASE("scan parser: a known_hosts with more lines than a container may deliv
           "[certificates_scan][parser][ssh]") {
     std::string text;
     const std::string line = "h.example.org " + key_line_of("ed25519") + "\n";
-    for (std::size_t i = 0; i < cd::kMaxCertsPerContainer + 5; ++i)
+    for (std::size_t i = 0; i < sc::kMaxCertsPerSource + 5; ++i)
         text += line;
     std::string bytes = text;
     const auto parsed = yuzu::certificates_ssh_openpgp::parse_key_file("known_hosts", bytes, yuzu::certificates_ssh_openpgp::KeyFormat::ssh, false);
-    CHECK(parsed.objects.size() == cd::kMaxCertsPerContainer);
+    CHECK(parsed.objects.size() == sc::kMaxCertsPerSource);
     REQUIRE(parsed.gaps.size() == 1);
     CHECK(parsed.gaps[0].reason == "walk_budget");
 }

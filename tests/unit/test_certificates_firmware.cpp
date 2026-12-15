@@ -286,10 +286,10 @@ TEST_CASE("firmware sources: over-cap variable is partial", "[cert][firmware]") 
         CHECK(c.gaps[0].reason == "walk_budget");
     }
     SECTION("a variable of more certificates than the framing keeps") {
-        std::vector<unsigned char> tags(sc::efi::kMaxSigListCerts + 1, 1);
+        std::vector<unsigned char> tags(sc::kMaxCertsPerSource + 1, 1);
         fake.set(EfiVar::db, ok(x509_variable(tags)));
         const cd::Chunk c = read(source_of(fw::firmware_sources(fake.reader()), "firmware:secure_boot"));
-        CHECK(c.items.size() == sc::efi::kMaxSigListCerts); // what framed is kept
+        CHECK(c.items.size() == sc::kMaxCertsPerSource); // what framed is kept
         REQUIRE(c.gaps.size() == 1);
         CHECK(c.gaps[0].state == "partial");
         CHECK(c.gaps[0].reason == "walk_budget");

@@ -45,7 +45,7 @@
 // password-based decrypt calls (the password's BMPString form and the derived key and IV): the plugin cannot reach
 // those buffers, so it does not own or wipe them and no claim is made about them.
 //
-// BOUNDS. At most cd::kMaxCertsPerContainer certificates are taken from one file IN ALL: every safe's walk is given
+// BOUNDS. At most sc::kMaxCertsPerSource certificates are taken from one file IN ALL: every safe's walk is given
 // the allowance the file has left, and a certificate that does not fit makes the file partial with `walk_budget`
 // (exactly the cap is complete). Every length is judged by the DER reader against the bytes that remain, so nothing
 // is allocated from a length a file claims.
@@ -88,6 +88,7 @@
 namespace yuzu::certificates_keystore {
 
 namespace cd = ::yuzu::certificates_discover;
+namespace sc = ::yuzu::shared::cert;
 namespace der = ::yuzu::shared::cert::der;
 
 // ---- the key-derivation work budget ----
@@ -221,7 +222,7 @@ struct Pkcs7Deleter {
     STACK_OF(X509)* certs = p7->d.sign->cert;
     const int n = certs ? sk_X509_num(certs) : 0;
     for (int i = 0; i < n; ++i) {
-        if (out.objects.size() >= cd::kMaxCertsPerContainer) {
+        if (out.objects.size() >= sc::kMaxCertsPerSource) {
             cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
             break;
         }
@@ -268,7 +269,7 @@ struct Pkcs7Deleter {
             continue;
         }
         for (cd::FileObject& o : parsed->objects) {
-            if (out.objects.size() >= cd::kMaxCertsPerContainer) {
+            if (out.objects.size() >= sc::kMaxCertsPerSource) {
                 cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
                 break;
             }
@@ -457,7 +458,7 @@ struct SafeWalk {
     void absorb(SafeWalk&& o) {
         std::ranges::move(o.certs, std::back_inserter(certs));
         for (std::string& k : o.key_ids) {
-            if (key_ids.size() < cd::kMaxCertsPerContainer)
+            if (key_ids.size() < sc::kMaxCertsPerSource)
                 key_ids.push_back(std::move(k));
             else
                 keys_cut = true;
@@ -521,7 +522,7 @@ inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& se
             read_attributes(b, *attrs, friendly, key_id);
         const std::string oid = oid_text(b, *id);
         if (oid == kOidKeyBag || oid == kOidShroudedKeyBag) { // counted, never parsed
-            if (key_id && w.key_ids.size() < cd::kMaxCertsPerContainer)
+            if (key_id && w.key_ids.size() < sc::kMaxCertsPerSource)
                 w.key_ids.push_back(*key_id);
             else
                 w.keys_cut = true; // no localKeyID: no certificate can be matched to this key, so "none" is not proven
@@ -819,7 +820,7 @@ struct PbeInfo {
         const int type = OBJ_obj2nid(safe->type);
         if (type == NID_pkcs7_data && safe->d.data != nullptr) {
             if (!detail::walk_safe_contents({safe->d.data->data, static_cast<std::size_t>(safe->d.data->length)}, walk,
-                                            cd::kMaxCertsPerContainer)) {
+                                            sc::kMaxCertsPerSource)) {
                 gap("partial", "unreadable_file");
                 all_read = false;
             }
@@ -852,7 +853,7 @@ struct PbeInfo {
                 // the certificate allowance the file has left
                 detail::SafeWalk probe;
                 if (decrypted && detail::walk_safe_contents({reinterpret_cast<const unsigned char*>(scratch.data()), scratch.size()},
-                                                            probe, cd::kMaxCertsPerContainer - walk.certs.size())) {
+                                                            probe, sc::kMaxCertsPerSource - walk.certs.size())) {
                     opened = true;
                     if (!password)
                         password = tries[t];

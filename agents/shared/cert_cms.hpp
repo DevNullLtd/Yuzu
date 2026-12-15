@@ -25,7 +25,7 @@
  * checked as the structure it must be (an RFC 3161 token or a nested signature as a SignedData of its own, so the
  * depth counts from each nested ContentInfo; a countersignature as a SignerInfo), down to the depth `signer_roles`
  * walks. Past that depth nothing is read, so a value there is checked for its framing only. Counts are bounded
- * before use: a SignedData with more than `kMaxCmsCerts` certificates or `detail::kMaxSignerInfos` signer infos
+ * before use: a SignedData with more than `kMaxCertsPerSource` certificates or `detail::kMaxSignerInfos` signer infos
  * reads as nullopt.
  *
  * COMPLETENESS. `signer_roles` is not all-or-nothing: a part of the signature that does not read, a bound and the
@@ -34,6 +34,7 @@
  */
 #pragma once
 
+#include <cert_budget.hpp>
 #include <cert_der.hpp>
 
 #include <algorithm>
@@ -48,11 +49,6 @@
 #include <vector>
 
 namespace yuzu::shared::cert::cms {
-
-/// The most certificates one SignedData carries, and the most `signer_roles` reports over every level it
-/// walks. It mirrors kMaxCertsPerContainer (certificates_discover.hpp:566), which is plugin-layer
-/// (namespace yuzu::certificates_discover) and cannot be named from agents/shared.
-inline constexpr std::size_t kMaxCmsCerts = 4096;
 
 /// One SignerInfo, by what identifies its certificate and what it carries unsigned. A signer named by issuer and
 /// serial has an empty `subject_key_id`; one named by subject key identifier has empty `issuer` and `serial`.
@@ -71,7 +67,7 @@ struct SignedData {
 };
 
 /// Where a `signer_roles` walk stopped short of the whole signature. `none`: it saw everything. `depth`: a nested
-/// value sat below depth `detail::kMaxNestedDepth` and was not read. `count`: a bound was reached, kMaxCmsCerts
+/// value sat below depth `detail::kMaxNestedDepth` and was not read. `count`: a bound was reached, kMaxCertsPerSource
 /// certificates or more than `detail::kMaxSignerInfos` signer infos (or countersignatures or nested values of one
 /// level). `malformed`: the outer value, a signer info or an attribute or an attribute value of a type the walk
 /// follows did not parse, or a certificate set entry that does not read or is not a definite-length SEQUENCE was
@@ -340,7 +336,7 @@ inline void note(Stop& stop, Stop why) noexcept {
 /// null any fault reads as nullopt. Otherwise a fault in a part that is not the outer framing is noted in
 /// `*lenient`, that part is skipped and the rest is kept: a certificate set entry that does not read or is not a
 /// definite-length SEQUENCE (the entries before it stay; one that does not frame ends the set), a signer info that
-/// does not read or a SET of them that stops reading (Stop::malformed), and more than kMaxCmsCerts certificates or
+/// does not read or a SET of them that stops reading (Stop::malformed), and more than kMaxCertsPerSource certificates or
 /// kMaxSignerInfos signer infos (Stop::count).
 [[nodiscard]] inline std::optional<SignedData> read_level(Bytes der, Stop* lenient = nullptr) {
     // true when the caller keeps what was read through the fault (and the reason is noted); false when it may not.
@@ -422,7 +418,7 @@ inline void note(Stop& stop, Stop why) noexcept {
                 continue;
             }
             if (is_seq(*c) && !c->indefinite) { // a Certificate: the exact bytes of its definite-length SEQUENCE
-                if (out.certificates.size() >= kMaxCmsCerts) {
+                if (out.certificates.size() >= kMaxCertsPerSource) {
                     if (!fault(Stop::count))
                         return std::nullopt;
                     break;
@@ -485,7 +481,7 @@ inline void note(Stop& stop, Stop why) noexcept {
 /// over-deep element, an indefinite length on a primitive value or without its end-of-contents (a signer's
 /// unsigned attributes included, see TOTALITY), a byte after the ContentInfo, a content type that is not
 /// signedData, a SignedData out of shape (signerInfos is mandatory, and may be empty; eContent is one OCTET STRING
-/// or SEQUENCE, never a segmented one), more than kMaxCmsCerts certificates or more signer infos than
+/// or SEQUENCE, never a segmented one), more than kMaxCertsPerSource certificates or more signer infos than
 /// detail::kMaxSignerInfos. Certificates are the Certificate elements of the [0] set; the other choices
 /// (attribute certificates) are skipped.
 [[nodiscard]] inline std::optional<SignedData> read_signed_data(std::span<const unsigned char> der) try {
@@ -693,7 +689,7 @@ struct Walk {
     Stop stop{Stop::none};
 
     /// One more certificate: each distinct byte string once, in the order met, with the role that wins. The list
-    /// holds at most kMaxCmsCerts; reaching that many is Stop::count (nothing says whether more followed), and a
+    /// holds at most kMaxCertsPerSource; reaching that many is Stop::count (nothing says whether more followed), and a
     /// further distinct one is dropped.
     void add(Bytes cert, Role role) {
         const std::string_view key(reinterpret_cast<const char*>(cert.data()), cert.size());
@@ -702,13 +698,13 @@ struct Walk {
                 certs[it->second].role = role;
             return;
         }
-        if (certs.size() >= kMaxCmsCerts) {
+        if (certs.size() >= kMaxCertsPerSource) {
             note(stop, Stop::count);
             return;
         }
         seen.emplace(key, certs.size());
         certs.push_back({cert, role});
-        if (certs.size() >= kMaxCmsCerts)
+        if (certs.size() >= kMaxCertsPerSource)
             note(stop, Stop::count);
     }
 };
@@ -759,7 +755,7 @@ inline void collect_roles(Bytes der, std::size_t depth, bool timestamp, Walk& w)
 /// `stop` is Stop::none only when the walk saw everything; in every other case the certificates found up to there
 /// are returned. A `der` whose outer value does not read as a ContentInfo to a SignedData gives no certificates and
 /// Stop::malformed. A walk that threw (an allocation failure) gives no certificates and Stop::failed. At most
-/// kMaxCmsCerts entries in all: a list that reaches that many is Stop::count (a further distinct certificate is
+/// kMaxCertsPerSource entries in all: a list that reaches that many is Stop::count (a further distinct certificate is
 /// dropped), as is a SignedData with more than detail::kMaxSignerInfos signer infos.
 [[nodiscard]] inline Roles signer_roles(std::span<const unsigned char> der) try {
     detail::Walk w;

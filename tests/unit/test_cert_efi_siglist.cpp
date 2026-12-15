@@ -263,9 +263,9 @@ TEST_CASE("efi siglist: a list that fails gives no entry, and the lists before i
 }
 
 TEST_CASE("efi siglist: the cap, one list: 4,096 certificates are read and the 4,097th stops the walk", "[cert][efi]") {
-    REQUIRE(efi::kMaxSigListCerts == 4096);
+    REQUIRE(yuzu::shared::cert::kMaxCertsPerSource == 4096);
     std::vector<Bytes> entries;
-    for (std::size_t i = 0; i < efi::kMaxSigListCerts; ++i)
+    for (std::size_t i = 0; i < yuzu::shared::cert::kMaxCertsPerSource; ++i)
         entries.push_back(entry(cert(static_cast<unsigned char>(i))));
     const auto at_cap = parse(list(kX509, entries));
     CHECK(at_cap.ok);
@@ -283,7 +283,7 @@ TEST_CASE("efi siglist: the cap, one list: 4,096 certificates are read and the 4
 
 TEST_CASE("efi siglist: the cap, across lists: the total is bounded, not each list", "[cert][efi]") {
     std::vector<Bytes> many;
-    for (std::size_t i = 0; i < efi::kMaxSigListCerts; ++i)
+    for (std::size_t i = 0; i < yuzu::shared::cert::kMaxCertsPerSource; ++i)
         many.push_back(entry(cert(1)));
     const auto r = parse(cat({list(kX509, many), list(kX509, {entry(cert(2))})}));
     CHECK(r.ok);

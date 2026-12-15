@@ -22,7 +22,7 @@
 // certutil's `SSL,email,object-signing` flags (C, P, p, and T for a trusted client CA). The `c` (valid CA) and
 // `u` (user) flags are not carried by these columns and are never invented.
 //
-// BOUNDS. At most cd::kMaxCertsPerContainer certificates and as many trust rows are kept: one more of either ends the
+// BOUNDS. At most sc::kMaxCertsPerSource certificates and as many trust rows are kept: one more of either ends the
 // read `over_cap`. What the read retains (every DER, nickname and identity column it copies) is charged against a
 // budget of the image's own size BEFORE each copy, because no legitimate database holds more than its own bytes: a
 // table whose values are computed (a generated column, a function) cannot make the agent hold more, and the read

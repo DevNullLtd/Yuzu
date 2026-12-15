@@ -340,7 +340,7 @@ inline constexpr std::array<shc::Kind, 6> kRelativeKinds = {shc::Kind::crl,     
 inline void add_pem_relatives(std::string_view text, cd::ParsedFile& out) {
     const shc::PemScan scan = shc::scan_pem_relatives(text); // each decoded body is a SecretBytes: wiped when the scan ends
     for (const shc::PemBlock& block : scan.blocks) {
-        if (out.objects.size() >= cd::kMaxCertsPerContainer) {
+        if (out.objects.size() >= shc::kMaxCertsPerSource) {
             cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
             break;
         }
@@ -422,7 +422,7 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
     if (outer)
         out = std::move(*outer);
     // room for every object first: the views below point into the objects' own buffers and stay valid while none is moved
-    out.objects.reserve(std::min(cd::kMaxCertsPerContainer, out.objects.size() + roles.certs.size()));
+    out.objects.reserve(std::min(shc::kMaxCertsPerSource, out.objects.size() + roles.certs.size()));
     std::unordered_map<std::string_view, cms::Role> role_of;
     for (const cms::RoledCert& rc : roles.certs)
         role_of.emplace(bytes_view(rc.der), rc.role);
@@ -435,7 +435,7 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
     for (const cms::RoledCert& rc : roles.certs) {
         if (held.contains(bytes_view(rc.der)))
             continue;
-        if (out.objects.size() >= cd::kMaxCertsPerContainer) {
+        if (out.objects.size() >= shc::kMaxCertsPerSource) {
             cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
             break;
         }
@@ -500,7 +500,7 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
     if (file.dropped)
         cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
     const auto room = [&] {
-        if (out.objects.size() < cd::kMaxCertsPerContainer)
+        if (out.objects.size() < shc::kMaxCertsPerSource)
             return true;
         cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
         return false;
@@ -605,7 +605,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
                 cd::detail::push_unique(part.gaps, {"partial", "format_unsupported"});
         }
         for (cd::FileObject& o : part.objects) {
-            if (out.objects.size() >= cd::kMaxCertsPerContainer) {
+            if (out.objects.size() >= shc::kMaxCertsPerSource) {
                 cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
                 break;
             }
@@ -731,7 +731,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     }
     case Magic::jks:
     case Magic::jceks: {
-        const auto store = keystore::read_java_store(detail::as_bytes(bytes), cd::kMaxCertsPerContainer);
+        const auto store = keystore::read_java_store(detail::as_bytes(bytes), shc::kMaxCertsPerSource);
         if (!store) {
             unsupported();
             return out;
@@ -742,7 +742,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         return out;
     }
     case Magic::sqlite: {
-        const auto nss = keystore::read_cert9(bytes, cd::kMaxCertsPerContainer, budget.stop());
+        const auto nss = keystore::read_cert9(bytes, shc::kMaxCertsPerSource, budget.stop());
         if (!nss) {
             unsupported();
             return out;
@@ -778,7 +778,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     case Magic::none: break;
     }
     if (detail::has_keystore_extension(name)) {
-        if (const auto store = keystore::read_bks_store(detail::as_bytes(bytes), cd::kMaxCertsPerContainer)) {
+        if (const auto store = keystore::read_bks_store(detail::as_bytes(bytes), shc::kMaxCertsPerSource)) {
             const keystore::OpenedWith opened = keystore::verify_bks_integrity(budget, *store, operator_password);
             out = detail::java_objects(store->entries, opened);
             detail::set_format(out, "bks");
