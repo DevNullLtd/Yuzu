@@ -74,8 +74,8 @@ was not captured, and the rig itself (fixed DNS order, all agents started togeth
 tie-break) may determine the count, so **do not read 10 of 34 as a fleet fraction** [inferred].
 
 The window length does not change the result: 10 stay down at 400, 600 and 1000 s [measured]. The
-re-registration figures here agree with the 13.0 record's F2 VIP row (24 of 34, 114.8-116.5 s noticed,
-117.6-121.9 s re-registered), [measured, comparing the two records] so this is a confirmation of that row plus the longer windows, not a new
+re-registration figures here agree [measured, comparing the two records] with the 13.0 record's F2 VIP row (24 of 34, 114.8-116.5 s noticed,
+117.6-121.9 s re-registered), so this is a confirmation of that row plus the longer windows, not a new
 figure for it.
 
 ## Why the ten stay down
@@ -88,9 +88,10 @@ Read from run 2's agent logs and run 3's HAProxy sampler [measured, one run each
 - The reconnect delay grows to a 300 s cap (seven of the ten reached 300 s, three reached 168 to 172 s).
 - Run 3's sampler shows the victim `UP` in HAProxy's own state for the whole fault, its backend connect
   errors rising from 0 to 122 during it, and the two healthy gateways taking 12 agents each (33 to 45).
-  The strongest figure is total sessions: over the run HAProxy opened about 510 new sessions to the victim
-  (302 to 812, still growing at the end of the window) and 12 each to the healthy gateways (934 to 946, 715 to
-  727), flat after about 135 s.
+  The strongest figure is total sessions: during the fault HAProxy opened about 488 new sessions to the victim
+  (302 to 790, from about 106 s after the fault until about 559 s, then flat) and 12 each to the healthy
+  gateways (934 to 946, 715 to 727, flat from about 135 s). A further 22 sessions to the victim (790 to 812)
+  were opened after the fault was undone.
   Current sessions to the victim stayed near 34 to 44 and fell to 10 only after the fault was undone, so
   HAProxy held sessions to the victim that no live agent was using (the fault gives no FIN or RST and the
   timeouts are 1 h). That makes current-session counts a weak basis for the leastconn explanation.
@@ -151,7 +152,8 @@ single-replica rig, not an answer to #7082's two-replica question, and it does n
 The run directories and the sampler file are on the machine that ran the rig, are not in this repository,
 and have no stated retention. Provenance: the rig script and `haproxy.cfg` were run from repository commit
 `5c7b07f0cc` (recorded `script_sha` `fdfa178ce268`), the image tag is `s6-57f31114f8` (the tag name suggests the
-commit it was built from; this was not verified), and the runs started 2026-12-14T20:38:56 (run 1),
+commit it was built from; this was not verified; `haproxy.cfg` was not hash-checked, so it is covered by the
+repository commit only by assumption), and the faults were injected at 2026-12-14T20:38:56 (run 1),
 2026-12-15T11:25:51 (run 2) and 2026-12-15T16:34:37 (run 3), all on one host. SHA-256 prefixes:
 
 | Run | `summary.json` | `recovery.txt` |
