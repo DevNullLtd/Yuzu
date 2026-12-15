@@ -569,9 +569,11 @@ public:
     ///
     /// `stop` (may be empty) is asked after the first name and then after every kStopPollNames names of a pass, wanted
     /// or not (a name that is not wanted costs no stat, so the poll is what bounds a long run of them). A true answer
-    /// ends the call: the result is interrupted_page() (an error with the cause `interrupted`), nothing else. The pass
-    /// is kept, with its stream and the names taken so far, and the next call for the same directory, the same opened
-    /// directory and the same floor continues it at the next name; any other call drops it (KEPT PASS on walk_ordered).
+    /// ends the call: the result is interrupted_page() (an error with the cause `interrupted`), nothing else, unless
+    /// the pass had already failed (a name it could not type), when the call answers that error and keeps nothing. The
+    /// pass is kept, with its stream and the names taken so far, and the next call for the same directory, the same
+    /// opened directory and the same floor continues it at the next name; a call for a directory above it leaves it,
+    /// any other call drops it (KEPT PASS on walk_ordered).
     /// A pass over the stream the descriptor stack owns is not kept. A non-empty directory is asked at least once; an
     /// empty one is never asked; a page served from the set asks nothing.
     [[nodiscard]] ListResult list_page(const std::string& dir, const ListFloor& floor, std::size_t cap,
@@ -605,6 +607,10 @@ public:
                   (std::numeric_limits<std::size_t>::max)(), out,
                   [&set = pass->set](std::string_view name) { return set.offer(name); },
                   [&set = pass->set](DirEntry&& de) { set.add(std::move(de)); }, &state.poll);
+        // A pass that failed is never kept, though the stop hook cut it too (the name it could not type is the one it
+        // was cut after): its continuation would never type that name again and the page would miss it.
+        if (out.error)
+            return out;
         if (state.poll.interrupted) {
             state.poll.interrupted = false;
             state.poll.stop = nullptr;
@@ -612,8 +618,6 @@ public:
                 kept_.keep(std::move(*pass));
             return interrupted_page();
         }
-        if (out.error)
-            return out;
         pass->set.seal();
         ListResult served = pass->set.page(floor, cap);
         out.entries = std::move(served.entries);

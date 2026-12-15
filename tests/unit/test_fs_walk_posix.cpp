@@ -2212,6 +2212,8 @@ struct CutPass {
     std::vector<std::size_t> cuts; // names read when the stop hook was asked
     bool fail_read{false};         // the next readdir fails with EIO
     bool real{false};              // readdir reads the real directory, not the synthetic stream
+    bool untyped_first{false};     // the first entry is one whose type cannot be learned: DT_UNKNOWN under a regular file
+    struct dirent odd {};
     PosixFs fs;
 
     CutPass() : fs(make()) {}
@@ -2228,6 +2230,15 @@ struct CutPass {
             }
             if (real)
                 return ::readdir(d);
+            if (untyped_first && syn.at == 0) { // "f.jar/x": the stat of it fails with ENOTDIR, not ENOENT
+                ++syn.passes;
+                syn.at = 1;
+                std::memset(&odd, 0, sizeof odd);
+                std::strncpy(odd.d_name, "f.jar/x", sizeof odd.d_name - 1);
+                odd.d_type = DT_UNKNOWN;
+                odd.d_ino = 1;
+                return &odd;
+            }
             return inner(d);
         };
         return PosixFs{std::vector<std::string>{}, {}, std::move(opts)};
@@ -2314,6 +2325,25 @@ TEST_CASE("fs_walk_posix: a listing of a directory above a kept pass leaves it, 
     CHECK(c.fs.list_page(c.dir, {}, 5000, stop).cause == ListError::interrupted);
     CHECK(c.cuts == std::vector<std::size_t>{1, 1025}); // continued: polled 1,024 names later, not at the first name
     CHECK(c.syn.passes == 1);
+}
+
+TEST_CASE("fs_walk_posix: a pass that could not type a name answers that error and is never kept, though the stop hook "
+          "cut it at that name",
+          "[fs_walk][fs_posix][kept]") {
+    CutPass c;
+    write_file(c.t.root / "d" / "f.jar", "x"); // the real directory holds a file, so "f.jar/x" is ENOTDIR
+    c.untyped_first = true;
+    const auto stop = c.always();
+    const ListResult failed = c.fs.list_page(c.dir, {}, 5000, stop);
+    CHECK(failed.error);
+    CHECK(failed.cause != ListError::interrupted); // the error, not a cut page
+    CHECK(c.cuts == std::vector<std::size_t>{1});
+
+    // The next call is a new pass: it meets the name again, and polls at its first name, not 1,024 names on.
+    c.syn.at = 0;
+    CHECK(c.fs.list_page(c.dir, {}, 5000, stop).error);
+    CHECK(c.cuts == std::vector<std::size_t>{1, 1});
+    CHECK(c.syn.passes == 2);
 }
 
 TEST_CASE("fs_walk_posix: an error while a kept pass continues leaves nothing kept", "[fs_walk][fs_posix][kept]") {
