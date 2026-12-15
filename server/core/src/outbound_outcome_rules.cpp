@@ -181,8 +181,12 @@ std::expected<std::string, ExtractFault> read_pointer_value(const ExtractionSpec
         return std::unexpected(ExtractFault::Absent);
     if (v->is_string())
         return v->get<std::string>();
-    if (v->is_boolean())
+    if (v->is_boolean()) {
+        // A boolean names no record: a reference of true or false is unreadable.
+        if (spec.is_reference)
+            return std::unexpected(ExtractFault::NotScalar);
         return std::string(v->get<bool>() ? "true" : "false");
+    }
     if (v->is_number_unsigned())
         return std::to_string(v->get<std::uint64_t>());
     if (v->is_number_integer())
@@ -260,6 +264,9 @@ extract_one(const ExtractionSpec& spec, const nlohmann::json* scope, HeaderView 
         return raw;
     if (const auto fault = refuse_value(*raw))
         return std::unexpected(*fault);
+    // Empty text names no record: a reference of "" is unreadable. Any other spec keeps it.
+    if (spec.is_reference && raw->empty())
+        return std::unexpected(ExtractFault::Absent);
     return raw;
 }
 

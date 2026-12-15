@@ -368,6 +368,9 @@ Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`extract_one` and the
   reference therefore survives an unusable body.
 - A value is then refused when it is longer than 1 KiB (`TooLong`), holds a byte below 0x20 or DEL
   (`ControlByte`), or is not well-formed UTF-8 (`NotUtf8`), checked in that order.
+- The spec marked as the reference is also refused when it is a JSON boolean (`NotScalar`) or when
+  its text is empty, from a JSON string or a header (`Absent`): neither names a record. Any other
+  spec keeps an empty or boolean value as it is.
 - The value of the spec marked as the reference goes to `reference`; the others go to `values`,
   in definition order. A spec that could not be read goes to `faults` as its name and a code,
   never a value.

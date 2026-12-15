@@ -34,9 +34,11 @@
 ///      status outside 100-599, is `Ambiguous`. A read is `Delivered` on 2xx, `AuthFailed` on 401,
 ///      `Throttled` on 429, `Rejected` on any other 4xx except 408, and `ReadFailed` otherwise.
 ///   4. Extraction runs only when the outcome is `Delivered` and the definition is a mutation. A
-///      reference that cannot be read turns `Delivered` into `EffectAssumed`; every value that
-///      cannot be read, the reference included, is a fault in `Extracted::faults`, and a fault of
-///      any other value leaves the outcome as it was.
+///      reference that cannot be read turns `Delivered` into `EffectAssumed`; a reference that is
+///      the empty string or a boolean cannot be read, because it names no record (any other spec
+///      keeps an empty or boolean value). Every value that cannot be read, the reference
+///      included, is a fault in `Extracted::faults`, and a fault of any other value leaves the
+///      outcome as it was.
 ///
 /// A rule that yields `Ambiguous` has `by_rule` set; the table's `Ambiguous` does not. What an
 /// `Ambiguous` leads to (a wait for an operator, a probe) is the caller's, not decided here.
@@ -135,8 +137,9 @@ struct Evaluation {
 
 /// Why one extraction gave no value. `kCount` is the number of codes, not a code.
 enum class ExtractFault : std::uint8_t {
-    Absent,      ///< no value there: a missing pointer, no usable body, a missing header
-    NotScalar,   ///< an object, an array, a float or null
+    Absent,      ///< no value there: a missing pointer, no usable body, a missing header, or a
+                 ///< reference whose text is empty
+    NotScalar,   ///< an object, an array, a float or null, or a boolean reference
     TooLong,     ///< more than kMaxExtractedBytes
     ControlByte, ///< a byte below 0x20 or DEL
     NotUtf8,     ///< not well-formed UTF-8
@@ -165,11 +168,12 @@ struct ResponseVerdict {
 
 /// One value from a response, as text. A JsonPointer spec reads `scope` (a null `scope` gives
 /// Absent): a string as it is, an integer as decimal, a bool as `true` or `false`; an object, an
-/// array, a float or null is NotScalar; a missing pointer is Absent. A ResponseHeader spec reads
-/// `headers` only, never `scope`: the first header whose name equals the spec's, ignoring case, as
-/// opaque text (never parsed as a URL or a date); none is Absent. A value is then refused as
-/// TooLong (over kMaxExtractedBytes), ControlByte (a byte below 0x20 or DEL), or NotUtf8, in that
-/// order. A spec whose source is outside the enum gives Absent.
+/// array, a float or null is NotScalar; a missing pointer is Absent. A spec marked as the reference
+/// is also refused when it is a bool (NotScalar) or its text is empty (Absent): neither names a
+/// record. A ResponseHeader spec reads `headers` only, never `scope`: the first header whose name
+/// equals the spec's, ignoring case, as opaque text (never parsed as a URL or a date); none is
+/// Absent. A value is then refused as TooLong (over kMaxExtractedBytes), ControlByte (a byte below
+/// 0x20 or DEL), or NotUtf8, in that order. A spec whose source is outside the enum gives Absent.
 [[nodiscard]] std::expected<std::string, ExtractFault>
 extract_one(const ExtractionSpec& spec, const nlohmann::json* scope, HeaderView headers);
 
