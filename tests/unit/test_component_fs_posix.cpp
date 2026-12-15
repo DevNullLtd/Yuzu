@@ -305,6 +305,120 @@ TEST_CASE("component_legs: a root that cannot be opened for another reason stays
     CHECK(listing.error);
 }
 
+TEST_CASE("component_legs: an operator root on or under a network mount is refused, one above it keeps the mount",
+          "[runtime][components][legs][operator_root]") {
+    const std::vector<std::string> network{"/mnt/nfs/", "/srv/data/share"};
+    for (const char* root : {"/mnt/nfs", "/mnt/nfs/x/y"}) {
+        const auto t = plan_operator_targets(root, network, {}, true);
+        CHECK(t.roots.empty());
+        CHECK(t.root_cause == RootCause::refused);
+        CHECK(t.roots_network_skipped == 0); // the one root asked for is a cause, not a skipped root
+    }
+    const auto above = plan_operator_targets("/srv/data", network, {}, true);
+    REQUIRE(above.roots.size() == 1);
+    CHECK_FALSE(above.root_cause);
+    CHECK(above.network_mounts == std::vector<std::string>{"/srv/data/share"});
+    // a prefix of a path component is no mount of it
+    CHECK(plan_operator_targets("/mnt/nfs2", network, {}, true).roots.size() == 1);
+}
+
+TEST_CASE("component_legs: the local mounts strictly below an operator root are named, none at or beside it",
+          "[runtime][components][legs][operator_root]") {
+    const auto t = plan_operator_targets("/data/app", {}, {"/data/app/", "/data/app/vol/", "/data/app/vol", "/data/other", "/data"},
+                                         true);
+    REQUIRE(t.roots == std::vector<std::string>{"/data/app"});
+    CHECK(t.local_mounts_below == std::vector<std::string>{"/data/app/vol"});
+    CHECK(t.network_mounts.empty());
+}
+
+TEST_CASE("component_legs: an unreadable mount table plans no operator root and says so",
+          "[runtime][components][legs][operator_root]") {
+    const auto t = plan_operator_targets("/data/app", {"/data/app/x"}, {}, false);
+    CHECK(t.roots.empty());
+    CHECK(t.mount_table_unreadable);
+    CHECK_FALSE(t.root_cause);
+}
+
+TEST_CASE("component_legs: an operator root is judged on the disk before anything under it is opened",
+          "[runtime][components][legs][operator_root]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "real" / "app"));
+    fs::create_directory_symlink(t.root / "real", t.root / "linked");
+    fs::create_directory_symlink(t.root / "real" / "app", t.root / "leaf_link");
+    write_file(t.root / "file", "x");
+
+    const auto judged = [&](const fs::path& p) {
+        auto targets = plan_operator_targets(p.string(), {}, {}, true);
+        std::vector<std::string> opened;
+        check_operator_root(targets, [&opened](const std::string& path) { opened.push_back(path); });
+        return std::pair{std::move(targets), std::move(opened)};
+    };
+
+    const auto [plain, plain_log] = judged(t.root / "real" / "app");
+    CHECK_FALSE(plain.root_cause);
+    CHECK(plain.roots.size() == 1);
+    struct stat st {};
+    REQUIRE(::stat((t.root / "real" / "app").c_str(), &st) == 0);
+    CHECK(plain.only_device == static_cast<std::uint64_t>(static_cast<std::make_unsigned_t<decltype(st.st_dev)>>(st.st_dev)));
+    CHECK(plain.only_device != 0);
+
+    const std::pair<fs::path, RootCause> refused[] = {{t.root / "missing", RootCause::not_found},
+                                                      {t.root / "file", RootCause::not_directory},
+                                                      {t.root / "leaf_link", RootCause::link},
+                                                      {t.root / "linked" / "app", RootCause::link}};
+    for (const auto& [path, cause] : refused) {
+        INFO(path.string());
+        const auto [targets, log] = judged(path);
+        CHECK(targets.root_cause == cause);
+        CHECK(targets.roots.empty());
+        CHECK(targets.only_device == 0);
+    }
+}
+
+TEST_CASE("component_legs: an operator root under a pseudo filesystem path is refused",
+          "[runtime][components][legs][operator_root]") {
+    auto targets = plan_operator_targets("/dev", {}, {}, true);
+    check_operator_root(targets);
+    CHECK(targets.root_cause == RootCause::refused);
+    CHECK(targets.roots.empty());
+}
+
+TEST_CASE("component_legs: the operator leg refuses a mount below the root before any open, and a foreign device before any name",
+          "[runtime][components][legs][operator_root]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "app" / "vol"));
+    REQUIRE(fs::create_directories(t.root / "app" / "lib"));
+    write_file(t.root / "app" / "vol" / "hidden.jar", "H");
+    write_file(t.root / "app" / "lib" / "x.jar", "X");
+    const std::string root = (t.root / "app").string();
+
+    auto targets = plan_operator_targets(root, {}, {root + "/vol"}, true);
+    check_operator_root(targets);
+    REQUIRE_FALSE(targets.root_cause);
+    std::vector<std::string> opened;
+    const auto ops = make_fs_ops(targets, [&opened](const std::string& p) { opened.push_back(p); });
+
+    const auto top = ops.list(root, 100);
+    REQUIRE_FALSE(top.error);
+    const auto vol = std::ranges::find(top.entries, "vol", &DirEntry::name);
+    REQUIRE(vol != top.entries.end());
+    CHECK(vol->type == Type::network_mount); // refused by path: never statted or opened
+    CHECK(std::ranges::none_of(opened, [&](const std::string& p) { return p == root + "/vol"; }));
+
+    // The pin: the same directory under another device number answers other_device and lists no name.
+    Targets pinned;
+    pinned.roots = {root};
+    pinned.only_device = targets.only_device + 1;
+    const auto foreign = make_fs_ops(pinned).list(root + "/lib", 100);
+    CHECK(foreign.error);
+    CHECK(foreign.cause == ListError::other_device);
+    CHECK(foreign.entries.empty());
+    pinned.only_device = targets.only_device;
+    const auto same = make_fs_ops(pinned).list(root + "/lib", 100);
+    CHECK_FALSE(same.error);
+    CHECK(same.entries.size() == 1);
+}
+
 TEST_CASE("component_fs_posix: the walk over the real leg skips links and mounts and reaches the jars",
           "[runtime][components][fs_posix]") {
     Tree t;

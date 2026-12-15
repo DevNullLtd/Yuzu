@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <unordered_set>
@@ -45,6 +46,20 @@ namespace {
     if (!whole)
         return std::nullopt;
     return normalise_mounts(*whole);
+}
+
+// The local mounts strictly below `root` in the run-start table (the table kept to them), or nullopt when the
+// table cannot be had in full: a line it could not parse may be one of them.
+[[nodiscard]] std::optional<std::vector<std::string>> read_local_mounts_below(const std::string& root) {
+    const auto table = shared::fs_walk::read_mount_table([&root](const shared::MountEntry& e) {
+        return !shared::is_network_fstype(e.fstype) && e.mount_point != root && within(e.mount_point, root);
+    });
+    if (!table || table->malformed != 0)
+        return std::nullopt;
+    std::vector<std::string> out;
+    for (const auto& e : table->entries)
+        out.push_back(e.mount_point);
+    return out;
 }
 
 // The leg's first-page listing, as the python parent lister reads it.
@@ -174,6 +189,57 @@ Targets plan_targets(const std::vector<std::string>& candidates, const std::vect
     return t;
 }
 
+Targets plan_operator_targets(const std::string& root, const std::vector<std::string>& network_mount_points,
+                              const std::vector<std::string>& local_mount_points, bool table_ok) {
+    Targets t;
+    if (!table_ok) {
+        t.mount_table_unreadable = true;
+        return t;
+    }
+    const std::vector<std::string> network = normalise_mounts(network_mount_points);
+    if (std::ranges::any_of(network, [&](const std::string& m) { return within(root, m); })) {
+        t.root_cause = RootCause::refused;
+        return t;
+    }
+    t.roots.push_back(root);
+    const auto below = [&](const std::vector<std::string>& mounts, std::vector<std::string>& out) {
+        for (const auto& m : mounts)
+            if (m != root && within(m, root) && std::ranges::find(out, m) == out.end())
+                out.push_back(m);
+    };
+    below(network, t.network_mounts);
+    below(normalise_mounts(local_mount_points), t.local_mounts_below);
+    return t;
+}
+
+void check_operator_root(Targets& t, AccessLog on_access) {
+    if (t.roots.empty())
+        return;
+    std::vector<std::string> refused = t.network_mounts;
+    refused.insert(refused.end(), t.local_mounts_below.begin(), t.local_mounts_below.end());
+    const PosixFs fs{refused, std::move(on_access)};
+    const std::string& root = t.roots.front();
+    // The checked open (no link at any hop, nothing on or under /proc, /sys or /dev, no network, FUSE or
+    // pseudo filesystem under the opened leaf) answers first; the root check then tells a directory from a file.
+    const auto opened = fs.open_checked_detail(root, {.path_only = true, .refuse_pseudo_paths = true});
+    const auto cause = opened ? root_cause_of(fs.root_state(root)) : root_cause_of(opened.error().status);
+    if (cause) {
+        t.roots.clear();
+        t.root_cause = *cause;
+        return;
+    }
+    t.only_device = fs.device_of(root);
+}
+
+Targets operator_targets(const std::string& root) {
+    const auto network = read_network_mounts();
+    const auto local = read_local_mounts_below(root);
+    Targets t = plan_operator_targets(root, network.value_or(std::vector<std::string>{}),
+                                      local.value_or(std::vector<std::string>{}), network && local);
+    check_operator_root(t);
+    return t;
+}
+
 void drop_unreachable_roots(Targets& t, AccessLog on_access) {
     const PosixFs fs{t.network_mounts, std::move(on_access)};
     std::erase_if(t.roots, [&](const std::string& root) {
@@ -293,7 +359,20 @@ std::vector<std::string> sweep_root_order() {
 }
 
 FsOps make_fs_ops(const Targets& targets, AccessLog on_access) {
-    return yuzu::shared::fs_walk::make_fs_ops(targets.network_mounts, std::move(on_access));
+    // The shared factory takes no leg options, and the device pin is one: the same four functions over a leg
+    // that refuses the local mounts below the root too.
+    std::vector<std::string> refused = targets.network_mounts;
+    refused.insert(refused.end(), targets.local_mounts_below.begin(), targets.local_mounts_below.end());
+    PosixFsOptions opts;
+    opts.only_device = targets.only_device;
+    const auto fs = std::make_shared<const PosixFs>(refused, std::move(on_access), std::move(opts));
+    FsOps ops;
+    ops.list = [fs](const std::string& dir, std::size_t cap) { return fs->list(dir, cap); };
+    ops.list_page = [fs](const std::string& dir, const yuzu::shared::fs_walk::ListFloor& floor, std::size_t cap,
+                         const std::function<bool()>& stop) { return fs->list_page(dir, floor, cap, stop); };
+    ops.open_file = [fs](const std::string& path) { return fs->open_file(path); };
+    ops.now = [] { return std::chrono::steady_clock::now(); };
+    return ops;
 }
 
 } // namespace yuzu::components

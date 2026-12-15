@@ -25,8 +25,11 @@
  */
 #pragma once
 
+#include "component_root.hpp"
+
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -43,6 +46,13 @@ struct Targets {
     // The table could not be read, so roots is empty. On Windows, where there is no table, it means the
     // root list could not be established (a Program Files lookup failed): same answer, nothing walked.
     bool mount_table_unreadable{false};
+    // An operator root (the other leg fills the same members): why it will not be walked, with roots empty;
+    // the local mounts strictly below it, which the leg refuses before any open and the answer reports as
+    // other_device; and the device the root is on, which the leg checks every directory against before one
+    // name of it is read (0 = no pin: the machine roots).
+    std::optional<RootCause> root_cause;
+    std::vector<std::string> local_mounts_below;
+    std::uint64_t only_device{0};
 };
 
 /// What an OS leg offers the sweep (component_sweep.hpp). `kinds` is one Targets per component kind in
@@ -149,6 +159,26 @@ using ChildLister = std::function<std::optional<std::vector<std::string>>(const 
 [[nodiscard]] Targets plan_targets(const std::vector<std::string>& candidates,
                                    const std::vector<std::string>& network_mount_points, bool table_ok);
 
+/// Pure. The plan for one operator root `root` (parsed: absolute, plain, no trailing slash) over the mount
+/// points of the run-start table: a root on or under a network mount is refused (root_cause refused, no
+/// roots, never counted as a skipped root: it is the one root asked for); otherwise it is the one root, every
+/// network mount strictly below it goes into network_mounts and every local mount strictly below it into
+/// local_mounts_below. `table_ok` false: mount_table_unreadable and nothing else, as plan_targets. The mounts
+/// are normalised as normalise_mounts does.
+[[nodiscard]] Targets plan_operator_targets(const std::string& root,
+                                            const std::vector<std::string>& network_mount_points,
+                                            const std::vector<std::string>& local_mount_points, bool table_ok);
+
+/// Judges the one root of `t` (from plan_operator_targets) against the disk and sets what the answer reads:
+/// the root's cause (a link at any component, missing, not a directory, a /proc, /sys or /dev path or a
+/// filesystem the leg refuses, unreadable) with roots emptied, else the device the root is on (only_device).
+/// Nothing under the root is opened.
+void check_operator_root(Targets& t, AccessLog on_access = {});
+
+/// The live plan for an operator root: the run-start mount table read once for its network mounts and once
+/// for the local mounts below the root, planned and then judged (check_operator_root).
+[[nodiscard]] Targets operator_targets(const std::string& root);
+
 /// Drops from `t.roots` every root that is missing (silently) or reached through a link at any
 /// component (counted in roots_link_skipped). A root that fails to open for any other reason stays,
 /// so the walk lists it, fails, and reports dir_unreadable instead of the root vanishing.
@@ -205,8 +235,10 @@ sweep_targets(const std::array<std::optional<std::vector<std::string>>, 4>& cand
 [[nodiscard]] std::vector<std::string> sweep_root_order();
 
 /// The link-free filesystem for `targets`: every path is acquired hop by hop from "/" and no link is
-/// followed at any component; an entry named in targets.network_mounts is typed network_mount
-/// without being stat'ed or opened.
+/// followed at any component; an entry named in targets.network_mounts or targets.local_mounts_below is
+/// typed network_mount without being stat'ed or opened (the answer tells the two apart), and with
+/// targets.only_device set a directory on another device is refused (other_device) before one name of it
+/// is read.
 [[nodiscard]] FsOps make_fs_ops(const Targets& targets, AccessLog on_access = {});
 
 } // namespace yuzu::components
