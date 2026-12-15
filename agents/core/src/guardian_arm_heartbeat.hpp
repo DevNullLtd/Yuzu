@@ -68,7 +68,8 @@ struct GuardianArmStats {
     /// are NOT counted here, as before. A HELD WEDGE is also stable within one application
     /// (#5459): while a wedge is outstanding decide_retry() Suppresses the identical retry,
     /// so the application is NOT replaced and this field holds steady while the wedge is
-    /// held. The safety valve (kWedgeSuppressMaxDecisions) forces a Reapply that may dip it
+    /// held. The safety valve (kWedgeSuppressMaxDecisions, kWedgeSuppressMaxAge) forces
+    /// a Reapply that may dip it
     /// within one application, but the dip is normally not visible at the heartbeat cadence
     /// (the drain runs before the sample); it falls when the claim pops or the recovery scan
     /// clears the wedge, or when the hold ends by a full push that omits or re-keys the

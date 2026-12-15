@@ -43,6 +43,7 @@
 
 #include <base64.hpp>
 #include <cert_rows.hpp>
+#include <secret_bytes.hpp>
 
 #include <nlohmann/json.hpp>
 
@@ -76,7 +77,7 @@ struct JwkKey {
     std::string canonical;          ///< the RFC 7638 canonical bytes
     std::string kid, use, alg;      ///< the members of that name; empty when absent, not text, not printable or over kMaxPropBytes
     std::size_t kid_over{0}, use_over{0}, alg_over{0}; ///< the real length of that member when over kMaxPropBytes (its bytes are never copied), else 0
-    std::vector<std::string> x5c;   ///< certificate DER of each `x5c` entry of this key that decodes within its bound
+    std::vector<yuzu::shared::SecretBytes> x5c; ///< certificate DER of each `x5c` entry of this key that decodes within its bound
 };
 
 struct JwkFile {
@@ -112,23 +113,24 @@ inline constexpr std::array<Curve, 8> kCurves = {{
 
 /// The bytes of a base64url member (RFC 7515 section 2: no padding, no standard-alphabet character).
 /// Strict as base64_decode is: nullopt for a bad character, a length no encoding has or non-canonical bits.
-[[nodiscard]] inline std::optional<std::string> b64url_decode(std::string_view s) {
+[[nodiscard]] inline std::optional<yuzu::shared::SecretBytes> b64url_decode(std::string_view s) {
     if (s.empty() || s.size() > kMaxMemberChars || s.size() % 4 == 1)
         return std::nullopt;
-    std::string standard;
+    yuzu::shared::SecretBytes standard; // the standard-alphabet text of the member, wiped when the decode returns
     standard.reserve(s.size() + 3);
     for (const char c : s) {
         if (c == '-')
-            standard += '+';
+            standard.push_back('+');
         else if (c == '_')
-            standard += '/';
+            standard.push_back('/');
         else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
-            standard += c;
+            standard.push_back(c);
         else
             return std::nullopt;
     }
-    standard.append((4 - standard.size() % 4) % 4, '=');
-    return yuzu::shared::base64_decode(standard);
+    for (std::size_t pad = (4 - standard.size() % 4) % 4; pad != 0; --pad)
+        standard.push_back('=');
+    return yuzu::shared::base64_decode<yuzu::shared::SecretBytes>(standard.view());
 }
 
 /// Why a text was refused before any value of it was built.
@@ -252,7 +254,7 @@ struct KeyFacts {
 }
 
 /// The bit length of an unsigned big-endian integer (its leading zero bytes dropped); 0 for zero.
-[[nodiscard]] inline std::size_t bit_length(const std::string& be) {
+[[nodiscard]] inline std::size_t bit_length(std::string_view be) {
     std::size_t i = 0;
     while (i < be.size() && be[i] == 0)
         ++i;
@@ -288,8 +290,8 @@ struct KeyFacts {
         const auto eb = b64url_decode(*e);
         if (!nb || !eb)
             return std::nullopt;
-        f.bits = bit_length(*nb);
-        if (f.bits == 0 || bit_length(*eb) == 0)
+        f.bits = bit_length(nb->view());
+        if (f.bits == 0 || bit_length(eb->view()) == 0)
             return std::nullopt;
         canon["n"] = *n;
         canon["e"] = *e;
@@ -384,7 +386,7 @@ struct KeyFacts {
                 const std::string* b64 = entry.is_string() ? entry.get_ptr<const std::string*>() : nullptr;
                 // a base64 text of more than this many characters decodes past kMaxObjectBytes
                 const bool in_bound = b64 && b64->size() <= (kMaxObjectBytes / 3 + 1) * 4;
-                auto der = in_bound ? yuzu::shared::base64_decode(*b64) : std::nullopt;
+                auto der = in_bound ? yuzu::shared::base64_decode<yuzu::shared::SecretBytes>(*b64) : std::nullopt;
                 if (der && !der->empty() && der->size() <= kMaxObjectBytes)
                     out_key.x5c.push_back(std::move(*der));
                 else

@@ -7,6 +7,9 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <base64.hpp>
+#include <secret_bytes.hpp>
+
+#include "secret_wipe_probe.hpp"
 
 #include <string>
 
@@ -46,4 +49,28 @@ TEST_CASE("base64: strict decode rejects malformed input", "[shared][base64]") {
         CHECK_FALSE(base64_decode(bad).has_value());
     }
     CHECK(base64_decode("Zm8=").has_value()); // the canonical form is fine
+}
+
+TEST_CASE("base64: a decode into SecretBytes gives the same bytes and wipes the block of a refused one",
+          "[shared][base64][wipe]") {
+    using yuzu::shared::SecretBytes;
+    {
+        const auto d = base64_decode<SecretBytes>("Zm9vYmFy");
+        REQUIRE(d.has_value());
+        CHECK(*d == std::string_view("foobar"));
+    }
+    const yuzu::test::WipeProbe probe;
+    const void* block = nullptr;
+    std::size_t cap = 0;
+    {
+        const auto ok = base64_decode<SecretBytes>("Zm9vYmFy");
+        REQUIRE(ok.has_value());
+        block = ok->data();
+        cap = ok->capacity();
+    }
+    CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
+    // the second quantum holds a non-alphabet byte: the bytes decoded before it are in a block that is wiped on the refusal
+    CHECK_FALSE(base64_decode<SecretBytes>("Zm9vZm9!").has_value());
+    CHECK(yuzu::test::WipeProbe::count() == 2);
+    CHECK(yuzu::test::WipeProbe::every_record_zero());
 }

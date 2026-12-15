@@ -31,6 +31,7 @@
 #include "compliance_routes.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
+#include "policy_restricted_verdict.hpp"
 #include "policy_store.hpp"
 #include "tag_store.hpp"
 #include "test_policy_fragment_helper.hpp"
@@ -355,6 +356,30 @@ TEST_CASE("legacy /api/compliance/{id}: a deny role subtracts from an allow",
     CHECK(res.j["summary"]["compliant"] == 1);
     CHECK(res.j["summary"]["non_compliant"] == 0); // the denied device's row is not counted either
     CHECK(has_none_of(res.body, {"frank-denied", kFrankDeniedMarker}));
+}
+
+// #9402: a restricted check row is served as its status and the fixed token.
+TEST_CASE("legacy /api/compliance/{id}: a restricted check row serves the fixed token only",
+          "[compliance][rest][authz][pg]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, s3_compliance_tpl);
+    Rig r{db.dsn()};
+    REQUIRE(r.policy
+                .update_agent_status(r.policy_id, "gary-restricted", "non_compliant",
+                                     std::string(yuzu::server::kRestrictedCheckResult))
+                .has_value());
+
+    auto res = r.get_policy(r.mint("gary"));
+    REQUIRE(res.status == 200);
+    bool seen = false;
+    for (const auto& a : res.j["agents"]) {
+        if (a["agent_id"] != "gary-restricted")
+            continue;
+        seen = true;
+        CHECK(a["status"] == "non_compliant");
+        CHECK(a["check_result"] == R"({"reason":"restricted_answer"})");
+        CHECK(a.size() == 5); // agent_id, status, last_check_at, last_fix_at, check_result
+    }
+    CHECK(seen);
 }
 
 // C2. Engaged-empty (a group role whose groups hold no agents) is deny-all, never the fleet.

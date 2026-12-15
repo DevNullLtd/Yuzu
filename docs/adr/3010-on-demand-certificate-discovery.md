@@ -54,9 +54,10 @@ answer carries is the sealed token, stored like every other row of the plugin, i
 Every row of the plugin (`list`, `details`, `delete`, `discover`, `protocols`, `scan`, `walk`) carries
 `StoredRowTier::ForensicsRead`. The tier is per plugin because the response store records the
 plugin, not the action, and `derive_forensics_plugin_set` refuses a plugin whose rows disagree. No
-new read path, permission or audit verb is added: a stored certificates result is read through
-the paths every restricted plugin uses, which need the global `Forensics:Read` permission and
-write `response.forensics.read`. The tier of a stored row is decided when the row is read, by the
+permission or audit verb is added. An operator reads a stored certificates result through the paths
+every restricted plugin uses, which need the global `Forensics:Read` permission and write
+`response.forensics.read`; the one server-internal read beside them is the policy evaluator's verdict
+read (`ResponseTierFilter::policy_verdict_read`, one call site). The tier of a stored row is decided when the row is read, by the
 plugin that wrote it. With RBAC off, which is how it ships, the reader is an Administrator. RBAC controls
 are out of scope here.
 
@@ -64,9 +65,14 @@ What the tier means for a certificates action, stated once:
 
 - Nothing is published to the live output stream for any caller, and the text of a failure is reduced
   before it reaches a sink.
-- A policy check on a certificates read action (`list`, `details`, `discover` or `protocols`) is dispatched, but its answer
-  is withheld from the evaluator, so the target reads `unknown`; a check on `certificates.scan` or `certificates.walk` is gated
-  (D10, D12) and shows `blocked`, because it is refused before anything is sent.
+- A policy check on a certificates read action (`list`, `details`, `discover` or `protocols`) is dispatched and the
+  policy evaluator reads its stored answer for one purpose, the verdict. `policy_status` stores `compliant`,
+  `non_compliant` or `error` and the fixed token `{"reason":"restricted_answer"}`; no row, value or excerpt of the
+  answer is copied to a policy result, a log line, an audit row or a metric label, so a reader without
+  `Forensics:Read` sees the verdict and nothing else. Storing a fragment that checks one of these actions, or a
+  policy that uses such a fragment, needs the global `Forensics:Read` permission. A check on `certificates.scan`,
+  `certificates.walk` or `certificates.delete` is gated (D10, D12) and shows `blocked`, because it is refused
+  before anything is sent. (Owner ruling 2026-12-14.)
 - A certificates result cannot seed a result set.
 - The demo pack's certificates chart is empty for a reader without `Forensics:Read`.
 
@@ -687,16 +693,28 @@ can be reported twice and its later rows can carry another `ks.opened_with` or a
 certificate is left out.
 ADR-3011's residuals apply, among them that a gateway-routed agent is sent no secret. **No private key is parsed or
 returned:** key bags and key entries are skipped by their length without being parsed, and
-`tests/test_certificates_no_key_material.py` names, per file, what each reader may call. The buffer a read returns (the
-sniff, the read and the second read), each decrypted safe, each derived key, the decoded body of each PEM relative block
-and its stripped base64 text are wiped on every exit after the read returns, a throw included. **Freed and not wiped:** the chunk copies the shared file reader
-(`agents/shared/fs_read.hpp`) makes while it reads, whatever it had assembled when a read failed or a chunk call threw,
-OpenSSL's own copy of a decoded PKCS#12 (its structure does not expose it), the base64 decode temporary of one de-armored OpenPGP line,
-what the base64 decoder had produced when it refused the body of a PEM relative block,
-the document tree of each container-store metadata file read through `with_json` (`repositories.json`, `layers.json`,
-`images.json` and `containers.json`: tags, ids and container metadata) and the parsed tree of a profile (libxml2 holds every value of the document, a payload password included, and the base64 text of an
-accepted data element until the document guard frees them: **freed, not wiped**, and the profile reader has unit cases and no fuzz target). The shared reader has other callers, so
-wiping it is a change of its own and not part of this one. A tier 2 file is read whole only on a certificate or PKCS#7
+`tests/test_certificates_no_key_material.py` names, per file, what each reader may call. These buffers hold a file's bytes in a wiping
+type (`SecretBuffer`, `agents/shared/secret_bytes.hpp`) from the read to the owner's destruction: each chunk the shared file
+reader (`agents/shared/fs_read.hpp`) assembles, the buffer a read returns (the sniff, the read and the second read), each
+decrypted safe, each derived key, the decoded body of each PEM relative block and its stripped base64 text, the
+de-armored bytes of an OpenPGP block and the DER of each found item. The type's destructor is the only wipe site of the
+buffers it owns: it zeroes the whole capacity, and a block a growing read gave up is zeroed when it is replaced, a throw
+included. **Not held in a wiping type**, each with its reason: OpenSSL's own working copies of a decoded PKCS#12 (its
+structure does not expose them); the JSON tree built for a JWK, the document tree of each container-store metadata file
+read through `with_json` (`repositories.json`, `layers.json`, `images.json` and `containers.json`: tags, ids and
+container metadata) and the parser's transient copy of each token of an image configuration (library-owned
+allocations); the parsed tree of a profile (libxml2 holds every value of the document, a payload password included, and
+the base64 text of an accepted data element until the document guard frees them, and the profile reader has unit cases
+and no fuzz target); the protocols parsers' string copies (#9493); the header bytes of a signed PE or Mach-O image (the
+plain copy `RangeReader::read` hands the header locators: public file structure); the vectors an OS certificate-store
+call returns and the vector a firmware-variable read returns (the OS call hands back a plain vector); the bytes of an
+accepted OpenPGP certificate (`PgpCertBytes::bytes`, the splitter's working string and the fingerprint buffer: a stream
+with a secret packet delivers no certificate), of an accepted keybox certificate (`KeyboxCert::bytes`), the public blob
+of an accepted SSH key (`SshObject::blob`, `ReadKey::blob`) and the canonical bytes of an accepted JWK (`JwkKey::canonical`:
+public key members only); the working state of the hash while a found object's bytes are digested (its block buffer
+holds the last bytes of the input) and a digest that travels through a return slot the compiler does not elide;
+the decoded body of a sealed cursor token (a signed state value handed to the caller in clear) and the DER of an NSS
+certificate row (a plain row copy). A tier 2 file is read whole only on a certificate or PKCS#7
 block at the start of a line, a DER sequence or a keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing
 bytes in memory: the claim is that none is parsed or returned, not that none is read and not that every copy is wiped.
 
@@ -711,7 +729,7 @@ header first, whole, versioned and alone; an OpenPGP or X.509 blob under 16 octe
 cap that keeps the walk going to the end; GnuPG's own 5 MiB blob limit, tested before the length check; a keyblock that
 frames as an OpenPGP stream and ends exactly at its stated length); a blob flagged secret, or a keyblock holding a tag
 5 or 7 packet, means no object from that keybox. Of a keybox only the keyblocks are read, never GnuPG's index, ownertrust,
-validity, timestamps or checksum. The de-armored bytes of a public key block are held in a buffer, reserved up front so that it never reallocates, that the wipe guard of the file path zeroes when the parse ends; the per-line base64 decode temporary is freed, not wiped (a block labelled public can still hold a secret packet, which makes the whole file yield no object, and a line is not capped, so the decode temporary of one line is bounded only by the 16 MiB file window).
+validity, timestamps or checksum. The de-armored bytes of a public key block and the per-line base64 decode temporary are wiping types, zeroed when their owner is destroyed (a block labelled public can still hold a secret packet, which makes the whole file yield no object, and a line is not capped, so the decode temporary of one line is bounded only by the 16 MiB file window).
 
 **Key-derivation work is bounded in total (D10d).** The driver checks its deadline between two reads and then
 runs the parser synchronously, so a planted file holding many encrypted safes, each within a per-call limit,
@@ -765,8 +783,7 @@ read is a gap, never `absent` (a file that is gone, or has become a link or a no
 first read is not reported, as a link at listing is not, with one exception: a link in a layer of a container store is not
 read and ends its store `partial` with `reparse_point_not_read`, D10a); a certificate that does not decode is a `cert` row with decode `failed`; a text that
 names a keystore alias or friendly name is escaped by the row layer; the buffer a read returns and each decrypted
-safe are zero when the parse ends, a throw included (what the shared reader held before it returned is freed,
-not wiped: D10c). To reverse D10a, change the tables; D10e, widen the cipher set; D10c,
+safe are zero when their owner is destroyed, a throw included (D10c). To reverse D10a, change the tables; D10e, widen the cipher set; D10c,
 drop the `secret_param` declaration from the scan row and the `keystore_secret_ref` parameter.
 
 ### D11. The `protocols` action
@@ -808,7 +825,7 @@ that is wiped, and no block labelled as a key is decoded), spawns nothing and fo
   `valid_cert_store_name` (valid UTF-8 of 1 to 255 UTF-16 units with no backslash, control byte, DEL or NUL, and not only dots: any
   name a system store's registry key can hold). A `presented` binding that names a file with several certificates takes the first, in
   block order, so a chain file names its leaf. A certificate file can hold a private key block: it is read into a
-  buffer zeroed on every exit (its capacity, though not the heap blocks a growing read freed: #9493) and no block
+  buffer zeroed on every exit (its whole capacity, and each block a growing read gave up) and no block
   labelled as a key is decoded.
 - **Coverage.** The trailer says `coverage=complete` only when every source ended without a gap. An unsupported
   source, a host with no system crypto-policies, and a binding unresolved by a host fact or a fixed rule are not
