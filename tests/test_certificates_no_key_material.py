@@ -2377,7 +2377,7 @@ def self_check() -> list[str]:
         if one_cap_findings("other.hpp", f"inline constexpr std::size_t {ident} = 4096;\n"):
             errs.append(f"self-check: flagged the named quantity {ident}")
     for what, name, bad in (
-            ("a cap under another name", "cert_cms.hpp", "inline constexpr std::size_t kMaxCmsCerts = 4096;\n"),
+            ("a cap under another name", "cert_cms.hpp", "inline constexpr std::size_t kMaxBarCerts = 4096;\n"),
             ("a cap spelled with a digit separator", "p.hpp", "inline constexpr std::size_t kMaxFooCerts = 4'096;\n"),
             ("a brace-initialised cap", "p.hpp", "inline constexpr std::size_t kMaxFooCerts{4096};\n"),
             ("the cap name defined in a second file", "p.hpp", cap_good),
