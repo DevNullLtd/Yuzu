@@ -628,7 +628,7 @@ When a guard is enforcing and a competing writer keeps reverting the value, a **
 | `resume_after_s` | bounded | `0` | After giving up, auto-resume this many seconds later. `0` = stay given up until a push delivers the rule again (a re-push, a deploy, or the server's reconcile after a rule change) or the agent restarts. On the Spark path, an identical push sent while the agent still reports another generation is taken for the server's retry and restarts nothing, unless it sets `emit_verdicts`. |
 | `backoff_initial_ms` | backoff | `1000` | Initial re-enforcement delay; doubles up to `backoff_max_ms`. Must be ≤ `backoff_max_ms`. |
 | `backoff_max_ms` | backoff | `60000` | Cap on the exponential delay. |
-| `event_debounce_ms` | all | `1000` | Collapse-with-count window for repeated drift events. `0` = emit every event. |
+| `event_debounce_ms` | all | `1000` | Collapse-with-count window for repeated drift events. `0` = emit every event. On the Spark path a drift that follows a reported compliant event is always reported, whatever the window; the window folds only repeated drifts with no compliant event between them. |
 
 ```bash
 curl -X POST https://yuzu.example.com/api/v1/guaranteed-state/rules \

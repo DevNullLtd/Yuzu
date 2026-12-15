@@ -17467,3 +17467,74 @@ TEST_CASE("#5718 case 20: a rule that cannot emit a compliant verdict is never m
     CHECK(wakes->load() - wakes_before == 1);
     rig.rt->set_pending_initial_waker({});
 }
+
+// ── Ruling 108 / #9907 item 1 (Spark half): a drift that follows a REPORTED compliant edge is
+// not folded by the window an earlier drift opened. The outbox coalesces Compliance entries to
+// the latest per rule, so every step DRAINS before the next: an undrained sequence would hide the
+// effect and pass against the broken code. The clock is a SettableClock, so each step sits inside
+// the 72 s debounce window (the Registry/Service default) by construction.
+
+namespace {
+struct DriftAfterCompliantRig {
+    std::shared_ptr<FakeReader> reader = std::make_shared<FakeReader>();
+    std::shared_ptr<FakeBackend> backend = std::make_shared<FakeBackend>();
+    SettableClock clock;
+    std::shared_ptr<GuardianSparkRuntime> rt;
+    SparkSpec spec = reg_spec("HKLM", "Software\\Yuzu9907");
+    std::string key = spark_key(spec);
+    DriftAfterCompliantRig() { rt = make_rt_with_clock(reader, backend, clock); }
+    void arm(bool enforce) {
+        auto a = registry_rule("r1", "v", "good");
+        a.debounce_ms = 72000;
+        a.enforce = enforce;
+        REQUIRE(rt->attach_rule("r1", spec, a, true));
+        (void)drain_all(*rt); // arm-time entries are not what these tests assert on
+    }
+    /// Set the registry value, advance the clock, run one event pass, drain, return the entries.
+    std::vector<OutboxEntry> pass(const char* value, std::int64_t advance_ms) {
+        reader->reg_snap = read_known(RegistrySnapshot{.present = true, .value = value});
+        clock.advance(advance_ms);
+        rt->evaluate_key(key, EvalReason::Event);
+        return drain_all(*rt);
+    }
+};
+} // namespace
+
+TEST_CASE("drift after a reported compliant edge inside the window is reported (audit rule)",
+          "[spark][runtime][9907]") {
+    DriftAfterCompliantRig rig;
+    rig.arm(/*enforce=*/false);
+    const auto d1 = rig.pass("bad", 1000);
+    REQUIRE(d1.size() == 1);
+    CHECK_FALSE(d1[0].drift.compliant);
+    const auto ok = rig.pass("good", 10000);
+    REQUIRE(ok.size() == 1);
+    CHECK(ok[0].drift.compliant);
+    const auto d2 = rig.pass("bad", 10000); // 20 s after the first drift: inside 72 s
+    REQUIRE(d2.size() == 1);
+    CHECK_FALSE(d2[0].drift.compliant);
+    CHECK(d2[0].event_id != d1[0].event_id);
+    CHECK(d2[0].seq > d1[0].seq);
+}
+
+TEST_CASE("drift after a reported compliant edge inside the window is reported (enforce, no fix observer)",
+          "[spark][runtime][9907]") {
+    DriftAfterCompliantRig rig; // no set_fix_observer: --spark-fix-disable shape
+    rig.arm(/*enforce=*/true);
+    REQUIRE(rig.pass("bad", 1000).size() == 1);
+    REQUIRE(rig.pass("good", 10000).size() == 1);
+    const auto d2 = rig.pass("bad", 10000);
+    REQUIRE(d2.size() == 1);
+    CHECK_FALSE(d2[0].drift.compliant);
+}
+
+TEST_CASE("persistent drift with no compliant read between still folds inside the window (#3388 guard)",
+          "[spark][runtime][9907]") {
+    DriftAfterCompliantRig rig;
+    rig.arm(/*enforce=*/false);
+    REQUIRE(rig.pass("bad", 1000).size() == 1);
+    CHECK(rig.pass("bad", 60000).empty());     // +60 s: inside the 72 s window, folded
+    const auto later = rig.pass("bad", 12000); // +72 s from the emit: window elapsed
+    REQUIRE(later.size() == 1);
+    CHECK_FALSE(later[0].drift.compliant);
+}

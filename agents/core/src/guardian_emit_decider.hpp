@@ -25,6 +25,8 @@
  * NoChange dedup. It is not needed at the consumer - the Service mechanism already
  * emits one event per terminal edge, and File/Registry re-read on each change with
  * the debounce window folding rapid repeats - so a plain compliant-bool suffices.
+ * The window folds repeated drifts only: a drift after a REPORTED compliant edge is
+ * never folded (the edge clears the window anchor).
  */
 
 #include <chrono>
@@ -68,6 +70,8 @@ struct EmitDeciderState {
 /// commits on every evaluation; `last_emit`/`suppressed` move ONLY on an actual
 /// Drift emit - never on a suppressed drift - so a unit that flaps back into the
 /// same drift resurfaces (with its collapsed_count) instead of being lost.
+/// One exception, Ruling 108: returning CompliantEdge clears `last_emit` (never
+/// `suppressed`), so the first drift after a reported compliant edge always emits.
 [[nodiscard]] inline EmitResult decide_emit(bool compliant, EmitDeciderState& state,
                                             std::uint64_t debounce_ms,
                                             std::chrono::steady_clock::time_point now,
@@ -75,8 +79,15 @@ struct EmitDeciderState {
     if (compliant) {
         const bool edge = (state.last_compliant != true);
         state.last_compliant = true;
-        if (edge && emit_compliant_edge)
+        if (edge && emit_compliant_edge) {
+            // The server is now being told "compliant" (Ruling 108, #9907 item 1): the next
+            // drift is news, so a window opened by an earlier drift must not fold it. Clear the
+            // anchor only; `suppressed` stays so the next reported drift still carries the
+            // count folded before this edge. Tied to the RETURNED edge: with
+            // emit_compliant_edge=false nothing was reported, so nothing resets.
+            state.last_emit.reset();
             return {EmitKind::CompliantEdge, 0};
+        }
         return {EmitKind::Silent, 0};
     }
     state.last_compliant = false;
