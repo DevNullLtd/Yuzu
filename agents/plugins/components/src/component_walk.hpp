@@ -302,6 +302,14 @@ struct SliceState {
     // its own among the kinds' (a device that has stayed busy): `yielded` says so, and the answer's cause is
     // device_busy. Unset, nothing but the budgets ends a slice.
     std::function<bool()> yield;
+    // in, optional: the rows a reader keeps for an application folder, which count nested rows as well as candidates
+    // (a Java archive is one candidate and several rows), so the quota of the folder the cursor lies inside continues
+    // across a cut. `kept` is asked when a slice ends with work left: what the cursor carries is the larger of it and the
+    // walk's own candidate count. `seed` is told what the cursor carried when a slice resumes inside that folder.
+    struct ReaderRows {
+        std::function<std::size_t(std::size_t kind, std::size_t root, const std::string& folder)> kept;
+        std::function<void(std::size_t kind, std::size_t root, const std::string& folder, std::size_t rows)> seed;
+    } reader_rows;
     bool more{false};       // out: work remains; `next` is where the next slice starts
     bool bad_resume{false}; // out: `resume` does not fit the plan; nothing was walked
     bool advanced{false};   // out: `next` is further on than `resume`, or the pass ended
@@ -617,18 +625,23 @@ public:
 
     /// The application folder each kind is inside at `chain`'s last directory, as (root, folder name): the
     /// one whose row quota continues across a cut. `names` are the position's directory names, root first.
+    /// `fn(kind, root, folder, rows)` gets the walk's own count of it, to read or to set.
     template <class Fn>
     void each_anchor(std::span<const At> chain, std::span<const yuzu::shared::file_search::Frame> names, Fn&& fn) {
         for (std::size_t k = 0; k < count_; ++k) {
             const KindAt& here = chain.back()[k];
-            if (here.root != kNone && here.anchor != kNone && here.anchor <= names.size())
-                fn(k, anchor_rows_[k][here.root][names[here.anchor - 1].name]);
+            if (here.root != kNone && here.anchor != kNone && here.anchor <= names.size()) {
+                const std::string& folder = names[here.anchor - 1].name;
+                fn(k, here.root, folder, anchor_rows_[k][here.root][folder]);
+            }
         }
     }
 
-    /// The part of the state a slice hands on: what `restore` takes.
+    /// The part of the state a slice hands on: what `restore` takes. The count of the folder the position lies
+    /// inside is the larger of the walk's candidates and the rows `readers` kept for it (never fewer than candidates).
     [[nodiscard]] WalkCarry carry(std::uint32_t order_pos, std::span<const At> chain,
-                                  std::span<const yuzu::shared::file_search::Frame> names) {
+                                  std::span<const yuzu::shared::file_search::Frame> names,
+                                  const SliceState::ReaderRows& readers = {}) {
         WalkCarry c;
         c.order_pos = order_pos;
         c.kind_count = static_cast<std::uint8_t>(count_);
@@ -636,7 +649,9 @@ public:
             c.started.push_back(r.started);
         for (std::size_t k = 0; k < count_; ++k)
             c.kinds[k] = {out.kinds[k].stop, open[k], offered_[k], 0};
-        each_anchor(chain, names, [&c](std::size_t k, std::size_t rows) {
+        each_anchor(chain, names, [&](std::size_t k, std::size_t root, const std::string& folder, std::size_t rows) {
+            if (readers.kept)
+                rows = (std::max)(rows, readers.kept(k, root, folder));
             c.kinds[k].anchor_rows = static_cast<std::uint32_t>(rows);
         });
         return c;
@@ -917,8 +932,10 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
             stack[i].prev = i < pos.dirs.size() ? pos.dirs[i].name : pos.after;
         descending = !pos.dirs.empty();
         out.frames_peak = (std::max)(out.frames_peak, stack.size());
-        rules.each_anchor(chain, pos.dirs, [&](std::size_t k, std::size_t& rows) {
+        rules.each_anchor(chain, pos.dirs, [&](std::size_t k, std::size_t root, const std::string& folder, std::size_t& rows) {
             rows = slice->resume->carry.kinds[k].anchor_rows;
+            if (slice->reader_rows.seed)
+                slice->reader_rows.seed(k, root, folder, rows);
         });
     };
     const fsr::Position none;
@@ -989,7 +1006,8 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
                 slice->work_left[k] = rules.has_work(k, chain);
             slice->more = true;
             slice->yielded = yielded;
-            slice->next.carry = rules.carry(static_cast<std::uint32_t>(at), chain, walked.position.dirs);
+            slice->next.carry =
+                rules.carry(static_cast<std::uint32_t>(at), chain, walked.position.dirs, slice->reader_rows);
             slice->next.position = walked.position;
             slice->advanced = at > resume_at || walked.advanced; // a root further on, or a later place in it
             return out;

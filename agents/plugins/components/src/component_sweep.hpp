@@ -258,9 +258,13 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
     };
 
     SliceState* slice = limits.pass != nullptr ? &limits.pass->state : nullptr;
+    if (slice != nullptr)
+        slice->reader_rows = quota.hooks(static_cast<std::size_t>(Kind::java));
     const SharedWalkResult walked =
         walk_kinds(kinds, root_order, limits.max_entries, limits.max_dir_entries, bounded,
                     deadline, read_candidate, kMaxOrderedRetainedBytes, slice);
+    if (slice != nullptr)
+        slice->reader_rows = {}; // the hooks name this call's quota
     for (std::size_t i = 0; i < kKinds; ++i) {
         out.kinds[i].res.stats = walked.kinds[i].stats;
         if (walked.kinds[i].stop != Stop::complete)

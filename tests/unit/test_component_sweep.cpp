@@ -1043,6 +1043,33 @@ TEST_CASE("sweep pass: slices of one sweep give the rows of one sweep, each slic
     }
 }
 
+TEST_CASE("sweep pass: a Java folder's row quota continues across the cut a slice ends in it",
+          "[runtime][component_sweep][components][pass_rows]") {
+    // Three archives in one folder: the first two hold 1,500 nested libraries each, the third is small. The folder's
+    // quota (3,000 rows, outer and nested) is spent inside the second archive, so the third is never opened.
+    MemTree tree;
+    tree.add_file("/r/one/a-1.0.jar", fat_jar(1500));
+    tree.add_file("/r/one/b-1.0.jar", fat_jar(1500));
+    tree.add_file("/r/one/c-1.0.jar", jar());
+    const auto whole = sweep_slices(tree, 1000000);
+    REQUIRE(whole.size() == 1);
+    const auto whole_rows = comp_lines(whole[0]);
+    CHECK(whole_rows.size() == 3000);
+
+    for (const std::size_t per_slice : {1u, 2u, 3u}) {
+        INFO("entries per slice " << per_slice);
+        const auto cut = sweep_slices(tree, per_slice);
+        REQUIRE(cut.size() > 1);
+        std::vector<std::string> comps;
+        for (const auto& slice : cut) {
+            const auto lines = comp_lines(slice);
+            comps.insert(comps.end(), lines.begin(), lines.end());
+        }
+        CHECK(comps.size() == whole_rows.size());
+        CHECK((sorted(comps) == sorted(whole_rows))); // parenthesised: a failure does not print 3,000 rows
+    }
+}
+
 TEST_CASE("sweep pass: a place one slice could not read keeps the pass from reading complete",
           "[runtime][component_sweep][components][pass_rows]") {
     MemTree tree;

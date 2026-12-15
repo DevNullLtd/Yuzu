@@ -377,6 +377,26 @@ struct AnchorQuota {
         ++n;
         return true;
     }
+    /// The rows counted for a folder.
+    [[nodiscard]] std::size_t held(std::size_t root, const std::string& anchor) const {
+        const auto f = rows.find({root, anchor});
+        return f == rows.end() ? 0 : f->second;
+    }
+    /// Starts a folder's count at `n`: what the cursor carried across a cut.
+    void seed(std::size_t root, const std::string& anchor, std::size_t n) { rows[{root, anchor}] = n; }
+
+    /// The hooks that make the count of the folder the cursor lies inside continue across a cut: what the walk asks
+    /// of `slice` when a slice ends with work left and when one resumes (SliceState::reader_rows). `kind` is the
+    /// kind this quota counts for.
+    [[nodiscard]] SliceState::ReaderRows hooks(std::size_t kind) {
+        return {[this, kind](std::size_t k, std::size_t root, const std::string& folder) {
+                    return k == kind ? held(root, folder) : std::size_t{0};
+                },
+                [this, kind](std::size_t k, std::size_t root, const std::string& folder, std::size_t n) {
+                    if (k == kind)
+                        seed(root, folder, n);
+                }};
+    }
 };
 
 /**
@@ -454,6 +474,8 @@ bool read_java(const Candidate& c, const FsOps& fs, Add&& add, Record&& record) 
 
     scan_detail::AnchorQuota quota{limits.max_rows_per_anchor, {}};
     scan_detail::RowBytes bytes{limits.max_row_bytes};
+    if (limits.pass != nullptr)
+        limits.pass->state.reader_rows = quota.hooks(0); // the one kind of a scan
     using scan_detail::Added;
     scan_detail::walk_and_read(out, roots, limits, fs, deadline, policy, [&](const Candidate& c, auto& record) {
         // A full anchor takes no more rows, so its archives are not opened (the cause is still recorded).
@@ -478,6 +500,8 @@ bool read_java(const Candidate& c, const FsOps& fs, Add&& add, Record&& record) 
         };
         return bytes.verdict(scan_detail::read_java(c, fs, add, record));
     });
+    if (limits.pass != nullptr)
+        limits.pass->state.reader_rows = {}; // the hooks name this call's quota
 
     // The last archive (or the walk's last listing) can itself run past the deadline, and no later
     // check would see it: the budget covers the whole scan, so the final clock read is checked too.
