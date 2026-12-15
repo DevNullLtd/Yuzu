@@ -139,6 +139,7 @@ ONE_ONE_FILES = (
     "tests/unit/server/test_outbound_extraction.cpp",
     "tests/unit/server/test_outbound_prepare.cpp",
     "tests/unit/server/test_outbound_injection.cpp",
+    "tests/unit/server/test_outbound_injection_freed.cpp",
 )
 
 # The only two 1.1 files that may include outbound_transport.hpp (checks 1 and 2).

@@ -3985,6 +3985,27 @@ if build_server
       suite: ['server', 'server-checks'],
       timeout: 60,
     )
+
+    # ── outbound credential injection freed-block scan (PR 1.1c-2) ───────────
+    # Replaces the global operator new/delete and scans every block released during
+    # inject_credential for the credential bytes (a hidden copy or a regrown block that is freed
+    # unzeroed). Same reasons as the probes above: its own binary, absent from sanitizer builds,
+    # Linux-only (malloc_usable_size). Pure: no socket, no PG.
+    outbound_injection_freed_exe = executable(
+      'yuzu_outbound_injection_freed_tests',
+      files('unit/server/test_outbound_injection_freed.cpp'),
+      cpp_args: https_cpp_args + test_partial_init_args +
+                (cxx.get_id() == 'msvc' ? ['/bigobj'] : []),
+      dependencies: [yuzu_server_core_dep, catch2_dep,
+                     dependency('openssl', required: true, include_type: 'system')],
+    )
+    test(
+      'outbound credential injection freed blocks',
+      outbound_injection_freed_exe,
+      args: ['--durations=yes'],
+      suite: ['server', 'server-checks'],
+      timeout: 60,
+    )
   endif
 endif
 
