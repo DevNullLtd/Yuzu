@@ -249,7 +249,9 @@ struct KeychainItem {
     std::uint64_t der_len = 0;
     bool over_object_bound = false;
     std::uint32_t dup_index = 0;        ///< among items of the same id in the keychain, in result order
-    std::string label;                  ///< kSecAttrLabel, UTF-8
+    std::string label;                  ///< kSecAttrLabel, UTF-8; empty when over_bound
+    std::uint64_t label_length = 0;     ///< the label's length in UTF-8 octets (0: no label)
+    bool label_over_bound = false;      ///< the label was over kMaxTrustConstraintBytes: refused whole, its length kept, no value
     std::optional<std::int64_t> created;  ///< kSecAttrCreationDate, Unix seconds
     std::optional<std::int64_t> modified; ///< kSecAttrModificationDate, Unix seconds
     KeychainKeyAssociation key_association = KeychainKeyAssociation::unknown;
@@ -400,6 +402,24 @@ struct PagePlan {
 /// string longer than the bound in units is over it in bytes: the length is judged before any buffer is built. Pure.
 [[nodiscard]] constexpr bool fits_field_bound(std::uint64_t count) noexcept {
     return count <= kMaxTrustConstraintBytes;
+}
+
+/// A text read from a CoreFoundation string: not a string at all, the whole UTF-8 text, or a text over the field bound,
+/// which is refused whole and keeps only its length in UTF-8 octets.
+struct FieldText {
+    enum class State { absent, whole, over_bound } state = State::absent;
+    std::string text;           ///< the text, when whole
+    std::uint64_t length = 0;   ///< its UTF-8 length, when whole or over the bound
+};
+
+/// A policy string or a policy OID of one trust constraint, added to the constraint's `key=value` pairs when it is whole
+/// and non-empty; true when it was over the field bound, which makes the constraint cut. A policy too long to keep must
+/// never read as a constraint with no policy. Pure.
+[[nodiscard]] inline bool add_constraint_text(std::vector<std::pair<std::string, std::string>>& kv, std::string key,
+                                              FieldText text) {
+    if (text.state == FieldText::State::whole && !text.text.empty())
+        kv.emplace_back(std::move(key), std::move(text.text));
+    return text.state == FieldText::State::over_bound;
 }
 
 /// What the list of private keys answered: it could not be read, it was read and cut at the page bound, or it was read

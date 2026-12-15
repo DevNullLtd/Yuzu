@@ -522,6 +522,24 @@ TEST_CASE("keychain field bound: a text is judged by its length, and one over th
     CHECK_FALSE(fits_field_bound(std::numeric_limits<std::uint64_t>::max())); // a length no buffer could hold
 }
 
+TEST_CASE("keychain constraint text: a whole policy text is a pair, one over the bound marks the constraint cut and never reads as no policy",
+          "[keychain][agent][cert_store]") {
+    using yuzu::agent::kMaxTrustConstraintBytes;
+    using yuzu::agent::detail::add_constraint_text;
+    using yuzu::agent::detail::FieldText;
+    std::vector<std::pair<std::string, std::string>> kv;
+    CHECK_FALSE(add_constraint_text(kv, "policy", {})); // no string: nothing to add, nothing cut
+    CHECK(kv.empty());
+    CHECK_FALSE(add_constraint_text(kv, "policy_string", {FieldText::State::whole, "", 0})); // empty: no pair
+    CHECK(kv.empty());
+    CHECK_FALSE(add_constraint_text(kv, "policy", {FieldText::State::whole, "1.2.840.113635.100.1.3", 22}));
+    REQUIRE(kv.size() == 1);
+    CHECK(kv[0].first == "policy");
+    CHECK(kv[0].second == "1.2.840.113635.100.1.3");
+    CHECK(add_constraint_text(kv, "policy_string", {FieldText::State::over_bound, "", kMaxTrustConstraintBytes + 1}));
+    CHECK(kv.size() == 1); // the cut text is no pair: the flag is what says it was there
+}
+
 TEST_CASE("keychain list cut: a list asked for with a limit of cap + 1 uses at most cap entries and says it was cut",
           "[keychain][agent][cert_store]") {
     using yuzu::agent::kMaxKeychainPageCerts;

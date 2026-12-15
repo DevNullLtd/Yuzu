@@ -1209,15 +1209,22 @@ TEST_CASE("discover macos mapping: a keychain certificate carries its label, dat
     CHECK(none.occ.source_kind == "trust");
     it.key_association = ya::KeychainKeyAssociation::unknown;
     CHECK(prop_of(cd::keychain_item(it, "machine", "mac:x", "/x").occ, "key.association")->value == "unknown");
-    // a label over the property bound follows the one rule: its real length, no value, over_bound set
-    it.label = std::string(sc::kMaxPropBytes + 1, 'L');
+    // a label the read found over the property bound follows the one rule: its real length, no value, over_bound set. The
+    // read builds no text for it, so the label is empty and the flag and the length are what the mapping sees
+    it.label.clear();
+    it.label_over_bound = true;
+    it.label_length = sc::kMaxPropBytes + 1;
     const auto big = cd::keychain_item(it, "machine", "mac:x", "/x");
     REQUIRE(prop_of(big.occ, "mac.label") != nullptr);
     CHECK(prop_of(big.occ, "mac.label")->over_bound);
     CHECK(prop_of(big.occ, "mac.label")->value.empty());
     CHECK(prop_of(big.occ, "mac.label")->len == sc::kMaxPropBytes + 1);
+    it.label_over_bound = false;
     it.label = std::string(sc::kMaxPropBytes, 'L'); // exactly the bound is still a value
-    CHECK_FALSE(prop_of(cd::keychain_item(it, "machine", "mac:x", "/x").occ, "mac.label")->over_bound);
+    it.label_length = sc::kMaxPropBytes;
+    const auto whole = cd::keychain_item(it, "machine", "mac:x", "/x");
+    CHECK_FALSE(prop_of(whole.occ, "mac.label")->over_bound);
+    CHECK(prop_of(whole.occ, "mac.label")->value.size() == sc::kMaxPropBytes);
 }
 
 TEST_CASE("discover macos mapping: a trust-settings certificate carries one property per constraint",

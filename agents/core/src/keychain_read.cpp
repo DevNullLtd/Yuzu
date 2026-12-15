@@ -245,20 +245,33 @@ SingleFlightSlot& g_trust_settings_slot = win::detail::new_slot();
     return yuzu::shared::sha256_hex(std::string_view(reinterpret_cast<const char*>(data), len));
 }
 
-[[nodiscard]] std::string cfstring_utf8(CFTypeRef value) {
+/// The text of a CFString, whole, or over the field bound (refused whole, never cut inside a character, with its UTF-8
+/// length). The length is asked of CoreFoundation with no buffer, so the size a hostile string asks for is never built.
+[[nodiscard]] detail::FieldText cfstring_text(CFTypeRef value) {
+    detail::FieldText out;
     if (value == nullptr || CFGetTypeID(value) != CFStringGetTypeID())
-        return {};
+        return out;
     const auto str = static_cast<CFStringRef>(value);
     const CFIndex length = CFStringGetLength(str);
-    if (length < 0 || !detail::fits_field_bound(static_cast<std::uint64_t>(length)))
-        return {}; // refused ahead of any buffer: the size a hostile string asks for is never built
-    const CFIndex max = CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8) + 1;
-    std::string out(static_cast<std::size_t>(max), '\0');
-    if (!CFStringGetCString(str, out.data(), max, kCFStringEncodingUTF8))
-        return {};
-    out.resize(std::char_traits<char>::length(out.c_str()));
-    if (!detail::fits_field_bound(out.size()))
-        return {}; // a text over the bound is refused whole, never cut inside a character
+    if (length <= 0)
+        return out;
+    CFIndex octets = 0;
+    if (CFStringGetBytes(str, CFRangeMake(0, length), kCFStringEncodingUTF8, 0, false, nullptr, 0, &octets) != length)
+        return out; // not every character has a UTF-8 form: no text
+    out.length = static_cast<std::uint64_t>(octets);
+    if (!detail::fits_field_bound(out.length)) {
+        out.state = detail::FieldText::State::over_bound;
+        return out;
+    }
+    out.text.resize(static_cast<std::size_t>(octets));
+    CFIndex used = 0;
+    if (CFStringGetBytes(str, CFRangeMake(0, length), kCFStringEncodingUTF8, 0, false,
+                         reinterpret_cast<UInt8*>(out.text.data()), octets, &used) != length || used != octets) {
+        out.text.clear();
+        out.length = 0;
+        return out;
+    }
+    out.state = detail::FieldText::State::whole;
     return out;
 }
 
@@ -468,7 +481,10 @@ KeychainPage keychain_page_raw(const std::string& keychain_path, const std::stri
             out.der = data_copy(der);
         if (CFGetTypeID(item) == CFDictionaryGetTypeID()) {
             const auto dict = static_cast<CFDictionaryRef>(item);
-            out.label = cfstring_utf8(CFDictionaryGetValue(dict, kSecAttrLabel));
+            detail::FieldText label = cfstring_text(CFDictionaryGetValue(dict, kSecAttrLabel));
+            out.label_length = label.length;
+            out.label_over_bound = label.state == detail::FieldText::State::over_bound;
+            out.label = std::move(label.text);
             out.created = cfdate_epoch(CFDictionaryGetValue(dict, kSecAttrCreationDate));
             out.modified = cfdate_epoch(CFDictionaryGetValue(dict, kSecAttrModificationDate));
             const std::string public_hash = cfdata_hex(CFDictionaryGetValue(dict, kSecAttrPublicKeyHash));
@@ -512,7 +528,8 @@ KeychainList keychain_list_raw() {
 }
 
 /// One trust-settings constraint dictionary as (key, value) texts, by the SDK's own key names.
-[[nodiscard]] std::vector<std::pair<std::string, std::string>> constraint_pairs(CFDictionaryRef dict) {
+/// A policy string or OID over the field bound sets `cut`: that constraint is not whole.
+[[nodiscard]] std::vector<std::pair<std::string, std::string>> constraint_pairs(CFDictionaryRef dict, bool& cut) {
     std::vector<std::pair<std::string, std::string>> kv;
     const auto number = [&](CFStringRef key, const char* name) {
         if (const auto v = cfnumber_i64(CFDictionaryGetValue(dict, key)))
@@ -521,15 +538,13 @@ KeychainList keychain_list_raw() {
     number(kSecTrustSettingsResult, "result");
     number(kSecTrustSettingsKeyUsage, "key_usage");
     number(kSecTrustSettingsAllowedError, "allowed_error");
-    if (const auto s = cfstring_utf8(CFDictionaryGetValue(dict, kSecTrustSettingsPolicyString)); !s.empty())
-        kv.emplace_back("policy_string", s);
+    cut = detail::add_constraint_text(kv, "policy_string", cfstring_text(CFDictionaryGetValue(dict, kSecTrustSettingsPolicyString))) || cut;
     if (CFDictionaryGetValue(dict, kSecTrustSettingsApplication) != nullptr)
         kv.emplace_back("application", "present");
     if (const void* policy = CFDictionaryGetValue(dict, kSecTrustSettingsPolicy)) {
         ScopedCFRef<CFDictionaryRef> props(SecPolicyCopyProperties(static_cast<SecPolicyRef>(const_cast<void*>(policy))));
         if (props)
-            if (const auto oid = cfstring_utf8(CFDictionaryGetValue(props.get(), kSecPolicyOid)); !oid.empty())
-                kv.emplace_back("policy", oid);
+            cut = detail::add_constraint_text(kv, "policy", cfstring_text(CFDictionaryGetValue(props.get(), kSecPolicyOid))) || cut;
     }
     return kv;
 }
@@ -587,7 +602,7 @@ TrustSettingsRead trust_settings_raw(TrustDomain domain, const std::string& floo
             for (CFIndex k = 0; k < CFArrayGetCount(settings.get()); ++k) {
                 const CFTypeRef d = CFArrayGetValueAtIndex(settings.get(), k);
                 if (CFGetTypeID(d) == CFDictionaryGetTypeID())
-                    dictionaries.push_back(constraint_pairs(static_cast<CFDictionaryRef>(d)));
+                    dictionaries.push_back(constraint_pairs(static_cast<CFDictionaryRef>(d), item.constraint_over_bound));
             }
             item.constraints = detail::flatten_trust_settings(dictionaries, &item.constraint_over_bound);
         }
