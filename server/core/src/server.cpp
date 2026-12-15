@@ -20165,6 +20165,8 @@ private:
                                  deny_service_scoped_tag_mutation_fn,
                              .audit_fn = audit_fn,
                              .push_asset_tags_to_agent_fn = push_asset_tags_to_agent_fn,
+                             .fleet_read_fn = fleet_read_fn,
+                             .deny_service_scoped_fn = deny_service_scoped_fn,
                              .store = tag_store_.get(),
                          });
 

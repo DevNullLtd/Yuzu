@@ -40947,6 +40947,234 @@ TEST_CASE("MCP get_tags surfaces a degraded tag store as kInternalError, never a
     CHECK(body["error"]["message"] == "Tag store unavailable");
 }
 
+// ── search_agents_by_tag: admit-then-filter through fleet_read_fn_ (the sole gate) ────────────
+
+namespace {
+constexpr const char* kSearchByTagCall =
+    R"({"jsonrpc":"2.0","method":"tools/call","id":7001,"params":{"name":"search_agents_by_tag","arguments":{"key":"role"}}})";
+
+// The ids of a search_agents_by_tag response, from structuredContent.agent_ids.
+std::set<std::string> search_tag_ids(const std::unique_ptr<httplib::Response>& res) {
+    std::set<std::string> ids;
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("result"));
+    for (const auto& a : body["result"]["structuredContent"]["agent_ids"])
+        ids.insert(a.get<std::string>());
+    return ids;
+}
+// content[0].text as JSON: the bare array when unconfined, {agent_ids, scope_basis} when scoped.
+nlohmann::json search_tag_text(const std::unique_ptr<httplib::Response>& res) {
+    auto body = nlohmann::json::parse(res->body);
+    return nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+}
+void seed_search_tags(yuzu::server::TagStore& tags) {
+    for (const char* id : {"agent-1", "agent-2", "agent-3", "agent-4"})
+        REQUIRE(tags.set_tag(id, "role", "web", "server").has_value());
+}
+} // namespace
+
+TEST_CASE("MCP search_agents_by_tag: a confined caller sees exactly the in-scope ids, in both "
+          "content and structuredContent",
+          "[pg][mcp][integration][tag][confinement]") {
+    yuzu::test::TagStorePg tag_bundle;
+    seed_search_tags(*tag_bundle);
+    McpTestServer ts;
+    ts.tag_store_for_test = tag_bundle.get();
+    std::vector<std::pair<std::string, std::string>> asked;
+    ts.fleet_read_fn_for_test = [&asked](const httplib::Request&, httplib::Response&,
+                                         const std::string& sec, const std::string& op)
+        -> yuzu::server::authz::FleetReadGate {
+        asked.emplace_back(sec, op);
+        return {true, std::unordered_set<std::string>{"agent-1", "agent-3"}};
+    };
+    ts.start();
+
+    auto res = ts.call(kSearchByTagCall);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(search_tag_ids(res) == std::set<std::string>{"agent-1", "agent-3"});
+    CHECK(res->body.find("agent-2") == std::string::npos);
+    CHECK(res->body.find("agent-4") == std::string::npos);
+    REQUIRE(asked.size() == 1);
+    CHECK(asked[0] == std::make_pair(std::string{"Tag"}, std::string{"Read"}));
+
+    auto body = nlohmann::json::parse(res->body);
+    const auto& sc = body["result"]["structuredContent"];
+    // Both channels carry the marker, so a client reading only the text sees it too.
+    CHECK(search_tag_text(res) == sc);
+    // Confinement is a STATUS, never a count of hidden agents.
+    CHECK(sc.value("scope_basis", "") == "authority_scoped");
+    CHECK_FALSE(sc.contains("devices_omitted"));
+    CHECK_FALSE(sc.contains("count"));
+    CHECK(ts.audit_log.back() == "mcp.search_agents_by_tag|success");
+}
+
+TEST_CASE("MCP search_agents_by_tag: an unconfined caller (nullopt scope) sees every id and "
+          "keeps the bare array",
+          "[pg][mcp][integration][tag][confinement]") {
+    yuzu::test::TagStorePg tag_bundle;
+    seed_search_tags(*tag_bundle);
+    McpTestServer ts;
+    ts.tag_store_for_test = tag_bundle.get();
+    ts.start(); // the fixture's default gate admits unfiltered
+
+    auto res = ts.call(kSearchByTagCall);
+    REQUIRE(res);
+    CHECK(search_tag_ids(res) ==
+          std::set<std::string>{"agent-1", "agent-2", "agent-3", "agent-4"});
+    auto body = nlohmann::json::parse(res->body);
+    CHECK_FALSE(body["result"]["structuredContent"].contains("scope_basis"));
+    CHECK(search_tag_text(res).is_array());
+}
+
+TEST_CASE("MCP search_agents_by_tag: a deny-all scope (present, empty) lists no ids, not an "
+          "error",
+          "[pg][mcp][integration][tag][confinement]") {
+    yuzu::test::TagStorePg tag_bundle;
+    seed_search_tags(*tag_bundle);
+    McpTestServer ts;
+    ts.tag_store_for_test = tag_bundle.get();
+    ts.fleet_read_fn_for_test = [](const httplib::Request&, httplib::Response&,
+                                   const std::string&, const std::string&)
+        -> yuzu::server::authz::FleetReadGate {
+        return {true, yuzu::server::authz::deny_all()};
+    };
+    ts.start();
+
+    auto res = ts.call(kSearchByTagCall);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(search_tag_ids(res).empty());
+    CHECK(res->body.find("agent-") == std::string::npos);
+    CHECK(search_tag_text(res).value("scope_basis", "") == "authority_scoped");
+}
+
+TEST_CASE("MCP search_agents_by_tag: a gate that denies writes its own response and no id is "
+          "served",
+          "[pg][mcp][integration][tag][confinement]") {
+    yuzu::test::TagStorePg tag_bundle;
+    seed_search_tags(*tag_bundle);
+    McpTestServer ts;
+    ts.tag_store_for_test = tag_bundle.get();
+    ts.fleet_read_fn_for_test = [](const httplib::Request&, httplib::Response& res,
+                                   const std::string&, const std::string&)
+        -> yuzu::server::authz::FleetReadGate {
+        res.status = 403;
+        res.set_content(R"({"error":{"message":"permission denied"}})", "application/json");
+        return {};
+    };
+    ts.start();
+
+    auto res = ts.call(kSearchByTagCall);
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(res->body.find("agent-") == std::string::npos);
+    CHECK(res->body.find("permission denied") != std::string::npos);
+    CHECK(std::find(ts.audit_log.begin(), ts.audit_log.end(),
+                    "mcp.search_agents_by_tag|success") == ts.audit_log.end());
+}
+
+TEST_CASE("MCP search_agents_by_tag: fails closed when fleet_read_fn_ is genuinely unwired",
+          "[pg][mcp][integration][tag][confinement]") {
+    yuzu::test::TagStorePg tag_bundle;
+    seed_search_tags(*tag_bundle);
+    McpTestServer ts;
+    ts.tag_store_for_test = tag_bundle.get();
+    ts.fleet_read_fn_for_test = {};
+    ts.start();
+
+    auto res = ts.call(kSearchByTagCall);
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"].get<int>() == yuzu::server::mcp::kInternalError);
+    CHECK(body["error"]["message"].get<std::string>().find("service unavailable") !=
+          std::string::npos);
+    CHECK(res->body.find("agent-") == std::string::npos);
+    CHECK(ts.audit_log.back() == "mcp.search_agents_by_tag|failure");
+}
+
+TEST_CASE("MCP search_agents_by_tag: the fleet-read gate is the sole gate (a denying perm_fn "
+          "does not refuse the scoped caller the gate admits)",
+          "[pg][mcp][integration][tag][confinement]") {
+    yuzu::test::TagStorePg tag_bundle;
+    seed_search_tags(*tag_bundle);
+    McpTestServer ts;
+    ts.tag_store_for_test = tag_bundle.get();
+    int perm_calls = 0;
+    ts.real_perm_fn_for_test = [&perm_calls](const httplib::Request&, httplib::Response& res,
+                                             const std::string&, const std::string&) -> bool {
+        ++perm_calls;
+        res.status = 403;
+        return false;
+    };
+    ts.fleet_read_fn_for_test = [](const httplib::Request&, httplib::Response&,
+                                   const std::string&, const std::string&)
+        -> yuzu::server::authz::FleetReadGate {
+        return {true, std::unordered_set<std::string>{"agent-2"}};
+    };
+    ts.start();
+
+    auto res = ts.call(kSearchByTagCall);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(search_tag_ids(res) == std::set<std::string>{"agent-2"});
+    CHECK(perm_calls == 0);
+}
+
+TEST_CASE("MCP search_agents_by_tag: a degraded tag store is a retryable error with "
+          "retry_after_ms, never an empty list",
+          "[pg][mcp][integration][tag][failclosed]") {
+    yuzu::test::TagStorePg tag_bundle;
+    seed_search_tags(*tag_bundle);
+    McpTestServer ts;
+    ts.tag_store_for_test = tag_bundle.get();
+    ts.start();
+    {
+        yuzu::server::pg::PgConn conn{PQconnectdb(tag_bundle.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult r{PQexec(conn.get(), "DROP TABLE tag_store.tags CASCADE")};
+        REQUIRE(r.ok());
+    }
+
+    auto res = ts.call(kSearchByTagCall);
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+    CHECK(body["error"]["message"] == "Tag store unavailable");
+    REQUIRE(body["error"].contains("data"));
+    CHECK(body["error"]["data"]["retry_after_ms"].get<int>() ==
+          yuzu::server::mcp::kMcpStoreFaultRetryMs);
+    CHECK_FALSE(body.contains("result"));
+    CHECK(ts.audit_log.back() == "mcp.search_agents_by_tag|failure");
+}
+
+TEST_CASE("MCP search_agents_by_tag: tools/list bounds key and value, states the scope contract "
+          "and types scope_basis",
+          "[mcp][integration][a5][tag]") {
+    McpTestServer ts;
+    ts.start();
+
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":7002})");
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    const nlohmann::json* tool = nullptr;
+    for (const auto& t : body["result"]["tools"])
+        if (t["name"] == "search_agents_by_tag")
+            tool = &t;
+    REQUIRE(tool != nullptr);
+    const auto& props = (*tool)["inputSchema"]["properties"];
+    CHECK(props["key"]["maxLength"].get<int>() == 64);
+    CHECK(props["value"]["maxLength"].get<int>() == 448);
+    const auto description = (*tool)["description"].get<std::string>();
+    CHECK(description.find("scope_basis") != std::string::npos);
+    CHECK(description.find("authority_scoped") != std::string::npos);
+    CHECK((*tool)["outputSchema"]["properties"].contains("scope_basis"));
+    CHECK((*tool)["annotations"]["readOnlyHint"].get<bool>());
+    CHECK_FALSE((*tool)["annotations"]["destructiveHint"].get<bool>());
+}
+
 TEST_CASE("MCP set_tag operator sets the tag and fires the agent tag-push",
           "[pg][mcp][integration][tag]") {
     yuzu::test::TagStorePg tag_bundle;

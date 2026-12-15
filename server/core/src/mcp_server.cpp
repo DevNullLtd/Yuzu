@@ -1133,9 +1133,16 @@ static const ToolDef kTools[] = {
      R"({"type":"object","properties":{"agent_id":{"type":"string","description":"Agent ID"}},"required":["agent_id"]})",
      R"j({"type":"object","properties":{"tags":{"type":"array","items":{"type":"object","properties":{"key":{"type":"string"},"value":{"type":"string"},"source":{"type":"string"},"updated_at":{"type":"integer"}},"required":["key","value","source","updated_at"]}}},"required":["tags"]})j"},
 
-    {"search_agents_by_tag", "Find agents that have a specific tag key (and optionally value).",
-     R"({"type":"object","properties":{"key":{"type":"string","description":"Tag key"},"value":{"type":"string","description":"Optional tag value filter"}},"required":["key"]})",
-     R"j({"type":"object","properties":{"agent_ids":{"type":"array","items":{"type":"string"}}},"required":["agent_ids"]})j"},
+    {"search_agents_by_tag",
+     "Find agents that have a specific tag key (and optionally value). Read-only. Requires "
+     "Tag:Read. Confined: when the read is scoped to the devices the caller may read, the "
+     "result lists only the matching agents inside that scope and carries scope_basis "
+     "authority_scoped, and the text content is the object {agent_ids, scope_basis} instead of "
+     "the bare array of an unscoped read. It is a status, set whether or not anything was "
+     "hidden; the number of hidden agents is never reported. A store failure is a retryable "
+     "error, never an empty list.",
+     R"({"type":"object","properties":{"key":{"type":"string","maxLength":64,"description":"Tag key"},"value":{"type":"string","maxLength":448,"description":"Optional tag value filter"}},"required":["key"]})",
+     R"j({"type":"object","properties":{"agent_ids":{"type":"array","items":{"type":"string"}},"scope_basis":{"type":"string","enum":["authority_scoped"],"description":"Present only when the caller is confined to a management-group scope: agent_ids lists only the matching agents inside it, and agents outside it are not counted or named"}},"required":["agent_ids"]})j"},
 
     {"list_policies", "List compliance policies.",
      R"({"type":"object","properties":{"enabled":{"type":"boolean"}}})",
@@ -16243,14 +16250,23 @@ McpServer::HandlerFn McpServer::build_handler(
 
             // ── search_agents_by_tag ──────────────────────────────────────
             if (tool_name == "search_agents_by_tag") {
-                if (!tier_allows(tier, "Tag", "Read")) {
-                    res.set_content(
-                        a4_error(kTierDenied, "MCP tier does not allow this operation", kTierRemediation),
-                        "application/json");
+                // A fan-out read of per-agent data: the fleet-read chokepoint (admit-then-filter)
+                // is the SOLE gate in this handler, no separate tier_allows/perm_fn (the C8 gate
+                // above has already tier-checked this tool's pair for every principal class, and a
+                // stacked perm_fn would refuse the group-scoped caller this gate admits). A
+                // service-scoped token never reaches this point (the tool class is `denied`).
+                // Unwired fails closed. Same shape as list_agents and query_inventory.
+                if (!fleet_read_fn_) {
+                    spdlog::error("search_agents_by_tag: fleet_read_fn_ unwired - misconfigured "
+                                  "call site; failing closed");
+                    mcp_audit("failure");
+                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                                    "application/json");
                     return;
                 }
-                if (!perm_fn(req, res, "Tag", "Read"))
-                    return;
+                auto gate = fleet_read_fn_(req, res, "Tag", "Read");
+                if (!gate.admitted)
+                    return; // gate already wrote the A4 error body + status
                 if (!tag_store) {
                     res.set_content(error_response(id, kInternalError, "Tag store unavailable"),
                                     "application/json");
@@ -16262,21 +16278,33 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!agent_ids) {
                     // Degrade → tool error, never an empty agent list — the
                     // result feeds the agentic caller's subsequent targeting
-                    // (ADR-0050 / #3097 classification).
+                    // (ADR-0050 / #3097 classification). Retryable: the hint is
+                    // honest, the store read is a transient fault.
                     mcp_audit("failure", key);
-                    res.set_content(error_response(id, kInternalError, "Tag store unavailable"),
+                    res.set_content(a4_error(kInternalError, "Tag store unavailable",
+                                             "retry the request", mcp::kMcpStoreFaultRetryMs),
                                     "application/json");
                     return;
                 }
+                // The store answers fleet-wide; the caller sees only the agents inside its
+                // authority. Confinement is reported as a STATUS, never a count of withheld
+                // agents (the list_agents precedent), in both channels so a client reading only
+                // the text sees it; gate.scope == nullopt keeps the bare array of a global read,
+                // where nothing was dropped.
                 JArr arr;
-                for (const auto& aid : *agent_ids)
-                    arr.add(aid);
+                for (const auto& aid : *agent_ids) {
+                    if (authz::in_scope(gate.scope, aid))
+                        arr.add(aid);
+                }
+                JObj structured;
+                structured.raw("agent_ids", arr.str());
+                if (gate.scope)
+                    structured.add("scope_basis", "authority_scoped");
+                const std::string body = structured.str();
                 mcp_audit("success", key);
                 res.set_content(
-                    success_response(
-                        id, tool_result_split(arr.str(),
-                                              JObj().raw("agent_ids", arr.str()).str(),
-                                              kObjectOutputSchema)),
+                    success_response(id, tool_result_split(gate.scope ? body : arr.str(), body,
+                                                           kObjectOutputSchema)),
                     "application/json");
                 return;
             }

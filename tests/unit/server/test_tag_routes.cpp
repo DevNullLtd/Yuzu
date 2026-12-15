@@ -6,7 +6,9 @@
 ///
 /// Split into two Harnesses:
 ///   - `MockHarness` (no Postgres needed): registration shape, the
-///     GET/POST-query gate pin (`perm_fn` Tag:Read), and the auth-then-store
+///     GET gate pin (`perm_fn` Tag:Read), the POST-query gates (service-scoped
+///     deny, then the `fleet_read_fn` admit-then-filter gate as the SOLE gate,
+///     never stacked with `perm_fn`), and the auth-then-store
 ///     ordering on POST /set and /delete (`auth_fn` denial 401s before the
 ///     null-store check ever runs; an ALLOWED auth with a null store then
 ///     503s) — every case here returns before `deps.store` (a concrete
@@ -33,6 +35,9 @@
 #include "test_tag_store_pg_helper.hpp"
 
 #include "../test_helpers.hpp"
+#include "pg/pg_raii.hpp"
+
+#include <libpq-fe.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
@@ -41,8 +46,10 @@
 #include <fstream>
 #include <iterator>
 #include <optional>
+#include <set>
 #include <string>
 #include <system_error>
+#include <unordered_set>
 #include <vector>
 
 using namespace yuzu::server;
@@ -56,6 +63,54 @@ struct AuditRow {
 
 struct DenyCall {
     std::string action, agent_id, key;
+};
+
+/// Stub for POST /api/tags/query's two gates: the service-scoped deny (`deny_service_scoped_fn`)
+/// and the fleet-read gate (`fleet_read_fn`). `wired = false` leaves both closures empty (the
+/// misconfigured call site that must fail closed). Both default to "admitted, unconfined".
+struct QueryGateStub {
+    bool wired{true};
+    bool admitted{true};
+    int deny_status{403};
+    authz::VisibleSet scope{std::nullopt}; // nullopt = TOP; engaged-empty = deny-all
+    bool service_scoped{false};            // the caller carries a service-scoped token
+
+    int fleet_calls{0};
+    int deny_calls{0};
+    std::string last_type, last_op;
+    std::vector<std::string> call_order; // "deny" / "fleet", in call order
+
+    void install(tag::Deps& deps) {
+        if (!wired)
+            return;
+        deps.deny_service_scoped_fn = [this](const httplib::Request&, httplib::Response& res,
+                                             const std::string&, const std::string&,
+                                             const std::string&, const std::string&) -> bool {
+            ++deny_calls;
+            call_order.push_back("deny");
+            if (!service_scoped)
+                return false;
+            res.status = 403;
+            res.set_content(R"({"error":{"code":403,"message":"service-scoped denied"}})",
+                            "application/json");
+            return true;
+        };
+        deps.fleet_read_fn = [this](const httplib::Request&, httplib::Response& res,
+                                    const std::string& type,
+                                    const std::string& op) -> authz::FleetReadGate {
+            ++fleet_calls;
+            call_order.push_back("fleet");
+            last_type = type;
+            last_op = op;
+            if (!admitted) {
+                res.status = deny_status;
+                res.set_content(R"({"error":{"code":403,"message":"gate denied"}})",
+                                "application/json");
+                return {};
+            }
+            return {true, scope};
+        };
+    }
 };
 
 // ── MockHarness: no Postgres needed ─────────────────────────────────────────
@@ -75,6 +130,9 @@ struct MockHarness {
 
     bool perm_allow{true};
     std::string last_perm_type, last_perm_op;
+    int perm_calls{0};
+
+    QueryGateStub gate;
 
     std::vector<AuditRow> audits;
 
@@ -83,6 +141,7 @@ struct MockHarness {
     void wire() {
         tag::Deps deps;
         deps.store = store;
+        gate.install(deps);
         deps.auth_fn = [this](const httplib::Request&,
                               httplib::Response& res) -> std::optional<auth::Session> {
             ++auth_fn_calls;
@@ -100,6 +159,7 @@ struct MockHarness {
                               const std::string& type, const std::string& op) {
             last_perm_type = type;
             last_perm_op = op;
+            ++perm_calls;
             if (!perm_allow) {
                 res.status = 403;
                 res.set_content(R"({"error":{"code":403,"message":"denied"}})",
@@ -158,15 +218,79 @@ TEST_CASE("tag_routes: GET /api/tags -- a perm_fn denial 403s before the store i
     CHECK(r->status == 403);
 }
 
-TEST_CASE("tag_routes: POST /api/tags/query gates on Tag:Read, and a null store 503s after",
+TEST_CASE("tag_routes: POST /api/tags/query gates on the fleet-read gate for Tag:Read, "
+          "and a null store 503s after",
           "[server][routes][tag_routes]") {
     MockHarness h; // store stays null
     h.wire();
     auto r = h.sink.Post("/api/tags/query", R"({"key":"role"})");
     REQUIRE(r);
-    CHECK(h.last_perm_type == "Tag");
-    CHECK(h.last_perm_op == "Read");
+    CHECK(h.gate.fleet_calls == 1);
+    CHECK(h.gate.last_type == "Tag");
+    CHECK(h.gate.last_op == "Read");
     CHECK(r->status == 503);
+}
+
+TEST_CASE("tag_routes: POST /api/tags/query never consults perm_fn (the fleet-read gate is the "
+          "sole gate)",
+          "[server][routes][tag_routes]") {
+    MockHarness h;
+    h.perm_allow = false; // a stacked global perm_fn would refuse here
+    h.wire();
+    auto r = h.sink.Post("/api/tags/query", R"({"key":"role"})");
+    REQUIRE(r);
+    CHECK(h.perm_calls == 0);
+    CHECK(r->status == 503); // past the gate: the null store, not a 403 from perm_fn
+}
+
+TEST_CASE("tag_routes: POST /api/tags/query -- the service-scoped deny runs BEFORE the "
+          "fleet-read gate and ends the request",
+          "[server][routes][tag_routes]") {
+    MockHarness h;
+    h.gate.service_scoped = true;
+    h.wire();
+    auto r = h.sink.Post("/api/tags/query", R"({"key":"role"})");
+    REQUIRE(r);
+    CHECK(r->status == 403);
+    CHECK(h.gate.deny_calls == 1);
+    CHECK(h.gate.fleet_calls == 0); // never reached: a service token stays refused
+    CHECK(h.perm_calls == 0);
+}
+
+TEST_CASE("tag_routes: POST /api/tags/query -- call order is service-scoped deny, then the "
+          "fleet-read gate",
+          "[server][routes][tag_routes]") {
+    MockHarness h;
+    h.wire();
+    (void)h.sink.Post("/api/tags/query", R"({"key":"role"})");
+    REQUIRE(h.gate.call_order.size() == 2);
+    CHECK(h.gate.call_order[0] == "deny");
+    CHECK(h.gate.call_order[1] == "fleet");
+}
+
+TEST_CASE("tag_routes: POST /api/tags/query -- a gate denial forwards the gate's own status "
+          "and body, no store read",
+          "[server][routes][tag_routes]") {
+    MockHarness h;
+    h.gate.admitted = false;
+    h.gate.deny_status = 503; // e.g. a degraded RBAC read
+    h.wire();
+    auto r = h.sink.Post("/api/tags/query", R"({"key":"role"})");
+    REQUIRE(r);
+    CHECK(r->status == 503);
+    CHECK(r->body.find("gate denied") != std::string::npos);
+}
+
+TEST_CASE("tag_routes: POST /api/tags/query -- an unwired gate fails closed with 503, never "
+          "an unrestricted read",
+          "[server][routes][tag_routes]") {
+    MockHarness h;
+    h.gate.wired = false;
+    h.wire();
+    auto r = h.sink.Post("/api/tags/query", R"({"key":"role"})");
+    REQUIRE(r);
+    CHECK(r->status == 503);
+    CHECK(h.perm_calls == 0); // no fallback to the global gate
 }
 
 TEST_CASE("tag_routes: POST /api/tags/set -- auth_fn is called BEFORE the null-store check; "
@@ -228,6 +352,9 @@ struct PgHarness {
     std::string auth_username{"tester"};
 
     bool perm_allow{true};
+    int perm_calls{0};
+
+    QueryGateStub gate;
 
     bool scoped_perm_allow{true};
     std::string last_scoped_type, last_scoped_op, last_scoped_agent_id;
@@ -244,6 +371,7 @@ struct PgHarness {
     PgHarness() {
         tag::Deps deps;
         deps.store = tag_store.get();
+        gate.install(deps);
         deps.auth_fn = [this](const httplib::Request&,
                               httplib::Response& res) -> std::optional<auth::Session> {
             if (!auth_allow) {
@@ -258,6 +386,7 @@ struct PgHarness {
         };
         deps.perm_fn = [this](const httplib::Request&, httplib::Response& res, const std::string&,
                               const std::string&) {
+            ++perm_calls;
             if (!perm_allow) {
                 res.status = 403;
                 res.set_content(R"({"error":{"code":403,"message":"denied"}})",
@@ -665,6 +794,109 @@ TEST_CASE("POST /api/tags/query: a missing key is a 400",
     auto r = h.sink.Post("/api/tags/query", R"({})");
     REQUIRE(r);
     CHECK(r->status == 400);
+}
+
+namespace {
+/// The agents array of a POST /api/tags/query body as a set (the store's row order is not part
+/// of the contract).
+std::set<std::string> query_ids(const std::string& body) {
+    auto j = json::parse(body, nullptr, false);
+    REQUIRE_FALSE(j.is_discarded());
+    std::set<std::string> out;
+    for (const auto& a : j["agents"])
+        out.insert(a.get<std::string>());
+    return out;
+}
+
+void seed_four_agents(PgHarness& h) {
+    for (const char* id : {"agent-1", "agent-2", "agent-3", "agent-4"})
+        (void)h.tag_store->set_tag(id, "role", "web", "api");
+}
+} // namespace
+
+TEST_CASE("POST /api/tags/query: a scoped caller sees exactly the ids inside its scope, and "
+          "an out-of-scope id appears nowhere in the response",
+          "[server][routes][tag_routes][rest][pg]") {
+    PgHarness h;
+    seed_four_agents(h);
+    h.gate.scope = std::unordered_set<std::string>{"agent-1", "agent-3"};
+    auto r = h.sink.Post("/api/tags/query", R"({"key":"role"})");
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(query_ids(r->body) == std::set<std::string>{"agent-1", "agent-3"});
+    auto j = json::parse(r->body);
+    CHECK(j["count"].get<int>() == 2); // the visible list's size, not the matched total
+    CHECK(r->body.find("agent-2") == std::string::npos);
+    CHECK(r->body.find("agent-4") == std::string::npos);
+    CHECK(h.perm_calls == 0);
+}
+
+TEST_CASE("POST /api/tags/query: a scope naming agents that do not match yields only the "
+          "intersection",
+          "[server][routes][tag_routes][rest][pg]") {
+    PgHarness h;
+    (void)h.tag_store->set_tag("agent-1", "role", "web", "api");
+    (void)h.tag_store->set_tag("agent-2", "role", "db", "api");
+    h.gate.scope = std::unordered_set<std::string>{"agent-2", "agent-9"};
+    auto r = h.sink.Post("/api/tags/query", R"({"key":"role","value":"web"})");
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(query_ids(r->body).empty()); // agent-1 matches but is out of scope
+    CHECK(r->body.find("agent-1") == std::string::npos);
+}
+
+TEST_CASE("POST /api/tags/query: an unconfined caller sees every matching id",
+          "[server][routes][tag_routes][rest][pg]") {
+    PgHarness h;
+    seed_four_agents(h);
+    h.gate.scope = std::nullopt;
+    auto r = h.sink.Post("/api/tags/query", R"({"key":"role"})");
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(query_ids(r->body) ==
+          std::set<std::string>{"agent-1", "agent-2", "agent-3", "agent-4"});
+}
+
+TEST_CASE("POST /api/tags/query: a deny-all scope is a 200 with no ids (never the whole fleet)",
+          "[server][routes][tag_routes][rest][pg]") {
+    PgHarness h;
+    seed_four_agents(h);
+    h.gate.scope = std::unordered_set<std::string>{}; // engaged-empty
+    auto r = h.sink.Post("/api/tags/query", R"({"key":"role"})");
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(query_ids(r->body).empty());
+    CHECK(json::parse(r->body)["count"].get<int>() == 0);
+}
+
+TEST_CASE("POST /api/tags/query: a degraded store is a 503, never an empty id list",
+          "[server][routes][tag_routes][rest][pg]") {
+    PgHarness h;
+    seed_four_agents(h);
+    {
+        yuzu::server::pg::PgConn conn{PQconnectdb(h.tag_store.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult r{PQexec(conn.get(), "DROP TABLE tag_store.tags CASCADE")};
+        REQUIRE(r.ok());
+    }
+    auto r = h.sink.Post("/api/tags/query", R"({"key":"role"})");
+    REQUIRE(r);
+    CHECK(r->status == 503);
+    CHECK(r->body.find("tag store unavailable") != std::string::npos);
+    CHECK(r->body.find("\"agents\"") == std::string::npos);
+}
+
+TEST_CASE("POST /api/tags/query: a service-scoped token is refused before the gate and the "
+          "store",
+          "[server][routes][tag_routes][rest][pg]") {
+    PgHarness h;
+    seed_four_agents(h);
+    h.gate.service_scoped = true;
+    auto r = h.sink.Post("/api/tags/query", R"({"key":"role"})");
+    REQUIRE(r);
+    CHECK(r->status == 403);
+    CHECK(h.gate.fleet_calls == 0);
+    CHECK(r->body.find("agent-1") == std::string::npos);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
