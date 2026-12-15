@@ -1084,39 +1084,57 @@ TEST_CASE("write: an attribute handle that shows another file or another stamp i
 
 TEST_CASE("write: a stamp that moves during the comparison read is changed or its failure, and nothing is set",
           "[win_file_ea][bounded_os_call][agent]") {
-    const auto moving = [](auto change) {
-        auto calls = std::make_shared<Calls>();
-        const auto r = write_tag_ea_for_test(
-            fresh_slot(),
-            [calls, change] {
-                auto ops = counted_ops(calls, regular_file());
-                ops->ea_facts = [calls, change]() -> std::expected<HandleHashFacts, std::uint32_t> {
-                    auto facts = regular_file();
-                    if (++calls->ea_facts == 2) // the stamp after the query
-                        return change(facts);
-                    return facts;
-                };
-                return ops;
-            },
-            "tag", regular_file().stamp, kNeverHit);
-        CHECK(calls->set == 0);
-        return r;
-    };
-    check_ended(moving([](HandleHashFacts f) -> std::expected<HandleHashFacts, std::uint32_t> {
-                    f.stamp.ctime_ns += 1;
-                    return f;
-                }),
-                FileEaOutcome::changed);
-    const auto denied = moving([](const HandleHashFacts&) -> std::expected<HandleHashFacts, std::uint32_t> {
-        return std::unexpected(5);
-    });
-    check_ended(denied, FileEaOutcome::access_denied);
-    CHECK(denied.os_error == 5);
-    const auto failed = moving([](const HandleHashFacts&) -> std::expected<HandleHashFacts, std::uint32_t> {
-        return std::unexpected(1117);
-    });
-    check_ended(failed, FileEaOutcome::unknown);
-    CHECK(failed.os_error == 1117);
+    using Moved = std::expected<HandleHashFacts, std::uint32_t>;
+    // Each row runs over an absent attribute and over stored bytes equal to the value: equal bytes never mask a
+    // stamp that moved while they were read.
+    for (const auto& stored : {std::optional<std::string>{}, std::optional<std::string>{"tag"}}) {
+        INFO((stored ? "stored bytes equal the value" : "no attribute stored"));
+        const std::string record = stored ? record_of(*stored) : std::string{};
+        const auto moving = [&](auto change) {
+            auto calls = std::make_shared<Calls>();
+            const auto buffer = buffer_with(record);
+            const auto r = write_tag_ea_for_test(
+                fresh_slot(),
+                [calls, change, buffer, size = record.size(), nt_status = stored ? 0u : 0xC0000052u] {
+                    auto ops = replying_ops(calls, nt_status, size, buffer);
+                    ops->ea_facts = [calls, change]() -> Moved {
+                        auto facts = regular_file();
+                        if (++calls->ea_facts == 2) // the stamp after the query
+                            return change(facts);
+                        return facts;
+                    };
+                    return ops;
+                },
+                "tag", regular_file().stamp, kNeverHit);
+            CHECK(calls->set == 0);
+            return r;
+        };
+        struct Move {
+            const char* what;
+            void (*apply)(FileStamp&);
+        };
+        const Move moves[] = {
+            {"size", [](FileStamp& f) { f.size += 1; }},
+            {"last-write seconds", [](FileStamp& f) { f.mtime_s += 1; }},
+            {"last-write nanoseconds", [](FileStamp& f) { f.mtime_ns += 1; }},
+            {"change time seconds", [](FileStamp& f) { f.ctime_s += 1; }},
+            {"change time nanoseconds", [](FileStamp& f) { f.ctime_ns += 1; }},
+        };
+        for (const Move& move : moves) {
+            INFO(move.what);
+            check_ended(moving([apply = move.apply](HandleHashFacts f) -> Moved {
+                            apply(f.stamp);
+                            return f;
+                        }),
+                        FileEaOutcome::changed);
+        }
+        const auto denied = moving([](const HandleHashFacts&) -> Moved { return std::unexpected(5); });
+        check_ended(denied, FileEaOutcome::access_denied);
+        CHECK(denied.os_error == 5);
+        const auto failed = moving([](const HandleHashFacts&) -> Moved { return std::unexpected(1117); });
+        check_ended(failed, FileEaOutcome::unknown);
+        CHECK(failed.os_error == 1117);
+    }
 }
 
 TEST_CASE("write: the stored bytes already equal the value is unchanged with the stamp read, and no set",
