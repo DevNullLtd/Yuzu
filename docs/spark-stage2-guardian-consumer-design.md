@@ -414,8 +414,8 @@ Verified safe to change now:
   unresolved after `backend_op_deadline` (5 s by default, `guardian_spark_runtime.hpp`) is
   abandoned as Wedged by the maintenance pass on the next heartbeat tick: it is counted as a failed
   resolution in the arm-acknowledgment ledger, the policy generation is held and not acknowledged,
-  an identical re-push is Suppressed for up to `kWedgeSuppressMaxDecisions` (10) decisions, and a
-  forced Reapply after that does not unstick the wedged claim (`guardian_arm_ack.hpp`). The claim
+  an identical re-push is Suppressed for up to `kWedgeSuppressMaxDecisions` (10) decisions and only while the Application is
+  younger than `kWedgeSuppressMaxAge` (270 s), and a forced Reapply after that does not unstick the wedged claim (`guardian_arm_ack.hpp`). The claim
   is released only when the blocked worker returns: a late success is adopted, a late failure lets
   the next push re-arm the rule. The blocked worker also holds the engine's per-type
   mechanism-operations mutex (`spark_engine.cpp`), so other File arms and disarms queue behind it.
@@ -786,7 +786,7 @@ post-flip package. **Consequence under ruling 14(a), stated explicitly:** a same
 stall can no longer cause healthy sibling keys to be treated as wedges, because
 admission congestion is not a suppressible wedge (ruling 14(a), as amended by #5459);
 the consequence is instead that the affected generation's acknowledgment
-is HELD, with the server's 25 s `full_sync` retry re-applying the whole push until the
+is HELD, with the server's `full_sync` retry (25 s, backing off to 300 s since #5612) re-applying the whole push until the
 contention clears. `yuzu.guardian_arm_failed` is therefore intended to carry a reason/phase
 (admission-expiry / admission-rejection / dispatched-timeout, R5.3; since #5168 a
 congestion refusal that is parked and never admitted is logged as
@@ -872,7 +872,7 @@ only once every rule accepted under it has armed - a wedged rule HOLDS the
 generation (see "A wedged key HOLDS", below) - never on acceptance alone. An **episode**, here, is one accepted
 rule's not-yet-resolved arm attempt under a given generation — a rule that has already
 armed has no episode left to be pending, so it does not count against the condition
-below. A same-generation re-push (the server's 25 s `full_sync=true` heartbeat retry)
+below. A same-generation re-push (the server's `full_sync=true` heartbeat retry, 25 s backing off to 300 s since #5612)
 is a no-op while every *outstanding* episode for that generation is still genuinely
 pending and within its deadline, or is an outstanding wedge (#5459) — including the ordinary case where SOME rules in the
 push have already armed and the rest are still resolving, the common shape of a
@@ -897,16 +897,16 @@ true) or from a fresh successful application. When the wedged claim pops without
 recovery (a late refusal, a throw, a failed adoption, or a completed compensating
 teardown) the live re-read in `decide_retry()` no longer finds an outstanding wedge,
 the next identical push is a Reapply, and the rule re-arms through the normal path.
-**Safety valve:** `decide_retry()` suppresses on a wedge at most
-`kWedgeSuppressMaxDecisions` (10) times per Application, then returns one forced
-Reapply; the counter is reset by `begin_full_application()`, `begin_delta_application()` and `retire()` (#5547: a delta replacement restarts it too, so alternating deltas and full pushes give no per-wedge elapsed-time bound). It is a
-decision-count bound, not a wall-clock one: `decide_retry()` has one production caller
-(`apply_rules()`), so it counts pushes. The push interval is
-`ceil(25 s / heartbeat) x heartbeat` (the server's 25 s minimum rounded up to a whole
-number of heartbeats), so at the 30 s default heartbeat the forced Reapply is about 330 s
-(eleven pushes) after the hold starts, about 275 s at a 25 s heartbeat (later if jitter
-delays a push to the next heartbeat), and other
-heartbeat intervals scale. The forced Reapply re-arms every
+**Safety valve:** `decide_retry()` returns a forced Reapply once it has suppressed on a
+wedge `kWedgeSuppressMaxDecisions` (10) times in an Application, or once the Application is
+`kWedgeSuppressMaxAge` (270 s) old, whichever comes first (#10432). Both are reset by
+`begin_full_application()`, `begin_delta_application()` and `retire()` (#5547: a delta
+replacement restarts them, so alternating deltas and full pushes give no per-wedge
+elapsed-time bound). `decide_retry()` has one production caller (`apply_rules()`), so
+neither acts without a push. The server backs off an agent that stays behind (25 s doubling
+to 300 s, #5612): at the 30 s heartbeat the first forced Reapply of a continuous hold is
+about 7 minutes in and later ones about 5 minutes apart (arithmetic).
+The forced Reapply re-arms every
 rule in the push that is not healthy and unchanged (#4415, flip gate AC-18; every rule before
 it) but does NOT unstick the wedged claim (an identical re-observation
 returns the existing claim); it bounds the dependence on the suppress classification
@@ -921,7 +921,7 @@ sibling is skipped (flip gate AC-18), so this applies only to a sibling the push
 that is not skip-eligible. Before #4415 the valve only delayed the onset for a healthy
 sibling: the first forced Reapply withdrew it, its expired re-arm was a counted non-wedge
 failure, and the `resolved_failed != failed_receipts.size()` check below answered Reapply on
-every later push (about one per heartbeat) for as long as the hang lasted. `[5459fu10]`
+every later push (one per heartbeat at first, one per 300 s once backed off, #5612) for as long as the hang lasted. `[5459fu10]`
 now pins the skip, not the old cascade.
 
 **Update 2026-11-24 (#5718): a flagged push (`emit_verdicts`, the census resync) is never
@@ -994,7 +994,7 @@ and those held rules force Reapplies while the wedge itself stays outstanding; n
 generation is promised to acknowledge within any number of re-applies.
 **Zero-accepted push:** a push whose every rule is refused at
 admission has nothing pending and nothing armed; its generation does NOT advance
-vacuously - it stays behind and the 25 s retry re-applies it, because an
+vacuously - it stays behind and the server's retry (25 s, backing off to 300 s since #5612) re-applies it, because an
 admission-rejected rule counts as accepted-and-unresolved for the predicate.
 **Completion ownership and recovery under the hold:** a held wedge's dispatched
 operation has an owner (its retained per-key claim, R5.2), and its eventual result is
@@ -1002,7 +1002,7 @@ applied under ruling 14(b); holding the generation never discards or orphans tha
 completion. A late success on a still-wanted rule is adopted and the recovery drain
 acknowledges the generation; a late failure, or a late result that is not adopted,
 pops the claim and the next push re-arms the rule (above). Because the generation is
-never acknowledged in between, the server's `full_sync` re-push (25 s minimum
+never acknowledged in between, the server's `full_sync` re-push (25 s, backing off to 300 s since #5612; minimum
 interval, `server.cpp`) keeps arriving and is the retry owner: an unadopted late
 failure can no longer leave an acknowledged-but-unarmed rule. **The costs, stated
 plainly:** (1) the hold is UNBOUNDED, a never-returning arm holds the generation
@@ -1013,10 +1013,10 @@ apply failure also holds the generation (`can_advance()` needs `resolved_failed 
 `resolved_failed != failed_receipts.size()` check; `check_boot_inert_false_but_watch_refused_stays_failed` in
 `test_guardian_engine_spark_reconcile.cpp` holds `policy_generation() == 0` across
 retries), so corroborate with `yuzu.guardian_arm_failed`/`arm_pending`, the
-compensation age/deadline tags and the agent log before concluding wedge); (2) the server applies no back-off (none is added by #5459; FU-13 in the flip gate, tracked on #5504), so a held agent
+compensation age/deadline tags and the agent log before concluding wedge); (2) #5459 added no server back-off (FU-13 in the flip gate, tracked on #5504) and #5612 adds one, so a held agent
 costs one `guaranteed_state.reconcile` audit row per push, about one per 30 s
-heartbeat at the default (the push interval is `ceil(25 s / heartbeat) x heartbeat`, so other intervals scale), plus a forced Reapply
-about every 330 s from the safety valve (before #4415 a full teardown and re-arm of every rule;
+heartbeat at first and one per 300 s once backed off (the push interval is `ceil(25 s / heartbeat) x heartbeat`, so other intervals scale), plus a forced Reapply
+after every 10 suppressed pushes from the safety valve, or once the Application is 270 s old (about 7 minutes in, then about every 5, at the 30 s heartbeat) (before #4415 a full teardown and re-arm of every rule;
 since then only of a rule that is not healthy and unchanged, AC-18, and a healthy same-type
 sibling no longer turns every later push into a Reapply, AC-16) (re-arm recaptures only
 a Spark-first-captured `FileHashEquals` baseline that was lost, never written or overwritten, #4045: the
@@ -1309,8 +1309,8 @@ design is mentioned it is named as the earlier design.
   outstanding wedge was found the old result stands (empty `pending` is Reapply, which
   preserves the failed-generation-persist retry, sec-1/arch-1; non-empty all-pending is
   Suppress). Otherwise the safety valve applies: after
-  `kWedgeSuppressMaxDecisions` (10) wedge suppressions one forced Reapply, and the
-  counter resets in `begin_full_application()`, `begin_delta_application()` and `retire()`; else Suppress. A popped,
+  `kWedgeSuppressMaxDecisions` (10) wedge suppressions, or once the Application is
+  `kWedgeSuppressMaxAge` (270 s) old, one forced Reapply, and both reset in `begin_full_application()`, `begin_delta_application()` and `retire()`; else Suppress. A popped,
   late-failed claim therefore never suppresses, even before the next drain (its sticky
   `Wedged` status may remain, but it is no longer the Dispatched FIFO front).
 - **The "outstanding wedge" classification (formerly the "K-eligibility gap").**

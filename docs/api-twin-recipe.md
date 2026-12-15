@@ -815,10 +815,12 @@ see §5 for which chokepoints apply.
    gates read the result: `scripts/ci/check-api-parity.py` (the tool name set, from `kTools[]` and
    every `kToolRecords[]` slice; its check 6, gate parity, also compares the REST route's first gate
    call with the tool's `"Securable", "Operation"` pair and confinement class for every ledger row that
-   names both twins (a call to a helper on the closed, size-pinned `_FIXED_PAIR_GATES` list, today only
-   `admit_approval_read` (#4654, owner ruling 2026-12-13), carries no pair literal and is read as the gate
+   names both twins (a call to a helper on the closed, size-pinned `_FIXED_PAIR_GATES` list, today
+   `admit_approval_read` (#4654, owner ruling 2026-12-13) and `refuse_owner_request` (#4654, owner ruling
+   2026-12-14), carries no pair literal and is read as the gate
    the helper's own body makes, checked against that body, and also as a further gate the twin must match
-   by calling the same helper), so a twin whose gate differs from its REST route fails unless the pair is
+   by calling the same helper; `refuse_owner_request` only refuses, so on its own it does not count as a
+   route's gate), so a twin whose gate differs from its REST route fails unless the pair is
    listed with a reason in `GATE_PARITY_KNOWN_MISMATCHES`; a REST handler that refuses a service-scoped
    token before its gate reads as `refused`, an MCP handler whose own fleet read confines is read as
    confining, and every further REST gate call must agree or be matched, one to one, by a gate call the MCP

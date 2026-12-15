@@ -278,6 +278,10 @@ public:
         /// installing principal for every instruction a PolicyFragment item names. Unwired (the
         /// default) REFUSES a pack carrying a fragment that names an instruction.
         AuthorizeInstructionFn authorize_instruction_fn;
+        /// #9402: asked by `POST /api/product-packs` before it stores a Policy document on a
+        /// fragment that has a pair snapshot, the same decision `POST /api/policies` asks. Unwired
+        /// (the default) REFUSES such a document.
+        PolicyBindingRefusalFn policy_binding_refusal_fn;
         /// The shared "what still points at this definition?" lookup (instruction_referrers.hpp),
         /// the SAME closure the instruction DELETE routes take. `DELETE /api/product-packs/{id}`
         /// asks it about every InstructionDefinition item the pack carries BEFORE deleting any
