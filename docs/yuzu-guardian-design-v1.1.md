@@ -3084,9 +3084,9 @@ Guardian ladder must check these.
   against the fresh capture until its next re-arm); a path
   re-authored while the first capture was unwritten (counted), and A to B to A
   re-baselines A even with a healthy store, as legacy does, since there is one
-  record per rule; the `guardian_persist_baseline` write-anyway on a failed
-  re-check read, which two failed reads (a transient read fault, not only a
-  sustained outage) can turn into an overwrite of a good record; the refused window
+  record per rule; a failed re-check read in `guardian_persist_baseline`, which now refuses the
+  write and returns `Failed` (#9077) instead of writing anyway, so the capture stays
+  staged on the Spark path and is not retried on the legacy path; the refused window
   (a failed arm-time seed read with a valid record on disk: the rule is judged
   against freshly captured content until its next re-arm or restart, the record is
   kept, and the refusal is counted by the diagnostic accessor only); a record found
