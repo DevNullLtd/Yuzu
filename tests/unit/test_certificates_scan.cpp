@@ -1352,6 +1352,32 @@ TEST_CASE("scan parser: more certificates than the cap is partial with resource_
     CHECK(full.gaps.empty());
 }
 
+TEST_CASE("scan parser: a DER PKCS#7 bundle admits each certificate once, whatever the signed-relative sniff reads",
+          "[certificates_scan][parser][budget]") {
+    // 1,500 certificates in a file under the object bound, so the sniff for a trust list or a timestamp token reads it
+    std::string large = pkcs7_of(1500);
+    REQUIRE(large.size() <= sc::kMaxObjectBytes);
+    const auto got = scan::parse_scan_file("large.p7b", large);
+    CHECK(got.objects.size() == 1500);
+    CHECK(got.gaps.empty());
+    // a cap of exactly the certificates held: one admission each
+    yuzu::shared::SecretBytes scratch;
+    std::string three = pkcs7_of(3);
+    sc::Budget exact = sc::budget_with_cap(3);
+    const auto full = scan::parse_scan_file("three.p7b", three, exact, scratch, nullptr);
+    CHECK(full.objects.size() == 3);
+    CHECK(full.gaps.empty());
+    CHECK(exact.objects() == 3);
+    // one over the cap: the cap's certificates and the budget's reason
+    std::string four = pkcs7_of(4);
+    sc::Budget short_of = sc::budget_with_cap(3);
+    const auto cut = scan::parse_scan_file("four.p7b", four, short_of, scratch, nullptr);
+    CHECK(cut.objects.size() == 3);
+    REQUIRE(cut.gaps.size() == 1);
+    CHECK(cut.gaps[0].state == "partial");
+    CHECK(cut.gaps[0].reason == "resource_exhausted");
+}
+
 TEST_CASE("scan parser: a catalogue's signature walk is held to the one cap by the budget, and says so",
           "[certificates_scan][parser][budget]") {
     // exactly the cap: every certificate is admitted, none refused, so the walk is complete and the file is clean
@@ -5291,6 +5317,18 @@ TEST_CASE("scan relatives: a trust list or a timestamp token gives its own objec
         CHECK(w.items[1].id == id_of(leaf)); // the carried certificate, as the file holds it
         for (const auto& i : w.items)
             CHECK(prop_values(i, "container.format") == std::vector<std::string>{"pkcs7"});
+    }
+    // a cap equal to the certificates a token carries: the token first, every certificate, no gap
+    for (const Case& c : cases) {
+        INFO(c.file);
+        std::string bytes = c.bytes;
+        yuzu::shared::SecretBytes scratch;
+        sc::Budget exact = sc::budget_with_cap(1);
+        const auto got = scan::parse_scan_file(c.file, bytes, exact, scratch, nullptr);
+        CHECK(got.gaps.empty());
+        REQUIRE(got.objects.size() == 2);
+        CHECK(got.objects[0].kind == c.kind);
+        CHECK(bytes_of_object(got.objects[1]) == leaf);
     }
     // the control: a SignedData of plain data that carries a certificate (a .p7b) is its certificate alone, no token
     FakeTree bundle;

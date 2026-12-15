@@ -152,8 +152,9 @@ struct Pkcs7Deleter {
 /// The certificates of one DER or BER PKCS#7, or nullopt when `bytes` is not a SignedData OpenSSL reads.
 /// `offset` is where the PKCS#7 starts in its file (0, or a PEM block's offset). Each certificate is one object of
 /// `budget`, charged with its octets: a refusal ends the set with `partial` and the budget's reason, the certificates
-/// before it kept. The first `charged` certificates were charged to `budget` by the caller already (signed_data_objects:
-/// its walker admits the certificates of the SignedData it takes, outer set first) and are listed without a second charge.
+/// before it kept. The first `charged` certificates were charged to `budget` by the caller already and are listed without
+/// a second charge: signed_data_objects, whose walker admits the certificates of the SignedData it takes, and the signed
+/// sniff of a DER file (parse_scan_file), whose reader admits them; both admit the outer set first.
 [[nodiscard]] inline std::optional<cd::ParsedFile> parse_pkcs7_der(std::string_view bytes, std::uint64_t offset,
                                                                    sc::Budget& budget, std::size_t charged = 0) {
     if (bytes.empty() || bytes.size() > static_cast<std::size_t>(LONG_MAX))

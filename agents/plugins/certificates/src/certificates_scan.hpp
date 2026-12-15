@@ -670,9 +670,12 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
             return detail::parse_profile_file(name, bytes, budget, scratch);
     }
 
-    // the DER of a relative that no decoder before it claimed: the object of the first decoder that accepts the bytes
-    const auto relative_der = [&] {
-        const auto kind = detail::first_accepting(bytes, detail::kRelativeKinds, budget);
+    // the DER of a relative that no decoder before it claimed: the object of the first of `kinds` whose decoder accepts
+    // the bytes, or of `sniffed`, a kind the caller's own sniff established
+    const auto relative_der = [&](std::span<const shc::Kind> kinds, std::optional<shc::Kind> sniffed = std::nullopt) {
+        auto kind = detail::first_accepting(bytes, kinds, budget);
+        if (!kind)
+            kind = sniffed;
         if (kind)
             out.objects.push_back(ssh::detail::object_of(bytes, *kind, 0, std::nullopt, "der", false));
         return kind.has_value();
@@ -727,12 +730,16 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
             detail::set_format(out, "der");
             return out;
         }
-        if (auto p7 = keystore::parse_pkcs7_der(bytes, 0, budget)) {
+        // a SignedData that carries a trust list or a timestamp token is that object too. Sniffed first: only a token of
+        // the wanted type has its certificates admitted by the sniff, and the PKCS#7 reader lists those without a second
+        // charge
+        const std::size_t before = budget.objects();
+        const auto signed_kind =
+            detail::first_accepting(bytes, std::span<const shc::Kind>(detail::kRelativeKinds).last(2), budget);
+        if (auto p7 = keystore::parse_pkcs7_der(bytes, 0, budget, budget.objects() - before)) {
             detail::set_format(*p7, "pkcs7");
-            // a SignedData that carries a trust list or a timestamp token is that object too, first; its certificates are the
-            // ones the PKCS#7 reader just returned
-            if (const auto kind = detail::first_accepting(bytes, std::span<const shc::Kind>(detail::kRelativeKinds).last(2), budget))
-                p7->objects.insert(p7->objects.begin(), ssh::detail::object_of(bytes, *kind, 0, std::nullopt, "pkcs7", false));
+            if (signed_kind) // the token first, the certificates it carries after it
+                p7->objects.insert(p7->objects.begin(), ssh::detail::object_of(bytes, *signed_kind, 0, std::nullopt, "pkcs7", false));
             detail::gap_of_budget(*p7, budget);
             return std::move(*p7);
         }
@@ -740,7 +747,8 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
             detail::set_format(*p12, "pkcs12");
             return std::move(*p12);
         }
-        if (relative_der())
+        // the two signed kinds were sniffed above
+        if (relative_der(std::span<const shc::Kind>(detail::kRelativeKinds).first(4), signed_kind))
             return out;
         if (!budget.ok()) { // the decode was refused, not declined
             detail::gap_of_budget(out, budget);
@@ -807,7 +815,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     }
     // a file read by its name holds a relative whose DER has a short-form length (a status-only OCSP response is five
     // bytes): the sniff never admits that framing, so no magic names it
-    if (!tier2 && relative_der())
+    if (!tier2 && relative_der(detail::kRelativeKinds))
         return out;
     unsupported();
     return out;
