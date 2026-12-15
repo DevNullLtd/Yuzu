@@ -91,6 +91,7 @@ row; repeat the same call with that token as `cursor` until a slice answers with
   repeat the same call later.
 - A slice that fails without a cursor is retried with the previous cursor, a bounded number of times by the
   caller. After an agent restart no earlier cursor works.
+- A plan of more than 64 volumes reports the rest in `volumes_dropped` and reads `partial`; the cursor carries only the volumes the plan kept, so a resumed search never reaches a dropped volume.
 - The search is not a snapshot. An entry created behind the resume point between two slices can be missed
   without a gap (section 5, `consistency`).
 
