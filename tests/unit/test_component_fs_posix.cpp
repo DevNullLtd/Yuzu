@@ -31,6 +31,7 @@
 
 #include "test_helpers.hpp"
 
+#include "component_fixture_tree.hpp"
 #include "component_legs.hpp"
 #include "component_walk.hpp"
 

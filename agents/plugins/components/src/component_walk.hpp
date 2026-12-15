@@ -5,10 +5,10 @@
  * every clock read goes through FsOps (the seam in agents/shared/fs_walk.hpp, re-exported below), so
  * the unit test (tests/unit/test_component_walk.cpp) drives the walk over an in-memory tree and a fake
  * clock. The walk never opens a file: open_file is declared on the seam for the scan (which reads
- * sizes, times and bytes from the opened file) and is never called by walk().
+ * sizes, times and bytes from the opened file) and is never called by the walk.
  *
- * COMPLETENESS RULE. Nothing that hides rows may read as complete. A kind's stop (WalkResult::stop is
- * that of walk()'s one kind) is Stop::complete only when no cause below occurred for it.
+ * COMPLETENESS RULE. Nothing that hides rows may read as complete. A kind's stop is Stop::complete only
+ * when no cause below occurred for it.
  *   Budget causes: budget_entries and budget_time are shared by all kinds and end the walk at once, for
  *   every kind that still had work; section_rows closes its kind, and the walk ends when no kind is open.
  *   The deadline is checked before every directory is listed and at every entry.
@@ -29,8 +29,8 @@
  * is the listing of each directory on the path from the root to where it is, charged and capped there
  * (max_retained, 48 MiB by default; a listing that would pass it is a memory_cap gap), plus one frame
  * (a path, a name and a few indices) for each of those directories, never more than the walker's depth
- * of 61. A directory no kind wants is not listed. The candidates walk() returns, and the scan's rows,
- * are bounded by count (max_rows), not bytes, at up to max_rows full paths of about max_depth x 256
+ * of 61. A directory no kind wants is not listed. The scan's rows are bounded by count
+ * (max_rows), not bytes, at up to max_rows full paths of about max_depth x 256
  * bytes each. The sweep bounds its row text in bytes (component_sweep.hpp).
  *
  * Paths are joined with '/' on every leg; the Windows leg converts at its own seam
@@ -42,7 +42,7 @@
  *
  * SHARED WALK. walk_kinds() walks for up to kMaxWalkKinds kinds at once: one entry budget, one
  * deadline, each directory listed once, and per kind its roots, policy, depth, row quotas and stop.
- * walk() is that walk for one kind. The full rules sit on the declaration.
+ * The scans are that walk for one kind. The full rules sit on the declaration.
  *
  * ORDERED WALK. walk_ordered(), the sorted, depth-first, resumable walk of the on-demand file search,
  * lives in agents/shared/fs_walk.hpp with the seam; walk_kinds() runs it once for each top-level root
@@ -95,7 +95,7 @@ namespace walk_detail = yuzu::shared::fs_walk::walk_detail;
 
 struct WalkLimits {
     std::size_t max_entries{400000};
-    std::chrono::seconds max_wall{45}; // the scan turns this into the deadline it passes to walk()
+    std::chrono::seconds max_wall{45}; // the scan turns this into the deadline it passes to walk_kinds()
     std::size_t max_rows_per_anchor{3000};
     std::size_t max_rows{20000};
     std::size_t max_depth{32};
@@ -216,12 +216,6 @@ struct WalkPolicy {
     /// True for a directory (its full path) the walk must not list. Counted in
     /// WalkStats::dirs_excluded, never skipped silently. Empty = no directory is excluded.
     std::function<bool(const std::string& dir_path)> skip_dir;
-};
-
-struct WalkResult {
-    std::vector<Candidate> candidates;
-    WalkStats stats;
-    Stop stop{Stop::complete};
 };
 
 // ---- shared walk (every component kind at once) ----
@@ -696,28 +690,6 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
             return out;
         }
     }
-    return out;
-}
-
-/**
- * Walk `roots` through `fs`: walk_kinds() with one kind, collecting its candidates. A root is depth 0;
- * a root under another one of the list is listed once, as part of the walk above it. `deadline` is
- * computed once by the caller (the scan reuses the same instant for its archive reads). `policy`
- * defaults to the Java scan's behaviour.
- */
-[[nodiscard]] inline WalkResult walk(std::span<const std::string> roots, const WalkLimits& limits,
-                                     const FsOps& fs, std::chrono::steady_clock::time_point deadline,
-                                     const WalkPolicy& policy = {}) {
-    WalkResult out;
-    const KindWalk one{roots, policy, limits.max_depth, limits.max_rows_per_anchor, limits.max_rows};
-    // No root order: top-level roots then start in list order, without a search of it per root.
-    const SharedWalkResult r = walk_kinds({&one, 1}, {}, limits.max_entries, limits.max_dir_entries, fs,
-                                          deadline, [&out](std::size_t, Candidate&& c) {
-                                              out.candidates.push_back(std::move(c));
-                                              return SinkVerdict::more;
-                                          });
-    out.stats = r.kinds[0].stats;
-    out.stop = r.kinds[0].stop;
     return out;
 }
 
