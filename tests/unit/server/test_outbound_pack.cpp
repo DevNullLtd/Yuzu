@@ -354,7 +354,7 @@ TEST_CASE("T-PACK unknown key refused in every object", "[outbound_pack]") {
 }
 
 TEST_CASE("T-PACK missing required key refused, one row per key", "[outbound_pack]") {
-    const auto erase = [](json::json_pointer at, const char* key) {
+    const auto erase = [](const json::json_pointer& at, const char* key) {
         return [at, key](json& j) {
             j.at(at).erase(key);
         };

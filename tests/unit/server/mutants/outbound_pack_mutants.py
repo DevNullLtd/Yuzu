@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Mutation suite for outbound pack format v1 and the version 4 definition rules (PR 1.2).
+
+Each mutant is one text patch applied to a COPY of the outbound sources in a fresh temporary
+directory, built standalone with the pack, registry and definition test files (Catch2Main, an
+empty kBundledOutboundPacks) and run. The real files are only ever read: their SHA-256 is checked
+before and after. The one boot mutant is judged by the seam gate's check 13 on the patched
+server.cpp text, not by a build.
+
+  * The unmodified copy (baseline) must pass, and must run at least one case.
+  * A mutant is KILLED when the build succeeds, the run reports the baseline's case count and at
+    least one case fails. A build failure, a timeout, a crash or a patch whose anchor is not found
+    exactly once is an ERROR, never a kill.
+
+Not a meson test: it builds eleven binaries, so it is run by hand, one C++ build at a time:
+  nice -n 19 python3 <this file> --vcpkg DIR --report FILE
+
+usage: outbound_pack_mutants.py --vcpkg DIR [--cxx CXX] [--only SUBSTR] [--report FILE]
+Exit 0 only when the baseline passes and every selected mutant is killed.
+"""
+import argparse
+import hashlib
+import importlib.util
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[4]
+SRC = REPO / "server/core/src"
+TESTS = REPO / "tests/unit/server"
+SOURCES = ("outbound_pack.cpp", "outbound_request_definition.cpp", "outbound_strict_json.cpp")
+TEST_FILES = ("test_outbound_pack.cpp", "test_outbound_registry.cpp",
+              "test_outbound_definition_validate.cpp", "outbound_header_names.hpp")
+
+# name, file, [(old, new)]
+MUTANTS = [
+    ("01-unknown-key-check-removed", "outbound_pack.cpp", [
+        ("            return make_fault(Code::UnknownKey, where);\n    }\n    return std::nullopt;\n}\n\nCheck require_keys",
+         "            continue;\n    }\n    return std::nullopt;\n}\n\nCheck require_keys")]),
+    ("02-older-registry-accepted", "outbound_pack.cpp", [
+        ("registry.get<std::uint64_t>() < kOutboundRegistryVersion)",
+         "registry.get<std::uint64_t>() < 1)")]),
+    ("03-evidence-check-removed", "outbound_pack.cpp", [
+        ("if (claimed && !out)", "if (claimed && !out && false)")]),
+    ("04-reserved-name-removed", "outbound_registry.hpp", [
+        ('"X-Real-IP",', '"X-Real-IP-gone",')]),
+    ("05-forwarded-prefix-removed", "outbound_registry.hpp", [
+        ('std::string_view{"X-Forwarded-"}', 'std::string_view{"X-Forwarded-gone-"}')]),
+    ("06-unused-variable-check-removed", "outbound_request_definition.cpp", [
+        ("    if (auto f = check_variables_used(ctx))\n        return f;\n", "")]),
+    ("07-header-parts-cap-removed", "outbound_request_definition.cpp", [
+        ("if (h.value.size() > kMaxHeaderValueParts)",
+         "if (h.value.size() > kMaxHeaderValueParts && false)")]),
+    ("08-size-bound-string-off-by-one", "outbound_request_definition.cpp", [
+        ("return grow(s.size() + 2);", "return grow(s.size() + 3);")]),
+    ("09-definition-count-cap-removed", "outbound_request_definition.cpp", [
+        ("if (defs.size() > kMaxDefinitionsPerPack)",
+         "if (defs.size() > kMaxDefinitionsPerPack && false)")]),
+]
+BOOT_MUTANT = ("10-boot-failure-flag-removed", "startup_failed_ = true;", "")
+
+STUB = """#include "bundled_content.hpp"
+namespace yuzu::server {
+extern const std::vector<std::pair<std::string, std::string>> kBundledOutboundPacks = {};
+}
+"""
+
+
+def hashes():
+    files = [SRC / "server.cpp"] + sorted(SRC.glob("outbound_*")) + [TESTS / f for f in TEST_FILES]
+    return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+
+
+def patch(text, patches, name):
+    for old, new in patches:
+        if text.count(old) != 1:
+            raise ValueError(f"{name}: anchor found {text.count(old)} times: {old[:60]!r}")
+        text = text.replace(old, new)
+    return text
+
+
+def build_and_run(args, name, target, patches):
+    """(case count, failed count) of the patched copy; raises on any other outcome."""
+    with tempfile.TemporaryDirectory(prefix="yuzu_test_mut_") as td:
+        work = Path(td)
+        (work / "src").mkdir()
+        for p in SRC.glob("outbound_*"):
+            shutil.copy(p, work / "src" / p.name)
+        shutil.copy(SRC / "bundled_content.hpp", work / "src" / "bundled_content.hpp")
+        for f in TEST_FILES:
+            shutil.copy(TESTS / f, work / "src" / f)
+        (work / "src" / "stub.cpp").write_text(STUB)
+        if target:
+            path = work / "src" / target
+            path.write_text(patch(path.read_text(), patches, name))
+        vcpkg = Path(args.vcpkg)
+        units = [str(work / "src" / f) for f in SOURCES + TEST_FILES[:3] + ("stub.cpp",)]
+        cmd = [args.cxx, "-std=c++23", "-O0", "-pthread", "-I", str(work / "src"), "-I", str(SRC),
+               "-I", str(REPO / "sdk/include"), "-I", str(REPO / "server/core/include"),
+               "-I", str(REPO / "common/include"), "-isystem", str(vcpkg / "include"), *units,
+               str(vcpkg / "lib/manual-link/libCatch2Main.a"), str(vcpkg / "lib/libCatch2.a"),
+               "-o", str(work / "t")]
+        build = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+        if build.returncode != 0:
+            raise RuntimeError(f"{name}: build failed:\n{build.stderr[:3000]}")
+        run = subprocess.run([str(work / "t")], capture_output=True, text=True, timeout=600)
+        out = run.stdout + run.stderr
+        ok = re.search(r"^All tests passed \(\d+ assertions? in (\d+) test cases?\)", out, re.M)
+        if ok and run.returncode == 0:
+            return int(ok.group(1)), 0
+        bad = re.search(r"^test cases:\s+(\d+) \|.*?(\d+) failed", out, re.M)
+        if bad and run.returncode > 0:
+            return int(bad.group(1)), int(bad.group(2))
+        raise RuntimeError(f"{name}: no usable test summary (rc {run.returncode}):\n{out[-2000:]}")
+
+
+def boot_mutant():
+    """True when check 13 passes on the real server.cpp and fails on the patched one."""
+    spec = importlib.util.spec_from_file_location("gate", REPO / "tests/test_outbound_seam_lexical.py")
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    text = (SRC / "server.cpp").read_text(encoding="utf-8")
+    name, old, new = BOOT_MUTANT
+    hook = text.index("load_packs(kBundledOutboundPacks)")
+    at = text.index(old, hook)
+    mutated = text[:at] + new + text[at + len(old):]
+    return not gate.check13(text) and bool(gate.check13(mutated))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--vcpkg", required=True)
+    ap.add_argument("--cxx", default="g++")
+    ap.add_argument("--only", default="")
+    ap.add_argument("--report")
+    args = ap.parse_args()
+    before = hashes()
+    selected = [m for m in MUTANTS if args.only in m[0]]
+    boot = args.only in BOOT_MUTANT[0]
+    if not selected and not boot:
+        print("no mutant matches --only")
+        return 2
+    commit = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True,
+                            text=True).stdout.strip()
+    lines = [f"commit {commit}"]
+
+    def note(line):
+        print(line, flush=True)
+        lines.append(line)
+
+    ok = True
+    cases, failed = build_and_run(args, "baseline", None, [])
+    note(f"baseline: {cases} cases, {failed} failed")
+    if failed or not cases:
+        ok = False
+    else:
+        for name, target, patches in selected:
+            try:
+                n, f = build_and_run(args, name, target, patches)
+                verdict = "KILLED (run)" if n == cases and f else f"SURVIVED ({n} cases, {f} failed)"
+            except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+                verdict = f"ERROR: {e}"
+            ok = ok and verdict.startswith("KILLED")
+            note(f"{name}: {verdict}")
+        if boot:
+            killed = boot_mutant()
+            ok = ok and killed
+            note(f"{BOOT_MUTANT[0]}: {'KILLED (seam gate check 13)' if killed else 'SURVIVED'}")
+    if hashes() != before:
+        note("ERROR: a real source file changed during the run")
+        ok = False
+    scope = "PARTIAL RUN" if args.only else "ALL MUTANTS KILLED"
+    note(scope if ok else "FAILED")
+    if args.report:
+        Path(args.report).write_text("\n".join(lines) + "\n")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

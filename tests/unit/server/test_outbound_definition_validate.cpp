@@ -1402,7 +1402,7 @@ TEST_CASE("T-VAL an unused variable is refused; use in any of path, query, heade
     CHECK(code_of(only()) == Code::UnusedVariable);
     CHECK(where_of(only()) == "variables[0].name");
     auto d = only();
-    d.path_segments.push_back(VariableRef{"item"});
+    d.path_segments.emplace_back(VariableRef{"item"});
     CHECK_FALSE(code_of(d).has_value());
     d = only();
     d.query.push_back(QueryParam{"q", VariableRef{"item"}});
@@ -1415,7 +1415,7 @@ TEST_CASE("T-VAL an unused variable is refused; use in any of path, query, heade
     CHECK_FALSE(code_of(d).has_value());
     // The second of two variables is named.
     d = only();
-    d.path_segments.push_back(VariableRef{"item"});
+    d.path_segments.emplace_back(VariableRef{"item"});
     d.variables.push_back(string_var("spare"));
     CHECK(code_of(d) == Code::UnusedVariable);
     CHECK(where_of(d) == "variables[1].name");
