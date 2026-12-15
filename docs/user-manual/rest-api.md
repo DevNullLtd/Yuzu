@@ -5159,6 +5159,7 @@ row fails to persist, the response carries a `Sec-Audit-Failed: true` header
 | `auth.lockout.applied` | Account locked after `--auth-lockout-threshold` consecutive failed local-password logins (SOC 2 CC6.3). Emitted **once** at the threshold crossing — not once per blocked attempt (those are tracked only by `yuzu_auth_lockout_blocked_total` to avoid audit flooding). `result=ok` (the lock was applied; the warning severity is carried by the metric + analytics event, not the audit result), `target_type=User`, `detail=threshold=<N> window_secs=<S>`. |
 | `auth.lockout.cleared` | Account-lockout counter reset. `result` ∈ {`ok`, `error`}, `target_type=User`. `detail=admin_unlock` for `POST /api/v1/users/{name}/unlock`, `reset_on_successful_login` when the user's next successful login clears a non-zero counter, `reset_on_password_change` when `POST /api/v1/users/me/password` verifies the current password, or `password_reset` when `POST /api/v1/users/{name}/password` clears an existing lockout (written in the same transaction as the reset; never written when there was nothing to clear). |
 | `execution.detail.fetch` | `GET /api/v1/executions/{id}` (REST v1 single-execution lookup). `result=denied` only (#1634) on the BARE route (no `include`) — emitted on the 404 branch, execution genuinely nonexistent OR out of the caller's management-group scope, non-distinguishing detail text; there is no `result=success` row on the bare route's 200 path. **As of #4030, this no longer holds for the whole URL pattern:** `?include=agents` on this same route, and the sibling `GET /api/v1/executions/{id}/responses`, both DO write `result=success` rows under this identical verb name on their 200 path (see `docs/user-manual/audit-log.md`'s `execution.detail.fetch` row for the full, current three-way split). |
+| `execution.targets.fetch` | `GET /api/v1/executions/{id}/targets` (the per-device list of a run, including devices the dispatch never reached). `result=success` on every served page; it fails closed, so a row that cannot be saved answers `503` with `Sec-Audit-Failed: true` and no rows. `result=denied` only under an engaged fleet-read scope (a management-group-confined caller or a service-scoped token), on the single `404` for a run that does not exist or is not visible to the caller; an unconfined caller's unknown id writes no row (see `docs/user-manual/audit-log.md`'s `execution.targets.fetch` row). |
 | `execution.live_subscribe` | Server-Sent Events subscribe to `/sse/executions/{id}`. `result` ∈ {`success`, `denied`}. `success` emitted on every successful subscribe (no per-session-per-execution dedup currently — see #700). `denied` emitted (#1634) on the 404 branch — execution genuinely nonexistent OR out of the caller's management-group scope, using non-distinguishing detail text so the two cases stay audit-indistinguishable; for a service-scoped API token this includes every attempt made before an agent in its service scope has a status row for the execution (#5557). The forensic-grade audit on first-load remains on `/fragments/executions/{id}/detail`'s `execution.detail.view`. |
 | `api.v1.events.subscribe` | Agentic-first SSE subscribe to `/api/v1/events?execution_id=<id>` (sprint W5.1). `result` ∈ {`success`, `denied`}. `success` detail format: `correlation_id=req-<hex-ms>-<hex-seq>` so SIEM rules can join the audit row to the response's `X-Correlation-Id` header. Deliberately separated from `execution.live_subscribe` so the SIEM can distinguish browser-tier vs agentic-worker consumers. Same no-dedup policy (#700). `denied` emitted (#1634) on the 404 branch (unknown execution OR out of scope, which for a service-scoped API token includes every attempt made before an agent in its service scope has a status row for the execution, #5557), using non-distinguishing detail text — corrects an earlier version of this row, which predated #1634 and said this 404 branch never audits. |
 | `instruction.create` | Instruction definition created. `result` ∈ {`success`, `denied`, `error`}. Denied detail value: `duplicate_id` (409, explicit `id` already exists). `error` detail `db_error` on a genuine InstructionStore DB/lease failure (503, ADR-0058), distinct from `denied`, since an infra degrade is not an operator denial. Every REST v1 and MCP authoring write (`instruction.create`, `instruction.update`, `instruction.delete`, `instruction.import`, `instruction_set.create`, `instruction_set.delete`) writes `result=attempted` BEFORE the change and refuses 503 with `Sec-Audit-Failed: true`, changing nothing, when that row cannot be stored; the legacy routes do not. |
@@ -8636,7 +8637,7 @@ unconfined readers and the audit log still see it. The same applies to
 change is in `docs/user-manual/upgrading.md`; unlike this route, the fragment renders a gate `403`/`503` as an HTTP `200` note, and this route keeps its real `403`/`503`); a confined caller sees only executions
 involving at least one visible agent (or that they dispatched; a service-scoped token has no dispatched-by rule, on this route or on the fragment: see **Service-scoped tokens** below). The v1 twin of
 `GET /fragments/executions`, MCP twin `list_executions` (widened by this PR to the same field set).
-**Service-scoped tokens (#5557).** A service-scoped token's session names the account that minted it, so the dispatched-by rule is never applied to it, on this route or on any other execution read (`GET /api/v1/executions/{id}` and `/children`, `GET /api/v1/events`, the legacy `/api/executions*` routes, the executions list and detail fragments, `GET /sse/executions/{id}`). A service-scoped token sees an execution only when an agent in its service scope has a status row for it (a row is written when that agent's response arrives), and the counts, per-agent array and error text are limited to those agents. An execution that no in-scope agent has answered yet, including one the minting account has just dispatched, is not listed and reads as not found on the detail routes (the same response a nonexistent id gets); a service scope with no tagged agent lists nothing. Visibility is decided per request from the agents currently tagged with the service, so it is not a snapshot: retagging an agent into the service makes the executions that agent has already answered visible, including earlier ones, retagging it out hides them again, and a list read and a detail read taken either side of a retag can disagree. An execution the token can see carries the dispatching operator's username in `dispatched_by` (which can be an account other than the one that minted the token), and `rerun_of` and `parent_id` can name an execution the token cannot itself see. Every `404` the token receives on the execution routes writes a `denied` audit row (see `audit-log.md`), so poll no faster than about once every 5 seconds and stop after a timeout, or read the execution with the credential that dispatched it. A service-scoped token needs RBAC enforcement in effect and an `ITServiceOwner` ceiling that holds `Execution:Read`, as for every fleet-read route. A service-scoped token is refused at the `Execution:Execute` gate of the command, stored-instruction execute, cancel and rerun routes, so this rule changes what it can read and nothing it can do.
+**Service-scoped tokens (#5557).** A service-scoped token's session names the account that minted it, so the dispatched-by rule is never applied to it, on this route or on any other execution read (`GET /api/v1/executions/{id}` and `/children`, `GET /api/v1/events`, the legacy `/api/executions*` routes, the executions list and detail fragments, `GET /sse/executions/{id}`). A service-scoped token sees an execution only when an agent in its service scope has a status row for it (a row is written when that agent's response arrives), and the counts, per-agent array and error text are limited to those agents. An execution that no in-scope agent has answered yet, including one the minting account has just dispatched, is not listed and reads as not found on the detail routes (the same response a nonexistent id gets); a service scope with no tagged agent lists nothing. The per-target list `GET /api/v1/executions/{id}/targets` also admits the token to an execution that has a target row for a device in its service scope, including a device that never answered, and serves only the rows of in-scope devices. Visibility is decided per request from the agents currently tagged with the service, so it is not a snapshot: retagging an agent into the service makes the executions that agent has already answered visible, including earlier ones, retagging it out hides them again, and a list read and a detail read taken either side of a retag can disagree. An execution the token can see carries the dispatching operator's username in `dispatched_by` (which can be an account other than the one that minted the token), and `rerun_of` and `parent_id` can name an execution the token cannot itself see. Every `404` the token receives on the execution routes writes a `denied` audit row (see `audit-log.md`), so poll no faster than about once every 5 seconds and stop after a timeout, or read the execution with the credential that dispatched it. A service-scoped token needs RBAC enforcement in effect and an `ITServiceOwner` ceiling that holds `Execution:Read`, as for every fleet-read route. A service-scoped token is refused at the `Execution:Execute` gate of the command, stored-instruction execute, cancel and rerun routes, so this rule changes what it can read and nothing it can do.
 
 Accepts `definition_id`, `status`, and `limit` (capped at 500) query parameters.
 
@@ -8815,6 +8816,80 @@ When the 100-row (scoped) cap drops rows, `data.result_truncated_by_cap` is adde
   "meta": { "api_version": "v1" }
 }
 ```
+
+#### `GET /api/v1/executions/{id}/targets`
+
+Lists the targets of one execution, **including devices the dispatch never reached** (`offline`,
+`not_sent`, `withheld`, `quarantined`). Those devices have no per-device status row, so they never
+appear in `GET /api/v1/executions/{id}?include=agents`; this route is how to check that a device
+the dispatch meant to reach is accounted for. A device held back by containment is listed as
+`quarantined`, or `withheld` when the gate names no cause, and is never missing.
+
+**Permission:** `Execution:Read`, gated on the fleet-read check. A caller confined to management
+groups or a service scope sees only the rows of the devices it can see, and the filter is applied
+before the page limit, so a page is never empty while visible rows remain. Such a caller is admitted
+to a run when it can see any device of it, including one that was never reached. A service-scoped
+token is never admitted to a run because its minting account dispatched it.
+
+**Query parameters:**
+
+| Parameter | Meaning |
+|---|---|
+| `disposition` | Comma-separated tokens to keep: `contacted`, `offline`, `not_sent`, `quarantined`, `plugin_absent`, `os_kill_switched`, `concurrency_skipped`, `withheld`. |
+| `outcome` | Comma-separated tokens to keep: `success`, `failure`, `timeout`, `rejected`, `timed_out`, `unknown`, `not_delivered`, `undetermined`, and `none` for a device with no decided outcome. |
+| `limit` | Rows per page, 1 to 1000, default 100. A whole number outside the range is clamped; text that is not a whole number, or one too large for a 32-bit integer, is a `400`. |
+| `cursor` | The `next_cursor` of the previous page. An empty value is a valid cursor: a stored device id can be empty. |
+
+An unknown or empty filter token, a `limit` that is not a whole number, and a `cursor` over 512 bytes,
+holding a NUL byte or not valid UTF-8 each answer `400` (the filter message names the valid tokens).
+
+**Response:**
+
+```json
+{
+  "data": {
+    "execution_id": "exec-1",
+    "population": "listed",
+    "targets_state": "recorded",
+    "targets_incomplete": false,
+    "targets": [
+      { "agent_id": "a-001", "disposition": "contacted", "outcome": "success", "resolved_at": 1735689800, "last_signal_at": 1735689790 },
+      { "agent_id": "a-002", "disposition": "offline", "outcome": "", "resolved_at": 0, "last_signal_at": 0 }
+    ],
+    "page_size": 100,
+    "has_more": false,
+    "next_cursor": ""
+  },
+  "meta": { "api_version": "v1" }
+}
+```
+
+Rows are ordered by `agent_id` and paged by keyset: pass `next_cursor` back as `cursor` until
+`has_more` is false. Follow `has_more`, not the cursor: `next_cursor` is empty when no more rows
+exist and also when the last row on the page has an empty device id. `page_size` is the limit
+used after clamping. A later page can differ if the run is still being recorded. An empty
+`outcome` means undecided (no answer yet, or the device was never contacted).
+
+`population` says how the list was made: `listed` (the devices were named) or `connected_only` (a
+scope or broadcast, which lists only devices connected when it was resolved, so a device absent from
+the list may still exist: compare with the device list, or dispatch by ids or group when absent
+devices must be seen). It is `null` for a confined caller and for a run with no saved list; a
+confined caller treats the list as possibly `connected_only` and never reads a device's absence from
+it as "not targeted".
+`targets_state` is empty when the run's target list was not recorded, `expected` while it is still
+being saved, and `recorded` once saved; `targets_incomplete: true` means the saved list may be
+partial or a send's list is not saved yet. Empty `targets` with state `recorded` means no row matched the filters; empty `targets`
+with an empty state means no list was recorded for the run. The body never carries
+`scope_expression` or `parameter_values`.
+
+An unknown run and a run the caller cannot see answer the same `404` body. A confined caller's
+refusal is audited as `execution.targets.fetch` with `result=denied`, best effort: a denial row that
+cannot be saved marks the `404` with `Sec-Audit-Failed: true` and the `404` stands. A request refused
+for a malformed parameter or cursor (`400`) writes no row, because nothing was served. Every served page is audited
+as `execution.targets.fetch`; if that row cannot be saved the call answers `503` with
+`Sec-Audit-Failed: true` and no rows. A read that cannot be served (a degraded tracker, or a
+confined caller whose identity cannot be resolved) is a `503` with `retry_after_ms` 5000, never an
+empty page.
 
 #### `POST /api/v1/executions/{id}/cancel` and `POST /api/v1/executions/{id}/rerun` (#2146 batch B)
 
