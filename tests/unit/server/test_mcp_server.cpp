@@ -22753,6 +22753,34 @@ std::string stable_error(const nlohmann::json& envelope, const std::string& exec
     return error.dump();
 }
 
+/// `value` against the keywords the tool's output schema uses: type (a name or a list), enum,
+/// required, properties (a key the schema does not declare fails) and items.
+void check_conforms(const nlohmann::json& schema, const nlohmann::json& value) {
+    INFO(schema.dump() << " <- " << value.dump());
+    const auto is_type = [&](const nlohmann::json& t) {
+        return (t == "object" && value.is_object()) || (t == "array" && value.is_array()) ||
+               (t == "string" && value.is_string()) ||
+               (t == "integer" && value.is_number_integer()) ||
+               (t == "boolean" && value.is_boolean()) || (t == "null" && value.is_null());
+    };
+    const auto& type = schema.at("type");
+    CHECK((type.is_array() ? std::any_of(type.begin(), type.end(), is_type) : is_type(type)));
+    if (schema.contains("enum"))
+        CHECK(std::find(schema.at("enum").begin(), schema.at("enum").end(), value) !=
+              schema.at("enum").end());
+    if (value.is_object()) {
+        for (const auto& key : schema.at("required"))
+            CHECK(value.contains(key.get<std::string>()));
+        for (const auto& [key, member] : value.items()) {
+            REQUIRE(schema.at("properties").contains(key));
+            check_conforms(schema.at("properties").at(key), member);
+        }
+    }
+    if (value.is_array())
+        for (const auto& item : value)
+            check_conforms(schema.at("items"), item);
+}
+
 std::vector<std::string> mcp_target_ids(const nlohmann::json& page) {
     std::vector<std::string> ids;
     for (const auto& t : page.at("targets"))
@@ -23026,6 +23054,185 @@ TEST_CASE("MCP get_execution_targets: an unresolved identity under a confined sc
     CHECK(answer.at("error").at("code") == kInternalError);
     CHECK(answer.at("error").at("data").at("retry_after_ms") == 5000);
     CHECK(rig.ts.audit_log.empty());
+}
+
+TEST_CASE("MCP get_execution_targets: outcome none selects the undecided rows",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    const auto id = rig.make_run("carol", {{"a", TargetDisposition::Contacted},
+                                           {"b", TargetDisposition::Contacted},
+                                           {"c", TargetDisposition::Offline},
+                                           {"d", TargetDisposition::NotSent}});
+    for (const auto& [agent, result] :
+         {std::pair{"a", "success"}, std::pair{"b", "failure"}}) {
+        yuzu::server::AgentExecStatus status;
+        status.agent_id = agent;
+        status.status = result;
+        status.completed_at = 1;
+        REQUIRE(rig.tracker.update_agent_status(id, status));
+    }
+
+    const auto undecided = rig.page({{"execution_id", id}, {"outcome", {"none"}}});
+    CHECK(mcp_target_ids(undecided) == std::vector<std::string>{"c", "d"});
+    for (const auto& row : undecided.at("targets"))
+        CHECK(row.at("outcome") == "");
+    CHECK(mcp_target_ids(rig.page({{"execution_id", id}, {"outcome", {"none", "failure"}}})) ==
+          std::vector<std::string>{"b", "c", "d"});
+    CHECK(rig.call({{"execution_id", id}, {"disposition", {"none"}}}).contains("error"));
+}
+
+TEST_CASE("MCP get_execution_targets: a malformed argument is refused with no page, no audit row "
+          "and no retry hint",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.start("operator");
+    const auto id = rig.make_run("carol", {{"a", yuzu::server::TargetDisposition::Offline}});
+
+    const std::vector<nlohmann::json> bad{
+        {{"execution_id", "a b"}},
+        {{"limit", 0}},
+        {{"limit", 1001}},
+        {{"limit", "5"}},
+        {{"limit", 1.5}},
+        {{"cursor", std::string(yuzu::server::kMaxTargetIdBytes + 1, 'x')}},
+        {{"cursor", std::string("a\0b", 3)}},
+        {{"disposition", {"gone"}}},
+        {{"outcome", nlohmann::json::array()}},
+        {{"outcomes", {"none"}}}, // a misspelled filter must never serve an unfiltered page
+        {{"offset", 1}}};
+    for (const auto& extra : bad) {
+        nlohmann::json arguments{{"execution_id", id}};
+        arguments.update(extra);
+        INFO(arguments.dump());
+        const auto answer = rig.call(arguments);
+        CHECK_FALSE(answer.contains("result"));
+        REQUIRE(answer.contains("error"));
+        CHECK(answer.at("error").at("code") == kInvalidParams);
+        CHECK(answer.at("error").at("data").at("retry_after_ms").is_null());
+    }
+
+    // Bytes that are not UTF-8 never reach the tool: the transport refuses the request.
+    auto res = rig.ts.call(std::string(R"({"jsonrpc":"2.0","method":"tools/call","id":771,)"
+                                       R"("params":{"name":"get_execution_targets",)"
+                                       R"("arguments":{"execution_id":"e","cursor":")") +
+                           "\xff" + R"("}}})");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    CHECK(body.contains("error"));
+    CHECK_FALSE(body.contains("result"));
+    CHECK(rig.ts.audit_log.empty());
+}
+
+TEST_CASE("MCP get_execution_targets: a non-object arguments is the dispatcher's refusal, and the "
+          "tool never runs",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.start("operator");
+    for (const auto& bad : {nlohmann::json::array(), nlohmann::json(5)}) {
+        INFO(bad.dump());
+        rig.ts.audit_log.clear();
+        const auto answer = rig.call(bad);
+        CHECK(answer.at("error").at("code") == kInvalidParams);
+        CHECK(answer.at("error").at("message") == "arguments must be a JSON object");
+        CHECK(rig.ts.audit_log ==
+              std::vector<std::string>{"mcp.get_execution_targets|denied"});
+    }
+    CHECK(rig.gate_calls.empty());
+}
+
+TEST_CASE("MCP get_execution_targets: a walk at limit 1 reaches every stored id once, an empty "
+          "one included",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    const auto id = rig.make_run("carol", {{"", TargetDisposition::Offline},
+                                           {"a\x01z", TargetDisposition::Offline},
+                                           {"b", TargetDisposition::Offline}});
+
+    std::vector<std::string> walked;
+    nlohmann::json arguments{{"execution_id", id}, {"limit", 1}};
+    for (int pages = 0;; ++pages) {
+        REQUIRE(pages < 10);
+        const auto page = rig.page(arguments);
+        CHECK(page.at("page_size") == 1);
+        for (const auto& agent : mcp_target_ids(page))
+            walked.push_back(agent);
+        if (!page.at("has_more").get<bool>())
+            break;
+        arguments["cursor"] = page.at("next_cursor");
+    }
+    CHECK(walked == std::vector<std::string>{"", "a\x01z", "b"});
+}
+
+TEST_CASE("MCP get_execution_targets: an unwired gate or tracker fails closed",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    const bool no_gate = GENERATE(true, false);
+    INFO("no_gate=" << no_gate);
+    if (no_gate)
+        rig.ts.fleet_read_fn_for_test = {};
+    else
+        rig.ts.execution_tracker_for_test = nullptr;
+    rig.ts.start("operator");
+    const auto id = rig.make_run(
+        "carol", {{"agent-secret", yuzu::server::TargetDisposition::Offline}});
+
+    const auto answer = rig.call({{"execution_id", id}});
+    REQUIRE(answer.contains("error"));
+    CHECK(answer.at("error").at("code") == kInternalError);
+    CHECK(answer.dump().find("agent-secret") == std::string::npos);
+    CHECK(rig.ts.audit_log.empty());
+}
+
+TEST_CASE("MCP get_execution_targets: the read tier and read-only mode serve it, and tools/list "
+          "marks it a read",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.read_only_mode_ = GENERATE(false, true);
+    rig.ts.start("readonly");
+    const auto id = rig.make_run("carol", {{"a", yuzu::server::TargetDisposition::Offline}});
+    CHECK(mcp_target_ids(rig.page({{"execution_id", id}})) == std::vector<std::string>{"a"});
+
+    auto res = rig.ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":772})");
+    REQUIRE(res);
+    const auto tools = nlohmann::json::parse(res->body).at("result").at("tools");
+    const auto tool = std::find_if(tools.begin(), tools.end(), [](const nlohmann::json& t) {
+        return t.at("name") == "get_execution_targets";
+    });
+    REQUIRE(tool != tools.end());
+    CHECK(tool->at("annotations").at("readOnlyHint") == true);
+    CHECK(tool->at("annotations").at("idempotentHint") == true);
+}
+
+TEST_CASE("MCP get_execution_targets: the body conforms to the advertised output schema and never "
+          "carries the scope expression or parameter values",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.start("operator");
+    const auto id = rig.make_run("carol", {{"a", yuzu::server::TargetDisposition::Offline}});
+
+    auto listed = rig.ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":773})");
+    REQUIRE(listed);
+    const auto tools = nlohmann::json::parse(listed->body).at("result").at("tools");
+    const auto tool = std::find_if(tools.begin(), tools.end(), [](const nlohmann::json& t) {
+        return t.at("name") == "get_execution_targets";
+    });
+    REQUIRE(tool != tools.end());
+
+    for (const bool confined : {false, true}) {
+        INFO("confined=" << confined);
+        rig.scope = confined ? mcp_visible({"a"}) : yuzu::server::authz::VisibleSet{std::nullopt};
+        const auto envelope = rig.call({{"execution_id", id}});
+        const auto& body = envelope.at("result").at("structuredContent");
+        CHECK(body.at("targets").at(0).at("outcome") == "");
+        check_conforms(tool->at("outputSchema"), body);
+        CHECK(envelope.dump().find("scope_expression") == std::string::npos);
+        CHECK(envelope.dump().find("parameter_values") == std::string::npos);
+        CHECK(envelope.dump().find("SECRET-") == std::string::npos);
+    }
 }
 
 // #4030 Gate 8 fix: get_workflow_execution had ZERO prior MCP-level test
