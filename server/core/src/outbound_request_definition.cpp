@@ -6,6 +6,7 @@
 #include "outbound_request_definition.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <expected>
 #include <format>
@@ -58,6 +59,40 @@ bool meets(const OutcomeRule& r, unsigned lo, unsigned hi) noexcept {
 
 bool within(const OutcomeRule& r, unsigned lo, unsigned hi) noexcept {
     return r.status_lo >= lo && r.status_hi <= hi;
+}
+
+/// The only statuses in 100-199 and 400-599 that, on a mutation, may be read as "the vendor did
+/// not act": a rule may map one to an outcome other than `Ambiguous`, and `not_processed` may list
+/// one. Every other status in those two ranges (409, 408, 425, 499 and all 1xx and 5xx among them)
+/// can only be read as ambiguous. 2xx and 3xx have their own rules.
+constexpr std::array<unsigned, 16> kNoEffectStatuses = {400, 401, 403, 404, 405, 406, 410, 411,
+                                                        412, 413, 414, 415, 422, 428, 429, 431};
+
+/// Is `s` a status that, on a mutation, can only be read as ambiguous: any in 100-199 or 400-599
+/// that is not in `kNoEffectStatuses`?
+constexpr bool is_ambiguous_only_status(unsigned s) noexcept {
+    if ((s < 100 || s > 199) && (s < 400 || s > 599))
+        return false;
+    return std::ranges::find(kNoEffectStatuses, s) == kNoEffectStatuses.end();
+}
+
+/// Does the status range `lo` to `hi` (inclusive) hold an ambiguous-only status? A mutation rule
+/// that meets one must be `Ambiguous`, and the not-processed list may not hold one. The one
+/// predicate both checks use (the rule check calls it on the range, the list check on one status).
+constexpr bool meets_ambiguous_only(unsigned lo, unsigned hi) noexcept {
+    for (unsigned s = lo; s <= hi; ++s) {
+        if (is_ambiguous_only_status(s))
+            return true;
+    }
+    return false;
+}
+
+/// A request header name a definition may declare: a token without `_`. Some receivers fold `_`
+/// to `-` (CGI-style gateways read X_Api_Key as X-Api-Key), so a name with `_` could reach a
+/// header the reserved list refuses. Response header names that an extraction reads are not
+/// held to this.
+constexpr bool is_request_header_name(std::string_view name) noexcept {
+    return is_token(name) && name.find('_') == std::string_view::npos;
 }
 
 /// The variables of a definition by name.
@@ -122,8 +157,16 @@ Check check_constant(const Constant& c, Pos pos, const std::string& where) {
 Check check_part(const TemplatePart& part, Pos pos, const Ctx& ctx, const std::string& where) {
     if (const auto* c = std::get_if<Constant>(&part))
         return check_constant(*c, pos, where);
-    if (const auto* v = std::get_if<VariableRef>(&part))
-        return ctx.vars.contains(v->name) ? std::nullopt : fail(Code::BadPlaceholder, where);
+    if (const auto* v = std::get_if<VariableRef>(&part)) {
+        const auto it = ctx.vars.find(v->name);
+        if (it == ctx.vars.end())
+            return fail(Code::BadPlaceholder, where);
+        // Personal data may not be a path segment or a query value.
+        if (it->second->data_class == DataClass::Personal &&
+            (pos == Pos::Path || pos == Pos::Query))
+            return fail(Code::BadVariable, where);
+        return std::nullopt;
+    }
     // WireKeyRef: only as a whole path segment of a receiver-dedup mutation whose key is carried
     // in the body. Deliberately refused for the header carrier until a pack needs it.
     return (pos == Pos::Path && ctx.key_in_body) ? std::nullopt
@@ -211,18 +254,35 @@ Check check_path(const Ctx& ctx) {
     return std::nullopt;
 }
 
+/// Do two query names read the same? They do when they are equal after ASCII case-folding and
+/// after reading `.`, `-` and space as `_`: a receiver may merge such names into one parameter.
+/// A space is refused earlier as a bad name, so only `.` and `-` can reach here today.
+bool query_names_repeat(std::string_view a, std::string_view b) noexcept {
+    const auto fold = [](char c) noexcept {
+        return (c == '.' || c == '-' || c == ' ') ? '_' : detail::ascii_lower(c);
+    };
+    if (a.size() != b.size())
+        return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (fold(a[i]) != fold(b[i]))
+            return false;
+    }
+    return true;
+}
+
 Check check_query(const Ctx& ctx) {
     const auto& params = ctx.def.query;
     if (params.size() > kMaxTemplateEntries)
         return fail(Code::TooManyEntries, "query");
-    std::set<std::string_view> names;
     for (std::size_t i = 0; i < params.size(); ++i) {
         const auto& p = params[i];
         const auto where = std::format("query[{}]", i);
         if (p.name.size() > kMaxConstantBytes || !check_query_name(p.name).has_value())
             return fail(Code::BadQueryName, where + ".name");
-        if (!names.insert(p.name).second)
-            return fail(Code::DuplicateQueryName, where + ".name");
+        for (std::size_t j = 0; j < i; ++j) {
+            if (query_names_repeat(params[j].name, p.name))
+                return fail(Code::DuplicateQueryName, where + ".name");
+        }
         if (auto f = check_part(p.value, Pos::Query, ctx, where + ".value"))
             return f;
     }
@@ -236,7 +296,7 @@ Check check_headers(const Ctx& ctx) {
     for (std::size_t i = 0; i < headers.size(); ++i) {
         const auto& h = headers[i];
         const auto where = std::format("headers[{}]", i);
-        if (!is_token(h.name))
+        if (!is_request_header_name(h.name))
             return fail(Code::BadHeaderName, where + ".name");
         if (header_reserved(h.name))
             return fail(Code::ReservedHeader, where + ".name");
@@ -413,7 +473,9 @@ Check check_rule(const OutcomeRule& r, bool mutation, const std::string& where) 
             return fail(Code::RuleOutcomeNotAllowed, where);
         break;
     case RuleOutcome::Rejected:
-        if (meets_2xx && !r.pointer.has_value())
+        // The root pointer ("") with no literal matches every JSON body, so it justifies nothing.
+        if (meets_2xx &&
+            (!r.pointer.has_value() || (r.pointer->text.empty() && !r.literal.has_value())))
             return fail(Code::RejectedOn2xxNeedsPointer, where);
         break;
     case RuleOutcome::AuthFailed:
@@ -434,13 +496,13 @@ Check check_rule(const OutcomeRule& r, bool mutation, const std::string& where) 
     }
     if (!mutation)
         return std::nullopt;
-    // On a mutation, 408, 502-504 and 3xx are never read as "it did not happen" (500, 501, 505
-    // and 1xx are not guarded).
+    // On a mutation, 3xx and every 1xx, 4xx and 5xx status outside the allow-list are never read as
+    // "it did not happen".
     const bool maybe_effect =
         r.outcome == RuleOutcome::Ambiguous || r.outcome == RuleOutcome::EffectAssumed;
     if (meets(r, 300, 399) && !maybe_effect)
         return fail(Code::RuleOnRedirect, where);
-    if ((meets(r, 408, 408) || meets(r, 502, 504)) && r.outcome != RuleOutcome::Ambiguous)
+    if (meets_ambiguous_only(r.status_lo, r.status_hi) && r.outcome != RuleOutcome::Ambiguous)
         return fail(Code::RuleOnAmbiguousOnlyStatus, where);
     if (r.outcome == RuleOutcome::EffectAssumed && !within(r, 300, 399))
         return fail(Code::EffectAssumedRange, where);
@@ -463,10 +525,23 @@ Check check_rules(const RequestDefinition& d) {
         return fail(Code::TooManyNotProcessed, "not_processed");
     for (std::size_t i = 0; i < d.not_processed.size(); ++i) {
         const auto s = d.not_processed[i];
-        if (s < 400 || s > 599 || s == 408 || (s >= 502 && s <= 504))
+        if (s < 400 || s > 599 || meets_ambiguous_only(s, s))
             return fail(Code::NotProcessedNotAllowed, std::format("not_processed[{}]", i));
     }
     return std::nullopt;
+}
+
+/// Response headers an extraction may not read: each names a credential, a session or an
+/// authentication challenge, and an extracted value is kept.
+constexpr std::string_view kCredentialResponseHeaders[] = {
+    "set-cookie",       "set-cookie2",        "cookie", "authorization", "proxy-authorization",
+    "www-authenticate", "proxy-authenticate",
+};
+
+bool is_credential_response_header(std::string_view name) noexcept {
+    return std::ranges::any_of(kCredentialResponseHeaders, [&](std::string_view banned) {
+        return detail::ascii_iequals(name, banned);
+    });
 }
 
 Check check_extraction(const RequestDefinition& d) {
@@ -486,11 +561,14 @@ Check check_extraction(const RequestDefinition& d) {
             return fail(Code::ExtractionFault, where + ".source");
         switch (e.source) {
         case ExtractionSource::JsonPointer:
-            if (!e.pointer.has_value() || !pointer_ok(*e.pointer) || !e.header.empty())
+            // The empty root pointer would read the whole body.
+            if (!e.pointer.has_value() || !pointer_ok(*e.pointer) || e.pointer->text.empty() ||
+                !e.header.empty())
                 return fail(Code::ExtractionFault, where);
             break;
         case ExtractionSource::ResponseHeader:
-            if (e.pointer.has_value() || !is_token(e.header))
+            if (e.pointer.has_value() || !is_token(e.header) ||
+                is_credential_response_header(e.header))
                 return fail(Code::ExtractionFault, where);
             break;
         case ExtractionSource::kCount:
@@ -510,6 +588,8 @@ Check check_carrier(const Ctx& ctx, const ReceiverDedupDecl& a, const BodyFacts&
     case KeyCarrier::Header: {
         if (a.body_pointer.has_value() || !is_token(a.header))
             return fail(Code::CarrierFault, kWhere);
+        if (!is_request_header_name(a.header))
+            return fail(Code::BadHeaderName, kWhere);
         if (header_reserved(a.header))
             return fail(Code::ReservedHeader, kWhere);
         for (const auto& h : ctx.def.headers) {

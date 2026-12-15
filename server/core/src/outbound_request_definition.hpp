@@ -10,19 +10,35 @@
 ///   - a variable can land only where a position encoder handles it: a whole path segment, a
 ///     query value, part of a header value, or a whole JSON leaf of the body. It cannot reach the
 ///     method, a header name, a query name, a JSON key or any structure; those are constants.
+///   - a variable whose data class is personal cannot be a path segment or a query value; it may
+///     only be part of a header value or a body leaf.
+///     The data class is the pack author's own declaration; validation cannot check it.
 ///   - every constant is at most 256 bytes of text without control bytes (UTF-8 in a query value
 ///     or the body, ASCII in a header), and a path constant is plain unreserved bytes, so it
 ///     needs no encoding and cannot spell a dot segment.
-///   - none of the reserved headers can be set, no header name repeats (ignoring case) and no
-///     query name repeats.
-///   - on a mutation, an outcome rule cannot read 408, 502 to 504 or a redirect as a no-effect
-///     verdict: 408 and 502 to 504 can only be ambiguous and a redirect only ambiguous or an
-///     assumed effect. Other statuses (500, 501, 505, 1xx) are not guarded. A "rejected" verdict
-///     on a success status needs a pointer into the body to justify it.
+///   - none of the reserved headers can be set, and no header name repeats (ignoring ASCII case).
+///     A request header name, including the wire key carrier header, may not contain `_`: a
+///     receiver may read it as `-`. A response header name that an extraction reads may.
+///     No query name repeats either: two query names are a repeat when they are equal after ASCII
+///     case-folding and after reading `.`, `-` and space as `_`.
+///   - on a mutation, the only statuses in 100-199 and 400-599 that an outcome rule may read as
+///     anything but ambiguous, and the only ones the not-processed list may hold, are 400, 401,
+///     403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429 and 431. Every other status
+///     there (409 included) can only be ambiguous, and a redirect only ambiguous or an assumed
+///     effect. A rule whose range holds a status outside that list and whose outcome is not
+///     ambiguous is refused. A "rejected" verdict on a success status needs a pointer into the body
+///     to justify it: not the empty root pointer, unless the rule also compares a literal.
 ///   - the wire key (the key a receiver-dedup mutation sends so the vendor can recognise a
 ///     repeat) appears only in a receiver-dedup mutation whose key is carried in the body: as a
 ///     whole path segment and once in the body at the declared pointer. A header-carrier
 ///     mutation may not put it in the path (refused until a pack needs it).
+///   - an extraction cannot read the response header Set-Cookie, Set-Cookie2, Cookie,
+///     Authorization, Proxy-Authorization, WWW-Authenticate or Proxy-Authenticate (any letter
+///     case), or the whole body (an empty pointer).
+///   - not checked: rules are matched in order and the first match wins, and a rule that an
+///     earlier rule shadows is not detected.
+///   - not checked: the connection's auth header name is not visible to validation; the renderer
+///     (a later PR) is required to refuse a definition header that equals it.
 ///   - a fault names the place that failed ("headers[2].name"), and that place never holds a
 ///     value from the pack. The fault also carries the definition's id, but only when it is a
 ///     valid identifier, and for a duplicate id that id.
@@ -56,13 +72,13 @@ enum class DefinitionFaultCode : std::uint8_t {
     BadId,                  ///< the id is not a lower-case identifier
     BadMethodForEffect,     ///< method or effect out of range, or a method the effect forbids
     BodyNotAllowed,         ///< a body on a read or on a method that takes none
-    BadVariable,            ///< a variable's name, type or data class is invalid
+    BadVariable,            ///< a variable is invalid, or personal data is in a path or query
     DuplicateVariable,      ///< two variables share a name
     TooManyVariables,       ///< more than kMaxVariablesPerDefinition
     BadConstant,            ///< a constant is too long, not clean text or breaks its position
     BadPathConstant,        ///< a path constant is not plain unreserved bytes, or is a dot segment
     BadQueryName,           ///< a query name is empty, too long or not unreserved bytes
-    DuplicateQueryName,     ///< two query parameters share a name
+    DuplicateQueryName,     ///< two query names repeat (case, `.`, `-` and space as `_`)
     BadHeaderName,          ///< a header name is not a token or is too long
     ReservedHeader,         ///< a header the engine or transport owns
     DuplicateHeader,        ///< two headers share a name, ignoring case
@@ -85,8 +101,10 @@ enum class DefinitionFaultCode : std::uint8_t {
     WireKeyWithoutClass,    ///< a wire key where no receiver-dedup mutation carries it
     RepeatSafeOnRead,       ///< repeat_safe on a read
     LiteralWithoutPointer,  ///< a rule compares a literal but names no pointer
-    RejectedOn2xxNeedsPointer, ///< a "rejected" verdict on a success status with no pointer
-    RuleOnAmbiguousOnlyStatus, ///< a mutation rule on 408 or 502-504 that is not ambiguous
+    RejectedOn2xxNeedsPointer, ///< "rejected" on a success status with no pointer, or the root one
+                               ///< and no literal
+    RuleOnAmbiguousOnlyStatus, ///< a mutation rule whose range holds a 1xx, 4xx or 5xx status not
+                               ///< on the no-effect allow-list, and whose outcome is not ambiguous
     RuleOnRedirect,            ///< a mutation rule on 3xx that is neither ambiguous nor assumed
     EffectAssumedRange,        ///< "effect assumed" outside 300-399 or off a mutation
     TooManyEntries,            ///< more than kMaxTemplateEntries path segments, params or headers

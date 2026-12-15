@@ -48,7 +48,8 @@ Owner: `server/core/src/outbound_encoders.hpp`.
 - Query name (a constant): non-empty, unreserved bytes only.
 - Header value: every control byte including HTAB, every byte of 0x80 or above, and leading or
   trailing space are refused.
-- Header name: `is_token`, an RFC 9110 token (tchar), 1 to 256 bytes.
+- Header name: `is_token`, an RFC 9110 token (tchar), 1 to 256 bytes. A request header name
+  (a definition's header or the wire key header) may not contain `_`.
 - Path join and prefix check: no decode rounds. Refused: empty segment (so a trailing `/`), raw
   or encoded dot segment, raw non-unreserved byte, malformed triplet, encoded `/` or `\`,
   encoded control byte, any `%25HH`, lowercase hex, a needlessly encoded unreserved byte. The
@@ -107,22 +108,34 @@ definition's id, but only when it is a valid identifier, and for a duplicate id 
 - A variable lands in one of four places only: a whole path segment, a query value, part of a
   header value, or a whole JSON leaf of the body (`{"$var":"<name>"}`). Everything else
   (method, header names, query names, JSON keys, JSON structure) is a constant. Every variable
-  is required.
+  is required. A variable whose data class is `personal` is refused (`BadVariable`) when a path
+  segment or a query value uses it; a header value or a body leaf may carry it. The data class
+  is the pack author's own declaration for each variable; validation cannot check that a
+  variable declared `operational` holds no personal data.
 - A constant is at most 256 bytes of text without control bytes: well-formed UTF-8 in a query
   value, the body or a rule's string literal, ASCII only in a header value. A path constant is
   unreserved bytes only, non-empty, and neither `.` nor `..`, so it needs no encoding. A
   constant is pack text and is not scanned for a secret; a definition has no credential field,
   and `Authorization` and `Cookie` are reserved.
-- Headers: a token name, at most 256 bytes; not on the reserved list (below); no repeat,
-  ignoring case; no wire key. A header value's worst-case length, counting a String variable at
+- Query names: non-empty, unreserved bytes, at most 256 bytes, and no two names that are equal
+  after ASCII case folding and after reading `.`, `-` and space as `_` (the refusal is
+  `DuplicateQueryName`; a receiver may merge such names into one parameter). A space is already
+  refused as a bad name, so in practice only `.`, `-` and `_` differ.
+- Headers: a token name without `_`, at most 256 bytes (a receiver may read `_` as `-`, so
+  `X_Api_Key` is refused as `BadHeaderName`; the same holds for the wire key carrier header);
+  not on the reserved list (below); no repeat, ignoring case; no wire key. A header value's
+  worst-case length, counting a String variable at
   its `max_len`, an Integer at 20 bytes and a Boolean at 5, is at most 4096 bytes, and a
-  constant may not start or end the value with a space.
+  constant may not start or end the value with a space. Validation cannot see the connection's
+  auth header name; the renderer (a later PR) is required to refuse a definition header that
+  equals it.
 - Body template: JSON; depth at most 32 (counted as for strict JSON) and at most 100,000 nodes
   (`kMaxJsonValues`; every value counts once); strings and keys are constants; no non-finite
   number; at most 256 KiB when serialised. A key beginning `$` is allowed only as a placeholder
   object with exactly that one key.
 - JSON pointer text (a rule's, an extraction's or the wire key's) is at most 256 bytes. A response
-  header name in an extraction spec or a wire key header is a token of 1 to 256 bytes.
+  header name in an extraction spec is a token of 1 to 256 bytes (it may contain `_`); a wire
+  key header is a request header name, so it may not.
 - Bounds: 32 variables, 32 rules, 32 path segments, 32 query parameters, 32 headers, 16
   not-processed statuses, 16 extraction specs; a String variable's own bound is 1 to 4096 bytes.
   Added in registry version 2 (used by the renderer and the Retry-After reader, below): a
@@ -137,22 +150,30 @@ definition's id, but only when it is a valid identifier, and for a duplicate id 
 ### Outcome rules
 
 Rules are ordered; a rule has a status range (100 to 599, inclusive), optionally a pointer into
-the JSON body and a literal to compare, and an outcome. A literal needs a pointer.
+the JSON body and a literal to compare, and an outcome. A literal needs a pointer. Rules are
+matched in order and the first match wins (the response evaluator, a later PR, implements
+this); the validator does not detect a rule that an earlier rule shadows.
 
 | Rule | Refused when |
 |---|---|
 | `delivered` | the range is not wholly inside 200-299 |
-| `rejected` | the range meets 200-299 and has no pointer |
+| `rejected` | the range meets 200-299 and has no pointer, or its pointer is the empty root and it has no literal |
 | `auth_failed`, `throttled` | the range meets 200-299 |
 | `ambiguous` | on a read, or the range meets 200-299 |
 | `effect_assumed` | on a read, or (mutation) the range is not wholly inside 300-399 |
 | any outcome but `ambiguous` or `effect_assumed` | (mutation) the range meets 300-399 |
-| any outcome but `ambiguous` | (mutation) the range meets 408 or 502-504 |
+| any outcome but `ambiguous` | (mutation) the range holds a status in 100-199 or 400-599 that is not one of 400, 401, 403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429 and 431 |
 
-So a mutation that gets a gateway error, a request timeout or a redirect is never read as "it
-did not happen" by a pack rule. `400-499 -> rejected` is refused on a mutation because it meets
-408; write `400-407` and `409-499`. A "not processed" list (statuses that mean the vendor did
-not act) is for mutations only, each status 400-599 and not 408 or 502-504, at most 16.
+On a mutation, the only statuses in 100-199 and 400-599 that a rule may map to an outcome other
+than `ambiguous`, and the only ones the "not processed" list may hold, are 400, 401, 403, 404,
+405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429 and 431. Every other status in those ranges
+is ambiguous-only: an interim (1xx) status, a request timeout (408), a conflict (409), 425, 499 (a
+status an intermediary may emit after the vendor has acted), any unlisted 4xx and any server error
+(5xx). A redirect (3xx) is read as ambiguous or an assumed effect only. So `400-499 -> rejected`
+is refused on a mutation, because the range holds 402, 407, 408, 409 and others; list the allowed
+codes one by one (adjacent ones may share a range, such as `400-401` or `410-415`). A "not
+processed" list (statuses that mean the vendor did not act) is for mutations only, holds only the
+allow-listed statuses, and has at most 16 entries.
 
 ### Wire key placement
 
@@ -169,7 +190,11 @@ A window of 1 second to 30 days is declared with it.
 ### Extraction
 
 Mutations only. A spec reads a JSON pointer or a response header (kept as opaque text), has a
-unique name, and at most one spec is the reference to the vendor's record.
+unique name, and at most one spec is the reference to the vendor's record. A response-header
+extraction is refused (`ExtractionFault`, for every spec, not only the reference) when the
+header is named, in any letter case, Set-Cookie, Set-Cookie2, Cookie, Authorization,
+Proxy-Authorization, WWW-Authenticate or Proxy-Authenticate; a JSON-pointer extraction is
+refused when its pointer text is empty (the root).
 
 ## Rendering
 

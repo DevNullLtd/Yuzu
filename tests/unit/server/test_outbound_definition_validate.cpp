@@ -286,8 +286,33 @@ TEST_CASE("T-SHP variables: names, count, type bounds and use", "[outbound_defin
              Code::BadVariable},
             {"data class out of range",
              [](auto& d) { d.variables[0].data_class = DataClass::kCount; }, Code::BadVariable},
-            {"personal data class",
-             [](auto& d) { d.variables[0].data_class = DataClass::Personal; }, std::nullopt},
+            {"personal in a header value and the body only",
+             [](auto& d) {
+                 d.variables[0].data_class = DataClass::Personal;
+                 d.path_segments = {Constant{"records"}};
+             },
+             std::nullopt},
+            {"personal in a path segment",
+             [](auto& d) { d.variables[0].data_class = DataClass::Personal; }, Code::BadVariable},
+            {"personal in a query value",
+             [](auto& d) {
+                 d.variables[0].data_class = DataClass::Personal;
+                 d.path_segments = {Constant{"records"}};
+                 d.query.push_back(QueryParam{"who", VariableRef{"item"}});
+             },
+             Code::BadVariable},
+            {"operational in a path segment and a query value",
+             [](auto& d) {
+                 d.query.push_back(QueryParam{"who", VariableRef{"item"}});
+             },
+             std::nullopt},
+            {"a personal variable declared but unused in path or query",
+             [](auto& d) {
+                 d.variables.push_back(string_var("who"));
+                 d.variables.back().data_class = DataClass::Personal;
+                 d.body_template = json::parse(R"({"name":{"$var":"who"}})");
+             },
+             std::nullopt},
             {"integer with min <= max",
              [](auto& d) {
                  d.variables[0].type = VariableType::Integer;
@@ -388,6 +413,75 @@ TEST_CASE("T7d query: a constant name, a clean value, no repeats", "[outbound_de
              [](auto& d) {
                  d.query.push_back(QueryParam{"Mode", Constant{"x"}});
              },
+             Code::DuplicateQueryName},
+            {"names differ by case, all upper",
+             [](auto& d) {
+                 d.query.push_back(QueryParam{"MODE", Constant{"x"}});
+             },
+             Code::DuplicateQueryName},
+            {"names differ by case, not adjacent",
+             [](auto& d) {
+                 d.query.push_back(QueryParam{"other", Constant{"x"}});
+                 d.query.push_back(QueryParam{"mOdE", Constant{"x"}});
+             },
+             Code::DuplicateQueryName},
+            {"names a.b and a_b are a repeat",
+             [](auto& d) {
+                 d.query = {QueryParam{"a.b", Constant{"x"}}, QueryParam{"a_b", Constant{"y"}}};
+             },
+             Code::DuplicateQueryName},
+            {"names a_b and a.b are a repeat",
+             [](auto& d) {
+                 d.query = {QueryParam{"a_b", Constant{"x"}}, QueryParam{"a.b", Constant{"y"}}};
+             },
+             Code::DuplicateQueryName},
+            {"names A.b and a_B are a repeat",
+             [](auto& d) {
+                 d.query = {QueryParam{"A.b", Constant{"x"}}, QueryParam{"a_B", Constant{"y"}}};
+             },
+             Code::DuplicateQueryName},
+            {"names a.b and A_B are a repeat, not adjacent",
+             [](auto& d) {
+                 d.query.push_back(QueryParam{"a.b", Constant{"x"}});
+                 d.query.push_back(QueryParam{"other", Constant{"x"}});
+                 d.query.push_back(QueryParam{"A_B", Constant{"y"}});
+             },
+             Code::DuplicateQueryName},
+            // A space in a name is refused as a bad name before the repeat check is reached.
+            {"names a_b and 'a b' are refused",
+             [](auto& d) {
+                 d.query = {QueryParam{"a_b", Constant{"x"}}, QueryParam{"a b", Constant{"y"}}};
+             },
+             Code::BadQueryName},
+            {"names ab and a_b are not a repeat",
+             [](auto& d) {
+                 d.query = {QueryParam{"ab", Constant{"x"}}, QueryParam{"a_b", Constant{"y"}}};
+             },
+             std::nullopt},
+            {"names a-b and a_b are a repeat",
+             [](auto& d) {
+                 d.query = {QueryParam{"a-b", Constant{"x"}}, QueryParam{"a_b", Constant{"y"}}};
+             },
+             Code::DuplicateQueryName},
+            {"names a_b and a-b are a repeat",
+             [](auto& d) {
+                 d.query = {QueryParam{"a_b", Constant{"x"}}, QueryParam{"a-b", Constant{"y"}}};
+             },
+             Code::DuplicateQueryName},
+            {"names a-b and A.B are a repeat",
+             [](auto& d) {
+                 d.query = {QueryParam{"a-b", Constant{"x"}}, QueryParam{"A.B", Constant{"y"}}};
+             },
+             Code::DuplicateQueryName},
+            {"names a-b and ab are not a repeat",
+             [](auto& d) {
+                 d.query = {QueryParam{"a-b", Constant{"x"}}, QueryParam{"ab", Constant{"y"}}};
+             },
+             std::nullopt},
+            {"names that only share a prefix",
+             [](auto& d) {
+                 d.query.push_back(QueryParam{"model", Constant{"x"}});
+             },
              std::nullopt},
             {"constant with a control byte", [](auto& d) { d.query[0].value = Constant{"a\nb"}; },
              Code::BadConstant},
@@ -424,6 +518,14 @@ TEST_CASE("T8d headers: a token name that is not reserved, a clean value, no rep
              std::nullopt},
             {"257-byte name", [](auto& d) { d.headers[0].name = std::string(257, 'a'); },
              Code::BadHeaderName},
+            {"name with an underscore X_Api_Key", [](auto& d) { d.headers[0].name = "X_Api_Key"; },
+             Code::BadHeaderName},
+            {"name with underscores X_HTTP_Method_Override",
+             [](auto& d) { d.headers[0].name = "X_HTTP_Method_Override"; }, Code::BadHeaderName},
+            {"name with a leading underscore", [](auto& d) { d.headers[0].name = "_X"; },
+             Code::BadHeaderName},
+            {"name with a hyphen X-Custom", [](auto& d) { d.headers[0].name = "X-Custom"; },
+             std::nullopt},
             {"reserved Host", [](auto& d) { d.headers[0].name = "Host"; }, Code::ReservedHeader},
             {"reserved authorization", [](auto& d) { d.headers[0].name = "authorization"; },
              Code::ReservedHeader},
@@ -660,6 +762,12 @@ TEST_CASE("T33d wire key: only where a class A mutation carries it", "[outbound_
              Code::ReservedHeader},
             {"carrier header among the definition headers",
              [](auto& d) { decl_of(d).header = "x-request-id"; }, Code::DuplicateHeader},
+            {"carrier header with an underscore X_Api_Key",
+             [](auto& d) { decl_of(d).header = "X_Api_Key"; }, Code::BadHeaderName},
+            {"carrier header with underscores X_HTTP_Method_Override",
+             [](auto& d) { decl_of(d).header = "X_HTTP_Method_Override"; }, Code::BadHeaderName},
+            {"carrier header with a hyphen X-Custom",
+             [](auto& d) { decl_of(d).header = "X-Custom"; }, std::nullopt},
             {"carrier header not a token", [](auto& d) { decl_of(d).header = "a b"; },
              Code::CarrierFault},
             {"carrier header empty", [](auto& d) { decl_of(d).header.clear(); },
@@ -741,17 +849,116 @@ TEST_CASE("T-VAL rule table on a mutation", "[outbound_definition]") {
              Code::RejectedOn2xxNeedsPointer},
             {"Rejected on 2xx with a pointer", with_rule(rule(201, 201, R::Rejected, true)),
              std::nullopt},
+            {"Rejected on 2xx with an empty pointer and no literal",
+             [](auto& d) {
+                 auto r = rule(200, 299, R::Rejected);
+                 r.pointer = ptr("");
+                 d.rules = {r};
+             },
+             Code::RejectedOn2xxNeedsPointer},
+            {"Rejected on 2xx with an empty pointer and a literal",
+             [](auto& d) {
+                 auto r = rule(200, 299, R::Rejected);
+                 r.pointer = ptr("");
+                 r.literal = RuleLiteral{std::string{"failed"}};
+                 d.rules = {r};
+             },
+             std::nullopt},
+            {"Rejected on 2xx with an empty pointer and a null literal",
+             [](auto& d) {
+                 auto r = rule(200, 299, R::Rejected);
+                 r.pointer = ptr("");
+                 r.literal = RuleLiteral{std::monostate{}};
+                 d.rules = {r};
+             },
+             std::nullopt},
+            {"Rejected on 2xx with a non-root pointer and no literal",
+             [](auto& d) {
+                 auto r = rule(200, 299, R::Rejected);
+                 r.pointer = ptr("/error");
+                 d.rules = {r};
+             },
+             std::nullopt},
             {"Rejected 400-499 meets 408", with_rule(rule(400, 499, R::Rejected)),
              Code::RuleOnAmbiguousOnlyStatus},
-            {"Rejected 400-407", with_rule(rule(400, 407, R::Rejected)), std::nullopt},
-            {"Rejected 409-499", with_rule(rule(409, 499, R::Rejected)), std::nullopt},
+            {"Rejected 400-407 meets 402 and 407", with_rule(rule(400, 407, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 400-404 meets 402", with_rule(rule(400, 404, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 409-499 meets 425 and 499", with_rule(rule(409, 499, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 409-424 meets 409", with_rule(rule(409, 424, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 426-498 meets 426", with_rule(rule(426, 498, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 409", with_rule(rule(409, 409, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Throttled 409", with_rule(rule(409, 409, R::Throttled)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Ambiguous 409", with_rule(rule(409, 409, R::Ambiguous)), std::nullopt},
+            {"Rejected 444", with_rule(rule(444, 444, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 460", with_rule(rule(460, 460, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 494-497", with_rule(rule(494, 497, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 494", with_rule(rule(494, 494, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 497", with_rule(rule(497, 497, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 407", with_rule(rule(407, 407, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 402", with_rule(rule(402, 402, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 400-401", with_rule(rule(400, 401, R::Rejected)), std::nullopt},
+            {"Rejected 403-406", with_rule(rule(403, 406, R::Rejected)), std::nullopt},
+            {"Rejected 410-415", with_rule(rule(410, 415, R::Rejected)), std::nullopt},
+            {"Rejected 431", with_rule(rule(431, 431, R::Rejected)), std::nullopt},
+            {"Rejected 431-432 meets 432", with_rule(rule(431, 432, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 425", with_rule(rule(425, 425, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 499", with_rule(rule(499, 499, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 424-426 meets 425", with_rule(rule(424, 426, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 498-499 meets 499", with_rule(rule(498, 499, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Throttled 425", with_rule(rule(425, 425, R::Throttled)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"AuthFailed 499", with_rule(rule(499, 499, R::AuthFailed)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Ambiguous 425", with_rule(rule(425, 425, R::Ambiguous)), std::nullopt},
+            {"Ambiguous 499", with_rule(rule(499, 499, R::Ambiguous)), std::nullopt},
             {"Rejected 408", with_rule(rule(408, 408, R::Rejected)),
              Code::RuleOnAmbiguousOnlyStatus},
             {"Ambiguous 408", with_rule(rule(408, 408, R::Ambiguous)), std::nullopt},
             {"Rejected 500-599", with_rule(rule(500, 599, R::Rejected)),
              Code::RuleOnAmbiguousOnlyStatus},
-            {"Rejected 500-501", with_rule(rule(500, 501, R::Rejected)), std::nullopt},
-            {"Rejected 505", with_rule(rule(505, 505, R::Rejected)), std::nullopt},
+            {"Rejected 500-501", with_rule(rule(500, 501, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 500", with_rule(rule(500, 500, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 501", with_rule(rule(501, 501, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 505", with_rule(rule(505, 505, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 599", with_rule(rule(599, 599, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Throttled 500", with_rule(rule(500, 500, R::Throttled)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"AuthFailed 550", with_rule(rule(550, 550, R::AuthFailed)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 499-500", with_rule(rule(499, 500, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 100", with_rule(rule(100, 100, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 100-199", with_rule(rule(100, 199, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 199", with_rule(rule(199, 199, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Ambiguous 500-599", with_rule(rule(500, 599, R::Ambiguous)), std::nullopt},
+            {"Ambiguous 100-199", with_rule(rule(100, 199, R::Ambiguous)), std::nullopt},
             {"Rejected 502", with_rule(rule(502, 502, R::Rejected)),
              Code::RuleOnAmbiguousOnlyStatus},
             {"Throttled 503", with_rule(rule(503, 503, R::Throttled)),
@@ -866,12 +1073,37 @@ TEST_CASE("T-VAL rule table on a read", "[outbound_definition]") {
         read_plain);
 }
 
-TEST_CASE("T-VAL not_processed: mutations only, 400-599 bar 408 and 502-504, at most 16",
+TEST_CASE("T-VAL not_processed: mutations only, the allow-listed 4xx statuses, at most 16",
           "[outbound_definition]") {
     run(
         {
-            {"400, 409, 422, 500, 501, 505, 599",
-             [](auto& d) { d.not_processed = {400, 409, 422, 500, 501, 505, 599}; }, std::nullopt},
+            {"400, 404, 410, 422, 428, 431",
+             [](auto& d) { d.not_processed = {400, 404, 410, 422, 428, 431}; }, std::nullopt},
+            {"409", [](auto& d) { d.not_processed = {409}; }, Code::NotProcessedNotAllowed},
+            {"402", [](auto& d) { d.not_processed = {402}; }, Code::NotProcessedNotAllowed},
+            {"407", [](auto& d) { d.not_processed = {407}; }, Code::NotProcessedNotAllowed},
+            {"424", [](auto& d) { d.not_processed = {424}; }, Code::NotProcessedNotAllowed},
+            {"426", [](auto& d) { d.not_processed = {426}; }, Code::NotProcessedNotAllowed},
+            {"444", [](auto& d) { d.not_processed = {444}; }, Code::NotProcessedNotAllowed},
+            {"460", [](auto& d) { d.not_processed = {460}; }, Code::NotProcessedNotAllowed},
+            {"494", [](auto& d) { d.not_processed = {494}; }, Code::NotProcessedNotAllowed},
+            {"495", [](auto& d) { d.not_processed = {495}; }, Code::NotProcessedNotAllowed},
+            {"496", [](auto& d) { d.not_processed = {496}; }, Code::NotProcessedNotAllowed},
+            {"497", [](auto& d) { d.not_processed = {497}; }, Code::NotProcessedNotAllowed},
+            {"498", [](auto& d) { d.not_processed = {498}; }, Code::NotProcessedNotAllowed},
+            {"425", [](auto& d) { d.not_processed = {425}; }, Code::NotProcessedNotAllowed},
+            {"499", [](auto& d) { d.not_processed = {499}; }, Code::NotProcessedNotAllowed},
+            {"400, 499",
+             [](auto& d) {
+                 d.not_processed = {400, 499};
+             },
+             Code::NotProcessedNotAllowed},
+            {"500", [](auto& d) { d.not_processed = {500}; }, Code::NotProcessedNotAllowed},
+            {"501", [](auto& d) { d.not_processed = {501}; }, Code::NotProcessedNotAllowed},
+            {"505", [](auto& d) { d.not_processed = {505}; }, Code::NotProcessedNotAllowed},
+            {"599", [](auto& d) { d.not_processed = {599}; }, Code::NotProcessedNotAllowed},
+            {"199", [](auto& d) { d.not_processed = {199}; }, Code::NotProcessedNotAllowed},
+            {"100", [](auto& d) { d.not_processed = {100}; }, Code::NotProcessedNotAllowed},
             {"399", [](auto& d) { d.not_processed = {399}; }, Code::NotProcessedNotAllowed},
             {"201", [](auto& d) { d.not_processed = {201}; }, Code::NotProcessedNotAllowed},
             {"408", [](auto& d) { d.not_processed = {408}; }, Code::NotProcessedNotAllowed},
@@ -879,12 +1111,10 @@ TEST_CASE("T-VAL not_processed: mutations only, 400-599 bar 408 and 502-504, at 
             {"503", [](auto& d) { d.not_processed = {503}; }, Code::NotProcessedNotAllowed},
             {"504", [](auto& d) { d.not_processed = {504}; }, Code::NotProcessedNotAllowed},
             {"600", [](auto& d) { d.not_processed = {600}; }, Code::NotProcessedNotAllowed},
-            {"16 entries",
+            {"16 entries, every allow-listed status once",
              [](auto& d) {
-                 for (std::uint16_t s = 400; s < 416; ++s)
-                     if (s != 408)
-                         d.not_processed.push_back(s);
-                 d.not_processed.push_back(409); // 15 distinct values plus one repeat
+                 d.not_processed = {400, 401, 403, 404, 405, 406, 410, 411,
+                                    412, 413, 414, 415, 422, 428, 429, 431};
              },
              std::nullopt},
             {"17 entries", [](auto& d) { d.not_processed.assign(17, 400); },
@@ -896,6 +1126,48 @@ TEST_CASE("T-VAL not_processed: mutations only, 400-599 bar 408 and 502-504, at 
             {"on a read", [](auto& d) { d.not_processed = {500}; }, Code::NotProcessedNotAllowed},
         },
         read_plain);
+}
+
+TEST_CASE("T-VAL no-effect statuses on a mutation: an allow-list, every other 1xx, 4xx and 5xx "
+          "is ambiguous-only",
+          "[outbound_definition]") {
+    constexpr std::uint16_t kAllowed[] = {400, 401, 403, 404, 405, 406, 410, 411,
+                                          412, 413, 414, 415, 422, 428, 429, 431};
+    const auto allowed = [&](unsigned s) {
+        return std::ranges::find(kAllowed, s) != std::end(kAllowed);
+    };
+    for (unsigned s = 100; s <= 599; ++s) {
+        INFO("status " << s);
+        const bool no_effect_ok = allowed(s);
+        for (const auto o :
+             {RuleOutcome::Rejected, RuleOutcome::AuthFailed, RuleOutcome::Throttled}) {
+            auto d = mutation_d();
+            d.rules = {rule(static_cast<std::uint16_t>(s), static_cast<std::uint16_t>(s), o)};
+            if (s >= 200 && s <= 299) {
+                // 2xx keeps its own rules (a pointer for rejected, never auth_failed or throttled).
+                continue;
+            }
+            if (s >= 300 && s <= 399) {
+                CHECK(code_of(d) == Code::RuleOnRedirect);
+            } else if (no_effect_ok) {
+                CHECK(code_of(d) == std::nullopt);
+            } else {
+                CHECK(code_of(d) == Code::RuleOnAmbiguousOnlyStatus);
+            }
+        }
+        if (s < 200 || s > 399) {
+            auto d = mutation_d();
+            d.rules = {rule(static_cast<std::uint16_t>(s), static_cast<std::uint16_t>(s),
+                            RuleOutcome::Ambiguous)};
+            CHECK(code_of(d) == std::nullopt);
+        }
+        if (s >= 400) {
+            auto d = mutation_d();
+            d.not_processed = {static_cast<std::uint16_t>(s)};
+            CHECK(code_of(d) ==
+                  (no_effect_ok ? std::nullopt : std::optional{Code::NotProcessedNotAllowed}));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1009,6 +1281,59 @@ TEST_CASE("T-SHP extraction: a pointer or a header, one reference at most, mutat
              Code::ExtractionFault},
         },
         read_plain);
+}
+
+TEST_CASE("T-SHP extraction: no credential-bearing response header and no root pointer",
+          "[outbound_definition]") {
+    const auto header_spec = [](std::string header, bool reference) {
+        ExtractionSpec e;
+        e.name = "got";
+        e.source = ExtractionSource::ResponseHeader;
+        e.header = std::move(header);
+        e.is_reference = reference;
+        return e;
+    };
+    const auto pointer_spec = [](std::string_view text, bool reference) {
+        ExtractionSpec e;
+        e.name = "got";
+        e.source = ExtractionSource::JsonPointer;
+        e.pointer = ptr(text);
+        e.is_reference = reference;
+        return e;
+    };
+    const auto code_with = [](ExtractionSpec e) {
+        auto d = mutation_d();
+        d.extraction = {std::move(e)};
+        return code_of(d);
+    };
+    for (const char* name :
+         {"Set-Cookie", "set-cookie", "SET-COOKIE", "Set-Cookie2", "set-cookie2", "Cookie",
+          "cOOkie", "Authorization", "AUTHORIZATION", "Proxy-Authorization", "proxy-authorization",
+          "WWW-Authenticate", "www-authenticate", "Proxy-Authenticate", "PROXY-AUTHENTICATE"}) {
+        INFO(name);
+        CHECK(code_with(header_spec(name, false)) == Code::ExtractionFault);
+        CHECK(code_with(header_spec(name, true)) == Code::ExtractionFault);
+    }
+    for (const char* name :
+         {"Location", "X-Request-Id", "X-Set-Cookie", "Cookies", "Authorization-Id"}) {
+        INFO(name);
+        CHECK(code_with(header_spec(name, false)) == std::nullopt);
+        CHECK(code_with(header_spec(name, true)) == std::nullopt);
+    }
+    // A refused spec is refused wherever it sits in the list, not only when it is the reference.
+    {
+        auto d = mutation_d();
+        auto second = header_spec("Set-Cookie", false);
+        second.name = "other";
+        d.extraction = {header_spec("Location", true), second};
+        CHECK(code_of(d) == Code::ExtractionFault);
+    }
+    // The root pointer reads the whole body, so it is no reference to a record.
+    CHECK(code_with(pointer_spec("", false)) == Code::ExtractionFault);
+    CHECK(code_with(pointer_spec("", true)) == Code::ExtractionFault);
+    CHECK(code_with(pointer_spec("/", true)) == std::nullopt);
+    CHECK(code_with(pointer_spec("/id", true)) == std::nullopt);
+    CHECK(code_with(pointer_spec("/id", false)) == std::nullopt);
 }
 
 // ---------------------------------------------------------------------------------------------
