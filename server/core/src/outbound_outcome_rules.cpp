@@ -26,7 +26,7 @@ bool in_range(int status, int lo, int hi) noexcept {
 // --- the response body, parsed at most once, only when something needs it -----------------------
 
 class LazyBody {
-  public:
+public:
     explicit LazyBody(const CompleteResponse& response) : response_(response) {}
 
     /// The body as a strict JSON document, or nullptr when it is unusable: empty, not identity
@@ -43,7 +43,7 @@ class LazyBody {
         return doc_.has_value() ? &*doc_ : nullptr;
     }
 
-  private:
+private:
     const CompleteResponse& response_;
     bool tried_ = false;
     std::optional<Json> doc_;
@@ -89,7 +89,7 @@ bool pointer_matches(const OutcomeRule& rule, const Json& doc) {
 /// A rule needed the body and it was unusable (or the evaluation failed closed): a mutation with a
 /// success status is an assumed effect, any other mutation status is ambiguous, a read failed.
 void set_undecidable(Evaluation& e, bool mutation, int status) {
-    e.outcome = !mutation                 ? Out::ReadFailed
+    e.outcome = !mutation                    ? Out::ReadFailed
                 : in_range(status, 200, 299) ? Out::EffectAssumed
                                              : Out::Ambiguous;
     e.undecidable = true;
@@ -219,8 +219,7 @@ std::optional<ExtractFault> refuse_value(std::string_view s) noexcept {
 }
 
 /// Step 4. Returns true when a reference spec could not be read.
-bool extract_all(const RequestDefinition& def, LazyBody& body, HeaderView headers,
-                 Extracted& out) {
+bool extract_all(const RequestDefinition& def, LazyBody& body, HeaderView headers, Extracted& out) {
     // The body is parsed here only when a JSON pointer spec exists. An unusable body is a null
     // scope: every pointer spec is then Absent, a header spec reads its header as usual.
     const bool needs_body = std::ranges::any_of(def.extraction, [](const ExtractionSpec& e) {

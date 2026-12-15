@@ -52,13 +52,14 @@ bool same(const PreparedRequest& a, const PreparedRequest& b) {
 
 using Fault = InjectFault;
 
-std::expected<void, InjectFault> inject(PreparedRequest& r, AuthScheme scheme, std::string_view user,
-                                        std::string_view secret, std::string name = "") {
+std::expected<void, InjectFault> inject(PreparedRequest& r, AuthScheme scheme,
+                                        std::string_view user, std::string_view secret,
+                                        std::string name = "") {
     const Bytes u = bytes(user);
     const Bytes s = bytes(secret);
-    return inject_credential(r, AuthInjection{scheme, std::move(name)},
-                             CredentialView{std::span<const std::uint8_t>{u},
-                                            std::span<const std::uint8_t>{s}});
+    return inject_credential(
+        r, AuthInjection{scheme, std::move(name)},
+        CredentialView{std::span<const std::uint8_t>{u}, std::span<const std::uint8_t>{s}});
 }
 
 /// A refusal: the code is `want` and the request is unchanged.
@@ -81,8 +82,8 @@ TEST_CASE("T20 basic: RFC 7617 vector (Aladdin / open sesame) and non-ASCII byte
     // Exactly one header added, at the end; the others are as they were.
     CHECK(r.headers[0] == std::pair<std::string, std::string>{"X-Request-Id", "r-1"});
     CHECK(r.headers[1] == std::pair<std::string, std::string>{"Accept", "application/json"});
-    CHECK(r.headers[2] == std::pair<std::string, std::string>{"Authorization",
-                                                               "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="});
+    CHECK(r.headers[2] == std::pair<std::string, std::string>{
+                              "Authorization", "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="});
     const auto base = request();
     CHECK(r.url == base.url);
     CHECK(r.method == base.method);
@@ -109,10 +110,20 @@ TEST_CASE("T20 basic: RFC 7617 vector (Aladdin / open sesame) and non-ASCII byte
 TEST_CASE("T20 base64 vectors 0 to 6 bytes and 0x00 / 0xFF bytes", "[outbound_injection]") {
     // RFC 4648 section 10: the test vectors, then the byte values the sections above cover.
     const std::vector<std::pair<std::string, std::string>> vectors = {
-        {"", ""},           {"f", "Zg=="},         {"fo", "Zm8="},       {"foo", "Zm9v"},
-        {"foob", "Zm9vYg=="}, {"fooba", "Zm9vYmE="}, {"foobar", "Zm9vYmFy"},
-        {"\0"s, "AA=="},    {"\xFF", "/w=="},      {"\0\xFF"s, "AP8="},  {"\xFF\xFF\xFF", "////"},
-        {"\0\0\0"s, "AAAA"}, {"\xFB\xEF\xBE", "++++"}, {"\x3E\x3F", "Pj8="},
+        {"", ""},
+        {"f", "Zg=="},
+        {"fo", "Zm8="},
+        {"foo", "Zm9v"},
+        {"foob", "Zm9vYg=="},
+        {"fooba", "Zm9vYmE="},
+        {"foobar", "Zm9vYmFy"},
+        {"\0"s, "AA=="},
+        {"\xFF", "/w=="},
+        {"\0\xFF"s, "AP8="},
+        {"\xFF\xFF\xFF", "////"},
+        {"\0\0\0"s, "AAAA"},
+        {"\xFB\xEF\xBE", "++++"},
+        {"\x3E\x3F", "Pj8="},
     };
     for (const auto& [in, want] : vectors) {
         std::string out;
@@ -186,7 +197,8 @@ TEST_CASE("T20 refusals leave the request unchanged: colon in user, header prese
     check_refused(AuthScheme::Basic, "user", "", "", Fault::BadCredentialBytes);
 
     // The header is already there, in any letter case.
-    for (const char* present : {"Authorization", "authorization", "AUTHORIZATION", "aUtHoRiZaTiOn"}) {
+    for (const char* present :
+         {"Authorization", "authorization", "AUTHORIZATION", "aUtHoRiZaTiOn"}) {
         for (const auto scheme : {AuthScheme::Basic, AuthScheme::BearerStatic}) {
             auto r = request();
             r.headers.emplace_back(present, "x");
@@ -198,13 +210,14 @@ TEST_CASE("T20 refusals leave the request unchanged: colon in user, header prese
         auto r = request();
         r.headers.emplace_back(present, "x");
         INFO(present);
-        check_refused(AuthScheme::ApiKeyHeader, "", "secret", "X-Service-Key", Fault::HeaderPresent, r);
+        check_refused(AuthScheme::ApiKeyHeader, "", "secret", "X-Service-Key", Fault::HeaderPresent,
+                      r);
     }
 
     // A header name an ApiKeyHeader may not use: not a token, a `_`, reserved, empty.
-    for (const char* bad : {"X_Key", "Authorization", "authorization", "Host", "Cookie", "Content-Type",
-                            "X-Api-Key", "x-api-key", "Proxy-Foo", "Bad Name", "", "X:Y", "x\r\ny",
-                            "X-K\xC3\xA9"}) {
+    for (const char* bad :
+         {"X_Key", "Authorization", "authorization", "Host", "Cookie", "Content-Type", "X-Api-Key",
+          "x-api-key", "Proxy-Foo", "Bad Name", "", "X:Y", "x\r\ny", "X-K\xC3\xA9"}) {
         INFO(bad);
         check_refused(AuthScheme::ApiKeyHeader, "", "secret", bad, Fault::BadHeaderName);
     }
@@ -213,9 +226,9 @@ TEST_CASE("T20 refusals leave the request unchanged: colon in user, header prese
     // 0x80 or above.
     for (const auto scheme : {AuthScheme::BearerStatic, AuthScheme::ApiKeyHeader}) {
         const std::string name = scheme == AuthScheme::ApiKeyHeader ? "X-Service-Key" : "";
-        for (const auto& secret : {""s, " "s, "a b"s, "a\r\nb"s, "a\nb"s, "a\rb"s, "a\tb"s, "a\0b"s,
-                                   "\x1F"s, "a\x7F"s, "\x80"s, "\xFF"s, "caf\xC3\xA9"s, " tok"s,
-                                   "tok "s}) {
+        for (const auto& secret :
+             {""s, " "s, "a b"s, "a\r\nb"s, "a\nb"s, "a\rb"s, "a\tb"s, "a\0b"s, "\x1F"s, "a\x7F"s,
+              "\x80"s, "\xFF"s, "caf\xC3\xA9"s, " tok"s, "tok "s}) {
             INFO("secret of " << secret.size() << " bytes");
             check_refused(scheme, "", secret, name, Fault::BadCredentialBytes);
         }
@@ -225,7 +238,8 @@ TEST_CASE("T20 refusals leave the request unchanged: colon in user, header prese
     {
         auto r = request();
         r.headers.emplace_back("X-Service-Key", "x");
-        check_refused(AuthScheme::ApiKeyHeader, "", "a b", "X-Service-Key", Fault::HeaderPresent, r);
+        check_refused(AuthScheme::ApiKeyHeader, "", "a b", "X-Service-Key", Fault::HeaderPresent,
+                      r);
         check_refused(AuthScheme::ApiKeyHeader, "", "a b", "X_Key", Fault::BadHeaderName, r);
         auto b = request();
         b.headers.emplace_back("Authorization", "x");
@@ -244,7 +258,9 @@ TEST_CASE("T20 no fault carries a credential byte (EC 9 sentinel scan starts her
 
     const std::string sentinel = "SENTINEL-9d2e";
     const auto holds_sentinel = [&](const PreparedRequest& r) {
-        const auto has = [&](const std::string& s) { return s.find("SENTINEL") != std::string::npos; };
+        const auto has = [&](const std::string& s) {
+            return s.find("SENTINEL") != std::string::npos;
+        };
         bool found = has(r.url) || has(r.method) || has(r.body) || has(r.content_type);
         for (const auto& [n, v] : r.headers)
             found = found || has(n) || has(v);
@@ -262,7 +278,8 @@ TEST_CASE("T20 no fault carries a credential byte (EC 9 sentinel scan starts her
         auto r = request();
         const auto res = inject(r, scheme, user, secret, name);
         REQUIRE_FALSE(res.has_value());
-        CHECK(static_cast<std::size_t>(res.error()) < static_cast<std::size_t>(InjectFault::kCount));
+        CHECK(static_cast<std::size_t>(res.error()) <
+              static_cast<std::size_t>(InjectFault::kCount));
         CHECK_FALSE(holds_sentinel(r));
     }
     // A success holds the secret in the one header it added, and nowhere else.
@@ -277,9 +294,7 @@ TEST_CASE("T20 no fault carries a credential byte (EC 9 sentinel scan starts her
     // allocated while the string lives.)
     std::string secret(64, 'k');
     const char* block = secret.data();
-    {
-        const detail::ZeroOnExit wipe{secret};
-    }
+    { const detail::ZeroOnExit wipe{secret}; }
     CHECK(secret.empty());
     for (std::size_t i = 0; i < 64; ++i)
         CHECK(block[i] == '\0');

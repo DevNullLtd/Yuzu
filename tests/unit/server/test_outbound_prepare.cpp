@@ -117,7 +117,8 @@ RenderedRequest rendered(HttpMethod m = HttpMethod::Post) {
 }
 
 std::string lower(std::string s) {
-    std::ranges::transform(s, s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::ranges::transform(s, s.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return s;
 }
 
@@ -125,7 +126,8 @@ std::string lower(std::string s) {
 
 TEST_CASE("T-0.2c the response cap constant equals OutboundBodyCap::StatusOnly",
           "[outbound_prepare]") {
-    STATIC_REQUIRE(kMaxResponseBodyBytes == static_cast<std::size_t>(yuzu::server::OutboundBodyCap::StatusOnly));
+    STATIC_REQUIRE(kMaxResponseBodyBytes ==
+                   static_cast<std::size_t>(yuzu::server::OutboundBodyCap::StatusOnly));
     STATIC_REQUIRE(kMaxResponseBodyBytes == 1024 * 1024);
 }
 
@@ -133,8 +135,8 @@ TEST_CASE("T-0.2b to_prepared_request: url, upper-case method, headers, body, co
           "policy, auth carried",
           "[outbound_prepare]") {
     const std::pair<HttpMethod, const char*> methods[] = {
-        {HttpMethod::Get, "GET"},       {HttpMethod::Post, "POST"}, {HttpMethod::Put, "PUT"},
-        {HttpMethod::Patch, "PATCH"},   {HttpMethod::Delete, "DELETE"}, {HttpMethod::Head, "HEAD"},
+        {HttpMethod::Get, "GET"},     {HttpMethod::Post, "POST"},     {HttpMethod::Put, "PUT"},
+        {HttpMethod::Patch, "PATCH"}, {HttpMethod::Delete, "DELETE"}, {HttpMethod::Head, "HEAD"},
     };
     static_assert(std::size(methods) == static_cast<std::size_t>(HttpMethod::kCount));
     for (const auto& [m, name] : methods) {
@@ -151,7 +153,7 @@ TEST_CASE("T-0.2b to_prepared_request: url, upper-case method, headers, body, co
     CHECK(r->request.url == "https://host.example:8443/api/v1/items/a%20b?mode=strict");
     CHECK(r->request.method == "POST");
     const std::vector<std::pair<std::string, std::string>> headers = {{"X-Request-Id", "req-a b"},
-                                                                       {"X-Other", "1"}};
+                                                                      {"X-Other", "1"}};
     CHECK(r->request.headers == headers);
     CHECK(r->request.body == R"({"kind":"fixed","n":3,"name":"a b"})");
     CHECK(r->request.content_type == "application/json");
@@ -189,8 +191,8 @@ TEST_CASE("T-0.2b to_prepared_request faults: scheme, host_port, method", "[outb
     };
     for (const auto bad : {HttpMethod::kCount, static_cast<HttpMethod>(99)})
         refuse(rendered(bad), "https", "host.example", PrepareFault::BadMethod);
-    for (const char* scheme : {"", "HTTP", "Https", "ftp", "http ", " http", "https:", "httpss", "ws",
-                               "http://"})
+    for (const char* scheme :
+         {"", "HTTP", "Https", "ftp", "http ", " http", "https:", "httpss", "ws", "http://"})
         refuse(rendered(), scheme, "host.example", PrepareFault::BadScheme);
     for (const char* hp : {"", "a b", "a/b", "/a", "a?b", "a#b", "u@h", "u:p@h", "a\\b", "a\tb",
                            "a\r\nb", "a\x7F", "a\x01", "h\xC3\xA9", "\xFF", " h", "h ", "h/"})
@@ -400,13 +402,15 @@ TEST_CASE("T-E2E a rendered request reaches the fake vendor: request line byte f
     REQUIRE(l.ok());
     const auto def = create_item();
     VariableValues vars{{"item", "a b"}};
-    auto r = render(def, RenderInput{"/api/v1", AuthInjection{AuthScheme::BearerStatic, ""}, vars, ""});
+    auto r =
+        render(def, RenderInput{"/api/v1", AuthInjection{AuthScheme::BearerStatic, ""}, vars, ""});
     REQUIRE(r.has_value());
     const std::string expected_body = R"({"kind":"fixed","n":3,"name":"a b"})";
     REQUIRE(r->body == expected_body);
 
-    auto prepared = to_prepared_request(std::move(*r), "http", "127.0.0.1:" + std::to_string(l.port()),
-                                        yuzu::server::DestinationPolicy::legacy_delivery());
+    auto prepared =
+        to_prepared_request(std::move(*r), "http", "127.0.0.1:" + std::to_string(l.port()),
+                            yuzu::server::DestinationPolicy::legacy_delivery());
     REQUIRE(prepared.has_value());
     const std::string token = "tok-0123456789";
     const std::vector<std::uint8_t> secret(token.begin(), token.end());
@@ -458,8 +462,9 @@ TEST_CASE("T-E2E a 200 from the fake vendor evaluates to Delivered through class
     VariableValues vars{{"item", "abc"}};
     auto r = render(def, RenderInput{"", AuthInjection{AuthScheme::None, ""}, vars, ""});
     REQUIRE(r.has_value());
-    auto prepared = to_prepared_request(std::move(*r), "http", "127.0.0.1:" + std::to_string(l.port()),
-                                        yuzu::server::DestinationPolicy::legacy_delivery());
+    auto prepared =
+        to_prepared_request(std::move(*r), "http", "127.0.0.1:" + std::to_string(l.port()),
+                            yuzu::server::DestinationPolicy::legacy_delivery());
     REQUIRE(prepared.has_value());
     HttplibOutboundTransport t(tst::test_config(), tst::fixed_lookup({"127.0.0.1"}),
                                std::make_shared<tst::net::ResolverPool>());

@@ -151,11 +151,11 @@ struct SendVerdict {
     }
     switch (core.outcome) {
     case SendOutcome::Definite:
-        out.verdict = evaluate_response(
-            def,
-            CompleteResponse{core.status, HeaderView{core.response_headers}, core.response_body,
-                             core.body_not_identity},
-            ctx);
+        out.verdict =
+            evaluate_response(def,
+                              CompleteResponse{core.status, HeaderView{core.response_headers},
+                                               core.response_body, core.body_not_identity},
+                              ctx);
         return out;
     case SendOutcome::NotSent:
         e.outcome = mutation ? ContractOutcome::NoEffect : ContractOutcome::ReadFailed;

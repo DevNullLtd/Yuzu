@@ -71,7 +71,8 @@ std::expected<std::string, ExtractFault> from_header(std::string header, const H
 TEST_CASE("T29 extract_one: string, integer, bool", "[outbound_extraction]") {
     CHECK(from_body("/v", R"({"v":"abc"})") == std::expected<std::string, ExtractFault>{"abc"});
     CHECK(from_body("/v", R"({"v":""})") == std::expected<std::string, ExtractFault>{""});
-    CHECK(from_body("/v", R"({"v":"a b/c?d=e"})") == std::expected<std::string, ExtractFault>{"a b/c?d=e"});
+    CHECK(from_body("/v", R"({"v":"a b/c?d=e"})") ==
+          std::expected<std::string, ExtractFault>{"a b/c?d=e"});
     CHECK(from_body("/v", R"({"v":"é"})") == std::expected<std::string, ExtractFault>{"\xC3\xA9"});
     CHECK(from_body("/v", R"({"v":42})") == std::expected<std::string, ExtractFault>{"42"});
     CHECK(from_body("/v", R"({"v":0})") == std::expected<std::string, ExtractFault>{"0"});
@@ -85,7 +86,8 @@ TEST_CASE("T29 extract_one: string, integer, bool", "[outbound_extraction]") {
     CHECK(from_body("/v", R"({"v":true})") == std::expected<std::string, ExtractFault>{"true"});
     CHECK(from_body("/v", R"({"v":false})") == std::expected<std::string, ExtractFault>{"false"});
     // At depth, through an array.
-    CHECK(from_body("/a/1/b", R"({"a":[0,{"b":"x"}]})") == std::expected<std::string, ExtractFault>{"x"});
+    CHECK(from_body("/a/1/b", R"({"a":[0,{"b":"x"}]})") ==
+          std::expected<std::string, ExtractFault>{"x"});
 }
 
 TEST_CASE("T29 extract_one: float, null, object, array give NotScalar", "[outbound_extraction]") {
@@ -99,9 +101,13 @@ TEST_CASE("T29 extract_one: float, null, object, array give NotScalar", "[outbou
 }
 
 TEST_CASE("T29 extract_one: missing pointer and null scope give Absent", "[outbound_extraction]") {
-    for (const auto& [p, body] : std::vector<std::pair<const char*, const char*>>{
-             {"/missing", R"({"v":1})"}, {"/v/x", R"({"v":1})"}, {"/v/0", R"({"v":"s"})"},
-             {"/a/5", R"({"a":[1]})"}, {"/a/-", R"({"a":[1]})"}, {"/a/01", R"({"a":[1,2]})"}}) {
+    for (const auto& [p, body] :
+         std::vector<std::pair<const char*, const char*>>{{"/missing", R"({"v":1})"},
+                                                          {"/v/x", R"({"v":1})"},
+                                                          {"/v/0", R"({"v":"s"})"},
+                                                          {"/a/5", R"({"a":[1]})"},
+                                                          {"/a/-", R"({"a":[1]})"},
+                                                          {"/a/01", R"({"a":[1,2]})"}}) {
         INFO(p << " in " << body);
         const auto r = from_body(p, body);
         REQUIRE_FALSE(r.has_value());
@@ -164,8 +170,8 @@ TEST_CASE("T29 extract_one: control byte and decoded \\u0000 refused", "[outboun
 TEST_CASE("T29 extract_one: header first occurrence, ignoring case, URL kept as text, non-UTF-8 "
           "refused",
           "[outbound_extraction]") {
-    const Hdrs h = {{"X-Other", "no"}, {"LOCATION", "https://host.example/a?b=c#d"},
-                    {"location", "second"}};
+    const Hdrs h = {
+        {"X-Other", "no"}, {"LOCATION", "https://host.example/a?b=c#d"}, {"location", "second"}};
     // The first occurrence of the name, compared ignoring case; kept byte for byte.
     CHECK(from_header("Location", h) ==
           std::expected<std::string, ExtractFault>{"https://host.example/a?b=c#d"});
@@ -291,12 +297,13 @@ TEST_CASE("extraction splits values from the reference", "[outbound_extraction]"
 
     const Hdrs headers = {{"Location", "/items/1"}};
     const std::string body = R"({"a":"one","b":2})";
-    const auto v = evaluate_response(
-        d, CompleteResponse{200, HeaderView{headers}, body, false},
-        EvalContext{std::chrono::system_clock::time_point{}, std::chrono::system_clock::time_point{}});
+    const auto v = evaluate_response(d, CompleteResponse{200, HeaderView{headers}, body, false},
+                                     EvalContext{std::chrono::system_clock::time_point{},
+                                                 std::chrono::system_clock::time_point{}});
     CHECK(v.evaluation.outcome == ContractOutcome::Delivered);
     // Definition order, the reference not repeated among the values.
-    const std::vector<std::pair<std::string, std::string>> values = {{"first", "one"}, {"second", "2"}};
+    const std::vector<std::pair<std::string, std::string>> values = {{"first", "one"},
+                                                                     {"second", "2"}};
     CHECK(v.extracted.values == values);
     CHECK(v.extracted.reference == std::optional<std::string>{"/items/1"});
     CHECK(v.extracted.faults.empty());

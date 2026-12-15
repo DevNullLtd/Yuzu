@@ -38,7 +38,7 @@
 ///   - not checked: rules are matched in order and the first match wins, and a rule that an
 ///     earlier rule shadows is not detected.
 ///   - not checked: the connection's auth header name is not visible to validation; the renderer
-///     (a later PR) is required to refuse a definition header that equals it.
+///     (outbound_render.hpp) refuses a definition header that equals it, ignoring case.
 ///   - a fault names the place that failed ("headers[2].name"), and that place never holds a
 ///     value from the pack. The fault also carries the definition's id, but only when it is a
 ///     valid identifier, and for a duplicate id that id.
@@ -257,10 +257,11 @@ struct DefinitionFault {
 [[nodiscard]] std::optional<DefinitionFault>
 validate_definitions(std::span<const RequestDefinition> defs);
 
-// --- the no-effect status list, shared with the response evaluator --------------------------------
-// One list and one predicate, used by the validator (a rule's range, the not-processed list) and
-// by the evaluator's table for a response no rule matched (outbound_outcome_rules.cpp), so the two
-// cannot disagree on which statuses may be read as "the vendor did not act".
+// --- the no-effect status list, shared with the response evaluator
+// -------------------------------- One list and one predicate, used by the validator (a rule's
+// range, the not-processed list) and by the evaluator's table for a response no rule matched
+// (outbound_outcome_rules.cpp), so the two cannot disagree on which statuses may be read as "the
+// vendor did not act".
 
 /// The only statuses in 100-199 and 400-599 that, on a mutation, may be read as "the vendor did
 /// not act": a rule may map one to an outcome other than `Ambiguous`, and `not_processed` may list

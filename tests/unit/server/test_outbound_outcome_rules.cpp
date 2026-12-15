@@ -73,7 +73,8 @@ ExtractionSpec header_spec(std::string name, std::string header, bool reference 
 
 /// A valid class D mutation with the given rules. It must pass validation: the evaluator's
 /// precondition.
-RequestDefinition mutation(std::vector<OutcomeRule> rules, std::vector<std::uint16_t> not_processed = {},
+RequestDefinition mutation(std::vector<OutcomeRule> rules,
+                           std::vector<std::uint16_t> not_processed = {},
                            std::vector<ExtractionSpec> extraction = {}) {
     RequestDefinition d;
     d.id = "create_item";
@@ -294,14 +295,14 @@ TEST_CASE("T23 201 with a body field gives Rejected by rule", "[outbound_outcome
 TEST_CASE("T24 unmatched mutation: every status class", "[outbound_outcome]") {
     const auto d = mutation({});
     const std::vector<std::pair<int, Out>> table = {
-        {99, Out::Ambiguous},      {100, Out::Ambiguous},   {199, Out::Ambiguous},
+        {99, Out::Ambiguous},      {100, Out::Ambiguous},     {199, Out::Ambiguous},
         {200, Out::EffectAssumed}, {204, Out::EffectAssumed}, {299, Out::EffectAssumed},
         {300, Out::EffectAssumed}, {302, Out::EffectAssumed}, {399, Out::EffectAssumed},
-        {400, Out::Rejected},      {401, Out::AuthFailed},  {404, Out::Rejected},
-        {407, Out::Ambiguous},     {408, Out::Ambiguous},   {409, Out::Ambiguous},
-        {429, Out::Throttled},     {499, Out::Ambiguous},   {500, Out::Ambiguous},
-        {501, Out::Ambiguous},     {502, Out::Ambiguous},   {503, Out::Ambiguous},
-        {504, Out::Ambiguous},     {505, Out::Ambiguous},   {599, Out::Ambiguous},
+        {400, Out::Rejected},      {401, Out::AuthFailed},    {404, Out::Rejected},
+        {407, Out::Ambiguous},     {408, Out::Ambiguous},     {409, Out::Ambiguous},
+        {429, Out::Throttled},     {499, Out::Ambiguous},     {500, Out::Ambiguous},
+        {501, Out::Ambiguous},     {502, Out::Ambiguous},     {503, Out::Ambiguous},
+        {504, Out::Ambiguous},     {505, Out::Ambiguous},     {599, Out::Ambiguous},
         {600, Out::Ambiguous},
     };
     for (const auto& [status, want] : table) {
@@ -312,7 +313,8 @@ TEST_CASE("T24 unmatched mutation: every status class", "[outbound_outcome]") {
     // 401 and 429 have their own rows, 2xx and 3xx are an assumed effect, and nothing else
     // (every 1xx, every other 4xx, every 5xx, and a status outside 100-599) is anything but
     // Ambiguous. Never Delivered, never NoEffect.
-    const std::set<int> rejected = {400, 403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 431};
+    const std::set<int> rejected = {400, 403, 404, 405, 406, 410, 411,
+                                    412, 413, 414, 415, 422, 428, 431};
     for (int s = 0; s <= 700; ++s) {
         Out want = Out::Ambiguous;
         if (s >= 200 && s <= 399)
@@ -400,7 +402,8 @@ TEST_CASE("T26 not_processed: NoEffect; a rule outranks it; none on a read", "[o
     CHECK(g.by_rule);
     CHECK(g.rule_index == std::optional<std::size_t>{0});
     // A pointer rule that does not match leaves the list to decide.
-    const auto ptr_then_list = mutation({lit_rule(404, 404, "/e", "x"s, RuleOutcome::Ambiguous)}, {404});
+    const auto ptr_then_list =
+        mutation({lit_rule(404, 404, "/e", "x"s, RuleOutcome::Ambiguous)}, {404});
     check_unmatched(got(ptr_then_list, 404, R"({"e":"y"})"), Out::NoEffect);
     CHECK(got(ptr_then_list, 404, R"({"e":"x"})").by_rule);
     // A pointer rule that cannot be decided stops before the list is read.
@@ -479,13 +482,16 @@ TEST_CASE("T-B2 unusable body: duplicate key, non-identity, empty, too deep: mut
         {"empty", "", false},
         {"too deep", nested(33), false},
         {"malformed", R"({"ok":)", false},
-        {"over the cap", R"({"ok":true,"pad":")" + std::string(kMaxResponseBodyBytes, 'a') + R"("})", false},
+        {"over the cap",
+         R"({"ok":true,"pad":")" + std::string(kMaxResponseBodyBytes, 'a') + R"("})", false},
     };
     const auto m = body_rule_mutation();
     const auto r = body_rule_read();
     for (const auto& b : bodies) {
         INFO(b.what);
-        const auto resp = [&](int status) { return Resp{status, b.text, {}, b.not_identity}; };
+        const auto resp = [&](int status) {
+            return Resp{status, b.text, {}, b.not_identity};
+        };
         for (const int status : {200, 201, 299}) {
             const auto v = eval(m, resp(status)).evaluation;
             INFO("mutation " << status);
@@ -513,7 +519,8 @@ TEST_CASE("T-B2 unusable body: duplicate key, non-identity, empty, too deep: mut
         R"({"ok":true,"pad":")" + std::string(kMaxResponseBodyBytes - 20, 'a') + R"("})";
     REQUIRE(at_cap.size() == kMaxResponseBodyBytes);
     CHECK(got(m, 200, at_cap).by_rule);
-    CHECK(got(mutation({ptr_rule(200, 299, "/0", RuleOutcome::Delivered)}), 200, nested(32)).by_rule);
+    CHECK(
+        got(mutation({ptr_rule(200, 299, "/0", RuleOutcome::Delivered)}), 200, nested(32)).by_rule);
     CHECK(got(m, 200, R"({"ok":true})").by_rule);
 }
 
@@ -571,18 +578,24 @@ TEST_CASE("T30b Retry-After fact on 200, 429, 503 and a 4xx", "[outbound_outcome
         CHECK_FALSE(v.evaluation.retry_after->beyond_horizon);
     }
     // It never changes the outcome: 429 stays Throttled, 200 stays EffectAssumed.
-    CHECK(eval(m, Resp{429, "", {{"Retry-After", "5"}}, false}).evaluation.outcome == Out::Throttled);
+    CHECK(eval(m, Resp{429, "", {{"Retry-After", "5"}}, false}).evaluation.outcome ==
+          Out::Throttled);
     CHECK(eval(m, Resp{200, "", {{"Retry-After", "5"}}, false}).evaluation.outcome ==
           Out::EffectAssumed);
     // A read carries it too.
     const auto r = read({});
-    CHECK(eval(r, Resp{503, "", {{"Retry-After", "7200"}}, false}).evaluation.retry_after->beyond_horizon);
+    CHECK(eval(r, Resp{503, "", {{"Retry-After", "7200"}}, false})
+              .evaluation.retry_after->beyond_horizon);
     // The largest of several, an unreadable one ignored, none readable or absent: no fact.
-    const auto several = eval(m, Resp{429, "", {{"Retry-After", "10"}, {"X", "1"}, {"RETRY-AFTER", "90"},
-                                                {"Retry-After", "soon"}}, false});
+    const auto several = eval(
+        m, Resp{429,
+                "",
+                {{"Retry-After", "10"}, {"X", "1"}, {"RETRY-AFTER", "90"}, {"Retry-After", "soon"}},
+                false});
     REQUIRE(several.evaluation.retry_after.has_value());
     CHECK(several.evaluation.retry_after->delay == std::chrono::seconds{90});
-    CHECK_FALSE(eval(m, Resp{429, "", {{"Retry-After", "soon"}}, false}).evaluation.retry_after.has_value());
+    CHECK_FALSE(eval(m, Resp{429, "", {{"Retry-After", "soon"}}, false})
+                    .evaluation.retry_after.has_value());
     CHECK_FALSE(eval(m, Resp{429, "", {}, false}).evaluation.retry_after.has_value());
     // A delay longer than the request's life is a fact, not an action: the outcome is unchanged.
     const auto beyond = eval(m, Resp{429, "", {{"Retry-After", "7200"}}, false});
@@ -610,15 +623,20 @@ TEST_CASE("T27 reference extraction failure gives EffectAssumed", "[outbound_out
     CHECK_FALSE(bad.evaluation.undecidable);
     CHECK_FALSE(bad.extracted.reference.has_value());
     REQUIRE(bad.extracted.faults.size() == 1);
-    CHECK(bad.extracted.faults[0] == std::pair<std::string, ExtractFault>{"ref", ExtractFault::NotScalar});
+    CHECK(bad.extracted.faults[0] ==
+          std::pair<std::string, ExtractFault>{"ref", ExtractFault::NotScalar});
     CHECK(bad.extracted.values.size() == 1); // the other value is still kept
     // Absent, null, too long: each fails the reference.
     CHECK(eval(d, Resp{200, R"({"n":7})", {}, false}).evaluation.outcome == Out::EffectAssumed);
     CHECK(eval(d, Resp{200, R"({"id":null})", {}, false}).evaluation.outcome == Out::EffectAssumed);
-    CHECK(eval(d, Resp{200, R"({"id":")" + std::string(kMaxExtractedBytes + 1, 'a') + R"("})", {}, false})
-              .evaluation.outcome == Out::EffectAssumed);
-    CHECK(eval(d, Resp{200, R"({"id":")" + std::string(kMaxExtractedBytes, 'a') + R"("})", {}, false})
-              .evaluation.outcome == Out::Delivered);
+    CHECK(
+        eval(
+            d,
+            Resp{200, R"({"id":")" + std::string(kMaxExtractedBytes + 1, 'a') + R"("})", {}, false})
+            .evaluation.outcome == Out::EffectAssumed);
+    CHECK(
+        eval(d, Resp{200, R"({"id":")" + std::string(kMaxExtractedBytes, 'a') + R"("})", {}, false})
+            .evaluation.outcome == Out::Delivered);
     // The 2xx body is unusable: JSON pointer specs are Absent, so the reference fails.
     const auto none = eval(d, Resp{200, "", {}, false});
     CHECK(none.evaluation.outcome == Out::EffectAssumed);
@@ -664,8 +682,8 @@ TEST_CASE("T27 other extraction failures are faults, outcome unchanged", "[outbo
                             {json_spec("a", "/a"), json_spec("b", "/b"), json_spec("c", "/c"),
                              json_spec("d", "/d"), header_spec("h", "X-Trace")});
     const auto v = eval(d, Resp{200,
-                                R"({"a":{},"b":"x\ny","c":")" + std::string(kMaxExtractedBytes + 1, 'z') +
-                                    R"(","d":true})",
+                                R"({"a":{},"b":"x\ny","c":")" +
+                                    std::string(kMaxExtractedBytes + 1, 'z') + R"(","d":true})",
                                 {{"X-Trace", "\xC3\x28"}},
                                 false});
     CHECK(v.evaluation.outcome == Out::Delivered);
@@ -694,12 +712,13 @@ TEST_CASE("T28 extraction runs only on a Delivered mutation", "[outbound_outcome
     const std::vector<ExtractionSpec> spec = {json_spec("id", "/id", true), json_spec("n", "/n")};
     const std::string body = R"({"id":"abc","n":7})";
     const auto m = mutation({status_rule(200, 299, RuleOutcome::Delivered),
-                             status_rule(400, 400, RuleOutcome::Rejected)}, {404}, spec);
+                             status_rule(400, 400, RuleOutcome::Rejected)},
+                            {404}, spec);
     const auto extracted = [&](const RequestDefinition& d, int status) {
         const auto v = eval(d, Resp{status, body, {}, false});
-        return std::pair{v.evaluation.outcome,
-                         v.extracted.reference.has_value() || !v.extracted.values.empty() ||
-                             !v.extracted.faults.empty()};
+        return std::pair{v.evaluation.outcome, v.extracted.reference.has_value() ||
+                                                   !v.extracted.values.empty() ||
+                                                   !v.extracted.faults.empty()};
     };
     CHECK(extracted(m, 200) == std::pair{Out::Delivered, true});
     // Rejected by rule, NoEffect by list, the table's Rejected and Ambiguous and Throttled,
@@ -779,27 +798,31 @@ TEST_CASE("T-SWEEP rule outcome: every outcome maps and evaluates", "[outbound_o
         Out want;
     };
     const Case cases[] = {
-        {RuleOutcome::Delivered, 200, Out::Delivered},   {RuleOutcome::Rejected, 400, Out::Rejected},
-        {RuleOutcome::AuthFailed, 401, Out::AuthFailed}, {RuleOutcome::Throttled, 429, Out::Throttled},
-        {RuleOutcome::Ambiguous, 409, Out::Ambiguous},   {RuleOutcome::EffectAssumed, 302, Out::EffectAssumed},
+        {RuleOutcome::Delivered, 200, Out::Delivered},
+        {RuleOutcome::Rejected, 400, Out::Rejected},
+        {RuleOutcome::AuthFailed, 401, Out::AuthFailed},
+        {RuleOutcome::Throttled, 429, Out::Throttled},
+        {RuleOutcome::Ambiguous, 409, Out::Ambiguous},
+        {RuleOutcome::EffectAssumed, 302, Out::EffectAssumed},
     };
     static_assert(std::size(cases) == static_cast<std::size_t>(RuleOutcome::kCount));
     // The sweep runs every enumerator through the real dispatch: evaluate_response with a rule that
     // names it, on a response whose unmatched answer is never the rule's.
-    const auto failed = yuzu::server::outbound::test::sweep_failures<RuleOutcome>([&](RuleOutcome e) {
-        const auto& c = cases[static_cast<std::size_t>(e)];
-        if (c.rule != e)
-            return false;
-        RequestDefinition d;
-        d.id = "sweep";
-        d.effect = Effect::Mutation;
-        d.method = HttpMethod::Post;
-        d.guarantee = NoGuaranteeDecl{};
-        d.rules = {status_rule(c.status, c.status, e)};
-        const auto v = eval(d, Resp{c.status, "", {}, false}).evaluation;
-        return v.by_rule && v.outcome == c.want && v.rule_index == std::optional<std::size_t>{0} &&
-               !v.undecidable;
-    });
+    const auto failed =
+        yuzu::server::outbound::test::sweep_failures<RuleOutcome>([&](RuleOutcome e) {
+            const auto& c = cases[static_cast<std::size_t>(e)];
+            if (c.rule != e)
+                return false;
+            RequestDefinition d;
+            d.id = "sweep";
+            d.effect = Effect::Mutation;
+            d.method = HttpMethod::Post;
+            d.guarantee = NoGuaranteeDecl{};
+            d.rules = {status_rule(c.status, c.status, e)};
+            const auto v = eval(d, Resp{c.status, "", {}, false}).evaluation;
+            return v.by_rule && v.outcome == c.want &&
+                   v.rule_index == std::optional<std::size_t>{0} && !v.undecidable;
+        });
     CHECK(failed.empty());
 }
 
@@ -863,19 +886,21 @@ TEST_CASE("T-OUT rule outcome: refusals and fail closed", "[outbound_outcome]") 
 TEST_CASE("T31e neutral definitions through evaluate_response", "[outbound_outcome]") {
     // A create that answers 201 with a Location header, a record id in the body and a vendor error
     // code; and an update with a not-processed list.
-    const auto create = mutation(
-        {lit_rule(200, 299, "/status", "failed"s, RuleOutcome::Rejected),
-         lit_rule(409, 409, "/error/code", "duplicate"s, RuleOutcome::Ambiguous),
-         status_rule(201, 201, RuleOutcome::Delivered),
-         status_rule(200, 200, RuleOutcome::Delivered)},
-        {}, {header_spec("where", "Location", true), json_spec("record", "/record/id")});
-    const auto ok = eval(create, Resp{201, R"({"record":{"id":42}})", {{"Location", "/items/42"}}, false});
+    const auto create =
+        mutation({lit_rule(200, 299, "/status", "failed"s, RuleOutcome::Rejected),
+                  lit_rule(409, 409, "/error/code", "duplicate"s, RuleOutcome::Ambiguous),
+                  status_rule(201, 201, RuleOutcome::Delivered),
+                  status_rule(200, 200, RuleOutcome::Delivered)},
+                 {}, {header_spec("where", "Location", true), json_spec("record", "/record/id")});
+    const auto ok =
+        eval(create, Resp{201, R"({"record":{"id":42}})", {{"Location", "/items/42"}}, false});
     CHECK(ok.evaluation.outcome == Out::Delivered);
     CHECK(ok.evaluation.rule_index == std::optional<std::size_t>{2});
     CHECK(ok.extracted.reference == std::optional<std::string>{"/items/42"});
     REQUIRE(ok.extracted.values.size() == 1);
     CHECK(ok.extracted.values[0] == std::pair<std::string, std::string>{"record", "42"});
-    const auto failed = eval(create, Resp{201, R"({"status":"failed"})", {{"Location", "/x"}}, false});
+    const auto failed =
+        eval(create, Resp{201, R"({"status":"failed"})", {{"Location", "/x"}}, false});
     CHECK(failed.evaluation.outcome == Out::Rejected);
     CHECK(failed.evaluation.rule_index == std::optional<std::size_t>{0});
     CHECK(failed.extracted.reference == std::nullopt);

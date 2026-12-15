@@ -57,7 +57,7 @@ Owner: `server/core/src/outbound_encoders.hpp`.
 
 ## Registry
 
-Owner: `server/core/src/outbound_registry.hpp`. Registry version 2 (`kOutboundRegistryVersion`).
+Owner: `server/core/src/outbound_registry.hpp`. Registry version 3 (`kOutboundRegistryVersion`).
 Each enum is closed: a fixed number of enumerators, one stable snake_case `name()` each, and
 `"unknown"` for anything else. A pack names an enumerator by that text. Adding an enumerator
 raises the version and gives it an implementation (and a contract row where the enum has a
@@ -81,11 +81,14 @@ raises the version and gives it an implementation (and a contract row where the 
 | `DataClass` | `operational`, `personal` |
 
 Since PR 1.1c-1 the renderer acts on `EncoderPosition` and `BodyEncoding` and checks the auth
-header name for `AuthScheme`, and the Retry-After reader acts on `ThrottleSource`. No code applies
-a credential and no code evaluates a response yet; those are later PRs.
+header name for `AuthScheme`, and the Retry-After reader acts on `ThrottleSource`. Since PR
+1.1c-2 the credential injector acts on `AuthScheme`, and the response evaluator acts on
+`RuleOutcome` and `ExtractionSource`.
 
 Registry version 2 (PR 1.1c-1) added three bounds (below) and widened what
 `kMaxRequestBodyBytes` bounds, from the serialised body template to the rendered body as well.
+Registry version 3 (PR 1.1c-2) added two bounds (below): the response body the evaluator parses
+and one extracted value.
 
 Left out of the registry on purpose, because nothing in the first release calls them: a lookup
 or probe read role, an equality filter dialect, a response-cardinality check, and the two
@@ -143,7 +146,9 @@ definition's id, but only when it is a valid identifier, and for a duplicate id 
   Added in registry version 2 (used by the renderer and the Retry-After reader, below): a
   rendered path and query of at most 8192 bytes (`kMaxPathAndQueryBytes`); a Retry-After delay
   held at 366 days (`kMaxRetryAfterSaturation`); a Retry-After horizon of at most 72 hours
-  (`kRetryAfterHorizonCap`).
+  (`kRetryAfterHorizonCap`). Added in registry version 3 (used by the evaluator, below): a
+  response body of at most 1 MiB (`kMaxResponseBodyBytes`) and an extracted value of at most 1 KiB
+  (`kMaxExtractedBytes`).
 - Reserved headers (any letter case, plus every name starting `Proxy-`): Host, Content-Length,
   Transfer-Encoding, Connection, Expect, Accept-Encoding, Authorization, Cookie, Content-Type,
   TE, Upgrade, Keep-Alive, Trailer, X-HTTP-Method-Override, Content-Encoding, Via, Forwarded,
@@ -153,8 +158,8 @@ definition's id, but only when it is a valid identifier, and for a duplicate id 
 
 Rules are ordered; a rule has a status range (100 to 599, inclusive), optionally a pointer into
 the JSON body and a literal to compare, and an outcome. A literal needs a pointer. Rules are
-matched in order and the first match wins (the response evaluator, a later PR, implements
-this); the validator does not detect a rule that an earlier rule shadows.
+matched in order and the first match wins (the response evaluator, below, implements this); the
+validator does not detect a rule that an earlier rule shadows.
 
 | Rule | Refused when |
 |---|---|
@@ -281,7 +286,151 @@ Owner: `server/core/src/outbound_retry_after.{hpp,cpp}` (`parse_retry_after`, `r
   between 0 and 72 hours. A delay is not cut to the horizon: `beyond_horizon` is `delay > horizon`
   and nothing more. A request at or past its expiry has horizon 0.
 - `read_throttle` for `retry_after` reads every header named `Retry-After`, ignoring case, and
-  returns the readable one with the largest delay; none readable is no result.
+  returns the readable one with the largest delay; none readable is no result. The evaluator
+  (below) reads it from the headers of every response and never lets it change the outcome.
+
+## Response evaluation
+
+Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`evaluate_response`, `to_contract`).
+Pure: no I/O, no clock (`now` is passed in), no secret type; stateless, so safe to call from
+several threads. The definition must have passed `validate_definition`. The outcomes are
+`delivered`, `rejected`, `auth_failed`, `throttled`, `ambiguous`, `effect_assumed`, `no_effect`
+and `read_failed` (`ContractOutcome`); there is no conflict outcome.
+
+The steps, in order:
+
+0. Retry-After is read from the headers of every response (see Retry-After). It is a fact beside
+   the outcome and never changes it.
+1. The rules, in order. A rule is considered when its status range holds the status (both ends
+   included). A rule with no pointer matches. A rule with a pointer needs the body as strict JSON
+   (`parse_strict`, at most 1 MiB), read at most once and only when such a rule is reached. With
+   the body parsed, the value at the pointer is read with a const lookup (`pointer_get`): a
+   missing value, `/-` and a non-canonical index such as `/01` read nothing and do not match. With
+   no literal, the rule matches when the value is present and not null. With a literal: a string
+   matches the same string; an integer literal matches a JSON integer of the same value (an
+   unsigned value above `INT64_MAX` matches no literal, and a float never matches); a boolean
+   matches the same boolean; the null literal matches a present JSON null. The first matching rule
+   decides, with `by_rule` and `rule_index` set.
+   If the body is not usable (empty, not identity-encoded, or refused by the parser: a duplicate
+   key, too deep, too many values, not UTF-8, malformed, over 1 MiB), a pointer rule that is
+   reached cannot be decided, and the evaluation stops there with `undecidable` set: a mutation
+   with a 2xx status is `effect_assumed`, a mutation with any other status is `ambiguous` (even
+   when a status default such as 401 or 429 exists: no default is substituted), and a read is
+   `read_failed`. A rule whose status range does not hold the status is skipped and never stops
+   the evaluation, and a rule without a pointer that comes before a pointer rule still decides.
+   Keep pointer rules off statuses that carry no body: a 204, or a 3xx with an empty body, under a
+   pointer rule is the case above.
+2. On a mutation, a status in the definition's not-processed list is `no_effect`, with `by_rule`
+   false. A rule that matched comes first, so a status that is both in the list and in a rule
+   takes the rule's outcome. A read has no list.
+3. Otherwise a table by status, with `by_rule` false. Only a rule can say `delivered` on a
+   mutation.
+
+| Status | Mutation | Read |
+|---|---|---|
+| 200-299 | `effect_assumed` | `delivered` |
+| 300-399 | `effect_assumed` | `read_failed` |
+| 401 | `auth_failed` | `auth_failed` |
+| 408 | `ambiguous` | `read_failed` |
+| 429 | `throttled` | `throttled` |
+| 400, 403, 404, 405, 406, 410-415, 422, 428, 431 | `rejected` | `rejected` |
+| any other 400-499 (407, 409, 425, 499, ...) | `ambiguous` | `rejected` |
+| 500-599 | `ambiguous` | `read_failed` |
+| below 200, or above 599 | `ambiguous` | `read_failed` |
+
+   The mutation column uses the same list and predicate as the validator
+   (`kNoEffectStatuses` and `is_ambiguous_only_status` in `outbound_request_definition.hpp`): a 1xx,
+   4xx or 5xx status that is not on the no-effect list is never read as "it did not happen".
+4. Extraction (below), only when the outcome is `delivered` and the definition is a mutation.
+
+A rule may map a status range to `ambiguous` on a mutation, which overrides the status default. A
+rule that yields `ambiguous` has `by_rule` set. What happens after an `ambiguous` (waiting for an
+operator, a probe) is not decided here.
+
+Fail closed on a definition that was not validated: a rule outcome outside the enum gives
+`ambiguous` on a mutation and `read_failed` on a read, with `undecidable` set; on a read, a rule
+that says `ambiguous` or `effect_assumed` is read the same way; an effect outside the enum gives
+`ambiguous`; a read never extracts. These functions do not throw a JSON error. Only an
+allocation failure (`std::bad_alloc`) can escape: `pointer_get` is not `noexcept`.
+
+## Extraction values
+
+Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`extract_one` and the last step of
+`evaluate_response`). The specs are those validated above.
+
+- Only a `delivered` mutation extracts. A read never does, and neither does any other outcome.
+- A JSON pointer spec reads the parsed body: a string as it is, an integer as decimal, a boolean
+  as `true` or `false`. An object, an array, a float or null is `NotScalar`; a missing value is
+  `Absent`. If the body is not usable, every pointer spec is `Absent`. A response header spec
+  reads the headers whatever the state of the body: the first header of that name, ignoring
+  case, kept as opaque text (never parsed as a URL or a date); none is `Absent`. A header
+  reference therefore survives an unusable body.
+- A value is then refused when it is longer than 1 KiB (`TooLong`), holds a byte below 0x20 or DEL
+  (`ControlByte`), or is not well-formed UTF-8 (`NotUtf8`), checked in that order.
+- The value of the spec marked as the reference goes to `reference`; the others go to `values`,
+  in definition order. A spec that could not be read goes to `faults` as its name and a code,
+  never a value.
+- A reference that could not be read turns `delivered` into `effect_assumed` (a success whose
+  record cannot be named); `by_rule` and `rule_index` stay as they were. Any other spec that could
+  not be read is a fault and the outcome stays `delivered`.
+
+## Transport adapter
+
+Owner: `server/core/src/outbound_prepare.hpp` (header only). With the credential injector it is
+the only 1.1 code that includes the transport header (`outbound_transport.hpp`).
+
+- `to_prepared_request` makes the transport's request from a rendered one. The URL is the scheme,
+  `://`, the host and port, then the rendered path and query unchanged; the transport sends that
+  target byte for byte. The method is the upper-case name. A method outside the enum is
+  `BadMethod`, a scheme other than exactly `http` or `https` is `BadScheme`, and a host and port
+  that is empty or holds a byte of 0x20 or below, DEL, 0x80 or above, or one of `/ ? # @ \` is
+  `BadHostPort`, checked in that order; the input is moved from only when all three pass. The
+  transport validates the request again when it sends. The auth record is returned beside the
+  request.
+- `classify_send_result` maps the transport's result on its outcome, after checking that the
+  outcome is the one its reason implies; a result that disagrees with itself is `ambiguous` on a
+  mutation and `read_failed` on a read, undecidable. A complete response (`Definite`) goes through
+  `evaluate_response`. On a mutation, `NotSent` is `no_effect`, `Ambiguous` is `ambiguous` and
+  `EffectAssumed` is `effect_assumed`; on a read each of these is `read_failed`. Only a complete
+  response carries a Retry-After fact or extracted values. The transport's reason is returned for
+  logs and takes no part in the verdict.
+- The response body bound of the evaluator (1 MiB) is tied to `OutboundBodyCap::StatusOnly` by a
+  unit test, because the registry header cannot include the header that defines the latter.
+
+## Credential injection
+
+Owner: `server/core/src/outbound_credential_injection.hpp` (header only). The renderer holds no
+secret; this is the one place a credential is put into a request.
+
+- The header is `Authorization` for `basic` and `bearer_static`, and the connection's header name
+  for `api_key_header`, which must be a request header name (a token without `_`) that is not
+  reserved (`BadHeaderName`). `none` adds nothing. A header of that name already on the request,
+  in any letter case, is `HeaderPresent`; an existing header is never edited.
+- `basic`: `Basic ` and the base64 of the user, `:` and the secret (RFC 7617). The user may be
+  empty and may hold any byte but `:` (`BasicUserColon`); the secret must not be empty
+  (`BadCredentialBytes`). `bearer_static`: `Bearer ` and the secret. `api_key_header`: the secret.
+  For the last two the secret must be non-empty with every byte in 0x21 to 0x7E
+  (`BadCredentialBytes`).
+- All or nothing: a fault leaves the request unchanged. A fault is a one-byte code and carries no
+  credential byte. The temporaries made from the credential are zeroed with `yuzu::secure_zero`
+  when the function ends, including by an exception. After success the request holds the secret
+  in its header; the caller wipes it after the send returns, and the copies the HTTP library makes
+  are not reachable from here.
+- The function does not look at the URL: a credential is attached to an `http` request as readily
+  as to an `https` one.
+
+## Known limits
+
+- Validation does not cap the number of parts in a header template (only the value's worst-case
+  length), does not refuse a repeated status in the not-processed list, and does not refuse a
+  variable that is declared and never used. The evaluator reads the parsed half of a rule's or
+  an extraction's pointer, never its text; a hand-built pair whose two halves disagree is refused
+  by validation, not by the evaluator.
+- `Definite` from the transport means a complete response was read, not that the server acted on
+  the request body.
+- The evaluator reports facts. It does not retry, wait, probe or give up, and it does not check a
+  request's expiry itself.
+- No retention rule and no queue cap exist in this code.
 
 ## Neutrality floor
 
@@ -307,8 +456,13 @@ and in the 1.11 contract suite, which are outside this floor.
 - `server/core/src/outbound_request_definition.hpp`, `server/core/src/outbound_request_definition.cpp`
 - `server/core/src/outbound_render.hpp`, `server/core/src/outbound_render.cpp`
 - `server/core/src/outbound_retry_after.hpp`, `server/core/src/outbound_retry_after.cpp`
+- `server/core/src/outbound_outcome_rules.hpp`, `server/core/src/outbound_outcome_rules.cpp`
+- `server/core/src/outbound_prepare.hpp`, `server/core/src/outbound_credential_injection.hpp`
 - `tests/unit/server/test_outbound_encoders.cpp`, `tests/unit/server/test_outbound_strict_json.cpp`
 - `tests/unit/server/test_outbound_registry.cpp`, `tests/unit/server/test_outbound_definition_validate.cpp`
 - `tests/unit/server/test_outbound_render.cpp`, `tests/unit/server/test_outbound_retry_after.cpp`,
   `tests/unit/server/outbound_sweep_support.hpp`
+- `tests/unit/server/test_outbound_outcome_rules.cpp`,
+  `tests/unit/server/test_outbound_extraction.cpp`, `tests/unit/server/test_outbound_prepare.cpp`,
+  `tests/unit/server/test_outbound_injection.cpp`
 - `tests/test_outbound_seam_lexical.py`

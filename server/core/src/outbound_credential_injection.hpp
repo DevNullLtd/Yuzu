@@ -31,8 +31,8 @@
 /// without making a second copy of a request that then holds a secret; the all-or-nothing rule
 /// above is what keeps the in-place change safe.
 ///
-/// The cleartext rule (no credential on an `http` URL) is not checked here; it belongs to whoever
-/// chooses the connection's scheme.
+/// This function does not look at the request's URL: a credential is attached to an `http`
+/// request as readily as to an `https` one.
 ///
 /// Pure apart from the include of the transport's request type: no httplib, no store, no secret
 /// type, no logging. The base64 encoder is private to this file (namespace detail).
@@ -76,7 +76,7 @@ namespace detail {
 
 /// Zeroes the string it holds when it goes out of scope, by every route.
 class ZeroOnExit {
-  public:
+public:
     explicit ZeroOnExit(std::string& s) noexcept : s_(s) {}
     ~ZeroOnExit() { ::yuzu::secure_zero(s_); }
     ZeroOnExit(const ZeroOnExit&) = delete;
@@ -84,7 +84,7 @@ class ZeroOnExit {
     ZeroOnExit(ZeroOnExit&&) = delete;
     ZeroOnExit& operator=(ZeroOnExit&&) = delete;
 
-  private:
+private:
     std::string& s_;
 };
 
@@ -92,7 +92,9 @@ class ZeroOnExit {
 inline void append_base64(std::string& out, std::string_view bytes) {
     constexpr std::string_view kAlphabet =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const auto at = [&](std::size_t i) { return std::uint32_t{static_cast<unsigned char>(bytes[i])}; };
+    const auto at = [&](std::size_t i) {
+        return std::uint32_t{static_cast<unsigned char>(bytes[i])};
+    };
     std::size_t i = 0;
     for (; i + 3 <= bytes.size(); i += 3) {
         const std::uint32_t n = (at(i) << 16) | (at(i + 1) << 8) | at(i + 2);

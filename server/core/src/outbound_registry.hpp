@@ -2,9 +2,9 @@
 
 /// @file outbound_registry.hpp
 /// The closed, versioned vocabulary of the outbound REST engine (PR 1.1b): the enums a request
-/// definition may use, their stable names, the numeric bounds the validator, the renderer and the
-/// Retry-After reader read from here, and the reserved header list. Pure and header-only: no I/O,
-/// no store, no transport, no secret type.
+/// definition may use, their stable names, the numeric bounds the validator, the renderer, the
+/// Retry-After reader and the response evaluator read from here, and the reserved header list. Pure
+/// and header-only: no I/O, no store, no transport, no secret type.
 ///
 /// Closed means closed. Each enum below has a fixed number of enumerators, ending in `kCount`
 /// (the count, not a value), and `name()` is the spelling a pack uses for each. The rule for
@@ -198,8 +198,8 @@ template <class E>
 }
 
 // --- bounds ------------------------------------------------------------------------------------
-// The numeric bounds the validator, the renderer and the Retry-After reader read from here. The
-// contract doc lists these and the rest.
+// The numeric bounds the validator, the renderer, the Retry-After reader and the response evaluator
+// read from here. The contract doc lists these and the rest.
 // Not here, as literals in outbound_request_definition.cpp: the 64-byte name length, the 20 and 5
 // byte worst cases of an Integer and a Boolean in a header value, and the 100 to 599 status range.
 
