@@ -17,6 +17,8 @@
 ///     or the body, ASCII in a header), and a path constant is plain unreserved bytes, so it
 ///     needs no encoding and cannot spell a dot segment.
 ///   - none of the reserved headers can be set, and no header name repeats (ignoring ASCII case).
+///     A request header name, including the wire key carrier header, may not contain `_`: a
+///     receiver may read it as `-`. A response header name that an extraction reads may.
 ///     No query name repeats either: two query names are a repeat when they are equal after ASCII
 ///     case-folding and after reading `.` and space as `_`.
 ///   - on a mutation, an outcome rule cannot read 100 to 199, 408, 425, 499, 500 to 599 or a
