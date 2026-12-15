@@ -32,7 +32,9 @@
 #include "test_forensics_tier_fixture.hpp" // #4990
 #include "test_mgmt_group_pg_helper.hpp"
 #include "test_policy_capability_fixture.hpp"
+#include "compliance_model.hpp"
 #include "policy_evaluator.hpp"
+#include "policy_restricted_verdict.hpp" // #9402
 #include "policy_store.hpp"
 #include "response_store.hpp"
 
@@ -164,6 +166,9 @@ struct Harness {
     // short-circuits the WHOLE batch and must keep doing exactly that for
     // its own (still-passing) test.
     std::set<std::string> route_degraded_agents;
+    // #9402: the plugin the fake dispatch_fn records on the stored row when it differs from the
+    // dispatched one (the row's server-recorded plugin is what decides whether it is restricted).
+    std::optional<std::string> stored_plugin_override;
 
     std::string group_id;
 
@@ -287,7 +292,7 @@ struct Harness {
                 r.agent_id = a;
                 r.status = it->second.first;
                 r.output = it->second.second;
-                r.plugin = plugin;
+                r.plugin = stored_plugin_override.value_or(plugin);
                 r.execution_id = execid;
                 r.timestamp = fake_now;
                 rs.store(r);
@@ -1669,8 +1674,8 @@ TEST_CASE("policy evaluator: a scope-expression policy's target resolution repor
                 .status() == PGRES_COMMAND_OK);
 }
 
-TEST_CASE("policy evaluator: a Forensics-plugin check scores unknown and stores no output "
-          "(#4990)",
+TEST_CASE("policy evaluator: a Forensics-tier check gets a verdict and stores only the fixed token "
+          "(#4990, #9402)",
           "[pg][policy][evaluator][forensics_tier]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -1678,9 +1683,7 @@ TEST_CASE("policy evaluator: a Forensics-plugin check scores unknown and stores 
     constexpr const char* kMarker = "marker-4990-check-output";
     const std::string plugin = yuzu::server::test::kForensicsPlugin;
     h.canned["agentA|" + plugin] = {1, out_json("hostname", kMarker)};
-    h.canned["agentB|" + plugin] = {1, out_json("hostname", kMarker)};
-    // The expression would be COMPLIANT if the row were read: it is not, so the verdict cannot
-    // come from Forensics output.
+    h.canned["agentB|" + plugin] = {1, out_json("hostname", "")};
     auto pid = h.author("result.hostname != ''", /*with_fix=*/false, /*interval=*/0,
                         "test.check_forensic");
 
@@ -1690,15 +1693,79 @@ TEST_CASE("policy evaluator: a Forensics-plugin check scores unknown and stores 
     ev.tick(true);
 
     REQUIRE(h.dispatch_calls == 1);
-    CHECK(h.dispatched_plugins.front() == plugin); // the system-caller dispatch itself still ran
+    CHECK(h.dispatched_plugins.front() == plugin);
+    // The verdict comes from the Forensics-tier answer; the stored result is the fixed token.
+    CHECK(h.status_of(pid, "agentA") == "compliant");
+    CHECK(h.status_of(pid, "agentB") == "non_compliant");
     for (const char* agent : {"agentA", "agentB"}) {
-        CHECK(h.status_of(pid, agent) == "unknown");
         auto st = h.ps.get_agent_status(pid, agent);
         REQUIRE(st.has_value());
         REQUIRE(st->has_value());
-        CHECK((*st)->check_result.empty());
+        CHECK((*st)->check_result == kRestrictedCheckResult);
         CHECK((*st)->check_result.find(kMarker) == std::string::npos);
     }
+}
+
+TEST_CASE("policy evaluator: a row with an empty stored plugin gets its verdict and the fixed token "
+          "(#9402)",
+          "[pg][policy][evaluator][forensics_tier]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    constexpr const char* kMarker = "marker-9402-empty-plugin";
+    h.stored_plugin_override = "";
+    h.canned["agentA|checkp"] = {1, out_json("hostname", kMarker)};
+    h.canned["agentB|checkp"] = {1, out_json("hostname", "")};
+    auto pid = h.author("result.hostname != ''");
+
+    PolicyEvaluator ev(h.deps());
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
+    h.fake_now += 20;
+    ev.tick(true);
+
+    CHECK(h.status_of(pid, "agentA") == "compliant");
+    CHECK(h.status_of(pid, "agentB") == "non_compliant");
+    for (const char* agent : {"agentA", "agentB"}) {
+        auto st = h.ps.get_agent_status(pid, agent);
+        REQUIRE(st.has_value());
+        REQUIRE(st->has_value());
+        CHECK((*st)->check_result == kRestrictedCheckResult);
+        CHECK((*st)->check_result.find(kMarker) == std::string::npos);
+    }
+}
+
+TEST_CASE("policy evaluator: a throwing evaluation over a restricted row stores the fixed token and "
+          "logs no answer bytes (#9402)",
+          "[pg][policy][evaluator][forensics_tier]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    constexpr const char* kMarker = "marker-9402-hook-text";
+    h.stored_plugin_override = "";
+    h.canned["agentA|checkp"] = {1, out_json("hostname", "yuzu-a")};
+    auto pid = h.author("result.hostname != ''");
+
+    yuzu::MetricsRegistry metrics;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    deps.before_evaluate_hook = [&](const std::string&) { throw std::runtime_error(kMarker); };
+    PolicyEvaluator ev(deps);
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
+    h.fake_now += 20;
+
+    yuzu::test::LogCapture cap(spdlog::level::trace);
+    ev.tick(true);
+    cap.stop();
+
+    CHECK(h.status_of(pid, "agentA") == "error");
+    auto st = h.ps.get_agent_status(pid, "agentA");
+    REQUIRE(st.has_value());
+    REQUIRE(st->has_value());
+    CHECK((*st)->check_result == kRestrictedCheckResult);
+    CHECK(cap.text().find(kMarker) == std::string::npos);
+    CHECK(cap.text().find("restricted_answer") != std::string::npos);
+    CHECK(metrics.counter("yuzu_server_policy_unevaluable_responses_total", {{"reason", "exception"}})
+              .value() == 1);
 }
 
 TEST_CASE("policy evaluator: an ordinary check still gets its verdict and stored output (#4990 "
@@ -1740,6 +1807,23 @@ TEST_CASE("policy evaluator: an unwired Forensics plugin set scores every check 
     h.fake_now += 20;
     ev.tick(true);
     CHECK(h.status_of(pid, "agentA") == "unknown");
+
+    // A check on a Forensics-tier action reads nothing either without the set (#9402).
+    const std::string plugin = yuzu::server::test::kForensicsPlugin;
+    h.canned["agentA|" + plugin] = {1, out_json("hostname", "yuzu-a")};
+    h.canned["agentB|" + plugin] = {1, out_json("hostname", "yuzu-b")};
+    h.dispatch_calls = 0;
+    auto forensic = h.author("result.hostname != ''", /*with_fix=*/false, /*interval=*/0,
+                             "test.check_forensic");
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(forensic)).empty());
+    h.fake_now += 20;
+    ev.tick(true);
+    CHECK(h.dispatch_calls == 1);
+    CHECK(h.status_of(forensic, "agentA") == "unknown");
+    auto st = h.ps.get_agent_status(forensic, "agentA");
+    REQUIRE(st.has_value());
+    REQUIRE(st->has_value());
+    CHECK((*st)->check_result.empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -4132,4 +4216,233 @@ TEST_CASE("policy snapshot (D4): re-approving a fragment heals its blocked polic
     ev.tick(false);
     CHECK(h.status_of(pid, "agentA") == "non_compliant"); // the device's own result replaced `blocked`
     CHECK(h.dispatch_calls == 1);
+}
+
+// ---------------------------------------------------------------------------
+// #9402: a check on an ungated Forensics-tier action is dispatched and scored; the answer reaches
+// the verdict and nothing else. The pairs are real rows of the full production registry.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("policy evaluator: certificates.discover gets a verdict and no sink holds a byte of the answer "
+          "(#9402)",
+          "[pg][policy][evaluator][forensics_tier]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    AuditStore audit{pool};
+    REQUIRE(audit.is_open());
+    constexpr const char* kMarker = "marker-9402-discover-answer";
+    constexpr const char* kMarkerB = "marker-9402-discover-answer-b"; // the non_compliant answer's note
+    h.canned["agentA|certificates"] = {1, out_json("hostname", kMarker)};
+    h.canned["agentB|certificates"] = {1, out_json2("hostname", "", "note", kMarkerB)};
+    const auto check = define_real_pair(h, "certificates", "discover");
+    const auto pid = author_real_pairs(h, check);
+
+    yuzu::MetricsRegistry metrics;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    deps.audit_store = &audit;
+    PolicyEvaluator ev(deps);
+
+    yuzu::test::LogCapture cap(spdlog::level::trace);
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
+    h.fake_now += 20;
+    ev.tick(true);
+    cap.stop();
+
+    CHECK(pair_was_dispatched(h, "certificates.discover"));
+    CHECK(h.status_of(pid, "agentA") == "compliant");
+    CHECK(h.status_of(pid, "agentB") == "non_compliant");
+    // Neither answer's marker reaches the status JSON, an audit row, the log or the metrics text.
+    AuditQuery q;
+    q.limit = 100;
+    auto rows = audit.query(q);
+    REQUIRE(rows.has_value());
+    const auto exposition = metrics.serialize();
+    for (const char* marker : {kMarker, kMarkerB}) {
+        INFO("marker " << marker);
+        for (const char* agent : {"agentA", "agentB"}) {
+            auto st = h.ps.get_agent_status(pid, agent);
+            REQUIRE(st.has_value());
+            REQUIRE(st->has_value());
+            CHECK((*st)->check_result == kRestrictedCheckResult); // exactly the token
+            CHECK(policy_agent_status_json(**st).dump().find(marker) == std::string::npos);
+        }
+        for (const auto& r : *rows) {
+            CHECK(r.detail.find(marker) == std::string::npos);
+            CHECK(r.target_id.find(marker) == std::string::npos);
+        }
+        CHECK(cap.text().find(marker) == std::string::npos);
+        CHECK(exposition.find(marker) == std::string::npos);
+    }
+    CHECK(metrics.counter("yuzu_server_policy_verdicts_total", {{"status", "compliant"}}).value() == 1);
+    CHECK(metrics.counter("yuzu_server_policy_verdicts_total", {{"status", "non_compliant"}}).value() == 1);
+}
+
+// ---------------------------------------------------------------------------
+// #9402: the error, unknown and provenance arms of a restricted verdict. Every case seeds a marker
+// in the stored answer and asserts it reaches neither the stored result nor the log.
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr const char* kRestrictedMarker = "marker-9402-restricted";
+
+std::string stored_check_result(Harness& h, const std::string& pid, const std::string& agent) {
+    auto st = h.ps.get_agent_status(pid, agent);
+    REQUIRE(st.has_value());
+    REQUIRE(st->has_value());
+    return (*st)->check_result;
+}
+
+// The reason labels of yuzu_server_policy_unevaluable_responses_total in the exposition text.
+std::set<std::string> unevaluable_reason_labels(yuzu::MetricsRegistry& metrics) {
+    const std::string text = metrics.serialize();
+    const std::string key = "yuzu_server_policy_unevaluable_responses_total{reason=\"";
+    std::set<std::string> out;
+    for (auto at = text.find(key); at != std::string::npos; at = text.find(key, at + 1)) {
+        const auto begin = at + key.size();
+        out.insert(text.substr(begin, text.find('"', begin) - begin));
+    }
+    return out;
+}
+
+// Evaluate the policy once, past the grace window, capturing the log.
+std::string run_policy(Harness& h, PolicyEvaluator& ev, const std::string& pid) {
+    yuzu::test::LogCapture cap(spdlog::level::trace);
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
+    h.fake_now += 20;
+    ev.tick(true);
+    cap.stop();
+    return cap.text();
+}
+
+} // namespace
+
+TEST_CASE("policy evaluator: a restricted check whose plugin failed, nested too deep or failed its "
+          "expression gives error and the fixed token (#9402)",
+          "[pg][policy][evaluator][forensics_tier]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    const std::string plugin = yuzu::server::test::kForensicsPlugin;
+    h.canned["agentA|" + plugin] = {2, kRestrictedMarker}; // the plugin itself failed
+    h.canned["agentB|" + plugin] = {1, out_json_deep(kRestrictedMarker, 35)}; // past the depth guard
+    REQUIRE(h.mg.add_member(h.group_id, "agentC").has_value());
+    h.canned["agentC|" + plugin] = {
+        1, std::string(R"({"columns":[{"name":"num","type":"string"},{"name":"den","type":"string"},)") +
+               R"({"name":"note","type":"string"}],"rows":[{"num":"10","den":"0","note":")" +
+               kRestrictedMarker + R"("}]})"};
+    auto pid = h.author("result.num / result.den", /*with_fix=*/false, /*interval=*/0,
+                        "test.check_forensic");
+
+    yuzu::MetricsRegistry metrics;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+    const auto log = run_policy(h, ev, pid);
+
+    for (const char* agent : {"agentA", "agentB", "agentC"}) {
+        INFO("agent " << agent);
+        CHECK(h.status_of(pid, agent) == "error");
+        CHECK(stored_check_result(h, pid, agent) == kRestrictedCheckResult);
+    }
+    CHECK(log.find(kRestrictedMarker) == std::string::npos);
+    CHECK(metrics.counter("yuzu_server_policy_unevaluable_responses_total", {{"reason", "depth"}}).value() == 1);
+    CHECK(metrics.counter("yuzu_server_policy_unevaluable_responses_total", {{"reason", "expression"}}).value() == 1);
+    // The reason labels stay the closed set.
+    for (const auto& label : unevaluable_reason_labels(metrics))
+        CHECK((label == "depth" || label == "exception" || label == "expression"));
+}
+
+TEST_CASE("policy evaluator: a restricted check with no response is unknown with an empty result (#9402)",
+          "[pg][policy][evaluator][forensics_tier]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    auto pid = h.author("result.hostname != ''", /*with_fix=*/false, /*interval=*/0, "test.check_forensic");
+
+    PolicyEvaluator ev(h.deps());
+    run_policy(h, ev, pid);
+
+    CHECK(h.status_of(pid, "agentA") == "unknown");
+    CHECK(stored_check_result(h, pid, "agentA").empty());
+}
+
+TEST_CASE("policy evaluator: bad_alloc over a restricted row leaves the earlier verdict standing (#9402)",
+          "[pg][policy][evaluator][forensics_tier]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    const std::string plugin = yuzu::server::test::kForensicsPlugin;
+    h.canned["agentA|" + plugin] = {1, out_json("hostname", kRestrictedMarker)};
+    auto pid = h.author("result.hostname != ''", /*with_fix=*/false, /*interval=*/0, "test.check_forensic");
+
+    bool fail_next = false;
+    auto deps = h.deps();
+    deps.before_evaluate_hook = [&](const std::string&) {
+        if (fail_next)
+            throw std::bad_alloc();
+    };
+    PolicyEvaluator ev(deps);
+    run_policy(h, ev, pid);
+    REQUIRE(h.status_of(pid, "agentA") == "compliant");
+
+    fail_next = true;
+    run_policy(h, ev, pid);
+    CHECK(h.status_of(pid, "agentA") == "compliant"); // not overwritten by error
+    CHECK(stored_check_result(h, pid, "agentA") == kRestrictedCheckResult);
+}
+
+TEST_CASE("policy evaluator: a row stored under ~unverified for an ordinary check gets a verdict and the token "
+          "(#9402)",
+          "[pg][policy][evaluator][forensics_tier]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.stored_plugin_override = "~unverified"; // the server found no dispatch record for the command
+    h.canned["agentA|checkp"] = {1, out_json("hostname", kRestrictedMarker)};
+    auto pid = h.author("result.hostname != ''");
+
+    PolicyEvaluator ev(h.deps());
+    run_policy(h, ev, pid);
+
+    CHECK(h.status_of(pid, "agentA") == "compliant");
+    CHECK(stored_check_result(h, pid, "agentA") == kRestrictedCheckResult);
+}
+
+TEST_CASE("policy evaluator: interaction.survey_result gets a verdict and the token, certificates.scan stays "
+          "blocked (#9402)",
+          "[pg][policy][evaluator][forensics_tier]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    h.canned["agentA|interaction"] = {1, out_json("hostname", kRestrictedMarker)};
+    h.canned["agentB|interaction"] = {1, out_json("hostname", "")};
+    const auto survey = define_real_pair(h, "interaction", "survey_result");
+    const auto scan = define_real_pair(h, "certificates", "scan");
+    const auto survey_pid = author_real_pairs(h, survey);
+
+    PolicyEvaluator ev(h.deps());
+    run_policy(h, ev, survey_pid);
+    CHECK(h.status_of(survey_pid, "agentA") == "compliant");
+    CHECK(h.status_of(survey_pid, "agentB") == "non_compliant");
+    CHECK(stored_check_result(h, survey_pid, "agentA") == kRestrictedCheckResult);
+    CHECK(pair_was_dispatched(h, "interaction.survey_result"));
+
+    // A gated row is refused before anything is sent: the kickoff reports the refusal as a value
+    // with no execution id, so run_policy (which requires an id) does not apply.
+    h.dispatch_calls = 0;
+    const auto scan_pid = author_real_pairs(h, scan);
+    auto kicked = ev.evaluate_now(scan_pid);
+    h.fake_now += 20;
+    ev.tick(true);
+    REQUIRE(kicked.has_value());
+    CHECK(kicked->execution_id.empty());
+    REQUIRE(kicked->denial.has_value());
+    CHECK(kicked->denial->reason == PolicyDispatchDenialReason::Gated);
+    CHECK_FALSE(pair_was_dispatched(h, "certificates.scan"));
+    CHECK(h.dispatch_calls == 0);
+    check_blocked(h, scan_pid, "check", "gated", "certificates", "scan");
 }
