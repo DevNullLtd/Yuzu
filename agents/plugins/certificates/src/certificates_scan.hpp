@@ -481,12 +481,17 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
 /// (`partial|format_unsupported`, no object); a file that is not a JWK or a JWKS is `unsupported|format_unsupported`; a
 /// file in which an entry or an `x5c` entry did not read (jwk::JwkFile::dropped) is `partial|format_unsupported` with the keys
 /// and certificates that did. The canonical bytes and the certificates are derived from the text, so no object has an
-/// offset in the file.
-[[nodiscard]] inline cd::ParsedFile parse_jwk_text(std::string_view bytes) {
+/// offset in the file. The cap on objects is the file's budget: past it the file is `partial` with the budget's reason,
+/// and a budget that ended the scan for a private member gives no object (the check was not finished).
+[[nodiscard]] inline cd::ParsedFile parse_jwk_text(std::string_view bytes, shc::Budget& budget) {
     cd::ParsedFile out;
-    const jwk::JwkFile file = jwk::parse_jwk_file(bytes);
+    const jwk::JwkFile file = jwk::parse_jwk_file(bytes, budget);
     if (file.private_seen) {
         cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+        return out;
+    }
+    if (file.stopped && !file.ok) {
+        cd::detail::push_unique(out.gaps, {"partial", std::string(shc::budget_reason(budget.stopped()))});
         return out;
     }
     if (!file.ok) {
@@ -495,15 +500,17 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
     }
     if (file.dropped)
         cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
-    const auto room = [&] {
-        if (out.objects.size() < shc::kMaxCertsPerSource)
+    if (file.stopped) // the walk ended after the check for a private member: what was read is delivered
+        cd::detail::push_unique(out.gaps, {"partial", std::string(shc::budget_reason(budget.stopped()))});
+    const auto room = [&](std::size_t octets) {
+        if (budget.admit_object(octets))
             return true;
-        cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
+        cd::detail::push_unique(out.gaps, {"partial", std::string(shc::budget_reason(budget.stopped()))});
         return false;
     };
     std::size_t index = 0;
     for (const jwk::JwkKey& key : file.keys) {
-        if (!room())
+        if (!room(key.canonical.size()))
             return out;
         cd::FileObject o;
         cd::assign_der(o, key.canonical);
@@ -523,7 +530,7 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
     }
     for (const jwk::JwkKey& key : file.keys) {
         for (const yuzu::shared::SecretBytes& der : key.x5c) {
-            if (!room())
+            if (!room(der.size()))
                 return out;
             cd::FileObject o;
             cd::assign_der(o, der.view());
@@ -579,7 +586,8 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         unwrapped.assign(std::string_view(reinterpret_cast<const char*>(signed_data->econtent.data()), signed_data->econtent.size()));
         plist = unwrapped.view();
     }
-    profiles::Profile profile = profiles::parse_profile(plist);
+    profiles::Profile profile = profiles::parse_profile(plist, budget);
+    const auto read_stop = budget.stopped(); // a payload cut here is the budget's; a later pkcs12 payload may stop it too
     if (profile.over_bound) { // a bound reached (ADR-3010 D10b): partial, never unsupported
         cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
         return out;
@@ -602,11 +610,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
             if (part.objects.empty() && part.gaps.empty()) // a payload that is no certificate is no silent miss
                 cd::detail::push_unique(part.gaps, {"partial", "format_unsupported"});
         }
-        for (cd::FileObject& o : part.objects) {
-            if (out.objects.size() >= shc::kMaxCertsPerSource) {
-                cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
-                break;
-            }
+        for (cd::FileObject& o : part.objects) { // the payloads were admitted to the budget as they were taken
             o.offset.reset();
             o.index = index++;
             o.props.push_back(keystore::text_prop(std::string(kProfileKindKey), profile.kind));
@@ -616,8 +620,9 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         for (cd::SourceStatus& g : part.gaps)
             cd::detail::push_unique(out.gaps, std::move(g));
     }
-    if (!profile.ok)
-        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"}); // a bound or a payload that did not read
+    if (!profile.ok) // a bound or a payload that did not read, or the budget that ended the read
+        cd::detail::push_unique(out.gaps, {"partial", read_stop == shc::BudgetStop::none ? std::string("format_unsupported")
+                                                                                          : std::string(shc::budget_reason(read_stop))});
     return out;
 }
 
@@ -652,7 +657,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         if (extension_of(lower) == ".cat")
             return detail::parse_catalogue(bytes, budget);
         if (detail::is_jwk_name(lower))
-            return detail::parse_jwk_text(bytes);
+            return detail::parse_jwk_text(bytes, budget);
         if (detail::is_profile_name(lower))
             return detail::parse_profile_file(name, bytes, budget, scratch);
     }

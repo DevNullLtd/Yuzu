@@ -3032,6 +3032,34 @@ TEST_CASE("scan parser: a known_hosts with more lines than a container may deliv
     CHECK(parsed.gaps[0].reason == "resource_exhausted");
 }
 
+TEST_CASE("scan parser: a JWKS is bounded by the file's budget: the cap names resource_exhausted, a stop in the scan gives no object",
+          "[certificates_scan][parser][jwk][budget]") {
+    const std::string key = R"({"kty":"OKP","crv":"Ed25519","x":"cxcDW-Px_7vvt1XiTqj8b0acpgy_1RgMjszVgntdMyk"})";
+    const std::string jwks = R"({"keys":[)" + key + "," + key + "," + key + "]}";
+    const auto says = [](const cd::ParsedFile& p, std::string_view reason) {
+        return std::ranges::any_of(p.gaps, [&](const auto& g) { return g.state == "partial" && g.reason == reason; });
+    };
+    SECTION("exactly the cap is delivered whole") {
+        auto budget = sc::budget_with_cap(3);
+        const auto parsed = scan::detail::parse_jwk_text(jwks, budget);
+        CHECK(parsed.objects.size() == 3);
+        CHECK(parsed.gaps.empty());
+    }
+    SECTION("one past the cap keeps the cap and says resource_exhausted") {
+        auto budget = sc::budget_with_cap(2);
+        const auto parsed = scan::detail::parse_jwk_text(jwks, budget);
+        CHECK(parsed.objects.size() == 2);
+        CHECK(says(parsed, "resource_exhausted"));
+    }
+    SECTION("an action stop in the scan for a private member delivers nothing and says deadline_exceeded") {
+        auto budget = sc::production_budget({}, [] { return true; });
+        const auto parsed = scan::detail::parse_jwk_text(jwks, budget);
+        CHECK(parsed.objects.empty());
+        CHECK(says(parsed, "deadline_exceeded"));
+        CHECK_FALSE(std::ranges::any_of(parsed.gaps, [](const auto& g) { return g.state == "unsupported"; }));
+    }
+}
+
 TEST_CASE("scan parser: a budget that ends an armored file before the secret check is done delivers no object and never reads unreadable_file",
           "[certificates_scan][parser][openpgp][budget]") {
     namespace ssh = yuzu::certificates_ssh_openpgp;

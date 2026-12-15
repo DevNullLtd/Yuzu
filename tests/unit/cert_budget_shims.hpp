@@ -10,6 +10,7 @@
 #include <cert_budget.hpp>
 #include <cert_cms.hpp>
 #include <cert_efi_siglist.hpp>
+#include <cert_jwk.hpp>
 #include <cert_keybox.hpp>
 #include <cert_openpgp.hpp>
 #include <cert_ssh.hpp>
@@ -115,3 +116,23 @@ namespace yuzu::certificates_ssh_openpgp {
 }
 
 } // namespace yuzu::certificates_ssh_openpgp
+
+namespace yuzu::shared::cert::jwk {
+
+/// One JWK or JWKS file under a fresh production budget.
+[[nodiscard]] inline JwkFile parse_jwk_file(std::string_view text) {
+    Budget budget = production_budget({}, {});
+    return parse_jwk_file(text, budget);
+}
+
+} // namespace yuzu::shared::cert::jwk
+
+namespace yuzu::certificates_profiles {
+
+/// One property list under a fresh production budget.
+[[nodiscard]] inline Profile parse_profile(std::string_view bytes) {
+    auto budget = ::yuzu::shared::cert::production_budget({}, {});
+    return parse_profile(bytes, budget);
+}
+
+} // namespace yuzu::certificates_profiles

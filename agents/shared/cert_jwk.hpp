@@ -37,11 +37,17 @@
  * `x5c` that is not an array or holds an entry that is malformed or over its bound, are left out and set `dropped`:
  * the keys and certificates that did read are still yielded, and the caller reports the file as partial.
  *
+ * THE BUDGET. `parse_jwk_file` spends the caller's Budget (cert_budget.hpp): one step per value of the scan, per key and
+ * per `x5c` entry. The scan is the check for a private member, so a budget that ends it leaves the file unchecked and
+ * yields nothing (`stopped`, not `ok`); a budget that ends the walk after the scan keeps the keys and certificates read
+ * so far (`stopped`, `ok`). The cap on delivered objects is the budget's, taken by the caller as it builds the objects.
+ *
  * Nothing here verifies a signature or a certificate chain, and no exception leaves either function.
  */
 #pragma once
 
 #include <base64.hpp>
+#include <cert_budget.hpp>
 #include <cert_rows.hpp>
 #include <secret_bytes.hpp>
 
@@ -85,6 +91,7 @@ struct JwkFile {
     bool private_seen{false};       ///< a private member name anywhere in the file
     bool ok{false};                 ///< false when the file is refused or malformed; true with no key is a file of no public key
     bool dropped{false};            ///< an entry or an `x5c` entry of a file that is ok was left out (the banner says which)
+    bool stopped{false};            ///< the budget ended the read (`budget.stopped()` says why): with `ok` false nothing was checked
 };
 
 namespace detail {
@@ -134,7 +141,7 @@ inline constexpr std::array<Curve, 8> kCurves = {{
 }
 
 /// Why a text was refused before any value of it was built.
-enum class Refusal { none, private_member, too_large, too_deep, too_many_keys, repeated_member, malformed };
+enum class Refusal { none, private_member, too_large, too_deep, too_many_keys, repeated_member, malformed, budget };
 
 /// One SAX pass over the text that decides, from structure and member NAMES, everything that must be known
 /// before a value is built: that the file is one object nested at most kMaxDepth levels, that no member is
@@ -146,6 +153,9 @@ enum class Refusal { none, private_member, too_large, too_deep, too_many_keys, r
 class Preflight final : public nlohmann::json_sax<json> {
   public:
     Refusal refusal{Refusal::none};
+
+    /// `budget` is the read's, and each value is one step of it; null for the canonical text of one key.
+    explicit Preflight(Budget* budget = nullptr) : budget_(budget) {}
 
     bool null() override { return element(); }
     bool boolean(bool) override { return element(); }
@@ -189,6 +199,8 @@ class Preflight final : public nlohmann::json_sax<json> {
     bool element() {
         if (depth_ == 0)
             return stop(Refusal::malformed);
+        if (budget_ != nullptr && !budget_->step())
+            return stop(Refusal::budget);
         if (++values_ > kMaxValues)
             return stop(Refusal::too_large);
         Frame& top = stack_[depth_ - 1];
@@ -214,24 +226,26 @@ class Preflight final : public nlohmann::json_sax<json> {
         return true;
     }
 
+    Budget* budget_;
     std::array<Frame, kMaxDepth> stack_{};
     std::size_t depth_{0};
     std::size_t values_{1}; // the file's own object, which open() admits without element(), is the first value
     bool key_is_keys_{false};
 };
 
-/// Scans text for what must be refused before a value is built; Refusal::none when the text may be parsed.
-[[nodiscard]] inline Refusal preflight(std::string_view text) {
+/// Scans text for what must be refused before a value is built; Refusal::none when the text may be parsed. `budget` is
+/// the read's (null for the canonical text of one key, which its own size bounds).
+[[nodiscard]] inline Refusal preflight(std::string_view text, Budget* budget = nullptr) {
     if (text.size() > kMaxFileBytes)
         return Refusal::too_large;
-    Preflight scan;
+    Preflight scan(budget);
     const bool complete = json::sax_parse(text.data(), text.data() + text.size(), &scan);
     return complete || scan.refusal != Refusal::none ? scan.refusal : Refusal::malformed;
 }
 
 /// The document of text that passed `preflight`; nullopt for anything else, with the reason in `why`.
-[[nodiscard]] inline std::optional<json> parse_bounded(std::string_view text, Refusal& why) {
-    why = preflight(text);
+[[nodiscard]] inline std::optional<json> parse_bounded(std::string_view text, Refusal& why, Budget* budget = nullptr) {
+    why = preflight(text, budget);
     if (why != Refusal::none)
         return std::nullopt;
     json doc = json::parse(text.data(), text.data() + text.size(), nullptr, false);
@@ -340,12 +354,13 @@ struct KeyFacts {
 } // namespace detail
 
 /// Parses one JWK object or one JWKS (see the banner for what a file yields and refuses).
-[[nodiscard]] inline JwkFile parse_jwk_file(std::string_view text) {
+[[nodiscard]] inline JwkFile parse_jwk_file(std::string_view text, Budget& budget) {
     try {
         JwkFile out;
         detail::Refusal why{};
-        const auto doc = detail::parse_bounded(text, why);
+        const auto doc = detail::parse_bounded(text, why, &budget);
         out.private_seen = why == detail::Refusal::private_member;
+        out.stopped = why == detail::Refusal::budget;
         if (!doc)
             return out;
 
@@ -362,6 +377,10 @@ struct KeyFacts {
         }
 
         for (const detail::json* key : keys) {
+            if (!budget.step()) {
+                out.stopped = true;
+                break;
+            }
             const auto facts = detail::check_key(*key);
             if (!facts) {
                 // kty `oct` and an unknown kty are the documented skip; every other failed entry is a key that did not read
@@ -383,6 +402,10 @@ struct KeyFacts {
                 continue;
             }
             for (const auto& entry : *chain) {
+                if (!budget.step()) {
+                    out.stopped = true;
+                    break;
+                }
                 const std::string* b64 = entry.is_string() ? entry.get_ptr<const std::string*>() : nullptr;
                 // a base64 text of more than this many characters decodes past kMaxObjectBytes
                 const bool in_bound = b64 && b64->size() <= (kMaxObjectBytes / 3 + 1) * 4;
@@ -396,7 +419,10 @@ struct KeyFacts {
         out.ok = true;
         return out;
     } catch (...) {
-        return JwkFile{};
+        budget.note_memory();
+        JwkFile failed;
+        failed.stopped = true;
+        return failed;
     }
 }
 

@@ -19,8 +19,10 @@
 // before the parse can bound, the memory the parse takes. A data element is admitted to the decoder only when its
 // base64 length is at most kMaxBase64Chars, which keeps both the decoded size and the decoder's reserve (a quarter of
 // the length, times three) within kMaxObjectBytes (the document bound is the lower of the two); at most
-// kMaxCertsPerSource payloads are taken; payload dictionaries are followed to kMaxPayloadDepth. A bound hit
-// leaves `ok` false: the payloads read before it are kept, the one that hit it is not. A data element holding
+// payload dictionaries are followed to kMaxPayloadDepth, and the payloads taken are the file's Budget's (cert_budget.hpp):
+// each data element is one step and each payload one admitted object, so the cap is kMaxCertsPerSource and the action's
+// stop ends the walk. A bound hit, or a budget that ends the walk, leaves `ok` false: the payloads read up to it are
+// kept, the one that hit it is not, and the caller reads the reason from the budget. A data element holding
 // anything but text (an element, a comment, an entity reference) is malformed and is not taken.
 //
 // COMPLETENESS. `ok` is false, with what was read before kept, for every shape in which the document says more than
@@ -130,15 +132,17 @@ inline constexpr PayloadName kPayloadTypes[] = {{"com.apple.security.root", Payl
 struct Walk {
     Profile& out;
     Decode decode;
+    yuzu::shared::cert::Budget& budget;
     bool complete = true; ///< false once a bound or a malformed payload was met
     bool stop = false;    ///< the payload cap was reached: nothing more is taken
 };
 
 /// Takes one `data` element as a certificate of `payload`: its base64 text (whitespace stripped) is bounded
 /// before it is decoded, and the decoded buffer is bounded too. A bad element, including one with a child other
-/// than text, is not taken and clears `complete`.
+/// than text, is not taken and clears `complete`. A payload the budget refuses (a step, or an object past the cap) ends
+/// the walk.
 inline void take_data(xmlNodePtr data, Payload payload, Walk& w) {
-    if (w.out.certs.size() >= yuzu::shared::cert::kMaxCertsPerSource) {
+    if (!w.budget.step()) {
         w.complete = false;
         w.stop = true;
         return;
@@ -162,6 +166,11 @@ inline void take_data(xmlNodePtr data, Payload payload, Walk& w) {
     auto der = w.decode(b64.view());
     if (!der || der->empty() || der->size() > kMaxObjectBytes) {
         w.complete = false;
+        return;
+    }
+    if (!w.budget.admit_object(der->size())) {
+        w.complete = false;
+        w.stop = true;
         return;
     }
     w.out.certs.push_back({payload, std::move(*der)});
@@ -233,7 +242,7 @@ inline void walk_payloads(xmlNodePtr array, int depth, Walk& w) {
 }
 
 /// The whole read, with the decoder a parameter; parse_profile is this with the shared base64 decoder.
-[[nodiscard]] inline Profile parse_with(std::string_view bytes, Decode decode) {
+[[nodiscard]] inline Profile parse_with(std::string_view bytes, Decode decode, yuzu::shared::cert::Budget& budget) {
     Profile out;
     if (bytes.starts_with("bplist")) {
         out.binary_plist = true;
@@ -258,7 +267,7 @@ inline void walk_payloads(xmlNodePtr array, int depth, Walk& w) {
     if (!name_is(dict, "dict"))
         return out;
 
-    Walk w{out, decode};
+    Walk w{out, decode, budget};
     Key pending = Key::other;
     bool seen_array_key = false; // a PayloadContent or a DeveloperCertificates key: only the first is read
     for (auto* n = xmlFirstElementChild(dict); n != nullptr && !w.stop; n = xmlNextElementSibling(n)) {
@@ -291,8 +300,8 @@ inline void walk_payloads(xmlNodePtr array, int depth, Walk& w) {
 } // namespace detail
 
 /// Reads the certificate payloads of one property list; see the header comment for what is and is not taken.
-[[nodiscard]] inline Profile parse_profile(std::string_view bytes) {
-    return detail::parse_with(bytes, &yuzu::shared::base64_decode<yuzu::shared::SecretBytes>);
+[[nodiscard]] inline Profile parse_profile(std::string_view bytes, yuzu::shared::cert::Budget& budget) {
+    return detail::parse_with(bytes, &yuzu::shared::base64_decode<yuzu::shared::SecretBytes>, budget);
 }
 
 } // namespace yuzu::certificates_profiles

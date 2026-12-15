@@ -75,7 +75,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         break;
     }
     case 2: {
-        const auto file = jwk::parse_jwk_file(text);
+        auto jwk_budget = yuzu::shared::cert::production_budget({}, {});
+        const auto file = jwk::parse_jwk_file(text, jwk_budget);
         // a private member anywhere refuses the whole file
         require(!file.private_seen || file.keys.empty());
         for (const auto& key : file.keys)
