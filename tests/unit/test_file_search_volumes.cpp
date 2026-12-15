@@ -605,6 +605,18 @@ TEST_CASE("file_search volumes: an overlay root over a network mount is network_
     CHECK(reason_at(build_plan(bare, "/", Os::linux_os), "/") == fsr::Reason::fstype_not_allowed);
 }
 
+TEST_CASE("file_search volumes: an overlay root whose lower layer is a cifs or fuse.sshfs mount is network_mount",
+          "[file_search][file_search_volumes][overlay]") {
+    for (const char* fstype : {"cifs", "fuse.sshfs"}) {
+        CAPTURE(fstype);
+        Mounts m = container_table("rw,lowerdir=/mnt/net/lower:/ro,upperdir=/u,workdir=/w");
+        m.add("/mnt/net", fstype, "0:61", "/", "srv:/e");
+        const VolumePlan p = build_plan(m.table(), "/", Os::linux_os);
+        REQUIRE(p.valid);
+        CHECK(reason_at(p, "/") == fsr::Reason::network_mount);
+    }
+}
+
 TEST_CASE("file_search volumes: a local mount under a network-backed overlay root is behind_network_mount",
           "[file_search][file_search_volumes][overlay]") {
     Mounts m = container_table("rw,lowerdir=/mnt/nfs/lower:/ro,upperdir=/u,workdir=/w");
@@ -1615,7 +1627,10 @@ TEST_CASE("file_search volumes: an unlisted fuse mount is kept out of scope, so 
         return out;
     };
     CHECK(kept("/home") == Strs{"/", "/home", "/mnt/f"});
-    // the kept table lets the overlay judgement see the fuse mount: the root rests on it, so /home is refused behind it
-    const VolumePlan plan = build_plan(m.table(), "/home", Os::linux_os);
+    // the planner is fed the kept table, as the shell feeds it: the overlay judgement sees the fuse mount, the root
+    // rests on it, so /home is refused behind it
+    auto filtered = m.table();
+    std::erase_if(filtered.entries, [](const auto& e) { return !fsr::kept_for_plan(e, "/home"); });
+    const VolumePlan plan = build_plan(filtered, "/home", Os::linux_os);
     CHECK(plan.units.empty());
 }
