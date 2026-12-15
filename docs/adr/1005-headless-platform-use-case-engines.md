@@ -2216,7 +2216,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      only, the MCP twin is a recorded exception).** `GET
      /api/v1/inventory/software/hosts` gains `component_coverage=incomplete`,
      which lists the devices that report installed software but have no
-     `component_inventory` facet row reading `current` (a device that never
+     `components` facet row reading `current` (a device that never
      sent the section, one whose collector is disabled, one whose last section
      was status-only or carried a partial marker, and a newly enrolled device
      until its second collection), and `component_kind` (java, native, python

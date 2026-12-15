@@ -1,6 +1,6 @@
 /**
- * test_component_scan.cpp -- tests for the component_inventory scan
- * (agents/plugins/component_inventory/src/component_scan.hpp). The scan is driven over an in-memory
+ * test_component_scan.cpp -- tests for the components scan
+ * (agents/plugins/components/src/component_scan.hpp). The scan is driven over an in-memory
  * tree and a fake clock, with archives built as bytes by component_fixture_tree.hpp; nothing here
  * touches the host except the one POSIX-only case at the end, which materialises a small tree under
  * a yuzu_test_ temporary directory and runs the real filesystem leg over it.
@@ -37,10 +37,15 @@
  *    fails the ambiguous case.
  *  - quota key: keying the per-anchor quota on the folder name alone fails the two-roots case.
  *  - nested extension: matching `.jar` case-sensitively fails the upper-case nested library case.
+ *  - pass rows: dropping the coverage row, reading `complete` from the verdict of one slice alone, or
+ *    leaving the cursor row on a finished pass fails the pass-row cases; printing a gap path unscrubbed
+ *    fails the scrubbed-gap case.
  */
 #include <catch2/catch_test_macros.hpp>
 
 #include "component_fixture_tree.hpp"
+#include "component_native_scan.hpp"
+#include "component_pkg_scan.hpp"
 #include "component_scan.hpp"
 
 #include <plugin_heartbeat_tags.hpp>
@@ -51,6 +56,7 @@
 #include <cstdint>
 #include <map>
 #include <new>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -64,8 +70,8 @@
 #include <fstream>
 #endif
 
-using namespace yuzu::component_inventory;
-using namespace yuzu::component_inventory::fixture;
+using namespace yuzu::components;
+using namespace yuzu::components::fixture;
 using namespace std::chrono_literals;
 using yuzu::shared::StatusLevel;
 
@@ -112,7 +118,7 @@ Zip victim_zip() {
 } // namespace
 
 TEST_CASE("scan: rows carry the right version_source for each way a version is found",
-          "[runtime][component_scan][component_inventory]") {
+          "[runtime][component_scan][components]") {
     MemTree tree;
     tree.add_file("/opt/acme/lib/log4j-core-2.17.1.jar", build_zip({stored("a.class", "x")}).bytes);
     tree.add_file("/opt/acme/lib/widget.jar",
@@ -154,7 +160,7 @@ TEST_CASE("scan: rows carry the right version_source for each way a version is f
 }
 
 TEST_CASE("scan: pom.properties beats the manifest, and an unreadable pom falls back to it",
-          "[runtime][component_scan][component_inventory]") {
+          "[runtime][component_scan][components]") {
     MemTree tree;
     tree.add_file("/opt/a/both.jar", build_zip({deflated("META-INF/MANIFEST.MF", manifest_with("2.0")),
                                                 deflated(kPomEntry, pom_with("1.0"))})
@@ -177,7 +183,7 @@ TEST_CASE("scan: pom.properties beats the manifest, and an unreadable pom falls 
 }
 
 TEST_CASE("scan: a pom or manifest version is read from a stored or a deflated entry alike",
-          "[runtime][component_scan][component_inventory]") {
+          "[runtime][component_scan][components]") {
     const auto encode = [](bool store, const char* name, const std::string& text) {
         return store ? stored(name, text) : deflated(name, text);
     };
@@ -223,7 +229,7 @@ TEST_CASE("scan: a pom or manifest version is read from a stored or a deflated e
 }
 
 TEST_CASE("scan: with several pom.properties only one named for the archive is trusted",
-          "[runtime][component_scan][component_inventory]") {
+          "[runtime][component_scan][components]") {
     const auto pom_of = [](const char* group, const char* artifact, const std::string& version) {
         return deflated(std::string("META-INF/maven/") + group + "/" + artifact + "/pom.properties",
                         pom_with(version));
@@ -291,7 +297,7 @@ TEST_CASE("scan: with several pom.properties only one named for the archive is t
 }
 
 TEST_CASE("scan: an archive's own version corrects the file name only when the file name anchors it",
-          "[runtime][component_scan][component_inventory]") {
+          "[runtime][component_scan][components]") {
     const auto bundle_manifest = [](const std::string& version) {
         return "Manifest-Version: 1.0\r\nBundle-Version: " + version + "\r\n\r\n";
     };
@@ -347,7 +353,7 @@ TEST_CASE("scan: an archive's own version corrects the file name only when the f
     }
 }
 
-TEST_CASE("scan: the three read caps are pinned by value", "[runtime][component_scan][component_inventory]") {
+TEST_CASE("scan: the three read caps are pinned by value", "[runtime][component_scan][components]") {
     // Documented as 16 MiB, 1,024 bytes and 64 KiB in the README, the manual and the ADR: a change to
     // a constant must change those with it, and this literal is the tripwire.
     CHECK(kMaxCdBytes == 16777216);
@@ -356,7 +362,7 @@ TEST_CASE("scan: the three read caps are pinned by value", "[runtime][component_
 }
 
 TEST_CASE("scan: a nested library takes the file name's word, qualifiers included",
-          "[runtime][component_scan][component_inventory]") {
+          "[runtime][component_scan][components]") {
     MemTree tree;
     tree.add_file("/opt/app/fat-1.0.jar",
                   build_zip({nested_lib("BOOT-INF/lib/spring-core-6.0.0-M1.jar", 10),
@@ -369,7 +375,7 @@ TEST_CASE("scan: a nested library takes the file name's word, qualifiers include
 }
 
 TEST_CASE("scan: a newline in a path never reaches a row as a line break",
-          "[runtime][component_scan][wire][component_inventory]") {
+          "[runtime][component_scan][wire][components]") {
     using namespace std::string_literals;
     MemTree tree;
     tree.add_file("/opt/we\nird/a\nb-1.0.jar", build_zip({stored("x", "y")}).bytes);
@@ -382,7 +388,7 @@ TEST_CASE("scan: a newline in a path never reaches a row as a line break",
 }
 
 TEST_CASE("scan: a fat jar is one outer row and one row per nested library, none inflated",
-          "[runtime][component_scan][component_inventory]") {
+          "[runtime][component_scan][components]") {
     MemTree tree;
     const auto zip = build_zip({stored("BOOT-INF/classes/A.class", "x"),
                                 nested_lib("BOOT-INF/lib/spring-core-5.3.1.jar", 123456),
@@ -421,7 +427,7 @@ TEST_CASE("scan: a fat jar is one outer row and one row per nested library, none
 }
 
 TEST_CASE("scan: a nested library is listed whatever the case of its extension",
-          "[runtime][component_scan][component_inventory]") {
+          "[runtime][component_scan][components]") {
     MemTree tree;
     tree.add_file("/opt/app/app-1.0.jar", build_zip({nested_lib("BOOT-INF/lib/Upper-2.1.JAR", 11),
                                                      nested_lib("WEB-INF/lib/mixed-3.0.Jar", 22)})
@@ -438,7 +444,7 @@ TEST_CASE("scan: a nested library is listed whatever the case of its extension",
 }
 
 TEST_CASE("scan: a manifest over 64 KiB is unreadable, nothing past the cap is inflated, scan stays complete",
-          "[runtime][component_scan][component_inventory]") {
+          "[runtime][component_scan][components]") {
     SECTION("declared over the cap: the body is never read") {
         MemTree tree;
         const std::string big(100 * 1024, 'a');
@@ -499,7 +505,7 @@ TEST_CASE("scan: a manifest over 64 KiB is unreadable, nothing past the cap is i
     }
 }
 
-TEST_CASE("scan: an executable jar with prepended bytes is read at the shifted offsets", "[runtime][component_scan][component_inventory]") {
+TEST_CASE("scan: an executable jar with prepended bytes is read at the shifted offsets", "[runtime][component_scan][components]") {
     MemTree tree;
     tree.add_file("/opt/a/launcher.jar",
                   build_zip({deflated("META-INF/MANIFEST.MF", manifest_with("4.2")),
@@ -514,7 +520,7 @@ TEST_CASE("scan: an executable jar with prepended bytes is read at the shifted o
     CHECK(find_row(r, "dep") != nullptr);
 }
 
-TEST_CASE("scan: a file name the parser refuses still gets a row", "[runtime][component_scan][component_inventory]") {
+TEST_CASE("scan: a file name the parser refuses still gets a row", "[runtime][component_scan][components]") {
     MemTree tree;
     tree.add_file("/opt/a/caf\xC3\xA9-1.0.jar", build_zip({stored("a.class", "x")}).bytes);
     const auto r = run(tree);
@@ -525,7 +531,7 @@ TEST_CASE("scan: a file name the parser refuses still gets a row", "[runtime][co
 }
 
 TEST_CASE("scan: an archive that cannot be enumerated is never complete, and its outer row stays",
-          "[runtime][component_scan][completeness][component_inventory]") {
+          "[runtime][component_scan][completeness][components]") {
     struct Case {
         const char* name;
         Stop expect;
@@ -590,7 +596,7 @@ TEST_CASE("scan: an archive that cannot be enumerated is never complete, and its
 }
 
 TEST_CASE("scan: an unenumerable archive with no version in its name is an unreadable row and incomplete",
-          "[runtime][component_scan][completeness][component_inventory]") {
+          "[runtime][component_scan][completeness][components]") {
     MemTree tree;
     tree.add_file("/opt/a/plain.jar", "garbage");
     const auto r = run(tree);
@@ -601,7 +607,7 @@ TEST_CASE("scan: an unenumerable archive with no version in its name is an unrea
 }
 
 TEST_CASE("scan: the first cause recorded is reported, the walk's before the archives'",
-          "[runtime][component_scan][completeness][component_inventory]") {
+          "[runtime][component_scan][completeness][components]") {
     MemTree tree;
     tree.add_file("/opt/a/broken.jar", "garbage");
     tree.dangling_dir("/opt/gone");
@@ -611,7 +617,7 @@ TEST_CASE("scan: the first cause recorded is reported, the walk's before the arc
 }
 
 TEST_CASE("scan: one deadline covers the archive phase, and no archive is opened after it",
-          "[runtime][component_scan][budget][component_inventory]") {
+          "[runtime][component_scan][budget][components]") {
     SECTION("expiry between archives") {
         MemTree tree;
         for (const char* d : {"a", "b", "c"})
@@ -636,6 +642,19 @@ TEST_CASE("scan: one deadline covers the archive phase, and no archive is opened
         CHECK(tree.total_opens == 1);
         REQUIRE(r.rows.size() == 1); // what was read is still reported
         CHECK(r.elapsed_ms == 11000);
+    }
+    SECTION("an archive that runs past the deadline ends the walk: no later directory is listed") {
+        MemTree tree;
+        tree.add_file("/opt/a/only-1.0.jar", build_zip({stored("x", "y")}).bytes);
+        tree.add_file("/opt/z/other-1.0.jar", build_zip({stored("x", "y")}).bytes);
+        tree.open_step = 11s;
+        WalkLimits limits;
+        limits.max_wall = 10s;
+        const auto r = run(tree, {"/opt"}, limits);
+        CHECK(r.stop == Stop::budget_time);
+        CHECK(tree.total_opens == 1);
+        CHECK(tree.listed == std::vector<std::string>{"/opt", "/opt/a"}); // /opt/z is never listed
+        CHECK(r.rows.size() == 1);
     }
     SECTION("the last directory listing runs past the deadline with no archive to read") {
         MemTree tree;
@@ -668,7 +687,28 @@ TEST_CASE("scan: one deadline covers the archive phase, and no archive is opened
     }
 }
 
-TEST_CASE("scan: every archive is opened once and read only through that view", "[runtime][component_scan][component_inventory]") {
+TEST_CASE("scan: the budget counts from clock_start, so the time spent planning the roots is inside it",
+          "[runtime][component_scan][budget][components]") {
+    // MUTATION: starting the clock at the walk (ignoring clock_start) leaves the whole budget to the walk,
+    // so this scan is complete and reports 2000 ms.
+    MemTree tree;
+    tree.add_file("/opt/a/lib-1.0.jar", build_zip({stored("x", "y")}).bytes);
+    tree.list_step = 2s;
+    WalkLimits limits;
+    limits.max_wall = 10s;
+    limits.clock_start = tree.clock - 9s; // nine seconds of planning came first
+    const auto r = run(tree, {"/opt"}, limits);
+    CHECK(r.stop == Stop::budget_time);
+    CHECK(r.elapsed_ms >= 11000); // the planning is in the reported time too
+
+    MemTree fresh;
+    fresh.add_file("/opt/a/lib-1.0.jar", build_zip({stored("x", "y")}).bytes);
+    fresh.list_step = 2s;
+    limits.clock_start.reset();
+    CHECK(run(fresh, {"/opt"}, limits).stop == Stop::complete);
+}
+
+TEST_CASE("scan: every archive is opened once and read only through that view", "[runtime][component_scan][components]") {
     MemTree tree;
     tree.add_file("/opt/a/one.jar",
                   build_zip({deflated(kPomEntry, pom_with("1.1")), nested_lib("lib/x-1.jar", 1)}).bytes);
@@ -686,7 +726,7 @@ TEST_CASE("scan: every archive is opened once and read only through that view", 
     }
 }
 
-TEST_CASE("scan: row caps are recorded, never silent", "[runtime][component_scan][budget][component_inventory]") {
+TEST_CASE("scan: row caps are recorded, never silent", "[runtime][component_scan][budget][components]") {
     const auto fat = [] {
         std::vector<Entry> e;
         for (int i = 0; i < 5; ++i)
@@ -735,7 +775,7 @@ TEST_CASE("scan: row caps are recorded, never silent", "[runtime][component_scan
 }
 
 TEST_CASE("scan: the rows-per-folder quota is per root, so same-named folders under two roots do not share one",
-          "[runtime][component_scan][budget][component_inventory]") {
+          "[runtime][component_scan][budget][components]") {
     MemTree tree;
     for (const char* root : {"/opt", "/usr/local/lib"})
         for (const char* jar : {"one-1.0.jar", "two-1.0.jar"})
@@ -757,7 +797,7 @@ TEST_CASE("scan: the rows-per-folder quota is per root, so same-named folders un
 }
 
 TEST_CASE("verdict: only a complete scan is supported; the table is a pure function",
-          "[runtime][component_scan][verdict][component_inventory]") {
+          "[runtime][component_scan][verdict][components]") {
     const Stop all[] = {Stop::budget_entries, Stop::budget_time,   Stop::anchor_rows,
                         Stop::section_rows,   Stop::depth,         Stop::dir_unreadable,
                         Stop::dir_truncated,  Stop::archive_unenumerated, Stop::archive_changed};
@@ -767,14 +807,14 @@ TEST_CASE("verdict: only a complete scan is supported; the table is a pure funct
         const auto v = scan_verdict("linux", s, false, 2, 5, 3, 4);
         CHECK(v.level == StatusLevel::constrained);
         CHECK_FALSE(v.complete);
-        CHECK(v.tokens == "linux:component_inventory:" + std::string(to_token(s)));
+        CHECK(v.tokens == "linux:components:" + std::string(to_token(s)));
     }
 
     SECTION("mount table unreadable maps to constrained (that nothing is walked is pinned by answer_scan)") {
         const auto v = scan_verdict("macos", Stop::complete, true, 0, 0, 0, 0);
         CHECK(v.level == StatusLevel::constrained);
         CHECK_FALSE(v.complete);
-        CHECK(v.tokens == "macos:component_inventory:mount_table_unreadable");
+        CHECK(v.tokens == "macos:components:mount_table_unreadable");
     }
     SECTION("complete with nothing to add") {
         const auto v = scan_verdict("linux", Stop::complete, false, 0, 0, 0, 0);
@@ -787,20 +827,20 @@ TEST_CASE("verdict: only a complete scan is supported; the table is a pure funct
         CHECK(v.level == StatusLevel::supported);
         CHECK(v.complete);
         CHECK(v.tokens ==
-              "linux:component_inventory:root_link_skipped,linux:component_inventory:link_skipped,"
-              "linux:component_inventory:network_fs_skipped,linux:component_inventory:version_unreadable");
+              "linux:components:root_link_skipped,linux:components:link_skipped,"
+              "linux:components:network_fs_skipped,linux:components:version_unreadable");
         const auto one = scan_verdict("macos", Stop::complete, false, 0, 0, 5, 0);
         CHECK(one.level == StatusLevel::supported);
-        CHECK(one.tokens == "macos:component_inventory:network_fs_skipped");
+        CHECK(one.tokens == "macos:components:network_fs_skipped");
         // A link met inside a tree is reported on its own, not folded into the root token.
         const auto link = scan_verdict("macos", Stop::complete, false, 0, 3, 0, 0);
         CHECK(link.level == StatusLevel::supported);
         CHECK(link.complete);
-        CHECK(link.tokens == "macos:component_inventory:link_skipped");
+        CHECK(link.tokens == "macos:components:link_skipped");
     }
 }
 
-TEST_CASE("heartbeat: six keys the agent can publish, decimal values", "[runtime][component_scan][heartbeat][component_inventory]") {
+TEST_CASE("heartbeat: six keys the agent can publish, decimal values", "[runtime][component_scan][heartbeat][components]") {
     MemTree tree;
     tree.add_file("/opt/a/fat-1.0.jar", build_zip({nested_lib("lib/x-1.jar", 1)}).bytes);
     tree.add_dir("/opt/a/sub");
@@ -832,7 +872,7 @@ TEST_CASE("heartbeat: six keys the agent can publish, decimal values", "[runtime
     CHECK(got.at("heartbeat.mounts_skipped") == "0");
 }
 
-TEST_CASE("wire row: nine fields, every text field escaped", "[runtime][component_scan][wire][component_inventory]") {
+TEST_CASE("wire row: nine fields, every text field escaped", "[runtime][component_scan][wire][components]") {
     Row r;
     r.name = "a|b";
     r.version = "1.0";
@@ -844,7 +884,7 @@ TEST_CASE("wire row: nine fields, every text field escaped", "[runtime][componen
     CHECK(format_component_row(r) == "comp|java|a\\|b|1.0|filename|/opt/x/y\\|z.jar|12|-5|x");
 }
 
-TEST_CASE("wire row: a NUL or a byte outside UTF-8 never reaches the C string", "[runtime][component_scan][wire][component_inventory]") {
+TEST_CASE("wire row: a NUL or a byte outside UTF-8 never reaches the C string", "[runtime][component_scan][wire][components]") {
     using namespace std::string_literals;
     Row r;
     r.name = "n\xff"s;
@@ -864,7 +904,7 @@ TEST_CASE("wire row: a NUL or a byte outside UTF-8 never reaches the C string", 
 }
 
 TEST_CASE("wire row: a control character in a path or an anchor app never reaches the wire, for either kind",
-          "[runtime][component_scan][wire][component_inventory]") {
+          "[runtime][component_scan][wire][components]") {
     using namespace std::string_literals;
     // The unit and record separators (0x1E, 0x1F), ESC, TAB and DEL are all valid single-byte UTF-8, so
     // only the control-character scrub stands between a planted file name and the row.
@@ -929,7 +969,7 @@ struct FakeCtx {
     }
 };
 
-constexpr std::string_view kInternalErrorToken = "linux:component_inventory:internal_error";
+constexpr std::string_view kInternalErrorToken = "linux:components:internal_error";
 
 Answer answer_over(MemTree& tree, const FakeTargets& t = {}) {
     return answer_scan("linux", t, [&tree](const FakeTargets&) { return tree.ops(); }, WalkLimits{});
@@ -937,7 +977,122 @@ Answer answer_over(MemTree& tree, const FakeTargets& t = {}) {
 
 } // namespace
 
-TEST_CASE("answer: an unreadable mount table walks nothing and says so", "[runtime][component_scan][answer][component_inventory]") {
+namespace {
+
+/// An operator-root call's targets as the answers see them (duck-typed, like FakeTargets): a root that was
+/// judged unusable (root_cause) and the local mounts below a usable one.
+struct RootTargets {
+    std::vector<std::string> roots{"/r"};
+    bool mount_table_unreadable{false};
+    std::size_t roots_link_skipped{0};
+    std::size_t roots_network_skipped{0};
+    std::optional<RootCause> root_cause;
+    std::vector<std::string> local_mounts_below;
+};
+
+} // namespace
+
+TEST_CASE("operator root: a root that cannot be walked is a constrained answer with its cause and no rows",
+          "[runtime][component_scan][answer][components][operator_root]") {
+    const std::pair<RootCause, std::string_view> causes[] = {
+        {RootCause::invalid, "root_invalid"},         {RootCause::not_found, "root_not_found"},
+        {RootCause::link, "root_link"},               {RootCause::refused, "root_refused"},
+        {RootCause::not_directory, "root_not_directory"}, {RootCause::unreadable, "root_unreadable"}};
+    for (const auto& [cause, token] : causes) {
+        INFO(token);
+        RootTargets t;
+        t.roots.clear();
+        t.root_cause = cause;
+        int made = 0;
+        const auto make = [&made](const RootTargets&) {
+            ++made;
+            return FsOps{};
+        };
+        const auto on_pruned = [](std::string_view, std::size_t) {};
+        const std::pair<std::string_view, Answer> answers[] = {
+            {"java", answer_scan("linux", t, make, WalkLimits{})},
+            {"native", answer_native("linux", t, make, native_limits(), WalkPolicy{}, describe_linux_file)},
+            {"python", answer_python("linux", t, make, on_pruned)},
+            {"node", answer_node("linux", t, make, on_pruned)}};
+        for (const auto& [action, a] : answers) {
+            INFO(action);
+            // Never `supported` with no rows (C18): the one row is the status, and it names the cause.
+            REQUIRE(a.lines.size() == 1);
+            CHECK(a.lines[0] == "status|" + std::string(action) + "|constrained|linux:components:" + std::string(token));
+            CHECK_FALSE(a.verdict.complete);
+            CHECK(a.res.rows.empty());
+        }
+        CHECK(made == 0); // the leg is never built for a root that was refused
+    }
+}
+
+TEST_CASE("operator root: a local mount below the root is other_device and the answer is never complete",
+          "[runtime][component_scan][answer][components][operator_root]") {
+    MemTree tree;
+    tree.add_file("/r/app/lib/a-1.0.jar", build_zip({stored("a.class", "x")}).bytes);
+    tree.add_file("/r/app/b-2.0.jar", build_zip({stored("a.class", "x")}).bytes);
+    tree.dirs["/r"].push_back({"mnt", DirEntry::Type::network_mount}); // how the leg answers a refused mount
+    tree.dirs["/r"].push_back({"nfs", DirEntry::Type::network_mount});
+    const auto make = [&tree](const RootTargets&) { return tree.ops(); };
+
+    // The same listing with no local mounts named: both are network mounts, counted and informational.
+    RootTargets network;
+    const Answer plain = answer_scan("linux", network, make, WalkLimits{});
+    CHECK(plain.verdict.complete);
+    CHECK(plain.lines[0] == "status|java|supported|linux:components:network_fs_skipped");
+
+    // `mnt` is a local mount the leg refused by path: the kind that was searching `/r` did not search it.
+    RootTargets t;
+    t.local_mounts_below = {"/r/mnt"};
+    const Answer a = answer_scan("linux", t, make, WalkLimits{});
+    CHECK(a.res.stop == Stop::other_device);
+    CHECK_FALSE(a.verdict.complete);
+    CHECK(a.lines[0] == "status|java|constrained|linux:components:other_device");
+    CHECK(a.res.rows.size() == 2); // what was reachable is still listed
+    const Answer native = answer_native("linux", t, make, native_limits(), WalkPolicy{}, describe_linux_file);
+    CHECK(native.lines[0] == "status|native|constrained|linux:components:other_device");
+}
+
+TEST_CASE("operator root: a directory the leg's device pin refused is other_device",
+          "[runtime][component_scan][answer][components][operator_root]") {
+    MemTree tree;
+    tree.add_file("/r/app/a-1.0.jar", build_zip({stored("a.class", "x")}).bytes);
+    tree.add_dir("/r/other");
+    auto ops = tree.ops();
+    const auto list = ops.list;
+    ops.list = [list](const std::string& d, std::size_t cap) { // a leg pinned to one device
+        if (d != "/r/other")
+            return list(d, cap);
+        ListResult r;
+        r.error = true;
+        r.cause = yuzu::shared::fs_walk::ListError::other_device;
+        return r;
+    };
+    ops.list_page = nullptr; // the plain listing is the one the leg pinned
+    RootTargets t;
+    const Answer a = answer_scan("linux", t, [&ops](const RootTargets&) { return ops; }, WalkLimits{});
+    CHECK(a.res.stop == Stop::other_device);
+    CHECK(a.lines[0] == "status|java|constrained|linux:components:other_device");
+    CHECK(a.res.rows.size() == 1);
+}
+
+TEST_CASE("operator root: names below the root reach the wire scrubbed",
+          "[runtime][component_scan][answer][components][operator_root]") {
+    // ESC, TAB and a pipe in a directory name below the root (the root itself cannot carry a control byte:
+    // parse_posix_root refuses it): the comp row and its anchor are scrubbed and escaped like any path.
+    MemTree tree;
+    const std::string dir = std::string("/r/ap") + '\x1b' + "p" + '\t' + "q|r";
+    tree.add_file(dir + "/a-1.0.jar", build_zip({stored("a.class", "x")}).bytes);
+    RootTargets t;
+    const Answer a = answer_scan("linux", t, [&tree](const RootTargets&) { return tree.ops(); }, WalkLimits{});
+    REQUIRE(a.lines.size() == 2);
+    CHECK(yuzu::shared::count_invalid_wire_bytes(a.lines[1]) == 0);
+    for (const char c : a.lines[1])
+        CHECK((static_cast<unsigned char>(c) >= 0x20 && c != '\x7f'));
+    CHECK(a.lines[1].find("\\|") != std::string::npos); // the pipe in the name is escaped, never a field break
+}
+
+TEST_CASE("answer: an unreadable mount table walks nothing and says so", "[runtime][component_scan][answer][components]") {
     int made = 0;
     int touched = 0;
     FakeTargets t;
@@ -964,14 +1119,14 @@ TEST_CASE("answer: an unreadable mount table walks nothing and says so", "[runti
     CHECK(made == 0);    // not even the factory is reached
     CHECK(touched == 0); // no list, no open, no clock read
     REQUIRE(a.lines.size() == 1);
-    CHECK(a.lines[0] == "status|scan|constrained|macos:component_inventory:mount_table_unreadable");
+    CHECK(a.lines[0] == "status|java|constrained|macos:components:mount_table_unreadable");
     CHECK_FALSE(a.verdict.complete);
-    CHECK(a.verdict.tokens == "macos:component_inventory:mount_table_unreadable");
+    CHECK(a.verdict.tokens == "macos:components:mount_table_unreadable");
     CHECK(a.res.rows.empty());
 }
 
 TEST_CASE("answer: a readable table scans through the factory and carries what the targets dropped",
-          "[runtime][component_scan][answer][component_inventory]") {
+          "[runtime][component_scan][answer][components]") {
     MemTree tree;
     tree.add_file("/opt/a/lib-1.0.jar", build_zip({stored("x", "y")}).bytes);
     FakeTargets t;
@@ -987,13 +1142,13 @@ TEST_CASE("answer: a readable table scans through the factory and carries what t
     CHECK(a.verdict.complete);
     CHECK(a.roots_skipped == 3);
     REQUIRE(a.lines.size() == 2);
-    CHECK(a.lines[0] == "status|scan|supported|linux:component_inventory:root_link_skipped,"
-                        "linux:component_inventory:network_fs_skipped");
+    CHECK(a.lines[0] == "status|java|supported|linux:components:root_link_skipped,"
+                        "linux:components:network_fs_skipped");
     CHECK(a.lines[1] == "comp|java|lib|1.0|filename|/opt/a/lib-1.0.jar|" +
                             std::to_string(tree.files["/opt/a/lib-1.0.jar"].size()) + "|1700000000|a");
 }
 
-TEST_CASE("answer: a link inside the tree is reported, never a bare supported", "[runtime][component_scan][answer][component_inventory]") {
+TEST_CASE("answer: a link inside the tree is reported, never a bare supported", "[runtime][component_scan][answer][components]") {
     SECTION("a link to an archive: the archive is not listed and the token says a link was passed over") {
         MemTree tree;
         tree.add_file("/opt/app/lib/real-1.0.jar", build_zip({stored("x", "y")}).bytes);
@@ -1005,7 +1160,7 @@ TEST_CASE("answer: a link inside the tree is reported, never a bare supported", 
         CHECK(a.verdict.complete);
         CHECK(a.verdict.level == StatusLevel::supported);
         REQUIRE(a.lines.size() == 2); // the status row and the one real archive
-        CHECK(a.lines[0] == "status|scan|supported|linux:component_inventory:link_skipped");
+        CHECK(a.lines[0] == "status|java|supported|linux:components:link_skipped");
     }
     SECTION("a link to a directory: it is not entered") {
         MemTree tree;
@@ -1013,7 +1168,7 @@ TEST_CASE("answer: a link inside the tree is reported, never a bare supported", 
         tree.add_link("/opt/app/current");
         const auto a = answer_over(tree);
         CHECK(a.verdict.complete);
-        CHECK(a.lines[0] == "status|scan|supported|linux:component_inventory:link_skipped");
+        CHECK(a.lines[0] == "status|java|supported|linux:components:link_skipped");
         CHECK(tree.listed == std::vector<std::string>{"/opt", "/opt/app", "/opt/app/real"});
     }
     SECTION("beside the other informational tokens, in the verdict's order") {
@@ -1023,8 +1178,8 @@ TEST_CASE("answer: a link inside the tree is reported, never a bare supported", 
         FakeTargets t;
         t.roots_link_skipped = 1;
         const auto a = answer_over(tree, t);
-        CHECK(a.lines[0] == "status|scan|supported|linux:component_inventory:root_link_skipped,"
-                            "linux:component_inventory:link_skipped,linux:component_inventory:version_unreadable");
+        CHECK(a.lines[0] == "status|java|supported|linux:components:root_link_skipped,"
+                            "linux:components:link_skipped,linux:components:version_unreadable");
     }
     SECTION("a scan that stopped for a cause reports that cause alone") {
         MemTree tree;
@@ -1034,18 +1189,18 @@ TEST_CASE("answer: a link inside the tree is reported, never a bare supported", 
         const auto a = answer_over(tree);
         CHECK(a.res.stats.links_skipped == 1);
         CHECK_FALSE(a.verdict.complete);
-        CHECK(a.lines[0] == "status|scan|constrained|linux:component_inventory:dir_unreadable");
+        CHECK(a.lines[0] == "status|java|constrained|linux:components:dir_unreadable");
     }
     SECTION("no link, no token") {
         MemTree tree;
         tree.add_file("/opt/app/a-1.0.jar", build_zip({stored("x", "y")}).bytes);
         const auto a = answer_over(tree);
-        CHECK(a.lines[0] == "status|scan|supported|-");
+        CHECK(a.lines[0] == "status|java|supported|-");
     }
 }
 
 TEST_CASE("answer: hostile names cross the C-string seam whole, the raw path is what was opened",
-          "[runtime][component_scan][answer][wire][component_inventory]") {
+          "[runtime][component_scan][answer][wire][components]") {
     using namespace std::string_literals;
     MemTree tree;
     const std::string dir = "/opt/caf\xff"s; // a folder name that is not UTF-8
@@ -1071,7 +1226,7 @@ TEST_CASE("answer: hostile names cross the C-string seam whole, the raw path is 
 }
 
 TEST_CASE("emit: rows first, the typed result, then all six heartbeat keys with the scan's values",
-          "[runtime][component_scan][answer][heartbeat][component_inventory]") {
+          "[runtime][component_scan][answer][heartbeat][components]") {
     MemTree tree;
     tree.add_file("/opt/a/fat-1.0.jar", build_zip({nested_lib("lib/x-1.jar", 1)}).bytes);
     tree.list_step = 5ms;
@@ -1088,7 +1243,7 @@ TEST_CASE("emit: rows first, the typed result, then all six heartbeat keys with 
     CHECK(wrote);
     CHECK(ctx.out == a.lines);
     REQUIRE(ctx.out.size() == 3);
-    CHECK(ctx.out[0].starts_with("status|scan|supported|"));
+    CHECK(ctx.out[0].starts_with("status|java|supported|"));
     CHECK(ctx.status == YUZU_RESULT_STATUS_OK);
     CHECK(ctx.completeness == YUZU_RESULT_COMPLETENESS_FULL);
 
@@ -1102,7 +1257,7 @@ TEST_CASE("emit: rows first, the typed result, then all six heartbeat keys with 
 }
 
 TEST_CASE("emit: an incomplete scan still writes its rows and answers CONSTRAINED/PARTIAL with the cause",
-          "[runtime][component_scan][answer][component_inventory]") {
+          "[runtime][component_scan][answer][components]") {
     MemTree tree;
     tree.add_file("/opt/a/ok-1.0.jar", build_zip({stored("x", "y")}).bytes);
     tree.dangling_dir("/opt/gone");
@@ -1113,16 +1268,16 @@ TEST_CASE("emit: an incomplete scan still writes its rows and answers CONSTRAINE
     bool wrote = false;
     emit_answer(ctx, &kv, a, wrote);
 
-    const std::string token = "linux:component_inventory:" + std::string(to_token(Stop::dir_unreadable));
+    const std::string token = "linux:components:" + std::string(to_token(Stop::dir_unreadable));
     REQUIRE(ctx.out.size() == 2); // the status row and the one reachable component
-    CHECK(ctx.out[0] == "status|scan|constrained|" + token);
+    CHECK(ctx.out[0] == "status|java|constrained|" + token);
     CHECK(ctx.status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(ctx.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
     CHECK(ctx.provenance == token);
     CHECK(kv.sets.size() == 6); // the cost of a degraded scan is published too
 }
 
-TEST_CASE("emit: no plugin context is tolerated", "[runtime][component_scan][answer][component_inventory]") {
+TEST_CASE("emit: no plugin context is tolerated", "[runtime][component_scan][answer][components]") {
     MemTree tree;
     tree.add_file("/opt/a/ok-1.0.jar", build_zip({stored("x", "y")}).bytes);
     const auto a = answer_over(tree);
@@ -1133,7 +1288,7 @@ TEST_CASE("emit: no plugin context is tolerated", "[runtime][component_scan][ans
 }
 
 TEST_CASE("emit and catch-all: the status row is owed exactly when no row was written",
-          "[runtime][component_scan][answer][component_inventory]") {
+          "[runtime][component_scan][answer][components]") {
     MemTree tree;
     tree.add_file("/opt/a/ok-1.0.jar", build_zip({stored("x", "y")}).bytes);
     const auto a = answer_over(tree);
@@ -1150,7 +1305,7 @@ TEST_CASE("emit and catch-all: the status row is owed exactly when no row was wr
 
         answer_internal_error(ctx, kInternalErrorToken, wrote);
         REQUIRE(ctx.out.size() == 1);
-        CHECK(ctx.out[0] == "status|scan|constrained|" + std::string(kInternalErrorToken));
+        CHECK(ctx.out[0] == "status|java|constrained|" + std::string(kInternalErrorToken));
         CHECK(ctx.status == YUZU_RESULT_STATUS_CONSTRAINED);
         CHECK(ctx.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
         CHECK(ctx.provenance == kInternalErrorToken);
@@ -1170,7 +1325,7 @@ TEST_CASE("emit and catch-all: the status row is owed exactly when no row was wr
     }
 }
 
-TEST_CASE("catch-all: a failure while answering is swallowed, never thrown", "[runtime][component_scan][answer][component_inventory]") {
+TEST_CASE("catch-all: a failure while answering is swallowed, never thrown", "[runtime][component_scan][answer][components]") {
     SECTION("the row fails: the typed result still lands") {
         FakeCtx ctx;
         ctx.throw_on_write = 0;
@@ -1195,7 +1350,7 @@ TEST_CASE("catch-all: a failure while answering is swallowed, never thrown", "[r
 }
 
 TEST_CASE("row kind: java by default, so every existing comp|java row is byte-identical; native writes its own",
-          "[runtime][component_scan][component_inventory]") {
+          "[runtime][component_scan][components]") {
     Row r;
     r.name = "lib";
     r.version = "1.0";
@@ -1211,29 +1366,29 @@ TEST_CASE("row kind: java by default, so every existing comp|java row is byte-id
 }
 
 TEST_CASE("verdict: package_tree_skipped is informational, last, and absent unless a directory was excluded",
-          "[runtime][component_scan][component_inventory]") {
+          "[runtime][component_scan][components]") {
     const auto none = scan_verdict("linux", Stop::complete, false, 0, 0, 0, 0);
     CHECK(none.tokens.empty());
     const auto skipped = scan_verdict("macos", Stop::complete, false, 0, 0, 0, 1, 2);
     CHECK(skipped.level == StatusLevel::supported);
     CHECK(skipped.complete);
     CHECK(skipped.tokens ==
-          "macos:component_inventory:version_unreadable,macos:component_inventory:package_tree_skipped");
+          "macos:components:version_unreadable,macos:components:package_tree_skipped");
     // A stop cause names itself alone: the informational token never rides a constrained row.
     const auto stopped = scan_verdict("macos", Stop::budget_time, false, 0, 0, 0, 0, 2);
     CHECK(stopped.level == StatusLevel::constrained);
-    CHECK(stopped.tokens == "macos:component_inventory:budget_time");
+    CHECK(stopped.tokens == "macos:components:budget_time");
 }
 
-TEST_CASE("catch-all: the action name defaults to scan and is the one given", "[runtime][component_scan][answer][component_inventory]") {
+TEST_CASE("catch-all: the action name defaults to scan and is the one given", "[runtime][component_scan][answer][components]") {
     FakeCtx dflt;
     answer_internal_error(dflt, kInternalErrorToken, false);
     REQUIRE(dflt.out.size() == 1);
-    CHECK(dflt.out[0] == "status|scan|constrained|linux:component_inventory:internal_error");
+    CHECK(dflt.out[0] == "status|java|constrained|linux:components:internal_error");
     FakeCtx named;
     answer_internal_error(named, kInternalErrorToken, false, "native");
     REQUIRE(named.out.size() == 1);
-    CHECK(named.out[0] == "status|native|constrained|linux:component_inventory:internal_error");
+    CHECK(named.out[0] == "status|native|constrained|linux:components:internal_error");
 }
 
 #if !defined(_WIN32)
@@ -1257,7 +1412,7 @@ struct TempTree {
 
 } // namespace
 
-TEST_CASE("scan: through the real POSIX leg over a materialised tree", "[runtime][component_scan][posix][component_inventory]") {
+TEST_CASE("scan: through the real POSIX leg over a materialised tree", "[runtime][component_scan][posix][components]") {
     TempTree tmp;
     tmp.write("app/lib/widget.jar",
               build_zip({deflated(kPomEntry, pom_with("3.4.5"))}).bytes);
@@ -1283,3 +1438,194 @@ TEST_CASE("scan: through the real POSIX leg over a materialised tree", "[runtime
     CHECK(inner->size == 99);
 }
 #endif
+
+TEST_CASE("scan: the text of the rows is bounded, and the bound is its own cause",
+          "[runtime][component_scan][budget][components]") {
+    MemTree tree;
+    for (int i = 0; i < 20; ++i)
+        tree.add_file("/opt/a/lib" + std::to_string(i % 10) + "-1." + std::to_string(i / 10) + ".jar",
+                      build_zip({stored("x", "y")}).bytes);
+    const auto all = run(tree);
+    REQUIRE(all.rows.size() == 20);
+    const std::size_t line = format_component_row(all.rows[0]).size() + 1;
+
+    WalkLimits limits;
+    limits.max_row_bytes = 5 * line + line / 2; // five rows fit; the sixth does not
+    const auto r = run(tree, {"/opt"}, limits);
+
+    CHECK(r.stop == Stop::budget_row_bytes);
+    CHECK(r.rows.size() == 5);
+    std::size_t bytes = 0;
+    for (const auto& row : r.rows)
+        bytes += format_component_row(row).size() + 1;
+    CHECK(bytes <= limits.max_row_bytes);
+}
+
+// ---- the rows of a slice of a pass ----
+
+namespace {
+
+struct Slices {
+    std::vector<Answer> answers;
+};
+
+/// A pass over `tree`, `per_slice` entries a slice, each cursor handed on as its token.
+Slices answer_slices(MemTree& tree, std::size_t per_slice) {
+    CursorKey key{};
+    key.fill(0x44);
+    const PlanHash plan{};
+    Slices out;
+    std::string token;
+    for (int n = 0; n < 50; ++n) {
+        PassContext pass;
+        pass.plan = plan;
+        pass.key = key;
+        if (!token.empty()) {
+            pass.previous = open_cursor(token, key, plan);
+            REQUIRE(pass.previous.has_value());
+            pass.state.resume = resume_of(*pass.previous);
+        }
+        WalkLimits lim;
+        lim.max_entries = per_slice;
+        lim.pass = &pass;
+        out.answers.push_back(
+            answer_scan("linux", FakeTargets{}, [&tree](const FakeTargets&) { return tree.ops(); }, lim));
+        const auto& lines = out.answers.back().lines;
+        token.clear();
+        if (const auto c = std::ranges::find_if(lines, [](const std::string& l) { return l.starts_with("cursor|"); });
+            c != lines.end())
+            token = c->substr(7);
+        if (token.empty())
+            break;
+    }
+    return out;
+}
+
+std::vector<std::string> with_prefix(const Answer& a, std::string_view prefix) {
+    std::vector<std::string> v;
+    for (const auto& l : a.lines)
+        if (l.starts_with(prefix))
+            v.push_back(l);
+    return v;
+}
+
+} // namespace
+
+TEST_CASE("pass rows: a pass that finishes in one slice says coverage and no cursor",
+          "[runtime][component_scan][answer][components][pass_rows]") {
+    MemTree tree;
+    tree.add_file("/opt/a/1.jar", build_zip({stored("a.class", "x")}).bytes);
+
+    const auto run = answer_slices(tree, 1000);
+
+    REQUIRE(run.answers.size() == 1);
+    const Answer& a = run.answers[0];
+    CHECK(a.verdict.complete);
+    CHECK(with_prefix(a, "coverage|") ==
+          std::vector<std::string>{"coverage|complete|slices=1|prior_gaps=0|consistency=single_pass"});
+    CHECK(with_prefix(a, "cursor|").empty());
+    CHECK(with_prefix(a, "gap|").empty());
+    for (const auto& l : a.lines) { // no row claims more than the coverage row does
+        CHECK(l.find("nothing was skipped") == std::string::npos);
+        CHECK(l.find("none skipped") == std::string::npos);
+    }
+}
+
+TEST_CASE("pass rows: a place the walk could not read is a gap row and the coverage is partial",
+          "[runtime][component_scan][answer][components][pass_rows]") {
+    MemTree tree;
+    tree.add_file("/opt/a/1.jar", build_zip({stored("a.class", "x")}).bytes);
+    tree.dangling_dir("/opt/b|d\x1b[31mx"); // unreadable, and a name a row must not carry as it is
+
+    const auto run = answer_slices(tree, 1000);
+
+    REQUIRE(run.answers.size() == 1);
+    const Answer& a = run.answers[0];
+    CHECK_FALSE(a.verdict.complete);
+    const auto gaps = with_prefix(a, "gap|");
+    REQUIRE(gaps.size() == 1);
+    CHECK(gaps[0].ends_with("|dir_unreadable"));
+    CHECK(gaps[0].find('\x1b') == std::string::npos);
+    CHECK(gaps[0].find("/opt/b\\|d") != std::string::npos); // the pipe is escaped, not a column
+    CHECK(with_prefix(a, "coverage|")[0].starts_with("coverage|partial|slices=1|prior_gaps=0|"));
+}
+
+TEST_CASE("pass rows: a slice that goes on says slice_end and hands on a cursor; no answer has both a cursor and a complete verdict",
+          "[runtime][component_scan][answer][components][pass_rows]") {
+    MemTree tree;
+    for (int i = 0; i < 6; ++i)
+        tree.add_file("/opt/a" + std::to_string(i) + "/x.jar", build_zip({stored("a.class", "x")}).bytes);
+    tree.dangling_dir("/opt/zz"); // a gap in the last slice only
+
+    const auto run = answer_slices(tree, 4);
+
+    REQUIRE(run.answers.size() > 2);
+    for (const Answer& a : run.answers) {
+        const bool cursor = !with_prefix(a, "cursor|").empty();
+        CHECK_FALSE((cursor && a.verdict.complete));
+        CHECK(with_prefix(a, "coverage|").size() == 1);
+        if (cursor) {
+            CHECK(a.verdict.tokens == "linux:components:slice_end");
+            CHECK(with_prefix(a, "coverage|")[0].find("consistency=not_a_snapshot") != std::string::npos);
+        }
+    }
+    const Answer& last = run.answers.back();
+    CHECK(with_prefix(last, "cursor|").empty());
+    CHECK(last.verdict.tokens == "linux:components:dir_unreadable");
+    CHECK(with_prefix(last, "coverage|")[0].starts_with("coverage|partial|slices=" + std::to_string(run.answers.size())));
+    // Every jar was found once over the pass.
+    std::size_t comps = 0;
+    for (const Answer& a : run.answers)
+        comps += with_prefix(a, "comp|").size();
+    CHECK(comps == 6);
+}
+
+TEST_CASE("pass rows: a slice the device's load ended says device_busy beside its rows and its cursor, never budget_time",
+          "[runtime][component_scan][answer][components][pass_rows]") {
+    MemTree tree;
+    for (int i = 0; i < 6; ++i)
+        tree.add_file("/opt/a" + std::to_string(i) + "/x.jar", build_zip({stored("a.class", "x")}).bytes);
+    const auto fs_of = [&tree](const FakeTargets&) { return tree.ops(); };
+    CursorKey key{};
+    key.fill(0x44);
+
+    PassContext busy;
+    busy.key = key;
+    std::size_t asked = 0;
+    busy.state.yield = [&asked] { return ++asked == 6; };
+    WalkLimits lim;
+    lim.pass = &busy;
+    const Answer first = answer_scan("linux", FakeTargets{}, fs_of, lim);
+    REQUIRE(with_prefix(first, "cursor|").size() == 1);
+    CHECK(first.verdict.tokens == "linux:components:device_busy");
+    CHECK_FALSE(first.verdict.complete);
+    CHECK(first.res.stop == Stop::device_busy);
+    CHECK_FALSE(with_prefix(first, "comp|").empty()); // what it had read is kept
+    CHECK(with_prefix(first, "coverage|")[0].starts_with("coverage|partial|slices=1"));
+
+    // the pass goes on from the cursor the busy slice handed back and finds the rest, once
+    PassContext next;
+    next.key = key;
+    next.previous = open_cursor(with_prefix(first, "cursor|")[0].substr(7), key, PlanHash{});
+    REQUIRE(next.previous.has_value());
+    next.state.resume = resume_of(*next.previous);
+    lim.pass = &next;
+    const Answer second = answer_scan("linux", FakeTargets{}, fs_of, lim);
+    CHECK(with_prefix(second, "cursor|").empty());
+    CHECK(with_prefix(first, "comp|").size() + with_prefix(second, "comp|").size() == 6);
+}
+
+TEST_CASE("pass rows: a pass that cannot be walked is one finished slice with its cause",
+          "[runtime][component_scan][answer][components][pass_rows]") {
+    PassContext pass;
+    pass.key.fill(0x44);
+    WalkLimits lim;
+    lim.pass = &pass;
+    FakeTargets t;
+    t.mount_table_unreadable = true;
+    MemTree tree;
+    const Answer a = answer_scan("linux", t, [&tree](const FakeTargets&) { return tree.ops(); }, lim);
+    CHECK(a.verdict.tokens == "linux:components:mount_table_unreadable");
+    CHECK(with_prefix(a, "cursor|").empty());
+    CHECK(with_prefix(a, "coverage|")[0].starts_with("coverage|partial|slices=1|"));
+}

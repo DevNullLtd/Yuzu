@@ -1,6 +1,6 @@
 /**
- * test_component_pkg_scan.cpp -- tests for the component_inventory `python` and `node` actions
- * (agents/plugins/component_inventory/src/component_pkg_scan.hpp). Driven over an in-memory tree and a
+ * test_component_pkg_scan.cpp -- tests for the components `python` and `node` actions
+ * (agents/plugins/components/src/component_pkg_scan.hpp). Driven over an in-memory tree and a
  * fake clock (component_fixture_tree.hpp); nothing here touches the host. The roots are pinned with an
  * injected lister (POSIX only: the root functions live in the POSIX leg).
  *
@@ -34,9 +34,10 @@
 #include "component_legs.hpp"
 #endif
 
-using namespace yuzu::component_inventory;
-using namespace yuzu::component_inventory::fixture;
+using namespace yuzu::components;
+using namespace yuzu::components::fixture;
 using namespace std::chrono_literals;
+using yuzu::shared::fs_walk::ListFloor;
 
 namespace {
 
@@ -88,7 +89,7 @@ std::string pkg_json(std::string_view name, std::string_view version) {
 // ---- python ----
 
 TEST_CASE("python scan: a dist-info METADATA is one row with the documented wire shape",
-          "[runtime][component_pkg_scan][component_inventory]") {
+          "[runtime][component_pkg_scan][components]") {
     MemTree tree;
     const std::string meta = "/r/site-packages/requests-2.31.0.dist-info/METADATA";
     tree.add_file(meta, kPyMeta);
@@ -106,7 +107,7 @@ TEST_CASE("python scan: a dist-info METADATA is one row with the documented wire
 }
 
 TEST_CASE("python scan: package source directories beside a dist-info are never listed",
-          "[runtime][component_pkg_scan][component_inventory]") {
+          "[runtime][component_pkg_scan][components]") {
     MemTree tree;
     tree.add_file("/r/site-packages/requests-2.31.0.dist-info/METADATA", kPyMeta);
     tree.add_file("/r/site-packages/requests/__init__.py", "x");
@@ -126,7 +127,7 @@ TEST_CASE("python scan: package source directories beside a dist-info are never 
 }
 
 TEST_CASE("python scan: a METADATA outside a dist-info directory is no row and is never opened",
-          "[runtime][component_pkg_scan][component_inventory]") {
+          "[runtime][component_pkg_scan][components]") {
     MemTree tree;
     tree.add_file("/r/METADATA", kPyMeta);
     tree.add_file("/r/stray/METADATA", kPyMeta);
@@ -139,7 +140,7 @@ TEST_CASE("python scan: a METADATA outside a dist-info directory is no row and i
 }
 
 TEST_CASE("python scan: egg-info forms and an unreadable file are rows, never a constraint",
-          "[runtime][component_pkg_scan][component_inventory]") {
+          "[runtime][component_pkg_scan][components]") {
     MemTree tree;
     tree.add_file("/r/site-packages/legacy-0.9.egg-info", "Name: Legacy\nVersion: 0.9.1\n"); // single file
     tree.add_file("/r/site-packages/gone-1.0.dist-info/METADATA", kPyMeta);
@@ -172,11 +173,11 @@ TEST_CASE("python scan: egg-info forms and an unreadable file are rows, never a 
     Pruned pruned;
     const auto a = answer_python("linux", t, [&](const FakeTargets&) { return tree2.ops(); }, pruned);
     CHECK(a.verdict.complete);
-    CHECK(a.lines[0] == "status|python|supported|linux:component_inventory:version_unreadable");
+    CHECK(a.lines[0] == "status|python|supported|linux:components:version_unreadable");
 }
 
 TEST_CASE("python scan: only the first 16 KiB of a metadata file is read",
-          "[runtime][component_pkg_scan][component_inventory]") {
+          "[runtime][component_pkg_scan][components]") {
     MemTree tree;
     std::string big = "Name: huge\nVersion: 3.0\n";
     big.resize(100000, 'x');
@@ -191,7 +192,7 @@ TEST_CASE("python scan: only the first 16 KiB of a metadata file is read",
     CHECK(tree.reads[0].len == 16384); // the documented 16 KiB, not only whatever the constant says
 }
 
-TEST_CASE("python scan: the bounds are pinned by value", "[runtime][component_pkg_scan][component_inventory]") {
+TEST_CASE("python scan: the bounds are pinned by value", "[runtime][component_pkg_scan][components]") {
     const auto p = python_limits();
     const WalkLimits d;
     CHECK(p.max_depth == 8);
@@ -203,7 +204,7 @@ TEST_CASE("python scan: the bounds are pinned by value", "[runtime][component_pk
 }
 
 TEST_CASE("python scan: a tree deeper than eight directories is a depth stop, never a silent cut",
-          "[runtime][component_pkg_scan][component_inventory]") {
+          "[runtime][component_pkg_scan][components]") {
     MemTree tree;
     tree.add_file("/r/a/b/c/d/e/f/g/h/i/METADATA", "x"); // i is the ninth directory below /r
     const auto r = py(tree);
@@ -213,7 +214,7 @@ TEST_CASE("python scan: a tree deeper than eight directories is a depth stop, ne
 // ---- node ----
 
 TEST_CASE("node scan: nested and scoped packages are rows, and a package's sources are never listed",
-          "[runtime][component_pkg_scan][component_inventory]") {
+          "[runtime][component_pkg_scan][components]") {
     MemTree tree;
     tree.add_file("/r/node_modules/left-pad/package.json", pkg_json("left-pad", "1.3.0"));
     tree.add_file("/r/node_modules/left-pad/src/index.js", "x");
@@ -244,7 +245,24 @@ TEST_CASE("node scan: nested and scoped packages are rows, and a package's sourc
                                                    "|1700000999|node_modules");
 }
 
-TEST_CASE("node scan: a package.json outside node_modules/<pkg> is no row", "[runtime][component_pkg_scan][component_inventory]") {
+TEST_CASE("node scan: node_modules/.cache is never listed, however many files it holds (#8490)",
+          "[runtime][component_pkg_scan][components]") {
+    MemTree tree;
+    tree.add_file("/r/node_modules/left-pad/package.json", pkg_json("left-pad", "1.3.0"));
+    for (int i = 0; i < 20; ++i)
+        tree.add_file("/r/node_modules/.cache/babel-loader/" + std::to_string(i) + ".json", "{}");
+    const auto r = nd(tree);
+
+    CHECK(r.stop == Stop::complete);
+    CHECK(paths_of(r) == std::vector<std::string>{"/r/node_modules/left-pad/package.json"});
+    CHECK_FALSE(was_listed(tree, "/r/node_modules/.cache"));
+    CHECK_FALSE(was_listed(tree, "/r/node_modules/.cache/babel-loader"));
+    CHECK(r.stats.dirs_excluded == 1);
+    // /r: node_modules; node_modules: left-pad, .cache; left-pad: package.json.
+    CHECK(r.stats.entries == 4);
+}
+
+TEST_CASE("node scan: a package.json outside node_modules/<pkg> is no row", "[runtime][component_pkg_scan][components]") {
     MemTree tree;
     tree.add_file("/r/app/package.json", pkg_json("app", "1.0.0"));
     tree.add_file("/r/node_modules/@scope/package.json", pkg_json("x", "1.0.0"));
@@ -253,7 +271,7 @@ TEST_CASE("node scan: a package.json outside node_modules/<pkg> is no row", "[ru
     CHECK(tree.total_opens == 0);
 }
 
-TEST_CASE("node scan: nesting past eight node_modules is pruned", "[runtime][component_pkg_scan][component_inventory]") {
+TEST_CASE("node scan: nesting past eight node_modules is pruned", "[runtime][component_pkg_scan][components]") {
     MemTree tree;
     std::string dir = "/r";
     for (int n = 1; n <= 9; ++n) {
@@ -269,7 +287,7 @@ TEST_CASE("node scan: nesting past eight node_modules is pruned", "[runtime][com
 }
 
 TEST_CASE("node scan: an oversized or non-object package.json is a row with source unreadable and the scan stays supported",
-          "[runtime][component_pkg_scan][component_inventory]") {
+          "[runtime][component_pkg_scan][components]") {
     MemTree tree;
     std::string big = pkg_json("big", "1.0.0");
     big.resize(kMaxPackageJsonBytes + 5000, ' ');
@@ -304,11 +322,11 @@ TEST_CASE("node scan: an oversized or non-object package.json is a row with sour
     Pruned pruned;
     const auto a = answer_node("linux", t, [&](const FakeTargets&) { return tree.ops(); }, pruned);
     CHECK(a.verdict.complete);
-    CHECK(a.lines[0] == "status|node|supported|linux:component_inventory:version_unreadable");
+    CHECK(a.lines[0] == "status|node|supported|linux:components:version_unreadable");
 }
 
 TEST_CASE("node scan: a package.json with no usable name falls back to the directory name",
-          "[runtime][component_pkg_scan][component_inventory]") {
+          "[runtime][component_pkg_scan][components]") {
     MemTree tree;
     tree.add_file("/r/node_modules/dirname/package.json", "{\"version\":\"4.5.6\"}");
     const auto r = nd(tree);
@@ -319,7 +337,7 @@ TEST_CASE("node scan: a package.json with no usable name falls back to the direc
 }
 
 TEST_CASE("pkg scan: a read that fails after a successful open is an unreadable row, never a constraint",
-          "[runtime][component_pkg_scan][component_inventory]") {
+          "[runtime][component_pkg_scan][components]") {
     SECTION("python: the directory name speaks, as for a file that would not open") {
         MemTree tree;
         const std::string meta = "/r/site-packages/requests-2.31.0.dist-info/METADATA";
@@ -354,7 +372,7 @@ TEST_CASE("pkg scan: a read that fails after a successful open is an unreadable 
 // ---- shared completeness behaviour ----
 
 TEST_CASE("pkg scan: a file that changes between open and read keeps its row and ends the scan archive_changed",
-          "[runtime][component_pkg_scan][component_inventory]") {
+          "[runtime][component_pkg_scan][components]") {
     SECTION("python") {
         MemTree tree;
         tree.add_file("/r/site-packages/requests-2.31.0.dist-info/METADATA", kPyMeta);
@@ -374,7 +392,7 @@ TEST_CASE("pkg scan: a file that changes between open and read keeps its row and
 }
 
 TEST_CASE("pkg scan: the entry budget, the wall budget and the row caps give the scan's own tokens",
-          "[runtime][component_pkg_scan][budget][component_inventory]") {
+          "[runtime][component_pkg_scan][budget][components]") {
     const auto token_of = [](MemTree& tree, bool python, const WalkLimits& l) {
         FakeTargets t;
         Pruned pruned;
@@ -392,14 +410,14 @@ TEST_CASE("pkg scan: the entry budget, the wall budget and the row caps give the
         build_py(tree);
         WalkLimits l = python_limits();
         l.max_entries = 3;
-        CHECK(token_of(tree, true, l) == "status|python|constrained|linux:component_inventory:budget_entries");
+        CHECK(token_of(tree, true, l) == "status|python|constrained|linux:components:budget_entries");
     }
     SECTION("budget_time") {
         MemTree tree;
         build_py(tree);
         tree.list_step = 30000ms;
         CHECK(token_of(tree, true, python_limits()) ==
-              "status|python|constrained|linux:component_inventory:budget_time");
+              "status|python|constrained|linux:components:budget_time");
     }
     SECTION("section_rows") {
         MemTree tree;
@@ -407,7 +425,7 @@ TEST_CASE("pkg scan: the entry budget, the wall budget and the row caps give the
             tree.add_file("/r/node_modules/p" + std::to_string(i) + "/package.json", pkg_json("p", "1.0.0"));
         WalkLimits l;
         l.max_rows = 2;
-        CHECK(token_of(tree, false, l) == "status|node|constrained|linux:component_inventory:section_rows");
+        CHECK(token_of(tree, false, l) == "status|node|constrained|linux:components:section_rows");
     }
     SECTION("anchor_rows") {
         MemTree tree;
@@ -415,7 +433,17 @@ TEST_CASE("pkg scan: the entry budget, the wall budget and the row caps give the
             tree.add_file("/r/node_modules/p" + std::to_string(i) + "/package.json", pkg_json("p", "1.0.0"));
         WalkLimits l;
         l.max_rows_per_anchor = 2;
-        CHECK(token_of(tree, false, l) == "status|node|constrained|linux:component_inventory:anchor_rows");
+        CHECK(token_of(tree, false, l) == "status|node|constrained|linux:components:anchor_rows");
+    }
+    SECTION("a read that passes the deadline ends the walk: no later directory is listed") {
+        MemTree tree;
+        tree.add_file("/r/a/x-1.0.dist-info/METADATA", "Name: x\nVersion: 1.0\n");
+        tree.add_file("/r/z/y-1.0.dist-info/METADATA", "Name: y\nVersion: 1.0\n");
+        tree.open_step = 46s;
+        const auto r = py(tree);
+        CHECK(r.stop == Stop::budget_time);
+        CHECK(r.rows.size() == 1);
+        CHECK(std::ranges::find(tree.listed, "/r/z") == tree.listed.end());
     }
     SECTION("the deadline is checked between files") {
         MemTree tree;
@@ -430,7 +458,7 @@ TEST_CASE("pkg scan: the entry budget, the wall budget and the row caps give the
 // ---- the dispatch ----
 
 TEST_CASE("pkg answer: an unreadable mount table walks nothing and says so, for both actions",
-          "[runtime][component_pkg_scan][answer][component_inventory]") {
+          "[runtime][component_pkg_scan][answer][components]") {
     int made = 0;
     FakeTargets t;
     t.mount_table_unreadable = true; // roots stay non-empty: the guard, not an empty list, stops the walk
@@ -444,13 +472,13 @@ TEST_CASE("pkg answer: an unreadable mount table walks nothing and says so, for 
     CHECK(made == 0);
     CHECK(pruned.calls.empty());
     REQUIRE(ap.lines.size() == 1);
-    CHECK(ap.lines[0] == "status|python|constrained|macos:component_inventory:mount_table_unreadable");
+    CHECK(ap.lines[0] == "status|python|constrained|macos:components:mount_table_unreadable");
     REQUIRE(an.lines.size() == 1);
-    CHECK(an.lines[0] == "status|node|constrained|macos:component_inventory:mount_table_unreadable");
+    CHECK(an.lines[0] == "status|node|constrained|macos:components:mount_table_unreadable");
 }
 
 TEST_CASE("pkg answer: pruned directories are reported once to the logger and never as package_tree_skipped",
-          "[runtime][component_pkg_scan][answer][component_inventory]") {
+          "[runtime][component_pkg_scan][answer][components]") {
     SECTION("python") {
         MemTree tree;
         tree.add_file("/r/site-packages/requests-2.31.0.dist-info/METADATA", kPyMeta);
@@ -477,27 +505,27 @@ TEST_CASE("pkg answer: pruned directories are reported once to the logger and ne
         const auto a = answer_node("linux", t, [&](const FakeTargets&) { return tree.ops(); }, pruned);
         REQUIRE(pruned.calls.size() == 1);
         CHECK(pruned.calls[0] == std::pair<std::string, std::size_t>{"node", 1});
-        CHECK(a.lines[0] == "status|node|supported|linux:component_inventory:root_link_skipped");
+        CHECK(a.lines[0] == "status|node|supported|linux:components:root_link_skipped");
         CHECK(a.roots_skipped == 1);
     }
 }
 
 TEST_CASE("pkg answer: a link or network mount inside the tree is still reported",
-          "[runtime][component_pkg_scan][answer][component_inventory]") {
+          "[runtime][component_pkg_scan][answer][components]") {
     MemTree tree;
     tree.add_file("/r/node_modules/a/package.json", pkg_json("a", "1.0.0"));
     tree.add_link("/r/node_modules/linked");
     FakeTargets t;
     Pruned pruned;
     const auto a = answer_node("linux", t, [&](const FakeTargets&) { return tree.ops(); }, pruned);
-    CHECK(a.lines[0] == "status|node|supported|linux:component_inventory:link_skipped");
+    CHECK(a.lines[0] == "status|node|supported|linux:components:link_skipped");
 }
 
 // ---- roots ----
 
 #if !defined(_WIN32)
 TEST_CASE("python and node roots: per OS, with the one listing injected",
-          "[runtime][component_pkg_scan][posix][component_inventory]") {
+          "[runtime][component_pkg_scan][posix][components]") {
     std::vector<std::string> listed;
     const ChildLister lister = [&listed](const std::string& dir) -> std::optional<std::vector<std::string>> {
         listed.push_back(dir);
@@ -533,7 +561,7 @@ TEST_CASE("python and node roots: per OS, with the one listing injected",
 }
 
 TEST_CASE("python roots: a parent that cannot be listed is offered as a candidate, never dropped uncounted",
-          "[runtime][component_pkg_scan][posix][component_inventory]") {
+          "[runtime][component_pkg_scan][posix][components]") {
     const ChildLister unlistable = [](const std::string&) -> std::optional<std::vector<std::string>> {
         return std::nullopt;
     };
@@ -580,18 +608,19 @@ TEST_CASE("python roots: a parent that cannot be listed is offered as a candidat
 }
 
 TEST_CASE("python roots: a parent listing cut at the entry cap is offered as a root, never as a partial set of names",
-          "[runtime][component_pkg_scan][posix][component_inventory]") {
+          "[runtime][component_pkg_scan][posix][components]") {
     // MUTATION: ignoring ListResult::truncated in make_child_lister keeps python3.12 as a root and drops
     // the parent, so a partial set of names would read as the whole one.
     std::size_t cap_seen = 0;
-    const auto list = [&cap_seen](const std::string&, std::size_t cap) {
+    const auto list = [&cap_seen](const std::string&, const ListFloor&, std::size_t cap,
+                                  const std::function<bool()>&) {
         cap_seen = cap;
         ListResult r;
         r.entries = {{"python3.12", DirEntry::Type::dir}}; // what the cut listing happened to hold
         r.truncated = true;
         return r;
     };
-    const auto lister = make_child_lister(list);
+    const auto lister = make_child_lister(list, [] { return false; });
     CHECK_FALSE(lister("/usr/local/lib").has_value());
     CHECK(cap_seen == 50000); // the walk's own per-directory cap, as a literal
 
@@ -602,17 +631,25 @@ TEST_CASE("python roots: a parent listing cut at the entry cap is offered as a r
 }
 
 TEST_CASE("python roots: the live lister keeps directories, links and network mounts, and nothing it could not list in full",
-          "[runtime][component_pkg_scan][posix][component_inventory]") {
+          "[runtime][component_pkg_scan][posix][components]") {
     using Type = DirEntry::Type;
     ListResult whole;
     whole.entries = {{"python3.10", Type::dir},   {"python3.11", Type::link},       {"python3.12", Type::network_mount},
                      {"python3.13", Type::file},  {"python3.14", Type::other}};
-    const auto lister = make_child_lister([&](const std::string&, std::size_t) { return whole; });
+    const auto never = [] { return false; };
+    const auto lister = make_child_lister(
+        [&](const std::string&, const ListFloor&, std::size_t, const std::function<bool()>&) { return whole; },
+        never);
     CHECK(lister("/x") == std::optional<std::vector<std::string>>{{"python3.10", "python3.11", "python3.12"}});
 
     ListResult failed;
     failed.error = true;
-    CHECK_FALSE(make_child_lister([&](const std::string&, std::size_t) { return failed; })("/x").has_value());
+    CHECK_FALSE(make_child_lister(
+                    [&](const std::string&, const ListFloor&, std::size_t, const std::function<bool()>&) {
+                        return failed;
+                    },
+                    never)("/x")
+                    .has_value());
 
     // A python3.N that is itself a network mount is never opened here, but it must be counted as skipped.
     const auto roots = python_candidate_roots(lister);
@@ -626,4 +663,75 @@ TEST_CASE("python roots: the live lister keeps directories, links and network mo
     for (const auto& m : mounts)
         CHECK(std::ranges::find(t.roots, m) == t.roots.end());
 }
+
+TEST_CASE("python roots: the lister hands its stop to the listing, and a listing the stop cut yields no names",
+          "[runtime][component_pkg_scan][posix][components]") {
+    // MUTATION: passing an empty stop to list_page (or ignoring ListError::interrupted) keeps the names the
+    // cut page held, so a partial root set would read as the whole one.
+    bool stop_now = false;
+    int asked = 0;
+    const auto list = [&](const std::string&, const ListFloor&, std::size_t, const std::function<bool()>& stop) {
+        ++asked;
+        ListResult r;
+        r.entries = {{"python3.12", DirEntry::Type::dir}};
+        if (stop && stop()) {
+            r.error = true;
+            r.cause = ListError::interrupted;
+        }
+        return r;
+    };
+    const auto lister = make_child_lister(list, [&] { return stop_now; });
+    CHECK(lister("/usr/local/lib").has_value());
+    stop_now = true;
+    CHECK_FALSE(lister("/usr/local/lib").has_value());
+    CHECK(asked == 2);
+
+    // A cut that the leg reports without the error flag is still no set of names.
+    const auto quiet = make_child_lister(
+        [](const std::string&, const ListFloor&, std::size_t, const std::function<bool()>&) {
+            ListResult r;
+            r.entries = {{"python3.12", DirEntry::Type::dir}};
+            r.cause = ListError::interrupted;
+            return r;
+        },
+        [] { return false; });
+    CHECK_FALSE(quiet("/usr/local/lib").has_value());
+
+    // The parent is then offered as a root, as for any listing that failed.
+    const auto roots = python_candidate_roots(lister);
+    for (const auto& root : roots)
+        CHECK_FALSE(root.ends_with("/python3.12"));
+}
 #endif
+
+TEST_CASE("pkg scan: the budget counts from clock_start for python and node alike",
+          "[runtime][component_pkg_scan][budget][components]") {
+    for (const bool python : {true, false}) {
+        MemTree tree;
+        tree.add_file("/r/lib/python3.12/site-packages/requests-2.31.0.dist-info/METADATA", kPyMeta);
+        tree.list_step = 2s;
+        WalkLimits limits = python ? python_limits() : WalkLimits{};
+        limits.max_wall = 10s;
+        limits.clock_start = tree.clock - 9s;
+        const auto r = python ? py(tree, limits) : nd(tree, limits);
+        CHECK(r.stop == Stop::budget_time);
+        CHECK(r.elapsed_ms >= 11000);
+    }
+}
+
+TEST_CASE("pkg scan: the text of the rows is bounded, and the bound is its own cause",
+          "[runtime][component_pkg_scan][components]") {
+    MemTree tree;
+    for (int i = 0; i < 8; ++i)
+        tree.add_file("/r/lib/x" + std::to_string(i) + "-1.0.dist-info/METADATA", kPyMeta);
+    const auto all = py(tree);
+    REQUIRE(all.rows.size() == 8);
+    const std::size_t line = format_component_row(all.rows[0]).size() + 1;
+
+    WalkLimits limits = python_limits();
+    limits.max_row_bytes = 3 * line + line / 2;
+    const auto r = py(tree, limits);
+
+    CHECK(r.stop == Stop::budget_row_bytes);
+    CHECK(r.rows.size() == 3);
+}

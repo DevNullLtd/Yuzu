@@ -5,7 +5,7 @@
  * Header-only (agents/shared is header-only by rule, docs/cpp-conventions.md): every function is inline,
  * the private helpers are in fs_walk::posix_detail, and the whole body is compiled out on Windows, whose
  * leg is fs_walk_win.hpp. The choice of what to walk (candidate roots, mount-table planning, the scan and
- * sweep targets) stays in the component_inventory plugin (component_legs.hpp, component_fs_posix.cpp).
+ * sweep targets) stays in the components plugin (component_legs.hpp, component_fs_posix.cpp).
  *
  * Read-only: no write, no subprocess, no network.
  *
@@ -431,6 +431,10 @@ struct PosixFsOptions {
     std::function<std::uint64_t(const std::string& dir)> birth;
     // The byte budget of the names one paged pass keeps for the later pages of that directory (PageSet).
     std::size_t page_set_bytes{kPageSetBytes};
+    // Opt-in device pin: a directory whose device differs from this one is refused (ListError::other_device) after it
+    // is opened and its device read and before one name of it is read. 0 = off. It is the backstop for a mount the
+    // caller's refused list did not name; the open and the fstat still reach the foreign filesystem.
+    std::uint64_t only_device{0};
 };
 
 /// The creation time of an open descriptor, where the OS reports one: macOS always does; Linux does through statx
@@ -509,6 +513,21 @@ struct OpenFailure {
     int err{0};
 };
 
+/// The stop hook of one paged pass and how far it has polled: it is asked on the first name and then every
+/// kStopPollNames names, counted over every call that continues the pass.
+struct StopPoll {
+    const std::function<bool()>* stop{nullptr};
+    std::size_t names{0};
+    bool interrupted{false};
+};
+
+/// What a POSIX pass the stop hook cut is read from: the stream it owns (closed with it) and how far its hook has
+/// polled. Nothing of a stream the descriptor stack owns is kept.
+struct PosixPassState {
+    shared::DirOpen stream;
+    StopPoll poll;
+};
+
 class PosixFs {
 public:
     explicit PosixFs(const std::vector<std::string>& network_mounts = {}, AccessLog log = {},
@@ -549,40 +568,62 @@ public:
     /// pass: a name made after it is not in the later pages it serves, and the types are the pass's. The error rules
     /// are list()'s.
     ///
-    /// `stop` (may be empty) is asked on the first name and then every kStopPollNames names of a pass, wanted
+    /// `stop` (may be empty) is asked after the first name and then after every kStopPollNames names of a pass, wanted
     /// or not (a name that is not wanted costs no stat, so the poll is what bounds a long run of them). A true answer
-    /// abandons the page: the result is interrupted_page() (an error with the cause `interrupted`), nothing else, and
-    /// no set is kept. A non-empty directory of fewer names is asked once; an empty one is never asked; a page
-    /// served from the set asks nothing.
+    /// ends the call: the result is interrupted_page() (an error with the cause `interrupted`), nothing else, unless
+    /// the pass had already failed (a name it could not type), when the call answers that error and keeps nothing. The
+    /// pass is kept, with its stream and the names taken so far, and the next call for the same directory, the same
+    /// opened directory and the same floor continues it at the next name; a call for a directory above it leaves it,
+    /// any other call drops it (KEPT PASS on walk_ordered).
+    /// A pass over the stream the descriptor stack owns is not kept. A non-empty directory is asked at least once; an
+    /// empty one is never asked; a page served from the set asks nothing.
     [[nodiscard]] ListResult list_page(const std::string& dir, const ListFloor& floor, std::size_t cap,
                                        const std::function<bool()>& stop) const {
         ListResult out;
-        const Acquired a = open_listing(dir, out);
+        Acquired a = open_listing(dir, out);
         if (out.error) {
             pages_.reset();
+            kept_.drop();
             return out;
         }
-        if (pages_ && pages_->serves(dir, out, floor, cap)) {
-            ListResult served = pages_->set.page(floor, cap);
-            out.entries = std::move(served.entries);
-            out.truncated = served.truncated;
-            return out;
+        auto pass = kept_.take(dir, out, floor); // the cut pass of this directory continues; any other is dropped
+        if (!pass) {
+            if (pages_ && pages_->serves(dir, out, floor, cap)) {
+                ListResult served = pages_->set.page(floor, cap);
+                out.entries = std::move(served.entries);
+                out.truncated = served.truncated;
+                return out;
+            }
+            pages_.reset(); // a pass replaces the set; one that fails or is stopped leaves none
+            pass.emplace(KeptPass<PosixPassState>{dir, out.dev, out.file_id, out.birth, floor,
+                                                  PageSet(floor, opts_.page_set_bytes),
+                                                  PosixPassState{std::move(a.dir), StopPoll{}}});
         }
-        pages_.reset(); // a pass replaces the set; one that fails or is stopped leaves none
-        PageSet set(floor, opts_.page_set_bytes);
-        bool interrupted = false;
-        read_pass(a, dir, (std::numeric_limits<std::size_t>::max)(), out,
-                  [&set](std::string_view name) { return set.offer(name); },
-                  [&set](DirEntry&& de) { set.add(std::move(de)); }, &stop, &interrupted);
-        if (interrupted)
-            return interrupted_page();
+        // A pass over the stream the descriptor stack owns cannot be kept (the next acquire may close or rewind it);
+        // every other pass reads from the stream it owns.
+        PosixPassState& state = pass->state;
+        const bool owned = state.stream.opened();
+        state.poll.stop = &stop;
+        read_pass(owned ? state.stream.dir.get() : a.get(), !owned && a.held != nullptr, dir,
+                  (std::numeric_limits<std::size_t>::max)(), out,
+                  [&set = pass->set](std::string_view name) { return set.offer(name); },
+                  [&set = pass->set](DirEntry&& de) { set.add(std::move(de)); }, &state.poll);
+        // A pass that failed is never kept, though the stop hook cut it too (the name it could not type is the one it
+        // was cut after): its continuation would never type that name again and the page would miss it.
         if (out.error)
             return out;
-        set.seal();
-        ListResult served = set.page(floor, cap);
+        if (state.poll.interrupted) {
+            state.poll.interrupted = false;
+            state.poll.stop = nullptr;
+            if (owned)
+                kept_.keep(std::move(*pass));
+            return interrupted_page();
+        }
+        pass->set.seal();
+        ListResult served = pass->set.page(floor, cap);
         out.entries = std::move(served.entries);
         out.truncated = served.truncated;
-        pages_.emplace(HeldPages{dir, out.dev, out.file_id, out.birth, std::move(set)});
+        pages_.emplace(HeldPages{dir, out.dev, out.file_id, out.birth, std::move(pass->set)});
         return out;
     }
 
@@ -712,6 +753,13 @@ public:
         return f;
     }
 
+    /// The device of the directory `path` reaches with no link followed, 0 when it does not open or cannot be read.
+    [[nodiscard]] std::uint64_t device_of(const std::string& path) const {
+        const Acquired a = acquire(path);
+        struct stat st {};
+        return a.opened() && ::fstat(a.fd(), &st) == 0 ? posix_detail::device_of(st) : 0;
+    }
+
     [[nodiscard]] RootState root_state(const std::string& path) const {
         const Acquired a = acquire(path);
         if (a.opened())
@@ -744,6 +792,11 @@ private:
             out.error = true;
             return a;
         }
+        if (opts_.only_device != 0 && dev != opts_.only_device) { // fails closed: nothing of it is enumerated
+            out.error = true;
+            out.cause = ListError::other_device;
+            return a;
+        }
         out.dev = dev;
         out.file_id = static_cast<std::uint64_t>(st.st_ino);
         out.birth = opts_.birth ? opts_.birth(dir) : birth_micros(a.fd(), st);
@@ -752,28 +805,29 @@ private:
     }
 
     template <class Wanted, class Take>
-    void read_pass(const Acquired& a, const std::string& dir, std::size_t cap, ListResult& out, Wanted&& wanted,
-                   Take&& take, const std::function<bool()>* stop = nullptr, bool* interrupted = nullptr) const {
-        if (a.held != nullptr)
-            ::rewinddir(a.held); // a cached stream was read before; this listing starts from the top
-        const int fd = a.fd();
+    void read_pass(DIR* stream, bool rewind, const std::string& dir, std::size_t cap, ListResult& out, Wanted&& wanted,
+                   Take&& take, StopPoll* poll = nullptr) const {
+        if (rewind)
+            ::rewinddir(stream); // a cached stream was read before; this listing starts from the top
+        const int fd = ::dirfd(stream);
         bool untyped = false;
-        std::size_t names = 0;
         shared::DirWalkResult walked;
         guarded([&] {
-            walked = shared::walk_dir_capped(a.get(), cap, [&](const struct dirent* e) {
-                if (stop != nullptr && *stop && names++ % kStopPollNames == 0 && (*stop)()) {
-                    *interrupted = true;
-                    return false;
+            walked = shared::walk_dir_capped(stream, cap, [&](const struct dirent* e) {
+                if (wanted(std::string_view{e->d_name})) {
+                    if (const auto type = classify_dirent(fd, dir, *e, mounts_, log_)) {
+                        DirEntry de{e->d_name, *type};
+                        de.file_id = static_cast<std::uint64_t>(e->d_ino);
+                        take(std::move(de));
+                    } else {
+                        untyped = true;
+                    }
                 }
-                if (!wanted(std::string_view{e->d_name}))
-                    return true;
-                if (const auto type = classify_dirent(fd, dir, *e, mounts_, log_)) {
-                    DirEntry de{e->d_name, *type};
-                    de.file_id = static_cast<std::uint64_t>(e->d_ino);
-                    take(std::move(de));
-                } else {
-                    untyped = true;
+                // asked after the name is taken, so a pass that continues starts at the next name
+                if (poll != nullptr && poll->stop != nullptr && *poll->stop && poll->names++ % kStopPollNames == 0 &&
+                    (*poll->stop)()) {
+                    poll->interrupted = true;
+                    return false;
                 }
                 return true;
             }, opts_.read_dir);
@@ -789,7 +843,7 @@ private:
     void enumerate(const std::string& dir, std::size_t cap, ListResult& out, Wanted&& wanted, Take&& take) const {
         const Acquired a = open_listing(dir, out);
         if (!out.error)
-            read_pass(a, dir, cap, out, std::forward<Wanted>(wanted), std::forward<Take>(take));
+            read_pass(a.get(), a.held != nullptr, dir, cap, out, std::forward<Wanted>(wanted), std::forward<Take>(take));
     }
 
     [[nodiscard]] static Acquired fail(int err) {
@@ -987,6 +1041,7 @@ private:
     mutable std::vector<Held> stack_;
     mutable shared::DirOpen spare_;
     mutable std::optional<HeldPages> pages_; // the last paged pass (list_page)
+    mutable KeptPassSlot<PosixPassState> kept_; // the pass the stop hook cut, continued by the next matching list_page
 };
 
 /// The link-free filesystem over `network_mounts`: every path is acquired hop by hop from "/" and no link
