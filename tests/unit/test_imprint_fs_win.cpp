@@ -194,7 +194,9 @@ TEST_CASE("imprint fs win: a listing names the entries by type and the directory
     CHECK(page.entries[0].name == "a.txt");
     CHECK(page.entries[1].name == "b.txt");
     CHECK(page.entries[2].type == fsw::DirEntry::Type::dir);
-    CHECK(page.file_id != 0);
+    // The directory's own id is stable, so reported, only on NTFS (`stable_id`); any other filesystem the
+    // temp root can sit on answers 0 = unknown, which the walker answers by never paging that directory.
+    CHECK((page.file_id != 0) == t.on_ntfs());
 }
 
 TEST_CASE("imprint fs win: the scope enters background mode and leaves it", "[imprint][fs]") {
