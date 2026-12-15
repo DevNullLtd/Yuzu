@@ -28,7 +28,7 @@
 //   ok, every list framed, none of another type        read: complete (a hash-only dbx is complete with no rows)
 //   ok, a list that does not frame to the end, or a list of a type this build does not read
 //                                                       partial, `format_unsupported`; the certificates framed are kept
-//   ok, more than kMaxCertsPerSource certificates       partial, `walk_budget`; the first kMaxCertsPerSource are kept
+//   ok, more than kMaxCertsPerSource certificates       partial, `resource_exhausted`; the first kMaxCertsPerSource are kept
 //   absent                                              no row and no gap
 //   permission_denied                                   inaccessible, `permission_denied`
 //   surface_unavailable (efivars is not efivarfs, or /sys/firmware is not sysfs or cannot be examined)
