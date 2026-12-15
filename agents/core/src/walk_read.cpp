@@ -79,6 +79,7 @@ namespace fsr = yuzu::shared::fs_read;
 SingleFlightSlot& g_page_slot = win::detail::new_slot();
 SingleFlightSlot& g_stamp_slot = win::detail::new_slot();
 SingleFlightSlot& g_hash_slot = win::detail::new_slot();
+SingleFlightSlot& g_space_slot = win::detail::new_slot();
 #if !defined(_WIN32)
 SingleFlightSlot& g_mounts_slot = win::detail::new_slot();
 #endif
@@ -489,6 +490,18 @@ void set_walk_read_hook_for_test(void (*hook)()) noexcept { g_test_hook.store(ho
 } // namespace detail
 
 // The driver is instantiated here so every byte the detached threads run is agent-core text.
+
+FreeSpaceRead read_free_space(const std::filesystem::path& dir, std::shared_ptr<std::atomic<bool>> cancel,
+                              std::chrono::milliseconds deadline) {
+    return bounded<FreeSpaceRead>(g_space_slot, deadline, cancel, [dir = dir] {
+        FreeSpaceRead out;
+        std::error_code ec;
+        const auto info = std::filesystem::space(dir, ec);
+        if (!ec)
+            out.bytes = static_cast<std::int64_t>(info.available);
+        return out;
+    });
+}
 
 #if !defined(_WIN32)
 WalkMountsRead read_walk_mounts(std::shared_ptr<std::atomic<bool>> cancel, std::chrono::milliseconds deadline) {

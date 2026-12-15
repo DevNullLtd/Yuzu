@@ -25,13 +25,14 @@
 #include <file_search_governor.hpp> // GovernorLimits
 #if !defined(_WIN32)
 #include <mount_table_read.hpp> // MountTable
-#include <optional>
 #endif
+#include <optional>
 
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -59,6 +60,19 @@ struct WalkMountsRead {
 [[nodiscard]] YUZU_EXPORT WalkMountsRead read_walk_mounts(std::shared_ptr<std::atomic<bool>> cancel,
                                                           std::chrono::milliseconds deadline);
 #endif
+
+/// The longest the free-space probe waits.
+inline constexpr std::chrono::milliseconds kWalkSpaceDeadline{5'000};
+
+struct FreeSpaceRead {
+    BoundedStatus status{BoundedStatus::Rejected};
+    std::optional<std::int64_t> bytes; ///< empty: the probe failed or did not complete
+};
+
+/// The free bytes available on the volume holding `dir`.
+[[nodiscard]] YUZU_EXPORT FreeSpaceRead read_free_space(const std::filesystem::path& dir,
+                                                        std::shared_ptr<std::atomic<bool>> cancel,
+                                                        std::chrono::milliseconds deadline);
 
 /// The volume a read is made on.
 struct WalkVolume {

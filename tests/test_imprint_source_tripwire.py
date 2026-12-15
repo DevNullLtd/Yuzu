@@ -66,6 +66,8 @@ STD_THREAD = re.compile(r"\bstd::thread\b")
 FILE_OPEN = re.compile(
     r"\b(std::[iow]?fstream|[iow]?fstream|fopen|_wfopen|freopen|openat|creat|CreateFile(?:2|[AW])?|mmap"
     r"|read_file_content_chunk)\b|(?<![\w>)\]])::\s*open\s*\(")
+# The free-space probe of a stalled volume never returns: agent core's bounded read_free_space is the one.
+SPACE = re.compile(r"\b(filesystem::space|fs::space|statvfs|fstatvfs|GetDiskFreeSpace(?:Ex)?[AW]?)\b")
 JOIN = re.compile(r"\bjoin\s*\(")
 META_WRITE = re.compile(
     r"\b(chmod|fchmod(?:at)?|lchmod|chown|fchown(?:at)?|lchown|chflags|fchflags|lchflags"
@@ -144,6 +146,8 @@ def problems(srcs):
         threads += n
         if n and name != THREAD_HOME:
             found.append(f"{name}: names std::thread outside {THREAD_HOME}")
+        for m in SPACE.finditer(code):
+            found.append(f"{name}: names {m[1]}: the free-space probe is agent core's (ADR-3008)")
         for m in FILE_OPEN.finditer(code):
             found.append(f"{name}: names {(m[1] or '::open')}: Imprint opens no file but its store")
         for m in META_WRITE.finditer(code):
@@ -216,6 +220,7 @@ class ImprintSourceTripwire(unittest.TestCase):
             ("imprint_db.cpp", "void f(){ int fd = ::open(p, 0); }", "::open"),
             ("imprint_db.cpp", "void f(){ CreateFileW(p, 0, 0, 0, 3, 0, 0); }", "CreateFileW"),
             ("imprint_db.cpp", "void f(){ mmap(0, n, 1, 2, fd, 0); }", "mmap"),
+            ("imprint_plugin.cpp", "void f(){ auto i = std::filesystem::space(p, ec); }", "names filesystem::space"),
             ("imprint_db.cpp", "void f(){ read_file_content_chunk(p, {}, 0, 4, d); }",
              "read_file_content_chunk"),
             ("imprint_db.cpp", "void f(){ ::chmod(p, 0644); }", "calls chmod"),

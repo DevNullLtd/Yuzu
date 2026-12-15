@@ -42,6 +42,25 @@ yuzu::shared::DeviceLoadReading counted_busy_reading(yuzu::agent::DeviceLoadBase
 
 } // namespace
 
+TEST_CASE("walk read: the free-space probe answers bytes, and a stalled one is left behind", "[walk_read][agent]") {
+    const auto here = std::filesystem::temp_directory_path();
+    const auto read = yuzu::agent::read_free_space(here, nullptr, 10s);
+    CHECK(read.status == yuzu::agent::BoundedStatus::Completed);
+    CHECK(read.bytes.value_or(0) > 0);
+    std::promise<void> release;
+    stall() = release.get_future().share();
+    yuzu::agent::detail::set_walk_read_hook_for_test(+[] { stall().wait(); });
+    const auto stop = std::make_shared<std::atomic<bool>>(true);
+    yuzu::test::must_return_within(60s, "a stalled free-space probe", [&] {
+        CHECK_FALSE(yuzu::agent::read_free_space(here, stop, 10min).bytes);
+    });
+    yuzu::agent::detail::set_walk_read_hook_for_test(nullptr);
+    release.set_value();
+    CHECK(yuzu::test::spin_until([&] {
+        return yuzu::agent::read_free_space(here, nullptr, 10s).status == yuzu::agent::BoundedStatus::Completed;
+    }));
+}
+
 #if !defined(_WIN32)
 TEST_CASE("walk read: a hash reads the device's load between its reads", "[walk_read][agent]") {
     yuzu::test::TempDir tmp{"yuzu_test_walk_read_"};

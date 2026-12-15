@@ -105,13 +105,11 @@ int64_t epoch_seconds_now() {
         .count();
 }
 
-/// Free bytes on the volume holding the store, nullopt when the probe failed.
-std::optional<int64_t> free_disk_bytes(const std::filesystem::path& store) {
-    std::error_code ec;
-    const auto info = std::filesystem::space(store.parent_path(), ec);
-    if (ec)
-        return std::nullopt;
-    return static_cast<int64_t>(info.available);
+/// Free bytes on the volume holding the store, nullopt when the probe failed or did not complete (agent
+/// core's bounded probe: a stalled data volume holds no tick and no shutdown).
+std::optional<int64_t> free_disk_bytes(const std::filesystem::path& store,
+                                       const std::shared_ptr<std::atomic<bool>>& cancel) {
+    return yuzu::agent::read_free_space(store.parent_path(), cancel, yuzu::agent::kWalkSpaceDeadline).bytes;
 }
 
 /// What the worker keeps between ticks, in memory only. The boundary is built on the first tick that
@@ -148,7 +146,7 @@ imprint::TickOutcome run_baseline_tick(imprint::ImprintDb& db, BaselineRun& run,
         }
         run.boundary = imprint::make_boundary(
             std::move(store_dirs), [env](std::chrono::milliseconds time) { (void)env.nap(time); },
-            [path = db.path()] { return free_disk_bytes(path); }, cancel);
+            [path = db.path(), cancel] { return free_disk_bytes(path, cancel); }, cancel);
     }
     return imprint::baseline_step(db, *run.boundary, run.step, env.stop_requested, now);
 }
@@ -354,7 +352,7 @@ private:
             std::format("setting|excluded_dirs|{}", imprint::wire_text(s.excluded_dirs)));
         ctx.write_output(std::format(
             "indexing|state|{}",
-            imprint::to_string(db.indexing_state_now(s, free_disk_bytes(db.path())))));
+            imprint::to_string(db.indexing_state_now(s, free_disk_bytes(db.path(), nullptr)))));
         const auto bytes = db.storage_bytes();
         if (bytes.ok) {
             ctx.write_output(std::format("store|data_bytes|{}", bytes.data_bytes()));

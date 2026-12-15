@@ -315,6 +315,7 @@ the call reads `TimedOut`.
 | `read_walk_stamp` | `kWalkStampDeadline` | 10000 ms | `g_stamp_slot` | the no-follow open of one entry and its stamp; no byte is read |
 | `hash_walk_file` | the caller's deadline plus `kWalkStampDeadline` | Imprint: `handle_hash_deadline(size)` times 100/50 (its duty percent), at most 3590000 ms, plus 10000 ms | `g_hash_slot` of `walk_read.cpp` | the open, the two stamps and the reads of one file; on Windows the reads are `hash_file_handle_bounded`, whose own ceiling applies |
 | `read_walk_mounts` (Linux, macOS) | `kWalkMountsDeadline` | 10000 ms | `g_mounts_slot` | the whole mount table |
+| `read_free_space` | `kWalkSpaceDeadline` | 5000 ms | `g_space_slot` | one free-space query of the volume holding one directory |
 | `walk_thread_scope` | none | none | none | the calling thread's priority and cloud-file settings; no file or device is read |
 | `walk_hash_kind_of` | none | none | none | maps a finished hash's answer; no OS call |
 
