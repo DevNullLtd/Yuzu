@@ -12,7 +12,7 @@ cert_deps += dependency('openssl', required: true, include_type: 'system')
 cert_deps += sqlite3_dep
 if host_machine.system() == 'windows'
   # shell32: SHGetKnownFolderPath (the scan roots, certificates_scan_win.cpp); ole32: CoTaskMemFree for its result.
-  # meson links no default Windows library list, so each is named, as component_inventory and autoruns do.
+  # meson links no default Windows library list, so each is named, as components and autoruns do.
   cert_deps += [cxx.find_library('crypt32'), cxx.find_library('shell32'), cxx.find_library('ole32')]
 endif
 

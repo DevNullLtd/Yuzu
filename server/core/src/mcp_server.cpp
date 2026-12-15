@@ -6138,7 +6138,7 @@ static const ToolDef kTools[] = {
      "zone and collectors resolved from the device's management groups (the nearest group wins, "
      "then priority, then age), the group the settings came from (source_group_id), the 64-hex "
      "version, and kill_switched, the collectors an operator has switched off fleet-wide (it and "
-     "the effective plugins may also carry component_inventory keys, present only while switched "
+     "the effective plugins may also carry components keys, present only while switched "
      "off). agent_id "
      "is required and needs Inventory:Read on that device: a management-group-confined caller may "
      "read an in-scope device only. A store or kill-switch read that fails is a retryable error, "

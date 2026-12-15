@@ -10,13 +10,14 @@
 /// structure.
 ///
 /// Pure: no I/O, no clock, no store, no transport and no secret type. `render` holds no
-/// credential: it checks the name of the auth header and copies it into the result, and a later
-/// step applies the credential. `render` does not validate the definition (that is a load-time
-/// cost, validate_definition). On a definition that was never validated it does not throw, and
-/// it refuses with `BadDefinition` what it cannot render safely: a variable, header name or
-/// guarantee the template misuses, a bound on the template itself, a wire key where validation
-/// would refuse one. It does not check what only validation checks, such as the outcome rules,
-/// the extraction specs and whether the body holds the wire key at its declared pointer.
+/// credential: it checks the name of the auth header and copies it into the result, and the
+/// credential injector (outbound_credential_injection.hpp) applies the credential. `render` does
+/// not validate the definition (that is a load-time cost, validate_definition). On a definition
+/// that was never validated it does not throw, and it refuses with `BadDefinition` what it cannot
+/// render safely: a variable, header name or guarantee the template misuses, a bound on the
+/// template itself, a wire key where validation would refuse one. It does not check what only
+/// validation checks, such as the outcome rules, the extraction specs and whether the body holds
+/// the wire key at its declared pointer.
 ///
 /// What render() and canonical_variable_bytes() check about the values first (both do):
 ///   - every declared variable has a value (MissingVariable) and nothing else has one

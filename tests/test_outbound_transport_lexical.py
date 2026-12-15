@@ -13,8 +13,10 @@ holds the `#include` directive, so a commented-out include neither satisfies nor
      classify test file).
   3. R5.2 / EC6. outbound_transport.hpp and .cpp include no pack, vendor or store header, directly
      or transitively through server/core/src.
-  4. R5.1 / EC5. No file under server/core/src other than outbound_transport.cpp includes
-     outbound_transport.hpp (no call site uses the new transport in PR 0.2); webhook_store.cpp and
+  4. R5.1 / EC5. No file under server/core/src other than outbound_transport.cpp and the two
+     engine headers outbound_prepare.hpp and outbound_credential_injection.hpp (PR 1.1c-2: the
+     transport adapter and the credential injector, the same pair as _TRANSPORT_INCLUDERS in
+     tests/test_outbound_seam_lexical.py) includes outbound_transport.hpp; webhook_store.cpp and
      offload_target_store.cpp are named in the message.
   5. A-NS5. outbound_transport.cpp holds exactly one `harden_outbound_client(<var>,
      OutboundBodyCap::<Name>)` call and exactly one `kTransportBodyCap = OutboundBodyCap::<Name>`
@@ -71,6 +73,9 @@ CLASSIFY_ALLOWED = {
     "tests/unit/server/test_outbound_send_outcome.cpp",
 }
 NAMED_CALLERS = (SRC + "webhook_store.cpp", SRC + "offload_target_store.cpp")
+# The two engine headers that may include outbound_transport.hpp (rule 4); every other file under
+# server/core/src that includes it is a finding.
+ENGINE_INCLUDERS = (SRC + "outbound_prepare.hpp", SRC + "outbound_credential_injection.hpp")
 # A pack, vendor or store header: the transport reports transport facts only (EC6).
 FORBIDDEN_DEP = re.compile(r"(^|/)(packs?|vendors?)(/|[^/]*\.h(pp)?$)|_store\.h(pp)?$|(^|/)store[^/]*\.h(pp)?$")
 
@@ -342,14 +347,16 @@ def problems(srcs):
         for name, target in sorted(edges):
             if FORBIDDEN_DEP.search(target):
                 found.append(f"{start}: reaches pack/vendor/store header {target} through {name}")
-    # 4. no call site in server/core/src
+    # 4. no includer in server/core/src beyond outbound_transport.cpp and the two engine headers
     for name, text in sorted(srcs.items()):
-        if not name.startswith(SRC) or name in (HPP, CPP) or "outbound_transport.hpp" not in text:
+        if (not name.startswith(SRC) or name in (HPP, CPP) or name in ENGINE_INCLUDERS
+                or "outbound_transport.hpp" not in text):
             continue
         for _, target in includes(text):
             if basename(target) == "outbound_transport.hpp":
                 tag = " (a named delivery caller)" if name in NAMED_CALLERS else ""
-                found.append(f"{name}: includes outbound_transport.hpp{tag}; no call site in PR 0.2 (EC5)")
+                found.append(f"{name}: includes outbound_transport.hpp{tag}; only "
+                             "outbound_prepare.hpp and outbound_credential_injection.hpp may (EC5)")
     if CPP not in srcs:
         found.append(f"{CPP}: missing (the transport is not implemented yet)")
     else:
@@ -507,6 +514,30 @@ class SelfTest(unittest.TestCase):
                 continue
             found = self.mutated(name, '#include "outbound_transport.hpp"\n' + self.srcs[name])
             self.assertNew(found)
+
+    def test_only_the_two_engine_headers_may_include_the_transport(self):
+        inc = '#include "outbound_transport.hpp"\n'
+        # each of the two allowed files alone is no finding (whether or not it exists yet)
+        for name in ENGINE_INCLUDERS:
+            m = dict(self.srcs)
+            m[name] = inc + m.get(name, "")
+            self.assertEqual([p for p in problems(m) if name in p], [], name)
+        # a third file under server/core/src that includes it is a finding, whatever its name
+        for name in (SRC + "outbound_render.hpp", SRC + "outbound_outcome_rules.cpp",
+                     SRC + "outbound_prepare.cpp", SRC + "outbound_credential_injection.cpp",
+                     SRC + "webhook_store.cpp"):
+            found = self.mutated(name, inc + self.srcs.get(name, ""))
+            self.assertTrue([p for p in found if name in p and p not in self.base], name)
+        # the finding says what is allowed (and no longer says there is no call site)
+        found = self.mutated(SRC + "outbound_render.hpp", inc)
+        msg = [p for p in found if SRC + "outbound_render.hpp" in p][0]
+        self.assertIn("outbound_prepare.hpp", msg)
+        self.assertIn("outbound_credential_injection.hpp", msg)
+        self.assertNotIn("no call site", msg)
+        # a comment is not an include
+        self.assertEqual(
+            self.mutated(SRC + "outbound_render.hpp", '// #include "outbound_transport.hpp"\n'),
+            self.base)
 
     def test_cap_tie(self):
         good = GOOD_CPP

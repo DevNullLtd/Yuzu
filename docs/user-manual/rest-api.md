@@ -5159,6 +5159,7 @@ row fails to persist, the response carries a `Sec-Audit-Failed: true` header
 | `auth.lockout.applied` | Account locked after `--auth-lockout-threshold` consecutive failed local-password logins (SOC 2 CC6.3). Emitted **once** at the threshold crossing — not once per blocked attempt (those are tracked only by `yuzu_auth_lockout_blocked_total` to avoid audit flooding). `result=ok` (the lock was applied; the warning severity is carried by the metric + analytics event, not the audit result), `target_type=User`, `detail=threshold=<N> window_secs=<S>`. |
 | `auth.lockout.cleared` | Account-lockout counter reset. `result` ∈ {`ok`, `error`}, `target_type=User`. `detail=admin_unlock` for `POST /api/v1/users/{name}/unlock`, `reset_on_successful_login` when the user's next successful login clears a non-zero counter, `reset_on_password_change` when `POST /api/v1/users/me/password` verifies the current password, or `password_reset` when `POST /api/v1/users/{name}/password` clears an existing lockout (written in the same transaction as the reset; never written when there was nothing to clear). |
 | `execution.detail.fetch` | `GET /api/v1/executions/{id}` (REST v1 single-execution lookup). `result=denied` only (#1634) on the BARE route (no `include`) — emitted on the 404 branch, execution genuinely nonexistent OR out of the caller's management-group scope, non-distinguishing detail text; there is no `result=success` row on the bare route's 200 path. **As of #4030, this no longer holds for the whole URL pattern:** `?include=agents` on this same route, and the sibling `GET /api/v1/executions/{id}/responses`, both DO write `result=success` rows under this identical verb name on their 200 path (see `docs/user-manual/audit-log.md`'s `execution.detail.fetch` row for the full, current three-way split). |
+| `execution.targets.fetch` | `GET /api/v1/executions/{id}/targets` (the per-device list of a run, including devices the dispatch never reached). `result=success` on every served page; it fails closed, so a row that cannot be saved answers `503` with `Sec-Audit-Failed: true` and no rows. `result=denied` only under an engaged fleet-read scope (a management-group-confined caller or a service-scoped token), on the single `404` for a run that does not exist or is not visible to the caller; an unconfined caller's unknown id writes no row (see `docs/user-manual/audit-log.md`'s `execution.targets.fetch` row). |
 | `execution.live_subscribe` | Server-Sent Events subscribe to `/sse/executions/{id}`. `result` ∈ {`success`, `denied`}. `success` emitted on every successful subscribe (no per-session-per-execution dedup currently — see #700). `denied` emitted (#1634) on the 404 branch — execution genuinely nonexistent OR out of the caller's management-group scope, using non-distinguishing detail text so the two cases stay audit-indistinguishable; for a service-scoped API token this includes every attempt made before an agent in its service scope has a status row for the execution (#5557). The forensic-grade audit on first-load remains on `/fragments/executions/{id}/detail`'s `execution.detail.view`. |
 | `api.v1.events.subscribe` | Agentic-first SSE subscribe to `/api/v1/events?execution_id=<id>` (sprint W5.1). `result` ∈ {`success`, `denied`}. `success` detail format: `correlation_id=req-<hex-ms>-<hex-seq>` so SIEM rules can join the audit row to the response's `X-Correlation-Id` header. Deliberately separated from `execution.live_subscribe` so the SIEM can distinguish browser-tier vs agentic-worker consumers. Same no-dedup policy (#700). `denied` emitted (#1634) on the 404 branch (unknown execution OR out of scope, which for a service-scoped API token includes every attempt made before an agent in its service scope has a status row for the execution, #5557), using non-distinguishing detail text — corrects an earlier version of this row, which predated #1634 and said this 404 branch never audits. |
 | `instruction.create` | Instruction definition created. `result` ∈ {`success`, `denied`, `error`}. Denied detail value: `duplicate_id` (409, explicit `id` already exists). `error` detail `db_error` on a genuine InstructionStore DB/lease failure (503, ADR-0058), distinct from `denied`, since an infra degrade is not an operator denial. Every REST v1 and MCP authoring write (`instruction.create`, `instruction.update`, `instruction.delete`, `instruction.import`, `instruction_set.create`, `instruction_set.delete`) writes `result=attempted` BEFORE the change and refuses 503 with `Sec-Audit-Failed: true`, changing nothing, when that row cannot be stored; the legacy routes do not. |
@@ -8636,7 +8637,7 @@ unconfined readers and the audit log still see it. The same applies to
 change is in `docs/user-manual/upgrading.md`; unlike this route, the fragment renders a gate `403`/`503` as an HTTP `200` note, and this route keeps its real `403`/`503`); a confined caller sees only executions
 involving at least one visible agent (or that they dispatched; a service-scoped token has no dispatched-by rule, on this route or on the fragment: see **Service-scoped tokens** below). The v1 twin of
 `GET /fragments/executions`, MCP twin `list_executions` (widened by this PR to the same field set).
-**Service-scoped tokens (#5557).** A service-scoped token's session names the account that minted it, so the dispatched-by rule is never applied to it, on this route or on any other execution read (`GET /api/v1/executions/{id}` and `/children`, `GET /api/v1/events`, the legacy `/api/executions*` routes, the executions list and detail fragments, `GET /sse/executions/{id}`). A service-scoped token sees an execution only when an agent in its service scope has a status row for it (a row is written when that agent's response arrives), and the counts, per-agent array and error text are limited to those agents. An execution that no in-scope agent has answered yet, including one the minting account has just dispatched, is not listed and reads as not found on the detail routes (the same response a nonexistent id gets); a service scope with no tagged agent lists nothing. Visibility is decided per request from the agents currently tagged with the service, so it is not a snapshot: retagging an agent into the service makes the executions that agent has already answered visible, including earlier ones, retagging it out hides them again, and a list read and a detail read taken either side of a retag can disagree. An execution the token can see carries the dispatching operator's username in `dispatched_by` (which can be an account other than the one that minted the token), and `rerun_of` and `parent_id` can name an execution the token cannot itself see. Every `404` the token receives on the execution routes writes a `denied` audit row (see `audit-log.md`), so poll no faster than about once every 5 seconds and stop after a timeout, or read the execution with the credential that dispatched it. A service-scoped token needs RBAC enforcement in effect and an `ITServiceOwner` ceiling that holds `Execution:Read`, as for every fleet-read route. A service-scoped token is refused at the `Execution:Execute` gate of the command, stored-instruction execute, cancel and rerun routes, so this rule changes what it can read and nothing it can do.
+**Service-scoped tokens (#5557).** A service-scoped token's session names the account that minted it, so the dispatched-by rule is never applied to it, on this route or on any other execution read (`GET /api/v1/executions/{id}` and `/children`, `GET /api/v1/events`, the legacy `/api/executions*` routes, the executions list and detail fragments, `GET /sse/executions/{id}`). A service-scoped token sees an execution only when an agent in its service scope has a status row for it (a row is written when that agent's response arrives), and the counts, per-agent array and error text are limited to those agents. An execution that no in-scope agent has answered yet, including one the minting account has just dispatched, is not listed and reads as not found on the detail routes (the same response a nonexistent id gets); a service scope with no tagged agent lists nothing. The per-target list `GET /api/v1/executions/{id}/targets` also admits the token to an execution that has a target row for a device in its service scope, including a device that never answered, and serves only the rows of in-scope devices. Visibility is decided per request from the agents currently tagged with the service, so it is not a snapshot: retagging an agent into the service makes the executions that agent has already answered visible, including earlier ones, retagging it out hides them again, and a list read and a detail read taken either side of a retag can disagree. An execution the token can see carries the dispatching operator's username in `dispatched_by` (which can be an account other than the one that minted the token), and `rerun_of` and `parent_id` can name an execution the token cannot itself see. Every `404` the token receives on the execution routes writes a `denied` audit row (see `audit-log.md`), so poll no faster than about once every 5 seconds and stop after a timeout, or read the execution with the credential that dispatched it. A service-scoped token needs RBAC enforcement in effect and an `ITServiceOwner` ceiling that holds `Execution:Read`, as for every fleet-read route. A service-scoped token is refused at the `Execution:Execute` gate of the command, stored-instruction execute, cancel and rerun routes, so this rule changes what it can read and nothing it can do.
 
 Accepts `definition_id`, `status`, and `limit` (capped at 500) query parameters.
 
@@ -8815,6 +8816,80 @@ When the 100-row (scoped) cap drops rows, `data.result_truncated_by_cap` is adde
   "meta": { "api_version": "v1" }
 }
 ```
+
+#### `GET /api/v1/executions/{id}/targets`
+
+Lists the targets of one execution, **including devices the dispatch never reached** (`offline`,
+`not_sent`, `withheld`, `quarantined`). Those devices have no per-device status row, so they never
+appear in `GET /api/v1/executions/{id}?include=agents`; this route is how to check that a device
+the dispatch meant to reach is accounted for. A device held back by containment is listed as
+`quarantined`, or `withheld` when the gate names no cause, and is never missing.
+
+**Permission:** `Execution:Read`, gated on the fleet-read check. A caller confined to management
+groups or a service scope sees only the rows of the devices it can see, and the filter is applied
+before the page limit, so a page is never empty while visible rows remain. Such a caller is admitted
+to a run when it can see any device of it, including one that was never reached. A service-scoped
+token is never admitted to a run because its minting account dispatched it.
+
+**Query parameters:**
+
+| Parameter | Meaning |
+|---|---|
+| `disposition` | Comma-separated tokens to keep: `contacted`, `offline`, `not_sent`, `quarantined`, `plugin_absent`, `os_kill_switched`, `concurrency_skipped`, `withheld`. |
+| `outcome` | Comma-separated tokens to keep: `success`, `failure`, `timeout`, `rejected`, `timed_out`, `unknown`, `not_delivered`, `undetermined`, and `none` for a device with no decided outcome. |
+| `limit` | Rows per page, 1 to 1000, default 100. A whole number outside the range is clamped; text that is not a whole number, or one too large for a 32-bit integer, is a `400`. |
+| `cursor` | The `next_cursor` of the previous page. An empty value is a valid cursor: a stored device id can be empty. |
+
+An unknown or empty filter token, a `limit` that is not a whole number, and a `cursor` over 512 bytes,
+holding a NUL byte or not valid UTF-8 each answer `400` (the filter message names the valid tokens).
+
+**Response:**
+
+```json
+{
+  "data": {
+    "execution_id": "exec-1",
+    "population": "listed",
+    "targets_state": "recorded",
+    "targets_incomplete": false,
+    "targets": [
+      { "agent_id": "a-001", "disposition": "contacted", "outcome": "success", "resolved_at": 1735689800, "last_signal_at": 1735689790 },
+      { "agent_id": "a-002", "disposition": "offline", "outcome": "", "resolved_at": 0, "last_signal_at": 0 }
+    ],
+    "page_size": 100,
+    "has_more": false,
+    "next_cursor": ""
+  },
+  "meta": { "api_version": "v1" }
+}
+```
+
+Rows are ordered by `agent_id` and paged by keyset: pass `next_cursor` back as `cursor` until
+`has_more` is false. Follow `has_more`, not the cursor: `next_cursor` is empty when no more rows
+exist and also when the last row on the page has an empty device id. `page_size` is the limit
+used after clamping. A later page can differ if the run is still being recorded. An empty
+`outcome` means undecided (no answer yet, or the device was never contacted).
+
+`population` says how the list was made: `listed` (the devices were named) or `connected_only` (a
+scope or broadcast, which lists only devices connected when it was resolved, so a device absent from
+the list may still exist: compare with the device list, or dispatch by ids or group when absent
+devices must be seen). It is `null` for a confined caller and for a run with no saved list; a
+confined caller treats the list as possibly `connected_only` and never reads a device's absence from
+it as "not targeted".
+`targets_state` is empty when the run's target list was not recorded, `expected` while it is still
+being saved, and `recorded` once saved; `targets_incomplete: true` means the saved list may be
+partial or a send's list is not saved yet. Empty `targets` with state `recorded` means no row matched the filters; empty `targets`
+with an empty state means no list was recorded for the run. The body never carries
+`scope_expression` or `parameter_values`.
+
+An unknown run and a run the caller cannot see answer the same `404` body. A confined caller's
+refusal is audited as `execution.targets.fetch` with `result=denied`, best effort: a denial row that
+cannot be saved marks the `404` with `Sec-Audit-Failed: true` and the `404` stands. A request refused
+for a malformed parameter or cursor (`400`) writes no row, because nothing was served. Every served page is audited
+as `execution.targets.fetch`; if that row cannot be saved the call answers `503` with
+`Sec-Audit-Failed: true` and no rows. A read that cannot be served (a degraded tracker, or a
+confined caller whose identity cannot be resolved) is a `503` with `retry_after_ms` 5000, never an
+empty page.
 
 #### `POST /api/v1/executions/{id}/cancel` and `POST /api/v1/executions/{id}/rerun` (#2146 batch B)
 
@@ -10119,13 +10194,13 @@ On a `503` the store (or the confinement check itself) could not be read; do **n
 
 #### `GET /api/v1/inventory/software/components`
 
-Looks up **components**: libraries and similar artefacts found inside an application, one row per (device, component path), from the component inventory of the typed store. Agents send components with the daily software sync (see [The Daily Sync](daily-sync.md#components-in-the-daily-sync)), so a newly enrolled device's rows appear after its second collection, and an empty answer for a device can also mean its collection is switched off, partial or not yet run. A device whose last component section was partial reads `unconfirmed` and is listed by the `component_coverage` filter of `GET /api/v1/inventory/software/hosts`; absence from this search is not proof for it. This route carries no count of the devices with incomplete coverage yet. MCP twin: `query_software_components` (see [mcp.md](mcp.md)).
+Looks up **components**: libraries and similar artefacts found inside an application, one row per (device, component path), from the component inventory of the typed store. Agents send components with the daily software sync (see [The Daily Sync](daily-sync.md#components-in-the-daily-sync)), so a newly enrolled device's rows appear after its second collection, and an empty answer for a device can also mean its collection is switched off, partial or not yet run. A device whose last component section was partial (a pass that ended before it had walked every directory, or whose walk left a gap) reads `unconfirmed` and is listed by the `component_coverage` filter of `GET /api/v1/inventory/software/hosts`; absence from this search is not proof for it. This route carries no count of the devices with incomplete coverage yet. MCP twin: `query_software_components` (see [mcp.md](mcp.md)).
 
 **Permission and scope:** exactly the raw installs route above: `Inventory:Read` through `require_fleet_read` as the sole gate, rows confined to the caller's management groups and service tag on every page, a denied named `agent_id` answered with an empty page and a `denied` audit row.
 
 **Query parameters:** `name` (with `match=exact|prefix|contains`, default `exact`; `prefix` is a case-sensitive literal prefix, `contains` a case-insensitive literal substring), `kind`, `version`, `version_min` / `version_max` (the bounds are inclusive under the catalogue comparator; they need `name` with `match=exact`, and resolve against the component's distinct versions within the caller's scope, read live, with the same 2000-version limit and the same confined-caller rule as the installs route), `vers` (the same range as a `vers:` string, with the schemes and rules of the installs route; needs `name` with `match=exact`, not combined with `version`, `version_min` or `version_max`), `agent_id`, `q` (literal substring over name, path and anchor application), `status`, `limit` (default 100, max 1000), `cursor`, `format=json|csv`. Repeated parameters keep the first value.
 
-**Response (200):** `{"data": {"components": [...], "count", "next_cursor", "devices_omitted", "totals", "totals_omitted"?, "result_truncated_by_cap"?}}`. Each component row carries `agent_id`, `hostname` (`null` if unknown), `last_seen` (the device's last accepted installed-software report, `null` if never), `kind`, `name`, `version`, `version_source`, `path`, `anchor_app`, `first_seen`, `status` and `component_last_confirmed_at` (`null` if never; the installs route calls the same stamp `last_confirmed_at`). `first_seen` is when the server stored the row: a full section (after Sync now, a nack, a status-only day or a resync) rewrites it, and a delta keeps it for unchanged rows. `hostname` follows the installs route (the device table's roster). `status` is derived from the device's `component_inventory` facet exactly as on the installs route; unconfirmed rows are **included by default** and `status=current` excludes them.
+**Response (200):** `{"data": {"components": [...], "count", "next_cursor", "devices_omitted", "totals", "totals_omitted"?, "result_truncated_by_cap"?}}`. Each component row carries `agent_id`, `hostname` (`null` if unknown), `last_seen` (the device's last accepted installed-software report, `null` if never), `kind`, `name`, `version`, `version_source`, `path`, `anchor_app`, `first_seen`, `status` and `component_last_confirmed_at` (`null` if never; the installs route calls the same stamp `last_confirmed_at`). `first_seen` is when the server stored the row: a full section (after Sync now, a nack, a status-only day or a resync) rewrites it, and a delta keeps it for unchanged rows. `hostname` follows the installs route (the device table's roster). `status` is derived from the device's `components` facet exactly as on the installs route; unconfirmed rows are **included by default** and `status=current` excludes them.
 
 ```json
 {
@@ -10315,7 +10390,7 @@ Lists the devices that have reported installed software, with the state of each 
 
 **Query parameters:** `q` (case-insensitive literal substring over hostname and agent id, clamped to 128 bytes; applied to the caller's devices that the device roster holds: seen in the last 30 days, the newest 100,000), `last_synced_before` (an epoch: keeps devices whose last accepted report is older than that; 0 means no cutoff), `component_coverage` (`incomplete` only; any other value is `400`) and `component_kind` (`java`, `native`, `python` or `node`; `400` without `component_coverage`), `limit` (default 100, max 1000), `cursor`. Repeated parameters keep the first value.
 
-**Component coverage filter.** `component_coverage=incomplete` keeps only the devices that report installed software but have no `component_inventory` facet that reads `current`: a device that never sent the section, one whose component collection is switched off, one whose last section carried no components (`constrained`, `timeout` or `not_collected`), one whose section was cut or had a kind stop at a limit (a partial walk), and a newly enrolled device until its second collection (`not_collected` with the token `awaiting_settings`). With `component_kind`, a device whose current section marks that kind partial (`<kind>=part`), switched off (`=off`) or without a reader on its OS (`=na`) is listed too, so a listed device may simply have nothing to collect for that kind. For a listed device the absence of a component from `GET /api/v1/inventory/software/components` is not proof that it is absent from the device. A device that has never reported installed software is on no software list, this one included. The cursor is bound to the filter: a cursor issued under a different `component_coverage` or `component_kind` is `400`. The audit row names the filter (`component_coverage=incomplete`, `component_kind=<kind>`); the response shape and the audit verb are unchanged. The MCP tool `list_software_hosts` does not take either parameter yet (see [mcp.md](mcp.md)).
+**Component coverage filter.** `component_coverage=incomplete` keeps only the devices that report installed software but have no `components` facet that reads `current`: a device that never sent the section, one whose component collection is switched off, one whose last section carried no components (`constrained`, `timeout` or `not_collected`), one whose section was cut or had a kind stop at a limit (a partial walk), and a newly enrolled device until its second collection (`not_collected` with the token `awaiting_settings`). With `component_kind`, a device whose current section marks that kind partial (`<kind>=part`), switched off (`=off`) or without a reader on its OS (`=na`) is listed too, so a listed device may simply have nothing to collect for that kind. For a listed device the absence of a component from `GET /api/v1/inventory/software/components` is not proof that it is absent from the device. A device that has never reported installed software is on no software list, this one included. The cursor is bound to the filter: a cursor issued under a different `component_coverage` or `component_kind` is `400`. The audit row names the filter (`component_coverage=incomplete`, `component_kind=<kind>`); the response shape and the audit verb are unchanged. The MCP tool `list_software_hosts` does not take either parameter yet (see [mcp.md](mcp.md)).
 
 **Response (200):**
 
@@ -10508,7 +10583,7 @@ The settings that apply to one device, resolved across every management group it
 
 - Each group the device belongs to is a branch, except a group that is an ancestor of another group the device belongs to: the nearer group stands for that branch, so a device in a group and in its descendant resolves through the descendant whatever the priorities. In each branch the nearest group (itself, then its ancestors) with a document is the branch winner; an ancestor's document therefore competes for a sibling branch that has none of its own. Priority decides only between branch winners. The winner is chosen by priority (higher wins), then depth (deeper wins), then group creation time (older wins), then group id.
 - The root group's document is the fleet default layer: it applies to a device with no other candidate and never competes with a group's document.
-- The plugin kill switches always win: a killed collector is `false` in `effective.plugins` and listed in `kill_switched`. Registered apps collection (`installed_apps`) is on unless it is itself kill-switched. Only all-OS kill-switch rows are read, and a switch on one OS is never reflected here. For the six collectors only the plugin-level row is read. For `component_inventory`, effective settings can also carry component keys, present only while the switch is set (`plugins` then holds the key as `false` and `kill_switched` lists it): `component_inventory` (the plugin-wide switch or the switch of its `sweep` action) and `component_inventory_scan`, `component_inventory_python`, `component_inventory_node` and `component_inventory_native` (the switch of one component kind). A stored document never carries them.
+- The plugin kill switches always win: a killed collector is `false` in `effective.plugins` and listed in `kill_switched`. Registered apps collection (`installed_apps`) is on unless it is itself kill-switched. Only all-OS kill-switch rows are read, and a switch on one OS is never reflected here. For the six collectors only the plugin-level row is read. For `components`, effective settings can also carry component keys, present only while the switch is set (`plugins` then holds the key as `false` and `kill_switched` lists it): `components` (the plugin-wide switch or the switch of its `sweep` action) and `components_java`, `components_python`, `components_node` and `components_native` (the switch of one component kind). A stored document never carries them.
 - `version` is the SHA-256 of the effective fields only (interval, window, zone, sorted switches): no priority, source group or timestamps. It is a different hash from a stored document's `version`, which includes `priority`: a priority-only edit changes the document's `version` and leaves this one unchanged.
 - `source_group_id` is the winning group, the root group id (`000000000000`) when the root document applies, or empty for the built-in default. It is an opaque id and can name a group outside a scoped caller's branch when the device is also a member there.
 - A device in no group, or one the server has no record of, answers `200` with the root document and `source_group_id` `000000000000` when a root document exists, else the built-in default with an empty `source_group_id`; no device lookup is made.
