@@ -417,6 +417,22 @@ TEST_CASE("file_search volumes: verified firmlinks make the data volume a tree w
     }
 }
 
+TEST_CASE("file_search volumes: a network mount on a firmlinked directory is pruned from the data tree under its data spelling",
+          "[file_search][file_search_volumes][firmlinks]") {
+    Mounts m = boot_container();
+    m.add("/usr/local", "nfs4", "9:9", "/", "server:/share");
+    const VolumePlan p = build_plan(with_firmlinks(m, kLinks), "/", Os::macos);
+    REQUIRE(p.valid);
+    const Unit& data = unit_at(p, "/System/Volumes/Data");
+    // the share is reached through the data tree at its data spelling, so that spelling is pruned
+    CHECK(std::ranges::find(data.prune, "/System/Volumes/Data/usr/local") != data.prune.end());
+    // every verified pair stays pruned alongside it
+    CHECK(std::ranges::find(data.prune, "/System/Volumes/Data/Users") != data.prune.end());
+    CHECK(std::ranges::find(data.prune, "/System/Volumes/Data/Applications") != data.prune.end());
+    // the sibling volumes are not tree paths of the data volume
+    CHECK(std::ranges::find(data.prune, "/System/Volumes/Data/System/Volumes/VM") == data.prune.end());
+}
+
 TEST_CASE("file_search volumes: no verified firmlinks leaves the data volume firmlinks_only",
           "[file_search][file_search_volumes][firmlinks]") {
     const Mounts m = boot_container();

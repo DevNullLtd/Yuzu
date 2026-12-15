@@ -576,6 +576,16 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
             const auto dup = std::ranges::unique(u.firmlink_prune);
             u.firmlink_prune.erase(dup.begin(), dup.end());
             u.prune.insert(u.prune.end(), u.firmlink_prune.begin(), u.firmlink_prune.end());
+            // A mount made on a firmlinked directory (a share on /usr/local or /Users) is listed under its
+            // root-relative spelling only; the Data tree reaches the same directory under the Data spelling.
+            std::vector<std::string> mount_spellings;
+            for (const auto& point : by_point)
+                if (!under(point.first, "/System/Volumes")) // the sibling volumes have no tree under the Data volume
+                    mount_spellings.push_back(point.first);
+            yuzu::shared::add_macos_data_volume_aliases(mount_spellings);
+            for (std::string& spelling : mount_spellings)
+                if (strictly_under(spelling, u.walk_root))
+                    u.prune.push_back(std::move(spelling));
             std::ranges::sort(u.prune);
             const auto dup_prune = std::ranges::unique(u.prune);
             u.prune.erase(dup_prune.begin(), dup_prune.end());
