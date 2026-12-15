@@ -186,21 +186,9 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
     case EnumerationStore::no_space:
         break;
     }
-    // The page ceiling: nothing of the slice was kept. It is counted as a slice that went nowhere, with the
-    // position the volume already had. That count is a second write into the same full store: when it is
-    // refused too, it is logged and not kept, and the step answers idle unless room was made (step_with_load),
-    // so a store that cannot be written does not re-list the same slice at once.
-    BaselineProgress held = **stored;
-    std::vector<CoverageNote> ended;
-    if (++held.stalls >= kMaxStalls) {
-        held.phase = BaselinePhase::enumerated;
-        ended.push_back({unit.mount_path, CoverageKind::gap, "walk_stalled", 0});
-    }
-    const auto counted = db.apply_enumeration(fence, volume_id, {}, ended, held, now);
-    if (!counted)
-        spdlog::warn("Imprint: a stalled slice could not be counted: {}", counted.error());
-    else if (*counted == EnumerationStore::no_space)
-        spdlog::warn("Imprint: a stalled slice could not be counted: the store is full");
+    // The page ceiling: nothing of the slice was kept and the position stands. A full store is not a walk that
+    // cannot move, so it is no stall: the volume stays `enumerating` and the slice is tried again once room is
+    // made, or at the next tick.
     return SliceOutcome::no_space;
 }
 

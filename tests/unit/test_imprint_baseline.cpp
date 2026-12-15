@@ -635,18 +635,19 @@ TEST_CASE("imprint baseline: a stop commits the position and the next slice resu
     CHECK(r.cursors_at_release.back() == cursor);
 }
 
-TEST_CASE("imprint baseline: a full store keeps the earlier position and counts the slice as a stall",
+TEST_CASE("imprint baseline: a full store keeps the earlier position and is no stall",
           "[imprint][baseline]") {
     Rig r;
     REQUIRE(r.db->apply_budget(kMiB).has_value());
     for (int i = 0; i < 1500; ++i)
         r.add_file("/r/" + std::string(250, 'a' + i % 20) + std::to_string(i), 1000 + static_cast<std::uint64_t>(i));
     const BaselineProgress before = r.progress();
-    CHECK(r.slice() == SliceOutcome::no_space);
+    for (int attempt = 0; attempt < 4; ++attempt) // more refusals than a walk may stall
+        CHECK(r.slice() == SliceOutcome::no_space);
     CHECK(*r.db->entry_count() == 0);
     const BaselineProgress after = r.progress();
     CHECK(after.walk_cursor == before.walk_cursor);
-    CHECK(after.stalls == before.stalls + 1);
+    CHECK(after.stalls == before.stalls);
     CHECK(after.phase == BaselinePhase::enumerating);
 }
 
