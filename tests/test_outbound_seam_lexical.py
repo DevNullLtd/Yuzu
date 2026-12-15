@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """PR 1.1 outbound REST engine: the request-seam lexical gate (one definition, one file).
 
-The engine's pure leaf code (position encoders, strict JSON, the registry, the definition model,
-the request renderer and the Retry-After reader; the response evaluator comes later) must stay
-neutral and pure: no vendor names, no transport, store or secret types, no logging. This gate is
-lexical, so it is a floor under the unit tests, not a proof.
+The engine's leaf code (position encoders, strict JSON, the registry, the definition model, the
+request renderer, the Retry-After reader, the response evaluator, the transport adapter and the
+credential injector) must stay neutral and pure: no vendor names, no store or secret types, no
+logging, and no transport include except in the two adapter headers. This gate is lexical, so it is
+a floor under the unit tests, not a proof.
 
-Checks live in PR 1.1a (1 and 5 extended to the 1.1b and 1.1c-1 files):
+Checks live in PR 1.1a (1 and 5 extended to the 1.1b, 1.1c-1 and 1.1c-2 files):
   1. purity: 1.1 files include no `httplib.h`, `pg/`, `*_store.hpp`, `secret_codec`,
-     `secure_buffer` or `outbound_transport`.
+     `secure_buffer` or `outbound_transport`; the two adapter headers (`outbound_prepare.hpp` and
+     `outbound_credential_injection.hpp`) may include `outbound_transport.hpp` and nothing else of
+     that list.
+  2. (live from PR 1.1c-2) no 1.1 file other than those two headers includes
+     `outbound_transport.hpp`. The transport's own files and its tests are not 1.1 files.
   5. no `spdlog` include or `spdlog::` in any 1.1 file.
   7. neutrality floor: no vendor name, vendor path or vendor parameter token anywhere (comments
      and string literals included) in an `outbound_*` file under server/core/src or a test file
@@ -19,9 +24,13 @@ Checks live in PR 1.1a (1 and 5 extended to the 1.1b and 1.1c-1 files):
 Live from PR 1.1b:
   9. every test title named in a `kRows*` contract-row table of a 1.1 header exists as a
      `TEST_CASE` title in a `tests/unit/server/test_outbound_*.cpp` file.
-Checks 2 and 3 have no target yet (PR 1.1c-1 adds no file that includes the transport header or an
-outbound store): they are functions with a synthetic mutant (a self-test input that must fail) so
-a target-less check cannot rot. Later PRs make them live and extend ONE_ONE_FILES.
+Live from PR 1.1c-2:
+  6. every header name in the brace list of `forbidden_header` in `outbound_transport.cpp` (the
+     names the transport owns) is also reserved by the registry (`kReservedHeaders` or the
+     `Proxy-` prefix), so a definition cannot set a header the transport refuses.
+Check 3 has no target yet (no file includes an outbound store): it is a function with a synthetic
+mutant (a self-test input that must fail) so a target-less check cannot rot. A later PR makes it
+live and extends ONE_ONE_FILES.
 
 The self-test mutates synthetic in-memory inputs only; the real-tree tests run the live checks
 over the tree this file sits in.
@@ -122,7 +131,21 @@ ONE_ONE_FILES = (
     "tests/unit/server/outbound_sweep_support.hpp",
     "tests/unit/server/test_outbound_render.cpp",
     "tests/unit/server/test_outbound_retry_after.cpp",
+    "server/core/src/outbound_outcome_rules.hpp",
+    "server/core/src/outbound_outcome_rules.cpp",
+    "server/core/src/outbound_prepare.hpp",
+    "server/core/src/outbound_credential_injection.hpp",
+    "tests/unit/server/test_outbound_outcome_rules.cpp",
+    "tests/unit/server/test_outbound_extraction.cpp",
+    "tests/unit/server/test_outbound_prepare.cpp",
+    "tests/unit/server/test_outbound_injection.cpp",
 )
+
+# The only two 1.1 files that may include outbound_transport.hpp (checks 1 and 2).
+_TRANSPORT_INCLUDERS = frozenset({
+    "server/core/src/outbound_prepare.hpp",
+    "server/core/src/outbound_credential_injection.hpp",
+})
 
 _INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"]+)[>"]', re.MULTILINE)
 
@@ -139,12 +162,15 @@ def _forbidden_include(path):
 
 
 def check1(files):
-    """(path, include) for every forbidden include in a 1.1 file."""
+    """(path, include) for every forbidden include in a 1.1 file. The two files in
+    _TRANSPORT_INCLUDERS may include outbound_transport.hpp (exactly that file name); every other
+    forbidden include is still refused in them."""
     return sorted(
         (rel, inc)
         for rel, text in files.items()
         for inc in _INCLUDE_RE.findall(text)
         if _forbidden_include(inc)
+        and not (rel in _TRANSPORT_INCLUDERS and inc.rpartition("/")[2] == "outbound_transport.hpp")
     )
 
 
@@ -182,6 +208,62 @@ def check10(routed_text, doc_exists):
     return problems
 
 
+# --- the transport's header names against the registry (check 6) ----------------------------------
+TRANSPORT_CPP = "server/core/src/outbound_transport.cpp"
+REGISTRY_HPP = "server/core/src/outbound_registry.hpp"
+_STR_OR_COMMENT_RE = re.compile(r'"(?:[^"\\]|\\.)*"|//[^\n]*|/\*.*?\*/', re.DOTALL)
+_FORBIDDEN_FN_RE = re.compile(
+    r"\bbool\s+forbidden_header\s*\([^)]*\)\s*noexcept\s*\{(.*?)\n\}", re.DOTALL)
+_BRACE_LIST_RE = re.compile(r"\{([^{}]*)\}")
+_RESERVED_LIST_RE = re.compile(r"\bkReservedHeaders\s*\{(.*?)\}", re.DOTALL)
+
+
+def _strip_comments(text):
+    """`text` with comments blanked; string literals kept."""
+    return _STR_OR_COMMENT_RE.sub(
+        lambda m: m.group(0) if m.group(0).startswith('"') else " ", text)
+
+
+def _literals(text):
+    return [m for m in _STR_RE.findall(text)]
+
+
+def transport_header_names(transport_text):
+    """The names in the brace list of `forbidden_header`, or None when the function or its list is
+    not found."""
+    fn = _FORBIDDEN_FN_RE.search(_strip_comments(transport_text))
+    if fn is None:
+        return None
+    lst = _BRACE_LIST_RE.search(fn.group(1))
+    return None if lst is None else _literals(lst.group(1))
+
+
+def reserved_header_names(registry_text):
+    """The names in `kReservedHeaders`, or None when the list is not found."""
+    m = _RESERVED_LIST_RE.search(_strip_comments(registry_text))
+    return None if m is None else _literals(m.group(1))
+
+
+def check6(transport_text, registry_text):
+    """Problems: the function or the registry list not found, no names, or a name the transport
+    refuses that the registry does not reserve (compared without regard to letter case; any name
+    starting `Proxy-` is reserved)."""
+    names = transport_header_names(transport_text)
+    reserved = reserved_header_names(registry_text)
+    if names is None:
+        return ["forbidden_header (or its list of names) not found in the transport source"]
+    if reserved is None:
+        return ["kReservedHeaders not found in the registry"]
+    if not names:
+        return ["forbidden_header lists no names"]
+    lowered = {r.lower() for r in reserved}
+    return [
+        f"{n!r} is refused by the transport but not reserved by the registry"
+        for n in names
+        if n.lower() not in lowered and not n.lower().startswith("proxy-")
+    ]
+
+
 # --- contract rows (check 9) -----------------------------------------------------------------
 _ROWS_RE = re.compile(r"\bkRows\w*\s*\[\s*\]\s*=\s*\{(.*?)\n\s*\};", re.DOTALL)
 _STR_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
@@ -203,16 +285,10 @@ def check9(src_files, test_files):
     )
 
 
-# --- checks with no target yet: mutant only --------------------------------------------------
-_TRANSPORT_INCLUDERS = frozenset({
-    "server/core/src/outbound_prepare.hpp",
-    "server/core/src/outbound_credential_injection.hpp",
-})
-
-
+# --- check 2: the transport header has two includers among the 1.1 files -----------------------
 def check2(files):
     """Only outbound_prepare.hpp and outbound_credential_injection.hpp include
-    outbound_transport.hpp (the transport header itself aside)."""
+    outbound_transport.hpp (the transport header itself aside). `files` are 1.1 files."""
     return sorted(
         rel
         for rel, text in files.items()
@@ -222,6 +298,7 @@ def check2(files):
     )
 
 
+# --- check 3: no target yet, mutant only ------------------------------------------------------
 def check3(files):
     """No outbound_*_store.hpp include from a file whose own name does not start `outbound_`
     (or `test_outbound_`)."""
@@ -270,6 +347,45 @@ class Check1And5RealTree(unittest.TestCase):
         self.assertEqual([], check5(self.files))
 
 
+class Check2RealTree(unittest.TestCase):
+    """Only the two adapter headers include the transport header, among the 1.1 files."""
+
+    def test_only_the_two_adapter_headers_include_the_transport(self):
+        files = read_files(ROOT, ONE_ONE_FILES)
+        self.assertEqual([], check2(files))
+
+    def test_the_two_adapter_headers_are_real_includers(self):
+        # not vacuous: the two files are in scope and each does include the transport header
+        files = read_files(ROOT, ONE_ONE_FILES)
+        for rel in sorted(_TRANSPORT_INCLUDERS):
+            self.assertIn(rel, files)
+            self.assertTrue(
+                any(i.endswith("outbound_transport.hpp") for i in _INCLUDE_RE.findall(files[rel])),
+                rel)
+
+
+class Check6RealTree(unittest.TestCase):
+    """Every header the transport refuses is reserved by the registry."""
+
+    def test_transport_names_are_reserved(self):
+        transport = (ROOT / TRANSPORT_CPP).read_text(encoding="utf-8", errors="replace")
+        registry = (ROOT / REGISTRY_HPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check6(transport, registry))
+
+    def test_the_six_names_are_found(self):
+        # not vacuous: the gate reads the real list, which holds the six names the transport owns
+        transport = (ROOT / TRANSPORT_CPP).read_text(encoding="utf-8", errors="replace")
+        names = transport_header_names(transport)
+        self.assertIsNotNone(names)
+        self.assertGreaterEqual(len(names), 6)
+        for must in ("Expect", "Accept-Encoding", "Host", "Content-Length", "Transfer-Encoding",
+                     "Connection"):
+            self.assertIn(must, names)
+        reserved = reserved_header_names(
+            (ROOT / REGISTRY_HPP).read_text(encoding="utf-8", errors="replace"))
+        self.assertGreaterEqual(len(reserved), 18)
+
+
 class Check9RealTree(unittest.TestCase):
     """Every contract-row test title in the 1.1 headers is a real TEST_CASE title."""
 
@@ -278,9 +394,9 @@ class Check9RealTree(unittest.TestCase):
                if rel.startswith("server/core/src/")}
         tests = read_scope(ROOT, (("tests/unit/server", "test_outbound_"),))
         tables = [b for text in src.values() for b in _ROWS_RE.findall(text)]
-        # not vacuous: the definition header holds three tables, the render header two and the
-        # Retry-After header one
-        self.assertGreaterEqual(len(tables), 6)
+        # not vacuous: the definition header holds three tables, the render header two, the
+        # Retry-After header one, the evaluator two and the injector one
+        self.assertGreaterEqual(len(tables), 9)
         self.assertEqual([], check9(src, tests))
 
 
@@ -373,13 +489,28 @@ class Check1And5Mutants(unittest.TestCase):
         # a comment is not an include
         self.assertEqual([], check1({self.SRC: "// #include <httplib.h>\n"}))
 
+    def test_the_two_adapter_headers_may_include_the_transport_and_nothing_else_forbidden(self):
+        transport = '#include "outbound_transport.hpp"\n'
+        for rel in sorted(_TRANSPORT_INCLUDERS):
+            self.assertEqual([], check1({rel: transport}), rel)
+            # still refused in them: httplib, a store, a secret type, spdlog's neighbours, and a
+            # transport-named file that is not the transport header
+            for inc in ("<httplib.h>", '"outbound_queue_store.hpp"', '"yuzu/secure_buffer.hpp"',
+                        '"secret_codec.hpp"', "<pg/conn.hpp>", '"outbound_transport_x.hpp"',
+                        '"outbound_transport.cpp"'):
+                self.assertTrue(check1({rel: f"#include {inc}\n"}), (rel, inc))
+        # any other 1.1 file is still refused the transport header
+        for rel in ("server/core/src/outbound_render.hpp", "server/core/src/outbound_outcome_rules.hpp",
+                    "tests/unit/server/test_outbound_prepare.cpp"):
+            self.assertTrue(check1({rel: transport}), rel)
+
     def test_spdlog_fails(self):
         self.assertTrue(check5({self.SRC: "#include <spdlog/spdlog.h>\n"}))
         self.assertTrue(check5({self.SRC: "void f() { spdlog::info(1); }\n"}))
         self.assertEqual([], check5({self.SRC: "int logging_is_not_here;\n"}))
 
 
-class TargetlessMutants(unittest.TestCase):
+class Check2Mutants(unittest.TestCase):
     def test_check2_transport_include_outside_the_two_files_fails(self):
         inc = '#include "outbound_transport.hpp"\n'
         self.assertTrue(check2({"server/core/src/outbound_render.cpp": inc}))
@@ -387,6 +518,81 @@ class TargetlessMutants(unittest.TestCase):
         self.assertEqual(
             [], check2({"server/core/src/outbound_credential_injection.hpp": inc}))
         self.assertEqual([], check2({"server/core/src/outbound_x.hpp": '#include <array>\n'}))
+
+    def test_check2_each_other_kind_of_file_fails(self):
+        inc = '#include "outbound_transport.hpp"\n'
+        for rel in ("server/core/src/outbound_outcome_rules.hpp",
+                    "server/core/src/outbound_outcome_rules.cpp",
+                    "server/core/src/outbound_request_definition.hpp",
+                    "tests/unit/server/test_outbound_prepare.cpp",
+                    "tests/unit/server/test_outbound_injection.cpp"):
+            self.assertEqual([rel], check2({rel: inc}), rel)
+        # a path form of the include still counts, and a comment does not
+        self.assertTrue(check2({"server/core/src/outbound_render.hpp":
+                                '#include "../../../server/core/src/outbound_transport.hpp"\n'}))
+        self.assertEqual([], check2({"server/core/src/outbound_render.hpp":
+                                     '// #include "outbound_transport.hpp"\n'}))
+        # both includers together are fine; a third file is the only finding
+        both = {"server/core/src/outbound_prepare.hpp": inc,
+                "server/core/src/outbound_credential_injection.hpp": inc,
+                "server/core/src/outbound_prepare.cpp": inc}
+        self.assertEqual(["server/core/src/outbound_prepare.cpp"], check2(both))
+
+
+class Check6Mutants(unittest.TestCase):
+    TRANSPORT = """
+namespace {
+/// Request headers the transport owns.
+[[nodiscard]] bool forbidden_header(std::string_view name) noexcept {
+    for (const std::string_view f : {"Expect", "Accept-Encoding", "Host"})
+        if (ascii_iequals(name, f))
+            return true;
+    return false;
+}
+}
+"""
+    REGISTRY = """
+inline constexpr std::array<std::string_view, 4> kReservedHeaders{"Host", "Expect",
+                                                                  "Accept-Encoding", "Via"};
+"""
+
+    def test_good_input_passes(self):
+        self.assertEqual([], check6(self.TRANSPORT, self.REGISTRY))
+        self.assertEqual(["Expect", "Accept-Encoding", "Host"],
+                         transport_header_names(self.TRANSPORT))
+
+    def test_a_transport_name_the_registry_lacks_fails(self):
+        self.assertTrue(check6(self.TRANSPORT.replace('"Host"', '"X-Owned"'), self.REGISTRY))
+        self.assertTrue(check6(self.TRANSPORT, self.REGISTRY.replace('"Expect",', "")))
+        self.assertTrue(check6(self.TRANSPORT, self.REGISTRY.replace('"Accept-Encoding"', '"Accept"')))
+
+    def test_letter_case_and_the_proxy_prefix(self):
+        self.assertEqual([], check6(self.TRANSPORT.replace('"Host"', '"hOsT"'), self.REGISTRY))
+        self.assertEqual([], check6(self.TRANSPORT.replace('"Host"', '"Proxy-Foo"'), self.REGISTRY))
+        self.assertTrue(check6(self.TRANSPORT.replace('"Host"', '"Proxies"'), self.REGISTRY))
+
+    def test_a_missing_function_or_list_or_names_fails(self):
+        self.assertTrue(check6(self.TRANSPORT.replace("forbidden_header", "other_function"),
+                               self.REGISTRY))
+        self.assertTrue(check6(self.TRANSPORT.replace(
+            '{"Expect", "Accept-Encoding", "Host"}', "kNone"), self.REGISTRY))
+        self.assertTrue(check6(self.TRANSPORT.replace('"Expect", "Accept-Encoding", "Host"', ""),
+                               self.REGISTRY))
+        self.assertTrue(check6(self.TRANSPORT, "int x;"))
+        self.assertTrue(check6("", self.REGISTRY))
+
+    def test_a_comment_is_not_a_name(self):
+        self.assertEqual(
+            [], check6(self.TRANSPORT.replace(
+                'for (const std::string_view f :',
+                '// {"X-Owned"}\n    /* "Y-Owned" */ for (const std::string_view f :'),
+                self.REGISTRY))
+        # a name only in a comment of the registry is not reserved
+        self.assertTrue(check6(self.TRANSPORT, self.REGISTRY.replace(
+            '"Host", ', '/* "Host" */ ')))
+
+
+class TargetlessMutants(unittest.TestCase):
 
     def test_check3_store_include_outside_outbound_fails(self):
         inc = '#include "outbound_queue_store.hpp"\n'
