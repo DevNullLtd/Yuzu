@@ -63,7 +63,8 @@
  *
  * THE VERDICT lives in the coverage row, cumulative across slices through the cursor's prior_gaps, and
  * reads partial for anything not searched: a refused mount (counted once, on the first slice, and again only
- * if the refused set changes), a stalled volume, a gap, a dropped volume, an unfinished search.
+ * if the refused set changes), a stalled volume, a gap, a dropped volume (counted in prior_gaps once, so it holds
+ * after the table shrinks), an unfinished search.
  */
 #pragma once
 
@@ -700,6 +701,9 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     const std::size_t index = outer ? outer->index : 0;
     const bool emit_refused = !outer || outer->refused_hash != plan.refused_hash;
     const std::size_t refused_counted = emit_refused ? plan.refused.size() : 0;
+    // A volume the plan could not list is never searched. The running count carries that, once, so a later slice
+    // whose plan lists every volume (a refused mount went away) still reads partial.
+    const std::size_t dropped_counted = inner.prior_gaps == 0 ? plan.volumes_dropped : 0;
 
     fsr::CoverageEnvelope env = seed_envelope(inner, plan);
     const auto add_refused_rows = [&] {
@@ -774,7 +778,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         vol.reason = fsr::Reason::stalled;
         emit_vol();
         counters.stalled = 1;
-        const NextCursor next = next_cursor_for(true, {}, false, 1 + refused_counted);
+        const NextCursor next = next_cursor_for(true, {}, false, 1 + refused_counted + dropped_counted);
         if (!next) {
             if (next.error().rest)
                 not_searched_rest(index + 1, *next.error().rest);
@@ -880,7 +884,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     const bool complete = res.stop == fsw::Stop::complete;
     const bool yielded = w.load.yielded && !complete; // the device stayed busy and the walk ended early
     out.load.yielded = yielded;                       // a walk that completed did not end early
-    const std::size_t gap_delta = env.gaps.size() + env.gaps_dropped + refused_counted;
+    const std::size_t gap_delta = env.gaps.size() + env.gaps_dropped + refused_counted + dropped_counted;
 
     if (w.cancelled) { // the agent is shutting down: nothing is carried, nothing is retried
         vol.state = fsr::VolumeState::partial;
