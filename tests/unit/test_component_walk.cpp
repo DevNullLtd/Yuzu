@@ -798,6 +798,33 @@ TEST_CASE("component walk: gaps past the walker's list leave no kind complete",
     CHECK(r.kinds[1].stop == Stop::dir_unreadable);
 }
 
+TEST_CASE("component walk: one slice reports at most kMaxOrderedGaps places over all its roots and counts the rest",
+          "[runtime][component_walk][components]") {
+    // Two roots, each with fewer unreadable directories than the walker's own list takes, together with more.
+    const std::size_t per_root = kMaxOrderedGaps / 2 + 100;
+    const std::vector<std::string> first{"/r"};
+    const std::vector<std::string> second{"/s"};
+    const std::vector<std::string> clean{"/p"};
+    const std::array<KindWalk, 3> kinds{KindWalk{first}, KindWalk{second}, KindWalk{clean}};
+    MemTree fs;
+    for (const char* root : {"/r", "/s"}) {
+        std::vector<DirEntry> locked; // none has a listing
+        for (std::size_t i = 0; i < per_root; ++i)
+            locked.push_back(D("d" + std::to_string(i)));
+        dir(fs, root, locked);
+    }
+    dir(fs, "/p", {F("p.jar")});
+
+    const auto r = run_kinds(fs, kinds);
+
+    CHECK(r.gaps.size() == kMaxOrderedGaps);
+    CHECK(r.gaps_dropped == 2 * per_root - kMaxOrderedGaps);
+    // The kinds were told of every place, so the one that read neither root is the only one that reads complete.
+    CHECK(r.kinds[0].stop == Stop::dir_unreadable);
+    CHECK(r.kinds[1].stop == Stop::dir_unreadable);
+    CHECK(r.kinds[2].stop == Stop::complete);
+}
+
 // ---- large directories are walked in pages, and the deadline holds inside a listing ----
 
 namespace {

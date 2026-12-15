@@ -945,9 +945,16 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
                                             visit, max_retained, done);
         out.entries += walked.stats.entries;
         out.retained_bytes_peak = (std::max)(out.retained_bytes_peak, walked.retained_bytes_peak);
+        // One bound for the slice, over every root: the walker bounds one root's list, so the slice's own list
+        // takes kMaxOrderedGaps places in all and counts the rest. Each gap is offered to the kinds first, so none
+        // reads complete for a place the list has no room for.
         for (const OrderedGap& gap : walked.gaps)
-            if (auto reported = rules.note_gap(id, gap))
-                out.gaps.push_back(std::move(*reported));
+            if (auto reported = rules.note_gap(id, gap)) {
+                if (out.gaps.size() < kMaxOrderedGaps)
+                    out.gaps.push_back(std::move(*reported));
+                else
+                    ++out.gaps_dropped;
+            }
         out.gaps_dropped += walked.gaps_dropped;
         if (walked.gaps_dropped > 0)
             rules.note_unplaced_gaps();
