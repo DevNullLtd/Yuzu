@@ -27,7 +27,9 @@
 /// evaluate_response and every other outcome is `ReadFailed`. A result that is not Definite
 /// carries no Retry-After fact and no extracted value. A definition whose effect is outside the
 /// enum is `Ambiguous` and undecidable. `transport_reason` is the transport's reason, for logs; it
-/// takes no part in the verdict.
+/// takes no part in the verdict. An exception that leaves classify_send_result after the request
+/// was sent (it catches none; an allocation failure can escape) says nothing about what the vendor
+/// did: a caller that catches it records the mutation as `Ambiguous` and never retries it.
 
 #include <cstdint>
 #include <expected>
@@ -126,7 +128,8 @@ struct SendVerdict {
     OutcomeReason transport_reason = OutcomeReason::InvalidRequest;
 };
 
-/// The verdict on `result` for a send of `def`. See the file comment.
+/// The verdict on `result` for a send of `def`. See the file comment. An exception from here after
+/// the request was sent means `Ambiguous`, never a retry.
 [[nodiscard]] inline SendVerdict classify_send_result(const RequestDefinition& def,
                                                       const SendResult& result,
                                                       const EvalContext& ctx) {

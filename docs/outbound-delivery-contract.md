@@ -358,6 +358,10 @@ is an ambiguous-only status (`is_ambiguous_only_status`) with any outcome but `a
 status with any outcome but `ambiguous` or `effect_assumed`. These functions do not throw a JSON
 error; an allocation failure (`std::bad_alloc`) is not caught, and `pointer_get` is not `noexcept`.
 
+An exception that leaves `evaluate_response` or `classify_send_result` after the request was sent
+says nothing about what the vendor did: a caller that catches it records the mutation as
+`ambiguous` and never retries it.
+
 ## Extraction values
 
 Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`extract_one` and the last step of
@@ -440,6 +444,10 @@ secret; this is the one place a credential is put into a request.
   `:` and secret of 6 bytes or fewer together). `yuzu::secure_zero` wipes the string's current
   length, and a moved-from string's length is 0. A longer value moves by taking over its heap
   block, which the header then owns. The copies the HTTP library makes are also not wiped.
+- `evaluate_response` and `classify_send_result` catch no exception (an allocation failure, for
+  example while parsing a large body, can escape). After the request was sent, a caller that maps
+  an exception to "failed" and retries could send a mutation twice: it records `ambiguous`
+  instead (see "Response evaluation").
 - Validation does not cap the number of parts in a header template (only the value's worst-case
   length), does not refuse a repeated status in the not-processed list, and does not refuse a
   variable that is declared and never used. The evaluator reads the parsed half of a rule's or

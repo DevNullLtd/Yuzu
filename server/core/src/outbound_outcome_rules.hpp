@@ -53,6 +53,10 @@
 /// extracts. Reads of the body go through `pointer_get` on a const document, which never throws a
 /// JSON error; an allocation failure (`std::bad_alloc`) is not caught.
 ///
+/// An exception that leaves evaluate_response after the request was sent says nothing about what
+/// the vendor did: a caller that catches it records the mutation as `Ambiguous` and never retries
+/// it.
+///
 /// The two enum dispatches of this file, `to_contract` and `extract_one`, are exhaustive switches
 /// with no default: a new enumerator is a compiler warning (-Wswitch) and a failed static_assert
 /// on its kRows table.
@@ -164,7 +168,8 @@ struct ResponseVerdict {
 };
 
 /// THE entry point: the verdict on `response` under `def`, with `ctx` for Retry-After. See the
-/// file comment for the order of the steps.
+/// file comment for the order of the steps. An exception from here after the request was sent
+/// means `Ambiguous`, never a retry.
 [[nodiscard]] ResponseVerdict evaluate_response(const RequestDefinition& def,
                                                 const CompleteResponse& response,
                                                 const EvalContext& ctx);
