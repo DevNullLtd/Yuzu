@@ -5,7 +5,8 @@
  * and no digest is computed.
  *
  * `read_signed_data` walks ContentInfo to SignedData and returns the encapsulated content, the carried
- * certificates and the signer identities. `signer_roles` names what each carried certificate is for: the
+ * certificates and the signer identities; a caller that wants one encapsulated content type names it, and a SignedData
+ * of another type is refused before its certificate set, so nothing of it is admitted. `signer_roles` names what each carried certificate is for: the
  * certificate that signed (matched to a SignerInfo by issuer and serial, or by the value of its subject key
  * identifier extension), the certificates that chain it, and the certificates of a timestamp (an RFC 3161 token,
  * or the signer of a countersignature), found through each signer's unsigned attributes and through a nested
@@ -287,7 +288,8 @@ private:
 }
 
 /// `read_signed_data` at nesting depth `depth`: 0 for the top level, one more inside each nested ContentInfo.
-[[nodiscard]] inline std::optional<SignedData> read_strict(Bytes der, Budget& budget, std::size_t depth);
+[[nodiscard]] inline std::optional<SignedData> read_strict(Bytes der, Budget& budget, std::size_t depth,
+                                                           std::string_view wanted = {});
 
 /// The unsigned attributes of one SignerInfo (a run of Attribute elements) are well formed: each is a SEQUENCE of
 /// an OID and a SET of values. The values of an attribute that carries more signature material are checked as the
@@ -354,8 +356,10 @@ inline void note(Stop& stop, Stop why) noexcept {
 /// does not read or a SET of them that stops reading (Stop::malformed), more than kMaxSignerInfos signer infos
 /// (Stop::count), and a refusal of the budget, which ends the level where it stands with what was read (Stop::budget):
 /// every certificate is one object admitted by the budget, so the cap on certificates is the budget's and holds over
-/// every nested level.
-[[nodiscard]] inline std::optional<SignedData> read_level(Bytes der, Budget& budget, Stop* lenient = nullptr) {
+/// every nested level. A non-empty `wanted` is the one encapsulated content type the caller reads: another type is
+/// nullopt before the certificate set, so none of its certificates is admitted.
+[[nodiscard]] inline std::optional<SignedData> read_level(Bytes der, Budget& budget, Stop* lenient = nullptr,
+                                                          std::string_view wanted = {}) {
     // true when the caller keeps what was read through the fault (and the reason is noted); false when it may not.
     const auto fault = [lenient, &budget](Stop why) {
         if (lenient == nullptr)
@@ -398,7 +402,7 @@ inline void note(Stop& stop, Stop why) noexcept {
     BerReader e = BerReader::children(der, *encap, budget);
     const auto econtent_type = e.next();
     const auto econtent_oid = econtent_type ? oid_text(der, *econtent_type) : std::nullopt;
-    if (!econtent_oid)
+    if (!econtent_oid || (!wanted.empty() && *econtent_oid != wanted))
         return std::nullopt;
     out.econtent_type = *econtent_oid;
     if (const auto ec = e.next_if(d::kContext, 0)) { // eContent [0] EXPLICIT: one element
@@ -493,8 +497,9 @@ inline void note(Stop& stop, Stop why) noexcept {
 
 /// `read_signed_data` at nesting depth `depth`: a fault anywhere reads as nullopt, and each signer's unsigned
 /// attributes are checked (`unsigned_attrs_ok`).
-[[nodiscard]] inline std::optional<SignedData> read_strict(Bytes der, Budget& budget, std::size_t depth) {
-    auto sd = read_level(der, budget);
+[[nodiscard]] inline std::optional<SignedData> read_strict(Bytes der, Budget& budget, std::size_t depth,
+                                                           std::string_view wanted) {
+    auto sd = read_level(der, budget, nullptr, wanted);
     if (!sd)
         return std::nullopt;
     for (const SignerInfo& si : sd->signer_infos)
@@ -511,9 +516,11 @@ inline void note(Stop& stop, Stop why) noexcept {
 /// signedData, a SignedData out of shape (signerInfos is mandatory, and may be empty; eContent is one OCTET STRING
 /// or SEQUENCE, never a segmented one), more certificates than `budget` admits or more signer infos than
 /// detail::kMaxSignerInfos, and a refusal of the budget (which then says why). Certificates are the Certificate elements
-/// of the [0] set; the other choices (attribute certificates) are skipped.
-[[nodiscard]] inline std::optional<SignedData> read_signed_data(std::span<const unsigned char> der, Budget& budget) try {
-    return detail::read_strict(der, budget, 0);
+/// of the [0] set; the other choices (attribute certificates) are skipped. A non-empty `wanted` also refuses, before
+/// the certificate set, a SignedData whose encapsulated content type is another one.
+[[nodiscard]] inline std::optional<SignedData> read_signed_data(std::span<const unsigned char> der, Budget& budget,
+                                                                std::string_view wanted = {}) try {
+    return detail::read_strict(der, budget, 0, wanted);
 } catch (...) {
     budget.note_memory(); // an allocation failure
     return std::nullopt;

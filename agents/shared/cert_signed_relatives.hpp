@@ -82,7 +82,8 @@ inline constexpr std::string_view kSrOidTstInfo = "1.2.840.113549.1.9.16.1.4";
 }
 
 /// The SignedData of `der` when it is a well-sized token of content type `type` whose content is exactly one
-/// constructed SEQUENCE: that SEQUENCE's TLV.
+/// constructed SEQUENCE: that SEQUENCE's TLV. The reader judges the type before the certificate set, so a SignedData
+/// of another type charges no certificate to `budget`.
 struct SrContent {
     std::span<const unsigned char> bytes; ///< the encapsulated content
     sr_d::Tlv root;                       ///< its SEQUENCE, offsets into `bytes`
@@ -92,8 +93,8 @@ struct SrContent {
                                                          Budget& budget) {
     if (der.size() > kMaxObjectBytes)
         return std::nullopt;
-    const auto sd = cms::read_signed_data(der, budget);
-    if (!sd || sd->econtent_type != type)
+    const auto sd = cms::read_signed_data(der, budget, type);
+    if (!sd)
         return std::nullopt;
     const auto root = sr_d::read(sd->econtent, 0, sd->econtent.size());
     // the walk does not look inside an OCTET STRING eContent, so the content's own structure is passed here
