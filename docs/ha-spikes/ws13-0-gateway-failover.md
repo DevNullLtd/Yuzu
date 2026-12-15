@@ -358,7 +358,7 @@ could not resolve, so both of its probes failed); they were not used for any cla
   1. the port-only VIP fault (finding 3) with a window long enough that every victim has re-registered;
   2. an F3 run with inventory, DEX and Spark enabled and some registration churn, recording the gateway's
      `yuzu_gw_upstream_circuit_transitions_total` and the victim's `/readyz` once a second, to see whether
-     the breaker opens and a VIP ejects the node (finding 4); a later single run (`ws13-0-f3-dropped-upstream-100-agents.md`) did this with registration churn and saw the breaker open at +14 s;
+     the breaker opens and a VIP ejects the node (finding 4); a later single run (`ws13-0-f3-dropped-upstream-100-agents.md`) partly did this (features on, churn, about 1.3 s sampling; a VIP ejection inferred, not sampled) and saw the breaker open at +14 s;
   3. a positive control for refusals: lower the gateway's register queue limit (`upstream_register_queue_max`)
      until "the gateway is busy" is produced and appears in an agent log, then repeat a kill (finding 9);
   4. an H7 control that proves the management address was the only difference;

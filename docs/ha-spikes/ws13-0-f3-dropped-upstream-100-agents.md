@@ -52,18 +52,18 @@ questions, and **the F2 and F3 records must not be used to rank health-check des
 
 | | Victim (gateway-3) | Healthy (gateway-1, gateway-2) |
 |---|---|---|
-| `/readyz` non-200 in the window | 281 of 304 samples; first at about 13 s | 0 samples |
+| `/readyz` non-200 in the window | 281 of 304 samples; first at about 13 s (the breaker sampler first saw `open` at +14 s; the two samplers run on separate cycles, so a 1 s gap is timing, not a difference) | 0 samples |
 | Breaker | open at +14 s; 14 `open` and 13 `half_open` transitions in the window (a 14th `half_open` at +423 s, after the fault was undone) | closed throughout |
 | Agents held (churn-confounded) | 33 at the fault, 0 from about +24 s | rose to 50 each |
 | Refusals or "busy" in any agent log | none | none |
 
 - The breaker cycled: open, then half-open about 10 s to 30 s later, then open again within 2 to 5 s, repeating
-  about every 30 s. The cycling continued after the fault was undone at about +400 s: the last half-open was
-  at +423 s [measured]. The code's defaults are a failure threshold of 5 and a reset timeout of 10 s that
+  about every 30 s until the fault was undone at about +400 s. One more half-open followed at +423 s, after the
+  undo, and the close was not observed [measured]. The code's defaults are a failure threshold of 5 and a reset timeout of 10 s that
   backs off to a 30 s maximum (`yuzu_gw_upstream.erl:532-544`, `gateway/config/sys.config:32-34` [code]),
   which agrees with the observed 10 s, 20 s and then 30 s spacing [inferred].
 - `/readyz` answers 200 while the breaker is half-open and 503 while it is open, for the rig's single upstream
-  endpoint (`yuzu_gw_health.erl:270-282` [code]). The 23 samples where `/readyz` answered 200 fell during
+  endpoint (`yuzu_gw_health.erl:268-282` [code]). The 23 samples where `/readyz` answered 200 fell during
   half-open states [inferred: the sampler runs about every 1.3 s and the transitions are counters, so the
   match is by timestamp].
 - The victim's `closed` transition counter was 0 at the sampler's last sample (about 25 s after the fault was
@@ -83,7 +83,7 @@ questions, and **the F2 and F3 records must not be used to rank health-check des
 
 **Unlike F2 (`ws13-0-f2-long-window-100-agents.md`), here the VIP's check could see the fault, because with
 the rig's single upstream endpoint the gateway reports not-ready while its breaker is open
-(`yuzu_gw_health.erl:270-282` [code]; that the shed sessions followed from it is [inferred]).** With several
+(`yuzu_gw_health.erl:268-282` [code]; that the shed sessions followed from it is [inferred]).** With several
 upstream endpoints the gateway is ready while any one is usable, which this rig does not exercise. The two
 records are not a comparison of two health-check designs: the faults differ as well as the checks.
 
