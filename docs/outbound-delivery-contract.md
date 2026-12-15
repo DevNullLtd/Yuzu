@@ -350,8 +350,8 @@ operator, a probe) is not decided here.
 Fail closed on a definition that was not validated: a rule outcome outside the enum gives
 `ambiguous` on a mutation and `read_failed` on a read, with `undecidable` set; on a read, a rule
 that says `ambiguous` or `effect_assumed` is read the same way; an effect outside the enum gives
-`ambiguous`; a read never extracts. These functions do not throw a JSON error. Only an
-allocation failure (`std::bad_alloc`) can escape: `pointer_get` is not `noexcept`.
+`ambiguous`; a read never extracts. These functions do not throw a JSON error; an allocation
+failure (`std::bad_alloc`) is not caught, and `pointer_get` is not `noexcept`.
 
 ## Extraction values
 
@@ -385,8 +385,8 @@ the only 1.1 code that includes the transport header (`outbound_transport.hpp`).
   `BadMethod`, a scheme other than exactly `http` or `https` is `BadScheme`, and a host and port
   that is empty or holds a byte of 0x20 or below, DEL, 0x80 or above, or one of `/ ? # @ \` is
   `BadHostPort`, checked in that order; the input is moved from only when all three pass. The
-  transport validates the request again when it sends. The auth record is returned beside the
-  request.
+  transport checks the request again when it sends; this check is not the only one. The auth
+  record is returned beside the request.
 - `classify_send_result` maps the transport's result on its outcome, after checking that the
   outcome is the one its reason implies; a result that disagrees with itself is `ambiguous` on a
   mutation and `read_failed` on a read, undecidable. A complete response (`Definite`) goes through
@@ -412,8 +412,9 @@ secret; this is the one place a credential is put into a request.
   For the last two the secret must be non-empty with every byte in 0x21 to 0x7E
   (`BadCredentialBytes`).
 - All or nothing: a fault leaves the request unchanged. A fault is a one-byte code and carries no
-  credential byte. The temporaries made from the credential are zeroed with `yuzu::secure_zero`
-  when the function ends, including by an exception. After success the request holds the secret
+  credential byte. The temporaries made from the credential are sized before they are filled (no
+  reallocation leaves an earlier copy) and zeroed with `yuzu::secure_zero` when the function ends,
+  including by an exception. After success the request holds the secret
   in its header; the caller wipes it after the send returns, and the copies the HTTP library makes
   are not reachable from here.
 - The function does not look at the URL: a credential is attached to an `http` request as readily

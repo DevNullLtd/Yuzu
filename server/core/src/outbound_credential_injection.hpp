@@ -21,10 +21,11 @@
 /// All or nothing: on a fault the request is unchanged. No fault carries a credential byte: the
 /// fault is a one-byte code. The credential is read from caller-owned spans and is never stored
 /// here. The temporaries this function builds from it (the `user:secret` text, and the header
-/// value until it is moved into the request) are zeroed with yuzu::secure_zero when the function
-/// ends, including when it ends by an exception. After success the request holds the secret by
-/// value in its new header: the caller wipes that header after the send returns (1.7), and copies
-/// that httplib makes of it are not reachable from here.
+/// value until it is moved into the request) are sized before they are filled, so no earlier copy
+/// of the bytes is left behind by a reallocation, and are zeroed with yuzu::secure_zero when the
+/// function ends, including when it ends by an exception. After success the request holds the
+/// secret by value in its new header: the caller wipes that header after the send returns (1.7),
+/// and copies that httplib makes of it are not reachable from here.
 ///
 /// This function changes its argument in place (docs/cpp-conventions.md forbids output parameters
 /// in new code). The reason: the request is built by the caller, and the credential must be added
@@ -148,9 +149,11 @@ build_value(AuthScheme scheme, const CredentialView& credential, std::string& va
             return std::unexpected(InjectFault::BadCredentialBytes);
         std::string joined;
         const ZeroOnExit wipe_joined{joined};
+        joined.reserve(credential.user.size() + 1 + credential.secret.size());
         joined.assign(credential.user.begin(), credential.user.end());
         joined.push_back(':');
         joined.append(credential.secret.begin(), credential.secret.end());
+        value.reserve(6 + (joined.size() + 2) / 3 * 4);
         value = "Basic ";
         append_base64(value, joined);
         return {};
@@ -158,12 +161,14 @@ build_value(AuthScheme scheme, const CredentialView& credential, std::string& va
     case AuthScheme::BearerStatic:
         if (!visible_ascii_secret(credential.secret))
             return std::unexpected(InjectFault::BadCredentialBytes);
+        value.reserve(7 + credential.secret.size());
         value = "Bearer ";
         value.append(credential.secret.begin(), credential.secret.end());
         return {};
     case AuthScheme::ApiKeyHeader:
         if (!visible_ascii_secret(credential.secret))
             return std::unexpected(InjectFault::BadCredentialBytes);
+        value.reserve(credential.secret.size());
         value.assign(credential.secret.begin(), credential.secret.end());
         return {};
     case AuthScheme::None:

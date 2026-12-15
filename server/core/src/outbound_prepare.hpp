@@ -17,8 +17,8 @@
 /// the enum (BadMethod), a scheme other than exactly `http` or `https` (BadScheme), and a
 /// `host_port` that is empty or holds a byte of 0x20 or below, DEL, a byte of 0x80 or above, or
 /// one of `/ ? # @ \` (BadHostPort). The checks run in that order and the input is moved from only
-/// when all pass. This is a first line of defence: the transport's `send` validates the request
-/// again and answers NotSent with `InvalidRequest`.
+/// when all pass. The transport's `send` checks the request again (see PreparedRequest in
+/// outbound_transport.hpp); this check is not the only one.
 ///
 /// classify_send_result maps on `core.outcome`, after checking that it is the outcome of
 /// `core.reason` (outcome_of); a result that disagrees with itself fails closed. For a mutation:
@@ -26,7 +26,7 @@
 /// Ambiguous is `Ambiguous`; EffectAssumed is `EffectAssumed`. For a read, Definite is
 /// evaluate_response and every other outcome is `ReadFailed`. A result that is not Definite
 /// carries no Retry-After fact and no extracted value. A definition whose effect is outside the
-/// enum, or an outcome outside the enum, is `Ambiguous` and undecidable. `transport_reason` is the
+/// enum is `Ambiguous` and undecidable. `transport_reason` is the
 /// transport's reason, for logs; it takes no part in the verdict.
 
 #include <cstdint>

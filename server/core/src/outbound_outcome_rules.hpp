@@ -26,26 +26,26 @@
 ///      and never stops the evaluation, whatever the body.
 ///   2. A mutation whose not-processed list holds the status is `NoEffect`.
 ///   3. Otherwise a fixed table by status. On a mutation only a rule can say `Delivered`: a 2xx or
-///      3xx status no rule matched is `EffectAssumed`; 401 is `AuthFailed`; 429 is `Throttled`; a
-///      status on the no-effect list of outbound_request_definition.hpp (kNoEffectStatuses) is
-///      `Rejected`; every other status, including every 1xx and 5xx and a status outside 100-599,
-///      is `Ambiguous` (one predicate with the validator: is_ambiguous_only_status). A read is
-///      `Delivered` on 2xx, `AuthFailed` on 401, `Throttled` on 429, `Rejected` on any other 4xx
-///      except 408, and `ReadFailed` otherwise.
+///      3xx status no rule matched is `EffectAssumed`; 401 is `AuthFailed`; 429 is `Throttled`; any
+///      other 4xx status is `Rejected` when it is not ambiguous-only by the validator's own
+///      predicate (is_ambiguous_only_status, over kNoEffectStatuses, both in
+///      outbound_request_definition.hpp); every other status, including every 1xx and 5xx and a
+///      status outside 100-599, is `Ambiguous`. A read is `Delivered` on 2xx, `AuthFailed` on 401,
+///      `Throttled` on 429, `Rejected` on any other 4xx except 408, and `ReadFailed` otherwise.
 ///   4. Extraction runs only when the outcome is `Delivered` and the definition is a mutation. A
-///      reference that cannot be read turns `Delivered` into `EffectAssumed`; any other value that
-///      cannot be read is a fault in `Extracted::faults` and the outcome stays.
+///      reference that cannot be read turns `Delivered` into `EffectAssumed`; every value that
+///      cannot be read, the reference included, is a fault in `Extracted::faults`, and a fault of
+///      any other value leaves the outcome as it was.
 ///
-/// A rule that yields `Ambiguous` has `by_rule` set: a vendor-specific ambiguity is a rule's
-/// word, not the table's. What an `Ambiguous` leads to (a wait for an operator, a probe) is the
-/// caller's, not decided here.
+/// A rule that yields `Ambiguous` has `by_rule` set; the table's `Ambiguous` does not. What an
+/// `Ambiguous` leads to (a wait for an operator, a probe) is the caller's, not decided here.
 ///
 /// Fail closed on a definition that was not validated: a rule outcome outside the enum gives
 /// `Ambiguous` on a mutation and `ReadFailed` on a read, with `undecidable` set; on a read a rule
 /// that says `Ambiguous` or `EffectAssumed` is read the same way; an effect outside the enum gives
 /// `Ambiguous`; a read never extracts. Reads of the body go through `pointer_get` on a const
-/// document, which never throws a JSON error. Only an allocation failure (`std::bad_alloc`) can
-/// escape these functions.
+/// document, which never throws a JSON error; an allocation failure (`std::bad_alloc`) is not
+/// caught.
 ///
 /// The two enum dispatches of this file, `to_contract` and `extract_one`, are exhaustive switches
 /// with no default: a new enumerator is a compiler warning (-Wswitch) and a failed static_assert
@@ -113,8 +113,8 @@ enum class ContractOutcome : std::uint8_t {
 }
 
 /// One complete response, borrowed for the call: its status, its headers in the order received,
-/// its body (a body over kMaxResponseBodyBytes is unusable, as strict JSON is) and whether the
-/// body was dropped because its encoding was not identity.
+/// its body (the parser refuses a body over kMaxResponseBodyBytes, which makes it unusable) and
+/// whether the body was dropped because its encoding was not identity.
 struct CompleteResponse {
     int status = 0;
     HeaderView headers;
