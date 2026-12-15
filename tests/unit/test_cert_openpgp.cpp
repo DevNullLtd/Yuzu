@@ -39,6 +39,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cert_openpgp.hpp>
+#include "cert_budget_shims.hpp"
 #include <cert_x509.hpp>
 
 #include "cert_ssh_openpgp_fixtures.hpp"
@@ -981,6 +982,48 @@ TEST_CASE("cert_openpgp: sniff: a tag 6 version 4 header hits, a tag 5 header an
     CHECK_FALSE(cert::openpgp_public_magic("ssh-ed25519 AAAA"));
     CHECK_FALSE(cert::openpgp_public_magic(""));
     CHECK_FALSE(cert::openpgp_public_magic(head(Bytes{0xC6})));
+}
+
+TEST_CASE("cert_openpgp: the budget: a stop in the framing delivers nothing, a stop in the split keeps the certificates split so far",
+          "[cert_openpgp][budget]") {
+    const Bytes bob = bytes_of(fx::kBob.binary);
+    const Bytes stream = cat({bob, bob, bob});
+    auto count = cert::production_budget({}, {});
+    REQUIRE(cert::frame_openpgp_stream(sp(stream), count).whole);
+    const std::uint64_t frame_steps = count.steps();
+    auto one = cert::production_budget({}, {});
+    REQUIRE(cert::frame_openpgp_stream(sp(bob), one).whole);
+    const std::uint64_t per_cert = one.steps();
+    REQUIRE(frame_steps == 3 * per_cert);
+
+    SECTION("a stop in the framing: the stream is not proven free of a secret packet, so nothing is delivered") {
+        cert::Budget budget(cert::BudgetLimits{.steps = frame_steps - 1}, {}, std::nullopt, {});
+        const auto split = cert::split_openpgp_keyring(sp(stream), budget);
+        CHECK(split.certs.empty());
+        CHECK(split.capped);
+        CHECK(split.refused == 0); // never read as an unframed stream
+        CHECK_FALSE(split.secret_seen);
+        CHECK(budget.stopped() == cert::BudgetStop::steps);
+        cert::Budget again(cert::BudgetLimits{.steps = frame_steps - 1}, {}, std::nullopt, {});
+        const auto framing = cert::frame_openpgp_stream(sp(stream), again);
+        CHECK(framing.stopped);
+        CHECK_FALSE(framing.whole);
+    }
+    SECTION("a stop in the split, after the stream framed whole with no secret seen, keeps what was split") {
+        cert::Budget budget(cert::BudgetLimits{.steps = frame_steps + per_cert + 1}, {}, std::nullopt, {});
+        const auto split = cert::split_openpgp_keyring(sp(stream), budget);
+        CHECK(split.certs.size() == 1);
+        CHECK(split.capped);
+        CHECK(split.refused == 0);
+        CHECK(budget.stopped() == cert::BudgetStop::steps);
+    }
+    SECTION("an action stop is the deadline reason") {
+        auto budget = cert::production_budget({}, [] { return true; });
+        const auto split = cert::split_openpgp_keyring(sp(stream), budget);
+        CHECK(split.certs.empty());
+        CHECK(split.capped);
+        CHECK(cert::budget_reason(budget.stopped()) == "deadline_exceeded");
+    }
 }
 
 TEST_CASE("cert_openpgp: caps: more certificates than max_certs, and more than 4096 packets in one certificate", "[cert_openpgp]") {

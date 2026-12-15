@@ -10,6 +10,9 @@
 #include <cert_budget.hpp>
 #include <cert_cms.hpp>
 #include <cert_efi_siglist.hpp>
+#include <cert_keybox.hpp>
+#include <cert_openpgp.hpp>
+#include <cert_ssh.hpp>
 
 #include <cstddef>
 #include <functional>
@@ -55,3 +58,60 @@ namespace yuzu::shared::cert::efi {
 }
 
 } // namespace yuzu::shared::cert::efi
+
+namespace yuzu::shared::cert {
+
+/// A reader whose cap on certificates or objects is `max`: a budget with that object limit and the production limits
+/// for everything else. The pure readers take the budget the slice driver builds; these forms let a test name the cap.
+[[nodiscard]] inline Budget budget_with_cap(std::size_t max) {
+    return Budget(BudgetLimits{.objects = max}, {}, std::nullopt, {});
+}
+
+[[nodiscard]] inline bool dearmor_public_blocks(std::string_view text, SecretBytes& out, std::vector<ArmorBlock>& blocks) {
+    Budget budget = production_budget({}, {});
+    return dearmor_public_blocks(text, out, blocks, budget);
+}
+
+[[nodiscard]] inline OpenPgpFraming frame_openpgp_stream(std::span<const unsigned char> in) {
+    Budget budget = production_budget({}, {});
+    return frame_openpgp_stream(in, budget);
+}
+
+[[nodiscard]] inline OpenPgpSplit split_openpgp_keyring(std::span<const unsigned char> in, std::size_t max_certs) {
+    Budget budget = budget_with_cap(max_certs);
+    return split_openpgp_keyring(in, budget);
+}
+
+[[nodiscard]] inline KeyboxFraming frame_keybox(std::span<const unsigned char> in, std::size_t max_blobs) {
+    Budget budget = production_budget({}, {});
+    return frame_keybox(in, max_blobs, budget);
+}
+
+[[nodiscard]] inline KeyboxSplit split_keybox(std::span<const unsigned char> in, std::size_t max_certs) {
+    Budget budget = budget_with_cap(max_certs);
+    return split_keybox(in, budget);
+}
+
+[[nodiscard]] inline SshTextParse parse_ssh_text(std::string_view text, SshGrammar grammar, std::size_t max_objects) {
+    Budget budget = budget_with_cap(max_objects);
+    return parse_ssh_text(text, grammar, budget);
+}
+
+} // namespace yuzu::shared::cert
+
+namespace yuzu::certificates_ssh_openpgp {
+
+/// A key file under a fresh production budget.
+[[nodiscard]] inline certificates_discover::ParsedFile parse_key_file(const std::string& name, std::string_view bytes,
+                                                                      KeyFormat format, bool by_name) {
+    auto budget = ::yuzu::shared::cert::production_budget({}, {});
+    return parse_key_file(name, bytes, format, by_name, budget);
+}
+
+[[nodiscard]] inline certificates_discover::ParsedFile parse_openpgp_file(std::string_view bytes, bool by_name,
+                                                                          ::yuzu::shared::SecretBytes& scratch) {
+    auto budget = ::yuzu::shared::cert::production_budget({}, {});
+    return parse_openpgp_file(bytes, by_name, scratch, budget);
+}
+
+} // namespace yuzu::certificates_ssh_openpgp

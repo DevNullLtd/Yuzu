@@ -666,14 +666,14 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     };
     // a name the SSH grammars own is read by its grammar, never guessed from the bytes
     if (const auto grammar = ssh::ssh_grammar_of(lower_of(name)); grammar && *grammar != shc::SshGrammar::bare_keys)
-        return ssh::parse_key_file(name, bytes, ssh::KeyFormat::ssh, false);
+        return ssh::parse_key_file(name, bytes, ssh::KeyFormat::ssh, false, budget);
     switch (sniff_magic(bytes)) {
     case Magic::keybox:
-        return ssh::parse_key_file(name, bytes, ssh::KeyFormat::keybox, false);
+        return ssh::parse_key_file(name, bytes, ssh::KeyFormat::keybox, false, budget);
     case Magic::openpgp:
-        return ssh::parse_key_file(name, bytes, ssh::KeyFormat::openpgp, false);
+        return ssh::parse_key_file(name, bytes, ssh::KeyFormat::openpgp, false, budget);
     case Magic::ssh:
-        return ssh::parse_key_file(name, bytes, ssh::KeyFormat::ssh, false);
+        return ssh::parse_key_file(name, bytes, ssh::KeyFormat::ssh, false, budget);
     case Magic::pem: {
         out = cd::parse_cert_file(name, bytes);
         detail::set_format(out, "pem");
@@ -685,7 +685,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
             cd::detail::push_unique(out.gaps, std::move(g));
         // an armored OpenPGP public key block in the same file (the only armor label read)
         if (bytes.find("-----BEGIN PGP PUBLIC KEY BLOCK-----") != std::string::npos) {
-            cd::ParsedFile pgp = ssh::parse_key_file(name, bytes, ssh::KeyFormat::openpgp, false);
+            cd::ParsedFile pgp = ssh::parse_key_file(name, bytes, ssh::KeyFormat::openpgp, false, budget);
             for (cd::FileObject& o : pgp.objects)
                 out.objects.push_back(std::move(o));
             for (cd::SourceStatus& g : pgp.gaps)

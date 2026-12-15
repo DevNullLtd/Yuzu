@@ -19,6 +19,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cert_keybox.hpp>
+#include "cert_budget_shims.hpp"
 #include <cert_x509.hpp>
 
 #include "cert_ssh_openpgp_fixtures.hpp"
@@ -376,6 +377,40 @@ TEST_CASE("cert_keybox: whole file: stray octets after the last blob give no obj
     // six or more stray octets read as a blob whose length decides
     CHECK(split(cat({good, Bytes(6, 0x00)})).certs.empty());
     CHECK(split(cat({good, Bytes(9, 0xFF)})).certs.empty());
+}
+
+TEST_CASE("cert_keybox: the budget: a cut before the secret packet delivers nothing, never the certificates before it",
+          "[cert_keybox][budget]") {
+    // CONSTRUCTED: the secret key packet is filler of tag 5, placed last so every cut point is before it
+    const Bytes secret_packet = bld::packet(5, Bytes(20, 's'));
+    const Bytes file = cat({kbx_header(), kbx_blob(2, 1, 0, kAliceKeyblock), kbx_blob(2, 1, 0, cat({kBobKeyblock, secret_packet}))});
+    auto count = cert::production_budget({}, {});
+    const auto whole = cert::frame_keybox(sp(file), cert::kMaxKeyboxBlobs, count);
+    REQUIRE(whole.whole);
+    REQUIRE(whole.secret_seen);
+    for (std::uint64_t limit = 0; limit < count.steps(); ++limit) {
+        CAPTURE(limit);
+        cert::Budget budget(cert::BudgetLimits{.steps = limit}, {}, std::nullopt, {});
+        const auto s = cert::split_keybox(sp(file), budget);
+        CHECK(s.certs.empty());
+        CHECK(s.capped); // the cut, never the unframed refusal
+        CHECK(s.refused == 0);
+        CHECK_FALSE(s.secret_seen); // the cut came first
+        CHECK(budget.stopped() == cert::BudgetStop::steps);
+    }
+}
+
+TEST_CASE("cert_keybox: the budget: a stop in the split of a whole, secret-free file keeps the certificates split so far",
+          "[cert_keybox][budget]") {
+    const Bytes file = cat({kbx_header(), kbx_blob(2, 1, 0, kAliceKeyblock), kbx_blob(2, 1, 0, kBobKeyblock)});
+    auto count = cert::production_budget({}, {});
+    const auto both = cert::split_keybox(sp(file), count);
+    REQUIRE(both.certs.size() == 2);
+    cert::Budget budget(cert::BudgetLimits{.steps = count.steps() - 1}, {}, std::nullopt, {});
+    const auto cut = cert::split_keybox(sp(file), budget);
+    CHECK(cut.certs.size() == 1);
+    CHECK(cut.capped);
+    CHECK(budget.stopped() == cert::BudgetStop::steps);
 }
 
 TEST_CASE("cert_keybox: secret: a flagged blob or a secret packet in a keyblock gives no object from the file", "[cert_keybox]") {

@@ -27,6 +27,7 @@
 #include <cert_jwk.hpp>
 #include <cert_openpgp.hpp>
 #include <cert_request.hpp>
+#include "cert_budget_shims.hpp"
 #include <cert_revocation.hpp>
 #include <cert_signed_relatives.hpp>
 #include <cert_ssh.hpp>

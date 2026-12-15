@@ -3019,7 +3019,7 @@ TEST_CASE("scan parser: a pubring.kbx gives OpenPGP objects; an X.509 blob, a se
     }
 }
 
-TEST_CASE("scan parser: a known_hosts with more lines than a container may deliver is partial with walk_budget",
+TEST_CASE("scan parser: a known_hosts with more lines than a container may deliver is partial with resource_exhausted",
           "[certificates_scan][parser][ssh]") {
     std::string text;
     const std::string line = "h.example.org " + key_line_of("ed25519") + "\n";
@@ -3029,7 +3029,44 @@ TEST_CASE("scan parser: a known_hosts with more lines than a container may deliv
     const auto parsed = yuzu::certificates_ssh_openpgp::parse_key_file("known_hosts", bytes, yuzu::certificates_ssh_openpgp::KeyFormat::ssh, false);
     CHECK(parsed.objects.size() == sc::kMaxCertsPerSource);
     REQUIRE(parsed.gaps.size() == 1);
-    CHECK(parsed.gaps[0].reason == "walk_budget");
+    CHECK(parsed.gaps[0].reason == "resource_exhausted");
+}
+
+TEST_CASE("scan parser: a budget that ends an armored file before the secret check is done delivers no object and never reads unreadable_file",
+          "[certificates_scan][parser][openpgp][budget]") {
+    namespace ssh = yuzu::certificates_ssh_openpgp;
+    const std::string two = std::string(sfx::kAlice.armored) + std::string(sfx::kBob.armored);
+    auto count = sc::production_budget({}, {});
+    {
+        yuzu::shared::SecretBytes scratch;
+        const auto full = ssh::parse_openpgp_file(two, false, scratch, count);
+        REQUIRE(full.objects.size() == 2);
+        REQUIRE(full.gaps.empty());
+    }
+    // the steps of the de-armor pass and of the framing of both streams: a cut inside them has seen no secret check end
+    auto passes = sc::production_budget({}, {});
+    yuzu::shared::SecretBytes decoded;
+    std::vector<sc::ArmorBlock> blocks;
+    REQUIRE(sc::dearmor_public_blocks(two, decoded, blocks, passes));
+    for (const auto& b : blocks)
+        REQUIRE(sc::frame_openpgp_stream(ssh::detail::bytes_of(decoded.view()).subspan(b.begin, b.length), passes).whole);
+    const std::uint64_t framing_steps = passes.steps();
+    REQUIRE(framing_steps < count.steps());
+    for (std::uint64_t limit = 0; limit < count.steps(); ++limit) {
+        CAPTURE(limit);
+        sc::Budget budget(sc::BudgetLimits{.steps = limit}, {}, std::nullopt, {});
+        yuzu::shared::SecretBytes scratch;
+        const auto parsed = ssh::parse_openpgp_file(two, false, scratch, budget);
+        const auto says = [&](std::string_view reason) {
+            return std::ranges::any_of(parsed.gaps, [&](const auto& g) { return g.state == "partial" && g.reason == reason; });
+        };
+        CHECK(says("resource_exhausted"));
+        CHECK_FALSE(says("unreadable_file"));
+        if (limit < framing_steps)
+            CHECK(parsed.objects.empty());
+        else
+            CHECK(parsed.objects.size() < 2);
+    }
 }
 
 TEST_CASE("scan parser: a by-name key file that holds no key and is not blank is unsupported; a sniff miss says nothing",
