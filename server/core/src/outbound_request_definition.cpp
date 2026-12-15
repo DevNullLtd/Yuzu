@@ -61,32 +61,6 @@ bool within(const OutcomeRule& r, unsigned lo, unsigned hi) noexcept {
     return r.status_lo >= lo && r.status_hi <= hi;
 }
 
-/// The only statuses in 100-199 and 400-599 that, on a mutation, may be read as "the vendor did
-/// not act": a rule may map one to an outcome other than `Ambiguous`, and `not_processed` may list
-/// one. Every other status in those two ranges (409, 408, 425, 499 and all 1xx and 5xx among them)
-/// can only be read as ambiguous. 2xx and 3xx have their own rules.
-constexpr std::array<unsigned, 16> kNoEffectStatuses = {400, 401, 403, 404, 405, 406, 410, 411,
-                                                        412, 413, 414, 415, 422, 428, 429, 431};
-
-/// Is `s` a status that, on a mutation, can only be read as ambiguous: any in 100-199 or 400-599
-/// that is not in `kNoEffectStatuses`?
-constexpr bool is_ambiguous_only_status(unsigned s) noexcept {
-    if ((s < 100 || s > 199) && (s < 400 || s > 599))
-        return false;
-    return std::ranges::find(kNoEffectStatuses, s) == kNoEffectStatuses.end();
-}
-
-/// Does the status range `lo` to `hi` (inclusive) hold an ambiguous-only status? A mutation rule
-/// that meets one must be `Ambiguous`, and the not-processed list may not hold one. The one
-/// predicate both checks use (the rule check calls it on the range, the list check on one status).
-constexpr bool meets_ambiguous_only(unsigned lo, unsigned hi) noexcept {
-    for (unsigned s = lo; s <= hi; ++s) {
-        if (is_ambiguous_only_status(s))
-            return true;
-    }
-    return false;
-}
-
 /// The variables of a definition by name.
 using VarTable = std::unordered_map<std::string_view, const VariableSpec*>;
 

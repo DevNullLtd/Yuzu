@@ -3,7 +3,7 @@
 /**
  * zip_directory.hpp - bounded ZIP central-directory reader.
  *
- * Shared since SAM-47 (agents/shared): the consumers are component_inventory
+ * Shared since SAM-47 (agents/shared): the consumers are components
  * and, later, middleware.
  *
  * Pure: no file I/O, no inflate. The caller reads the last
@@ -45,7 +45,7 @@
 #include <span>
 #include <string_view>
 
-namespace yuzu::component_inventory {
+namespace yuzu::components {
 
 enum class ZipError {
     not_zip,
@@ -283,4 +283,4 @@ inline std::expected<std::uint64_t, ZipError> local_data_offset(
     return *off;
 }
 
-} // namespace yuzu::component_inventory
+} // namespace yuzu::components
