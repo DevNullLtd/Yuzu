@@ -1935,8 +1935,11 @@ TEST_CASE("protocols legs: a certificate file read fills the caller's buffer, an
         WipeProbe probe;
         FakeReader r;
         r.bytes.assign(1000, 'x');
-        if (!good)
-            r.status = fr::ReadStatus::io; // ok_calls is 0: the first chunk is the refusal
+        if (!good) {
+            r.bytes.assign(600 * 1024, 'x'); // more than one chunk
+            r.status = fr::ReadStatus::io;
+            r.ok_calls = 1; // a good chunk first (a block is handed out), then the refusal
+        }
         const void* kept = nullptr;
         {
             yuzu::shared::SecretBytes out;
@@ -1954,7 +1957,7 @@ TEST_CASE("protocols legs: a certificate file read fills the caller's buffer, an
         if (kept != nullptr)
             CHECK(WipeProbe::wiped(kept)); // and the buffer the caller was given, when its owner ended
         CHECK(WipeProbe::every_record_zero());
-        CHECK(r.blocks.empty() == !good); // the control: a file that fails on its first chunk handed out none
+        CHECK_FALSE(r.blocks.empty()); // the control: both legs handed out at least one block to wipe
     }
 }
 
