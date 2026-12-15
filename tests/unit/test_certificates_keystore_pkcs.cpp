@@ -961,3 +961,36 @@ TEST_CASE("pkcs7 pem: the base64 text and the decoded body of a block are each w
         CHECK(yuzu::test::WipeProbe::every_record_zero());
     }
 }
+
+TEST_CASE("pkcs12 wipe: a safe's certificate DER is one block that moves into its object and is wiped once, with the result",
+          "[certificates_keystore][pkcs12][wipe]") {
+    using yuzu::test::WipeProbe;
+    // `bytes` is read in the scope; the block of its first object is wiped exactly once, when the result goes out of scope
+    const auto object_block_is_wiped_once = [](const std::string& bytes, const char* password, bool decrypts) {
+        const WipeProbe probe;
+        const void* block = nullptr;
+        std::size_t cap = 0;
+        std::size_t records_before = 0;
+        {
+            const Read r = read_p12(bytes, {}, password);
+            REQUIRE_FALSE(r.file.objects.empty());
+            CHECK(r.scratch.empty() == !decrypts); // the control: a safe was or was not decrypted into the scratch buffer
+            const yuzu::shared::SecretOctets& der = r.file.objects[0].der;
+            REQUIRE_FALSE(der.empty());
+            block = der.data();
+            cap = der.capacity();
+            CHECK(cap == der.size()); // built at its size once, then only moved: no copy was ever grown
+            records_before = WipeProbe::records_of(block).size();
+        }
+        const auto records = WipeProbe::records_of(block);
+        REQUIRE(records.size() == records_before + 1); // the object's end wiped it, and nothing wiped it earlier
+        CHECK(records.back().capacity == cap);
+        CHECK(records.back().all_zero);
+        CHECK(WipeProbe::every_record_zero());
+    };
+    SECTION("a decrypted safe") { object_block_is_wiped_once(fx::kP12ModernKey, nullptr, true); }
+    SECTION("a file no candidate password opens: its plain safe is read and no safe is decrypted") {
+        object_block_is_wiped_once(build_p12("not-a-candidate", 2048, {{kLeaf, -1}, {kCa, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}}),
+                                   nullptr, false);
+    }
+}
