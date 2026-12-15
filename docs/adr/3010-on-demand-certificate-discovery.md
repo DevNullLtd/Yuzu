@@ -712,7 +712,7 @@ accepted OpenPGP certificate (`PgpCertBytes::bytes`, the splitter's working stri
 with a secret packet delivers no certificate), of an accepted keybox certificate (`KeyboxCert::bytes`), the public blob
 of an accepted SSH key (`SshObject::blob`, `ReadKey::blob`) and the canonical bytes of an accepted JWK (`JwkKey::canonical`:
 public key members only); the working state of the hash while a found object's bytes are digested (its block buffer
-holds the last bytes of a public object) and a digest that travels through a return slot the compiler does not elide;
+holds the last bytes of the input) and a digest that travels through a return slot the compiler does not elide;
 the decoded body of a sealed cursor token (a signed state value handed to the caller in clear) and the DER of an NSS
 certificate row (a plain row copy). A tier 2 file is read whole only on a certificate or PKCS#7
 block at the start of a line, a DER sequence or a keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing
