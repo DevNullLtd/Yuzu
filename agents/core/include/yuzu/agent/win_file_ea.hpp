@@ -192,5 +192,9 @@ using FileEaSetup = std::function<std::unique_ptr<FileEaOps>()>;
 /// binaries only. No default arguments (see keychain_read.hpp).
 YUZU_EXPORT FileEaResult read_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& setup,
                                               std::chrono::milliseconds deadline);
+YUZU_EXPORT FileEaResult write_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& setup,
+                                               std::string_view value,
+                                               const yuzu::shared::fs_read::FileStamp& expected,
+                                               std::chrono::milliseconds deadline);
 
 } // namespace yuzu::agent::win

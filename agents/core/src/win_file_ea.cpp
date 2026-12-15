@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace yuzu::agent::win {
@@ -159,25 +160,80 @@ FileEaResult read_flow(const FileEaOps& ops, Clock::time_point stop_at) {
     return stamped_query(ops, ea->stamp);
 }
 
+/// What a write asks: the bytes to store and the stamp the caller's hash returned for the file.
+struct WriteRequest {
+    std::string value;
+    fr::FileStamp expected;
+};
+
+/// A write needs the held and the attribute handle to show `expected`, and the bytes stored to differ from
+/// `value`; the first thing that is not so answers, and nothing has been written.
+FileEaResult write_flow(const FileEaOps& ops, const WriteRequest& request, Clock::time_point stop_at) {
+    const auto held = judge_held(ops);
+    if (!held)
+        return held.error();
+    if (held->stamp != request.expected) // before any attribute-right open
+        return answer(Outcome::changed);
+    const auto ea = open_judged(ops, *held, stop_at);
+    if (!ea)
+        return ea.error();
+    if (ea->stamp != request.expected)
+        return answer(Outcome::changed);
+    FileEaResult have = stamped_query(ops, request.expected);
+    switch (have.outcome) {
+    case Outcome::ok:
+        if (have.value == request.value) { // already stored: nothing to write
+            FileEaResult same = answer(Outcome::unchanged);
+            same.stamp = have.stamp;
+            return same;
+        }
+        break;
+    case Outcome::absent:
+    case Outcome::truncated: // a value that does not fit is replaced, never read
+        break;
+    default:
+        return have; // changed, unsupported, a failed query or stamp: no set
+    }
+    const auto record = yuzu::shared::ntfs_ea::encode_full_ea(kFileTagEaName, request.value);
+    if (!record)
+        return answer(Outcome::invalid_value);
+    if (const auto status = ops.set(*record); status != 0)
+        return answer(Outcome::set_failed, 0, status);
+    return answer(Outcome::ok);
+}
+
 /// One call, built on the calling thread. The worker owns it: it can outlive the call.
 struct Call {
     std::unique_ptr<FileEaOps> ops;
+    std::optional<WriteRequest> write; ///< empty for a read
 };
 
 FileEaResult run_flow(const Call& call, Clock::time_point stop_at) {
-    return read_flow(*call.ops, stop_at);
+    return call.write ? write_flow(*call.ops, *call.write, stop_at) : read_flow(*call.ops, stop_at);
 }
 
+/// What a write passes to `run`: borrowed for the call, copied into the worker's own state on the calling thread.
+struct WriteView {
+    std::string_view value;
+    const fr::FileStamp& expected;
+};
+
 /// The one flow behind the exported functions and the test seams. The driver is instantiated here so every
-/// byte the detached thread runs is agent-core text. `make` builds the ops on the calling thread: a setup that
-/// throws (std::bad_alloc) or builds no ops answers Rejected with no worker started (ADR-3008 D2).
+/// byte the detached thread runs is agent-core text. `make` builds the ops on the calling thread, and the
+/// write request (if any) is copied there too: a setup that throws (std::bad_alloc) or builds no ops answers
+/// Rejected with no worker started (ADR-3008 D2).
 template <typename Make>
-FileEaResult run(SingleFlightSlot& slot, Make&& make, std::chrono::milliseconds deadline) {
+FileEaResult run(SingleFlightSlot& slot, Make&& make, const WriteView* write, std::chrono::milliseconds deadline) {
     // Both ends: a huge budget would overflow the clock below, and so would the most negative one.
     deadline = (std::clamp)(deadline, std::chrono::milliseconds::zero(), kFileEaDeadline);
     // Taken before the driver's own, so the worker's checks end no later than the driver gives up.
     const auto stop_at = Clock::now() + deadline;
-    auto call = detail::contained_setup([&make] { return Call{make()}; });
+    auto call = detail::contained_setup([&make, write] {
+        Call built{make(), std::nullopt};
+        if (write)
+            built.write = WriteRequest{std::string(write->value), write->expected};
+        return built;
+    });
     if (!call || !call->ops)
         return FileEaResult{};
     // One call in flight; a second waits inside its own deadline. The worker owns everything it touches.
@@ -202,7 +258,18 @@ FileEaResult run(SingleFlightSlot& slot, Make&& make, std::chrono::milliseconds 
 
 FileEaResult read_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& setup,
                                   std::chrono::milliseconds deadline) {
-    return run(slot, setup, deadline);
+    return run(slot, setup, nullptr, deadline);
+}
+
+FileEaResult write_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& setup, std::string_view value,
+                                   const fr::FileStamp& expected, std::chrono::milliseconds deadline) {
+    if (value.empty() || value.size() > kFileTagEaMaxValueBytes) { // an empty set would delete the attribute
+        FileEaResult refused = answer(Outcome::invalid_value);
+        refused.status = BoundedStatus::Completed;
+        return refused;
+    }
+    const WriteView write{value, expected};
+    return run(slot, setup, &write, deadline);
 }
 
 } // namespace yuzu::agent::win

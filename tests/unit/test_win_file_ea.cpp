@@ -37,6 +37,7 @@
 #include <future>
 #include <memory>
 #include <new>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -54,6 +55,8 @@ using yuzu::agent::win::FileEaResult;
 using yuzu::agent::win::FileEaSetup;
 using yuzu::agent::win::HandleHashFacts;
 using yuzu::agent::win::read_tag_ea_for_test;
+using yuzu::agent::win::write_tag_ea_for_test;
+using yuzu::shared::fs_read::FileStamp;
 
 namespace {
 constexpr auto kNeverHit = 60s;
@@ -76,6 +79,7 @@ struct Calls {
     std::atomic<int> held_at{0}; ///< the tick of the first held-facts query
     std::atomic<int> reopen_at{0};
     std::atomic<int> ea_facts_at{0};
+    std::string record;          ///< the record the last set was handed (read after the call returns)
     int attribute_calls() const { return reopen + ea_facts + query + set; }
 };
 
@@ -112,8 +116,9 @@ std::unique_ptr<FileEaOps> counted_ops(const std::shared_ptr<Calls>& calls, cons
         ++calls->query;
         return EaQueryReply{0xC0000052, 0, {}};
     };
-    ops->set = [calls](std::string_view) -> std::uint32_t {
+    ops->set = [calls](std::string_view record) -> std::uint32_t {
         ++calls->set;
+        calls->record.assign(record);
         return 0;
     };
     return ops;
@@ -243,6 +248,26 @@ FileEaResult read_reply(std::uint32_t nt_status, std::uint64_t returned, std::sh
 /// A read of the record `record` in full.
 FileEaResult read_record(const std::string& record) {
     return read_reply(0, record.size(), buffer_with(record));
+}
+
+/// A write of `value` over a file that holds `current` (nullopt: no attribute); the stamp the caller hashed is
+/// `expected`. The query answers `current` as the OS would.
+FileEaResult write_over(const std::shared_ptr<Calls>& calls, std::string_view value,
+                        std::optional<std::string_view> current, const FileStamp& expected) {
+    const auto reply = [&](std::uint32_t nt_status, std::uint64_t returned, std::shared_ptr<Buffer> buffer) {
+        return write_tag_ea_for_test(
+            fresh_slot(), [=] { return replying_ops(calls, nt_status, returned, buffer); }, value, expected,
+            kNeverHit);
+    };
+    if (!current)
+        return reply(0xC0000052, 0, buffer_with(""));
+    const std::string record = record_of(*current);
+    return reply(0, record.size(), buffer_with(record));
+}
+
+FileEaResult write_over(const std::shared_ptr<Calls>& calls, std::string_view value,
+                        std::optional<std::string_view> current) {
+    return write_over(calls, value, current, regular_file().stamp);
 }
 } // namespace
 
@@ -786,4 +811,209 @@ TEST_CASE("read: a stamp that moves during the read is changed; a failed stamp q
     });
     check_ended(failed, FileEaOutcome::unknown);
     CHECK(failed.os_error == 1117);
+}
+
+TEST_CASE("write: an empty or over-cap value is invalid_value before any setup or OS call",
+          "[win_file_ea][bounded_os_call][agent]") {
+    for (const std::string& value : {std::string{}, std::string(yuzu::agent::win::kFileTagEaMaxValueBytes + 1, 'v'),
+                                     std::string(70000, 'v')}) {
+        INFO(value.size());
+        std::atomic<int> setups{0};
+        const auto r = write_tag_ea_for_test(
+            fresh_slot(),
+            [&setups] {
+                ++setups;
+                return counted_ops(std::make_shared<Calls>(), regular_file());
+            },
+            value, regular_file().stamp, kNeverHit);
+        CHECK(r.status == BoundedStatus::Completed);
+        CHECK(r.outcome == FileEaOutcome::invalid_value);
+        CHECK(setups == 0);
+    }
+    // The longest value and a single byte are values: they reach the set.
+    for (const std::size_t size : {std::size_t{1}, yuzu::agent::win::kFileTagEaMaxValueBytes}) {
+        auto calls = std::make_shared<Calls>();
+        const std::string value(size, 'v');
+        CHECK(write_over(calls, value, std::nullopt).outcome == FileEaOutcome::ok);
+        CHECK(calls->set == 1);
+        CHECK(calls->record == record_of(value));
+    }
+}
+
+TEST_CASE("write: a held stamp that differs from expected is changed before the attribute-right open",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const auto expected = regular_file().stamp;
+    const auto differs = [&](auto change) {
+        auto stamp = expected;
+        change(stamp);
+        return stamp;
+    };
+    const FileStamp others[] = {
+        differs([](FileStamp& f) { f.dev += 1; }),      differs([](FileStamp& f) { f.id += 1; }),
+        differs([](FileStamp& f) { f.size += 1; }),     differs([](FileStamp& f) { f.mtime_s += 1; }),
+        differs([](FileStamp& f) { f.mtime_ns += 1; }), differs([](FileStamp& f) { f.ctime_s += 1; }),
+        differs([](FileStamp& f) { f.ctime_ns += 1; }),
+    };
+    for (const auto& stamp : others) {
+        auto calls = std::make_shared<Calls>();
+        const auto r = write_over(calls, "tag", std::nullopt, stamp);
+        check_ended(r, FileEaOutcome::changed);
+        CHECK(calls->held == 1);
+        CHECK(calls->reopen == 0);
+        CHECK(calls->query == 0);
+        CHECK(calls->set == 0);
+    }
+}
+
+TEST_CASE("write: a refusal of the held handle is answered before the stamp is compared",
+          "[win_file_ea][bounded_os_call][agent]") {
+    auto calls = std::make_shared<Calls>();
+    auto facts = regular_file();
+    facts.attributes = kAttrOffline;
+    auto other = regular_file().stamp;
+    other.size += 1;
+    const auto r = write_tag_ea_for_test(fresh_slot(), setup_of(calls, facts), "tag", other, kNeverHit);
+    check_ended(r, FileEaOutcome::placeholder);
+    CHECK(calls->reopen == 0);
+    CHECK(calls->set == 0);
+}
+
+TEST_CASE("write: an attribute handle that shows another file or another stamp is changed with no query",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const auto with_ea_facts = [](auto change) {
+        auto calls = std::make_shared<Calls>();
+        const auto r = write_tag_ea_for_test(
+            fresh_slot(),
+            [calls, change] {
+                auto ops = counted_ops(calls, regular_file());
+                ops->ea_facts = [calls, change]() -> std::expected<HandleHashFacts, std::uint32_t> {
+                    ++calls->ea_facts;
+                    auto facts = regular_file();
+                    change(facts);
+                    return facts;
+                };
+                return ops;
+            },
+            "tag", regular_file().stamp, kNeverHit);
+        check_ended(r, FileEaOutcome::changed);
+        CHECK(calls->reopen == 1);
+        CHECK(calls->query == 0);
+        CHECK(calls->set == 0);
+    };
+    with_ea_facts([](HandleHashFacts& f) { f.stamp.id += 1; });  // another file
+    with_ea_facts([](HandleHashFacts& f) { f.stamp.dev += 1; }); // another volume
+    with_ea_facts([](HandleHashFacts& f) { f.stamp.ctime_ns += 1; });
+    with_ea_facts([](HandleHashFacts& f) { f.stamp.size += 1; });
+}
+
+TEST_CASE("write: a stamp that moves during the comparison read is changed or its failure, and nothing is set",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const auto moving = [](auto change) {
+        auto calls = std::make_shared<Calls>();
+        const auto r = write_tag_ea_for_test(
+            fresh_slot(),
+            [calls, change] {
+                auto ops = counted_ops(calls, regular_file());
+                ops->ea_facts = [calls, change]() -> std::expected<HandleHashFacts, std::uint32_t> {
+                    auto facts = regular_file();
+                    if (++calls->ea_facts == 2) // the stamp after the query
+                        return change(facts);
+                    return facts;
+                };
+                return ops;
+            },
+            "tag", regular_file().stamp, kNeverHit);
+        CHECK(calls->set == 0);
+        return r;
+    };
+    check_ended(moving([](HandleHashFacts f) -> std::expected<HandleHashFacts, std::uint32_t> {
+                    f.stamp.ctime_ns += 1;
+                    return f;
+                }),
+                FileEaOutcome::changed);
+    const auto denied = moving([](const HandleHashFacts&) -> std::expected<HandleHashFacts, std::uint32_t> {
+        return std::unexpected(5);
+    });
+    check_ended(denied, FileEaOutcome::access_denied);
+    CHECK(denied.os_error == 5);
+    const auto failed = moving([](const HandleHashFacts&) -> std::expected<HandleHashFacts, std::uint32_t> {
+        return std::unexpected(1117);
+    });
+    check_ended(failed, FileEaOutcome::unknown);
+    CHECK(failed.os_error == 1117);
+}
+
+TEST_CASE("write: the stored bytes already equal the value is unchanged with the stamp read, and no set",
+          "[win_file_ea][bounded_os_call][agent]") {
+    auto calls = std::make_shared<Calls>();
+    const auto r = write_over(calls, "payload", "payload");
+    check_ended(r, FileEaOutcome::unchanged);
+    CHECK(r.stamp == regular_file().stamp);
+    CHECK(r.value.empty());
+    CHECK(calls->set == 0);
+    CHECK(calls->query == 1);
+}
+
+TEST_CASE("write: an absent, a different or an over-cap stored value continues to the set with one record",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const auto expected_record = record_of("payload");
+    const auto written = [&](std::optional<std::string_view> current) {
+        auto calls = std::make_shared<Calls>();
+        const auto r = write_over(calls, "payload", current);
+        CHECK(r.outcome == FileEaOutcome::ok);
+        CHECK(calls->set == 1);
+        CHECK(calls->record == expected_record);
+    };
+    written(std::nullopt);
+    written("other");
+    written("payloa"); // a prefix is not the same bytes
+    written("payload2");
+    const std::string over(yuzu::agent::win::kFileTagEaMaxValueBytes + 1, 'v');
+    written(over); // a value over the cap is replaced, never read
+
+    // An overflow status is the same: the stored value did not fit, and the write replaces it.
+    auto calls = std::make_shared<Calls>();
+    const auto r = write_tag_ea_for_test(
+        fresh_slot(), [&] { return replying_ops(calls, 0x80000005, 0, buffer_with("")); }, "payload",
+        regular_file().stamp, kNeverHit);
+    CHECK(r.outcome == FileEaOutcome::ok);
+    CHECK(calls->set == 1);
+}
+
+TEST_CASE("write: a query that cannot say what is stored ends the call with no set",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const auto ended = [](std::uint32_t nt_status, std::uint64_t returned, std::shared_ptr<Buffer> buffer) {
+        auto calls = std::make_shared<Calls>();
+        auto r = write_tag_ea_for_test(
+            fresh_slot(), [=] { return replying_ops(calls, nt_status, returned, buffer); }, "payload",
+            regular_file().stamp, kNeverHit);
+        CHECK(calls->set == 0);
+        return r;
+    };
+    const auto unsupported = ended(0xC000004F, 0, buffer_with(""));
+    check_ended(unsupported, FileEaOutcome::unsupported);
+    CHECK(unsupported.nt_status == 0xC000004F);
+    const auto failed = ended(0xC0000022, 0, buffer_with(""));
+    check_ended(failed, FileEaOutcome::query_failed);
+    CHECK(failed.nt_status == 0xC0000022);
+    const std::string record = record_of("x", "OTHER.NAME");
+    check_ended(ended(0, record.size(), buffer_with(record)), FileEaOutcome::query_failed);
+    check_ended(ended(0, 0, buffer_with("")), FileEaOutcome::query_failed);
+}
+
+TEST_CASE("write: a failed set keeps its status", "[win_file_ea][bounded_os_call][agent]") {
+    auto calls = std::make_shared<Calls>();
+    const auto r = write_tag_ea_for_test(
+        fresh_slot(),
+        [calls] {
+            auto ops = counted_ops(calls, regular_file());
+            ops->set = [calls](std::string_view) -> std::uint32_t {
+                ++calls->set;
+                return 0xC0000001;
+            };
+            return ops;
+        },
+        "payload", regular_file().stamp, kNeverHit);
+    check_ended(r, FileEaOutcome::set_failed);
+    CHECK(r.nt_status == 0xC0000001);
 }
