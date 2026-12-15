@@ -451,29 +451,6 @@ Walked walk_root(Tree& tree, const std::string& root = "/r") {
     return walk_all(cd::file_reader(carried_root(root, leg), leg));
 }
 
-/// The walk of a root whose signature blobs are read by `parser` instead of the one-object stand-in.
-Walked walk_root_parsed(Tree& tree, cd::SignatureParser parser) {
-    const cd::FileLeg leg = tree.leg();
-    cd::FileRoot root = carried_root("/r", leg);
-    root.parse_signature = std::move(parser);
-    return walk_all(cd::file_reader(root, leg));
-}
-
-/// A stand-in signature parser that yields `n` objects from every blob, each its own (a SignedData holding many certificates).
-cd::SignatureParser many_objects_parser(std::size_t n) {
-    return [n](const std::string&, cd::BinaryFormat, std::string_view blob, yuzu::shared::cert::Budget&) {
-        cd::ParsedFile out;
-        for (std::size_t i = 0; i < n; ++i) {
-            cd::FileObject o;
-            const std::string text = std::string(blob) + "#" + std::to_string(i);
-            cd::assign_der(o, text);
-            o.offset = i;
-            out.objects.push_back(std::move(o));
-        }
-        return out;
-    };
-}
-
 bool has_gap(const Walked& w, std::string_view state, std::string_view reason) {
     return std::ranges::any_of(w.gaps, [&](const cd::SourceStatus& g) { return g.state == state && g.reason == reason; });
 }
@@ -902,31 +879,50 @@ TEST_CASE("carried ranged: a certificate table of 17 PKCS#7 entries yields the f
     CHECK(tree.reads_at(img.blob_offs[16]) == 0);
 }
 
-TEST_CASE("carried ranged: the objects of every signature region together are at most kMaxCertsPerSource",
+/// A SignedData of `n` distinct synthetic certificates (serials `first` to `first + n - 1`) and no signer: what a real
+/// parser of the image's regions reads, and charges to the image's budget one certificate at a time.
+Bytes certs_blob(std::size_t n, std::size_t first = 0) {
+    cmsfx::SdSpec sd;
+    sd.econtent_type = "1.3.6.1.4.1.311.2.1.4"; // SPC indirect data
+    sd.econtent = cmsfx::bytes("indirect-data-content");
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::size_t serial = first + i;
+        cmsfx::CertSpec c;
+        c.issuer = "Region CA";
+        c.subject = "Region leaf";
+        c.serial = {0x01, static_cast<unsigned char>(serial >> 16), static_cast<unsigned char>(serial >> 8),
+                    static_cast<unsigned char>(serial)};
+        sd.certs.push_back(cmsfx::certificate(c));
+    }
+    return text_of(cmsfx::signed_data(sd));
+}
+
+TEST_CASE("carried ranged: the certificates of every signature region together are the one cap of the image's budget",
           "[certificates_carried][ranged][cert_bounds]") {
     constexpr std::size_t kCap = sc::kMaxCertsPerSource;
-    const auto blob = [](std::size_t i) { return kBlob + std::to_string(i); };
     Tree tree;
-    SECTION("two regions that fill the bound exactly are complete") {
-        const Image img = build_pe_blobs({blob(0), blob(1)}, 1024);
+    SECTION("two regions that fill the cap exactly are complete") {
+        const Image img = build_pe_blobs({certs_blob(kCap / 2), certs_blob(kCap / 2, kCap / 2)}, 1024);
         tree.files["/r/app.exe"] = img.bytes;
-        const Walked w = walk_root_parsed(tree, many_objects_parser(kCap / 2));
+        const Walked w = walk_scan(tree);
         CHECK(w.items.size() == kCap);
+        CHECK_FALSE(has_gap(w, "partial", "resource_exhausted"));
         CHECK_FALSE(has_gap(w, "partial", "walk_budget"));
     }
-    SECTION("a region that would pass the bound keeps what fits and is partial walk_budget") {
-        const Image img = build_pe_blobs({blob(0), blob(1)}, 1024);
+    SECTION("a region that would pass the cap keeps what fits and is partial resource_exhausted") {
+        const Image img = build_pe_blobs({certs_blob(kCap / 2), certs_blob(kCap / 2 + 1, kCap / 2)}, 1024);
         tree.files["/r/app.exe"] = img.bytes;
-        const Walked w = walk_root_parsed(tree, many_objects_parser(kCap / 2 + 1));
+        const Walked w = walk_scan(tree);
         CHECK(w.items.size() == kCap);
-        CHECK(has_gap(w, "partial", "walk_budget"));
+        CHECK(has_gap(w, "partial", "resource_exhausted"));
+        CHECK_FALSE(has_gap(w, "partial", "walk_budget"));
     }
-    SECTION("a region after the bound is reached is never read") {
-        const Image img = build_pe_blobs({blob(0), blob(1), blob(2)}, 1024);
+    SECTION("a region after the cap is reached is never read") {
+        const Image img = build_pe_blobs({certs_blob(kCap / 2), certs_blob(kCap / 2 + 1, kCap / 2), certs_blob(1, kCap + 1)}, 1024);
         tree.files["/r/app.exe"] = img.bytes;
-        const Walked w = walk_root_parsed(tree, many_objects_parser(kCap / 2));
+        const Walked w = walk_scan(tree);
         CHECK(w.items.size() == kCap);
-        CHECK(has_gap(w, "partial", "walk_budget"));
+        CHECK(has_gap(w, "partial", "resource_exhausted"));
         CHECK(tree.reads_at(img.blob_offs[1]) == 2);
         CHECK(tree.reads_at(img.blob_offs[2]) == 0);
     }

@@ -277,12 +277,14 @@ TEST_CASE("pkcs12 budget: the 17th encrypted safe is refused by the safe limit",
 TEST_CASE("pkcs12 budget: the stop predicate ends the file between two derivations and what was read is kept",
           "[certificates_keystore][kdf_budget]") {
     int asked = 0;
+    // the stop is asked before each derivation and before each bag read: the MAC, then per safe its derivation and its one
+    // bag, so the sixth question is the third safe's derivation
     const Read r = read_p12(build_p12(nullptr, 2048, {{kLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC, 1000, 5}}),
-                            [&] { return ++asked > 2; }); // true from the third derivation on
+                            [&] { return ++asked > 5; });
     CHECK(has_gap(r.file, "partial", "deadline_exceeded"));
-    CHECK(r.derivations == 2); // the MAC and one safe: nothing derived after the stop
-    CHECK(r.file.objects.size() == 1);
-    CHECK(asked == 3); // asked before each derivation, and not once more after the refusal
+    CHECK(r.derivations == 3); // the MAC and two safes: nothing derived after the stop
+    CHECK(r.file.objects.size() == 2);
+    CHECK(asked == 6); // and not once more after the refusal
     CHECK(r.refused == sc::BudgetStop::stop);
 }
 
@@ -598,23 +600,27 @@ TEST_CASE("pkcs12 key answer: a key bag with no localKeyID, a safe of another ty
     CHECK(has_gap(enveloped.file, "partial", "format_unsupported"));
 }
 
-TEST_CASE("pkcs12 cap: the certificate cap holds across safes and exactly the cap is complete", "[certificates_keystore][pkcs12][cap]") {
+TEST_CASE("pkcs12 cap: the certificate cap holds across safes as the file's budget, and exactly the cap is complete",
+          "[certificates_keystore][pkcs12][cap][budget]") {
     const int cap = static_cast<int>(sc::kMaxCertsPerSource);
     // the control: exactly the cap in one safe is complete and every key answer is `none`
     SafeSpec exact{kLeaf, -1};
     exact.bags = cap;
     const Read at_cap = read_p12(build_p12("changeit", 2048, {exact}));
     CHECK(at_cap.file.objects.size() == sc::kMaxCertsPerSource);
-    CHECK_FALSE(has_gap(at_cap.file, "partial", "walk_budget"));
+    CHECK(at_cap.file.gaps.empty());
+    CHECK(at_cap.refused == sc::BudgetStop::none);
     CHECK(at_cap.file.objects.at(0).key_association == "none");
-    // one more is left out, the file says so, and no key answer claims `none` for what was never read
+    // one more is left out, the file says so with the budget's reason, and no key answer claims `none` for what was never read
     SafeSpec over{kLeaf, -1};
     over.bags = cap + 1;
     SafeSpec key_after{kCa, -1};
     key_after.key_bag = true; // a key safe the capped walk never reaches
     const Read capped = read_p12(build_p12("changeit", 2048, {over, key_after}));
     CHECK(capped.file.objects.size() == sc::kMaxCertsPerSource);
-    CHECK(has_gap(capped.file, "partial", "walk_budget"));
+    CHECK(has_gap(capped.file, "partial", "resource_exhausted"));
+    CHECK_FALSE(has_gap(capped.file, "partial", "walk_budget"));
+    CHECK(capped.refused == sc::BudgetStop::objects);
     CHECK(capped.file.objects.at(0).key_association == "unknown");
     // the cap is for the whole file, not each safe: 4095 and 2 certificates in two encrypted safes emit 4096, not 4097
     SafeSpec big{kLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC};
@@ -623,12 +629,49 @@ TEST_CASE("pkcs12 cap: the certificate cap holds across safes and exactly the ca
     small.bags = 2;
     const Read two_safes = read_p12(build_p12("changeit", 2048, {big, small}));
     CHECK(two_safes.file.objects.size() == sc::kMaxCertsPerSource);
-    CHECK(has_gap(two_safes.file, "partial", "walk_budget"));
+    CHECK(has_gap(two_safes.file, "partial", "resource_exhausted"));
+    CHECK_FALSE(has_gap(two_safes.file, "partial", "walk_budget"));
     // the control: 4095 and 1 fit exactly and are complete
     small.bags = 1;
     const Read fits = read_p12(build_p12("changeit", 2048, {big, small}));
     CHECK(fits.file.objects.size() == sc::kMaxCertsPerSource);
-    CHECK_FALSE(has_gap(fits.file, "partial", "walk_budget"));
+    CHECK(fits.file.gaps.empty());
+}
+
+TEST_CASE("pkcs12 budget: a plaintext safe with no MAC is read under the file's budget, and a stopped or an exhausted one ends it with its reason",
+          "[certificates_keystore][pkcs12][budget]") {
+    SafeSpec plain{kLeaf, -1};
+    plain.bags = 3;
+    const std::string file = build_p12(nullptr, 2048, {plain});
+    yuzu::shared::SecretBytes scratch;
+    // the control: three certificates, three bags, nothing refused
+    auto open = sc::production_budget({}, {});
+    const auto whole = ks::parse_pkcs12(file, open, scratch, nullptr);
+    REQUIRE(whole.has_value());
+    CHECK(whole->objects.size() == 3);
+    CHECK(whole->gaps.empty());
+    // the action's stop already raised: no bag is read, no object stands, and the reason is the deadline
+    auto stopped = sc::production_budget({}, [] { return true; });
+    const auto cut = ks::parse_pkcs12(file, stopped, scratch, nullptr);
+    REQUIRE(cut.has_value());
+    CHECK(cut->objects.empty());
+    CHECK(has_gap(*cut, "partial", "deadline_exceeded"));
+    CHECK(stopped.stopped() == sc::BudgetStop::stop);
+    // a budget with room for two certificates: two are delivered, the third is refused and the reason is resource_exhausted
+    auto two = sc::budget_with_cap(2);
+    const auto part = ks::parse_pkcs12(file, two, scratch, nullptr);
+    REQUIRE(part.has_value());
+    CHECK(part->objects.size() == 2);
+    CHECK(has_gap(*part, "partial", "resource_exhausted"));
+    CHECK(two.stopped() == sc::BudgetStop::objects);
+    // and one with no nested read left reads nothing at all
+    sc::BudgetLimits none;
+    none.steps = 0;
+    sc::Budget no_steps(none, {}, std::nullopt, {});
+    const auto empty = ks::parse_pkcs12(file, no_steps, scratch, nullptr);
+    REQUIRE(empty.has_value());
+    CHECK(empty->objects.empty());
+    CHECK(has_gap(*empty, "partial", "resource_exhausted"));
 }
 
 TEST_CASE("pkcs12 certificates of another type: an sdsi certificate bag is a gap, never a clean empty answer",

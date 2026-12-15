@@ -45,10 +45,11 @@
 // password-based decrypt calls (the password's BMPString form and the derived key and IV): the plugin cannot reach
 // those buffers, so it does not own or wipe them and no claim is made about them.
 //
-// BOUNDS. At most sc::kMaxCertsPerSource certificates are taken from one file IN ALL: every safe's walk is given
-// the allowance the file has left, and a certificate that does not fit makes the file partial with `walk_budget`
-// (exactly the cap is complete). Every length is judged by the DER reader against the bytes that remain, so nothing
-// is allocated from a length a file claims.
+// BOUNDS. The file is one container and spends the one read budget: every bag of every safe is one nested read and every
+// certificate one delivered object (sc::kMaxCertsPerSource in all), so a certificate or a read the budget refuses ends
+// the file's walk as `partial` with the budget's reason (`resource_exhausted` at the cap, `deadline_exceeded` at the
+// action's stop), the certificates before it kept, and exactly the cap is complete. Every length is judged by the DER
+// reader against the bytes that remain, so nothing is allocated from a length a file claims.
 //
 // THE KEY ANSWER (`key.association`) is `none` only when every safe was read and every key bag could be matched: a
 // key bag with no localKeyID, a safe of another type, a certificate of another type, a nested safe, a refusal and
@@ -399,13 +400,12 @@ struct SafeCert {
 struct SafeWalk {
     std::vector<SafeCert> certs;
     std::vector<std::string> key_ids; ///< hex of the localKeyID of each key bag, bounded
-    bool capped = false;              ///< a certificate was left out: the certificate cap was reached
     bool keys_cut = false;            ///< a key bag no certificate can be matched to (no localKeyID) or more than the cap: the key answer is unknown
     bool nested = false;              ///< a safeContentsBag: not read
     bool foreign = false;             ///< a certificate bag of a type other than X.509 (an sdsi certificate): not read
 
-    /// Takes what another walk (one encrypted safe's) found. The certificates and key ids of the whole file stay
-    /// within the caller's cap: a certificate or key id that does not fit is left out and says so.
+    /// Takes what another walk (one encrypted safe's) found. The key ids of the whole file stay within the one cap: a
+    /// key id that does not fit is left out and says so (the certificates are held to the cap by the budget).
     void absorb(SafeWalk&& o) {
         std::ranges::move(o.certs, std::back_inserter(certs));
         for (std::string& k : o.key_ids) {
@@ -414,7 +414,6 @@ struct SafeWalk {
             else
                 keys_cut = true;
         }
-        capped = capped || o.capped;
         keys_cut = keys_cut || o.keys_cut;
         nested = nested || o.nested;
         foreign = foreign || o.foreign;
@@ -449,17 +448,20 @@ inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& se
     }
 }
 
-/// Walks one SafeContents (a SEQUENCE OF SafeBag), taking at most `max_certs` certificates in all (the allowance the
-/// file has left: one more is left out and `w.capped` says so). A certificate bag gives its certificate; a key bag is
-/// counted, and one with no localKeyID makes the key answer unknown; every other bag is skipped. False when the
-/// structure is not a SafeContents (also how a wrong password on a safe that has no MAC shows itself: the decrypt
-/// "succeeds" into noise).
-[[nodiscard]] inline bool walk_safe_contents(std::span<const unsigned char> b, SafeWalk& w, std::size_t max_certs) {
+/// Walks one SafeContents (a SEQUENCE OF SafeBag) under the file's `budget`: each bag is one nested read and each
+/// certificate one delivered object, charged with its octets. A refusal ends the walk with what it took kept and the
+/// budget holding the reason (the caller names it); the answer is then true, since the structure was not found
+/// malformed. A certificate bag gives its certificate; a key bag is counted, and one with no localKeyID makes the key
+/// answer unknown; every other bag is skipped. False when the structure is not a SafeContents (also how a wrong
+/// password on a safe that has no MAC shows itself: the decrypt "succeeds" into noise).
+[[nodiscard]] inline bool walk_safe_contents(std::span<const unsigned char> b, SafeWalk& w, sc::Budget& budget) {
     const auto root = der::read(b, 0, b.size());
     if (!root || !root->is_universal(der::kSequence) || root->end() != b.size())
         return false;
     der::Reader bags = der::Reader::children(b, *root);
     while (!bags.empty()) {
+        if (!budget.step())
+            return true;
         const auto bag = bags.next();
         if (!bag || !bag->is_universal(der::kSequence))
             return false;
@@ -497,11 +499,9 @@ inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& se
             const auto octets = o.next();
             if (!octets || !octets->is_universal(der::kOctetString))
                 return false;
-            if (w.certs.size() >= max_certs) {
-                w.capped = true;
-                return true;
-            }
             const auto der_bytes = der::content_of(b, *octets);
+            if (!budget.admit_object(der_bytes.size()))
+                return true;
             w.certs.push_back({yuzu::shared::SecretOctets(der_bytes), std::move(friendly), std::move(key_id)});
         }
     }
@@ -704,10 +704,10 @@ struct PbeInfo {
 ///   legacy_cipher_unavailable  a safe that needs the legacy provider, never decrypted
 ///   format_unsupported       a key function whose cost cannot be read, or an unknown cipher
 ///   kdf_over_bound           one derivation asked for more than the per-call limit (the file's walk ends there)
-///   resource_exhausted       the file's derivations passed their total or their safe count (the walk ends there)
+///   resource_exhausted       the file passed the budget's cap on certificates, nested reads or octets, or its
+///                            derivations passed their total or their safe count (the walk ends there)
 ///   deadline_exceeded        the action's stop predicate ended the file's walk
 ///   unreadable_file          a structure that does not parse
-///   walk_budget              more certificates than the cap
 [[nodiscard]] inline std::optional<cd::ParsedFile> parse_pkcs12(std::string_view bytes, sc::Budget& budget,
                                                                 yuzu::shared::SecretBytes& scratch, const char* operator_password) {
     if (bytes.empty() || bytes.size() > static_cast<std::size_t>(LONG_MAX))
@@ -764,12 +764,12 @@ struct PbeInfo {
     bool guessed = false; // no MAC: the candidates were tried once, on the first encrypted safe
     detail::SafeWalk walk;
     bool all_read = !refused;
-    for (int i = 0; i < sk_PKCS7_num(safes.get()) && !refused && !walk.capped; ++i) {
+    for (int i = 0; i < sk_PKCS7_num(safes.get()) && !refused; ++i) {
         PKCS7* safe = sk_PKCS7_value(safes.get(), i);
         const int type = OBJ_obj2nid(safe->type);
         if (type == NID_pkcs7_data && safe->d.data != nullptr) {
             if (!detail::walk_safe_contents({safe->d.data->data, static_cast<std::size_t>(safe->d.data->length)}, walk,
-                                            sc::kMaxCertsPerSource)) {
+                                            budget)) {
                 gap("partial", "unreadable_file");
                 all_read = false;
             }
@@ -797,11 +797,11 @@ struct PbeInfo {
                     all_read = false;
                     break;
                 }
-                // a fresh walk per attempt (a wrong password that half-parses never pollutes the file's walk), given
-                // the certificate allowance the file has left
+                // a fresh walk per attempt (a wrong password that half-parses never pollutes the file's walk), under
+                // the file's one budget
                 detail::SafeWalk probe;
                 if (decrypted && detail::walk_safe_contents({reinterpret_cast<const unsigned char*>(scratch.data()), scratch.size()},
-                                                            probe, sc::kMaxCertsPerSource - walk.certs.size())) {
+                                                            probe, budget)) {
                     opened = true;
                     if (!password)
                         password = tries[t];
@@ -817,10 +817,10 @@ struct PbeInfo {
             gap("partial", "format_unsupported");
             all_read = false;
         }
-    }
-    if (walk.capped) { // a certificate was left out, and so was whatever follows: nothing after the cap is known
-        gap("partial", "walk_budget");
-        all_read = false;
+        if (!budget.ok() && !refused) { // a certificate or a read the budget refused, and so was whatever follows: nothing after it is known
+            note_refusal();
+            all_read = false;
+        }
     }
     if (walk.nested || walk.foreign) {
         gap("partial", "format_unsupported");
