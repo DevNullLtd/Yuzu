@@ -278,7 +278,7 @@ TEST_CASE("imprint fs posix: the digest of a file is its SHA-256 and the stamps 
 
 TEST_CASE("imprint fs posix: the cancel flag ends a hash with no digest", "[imprint][fs][hash]") {
     RealTree t;
-    t.write("big", std::string(8 * 64 * 1024, 'z'));
+    t.write("big", std::string(std::size_t{1} << 20, 'z'));
     const auto cancel = std::make_shared<std::atomic<bool>>(true);
     const HashAnswer a = make_unit_fs(t.unit(), cancel).hash(t.walk(t.root / "big"), 10s);
     CHECK(a.kind == HashKind::interrupted);

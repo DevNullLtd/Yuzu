@@ -581,6 +581,16 @@ TEST_CASE("imprint baseline: a slice stores every name, a hard link as two names
     CHECK(r.scope_held == 0);
 }
 
+TEST_CASE("imprint baseline: a name that is not UTF-8 is stored and hashed by its own bytes", "[imprint][baseline]") {
+    Rig r;
+    const std::string name = "/r/caf\xe9";
+    r.add_file(name, 7);
+    r.enumerate_all();
+    CHECK(*r.db->entry_count() == 1);
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(has(r.hashed_paths, name));
+}
+
 TEST_CASE("imprint baseline: a slice with a read that did not answer stores nothing", "[imprint][baseline]") {
     Rig r;
     r.add_file("/r/a", 1, 5);
