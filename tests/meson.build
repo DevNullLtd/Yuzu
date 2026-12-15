@@ -588,7 +588,7 @@ agent_test_exe = executable(
     'unit/test_content_dist_exec_seam_win.cpp', # Wave 5 PR5.1 round-3 remediation (BR3-003): Windows twin of
                                                 # the above -- real staged/copied executable payload, real
                                                 # runner spawn (Windows-only TU guard)
-    'unit/test_certificates_x509.cpp',        # Wave 2 WP-B: pure libcrypto PEM/DER field extraction
+    'unit/test_cert_x509.cpp',                # Wave 2 WP-B: pure libcrypto PEM/DER field extraction
     'unit/test_cert_der.cpp',                 # cert discover: the pure DER reader and certificate walk (agents/shared/cert_der.hpp), spans and typed extensions over the corpus
     'unit/test_cert_object.cpp',              # cert discover: certificate-only PEM framing, object id and occurrence id (agents/shared/cert_object.hpp), pure
     'unit/test_cert_budget.cpp',              # cert reads: the one budget (nested reads, objects, octets, key derivation, time) and its reason table, pure

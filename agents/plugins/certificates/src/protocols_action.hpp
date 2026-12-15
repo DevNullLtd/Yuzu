@@ -335,7 +335,7 @@ namespace detail {
                 // certificate only when it walked as one, so a body framed by a label alone (a PKCS#8 key under
                 // CERTIFICATE) is handed to the decoder and rejected: never counted, its digest discarded and
                 // nothing of it in a row, and discover never lists what is not counted here
-                if (yuzu::certificates_x509::decode_x509(object.der.view(), std::nullopt).walked_as_certificate) {
+                if (yuzu::cert_x509::decode_x509(object.der.view(), std::nullopt).walked_as_certificate) {
                     if (facts.certificates++ == 0)
                         facts.first_id = yuzu::shared::cert::object_id(object.der.view());
                 } else {

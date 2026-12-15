@@ -6,7 +6,7 @@
 // by the caller. certificates_plugin.cpp owns all the I/O (the Linux PEM
 // file read, the macOS SecItem DER fetch) and hands this header the raw
 // bytes; that split is what makes this header directly unit-testable
-// (tests/unit/test_certificates_x509.cpp) without a filesystem or a
+// (tests/unit/test_cert_x509.cpp) without a filesystem or a
 // keychain.
 //
 // This replaces the `openssl x509 ...` subprocess call on Linux and backs
@@ -23,7 +23,7 @@
 // Every field-extraction recipe below is EMPIRICALLY PINNED against the
 // verified host OpenSSL 3.6.2 at /opt/homebrew/opt/openssl@3/bin/openssl
 // (the system /usr/bin/openssl on this host is LibreSSL 3.3.6 and was NOT
-// used to derive any of these strings) -- tests/unit/test_certificates_x509.cpp
+// used to derive any of these strings) -- tests/unit/test_cert_x509.cpp
 // records, for every vector, the exact generating command and the exact
 // `openssl x509 -noout -subject -issuer -serial -fingerprint -sha1 -ext
 // keyUsage` output each recipe is asserted against. Do not substitute a
@@ -65,7 +65,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
-namespace yuzu::certificates_x509 {
+namespace yuzu::cert_x509 {
 
 /// One certificate's worth of operator-visible fields, in the exact shape
 /// certificates_plugin.cpp's CertRecord expects to adopt them into. Every
@@ -124,7 +124,7 @@ inline std::string trim_line(std::string s) {
 /// subject/issuer: X509_NAME_print_ex with XN_FLAG_SEP_CPLUS_SPC |
 /// ASN1_STRFLGS_UTF8_CONVERT -- get_nameopt()'s exact flag combination, i.e.
 /// the `openssl x509 -noout -subject` CLI's OWN default rendering. Verified
-/// (test_certificates_x509.cpp) to print `C=GB, O=Yuzu, Inc., CN=t+e` for a
+/// (test_cert_x509.cpp) to print `C=GB, O=Yuzu, Inc., CN=t+e` for a
 /// subject that XN_FLAG_ONELINE would print as
 /// `C = GB, O = "Yuzu, Inc.", CN = "t+e"` and XN_FLAG_RFC2253 would print
 /// (reversed AND escaped) as `CN=t\+e,O=Yuzu\, Inc.,C=GB` -- neither of
@@ -179,7 +179,7 @@ inline std::string extract_date(const ASN1_TIME* t) {
 /// prints the single content byte 0x00 as the byte-pair "00", while
 /// ASN1_INTEGER_to_BN's BIGNUM normalizes a zero magnitude to nothing and
 /// BN_bn2hex prints just "0" -- a real, empirically-confirmed divergence
-/// (see test_certificates_x509.cpp's serial-zero vector) between the two
+/// (see test_cert_x509.cpp's serial-zero vector) between the two
 /// APIs that i2a_ASN1_INTEGER's byte-pair rendering avoids. i2a also handles
 /// a negative serial's sign (a literal '-' prefix) the same way BN_bn2hex
 /// would -- prints unchanged for that case -- so the only vector that
@@ -225,7 +225,7 @@ inline std::string extract_thumbprint(X509* x) {
 /// stdout and hence the old code's "(none)" branch). When present,
 /// X509V3_EXT_print(bio, ext, 0, 0) is the SAME routine the CLI's `-ext`/
 /// `-text` extension printers call, so no hand-written bit-name table can
-/// drift from it. Verified (test_certificates_x509.cpp) that
+/// drift from it. Verified (test_cert_x509.cpp) that
 /// X509V3_EXT_print's own output is JUST the value line(s) -- no
 /// "X509v3 Key Usage:"/"critical" header, that header is added by a
 /// different, higher-level caller the CLI uses (X509V3_extensions_print),
@@ -543,4 +543,4 @@ namespace detail {
     return rec;
 }
 
-} // namespace yuzu::certificates_x509
+} // namespace yuzu::cert_x509

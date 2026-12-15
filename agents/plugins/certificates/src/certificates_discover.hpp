@@ -1635,7 +1635,7 @@ struct Located {
                     continue;
                 }
                 o.der.assign(body.first(*len));
-                o.props = yuzu::certificates_x509::decode_trust_aux(body);
+                o.props = yuzu::cert_x509::decode_trust_aux(body);
             } else {
                 o.der.assign(body_of);
             }

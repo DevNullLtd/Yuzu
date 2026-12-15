@@ -123,7 +123,7 @@
 using namespace yuzu::certificates_linux;
 #endif
 
-// yuzu::certificates_x509 -- in-process libcrypto PEM/DER parsing (WP-B). Backs the Linux PEM-file read
+// yuzu::cert_x509 -- in-process libcrypto PEM/DER parsing (WP-B). Backs the Linux PEM-file read
 // entirely and the macOS System.keychain/SystemRootCertificates.keychain SecItem read's DER decode; the macOS
 // login-keychain path stays on the PEM-block parse in certificates_macos_parsers.hpp / parse_pem_block_macos
 // below, untouched. The `discover` action decodes with decode_x509 on EVERY OS, so the header is included on
@@ -247,14 +247,14 @@ void mark_result_partial(yuzu::CommandContext& ctx, std::string_view provenance,
 }
 
 #if defined(__linux__) || defined(__APPLE__)
-// Adopt a certificates_x509::CertFields (the pure libcrypto parse result)
+// Adopt a cert_x509::CertFields (the pure libcrypto parse result)
 // into this file's own CertRecord shape, setting `store` from the caller --
 // cert_x509.hpp never knows which keychain/directory a certificate
 // came from, only the plugin's platform-specific read sites do. Shared by
 // the Linux PEM-file path (read_linux_cert_record) and the macOS SecItem
 // System/root path (list/details_cert_macos) so both adopt CertFields into
 // CertRecord identically.
-CertRecord to_cert_record(const yuzu::certificates_x509::CertFields& fields, std::string store) {
+CertRecord to_cert_record(const yuzu::cert_x509::CertFields& fields, std::string store) {
     CertRecord rec;
     rec.store = std::move(store);
     rec.subject = fields.subject;
@@ -707,7 +707,7 @@ bool delete_cert_win(yuzu::CommandContext& ctx, std::string_view thumbprint,
 
 // parity: `openssl x509 -in <file>` -- the subprocess call this file used to
 // shell out to for every field, replaced below by
-// yuzu::certificates_x509::parse_pem_certs -- reads ONLY the first PEM block
+// yuzu::cert_x509::parse_pem_certs -- reads ONLY the first PEM block
 // in a file. parse_pem_certs can return every certificate a multi-cert
 // bundle contains, so BOTH callers that need "the certificate this file
 // represents" (read_linux_cert_record below and delete_cert_linux further
@@ -1178,7 +1178,7 @@ std::optional<CheckedCommandResult> injected_login_keychain_read_failure() {
 // argument, which mirrors passwd_lookup.hpp's identical constraint.
 
 struct SecItemKeychainResult {
-    std::vector<yuzu::certificates_x509::CertFields> certs;
+    std::vector<yuzu::cert_x509::CertFields> certs;
     yuzu::agent::KeychainReadStatus status = yuzu::agent::KeychainReadStatus::OpenFailed;
 };
 
@@ -1187,7 +1187,7 @@ static_assert(kMaxCertsPerKeychain == yuzu::agent::kMaxKeychainReadCerts);
 /**
  * Adapt agent-core's bounded raw-DER read into this file's own CertFields
  * shape (to_cert_record/expires_within_days downstream expect
- * certificates_x509::CertFields, not raw DER bytes). `budget` is the
+ * cert_x509::CertFields, not raw DER bytes). `budget` is the
  * caller's clamp_to_action_budget(action_deadline, kSecItemReadDeadline)
  * result -- this function never computes its own deadline.
  *
@@ -1203,7 +1203,7 @@ SecItemKeychainResult read_keychain_secitem(const std::string& keychain_path,
     SecItemKeychainResult out;
     out.status = raw.status;
     for (const auto& der : raw.certs_der) {
-        auto parsed = yuzu::certificates_x509::parse_der_cert(
+        auto parsed = yuzu::cert_x509::parse_der_cert(
             std::span<const unsigned char>(der.data(), der.size()));
         if (parsed) {
             out.certs.push_back(std::move(*parsed));

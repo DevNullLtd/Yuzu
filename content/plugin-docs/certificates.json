@@ -2783,8 +2783,7 @@
       "tests/unit/test_certificates_relatives.cpp",
       "tests/unit/test_certificates_scan.cpp",
       "tests/unit/test_certificates_store_honesty.cpp",
-      "tests/unit/test_certificates_walk.cpp",
-      "tests/unit/test_certificates_x509.cpp"
+      "tests/unit/test_certificates_walk.cpp"
     ]
   },
   "version": "1.0.0",

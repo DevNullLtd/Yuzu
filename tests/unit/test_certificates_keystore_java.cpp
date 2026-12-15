@@ -327,13 +327,13 @@ TEST_CASE("keystore decode: a certificate that does not decode is delivered with
     REQUIRE(good.has_value());
     const std::size_t cert_at = static_cast<std::size_t>(good->entries.at(0).certs.at(0).offset);
     // the control: as written it decodes
-    const auto control = yuzu::certificates_x509::decode_x509(good->entries.at(0).certs.at(0).der, std::nullopt);
+    const auto control = yuzu::cert_x509::decode_x509(good->entries.at(0).certs.at(0).der, std::nullopt);
     CHECK(control.decode == sc::DecodeStatus::ok);
     bytes[cert_at] = 0x31; // a SET where a certificate's SEQUENCE belongs
     const auto got = read("a.jks", bytes);
     REQUIRE(got.objects.size() == 3);
     CHECK(static_cast<unsigned char>(got.objects[0].der.data()[0]) == 0x31);
-    const auto record = yuzu::certificates_x509::decode_x509(got.objects[0].der.view(), std::nullopt);
+    const auto record = yuzu::cert_x509::decode_x509(got.objects[0].der.view(), std::nullopt);
     CHECK(record.decode != sc::DecodeStatus::ok);
     CHECK((record.not_after.empty() || record.not_after == "unknown")); // no validity: nothing a filter can match as valid
 }

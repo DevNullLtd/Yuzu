@@ -37,7 +37,7 @@
 #endif
 
 namespace cert = yuzu::shared::cert;
-namespace x509 = yuzu::certificates_x509;
+namespace x509 = yuzu::cert_x509;
 namespace corpus = yuzu::test::certcorpus;
 
 namespace {

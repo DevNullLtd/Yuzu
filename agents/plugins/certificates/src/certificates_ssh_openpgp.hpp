@@ -50,13 +50,13 @@ namespace cd = ::yuzu::certificates_discover;
     };
     switch (kind) {
     case sc::Kind::x509:
-        return ::yuzu::certificates_x509::decode_x509(bytes, as_of);
+        return ::yuzu::cert_x509::decode_x509(bytes, as_of);
     case sc::Kind::ssh_cert:
     case sc::Kind::ssh_key:
         return sc::decode_ssh(bytes);
     case sc::Kind::openpgp:
         return sc::decode_openpgp(bytes, [](std::span<const unsigned char> d) {
-            return ::yuzu::certificates_x509::detail::digest_hex(EVP_sha1(), d);
+            return ::yuzu::cert_x509::detail::digest_hex(EVP_sha1(), d);
         });
     case sc::Kind::crl:
         return stamped(sc::decode_crl(bytes));
