@@ -21,7 +21,7 @@
  * a final value of 15 characters or fewer in libstdc++) are on the stack or inside the request,
  * not in a freed block; the header comment lists that residual as a known limit. The credentials
  * here are longer, so every copy of them is on the heap. Bytes inside httplib are out of reach
- * here. Linux and glibc only (malloc_usable_size): the meson entry is guarded the same way.
+ * here. Linux only (malloc_usable_size from <malloc.h>): the meson entry is guarded the same way.
  */
 #include "outbound_credential_injection.hpp"
 
@@ -236,7 +236,7 @@ TEST_CASE("T-FREED no freed block holds the credential", "[outbound_injection_fr
         std::string_view user;
         std::string_view secret;
         std::string_view header_name;
-        std::string_view value_prefix; // a freed block that starts the final value is a regrow
+        std::string_view value_prefix; // a freed block holding this is a regrown final value
     };
     const Case cases[] = {
         {"Bearer", AuthScheme::BearerStatic, "", kSecret, "", "Bearer "},

@@ -20,20 +20,25 @@
 ///
 /// All or nothing: on a fault the request is unchanged. No fault carries a credential byte: the
 /// fault is a one-byte code. The credential is read from caller-owned spans. This function builds
-/// two temporaries from it: the `user:secret` text (Basic only) and the header value. Both are
-/// sized before they are filled, so a reallocation leaves no earlier copy of the bytes. The
-/// `user:secret` text is zeroed with yuzu::secure_zero when it goes out of scope. The header value
-/// is zeroed the same way when the function ends by a fault or an exception, because nothing has
-/// been moved from it then. On success it is moved into the request's new header, and the guard
-/// then zeroes only what the moved-from string still holds. When the final value is short enough
-/// for the string's small-string buffer (15 characters in libstdc++), the move copies the bytes
-/// and leaves them in the moved-from string's inline buffer (libstdc++ resets only its length and
-/// first character), and secure_zero, which wipes the string's current length, wipes nothing.
-/// That is a known limit of this function, alongside the copies httplib makes. A longer value
-/// moves by taking over its heap block: the block is then owned by the header, so no copy of it
-/// remains in the moved-from string. After success the request holds the secret by value in its
-/// new header: the caller is to wipe that header after the send returns, and copies that httplib
-/// makes of it are not reachable from here.
+/// two strings from it: the `user:secret` text (Basic only) and the header value. Each is reserved
+/// to its final size before it is filled, and each fill copies the span's bytes with
+/// `std::string::append(const char*, size_t)`, never the iterator-pair overloads, which build a
+/// third, hidden string of the bytes. So no fill reallocates and no hidden copy is made, and no
+/// heap block this function frees holds credential bytes (tests/unit/server/
+/// test_outbound_injection_freed.cpp scans every block freed during a call, with a credential
+/// longer than the small-string buffer, for libstdc++ on Linux). The `user:secret` text is zeroed
+/// with yuzu::secure_zero when it goes out of scope. The header value is zeroed the same way when
+/// the function ends by a fault or an exception, because nothing has been moved from it then. On
+/// success it is moved into the request's new header, and the guard then zeroes only what the
+/// moved-from string still holds. When the final value is short enough for the string's
+/// small-string buffer (15 characters in libstdc++), the move copies the bytes and leaves them in
+/// the moved-from string's inline buffer (libstdc++ resets only its length and first character),
+/// and secure_zero, which wipes the string's current length, wipes nothing. That is a known limit
+/// of this function, alongside the copies httplib makes. A longer value moves by taking over its
+/// heap block: the block is then owned by the header, so no copy of it remains in the moved-from
+/// string. After success the request holds the secret by value in its new header: the caller is to
+/// wipe that header after the send returns, and copies that httplib makes of it are not reachable
+/// from here.
 ///
 /// This function changes its argument in place (docs/cpp-conventions.md forbids output parameters
 /// in new code). The reason: it adds one header to a request the caller owns, without copying a
@@ -127,6 +132,15 @@ inline void append_base64(std::string& out, std::string_view bytes) {
     out.push_back('=');
 }
 
+/// Appends `bytes` to `out` as pointer and size (`std::string::append(const char*, size_t)`).
+/// Never the iterator-pair overloads: for a span of `uint8_t` those build a hidden temporary
+/// string of the bytes and free it unzeroed. A `char` pointer may alias any object, so reading the
+/// bytes through it is allowed. `out` is reserved by the caller, so this never reallocates.
+inline void append_bytes(std::string& out, std::span<const std::uint8_t> bytes) {
+    if (!bytes.empty())
+        out.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+}
+
 /// A non-empty secret whose every byte is 0x21 to 0x7E (visible ASCII, no space).
 [[nodiscard]] inline bool visible_ascii_secret(std::span<const std::uint8_t> secret) noexcept {
     if (secret.empty())
@@ -162,9 +176,9 @@ build_value(AuthScheme scheme, const CredentialView& credential, std::string& va
         std::string joined;
         const ZeroOnExit wipe_joined{joined};
         joined.reserve(credential.user.size() + 1 + credential.secret.size());
-        joined.assign(credential.user.begin(), credential.user.end());
+        append_bytes(joined, credential.user);
         joined.push_back(':');
-        joined.append(credential.secret.begin(), credential.secret.end());
+        append_bytes(joined, credential.secret);
         value.reserve(6 + (joined.size() + 2) / 3 * 4);
         value = "Basic ";
         append_base64(value, joined);
@@ -175,13 +189,13 @@ build_value(AuthScheme scheme, const CredentialView& credential, std::string& va
             return std::unexpected(InjectFault::BadCredentialBytes);
         value.reserve(7 + credential.secret.size());
         value = "Bearer ";
-        value.append(credential.secret.begin(), credential.secret.end());
+        append_bytes(value, credential.secret);
         return {};
     case AuthScheme::ApiKeyHeader:
         if (!visible_ascii_secret(credential.secret))
             return std::unexpected(InjectFault::BadCredentialBytes);
         value.reserve(credential.secret.size());
-        value.assign(credential.secret.begin(), credential.secret.end());
+        append_bytes(value, credential.secret);
         return {};
     case AuthScheme::None:
     case AuthScheme::kCount:

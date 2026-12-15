@@ -413,10 +413,12 @@ secret; this is the one place a credential is put into a request.
   For the last two the secret must be non-empty with every byte in 0x21 to 0x7E
   (`BadCredentialBytes`).
 - All or nothing: a fault leaves the request unchanged. A fault is a one-byte code and carries no
-  credential byte. The two temporaries made from the credential (the `user:secret` text for
-  `basic`, and the header value) are sized before they are filled, so no reallocation leaves an
-  earlier copy. The `user:secret` text is zeroed with `yuzu::secure_zero` when it goes out of
-  scope. The header value is zeroed when the function ends by a fault or an exception; on success
+  credential byte. The two strings made from the credential (the `user:secret` text for `basic`,
+  and the header value) are each reserved to their final size and filled by pointer and size
+  (never by iterator pair, which makes a hidden third string), so no fill reallocates and no
+  hidden copy is made; a unit test scans every heap block freed during a call for the credential
+  bytes, with a credential longer than the small-string buffer (libstdc++ on Linux). The `user:secret` text is zeroed with `yuzu::secure_zero` when it
+  goes out of scope. The header value is zeroed when the function ends by a fault or an exception; on success
   it is moved into the request, and the guard zeroes only what the moved-from string still holds
   (see "Known limits"). After success the request holds the secret in its header; the caller wipes
   it after the send returns, and the copies the HTTP library makes are not reachable from here.
