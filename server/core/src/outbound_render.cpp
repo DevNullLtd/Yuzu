@@ -21,6 +21,10 @@ namespace {
 
 using Fault = RenderFault;
 using Json = nlohmann::json;
+
+static_assert(
+    std::variant_size_v<TemplatePart> == 3,
+    "the renderer reads a part that is neither a constant nor a variable as the wire key");
 using Check = std::optional<Fault>;
 template <class T> using Result = std::expected<T, Fault>;
 

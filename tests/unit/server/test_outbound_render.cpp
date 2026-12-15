@@ -919,8 +919,8 @@ TEST_CASE("T8r render headers: override and hop names, and names with other byte
         RequestDefinition c = mutation_a_header();
         std::get<ReceiverDedupDecl>(*c.guarantee).header = n;
         CHECK(fault_of(c, kHello, "", "abc") == Fault::BadDefinition);
-        const auto a = go(mutation_a_header(), kHello, "", "abc",
-                          AuthInjection{AuthScheme::ApiKeyHeader, n});
+        const auto a =
+            go(mutation_a_header(), kHello, "", "abc", AuthInjection{AuthScheme::ApiKeyHeader, n});
         REQUIRE_FALSE(a.has_value());
         CHECK(a.error() == Fault::BadAuthHeader);
     };

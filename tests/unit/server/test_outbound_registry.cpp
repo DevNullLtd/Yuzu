@@ -59,7 +59,7 @@ constexpr ContractRow kTwoRows[] = {
 
 TEST_CASE("registry: the version is 4 and every enum is closed at its pinned size",
           "[outbound_registry]") {
-    CHECK(kOutboundRegistryVersion == 4);
+    STATIC_REQUIRE(kOutboundRegistryVersion == 4);
     STATIC_REQUIRE(count_of<Effect>() == 2);
     STATIC_REQUIRE(count_of<HttpMethod>() == 6);
     STATIC_REQUIRE(count_of<AuthScheme>() == 4);
@@ -123,7 +123,7 @@ TEST_CASE("registry: rows_complete accepts a complete table and refuses every de
 
 TEST_CASE("registry: header_reserved covers every reserved name, any case, and Proxy-*",
           "[outbound_registry]") {
-    CHECK(kReservedHeaders.size() == 25);
+    STATIC_REQUIRE(kReservedHeaders.size() == 25);
     std::set<std::string> lowered;
     for (const auto h : kReservedHeaders) {
         std::string lower(h);
@@ -157,13 +157,29 @@ TEST_CASE("registry: header_reserved covers every reserved name, any case, and P
          {"Proxy-Authorization", "proxy-authenticate", "PROXY-X", "Proxy-", "Proxy-Foo"})
         CHECK(header_reserved(h));
     // Near misses and ordinary names are not reserved.
-    for (const std::string_view h :
-         {"",           "X-Request-Id",      "Accept",        "Hostess",
-          "Host2",      "Content-Typ",       "Content-Types", "X-Forward",
-          "Proxies",    "XProxy-Foo",        "Tea",           "T",
-          "Vial",       "Forward",           "Forwarded-For", "X-Api-Keys",
-          "X-Api-Key2", "Content-Encodings", "X-Original",    "X-HTTP-Method-Overrides",
-          "X-Forwardedfor", "X-Real-IPs", "X_Forwarded_Host"})
+    for (const std::string_view h : {"",
+                                     "X-Request-Id",
+                                     "Accept",
+                                     "Hostess",
+                                     "Host2",
+                                     "Content-Typ",
+                                     "Content-Types",
+                                     "X-Forward",
+                                     "Proxies",
+                                     "XProxy-Foo",
+                                     "Tea",
+                                     "T",
+                                     "Vial",
+                                     "Forward",
+                                     "Forwarded-For",
+                                     "X-Api-Keys",
+                                     "X-Api-Key2",
+                                     "Content-Encodings",
+                                     "X-Original",
+                                     "X-HTTP-Method-Overrides",
+                                     "X-Forwardedfor",
+                                     "X-Real-IPs",
+                                     "X_Forwarded_Host"})
         CHECK_FALSE(header_reserved(h));
 }
 

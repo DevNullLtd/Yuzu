@@ -314,8 +314,7 @@ TEST_CASE("T20 override and hop names, and names with other bytes, are BadHeader
     }
     for (const auto n : yuzu::test::kNonAlnumHeaderNames) {
         INFO(n);
-        check_refused(AuthScheme::ApiKeyHeader, "", "secret", std::string{n},
-                      Fault::BadHeaderName);
+        check_refused(AuthScheme::ApiKeyHeader, "", "secret", std::string{n}, Fault::BadHeaderName);
     }
 }
 

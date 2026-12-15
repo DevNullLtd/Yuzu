@@ -1,18 +1,21 @@
 /// @file outbound_request_definition.cpp
 /// Validation of a request definition (PR 1.1b). See outbound_request_definition.hpp for what it
 /// guarantees. Checks run in a fixed order, so the first fault is deterministic: identity and
-/// shape, variables, path, query, headers, body template, outcome rules, extraction, guarantee.
+/// shape, variables, path, query, headers, body template, unused variables, outcome rules,
+/// extraction, guarantee.
 
 #include "outbound_request_definition.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <expected>
 #include <format>
 #include <ranges>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "outbound_encoders.hpp"
 
@@ -22,6 +25,9 @@ namespace {
 
 using Code = DefinitionFaultCode;
 using Json = nlohmann::json;
+
+static_assert(std::variant_size_v<TemplatePart> == 3,
+              "check_part and check_path name every kind of template part");
 
 struct Fail {
     Code code;
@@ -40,9 +46,10 @@ bool is_clean_text(std::string_view s) {
 }
 
 /// A pointer built by hand (not by parse_pack_pointer) whose two halves disagree, or whose text
-/// is too long, is refused.
+/// is too long or not clean, is refused.
 bool pointer_ok(const PackPointer& p) {
-    return p.text.size() <= kMaxConstantBytes && p.ptr.to_string() == p.text;
+    return p.text.size() <= kMaxConstantBytes && is_clean_text(p.text) &&
+           p.ptr.to_string() == p.text;
 }
 
 bool meets(const OutcomeRule& r, unsigned lo, unsigned hi) noexcept {
@@ -71,6 +78,8 @@ struct Ctx {
     /// wire key, as a whole path segment or at the declared body pointer. A header-carrier
     /// mutation may not (refused until a pack needs it).
     bool key_in_body = false;
+    /// The variables a path, query, header or body placeholder names, noted as they are checked.
+    mutable std::unordered_set<std::string_view> used;
 };
 
 enum class Pos : std::uint8_t { Path, Query, Header };
@@ -95,7 +104,8 @@ Check check_constant(const Constant& c, Pos pos, const std::string& where) {
         return fail(Code::BadConstant, where);
     switch (pos) {
     case Pos::Path: {
-        const bool dot = c.text == "." || c.text == "..";
+        // ".." anywhere, as the renderer refuses it.
+        const bool dot = c.text == "." || c.text.find("..") != std::string::npos;
         const bool plain = !c.text.empty() && std::ranges::all_of(c.text, [](char ch) {
             return is_unreserved(static_cast<unsigned char>(ch));
         });
@@ -123,12 +133,16 @@ Check check_part(const TemplatePart& part, Pos pos, const Ctx& ctx, const std::s
         if (it->second->data_class == DataClass::Personal &&
             (pos == Pos::Path || pos == Pos::Query))
             return fail(Code::BadVariable, where);
+        ctx.used.insert(it->first);
         return std::nullopt;
     }
-    // WireKeyRef: only as a whole path segment of a receiver-dedup mutation whose key is carried
-    // in the body. Deliberately refused for the header carrier until a pack needs it.
-    return (pos == Pos::Path && ctx.key_in_body) ? std::nullopt
-                                                 : fail(Code::WireKeyWithoutClass, where);
+    if (std::holds_alternative<WireKeyRef>(part)) {
+        // Only as a whole path segment of a receiver-dedup mutation whose key is carried in the
+        // body. Deliberately refused for the header carrier until a pack needs it.
+        return (pos == Pos::Path && ctx.key_in_body) ? std::nullopt
+                                                     : fail(Code::WireKeyWithoutClass, where);
+    }
+    return fail(Code::BadPlaceholder, where); // a variant with no value
 }
 
 // --- identity, shape and variables -----------------------------------------------------------
@@ -205,9 +219,13 @@ Check check_path(const Ctx& ctx) {
     const auto& segs = ctx.def.path_segments;
     if (segs.size() > kMaxTemplateEntries)
         return fail(Code::TooManyEntries, "path_segments");
+    std::size_t wire_keys = 0;
     for (std::size_t i = 0; i < segs.size(); ++i) {
-        if (auto f = check_part(segs[i], Pos::Path, ctx, std::format("path_segments[{}]", i)))
+        const auto where = std::format("path_segments[{}]", i);
+        if (auto f = check_part(segs[i], Pos::Path, ctx, where))
             return f;
+        if (std::holds_alternative<WireKeyRef>(segs[i]) && ++wire_keys > 1)
+            return fail(Code::KeyPointerFault, where);
     }
     return std::nullopt;
 }
@@ -262,6 +280,8 @@ Check check_headers(const Ctx& ctx) {
             if (detail::ascii_iequals(headers[j].name, h.name))
                 return fail(Code::DuplicateHeader, where + ".name");
         }
+        if (h.value.size() > kMaxHeaderValueParts)
+            return fail(Code::TooManyEntries, where + ".value");
         std::size_t worst = 0;
         for (std::size_t j = 0; j < h.value.size(); ++j) {
             const auto part_where = std::format("{}.value[{}]", where, j);
@@ -298,7 +318,8 @@ Check check_headers(const Ctx& ctx) {
 /// What walking the body template found.
 struct BodyFacts {
     std::size_t values = 0;
-    std::vector<Json::json_pointer> wire_keys; ///< where each {"$wire_key":true} sits
+    std::size_t wire_keys = 0;                        ///< how many {"$wire_key":true} there are
+    std::optional<Json::json_pointer> first_wire_key; ///< where the first one sits
 };
 
 Json::json_pointer pointer_of(const std::vector<std::string>& tokens) {
@@ -317,32 +338,47 @@ Json::json_pointer pointer_of(const std::vector<std::string>& tokens) {
     return Json::json_pointer{text};
 }
 
-/// Walks the body template once, counting its values and noting where each wire key sits.
+/// Walks the body template once, counting its values and wire keys, noting where the first wire
+/// key sits, and stopping once the serialised size is certainly over kMaxRequestBodyBytes.
 struct BodyWalker {
     const Ctx& ctx;
     BodyFacts facts;
     std::vector<std::string> at; ///< the tokens of the pointer to the value being visited
+    /// A lower bound of the compact serialised size: escapes, commas and long numbers are not
+    /// counted, so it never exceeds dump().size().
+    std::size_t bound = 0;
 
     Check walk(const Json& j, std::size_t depth);
+    Check grow(std::size_t n) {
+        bound += n;
+        return bound > kMaxRequestBodyBytes ? fail(Code::BodyTemplateFault, "body_template")
+                                            : std::nullopt;
+    }
 };
 
 Check BodyWalker::walk(const Json& j, std::size_t depth) {
     constexpr auto kWhere = "body_template";
     if (++facts.values > kMaxJsonValues)
         return fail(Code::BodyTemplateFault, kWhere);
-    if (j.is_string())
-        return (j.get_ref<const std::string&>().size() <= kMaxConstantBytes &&
-                is_clean_text(j.get_ref<const std::string&>()))
-                   ? std::nullopt
-                   : fail(Code::BodyTemplateFault, kWhere);
-    if (j.is_null() || j.is_boolean() || j.is_number_integer() || j.is_number_unsigned())
-        return std::nullopt;
+    if (j.is_string()) {
+        const auto& s = j.get_ref<const std::string&>();
+        if (s.size() > kMaxConstantBytes || !is_clean_text(s))
+            return fail(Code::BodyTemplateFault, kWhere);
+        return grow(s.size() + 2);
+    }
+    if (j.is_null())
+        return grow(4);
+    if (j.is_boolean())
+        return grow(j.get<bool>() ? 4 : 5);
+    if (j.is_number_integer() || j.is_number_unsigned())
+        return grow(1);
     if (j.is_number_float())
-        return std::isfinite(j.get<double>()) ? std::nullopt
-                                              : fail(Code::BodyTemplateFault, kWhere);
+        return std::isfinite(j.get<double>()) ? grow(1) : fail(Code::BodyTemplateFault, kWhere);
     if (j.is_array()) {
         if (depth + 1 > static_cast<std::size_t>(kMaxJsonDepth))
             return fail(Code::BodyTemplateFault, kWhere);
+        if (auto f = grow(2))
+            return f;
         for (std::size_t i = 0; i < j.size(); ++i) {
             at.push_back(std::to_string(i));
             auto f = walk(j[i], depth + 1);
@@ -356,6 +392,8 @@ Check BodyWalker::walk(const Json& j, std::size_t depth) {
         return fail(Code::BodyTemplateFault, kWhere); // binary, discarded
     if (depth + 1 > static_cast<std::size_t>(kMaxJsonDepth))
         return fail(Code::BodyTemplateFault, kWhere);
+    if (auto f = grow(2))
+        return f;
     bool has_dollar_key = false;
     for (const auto& kv : j.items())
         has_dollar_key = has_dollar_key || (!kv.key().empty() && kv.key().front() == '$');
@@ -365,23 +403,30 @@ Check BodyWalker::walk(const Json& j, std::size_t depth) {
             return fail(Code::BadPlaceholder, kWhere);
         const auto it = j.begin();
         if (it.key() == "$var") {
-            return (it->is_string() && ctx.vars.contains(it->get_ref<const std::string&>()))
-                       ? std::nullopt
-                       : fail(Code::BadPlaceholder, kWhere);
+            if (!it->is_string())
+                return fail(Code::BadPlaceholder, kWhere);
+            const auto var = ctx.vars.find(it->get_ref<const std::string&>());
+            if (var == ctx.vars.end())
+                return fail(Code::BadPlaceholder, kWhere);
+            ctx.used.insert(var->first);
+            return grow(it.key().size() + 3 + var->first.size() + 2);
         }
         if (it.key() == "$wire_key") {
             if (!it->is_boolean() || !it->get<bool>())
                 return fail(Code::BadPlaceholder, kWhere);
             if (!ctx.key_in_body)
                 return fail(Code::WireKeyWithoutClass, kWhere);
-            facts.wire_keys.push_back(pointer_of(at));
-            return std::nullopt;
+            if (facts.wire_keys++ == 0)
+                facts.first_wire_key = pointer_of(at);
+            return grow(it.key().size() + 3 + 4);
         }
         return fail(Code::BadPlaceholder, kWhere);
     }
     for (const auto& kv : j.items()) {
         if (kv.key().size() > kMaxConstantBytes || !is_clean_text(kv.key()))
             return fail(Code::BodyTemplateFault, kWhere);
+        if (auto f = grow(kv.key().size() + 3))
+            return f;
         at.push_back(kv.key());
         auto f = walk(kv.value(), depth + 1);
         at.pop_back();
@@ -395,7 +440,7 @@ Check BodyWalker::walk(const Json& j, std::size_t depth) {
 std::expected<BodyFacts, Fail> check_body(const Ctx& ctx) {
     if (!ctx.def.body_template.has_value())
         return BodyFacts{};
-    BodyWalker walker{ctx, {}, {}};
+    BodyWalker walker{ctx, {}, {}, 0};
     if (auto f = walker.walk(*ctx.def.body_template, 0))
         return std::unexpected(std::move(*f));
     // Every string and key was checked as clean UTF-8 above, so dump() cannot refuse the text.
@@ -406,6 +451,16 @@ std::expected<BodyFacts, Fail> check_body(const Ctx& ctx) {
         return std::unexpected(Fail{Code::BodyTemplateFault, "body_template"});
     }
     return std::move(walker.facts);
+}
+
+/// Every declared variable is named by some placeholder. Run after the path, query, header and body
+/// checks, which note the names.
+Check check_variables_used(const Ctx& ctx) {
+    for (std::size_t i = 0; i < ctx.def.variables.size(); ++i) {
+        if (!ctx.used.contains(ctx.def.variables[i].name))
+            return fail(Code::UnusedVariable, std::format("variables[{}].name", i));
+    }
+    return std::nullopt;
 }
 
 // --- outcome rules, not-processed statuses, extraction ---------------------------------------
@@ -483,7 +538,12 @@ Check check_rules(const RequestDefinition& d) {
         return fail(Code::TooManyNotProcessed, "not_processed");
     for (std::size_t i = 0; i < d.not_processed.size(); ++i) {
         const auto s = d.not_processed[i];
-        if (s < 400 || s > 599 || meets_ambiguous_only(s, s))
+        const auto first = d.not_processed.begin();
+        const bool repeat = std::find(first, first + static_cast<std::ptrdiff_t>(i), s) !=
+                            first + static_cast<std::ptrdiff_t>(i);
+        // 401 and 429 are read as auth_failed and throttled by the status table; listing one here
+        // would override that.
+        if (s < 400 || s > 599 || s == 401 || s == 429 || repeat || meets_ambiguous_only(s, s))
             return fail(Code::NotProcessedNotAllowed, std::format("not_processed[{}]", i));
     }
     return std::nullopt;
@@ -502,7 +562,8 @@ bool is_credential_response_header(std::string_view name) noexcept {
     });
 }
 
-Check check_extraction(const RequestDefinition& d) {
+Check check_extraction(const Ctx& ctx) {
+    const auto& d = ctx.def;
     if (d.extraction.empty())
         return std::nullopt;
     if (d.effect != Effect::Mutation || d.extraction.size() > kMaxExtractionsPerDefinition)
@@ -512,7 +573,7 @@ Check check_extraction(const RequestDefinition& d) {
     for (std::size_t i = 0; i < d.extraction.size(); ++i) {
         const auto& e = d.extraction[i];
         const auto where = std::format("extraction[{}]", i);
-        if (!is_identifier(e.name) || !names.insert(e.name).second)
+        if (!is_identifier(e.name) || !names.insert(e.name).second || ctx.vars.contains(e.name))
             return fail(Code::ExtractionFault, where + ".name");
         references += e.is_reference ? 1 : 0;
         if (e.source >= ExtractionSource::kCount)
@@ -559,7 +620,7 @@ Check check_carrier(const Ctx& ctx, const ReceiverDedupDecl& a, const BodyFacts&
     case KeyCarrier::BodyPointer:
         if (!a.header.empty() || !a.body_pointer.has_value() || !pointer_ok(*a.body_pointer))
             return fail(Code::CarrierFault, kWhere);
-        if (facts.wire_keys.size() != 1 || !(facts.wire_keys.front() == a.body_pointer->ptr))
+        if (facts.wire_keys != 1 || !(*facts.first_wire_key == a.body_pointer->ptr))
             return fail(Code::KeyPointerFault, "guarantee.body_pointer");
         return std::nullopt;
     case KeyCarrier::kCount:
@@ -608,9 +669,11 @@ Check check_all(const RequestDefinition& d) {
     const auto facts = check_body(ctx);
     if (!facts)
         return facts.error();
+    if (auto f = check_variables_used(ctx))
+        return f;
     if (auto f = check_rules(d))
         return f;
-    if (auto f = check_extraction(d))
+    if (auto f = check_extraction(ctx))
         return f;
     return check_guarantee(ctx, *facts);
 }
@@ -625,11 +688,14 @@ bool is_identifier(std::string_view s) noexcept {
 }
 
 bool is_request_header_name(std::string_view name) noexcept {
-    return is_token(name) && name.find('_') == std::string_view::npos;
+    return is_token(name) && std::ranges::all_of(name, [](char c) {
+               return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                      c == '-';
+           });
 }
 
 std::expected<PackPointer, DefinitionFaultCode> parse_pack_pointer(std::string_view text) {
-    if (text.size() > kMaxConstantBytes || text.find('\0') != std::string_view::npos)
+    if (text.size() > kMaxConstantBytes || !is_clean_text(text))
         return std::unexpected(Code::BadPointer);
     try {
         return PackPointer{std::string{text}, Json::json_pointer{std::string{text}}};
@@ -647,13 +713,17 @@ std::optional<DefinitionFault> validate_definition(const RequestDefinition& def)
 }
 
 std::optional<DefinitionFault> validate_definitions(std::span<const RequestDefinition> defs) {
+    if (defs.size() > kMaxDefinitionsPerPack)
+        return DefinitionFault{std::string{}, Code::TooManyEntries, "definitions"};
     std::set<std::string_view> ids;
     for (std::size_t i = 0; i < defs.size(); ++i) {
-        if (auto fault = validate_definition(defs[i]))
+        if (auto fault = validate_definition(defs[i])) {
+            fault->index = i;
             return fault;
+        }
         if (!ids.insert(defs[i].id).second)
             return DefinitionFault{defs[i].id, Code::DuplicateId,
-                                   std::format("definitions[{}].id", i)};
+                                   std::format("definitions[{}].id", i), i};
     }
     return std::nullopt;
 }

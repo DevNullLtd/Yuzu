@@ -11,11 +11,20 @@
 namespace yuzu::test {
 
 /// Seven exact names and seven of the X-Forwarded- prefix.
-inline constexpr std::array<std::string_view, 14> kOverrideAndHopHeaders{
-    "X-HTTP-Method",      "X-Method-Override", "X-Original-URL",     "X-Rewrite-URL",
-    "X-Original-Host",    "X-Real-IP",         "Proxy",              "X-Forwarded-For",
-    "X-Forwarded-Host",   "X-Forwarded-Server", "X-Forwarded-Proto", "X-Forwarded-Port",
-    "X-Forwarded-Ssl",    "X-Forwarded-Prefix"};
+inline constexpr std::array<std::string_view, 14> kOverrideAndHopHeaders{"X-HTTP-Method",
+                                                                         "X-Method-Override",
+                                                                         "X-Original-URL",
+                                                                         "X-Rewrite-URL",
+                                                                         "X-Original-Host",
+                                                                         "X-Real-IP",
+                                                                         "Proxy",
+                                                                         "X-Forwarded-For",
+                                                                         "X-Forwarded-Host",
+                                                                         "X-Forwarded-Server",
+                                                                         "X-Forwarded-Proto",
+                                                                         "X-Forwarded-Port",
+                                                                         "X-Forwarded-Ssl",
+                                                                         "X-Forwarded-Prefix"};
 
 /// `name` with every ASCII letter in lower (`upper` false) or upper case.
 inline std::string header_in_case(std::string_view name, bool upper) {

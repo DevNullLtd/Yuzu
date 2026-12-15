@@ -1367,10 +1367,19 @@ TEST_CASE("T-VAL not_processed repeats refused, and 401 and 429 are not listed",
     run(
         {
             {"one of each",
-             [](auto& d) { d.not_processed = {400, 404}; }, std::nullopt},
-            {"400 twice", [](auto& d) { d.not_processed = {400, 400}; },
+             [](auto& d) {
+                 d.not_processed = {400, 404};
+             },
+             std::nullopt},
+            {"400 twice",
+             [](auto& d) {
+                 d.not_processed = {400, 400};
+             },
              Code::NotProcessedNotAllowed},
-            {"repeat later", [](auto& d) { d.not_processed = {404, 410, 404}; },
+            {"repeat later",
+             [](auto& d) {
+                 d.not_processed = {404, 410, 404};
+             },
              Code::NotProcessedNotAllowed},
             {"401", [](auto& d) { d.not_processed = {401}; }, Code::NotProcessedNotAllowed},
             {"429", [](auto& d) { d.not_processed = {429}; }, Code::NotProcessedNotAllowed},

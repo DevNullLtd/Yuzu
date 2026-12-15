@@ -14,24 +14,28 @@
 ///     only be part of a header value or a body leaf.
 ///     The data class is the pack author's own declaration; validation cannot check it.
 ///   - every constant is at most 256 bytes of text without control bytes (UTF-8 in a query value
-///     or the body, ASCII in a header), and a path constant is plain unreserved bytes, so it
-///     needs no encoding and cannot spell a dot segment.
+///     or the body, ASCII in a header), and a path constant is plain unreserved bytes without
+///     "..", so it needs no encoding and cannot spell a dot segment.
 ///   - none of the reserved headers can be set, and no header name repeats (ignoring ASCII case).
-///     A request header name, including the wire key carrier header, may not contain `_`: a
-///     receiver may read it as `-`. A response header name that an extraction reads may.
+///     A request header name, including the wire key carrier header, holds only letters, digits
+///     and `-`: a receiver may read another byte as `-`. A response header name that an
+///     extraction reads may hold any token byte.
+///     A header value has at most kMaxHeaderValueParts parts.
+///     Every declared variable is used, and no extraction shares a variable's name.
 ///     No query name repeats either: two query names are a repeat when they are equal after ASCII
 ///     case-folding and after reading `.`, `-` and space as `_`.
 ///   - on a mutation, the only statuses in 100-199 and 400-599 that an outcome rule may read as
-///     anything but ambiguous, and the only ones the not-processed list may hold, are 400, 401,
-///     403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429 and 431. Every other status
-///     there (409 included) can only be ambiguous, and a redirect only ambiguous or an assumed
-///     effect. A rule whose range holds a status outside that list and whose outcome is not
-///     ambiguous is refused. A "rejected" verdict on a success status needs a pointer into the body
-///     to justify it: not the empty root pointer, unless the rule also compares a literal.
+///     anything but ambiguous are 400, 401, 403, 404, 405, 406, 410, 411, 412, 413, 414, 415,
+///     422, 428, 429 and 431; the not-processed list may hold the same ones except 401 and 429,
+///     each once. Every other status there (409 included) can only be ambiguous, and a redirect
+///     only ambiguous or an assumed effect. A rule whose range holds a status outside that list and
+///     whose outcome is not ambiguous is refused. A "rejected" verdict on a success status needs a
+///     pointer into the body to justify it: not the empty root pointer, unless the rule also
+///     compares a literal.
 ///   - the wire key (the key a receiver-dedup mutation sends so the vendor can recognise a
 ///     repeat) appears only in a receiver-dedup mutation whose key is carried in the body: as a
-///     whole path segment and once in the body at the declared pointer. A header-carrier
-///     mutation may not put it in the path (refused until a pack needs it).
+///     whole path segment (at most one) and once in the body at the declared pointer. A
+///     header-carrier mutation may not put it in the path (refused until a pack needs it).
 ///   - an extraction cannot read the response header Set-Cookie, Set-Cookie2, Cookie,
 ///     Authorization, Proxy-Authorization, WWW-Authenticate or Proxy-Authenticate (any letter
 ///     case), or the whole body (an empty pointer).
@@ -42,6 +46,7 @@
 ///   - a fault names the place that failed ("headers[2].name"), and that place never holds a
 ///     value from the pack. The fault also carries the definition's id, but only when it is a
 ///     valid identifier, and for a duplicate id that id.
+///   - validate_definitions refuses more than kMaxDefinitionsPerPack definitions.
 ///
 /// Model here, validation in outbound_request_definition.cpp. Pure: no I/O, no store, no
 /// transport, no secret type. A definition has no field for a credential (the connection supplies
@@ -116,7 +121,90 @@ enum class DefinitionFaultCode : std::uint8_t {
 };
 
 /// Stable snake_case name of a fault code, for logs. "unknown" for kCount and beyond.
-[[nodiscard]] constexpr std::string_view definition_fault_name(DefinitionFaultCode) noexcept {
+[[nodiscard]] constexpr std::string_view definition_fault_name(DefinitionFaultCode code) noexcept {
+    using C = DefinitionFaultCode;
+    switch (code) {
+    case C::BadId:
+        return "bad_id";
+    case C::BadMethodForEffect:
+        return "bad_method_for_effect";
+    case C::BodyNotAllowed:
+        return "body_not_allowed";
+    case C::BadVariable:
+        return "bad_variable";
+    case C::DuplicateVariable:
+        return "duplicate_variable";
+    case C::TooManyVariables:
+        return "too_many_variables";
+    case C::BadConstant:
+        return "bad_constant";
+    case C::BadPathConstant:
+        return "bad_path_constant";
+    case C::BadQueryName:
+        return "bad_query_name";
+    case C::DuplicateQueryName:
+        return "duplicate_query_name";
+    case C::BadHeaderName:
+        return "bad_header_name";
+    case C::ReservedHeader:
+        return "reserved_header";
+    case C::DuplicateHeader:
+        return "duplicate_header";
+    case C::BadPointer:
+        return "bad_pointer";
+    case C::BadPlaceholder:
+        return "bad_placeholder";
+    case C::BodyTemplateFault:
+        return "body_template_fault";
+    case C::RuleRange:
+        return "rule_range";
+    case C::RuleOutcomeNotAllowed:
+        return "rule_outcome_not_allowed";
+    case C::TooManyRules:
+        return "too_many_rules";
+    case C::NotProcessedNotAllowed:
+        return "not_processed_not_allowed";
+    case C::TooManyNotProcessed:
+        return "too_many_not_processed";
+    case C::ExtractionFault:
+        return "extraction_fault";
+    case C::ClassAndRepeatSafe:
+        return "class_and_repeat_safe";
+    case C::MutationWithoutClass:
+        return "mutation_without_class";
+    case C::ReadWithClass:
+        return "read_with_class";
+    case C::CarrierFault:
+        return "carrier_fault";
+    case C::KeyPointerFault:
+        return "key_pointer_fault";
+    case C::DuplicateId:
+        return "duplicate_id";
+    case C::BoundOutOfRange:
+        return "bound_out_of_range";
+    case C::WireKeyWithoutClass:
+        return "wire_key_without_class";
+    case C::RepeatSafeOnRead:
+        return "repeat_safe_on_read";
+    case C::LiteralWithoutPointer:
+        return "literal_without_pointer";
+    case C::RejectedOn2xxNeedsPointer:
+        return "rejected_on_2xx_needs_pointer";
+    case C::RuleOnAmbiguousOnlyStatus:
+        return "rule_on_ambiguous_only_status";
+    case C::RuleOnRedirect:
+        return "rule_on_redirect";
+    case C::EffectAssumedRange:
+        return "effect_assumed_range";
+    case C::TooManyEntries:
+        return "too_many_entries";
+    case C::UnusedVariable:
+        return "unused_variable";
+    case C::Unimplemented:
+        return "unimplemented";
+    case C::kCount:
+        break;
+    }
     return "unknown";
 }
 
@@ -132,7 +220,8 @@ struct PackPointer {
 };
 
 /// Parse a pack's pointer text (RFC 6901): "" is the root. Malformed text, text over
-/// kMaxConstantBytes bytes and text holding a NUL give `BadPointer`. Never throws a JSON error.
+/// kMaxConstantBytes bytes and text holding a control byte (NUL included) or malformed UTF-8 give
+/// `BadPointer`. Never throws a JSON error.
 [[nodiscard]] std::expected<PackPointer, DefinitionFaultCode>
 parse_pack_pointer(std::string_view text);
 
@@ -255,17 +344,19 @@ struct DefinitionFault {
     std::optional<std::size_t> index = std::nullopt;
 };
 
-/// A request header name that a definition may declare, and that the renderer sends: a token
-/// (1 to 256 bytes, RFC 9110 tchar) without `_`. Some receivers fold `_` to `-` (CGI-style
-/// gateways read X_Api_Key as X-Api-Key), so a name with `_` could reach a header the reserved
-/// list refuses. Response header names that an extraction reads are not held to this.
+/// A request header name that a definition may declare, and that the renderer sends: 1 to 256
+/// bytes of ASCII letters, digits and `-`. Some receivers fold other bytes to `-` (CGI-style
+/// gateways read X_Api_Key as X-Api-Key), so another byte could reach a header the reserved list
+/// refuses. Response header names that an extraction reads are not held to this.
 [[nodiscard]] bool is_request_header_name(std::string_view name) noexcept;
 
 /// The first fault in `def`, or nullopt when it is valid. Never throws a JSON error.
 [[nodiscard]] std::optional<DefinitionFault> validate_definition(const RequestDefinition& def);
 
-/// Each member in order: valid (validate_definition), then its id not already seen
-/// (`DuplicateId`, reported on the first member whose id repeats an earlier one).
+/// More than kMaxDefinitionsPerPack members is `TooManyEntries` before any member is looked at.
+/// Otherwise each member in order: valid (validate_definition), then its id not already seen
+/// (`DuplicateId`, reported on the first member whose id repeats an earlier one). A fault of one
+/// member carries its index.
 [[nodiscard]] std::optional<DefinitionFault>
 validate_definitions(std::span<const RequestDefinition> defs);
 
@@ -277,8 +368,9 @@ validate_definitions(std::span<const RequestDefinition> defs);
 
 /// The only statuses in 100-199 and 400-599 that, on a mutation, may be read as "the vendor did
 /// not act": a rule may map one to an outcome other than `Ambiguous`, and `not_processed` may list
-/// one. Every other status in those two ranges (409, 408, 425, 499 and all 1xx and 5xx among them)
-/// can only be read as ambiguous. 2xx and 3xx have their own rules.
+/// one except 401 and 429 (the validator refuses those two there). A change to this list raises
+/// kOutboundRegistryVersion. Every other status in those two ranges (409, 408, 425, 499 and all 1xx
+/// and 5xx among them) can only be read as ambiguous. 2xx and 3xx have their own rules.
 inline constexpr std::array<unsigned, 16> kNoEffectStatuses = {
     400, 401, 403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429, 431};
 
