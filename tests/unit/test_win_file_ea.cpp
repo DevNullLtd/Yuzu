@@ -941,6 +941,81 @@ TEST_CASE("write: an empty or over-cap value is invalid_value before any setup o
     }
 }
 
+TEST_CASE("write: a setup that throws std::bad_alloc is Rejected, runs no op and leaves the slot free",
+          "[win_file_ea][bounded_os_call][agent]") {
+    auto& slot = fresh_slot();
+    auto calls = std::make_shared<Calls>();
+    // The ops are built, then the setup fails: what it built is destroyed on the calling thread. The copy of
+    // the request is made inside the same contained setup (win_file_ea.cpp, `run`).
+    std::weak_ptr<int> owner;
+    bool built = false;
+    const FileEaSetup throwing = [&calls, &owner, &built]() -> std::unique_ptr<FileEaOps> {
+        auto token = std::make_shared<int>(0);
+        owner = token;
+        built = true;
+        auto ops = counted_ops(calls, regular_file());
+        ops->reopen = [token]() -> std::uint32_t { return 0; };
+        throw std::bad_alloc();
+    };
+    FileEaResult r;
+    yuzu::test::must_return_within(10s, "tag write with a setup that throws", [&] {
+        r = write_tag_ea_for_test(slot, throwing, "payload", regular_file().stamp, kNeverHit);
+    });
+    CHECK(r.status == BoundedStatus::Rejected);
+    CHECK(r.value.empty());
+    REQUIRE(built);
+    CHECK(owner.expired());
+    CHECK(calls->held + calls->attribute_calls() == 0);
+    CHECK(slot.try_acquire().result == SingleFlightSlot::Acquire::acquired); // no worker holds it
+    slot.release();
+    CHECK(slot_recovered(slot));
+
+    // Ops that are not there are a setup that failed too.
+    const auto none = write_tag_ea_for_test(slot, [] { return std::unique_ptr<FileEaOps>{}; }, "payload",
+                                            regular_file().stamp, kNeverHit);
+    CHECK(none.status == BoundedStatus::Rejected);
+}
+
+TEST_CASE("write: an op that throws on the worker is Completed/unknown, never TimedOut, and the slot is free",
+          "[win_file_ea][bounded_os_call][agent]") {
+    auto& slot = fresh_slot();
+    for (const bool at_set : {false, true}) {
+        for (const bool alloc : {false, true}) {
+            INFO((at_set ? "the set" : "the comparison query")
+                 << (alloc ? " std::bad_alloc" : " std::runtime_error"));
+            auto calls = std::make_shared<Calls>();
+            const auto r = write_tag_ea_for_test(
+                slot,
+                [calls, at_set, alloc] {
+                    auto ops = counted_ops(calls, regular_file());
+                    const auto raise = [alloc] {
+                        if (alloc)
+                            throw std::bad_alloc();
+                        throw std::runtime_error("op");
+                    };
+                    if (at_set) {
+                        ops->set = [calls, raise](std::string_view) -> std::uint32_t {
+                            ++calls->set;
+                            raise();
+                            return 0;
+                        };
+                    } else {
+                        ops->query = [calls, raise]() -> EaQueryReply {
+                            ++calls->query;
+                            raise();
+                            return {};
+                        };
+                    }
+                    return ops;
+                },
+                "payload", regular_file().stamp, kNeverHit);
+            check_ended(r, FileEaOutcome::unknown);
+            CHECK(calls->set == (at_set ? 1 : 0)); // a throw before the set makes none
+            CHECK(slot_recovered(slot));
+        }
+    }
+}
+
 TEST_CASE("write: a held stamp that differs from expected is changed before the attribute-right open",
           "[win_file_ea][bounded_os_call][agent]") {
     const auto expected = regular_file().stamp;
