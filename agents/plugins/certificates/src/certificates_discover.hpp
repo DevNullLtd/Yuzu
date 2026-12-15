@@ -53,6 +53,7 @@
 #include <cert_x509.hpp>
 #include <file_search_cursor.hpp>
 #include <fs_read.hpp>
+#include <secret_bytes.hpp>
 #include <fs_walk.hpp>
 #include <row_byte_budget.hpp>
 #include <sealed_token.hpp>
@@ -172,7 +173,7 @@ struct SourceStatus {
 struct Item {
     std::string id;
     sc::Kind kind{sc::Kind::x509}; ///< the decoder of the object's bytes
-    std::vector<unsigned char> bytes;
+    yuzu::shared::SecretOctets bytes; ///< owned in the wiping type from the first byte
     std::uint64_t der_len = 0;
     bool over_object_bound = false;
     sc::Occurrence occ;
@@ -340,7 +341,7 @@ namespace detail {
 /// One object of a keyed store as the OS read hands it over.
 struct KeyedItem {
     std::string id;
-    std::vector<unsigned char> der;
+    yuzu::shared::SecretOctets der;
     std::uint64_t der_len = 0;
     bool over_object_bound = false;
     std::uint32_t dup_index = 0; ///< among items of the same id, in the store's own order
@@ -466,7 +467,7 @@ inline void add_time_prop(sc::Occurrence& occ, const char* key, const std::optio
                                              const std::string& source_id, const std::string& path) {
     KeyedItem k;
     k.id = it.id;
-    k.der.assign(it.der.begin(), it.der.end());
+    k.der.assign(it.der);
     k.der_len = it.der_len;
     k.over_object_bound = it.over_object_bound;
     k.dup_index = it.dup_index;
@@ -492,7 +493,7 @@ inline void add_time_prop(sc::Occurrence& occ, const char* key, const std::optio
                                           const std::string& source_id) {
     KeyedItem k;
     k.id = it.id;
-    k.der.assign(it.der.begin(), it.der.end());
+    k.der.assign(it.der);
     k.der_len = it.der_len;
     k.over_object_bound = it.over_object_bound;
     k.dup_index = it.dup_index;
@@ -575,7 +576,7 @@ inline constexpr std::uint32_t kMaxReadTries = 3;
 
 /// One certificate found in a file: its exact bytes, where its block starts, and its properties.
 struct FileObject {
-    std::vector<unsigned char> der;
+    yuzu::shared::SecretOctets der; ///< owned in the wiping type from the first byte
     sc::Kind kind{sc::Kind::x509}; ///< which decoder reads `der`
     /// Where the object's bytes start in its file: 0 unless a reader knows better. Empty: the object has no offset
     /// in the file (it came out of a decrypted safe or a database image), and its row shows `-`.
@@ -597,6 +598,12 @@ struct ParsedFile {
     std::vector<SourceStatus> gaps;
 };
 
+/// Copies the DER of `r` (any contiguous range of bytes) into the object's own wiping buffer.
+template <class Range>
+inline void assign_der(FileObject& o, const Range& r) {
+    o.der.assign(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(std::data(r)), std::size(r)));
+}
+
 /// The discriminator of a file object's occurrence (the one thing besides its place that makes two occurrences of the
 /// same bytes two): its offset, `-` when it has none, and for a container's entry its index. A plain file object has
 /// no index, so its discriminator is its offset alone, exactly as `discover` has always made it.
@@ -607,43 +614,8 @@ struct ParsedFile {
     return d;
 }
 
-/// Reads `bytes`; the caller wipes them (parse_and_wipe), so a parser has nothing to remember.
-using FileParser = std::function<ParsedFile(const std::string& name, std::string& bytes)>;
-
-/// Zeroes a buffer when it goes out of scope, a throw included: THE wipe guard of the file path. Every buffer a read
-/// returns, every decrypted safe and every derived key is wiped through one of these, declared where the buffer is, so
-/// no exit after the read returned (a return, a refusal, a throw from a push_back) skips the wipe. It cannot reach what
-/// the shared reader held before it returned: see parse_and_wipe.
-struct WipeOnExit {
-    std::string& buffer;
-    ~WipeOnExit() { OPENSSL_cleanse(buffer.data(), buffer.size()); }
-};
-
-/// The same for an object's DER bytes: wiped when the item that holds them is done, whichever way the loop leaves it.
-struct WipeBytesOnExit {
-    std::vector<unsigned char>& buffer;
-    ~WipeBytesOnExit() { OPENSSL_cleanse(buffer.data(), buffer.size()); }
-};
-
-/// The same for the decoded body of every block of a PEM scan (a certification request's body can hold a challenge
-/// password): wiped when the scan is done with, whichever way the loop over its blocks leaves it.
-struct WipePemBodiesOnExit {
-    sc::PemScan& scan;
-    ~WipePemBodiesOnExit() {
-        for (sc::PemBlock& block : scan.blocks)
-            if (block.der)
-                OPENSSL_cleanse(block.der->data(), block.der->size());
-    }
-};
-
-/// Parses `bytes` and wipes them, whatever the file held and however the parser ends (a throw included): the buffer a
-/// read returned does not outlive the parse, whether it held a key file, a key block among certificates or only
-/// certificates. Freed and not wiped: the chunk copies the reader makes while it reads, and what it had assembled when
-/// a read failed or a chunk call threw (fs_read.hpp, where a root fix is its own change).
-[[nodiscard]] inline ParsedFile parse_and_wipe(const FileParser& parse, const std::string& name, std::string& bytes) {
-    const WipeOnExit wipe{bytes};
-    return parse(name, bytes);
-}
+/// Reads `bytes`, a view of the buffer that holds the file: the parser keeps no copy of it.
+using FileParser = std::function<ParsedFile(const std::string& name, std::string_view bytes)>;
 
 struct FileLeg {
     fsw::FsOps fs;
@@ -733,9 +705,9 @@ enum class BinaryFormat : std::uint8_t {
 }
 
 /// The certificates one signature blob of an image carries, in the form of a file parse. `blob` is the bytes of ONE range;
-/// the reader wipes them (a guard declared with the buffer), so the parser keeps nothing. Offsets of the objects it
+/// the reader holds them in a SecretBytes, which wipes its block when the read is done, so the parser keeps nothing. Offsets of the objects it
 /// returns are relative to the blob: the reader adds the blob's place in the file.
-using SignatureParser = std::function<ParsedFile(const std::string& name, BinaryFormat format, std::string& blob)>;
+using SignatureParser = std::function<ParsedFile(const std::string& name, BinaryFormat format, std::string_view blob)>;
 
 /// What a root does in one directory below itself (FileRoot::dir_rule): the verdict of the one classifier, as the file source
 /// consumes it. `skip`: the directory is another source's, or is never entered, so no file in it is opened, sniffed or
@@ -763,7 +735,7 @@ struct FileRoot {
     std::string user{};                                  ///< the local account a per-user root belongs to; empty: none
     std::size_t depth = kWalkDepth;                      ///< directory levels walked below the root
     std::function<Admit(const std::string& name)> admit{}; ///< empty: every file is read (discover)
-    /// Decides an Admit::sniff file from its first bytes. The sniff bytes are wiped and never reach the parser: a
+    /// Decides an Admit::sniff file from its first bytes. The sniff bytes sit in a SecretBytes and never reach the parser: a
     /// hit is read again from offset 0 through the same path as Admit::read, so every parse rests on one read.
     std::function<bool(std::string_view)> sniff_hit{};
     /// Reads the code signature of a PE or Mach-O image. Set: an Admit::sniff file whose first kSniffBytes
@@ -784,8 +756,8 @@ struct FileRoot {
     bool links_are_gaps = false;
     /// ADR-0070 D8, for the per-user key directories: a file of this root is parsed only when the stamp of the read that
     /// delivered its bytes says root (uid 0) or this owner, AND one hard link; an absent owner or link count refuses.
-    /// Empty: no rule. The check gates the PARSE, not the read: the bytes of a refused file's read sit in a buffer the
-    /// wipe guard zeroes and are never parsed, and nothing of the file reaches a row.
+    /// Empty: no rule. The check gates the PARSE, not the read: the bytes of a refused file's read sit in a SecretBytes
+    /// that wipes its block when it is destroyed and are never parsed, and nothing of the file reaches a row.
     std::optional<std::uint64_t> owner{};
     /// Names the file whose presence beside a file's objects says a key is associated with them (`X.pub` names `X`), or
     /// empty for none. Answered from ONE directory listing: no open, no stat and no read of the named file.
@@ -934,9 +906,9 @@ public:
     RangeReader(const RangeReader&) = delete; // a copy would carry its own counters and fork the budget
     RangeReader& operator=(const RangeReader&) = delete;
 
-    /// Reads `len` bytes at `offset` into `out` (declared by the caller with its wipe guard): fewer only at the end of the
+    /// Reads `len` bytes at `offset` into `out`, a wiping buffer: fewer only at the end of the
     /// file (the contract of binary_header::ReadAt). False: the read ended short, `out` is empty and stop() says how.
-    [[nodiscard]] bool read_into(std::uint64_t offset, std::size_t len, std::string& out) {
+    [[nodiscard]] bool read_into(std::uint64_t offset, std::size_t len, yuzu::shared::SecretBytes& out) {
         if (stop_ != RangeStop::none)
             return false;
         if (len > left_ || calls_ >= kMaxCalls) {
@@ -952,7 +924,6 @@ public:
         rd::ReadResult r = rd::read_bounded(
             [&](std::uint64_t off, std::size_t n) { return leg_.read_chunk(path_, off, n); }, offset, b, leg_.now, leg_.stop,
             stamp_);
-        const WipeOnExit wipe{r.bytes}; // what is not handed on is wiped here
         switch (r.stop) {
         case rd::ReadStop::complete: // the file ended inside the range: the locator reads a short answer as truncated
         case rd::ReadStop::budget_bytes: out = std::move(r.bytes); return true; // exactly `len` bytes
@@ -969,10 +940,10 @@ public:
     /// The same as binary_header::ReadAt wants it: the bytes, or nullopt when the read ended short. The headers the locators
     /// read are public file structure, so these bytes are not wiped; a signature region is read with read_into.
     [[nodiscard]] std::optional<std::string> read(std::uint64_t offset, std::size_t len) {
-        std::string bytes;
+        yuzu::shared::SecretBytes bytes;
         if (!read_into(offset, len, bytes))
             return std::nullopt;
-        return bytes;
+        return std::string(bytes.view());
     }
 
     [[nodiscard]] RangeStop stop() const noexcept { return stop_; }
@@ -1190,17 +1161,15 @@ struct Located {
                 }
                 const auto len = static_cast<std::size_t>(range.size);
                 // the first read is classified before the second, the second before any compare
-                std::string first;
-                const WipeOnExit wipe_first{first};
+                yuzu::shared::SecretBytes first;
                 if (!ranges.read_into(range.offset, len, first))
                     return ended_short();
-                std::string second;
-                const WipeOnExit wipe_second{second};
+                yuzu::shared::SecretBytes second;
                 if (!ranges.read_into(range.offset, len, second))
                     return ended_short();
                 if (first != second) // both buffers are in memory: compared as they are
                     return emit_gap(path, {"partial", "store_changed_during_read"});
-                ParsedFile parsed = root.parse_signature(name, format, first);
+                ParsedFile parsed = root.parse_signature(name, format, first.view());
                 for (FileObject& o : parsed.objects) {
                     if (f.parsed.objects.size() >= kMaxCertsPerContainer) {
                         detail::push_unique(f.parsed.gaps, {"partial", "walk_budget"});
@@ -1217,9 +1186,9 @@ struct Located {
             found = std::move(f);
             return true;
         };
-        // The sniff and the read of ONE file. Every buffer a read returns is wiped by a guard declared with it, so no
-        // exit after the read returned (a return, a refusal, a throw from the parser) skips the wipe; what the reader
-        // held when a read failed or threw is not wiped (fs_read.hpp). True: the walk stops at this file (it yields
+        // The sniff and the read of ONE file. Every buffer a read returns is a SecretBytes, which wipes its whole block
+        // when it is destroyed, so no exit after the read returned (a return, a refusal, a throw from the parser)
+        // skips the wipe; a read that failed or threw hands back no bytes (fs_read.hpp). True: the walk stops at this file (it yields
         // objects, a gap, or a cut that the next slice reads again).
         const auto process = [&](const std::string& name, const std::string& path, Admit admit,
                                  const DirRule* rule) -> bool {
@@ -1256,7 +1225,6 @@ struct Located {
                 rd::ReadResult sniff = rd::read_bounded(
                     [&](std::uint64_t off, std::size_t n) { return leg.read_chunk(path, off, n); }, 0,
                     budget_of(kSniffBytes, kSniffBytes), leg.now, leg.stop);
-                const WipeOnExit wipe_sniff{sniff.bytes};
                 if (sniff.stop == rd::ReadStop::failed) { // a file that could not be sniffed is a gap, never a clean miss
                     if (const auto gap = detail::read_gap(sniff.status))
                         return emit_gap(path, *gap);
@@ -1270,10 +1238,10 @@ struct Located {
                     return emit_gap(path, {"partial", "deadline_exceeded"});
                 if (stamp_refused(sniff.stamp))
                     return emit_gap(path, {"partial", "owner_or_link_refused"});
-                image = binary_format_of(sniff.bytes);
+                image = binary_format_of(sniff.bytes.view());
                 if (image != BinaryFormat::none)
                     image_stamp = sniff.stamp;
-                else if (!(root.sniff_hit && root.sniff_hit(sniff.bytes)))
+                else if (!(root.sniff_hit && root.sniff_hit(sniff.bytes.view())))
                     return false;
             }
             if (image != BinaryFormat::none) { // an image is read by range or not at all, never whole
@@ -1295,7 +1263,6 @@ struct Located {
                     0, budget_of(kFileWindowBytes, kFileChunkBytes), leg.now, leg.stop);
             };
             rd::ReadResult read = read_whole();
-            const WipeOnExit wipe_read{read.bytes};
             Found f;
             f.path = path;
             if (read.stop == rd::ReadStop::stopped) // what a cut read held is read again, never parsed in part
@@ -1306,7 +1273,6 @@ struct Located {
                     return emit_gap(path, {"partial", "deadline_exceeded"});
                 chunk_calls = 0;
                 rd::ReadResult again = read_whole();
-                const WipeOnExit wipe_again{again.bytes};
                 // The second read is classified BEFORE its content is compared: one that failed or was cut is that,
                 // never a content change. In every case nothing from the file is parsed or emitted.
                 if (again.stop == rd::ReadStop::failed && again.status != rd::ReadStatus::changed) {
@@ -1330,7 +1296,7 @@ struct Located {
                     return emit_gap(path, {"partial", "owner_or_link_refused"});
                 if (read.stop != rd::ReadStop::complete) // a file over the window, or out of time: what was read is parsed
                     f.parsed.gaps.push_back({"partial", read.stop == rd::ReadStop::budget_bytes ? "walk_budget" : "deadline_exceeded"});
-                ParsedFile parsed = parse_and_wipe(rule != nullptr && rule->parse ? rule->parse : root.parse, name, read.bytes);
+                ParsedFile parsed = (rule != nullptr && rule->parse ? rule->parse : root.parse)(name, read.bytes.view());
                 // a parser answers deadline_exceeded only when the action's stop cut it (a key derivation): the file
                 // is parsed whole by a later slice, not in part now
                 if (tries_remain() &&
@@ -1465,7 +1431,7 @@ struct Located {
         for (std::size_t k = skip; k < found->parsed.objects.size(); ++k) {
             FileObject& o = found->parsed.objects[k];
             Item item;
-            item.id = sc::object_id({o.der.data(), o.der.size()});
+            item.id = sc::object_id(o.der.view());
             item.kind = o.kind;
             item.der_len = o.der.size();
             item.over_object_bound = o.der.size() > sc::kMaxObjectBytes;
@@ -1505,11 +1471,10 @@ struct Located {
 /// `openssl.aux.*` properties) and `X509 CERTIFICATE` blocks, every block of a file, and a file with no PEM
 /// marker that frames as one DER certificate. A `.p11-kit` file goes through the p11-kit parser. A block with
 /// any other label is counted by scan_pem and never decoded. A DER file is accepted only when its opening walks
-/// as a certificate (CertWalk::certificate_shaped), so a DER key, request or CRL is not one. The caller wipes
-/// `bytes` (parse_and_wipe).
-[[nodiscard]] inline ParsedFile parse_cert_file(const std::string& name, std::string& bytes, bool p11kit_only = false) {
+/// as a certificate (CertWalk::certificate_shaped), so a DER key, request or CRL is not one.
+[[nodiscard]] inline ParsedFile parse_cert_file(const std::string& name, std::string_view bytes, bool p11kit_only = false) {
     ParsedFile out;
-    const auto as_span = [](const std::string& s) {
+    const auto as_span = [](std::string_view s) {
         return std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(s.data()), s.size());
     };
     if (name.ends_with(".p11-kit")) {
@@ -1520,7 +1485,7 @@ struct Located {
                 continue;
             }
             FileObject object;
-            object.der.assign(o.der.begin(), o.der.end());
+            assign_der(object, o.der.view());
             object.offset = o.offset;
             object.props = std::move(o.props);
             out.objects.push_back(std::move(object));
@@ -1540,17 +1505,18 @@ struct Located {
             }
             FileObject o;
             o.offset = block.offset;
+            const auto body_of = as_span(block.der->view());
             if (block.label == "TRUSTED CERTIFICATE") {
-                const auto body = as_span(*block.der);
+                const auto body = body_of;
                 const auto len = sc::der_object_length(body);
                 if (!len) {
                     detail::push_unique(out.gaps, {"partial", "unreadable_file"});
                     continue;
                 }
-                o.der.assign(body.begin(), body.begin() + static_cast<std::ptrdiff_t>(*len));
+                o.der.assign(body.first(*len));
                 o.props = yuzu::certificates_x509::decode_trust_aux(body);
             } else {
-                o.der.assign(block.der->begin(), block.der->end());
+                o.der.assign(body_of);
             }
             out.objects.push_back(std::move(o));
         }
@@ -1560,7 +1526,7 @@ struct Located {
         const auto walk = sc::walk_certificate(as_span(bytes));
         if (walk.certificate_shaped()) { // a capped or malformed certificate is still one: it decodes as failed
             FileObject o;
-            o.der.assign(bytes.begin(), bytes.end());
+            assign_der(o, bytes);
             out.objects.push_back(std::move(o));
         }
     }
@@ -1716,7 +1682,7 @@ struct Stage {
 struct SliceEnv {
     const Request* request = nullptr;
     std::function<std::vector<Source>()> make_plan; ///< the one bound stage when `stages` is empty
-    st::Key key{};
+    yuzu::shared::SecretArray<st::kKeyBytes> key{}; ///< the cursor key, wiped with the env
     std::function<bool()> device_busy; ///< empty: never busy; asked after the first stage's plan is built
     std::function<bool()> stop;        ///< empty: never; true ends the slice between two objects (a deadline)
     DecodeFn decode;                   ///< decode_object (certificates_ssh_openpgp.hpp) in production: one decoder per kind
@@ -1770,7 +1736,7 @@ struct SourceRun {
     };
     if (!req.error.empty())
         return invalid(req.error);
-    if (!st::key_is_set(env.key)) {
+    if (!st::key_is_set(env.key.value)) {
         trailer("internal_error", "key_unavailable", 0, false);
         return result;
     }
@@ -1781,7 +1747,7 @@ struct SourceRun {
         stages.push_back({env.make_plan, true});
     CursorState cur;
     if (!req.cursor.empty()) {
-        const auto decoded = decode_cursor(req.cursor, env.key, env.cursor);
+        const auto decoded = decode_cursor(req.cursor, env.key.value, env.cursor);
         if (!decoded || decoded->query != req.query_hash || decoded->stage >= stages.size())
             return invalid("bad_cursor");
         cur = *decoded;
@@ -1932,7 +1898,6 @@ struct SourceRun {
                             ended = true;
                             break;
                         }
-                        const WipeBytesOnExit wipe_item{item.bytes};
                         try { // one object that cannot be decoded or written must not fail every slice that reads it
                             if (std::ranges::any_of(item.occ.props, [](const sc::Prop& p) { return p.over_bound; })) {
                                 // a property over its bound is a prop row with no value: the source is partial
@@ -2046,7 +2011,7 @@ struct SourceRun {
     next.prior_gaps = gaps;
     next.sequence = cur.sequence + 1;
     if (ended) {
-        const std::string token = encode_cursor(next, env.key, env.cursor);
+        const std::string token = encode_cursor(next, env.key.value, env.cursor);
         if (token.empty()) { // a position too long to seal: refuse rather than loop
             trailer("internal_error", "cursor_unavailable", cur.sequence, false);
             return result;

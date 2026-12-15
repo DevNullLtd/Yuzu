@@ -1660,10 +1660,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                              detail::SseEvent sse;
                              sse.event_type = served->event_type;
                              sse.data = std::to_string(served->id) + "\n" + served->data;
-                             {
-                                 std::lock_guard<std::mutex> lk(sink_state->mu);
-                                 sink_state->queue.push_back(std::move(sse));
-                             }
+                             // Bounded, drop-oldest: the provider writes with the
+                             // connection mutex released, so a slow client's queue is what
+                             // grows, and the cap stops it.
+                             detail::enqueue_bounded(sink_state, std::move(sse));
                              sink_state->cv.notify_one();
                          } catch (...) {
                              // A projection failure drops the event for this stream.
@@ -1689,16 +1689,25 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                          // predicate shape as the /events and /api/v1/events
                          // siblings — see StreamBudget::closing()'s doc comment.
                          sink_state->cv.wait_for(lk, std::chrono::seconds(3), [&] {
-                             return !sink_state->queue.empty() || sink_state->closed.load() ||
+                             return !sink_state->queue.empty() ||
+                                    sink_state->dropped_total.load() > 0 ||
+                                    sink_state->closed.load() ||
                                     (stream_budget && stream_budget->closing());
                          });
                          if (sink_state->closed.load() ||
                              (stream_budget && stream_budget->closing()))
                              return false;
-                         while (!sink_state->queue.empty()) {
-                             auto ev = std::move(sink_state->queue.front());
-                             sink_state->queue.pop_front();
-
+                         // Write with the connection mutex released: a bus listener
+                         // takes it to enqueue, and its publisher may be holding a
+                         // per-run lock (see detail::take_queued_events).
+                         const auto dropped = sink_state->dropped_total.exchange(0);
+                         auto batch = detail::take_queued_events(lk, *sink_state);
+                         if (dropped > 0) {
+                             const std::string frame = detail::events_dropped_frame(dropped);
+                             if (!s.write(frame.data(), frame.size()))
+                                 return false;
+                         }
+                         for (auto& ev : batch) {
                              // Split <id>\n<data>
                              std::string id_part, data_part;
                              if (auto nl = ev.data.find('\n'); nl != std::string::npos) {

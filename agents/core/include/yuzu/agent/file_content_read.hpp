@@ -26,6 +26,10 @@
  * (fs_read::stamped_chunk), so a rewrite during the read is `changed` and no bytes are returned; eof is a short
  * read, never the stamped size.
  *
+ * THE BYTES ARE A WIPING TYPE. The chunk's bytes are a SecretBytes (agents/shared/secret_bytes.hpp), allocated in the
+ * worker and moved through the single-flight driver to the caller, so the one block is zeroed when its last owner is
+ * destroyed.
+ *
  * DEVICE LOAD IS THE CALLER'S. This call checks no device load and yields to none: a caller that must back off a
  * busy device passes fs_read::read_bounded a stop hook (file_search::LoadTracker is the existing one), asked
  * before every chunk.
@@ -85,6 +89,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace yuzu::agent {
@@ -109,9 +114,10 @@ struct FileContentRead {
                                                                   std::chrono::milliseconds deadline);
 
 /// The chunk a caller hands fs_read::read_bounded: the answer when the call completed, else an `unanswered` chunk.
-[[nodiscard]] inline yuzu::shared::fs_read::Chunk chunk_of(const FileContentRead& read) {
+/// The chunk moves out of `read`: its bytes have one owner at a time.
+[[nodiscard]] inline yuzu::shared::fs_read::Chunk chunk_of(FileContentRead&& read) {
     if (read.status == BoundedStatus::Completed)
-        return read.chunk;
+        return std::move(read.chunk);
     yuzu::shared::fs_read::Chunk none;
     none.status = yuzu::shared::fs_read::ReadStatus::unanswered;
     return none;
@@ -133,6 +139,11 @@ YUZU_EXPORT void set_file_content_for_test(FileContentFn fn, bool enable) noexce
 /// `setiopolicy_np` cannot be made to do on a healthy host. A no-op on every other OS. It can only make the
 /// read refuse.
 YUZU_EXPORT void set_dataless_guard_failure_for_test(bool fail) noexcept;
+
+/// TEST SEAM: sets the wipe hook of agent core's image (agents/shared/secret_bytes.hpp). A SecretBytes destroyed in
+/// agent core text, such as the late chunk of an abandoned read, runs this image's copy of the hook, which a test
+/// image cannot reach by name. Null restores production. It is the only store to the hook under agents/.
+YUZU_EXPORT void set_secret_wipe_hook_for_test(yuzu::shared::detail::WipedHook hook) noexcept;
 
 } // namespace detail
 

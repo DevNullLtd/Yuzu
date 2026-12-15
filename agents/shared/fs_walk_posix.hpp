@@ -361,13 +361,13 @@ struct Acquired {
 
 /// pread_range over an injected read: `read_once(offset, buf, len)` answers what ::pread answers (bytes read, 0 at
 /// end of file, -1 with errno set). The seam a unit test drives with short reads, EINTR and errors.
-template <class ReadOnce>
-[[nodiscard]] std::optional<std::string> pread_range_with(ReadOnce&& read_once, std::uint64_t offset, std::size_t len) {
+template <class Buf = std::string, class ReadOnce>
+[[nodiscard]] std::optional<Buf> pread_range_with(ReadOnce&& read_once, std::uint64_t offset, std::size_t len) {
     constexpr auto kMaxOffset = static_cast<std::uint64_t>(std::numeric_limits<off_t>::max());
     // A short answer means end of file to the caller, so an oversized request is refused, not cut.
     if (len > posix_detail::kMaxReadAt || offset > kMaxOffset || len > kMaxOffset - offset)
         return std::nullopt;
-    std::string out(len, '\0');
+    Buf out(len, '\0');
     std::size_t got = 0;
     while (got < len) {
         const ssize_t n = read_once(static_cast<off_t>(offset + got), out.data() + got, len - got);
@@ -381,11 +381,12 @@ template <class ReadOnce>
         got += static_cast<std::size_t>(n);
     }
     out.resize(got);
-    return out;
+    return std::optional<Buf>{std::move(out)};
 }
 
-[[nodiscard]] inline std::optional<std::string> pread_range(int fd, std::uint64_t offset, std::size_t len) {
-    return pread_range_with([fd](off_t at, char* buf, std::size_t n) { return ::pread(fd, buf, n, at); }, offset, len);
+template <class Buf = std::string>
+[[nodiscard]] std::optional<Buf> pread_range(int fd, std::uint64_t offset, std::size_t len) {
+    return pread_range_with<Buf>([fd](off_t at, char* buf, std::size_t n) { return ::pread(fd, buf, n, at); }, offset, len);
 }
 
 /// Types one entry of the directory `dir` (open as `dir_fd`). A path in `network_mounts` is

@@ -43,9 +43,9 @@
  * hash lowercasing, whole-string max_bytes parsing + zero-normalization, the
  * file-exists/absent default, and the debounce window sourced from
  * parse_resilience_params over the remediation block. It does NOT carry the
- * watch TARGET (that is spark_spec_from_rule's job) or an enforce/remediation
- * mode - the spark evaluators are detection-only through this rung (rung 3 is
- * when spark gains enforcement), so RuleAssertion has no field for it yet.
+ * watch TARGET (that is spark_spec_from_rule's job). It does carry the enforce
+ * flag, the registry value type and the retry policy; the spark evaluators are
+ * detection-only and do not read them.
  * `settle_ms` (file-hash-equals' mid-write notification coalescing window) is a
  * FileGuard-mechanism-level concern with no RuleAssertion field and no spark
  * FileSparkParams equivalent - an ACCEPTED behavioral delta from legacy
@@ -222,12 +222,11 @@ rule_assertion_from_rule(const yuzu::guardian::v1::GuaranteedStateRule& rule) {
     RuleAssertion out;
     out.rule_id = rule.rule_id();
     out.rule_name = rule.name();
+    // Same test as start_guard_for_rule_locked(): any other mode is audit, never a rejection.
+    out.enforce = (rule.enforcement_mode() == "enforce");
 
-    // debounce_ms: single-sourced via parse_resilience_params over the
-    // remediation block's params - identical to every legacy guard branch. The
-    // returned ResilienceConfig itself (remediation MODE) is intentionally
-    // discarded: spark is detection-only through this rung (enforcement lands
-    // rung 3), so only the debounce window applies here.
+    // debounce_ms and the retry policy: single-sourced via parse_resilience_params
+    // over the remediation block's params - identical to every legacy guard branch.
     //
     // Fallback default (#3388): legacy's 1000ms default suits its notification-
     // driven model (no scheduled re-evaluation). Spark's convergence scheduler
@@ -296,7 +295,7 @@ rule_assertion_from_rule(const yuzu::guardian::v1::GuaranteedStateRule& rule) {
                       log_id_token(out.rule_id), spark_type_token(*spark_type),
                       *default_debounce_ms);
     }
-    (void)parse_resilience_params(get, out.debounce_ms, *default_debounce_ms);
+    out.resilience = parse_resilience_params(get, out.debounce_ms, *default_debounce_ms);
 
     const std::string& atype = assertion.type();
     switch (*spark_type) {
@@ -356,6 +355,7 @@ rule_assertion_from_rule(const yuzu::guardian::v1::GuaranteedStateRule& rule) {
         out.kind = AssertionKind::RegistryEquals;
         out.expected_value = detail::guardian_assertion_param(assertion, "expected");
         out.value_name = detail::guardian_assertion_param(assertion, "value_name");
+        out.value_type = detail::guardian_assertion_param(assertion, "value_type");
         return out;
     default:
         return std::unexpected("spark type has no assertion mapping"); // Interval/Startup/Disk

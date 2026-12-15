@@ -414,8 +414,8 @@ Verified safe to change now:
   unresolved after `backend_op_deadline` (5 s by default, `guardian_spark_runtime.hpp`) is
   abandoned as Wedged by the maintenance pass on the next heartbeat tick: it is counted as a failed
   resolution in the arm-acknowledgment ledger, the policy generation is held and not acknowledged,
-  an identical re-push is Suppressed for up to `kWedgeSuppressMaxDecisions` (10) decisions, and a
-  forced Reapply after that does not unstick the wedged claim (`guardian_arm_ack.hpp`). The claim
+  an identical re-push is Suppressed for up to `kWedgeSuppressMaxDecisions` (10) decisions and only while the Application is
+  younger than `kWedgeSuppressMaxAge` (270 s), and a forced Reapply after that does not unstick the wedged claim (`guardian_arm_ack.hpp`). The claim
   is released only when the blocked worker returns: a late success is adopted, a late failure lets
   the next push re-arm the rule. The blocked worker also holds the engine's per-type
   mechanism-operations mutex (`spark_engine.cpp`), so other File arms and disarms queue behind it.
@@ -897,19 +897,16 @@ true) or from a fresh successful application. When the wedged claim pops without
 recovery (a late refusal, a throw, a failed adoption, or a completed compensating
 teardown) the live re-read in `decide_retry()` no longer finds an outstanding wedge,
 the next identical push is a Reapply, and the rule re-arms through the normal path.
-**Safety valve:** `decide_retry()` suppresses on a wedge at most
-`kWedgeSuppressMaxDecisions` (10) times per Application, then returns one forced
-Reapply; the counter is reset by `begin_full_application()`, `begin_delta_application()` and `retire()` (#5547: a delta replacement restarts it too, so alternating deltas and full pushes give no per-wedge elapsed-time bound). It is a
-decision-count bound, not a wall-clock one: `decide_retry()` has one production caller
-(`apply_rules()`), so it counts pushes. The push interval is
-`ceil(25 s / heartbeat) x heartbeat` (the server's 25 s minimum rounded up to a whole
-number of heartbeats), so at the 30 s default heartbeat the forced Reapply is about 330 s
-(eleven pushes) after the hold starts, about 275 s at a 25 s heartbeat (later if jitter
-delays a push to the next heartbeat), and other
-heartbeat intervals scale. Since #5612 the server also backs off an agent that stays behind
-(25 s doubling to 300 s), so these figures apply only while the interval is at 25 s; at
-the 30 s heartbeat the first forced Reapply of a continuous hold is about 42 minutes in and
-later ones about 55 minutes apart (arithmetic). The forced Reapply re-arms every
+**Safety valve:** `decide_retry()` returns a forced Reapply once it has suppressed on a
+wedge `kWedgeSuppressMaxDecisions` (10) times in an Application, or once the Application is
+`kWedgeSuppressMaxAge` (270 s) old, whichever comes first (#10432). Both are reset by
+`begin_full_application()`, `begin_delta_application()` and `retire()` (#5547: a delta
+replacement restarts them, so alternating deltas and full pushes give no per-wedge
+elapsed-time bound). `decide_retry()` has one production caller (`apply_rules()`), so
+neither acts without a push. The server backs off an agent that stays behind (25 s doubling
+to 300 s, #5612): at the 30 s heartbeat the first forced Reapply of a continuous hold is
+about 7 minutes in and later ones about 5 minutes apart (arithmetic).
+The forced Reapply re-arms every
 rule in the push that is not healthy and unchanged (#4415, flip gate AC-18; every rule before
 it) but does NOT unstick the wedged claim (an identical re-observation
 returns the existing claim); it bounds the dependence on the suppress classification
@@ -1019,7 +1016,7 @@ retries), so corroborate with `yuzu.guardian_arm_failed`/`arm_pending`, the
 compensation age/deadline tags and the agent log before concluding wedge); (2) #5459 added no server back-off (FU-13 in the flip gate, tracked on #5504) and #5612 adds one, so a held agent
 costs one `guaranteed_state.reconcile` audit row per push, about one per 30 s
 heartbeat at first and one per 300 s once backed off (the push interval is `ceil(25 s / heartbeat) x heartbeat`, so other intervals scale), plus a forced Reapply
-after every 10 suppressed pushes from the safety valve (about 42 minutes in, then about every 55, at the 30 s heartbeat) (before #4415 a full teardown and re-arm of every rule;
+after every 10 suppressed pushes from the safety valve, or once the Application is 270 s old (about 7 minutes in, then about every 5, at the 30 s heartbeat) (before #4415 a full teardown and re-arm of every rule;
 since then only of a rule that is not healthy and unchanged, AC-18, and a healthy same-type
 sibling no longer turns every later push into a Reapply, AC-16) (re-arm recaptures only
 a Spark-first-captured `FileHashEquals` baseline that was lost, never written or overwritten, #4045: the
@@ -1312,8 +1309,8 @@ design is mentioned it is named as the earlier design.
   outstanding wedge was found the old result stands (empty `pending` is Reapply, which
   preserves the failed-generation-persist retry, sec-1/arch-1; non-empty all-pending is
   Suppress). Otherwise the safety valve applies: after
-  `kWedgeSuppressMaxDecisions` (10) wedge suppressions one forced Reapply, and the
-  counter resets in `begin_full_application()`, `begin_delta_application()` and `retire()`; else Suppress. A popped,
+  `kWedgeSuppressMaxDecisions` (10) wedge suppressions, or once the Application is
+  `kWedgeSuppressMaxAge` (270 s) old, one forced Reapply, and both reset in `begin_full_application()`, `begin_delta_application()` and `retire()`; else Suppress. A popped,
   late-failed claim therefore never suppresses, even before the next drain (its sticky
   `Wedged` status may remain, but it is no longer the Dispatched FIFO front).
 - **The "outstanding wedge" classification (formerly the "K-eligibility gap").**
@@ -2494,6 +2491,17 @@ rung-2 parity assertion — not assumed from the mechanism's edge behavior.
 
 ## Enforce path (ADR-0021 Decision 3 amendment)
 
+**Update 2026-12-13: the built design differs from the text below.** Enforce does not
+run on the queued-consumer thread and there is no enforce lane. Each evaluation of an
+enforce Registry or Service rule hands a signal to `GuardianFixCoordinator`, which
+holds the retry policy and writes on its own detached fixer threads (one per watched
+key, 64, plus one shared overflow thread for the keys beyond that), with no class
+quota and no executor deadline, so a blocking write does not block detection or the
+consumer thread; it holds its own fixer thread. A signal is derived
+from a live re-read, not from the queued edge: a dropped edge is picked up by the next
+convergence sweep. See `guardian_fix_coordinator.hpp` and delta registry B1. The text
+below is kept as the decision history.
+
 **Once the rung-3 enforce cutover lands, all Guardian enforce runs on the queued-consumer thread, not inline** (rung 2 is observe-only — see §Kill-switch for what enforces during the rung-2 window).
 
 Today, service remediation (`StartServiceW`/`ControlService` on Windows; systemd
@@ -2991,6 +2999,11 @@ paragraph above it) predate the implementation ladder's later resequencing: "run
 there is impl-rung-7 (the `prefer_spark` flip, rung 7.7); "rung 3"/"rung 5" are the
 P3 enforce cutover / P5 legacy deletion in the post-flip programme. Current gate
 state: `docs/spark-flip-gate.md`.*
+
+**Update 2026-12-13:** the built Spark path writes for Windows Registry and Service
+enforce rules (see §Enforce path), so the detect-only window described below does not
+apply to them. `--spark-fix-disable` stops those writes without selecting the legacy
+path. The paragraph below is kept as the decision history.
 
 `--spark-disable` default posture: **observe rung (2)** defaults to the spark path
 (safe, detection-only); the **enforce and deletion rungs (3, 5)** default to the
