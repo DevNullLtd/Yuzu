@@ -1,0 +1,242 @@
+/**
+ * test_cert_budget.cpp -- the one certificate read budget of agents/shared/cert_budget.hpp. Pure: the clock is a
+ * variable the test moves, the stop is a flag the test raises.
+ *
+ * MUTATION NOTES (each case FAILS if the named rule is removed):
+ *  - step: not counting a step, or counting it after the refusal, fails the N-ok-N+1-refused case; skipping the
+ *    deadline or the stop fails the two time cases; a refusal that is not sticky fails the stays-stopped cases.
+ *  - objects and octets: charging the octets apart from the object, or comparing with > where >= is meant, fails
+ *    the two exact-limit cases.
+ *  - production limits: any of the six constants changed fails the pin case (the KDF three are not to move without
+ *    a measurement, #9569).
+ *  - production_budget: a deadline set by the factory fails the no-deadline case; a clock or stop not carried fails
+ *    the carried case.
+ *  - KDF: the per-call, total and safe limits each answer their own stop; a refused derivation that is charged, or
+ *    a refusal that is not sticky, fails the KDF case.
+ *  - reason table: a stop with no reason, or a reason outside the three table tokens, fails the table case.
+ *  - nesting: a decoder that builds its own budget instead of taking the caller's fails the two-decoder case.
+ */
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <cert_budget.hpp>
+
+#include <chrono>
+#include <string_view>
+
+namespace cert = yuzu::shared::cert;
+
+namespace {
+
+using TimePoint = std::chrono::steady_clock::time_point;
+
+/// A clock the test moves.
+struct FakeClock {
+    TimePoint now{};
+    cert::Budget::Clock fn() {
+        return [this] { return now; };
+    }
+};
+
+cert::BudgetLimits small(std::uint64_t steps = 8, std::size_t objects = 4, std::uint64_t bytes = 100) {
+    cert::BudgetLimits l;
+    l.steps = steps;
+    l.objects = objects;
+    l.bytes = bytes;
+    return l;
+}
+
+/// Two stand-ins for nested decoders: each reads `n` items of the caller's budget and never builds one.
+std::size_t inner_decoder(cert::Budget& budget, std::size_t n) {
+    std::size_t done = 0;
+    for (; done < n && budget.step(); ++done) {
+    }
+    return done;
+}
+
+std::size_t outer_decoder(cert::Budget& budget, std::size_t n) {
+    std::size_t done = 0;
+    for (std::size_t i = 0; i < 2; ++i)
+        done += inner_decoder(budget, n);
+    return done;
+}
+
+} // namespace
+
+TEST_CASE("cert budget: a caps-only budget never stops on time", "[cert][budget]") {
+    cert::Budget b(small(1000), {}, std::nullopt, {});
+    for (int i = 0; i < 1000; ++i)
+        REQUIRE(b.step());
+    REQUIRE(b.ok());
+    REQUIRE(b.stopped() == cert::BudgetStop::none);
+}
+
+TEST_CASE("cert budget: an expired deadline stops at the first step, on the injected clock", "[cert][budget]") {
+    FakeClock clock;
+    cert::Budget b(small(), clock.fn(), clock.now + std::chrono::seconds(5), {});
+    REQUIRE(b.step());
+    clock.now += std::chrono::seconds(5);
+    REQUIRE_FALSE(b.step());
+    REQUIRE(b.stopped() == cert::BudgetStop::deadline);
+    // sticky: the clock going back does not revive it
+    clock.now = {};
+    REQUIRE_FALSE(b.step());
+    REQUIRE_FALSE(b.admit_object(1));
+    REQUIRE(b.stopped() == cert::BudgetStop::deadline);
+
+    FakeClock late;
+    late.now = TimePoint{} + std::chrono::seconds(10);
+    cert::Budget past(small(), late.fn(), TimePoint{} + std::chrono::seconds(10), {});
+    REQUIRE_FALSE(past.step());
+    REQUIRE(past.steps() == 0);
+}
+
+TEST_CASE("cert budget: the stop callback stops it and it stays stopped", "[cert][budget]") {
+    bool raised = false;
+    cert::Budget b(small(), {}, std::nullopt, [&] { return raised; });
+    REQUIRE(b.step());
+    raised = true;
+    REQUIRE_FALSE(b.step());
+    REQUIRE(b.stopped() == cert::BudgetStop::stop);
+    raised = false;
+    REQUIRE_FALSE(b.step());
+    REQUIRE_FALSE(b.admit_kdf(1));
+    REQUIRE(b.stopped() == cert::BudgetStop::stop);
+}
+
+TEST_CASE("cert budget: N steps are read and the N+1th is refused", "[cert][budget]") {
+    cert::Budget b(small(5), {}, std::nullopt, {});
+    for (int i = 0; i < 5; ++i)
+        REQUIRE(b.step());
+    REQUIRE_FALSE(b.step());
+    REQUIRE(b.stopped() == cert::BudgetStop::steps);
+    REQUIRE(b.steps() == 5);
+}
+
+TEST_CASE("cert budget: kMaxCertsPerSource objects are admitted and one more is refused", "[cert][budget]") {
+    cert::Budget b(cert::BudgetLimits{}, {}, std::nullopt, {});
+    for (std::size_t i = 0; i < cert::kMaxCertsPerSource; ++i)
+        REQUIRE(b.admit_object(1));
+    REQUIRE(b.objects() == cert::kMaxCertsPerSource);
+    REQUIRE_FALSE(b.admit_object(1));
+    REQUIRE(b.stopped() == cert::BudgetStop::objects);
+    REQUIRE(b.objects() == cert::kMaxCertsPerSource);
+}
+
+TEST_CASE("cert budget: octets totalling the limit are admitted and one more octet is refused", "[cert][budget]") {
+    cert::Budget b(small(8, 10, 100), {}, std::nullopt, {});
+    REQUIRE(b.admit_object(60));
+    REQUIRE(b.admit_object(40));
+    REQUIRE(b.bytes() == 100);
+    REQUIRE_FALSE(b.admit_object(1));
+    REQUIRE(b.stopped() == cert::BudgetStop::bytes);
+    REQUIRE(b.objects() == 2);
+
+    cert::Budget whole(small(8, 10, 100), {}, std::nullopt, {});
+    REQUIRE_FALSE(whole.admit_object(101));
+    REQUIRE(whole.objects() == 0);
+}
+
+TEST_CASE("cert budget: the production limits are pinned", "[cert][budget]") {
+    STATIC_REQUIRE(cert::kMaxCertsPerSource == 4096);
+    STATIC_REQUIRE(cert::kMaxDecodeSteps == 16'777'216);
+    STATIC_REQUIRE(cert::kMaxDecodedBytes == 16u * 1024 * 1024);
+    STATIC_REQUIRE(cert::kKdfMaxIterations == 1'000'000);
+    STATIC_REQUIRE(cert::kKdfMaxTotalIterations == 3'000'000);
+    STATIC_REQUIRE(cert::kKdfMaxEncryptedSafes == 16);
+
+    const cert::BudgetLimits l;
+    REQUIRE(l.steps == 16'777'216);
+    REQUIRE(l.objects == 4096);
+    REQUIRE(l.bytes == 16u * 1024 * 1024);
+    REQUIRE(l.kdf_call == 1'000'000);
+    REQUIRE(l.kdf_total == 3'000'000);
+    REQUIRE(l.kdf_safes == 16);
+}
+
+TEST_CASE("cert budget: production_budget carries the production limits, the clock and the stop, and no deadline",
+          "[cert][budget]") {
+    FakeClock clock;
+    bool raised = false;
+    cert::Budget b = cert::production_budget(clock.fn(), [&] { return raised; });
+    REQUIRE_FALSE(b.deadline().has_value());
+    REQUIRE(b.limits().steps == cert::kMaxDecodeSteps);
+    REQUIRE(b.limits().objects == cert::kMaxCertsPerSource);
+    REQUIRE(b.limits().bytes == cert::kMaxDecodedBytes);
+    REQUIRE(b.limits().kdf_call == cert::kKdfMaxIterations);
+    REQUIRE(b.clock()() == clock.now);
+
+    // far-off clock: no deadline, so time alone never stops it
+    clock.now += std::chrono::hours(24 * 365);
+    REQUIRE(b.step());
+    raised = true;
+    REQUIRE_FALSE(b.step());
+    REQUIRE(b.stopped() == cert::BudgetStop::stop);
+}
+
+TEST_CASE("cert budget: a derivation is admitted against the per-call, total and safe limits, then the stop",
+          "[cert][budget]") {
+    SECTION("one derivation over the per-call limit") {
+        cert::Budget b(cert::BudgetLimits{}, {}, std::nullopt, {});
+        REQUIRE(b.admit_kdf(cert::kKdfMaxIterations));
+        REQUIRE_FALSE(b.admit_kdf(cert::kKdfMaxIterations + 1));
+        REQUIRE(b.stopped() == cert::BudgetStop::kdf_call);
+        REQUIRE(b.derivations() == 1);
+        // sticky: a small derivation after the refusal is refused too
+        REQUIRE_FALSE(b.admit_kdf(1));
+        REQUIRE(b.derivations() == 1);
+    }
+    SECTION("the container's total") {
+        cert::Budget b(cert::BudgetLimits{}, {}, std::nullopt, {});
+        REQUIRE(b.admit_kdf(1'000'000));
+        REQUIRE(b.admit_kdf(1'000'000));
+        REQUIRE(b.admit_kdf(1'000'000));
+        REQUIRE_FALSE(b.admit_kdf(1));
+        REQUIRE(b.stopped() == cert::BudgetStop::kdf_total);
+        REQUIRE(b.derivations() == 3);
+    }
+    SECTION("the encrypted-safe count") {
+        cert::Budget b(cert::BudgetLimits{}, {}, std::nullopt, {});
+        for (std::size_t i = 0; i < cert::kKdfMaxEncryptedSafes; ++i)
+            REQUIRE(b.admit_kdf(1, cert::KdfUse::safe));
+        REQUIRE_FALSE(b.admit_kdf(1, cert::KdfUse::safe));
+        REQUIRE(b.stopped() == cert::BudgetStop::kdf_safes);
+    }
+    SECTION("a check is not a safe") {
+        cert::Budget b(cert::BudgetLimits{}, {}, std::nullopt, {});
+        for (std::size_t i = 0; i < cert::kKdfMaxEncryptedSafes + 4; ++i)
+            REQUIRE(b.admit_kdf(1));
+        REQUIRE(b.ok());
+    }
+    SECTION("the stop is asked after the limits and a refused derivation is not charged") {
+        bool raised = true;
+        cert::Budget b(cert::BudgetLimits{}, {}, std::nullopt, [&] { return raised; });
+        REQUIRE_FALSE(b.admit_kdf(1));
+        REQUIRE(b.stopped() == cert::BudgetStop::stop);
+        REQUIRE(b.derivations() == 0);
+    }
+}
+
+TEST_CASE("cert budget: every stop has a reason and the reasons are the three table tokens", "[cert][budget]") {
+    using S = cert::BudgetStop;
+    REQUIRE(cert::budget_reason(S::none).empty());
+    for (S s : {S::deadline, S::stop}) {
+        REQUIRE(cert::budget_reason(s) == "deadline_exceeded");
+    }
+    for (S s : {S::steps, S::objects, S::bytes, S::memory, S::kdf_total, S::kdf_safes}) {
+        REQUIRE(cert::budget_reason(s) == "resource_exhausted");
+    }
+    REQUIRE(cert::budget_reason(S::kdf_call) == "kdf_over_bound");
+
+    cert::Budget b(small(), {}, std::nullopt, {});
+    b.note_memory();
+    REQUIRE(b.stopped() == S::memory);
+    REQUIRE_FALSE(b.step());
+}
+
+TEST_CASE("cert budget: one budget passed through two nested decoders stops at the cap in total", "[cert][budget]") {
+    cert::Budget b(small(10), {}, std::nullopt, {});
+    // the outer decoder runs the inner one twice with 8 items each: 16 asked, 10 allowed in total
+    REQUIRE(outer_decoder(b, 8) == 10);
+    REQUIRE(b.stopped() == cert::BudgetStop::steps);
+}

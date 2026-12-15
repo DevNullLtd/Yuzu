@@ -591,6 +591,7 @@ agent_test_exe = executable(
     'unit/test_certificates_x509.cpp',        # Wave 2 WP-B: pure libcrypto PEM/DER field extraction
     'unit/test_cert_der.cpp',                 # cert discover: the pure DER reader and certificate walk (agents/shared/cert_der.hpp), spans and typed extensions over the corpus
     'unit/test_cert_object.cpp',              # cert discover: certificate-only PEM framing, object id and occurrence id (agents/shared/cert_object.hpp), pure
+    'unit/test_cert_budget.cpp',              # cert reads: the one budget (nested reads, objects, octets, key derivation, time) and its reason table, pure
     'unit/test_cert_x509_decode.cpp',         # cert discover: decode_x509 (agents/shared/cert_x509.hpp) over the generated corpus, with the truncate-and-flip sweep
     'unit/test_cert_rows_filter.cpp',         # cert discover: the row generator, budgets and key table (cert_rows.hpp) and the predicate filter with its convenience table (cert_filter.hpp), pure
     'unit/test_cert_ssh.cpp',                 # cert discover: SSH key and certificate decode, the three line grammars and the sniff (agents/shared/cert_ssh.hpp), ssh-keygen fixtures
