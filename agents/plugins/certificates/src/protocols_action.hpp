@@ -42,8 +42,9 @@
 // with no boundary call). 2. The cursor `cp1` (agent-sealed under the key discover draws, a label of its own):
 // its mac, then the query it names, before ANY boundary call; no agent state, so a replayed cursor repeats its
 // slice. 3. The sources the request selects, by SourceSpec family and implementation alone (every source has
-// one of each, so there is no row filter). 4. One device-load reading: a busy device answers `busy` with the
-// cursor it was given. 5. Boundaries built once with a fresh work deadline (kProtocolsSliceWork) and sources
+// one of each, so there is no row filter). 4. The busy hook: a call another call holds the slot of, or a device
+// whose load reads busy, answers `busy` with the cursor it was given and builds no boundary (ProtoEnv::busy_reason,
+// certificates_governor.hpp). 5. Boundaries built once with a fresh work deadline (kProtocolsSliceWork) and sources
 // one at a time from the cursor's index. Each source's rows reach the sink as the leg reads them; a source
 // failing, or throwing, is one coverage row and moves no other source.
 //
@@ -492,7 +493,9 @@ struct ProtoEnv {
     const ProtoRequest* request = nullptr;
     std::span<const SourceSpec> plan; ///< plan_windows(), plan_linux() or plan_macos()
     yuzu::shared::SecretArray<st::kKeyBytes> key{}; ///< the cursor key, wiped with the env
-    std::function<bool()> device_busy; ///< empty: never busy
+    /// Asked once, after the cursor and the source selection and ahead of any boundary call: a token ends the slice as
+    /// `busy|<token>` with the cursor it was given; an empty answer or an empty function runs the slice.
+    std::function<std::string_view()> busy_reason;
     /// The real boundaries with `deadline` as the slice's work deadline (out_of_time and every file read use it).
     std::function<Boundaries(std::chrono::steady_clock::time_point deadline)> make_boundaries;
     std::function<std::chrono::steady_clock::time_point()> clock;
@@ -586,12 +589,14 @@ struct Covered {
         return result;
     }
 
-    // 3. one device-load reading
-    if (env.device_busy && env.device_busy()) {
-        if (!req.cursor.empty())
-            write(sc::cursor_row(req.cursor));
-        trailer("busy", "device_busy", cur.sequence, false); // nothing was read: never `complete`
-        return result;
+    // 3. a busy answer builds no boundary and reads nothing
+    if (env.busy_reason) {
+        if (const std::string_view why = env.busy_reason(); !why.empty()) {
+            if (!req.cursor.empty())
+                write(sc::cursor_row(req.cursor));
+            trailer("busy", why, cur.sequence, false); // nothing was read: never `complete`
+            return result;
+        }
     }
 
     // 4. the sources

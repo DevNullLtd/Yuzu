@@ -2286,15 +2286,6 @@ yuzu::shared::SecretArray<yuzu::shared::sealed_token::kKeyBytes> discover_key() 
     return key;
 }
 
-/// One reading, no baseline: memory and battery are judged, the rates need a second reading and are
-/// unchecked. A reading the agent could not finish is every signal unchecked, which is not busy.
-bool discover_device_busy() {
-    const auto read = yuzu::agent::read_device_load({}, yuzu::agent::kDeviceLoadDeadline);
-    if (read.status != yuzu::agent::BoundedStatus::Completed)
-        return false;
-    return yuzu::shared::file_search::judge_load(0, read.reading, yuzu::shared::file_search::LoadLimits{}).busy != 0;
-}
-
 /// One device-load reading per call against a baseline the reader keeps: the rates (processor, disk) need two readings,
 /// so the first check of a call waits out its precheck window for the second. A reading the agent could not finish is
 /// every signal unchecked, which is not busy.
@@ -2458,9 +2449,12 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
 }
 
 /// The protocols action: the sources of this OS, one slice at a time under a sealed cursor (protocols_action.hpp).
-/// The cursor key and the device-load reading are discover's: one key per process, one reading per slice.
+/// The cursor key is discover's: one key per process. The family slot is held for the whole call and the device-load
+/// check is the one discover and scan make: a second call or a busy device answers `busy` ahead of any boundary.
 int run_protocols(yuzu::CommandContext& ctx, yuzu::Params params) {
     namespace cp = yuzu::certificates_protocols;
+    const yuzu::agent::ActionSlotHold hold =
+        yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_protocols);
     const cp::ProtoRequest req =
         cp::parse_protocols_request([&](std::string_view name) { return std::string(params.get(name)); });
     cp::ProtoEnv env;
@@ -2475,7 +2469,9 @@ int run_protocols(yuzu::CommandContext& ctx, yuzu::Params params) {
     env.plan = cp::plan_linux();
 #endif
     env.key = discover_key(); // a draw that failed at init is tried again here
-    env.device_busy = [] { return discover_device_busy(); };
+    env.busy_reason = [&hold] {
+        return yuzu::certificates_governor::admit(static_cast<bool>(hold), [] { return device_refuses_call(); });
+    };
     env.make_boundaries = [](std::chrono::steady_clock::time_point deadline) { return cp::make_os_boundaries(deadline); };
     env.clock = [] { return std::chrono::steady_clock::now(); };
     return cp::run_protocols_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;

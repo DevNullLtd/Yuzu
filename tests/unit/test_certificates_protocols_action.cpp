@@ -22,6 +22,8 @@
 
 #include "protocols_action.hpp"
 
+#include "certificates_governor.hpp"
+
 #include "cert_corpus_fixtures.hpp"
 #include "secret_wipe_probe.hpp"
 
@@ -830,6 +832,7 @@ struct World {
     std::vector<SourceSpec> plan;
     st::Key key{};
     bool busy = false;
+    bool slot_held = false; ///< another call holds the family slot
     std::size_t out_of_time_after = static_cast<std::size_t>(-1); ///< asks of the clock per slice before it expires
     std::size_t boundary_builds = 0;
     std::size_t busy_reads = 0;
@@ -865,9 +868,11 @@ struct World {
         env.request = &req;
         env.plan = plan;
         env.key.value = key;
-        env.device_busy = [this] {
-            ++busy_reads;
-            return busy;
+        env.busy_reason = [this] {
+            return yuzu::certificates_governor::admit(!slot_held, [this] {
+                ++busy_reads; // one load reading
+                return busy;
+            });
         };
         asks = 0;
         env.make_boundaries = [this](std::chrono::steady_clock::time_point deadline) {
@@ -1707,6 +1712,34 @@ TEST_CASE("protocols driver: the clock ends a slice with rows written, and a fre
     CHECK(next.with("proto|").size() == 1);
     CHECK(next.cursor.empty());
     CHECK(next.trailer.ends_with("|coverage=partial")); // the closed source was a gap
+}
+
+TEST_CASE("protocols busy: a held family slot answers call_in_progress with no load reading, and no boundary is built",
+          "[protocols][action]") {
+    World w;
+    auto script = rows_script(40);
+    w.plan = {scripted("t.a", Family::tls, "a", script)};
+    w.small_slice(5);
+    const auto first = w.run();
+    REQUIRE_FALSE(first.cursor.empty());
+    const auto reads = script->reads;
+    w.slot_held = true;
+    w.boundary_builds = 0;
+    w.busy_reads = 0;
+    const auto held = w.run(first.cursor);
+    CHECK(held.cursor == first.cursor); // the cursor it was given
+    CHECK(held.trailer.starts_with("protocols|busy|call_in_progress|"));
+    CHECK(held.trailer.ends_with("|coverage=partial"));
+    CHECK(script->reads == reads);
+    CHECK(w.busy_reads == 0);      // the slot answered first: no load was read
+    CHECK(w.boundary_builds == 0); // and no boundary was built
+    // a busy device with the slot free answers device_busy, also before any boundary is built
+    w.slot_held = false;
+    w.busy = true;
+    const auto device = w.run(first.cursor);
+    CHECK(device.trailer.starts_with("protocols|busy|device_busy|"));
+    CHECK(w.busy_reads == 1);
+    CHECK(w.boundary_builds == 0);
 }
 
 TEST_CASE("protocols driver: the work deadline is the clock plus the slice's work, and a busy answer without a cursor writes none",
