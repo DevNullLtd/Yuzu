@@ -153,7 +153,7 @@ OPENSSL_KEY_FAMILY = re.compile(
     r"PBE|BytesToKey|KDF|MAC|KEYEXCH|KEM|ASYM_CIPHER|SIGNATURE|PKCS)\w*|RSA_\w+|DSA_\w+|DH_\w+|EC_\w+|ECDSA_\w+|ECDH_\w+|PKCS5_\w+|PKCS7_\w+|PKCS8_\w+|"
     r"PKCS12_\w+|OSSL_(?:STORE|DECODER|ENCODER|PROVIDER)\w*|OSSL_LIB_CTX_(?:load_config|set0_default)|ENGINE_\w+|CMS_\w+|"
     r"ASN1_(?:item|ITEM)_\w+|"
-    r"X509_(?i:get\w*pubkey|pubkey\w*|check_private_key|req_\w+))\b")
+    r"X509_(?i:\w*pubkey\w*|check_private_key|req_\w+))\b")
 # A keystore reader's names, per file: nothing else of the same family is allowed in it, and none of these in any
 # other file. certificates_keystore_pkcs.hpp reads certificates (PKCS#7, PKCS#12) and verifies the integrity values of
 # the Java keystores; it opens no key.
@@ -1245,6 +1245,8 @@ def self_check() -> list[str]:
         "PKCS12_parse", "PKCS12_create", "OSSL_STORE_open", "OSSL_DECODER_CTX_new_for_pkey", "ENGINE_by_id",
         "CMS_decrypt", "X509_get_pubkey", "X509_get0_pubkey", "X509_PUBKEY_get", "X509_check_private_key",
         "X509_REQ_get_pubkey", "has_private_key", "load_private_key",
+        "X509_get_pubkey_parameters", "X509_get0_pubkey_bitstr", "X509_set_pubkey", "X509_REQ_set_pubkey",
+        "X509_PUBKEY_get0", "X509_PUBKEY_set", "X509_REQ_get_X509_PUBKEY",
         "EVP_PKCS82PKEY", "PKCS12_decrypt_skey", "ASN1_item_d2i", "ASN1_item_d2i_ex", "ASN1_item_i2d", "ASN1_item_new",
         "ASN1_ITEM_rptr", "ASN1_item_d2i_bio", "PEM_ASN1_read_bio", "PEM_X509_INFO_read_bio", "PEM_read_bio_X509_AUX",
         "PEM_do_header", "X509_get_X509_PUBKEY", "X509_get0_X509_PUBKEY", "OSSL_LIB_CTX_load_config",
@@ -1345,10 +1347,8 @@ def self_check() -> list[str]:
     for name in ("PKCS12_decrypt_skey", "EVP_PKCS82PKEY", "d2i_AutoPrivateKey", "d2i_PrivateKey", "PKCS8_decrypt",
                  "PKCS12_parse", "ASN1_item_d2i", "ASN1_item_i2d", "ASN1_item_new", "ASN1_ITEM_new", "ASN1_item_d2i_bio",
                  "PEM_ASN1_read_bio", "PEM_X509_INFO_read_bio", "X509_get_X509_PUBKEY", "OSSL_LIB_CTX_load_config",
-                 "OSSL_LIB_CTX_set0_default", "OSSL_LIB_CTX_new_from_dispatch"):
+                 "OSSL_LIB_CTX_set0_default"):
         snippet = f"void g() {{ {name}(a, b, c); }}\n"
-        if name == "OSSL_LIB_CTX_new_from_dispatch":
-            continue  # not a banned name: the positive control below
         if not findings(KEYSTORE_FILE, snippet):
             errs.append(f"self-check: did not flag {name!r} alone in {KEYSTORE_FILE}")
     if findings(KEYSTORE_FILE, "void g() { auto* c = OSSL_LIB_CTX_new(); OSSL_LIB_CTX_free(c); }\n"):
