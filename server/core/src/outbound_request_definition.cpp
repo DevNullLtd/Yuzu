@@ -87,14 +87,6 @@ constexpr bool meets_ambiguous_only(unsigned lo, unsigned hi) noexcept {
     return false;
 }
 
-/// A request header name a definition may declare: a token without `_`. Some receivers fold `_`
-/// to `-` (CGI-style gateways read X_Api_Key as X-Api-Key), so a name with `_` could reach a
-/// header the reserved list refuses. Response header names that an extraction reads are not
-/// held to this.
-constexpr bool is_request_header_name(std::string_view name) noexcept {
-    return is_token(name) && name.find('_') == std::string_view::npos;
-}
-
 /// The variables of a definition by name.
 using VarTable = std::unordered_map<std::string_view, const VariableSpec*>;
 
@@ -658,6 +650,10 @@ Check check_all(const RequestDefinition& d) {
 }
 
 } // namespace
+
+bool is_request_header_name(std::string_view name) noexcept {
+    return is_token(name) && name.find('_') == std::string_view::npos;
+}
 
 std::expected<PackPointer, DefinitionFaultCode> parse_pack_pointer(std::string_view text) {
     if (text.size() > kMaxConstantBytes || text.find('\0') != std::string_view::npos)

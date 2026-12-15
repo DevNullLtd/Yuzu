@@ -261,11 +261,6 @@ Result<std::string> render_header_value(const HeaderTemplate& h, const Env& env)
     return value;
 }
 
-/// A header name an unvalidated definition may not use.
-bool header_name_ok(std::string_view name) noexcept {
-    return is_token(name) && !header_reserved(name);
-}
-
 /// Phase 6. The definition's headers in order, then the carrier header.
 Result<HeaderList> render_headers(const RequestDefinition& def, const Env& env, const KeyUse& key) {
     if (def.headers.size() > kMaxTemplateEntries)
@@ -273,7 +268,7 @@ Result<HeaderList> render_headers(const RequestDefinition& def, const Env& env, 
     HeaderList out;
     out.reserve(def.headers.size() + 1);
     for (const auto& h : def.headers) {
-        if (!header_name_ok(h.name))
+        if (!is_request_header_name(h.name) || header_reserved(h.name))
             return std::unexpected(Fault::BadDefinition);
         auto value = render_header_value(h, env);
         if (!value)
@@ -282,7 +277,7 @@ Result<HeaderList> render_headers(const RequestDefinition& def, const Env& env, 
     }
     const auto carrier = carrier_header(key);
     if (key.keyed && key.decl->carrier == KeyCarrier::Header) {
-        if (!header_name_ok(carrier))
+        if (!is_request_header_name(carrier) || header_reserved(carrier))
             return std::unexpected(Fault::BadDefinition);
         for (const auto& h : def.headers) {
             if (detail::ascii_iequals(h.name, carrier))

@@ -241,6 +241,12 @@ struct DefinitionFault {
     std::string where;
 };
 
+/// A request header name that a definition may declare, and that the renderer sends: a token
+/// (1 to 256 bytes, RFC 9110 tchar) without `_`. Some receivers fold `_` to `-` (CGI-style
+/// gateways read X_Api_Key as X-Api-Key), so a name with `_` could reach a header the reserved
+/// list refuses. Response header names that an extraction reads are not held to this.
+[[nodiscard]] bool is_request_header_name(std::string_view name) noexcept;
+
 /// The first fault in `def`, or nullopt when it is valid. Never throws a JSON error.
 [[nodiscard]] std::optional<DefinitionFault> validate_definition(const RequestDefinition& def);
 
