@@ -274,6 +274,11 @@ inline constexpr std::string_view kComponentBudgetEntries = "budget_entries";
 /// The cause of a sweep row that is one slice of a pass that goes on (a `cursor` row follows). Pinned
 /// against the plugin's to_token(Stop).
 inline constexpr std::string_view kComponentSliceEnd = "slice_end";
+/// The causes of a sweep row that refuses a slice before anything is walked, the row standing alone: another
+/// walk holds the slot, the device is busy, the cursor is not believed. Pinned against the plugin's.
+inline constexpr std::string_view kComponentWalkInProgress = "walk_in_progress";
+inline constexpr std::string_view kComponentDeviceBusy = "device_busy";
+inline constexpr std::string_view kComponentBadCursor = "bad_cursor";
 
 /// A status row as read: how many rows of the action the answer held, and the first one's level
 /// (nullopt: a level outside the vocabulary) and tokens.
@@ -315,6 +320,9 @@ struct ComponentAnswer {
     /// ok only: this is one slice of a pass that goes on, and the token to give the next call (the rows are
     /// this slice's, the token is not yet the collection's). Empty: the pass ends with this answer.
     std::string cursor;
+    /// constrained only: the slice was refused before anything was walked (kComponentWalkInProgress,
+    /// kComponentDeviceBusy, kComponentBadCursor); `token` is that cause.
+    bool refused{false};
     /// The answer declared no completeness: the collector counts it, as it does for a table row.
     bool completeness_unknown{false};
 };
@@ -361,7 +369,8 @@ YUZU_EXPORT ComponentAnswer compose_component_answer(ComponentSweepRead read,
 /// result is not read); (f) completeness UNKNOWN -> `constrained`, `unknown`,
 /// `completeness_unknown`; (g) a typed result other than CONSTRAINED and PARTIAL beside a
 /// constrained sweep or kind row, or other than OK and FULL beside none -> `constrained`,
-/// `malformed`; (h) compose_component_answer. A kComponentSliceEnd sweep row with a cursor row is a slice of
+/// `malformed`; (h) compose_component_answer. Before (c), a sweep row alone (no kind row) that is constrained
+/// with one of the three refusal causes is a refused slice: `constrained`, that cause, `refused`. A kComponentSliceEnd sweep row with a cursor row is a slice of
 /// a pass that goes on: its answer is ok with the rows it holds and the cursor to hand the next call; one
 /// without a cursor row is a pass given up, read as a shared budget (`lim=1`). A gap, or a coverage row that
 /// says partial, beside requested kinds that are all supported marks every one of them part: the answer does

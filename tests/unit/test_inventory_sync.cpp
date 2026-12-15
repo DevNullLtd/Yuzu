@@ -1479,6 +1479,16 @@ struct FakeComponent {
     std::vector<std::string> actions;   // every action dispatched
     std::vector<std::string> kinds;     // the `kinds` parameter of every call ("" when absent)
     std::map<std::string, Kind> by_kind; // java python node native
+    // The sliced pass: the n-th call answers script[n] verbatim (constrained = a slice that goes on or a refusal,
+    // else a pass that is over); a call past the script falls to the fixture rows. `cursors` is the `cursor`
+    // parameter of every call ("" when absent); `on_call` runs at the start of each, for a fake clock.
+    struct Scripted {
+        std::string text;
+        bool constrained;
+    };
+    std::vector<Scripted> script;
+    std::vector<std::string> cursors;
+    std::function<void()> on_call;
     std::string sweep_tokens;           // non-empty: the sweep row is constrained with it
     std::vector<std::string> stray;     // rows appended whatever was requested
     std::optional<std::string> raw;     // the answer verbatim (a fixture that is not the grammar)
@@ -1492,6 +1502,9 @@ struct FakeComponent {
         actions.clear();
         kinds.clear();
         by_kind.clear();
+        script.clear();
+        cursors.clear();
+        on_call = nullptr;
         for (const char* k : {"java", "python", "node", "native"})
             by_kind[k] = {};
         sweep_tokens.clear();
@@ -1509,17 +1522,31 @@ constexpr std::pair<const char*, const char*> kCompKinds[] = {
 
 int fake_component_execute(YuzuCommandContext* ctx, const char* action, const YuzuParam* params,
                            std::size_t param_count) {
-    ++g_comp.calls;
+    const auto nth = static_cast<std::size_t>(g_comp.calls++);
     g_comp.actions.emplace_back(action);
     bool asked = false;
     std::string kinds;
+    std::string cursor;
     for (std::size_t i = 0; i < param_count; ++i) {
         if (std::string_view{params[i].key} == "kinds") {
             asked = true;
             kinds = params[i].value;
+        } else if (std::string_view{params[i].key} == "cursor") {
+            cursor = params[i].value;
         }
     }
     g_comp.kinds.push_back(kinds);
+    g_comp.cursors.push_back(cursor);
+    if (g_comp.on_call)
+        g_comp.on_call();
+    if (nth < g_comp.script.size()) {
+        const auto& step = g_comp.script[nth];
+        yuzu_ctx_write_output(ctx, step.text.c_str());
+        yuzu_ctx_set_result_status(ctx, step.constrained ? YUZU_RESULT_STATUS_CONSTRAINED : YUZU_RESULT_STATUS_OK,
+                                   step.constrained ? YUZU_RESULT_COMPLETENESS_PARTIAL : YUZU_RESULT_COMPLETENESS_FULL,
+                                   step.constrained ? "linux:components:x" : "");
+        return g_comp.rc;
+    }
     using yuzu::shared::StatusLevel;
     std::string out;
     bool any_leg = false;
@@ -8293,4 +8320,201 @@ TEST_CASE("component sweep: a place no kind owns, or partial coverage, marks eve
     const std::string no_python = nl({"status|sweep|supported|-", "status|java|supported|-", "status|python|unsupported|linux:planned",
                                       "status|node|supported|-", "status|native|supported|-", kJavaRow, "gap|/opt/x|dir_unreadable"});
     CHECK(classify_component_sweep(slice_call(no_python, kOk, kFull), all).token == "java=part,python=na,node=part,native=part");
+}
+
+TEST_CASE("component sweep: a slice refused before anything was walked is its cause, flagged",
+          "[sync][component][parse]") {
+    using yuzu::agent::classify_component_sweep;
+    using Status = AdaptedRows::Status;
+    const yuzu::agent::ComponentKindSet all{true, true, true, true};
+    constexpr auto kConstrained = YUZU_RESULT_STATUS_CONSTRAINED;
+    constexpr auto kPartial = YUZU_RESULT_COMPLETENESS_PARTIAL;
+    for (const char* cause : {"walk_in_progress", "device_busy", "bad_cursor"}) {
+        INFO(cause);
+        const auto a = classify_component_sweep(
+            slice_call(std::string("status|sweep|constrained|linux:components:") + cause + "\n", kConstrained, kPartial), all);
+        CHECK(a.status == Status::constrained);
+        CHECK(a.token == cause);
+        CHECK(a.refused);
+        CHECK(a.rows.empty());
+        CHECK(a.cursor.empty());
+    }
+    // a sweep row alone with any other cause is not an answer
+    const auto other = classify_component_sweep(
+        slice_call("status|sweep|constrained|linux:components:mount_table_unreadable\n", kConstrained, kPartial), all);
+    CHECK(other.token == "malformed");
+    CHECK_FALSE(other.refused);
+    // the same cause beside every kind's row is that cause read the ordinary way: the walk ran
+    const auto walked = classify_component_sweep(
+        slice_call(nl({"status|sweep|constrained|linux:components:device_busy", "status|java|constrained|linux:components:device_busy",
+                       "status|python|supported|-", "status|node|supported|-", "status|native|supported|-"}),
+                   kConstrained, kPartial),
+        all);
+    CHECK(walked.token == "device_busy");
+    CHECK_FALSE(walked.refused);
+}
+
+namespace {
+
+// One slice of a pass that goes on: java still has work, `row` is what the slice found, `cursor` is the token
+// for the next call.
+FakeComponent::Scripted slice_step(const CompFix& row, std::string_view cursor, std::size_t n) {
+    return {nl({"status|sweep|constrained|linux:components:slice_end", "status|java|constrained|linux:components:slice_end",
+                "status|python|supported|-", "status|node|supported|-", "status|native|supported|-", row.line(),
+                "coverage|partial|slices=" + std::to_string(n) + "|prior_gaps=0|consistency=single_pass",
+                "cursor|" + std::string(cursor)}),
+            true};
+}
+// The last slice of a pass that was clean: nothing constrained, coverage complete, no cursor.
+FakeComponent::Scripted last_step(const CompFix& row, std::size_t n) {
+    return {nl({"status|sweep|supported|-", "status|java|supported|-", "status|python|supported|-", "status|node|supported|-",
+                "status|native|supported|-", row.line(),
+                "coverage|complete|slices=" + std::to_string(n) + "|prior_gaps=0|consistency=single_pass"}),
+            false};
+}
+// A refused slice: the sweep row alone.
+FakeComponent::Scripted refused_step(std::string_view cause) {
+    return {"status|sweep|constrained|linux:components:" + std::string(cause) + "\n", true};
+}
+
+constexpr const char* kAllPart = "java=part,python=part,node=part,native=part,lim=1";
+
+} // namespace
+
+TEST_CASE("component facet: a pass of three slices is one collection that hands each cursor to the next call",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    release_hold(c);
+    g_comp.script = {slice_step(kJar, "cc1.S1.T", 1), slice_step(kPy, "cc1.S2.T", 2), last_step(kLib, 3)};
+    c.pass_cooldown();
+    const auto got = c.collect();
+    REQUIRE(got.has_value());
+    CHECK(g_comp.calls == 3);
+    CHECK(g_comp.cursors == std::vector<std::string>{"", "cc1.S1.T", "cc1.S2.T"});
+    CHECK(g_comp.kinds == std::vector<std::string>(3, "java,python,node,native"));
+    const auto secs = sections_of(got->first);
+    const V3Sec* sec = find_sec(secs, kFacetComp);
+    REQUIRE(sec != nullptr);
+    CHECK(sec->status == "full");
+    CHECK(sec->token.empty()); // the last slice's verdict: nothing was lost
+    CHECK(sorted_bodies(sec->comps) == bodies({kJar, kPy, kLib}));
+    // a cursor is held between two calls only
+    CHECK(got->first.find("cc1.") == std::string::npos);
+    for (const auto& [key, value] : c.kv)
+        CHECK(value.find("cc1.") == std::string::npos);
+}
+
+TEST_CASE("component facet: a slice refused after the first ends the pass unfinished, with the rows so far",
+          "[sync][collector][component]") {
+    for (const char* cause : {"device_busy", "walk_in_progress", "bad_cursor"}) {
+        INFO(cause);
+        fake_all_supported();
+        Collector c(component_plugins(), must_complete_tuning());
+        release_hold(c);
+        g_comp.script = {slice_step(kJar, "cc1.S1.T", 1), refused_step(cause)};
+        const auto run = run_cycle(c, true);
+        CHECK(g_comp.calls == 2);
+        REQUIRE(run.comp.has_value());
+        CHECK(run.comp->status == "full");
+        CHECK(run.comp->token == kAllPart);
+        CHECK(run.comp->comps == std::vector<std::string>{kJar.body()});
+    }
+}
+
+TEST_CASE("component facet: a refusal of the first slice walked nothing and is status-only",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    baseline(c);
+    const std::string acked_before = c.kv[comp_key("acked")];
+    g_comp.calls = 0; // the script is read from its first step
+    g_comp.script = {refused_step("device_busy")};
+    const auto run = run_cycle(c);
+    CHECK(g_comp.calls == 1);
+    REQUIRE(run.comp.has_value());
+    CHECK(run.comp->status == "constrained");
+    CHECK(run.comp->token == "device_busy");
+    CHECK(run.comp->comps.empty());
+    CHECK(c.kv[comp_key("acked")] == acked_before);
+}
+
+TEST_CASE("component facet: a slice that is not an answer ends the collection status-only and keeps no rows",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    release_hold(c);
+    g_comp.script = {slice_step(kJar, "cc1.S1.T", 1), {"not the grammar\n", false}};
+    const auto run = run_cycle(c, true);
+    CHECK(g_comp.calls == 2);
+    REQUIRE(run.comp.has_value());
+    CHECK(run.comp->status == "constrained");
+    CHECK(run.comp->token == "malformed");
+    CHECK(run.comp->comps.empty());
+}
+
+TEST_CASE("component facet: a pass still going after eight slices ends unfinished",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    release_hold(c);
+    std::vector<CompFix> found;
+    for (std::size_t n = 1; n <= 9; ++n) {
+        found.push_back({"java", "j" + std::to_string(n) + ".jar"});
+        g_comp.script.push_back(slice_step(found.back(), "cc1.S" + std::to_string(n) + ".T", n));
+    }
+    const auto run = run_cycle(c, true);
+    CHECK(g_comp.calls == 8);
+    REQUIRE(run.comp.has_value());
+    CHECK(run.comp->token == kAllPart);
+    found.pop_back(); // the ninth slice was never asked for
+    CHECK(sorted_bodies(run.comp->comps) == bodies(found));
+}
+
+TEST_CASE("component facet: a pass still going after six minutes ends unfinished",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    release_hold(c);
+    for (std::size_t n = 1; n <= 5; ++n)
+        g_comp.script.push_back(slice_step({"java", "j" + std::to_string(n) + ".jar"}, "cc1.S" + std::to_string(n) + ".T", n));
+    g_comp.on_call = [&c] { c.now += std::chrono::minutes{2}; }; // the fake clock the collector reads
+    const auto run = run_cycle(c, true);
+    CHECK(g_comp.calls == 3); // 2, 4 and 6 minutes in: the next slice is not started
+    REQUIRE(run.comp.has_value());
+    CHECK(run.comp->token == kAllPart);
+    CHECK(run.comp->comps.size() == 3);
+}
+
+TEST_CASE("component facet: a path two slices read differently is kept once and marks its kind partial",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    release_hold(c);
+    CompFix changed = kJar; // the same path, found again with another version: the tree moved under the pass
+    changed.version = "2.0";
+    g_comp.script = {slice_step(kJar, "cc1.S1.T", 1), slice_step(changed, "cc1.S2.T", 2), last_step(kLib, 3)};
+    const auto run = run_cycle(c, true);
+    CHECK(g_comp.calls == 3);
+    REQUIRE(run.comp.has_value());
+    CHECK(run.comp->status == "full");
+    CHECK(run.comp->token == "java=part");
+    CHECK(run.comp->comps.size() == 2); // one of the two java rows, and the native one
+}
+
+TEST_CASE("component facet: a kind with no leg stays na when a pass ends unfinished",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    release_hold(c);
+    c.enabled->set({{"components_native", false}});
+    g_comp.script = {
+        {nl({"status|sweep|constrained|linux:components:slice_end", "status|java|constrained|linux:components:slice_end",
+             "status|python|unsupported|linux:planned", "status|node|supported|-", kJar.line(),
+             "coverage|partial|slices=1|prior_gaps=0|consistency=single_pass", "cursor|cc1.S1.T"}),
+         true},
+        refused_step("device_busy")};
+    const auto run = run_cycle(c, true);
+    REQUIRE(run.comp.has_value());
+    CHECK(run.comp->token == "java=part,python=na,node=part,native=off,lim=1");
 }
