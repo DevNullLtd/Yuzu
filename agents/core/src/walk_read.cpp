@@ -20,6 +20,7 @@
 #include "win_bounded_run.hpp" // new_slot
 
 #include <yuzu/agent/bounded_single_flight.hpp>
+
 #if defined(_WIN32)
 #include <yuzu/agent/confined_fs.hpp>
 #include <yuzu/agent/win_file_hash.hpp>
@@ -30,7 +31,6 @@
 
 #include <limits>
 #include <optional>
-#include <string_view>
 #include <utility>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -41,10 +41,6 @@
 #endif
 #include <windows.h>
 #else
-#include <yuzu/agent/win_file_hash.hpp> // walk_hash_kind_of is declared for every OS
-#endif
-
-#if !defined(_WIN32)
 #include "device_load_read.hpp"
 
 #include <bounded_file_hash.hpp>
@@ -380,6 +376,52 @@ WalkStampRead stamp_os(const WalkVolume& volume, const std::string& dir, const s
     return out;
 }
 
+} // namespace
+
+/// What a bounded handle hash's answer means for the file's row.
+WalkHashKind walk_hash_kind_of(const win::HandleHashResult& r) noexcept {
+    using win::HandleHashOutcome;
+    switch (r.status) {
+    case BoundedStatus::Completed:
+        break;
+    case BoundedStatus::TimedOut:
+        return WalkHashKind::timeout;
+    case BoundedStatus::Busy:
+    case BoundedStatus::Abandoned:
+    case BoundedStatus::Rejected:
+        return WalkHashKind::busy; // another hash is in flight or its worker has not returned: a later batch
+    }
+    switch (r.outcome) {
+    case HandleHashOutcome::ok:
+        return WalkHashKind::ok;
+    case HandleHashOutcome::cancelled:
+        return WalkHashKind::interrupted;
+    case HandleHashOutcome::timeout:
+        return WalkHashKind::timeout;
+    case HandleHashOutcome::not_regular:
+        return WalkHashKind::not_regular;
+    case HandleHashOutcome::link:
+        return WalkHashKind::link;
+    case HandleHashOutcome::placeholder:
+        return WalkHashKind::placeholder;
+    case HandleHashOutcome::changed:
+        return WalkHashKind::changed;
+    case HandleHashOutcome::sharing_violation:
+        return WalkHashKind::sharing_violation;
+    case HandleHashOutcome::access_denied:
+        return WalkHashKind::access_denied;
+    case HandleHashOutcome::oversize: // no cap is asked for
+    case HandleHashOutcome::read_failed:
+    case HandleHashOutcome::reopen_failed:
+    case HandleHashOutcome::unsupported:
+    case HandleHashOutcome::unknown:
+        break;
+    }
+    return WalkHashKind::read_failure;
+}
+
+namespace {
+
 /// The file at `path`, whose directory is a directory of the volume's drive.
 WalkHashRead hash_os(const WalkVolume& volume, const std::string& path,
                      const std::shared_ptr<std::atomic<bool>>& cancel, std::chrono::milliseconds deadline) {
@@ -441,47 +483,6 @@ std::shared_ptr<void> walk_thread_scope() {
     return scope;
 }
 
-/// What a bounded handle hash's answer means for the file's row.
-WalkHashKind walk_hash_kind_of(const win::HandleHashResult& r) noexcept {
-    using win::HandleHashOutcome;
-    switch (r.status) {
-    case BoundedStatus::Completed:
-        break;
-    case BoundedStatus::TimedOut:
-        return WalkHashKind::timeout;
-    case BoundedStatus::Busy:
-    case BoundedStatus::Abandoned:
-    case BoundedStatus::Rejected:
-        return WalkHashKind::busy; // another hash is in flight or its worker has not returned: a later batch
-    }
-    switch (r.outcome) {
-    case HandleHashOutcome::ok:
-        return WalkHashKind::ok;
-    case HandleHashOutcome::cancelled:
-        return WalkHashKind::interrupted;
-    case HandleHashOutcome::timeout:
-        return WalkHashKind::timeout;
-    case HandleHashOutcome::not_regular:
-        return WalkHashKind::not_regular;
-    case HandleHashOutcome::link:
-        return WalkHashKind::link;
-    case HandleHashOutcome::placeholder:
-        return WalkHashKind::placeholder;
-    case HandleHashOutcome::changed:
-        return WalkHashKind::changed;
-    case HandleHashOutcome::sharing_violation:
-        return WalkHashKind::sharing_violation;
-    case HandleHashOutcome::access_denied:
-        return WalkHashKind::access_denied;
-    case HandleHashOutcome::oversize: // no cap is asked for
-    case HandleHashOutcome::read_failed:
-    case HandleHashOutcome::reopen_failed:
-    case HandleHashOutcome::unsupported:
-    case HandleHashOutcome::unknown:
-        break;
-    }
-    return WalkHashKind::read_failure;
-}
 
 namespace detail {
 

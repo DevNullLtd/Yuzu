@@ -39,9 +39,11 @@
 
 namespace yuzu::agent {
 
+#if defined(_WIN32)
 namespace win {
 struct HandleHashResult;
 }
+#endif
 
 /// The longest a page or a stamp waits. A page is at most the walker's page cap of names.
 inline constexpr std::chrono::milliseconds kWalkPageDeadline{60'000};
@@ -118,8 +120,10 @@ struct WalkHashRead {
     yuzu::shared::fs_read::FileStamp after;
 };
 
-/// What a bounded handle hash's answer means (Windows).
+#if defined(_WIN32)
+/// What a bounded handle hash's answer means.
 [[nodiscard]] YUZU_EXPORT WalkHashKind walk_hash_kind_of(const win::HandleHashResult& r) noexcept;
+#endif
 
 /// The calling thread's scope for filesystem work, until the guard is released: lower disk priority; macOS,
 /// cloud files are not materialised; Windows, no hard-error dialog and cloud files shown as they are. Null
