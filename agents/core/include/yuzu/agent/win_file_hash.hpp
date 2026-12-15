@@ -136,8 +136,9 @@ struct HandleHashResult {
 /// size over the slowest healthy rate a read may fall to, never more than the ceiling. Never zero, and
 /// never smaller for a larger file. A caller sizes its deadline with this; the call clamps it to the
 /// ceiling. ADR-3008 D6 wants each constant at least 4x the worst healthy time on a real host. Measured
-/// on an idle host (a debug build, cold and warm files, paths inside and outside the antivirus exclusion):
-/// the slowest healthy 1 MiB call took 0.023 s and the slowest healthy large file ran at 34 MiB/s, so the
+/// on an idle host (a debug build, cold and warm files, paths inside and outside the antivirus exclusion, in
+/// both HashIoMode values, each figure the slowest of either): the slowest healthy 1 MiB call took 0.023 s
+/// and the slowest healthy large file ran at 34 MiB/s, so the
 /// base is about 87x and the floor about 8.6x inside that bar. A saturated disk can fall below the floor
 /// and then times out; a release build, a spinning disk, a network share and ReFS are not measured. The
 /// ADR records the figures and the limit.
