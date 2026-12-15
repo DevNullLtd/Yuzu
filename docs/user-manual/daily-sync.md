@@ -53,7 +53,7 @@ below):
 | `runtimes.dotnet` | .NET runtimes and SDKs | .NET runtimes and SDKs | .NET runtimes, SDKs and Framework | 60 s |
 | `runtimes.jvm` | Java JDKs and JREs | Java JDKs and JREs | Java JDKs and JREs | 60 s |
 | `hardware.drivers_inventory` | loaded kernel modules | not collected (`unsupported`) | PnP signed drivers | 120 s |
-| `components` | Java archives, native libraries, Python distributions and Node packages found inside applications: one dispatch of `sweep` | all four kinds | Java archives and native libraries (Python and Node are not read yet) | 60 s for the whole walk |
+| `components` | Java archives, native libraries, Python distributions and Node packages found inside applications: one dispatch of `sweep` | all four kinds | Java archives and native libraries (Python and Node are not read yet) | 60 s for each slice, at most 8 slices and 6 minutes for the collection |
 
 The mechanism behind each cell is in the [OS capability matrix](../os-capability-matrix.md), the
 fields each row carries are in [Installed-software inventory](inventory.md), and the component
@@ -364,7 +364,7 @@ Three rules matter for collection:
 The `components` plugin finds software that no package manager owns: Java archives and
 the libraries nested in them, versioned native libraries (ELF `.so`, Mach-O `.dylib`, PE `.dll`)
 shipped inside applications, installed Python distributions and installed Node packages. The four
-on-demand actions (`scan`, `native`, `python`, `node`) answer an operator who asks. The daily sync
+on-demand actions (`java`, `native`, `python`, `node`) answer an operator who asks. The daily sync
 sends the same rows to the server on its own, as one more section of the installed-software
 report, from a fifth action, `sweep`. Rows, kinds and what each reads are described in
 [Installed-software inventory](inventory.md#java-components-components); this section is
@@ -373,11 +373,13 @@ incomplete and how to switch the collection off.
 
 ### What one collection does
 
-- **One walk for all kinds.** Once per collection the sync calls `sweep` once, with the `kinds` it
-  is allowed to read. The walk lists each directory once and reads each candidate as it finds it,
-  with the same reader as the on-demand action of that kind; there is no second copy of a reader.
-  The plugin answers one `sweep` status row, one status row per requested kind and the component
-  rows.
+- **One pass for all kinds.** A collection is a pass of `sweep` slices, with the `kinds` the sync
+  is allowed to read. Each slice lists a directory at most once and reads each candidate as it finds
+  it, with the same reader as the on-demand action of that kind; there is no second copy of a reader.
+  A slice answers one `sweep` status row, one status row per requested kind, the component rows and
+  the pass rows (`gap`, `gaps_dropped`, `coverage` and, while work remains, `cursor`). The sync passes
+  each slice the `cursor` the one before handed back, and holds it in memory between two calls only:
+  it is never logged, cached or stored.
 - **One section.** The answer becomes the `components` section. A device sends the full
   list the first time and after a request for the whole section, and a delta of what changed
   after that; a device whose list and token did not change sends nothing. Component rows are
@@ -392,31 +394,39 @@ incomplete and how to switch the collection off.
   walked and no per-user data is sent. A row whose path is not under a machine root is dropped
   before it is sent (see "What is redacted or never sent").
 
-### Bounds, per collection cycle
+### Bounds, per slice and per collection
 
-One `sweep` call is one cycle, and every bound below is **per cycle**, not per kind and not per
-day. The sync runs one cycle per collection (once a day, plus Sync now); it does not run four
-walks, one per kind.
+One `sweep` call is one slice, and a collection is the slices of one pass. The slice bounds are per
+slice, not per kind and not per day; the sync does not run four walks, one per kind.
 
 | Bound | Value | Applies to | When it is reached |
 |---|---|---|---|
-| Time | 45 s, one deadline taken once after the roots are planned (`SweepLimits`) | all kinds together | the walk ends, `budget_time`, the token carries `lim=1` |
-| Directory entries | 400,000, one counter (`SweepLimits`) | all kinds together | the walk ends, `budget_entries`, `lim=1` |
-| Hard stop | 60 s (the sync thread's limit on the `sweep` call) | the whole call | the section is `timeout`; nothing is deleted |
-| One directory listing | at most 50,000 entries read (`max_dir_entries`) | each directory | `dir_truncated`; the walk goes on |
+| Time | 43 seconds of walking inside a 45 second slice, one deadline taken before the roots are planned (`SweepLimits`, `kWalkWall`) | all kinds together | the slice ends at its position and hands back a cursor |
+| Directory entries | 2,000,000, one counter, counted from the call (`SweepLimits`) | all kinds together | the slice ends at its position, as for time |
+| Hard stop | 60 s (the sync thread's limit on one `sweep` call) | one slice | the section is `timeout`; nothing is deleted |
+| Slices and time of a collection | at most 8 slices and 6 minutes | the pass | the pass ends unfinished: `<kind>=part` for every kind with a reader, and `lim=1` |
+| One directory listing | 50,000 names a page (`max_dir_entries`) | each directory | a larger directory is read page by page; where it cannot be paged, `dir_truncated` and the walk goes on |
 | Depth | 32 levels from each kind's own root; 8 for Python; at most 8 nested `node_modules` | per kind | `depth`; the other kinds go on |
 | Rows per application folder | 3,000 | per kind, root and folder | `anchor_rows`; the walk goes on |
 | Rows per kind | 20,000 (5,000 for native) | per kind | `section_rows`; the kind closes, the others go on |
-| Rows and row text of the cycle | 20,000 rows and 3 MiB of row text, with the floor below | all kinds together | `section_rows` for the kind whose row did not fit |
+| Rows and row text of a slice | 20,000 rows and 3 MiB of row text, with the floor below | all kinds together | `section_rows` for the kind whose row did not fit |
 | One section | at most 20,000 rows and the report's byte budget (the 3 MiB report less its header and status records) | the section | the tail is cut (`cut=rows` or `cut=bytes`) |
 
-- **The 45 seconds are checked between operations.** No directory listing, file open or file read
-  starts after the deadline and a candidate still being read when it passes gives no row, but one
-  blocked call is not interrupted. The hard stop of 60 seconds is the sync thread's own wait; a
-  call that passes it is `timeout` and the walk is left to finish.
-- **An on-demand action is a separate walk of one kind.** `scan`, `native`, `python` and `node`
-  each have their own 45 seconds and 400,000 directory entries per call; they do not share the
-  cycle's budget and do not change it.
+- **The 43 seconds are checked between operations.** No directory listing, file open or file read
+  starts after the deadline; a candidate still being read when it passes gives no row and is
+  offered again by the next slice. One blocked call is not interrupted. The hard stop of 60
+  seconds is the sync thread's own wait; a call that passes it is `timeout` and the walk is left
+  to finish.
+- **A slice that reaches a bound goes on.** The slice answers with its position (`slice_end`) and
+  the sync calls again with the cursor. A kind's rows, its rows per application folder and its
+  first cause are carried across the slices of a pass, so the last slice reports the pass.
+- **A slice the device refuses ends the collection.** While another walk holds the plugin the
+  call answers `walk_in_progress`, and while the device is busy it answers `device_busy`; each is
+  one status row and searched nothing. A refusal of the first slice is a status-only section (see
+  "When a walk stops at a limit"); a refusal of a later slice ends the pass unfinished.
+- **An on-demand action is a separate walk of one kind.** `java`, `native`, `python` and `node`
+  each have their own 43 seconds and 2,000,000 directory entries per slice, and an operator carries
+  a pass with `cursor`; they do not share the collection's budget and do not change it.
 - **No oversize.** A cycle's rows are bounded by the rows above and the section's cut, so the
   component facet never answers `oversize`.
 - **Not measured.** How long a cycle takes on a real host, how many entries it examines and how
@@ -438,8 +448,11 @@ with `section_rows`. Fewer kinds walked leave a dense kind more: with n kinds wa
 
 A kind whose walk did not finish is **partial**, and the sync says so. The token of the section
 carries `<kind>=part` for it (and `cut=rows` or `cut=bytes` when the section itself was cut), and
-`lim=1` when the shared time or entry budget ended the walk. The rule has three parts and no
-softer form:
+`lim=1` when the pass ended unfinished: it was still going at the collection's 8-slice or 6-minute
+bound, or its next slice was refused, or the plugin gave it up. A pass whose kinds all finished but
+whose `coverage` row says `partial`, or that named a `gap` the kind rows do not own, marks every kind
+that has a reader `=part`, because the answer does not say which kind lost the place. The rule has
+three parts and no softer form:
 
 - **The list is what the last walk reached.** A partial kind sends the rows it reached, none
   included.
@@ -447,13 +460,15 @@ softer form:
   reach this time are **removed** from that device's list, and **all of a kind's rows when it
   reached none**. They return when a later walk reaches them. The agent holds acknowledged hashes
   only and cannot vouch for a row it did not read, so it does not keep the row. One shared budget
-  for all kinds makes this more frequent on large hosts.
+  for all kinds makes this more frequent on large hosts. An unfinished pass is the same: the rows of the
+  slices it ran are sent and the rest are removed.
 - **The device reads `unconfirmed`.** A device whose section is partial reads `unconfirmed`, not
   `current`, on every read: in the software list, the component search, the hosts list and the
   exports. It is listed by the coverage filter (below). **Absence from a component search is not
   proof for such a device**: the component may be on the host and unreached.
 
-A status-only section, in contrast, deletes nothing: a timed-out call, a non-zero exit, truncated
+A status-only section, in contrast, deletes nothing: a refusal of the first slice (`walk_in_progress`,
+`device_busy`; nothing was searched), a timed-out call, a non-zero exit, truncated
 output, a malformed answer, an unreadable mount table (nothing was walked) or an answer that
 declares no completeness keeps the rows the server holds and they read `unconfirmed` (see the
 tokens below). Only a walk that ran and reported what it reached can remove rows.
@@ -485,7 +500,7 @@ device normally holds them by its second collection (see the limit below).
 
 A component section that carries no rows is status-only, and the token says why. The
 status-only forms are `constrained` (`rc=<n>`, `truncated`, `malformed`, `unknown`, or the cause
-of a sweep that walked nothing such as `mount_table_unreadable`), `timeout` (`timeout`, `busy`,
+of a sweep that walked nothing such as `mount_table_unreadable`, `walk_in_progress` or `device_busy`), `timeout` (`timeout`, `busy`,
 `rejected`), `not_collected` (`not_loaded`, `unsupported`, `awaiting_settings`) and `disabled` (`switched_off`).
 `awaiting_settings` is the first-collection hold above. A row-bearing section carries a token of
 its own, built from these words, in this order:
@@ -495,7 +510,7 @@ its own, built from these words, in this order:
 | `<kind>=part` | That kind's walk did not finish, a row of it was dropped by the parser (#9130), or two of its rows shared a path (one is kept): it sends what it reached; the rows it did not reach are removed. The device reads `unconfirmed` |
 | `<kind>=off` | That kind is switched off (see "How to opt out"): it is not walked and its rows are not in the list. Not a partial marker |
 | `<kind>=na` | That kind has no reader on this OS (`python=na,node=na` on Windows). Not a partial marker |
-| `lim=1` | The shared 45-second or 400,000-entry budget ended the walk. Not a partial marker on its own; the kinds that still had work are `=part` |
+| `lim=1` | The pass ended unfinished: the plugin gave it up, or it was still going at the collection's 8-slice or 6-minute bound, or its next slice was refused (`walk_in_progress`, `device_busy`). Not a partial marker on its own; every kind that has a reader is `=part` |
 | `cut=rows` | The section was cut at 20,000 rows. A partial marker |
 | `cut=bytes` | The section was cut to fit the report's byte budget. A partial marker |
 
@@ -576,8 +591,8 @@ walking the kind (see [Upgrading](upgrading.md)).
   `scan` publishes six more of its own; the other actions publish none, and these are all the keys a
   plugin may publish.
 - **The gauge.** `yuzu_software_facet_devices_at_limit{facet}` counts the devices whose `full` or
-  `delta` section of the facet carries `lim=1`: a cycle that ended at the 45-second or
-  400,000-entry limit. It is set with the other facet gauges and is 0 for the facets that never
+  `delta` section of the facet carries `lim=1`: a collection that ended unfinished, at its
+  8-slice or 6-minute limit or at a slice the device refused. It is set with the other facet gauges and is 0 for the facets that never
   carry the marker.
 - **The alert.** `YuzuInventoryComponentCycleAtLimit` (warning, 24-hour hold) fires when more than
   5% of the devices that sent component rows ended their last cycle at a limit, with at least 20
@@ -591,17 +606,17 @@ walking the kind (see [Upgrading](upgrading.md)).
 Alert `YuzuInventoryComponentCycleAtLimit` (warning).
 
 **What fired.** For the `components` facet, more than 5% of the devices whose last section was
-`full` or `delta` ended their last collection at the 45-second or 400,000-entry limit,
+`full` or `delta` ended their last collection unfinished, at its 8-slice or 6-minute limit or at a slice the device refused,
 with at least 20 such devices, for 24 hours. Each replica judges the share and the 20-device floor
 on its own snapshot of the fleet.
 
 **Check first.**
 
 1. List the devices with the hosts filter above (`component_coverage=incomplete`) and read each
-   device's `token`: `lim=1` with a `=part` kind is a walk the budget ended; `cut=` is a section cut
+   device's `token`: `lim=1` with a `=part` kind is a pass that ended unfinished; `cut=` is a section cut
    at the row or byte limit.
 2. Are they one OS, one kind or one application tree? A Mac with very large applications under
-   `/Applications` reaches the entry budget before the later roots; read the answer as the part
+   `/Applications` takes more slices to reach the later roots; read the answer as the part
    of the host reached.
 3. Read `yuzu.plugin.components.cycle_entries` and `.cycle_ms` of a few devices to see
    how far from the limit the others are.
@@ -798,11 +813,12 @@ Every number in this document, with the named constant it comes from, where the 
 | 30 days, the `app_usage` window | `kDefaultDays` | `agents/plugins/app_usage/src/app_usage_parsers.hpp` |
 | 1 MiB, the `app_perf` report; 2 completed UTC days | `kMaxBlobBytes`; `window_start = today_start - 2 * 86400` | `agents/core/src/sync_source_app_perf.cpp` |
 | 10,000 records and 1 MiB, the `software_licensing` report | `kMaxRecords`, `kMaxBlobBytes` | `agents/core/src/sync_source_software_licensing.cpp` |
-| 45 seconds, one cycle | `SweepLimits::max_wall` | `agents/plugins/components/src/component_sweep.hpp` |
-| 400,000 directory entries, one cycle | `SweepLimits::max_entries` | `agents/plugins/components/src/component_sweep.hpp` |
-| 50,000 entries read from one directory | `SweepLimits::max_dir_entries`, `WalkLimits::max_dir_entries` | `agents/plugins/components/src/component_sweep.hpp`, `component_walk.hpp` |
-| 20,000 rows, one cycle and per kind | `SweepLimits::max_rows`, `WalkLimits::max_rows` | `agents/plugins/components/src/component_sweep.hpp`, `component_walk.hpp` |
-| 3 MiB of row text, one cycle | `SweepLimits::max_output_bytes` | `agents/plugins/components/src/component_sweep.hpp` |
+| 45 seconds, one slice (43 seconds of walking, 2 seconds to build the answer) | `kSliceWall`, `kWalkWall`, `kAnswerReserve` | `agents/plugins/components/src/component_slice.hpp` |
+| 2,000,000 directory entries, one slice | `SweepLimits::max_entries` | `agents/plugins/components/src/component_sweep.hpp` |
+| 8 slices and 6 minutes, one collection | `kComponentMaxSlices`, `kComponentPassWall` | `agents/core/src/sync_source_installed_software.cpp` |
+| 50,000 names read from one directory page | `SweepLimits::max_dir_entries`, `WalkLimits::max_dir_entries` | `agents/plugins/components/src/component_sweep.hpp`, `component_walk.hpp` |
+| 20,000 rows, one slice and per kind | `SweepLimits::max_rows`, `WalkLimits::max_rows` | `agents/plugins/components/src/component_sweep.hpp`, `component_walk.hpp` |
+| 3 MiB of row text, one slice | `SweepLimits::max_output_bytes` | `agents/plugins/components/src/component_sweep.hpp` |
 | A sixteenth of each budget kept for every walked kind; with n kinds walked one dense kind gets at most (17 - n)/16: 13/16 with four kinds walked (16,250 rows and 2.4375 MiB), 15/16 with two | `SharedBudget::floor` (`cap / 16`), `SharedBudget::pool` (`cap - walked * floor`) | `agents/plugins/components/src/component_sweep.hpp` |
 | 60 seconds, the hard stop of the sweep call | `kComponentLimit` | `agents/core/src/sync_source_installed_software.cpp` |
 | 32 levels of depth | `WalkLimits::max_depth` | `agents/plugins/components/src/component_walk.hpp` |
