@@ -45,14 +45,20 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       of hash_file_handle_bounded takes no std::function and no default argument (ADR-3008 D5);
   (k) over agent-core's own win_profile_list_read.hpp and win_profile_list_read.cpp (not plugins): the production
       signature of read_profile_list takes no std::function and no default argument (ADR-3008 D5), and both files
-      exist, so the export cannot be moved out from under the gate.
+      exist, so the export cannot be moved out from under the gate;
+  (l) no spelling of `enumerate_profile_list`, `enumerate_profile_records` or `enumerate_hku_subkeys_checked`
+      (agents/shared/win_profiles.hpp) in the certificates plugin: the registry walks have no wall-clock bound of
+      their own, so its Windows shells read the ProfileList and the HKEY_USERS names through the one bounded
+      agent-core call `read_profile_list`, and a WIRED row keeps each shell's handling of an answer that did not
+      come (the other plugins that call those helpers are outside this rule).
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
 (IOCTL_STORAGE_QUERY_PROPERTY stays allowed: disk_actions and echo use it); (b) sees a direct
 include, not a transitive one; (e) does not see `->detach(`; (f) sees the two public names only,
 not the `detail::` readers beneath them (read_dpkg, read_rpm_host); (g), (h) and (i) see the one public name each;
-(j) sees the two files' text, so a spelling behind a macro or in another file is not seen.
+(j) sees the two files' text, so a spelling behind a macro or in another file is not seen; (l) sees the three
+public names in the plugin's own files, not a helper that calls them from another plugin's header.
 Lexical only; the
 self-test plants each violation in memory and requires it flagged.
 """
@@ -159,6 +165,15 @@ WIRED = (
     ("disk_actions/src/disk_actions_win.cpp",
      r"\breport_volumes\s*\(\s*ctx\s*,\s*yuzu::agent::win::read_volumes\s*\(",
      r"\s*yuzu::agent::win::kVolumesDeadline\s*\)\s*\)\s*;", 1),
+    # The certificates shells read the ProfileList and the HKEY_USERS names in one bounded call, and a call that did not
+    # answer ends the read before any other field of it is used: `discover` as one failing source, `scan` as a cause
+    # on the facts, which the one profile judgement turns into the coverage of every root.
+    ("certificates/src/certificates_discover_win.cpp", r"\bread_profile_list\s*\(",
+     r"[^;]*;\s*if\s*\(\s*const\s+auto\s+gap\s*=\s*bounded_gap\s*\(\s*listing\.status\s*\)\s*\)\s*\{"
+     r"[^{}]*\breturn\s+plan\s*;", 1),
+    ("certificates/src/certificates_scan_win.cpp", r"\bread_profile_list\s*\(",
+     r"[^;]*;\s*if\s*\(\s*const\s+auto\s+gap\s*=\s*cd::bounded_gap\s*\(\s*listing\.status\s*\)\s*\)\s*\{"
+     r"\s*out\.profiles\.cause\s*=\s*gap->reason\s*;\s*return\s+out\s*;", 1),
     # The one allowed spelling of read_host_packages (see ALLOWED) is the HostReader default.
     ("installed_apps/src/installed_apps_pkgdb_read.hpp", r"\bread_host_packages\b",
      r"\s*\)\s*\{", 1),
@@ -172,6 +187,8 @@ UNBOUNDED_PKGDB = re.compile(r"\b(read_package_files|read_host_packages)\b")
 CONTENT_READ = re.compile(r"\b(read_file_content_chunk)\b")
 EFI_READ = re.compile(r"\b(read_efi_variable)\b")
 HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded)\b")
+# (l): the unbounded registry walks of agents/shared/win_profiles.hpp, refused in the certificates plugin.
+PROFILE_HELPERS = re.compile(r"\b(enumerate_profile_list|enumerate_profile_records|enumerate_hku_subkeys_checked)\b")
 # (j): agent-core's handle hash unit, relative to agents/core.
 # (j): os_ops takes the duplicated handle as a move-only value, empties it into the one owner before it builds
 # the closures, and its one caller hands the handle over with a move: no second owner can close it on the
@@ -257,6 +274,11 @@ def scan(name, raw, seam):
         if (name, m[1]) not in ALLOWED:
             found.append(f"{name}: names {m[1]}, the bounded handle hash: no plugin names it yet; the file "
                          "that first does adds itself to ALLOWED here, on purpose (ADR-3008)")
+    if name.startswith("certificates/"):
+        for m in PROFILE_HELPERS.finditer(code):
+            found.append(f"{name}: names {m[1]}, a registry walk with no wall-clock bound: the certificates plugin "
+                         "reads the ProfileList and the HKEY_USERS names through the bounded agent-core call "
+                         "read_profile_list (ADR-3008)")
     return tuple(found), len(SITE.findall(code))
 
 
@@ -383,6 +405,13 @@ class BoundedOsCall(unittest.TestCase):
              "seam for test binaries"),
             (new, "auto r = yuzu::agent::win::hash_file_handle_bounded(h, 1, d, c, m);",
              "names hash_file_handle_bounded"),
+            # an unbounded registry walk of the profile list or the loaded user hives in a certificates file
+            ("certificates/src/certificates_scan_win.cpp", "auto l = yuzu::win::enumerate_profile_list();",
+             "names enumerate_profile_list"),
+            ("certificates/src/certificates_discover_win.cpp", "auto l = yuzu::win::enumerate_profile_records(1);",
+             "names enumerate_profile_records"),
+            ("certificates/src/certificates_walk_win.cpp", "auto h = yuzu::win::enumerate_hku_subkeys_checked();",
+             "names enumerate_hku_subkeys_checked"),
             # a second plugin caller of the firmware read: any certificates file but the Linux discover shell
             ("certificates/src/certificates_discover_macos.cpp",
              "auto r = yuzu::agent::read_efi_variable(yuzu::agent::EfiVar::db, d);",
@@ -409,6 +438,8 @@ class BoundedOsCall(unittest.TestCase):
         posture = "filesystem_posture/src/filesystem_posture_win.cpp"
         hardening = "system_hardening/src/system_hardening_win.cpp"
         disks = "disk_actions/src/disk_actions_win.cpp"
+        certs_discover = "certificates/src/certificates_discover_win.cpp"
+        certs_scan = "certificates/src/certificates_scan_win.cpp"
         guard = r"if \(yuzu::agent::forward_bounded_failure\("
         # (file, what to break, its replacement, how often it occurs): one occurrence at a time.
         for name, pattern, replacement, expected in (
@@ -432,6 +463,10 @@ class BoundedOsCall(unittest.TestCase):
             (hardening, r"trace::build_trace_report\(read\)", "trace::build_trace_report(other)", 1),
             (disks, r"yuzu::agent::win::read_volumes\(", "yuzu::agent::win::read_other(", 1),
             (disks, r"yuzu::agent::win::kVolumesDeadline", "std::chrono::seconds{0}", 1),
+            (certs_discover, r"if \(const auto gap = bounded_gap\(listing\.status\)\) \{", "if (false) {", 1),
+            (certs_discover, r"(?s)(bounded_gap\(listing\.status\)\) \{.*?)return plan;", r"\1", 1),
+            (certs_scan, r"out\.profiles\.cause = gap->reason;", "", 1),
+            (certs_scan, r"yuzu::agent::win::read_profile_list\(", "yuzu::agent::win::read_other(", 1),
         ):
             src = self.srcs[name]
             matches = list(re.finditer(pattern, src))

@@ -1635,6 +1635,9 @@ struct ProfileFact {
 /// ProfileListEnumeration), the cap and truncated flags, the count of failed SID-key or ProfileImagePath reads, and
 /// every record.
 struct ProfileListFacts {
+    /// The cause token of a bounded read that gave no answer (`bounded_gap`); empty for an answered one. A list with a
+    /// cause is failed, and the coverage names the cause, not the registry.
+    std::string cause;
     long root_rc = kErrorSuccess;
     long last_rc = kErrorNoMoreItems;
     long probe_rc = kErrorNoMoreItems;
@@ -1680,11 +1683,13 @@ struct ProfileJudgement {
     /// whole: the labels of the profile directories on a fixed drive (`/D:/Profiles/alice`), one the shell found absent
     /// included: the list names it, so a directory made there before a walk reaches it is a user directory
     std::vector<std::string> roots;
+    /// ProfileListFacts::cause of a failed list, carried to its coverage.
+    std::string cause;
     /// The coverage of a list that is not whole (the same wording on every use), nothing for a whole one.
     [[nodiscard]] std::optional<cd::SourceStatus> status() const {
         switch (state) {
         case ProfileListState::whole: return std::nullopt;
-        case ProfileListState::failed: return cd::SourceStatus{"inaccessible", "read_failed"};
+        case ProfileListState::failed: return cd::SourceStatus{"inaccessible", cause.empty() ? "read_failed" : cause};
         case ProfileListState::linked: return cd::SourceStatus{"not_attempted", "root_is_link"};
         case ProfileListState::cut: return cd::SourceStatus{"partial", "walk_budget"};
         }
@@ -1693,13 +1698,14 @@ struct ProfileJudgement {
 };
 
 [[nodiscard]] inline ProfileJudgement judge_profile_list(std::span<const WinDrive> drives, const ProfileListFacts& facts) {
-    bool failed = facts.root_rc != kErrorSuccess || facts.record_failures != 0 ||
+    bool failed = !facts.cause.empty() || facts.root_rc != kErrorSuccess || facts.record_failures != 0 ||
                   (!facts.at_cap && facts.last_rc != kErrorNoMoreItems) ||
                   (facts.at_cap && facts.probe_rc != kErrorNoMoreItems && facts.probe_rc != kErrorSuccess) ||
                   std::ranges::any_of(facts.records, [](const ProfileFact& r) { return r.unreadable; });
     const bool cut = facts.truncated || (facts.at_cap && facts.probe_rc == kErrorSuccess);
     bool linked = false;
     ProfileJudgement out;
+    out.cause = facts.cause;
     for (const ProfileFact& rec : facts.records) {
         if (yuzu::profiles::is_system_sid(rec.sid) || rec.path.empty())
             continue; // a `.bak` entry is not dropped: its folder can hold a user's data

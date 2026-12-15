@@ -5506,6 +5506,12 @@ TEST_CASE("scan plan: a ProfileList that is not whole walks no root, and each ro
         const char* reason;
     };
     const std::vector<Case> cases = {
+        {"a bounded read that gave no answer in time", [](scan::ProfileListFacts& f) { f.cause = "deadline_exceeded"; },
+         "inaccessible", "deadline_exceeded"},
+        {"a bounded read that met a read in flight", [](scan::ProfileListFacts& f) { f.cause = "call_in_progress"; },
+         "inaccessible", "call_in_progress"},
+        {"a bounded read whose worker is still blocked", [](scan::ProfileListFacts& f) { f.cause = "abandoned_call_pending"; },
+         "inaccessible", "abandoned_call_pending"},
         {"the key did not open", [](scan::ProfileListFacts& f) { f.root_rc = 5; }, "inaccessible", "read_failed"},
         {"the walk ended on another code", [](scan::ProfileListFacts& f) { f.last_rc = 5; }, "inaccessible", "read_failed"},
         {"a SID key or a path read failed", [](scan::ProfileListFacts& f) { f.record_failures = 1; }, "inaccessible", "read_failed"},

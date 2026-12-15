@@ -60,6 +60,7 @@
 #include <sealed_token.hpp>
 #include <sha256.hpp>
 
+#include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/agent/keychain_read.hpp>
 
 #include "certificates_p11kit.hpp"
@@ -169,6 +170,15 @@ struct SourceStatus {
     std::string state = "complete";
     std::string reason;
 };
+
+/// How a bounded agent-core call that did not answer is reported: `inaccessible` with the call's own cause token
+/// (`bounded_cause`), the one mapping every shell uses. Nothing for a call that Completed (its own answer is judged by
+/// the caller), so a failed call is never read as an empty one.
+[[nodiscard]] inline std::optional<SourceStatus> bounded_gap(yuzu::agent::BoundedStatus status) {
+    if (status == yuzu::agent::BoundedStatus::Completed)
+        return std::nullopt;
+    return SourceStatus{"inaccessible", std::string(yuzu::agent::bounded_cause(status))};
+}
 
 /// One object occurrence a source delivers: its exact bytes (empty when over the object bound), where it
 /// sits, and the position from which a re-read yields it first.

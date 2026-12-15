@@ -25,9 +25,8 @@
 #include "certificates_ssh_openpgp.hpp"
 #include "certificates_win_blob.hpp"
 
-#include <win_profiles.hpp>
-
 #include <yuzu/agent/win_cert_store_read.hpp>
+#include <yuzu/agent/win_profile_list_read.hpp>
 
 #include <array>
 #include <memory>
@@ -67,10 +66,6 @@ Source failing_source(std::string id, std::string kind, SourceStatus status) {
     return s;
 }
 
-SourceStatus bounded_failure(yuzu::agent::BoundedStatus status) {
-    return {"inaccessible", std::string(yuzu::agent::bounded_cause(status))};
-}
-
 Source store_source(const LocationInfo& loc, const std::string& system_name) {
     const yuzu::certificates_win::StoreIdentity where =
         yuzu::certificates_win::store_identity(loc.location, loc.kind, system_name);
@@ -81,9 +76,9 @@ Source store_source(const LocationInfo& loc, const std::string& system_name) {
         KeyedPage page;
         const wcs::CertStorePage read = wcs::read_cert_store_page(loc.location, system_name, floor, items, bytes,
                                                                   wcs::kCertStorePageDeadline);
-        if (read.status != yuzu::agent::BoundedStatus::Completed) {
+        if (const auto gap = bounded_gap(read.status)) {
             page.ok = false;
-            page.failure = bounded_failure(read.status);
+            page.failure = *gap;
             return page;
         }
         if (read.win_error != 0) {
@@ -112,8 +107,8 @@ std::vector<Source> store_plan() {
     for (const LocationInfo& loc : kLocations) {
         const std::string location_name = wcs::cert_store_location_name(loc.location);
         const wcs::CertStoreNames names = wcs::read_cert_store_names(loc.location, wcs::kCertStoreNamesDeadline);
-        if (names.status != yuzu::agent::BoundedStatus::Completed) {
-            plan.push_back(failing_source("win:" + location_name, loc.kind, bounded_failure(names.status)));
+        if (const auto gap = bounded_gap(names.status)) {
+            plan.push_back(failing_source("win:" + location_name, loc.kind, *gap));
             continue;
         }
         if (names.win_error != 0) {
@@ -131,19 +126,23 @@ std::vector<Source> store_plan() {
     }
 
     // Profiles the live Users sources do not cover: each is one coverage row, never a read. The registry answers go
-    // to the pure plan (certificates_win_blob.hpp), which decides what is reported.
-    const auto listing = yuzu::win::enumerate_profile_list();
-    facts.list_ok = listing.root_rc == ERROR_SUCCESS;
+    // to the pure plan (certificates_win_blob.hpp), which decides what is reported. One bounded call reads the
+    // ProfileList and the HKEY_USERS names (ADR-3008); a call that did not answer is one failing source.
+    const auto listing = yuzu::agent::win::read_profile_list(yuzu::agent::win::kProfileListDeadline);
+    if (const auto gap = bounded_gap(listing.status)) {
+        plan.push_back(failing_source("win:profiles", "user", *gap));
+        return plan;
+    }
+    facts.list_ok = listing.root_rc == yuzu::agent::win::kProfileListSuccess;
     facts.walk_complete = yuzu::certificates_win::profile_walk_complete(listing.last_rc, listing.probe_rc);
     facts.truncated = listing.truncated;
     for (const auto& rec : listing.records)
         facts.records.push_back({rec.sid});
-    const auto hku = yuzu::win::enumerate_hku_subkeys_checked();
-    if (!hku.error.empty()) { // a listing that failed or moved is never read as "no profile is loaded"
+    if (!listing.hku_error.empty()) { // a listing that failed or moved is never read as "no profile is loaded"
         plan.push_back(failing_source("win:profiles", "user", {"inaccessible", "hku_list_incomplete"}));
         return plan;
     }
-    facts.hku_names = hku.names; // read at once: the HKU gate pins that no return lies between the check and this
+    facts.hku_names = listing.hku_names; // read at once: the HKU gate pins that no return lies between the check and this
 
     for (const auto& step : yuzu::certificates_win::plan_profiles(facts))
         plan.push_back(failing_source(step.id, "user", step.status));

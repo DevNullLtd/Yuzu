@@ -2259,6 +2259,24 @@ TEST_CASE("file source: the reader of an image's ranges keeps the cause of a rea
     }
 }
 
+TEST_CASE("bounded_gap: a bounded call that did not answer is inaccessible with its own cause, and one that did is no gap",
+          "[certificates_discover][unanswered]") {
+    CHECK_FALSE(cd::bounded_gap(ya::BoundedStatus::Completed).has_value());
+    struct Row {
+        ya::BoundedStatus status;
+        const char* cause;
+    };
+    for (const Row& r : {Row{ya::BoundedStatus::TimedOut, "deadline_exceeded"}, Row{ya::BoundedStatus::Rejected, "deadline_exceeded"},
+                         Row{ya::BoundedStatus::Busy, "call_in_progress"},
+                         Row{ya::BoundedStatus::Abandoned, "abandoned_call_pending"}}) {
+        const auto gap = cd::bounded_gap(r.status);
+        REQUIRE(gap.has_value());
+        CHECK(gap->state == "inaccessible");
+        CHECK(gap->reason == r.cause);
+        CHECK(cd::known_reason(gap->reason)); // a reason the coverage table carries, never one the driver rewrites
+    }
+}
+
 TEST_CASE("file source dir_rule: the rule's names, parser and owner rule replace the root's for its directory only",
           "[certificates_discover][dir_rule]") {
     DirRuleTree tree;
