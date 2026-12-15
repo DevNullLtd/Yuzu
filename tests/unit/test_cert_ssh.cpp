@@ -608,6 +608,14 @@ TEST_CASE("cert_ssh: the token of a key line and the blob decoded from it are wi
         CHECK(yuzu::test::WipeProbe::every_record_zero());
     }
     {
+        // a token that is no base64: the token block is held, the decode is refused, and the token's block is gone on return
+        const yuzu::test::WipeProbe probe;
+        const auto refused = sb::try_read_key("ssh-rsa Zm9v!mFyZm9vYmFy", 0);
+        CHECK_FALSE(refused.key.has_value());
+        CHECK(yuzu::test::WipeProbe::count() >= 1); // the control: the token block was held
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+    }
+    {
         // a key that is read: the token and the decode are gone, and only the public blob the result holds is left
         const yuzu::test::WipeProbe probe;
         const auto read = sb::try_read_key(fx::kSshKeys[0].line, 0);
