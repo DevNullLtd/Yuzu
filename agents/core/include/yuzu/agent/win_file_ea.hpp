@@ -162,7 +162,7 @@ enum class FileEaOutcome {
     ea_limit,          ///< write: the file's attribute space cannot take the record; nothing was removed to make room
     invalid_value,     ///< write: the value is empty or longer than kFileTagEaMaxValueBytes; no OS call was made
     unsupported,       ///< this build or this volume keeps no extended attributes
-    read_only,         ///< write: the media or the file is write protected
+    read_only,         ///< write: the set answered media-write-protected; a write-protected volume refused at the open is `reopen_failed` (ERROR_WRITE_PROTECT in `os_error`)
     access_denied,     ///< refused for the account's rights, at an open or at the set
     sharing_violation, ///< refused because another handle holds the file
     reopen_failed,     ///< the one attribute-right open failed for another cause; `os_error` is its code
