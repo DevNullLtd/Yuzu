@@ -26,15 +26,21 @@
 #include "test_helpers.hpp"
 #include "win_bounded_run.hpp" // agents/core/src
 
+#include <ntfs_ea_parsers.hpp>
+
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <future>
 #include <memory>
 #include <new>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -199,6 +205,45 @@ struct OpenGate {
         }
     }
 };
+
+/// The fixed query buffer of a fake OS: zeroed, with a record laid at its start.
+struct Buffer {
+    std::array<std::byte, yuzu::agent::win::kEaQueryBufferBytes> bytes{};
+};
+
+std::shared_ptr<Buffer> buffer_with(std::string_view record) {
+    auto buffer = std::make_shared<Buffer>();
+    std::memcpy(buffer->bytes.data(), record.data(), record.size());
+    return buffer;
+}
+
+/// The record the OS returns for the attribute `name` holding `value`.
+std::string record_of(std::string_view value, std::string_view name = yuzu::agent::win::kFileTagEaName) {
+    return *yuzu::shared::ntfs_ea::encode_full_ea(name, value);
+}
+
+/// Ops whose query answers `nt_status` and `returned` over `buffer`; the rest is a healthy file.
+std::unique_ptr<FileEaOps> replying_ops(const std::shared_ptr<Calls>& calls, std::uint32_t nt_status,
+                                        std::uint64_t returned, std::shared_ptr<Buffer> buffer) {
+    auto ops = counted_ops(calls, regular_file());
+    ops->query = [calls, nt_status, returned, buffer = std::move(buffer)]() -> EaQueryReply {
+        ++calls->query;
+        return EaQueryReply{nt_status, returned, std::span<const std::byte>(buffer->bytes)};
+    };
+    return ops;
+}
+
+/// A read whose one query answers `nt_status` and `returned` bytes of `buffer`.
+FileEaResult read_reply(std::uint32_t nt_status, std::uint64_t returned, std::shared_ptr<Buffer> buffer) {
+    auto calls = std::make_shared<Calls>();
+    return read_tag_ea_for_test(
+        fresh_slot(), [&] { return replying_ops(calls, nt_status, returned, buffer); }, kNeverHit);
+}
+
+/// A read of the record `record` in full.
+FileEaResult read_record(const std::string& record) {
+    return read_reply(0, record.size(), buffer_with(record));
+}
 } // namespace
 
 TEST_CASE("read: a handle that is not a plain disk file is refused before any attribute-right open",
@@ -342,6 +387,7 @@ TEST_CASE("read: 0 ms, -1 ms and milliseconds::min() are TimedOut at once; milli
     const auto r = read_tag_ea_for_test(fresh_slot(), setup_of(calls, regular_file()),
                                         std::chrono::milliseconds::max());
     CHECK(r.status == BoundedStatus::Completed);
+    CHECK(r.outcome == FileEaOutcome::absent); // the healthy fake has no attribute
     CHECK(calls->held == 1);
 }
 
@@ -492,14 +538,15 @@ TEST_CASE("read: ops end on the worker before the slot is freed; after the OS re
     CHECK(where->slot_held); // destroyed while the worker still held the slot
 }
 
-TEST_CASE("read: one re-open, after the judgment, then the handle is judged again",
+TEST_CASE("read: one re-open, after the judgment, then the handle is judged before and after the query",
           "[win_file_ea][bounded_os_call][agent]") {
     auto calls = std::make_shared<Calls>();
     const auto r = read_tag_ea_for_test(fresh_slot(), setup_of(calls, regular_file()), kNeverHit);
     CHECK(r.status == BoundedStatus::Completed);
     CHECK(calls->held == 1);
     CHECK(calls->reopen == 1);
-    CHECK(calls->ea_facts == 1);
+    CHECK(calls->query == 1);
+    CHECK(calls->ea_facts == 2); // once before the query, once after it for the stamp
     CHECK(calls->held_at < calls->reopen_at); // the held handle is judged first
     CHECK(calls->reopen_at < calls->ea_facts_at);
 }
@@ -614,4 +661,129 @@ TEST_CASE("read: a handle that is another file than the held one is changed", "[
         check_ended(r, FileEaOutcome::changed);
         CHECK(calls->query == 0);
     }
+}
+
+TEST_CASE("read: ok returns the value and the stamp", "[win_file_ea][bounded_os_call][agent]") {
+    const auto r = read_record(record_of("payload"));
+    CHECK(r.status == BoundedStatus::Completed);
+    CHECK(r.outcome == FileEaOutcome::ok);
+    CHECK(r.value == "payload");
+    CHECK(r.stamp == regular_file().stamp);
+    CHECK(r.nt_status == 0);
+
+    // The cap itself is a value; the value reads back byte for byte, a NUL inside it included.
+    const std::string cap(yuzu::agent::win::kFileTagEaMaxValueBytes, 'v');
+    CHECK(read_record(record_of(cap)).value == cap);
+    const std::string with_nul = std::string("a\0b", 3);
+    CHECK(read_record(record_of(with_nul)).value == with_nul);
+}
+
+TEST_CASE("read: absent for both no-attribute statuses and a zero-length value",
+          "[win_file_ea][bounded_os_call][agent]") {
+    for (const std::uint32_t status : {0xC0000052u, 0xC0000051u}) {
+        INFO(status);
+        const auto r = read_reply(status, 0, buffer_with(""));
+        check_ended(r, FileEaOutcome::absent);
+        CHECK(r.stamp == regular_file().stamp);
+    }
+    // The OS answers a record with no value for a name the file does not carry.
+    check_ended(read_record(record_of("")), FileEaOutcome::absent);
+}
+
+TEST_CASE("read: truncated for an overflow and for an over-cap value, with no bytes returned",
+          "[win_file_ea][bounded_os_call][agent]") {
+    for (const std::uint32_t status : {0x80000005u, 0xC0000023u})
+        check_ended(read_reply(status, 0, buffer_with("")), FileEaOutcome::truncated);
+    // A value over the cap that fits the query buffer: not returned, not cut.
+    check_ended(read_record(record_of(std::string(yuzu::agent::win::kFileTagEaMaxValueBytes + 1, 'v'))),
+                FileEaOutcome::truncated);
+}
+
+TEST_CASE("read: unsupported keeps its status; another status is query_failed with its status",
+          "[win_file_ea][bounded_os_call][agent]") {
+    for (const std::uint32_t status : {0xC000004Fu, 0xC0000010u}) {
+        const auto r = read_reply(status, 0, buffer_with(""));
+        check_ended(r, FileEaOutcome::unsupported);
+        CHECK(r.nt_status == status);
+    }
+    for (const std::uint32_t status : {0xC0000022u, 0xC0000043u, 0xC0000001u, 0xC0000050u}) {
+        INFO(status);
+        const auto r = read_reply(status, 0, buffer_with(""));
+        check_ended(r, FileEaOutcome::query_failed);
+        CHECK(r.nt_status == status);
+    }
+}
+
+TEST_CASE("read: a malformed or foreign record on success is query_failed", "[win_file_ea][bounded_os_call][agent]") {
+    std::string no_nul = record_of("payload");
+    no_nul[8 + yuzu::agent::win::kFileTagEaName.size()] = 'X'; // the NUL after the name
+    check_ended(read_record(no_nul), FileEaOutcome::query_failed);
+    // Another attribute's record is never taken for ours.
+    check_ended(read_record(record_of("payload", "OTHER.NAME")), FileEaOutcome::query_failed);
+    check_ended(read_record(std::string("\0\0", 2)), FileEaOutcome::query_failed); // shorter than its header
+}
+
+TEST_CASE("read: only the bytes the OS says it returned are decoded", "[win_file_ea][bounded_os_call][agent]") {
+    const std::string record = record_of("payload");
+    // The whole record sits in the 512-byte buffer, but the OS says it wrote fewer bytes than the record has.
+    for (const std::uint64_t returned : {std::uint64_t{1}, std::uint64_t{7}, std::uint64_t{8},
+                                         std::uint64_t{20}, std::uint64_t{record.size() - 1}}) {
+        INFO(returned);
+        const auto r = read_reply(0, returned, buffer_with(record));
+        check_ended(r, FileEaOutcome::query_failed);
+        CHECK(r.nt_status == 0);
+    }
+    // A zero count on success, and a count past the buffer, are failures, never an empty or clamped decode.
+    check_ended(read_reply(0, 0, buffer_with(record)), FileEaOutcome::query_failed);
+    check_ended(read_reply(0, yuzu::agent::win::kEaQueryBufferBytes + 1, buffer_with(record)),
+                FileEaOutcome::query_failed);
+    check_ended(read_reply(0, ~std::uint64_t{0}, buffer_with(record)), FileEaOutcome::query_failed);
+    // The exact count decodes, and so does a count that leaves bytes after the record (a later entry).
+    CHECK(read_reply(0, record.size(), buffer_with(record)).outcome == FileEaOutcome::ok);
+    CHECK(read_reply(0, record.size() + 4, buffer_with(record)).outcome == FileEaOutcome::ok);
+}
+
+TEST_CASE("read: a stamp that moves during the read is changed; a failed stamp query keeps its cause",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const auto moving = [](auto change) {
+        auto calls = std::make_shared<Calls>();
+        return read_tag_ea_for_test(
+            fresh_slot(),
+            [calls, change] {
+                auto ops = counted_ops(calls, regular_file());
+                ops->ea_facts = [calls, change]() -> std::expected<HandleHashFacts, std::uint32_t> {
+                    auto facts = regular_file();
+                    if (++calls->ea_facts == 2) // the stamp after the query
+                        return change(facts);
+                    return facts;
+                };
+                return ops;
+            },
+            kNeverHit);
+    };
+    check_ended(moving([](HandleHashFacts f) -> std::expected<HandleHashFacts, std::uint32_t> {
+                    f.stamp.size += 1;
+                    return f;
+                }),
+                FileEaOutcome::changed);
+    check_ended(moving([](HandleHashFacts f) -> std::expected<HandleHashFacts, std::uint32_t> {
+                    f.stamp.mtime_s += 1;
+                    return f;
+                }),
+                FileEaOutcome::changed);
+    check_ended(moving([](HandleHashFacts f) -> std::expected<HandleHashFacts, std::uint32_t> {
+                    f.stamp.ctime_s += 1;
+                    return f;
+                }),
+                FileEaOutcome::changed);
+    const auto denied = moving([](const HandleHashFacts&) -> std::expected<HandleHashFacts, std::uint32_t> {
+        return std::unexpected(5);
+    });
+    check_ended(denied, FileEaOutcome::access_denied);
+    CHECK(denied.os_error == 5);
+    const auto failed = moving([](const HandleHashFacts&) -> std::expected<HandleHashFacts, std::uint32_t> {
+        return std::unexpected(1117);
+    });
+    check_ended(failed, FileEaOutcome::unknown);
+    CHECK(failed.os_error == 1117);
 }

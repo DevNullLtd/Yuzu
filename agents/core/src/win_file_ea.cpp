@@ -99,6 +99,55 @@ Judged open_judged(const FileEaOps& ops, const HandleHashFacts& held, Clock::tim
     return *ea;
 }
 
+/// What one query answered, decoded over only the bytes the OS says it returned: ok (the value), absent,
+/// truncated, unsupported, or query_failed with the status it answered.
+FileEaResult decode_reply(const EaQueryReply& reply) {
+    namespace ea = yuzu::shared::ntfs_ea;
+    switch (ea::classify_ea_status(reply.nt_status)) {
+    case ea::EaStatus::success:
+        break;
+    case ea::EaStatus::no_attribute:
+        return answer(Outcome::absent);
+    case ea::EaStatus::overflow:
+        return answer(Outcome::truncated);
+    case ea::EaStatus::not_supported:
+        return answer(Outcome::unsupported, 0, reply.nt_status);
+    default:
+        return answer(Outcome::query_failed, 0, reply.nt_status);
+    }
+    // Success: a count past the buffer, a zero count, a record that does not decode over the returned bytes
+    // (a length reaching past them included) or another attribute's record cannot be trusted.
+    const auto bytes = ea::returned_prefix(reply.storage, reply.returned);
+    if (!bytes || bytes->empty())
+        return answer(Outcome::query_failed, 0, reply.nt_status);
+    const auto value = ea::decode_full_ea(*bytes, kFileTagEaName);
+    if (!value)
+        return answer(Outcome::query_failed, 0, reply.nt_status);
+    if (value->empty()) // the OS answers a zero-length value for an attribute that is not there
+        return answer(Outcome::absent);
+    if (value->size() > kFileTagEaMaxValueBytes)
+        return answer(Outcome::truncated);
+    FileEaResult out = answer(Outcome::ok);
+    out.value.assign(*value);
+    return out;
+}
+
+/// One NtQueryEaFile for the one name, then the stamp again on the same handle: the answer holds only if the
+/// file did not move while it was read (`before` is the stamp the handle showed when it was opened). A failed
+/// stamp query keeps its cause and code. Shared by the read and the compare before a write.
+FileEaResult stamped_query(const FileEaOps& ops, const fr::FileStamp& before) {
+    FileEaResult out = decode_reply(ops.query());
+    if (out.outcome != Outcome::ok && out.outcome != Outcome::absent && out.outcome != Outcome::truncated)
+        return out;
+    const auto after = ops.ea_facts();
+    if (!after)
+        return answer(outcome_of(after.error(), Outcome::unknown), after.error());
+    if (after->stamp != before)
+        return answer(Outcome::changed);
+    out.stamp = after->stamp;
+    return out;
+}
+
 /// Everything a read does after the handle is duplicated, on the bounded worker.
 FileEaResult read_flow(const FileEaOps& ops, Clock::time_point stop_at) {
     const auto held = judge_held(ops);
@@ -107,7 +156,7 @@ FileEaResult read_flow(const FileEaOps& ops, Clock::time_point stop_at) {
     const auto ea = open_judged(ops, *held, stop_at);
     if (!ea)
         return ea.error();
-    return answer(Outcome::unknown);
+    return stamped_query(ops, ea->stamp);
 }
 
 /// One call, built on the calling thread. The worker owns it: it can outlive the call.

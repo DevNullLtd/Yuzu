@@ -24,8 +24,9 @@
  *
  * The attribute is ONE fixed name, kFileTagEaName, of at most kFileTagEaMaxValueBytes bytes. The name is not
  * a parameter: a generic writer could set the attributes other writers own. A read is one NtQueryEaFile for
- * that one name into a fixed, zeroed buffer of kEaQueryBufferBytes (win_file_ea.cpp), never resized; only the
- * bytes the OS says it returned are decoded. A write is one NtSetEaFile of one record, so every other
+ * that one name into a fixed, zeroed buffer of kEaQueryBufferBytes, never resized; only the bytes the OS says
+ * it returned are decoded, and an attribute that does not fit the buffer, or is longer than
+ * kFileTagEaMaxValueBytes, is `truncated` with no bytes returned. A write is one NtSetEaFile of one record, so every other
  * attribute of the file is untouched; it removes nothing to make room (a full attribute space is `ea_limit`).
  *
  * WHAT IT REFUSES, BEFORE ANY ATTRIBUTE-RIGHT OPEN
@@ -89,7 +90,7 @@
  *
  * THE RESULT. `status` says whether the call completed (BoundedStatus); every other field is empty unless it
  * is Completed. `outcome` is the typed cause and is never collapsed; `value` is the attribute only when a read
- * is `ok`; `stamp` is set for `ok` and `unchanged`; an OS error that is not mapped keeps its code in
+ * is `ok`; `stamp` is the file's stamp at which the answer holds, set for `ok`, `absent`, `truncated` and `unchanged`; an OS error that is not mapped keeps its code in
  * `os_error`, and the status the attribute call answered keeps its NTSTATUS in `nt_status`.
  *
  * NO PRIVILEGE, NO LOGGING. The calls enable no privilege and open without backup intent, so the rights of the
@@ -124,6 +125,9 @@ namespace yuzu::agent::win {
 inline constexpr std::string_view kFileTagEaName = "YUZU.IMPRINT";
 /// The longest value a call reads or writes (a file tag is 50 bytes).
 inline constexpr std::size_t kFileTagEaMaxValueBytes = 128;
+/// The one size of the buffer an attribute query answers into: a record for a value of the cap and the
+/// longest name the file keeps fit with room to spare. It is never resized.
+inline constexpr std::size_t kEaQueryBufferBytes = 512;
 /// The deadline every call is clamped to. The calls take milliseconds on a healthy volume; the figure is
 /// recorded in ADR-3008 D6 with the volume, identity and load it was measured under.
 inline constexpr std::chrono::milliseconds kFileEaDeadline{5000};
@@ -157,7 +161,7 @@ struct FileEaResult {
     std::uint32_t os_error = 0;                     ///< the OS code of a failure, else 0
     std::uint32_t nt_status = 0;                    ///< the NTSTATUS of a failed attribute call, else 0
     std::string value;                              ///< a read's bytes, only when outcome is ok
-    yuzu::shared::fs_read::FileStamp stamp;         ///< only when outcome is ok or unchanged
+    yuzu::shared::fs_read::FileStamp stamp;         ///< ok, absent, truncated or unchanged
 };
 
 /// What one NtQueryEaFile answered: its status, the byte count the OS reports, and the whole fixed buffer.
