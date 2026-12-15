@@ -231,7 +231,6 @@ std::string hex_of(const Sha256Digest& d) {
     return out;
 }
 
-const std::function<bool()> kAlways = [] { return true; };
 
 /// A file held open for writing with no sharing: a second open for data is refused with a sharing violation.
 struct HeldNoSharing {
@@ -253,7 +252,7 @@ TEST_CASE("imprint fs win: the digest of a file is its SHA-256 and the stamps ar
     WinTree t;
     t.write("abc", "abc");
     const UnitFs fs = make_unit_fs(t.unit(), nullptr);
-    const HashAnswer a = fs.hash(WinTree::walk(t.root / "abc"), std::chrono::seconds{10}, kAlways);
+    const HashAnswer a = fs.hash(WinTree::walk(t.root / "abc"), std::chrono::seconds{10});
     REQUIRE(a.kind == HashKind::ok);
     CHECK(hex_of(a.sha256) == kAbcSha256);
     CHECK(a.before == a.after);
@@ -273,7 +272,7 @@ TEST_CASE("imprint fs win: a file another handle holds with no sharing is a shar
     REQUIRE(enumerated.kind == StampAnswer::Kind::stamped);
     const HeldNoSharing held{t.root / "held"};
     REQUIRE(held.h != INVALID_HANDLE_VALUE);
-    const HashAnswer a = fs.hash(WinTree::walk(t.root / "held"), std::chrono::seconds{10}, kAlways);
+    const HashAnswer a = fs.hash(WinTree::walk(t.root / "held"), std::chrono::seconds{10});
     CHECK(a.kind == HashKind::sharing_violation);
     PendingFile row;
     row.file_id = file_id_of(enumerated.stamp.id);
@@ -283,21 +282,12 @@ TEST_CASE("imprint fs win: a file another handle holds with no sharing is a shar
     CHECK(v.reason == "sharing_violation");
 }
 
-TEST_CASE("imprint fs win: a stop ends a hash before any call is made", "[imprint][fs][hash]") {
+TEST_CASE("imprint fs win: the cancel flag ends a hash with no digest", "[imprint][fs][hash]") {
     WinTree t;
-    t.write("held", "data");
-    const HeldNoSharing held{t.root / "held"};
-    REQUIRE(held.h != INVALID_HANDLE_VALUE);
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
-    // the file would answer a sharing violation if the hash were attempted: interrupted proves it was not
-    CHECK(fs.hash(WinTree::walk(t.root / "held"), std::chrono::seconds{10}, [] { return false; }).kind ==
-          HashKind::interrupted);
-
-    // the plugin's cancel flag reaches the bounded call, which reads it before its first query
     t.write("abc", "abc");
+    // the plugin's cancel flag reaches the bounded call, which reads it before its first query
     const auto cancel = std::make_shared<std::atomic<bool>>(true);
-    const UnitFs cancelled = make_unit_fs(t.unit(), cancel);
-    const HashAnswer a = cancelled.hash(WinTree::walk(t.root / "abc"), std::chrono::seconds{10}, kAlways);
+    const HashAnswer a = make_unit_fs(t.unit(), cancel).hash(WinTree::walk(t.root / "abc"), std::chrono::seconds{10});
     CHECK(a.kind == HashKind::interrupted);
     CHECK(hex_of(a.sha256) == std::string(64, '0'));
 }
@@ -310,10 +300,10 @@ TEST_CASE("imprint fs win: a directory junction at a file's name, and a missing 
     const UnitFs fs = make_unit_fs(t.unit(), nullptr);
     // The one open is attribute-only and refuses a directory reparse point, so the junction is a refused open
     // (access_denied: the shell does not tell a refused open from a link there) and nothing is read.
-    const HashAnswer junction = fs.hash(WinTree::walk(t.root / "junction"), std::chrono::seconds{10}, kAlways);
+    const HashAnswer junction = fs.hash(WinTree::walk(t.root / "junction"), std::chrono::seconds{10});
     CHECK(junction.kind == HashKind::access_denied);
     CHECK(hex_of(junction.sha256) == std::string(64, '0'));
-    CHECK(fs.hash(WinTree::walk(t.root / "gone"), std::chrono::seconds{10}, kAlways).kind == HashKind::read_failure);
+    CHECK(fs.hash(WinTree::walk(t.root / "gone"), std::chrono::seconds{10}).kind == HashKind::read_failure);
 }
 
 TEST_CASE("imprint fs win: a file symbolic link is a link and is never read", "[imprint][fs][hash]") {
@@ -324,7 +314,7 @@ TEST_CASE("imprint fs win: a file symbolic link is a link and is never read", "[
     if (ec)
         SKIP("a symbolic link needs the create-symbolic-link privilege or developer mode: " << ec.message());
     const UnitFs fs = make_unit_fs(t.unit(), nullptr);
-    const HashAnswer a = fs.hash(WinTree::walk(t.root / "link"), std::chrono::seconds{10}, kAlways);
+    const HashAnswer a = fs.hash(WinTree::walk(t.root / "link"), std::chrono::seconds{10});
     CHECK(a.kind == HashKind::link);
     CHECK(hex_of(a.sha256) == std::string(64, '0'));
 }

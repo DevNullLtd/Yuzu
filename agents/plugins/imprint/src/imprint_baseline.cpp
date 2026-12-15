@@ -242,13 +242,9 @@ BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const ImprintP
         return finish_pass();
 
     fsr::GovernorLimits paced_limits = limits;
-    paced_limits.slice = fsr::kMaxSlice; // a hash can outlast a listing slice, and pace() does nothing past its deadline
+    paced_limits.slice = fsr::kMaxSlice; // a batch can outlast a listing slice, and pace() does nothing past its deadline
     fsr::SliceGovernor governor(paced_limits, {boundary.now, boundary.nap}, load);
     const auto begun = boundary.now();
-    const std::function<bool()> between_reads = [&] {
-        governor.pace();
-        return !stop();
-    };
 
     struct Volume {
         const ImprintUnit* unit{nullptr};
@@ -296,8 +292,7 @@ BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const ImprintP
                     return BatchOutcome::yielded;
                 }
                 const unsigned duty = at->second.fs->paces_hash ? paced_limits.duty_percent : 100u;
-                answer = at->second.fs->hash(path, paced_hash_deadline(static_cast<uint64_t>(file.size), duty),
-                                             between_reads);
+                answer = at->second.fs->hash(path, paced_hash_deadline(static_cast<uint64_t>(file.size), duty));
             }
             verdict = classify(file, answer);
         }

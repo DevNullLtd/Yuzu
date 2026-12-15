@@ -22,6 +22,7 @@
 
 #include <fs_read.hpp> // FileStamp (agents/shared)
 #include <fs_walk.hpp> // ListResult, ListFloor
+#include <file_search_governor.hpp> // GovernorLimits
 #if !defined(_WIN32)
 #include <mount_table_read.hpp> // MountTable
 #include <optional>
@@ -127,10 +128,11 @@ struct WalkHashRead {
 
 /// The SHA-256 of the file at `path`, read through one held descriptor or handle that is stamped before the
 /// first read and after the last. `deadline` bounds the reads; the open before them has its own
-/// kWalkStampDeadline on top. POSIX: between reads the worker naps so that it works `duty_percent` of the
-/// time (100: no nap), inside `deadline`. Windows: not read; the hash runs at background I/O priority.
+/// kWalkStampDeadline on top. POSIX: the worker paces its reads by `pace` with a SliceGovernor over the device's
+/// load (the duty nap and the busy pause), inside `deadline`. Windows: `pace` is not read; the hash runs at
+/// background I/O priority.
 [[nodiscard]] YUZU_EXPORT WalkHashRead hash_walk_file(const WalkVolume& volume, const std::string& path,
-                                                      unsigned duty_percent,
+                                                      const yuzu::shared::file_search::GovernorLimits& pace,
                                                       std::shared_ptr<std::atomic<bool>> cancel,
                                                       std::chrono::milliseconds deadline);
 

@@ -10,12 +10,16 @@
 
 #include <yuzu/agent/walk_read.hpp>
 
+#include "device_load_read.hpp" // set_device_load_for_test
+
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
 
 #include <atomic>
 #include <chrono>
+#include <fstream>
 #include <future>
+#include <filesystem>
 #include <memory>
 
 namespace {
@@ -27,7 +31,34 @@ std::shared_future<void>& stall() {
     return gate;
 }
 
+std::atomic<int> g_load_reads{0};
+
+yuzu::shared::DeviceLoadReading counted_busy_reading(yuzu::agent::DeviceLoadBaseline&) {
+    ++g_load_reads;
+    yuzu::shared::DeviceLoadReading r;
+    r.cpu_pct = 99.0;
+    return r;
+}
+
 } // namespace
+
+#if !defined(_WIN32)
+TEST_CASE("walk read: a hash reads the device's load between its reads", "[walk_read][agent]") {
+    yuzu::test::TempDir tmp{"yuzu_test_walk_read_"};
+    std::filesystem::create_directories(tmp.path);
+    const auto file = std::filesystem::canonical(tmp.path) / "big";
+    std::ofstream(file, std::ios::binary) << std::string(4 * 1024 * 1024, 'z');
+    yuzu::shared::file_search::GovernorLimits pace;
+    pace.work_quantum = 1ms;
+    pace.load.interval = 1ms;
+    pace.load.busy_pause = 1ms;
+    yuzu::agent::detail::set_device_load_for_test(&counted_busy_reading, true);
+    const yuzu::test::ScopeExit restore{[] { yuzu::agent::detail::set_device_load_for_test(nullptr, false); }};
+    const auto r = yuzu::agent::hash_walk_file({}, file.string(), pace, nullptr, 60s);
+    CHECK(r.kind == yuzu::agent::WalkHashKind::ok);
+    CHECK(g_load_reads.load() > 0);
+}
+#endif
 
 TEST_CASE("walk read: a stalled worker holds neither the caller nor the next call once the stop flag is set",
           "[walk_read][bounded_os_call][agent]") {

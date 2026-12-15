@@ -343,11 +343,11 @@ struct Rig {
     std::vector<std::string> cursors_at_release;
     std::vector<std::size_t> pending_at_release;
     /// What a hash answers; the default is the file as stamped, read through unchanged.
-    std::function<HashAnswer(const std::string&, std::chrono::milliseconds, const std::function<bool()>&)> hasher;
+    std::function<HashAnswer(const std::string&, std::chrono::milliseconds)> hasher;
     OpenSeams seams; // the store's fault points: set one, then reopen()
     std::vector<std::string> hashed_paths;
     std::vector<std::chrono::milliseconds> deadlines;
-    bool paces_hash{true}; // whether the fake hash asks between_reads between reads, as the POSIX one does
+    bool paces_hash{true}; // whether the fake hash stretches its deadline, as the POSIX one does
     std::unique_ptr<fsr::LoadTracker> load;
     int stamp_calls{0};
     int scope_held{0};
@@ -382,7 +382,7 @@ struct Rig {
         plan.ok = true;
         plan.inventory_complete = true;
         plan.units.push_back(unit);
-        hasher = [this](const std::string& path, std::chrono::milliseconds, const std::function<bool()>&) {
+        hasher = [this](const std::string& path, std::chrono::milliseconds) {
             HashAnswer a;
             a.kind = HashKind::ok;
             a.sha256.fill(0x11);
@@ -474,12 +474,12 @@ struct Rig {
             }
             return a;
         };
-        u.hash = [this](const std::string& path, std::chrono::milliseconds deadline, const std::function<bool()>& between) {
+        u.hash = [this](const std::string& path, std::chrono::milliseconds deadline) {
             if (scope_held == 0)
                 ++calls_outside_scope;
             hashed_paths.push_back(path);
             deadlines.push_back(deadline);
-            return hasher(path, deadline, between);
+            return hasher(path, deadline);
         };
         u.paces_hash = paces_hash;
         silent = std::make_shared<Unanswered>(Unanswered::none);
@@ -999,7 +999,7 @@ TEST_CASE("imprint baseline: a batch hashes pending files smallest first and rec
 TEST_CASE("imprint baseline: a hash that does not pace between its reads gets the unstretched deadline",
           "[imprint][baseline][digest]") {
     Rig r;
-    r.paces_hash = false; // as the Windows shell's hash: one worker reads on its own, asking nothing between reads
+    r.paces_hash = false; // as the Windows shell's hash, which takes no nap inside its deadline
     r.limits.duty_percent = 50;
     r.add_file("/r/big", 1, 300);
     r.add_file("/r/small", 2, 5);
@@ -1037,7 +1037,7 @@ TEST_CASE("imprint baseline: a file that changed under the hash stays pending, w
     Rig r;
     r.add_file("/r/a", 1, 10);
     r.enumerate_all();
-    r.hasher = [&r](const std::string& path, std::chrono::milliseconds, const std::function<bool()>&) {
+    r.hasher = [&r](const std::string& path, std::chrono::milliseconds) {
         HashAnswer a;
         a.kind = HashKind::ok;
         a.sha256.fill(0x22);
@@ -1057,7 +1057,7 @@ TEST_CASE("imprint baseline: a row re-armed between the hash and the record is n
     Rig r;
     r.add_file("/r/a", 1, 10);
     r.enumerate_all();
-    r.hasher = [&r](const std::string& path, std::chrono::milliseconds, const std::function<bool()>&) {
+    r.hasher = [&r](const std::string& path, std::chrono::milliseconds) {
         FileInfo moved = file_info_of(r.volume_id, r.stamps.at(path));
         moved.size += 1; // another sighting stored other bytes' metadata for the row
         REQUIRE(r.db->put_file(moved).has_value());
@@ -1093,7 +1093,7 @@ TEST_CASE("imprint baseline: a refused, skipped or failed read is stored with it
     r.add_file("/r/l", 2, 2);
     r.add_file("/r/d", 3, 3);
     r.enumerate_all();
-    r.hasher = [&r](const std::string& path, std::chrono::milliseconds, const std::function<bool()>&) {
+    r.hasher = [&r](const std::string& path, std::chrono::milliseconds) {
         HashAnswer a;
         a.kind = path == "/r/t" ? HashKind::timeout : path == "/r/l" ? HashKind::link : HashKind::access_denied;
         a.before = a.after = r.stamps.at(path);
@@ -1112,10 +1112,10 @@ TEST_CASE("imprint baseline: a stop between files commits what is hashed, and a 
         r.add_file("/r/f" + std::to_string(i), static_cast<std::uint64_t>(i), static_cast<std::uint64_t>(i));
     r.enumerate_all();
     const auto plain = r.hasher;
-    r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d, const std::function<bool()>& b) {
+    r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d) {
         if (path == "/r/f2")
             r.stop = [] { return true; };
-        return plain(path, d, b);
+        return plain(path, d);
     };
     CHECK(r.batch() == BatchOutcome::more);
     CHECK(r.hashed_paths == std::vector<std::string>{"/r/f1", "/r/f2"});
@@ -1162,11 +1162,11 @@ TEST_CASE("imprint baseline: settings changed during a hash store no digest and 
     r.add_file("/r/a", 1, 10);
     r.enumerate_all();
     const auto plain = r.hasher;
-    r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d, const std::function<bool()>& b) {
+    r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d) {
         SettingsChange list;
         list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
         REQUIRE(r.db->update_settings(list).has_value());
-        return plain(path, d, b);
+        return plain(path, d);
     };
     CHECK(r.batch() == BatchOutcome::stale);
     CHECK(file_state(r, "a") == "pending//1");
@@ -1174,27 +1174,6 @@ TEST_CASE("imprint baseline: settings changed during a hash store no digest and 
 }
 
 // ---- pacing a hash ----
-
-TEST_CASE("imprint baseline: the governor naps while a hash runs, once per work quantum of reads",
-          "[imprint][baseline][digest][pacing]") {
-    Rig r;
-    r.add_file("/r/a", 1, 10);
-    r.enumerate_all();
-    r.naps.clear();
-    r.hasher = [&r](const std::string& path, std::chrono::milliseconds, const std::function<bool()>& between) {
-        for (int read = 0; read < 4; ++read) {
-            r.tree.clock += 60ms; // a read that took longer than the work quantum
-            REQUIRE(between());
-        }
-        HashAnswer a;
-        a.kind = HashKind::ok;
-        a.before = a.after = r.stamps.at(path);
-        return a;
-    };
-    CHECK(r.batch() == BatchOutcome::pass_done);
-    CHECK(r.naps == std::vector<std::chrono::milliseconds>(4, 60ms)); // 50 percent duty: a nap as long as the work
-    CHECK(file_state(r, "a") == "hashed//0");
-}
 
 TEST_CASE("imprint baseline: a device that turns busy during a hash is read then and ends the batch after that file",
           "[imprint][baseline][digest][pacing]") {
@@ -1216,11 +1195,10 @@ TEST_CASE("imprint baseline: a device that turns busy during a hash is read then
             return reading;
         },
         0);
-    r.hasher = [&](const std::string& path, std::chrono::milliseconds, const std::function<bool()>& between) {
+    r.hasher = [&](const std::string& path, std::chrono::milliseconds) {
         CHECK(reads == 0); // nothing read the device before this hash began
         busy = true;       // the load rises after it has begun
         r.tree.clock += 150ms;
-        REQUIRE(between());
         HashAnswer a;
         a.kind = HashKind::ok;
         a.before = a.after = r.stamps.at(path);
@@ -1233,16 +1211,15 @@ TEST_CASE("imprint baseline: a device that turns busy during a hash is read then
     CHECK(file_state(r, "b") == "pending//1");
 }
 
-TEST_CASE("imprint baseline: a stop read mid-hash stores nothing and leaves the position",
+TEST_CASE("imprint baseline: an interrupted hash stores nothing and leaves the position",
           "[imprint][baseline][digest][pacing]") {
     Rig r;
     r.add_file("/r/a", 1, 10);
     r.add_file("/r/b", 2, 20);
     r.enumerate_all();
-    r.hasher = [&r](const std::string& path, std::chrono::milliseconds, const std::function<bool()>& between) {
-        r.stop = [] { return true; };
+    r.hasher = [&r](const std::string& path, std::chrono::milliseconds) {
         HashAnswer a;
-        a.kind = between() ? HashKind::ok : HashKind::interrupted;
+        a.kind = HashKind::interrupted;
         a.before = a.after = r.stamps.at(path);
         return a;
     };
@@ -1259,9 +1236,9 @@ TEST_CASE("imprint baseline: a batch of fast files ends at the ten second window
     r.enumerate_all();
     r.limits.duty_percent = 100; // no duty nap: only the window ends the batch
     const auto plain = r.hasher;
-    r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d, const std::function<bool()>& b) {
+    r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d) {
         r.tree.clock += 4s;
-        return plain(path, d, b);
+        return plain(path, d);
     };
     CHECK(r.batch() == BatchOutcome::more);
     CHECK(r.hashed_paths == std::vector<std::string>{"/r/f1", "/r/f2", "/r/f3"}); // 0 s, 4 s, 8 s; not 12 s
@@ -1745,11 +1722,11 @@ TEST_CASE("imprint baseline: a list changed mid-hash records no digest and leave
     r.add_file("/r/a", 1);
     REQUIRE(r.step() == TickOutcome::more); // walked
     const auto plain = r.hasher;
-    r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d, const std::function<bool()>& b) {
+    r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d) {
         SettingsChange list;
         list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
         REQUIRE(r.db->update_settings(list).has_value());
-        return plain(path, d, b);
+        return plain(path, d);
     };
     CHECK(r.step() == TickOutcome::more);
     CHECK(file_state(r, "a") == "pending//1");
@@ -2060,7 +2037,7 @@ TEST_CASE("imprint baseline: a digest pass is not begun again inside the hour un
     r.listing_ids["/r"] = 77;
     r.add_file("/r/a", 1);
     const auto plain = r.hasher;
-    r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d, const std::function<bool()>& b) {
+    r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d) {
         HashAnswer a = plain(path, d, b);
         a.kind = HashKind::timeout; // the file stays pending, so a later pass has something to read
         return a;

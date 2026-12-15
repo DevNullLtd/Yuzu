@@ -45,6 +45,8 @@
 #endif
 
 #if !defined(_WIN32)
+#include "device_load_read.hpp"
+
 #include <bounded_file_hash.hpp>
 #include <fs_walk_posix.hpp>
 
@@ -226,8 +228,9 @@ WalkStampRead stamp_os(const WalkVolume& volume, const std::string& dir, const s
     }
 }
 
-WalkHashRead hash_os(const WalkVolume& volume, const std::string& path, unsigned duty_percent,
-                     const std::atomic<bool>* cancel, std::chrono::milliseconds deadline) {
+WalkHashRead hash_os(const WalkVolume& volume, const std::string& path,
+                     const yuzu::shared::file_search::GovernorLimits& pace, const std::atomic<bool>* cancel,
+                     std::chrono::milliseconds deadline) {
     WalkHashRead out;
     const fsw::PosixFs posix{volume.prune};
     const auto opened = posix.open_checked(path);
@@ -250,19 +253,30 @@ WalkHashRead hash_os(const WalkVolume& volume, const std::string& path, unsigned
         return out;
     }
     bool stopped = false;
-    const unsigned duty = std::clamp(duty_percent, 1u, 100u);
-    auto mark = std::chrono::steady_clock::now(); // the work since the last nap is what the next one answers
+    const auto stopping = [cancel] { return cancel != nullptr && cancel->load(std::memory_order_acquire); };
+    namespace fsr = yuzu::shared::file_search;
+    fsr::GovernorLimits limits = pace;
+    limits.slice = deadline; // no nap at or past the hash's own deadline
+    fsr::LoadTracker load{limits.load,
+                          [baseline = DeviceLoadBaseline{}]() mutable {
+                              return keep_load_read(baseline, read_device_load(baseline, kDeviceLoadDeadline));
+                          },
+                          0};
+    fsr::SliceGovernor governor{limits,
+                                {[] { return fsr::Clock::now(); },
+                                 [&stopping](std::chrono::milliseconds nap) {
+                                     const auto until = fsr::Clock::now() + nap;
+                                     while (!stopping() && fsr::Clock::now() < until)
+                                         std::this_thread::sleep_for(std::min<fsr::Clock::duration>(
+                                             until - fsr::Clock::now(), std::chrono::milliseconds{100}));
+                                 }},
+                                &load};
     const yuzu::shared::BoundedHash hashed = yuzu::shared::hash_stream_bounded(
         [&](unsigned char* buf, std::size_t len) -> long long {
-            if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
+            governor.pace();
+            if (stopping()) {
                 stopped = true;
                 return -1;
-            }
-            if (duty < 100) {
-                const auto work = std::chrono::steady_clock::now() - mark;
-                std::this_thread::sleep_for(std::min<std::chrono::steady_clock::duration>(
-                    work * (100 - duty) / duty, std::chrono::seconds{1}));
-                mark = std::chrono::steady_clock::now();
             }
             for (;;) {
                 const ssize_t n = ::read(fd, buf, len);
@@ -501,14 +515,15 @@ WalkStampRead read_walk_stamp(const WalkVolume& volume, const std::string& dir, 
 }
 
 WalkHashRead hash_walk_file(const WalkVolume& volume, const std::string& path,
-                            [[maybe_unused]] unsigned duty_percent, std::shared_ptr<std::atomic<bool>> cancel,
+                            [[maybe_unused]] const yuzu::shared::file_search::GovernorLimits& pace,
+                            std::shared_ptr<std::atomic<bool>> cancel,
                             std::chrono::milliseconds deadline) {
     return bounded<WalkHashRead>(g_hash_slot, deadline + kWalkStampDeadline, cancel,
-                                 [volume = volume, path = path, duty_percent, cancel = cancel, deadline] {
+                                 [volume = volume, path = path, pace = pace, cancel = cancel, deadline] {
 #if defined(_WIN32)
                                      return hash_os(volume, path, cancel, deadline);
 #else
-                                     return hash_os(volume, path, duty_percent, cancel.get(), deadline);
+                                     return hash_os(volume, path, pace, cancel.get(), deadline);
 #endif
                                  });
 }

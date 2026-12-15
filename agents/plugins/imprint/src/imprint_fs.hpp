@@ -85,15 +85,10 @@ namespace yuzu::imprint {
         answer.stamp = r.stamp;
         return answer;
     };
-    fs.hash = [vol, cancel](const std::string& path, std::chrono::milliseconds deadline,
-                            const std::function<bool()>& between_reads) {
+    fs.hash = [vol, cancel](const std::string& path, std::chrono::milliseconds deadline) {
         HashAnswer answer; // read_failure until something better is known
-        if (!between_reads()) {
-            answer.kind = HashKind::interrupted;
-            return answer;
-        }
-        const ya::WalkHashRead r = ya::hash_walk_file(
-            *vol, path, yuzu::shared::file_search::GovernorLimits{}.duty_percent, cancel, deadline);
+        const ya::WalkHashRead r =
+            ya::hash_walk_file(*vol, path, yuzu::shared::file_search::GovernorLimits{}, cancel, deadline);
         if (r.status != ya::BoundedStatus::Completed) {
             answer.kind = r.status == ya::BoundedStatus::TimedOut ? HashKind::timeout : HashKind::busy;
             return answer;

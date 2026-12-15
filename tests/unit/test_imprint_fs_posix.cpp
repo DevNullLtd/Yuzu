@@ -229,7 +229,6 @@ TEST_CASE("imprint fs posix: the boundary plans this device and carries its own 
 namespace {
 
 constexpr std::string_view kAbcSha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-constexpr std::size_t kChunk = 64 * 1024; // the shared hasher reads this much at a time
 
 std::string hex_of(const Sha256Digest& d) {
     std::string out;
@@ -238,7 +237,6 @@ std::string hex_of(const Sha256Digest& d) {
     return out;
 }
 
-const std::function<bool()> kAlways = [] { return true; };
 
 } // namespace
 
@@ -247,7 +245,7 @@ TEST_CASE("imprint fs posix: the digest of a file is its SHA-256 and the stamps 
     RealTree t;
     t.write("abc", "abc");
     const UnitFs fs = make_unit_fs(t.unit(), nullptr);
-    const HashAnswer a = fs.hash(t.walk(t.root / "abc"), 10s, kAlways);
+    const HashAnswer a = fs.hash(t.walk(t.root / "abc"), 10s);
     REQUIRE(a.kind == HashKind::ok);
     CHECK(hex_of(a.sha256) == kAbcSha256);
     CHECK(a.before == a.after);
@@ -256,36 +254,20 @@ TEST_CASE("imprint fs posix: the digest of a file is its SHA-256 and the stamps 
     CHECK(a.before == fs.stamp(t.walk(t.root), file_entry("abc")).stamp);
 }
 
-TEST_CASE("imprint fs posix: the hook is asked before the hash, and a stop or the cancel flag ends it with no digest",
-          "[imprint][fs][hash]") {
+TEST_CASE("imprint fs posix: the cancel flag ends a hash with no digest", "[imprint][fs][hash]") {
     RealTree t;
-    t.write("big", std::string(8 * kChunk, 'z'));
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
-    int asked = 0;
-    const HashAnswer stopped = fs.hash(t.walk(t.root / "big"), 10s, [&] {
-        ++asked;
-        return false;
-    });
-    CHECK(stopped.kind == HashKind::interrupted);
-    CHECK(asked == 1);
-    CHECK(hex_of(stopped.sha256) == std::string(64, '0'));
-
+    t.write("big", std::string(8 * 64 * 1024, 'z'));
     const auto cancel = std::make_shared<std::atomic<bool>>(true);
-    const UnitFs cancelled = make_unit_fs(t.unit(), cancel);
-    CHECK(cancelled.hash(t.walk(t.root / "big"), 10s, kAlways).kind == HashKind::interrupted);
+    const HashAnswer a = make_unit_fs(t.unit(), cancel).hash(t.walk(t.root / "big"), 10s);
+    CHECK(a.kind == HashKind::interrupted);
+    CHECK(hex_of(a.sha256) == std::string(64, '0'));
 }
 
 TEST_CASE("imprint fs posix: a deadline that has passed answers timeout and reads nothing", "[imprint][fs][hash]") {
     RealTree t;
     t.write("abc", "abc");
     const UnitFs fs = make_unit_fs(t.unit(), nullptr);
-    int asked = 0;
-    const HashAnswer a = fs.hash(t.walk(t.root / "abc"), 0ms, [&] {
-        ++asked;
-        return true;
-    });
-    CHECK(a.kind == HashKind::timeout);
-    CHECK(asked == 1);
+    CHECK(fs.hash(t.walk(t.root / "abc"), 0ms).kind == HashKind::timeout);
 }
 
 TEST_CASE("imprint fs posix: a file replaced after the enumeration stamp is a different file",
@@ -298,7 +280,7 @@ TEST_CASE("imprint fs posix: a file replaced after the enumeration stamp is a di
     REQUIRE(enumerated.kind == StampAnswer::Kind::stamped);
     stdfs::rename(t.root / "other", t.root / "f"); // the name belongs to another file from here on
 
-    const HashAnswer a = fs.hash(t.walk(t.root / "f"), 10s, kAlways);
+    const HashAnswer a = fs.hash(t.walk(t.root / "f"), 10s);
     REQUIRE(a.kind == HashKind::ok);
     CHECK(a.before.id != enumerated.stamp.id);
     PendingFile row;
@@ -317,19 +299,14 @@ TEST_CASE("imprint fs posix: what is not a plain local file is refused with no r
     stdfs::create_directories(t.root / "dir");
     REQUIRE(::mkfifo((t.root / "pipe").c_str(), 0600) == 0);
     const UnitFs fs = make_unit_fs(t.unit({t.walk(t.root / "mnt")}), nullptr);
-    int asked = 0;
-    const auto hook = [&] {
-        ++asked;
-        return true;
-    };
     yuzu::test::must_return_within(10s, "the refusals", [&] {
-        CHECK(fs.hash(t.walk(t.root / "link"), 10s, hook).kind == HashKind::link);
-        CHECK(fs.hash(t.walk(t.root / "pipe"), 10s, hook).kind == HashKind::not_regular);
-        CHECK(fs.hash(t.walk(t.root / "dir"), 10s, hook).kind == HashKind::not_regular);
-        CHECK(fs.hash(t.walk(t.root / "mnt" / "inner"), 10s, hook).kind == HashKind::mount_refused);
-        CHECK(fs.hash(t.walk(t.root / "gone"), 10s, hook).kind == HashKind::read_failure);
+        CHECK(fs.hash(t.walk(t.root / "link"), 10s).kind == HashKind::link);
+        CHECK(fs.hash(t.walk(t.root / "pipe"), 10s).kind == HashKind::not_regular);
+        CHECK(fs.hash(t.walk(t.root / "dir"), 10s).kind == HashKind::not_regular);
+        CHECK(fs.hash(t.walk(t.root / "mnt" / "inner"), 10s).kind == HashKind::mount_refused);
+        CHECK(fs.hash(t.walk(t.root / "gone"), 10s).kind == HashKind::read_failure);
     });
-    CHECK(asked == 5); // once before each call
+
 }
 
 #endif // !_WIN32

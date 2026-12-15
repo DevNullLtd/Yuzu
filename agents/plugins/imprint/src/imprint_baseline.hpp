@@ -205,15 +205,11 @@ enum class Unanswered { none, not_asked, timed_out };
 struct UnitFs {
     yuzu::shared::fs_walk::FsOps ops;
     std::function<StampAnswer(const std::string& dir, const yuzu::shared::fs_walk::DirEntry&)> stamp;
-    /// Hashes the file at `path`; `between_reads` is asked before every read and a false answer ends
-    /// the hash as `interrupted`.
-    std::function<HashAnswer(const std::string& path, std::chrono::milliseconds deadline,
-                             const std::function<bool()>& between_reads)>
-        hash;
-    /// Whether `hash` asks `between_reads` between its reads, so the governor's duty nap runs inside the hash's
-    /// own deadline (the caller then stretches the deadline by it). A shell whose hash reads on a worker that
-    /// asks nothing between reads (Windows) leaves this false: the deadline is not stretched for a nap that
-    /// never lands inside it.
+    /// Hashes the file at `path`; the shell's worker paces its own reads, and the plugin's cancel flag ends it as
+    /// `interrupted`.
+    std::function<HashAnswer(const std::string& path, std::chrono::milliseconds deadline)> hash;
+    /// Whether the hash worker naps inside the hash's own deadline (the caller then stretches the deadline by it).
+    /// The Windows hash does not, so it leaves this false.
     bool paces_hash{false};
     /// What the first listing or stamp of this unit that did not complete was: what the walk saw is then no
     /// statement about the disk. Null: every read answers.
@@ -384,14 +380,12 @@ enum class BatchOutcome {
 };
 
 /// Hashes the next pending files, smallest first, from the position the store holds: up to
-/// kDigestBatchFiles of them, for at most kDigestBatchWindow. ONE governor paces the whole batch (its
-/// slice is the longest valid one, so it keeps napping and reading the device load however long a hash
-/// runs) and is asked again before every read of a hash, so the duty nap, the load reading and the busy
-/// pause all happen while the file is held and nothing hashed is thrown away. A file the policy excludes,
-/// or whose volume is not a unit of `plan` or not in `synced_volumes` (a volume this step did not
-/// confirm against its stored identity), is passed over and stays pending. Every result is stored
-/// with the position in one fenced transaction after the filesystem scope is released; a hash a stop
-/// interrupted stores nothing. `load` may be null.
+/// kDigestBatchFiles of them, for at most kDigestBatchWindow. ONE governor paces the batch and is asked before
+/// each file, so a busy device ends the batch after the file in hand; inside a hash the shell's worker paces
+/// its own reads. A file the policy excludes, or whose volume is not a unit of `plan` or not in `synced_volumes`
+/// (a volume this step did not confirm against its stored identity), is passed over and stays pending. Every
+/// result is stored with the position in one fenced transaction after the filesystem scope is released; a hash
+/// a stop interrupted stores nothing. `load` may be null.
 [[nodiscard]] BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const ImprintPlan& plan,
                                         const std::set<int64_t>& synced_volumes, const ExclusionPolicy& policy, const Boundary& boundary,
                                         const yuzu::shared::file_search::GovernorLimits& limits,
