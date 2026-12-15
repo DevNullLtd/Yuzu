@@ -933,6 +933,34 @@ def wiring_findings(name: str, src: str) -> list[str]:
     return _span_findings(name, ident, WALK_STAGES, WALK_STAGES_PINS, "walk_stages")
 
 
+# ---- every answer is logged and counted (the governor's wiring in the plugin) ----
+# The plugin library has its own log registry, so no test of it can read its lines: the wiring is pinned here and the
+# line itself is pinned by the governor's unit tests. A held slot's `busy` answer goes through the same call.
+GOVERNED_ANSWER = re.compile(r"\bvoid\s+governed_answer\s*\([^)]*\)\s*noexcept\s*\{")
+GOVERNED_ANSWER_PINS = (
+    (re.compile(r"\bcertificates_governor::log_answer\s*\(\s*action\s*,\s*result\.status\s*,\s*result\.reason\s*\)"),
+     "the answer's log line (log_answer(action, status, reason))"),
+    (re.compile(r"\bg_heartbeat\.count_answer\s*\(\s*result\.status\s*,\s*result\.reason\b"),
+     "the answer's counter (count_answer(status, reason, ...))"),
+)
+GOVERNED_CALL = ((re.compile(r"\bgoverned_answer\s*\("), "a call of governed_answer"),)
+GOVERNED_CALLERS = (
+    (re.compile(r"\bint\s+run_slice_action\s*\([^)]*\)\s*\{"), "run_slice_action"),
+    (RUN_WALK, "run_walk"),
+    (re.compile(r"\bint\s+run_protocols\s*\([^)]*\)\s*\{"), "run_protocols"),
+)
+
+
+def governed_findings(name: str, src: str) -> list[str]:
+    if name != PLUGIN_FILE:
+        return []
+    ident = lexh.lex(src, keep_strings=False)
+    out = _span_findings(name, ident, GOVERNED_ANSWER, GOVERNED_ANSWER_PINS, "governed_answer")
+    for header, what in GOVERNED_CALLERS:
+        out.extend(_span_findings(name, ident, header, GOVERNED_CALL, what))
+    return out
+
+
 def findings(name: str, src: str) -> list[str]:
     """One message per violation in one source file's text (comments removed)."""
     code = lexh.lex(src)
@@ -1429,6 +1457,7 @@ def scan() -> list[str]:
         out.extend(pem_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(shell_pace_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(wiring_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(governed_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(sniff_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(fetch_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(base64_decode_findings(path.name, path.read_text(encoding="utf-8")))
@@ -1988,6 +2017,23 @@ def self_check() -> list[str]:
                 stages_good.replace("pruned(leg, all)", "leg"), stages_good.replace("paced_sources(plan(), pace)", "/* paced_sources(plan(), pace) */ plan()")):
         if not wiring_findings(WALK_HEADER, bad):
             errs.append(f"self-check: did not flag a mutated walk_stages: {bad!r}")
+    governed_good = (
+        "void governed_answer(std::string_view action, const R& result) noexcept {\n"
+        "    yuzu::certificates_governor::log_answer(action, result.status, result.reason);\n"
+        "    g_heartbeat.count_answer(result.status, result.reason, result.complete);\n"
+        "}\n"
+        "int run_slice_action(C* c, yuzu::Params params) {\n    governed_answer(action, result);\n}\n"
+        "int run_walk(C& c, yuzu::Params params) {\n    governed_answer(\"walk\", result);\n}\n"
+        "int run_protocols(C& c, yuzu::Params params) {\n    governed_answer(\"protocols\", result);\n}\n")
+    if governed_findings(PLUGIN_FILE, governed_good):
+        errs.append(f"self-check: flagged the good governed wiring: {governed_findings(PLUGIN_FILE, governed_good)}")
+    for line in ("    yuzu::certificates_governor::log_answer(action, result.status, result.reason);\n",
+                 "    g_heartbeat.count_answer(result.status, result.reason, result.complete);\n",
+                 "    governed_answer(action, result);\n", "    governed_answer(\"walk\", result);\n",
+                 "    governed_answer(\"protocols\", result);\n"):
+        for hidden in ("", "    // " + line.strip() + "\n"):
+            if not governed_findings(PLUGIN_FILE, governed_good.replace(line, hidden)):
+                errs.append(f"self-check: did not flag the governed wiring without {line.strip()!r}")
     sqlite_good = 'sqlite3_open_v2(":memory:", &raw, F, nullptr);\nsqlite3_deserialize(db, "main", p, n, n, f);\n'
     if findings(NSS_FILE, sqlite_good):
         errs.append(f"self-check: flagged the good SQLite shape: {findings(NSS_FILE, sqlite_good)}")
