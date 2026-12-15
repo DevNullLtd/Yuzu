@@ -2225,7 +2225,7 @@ TEST_CASE("time of the tag attribute read and write on a held handle", "[.][win_
     const auto path = make_ea_file(dir, "rate.bin", "abc");
     const auto file = open_for_read(path);
     REQUIRE(file.ok());
-    WARN("file_ea_rate " << volume_and_account(file));
+    WARN("file_ea_rate dir=" << ascii_of(dir.path.wstring()) << " " << volume_and_account(file));
 
     constexpr int kRounds = 200;
     std::vector<double> reads;
@@ -2251,8 +2251,9 @@ TEST_CASE("time of the tag attribute read and write on a held handle", "[.][win_
 
 // Real-host check of one volume, run by hand: `YUZU_TEST_FILE_EA_DIR=<a directory on the volume> yuzu_agent_tests
 // "[win_file_ea_volume]"`. It makes one small file there, runs the read, the write and the read again, and
-// reports each answer through the test log: a volume with no extended attributes answers `unsupported`, a
-// network or filter-driver volume answers as it does. Only that every call completes is asserted.
+// reports each answer through the test log. What it requires follows the volume's own flags: a volume that keeps
+// no extended attributes answers `unsupported` to all three calls, with no value (never `ok` or `absent`); any
+// other volume answers the round trip.
 TEST_CASE("the tag attribute calls on a chosen volume", "[.][win_file_ea_volume]") {
     const char* const root = std::getenv("YUZU_TEST_FILE_EA_DIR");
     if (root == nullptr || *root == '\0')
@@ -2271,17 +2272,34 @@ TEST_CASE("the tag attribute calls on a chosen volume", "[.][win_file_ea_volume]
     }
     const auto file = open_for_read(path);
     REQUIRE(file.ok());
-    WARN("file_ea_volume dir=" << dir.string() << " " << volume_and_account(file));
+    const auto volume = volume_info(file.h);
+    REQUIRE(volume.known);
+    WARN("file_ea_volume dir=" << root << " " << volume_and_account(file));
 
+    // `expected` is the stamp the handle shows, as a caller's hash returns it: a read that answers `unsupported`
+    // returns no stamp, so it cannot supply one here.
+    const auto expected = stamp_of(file.h);
+    const std::string tag = tag_bytes();
     const auto first = read_tag_ea_bounded(file.h, yuzu::agent::win::kFileEaDeadline);
     WARN("file_ea_volume read " << describe(first));
-    const auto written = write_tag_ea_bounded(file.h, tag_bytes(), first.stamp, yuzu::agent::win::kFileEaDeadline);
+    const auto written = write_tag_ea_bounded(file.h, tag, expected, yuzu::agent::win::kFileEaDeadline);
     WARN("file_ea_volume write " << describe(written));
     const auto back = read_tag_ea_bounded(file.h, yuzu::agent::win::kFileEaDeadline);
     WARN("file_ea_volume read after the write " << describe(back) << " value_bytes=" << back.value.size());
-    CHECK(first.status == BoundedStatus::Completed);
-    CHECK(written.status == BoundedStatus::Completed);
-    CHECK(back.status == BoundedStatus::Completed);
+
+    for (const auto* answer : {&first, &written, &back})
+        REQUIRE(answer->status == BoundedStatus::Completed);
+    if (!volume.keeps_attributes()) {
+        for (const auto* answer : {&first, &written, &back}) {
+            REQUIRE(answer->outcome == FileEaOutcome::unsupported);
+            REQUIRE(answer->value.empty());
+        }
+    } else {
+        REQUIRE(first.outcome == FileEaOutcome::absent);
+        REQUIRE(written.outcome == FileEaOutcome::ok);
+        REQUIRE(back.outcome == FileEaOutcome::ok);
+        REQUIRE(back.value == tag);
+    }
 }
 
 #endif // _WIN32
