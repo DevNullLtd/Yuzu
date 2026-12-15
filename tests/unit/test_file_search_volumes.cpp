@@ -1790,3 +1790,18 @@ TEST_CASE("file_search volumes: a skipped other spelling that the share's row do
     REQUIRE(users.valid);
     CHECK(reason_at(users, "/Users/a/share") == fsr::Reason::network_mount);
 }
+
+#if !defined(_WIN32)
+TEST_CASE("file_search volumes: under the production keep rule a local mount over a kept share removes its entry",
+          "[file_search][file_search_volumes]") {
+    // the share is kept out of scope because it is a share; the tmpfs mounted over it is not kept, so it uncovers
+    // nothing and the share's entry goes (keep_mounts's removal)
+    Mounts m;
+    m.add("/", "ext4", "8:1").add("/mnt/a", "nfs4", "0:40").add("/mnt/a", "tmpfs", "0:41", "/", "tmpfs");
+    yuzu::shared::fs_walk::KeptMounts kept;
+    REQUIRE(yuzu::shared::fs_walk::keep_mounts(
+        kept, m.table(), [](const auto& e) { return fsr::kept_for_plan(e, "/home", fsr::Os::linux_os); }, 16));
+    REQUIRE(kept.table.entries.size() == 1);
+    CHECK(kept.table.entries[0].mount_point == "/");
+}
+#endif
