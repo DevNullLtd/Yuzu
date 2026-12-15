@@ -9630,10 +9630,11 @@ Running the query again does not clear this while the device stays over the limi
 A device whose `version_gte` or `version_lte` value could not be compared (see the `op` row of the
 conditions table), and that no condition matched, also counts in `agents_unanswered`. It is not a
 left-out device and is not listed in `excluded_agents`. With a `parent_id` only those that are members
-of the parent count. Running the query again does not clear this until the device reports a
+of the parent count. Running the query again clears this only once the device reports a
 comparable version. To use such a set under `NOT`, express the exclusion as a positive match on the
-other cohort, add an `==` or `contains` condition that matches the suffix forms so those devices are
-judged, or have the endpoint report a plain dotted version; `results_unjudged_by_version` on
+other cohort, set `combine` to `any` and add an `==` or `contains` condition that matches the suffix
+forms (those devices then match that condition and join the set whatever their version, and with the
+default `all` the extra condition does not help), or have the endpoint report a plain dotted version; `results_unjudged_by_version` on
 `POST /api/v1/inventory/evaluate` shows how many devices are affected before the set is made.
 
 To get a set that reads complete meanwhile, create a set from explicit device ids that leaves out
