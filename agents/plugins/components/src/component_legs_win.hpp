@@ -12,8 +12,8 @@
  * only supplies the filesystem seam they are written against.
  *
  * The Windows-only declarations at the foot are the ones the plugin calls: scan_targets,
- * scan_native_targets, sweep_targets and make_fs_ops, the same names and shapes as the POSIX leg's
- * (component_legs.hpp).
+ * scan_native_targets, operator_targets, sweep_targets and make_fs_ops, the same names and shapes as
+ * the POSIX leg's (component_legs.hpp).
  */
 #pragma once
 
@@ -203,6 +203,46 @@ enum class KnownFolderPath {
     return plan_windows_targets(windows_candidate_roots(*program_files, *program_files_x86), drive_class);
 }
 
+// ---- an operator root ----
+
+/// Pure. The plan for one operator root, `native` the canonical `X:\a\b` that parse_windows_root answers:
+/// the one root, in the walk's form, when its drive is a fixed disk; a drive that is not fixed (network,
+/// removable, optical, RAM) is root_cause refused and a drive whose type cannot be told is root_cause
+/// unreadable, each with no roots. A path that is not drive-relative names no directory to walk (invalid).
+/// No mount table exists here: a mount point or junction below the root is a reparse point the walk counts
+/// as a link and never enters, so local_mounts_below and only_device stay clear.
+[[nodiscard]] inline Targets plan_windows_operator_targets(std::string_view native, const DriveClassTest& drive_class) {
+    Targets t;
+    std::string root = walk_path_from_native(native);
+    const auto drive = win_detail::is_drive_relative_walk_path(root) ? drive_of_walk_path(root) : std::nullopt;
+    if (!drive) {
+        t.root_cause = RootCause::invalid;
+        return t;
+    }
+    switch (drive_class(*drive)) {
+    case DriveClass::fixed:
+        t.roots.push_back(std::move(root));
+        break;
+    case DriveClass::not_fixed:
+        t.root_cause = RootCause::refused;
+        break;
+    case DriveClass::unknown:
+        t.root_cause = RootCause::unreadable;
+        break;
+    }
+    return t;
+}
+
+/// Pure. Sets what the answer reads from the disk's verdict (`state`, the leg's check of the one root
+/// reached with no link followed): a root that is a link, missing, not a directory or unreadable is emptied
+/// from `t.roots` and named in `t.root_cause`; a usable root is left as planned.
+inline void judge_windows_operator_root(Targets& t, RootState state) {
+    if (const auto cause = root_cause_of(state)) {
+        t.roots.clear();
+        t.root_cause = cause;
+    }
+}
+
 // ---- the sweep's targets ----
 
 /// Pure. The sweep's targets on Windows: java and native walk the same trees, so one root lookup
@@ -255,6 +295,12 @@ using yuzu::shared::fs_walk::live_drive_class;
 /// make_fs_ops over an injected volume test in place of GetDriveTypeW: the test seam that lets a unit
 /// test show the per-open volume check refuses a drive that is not fixed, over a real temporary tree.
 [[nodiscard]] FsOps make_fs_ops(const Targets& targets, const DriveClassTest& drive_class);
+
+/// The live plan for an operator root (`root`: parse_windows_root's canonical form): its drive must be a
+/// fixed disk (GetDriveTypeW), then the root is opened once through the shared leg under ReparseDirs::refuse,
+/// so a link at any component, a missing or non-directory root or an unreadable one is named in root_cause
+/// (judge_windows_operator_root). Nothing under the root is listed.
+[[nodiscard]] Targets operator_targets(const std::string& root);
 
 /// The live sweep targets: plan_windows_sweep_targets over scan_targets (SweepTargets' slot order).
 /// The Windows leg lists no python parent, so `deadline` bounds nothing here.

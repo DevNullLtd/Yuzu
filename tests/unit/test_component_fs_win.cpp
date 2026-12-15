@@ -446,6 +446,69 @@ TEST_CASE("component_legs_win: a host whose every candidate was dropped never an
     }
 }
 
+TEST_CASE("component_legs_win: an operator root is kept on a fixed drive and refused on any other",
+          "[components][fs_win][operator_root]") {
+    std::vector<char> asked;
+    const auto drive_is = [&asked](DriveClass c) {
+        return DriveClassTest{[&asked, c](char drive) {
+            asked.push_back(drive);
+            return c;
+        }};
+    };
+
+    // A fixed drive: the one root, in the walk's form, and the volume was asked once about its own letter.
+    const Targets fixed = plan_windows_operator_targets("D:\\data\\app", drive_is(DriveClass::fixed));
+    CHECK(fixed.roots == std::vector<std::string>{"D:/data/app"});
+    CHECK_FALSE(fixed.root_cause);
+    CHECK_FALSE(fixed.mount_table_unreadable);
+    CHECK(fixed.roots_network_skipped == 0); // the one root asked for is never a skipped root
+    CHECK(fixed.local_mounts_below.empty());
+    CHECK(fixed.only_device == 0);
+    CHECK(asked == std::vector<char>{'D'});
+
+    // A network, removable, optical or RAM drive is refused, and a drive whose type cannot be told is
+    // unreadable: neither is walked, and neither is a skipped count.
+    const Targets other = plan_windows_operator_targets("D:\\data", drive_is(DriveClass::not_fixed));
+    CHECK(other.roots.empty());
+    CHECK(other.root_cause == RootCause::refused);
+    CHECK(other.roots_network_skipped == 0);
+    const Targets unknown = plan_windows_operator_targets("D:\\data", drive_is(DriveClass::unknown));
+    CHECK(unknown.roots.empty());
+    CHECK(unknown.root_cause == RootCause::unreadable);
+
+    // Not a drive path at all: nothing to walk, and the drive is never asked.
+    asked.clear();
+    for (const char* odd : {"", "data", "\\\\srv\\share\\x", "C:", "C:\\"}) {
+        INFO(odd);
+        const Targets t = plan_windows_operator_targets(odd, drive_is(DriveClass::fixed));
+        CHECK(t.roots.empty());
+        CHECK(t.root_cause == RootCause::invalid);
+    }
+    CHECK(asked.empty());
+}
+
+TEST_CASE("component_legs_win: the disk's verdict on an operator root names why it is not walked",
+          "[components][fs_win][operator_root]") {
+    using S = yuzu::shared::fs_walk::RootState;
+    const auto planned = [] { return plan_windows_operator_targets("C:\\x\\y", [](char) { return DriveClass::fixed; }); };
+
+    Targets ok = planned();
+    judge_windows_operator_root(ok, S::ok);
+    CHECK(ok.roots == std::vector<std::string>{"C:/x/y"});
+    CHECK_FALSE(ok.root_cause);
+
+    const std::pair<S, RootCause> causes[] = {{S::is_link, RootCause::link},
+                                              {S::not_found, RootCause::not_found},
+                                              {S::not_a_directory, RootCause::not_directory},
+                                              {S::other, RootCause::unreadable}};
+    for (const auto& [state, cause] : causes) {
+        Targets t = planned();
+        judge_windows_operator_root(t, state);
+        CHECK(t.roots.empty()); // a root that failed its check is never walked
+        CHECK(t.root_cause == cause);
+    }
+}
+
 // ---- Windows only: the real leg over a real tree ----
 
 #if defined(_WIN32)
@@ -572,6 +635,36 @@ TEST_CASE("component_fs_win: the live roots are the Program Files trees on fixed
             CHECK(r.find('\\') == std::string::npos); // the walk's form
         }
     }
+}
+
+TEST_CASE("component_fs_win: an operator root is judged over the real leg, a link at the root is refused",
+          "[runtime][components][fs_win][operator_root]") {
+    WinTree t;
+    const fs::path app = t.root / "app";
+    REQUIRE(fs::create_directory(app));
+    write_file(app / "one.jar", "one");
+    const fs::path target = t.root / "target";
+    REQUIRE(fs::create_directory(target));
+    const fs::path link = t.root / "link";
+    REQUIRE(yuzu::test::create_junction(link, target));
+    yuzu::test::JunctionCleanup cleanup{link};
+    write_file(t.root / "file.txt", "text");
+    const auto native = [](const fs::path& p) { return wtf8_from_utf16(p.u16string()); };
+
+    // The temporary directory's drive is asked live (GetDriveTypeW): a runner whose temp sits on a drive
+    // that is not a fixed disk is refused here too, so the case states what it saw.
+    const Targets usable = operator_targets(native(app));
+    if (usable.root_cause == RootCause::refused)
+        SKIP("the temporary directory is not on a fixed drive");
+    CHECK_FALSE(usable.root_cause);
+    CHECK(usable.roots == std::vector<std::string>{walk_of(app)});
+
+    const auto cause_of = [&](const fs::path& p) { return operator_targets(native(p)).root_cause; };
+    CHECK(cause_of(link) == RootCause::link);                    // a junction AT the root: never entered
+    CHECK(cause_of(link / "inside") == RootCause::link);         // a junction at a component above it
+    CHECK(cause_of(t.root / "missing") == RootCause::not_found);
+    CHECK(cause_of(t.root / "file.txt") == RootCause::not_directory);
+    CHECK(operator_targets(native(link)).roots.empty());
 }
 
 #endif // _WIN32

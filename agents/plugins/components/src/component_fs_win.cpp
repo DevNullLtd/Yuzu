@@ -54,6 +54,15 @@ Targets scan_native_targets() {
     return scan_targets();
 }
 
+Targets operator_targets(const std::string& root) {
+    Targets t = plan_windows_operator_targets(root, live_drive_class);
+    if (!t.roots.empty()) {
+        yuzu::shared::fs_walk::WinVolumeLegs legs{live_drive_class};
+        judge_windows_operator_root(t, legs.root_state(t.roots.front()));
+    }
+    return t;
+}
+
 SweepTargets sweep_targets(const std::array<bool, 4>& requested, std::chrono::steady_clock::time_point /*deadline*/) {
     return plan_windows_sweep_targets(requested, [] { return scan_targets(); });
 }
