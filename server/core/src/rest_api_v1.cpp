@@ -15598,28 +15598,8 @@ void RestApiV1::register_routes(
                 return;
             }
 
-            nlohmann::json rows = nlohmann::json::array();
-            for (const auto& r : page->rows)
-                rows.push_back({{"agent_id", r.agent_id},
-                                {"disposition", r.disposition},
-                                {"outcome", r.outcome},
-                                {"resolved_at", r.resolved_at},
-                                {"last_signal_at", r.last_signal_at}});
-            const nlohmann::json data{
-                {"execution_id", exec_id},
-                // The whole run's population: not served to a caller confined to part of it.
-                // targets_state and targets_incomplete are served to every caller, as the detail
-                // route's coverage block serves its run-wide state: a confined caller needs them
-                // to tell a list that is not recorded or may be partial from an empty one.
-                {"population", gate.scope || page->population.empty()
-                                   ? nlohmann::json(nullptr)
-                                   : nlohmann::json(page->population)},
-                {"targets_state", page->targets_state},
-                {"targets_incomplete", page->targets_incomplete},
-                {"targets", rows},
-                {"page_size", query.limit},
-                {"has_more", page->has_more},
-                {"next_cursor", page->has_more ? page->rows.back().agent_id : std::string{}}};
+            const auto data = execution_targets_page_json(exec_id, *page, query.limit,
+                                                          gate.scope.has_value());
             res.set_content(ok_json(data.dump(-1, ' ', false,
                                               nlohmann::json::error_handler_t::replace)),
                             "application/json");
