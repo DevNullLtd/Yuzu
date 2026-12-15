@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -25,6 +26,23 @@ inline SingleFlightSlot& new_slot() {
     return *new SingleFlightSlot;
 }
 
+/// The line a read writes when it returns after its caller gave up on it, so an operator can tell
+/// a read that stayed blocked from one that has recovered. It runs on the worker, which outlives
+/// the caller's frame: the name is owned by value, and the line carries only the name and the
+/// elapsed time, never a path, a handle or an id.
+struct LateReturnLog {
+    std::string what;
+    std::chrono::steady_clock::time_point began;
+    void operator()() const noexcept {
+        try {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - began);
+            spdlog::info("{}: the abandoned read returned after {} ms", what, elapsed.count());
+        } catch (...) { // a failed log line is not worth the worker's end
+        }
+    }
+};
+
 /// One bounded read through `slot`, waiting inside `deadline` for a healthy read already in
 /// flight. Returns what `fn` returned, or a default Result if it did not complete; Result::status
 /// says which. `what` names the read in the log.
@@ -32,7 +50,8 @@ template <typename Result, typename Fn>
 Result run_bounded_read(SingleFlightSlot& slot, std::chrono::milliseconds deadline,
                         std::string_view what, Fn fn) {
     auto flight = ::yuzu::agent::detail::bounded_single_flight(
-        slot, deadline, SlotWait::within_deadline, std::move(fn));
+        slot, deadline, SlotWait::within_deadline, std::move(fn),
+        LateReturnLog{std::string(what), std::chrono::steady_clock::now()});
     Result out = flight.value ? std::move(*flight.value) : Result{};
     out.status = flight.status;
     switch (flight.status) {

@@ -23,6 +23,9 @@
 #include "thread_pool.hpp"
 #include "win_bounded_run.hpp" // agents/core/src
 
+#include <spdlog/sinks/base_sink.h>
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -32,6 +35,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // The driver refuses to instantiate in a TU that links agent-core from outside it and is not a
@@ -80,6 +84,65 @@ bool recovers(SingleFlightSlot& slot) {
 struct ReadAnswer {
     BoundedStatus status = BoundedStatus::Completed;
     int value = 0;
+};
+
+/// A log sink that keeps every line and lets a test wait for one: the worker that writes the late-return line is a
+/// detached thread, so the test is signalled by the line and never sleeps for it.
+class LineSink final : public spdlog::sinks::base_sink<std::mutex> {
+public:
+    [[nodiscard]] bool wait_for_line(std::string_view needle, std::chrono::milliseconds limit) {
+        std::unique_lock lock{seen_};
+        return cv_.wait_for(lock, limit, [&] { return count_locked(needle) != 0; });
+    }
+    [[nodiscard]] std::size_t count(std::string_view needle) {
+        const std::lock_guard lock{seen_};
+        return count_locked(needle);
+    }
+    [[nodiscard]] std::vector<std::string> lines() {
+        const std::lock_guard lock{seen_};
+        return lines_;
+    }
+
+protected:
+    void sink_it_(const spdlog::details::log_msg& msg) override {
+        {
+            const std::lock_guard lock{seen_};
+            lines_.emplace_back(msg.payload.data(), msg.payload.size());
+        }
+        cv_.notify_all();
+    }
+    void flush_() override {}
+
+private:
+    [[nodiscard]] std::size_t count_locked(std::string_view needle) const {
+        return static_cast<std::size_t>(std::ranges::count_if(
+            lines_, [&](const std::string& l) { return l.find(needle) != std::string::npos; }));
+    }
+    std::mutex seen_;
+    std::condition_variable cv_;
+    std::vector<std::string> lines_;
+};
+
+/// Makes `sink` the default logger at info level and puts the previous one back on destruction.
+struct SinkAsDefaultLogger {
+    explicit SinkAsDefaultLogger(const std::shared_ptr<LineSink>& sink)
+        : prev_(spdlog::default_logger()), prev_level_(spdlog::get_level()) {
+        auto logger = std::make_shared<spdlog::logger>("bounded_read_lines", sink);
+        logger->set_level(spdlog::level::info);
+        spdlog::set_default_logger(logger);
+        spdlog::set_level(spdlog::level::info);
+    }
+    ~SinkAsDefaultLogger() {
+        spdlog::drop("bounded_read_lines");
+        spdlog::set_default_logger(prev_);
+        spdlog::set_level(prev_level_);
+    }
+    SinkAsDefaultLogger(const SinkAsDefaultLogger&) = delete;
+    SinkAsDefaultLogger& operator=(const SinkAsDefaultLogger&) = delete;
+
+private:
+    std::shared_ptr<spdlog::logger> prev_;
+    spdlog::level::level_enum prev_level_;
 };
 
 /// Drains a scripted pager: `calls` counts the pages asked for, and one past the script throws.
@@ -451,6 +514,110 @@ TEST_CASE("run_bounded_read: a held worker times out, the next call is Abandoned
 
     gate.open();
     CHECK(recovers(slot));
+}
+
+TEST_CASE("release reports whether the slot was abandoned", "[bounded_os_call][agent]") {
+    SingleFlightSlot slot;
+    const auto healthy = slot.try_acquire();
+    REQUIRE(healthy.result == SingleFlightSlot::Acquire::acquired);
+    CHECK_FALSE(slot.release()); // a call that answered in time
+
+    const auto stale = slot.try_acquire();
+    REQUIRE(stale.result == SingleFlightSlot::Acquire::acquired);
+    CHECK_FALSE(slot.release());
+    const auto current = slot.try_acquire();
+    REQUIRE(current.result == SingleFlightSlot::Acquire::acquired);
+    slot.mark_abandoned(stale.generation); // a late mark from the call before: it lands on nothing
+    CHECK_FALSE(slot.release());
+
+    const auto held = slot.try_acquire();
+    REQUIRE(held.result == SingleFlightSlot::Acquire::acquired);
+    slot.mark_abandoned(held.generation);
+    CHECK(slot.release()); // the caller gave up on this one
+    CHECK_FALSE(slot.release()); // and the slot is free: a second release is no late return
+    CHECK(slot.try_acquire().result == SingleFlightSlot::Acquire::acquired);
+    slot.release();
+}
+
+TEST_CASE("the late-return hook runs once for a worker that returns after its caller gave up",
+          "[bounded_os_call][agent]") {
+    static SingleFlightSlot slot;
+    Gate gate;
+    yuzu::test::ScopeExit opener{[&gate] { gate.open(); }};
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_f = entered->get_future();
+    auto late = std::make_shared<std::atomic<int>>(0);
+    auto late_signal = std::make_shared<std::promise<void>>();
+    auto late_f = late_signal->get_future();
+    const auto on_late = [late, late_signal]() noexcept {
+        if (++*late == 1)
+            late_signal->set_value();
+    };
+
+    BoundedFlight<int> first;
+    yuzu::test::must_return_within(10s, "bounded call with a late-return hook, never returns", [&] {
+        first = bounded_single_flight(
+            slot, 200ms, SlotWait::within_deadline,
+            [opened = gate.opened, entered] {
+                entered->set_value();
+                opened.wait();
+                return 1;
+            },
+            on_late);
+    });
+    CHECK(first.status == BoundedStatus::TimedOut);
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+    CHECK(late->load() == 0); // the worker is held: nothing has returned late yet
+
+    gate.open();
+    REQUIRE(late_f.wait_for(5s) == std::future_status::ready);
+    CHECK(recovers(slot));
+    CHECK(late->load() == 1);
+
+    // a worker that answers in time never calls it
+    const auto timely = bounded_single_flight(slot, 5000ms, SlotWait::within_deadline, [] { return 2; }, on_late);
+    CHECK(timely.status == BoundedStatus::Completed);
+    CHECK(late->load() == 1);
+}
+
+TEST_CASE("run_bounded_read writes a line at the caller's timeout and one when the abandoned read returns",
+          "[bounded_os_call][agent]") {
+    static SingleFlightSlot slot;
+    auto sink = std::make_shared<LineSink>();
+    const SinkAsDefaultLogger as_default{sink};
+    Gate gate;
+    yuzu::test::ScopeExit opener{[&gate] { gate.open(); }};
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_f = entered->get_future();
+
+    // a read that answers in time writes nothing at this level
+    const ReadAnswer timely =
+        run_bounded_read<ReadAnswer>(slot, 5000ms, "timely read", [] { return ReadAnswer{BoundedStatus::Completed, 1}; });
+    CHECK(timely.status == BoundedStatus::Completed);
+    CHECK(sink->lines().empty());
+
+    const ReadAnswer held = run_bounded_read<ReadAnswer>(slot, 200ms, "held read", [opened = gate.opened, entered] {
+        entered->set_value();
+        opened.wait();
+        return ReadAnswer{BoundedStatus::Completed, 2};
+    });
+    CHECK(held.status == BoundedStatus::TimedOut);
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+    // the caller's line, unchanged: the name and the deadline
+    REQUIRE(sink->lines().size() == 1);
+    CHECK(sink->lines()[0] == "held read: no answer (deadline 200 ms)");
+
+    gate.open();
+    REQUIRE(sink->wait_for_line("the abandoned read returned after", 5s)); // signalled by the line, no sleep
+    const auto lines = sink->lines();
+    REQUIRE(lines.size() == 2);
+    const std::string_view late = lines[1];
+    CHECK(late.starts_with("held read: the abandoned read returned after "));
+    CHECK(late.ends_with(" ms"));
+    const std::string_view digits = late.substr(std::string_view("held read: the abandoned read returned after ").size());
+    CHECK(std::ranges::all_of(digits.substr(0, digits.size() - 3), [](char c) { return c >= '0' && c <= '9'; }));
+    CHECK(recovers(slot));
+    CHECK(sink->count("returned after") == 1); // written once
 }
 
 TEST_CASE("a stalled slot does not wedge the thread pool", "[bounded_os_call][agent]") {
