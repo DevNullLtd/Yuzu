@@ -1357,6 +1357,32 @@ def budget_construction_findings(name: str, src: str) -> list[str]:
     return out
 
 
+# ---- the read budget is built only at the named containers (ADR-3010 D7) ----
+# One container is one budget: a file, an image, the login keychain export, a firmware variable, a protocols file and
+# the decode of one delivered row each build exactly one, and a decoder takes the caller's. A call anywhere else is a
+# second budget over a read that already has one, and a call that has gone from a named file means a container lost its
+# budget: either way this table is the thing to update, with the ADR-3010 D7 container list.
+BUDGET_SITES = {
+    "certificates_discover.hpp": 3,        # the image's regions, each file, the decode of one delivered row
+    "certificates_discover_macos.cpp": 1,  # the login keychain export
+    "certificates_firmware.hpp": 1,        # one firmware variable
+    "protocols_action.hpp": 1,             # the protocols file
+}
+PRODUCTION_BUDGET_CALL = re.compile(r"(?<![\w])(?:\w+::)*production_budget\s*\(")
+
+
+def budget_site_findings(name: str, src: str) -> list[str]:
+    if name == CAP_FILE:
+        return []
+    calls = len(PRODUCTION_BUDGET_CALL.findall(lexh.code_only(src)))
+    want = BUDGET_SITES.get(name, 0)
+    if calls == want:
+        return []
+    return [f"{name}: {calls} production_budget() call(s) where the container sites hold {want}: a read builds no budget "
+            "of its own (it takes the caller's), and a new or removed container is a change to BUDGET_SITES and to the "
+            "ADR-3010 D7 container list"]
+
+
 def scanned_files() -> list[pathlib.Path]:
     plugin = sorted(p for p in PLUGIN_DIR.rglob("*") if p.is_file())
     return plugin + [WIN_READ_CPP, WIN_READ_HPP, KEYCHAIN_CPP, KEYCHAIN_HPP] + [ROOT / "agents/shared" / n for n in SHARED_NAMES]
@@ -1408,6 +1434,7 @@ def scan() -> list[str]:
         out.extend(base64_decode_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(one_cap_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(budget_construction_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(budget_site_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(pem_prompt_findings(path.name, path.read_text(encoding="utf-8")))
         if path.name == KEYSTORE_FILE:
             out.extend(password_constant_findings(path.read_text(encoding="utf-8")))
@@ -2408,6 +2435,24 @@ def self_check() -> list[str]:
             ("a Budget in an optional", "std::optional<Budget> b;\n")):
         if not budget_construction_findings("p.hpp", bad):
             errs.append(f"self-check: did not flag {what}")
+    # production_budget() is called only at the named container sites, as many times as each holds
+    site = "sc::Budget b = sc::production_budget({}, stop);\n"
+    site_comment = "// production_budget({}, stop) is named here\nconstexpr auto s = \"production_budget(\";\n"
+    if budget_site_findings("certificates_firmware.hpp", site) or budget_site_findings("p.hpp", site_comment):
+        errs.append("self-check: flagged a container's one budget, or a comment or a string that names the factory")
+    if budget_site_findings(CAP_FILE, site + site):
+        errs.append(f"self-check: flagged the Budget class's own file {CAP_FILE}")
+    for what, name, text in (
+            ("a decoder that builds its own budget", "cert_signed_relatives.hpp", site),
+            ("a second budget in a container's file", "certificates_firmware.hpp", site + site),
+            ("a container that lost its budget", "certificates_firmware.hpp", "int x = 0;\n"),
+            ("a row decode with no budget of its own", "certificates_discover.hpp", site + site),
+            ("the factory under a namespace in a plain file", "certificates_scan.hpp",
+             "auto b = yuzu::shared::cert::production_budget({}, {});\n")):
+        if not budget_site_findings(name, text):
+            errs.append(f"self-check: did not flag {what}")
+    if budget_site_findings("certificates_discover.hpp", site * 3):
+        errs.append("self-check: flagged the three container sites of certificates_discover.hpp")
     # a PEM read passes the named refusing callback: the named function in either spelling passes, anything else does not
     pem_good = (
         "auto a = PEM_read_bio_X509(bio.get(), nullptr, detail::refuse_pem_password, nullptr);\n"

@@ -302,9 +302,13 @@ operating system.
   read kept and the source `partial` with `deadline_exceeded`.
 - One read budget per container (`agents/shared/cert_budget.hpp`). A container handed to a parser (a file with every
   PEM block, nested structure and key derivation in it, an image with all its signature regions, a firmware
-  variable) spends one `Budget`, built only by `production_budget()`: the lexical gate refuses any other
-  construction in the shared certificate headers and the plugin source, and a nested decoder takes the caller's
-  `Budget&` and never builds one, so a limit holds across the whole container and not per decoder. The budget
+  variable, the login keychain export, a protocols file, the decode of one delivered row) spends one `Budget`, built only
+  by `production_budget()` at those named sites: the lexical gate refuses any other construction in the shared
+  certificate headers and the plugin source and any other call of the factory, and a nested decoder (a trust list, a
+  timestamp token, an SSH or OpenPGP object, a signed relative) takes the caller's `Budget&` and never builds one, so a
+  limit holds across the whole container and not per decoder. The row decode's budget carries the action's stop: a
+  stop that lands inside one object's decode leaves that object with no row and the next slice decodes it, and any
+  other refusal is the source's `partial` with the budget's reason, never a malformed object. The budget
   carries at most 4,096 delivered objects (`kMaxCertsPerSource`, the one per-source cap), 16,777,216 nested reads
   (`kMaxDecodeSteps`, one per octet of the largest 16 MiB window), 16 MiB of delivered octets (`kMaxDecodedBytes`),
   the key-derivation limits of D10, and the action's stop and deadline, asked at every nested read, so a long
