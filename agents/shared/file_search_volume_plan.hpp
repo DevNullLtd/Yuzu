@@ -474,7 +474,17 @@ namespace detail {
     const std::string named = detail::plan_spelling(os, root);
     return root == kAllVolumesRoot || under(mount, named) || under(named, mount) ||
            yuzu::shared::is_network_mount_fstype(e.fstype) || yuzu::shared::is_strict_network_fstype(e.fstype) ||
-           (os == Os::linux_os && e.fstype == "overlay");
+           (os == Os::linux_os && e.fstype == "overlay") ||
+           // the Data tree can reach it under its Data spelling (a root below the Data volume)
+           (os == Os::macos &&
+            under(detail::plan_spelling(os, std::string{detail::kMacosDataVolume} + e.mount_point), named));
+}
+
+/// Whether the plan of `root` reads the macOS firmlink list: `/`, every volume, or a root on the Data volume, whose
+/// tree a mount on a firmlinked directory is reached in.
+[[nodiscard]] inline bool plan_reads_firmlinks(std::string_view root) {
+    return root == "/" || root == kAllVolumesRoot ||
+           under(detail::plan_spelling(Os::macos, root), detail::plan_spelling(Os::macos, detail::kMacosDataVolume));
 }
 
 
@@ -687,16 +697,24 @@ struct NetworkSpelling {
             u.prune.insert(u.prune.end(), u.firmlink_prune.begin(), u.firmlink_prune.end());
         }
         // A local mount made on a firmlinked directory is reached by the Data tree under its Data spelling too; any
-        // other local mount (/mnt) has its own local directory there.
+        // other local mount (/mnt) has its own local directory there. One outside the root's scope (a named root on
+        // the Data volume) of a type no search enters is pruned and gets its row here, or nothing would name it.
         if (data_unit && table.firmlinks)
-            for (const auto& point : by_point)
-                for (const yuzu::shared::Firmlink& link : *table.firmlinks)
-                    if (point.first.size() > 1 && !in(point.first, "/System/Volumes") && in(point.first, link.system)) {
-                        std::string alias = std::string{detail::kMacosDataVolume} +
-                                            std::string{yuzu::shared::detail::without_trailing_separators(point.first)};
-                        if (strictly_in(alias, u.walk_root))
-                            u.prune.push_back(std::move(alias));
-                    }
+            for (const auto& m : table.entries) {
+                const std::string listed{yuzu::shared::detail::without_trailing_separators(m.mount_point)};
+                if (listed.size() <= 1 || listed.front() != '/' || network_typed(m) || in(listed, "/System/Volumes") ||
+                    std::ranges::none_of(*table.firmlinks,
+                                         [&](const yuzu::shared::Firmlink& link) { return in(listed, link.system); }))
+                    continue;
+                std::string alias = std::string{detail::kMacosDataVolume} + listed;
+                const bool planned = by_point.contains(m.mount_point);
+                if (!strictly_in(alias, u.walk_root) ||
+                    (!planned && yuzu::shared::is_searchable_local_fstype(m.fstype)))
+                    continue;
+                u.prune.push_back(std::move(alias));
+                if (!planned)
+                    refused.push_back({listed, m.fstype.substr(0, kMaxFstypeBytes), Reason::fstype_not_allowed});
+            }
         for (auto* list : {&u.prune, &u.network}) {
             std::ranges::sort(*list);
             const auto twice = std::ranges::unique(*list);

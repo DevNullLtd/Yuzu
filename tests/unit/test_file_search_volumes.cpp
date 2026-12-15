@@ -1738,3 +1738,21 @@ TEST_CASE("file_search volumes: an overlay over NFS that an overlay root rests o
     }
 }
 #endif
+
+TEST_CASE("file_search volumes: a named Data root has a row for a refused volume mounted on a firmlinked directory",
+          "[file_search][file_search_volumes][firmlinks]") {
+    Mounts m = boot_container();
+    m.add("/usr/local/disk", "exfat", "9:9", "/", "/dev/disk9s1");
+    CHECK(fsr::plan_reads_firmlinks("/system/volumes/data/usr"));
+    CHECK_FALSE(fsr::plan_reads_firmlinks("/usr"));
+    for (const std::string root : {std::string{"/System/Volumes/Data"}, std::string{"/System/Volumes/Data/usr"}}) {
+        CAPTURE(root);
+        auto table = with_firmlinks(m, kLinks);
+        std::erase_if(table.entries, [&](const auto& e) { return !fsr::kept_for_plan(e, root, Os::macos); });
+        const VolumePlan p = build_plan(table, root, Os::macos);
+        REQUIRE(p.valid);
+        CHECK(reason_at(p, "/usr/local/disk") == fsr::Reason::fstype_not_allowed);
+        const Unit& data = unit_at(p, "/System/Volumes/Data");
+        CHECK(std::ranges::find(data.prune, "/System/Volumes/Data/usr/local/disk") != data.prune.end());
+    }
+}
