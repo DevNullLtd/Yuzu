@@ -1097,6 +1097,8 @@ SECRET_HEADER_NAME = "secret_bytes.hpp"
 SECRET_BUFFER_DTOR = re.compile(r"~SecretBuffer\s*\(\s*\)\s*\{")
 SECRET_VALUE_DTOR = re.compile(r"~SecretValue\s*\(\s*\)\s*\{")
 SECRET_ZERO_FILL = re.compile(r"\bzero_fill\b")
+SECRET_ZERO_FILL_DECL = re.compile(r"\binline\s+void\s*\*\s*\(\s*\*\s*const\s+volatile\s+zero_fill\s*\)\s*"
+                                   r"\(\s*void\s*\*\s*,\s*int\s*,\s*std::size_t\s*\)\s*=\s*std::memset\s*;")
 SECRET_HOOK_LOAD = re.compile(r"\bwiped_hook\s*\.\s*load\s*\(")
 SECRET_HOOK_STORE = re.compile(r"\bwiped_hook\s*(?:\.\s*(?:store|exchange|compare_exchange_\w+)\s*\(|=(?!=))")
 SECRET_COPY_DELETED = (re.compile(r"SecretBuffer\s*\(\s*const\s+SecretBuffer\s*&\s*\)\s*=\s*delete\s*;"),
@@ -1105,7 +1107,8 @@ SECRET_COPY_DELETED = (re.compile(r"SecretBuffer\s*\(\s*const\s+SecretBuffer\s*&
 
 def secret_type_findings(src: str) -> list[str]:
     """The one wiping type is what it says (ADR-3010 D10c): the destructor wipes the whole capacity under a null check,
-    nothing copies it, zero_fill is named only in its two destructors and the test hook is loaded only in the first."""
+    SecretValue's destructor wipes the whole value, zero_fill is a volatile function pointer named only in those two
+    destructors, nothing copies the buffer and the test hook is loaded only in the first destructor."""
     code = lexh.live_text(src)  # a decoy inside `#if 0` is not live text
     out = []
     body = _function_body(code, SECRET_BUFFER_DTOR)
@@ -1121,6 +1124,17 @@ def secret_type_findings(src: str) -> list[str]:
                    "(the whole capacity, not the size)")
     if not SECRET_HOOK_LOAD.search(body):
         out.append(f"{SECRET_HEADER_NAME}: the SecretBuffer destructor does not load wiped_hook (the tests see no wipe)")
+    value_body = _function_body(code, SECRET_VALUE_DTOR)
+    value_fill = SECRET_ZERO_FILL.search(value_body)
+    if not value_fill:
+        out.append(f"{SECRET_HEADER_NAME}: the SecretValue destructor does not call zero_fill (a key copy, a pad or a "
+                   "hash context would be freed unwiped)")
+    elif [re.sub(r"\s+", "", a) for a in _call_args(value_body, value_fill.start())] != ["&value", "0", "sizeof(T)"]:
+        out.append(f"{SECRET_HEADER_NAME}: the SecretValue destructor wipes something other than &value, 0, sizeof(T) "
+                   "(the whole value)")
+    if not SECRET_ZERO_FILL_DECL.search(code):
+        out.append(f"{SECRET_HEADER_NAME}: zero_fill is not a const volatile function pointer to std::memset "
+                   "(without volatile the compiler may drop the wipe as a dead store)")
     for rx in SECRET_COPY_DELETED:
         if not rx.search(code):
             out.append(f"{SECRET_HEADER_NAME}: SecretBuffer has a copy operation (both must be = delete)")
@@ -2165,6 +2179,9 @@ def self_check() -> list[str]:
             ("a store to wiped_hook", secret_good + "void arm() { wiped_hook.store(nullptr); }\n"),
             ("an assignment to wiped_hook", secret_good + "void arm() { wiped_hook = nullptr; }\n"),
             ("a second load of wiped_hook", secret_good + "void peek() { wiped_hook.load(); }\n"),
+            ("an empty SecretValue destructor", secret_good.replace("~SecretValue() { detail::zero_fill(&value, 0, sizeof(T)); }", "~SecretValue() {}")),
+            ("a SecretValue destructor that wipes no bytes", secret_good.replace("0, sizeof(T));", "0, 0);")),
+            ("a zero_fill pointer that is not volatile", secret_good.replace("const volatile zero_fill", "const zero_fill")),
             ("a copy constructor", secret_good.replace("SecretBuffer(const SecretBuffer&) = delete;", "SecretBuffer(const SecretBuffer&);")),
             ("a copy assignment", secret_good.replace("operator=(const SecretBuffer&) = delete;", "operator=(const SecretBuffer&);")),
             ("the correct destructor only inside #if 0", "#if 0\n" + secret_good + "#endif\n"),
