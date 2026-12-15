@@ -57,8 +57,14 @@
  * overlay mount stays fstype_not_allowed (the merged directory of a container on its host is not a volume of the
  * host), and is_searchable_local_fstype does not list overlay.
  *
- * PRUNING. A unit's prune set is every in-scope mount point strictly BELOW its walk root, refused and
- * dropped mounts included, never an ancestor. The walk never lists them and reports nothing for them: the
+ * NETWORK SPELLINGS. network_spellings is the one set of the places no walk opens: each network or strict-network
+ * mount of the table as listed and, on macOS, in its other spelling under or outside the Data volume, whether or not
+ * a firmlink pair verified. A mount whose walk would start at or below one is refused (behind_network_mount, or
+ * network_mount when it is the share itself), and one strictly below a walk root is pruned (Unit::network). Paths
+ * compare in one folded spelling (detail::plan_spelling).
+ *
+ * PRUNING. A unit's prune set is its network spellings and every in-scope mount point strictly BELOW its walk root,
+ * refused and dropped mounts included, never an ancestor. The walk never lists them and reports nothing for them: the
  * plan's rows are the one record of a pruned mount, a nested unit by its own volume row and a refused
  * mount by its own refused row (not_searched, or partial for firmlinks_only). So a mount point's own
  * directory name is not a match candidate.
@@ -92,9 +98,8 @@
  * through the firmlink when a firmlink names its directory, through the Data tree otherwise. A pair that did not
  * verify prunes nothing. Without the list (never read, not read in time, or no pair verified) the Data volume stays
  * firmlinks_only. A root of the Data volume's own mount point prunes no firmlink directory: the volume is the containing
- * mount. Whatever the root, and whether or not a pair verified, the Data tree prunes the Data spelling of every network
- * or strict-network mount (a share on a firmlinked directory is never opened under either spelling), and of a local
- * mount only when it lies on a verified firmlink.
+ * mount. The Data tree also prunes the Data spelling of a local mount that lies on a verified firmlink (NETWORK
+ * SPELLINGS covers every share).
  *
  * ALL VOLUMES. The root `*` (kAllVolumesRoot) names every local volume of the host. It is not a path on any
  * OS, so one spelling serves all three. On Linux and macOS it plans exactly as root `/`, which already
@@ -253,6 +258,9 @@ struct Unit {
     std::string root_field; // the mount's root inside its filesystem
     std::string walk_root;
     std::vector<std::string> prune; // mount points strictly below walk_root, in byte order
+    /// The network_spellings strictly below walk_root (also in `prune`). A walk compares these in the plan's folded
+    /// spelling at every hop; every other prune entry it compares byte for byte.
+    std::vector<std::string> network;
     /// Paths of this tree the walk leaves to another tree because a verified firmlink reaches them there (macOS
     /// data volume); empty for every other tree. Covered by the units hash, so a cursor ends when it changes.
     std::vector<std::string> firmlink_prune;
@@ -469,6 +477,31 @@ namespace detail {
 }
 
 
+/// One spelling of a network or strict-network mount of a table.
+struct NetworkSpelling {
+    std::string path; ///< trailing slashes dropped
+    const yuzu::shared::MountEntry* mount{nullptr};
+    bool alias{false}; ///< the macOS other spelling, not the one the table lists
+};
+
+/// THE ONE set of the places a search never opens: every network and strict-network mount of the table, as listed and,
+/// on macOS, in its other spelling (under the Data volume, or root-relative). The plan refuses a walk that would start
+/// at or below any of them, prunes those below a walk root and the macOS firmlink read is given them.
+[[nodiscard]] inline std::vector<NetworkSpelling> network_spellings(const yuzu::shared::MountTable& table, Os os) {
+    std::vector<NetworkSpelling> out;
+    for (const auto& e : table.entries) {
+        if (e.mount_point.empty() || e.mount_point.front() != '/' ||
+            !(yuzu::shared::is_network_mount_fstype(e.fstype) || yuzu::shared::is_strict_network_fstype(e.fstype)))
+            continue;
+        std::vector<std::string> both{std::string{yuzu::shared::detail::without_trailing_separators(e.mount_point)}};
+        if (os == Os::macos)
+            yuzu::shared::add_macos_data_volume_aliases(both);
+        for (std::size_t i = 0; i < both.size(); ++i)
+            out.push_back({std::move(both[i]), &e, i != 0});
+    }
+    return out;
+}
+
 /// Plans the search of `requested` over `table`. `requested` is absolute and normalised (request parser), or
 /// kAllVolumesRoot.
 [[nodiscard]] inline VolumePlan build_plan(const yuzu::shared::MountTable& table, const std::string& requested, Os os) {
@@ -530,15 +563,16 @@ namespace detail {
         if (const auto apfs = detail::apfs_source_of(*containing, os); apfs && apfs->bound)
             root_container = apfs->container;
 
-    const auto behind_network = [&](const MountEntry& m) {
-        for (const auto& point : by_point)
-            if (strictly_in(m.mount_point, point.first) &&
-                (yuzu::shared::is_network_mount_fstype(point.second->fstype) ||
-                 yuzu::shared::is_strict_network_fstype(point.second->fstype) ||
-                 (os == Os::linux_os && point.second->fstype == "overlay" && point.first == "/" &&
-                  yuzu::shared::overlay_backing(*point.second, table) == yuzu::shared::OverlayBacking::network)))
-                return true;
-        return false;
+    const std::vector<NetworkSpelling> network = network_spellings(table, os);
+    const auto overlay_root = by_point.find("/");
+    const bool root_over_network =
+        os == Os::linux_os && overlay_root != by_point.end() && overlay_root->second->fstype == "overlay" &&
+        yuzu::shared::overlay_backing(*overlay_root->second, table) == yuzu::shared::OverlayBacking::network;
+    // A walk that starts at or below either spelling of a network mount would open a directory on it, wherever the
+    // mount is listed; so would any mount beneath a root overlay that rests on one.
+    const auto behind_network = [&](const MountEntry& m, std::string_view walk_root) {
+        return std::ranges::any_of(network, [&](const NetworkSpelling& n) { return in(walk_root, n.path); }) ||
+               (root_over_network && strictly_in(m.mount_point, "/"));
     };
 
     std::vector<const MountEntry*> candidates; // searchable so far
@@ -580,7 +614,7 @@ namespace detail {
             refuse(Reason::fstype_not_allowed, kHiddenVolume);
         else if (os == Os::macos && root == "/" && fold(mp) == fold(detail::kMacosDataVolume) && !has_verified_firmlinks)
             refuse(Reason::firmlinks_only);
-        else if (behind_network(*e))
+        else if (behind_network(*e, is_containing ? std::string_view{root} : std::string_view{mp}))
             refuse(Reason::behind_network_mount);
         else
             candidates.push_back(e);
@@ -626,15 +660,12 @@ namespace detail {
         for (const auto& point : by_point)
             if (strictly_in(point.first, u.walk_root))
                 u.prune.push_back(point.first);
+        for (const NetworkSpelling& n : network)
+            if (strictly_in(n.path, u.walk_root)) {
+                u.prune.push_back(n.path);
+                u.network.push_back(n.path);
+            }
         const bool data_unit = os == Os::macos && fold(e->mount_point) == fold(detail::kMacosDataVolume);
-        if (os == Os::macos && !data_unit)
-            // The system lists a mount it creates on a firmlinked directory under the Data volume (autofs /home as
-            // /System/Volumes/Data/home); the walk reaches it by its root-relative spelling.
-            for (const auto& entry : table.entries)
-                if (yuzu::shared::is_network_mount_fstype(entry.fstype) || yuzu::shared::is_strict_network_fstype(entry.fstype))
-                    if (auto relative = yuzu::shared::macos_data_volume_alias(entry.mount_point);
-                        relative && strictly_in(*relative, u.walk_root))
-                        u.prune.push_back(std::move(*relative));
         if (data_unit && root == "/" && has_verified_firmlinks) {
             for (const yuzu::shared::Firmlink& link : *table.firmlinks)
                 u.firmlink_prune.push_back(yuzu::shared::firmlink_data_path(link));
@@ -643,36 +674,21 @@ namespace detail {
             u.firmlink_prune.erase(dup.begin(), dup.end());
             u.prune.insert(u.prune.end(), u.firmlink_prune.begin(), u.firmlink_prune.end());
         }
-        if (data_unit) {
-            // The Data tree reaches a firmlinked directory under its Data spelling, so a mount made on one (a share
-            // on /usr/local or /Users) is listed under its root-relative spelling only and the tree would open it.
-            // A network or strict-network mount is pruned at its Data spelling whatever the root and whether or not
-            // a pair verified (the boundary: it is never opened); any other mount only when it lies on a verified
-            // firmlink, since a mount elsewhere (/mnt) has its own local directory under the Data tree.
-            std::vector<std::string> mount_spellings;
-            const auto add_alias = [&](const std::string& mp) {
-                if (mp.size() > 1 && !in(mp, "/System/Volumes")) {
-                    std::string spelled = std::string{detail::kMacosDataVolume} + mp;
-                    while (spelled.size() > 1 && spelled.back() == '/')
-                        spelled.pop_back();
-                    mount_spellings.push_back(std::move(spelled));
-                }
-            };
-            for (const auto& entry : table.entries)
-                if (!entry.mount_point.empty() && entry.mount_point.front() == '/' &&
-                    (yuzu::shared::is_network_mount_fstype(entry.fstype) || yuzu::shared::is_strict_network_fstype(entry.fstype)))
-                    add_alias(entry.mount_point);
-            if (table.firmlinks)
-                for (const auto& point : by_point)
-                    for (const yuzu::shared::Firmlink& link : *table.firmlinks)
-                        if (in(point.first, link.system))
-                            add_alias(point.first);
-            for (std::string& spelling : mount_spellings)
-                if (strictly_in(spelling, u.walk_root))
-                    u.prune.push_back(std::move(spelling));
-            std::ranges::sort(u.prune);
-            const auto dup_prune = std::ranges::unique(u.prune);
-            u.prune.erase(dup_prune.begin(), dup_prune.end());
+        // A local mount made on a firmlinked directory is reached by the Data tree under its Data spelling too; any
+        // other local mount (/mnt) has its own local directory there.
+        if (data_unit && table.firmlinks)
+            for (const auto& point : by_point)
+                for (const yuzu::shared::Firmlink& link : *table.firmlinks)
+                    if (point.first.size() > 1 && !in(point.first, "/System/Volumes") && in(point.first, link.system)) {
+                        std::string alias = std::string{detail::kMacosDataVolume} +
+                                            std::string{yuzu::shared::detail::without_trailing_separators(point.first)};
+                        if (strictly_in(alias, u.walk_root))
+                            u.prune.push_back(std::move(alias));
+                    }
+        for (auto* list : {&u.prune, &u.network}) {
+            std::ranges::sort(*list);
+            const auto twice = std::ranges::unique(*list);
+            list->erase(twice.begin(), twice.end());
         }
         plan.units.push_back(std::move(u));
     }

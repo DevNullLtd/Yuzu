@@ -1668,3 +1668,33 @@ TEST_CASE("file_search volumes: a network share listed only under the Data volum
     const Unit& root = unit_at(p, "/");
     CHECK(std::ranges::find(root.prune, "/home") != root.prune.end());
 }
+
+TEST_CASE("file_search volumes: a root above, at or below a share is judged by both spellings of the share on macOS",
+          "[file_search][file_search_volumes][firmlinks]") {
+    const std::string data = "/System/Volumes/Data";
+    for (const std::string listed : {std::string{"/usr/local"}, data + "/usr/local"}) {
+        Mounts m = boot_container();
+        m.add(listed, "nfs4", "9:9", "/", "server:/share");
+        std::vector<std::string> points;
+        for (const auto& e : m.table().entries)
+            points.push_back(e.mount_point);
+        const auto table = with_firmlinks(m, yuzu::shared::probeable_firmlinks(kLinks, points));
+        for (const std::string& spelling : {std::string{}, data}) {
+            CAPTURE(listed, spelling);
+            const VolumePlan above = build_plan(table, spelling + "/usr", Os::macos);
+            REQUIRE(above.units.size() == 1);
+            const Unit& u = above.units[0];
+            CHECK(std::ranges::find(u.prune, spelling + "/usr/local") != u.prune.end());
+            CHECK(std::ranges::find(u.network, spelling + "/usr/local") != u.network.end());
+            for (const char* rest : {"/usr/local", "/usr/local/sub"}) {
+                CAPTURE(rest);
+                const VolumePlan p = build_plan(table, spelling + rest, Os::macos);
+                REQUIRE(p.valid);
+                CHECK(p.units.empty()); // no walk starts on the share
+                REQUIRE_FALSE(p.refused.empty());
+                for (const Refused& r : p.refused)
+                    CHECK((r.reason == fsr::Reason::network_mount || r.reason == fsr::Reason::behind_network_mount));
+            }
+        }
+    }
+}
