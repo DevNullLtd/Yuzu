@@ -58,7 +58,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       whose body holds the numeric cap plus one, and kSecMatchLimitAll is spelled nowhere, so no query asks for a whole
       keychain; no CFStringGetCString, CFStringGetCStringPtr or CFStringGetMaximumSizeForEncoding is spelled, and
       cfstring_text judges a string's UTF-8 length with fits_field_bound and returns for one over the bound before it
-      builds a buffer;
+      builds a buffer; an item's label_over_bound is set from that state of its label, and both trust-settings
+      constraint texts keep the cut add_constraint_text reports;
   (o) over agent-core's own bounded_single_flight.hpp (not plugins): a static_assert requires the late-return hook to be
       nothrow-move-constructible and nothrow-invocable, because it runs where the worker releases the slot.
 
@@ -184,6 +185,10 @@ WIRED = (
     ("certificates/src/certificates_scan_win.cpp", r"\bread_profile_list\s*\(",
      r"[^;]*;\s*if\s*\(\s*const\s+auto\s+gap\s*=\s*cd::bounded_gap\s*\(\s*listing\.status\s*\)\s*\)\s*\{"
      r"\s*out\.profiles\.cause\s*=\s*gap->reason\s*;\s*return\s+out\s*;", 1),
+    # A source of `discover` that did not answer carries the cause a continued call answers `busy` with.
+    *((f"certificates/src/certificates_discover_{leg}.cpp", r"\bSource\s+failing_source\s*\(",
+       r"[^{}]*\{[^{}]*\bs\.unanswered\s*=\s*unanswered_cause\s*\(\s*status\s*\)\s*;", 1)
+      for leg in ("win", "macos")),
     # The Linux leg of `scan` reads /etc/passwd through the bounded content read only, whole or not at all: the file
     # names no other reader.
     ("certificates/src/certificates_scan_linux.cpp", r"\bread_small_file\s*\(",
@@ -235,6 +240,10 @@ UNSIZED_CFSTRING = re.compile(r"\b(CFStringGetCString|CFStringGetCStringPtr|CFSt
 SET_MATCH_LIMIT_DEFINITION = re.compile(r"\bbool\s+set_match_limit\s*\(")
 CAP_PLUS_ONE = re.compile(r"\bstatic_cast\s*<\s*long\s+long\s*>\s*\(\s*cap\s*\)\s*\+\s*1\b")
 RETURN_OUT = re.compile(r"\breturn\s+out\s*;")
+LABEL_OVER_BOUND = re.compile(r"\bFieldText\s+label\s*=\s*cfstring_text\s*\([^;]*;[^{}]*"
+                              r"\bout\.label_over_bound\s*=\s*label\.state\s*==\s*detail::FieldText::State::over_bound\s*;")
+CONSTRAINT_TEXT = re.compile(r"\badd_constraint_text\s*\(")
+CONSTRAINT_CUT = re.compile(r"\bcut\s*=\s*detail::add_constraint_text\s*\([^;]*\)\s*\|\|\s*cut\s*;")
 CFSTRING_TEXT_DEFINITION = re.compile(r"\bFieldText\s+cfstring_text\s*\(")
 INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\b", re.M)
 DRIVER = re.compile(r'[ \t]*[<"][^<>"\n]*\bbounded_single_flight\.hpp[>"]')
@@ -325,7 +334,7 @@ def body_of(code, definition):
 
 
 def keychain_problems(rel, code):
-    """(n): the match limit of a keychain query and the buffer of a keychain string."""
+    """(n): the match limit of a keychain query, the buffer of a keychain string and the flags of one over its bound."""
     found = []
     limit_body, string_body = body_of(code, SET_MATCH_LIMIT_DEFINITION), body_of(code, CFSTRING_TEXT_DEFINITION)
     if len(MATCH_LIMIT.findall(code)) != 1 or len(MATCH_LIMIT.findall(limit_body)) != 1:
@@ -341,6 +350,10 @@ def keychain_problems(rel, code):
         found.append(f"{rel}: cfstring_text must judge a string's length with fits_field_bound before it builds a buffer")
     elif not RETURN_OUT.search(string_body, judged, built):
         found.append(f"{rel}: cfstring_text must return for a string over the bound before it builds a buffer")
+    if not LABEL_OVER_BOUND.search(code):
+        found.append(f"{rel}: a label over the bound is reported: set label_over_bound from the state cfstring_text gave")
+    if (len(CONSTRAINT_CUT.findall(code)), len(CONSTRAINT_TEXT.findall(code))) != (2, 2):
+        found.append(f"{rel}: both constraint texts must keep the cut add_constraint_text reports")
     return found
 
 
@@ -514,6 +527,7 @@ class BoundedOsCall(unittest.TestCase):
         hardening = "system_hardening/src/system_hardening_win.cpp"
         disks = "disk_actions/src/disk_actions_win.cpp"
         certs_discover = "certificates/src/certificates_discover_win.cpp"
+        certs_discover_mac = "certificates/src/certificates_discover_macos.cpp"
         certs_scan = "certificates/src/certificates_scan_win.cpp"
         certs_scan_linux = "certificates/src/certificates_scan_linux.cpp"
         guard = r"if \(yuzu::agent::forward_bounded_failure\("
@@ -544,6 +558,8 @@ class BoundedOsCall(unittest.TestCase):
             (certs_scan, r"out\.profiles\.cause = gap->reason;", "", 1),
             (certs_scan, r"yuzu::agent::win::read_profile_list\(", "yuzu::agent::win::read_other(", 1),
             (certs_scan_linux, r"cd::bounded_chunk_reader\(\{\}\)", "reader", 1),
+            (certs_discover, r"s\.unanswered = unanswered_cause\(status\);", "", 1),
+            (certs_discover_mac, r"s\.unanswered = unanswered_cause\(status\);", "", 1),
         ):
             src = self.srcs[name]
             matches = list(re.finditer(pattern, src))
@@ -651,6 +667,12 @@ class BoundedOsCall(unittest.TestCase):
              real.replace("out.state = detail::FieldText::State::over_bound;\n        return out;",
                           "out.state = detail::FieldText::State::over_bound;"),
              "must return for a string over the bound"),
+            ("a label over the bound not flagged",
+             real.replace("out.label_over_bound = label.state == detail::FieldText::State::over_bound;", ""),
+             "set label_over_bound"),
+            *((f"the cut of the {key} text dropped",
+               re.sub(rf'(cut = detail::add_constraint_text\(kv, "{key}", .*?) \|\| cut;', r"\1;", real),
+               "keep the cut") for key in ("policy_string", "policy")),
         ):
             with self.subTest(what):
                 self.assertNotEqual(mutated, real, what)  # the mutation found its text
