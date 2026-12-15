@@ -955,3 +955,99 @@ TEST_CASE(
     CHECK(l.max_rows == yuzu::agent::kV3MaxComponents);
     CHECK(l.max_output_bytes == 3 * 1024 * 1024);
 }
+
+// ---- the sweep as slices of a pass ----
+
+namespace {
+
+/// A sweep of `tree` cut into slices of `per_slice` entries, each cursor handed on as its token.
+std::vector<SweepAnswer> sweep_slices(MemTree& tree, std::size_t per_slice) {
+    CursorKey key{};
+    key.fill(0x44);
+    const PlanHash plan{};
+    const SweepTargets targets = targets_of(all_kinds("/r"));
+    std::vector<SweepAnswer> out;
+    std::string token;
+    for (int n = 0; n < 50; ++n) {
+        PassContext pass;
+        pass.plan = plan;
+        pass.key = key;
+        if (!token.empty()) {
+            pass.previous = open_cursor(token, key, plan);
+            REQUIRE(pass.previous.has_value());
+            pass.state.resume = resume_of(*pass.previous);
+        }
+        SweepLimits lim;
+        lim.max_entries = per_slice;
+        lim.pass = &pass;
+        out.push_back(answer(tree, targets, {true, true, true, true}, lim).answer);
+        token.clear();
+        for (const auto& l : out.back().lines)
+            if (l.starts_with("cursor|"))
+                token = l.substr(7);
+        if (token.empty())
+            break;
+    }
+    return out;
+}
+
+std::vector<std::string> comp_lines(const SweepAnswer& a) {
+    std::vector<std::string> v;
+    for (const auto& l : a.lines)
+        if (l.starts_with("comp|"))
+            v.push_back(l);
+    return v;
+}
+
+} // namespace
+
+TEST_CASE("sweep pass: slices of one sweep give the rows of one sweep, each slice says how far it got",
+          "[runtime][component_sweep][components][pass_rows]") {
+    MemTree tree;
+    shared_root(tree);
+    const auto whole = sweep_slices(tree, 1000000);
+    REQUIRE(whole.size() == 1);
+    CHECK(whole[0].status == YUZU_RESULT_STATUS_OK);
+    const auto coverage_of = [](const SweepAnswer& a) {
+        for (const auto& l : a.lines)
+            if (l.starts_with("coverage|"))
+                return l;
+        return std::string{};
+    };
+    CHECK(coverage_of(whole[0]) == "coverage|complete|slices=1|prior_gaps=0|consistency=single_pass");
+
+    for (const std::size_t per_slice : {1u, 3u, 5u}) {
+        INFO("entries per slice " << per_slice);
+        const auto cut = sweep_slices(tree, per_slice);
+        REQUIRE(cut.size() > 1);
+        std::vector<std::string> comps;
+        for (std::size_t i = 0; i < cut.size(); ++i) {
+            const bool last = i + 1 == cut.size();
+            const auto lines = comp_lines(cut[i]);
+            comps.insert(comps.end(), lines.begin(), lines.end());
+            CHECK(coverage_of(cut[i]).starts_with("coverage|" + std::string(last ? "complete" : "partial")));
+            CHECK((cut[i].status == YUZU_RESULT_STATUS_OK) == last);
+            CHECK((cut[i].lines.front().find("slice_end") != std::string::npos) == !last);
+            const bool cursor = std::ranges::any_of(cut[i].lines, [](const auto& l) { return l.starts_with("cursor|"); });
+            CHECK(cursor == !last);
+        }
+        CHECK(sorted(comps) == sorted(comp_lines(whole[0])));
+    }
+}
+
+TEST_CASE("sweep pass: a place one slice could not read keeps the pass from reading complete",
+          "[runtime][component_sweep][components][pass_rows]") {
+    MemTree tree;
+    shared_root(tree);
+    tree.dangling_dir("/r/app/aaa"); // the first place the walk meets: a gap in slice one
+
+    const auto cut = sweep_slices(tree, 3);
+    REQUIRE(cut.size() > 1);
+    CHECK(std::ranges::any_of(cut.front().lines, [](const auto& l) { return l.starts_with("gap|"); }));
+    CHECK(cut.back().status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(cut.back().provenance.find("dir_unreadable") != std::string::npos);
+    for (const auto& a : cut)
+        for (const auto& l : a.lines)
+            if (l.starts_with("coverage|"))
+                CHECK(l.starts_with("coverage|partial"));
+}

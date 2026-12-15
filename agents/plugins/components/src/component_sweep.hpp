@@ -108,6 +108,7 @@ struct SweepLimits {
     // With the status rows, 3 MiB fits the software sync's 3.5 MiB capture cap; a caller on
     // LocalDispatcher's 2 MiB default sees `truncated` on a dense host.
     std::size_t max_output_bytes{3u * 1024 * 1024};
+    PassContext* pass{nullptr}; // as WalkLimits::pass
 };
 static_assert(SweepLimits{}.max_wall == WalkLimits{}.max_wall &&
               SweepLimits{}.max_entries == WalkLimits{}.max_entries &&
@@ -153,6 +154,8 @@ struct SweptKind {
 
 struct SweepResult {
     std::array<SweptKind, kKinds> kinds;
+    std::vector<OrderedGap> gaps; // as SharedWalkResult::gaps
+    std::size_t gaps_dropped{0};
     std::size_t entries{0};
     Stop shared_stop{Stop::complete};
     std::uint64_t elapsed_ms{0};
@@ -254,14 +257,20 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
         return bytes_full ? SinkVerdict::bytes_full : full ? SinkVerdict::kind_full : SinkVerdict::more;
     };
 
+    SliceState* slice = limits.pass != nullptr ? &limits.pass->state : nullptr;
     const SharedWalkResult walked =
         walk_kinds(kinds, root_order, limits.max_entries, limits.max_dir_entries, bounded,
-                    deadline, read_candidate);
+                    deadline, read_candidate, kMaxOrderedRetainedBytes, slice);
     for (std::size_t i = 0; i < kKinds; ++i) {
         out.kinds[i].res.stats = walked.kinds[i].stats;
         if (walked.kinds[i].stop != Stop::complete)
             out.kinds[i].res.stop = walked.kinds[i].stop;
+        // What the readers recorded is part of the pass's first cause: the next slice must have it.
+        if (slice != nullptr && slice->more)
+            slice->next.carry.kinds[i].stop = out.kinds[i].res.stop;
     }
+    out.gaps = walked.gaps;
+    out.gaps_dropped = walked.gaps_dropped;
     out.entries = walked.entries;
     out.shared_stop = walked.shared_stop;
     const auto elapsed =
@@ -314,12 +323,24 @@ answer_sweep(std::string_view os, const KindSet& requested, const Targets& t,
     SweepAnswer a;
     a.entries = res.entries;
     a.elapsed_ms = res.elapsed_ms;
+    // A slice of a pass: a slice that goes on is no cause of the walk's own, and a pass given up with work
+    // left is never complete (pass_cause).
+    PassContext* const pass = limits.pass;
+    PassStep step; // finished, unless the pass goes on
+    Stop shared = res.shared_stop;
+    if (pass != nullptr) {
+        step = step_pass(pass->previous, pass->plan, pass->key, pass->state, res.gaps.size() + res.gaps_dropped);
+        const bool work = std::ranges::any_of(pass->state.work_left, [](bool w) { return w; });
+        shared = pass_cause(Stop::complete, work, step.what);
+        for (std::size_t i = 0; i < kKinds; ++i)
+            res.kinds[i].res.stop = pass_cause(res.kinds[i].res.stop, pass->state.work_left[i], step.what);
+    }
     yuzu::shared::ConstraintAccumulator why;
     std::string token;
     if (!table_ok)
         token = component_token(os, "mount_table_unreadable");
-    else if (res.shared_stop != Stop::complete)
-        token = component_token(os, to_token(res.shared_stop));
+    else if (shared != Stop::complete)
+        token = component_token(os, to_token(shared));
     if (!token.empty())
         why.add_failure(token);
     a.lines.push_back(yuzu::shared::format_status_row(kSweepAction,
@@ -359,6 +380,9 @@ answer_sweep(std::string_view os, const KindSet& requested, const Targets& t,
     for (auto& k : res.kinds)
         for (auto& line : k.lines)
             a.lines.push_back(std::move(line));
+    if (pass != nullptr)
+        for (auto& l : format_pass_rows(*pass, res.gaps, res.gaps_dropped, any_leg && !why.any_failure(), step))
+            a.lines.push_back(std::move(l));
 
     if (!any_leg) {
         a.status = YUZU_RESULT_STATUS_UNAVAILABLE;

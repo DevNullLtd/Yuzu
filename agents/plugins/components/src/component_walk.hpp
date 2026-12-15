@@ -95,6 +95,8 @@ namespace walk_detail = yuzu::shared::fs_walk::walk_detail;
 
 // ---- this plugin's own walk vocabulary (the shared walker's types carry only what the ordered walk uses) ----
 
+struct PassContext; // a slice of a cursor-carried pass (component_cursor.hpp)
+
 struct WalkLimits {
     std::size_t max_entries{2000000};
     std::chrono::seconds max_wall{45}; // the scan turns this into the deadline it passes to walk_kinds()
@@ -111,6 +113,9 @@ struct WalkLimits {
     // mount without opening it, and a kind that was searching its parent reads it as other_device, not as a
     // counted network skip. Not owned: the caller keeps the list alive for the walk.
     std::span<const std::string> local_mounts;
+    // The slice of a cursor-carried pass this walk is: it resumes from and hands on through it. Null is one
+    // whole walk. Not owned.
+    PassContext* pass{nullptr};
 };
 
 struct WalkStats {
@@ -310,8 +315,8 @@ struct SharedWalkResult {
     // bytes of listings (see `max_retained`).
     std::size_t frames_peak{0};
     std::size_t retained_bytes_peak{0};
-    // The places the ordered walk could not read or place, over all its roots (at most kMaxOrderedGaps each),
-    // and the count of those past the list.
+    // The places the ordered walk could not read or place that cost a kind its completeness, over all its
+    // roots (a network mount is no gap: it is only counted), and the count of those past the walk's list.
     std::vector<OrderedGap> gaps;
     std::size_t gaps_dropped{0};
 };
@@ -460,8 +465,9 @@ public:
     }
 
     /// A gap the ordered walk recorded: the cause its rule names goes to every kind that was searching
-    /// where it happened. `top` is the root the walk started at.
-    void note_gap(std::size_t top, const OrderedGap& g) {
+    /// where it happened. `top` is the root the walk started at. Returns the gap to report, or none for one
+    /// that is only counted (a network mount, which no kind is told of).
+    [[nodiscard]] std::optional<OrderedGap> note_gap(std::size_t top, const OrderedGap& g) {
         const GapRule rule = gap_rule(g.cause);
         const auto parent_of = [](std::string_view p) {
             return p.substr(0, p.rfind('/') == std::string_view::npos ? 0 : p.rfind('/'));
@@ -469,18 +475,22 @@ public:
         if (rule.where == GapRule::Where::count_only) {
             // A refused mount is counted as a network skip, unless it is a LOCAL mount the leg refused by
             // path: that directory was not searched, and the kinds searching its parent did not see it.
+            bool local = false;
             const auto chain = kinds_at(top, parent_of(g.path));
             each_live(chain.back(), [&](std::size_t k) {
-                if (std::ranges::find(kinds_[k].local_mounts, g.path) != kinds_[k].local_mounts.end())
+                if (std::ranges::find(kinds_[k].local_mounts, g.path) != kinds_[k].local_mounts.end()) {
                     record(k, Stop::other_device);
+                    local = true;
+                }
             });
-            return;
+            return local ? std::optional<OrderedGap>{{g.path, OrderedGap::Cause::other_device}} : std::nullopt;
         }
         std::string_view where = g.path;
         if (rule.where == GapRule::Where::parent)
             where = parent_of(where);
         const auto chain = kinds_at(top, where);
         each_live(chain.back(), [&](std::size_t k) { record(k, rule.stop); });
+        return g;
     }
 
     /// Gaps past the walk's list of them are counted, not kept: where they were is lost, so every kind
@@ -921,10 +931,9 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
                                             visit, max_retained, done);
         out.entries += walked.stats.entries;
         out.retained_bytes_peak = (std::max)(out.retained_bytes_peak, walked.retained_bytes_peak);
-        for (const OrderedGap& gap : walked.gaps) {
-            rules.note_gap(id, gap);
-            out.gaps.push_back(gap);
-        }
+        for (const OrderedGap& gap : walked.gaps)
+            if (auto reported = rules.note_gap(id, gap))
+                out.gaps.push_back(std::move(*reported));
         out.gaps_dropped += walked.gaps_dropped;
         if (walked.gaps_dropped > 0)
             rules.note_unplaced_gaps();

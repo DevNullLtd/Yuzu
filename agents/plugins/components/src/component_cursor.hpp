@@ -291,6 +291,16 @@ struct PassStep {
     return l;
 }
 
+/// One slice of a pass as the scan and the answer share it: the cursor it resumes from (empty on the first
+/// slice), what binds a cursor to this plan, and the walk's own in/out state. WalkLimits::pass and
+/// SweepLimits::pass point at it.
+struct PassContext {
+    std::optional<WalkCursor> previous;
+    PlanHash plan{};
+    CursorKey key{};
+    SliceState state;
+};
+
 /// What the walk resumes from, for a cursor that was opened.
 [[nodiscard]] inline WalkResume resume_of(const WalkCursor& c) { return {c.carry, c.cursor.position}; }
 

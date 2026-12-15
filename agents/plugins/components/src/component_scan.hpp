@@ -46,6 +46,7 @@
  * command/plugin contexts, so a unit test drives each with fakes and never walks the real host.
  */
 
+#include "component_cursor.hpp"
 #include "component_java_parsers.hpp"
 #include "component_root.hpp"
 #include "component_walk.hpp"
@@ -96,6 +97,8 @@ struct ScanResult {
     std::vector<Row> rows;
     Stop stop{Stop::complete};
     WalkStats stats;
+    std::vector<OrderedGap> gaps; // where the walk could not read (see SharedWalkResult::gaps)
+    std::size_t gaps_dropped{0};
     std::size_t version_unreadable{0}; // rows whose version_source is unreadable (informational)
     std::uint64_t elapsed_ms{0};
 };
@@ -340,13 +343,20 @@ inline void walk_and_read(ScanResult& out, std::span<const std::string> roots, c
     };
     const KindWalk one{roots, policy, limits.max_depth, limits.max_rows_per_anchor, limits.max_rows,
                        limits.local_mounts};
+    SliceState* slice = limits.pass != nullptr ? &limits.pass->state : nullptr;
     const SharedWalkResult walked = walk_kinds(
         {&one, 1}, {}, limits.max_entries, limits.max_dir_entries, fs, deadline,
         [&](std::size_t, Candidate&& c) {
             return fs.now() >= deadline ? SinkVerdict::stop_time : read(c, record);
-        });
+        },
+        kMaxOrderedRetainedBytes, slice);
     out.stats = walked.kinds[0].stats;
     out.stop = walked.kinds[0].stop != Stop::complete ? walked.kinds[0].stop : readers;
+    out.gaps = walked.gaps;
+    out.gaps_dropped = walked.gaps_dropped;
+    // What the readers recorded is part of the pass's first cause: the next slice must have it.
+    if (slice != nullptr && slice->more)
+        slice->next.carry.kinds[0].stop = out.stop;
 }
 
 /// Outer + nested rows per (root, application folder): the walk counts its candidates the same way,
@@ -593,6 +603,37 @@ inline void write_heartbeat(Kv& kv, const ScanResult& r, std::size_t roots_skipp
     kv.storage_set("heartbeat.mounts_skipped", std::to_string(r.stats.mounts_skipped));
 }
 
+// ---- the rows of a slice of a pass ----
+
+/// What a slice adds to its answer, in the grammar of file_search's coverage rows:
+///   gap|<path>|<cause>        one for each place the slice could not read (the path scrubbed like a comp row's)
+///   gaps_dropped|<n>          the places past the walk's list of them
+///   coverage|<complete|partial>|slices=<n>|prior_gaps=<n>|consistency=<single_pass|not_a_snapshot>
+///   cursor|<token>            only while work remains: the next slice's cursor parameter
+/// `complete` is said only of a finished pass in which every kind was complete and no place was unread, in this
+/// slice or (prior_gaps) any before it; a pass of several slices is not a snapshot and says so.
+[[nodiscard]] inline std::vector<std::string> format_pass_rows(const PassContext& pass,
+                                                               const std::vector<OrderedGap>& gaps,
+                                                               std::size_t gaps_dropped, bool kinds_complete,
+                                                               const PassStep& step) {
+    std::vector<std::string> rows;
+    for (const auto& g : gaps)
+        rows.push_back("gap|" + wire_field(g.path) + "|" + yuzu::shared::file_search::to_token(g.cause));
+    if (gaps_dropped != 0)
+        rows.push_back("gaps_dropped|" + std::to_string(gaps_dropped));
+    const std::uint64_t slices = pass.previous ? pass.previous->cursor.sequence + 1 : 1;
+    const std::uint32_t prior = pass.previous ? pass.previous->cursor.prior_gaps : 0;
+    const bool more = step.what == PassEnd::more;
+    const bool complete = !more && step.what == PassEnd::finished && kinds_complete && gaps.empty() &&
+                          gaps_dropped == 0 && prior == 0;
+    rows.push_back(std::string("coverage|") + (complete ? "complete" : "partial") + "|slices=" +
+                   std::to_string(slices) + "|prior_gaps=" + std::to_string(prior) + "|consistency=" +
+                   (slices > 1 || more ? "not_a_snapshot" : "single_pass"));
+    if (more)
+        rows.push_back("cursor|" + step.token);
+    return rows;
+}
+
 // ---- the `java` action around the scan: answer, emit, and the catch-all's answer ----
 
 inline constexpr std::string_view kJavaAction = "java";
@@ -636,9 +677,14 @@ template <class Targets>
 /// `scan` and `native`.
 template <class Targets>
 [[nodiscard]] inline Answer assemble_answer(std::string_view action, std::string_view os, const Targets& t,
-                                            ScanResult res) {
+                                            ScanResult res, PassContext* pass = nullptr) {
     Answer a;
     a.res = std::move(res);
+    PassStep step; // finished, unless the walk is a slice of a pass that goes on
+    if (pass != nullptr) {
+        step = step_pass(pass->previous, pass->plan, pass->key, pass->state, a.res.gaps.size() + a.res.gaps_dropped);
+        a.res.stop = pass_cause(a.res.stop, pass->state.work_left[0], step.what);
+    }
     a.roots_skipped = t.roots_link_skipped + t.roots_network_skipped;
     a.verdict = scan_verdict(os, a.res.stop, t.mount_table_unreadable, t.roots_link_skipped,
                              a.res.stats.links_skipped,
@@ -648,6 +694,9 @@ template <class Targets>
     a.lines.push_back(yuzu::shared::format_status_row(action, a.verdict.level, a.verdict.tokens));
     for (const auto& r : a.res.rows)
         a.lines.push_back(format_component_row(r));
+    if (pass != nullptr)
+        for (auto& l : format_pass_rows(*pass, a.res.gaps, a.res.gaps_dropped, a.verdict.complete, step))
+            a.lines.push_back(std::move(l));
     return a;
 }
 
@@ -670,7 +719,7 @@ template <class Targets, class MakeFs>
         walk_limits.local_mounts = local_mounts_of(t);
         res = scan(t.roots, walk_limits, fs, policy);
     }
-    return assemble_answer(kJavaAction, os, t, std::move(res));
+    return assemble_answer(kJavaAction, os, t, std::move(res), limits.pass);
 }
 
 /**

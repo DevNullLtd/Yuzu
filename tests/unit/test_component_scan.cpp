@@ -37,6 +37,9 @@
  *    fails the ambiguous case.
  *  - quota key: keying the per-anchor quota on the folder name alone fails the two-roots case.
  *  - nested extension: matching `.jar` case-sensitively fails the upper-case nested library case.
+ *  - pass rows: dropping the coverage row, reading `complete` from the verdict of one slice alone, or
+ *    leaving the cursor row on a finished pass fails the pass-row cases; printing a gap path unscrubbed
+ *    fails the scrubbed-gap case.
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -1456,4 +1459,138 @@ TEST_CASE("scan: the text of the rows is bounded, and the bound is its own cause
     for (const auto& row : r.rows)
         bytes += format_component_row(row).size() + 1;
     CHECK(bytes <= limits.max_row_bytes);
+}
+
+// ---- the rows of a slice of a pass ----
+
+namespace {
+
+struct Slices {
+    std::vector<Answer> answers;
+};
+
+/// A pass over `tree`, `per_slice` entries a slice, each cursor handed on as its token.
+Slices answer_slices(MemTree& tree, std::size_t per_slice) {
+    CursorKey key{};
+    key.fill(0x44);
+    const PlanHash plan{};
+    Slices out;
+    std::string token;
+    for (int n = 0; n < 50; ++n) {
+        PassContext pass;
+        pass.plan = plan;
+        pass.key = key;
+        if (!token.empty()) {
+            pass.previous = open_cursor(token, key, plan);
+            REQUIRE(pass.previous.has_value());
+            pass.state.resume = resume_of(*pass.previous);
+        }
+        WalkLimits lim;
+        lim.max_entries = per_slice;
+        lim.pass = &pass;
+        out.answers.push_back(
+            answer_scan("linux", FakeTargets{}, [&tree](const FakeTargets&) { return tree.ops(); }, lim));
+        const auto& lines = out.answers.back().lines;
+        token.clear();
+        if (const auto c = std::ranges::find_if(lines, [](const std::string& l) { return l.starts_with("cursor|"); });
+            c != lines.end())
+            token = c->substr(7);
+        if (token.empty())
+            break;
+    }
+    return out;
+}
+
+std::vector<std::string> with_prefix(const Answer& a, std::string_view prefix) {
+    std::vector<std::string> v;
+    for (const auto& l : a.lines)
+        if (l.starts_with(prefix))
+            v.push_back(l);
+    return v;
+}
+
+} // namespace
+
+TEST_CASE("pass rows: a pass that finishes in one slice says coverage and no cursor",
+          "[runtime][component_scan][answer][components][pass_rows]") {
+    MemTree tree;
+    tree.add_file("/opt/a/1.jar", build_zip({stored("a.class", "x")}).bytes);
+
+    const auto run = answer_slices(tree, 1000);
+
+    REQUIRE(run.answers.size() == 1);
+    const Answer& a = run.answers[0];
+    CHECK(a.verdict.complete);
+    CHECK(with_prefix(a, "coverage|") ==
+          std::vector<std::string>{"coverage|complete|slices=1|prior_gaps=0|consistency=single_pass"});
+    CHECK(with_prefix(a, "cursor|").empty());
+    CHECK(with_prefix(a, "gap|").empty());
+    for (const auto& l : a.lines) { // no row claims more than the coverage row does
+        CHECK(l.find("nothing was skipped") == std::string::npos);
+        CHECK(l.find("none skipped") == std::string::npos);
+    }
+}
+
+TEST_CASE("pass rows: a place the walk could not read is a gap row and the coverage is partial",
+          "[runtime][component_scan][answer][components][pass_rows]") {
+    MemTree tree;
+    tree.add_file("/opt/a/1.jar", build_zip({stored("a.class", "x")}).bytes);
+    tree.dangling_dir("/opt/b|d\x1b[31mx"); // unreadable, and a name a row must not carry as it is
+
+    const auto run = answer_slices(tree, 1000);
+
+    REQUIRE(run.answers.size() == 1);
+    const Answer& a = run.answers[0];
+    CHECK_FALSE(a.verdict.complete);
+    const auto gaps = with_prefix(a, "gap|");
+    REQUIRE(gaps.size() == 1);
+    CHECK(gaps[0].ends_with("|dir_unreadable"));
+    CHECK(gaps[0].find('\x1b') == std::string::npos);
+    CHECK(gaps[0].find("/opt/b\\|d") != std::string::npos); // the pipe is escaped, not a column
+    CHECK(with_prefix(a, "coverage|")[0].starts_with("coverage|partial|slices=1|prior_gaps=0|"));
+}
+
+TEST_CASE("pass rows: a slice that goes on says slice_end and hands on a cursor; no answer has both a cursor and a complete verdict",
+          "[runtime][component_scan][answer][components][pass_rows]") {
+    MemTree tree;
+    for (int i = 0; i < 6; ++i)
+        tree.add_file("/opt/a" + std::to_string(i) + "/x.jar", build_zip({stored("a.class", "x")}).bytes);
+    tree.dangling_dir("/opt/zz"); // a gap in the last slice only
+
+    const auto run = answer_slices(tree, 4);
+
+    REQUIRE(run.answers.size() > 2);
+    for (const Answer& a : run.answers) {
+        const bool cursor = !with_prefix(a, "cursor|").empty();
+        CHECK_FALSE((cursor && a.verdict.complete));
+        CHECK(with_prefix(a, "coverage|").size() == 1);
+        if (cursor) {
+            CHECK(a.verdict.tokens == "linux:components:slice_end");
+            CHECK(with_prefix(a, "coverage|")[0].find("consistency=not_a_snapshot") != std::string::npos);
+        }
+    }
+    const Answer& last = run.answers.back();
+    CHECK(with_prefix(last, "cursor|").empty());
+    CHECK(last.verdict.tokens == "linux:components:dir_unreadable");
+    CHECK(with_prefix(last, "coverage|")[0].starts_with("coverage|partial|slices=" + std::to_string(run.answers.size())));
+    // Every jar was found once over the pass.
+    std::size_t comps = 0;
+    for (const Answer& a : run.answers)
+        comps += with_prefix(a, "comp|").size();
+    CHECK(comps == 6);
+}
+
+TEST_CASE("pass rows: a pass that cannot be walked is one finished slice with its cause",
+          "[runtime][component_scan][answer][components][pass_rows]") {
+    PassContext pass;
+    pass.key.fill(0x44);
+    WalkLimits lim;
+    lim.pass = &pass;
+    FakeTargets t;
+    t.mount_table_unreadable = true;
+    MemTree tree;
+    const Answer a = answer_scan("linux", t, [&tree](const FakeTargets&) { return tree.ops(); }, lim);
+    CHECK(a.verdict.tokens == "linux:components:mount_table_unreadable");
+    CHECK(with_prefix(a, "cursor|").empty());
+    CHECK(with_prefix(a, "coverage|")[0].starts_with("coverage|partial|slices=1|"));
 }

@@ -227,7 +227,8 @@ template <class Read>
  */
 template <class Targets, class MakeFs, class DoScan, class OnPruned>
 [[nodiscard]] inline Answer answer_pkg(std::string_view action, std::string_view os, const Targets& t,
-                                       MakeFs&& make_fs, DoScan&& do_scan, OnPruned&& on_pruned) {
+                                       MakeFs&& make_fs, DoScan&& do_scan, OnPruned&& on_pruned,
+                                       PassContext* pass = nullptr) {
     ScanResult res;
     if (!walks_nothing(t)) {
         const FsOps fs = make_fs(t);
@@ -235,7 +236,7 @@ template <class Targets, class MakeFs, class DoScan, class OnPruned>
         on_pruned(action, res.stats.dirs_excluded);
         res.stats.dirs_excluded = 0;
     }
-    return assemble_answer(action, os, t, std::move(res));
+    return assemble_answer(action, os, t, std::move(res), pass);
 }
 
 template <class Targets, class MakeFs, class OnPruned>
@@ -248,7 +249,7 @@ template <class Targets, class MakeFs, class OnPruned>
             l.local_mounts = local_mounts;
             return scan_python(roots, l, fs);
         },
-        on_pruned);
+        on_pruned, limits.pass);
 }
 
 /// Node uses the scan's bounds unchanged: nesting is bounded by the prune rule, not by depth.
@@ -262,7 +263,7 @@ template <class Targets, class MakeFs, class OnPruned>
             l.local_mounts = local_mounts;
             return scan_node(roots, l, fs);
         },
-        on_pruned);
+        on_pruned, limits.pass);
 }
 
 } // namespace yuzu::components

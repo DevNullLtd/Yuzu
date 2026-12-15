@@ -143,7 +143,7 @@ template <class Targets, class MakeFs>
         walk_limits.local_mounts = local_mounts_of(t);
         res = scan_native(t.roots, walk_limits, fs, policy, parse);
     }
-    return assemble_answer(kNativeAction, os, t, std::move(res));
+    return assemble_answer(kNativeAction, os, t, std::move(res), limits.pass);
 }
 
 } // namespace yuzu::components

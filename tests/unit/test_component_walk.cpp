@@ -1248,3 +1248,26 @@ TEST_CASE("component walk: a directory replaced between two pages of its listing
     CHECK(r.stop == Stop::dir_changed);
     CHECK(r.candidates.size() >= 4);
 }
+
+TEST_CASE("component walk: the gaps it reports are the places that cost a kind its completeness",
+          "[runtime][component_walk][components]") {
+    MemTree fs;
+    dir(fs, "/r", {F("a.jar"), DirEntry{"nfs", T::network_mount}, DirEntry{"disk", T::network_mount}, D("bad")});
+    const std::vector<std::string> roots{"/r"};
+    const std::vector<std::string> local{"/r/disk"};
+    KindWalk one{roots};
+    one.local_mounts = local;
+
+    const auto r = run_kinds(fs, {&one, 1});
+
+    // A network mount is only counted; a local mount the leg refused is a place not searched; /r/bad has no listing.
+    REQUIRE(r.gaps.size() == 2);
+    CHECK(r.gaps_dropped == 0);
+    CHECK(std::ranges::any_of(r.gaps, [](const OrderedGap& g) {
+        return g.path == "/r/disk" && g.cause == yuzu::shared::file_search::GapCause::other_device;
+    }));
+    CHECK(std::ranges::any_of(r.gaps, [](const OrderedGap& g) {
+        return g.path == "/r/bad" && g.cause == yuzu::shared::file_search::GapCause::dir_unreadable;
+    }));
+    CHECK(r.kinds[0].stats.mounts_skipped == 2);
+}
