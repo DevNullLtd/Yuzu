@@ -35,6 +35,7 @@
 
 #include "component_fixture_tree.hpp"
 #include "component_legs.hpp" // SweepTargets (portable part)
+#include "component_slice.hpp"
 #include "component_sweep.hpp"
 #include "installed_software_v3.hpp" // kV3MaxComponents
 
@@ -42,11 +43,15 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <functional>
+#include <future>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -960,8 +965,9 @@ TEST_CASE(
 
 namespace {
 
-/// A sweep of `tree` cut into slices of `per_slice` entries, each cursor handed on as its token.
-std::vector<SweepAnswer> sweep_slices(MemTree& tree, std::size_t per_slice) {
+/// A sweep of `tree` cut into slices of `per_slice` entries, each cursor handed on as its token. `yield_first`,
+/// when set, is the first slice's yield hook.
+std::vector<SweepAnswer> sweep_slices(MemTree& tree, std::size_t per_slice, const std::function<bool()>& yield_first = {}) {
     CursorKey key{};
     key.fill(0x44);
     const PlanHash plan{};
@@ -977,6 +983,8 @@ std::vector<SweepAnswer> sweep_slices(MemTree& tree, std::size_t per_slice) {
             REQUIRE(pass.previous.has_value());
             pass.state.resume = resume_of(*pass.previous);
         }
+        if (n == 0)
+            pass.state.yield = yield_first;
         SweepLimits lim;
         lim.max_entries = per_slice;
         lim.pass = &pass;
@@ -1050,4 +1058,158 @@ TEST_CASE("sweep pass: a place one slice could not read keeps the pass from read
         for (const auto& l : a.lines)
             if (l.starts_with("coverage|"))
                 CHECK(l.starts_with("coverage|partial"));
+}
+
+// ---- the slice: one at a time, the device checked first, paced, and ended by a busy device ----
+
+TEST_CASE("slice: a held slot answers walk_in_progress and a busy device device_busy, neither touching the filesystem",
+          "[runtime][component_sweep][components][slice]") {
+    MemTree tree;
+    shared_root(tree);
+    const SweepTargets targets = targets_of(all_kinds("/r"));
+    int readings = 0;
+    int walks = 0;
+    const auto device = [&](bool busy) {
+        return std::function<bool()>{[&readings, busy] {
+            ++readings;
+            return busy;
+        }};
+    };
+    const auto walk = [&] {
+        ++walks;
+        return answer(tree, targets).answer;
+    };
+    const auto refuse = [](std::string_view cause) { return refusal_sweep("linux", cause); };
+    const auto no_boundary_call = [&] {
+        CHECK(walks == 0);
+        CHECK(tree.listed.empty());
+        CHECK(tree.page_calls.empty());
+        CHECK(tree.total_opens == 0);
+    };
+
+    std::mutex slot;
+    std::promise<void> held, release;
+    std::thread holder([&] {
+        std::lock_guard<std::mutex> hold(slot);
+        held.set_value();
+        release.get_future().wait();
+    });
+    held.get_future().wait();
+    const SweepAnswer in_progress = admit_slice(slot, device(true), walk, refuse);
+    release.set_value();
+    holder.join();
+    CHECK(readings == 0); // a walk in progress takes no load reading
+    no_boundary_call();
+    REQUIRE(in_progress.lines.size() == 1);
+    CHECK(in_progress.lines[0] == "status|sweep|constrained|linux:components:walk_in_progress");
+    CHECK(in_progress.provenance == "linux:components:walk_in_progress");
+    CHECK(in_progress.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(in_progress.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+
+    const SweepAnswer busy = admit_slice(slot, device(true), walk, refuse);
+    CHECK(readings == 1);
+    no_boundary_call();
+    REQUIRE(busy.lines.size() == 1);
+    CHECK(busy.lines[0] == "status|sweep|constrained|linux:components:device_busy");
+
+    // the control: neither, and the slice runs; and the slot was released by the refused ones
+    const SweepAnswer ran = admit_slice(slot, device(false), walk, refuse);
+    CHECK(walks == 1);
+    CHECK(ran.status == YUZU_RESULT_STATUS_OK);
+    CHECK(slot.try_lock()); // not held after a slice
+    slot.unlock();
+    CHECK_THROWS_AS(admit_slice(slot, {}, []() -> int { throw std::runtime_error("slice"); },
+                                [](std::string_view) { return 0; }),
+                    std::runtime_error);
+    CHECK(slot.try_lock()); // nor after a slice that threw
+    slot.unlock();
+}
+
+TEST_CASE("slice: a refused action answers its status row alone, with the cause as its token",
+          "[runtime][component_sweep][components][slice]") {
+    for (const std::string_view cause : {kWalkInProgress, kDeviceBusy}) {
+        const Answer a = refusal_answer("native", "windows", cause);
+        REQUIRE(a.lines.size() == 1);
+        CHECK(a.lines[0] == "status|native|constrained|windows:components:" + std::string(cause));
+        CHECK_FALSE(a.verdict.complete);
+        CHECK(a.res.rows.empty());
+    }
+}
+
+TEST_CASE("slice: the walk's wall leaves the answer's reserve, and the governor's slice is the walk's",
+          "[runtime][component_sweep][components][slice]") {
+    CHECK(kSliceWall == 45s);
+    CHECK(kSliceWall - kWalkWall == kAnswerReserve);
+    const auto l = slice_limits();
+    CHECK(l.slice == kWalkWall);
+    CHECK(l.max_stalls == 1);
+    CHECK(yuzu::shared::file_search::valid(l));
+}
+
+TEST_CASE("slice: the pace comes before every listing and open, and a listing is timed for the back-off",
+          "[runtime][component_sweep][components][slice]") {
+    MemTree tree;
+    shared_root(tree);
+    tree.list_step = 100ms;
+    tree.open_step = 100ms;
+    int naps = 0;
+    namespace fsr = yuzu::shared::file_search;
+    fsr::GovernorLimits limits = slice_limits();
+    limits.work_quantum = 50ms;
+    fsr::SliceGovernor gov(limits, {[&] { return tree.clock; },
+                                     [&](std::chrono::milliseconds d) {
+                                         ++naps;
+                                         tree.clock += d;
+                                     }});
+    const FsOps plain = tree.ops();
+    const FsOps fs = paced(plain, gov);
+
+    const auto first = fs.list("/r", 100);
+    const auto expected = plain.list("/r", 100);
+    CHECK(first.entries.size() == expected.entries.size());
+    CHECK(naps == 0); // no work has passed before the first listing
+    (void)fs.list("/r/app", 100);
+    CHECK(naps == 1); // the first listing's 100 ms of work earned a nap before the second
+    (void)fs.list_page("/r/app", {}, 100, {});
+    CHECK(naps == 2);
+    const std::size_t opens_before = static_cast<std::size_t>(tree.total_opens);
+    CHECK(fs.open_file("/r/app/lib/a-1.0.jar").has_value());
+    CHECK(static_cast<std::size_t>(tree.total_opens) == opens_before + 1);
+    CHECK(naps == 3);
+    CHECK_FALSE(fs.open_file("/r/missing").has_value()); // what the leg answers is what the walk gets
+}
+
+TEST_CASE("sweep pass: a slice a yield ends, wherever it falls, hands on its cursor and the pass finds what one sweep finds",
+          "[runtime][component_sweep][components][pass_rows][slice]") {
+    MemTree tree;
+    shared_root(tree);
+    const auto whole = sweep_slices(tree, 1000000);
+    REQUIRE(whole.size() == 1);
+    std::size_t yields = 0;
+    for (std::size_t asked_for = 1; asked_for <= 60; ++asked_for) {
+        INFO("the yield is asked for at question " << asked_for);
+        std::size_t asked = 0;
+        const auto cut = sweep_slices(tree, 1000000, [&] { return ++asked == asked_for; });
+        const auto has = [](const SweepAnswer& a, std::string_view prefix) {
+            return std::ranges::any_of(a.lines, [&](const auto& l) { return l.starts_with(prefix); });
+        };
+        // A yield before the walk had moved anything ends the pass, constrained, with no cursor to retry.
+        if (cut.size() == 1 && cut[0].status != YUZU_RESULT_STATUS_OK) {
+            CHECK_FALSE(has(cut[0], "cursor|"));
+            CHECK(has(cut[0], "coverage|partial"));
+            CHECK(asked_for <= 2);
+            continue;
+        }
+        std::vector<std::string> comps;
+        for (std::size_t i = 0; i < cut.size(); ++i) {
+            const bool last = i + 1 == cut.size();
+            const auto lines = comp_lines(cut[i]);
+            comps.insert(comps.end(), lines.begin(), lines.end());
+            CHECK(has(cut[i], "cursor|") == !last);
+            CHECK(has(cut[i], "coverage|partial") == !last); // a slice that ends early says so, at the last moment too
+        }
+        CHECK(sorted(comps) == sorted(comp_lines(whole[0])));
+        yields += cut.size() > 1 ? 1 : 0;
+    }
+    CHECK(yields > 5); // the yield fell inside the walk for many questions
 }

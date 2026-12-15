@@ -1271,3 +1271,39 @@ TEST_CASE("component walk: the gaps it reports are the places that cost a kind i
     }));
     CHECK(r.kinds[0].stats.mounts_skipped == 2);
 }
+
+TEST_CASE("component walk: a slice a yield ends hands on its position and records no cause, wherever it falls",
+          "[runtime][component_walk][components][slice]") {
+    MemTree fs = sliced_tree();
+    const auto whole = run_sliced(fs, {}, {"/opt"}, 1000000);
+    const std::vector<std::string> roots{"/opt"};
+    const WalkLimits lim;
+    const KindWalk one{roots, WalkPolicy{}, lim.max_depth, lim.max_rows_per_anchor, lim.max_rows, {}};
+    std::size_t yields = 0;
+    for (std::size_t asked_for = 1; asked_for <= 60; ++asked_for) {
+        INFO("the yield is asked for at question " << asked_for);
+        std::vector<Candidate> found;
+        SliceState state;
+        std::size_t asked = 0;
+        state.yield = [&] { return ++asked == asked_for; };
+        for (int n = 0;; ++n) {
+            REQUIRE(n < 10); // the yield fires once
+            state.more = false;
+            const SharedWalkResult r = walk_kinds(
+                {&one, 1}, {}, 1000000, lim.max_dir_entries, fs.ops(), fs.clock + 1h,
+                [&found](std::size_t, Candidate&& c) {
+                    found.push_back(std::move(c));
+                    return SinkVerdict::more;
+                },
+                kMaxOrderedRetainedBytes, &state);
+            REQUIRE_FALSE(state.bad_resume);
+            CHECK(r.kinds[0].stop == Stop::complete); // a yield is no cause of the walk's own
+            if (!state.more)
+                break;
+            ++yields;
+            state.resume = std::move(state.next);
+        }
+        CHECK(same_candidates(found, whole.found));
+    }
+    CHECK(yields > 5);
+}

@@ -295,6 +295,9 @@ struct WalkResume {
 /// One slice of a pass, in and out (see walk_kinds). `resume` empty starts the pass.
 struct SliceState {
     std::optional<WalkResume> resume;
+    // in, optional: asked before every listing and entry; true ends the slice as a slice end, with its position
+    // and no cause of its own (a device that has stayed busy). Unset, nothing but the budgets ends a slice.
+    std::function<bool()> yield;
     bool more{false};       // out: work remains; `next` is where the next slice starts
     bool bad_resume{false}; // out: `resume` does not fit the plan; nothing was walked
     bool advanced{false};   // out: `next` is further on than `resume`, or the pass ended
@@ -819,6 +822,7 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
         return frame_of(dir);
     };
     bool timed_out = false; // the sink said the deadline passed while it read a candidate
+    bool yielded = false;   // the slice's caller asked it to end
 
     yuzu::shared::fs_walk::WalkLimits limits;
     limits.max_rows = (std::numeric_limits<std::size_t>::max)();
@@ -885,7 +889,12 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
         }
         return true;
     };
-    const std::function<bool()> done = [&] { return timed_out || !rules.any_open(); };
+    const std::function<bool()> done = [&] {
+        if (timed_out || !rules.any_open())
+            return true;
+        yielded = yielded || (slice != nullptr && slice->yield && slice->yield());
+        return yielded;
+    };
 
     // The frames of the directories the resume position is in, so the walker's re-read of that path finds
     // them, and the row count of the application folder it is inside.
@@ -948,11 +957,12 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
         }
 
         using Ended = yuzu::shared::fs_walk::Stop;
-        if (timed_out || walked.stop == Ended::budget_entries || walked.stop == Ended::budget_time) {
+        if (timed_out || yielded || walked.stop == Ended::budget_entries || walked.stop == Ended::budget_time) {
             std::string stopped = top.path; // the directory the walk was in
             for (const auto& frame : walked.position.dirs)
                 stopped = walk_detail::join(stopped, frame.name);
-            const Stop cause = timed_out || walked.stop == Ended::budget_time ? Stop::budget_time : Stop::budget_entries;
+            const Stop cause =
+                timed_out || yielded || walked.stop == Ended::budget_time ? Stop::budget_time : Stop::budget_entries;
             const auto chain = rules.kinds_at(id, stopped);
             if (slice == nullptr) {
                 rules.trip(cause, chain);
