@@ -5,9 +5,12 @@
 /// gold plan §6.3). Pure functions, header-only: no I/O, no store, no transport, no secret type.
 ///
 /// Every caller must pass a pack variable through one of these, chosen by the position it lands
-/// in. No caller exists in this PR and nothing enforces that yet. A variable must never reach the
-/// scheme, host, port, a header name or the structure of the body: those are pack or connection
-/// constants, and this file has no encoder for a variable in any of those places.
+/// in. The renderer (outbound_render.hpp) is the first caller and passes each of its variables
+/// through one of these, except an Integer or Boolean body value, which it writes as its
+/// canonical text (checked before rendering); no lexical gate enforces it for any other caller. A
+/// variable must never reach the scheme, host, port, a header name or the structure of the body:
+/// those are pack or connection constants, and this file has no encoder for a variable in any of
+/// those places.
 ///
 ///   - encode_path_segment: one path segment. Unreserved bytes (RFC 3986 §2.3) pass, every other
 ///     byte becomes %HH with uppercase hex. Refused rather than encoded (build plan D5): an empty
@@ -28,7 +31,8 @@
 ///     malformed triplet, and any raw byte that is not unreserved. Every caller must pass a pack
 ///     constant used as a path segment to join_and_canonicalise. It then gets only these checks:
 ///     they do not test the bytes of a %HH at or above 0x80 as UTF-8, so a constant "%C0%AF" is
-///     accepted. Encoder output has also passed the UTF-8 check. Nothing enforces this yet.
+///     accepted. Encoder output has also passed the UTF-8 check. The renderer does this for its
+///     path constants; no lexical gate enforces it for any other caller.
 ///   - kWireKeyCharset / kMaxWireKeyLen / is_wire_key: the charset and the length bound (64 bytes)
 ///     a wire key is drawn from. Both are defined here once; the registry, the definitions and
 ///     the wire-key derivation include them and never restate them.

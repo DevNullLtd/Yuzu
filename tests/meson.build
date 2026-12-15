@@ -2217,6 +2217,8 @@ if build_server
       'unit/server/test_outbound_strict_json.cpp', # outbound REST engine (PR 1.1a): strict JSON parser cases (pure, no PG)
       'unit/server/test_outbound_registry.cpp', # outbound REST engine (PR 1.1b): closed registry vocabulary, names, contract rows, reserved headers (pure, no PG)
       'unit/server/test_outbound_definition_validate.cpp', # outbound REST engine (PR 1.1b): request definition model and load-time validation (pure, no PG)
+      'unit/server/test_outbound_render.cpp', # outbound REST engine (PR 1.1c-1): request renderer, digest bytes, sweeps (pure, no PG)
+      'unit/server/test_outbound_retry_after.cpp', # outbound REST engine (PR 1.1c-1): Retry-After delta and HTTP-date forms, horizon (pure, no PG)
       'unit/server/test_oidc_egress_policy.cpp', # #5692: pure address-class policy for OIDC fetches
       'unit/server/test_oidc_egress.cpp', # #5692: the policy applied to real fetches (pin, refusal, cross-host)
       'unit/server/test_bounded_resolver.cpp', # bounded resolver + resolver error classifier
@@ -5417,12 +5419,13 @@ test('agent outbound destination guard wiring lexical gate (#8277)',
   timeout: 120,
 )
 
-# Outbound REST engine (PR 1.1a): the request-seam gate. The gate fails if a 1.1 file (the
-# encoders, strict JSON and their tests) includes httplib, pg/, a *_store.hpp, secret_codec,
+# Outbound REST engine (PR 1.1a, extended by 1.1b and 1.1c-1): the request-seam gate. The gate fails
+# if a 1.1 file (the encoders, strict JSON, the registry, the definition model, the renderer, the
+# Retry-After reader and their tests) includes httplib, pg/, a *_store.hpp, secret_codec,
 # secure_buffer or outbound_transport, or has a spdlog include or `spdlog::`; if an outbound_*
-# file or test under the scopes in the gate names a listed vendor word; or if the routed-concerns
-# row for the engine is missing or does not cite its contract doc. Lexical; carries its own
-# mutation self-tests.
+# file or test under the scopes in the gate names a listed vendor word; if the routed-concerns
+# row for the engine is missing or does not cite its contract doc; or if a contract-row test title
+# in a 1.1 header is not a TEST_CASE title. Lexical; carries its own mutation self-tests.
 test('outbound REST engine seam lexical gate (PR 1.1a)',
   _python3_test,
   args: [files('test_outbound_seam_lexical.py')],
