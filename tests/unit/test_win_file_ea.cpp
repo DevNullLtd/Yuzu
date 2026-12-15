@@ -1582,6 +1582,32 @@ TEST_CASE("read: a handle that is null or invalid is unknown with ERROR_INVALID_
     }
 }
 
+TEST_CASE("read and write: a handle value that is not open in the process is unknown with ERROR_INVALID_HANDLE",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
+    const auto path = make_ea_file(dir, "abc.bin", "abc");
+    HANDLE stale = INVALID_HANDLE_VALUE;
+    {
+        const auto file = open_for_read(path);
+        REQUIRE(file.ok());
+        stale = file.h;
+    } // closed here: the value names no handle any more
+    DWORD flags = 0;
+    REQUIRE_FALSE(GetHandleInformation(stale, &flags));
+
+    const auto read = read_tag_ea_bounded(stale, 5s);
+    check_ended(read, FileEaOutcome::unknown);
+    CHECK(read.os_error == static_cast<std::uint32_t>(ERROR_INVALID_HANDLE));
+    const auto write = write_tag_ea_bounded(stale, "tag", regular_file().stamp, 5s);
+    check_ended(write, FileEaOutcome::unknown);
+    CHECK(write.os_error == static_cast<std::uint32_t>(ERROR_INVALID_HANDLE));
+
+    // The failed duplicate never reached the driver: the next call on the slot completes.
+    const auto file = open_for_read(path);
+    REQUIRE(file.ok());
+    check_ended(read_tag_ea_bounded(file.h, 5s), FileEaOutcome::absent);
+}
+
 TEST_CASE("read: a file with no attribute is absent, with the file's stamp, and the caller's handle is untouched",
           "[win_file_ea][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
