@@ -556,6 +556,16 @@ TEST_CASE("file_search volumes: an overlay root over a network mount is network_
     CHECK(reason_at(build_plan(bare, "/", Os::linux_os), "/") == fsr::Reason::fstype_not_allowed);
 }
 
+TEST_CASE("file_search volumes: a local mount under a network-backed overlay root is behind_network_mount",
+          "[file_search][file_search_volumes][overlay]") {
+    Mounts m = container_table("rw,lowerdir=/mnt/nfs/lower:/ro,upperdir=/u,workdir=/w");
+    m.add("/mnt/nfs", "nfs4", "0:60", "/", "srv:/e").add("/data", "ext4", "8:2", "/", "/dev/sda2");
+    const VolumePlan p = build_plan(m.table(), "/", Os::linux_os);
+    REQUIRE(p.valid);
+    CHECK(reason_at(p, "/") == fsr::Reason::network_mount);
+    CHECK(reason_at(p, "/data") == fsr::Reason::behind_network_mount);
+}
+
 TEST_CASE("file_search volumes: an overlay that is not the root, and the overlay root on another OS, stay fstype_not_allowed",
           "[file_search][file_search_volumes][overlay]") {
     // a host with its own ext4 root and a container's merged directory under /var/lib/docker, bound twice

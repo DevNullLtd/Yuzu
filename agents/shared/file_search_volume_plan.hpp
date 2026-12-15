@@ -479,7 +479,10 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
 
     const auto behind_network = [&](const MountEntry& m) {
         for (const auto& point : by_point)
-            if (strictly_under(m.mount_point, point.first) && yuzu::shared::is_network_mount_fstype(point.second->fstype))
+            if (strictly_under(m.mount_point, point.first) &&
+                (yuzu::shared::is_network_mount_fstype(point.second->fstype) ||
+                 (os == Os::linux_os && point.second->fstype == "overlay" && point.first == "/" &&
+                  yuzu::shared::overlay_backing(*point.second, table) == yuzu::shared::OverlayBacking::network)))
                 return true;
         return false;
     };
