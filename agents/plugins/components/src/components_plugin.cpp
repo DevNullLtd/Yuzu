@@ -429,8 +429,10 @@ public:
                 ctx.write_output(std::string{"unknown action: "} + yuzu::util::safe_output_field(action));
                 return 1;
             }
-            // The one walk clock starts here, before the mount table is read and the roots are planned
-            // (the python parents are listed), so that work is inside the budget and the reported time.
+            // The one walk clock starts here. The targets are planned later, inside the slice (run_slice: after
+            // the cursor's request, the slot and the device load have been through, so a refused call reads no
+            // mount table, opens no root and lists no directory), and that work is inside the budget and the
+            // reported time because the clock started before it.
             const auto began = std::chrono::steady_clock::now();
             SliceKit kit; // its governor's deadline is the walk's: both count from here
             const auto make_fs = [&kit](const ci::Targets& x) { return ci::paced(ci::make_fs_ops(x), kit.gov); };
@@ -454,20 +456,24 @@ public:
                 ci::SweepLimits limits;
                 limits.clock_start = began;
                 limits.max_wall = ci::kWalkWall;
-                const ci::SweepTargets st = ci::sweep_targets(*requested, began + limits.max_wall);
-#if defined(_WIN32)
-                const std::vector<std::string> order; // the two Program Files trees, in kind order
-#else
-                const std::vector<std::string> order = ci::sweep_root_order();
-#endif
-                const ci::SweepReaders readers{scan_policy(st.all), native_policy(st.all), kNativeParse};
+                std::optional<ci::SweepTargets> st; // planned inside the slice
                 bool refused = false;
                 const ci::SweepAnswer a = ci::run_slice(
-                    walk_slot(), cursor, cursor_key(), ci::plan_of_sweep(kOs, *requested, st, limits),
+                    walk_slot(), cursor, cursor_key(), ci::request_of_sweep(kOs, *requested, limits),
                     kit.device_busy(), kit.yield(),
+                    [&] {
+                        st.emplace(ci::sweep_targets(*requested, began + limits.max_wall));
+                        return ci::plan_of_sweep(kOs, *requested, *st, limits);
+                    },
                     [&](ci::PassContext& pass) {
                         limits.pass = &pass;
-                        return ci::answer_sweep(kOs, *requested, st, order, make_fs, readers, log_pruned, limits);
+#if defined(_WIN32)
+                        const std::vector<std::string> order; // the two Program Files trees, in kind order
+#else
+                        const std::vector<std::string> order = ci::sweep_root_order();
+#endif
+                        const ci::SweepReaders readers{scan_policy(st->all), native_policy(st->all), kNativeParse};
+                        return ci::answer_sweep(kOs, *requested, *st, order, make_fs, readers, log_pruned, limits);
                     },
                     [&refused](std::string_view cause) {
                         refused = true;
@@ -485,20 +491,25 @@ public:
             // The optional operator root (empty = the request names none). Read here, after the Windows
             // planned answer above: that one is given before any parameter is read.
             const std::string_view root = params.get("root");
-            // One slice of `kind`'s action over `t`: the answer `answer_with(limits)` builds, or the status row
-            // of a refused cursor, slot or device. The heartbeat keys are the action's own (java's), written
-            // only for an answer that walked.
-            const auto serve = [&](ci::Kind kind, const ci::Targets& t, ci::WalkLimits limits, bool heartbeat,
+            // One slice of `kind`'s action: its targets are planned by `make_targets` inside the slice, and the
+            // answer is `answer_with(targets, limits)`, or the status row of a refused cursor, slot or device.
+            // The heartbeat keys are the action's own (java's), written only for an answer that walked.
+            const auto serve = [&](ci::Kind kind, auto&& make_targets, ci::WalkLimits limits, bool heartbeat,
                                    auto&& answer_with) {
                 limits.clock_start = began;
                 limits.max_wall = ci::kWalkWall;
+                std::optional<ci::Targets> targets;
                 bool refused = false;
                 const ci::Answer a = ci::run_slice(
-                    walk_slot(), cursor, cursor_key(), ci::plan_of_action(kOs, kind, root, t), kit.device_busy(),
+                    walk_slot(), cursor, cursor_key(), ci::request_of_action(kOs, kind, root), kit.device_busy(),
                     kit.yield(),
+                    [&] {
+                        targets.emplace(make_targets());
+                        return ci::plan_of_action(kOs, kind, root, *targets);
+                    },
                     [&](ci::PassContext& pass) {
                         limits.pass = &pass;
-                        return answer_with(limits);
+                        return answer_with(*targets, limits);
                     },
                     [&](std::string_view cause) {
                         refused = true;
@@ -511,30 +522,38 @@ public:
             if (action == ci::kPythonAction || action == ci::kNodeAction) {
                 // No heartbeat keys, as for native.
                 const bool py = action == ci::kPythonAction;
-                const ci::Targets pt = !root.empty() ? operator_root_targets(root)
-                                       : py          ? ci::scan_python_targets(began + ci::kWalkWall)
-                                                     : ci::scan_node_targets();
-                serve(py ? ci::Kind::python : ci::Kind::node, pt, ci::limits_of(py ? ci::Kind::python : ci::Kind::node),
-                      false, [&](const ci::WalkLimits& limits) {
-                          return py ? ci::answer_python(kOs, pt, make_fs, log_pruned, limits)
-                                    : ci::answer_node(kOs, pt, make_fs, log_pruned, limits);
-                      });
+                serve(
+                    py ? ci::Kind::python : ci::Kind::node,
+                    [&] {
+                        return !root.empty() ? operator_root_targets(root)
+                               : py          ? ci::scan_python_targets(began + ci::kWalkWall)
+                                             : ci::scan_node_targets();
+                    },
+                    ci::limits_of(py ? ci::Kind::python : ci::Kind::node), false,
+                    [&](const ci::Targets& pt, const ci::WalkLimits& limits) {
+                        return py ? ci::answer_python(kOs, pt, make_fs, log_pruned, limits)
+                                  : ci::answer_node(kOs, pt, make_fs, log_pruned, limits);
+                    });
                 return 0;
             }
 #endif
             if (action == ci::kNativeAction) {
                 // No heartbeat keys: java and sweep use all 8 keys a plugin may publish.
-                const ci::Targets nt = !root.empty() ? operator_root_targets(root) : ci::scan_native_targets();
-                serve(ci::Kind::native, nt, ci::limits_of(ci::Kind::native), false, [&](const ci::WalkLimits& limits) {
-                    return ci::answer_native(kOs, nt, make_fs, limits, native_policy(nt), kNativeParse);
-                });
+                serve(
+                    ci::Kind::native,
+                    [&] { return !root.empty() ? operator_root_targets(root) : ci::scan_native_targets(); },
+                    ci::limits_of(ci::Kind::native), false,
+                    [&](const ci::Targets& nt, const ci::WalkLimits& limits) {
+                        return ci::answer_native(kOs, nt, make_fs, limits, native_policy(nt), kNativeParse);
+                    });
                 return 0;
             }
-            const ci::Targets t = !root.empty() ? operator_root_targets(root) : ci::scan_targets();
             // The cost of this scan, published by the agent as yuzu.plugin.components.* tags.
-            serve(ci::Kind::java, t, ci::limits_of(ci::Kind::java), true, [&](const ci::WalkLimits& limits) {
-                return ci::answer_scan(kOs, t, make_fs, limits, scan_policy(t));
-            });
+            serve(
+                ci::Kind::java, [&] { return !root.empty() ? operator_root_targets(root) : ci::scan_targets(); },
+                ci::limits_of(ci::Kind::java), true, [&](const ci::Targets& t, const ci::WalkLimits& limits) {
+                    return ci::answer_scan(kOs, t, make_fs, limits, scan_policy(t));
+                });
             return 0; // a degraded read is never a failed command
         } catch (...) {
             ci::answer_internal_error(ctx, kInternalError, wrote, answered);

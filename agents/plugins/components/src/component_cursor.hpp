@@ -13,6 +13,13 @@
  * (they are sorted by name), and neither does the order of the mount lists (they are sets). The per-slice
  * bounds (the wall clock and the entry budget of one slice) are not in it: a slice may be given a different
  * budget than the one before and the walk it resumes is still the same walk.
+ *
+ * THE REQUEST. A token is also bound to the request it answers: the same hash over the plan with no roots and
+ * no mount lists, so it holds only what the request names (the OS, the action, the operator root's text, the
+ * kinds asked for) and each kind's own bounds. It is checked at the first step, before the slot, the load or
+ * any target is touched, so a token this request cannot have been issued for is refused with no boundary call.
+ * What the disk made of the targets (the mount lists, the roots that were kept) is the plan, compared once the
+ * targets are planned.
  */
 #pragma once
 
@@ -27,6 +34,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -129,10 +137,12 @@ inline constexpr std::size_t kMaxCursorRoots = 1024;
 
 using CursorKey = yuzu::shared::sealed_token::Key;
 
-/// An opened token: the carried pass state and the walker's cursor.
+/// An opened token: the carried pass state, the walker's cursor, and the request the token was issued for
+/// (what a request names before any target is planned: request_of_action and request_of_sweep in component_slice.hpp).
 struct WalkCursor {
     WalkCarry carry;
     yuzu::shared::file_search::Cursor cursor;
+    PlanHash request{};
     bool operator==(const WalkCursor&) const = default;
 };
 
@@ -152,6 +162,7 @@ namespace cursor_detail {
         return {};
     std::string b;
     b.push_back(static_cast<char>(kCursorVersion));
+    b.append(reinterpret_cast<const char*>(c.request.data()), c.request.size());
     put_le(b, c.carry.order_pos, 4);
     put_le(b, c.carry.started.size(), 2);
     std::string bits((c.carry.started.size() + 7) / 8, '\0');
@@ -214,10 +225,13 @@ private:
     return token;
 }
 
-/// The cursor a token carries, or nullopt for anything the banner lists as refused. `plan` is the hash of
-/// the walk being asked for: a token issued for another plan is refused.
+/// The cursor a token carries, or nullopt for anything the banner lists as refused. `request` is the request
+/// being served (what it names before any target is planned): a token issued for another request is refused.
+/// The plan the position is bound to is NOT compared here, since the plan is built from the targets and the
+/// token is refused before any target is planned: the caller compares `cursor.query_hash` with the plan once it
+/// has it (run_slice).
 [[nodiscard]] inline std::optional<WalkCursor> open_cursor(std::string_view token, const CursorKey& key,
-                                                           const PlanHash& plan) {
+                                                           const PlanHash& request) {
     namespace fsr = yuzu::shared::file_search;
     const auto body = yuzu::shared::sealed_token::open(kCursorTokenPrefix, kCursorTokenLabel, token, key,
                                                        fsr::kMaxCursorTokenBytes);
@@ -228,6 +242,10 @@ private:
     if (!r.uint(v, 1) || v != kCursorVersion)
         return std::nullopt;
     WalkCursor out;
+    std::string bound;
+    if (!r.take(bound, request.size()) || std::memcmp(bound.data(), request.data(), request.size()) != 0)
+        return std::nullopt;
+    out.request = request;
     if (!r.uint(v, 4))
         return std::nullopt;
     out.carry.order_pos = static_cast<std::uint32_t>(v);
@@ -259,9 +277,15 @@ private:
         kc.rows = rows;
         kc.anchor_rows = static_cast<std::uint32_t>(anchor);
     }
+    // The seal vouches for the body, so the plan the position claims is read from it (the byte after the fs1
+    // version): decode_cursor then checks the rest of the position against it.
+    PlanHash claimed{};
+    if (r.rest().size() <= claimed.size())
+        return std::nullopt;
+    std::memcpy(claimed.data(), r.rest().data() + 1, claimed.size());
     std::string fs1{fsr::kCursorPrefix};
     fs1 += yuzu::shared::base64_encode(r.rest());
-    auto cursor = fsr::decode_cursor(fs1, plan);
+    auto cursor = fsr::decode_cursor(fs1, claimed);
     if (!cursor)
         return std::nullopt;
     out.cursor = std::move(*cursor);
@@ -295,7 +319,8 @@ struct PassStep {
 /// SweepLimits::pass point at it.
 struct PassContext {
     std::optional<WalkCursor> previous;
-    PlanHash plan{};
+    PlanHash plan{};    // what the targets planned: set by run_slice once they are
+    PlanHash request{}; // what the request names before any target is planned
     CursorKey key{};
     SliceState state;
 };
@@ -307,13 +332,14 @@ struct PassContext {
 /// of places the slice could not read. The new cursor must strictly advance (file_search_cursor.hpp), or be the
 /// move to a top-level root further on, or a restart; anything else is a stall.
 [[nodiscard]] inline PassStep step_pass(const std::optional<WalkCursor>& previous, const PlanHash& plan,
-                                        const CursorKey& key, const SliceState& slice, std::size_t gaps_this_slice) {
+                                        const PlanHash& request, const CursorKey& key, const SliceState& slice,
+                                        std::size_t gaps_this_slice) {
     namespace fsr = yuzu::shared::file_search;
     if (!slice.more)
         return {PassEnd::finished, {}};
     const fsr::Cursor base = previous ? previous->cursor : fsr::Cursor{plan};
     WalkCursor next{slice.next.carry,
-                    fsr::next_cursor(base, slice.next.position, slice.restarted, gaps_this_slice)};
+                    fsr::next_cursor(base, slice.next.position, slice.restarted, gaps_this_slice), request};
     const std::uint32_t was_at = previous ? previous->carry.order_pos : 0;
     const bool advanced = slice.next.carry.order_pos > was_at || fsr::strictly_advances(base, next.cursor);
     const fsr::GovernorState gov = fsr::record_slice({}, pass_limits(), advanced, slice.restarted, base.generation);

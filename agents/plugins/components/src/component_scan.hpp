@@ -682,7 +682,8 @@ template <class Targets>
     a.res = std::move(res);
     PassStep step; // finished, unless the walk is a slice of a pass that goes on
     if (pass != nullptr) {
-        step = step_pass(pass->previous, pass->plan, pass->key, pass->state, a.res.gaps.size() + a.res.gaps_dropped);
+        step = step_pass(pass->previous, pass->plan, pass->request, pass->key, pass->state,
+                         a.res.gaps.size() + a.res.gaps_dropped);
         a.res.stop = pass_cause(a.res.stop, pass->state.work_left[0], step.what);
     }
     a.roots_skipped = t.roots_link_skipped + t.roots_network_skipped;

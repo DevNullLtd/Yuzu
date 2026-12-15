@@ -3,16 +3,16 @@
  * sleep, the load reader and the lock are the caller's, so a unit test drives all of it with fakes and
  * counts the filesystem calls it makes.
  *
- * ONE WALK AT A TIME. admit_slice try-locks the plugin's slot: a second walk is answered
- * `walk_in_progress` at once (no load reading taken). A free slot is followed by the device load check
- * (LoadTracker::precheck, which may wait out its measuring window): a busy device is answered `device_busy`.
- * Both answers are one status row (refusal_answer, refusal_sweep) built before any plan, listing or open: a
- * refused slice searched nothing and takes no cursor. The caller counts them as an unfinished collection.
- *
- * THE CURSOR. run_slice opens the request's cursor against the plan first: a token this walk does not accept (not
- * ours, another key, another plan, damaged) is answered `bad_cursor` before the slot is tried and before the load
- * reading or any listing or open. The plan is built from the targets, so the plugin has read the mount table and
- * checked the roots by then, as every request does.
+ * THE ORDER OF A SLICE, in which every refusal comes before any work: (1) the cursor's seal is opened and the
+ * request it was issued for compared with this one (a token this request cannot have been issued for, damaged,
+ * not ours or sealed under another key, is answered `bad_cursor`); (2) the slot is tried (another walk holds
+ * it: `walk_in_progress`, no load reading taken); (3) the device load is checked (LoadTracker::precheck, which
+ * may wait out its measuring window; a busy device: `device_busy`); (4) the targets are planned, inside the
+ * slot, which reads the mount table, opens the roots and lists the python parents; (5) the cursor's plan is
+ * compared with the plan the targets made (a plan the disk changed between two slices: `bad_cursor`); (6) the
+ * walk. Each refusal is one status row (refusal_answer, refusal_sweep): a refused slice searched nothing and takes
+ * no cursor. The caller counts them as an unfinished collection. One token is refused after the mount table
+ * was read: one whose plan differs from the targets' only by what the disk made of them (step 5).
  *
  * ONE SLICE. A slice is kSliceWall long. The walk's own wall is kWalkWall, so kAnswerReserve is left for the
  * rows the answer builds after the walk (the listing tail is never what the reserve is spent on: the walk's
@@ -59,24 +59,18 @@ inline constexpr std::string_view kBadCursor = "bad_cursor";
     return l;
 }
 
-/// Why a slice is not admitted: another walk holds the slot (no load reading is taken), or the device says
-/// it is busy. Empty: the slice runs.
-[[nodiscard]] inline std::string_view slice_busy(bool in_progress, const std::function<bool()>& device_busy) {
-    if (in_progress)
-        return kWalkInProgress;
-    if (device_busy && device_busy())
-        return kDeviceBusy;
-    return {};
-}
-
-/// Runs `run()` when the slot is free and the device is not busy, else `refuse(cause)`. The slot is only
-/// tried, never waited on, and is released on every exit, a throw included.
+/// Runs `run()` when the slot is free (else `refuse(walk_in_progress)`, no load reading taken) and the device
+/// is not busy (else `refuse(device_busy)`). The slot is only tried, never waited on, and is released on every
+/// exit, a throw included.
 template <class Run, class Refuse>
 [[nodiscard]] auto admit_slice(std::mutex& slot, const std::function<bool()>& device_busy, Run&& run,
                                Refuse&& refuse) -> std::invoke_result_t<Run> {
     std::unique_lock<std::mutex> lock(slot, std::try_to_lock);
-    const std::string_view cause = slice_busy(!lock.owns_lock(), device_busy);
-    return cause.empty() ? std::forward<Run>(run)() : std::forward<Refuse>(refuse)(cause);
+    if (!lock.owns_lock())
+        return std::forward<Refuse>(refuse)(kWalkInProgress);
+    if (device_busy && device_busy())
+        return std::forward<Refuse>(refuse)(kDeviceBusy);
+    return std::forward<Run>(run)();
 }
 
 /// The limits of one kind's walk, as the sweep applies them to it.
@@ -129,35 +123,52 @@ template <class Run, class Refuse>
     return p;
 }
 
-/// The pass a request names: a new one when `cursor` is empty, else the one its token resumes. nullopt: a token
-/// this walk does not accept.
-[[nodiscard]] inline std::optional<PassContext> open_pass(std::string_view cursor, const CursorKey& key,
-                                                          const PlanHash& plan) {
-    PassContext pass;
-    pass.plan = plan;
-    pass.key = key;
-    if (cursor.empty())
-        return pass;
-    pass.previous = open_cursor(cursor, key, plan);
-    if (!pass.previous)
-        return std::nullopt;
-    pass.state.resume = resume_of(*pass.previous);
-    return pass;
+/// What a request of java, native, python or node names before any target is planned: the plan with no roots
+/// and no mount lists (the OS, the action, the operator root's text, the kind and its own bounds).
+[[nodiscard]] inline PlanHash request_of_action(std::string_view os, Kind kind, std::string_view operator_root) {
+    return plan_hash(plan_of_action(os, kind, operator_root, Targets{}));
 }
 
-/// One slice of a pass: the cursor is opened against `plan` (refused: `bad_cursor`), the slot tried and the
-/// device checked (refused: `walk_in_progress`, `device_busy`), and only then does `walk(pass)` run, with
-/// `yield` set as the slice's yield hook. `refuse(cause)` builds the answer of a refused slice.
-template <class Walk, class Refuse>
-[[nodiscard]] auto run_slice(std::mutex& slot, std::string_view cursor, const CursorKey& key, const WalkPlan& plan,
+/// The same for `sweep`: each kind asked for, with no roots.
+[[nodiscard]] inline PlanHash request_of_sweep(std::string_view os, const KindSet& requested,
+                                               const SweepLimits& limits) {
+    SweepTargets none;
+    for (std::size_t i = 0; i < kKinds; ++i)
+        if (requested[i])
+            none.kinds[i] = Targets{};
+    return plan_hash(plan_of_sweep(os, requested, none, limits));
+}
+
+/// One slice of a pass, in the order the banner gives: the cursor's seal and request first (refused:
+/// `bad_cursor`), then the slot and the device (refused: `walk_in_progress`, `device_busy`), then `plan()` (the
+/// targets are planned in here, and the plan returned) and the cursor's plan against it (refused: `bad_cursor`),
+/// and only then `walk(pass)` with `yield` set as the slice's yield hook. `refuse(cause)` builds the answer of a
+/// refused slice.
+template <class Plan, class Walk, class Refuse>
+[[nodiscard]] auto run_slice(std::mutex& slot, std::string_view cursor, const CursorKey& key, const PlanHash& request,
                              const std::function<bool()>& device_busy, const std::function<bool()>& yield,
-                             Walk&& walk, Refuse&& refuse) -> std::invoke_result_t<Walk, PassContext&> {
-    std::optional<PassContext> pass = open_pass(cursor, key, plan_hash(plan));
-    if (!pass)
-        return std::forward<Refuse>(refuse)(kBadCursor);
-    pass->state.yield = yield;
+                             Plan&& plan, Walk&& walk, Refuse&& refuse) -> std::invoke_result_t<Walk, PassContext&> {
+    PassContext pass;
+    pass.key = key;
+    pass.request = request;
+    if (!cursor.empty()) {
+        pass.previous = open_cursor(cursor, key, request);
+        if (!pass.previous)
+            return refuse(kBadCursor);
+    }
     return admit_slice(
-        slot, device_busy, [&] { return std::forward<Walk>(walk)(*pass); }, std::forward<Refuse>(refuse));
+        slot, device_busy,
+        [&] {
+            pass.plan = plan_hash(std::forward<Plan>(plan)());
+            if (pass.previous) {
+                if (pass.previous->cursor.query_hash != pass.plan)
+                    return refuse(kBadCursor);
+                pass.state.resume = resume_of(*pass.previous);
+            }
+            pass.state.yield = yield;
+            return std::forward<Walk>(walk)(pass);
+        },
+        refuse);
 }
 
 /// The answer of a refused slice for one of java, native, python and node: its status row alone, constrained,

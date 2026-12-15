@@ -126,9 +126,17 @@ CursorKey key_of(unsigned char fill) {
     return k;
 }
 
+/// What a request names before its targets are planned: any 16 bytes to a codec that only carries and compares them.
+const PlanHash kRequest = [] {
+    PlanHash h{};
+    h.fill(0x42);
+    return h;
+}();
+
 /// A realistic cursor: three directories deep, two kinds mid-pass, a nested root already begun.
 WalkCursor sample_cursor(const PlanHash& plan) {
     WalkCursor c;
+    c.request = kRequest;
     c.carry.order_pos = 2;
     c.carry.started = {true, true, false, true, false, false, false, false, false, true}; // 10 roots: a partial last byte
     c.carry.kind_count = 2;
@@ -169,7 +177,7 @@ TEST_CASE("components cursor: a token round-trips the carried state and the walk
     CHECK(token.size() <= fsr::kMaxCursorTokenBytes);
     // Sealed, not plain: no name of the position is readable in the token.
     CHECK(token.find("widget") == std::string::npos);
-    const auto opened = open_cursor(token, key, kPlan);
+    const auto opened = open_cursor(token, key, kRequest);
     REQUIRE(opened.has_value());
     CHECK(*opened == c);
     // Sealing is deterministic under one key (the mac of the plaintext is the nonce).
@@ -190,32 +198,40 @@ TEST_CASE("components cursor: a token that is not exactly the one issued is refu
             if (bad == token)
                 continue;
             INFO("byte " << i);
-            CHECK_FALSE(open_cursor(bad, key, kPlan).has_value());
+            CHECK_FALSE(open_cursor(bad, key, kRequest).has_value());
         }
     }
     SECTION("another key") {
-        CHECK_FALSE(open_cursor(token, key_of(0x5b), kPlan).has_value());
+        CHECK_FALSE(open_cursor(token, key_of(0x5b), kRequest).has_value());
     }
     SECTION("an all-zero key issues nothing and opens nothing") {
         CHECK(seal_cursor(c, key_of(0)).empty());
-        CHECK_FALSE(open_cursor(token, key_of(0), kPlan).has_value());
+        CHECK_FALSE(open_cursor(token, key_of(0), kRequest).has_value());
     }
-    SECTION("another plan's hash") {
+    SECTION("another request") {
+        PlanHash other = kRequest;
+        other[15] ^= 1;
+        CHECK_FALSE(open_cursor(token, key, other).has_value());
+    }
+    SECTION("a plan is not compared here: the caller compares it once the targets are planned") {
+        const auto opened = open_cursor(token, key, kRequest);
+        REQUIRE(opened.has_value());
         WalkPlan other = base_plan();
         other.operator_root = "/srv/app";
-        CHECK_FALSE(open_cursor(token, key, plan_hash(other)).has_value());
+        CHECK(opened->cursor.query_hash == kPlan);
+        CHECK(opened->cursor.query_hash != plan_hash(other));
     }
     SECTION("another prefix or label") {
-        CHECK_FALSE(open_cursor("fs1" + token.substr(3), key, kPlan).has_value());
+        CHECK_FALSE(open_cursor("fs1" + token.substr(3), key, kRequest).has_value());
         const std::string body = cursor_detail::encode_body(c);
-        CHECK_FALSE(open_cursor(st::seal(kCursorTokenPrefix, "yuzu.file_search.cursor", body, key), key, kPlan)
+        CHECK_FALSE(open_cursor(st::seal(kCursorTokenPrefix, "yuzu.file_search.cursor", body, key), key, kRequest)
                         .has_value());
-        CHECK(open_cursor(st::seal(kCursorTokenPrefix, kCursorTokenLabel, body, key), key, kPlan).has_value());
+        CHECK(open_cursor(st::seal(kCursorTokenPrefix, kCursorTokenLabel, body, key), key, kRequest).has_value());
     }
     SECTION("a token over the bound") {
-        CHECK_FALSE(open_cursor(std::string(fsr::kMaxCursorTokenBytes + 1, 'A'), key, kPlan).has_value());
-        CHECK_FALSE(open_cursor("", key, kPlan).has_value());
-        CHECK_FALSE(open_cursor("cc1", key, kPlan).has_value());
+        CHECK_FALSE(open_cursor(std::string(fsr::kMaxCursorTokenBytes + 1, 'A'), key, kRequest).has_value());
+        CHECK_FALSE(open_cursor("", key, kRequest).has_value());
+        CHECK_FALSE(open_cursor("cc1", key, kRequest).has_value());
     }
 }
 
@@ -225,7 +241,7 @@ TEST_CASE("components cursor: a body that is not in its one spelling is refused 
     const WalkCursor c = sample_cursor(kPlan);
     const std::string body = cursor_detail::encode_body(c);
     const auto reseal = [&](const std::string& b) {
-        return open_cursor(st::seal(kCursorTokenPrefix, kCursorTokenLabel, b, key), key, kPlan);
+        return open_cursor(st::seal(kCursorTokenPrefix, kCursorTokenLabel, b, key), key, kRequest);
     };
     REQUIRE(reseal(body).has_value());
 
@@ -243,13 +259,14 @@ TEST_CASE("components cursor: a body that is not in its one spelling is refused 
     }
     SECTION("a bit set past the last root") {
         // 10 roots: the second bitmap byte holds roots 8 and 9; bit 2 onward must be clear. The header is the
-        // version (1), order_pos (4), root count (2), then the bitmap.
+        // version (1), the request (16), order_pos (4), root count (2), then the bitmap.
+        constexpr std::size_t bitmap_at = 1 + 16 + 4 + 2;
         std::string b = body;
-        b[1 + 4 + 2 + 1] = static_cast<char>(static_cast<unsigned char>(b[1 + 4 + 2 + 1]) | 0x04);
+        b[bitmap_at + 1] = static_cast<char>(static_cast<unsigned char>(b[bitmap_at + 1]) | 0x04);
         CHECK_FALSE(reseal(b).has_value());
     }
     SECTION("a stop that is no stop, an open flag that is no flag, too many kinds") {
-        const std::size_t kinds_at = 1 + 4 + 2 + 2 + 1; // after the version, order_pos, count and 2 bitmap bytes
+        const std::size_t kinds_at = 1 + 16 + 4 + 2 + 2 + 1; // after the version, request, order_pos, count and 2 bitmap bytes
         std::string b = body;
         b[kinds_at - 1] = static_cast<char>(5); // five kinds: more than the walk takes
         CHECK_FALSE(reseal(b).has_value());
@@ -270,7 +287,7 @@ TEST_CASE("components cursor: a position at the depth limit fits the token bound
     const std::string token = seal_cursor(deep, key);
     REQUIRE_FALSE(token.empty());
     CHECK(token.size() <= fsr::kMaxCursorTokenBytes);
-    const auto opened = open_cursor(token, key, kPlan);
+    const auto opened = open_cursor(token, key, kRequest);
     REQUIRE(opened.has_value());
     CHECK(*opened == deep);
 
@@ -312,7 +329,7 @@ PassRun drive(MemTree& fs, const std::vector<std::string>& roots, const std::fun
         std::optional<WalkCursor> previous;
         SliceState state;
         if (!token.empty()) {
-            previous = open_cursor(token, key, kPlan);
+            previous = open_cursor(token, key, kRequest);
             REQUIRE(previous.has_value());
             state.resume = resume_of(*previous);
         }
@@ -324,7 +341,7 @@ PassRun drive(MemTree& fs, const std::vector<std::string>& roots, const std::fun
                        },
                        kMaxOrderedRetainedBytes, &state);
         REQUIRE_FALSE(state.bad_resume);
-        const PassStep step = step_pass(previous, kPlan, key, state, r.gaps.size() + r.gaps_dropped);
+        const PassStep step = step_pass(previous, kPlan, kRequest, key, state, r.gaps.size() + r.gaps_dropped);
         run.ends.push_back(step.what);
         run.causes.push_back(pass_cause(r.kinds[0].stop, state.work_left[0], step.what));
         if (step.what != PassEnd::more)
@@ -400,7 +417,7 @@ TEST_CASE("components cursor: a cursor that does not go forward is not issued", 
     const WalkCursor at = sample_cursor(kPlan);
 
     SECTION("the same place again") {
-        const PassStep step = step_pass(at, kPlan, key, cut_at(at), 0);
+        const PassStep step = step_pass(at, kPlan, kRequest, key, cut_at(at), 0);
         CHECK(step.what == PassEnd::stalled);
         CHECK(step.token.empty());
     }
@@ -408,14 +425,14 @@ TEST_CASE("components cursor: a cursor that does not go forward is not issued", 
         WalkCursor back = at;
         back.cursor.position.after = "aaa";
         back.cursor.position.dirs.pop_back();
-        CHECK(step_pass(at, kPlan, key, cut_at(back), 0).what == PassEnd::stalled);
+        CHECK(step_pass(at, kPlan, kRequest, key, cut_at(back), 0).what == PassEnd::stalled);
     }
     SECTION("a later place") {
         WalkCursor later = at;
         later.cursor.position.after = "zzz";
-        const PassStep step = step_pass(at, kPlan, key, cut_at(later), 2);
+        const PassStep step = step_pass(at, kPlan, kRequest, key, cut_at(later), 2);
         REQUIRE(step.what == PassEnd::more);
-        const auto opened = open_cursor(step.token, key, kPlan);
+        const auto opened = open_cursor(step.token, key, kRequest);
         REQUIRE(opened.has_value());
         CHECK(opened->cursor.sequence == at.cursor.sequence + 1);
         CHECK(opened->cursor.prior_gaps == at.cursor.prior_gaps + 2);
@@ -425,7 +442,7 @@ TEST_CASE("components cursor: a cursor that does not go forward is not issued", 
         WalkCursor next_root = at;
         next_root.carry.order_pos = at.carry.order_pos + 1;
         next_root.cursor.position = {};
-        CHECK(step_pass(at, kPlan, key, cut_at(next_root), 0).what == PassEnd::more);
+        CHECK(step_pass(at, kPlan, kRequest, key, cut_at(next_root), 0).what == PassEnd::more);
     }
 }
 
@@ -440,19 +457,19 @@ TEST_CASE("components cursor: a replaced directory restarts the pass, and the go
     SliceState restarted = cut_at(back);
     restarted.restarted = true;
 
-    const PassStep first = step_pass(at, kPlan, key, restarted, 0);
+    const PassStep first = step_pass(at, kPlan, kRequest, key, restarted, 0);
     REQUIRE(first.what == PassEnd::more); // an earlier place, but a restart is not a stall
-    CHECK(open_cursor(first.token, key, kPlan)->cursor.generation == 1);
+    CHECK(open_cursor(first.token, key, kRequest)->cursor.generation == 1);
 
     at.cursor.generation = 2; // the third restart
-    CHECK(step_pass(at, kPlan, key, restarted, 0).what == PassEnd::unstable);
+    CHECK(step_pass(at, kPlan, kRequest, key, restarted, 0).what == PassEnd::unstable);
 }
 
 TEST_CASE("components cursor: a position too deep to write to a token ends the pass, never a truncated cursor",
           "[runtime][components][components_cursor]") {
     const CursorKey key = key_of(0x33);
     const WalkCursor deep = deep_cursor(kPlan, fsr::kMaxPositionDepth, fsr::kMaxNameBytes);
-    const PassStep step = step_pass(std::nullopt, kPlan, key, cut_at(deep), 0);
+    const PassStep step = step_pass(std::nullopt, kPlan, kRequest, key, cut_at(deep), 0);
     CHECK(step.what == PassEnd::unissuable);
     CHECK(step.token.empty());
     CHECK(pass_cause(Stop::complete, true, step.what) == Stop::budget_time);

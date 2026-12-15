@@ -329,7 +329,8 @@ answer_sweep(std::string_view os, const KindSet& requested, const Targets& t,
     PassStep step; // finished, unless the pass goes on
     Stop shared = res.shared_stop;
     if (pass != nullptr) {
-        step = step_pass(pass->previous, pass->plan, pass->key, pass->state, res.gaps.size() + res.gaps_dropped);
+        step = step_pass(pass->previous, pass->plan, pass->request, pass->key, pass->state,
+                         res.gaps.size() + res.gaps_dropped);
         const bool work = std::ranges::any_of(pass->state.work_left, [](bool w) { return w; });
         shared = pass_cause(Stop::complete, work, step.what);
         for (std::size_t i = 0; i < kKinds; ++i)

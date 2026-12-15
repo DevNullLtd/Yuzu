@@ -1251,7 +1251,7 @@ TEST_CASE("slice: a plan is the roots, the kind's bounds and the mount lists, an
     CHECK(plan_hash(plan_of_sweep("linux", {true, true, true, true}, st, other_slice)) == all);
 }
 
-TEST_CASE("slice: a cursor is opened against the plan before the slot or the device is asked, and a pass resumes from it",
+TEST_CASE("slice: a refusal by the cursor, the slot or the device comes before the targets are planned, and the plan's after",
           "[runtime][component_sweep][components][slice]") {
     MemTree tree;
     shared_root(tree);
@@ -1259,19 +1259,28 @@ TEST_CASE("slice: a cursor is opened against the plan before the slot or the dev
     const KindSet kinds{true, true, true, true};
     CursorKey key{};
     key.fill(0x66);
-    const WalkPlan plan = plan_of_sweep("linux", kinds, targets, SweepLimits{});
+    const SweepLimits base;
+    const PlanHash request = request_of_sweep("linux", kinds, base);
+    const WalkPlan plan = plan_of_sweep("linux", kinds, targets, base);
     int readings = 0;
-    const std::function<bool()> device = [&readings] {
+    bool busy = false;
+    const std::function<bool()> device = [&] {
         ++readings;
-        return false;
+        return busy;
     };
     std::mutex slot;
+    int planned = 0; // each planning is the mount table read, the root opens and the python parents' listings
     int walks = 0;
-    const auto slice = [&](std::string_view cursor, const WalkPlan& p, std::size_t entries) {
+    const auto slice = [&](std::string_view cursor, const PlanHash& req, const WalkPlan& planned_as, std::size_t entries,
+                           const CursorKey& under = {}) {
         SweepLimits lim;
         lim.max_entries = entries;
         return run_slice(
-            slot, cursor, key, p, device, {},
+            slot, cursor, under == CursorKey{} ? key : under, req, device, {},
+            [&] {
+                ++planned;
+                return planned_as;
+            },
             [&](PassContext& pass) {
                 ++walks;
                 lim.pass = &pass;
@@ -1285,20 +1294,39 @@ TEST_CASE("slice: a cursor is opened against the plan before the slot or the dev
                 return l.substr(7);
         return std::string{};
     };
+    const auto nothing_done = [&] {
+        CHECK(planned == 0);
+        CHECK(walks == 0);
+        CHECK(tree.listed.empty());
+        CHECK(tree.page_calls.empty());
+        CHECK(tree.total_opens == 0);
+    };
+    const auto refused_with = [](const SweepAnswer& a, std::string_view cause) {
+        REQUIRE(a.lines.size() == 1);
+        CHECK(a.lines[0] == "status|sweep|constrained|linux:components:" + std::string(cause));
+    };
 
-    // two slices of one pass, the second resumed from the token the first handed back
-    const SweepAnswer first = slice("", plan, 4);
+    // two slices of one pass, the second resumed from the token the first handed back: the plan is made twice
+    const SweepAnswer first = slice("", request, plan, 4);
     REQUIRE(first.lines.size() > 1);
     const std::string token = cursor_of(first);
     REQUIRE_FALSE(token.empty());
-    const SweepAnswer second = slice(token, plan, 1000000);
+    const SweepAnswer second = slice(token, request, plan, 1000000);
     CHECK(cursor_of(second).empty());
     CHECK(walks == 2);
+    CHECK(planned == 2);
     CHECK(readings == 2);
 
-    // a token that is not this walk's is refused, holding the slot or not, and nothing is asked
-    WalkPlan other_plan = plan;
-    other_plan.operator_root = "/elsewhere";
+    // a token this request cannot have been issued for is refused whatever else is wrong, and nothing is done:
+    // not planned, not walked, no device reading, no listing or open
+    const KindSet fewer{true, true, true, false};
+    const PlanHash other_request = request_of_sweep("linux", fewer, base);
+    const std::string other_token = cursor_of(slice("", other_request, plan, 4));
+    REQUIRE_FALSE(other_token.empty());
+    CursorKey other_key{};
+    other_key.fill(0x67);
+    const std::string foreign_key_token = cursor_of(slice("", request, plan, 4, other_key));
+    REQUIRE_FALSE(foreign_key_token.empty());
     std::promise<void> held, release;
     std::thread holder([&] {
         std::lock_guard<std::mutex> hold(slot);
@@ -1306,23 +1334,41 @@ TEST_CASE("slice: a cursor is opened against the plan before the slot or the dev
         release.get_future().wait();
     });
     held.get_future().wait();
-    walks = readings = 0;
-    for (const auto& [cursor, p] : {std::pair<std::string, WalkPlan>{"cc1.garbage.00", plan},
-                                    std::pair<std::string, WalkPlan>{token, other_plan},
-                                    std::pair<std::string, WalkPlan>{std::string(70000, 'a'), plan}}) {
-        const SweepAnswer refused = slice(cursor, p, 4);
-        REQUIRE(refused.lines.size() == 1);
-        CHECK(refused.lines[0] == "status|sweep|constrained|linux:components:bad_cursor");
+    walks = readings = planned = 0;
+    tree.listed.clear();
+    tree.page_calls.clear();
+    tree.total_opens = 0;
+    for (const std::string& cursor : {std::string("cc1.garbage.00"), other_token, foreign_key_token,
+                                      std::string(70000, 'a')}) {
+        refused_with(slice(cursor, request, plan, 4), "bad_cursor");
+        nothing_done();
+        CHECK(readings == 0);
     }
-    CHECK(walks == 0);
-    CHECK(readings == 0);
-    const SweepAnswer busy = slice(token, plan, 4); // the same token under its own plan: the held slot answers
+    // the same token under its own request: the held slot answers, and the device is not asked
+    refused_with(slice(token, request, plan, 4), "walk_in_progress");
     release.set_value();
     holder.join();
-    CHECK(busy.lines[0] == "status|sweep|constrained|linux:components:walk_in_progress");
+    nothing_done();
+    CHECK(readings == 0);
 
-    // a token sealed under another key is refused
-    CursorKey other_key{};
-    other_key.fill(0x67);
-    CHECK_FALSE(open_cursor(token, other_key, plan_hash(plan)).has_value());
+    // a busy device is answered next, still before any planning
+    busy = true;
+    refused_with(slice(token, request, plan, 4), "device_busy");
+    refused_with(slice("", request, plan, 4), "device_busy");
+    nothing_done();
+    CHECK(readings == 2);
+    busy = false;
+
+    // the plan the targets made comes last: a token whose plan is not it is refused, after the planning and
+    // before the walk
+    WalkPlan other_plan = plan;
+    other_plan.operator_root = "/elsewhere";
+    refused_with(slice(token, request, other_plan, 4), "bad_cursor");
+    CHECK(planned == 1);
+    CHECK(walks == 0);
+    CHECK(slot.try_lock()); // none of it left the slot held
+    slot.unlock();
+
+    // a token sealed under another key is not opened
+    CHECK_FALSE(open_cursor(token, other_key, request).has_value());
 }
