@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <expected>
 #include <map>
+#include <set>
 #include <optional>
 #include <unordered_set>
 #include <utility>
@@ -195,7 +196,7 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
 }
 
 BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const ImprintPlan& plan,
-                          const ExclusionPolicy& policy, const Boundary& boundary,
+                          const std::set<int64_t>& synced_volumes, const ExclusionPolicy& policy, const Boundary& boundary,
                           const fsr::GovernorLimits& limits, fsr::LoadTracker* load,
                           const std::function<bool()>& stop, int64_t now) {
     if (stop())
@@ -263,7 +264,9 @@ BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const ImprintP
                 return BatchOutcome::store_error;
             }
             const auto unit = std::ranges::find(plan.units, record->volume_key, &ImprintUnit::volume_key);
-            if (unit != plan.units.end()) {
+            // A volume this step did not confirm (its root could not be read) is not hashed: the stored
+            // identity was not compared with the volume now at that path.
+            if (unit != plan.units.end() && synced_volumes.contains(file.volume_id)) {
                 found.unit = &*unit;
                 found.fs = boundary.open_unit(*unit);
             }
@@ -759,7 +762,10 @@ TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& s
         }
         return TickOutcome::store_error;
     }
-    switch (digest_batch(db, fence, plan, policy, boundary, limits, &load, stop, now)) {
+    std::set<int64_t> synced_volumes;
+    for (const SyncedUnit& unit : synced.units)
+        synced_volumes.insert(unit.volume_id);
+    switch (digest_batch(db, fence, plan, synced_volumes, policy, boundary, limits, &load, stop, now)) {
     case BatchOutcome::more:
     case BatchOutcome::stale:
         return TickOutcome::more;

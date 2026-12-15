@@ -506,8 +506,13 @@ struct Rig {
     }
     StepState step_state;
     TickOutcome step() { return baseline_step(*db, boundary, step_state, stop, now); }
+    std::set<int64_t> unsynced; // volumes a step did not confirm; the rest count as synced
     BatchOutcome batch() {
-        return digest_batch(*db, fence, plan, policy, boundary, limits, load.get(), stop, now);
+        std::set<int64_t> synced_volumes;
+        for (const auto& v : *db->volumes())
+            if (!unsynced.contains(v.volume_id))
+                synced_volumes.insert(v.volume_id);
+        return digest_batch(*db, fence, plan, synced_volumes, policy, boundary, limits, load.get(), stop, now);
     }
     /// Walks the whole volume, so every file is a pending row.
     void enumerate_all() {
@@ -1076,6 +1081,16 @@ TEST_CASE("imprint baseline: an excluded file and a file of a volume the plan do
     CHECK(r.batch() == BatchOutcome::pass_done);
     CHECK(r.hashed_paths.size() == 1); // nothing was opened or hashed
     CHECK(file_state(r, "b") == "pending/volume_not_walked/1");
+}
+
+TEST_CASE("imprint baseline: a volume this step did not confirm is not hashed", "[imprint][baseline][digest]") {
+    Rig r;
+    r.add_file("/r/a", 1, 10);
+    r.enumerate_all();
+    r.unsynced.insert(r.volume_id);
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(r.hashed_paths.empty()); // nothing was opened or hashed
+    CHECK(file_state(r, "a") == "pending/volume_not_walked/1");
 }
 
 TEST_CASE("imprint baseline: settings changed during a hash store no digest and leave the position",

@@ -33,6 +33,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -395,11 +396,12 @@ enum class BatchOutcome {
 /// slice is the longest valid one, so it keeps napping and reading the device load however long a hash
 /// runs) and is asked again before every read of a hash, so the duty nap, the load reading and the busy
 /// pause all happen while the file is held and nothing hashed is thrown away. A file the policy excludes,
-/// or whose volume is not a unit of `plan`, is passed over and stays pending. Every result is stored
+/// or whose volume is not a unit of `plan` or not in `synced_volumes` (a volume this step did not
+/// confirm against its stored identity), is passed over and stays pending. Every result is stored
 /// with the position in one fenced transaction after the filesystem scope is released; a hash a stop
 /// interrupted stores nothing. `load` may be null.
 [[nodiscard]] BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const ImprintPlan& plan,
-                                        const ExclusionPolicy& policy, const Boundary& boundary,
+                                        const std::set<int64_t>& synced_volumes, const ExclusionPolicy& policy, const Boundary& boundary,
                                         const yuzu::shared::file_search::GovernorLimits& limits,
                                         yuzu::shared::file_search::LoadTracker* load,
                                         const std::function<bool()>& stop, int64_t now);
