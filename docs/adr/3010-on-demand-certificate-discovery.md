@@ -791,8 +791,8 @@ The delivered secret is a fourth candidate on a machine root and its derivations
 the other three: with a reference named and a secret that does not match, a default-password PKCS#12 with one
 encrypted safe and 600,001 to 750,000 iterations ends `resource_exhausted`, where a scan that names no reference opens it
 up to 750,000. The total budget is the same. One derivation cannot be interrupted: the action's deadline can be
-overshot by one, and the per-call limit was not measured on a slow host. The lexical gate allows the derivation entry
-points only inside the wrappers that ask the budget first.
+overshot by one. The time one derivation at the per-derivation limit takes was not measured per OS on Linux, macOS or
+Windows. The lexical gate allows the derivation entry points only inside the wrappers that ask the budget first.
 
 **The PKCS#12 cipher set (D10e).** The reader decrypts in a private OpenSSL context, never the global one, with the
 default provider only and loads no provider. A safe that needs the legacy provider (RC2, RC4, RC5, DES, as a PBES1 scheme or as the encryption scheme of a PBES2 safe, whatever its key function) is
