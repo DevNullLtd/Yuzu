@@ -704,7 +704,7 @@ enum class BinaryFormat : std::uint8_t {
 }
 
 /// The certificates one signature blob of an image carries, in the form of a file parse. `blob` is the bytes of ONE range;
-/// the reader wipes them (a guard declared with the buffer), so the parser keeps nothing. Offsets of the objects it
+/// the reader holds them in a SecretBytes, which wipes its block when the read is done, so the parser keeps nothing. Offsets of the objects it
 /// returns are relative to the blob: the reader adds the blob's place in the file.
 using SignatureParser = std::function<ParsedFile(const std::string& name, BinaryFormat format, std::string_view blob)>;
 
@@ -734,7 +734,7 @@ struct FileRoot {
     std::string user{};                                  ///< the local account a per-user root belongs to; empty: none
     std::size_t depth = kWalkDepth;                      ///< directory levels walked below the root
     std::function<Admit(const std::string& name)> admit{}; ///< empty: every file is read (discover)
-    /// Decides an Admit::sniff file from its first bytes. The sniff bytes are wiped and never reach the parser: a
+    /// Decides an Admit::sniff file from its first bytes. The sniff bytes sit in a SecretBytes and never reach the parser: a
     /// hit is read again from offset 0 through the same path as Admit::read, so every parse rests on one read.
     std::function<bool(std::string_view)> sniff_hit{};
     /// Reads the code signature of a PE or Mach-O image. Set: an Admit::sniff file whose first kSniffBytes
@@ -755,8 +755,8 @@ struct FileRoot {
     bool links_are_gaps = false;
     /// ADR-0070 D8, for the per-user key directories: a file of this root is parsed only when the stamp of the read that
     /// delivered its bytes says root (uid 0) or this owner, AND one hard link; an absent owner or link count refuses.
-    /// Empty: no rule. The check gates the PARSE, not the read: the bytes of a refused file's read sit in a buffer the
-    /// wipe guard zeroes and are never parsed, and nothing of the file reaches a row.
+    /// Empty: no rule. The check gates the PARSE, not the read: the bytes of a refused file's read sit in a SecretBytes
+    /// that wipes its block when it is destroyed and are never parsed, and nothing of the file reaches a row.
     std::optional<std::uint64_t> owner{};
     /// Names the file whose presence beside a file's objects says a key is associated with them (`X.pub` names `X`), or
     /// empty for none. Answered from ONE directory listing: no open, no stat and no read of the named file.
@@ -1185,9 +1185,9 @@ struct Located {
             found = std::move(f);
             return true;
         };
-        // The sniff and the read of ONE file. Every buffer a read returns is wiped by a guard declared with it, so no
-        // exit after the read returned (a return, a refusal, a throw from the parser) skips the wipe; what the reader
-        // held when a read failed or threw is not wiped (fs_read.hpp). True: the walk stops at this file (it yields
+        // The sniff and the read of ONE file. Every buffer a read returns is a SecretBytes, which wipes its whole block
+        // when it is destroyed, so no exit after the read returned (a return, a refusal, a throw from the parser)
+        // skips the wipe; a read that failed or threw hands back no bytes (fs_read.hpp). True: the walk stops at this file (it yields
         // objects, a gap, or a cut that the next slice reads again).
         const auto process = [&](const std::string& name, const std::string& path, Admit admit,
                                  const DirRule* rule) -> bool {

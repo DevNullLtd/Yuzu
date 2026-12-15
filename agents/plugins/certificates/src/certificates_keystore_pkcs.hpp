@@ -5,8 +5,8 @@
 // that owns libcrypto for keystores, and tests/test_certificates_no_key_material.py names what it may call.
 //
 // CERTIFICATES ONLY, NO KEY. A certificate is taken as the exact encoding the file holds; a private key is never
-// parsed, decrypted, decoded into a key object or exported (its bytes sit in the buffer the file was read into, which
-// is wiped after the read returns). In a PKCS#12 a key bag (plain or shrouded) is skipped unparsed: its
+// parsed, decrypted, decoded into a key object or exported (its bytes sit in the SecretBytes the file was read into,
+// which wipes its whole block when it is destroyed). In a PKCS#12 a key bag (plain or shrouded) is skipped unparsed: its
 // localKeyID attribute is read so the matching certificate can answer `key.association`, and its value is never
 // touched. No EVP_PKEY is ever built. A PKCS#7 of any type but SignedData is not a certificate carrier.
 //
@@ -34,16 +34,16 @@
 // symbol). PKCS12_unpack_p7encdata ignores the private context, so a safe is decrypted only through
 // PKCS12_pbe_crypt_ex with the context passed.
 //
-// WIPE. Every buffer this plugin allocates for a password is owned by a guard built on the line after it is
-// acquired: the UTF-16BE form a JKS or JCEKS digest needs (PlainDeleter, built with the length OpenSSL returned),
-// each digest, MAC value and derived key (SecretArray). No std::string is ever built from the password. The
+// WIPE. Every buffer this plugin allocates for a password has an owner that wipes it: the UTF-16BE form a JKS or JCEKS
+// digest needs (PlainDeleter, built with the length OpenSSL returned), each digest, MAC value and derived key
+// (SecretArray). No std::string is ever built from the password. The
 // decrypted safe is held in the caller's `scratch` buffer, a SecretBytes that wipes its whole block, and the
 // OpenSSL copy of it is cleansed and freed at once. The octets OpenSSL keeps of every plaintext safe are cleansed
 // by the deleter of the safes stack, so a refusal, the certificate cap and a throw all cleanse them
 // too; every other internal copy (the decoded PKCS#12's own authenticated-safe octets, whose structure OpenSSL does
 // not expose) is freed, not wiped. The same holds for what OpenSSL allocates inside PKCS12_verify_mac and the
 // password-based decrypt calls (the password's BMPString form and the derived key and IV): the plugin cannot reach
-// those buffers, so it neither guards nor wipes them and no claim is made about them.
+// those buffers, so it does not own or wipe them and no claim is made about them.
 //
 // BOUNDS. At most cd::kMaxCertsPerContainer certificates are taken from one file IN ALL: every safe's walk is given
 // the allowance the file has left, and a certificate that does not fit makes the file partial with `walk_budget`

@@ -26,6 +26,10 @@
  * (fs_read::stamped_chunk), so a rewrite during the read is `changed` and no bytes are returned; eof is a short
  * read, never the stamped size.
  *
+ * THE BYTES ARE A WIPING TYPE. The chunk's bytes are a SecretBytes (agents/shared/secret_bytes.hpp), allocated in the
+ * worker and moved through the single-flight driver to the caller, so the one block is zeroed when its last owner is
+ * destroyed.
+ *
  * DEVICE LOAD IS THE CALLER'S. This call checks no device load and yields to none: a caller that must back off a
  * busy device passes fs_read::read_bounded a stop hook (file_search::LoadTracker is the existing one), asked
  * before every chunk.

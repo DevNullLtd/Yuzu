@@ -73,7 +73,7 @@ using Sha1HexFn = std::function<std::optional<std::string>(std::span<const unsig
 // ---- ASCII armor ----
 
 /// One decoded public key block: its bytes are `out[begin, begin + length)`. A refused block keeps the bytes it
-/// decoded in `out` (the caller's buffer, which the caller wipes) and is marked; a caller ignores it.
+/// decoded in `out` (the caller's SecretBytes, which wipes its block when it is destroyed) and is marked; a caller ignores it.
 struct ArmorBlock {
     std::size_t begin{0};
     std::size_t length{0};

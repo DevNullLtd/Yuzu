@@ -144,7 +144,7 @@ using ReadRegFn = std::function<yuzu::agent::win::RegRead(const yuzu::agent::win
 
 /// Reads ONE certificate file into the caller-owned `out` (at most kMaxObjectBytes, judged by the reader's
 /// budget before the bytes are held; on any status but ok `out` holds nothing). The path has been judged by
-/// path_refused already. The caller wipes `out`: a certificate file can hold a private key block.
+/// path_refused already. `out` is a SecretBytes: it wipes its block when it is destroyed, and a certificate file can hold a private key block.
 using ReadCertFileFn = std::function<ReadStatus(const std::string& path, yuzu::shared::SecretBytes& out)>;
 /// Finds the certificate with SHA-1 thumbprint `sha1` in the machine system store `store`: one bounded
 /// agent-core call that answers the SHA-256 identity only. Bound on Windows only.
@@ -368,8 +368,7 @@ using Clock = std::function<std::chrono::steady_clock::time_point()>;
 using RefusedMounts = std::optional<std::vector<std::string>>;
 
 /// One regular file, read whole through `reader` up to `max_bytes` (kMaxConfigBytes for a config file), every chunk against `deadline`;
-/// the assembled bytes of a read that did not complete are wiped, never returned (the reader's per-chunk
-/// copies are not wiped here). Answers
+/// the assembled bytes of a read that did not complete are dropped, their block wiped, never returned. Answers
 /// mount_table_unreadable, with no call, when the mount table could not be read.
 [[nodiscard]] inline FileRead read_config_file(const std::string& path, const RefusedMounts& refused_mounts,
                                                std::chrono::steady_clock::time_point deadline, const ReaderFn& reader,

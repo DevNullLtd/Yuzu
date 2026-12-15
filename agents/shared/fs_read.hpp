@@ -46,6 +46,11 @@
  * bytes than asked, no bytes without end of file, end of file with as many bytes as were asked (end of file is a
  * short read), or bytes that would carry the offset past UINT64_MAX end the read failed/invalid.
  *
+ * THE BYTES ARE A WIPING TYPE. A chunk's bytes and a read's assembled bytes are SecretBytes (secret_bytes.hpp): the
+ * block zeroes itself, whole capacity, when its owner is destroyed, on a return, a refusal and a throw alike, and a
+ * read that fails assigns an empty buffer, so the block it held leaves through that assignment's wipe. A caller
+ * that copies bytes out of a view into a std::string owns that copy, and the type does not cover it.
+ *
  * THE DEADLINE IS A BETWEEN-CHUNK CHECK. The loop never interrupts a chunk in flight and keeps its answer,
  * so the worst case past the deadline is ONE chunk call, which the chunk function bounds itself
  * (kFileContentDeadline for the agent-core call). The remaining time is deliberately NOT passed down as
