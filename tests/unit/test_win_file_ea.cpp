@@ -83,6 +83,10 @@ using yuzu::shared::fs_read::FileStamp;
 
 namespace {
 constexpr auto kNeverHit = 60s;
+// The deadline of a case that stalls its worker on purpose. The worker has to start, pass its own stop point and
+// reach the stalled call before the caller gives up, and the seam has no clock to inject, so the budget is long
+// next to the scheduling delay of a loaded host.
+constexpr auto kStallDeadline = 1s;
 constexpr std::size_t kTagNameBytes = yuzu::agent::win::kFileTagEaName.size();
 
 // FILE_ATTRIBUTE_* values the refusal cases set (stable Windows constants).
@@ -522,7 +526,8 @@ TEST_CASE("read: a stalled query is TimedOut, then Abandoned, then the slot reco
 
     FileEaResult first;
     yuzu::test::must_return_within(10s, "tag read, never returns", [&] {
-        first = read_tag_ea_for_test(slot, [&] { return stalled_ops(calls, gate.opened, entered); }, 200ms);
+        first = read_tag_ea_for_test(slot, [&] { return stalled_ops(calls, gate.opened, entered); },
+                                     kStallDeadline);
     });
     CHECK(first.status == BoundedStatus::TimedOut);
     CHECK(first.value.empty());
@@ -641,7 +646,7 @@ TEST_CASE("read: ops end on the worker before the slot is freed; after the OS re
                 where = own_a_sentinel(*ops, slot);
                 return ops;
             },
-            200ms);
+            kStallDeadline);
     });
     CHECK(r.status == BoundedStatus::TimedOut);
     REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
@@ -1226,7 +1231,7 @@ TEST_CASE("write: a worker released past its deadline from a stalled query sets 
                 };
                 return ops;
             },
-            "payload", regular_file().stamp, 200ms);
+            "payload", regular_file().stamp, kStallDeadline);
     });
     CHECK(r.status == BoundedStatus::TimedOut);
     CHECK(r.value.empty());
@@ -1246,7 +1251,8 @@ TEST_CASE("write: a set that lands after TimedOut leaves the retry changed, then
 
     FileEaResult first;
     yuzu::test::must_return_within(10s, "tag write, blocked in the set", [&] {
-        first = write_tag_ea_for_test(slot, setup_over(file, std::make_shared<Calls>()), "payload", hashed, 200ms);
+        first = write_tag_ea_for_test(slot, setup_over(file, std::make_shared<Calls>()), "payload", hashed,
+                                      kStallDeadline);
     });
     CHECK(first.status == BoundedStatus::TimedOut);
     CHECK(first.value.empty());
@@ -1296,7 +1302,7 @@ TEST_CASE("write: a set that fails after TimedOut stores nothing, and the retry 
     auto entered_f = file->entered.get_future();
 
     const auto first = write_tag_ea_for_test(slot, setup_over(file, std::make_shared<Calls>()), "payload", hashed,
-                                             200ms);
+                                             kStallDeadline);
     CHECK(first.status == BoundedStatus::TimedOut);
     REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
     file->gate.open();
