@@ -2134,11 +2134,12 @@ std::string stream_bytes(const std::wstring& path) {
 
 } // namespace
 
-TEST_CASE("write: a handle on a named stream leaves every stream as it was; the outcome is reported",
+TEST_CASE("read and write: a handle on a named stream answers query_failed and leaves every stream as it was",
           "[win_file_ea][bounded_os_call][agent]") {
+    constexpr std::uint32_t kStatusInvalidParameter = 0xC000000D; // STATUS_INVALID_PARAMETER
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
     const auto path = make_ea_file(dir, "abc.bin", "abc");
-    const std::wstring stream_path = path.wstring() + L":side";
+    const std::filesystem::path stream_path = path.wstring() + L":side";
     {
         const TestHandle created{CreateFileW(stream_path.c_str(), GENERIC_WRITE, kAllShares, nullptr, CREATE_NEW,
                                              FILE_ATTRIBUTE_NORMAL, nullptr)};
@@ -2149,26 +2150,36 @@ TEST_CASE("write: a handle on a named stream leaves every stream as it was; the 
     }
     const auto names_before = stream_names(path);
     REQUIRE(names_before.size() == 2);
+    const auto default_before = stamp_by_name(path);
 
-    const TestHandle on_stream{CreateFileW(stream_path.c_str(), GENERIC_READ, kAllShares, nullptr, OPEN_EXISTING,
-                                           FILE_ATTRIBUTE_NORMAL, nullptr)};
+    // The caller holds the stream through an attribute-only handle, and `expected` is the stamp that handle shows,
+    // as a caller that hashed the stream would hold it. A handle on a stream is a precondition on the caller
+    // (win_file_ea.hpp): the attribute query is refused for it, so the read is query_failed and the write, which
+    // compares through the same query first, makes no set.
+    const auto on_stream = open_attribute_only(stream_path);
     REQUIRE(on_stream.ok());
-    // What the calls answer through such a handle is a precondition of the caller (win_file_ea.hpp): it is
-    // reported here so a Windows run records it, and it pins nothing.
+    const auto expected = stamp_of(on_stream.h);
     const auto read = read_tag_ea_bounded(on_stream.h, 5s);
-    WARN("named stream read: status=" << static_cast<int>(read.status) << " outcome=" << static_cast<int>(read.outcome)
-                                      << " os_error=" << read.os_error << " nt_status=" << read.nt_status);
-    const auto write = write_tag_ea_bounded(on_stream.h, tag_bytes(), read.stamp, 5s);
-    WARN("named stream write: status=" << static_cast<int>(write.status)
-                                       << " outcome=" << static_cast<int>(write.outcome)
-                                       << " os_error=" << write.os_error << " nt_status=" << write.nt_status);
-    CHECK(read.status == BoundedStatus::Completed);
-    CHECK(write.status == BoundedStatus::Completed);
+    REQUIRE(read.status == BoundedStatus::Completed);
+    REQUIRE(read.outcome == FileEaOutcome::query_failed);
+    REQUIRE(read.nt_status == kStatusInvalidParameter);
+    REQUIRE(read.value.empty());
+    const auto write = write_tag_ea_bounded(on_stream.h, tag_bytes(), expected, 5s);
+    REQUIRE(write.status == BoundedStatus::Completed);
+    REQUIRE(write.outcome == FileEaOutcome::query_failed);
+    REQUIRE(write.nt_status == kStatusInvalidParameter);
 
-    // Whatever they answered, no stream was made, removed or altered.
-    CHECK(stream_names(path) == names_before);
-    CHECK(stream_bytes(path.wstring()) == "abc");
-    CHECK(stream_bytes(stream_path) == "stream-bytes");
+    // No stream was made, removed or altered, and the file holds no attribute.
+    REQUIRE(stream_names(path) == names_before);
+    REQUIRE(stream_bytes(path.wstring()) == "abc");
+    REQUIRE(stream_bytes(stream_path.wstring()) == "stream-bytes");
+    const auto default_after = stamp_by_name(path);
+    REQUIRE(default_after.size == default_before.size);
+    REQUIRE(default_after.mtime_s == default_before.mtime_s);
+    REQUIRE(default_after.mtime_ns == default_before.mtime_ns);
+    const auto on_default = open_attribute_only(path);
+    REQUIRE(on_default.ok());
+    check_ended(read_tag_ea_bounded(on_default.h, 5s), FileEaOutcome::absent);
 }
 
 namespace {
