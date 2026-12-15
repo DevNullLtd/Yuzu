@@ -1097,7 +1097,7 @@ TEST_CASE("walk key directories: a .ssh directory on a disk is read by file name
     }
 }
 
-TEST_CASE("walk pace: the governor's pace runs before every listing, page and read; a throwing hook is never a clean answer",
+TEST_CASE("walk pace: the governor's pace runs before every listing, page and read; a throwing hook ends the slice, never a clean answer",
           "[certificates_walk][pace]") {
     Rig rig;
     rig.add("/r/a/one.pem", leaf_pem());
@@ -1136,9 +1136,9 @@ TEST_CASE("walk pace: the governor's pace runs before every listing, page and re
             CHECK(log[i - 1] == "pace"); // each call is preceded by the pace hook
         }
 
-    // a hook that throws in a listing is that directory's gap, never a clean answer and never a failed slice with the
-    // cursor it was given: the root cannot be listed, so the unit reads partial|unreadable_directory at once and the
-    // slice finishes
+    // a hook that throws is contained: it ends the slice as the action's stop does (an interrupted answer with a cursor), it
+    // is never a clean answer, never a gap on a directory or a file that was not at fault and never a failed slice. The
+    // root's listing is the first paced call: the slice ends at once, reads nothing, and the unit is partial|slice_continues
     Rig throwing;
     throwing.add("/r/a.pem", leaf_pem());
     cw::WalkCtx ctx;
@@ -1146,15 +1146,16 @@ TEST_CASE("walk pace: the governor's pace runs before every listing, page and re
     const auto req = request_of();
     const Answer listing = run(walk_env(req, stages_over(throwing, "/r", ctx)), req);
     CHECK(listing.trailer().find("slice_failed") == std::string::npos);
-    CHECK(listing.cursor().empty());
-    CHECK(listing.trailer().find("coverage=partial") != std::string::npos);
+    CHECK_FALSE(listing.cursor().empty()); // the next slice starts where this one ended
+    CHECK(listing.count("cert") == 0);
+    CHECK(throwing.reads_from_zero == 0);
     std::string unit_state;
     for (const auto& row : listing.rows)
         if (row.starts_with("coverage|") && columns(row)[1] == "walk:/r")
             unit_state = columns(row)[3] + "|" + columns(row)[4];
-    CHECK(unit_state == "partial|unreadable_directory");
-    // a hook that throws only in a content read is that file's gap: the unit is partial|unreadable_file and the slice
-    // finishes with no certificate (the root's listing is the first paced call, the read of a.pem the second)
+    CHECK(unit_state == "partial|slice_continues");
+    // a hook that throws only in a content read cuts that file's read: the file is read again by the next slice, it is no
+    // gap, and the slice ends with no certificate (the root's listing is the first paced call, the read of a.pem the second)
     Rig reads;
     reads.add("/r/a.pem", leaf_pem());
     cw::WalkCtx read_ctx;
@@ -1165,14 +1166,14 @@ TEST_CASE("walk pace: the governor's pace runs before every listing, page and re
     };
     const Answer read_answer = run(walk_env(req, stages_over(reads, "/r", read_ctx)), req);
     CHECK(read_answer.trailer().find("slice_failed") == std::string::npos);
-    CHECK(read_answer.cursor().empty()); // a finished slice
+    CHECK_FALSE(read_answer.cursor().empty()); // an unfinished slice
     CHECK(read_answer.count("cert") == 0);
     CHECK(reads.reads_from_zero == 0); // the throw came before the read reached the file
     std::string read_unit;
     for (const auto& row : read_answer.rows)
         if (row.starts_with("coverage|") && columns(row)[1] == "walk:/r")
             read_unit = columns(row)[3] + "|" + columns(row)[4];
-    CHECK(read_unit == "partial|unreadable_file");
+    CHECK(read_unit == "partial|slice_continues");
     // the control: the same walk with a hook that does not throw delivers the file and the unit is complete
     Rig fine;
     fine.add("/r/a.pem", leaf_pem());
@@ -1181,6 +1182,98 @@ TEST_CASE("walk pace: the governor's pace runs before every listing, page and re
     const Answer fine_answer = run(walk_env(req, stages_over(fine, "/r", fine_ctx)), req);
     CHECK(fine_answer.count("cert") == 1);
     CHECK(fine_answer.trailer().find("coverage=complete") != std::string::npos);
+}
+
+TEST_CASE("walk pace: a stop raised during the pace reads nothing further, and the next slice reads the file",
+          "[certificates_walk][pace]") {
+    Rig rig;
+    rig.add("/r/a.pem", leaf_pem());
+    bool stop_up = false;
+    int paced_calls = 0;
+    cd::FileLeg leg = rig.leg();
+    leg.stop = [&] { return stop_up; };
+    // the root's listing is the first paced call, the read of a.pem the second: the stop comes up while the pace is
+    // sleeping before that read
+    const cd::Source source = cw::disk_source({"/r", "/r", {}}, cd::paced(leg, [&] {
+                                                   if (++paced_calls == 2)
+                                                       stop_up = true;
+                                               }),
+                                               false);
+    const cd::Chunk cut = source.read("", 256, 1u << 24);
+    REQUIRE(cut.ok);
+    CHECK(cut.interrupted);
+    CHECK_FALSE(cut.finished);
+    CHECK(cut.items.empty());
+    CHECK(cut.gaps.empty()); // the stop is no verdict on the file
+    CHECK(cut.unanswered.empty());
+    CHECK(rig.reads_from_zero == 0); // the content read was never made
+    stop_up = false;
+    std::string position = cut.end_position;
+    std::size_t items = 0;
+    std::size_t gaps = 0;
+    for (int guard = 0; guard < 20; ++guard) {
+        const cd::Chunk next = source.read(position, 256, 1u << 24);
+        REQUIRE(next.ok);
+        items += next.items.size();
+        gaps += next.gaps.size();
+        if (next.finished)
+            break;
+        position = next.end_position;
+    }
+    CHECK(items == 1); // the next slice reads the file the stop had cut
+    CHECK(gaps == 0);
+    CHECK(rig.reads_from_zero >= 1);
+}
+
+TEST_CASE("walk pace: a hook that throws ends the leg through its stop, and no read follows", "[certificates_walk][pace]") {
+    Rig rig;
+    rig.add("/r/a.pem", leaf_pem());
+    int calls = 0;
+    const cd::FileLeg leg = cd::paced(rig.leg(), [&] {
+        ++calls;
+        throw std::runtime_error("pace");
+    });
+    REQUIRE(leg.stop);
+    CHECK_FALSE(leg.stop()); // nothing has run yet
+    CHECK(leg.read_chunk("/r/a.pem", 0, 16).status == cd::rd::ReadStatus::busy);
+    CHECK(rig.reads_from_zero == 0);
+    CHECK(leg.stop()); // the slice is over
+    CHECK(leg.read_chunk("/r/a.pem", 0, 16).status == cd::rd::ReadStatus::busy);
+    CHECK(calls == 1); // a halted leg does not ask the hook again
+}
+
+TEST_CASE("walk pace: a source read the stop cuts after the pace, or whose pace threw, is not made", "[certificates_walk][pace]") {
+    int inner = 0;
+    cd::Source source;
+    source.id = "s";
+    source.kind = "machine";
+    source.read = [&](const std::string&, std::size_t, std::size_t) {
+        ++inner;
+        return cd::Chunk{};
+    };
+    const auto read_once = [&](const std::function<void()>& pace, const std::function<bool()>& stop) {
+        return cw::paced_sources({source}, pace, stop).front().read("p7", 4, 100);
+    };
+    bool stop_up = false;
+    const cd::Chunk cut = read_once([&] { stop_up = true; }, [&] { return stop_up; });
+    CHECK(cut.ok);
+    CHECK(cut.interrupted);
+    CHECK_FALSE(cut.finished);
+    CHECK(cut.end_position == "p7"); // the next slice asks for the same position
+    CHECK(cut.items.empty());
+    CHECK(inner == 0);
+    const cd::Chunk thrown = read_once([] { throw std::runtime_error("pace"); }, {});
+    CHECK(thrown.interrupted);
+    CHECK_FALSE(thrown.finished);
+    CHECK(thrown.end_position == "p7");
+    CHECK(inner == 0);
+    // the controls: no stop, or a stop that stays down, reads
+    const cd::Chunk fine = read_once([] {}, [] { return false; });
+    CHECK_FALSE(fine.interrupted);
+    CHECK(inner == 1);
+    const cd::Chunk no_stop = read_once([] {}, {});
+    CHECK_FALSE(no_stop.interrupted);
+    CHECK(inner == 2);
 }
 
 TEST_CASE("walk links: a link the walk skips makes its unit partial|reparse_point_not_read when the shell says so, and the file beside it is read",
@@ -2653,7 +2746,7 @@ TEST_CASE("walk pace: a paced source is the same kind of read as the one it wrap
     REQUIRE(file.content_reader());
     REQUIRE_FALSE(store.content_reader());
     int paces = 0;
-    const std::vector<cd::Source> paced = cw::paced_sources({file, store}, [&] { ++paces; });
+    const std::vector<cd::Source> paced = cw::paced_sources({file, store}, [&] { ++paces; }, {});
     REQUIRE(paced.size() == 2);
     CHECK(paced[0].content_reader());
     CHECK_FALSE(paced[1].content_reader());

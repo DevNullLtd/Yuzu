@@ -76,6 +76,7 @@
 #include <cstdlib>
 #include <expected>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -658,25 +659,49 @@ struct FileLeg {
     std::function<bool()> stop; ///< empty: never
 };
 
-/// `pace` runs before every listing, every page and every content read: the slice governor's duty cycle and yield.
+/// Runs `pace`, the slice governor's duty cycle and yield, and says whether the read that follows may be made: false when
+/// the hook threw (`halted` is then set: the slice ends as if the stop were up) or when the stop is up after it, since the
+/// pace can sleep past the action's deadline and a read made then runs beyond it (#9682).
+[[nodiscard]] inline bool pace_allows(const std::function<void()>& pace, const std::function<bool()>& stop, bool& halted) {
+    try {
+        pace();
+        return !(stop && stop());
+    } catch (...) { // fixed text: what() of a hook can carry a path
+        spdlog::warn("certificates: the pace hook ended with an exception");
+        halted = true;
+        return false;
+    }
+}
+
+/// `pace` runs before every listing, every page and every content read: the slice governor's duty cycle and yield. A
+/// content read the stop cuts after the pace is not made: it answers `busy` at once, and the file's reader treats a failed
+/// read made while the stop is up as cut, never as a verdict on the file (the walker asks the stop before each listing and
+/// each entry, and a listing is one bounded call). A hook that throws ends the slice through the leg's stop.
 [[nodiscard]] inline FileLeg paced(FileLeg leg, std::function<void()> pace) {
     if (!pace)
         return leg;
+    const auto halted = std::make_shared<bool>(false);
+    leg.stop = [inner = std::move(leg.stop), halted] { return *halted || (inner && inner()); };
+    const auto pace_then = [pace, halted, stop = leg.stop] { return !*halted && pace_allows(pace, stop, *halted); };
     if (leg.fs.list)
-        leg.fs.list = [inner = std::move(leg.fs.list), pace](const std::string& dir, std::size_t cap) {
-            pace();
+        leg.fs.list = [inner = std::move(leg.fs.list), pace_then](const std::string& dir, std::size_t cap) {
+            (void)pace_then();
             return inner(dir, cap);
         };
     if (leg.fs.list_page)
-        leg.fs.list_page = [inner = std::move(leg.fs.list_page), pace](const std::string& dir, const fsw::ListFloor& floor,
-                                                                      std::size_t cap, const std::function<bool()>& stop) {
-            pace();
+        leg.fs.list_page = [inner = std::move(leg.fs.list_page), pace_then](const std::string& dir, const fsw::ListFloor& floor,
+                                                                           std::size_t cap, const std::function<bool()>& stop) {
+            (void)pace_then();
             return inner(dir, floor, cap, stop);
         };
     if (leg.read_chunk)
-        leg.read_chunk = [inner = std::move(leg.read_chunk), pace](const std::string& path, std::uint64_t offset,
-                                                                  std::size_t max_bytes) {
-            pace();
+        leg.read_chunk = [inner = std::move(leg.read_chunk), pace_then](const std::string& path, std::uint64_t offset,
+                                                                       std::size_t max_bytes) {
+            if (!pace_then()) {
+                rd::Chunk cut;
+                cut.status = rd::ReadStatus::busy;
+                return cut;
+            }
             return inner(path, offset, max_bytes);
         };
     return leg;
@@ -1172,6 +1197,9 @@ struct Located {
             }
             return emit_gap(path, {"partial", "deadline_exceeded"});
         };
+        // A read that failed while the action's stop is up is no verdict on the file: the paced leg answers a read it did not
+        // make once the stop is up, so such a read is cut, as one the stop ended.
+        const auto stopped_now = [&] { return leg.stop && leg.stop(); };
         // The signature of ONE image the sniff classified as PE or Mach-O (ADR-3010 D10f): its headers and each signature
         // region are read by range, never the whole file, all through one running budget (detail::RangeReader). Each
         // region is read twice and compared before anything is parsed; every chunk carries the sniff's stamp. A read that
@@ -1189,7 +1217,7 @@ struct Located {
                                          const rd::FileStamp& stamp) -> bool {
             detail::RangeReader ranges(leg, path, stamp, leg.fs.now() + kFileReadDeadline);
             const auto ended_short = [&]() -> bool {
-                if (ranges.stop() == detail::RangeStop::stopped)
+                if (ranges.stop() == detail::RangeStop::stopped || (ranges.stop() == detail::RangeStop::failed && stopped_now()))
                     return cut(path);
                 note_unanswered(ranges.status(), ranges.cause());
                 return emit_gap(path, detail::range_gap(ranges));
@@ -1293,6 +1321,8 @@ struct Located {
                 rd::ReadResult sniff = rd::read_bounded(
                     [&](std::uint64_t off, std::size_t n) { return leg.read_chunk(path, off, n); }, 0,
                     budget_of(kSniffBytes, kSniffBytes), leg.fs.now, leg.stop);
+                if (sniff.stop == rd::ReadStop::failed && stopped_now())
+                    return cut(path);
                 if (sniff.stop == rd::ReadStop::failed) { // a file that could not be sniffed is a gap, never a clean miss
                     note_unanswered(sniff.status, sniff.cause);
                     if (const auto gap = detail::read_gap(sniff.status, sniff.cause))
@@ -1334,7 +1364,7 @@ struct Located {
             rd::ReadResult read = read_whole();
             Found f;
             f.path = path;
-            if (read.stop == rd::ReadStop::stopped) // what a cut read held is read again, never parsed in part
+            if (read.stop == rd::ReadStop::stopped || (read.stop == rd::ReadStop::failed && stopped_now())) // what a cut read held is read again, never parsed in part
                 return cut(path);
             if (root.verify_multi_chunk && read.stop != rd::ReadStop::failed && chunk_calls > 1) {
                 // The first read is classified BEFORE the second: one cut by the clock is that, never a content change
@@ -1344,6 +1374,8 @@ struct Located {
                 rd::ReadResult again = read_whole();
                 // The second read is classified BEFORE its content is compared: one that failed or was cut is that,
                 // never a content change. In every case nothing from the file is parsed or emitted.
+                if (again.stop == rd::ReadStop::failed && stopped_now())
+                    return cut(path);
                 if (again.stop == rd::ReadStop::failed && again.status != rd::ReadStatus::changed) {
                     note_unanswered(again.status, again.cause);
                     if (const auto gap = detail::read_gap(again.status, again.cause))

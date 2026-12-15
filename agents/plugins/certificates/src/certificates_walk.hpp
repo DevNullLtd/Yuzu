@@ -316,15 +316,25 @@ struct WalkCtx {
 };
 
 /// `plan` with `pace` run before every read of every source. A store or a keychain has no leg to pace, and a file source
-/// also paces its own listings and reads (its shell builds its leg through `cd::paced`).
-[[nodiscard]] inline std::vector<cd::Source> paced_sources(std::vector<cd::Source> plan, const std::function<void()>& pace) {
+/// also paces its own listings and reads (its shell builds its leg through `cd::paced`). A read the stop cuts after the pace
+/// is not made, and one whose pace threw is not made either: both answer an interrupted chunk at the position they were
+/// asked for, so the slice ends there and the next one reads it (#9682).
+[[nodiscard]] inline std::vector<cd::Source> paced_sources(std::vector<cd::Source> plan, const std::function<void()>& pace,
+                                                           const std::function<bool()>& stop) {
     if (!pace)
         return plan;
     for (cd::Source& s : plan)
         if (s.read) {
             const bool content_reader = s.read.content_reader; // the wrapper is the same kind of read as what it wraps
-            s.read = [inner = std::move(s.read), pace](const std::string& position, std::size_t max_items, std::size_t max_bytes) {
-                pace();
+            s.read = [inner = std::move(s.read), pace, stop](const std::string& position, std::size_t max_items, std::size_t max_bytes) {
+                bool halted = false;
+                if (!cd::pace_allows(pace, stop, halted)) {
+                    cd::Chunk cut;
+                    cut.finished = false;
+                    cut.interrupted = true;
+                    cut.end_position = position;
+                    return cut;
+                }
                 return inner(position, max_items, max_bytes);
             };
             s.read.content_reader = content_reader;
@@ -358,8 +368,8 @@ using LegFn = std::function<cd::FileLeg(const WalkUnit&, const std::function<boo
         return *cache;
     };
     std::vector<cd::Stage> stages;
-    const auto paced_plan = [pace = ctx.platform.pace](PlanFn plan) -> PlanFn {
-        return [pace, plan = std::move(plan)] { return paced_sources(plan(), pace); };
+    const auto paced_plan = [pace = ctx.platform.pace, stop = ctx.platform.stop](PlanFn plan) -> PlanFn {
+        return [pace, stop, plan = std::move(plan)] { return paced_sources(plan(), pace, stop); };
     };
     stages.push_back({paced_plan(std::move(discover_plan)), true});
     stages.push_back({paced_plan(std::move(scan_plan)), true});
