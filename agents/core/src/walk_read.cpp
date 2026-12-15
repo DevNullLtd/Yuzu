@@ -77,6 +77,9 @@ namespace fsr = yuzu::shared::fs_read;
 SingleFlightSlot& g_page_slot = win::detail::new_slot();
 SingleFlightSlot& g_stamp_slot = win::detail::new_slot();
 SingleFlightSlot& g_hash_slot = win::detail::new_slot();
+#if !defined(_WIN32)
+SingleFlightSlot& g_mounts_slot = win::detail::new_slot();
+#endif
 
 std::atomic<void (*)()> g_test_hook{nullptr};
 
@@ -467,6 +470,16 @@ void set_walk_read_hook_for_test(void (*hook)()) noexcept { g_test_hook.store(ho
 } // namespace detail
 
 // The driver is instantiated here so every byte the detached threads run is agent-core text.
+
+#if !defined(_WIN32)
+WalkMountsRead read_walk_mounts(std::shared_ptr<std::atomic<bool>> cancel, std::chrono::milliseconds deadline) {
+    return bounded<WalkMountsRead>(g_mounts_slot, deadline, cancel, [] {
+        WalkMountsRead out;
+        out.table = fsw::read_mount_table(fsw::MountKeep{});
+        return out;
+    });
+}
+#endif
 
 WalkPageRead read_walk_page(const WalkVolume& volume, const std::string& dir, const fsw::ListFloor& floor,
                             std::size_t cap, std::shared_ptr<std::atomic<bool>> cancel,

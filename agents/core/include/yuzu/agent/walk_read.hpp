@@ -22,6 +22,10 @@
 
 #include <fs_read.hpp> // FileStamp (agents/shared)
 #include <fs_walk.hpp> // ListResult, ListFloor
+#if !defined(_WIN32)
+#include <mount_table_read.hpp> // MountTable
+#include <optional>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -40,6 +44,20 @@ struct HandleHashResult;
 /// The longest a page or a stamp waits. A page is at most the walker's page cap of names.
 inline constexpr std::chrono::milliseconds kWalkPageDeadline{60'000};
 inline constexpr std::chrono::milliseconds kWalkStampDeadline{10'000};
+
+#if !defined(_WIN32)
+/// The longest the mount table read waits.
+inline constexpr std::chrono::milliseconds kWalkMountsDeadline{10'000};
+
+struct WalkMountsRead {
+    BoundedStatus status{BoundedStatus::Rejected};
+    std::optional<yuzu::shared::MountTable> table; ///< empty: the read failed or did not complete
+};
+
+/// Every mount of the device (fsw::read_mount_table, kept whole).
+[[nodiscard]] YUZU_EXPORT WalkMountsRead read_walk_mounts(std::shared_ptr<std::atomic<bool>> cancel,
+                                                          std::chrono::milliseconds deadline);
+#endif
 
 /// The volume a read is made on.
 struct WalkVolume {
