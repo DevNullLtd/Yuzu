@@ -90,6 +90,45 @@ TEST_CASE("T29 extract_one: string, integer, bool", "[outbound_extraction]") {
           std::expected<std::string, ExtractFault>{"x"});
 }
 
+TEST_CASE("T29 extract_one: a reference of empty text or a boolean is unreadable",
+          "[outbound_extraction]") {
+    // A reference must name a record: "" names nothing and true or false is not an identifier.
+    // Only a spec marked as the reference is held to this; the same values stay readable for any
+    // other spec (the case above).
+    auto ref_spec = [](std::string_view p) {
+        ExtractionSpec e = json_spec(p);
+        e.is_reference = true;
+        return e;
+    };
+    const auto read_ref = [&](const char* body) {
+        const json doc = json::parse(body);
+        return extract_one(ref_spec("/v"), &doc, {});
+    };
+    const auto empty = read_ref(R"({"v":""})");
+    REQUIRE_FALSE(empty.has_value());
+    CHECK(empty.error() == ExtractFault::Absent);
+    for (const char* body : {R"({"v":true})", R"({"v":false})"}) {
+        INFO(body);
+        const auto r = read_ref(body);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == ExtractFault::NotScalar);
+    }
+    // Positive twins: any other string, and the integer 0, name a record.
+    CHECK(read_ref(R"({"v":"0"})") == std::expected<std::string, ExtractFault>{"0"});
+    CHECK(read_ref(R"({"v":" "})") == std::expected<std::string, ExtractFault>{" "});
+    CHECK(read_ref(R"({"v":0})") == std::expected<std::string, ExtractFault>{"0"});
+    CHECK(read_ref(R"({"v":"false"})") == std::expected<std::string, ExtractFault>{"false"});
+    // A header reference with an empty value names nothing either; a non-reference header spec
+    // keeps the empty value.
+    ExtractionSpec header_ref = header_spec("Location");
+    header_ref.is_reference = true;
+    const Hdrs empty_header = {{"Location", ""}};
+    const auto h = extract_one(header_ref, nullptr, HeaderView{empty_header});
+    REQUIRE_FALSE(h.has_value());
+    CHECK(h.error() == ExtractFault::Absent);
+    CHECK(from_header("Location", empty_header) == std::expected<std::string, ExtractFault>{""});
+}
+
 TEST_CASE("T29 extract_one: float, null, object, array give NotScalar", "[outbound_extraction]") {
     for (const char* body : {R"({"v":1.5})", R"({"v":5.0})", R"({"v":1e3})", R"({"v":null})",
                              R"({"v":{}})", R"({"v":{"a":1}})", R"({"v":[]})", R"({"v":[1]})"}) {

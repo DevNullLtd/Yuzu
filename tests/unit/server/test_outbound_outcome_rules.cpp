@@ -643,6 +643,50 @@ TEST_CASE("T27 reference extraction failure gives EffectAssumed", "[outbound_out
     CHECK_FALSE(none.evaluation.undecidable); // the rule needed no body; only the extraction did
 }
 
+TEST_CASE("T27 a reference of empty text or a boolean gives EffectAssumed", "[outbound_outcome]") {
+    const auto d = mutation({status_rule(200, 299, RuleOutcome::Delivered)}, {},
+                            {json_spec("ref", "/id", true), json_spec("note", "/note")});
+    // The reference names no record: an assumed effect, the rule still decided, the fault is
+    // recorded as the reference's name and a code, and the other value is still kept.
+    for (const auto& [body, code] : std::vector<std::pair<std::string, ExtractFault>>{
+             {R"({"id":"","note":"x"})", ExtractFault::Absent},
+             {R"({"id":true,"note":"x"})", ExtractFault::NotScalar},
+             {R"({"id":false,"note":"x"})", ExtractFault::NotScalar}}) {
+        INFO(body);
+        const auto v = eval(d, Resp{200, body, {}, false});
+        CHECK(v.evaluation.outcome == Out::EffectAssumed);
+        CHECK(v.evaluation.by_rule);
+        CHECK(v.evaluation.rule_index == std::optional<std::size_t>{0});
+        CHECK_FALSE(v.evaluation.undecidable);
+        CHECK_FALSE(v.extracted.reference.has_value());
+        REQUIRE(v.extracted.faults.size() == 1);
+        CHECK(v.extracted.faults[0] == std::pair<std::string, ExtractFault>{"ref", code});
+        CHECK(v.extracted.values.size() == 1);
+    }
+    // Positive twins: a reference of "0" or the integer 0 is read.
+    for (const char* body : {R"({"id":"0"})", R"({"id":0})"}) {
+        INFO(body);
+        const auto v = eval(d, Resp{200, body, {}, false});
+        CHECK(v.evaluation.outcome == Out::Delivered);
+        CHECK(v.extracted.reference == std::optional<std::string>{"0"});
+    }
+    // Any other spec keeps its current handling: an empty or boolean value is a value.
+    const auto note = eval(d, Resp{200, R"({"id":"a","note":""})", {}, false});
+    CHECK(note.evaluation.outcome == Out::Delivered);
+    REQUIRE(note.extracted.values.size() == 1);
+    CHECK(note.extracted.values[0] == std::pair<std::string, std::string>{"note", ""});
+    const auto flag = eval(d, Resp{200, R"({"id":"a","note":true})", {}, false});
+    CHECK(flag.extracted.values[0] == std::pair<std::string, std::string>{"note", "true"});
+    // A header reference with an empty value names nothing.
+    const auto hdr = mutation({status_rule(201, 201, RuleOutcome::Delivered)}, {},
+                              {header_spec("where", "Location", true)});
+    const auto h = eval(hdr, Resp{201, "", {{"Location", ""}}, false});
+    CHECK(h.evaluation.outcome == Out::EffectAssumed);
+    REQUIRE(h.extracted.faults.size() == 1);
+    CHECK(h.extracted.faults[0] ==
+          std::pair<std::string, ExtractFault>{"where", ExtractFault::Absent});
+}
+
 TEST_CASE("T27 header reference with an unusable body (B3): status-only rule 201 to delivered, "
           "empty body, header reference present gives Delivered with reference set; the same "
           "response without the header gives EffectAssumed; a JSON pointer reference on the same "
