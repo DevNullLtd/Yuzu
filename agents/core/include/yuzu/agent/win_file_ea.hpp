@@ -1,0 +1,182 @@
+#pragma once
+
+/**
+ * win_file_ea.hpp -- bounded read and write of ONE NTFS extended attribute (the file tag) on a file the
+ * caller already holds open (ADR-3008).
+ *
+ * WHY THIS LIVES IN AGENT-CORE
+ * ----------------------------
+ * The attribute calls have no deadline of their own: a stalled volume or a hung filter driver holds them for
+ * ever. Bounding the wait needs a detached worker, whose code must not live in a plugin the agent can unload
+ * (see bounded_single_flight.hpp). A plugin calls the exported functions and never the driver. No plugin
+ * calls them in this build, and a lexical gate (tests/test_bounded_os_call_lexical.py, item (k)) refuses a
+ * plugin that names either.
+ *
+ * WHAT ONE CALL DOES (Windows)
+ * ----------------------------
+ * The caller passes a file HANDLE it holds, as `void*` (this header names no Windows type). The call
+ * duplicates that handle on the calling thread and does everything else on a worker thread, which owns the
+ * duplicate. The worker judges the duplicate (a refusal is answered before any attribute-right open), opens
+ * the file ONCE more with ReOpenFile on the duplicate asking only attribute rights (read: read EA, read
+ * attributes, synchronize; write adds write EA; every share mode; never a data right, never backup
+ * semantics), and judges and identifies that handle again. The caller's handle, its position and its access
+ * rights are never used for the attribute calls.
+ *
+ * The attribute is ONE fixed name, kFileTagEaName, of at most kFileTagEaMaxValueBytes bytes. The name is not
+ * a parameter: a generic writer could set the attributes other writers own. A read is one NtQueryEaFile for
+ * that one name into a fixed, zeroed buffer of kEaQueryBufferBytes (win_file_ea.cpp), never resized; only the
+ * bytes the OS says it returned are decoded. A write is one NtSetEaFile of one record, so every other
+ * attribute of the file is untouched; it removes nothing to make room (a full attribute space is `ea_limit`).
+ *
+ * WHAT IT REFUSES, BEFORE ANY ATTRIBUTE-RIGHT OPEN
+ * ------------------------------------------------
+ * The attributes of the held handle are judged first (content_read_refusal, fs_walk_win.hpp): a directory, a
+ * device or a handle that is not a disk file is `not_regular`; a file with the offline, recall-on-open or
+ * recall-on-data-access attribute is `placeholder`; any other reparse point is `link`. The same judgment is
+ * made again on the attribute handle before its first query. A write of an empty value, or of more than
+ * kFileTagEaMaxValueBytes bytes, is `invalid_value` with no OS call: a zero-length set would delete the
+ * attribute.
+ *
+ * THE DEFAULT DATA STREAM. The tag is one attribute of the file and describes the file's default data
+ * stream. The caller holds a handle on that stream. The calls open, create, alter and remove no stream, and
+ * a handle on another stream is not told apart: that is a precondition on the caller, not something the
+ * call checks. tests/unit/test_win_file_ea.cpp pins what such a handle does and that every stream is left as
+ * it was.
+ *
+ * WHAT `changed` MEANS
+ * --------------------
+ * A write takes `expected`, the stamp the handle hash returned for the same file (fs_read::FileStamp: volume,
+ * file id, size, last-write time and change time). Any difference between `expected` and the file's stamp
+ * (taken on the held handle, again on the attribute handle, and before and after the comparison read) is
+ * `changed` and nothing is written: the file is not the one the digest describes. A read is `changed` when
+ * the stamp moves while it runs, or when the attribute handle is another file than the held one. The change
+ * time is part of the stamp, so a file whose metadata is touched between the hash and the write stays
+ * untagged until it is hashed again.
+ *
+ * `unchanged` is a write that found the attribute already holding exactly the bytes asked: no set call is
+ * made, and the stamp that comes back is the one read after the comparison.
+ *
+ * AFTER A TimedOut WRITE. A write that answers TimedOut can still land when the OS returns, and the caller
+ * records nothing from it. A write that landed moved the file's change time, so a retry with the same
+ * `expected` answers `changed` before any attribute-right open; the caller then hashes the file again, and
+ * the write that follows finds the stored bytes equal (the tag binds no change time, so the same content
+ * seals to the same bytes) and answers `unchanged` with no set call. A write that did not land is written by
+ * the retry. The cost of a late write is one more hash of that file, never a wrong tag.
+ *
+ * RESIDUALS
+ * ---------
+ *   - Change detection is by stamp (fs_read.hpp lists what a stamp cannot see: a rewrite inside one timestamp
+ *     tick, a volume that keeps no change time, a writer that resets it).
+ *   - A volume that keeps no extended attributes answers `unsupported`. A file the OS reports no attribute for
+ *     is `absent`, so `absent` on a volume this header does not name is not proof that attributes are kept.
+ *   - What the OS answers through a handle on a named stream is measured by the Windows test, not assumed.
+ *
+ * ONE CALL IN FLIGHT, ABANDONED WORKERS
+ * -------------------------------------
+ * Reads and writes share one slot and one deadline, kFileEaDeadline: the calls take milliseconds. A call that
+ * finds a healthy call in flight waits for it inside its own deadline. A call past its deadline answers
+ * `TimedOut`; its worker stays blocked until the OS returns, and callers are answered `Abandoned` until it
+ * has. A refusal by the outstanding-call ceiling, and a setup that cannot be made (the call's buffers cannot
+ * be allocated), is `Rejected`: no worker runs and the duplicate is closed on the calling thread. A throw
+ * inside the worker answers `Completed` with outcome `unknown`, never `TimedOut`. The write has no cancel
+ * flag: one short call under a ceiling checks its own stop point before the set.
+ *
+ * WHO CLOSES THE HANDLES. The duplicate is made on the calling thread, the only thread on which the caller's
+ * handle is known to be open, and handed to the worker: once a call is admitted the worker is the sole owner
+ * of the duplicate and of the attribute handle, and closes both on its own thread, inside its body, before the
+ * slot is freed (a worker blocked in an OS call closes them after the OS returns, and only then frees the
+ * slot). A call whose worker never runs closes its unused duplicate on the calling thread.
+ *
+ * THE RESULT. `status` says whether the call completed (BoundedStatus); every other field is empty unless it
+ * is Completed. `outcome` is the typed cause and is never collapsed; `value` is the attribute only when a read
+ * is `ok`; `stamp` is set for `ok` and `unchanged`; an OS error that is not mapped keeps its code in
+ * `os_error`, and the status the attribute call answered keeps its NTSTATUS in `nt_status`.
+ *
+ * NO PRIVILEGE, NO LOGGING. The calls enable no privilege and open without backup intent, so the rights of the
+ * account the agent runs as decide every open. They log nothing: the typed result is the report.
+ *
+ * NON-WINDOWS builds answer Completed with `unsupported` before any worker starts.
+ */
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+
+#include <fs_read.hpp> // fs_read::FileStamp (agents/shared)
+
+#include <yuzu/agent/bounded_status.hpp>
+#include <yuzu/agent/win_file_hash.hpp> // HandleHashFacts: what a handle says about its file
+#include <yuzu/plugin.h>                // YUZU_EXPORT
+
+namespace yuzu::agent::win {
+
+/// The one attribute the calls read and write. Not a parameter.
+inline constexpr std::string_view kFileTagEaName = "YUZU.IMPRINT";
+/// The longest value a call reads or writes (a file tag is 50 bytes).
+inline constexpr std::size_t kFileTagEaMaxValueBytes = 128;
+/// The deadline every call is clamped to. The calls take milliseconds on a healthy volume; the figure is
+/// recorded in ADR-3008 D6 with the volume, identity and load it was measured under.
+inline constexpr std::chrono::milliseconds kFileEaDeadline{5000};
+
+/// Why a Completed call ended. Never collapsed: each cause keeps its own value.
+enum class FileEaOutcome {
+    ok,                ///< read: `value` and `stamp` are the attribute; write: the attribute was written, `stamp` is the file's after it
+    absent,            ///< read: the file has no attribute under the name (or an empty one)
+    unchanged,         ///< write: the attribute already held exactly these bytes; nothing was written
+    changed,           ///< the stamp differs from `expected`, moved during the call, or the attribute handle is another file
+    timeout,           ///< the call's own stop point passed before the set; nothing was written
+    not_regular,       ///< a directory, a device or not a disk file
+    link,              ///< a reparse point that is not a placeholder
+    placeholder,       ///< an offline or recall-on-open or recall-on-data-access file
+    truncated,         ///< read: the attribute is larger than kFileTagEaMaxValueBytes or than the query buffer; no bytes are returned
+    ea_limit,          ///< write: the file's attribute space cannot take the record; nothing was removed to make room
+    invalid_value,     ///< write: the value is empty or longer than kFileTagEaMaxValueBytes; no OS call was made
+    unsupported,       ///< this build or this volume keeps no extended attributes
+    read_only,         ///< write: the media or the file is write protected
+    access_denied,     ///< refused for the account's rights, at an open or at the set
+    sharing_violation, ///< refused because another handle holds the file
+    reopen_failed,     ///< the one attribute-right open failed for another cause; `os_error` is its code
+    query_failed,      ///< the attribute query failed or answered bytes that do not decode; `nt_status` is its status
+    set_failed,        ///< the set failed for another cause; `nt_status` is its status
+    unknown,           ///< a failure no other value names (an invalid handle, a failed stamp query, a throw); `os_error` is its code when it has one
+};
+
+struct FileEaResult {
+    BoundedStatus status = BoundedStatus::Rejected;
+    FileEaOutcome outcome = FileEaOutcome::unknown; ///< meaningful only when status is Completed
+    std::uint32_t os_error = 0;                     ///< the OS code of a failure, else 0
+    std::uint32_t nt_status = 0;                    ///< the NTSTATUS of a failed attribute call, else 0
+    std::string value;                              ///< a read's bytes, only when outcome is ok
+    yuzu::shared::fs_read::FileStamp stamp;         ///< only when outcome is ok or unchanged
+};
+
+/// What one NtQueryEaFile answered: its status, the byte count the OS reports, and the whole fixed buffer.
+/// The op never trims and never decodes; the portable flow decodes only the returned count.
+struct EaQueryReply {
+    std::uint32_t nt_status = 0;
+    std::uint64_t returned = 0;
+    std::span<const std::byte> storage; ///< valid while the ops that returned it live
+};
+
+/// The OS calls the worker makes, injected by a test. Each answers its failure as an OS error code (or an
+/// NTSTATUS for the two attribute calls). The closures own everything they touch: they run on a worker that
+/// can outlive the call.
+struct FileEaOps {
+    using Facts = std::function<std::expected<HandleHashFacts, std::uint32_t>()>;
+    Facts held_facts;                                   ///< of the caller's file, through the duplicate
+    std::function<std::uint32_t()> reopen;              ///< the ONE attribute-right open: 0, or the OS error
+    Facts ea_facts;                                     ///< of the attribute handle, once it is open
+    std::function<EaQueryReply()> query;                ///< NtQueryEaFile for kFileTagEaName
+    std::function<std::uint32_t(std::string_view record)> set; ///< NtSetEaFile of one record: its NTSTATUS
+};
+
+/// Builds the ops on the calling thread; a throw, or null ops, is `Rejected`.
+using FileEaSetup = std::function<std::unique_ptr<FileEaOps>()>;
+
+} // namespace yuzu::agent::win
