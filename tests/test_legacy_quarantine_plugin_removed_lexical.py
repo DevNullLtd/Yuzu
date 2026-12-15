@@ -10,8 +10,11 @@ old plugin's files, actions, rule or chain prefixes, definition ids or the
 plugin itself.
 
 It is a source-text check (no build, no network). Files are enumerated with
-`git ls-files`, falling back to a directory walk that skips build and vendored
-trees when git is unavailable (precedent: test_docker_context_embeds_lexical.py).
+`git ls-files` (through scripts/ci/bounded_git.py), falling back to a directory
+walk that skips build and vendored trees when the listing fails (git is
+unavailable or overruns; precedent: test_docker_context_embeds_lexical.py).
+A file the gate reads that is skip-worktree fails the gate instead: the walk
+would read its absent or stale work-tree copy.
 
 The PATTERNS list is the one source of truth: the `git grep` in the PRQ.2 plan's
 verification step is a copy of it, and the self-test below proves each pattern
@@ -28,6 +31,8 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, os.path.join(REPO, "scripts", "ci"))
+import bounded_git  # noqa: E402  (bounded git listing, #9637)
 THIS = "tests/test_legacy_quarantine_plugin_removed_lexical.py"
 
 # A name character: a pattern anchored with this must not fire inside a longer identifier
@@ -142,15 +147,14 @@ def hits_in(text):
 
 def tracked_files():
     try:
-        out = subprocess.run(
-            # Tracked files only. `--others` also lists untracked files, and a shared CI workspace holds
-            # leftovers of earlier jobs (e.g. *.gcov files named after a plugin that has since been
-            # removed): the gate would read them all (96 s) and report them as offenders.
-            ["git", "-C", REPO, "ls-files", "-z", "--cached"],
-            capture_output=True, check=True, timeout=120,
-        ).stdout
-        return [p for p in out.decode("utf-8", "replace").split("\0") if p]
-    except (OSError, subprocess.SubprocessError):
+        # Tracked files only. `--others` also lists untracked files, and a shared CI workspace holds
+        # leftovers of earlier jobs (e.g. *.gcov files named after a plugin that has since been
+        # removed): the gate would read them all (96 s) and report them as offenders. Every listed
+        # file outside the history allowlist is read, so a skip-worktree one among them is refused.
+        return bounded_git.ls_files(REPO, "--cached", reads=lambda rel: not allowlisted(rel))
+    except bounded_git.SkipWorktreeError:
+        raise  # the walk below would read the absent or stale copy
+    except RuntimeError:
         pass
     # No git: walk the tree, skipping build and vendored directories.
     files = []

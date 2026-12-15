@@ -26324,7 +26324,7 @@ void RestApiV1::register_routes(
                     sse.event_type = served->event_type;
                     sse.data = std::to_string(served->id) + "\n" +
                                detail::make_event_envelope(exec_id_for_capture, *served);
-                    detail::enqueue_capped(sink_state, std::move(sse));
+                    detail::enqueue_bounded(sink_state, std::move(sse));
                     sink_state->cv.notify_one();
                 } catch (...) {
                     // A projection failure drops the event for this confined stream.
@@ -26348,21 +26348,29 @@ void RestApiV1::register_routes(
                 // also includes the shutdown close-signal — see
                 // StreamBudget::closing()'s doc comment.
                 sink_state->cv.wait_for(lk, std::chrono::seconds(3), [&] {
-                    return !sink_state->queue.empty() || sink_state->closed.load() ||
-                           sink_state->pre_emit.has_value() ||
+                    return !sink_state->queue.empty() || sink_state->dropped_total.load() > 0 ||
+                           sink_state->closed.load() || sink_state->pre_emit.has_value() ||
                            (stream_budget && stream_budget->closing());
                 });
                 if (sink_state->closed.load() || (stream_budget && stream_budget->closing()))
                     return false;
 
+                // Everything below writes to the socket, so none of it may run with
+                // the connection mutex held: a bus listener takes that mutex to
+                // enqueue, and its publisher may be holding a per-run lock. Take the
+                // queued events and the dropped count together (so the gap is
+                // reported ahead of the events it precedes), then release.
+                // Dropped-events count: reset atomically with the report so a worker
+                // that disconnects mid-burst does not see the same drop reported on
+                // the next reconnect.
+                const auto dropped_now = sink_state->dropped_total.exchange(0);
+                auto batch = detail::take_queued_events(lk, *sink_state);
+
                 // Pre-emit synthetic — drained FIRST and out-of-band of
                 // the bounded queue so a publisher burst cannot evict
                 // it. Currently only used by the replay-gap signal at
                 // handler setup. If multiple synthetics ever need this
-                // slot, promote `pre_emit` to a small deque. Releases
-                // and re-acquires the mutex around the write so the
-                // socket I/O doesn't hold the listener path open.
-                lk.unlock();
+                // slot, promote `pre_emit` to a small deque.
                 if (auto pre = sink_state->take_pre_emit(); pre.has_value()) {
                     std::string id_part;
                     std::string data_part;
@@ -26377,17 +26385,8 @@ void RestApiV1::register_routes(
                     if (!s.write(out.data(), out.size()))
                         return false;
                 }
-                lk.lock();
 
-                // Dropped-events synthetic envelope. Read the
-                // current dropped total under the queue mutex so
-                // the report is consistent with the queue state
-                // the provider is about to drain. Emit ONCE per
-                // batch of drops (we snapshot, then zero the
-                // counter atomically with the report) so a worker
-                // that disconnects mid-burst doesn't see the
-                // same drop reported on the next reconnect.
-                auto dropped_now = sink_state->dropped_total.exchange(0);
+                // Dropped-events synthetic envelope, emitted ONCE per batch of drops.
                 if (dropped_now > 0) {
                     if (metrics_registry) {
                         metrics_registry
@@ -26407,10 +26406,7 @@ void RestApiV1::register_routes(
                         return false;
                 }
 
-                while (!sink_state->queue.empty()) {
-                    auto ev = std::move(sink_state->queue.front());
-                    sink_state->queue.pop_front();
-
+                for (auto& ev : batch) {
                     // Split <id>\n<envelope_json>. The listener
                     // queued in that shape; peel back here to
                     // emit the SSE `id:` line the spec requires
