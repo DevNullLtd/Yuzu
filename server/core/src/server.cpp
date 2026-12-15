@@ -23787,6 +23787,79 @@ private:
         const software_sync::UnfilteredFn sync_unfiltered_fn = [this](const auth::Session& sess) {
             return !derive_exec_visible(sess).has_value();
         };
+        // The action-catalogue providers. Named so HardwareRoutes (the Actions lens and its REST
+        // twin) and MCP list_device_actions receive the SAME closures.
+        // The connected agent's advertised plugins/actions, copied into the gRPC-free
+        // HwPluginActions shape.
+        const HardwareRoutes::ActionsFn hw_actions_fn =
+            [this](const std::string& id) -> std::optional<std::vector<HwPluginActions>> {
+            auto sess = registry_.get_session(id);
+            if (!sess)
+                return std::nullopt;
+            std::vector<HwPluginActions> out;
+            out.reserve(sess->plugin_meta.size());
+            for (const auto& pm : sess->plugin_meta)
+                out.push_back({pm.name, pm.version, pm.actions});
+            return out;
+        };
+        const HardwareRoutes::ClassifyFn hw_action_classify_fn = [this](std::string_view p,
+                                                                        std::string_view a) {
+            return capability_registry_.classify(p, a);
+        };
+        // Enabled definitions' parameter_schema for one plugin, keyed by action; an action whose
+        // definitions disagree has none (agreed_hw_action_schemas).
+        // One past the cap is read, so a set too large to compare is told apart.
+        // A read that cannot be made answers nullopt, never an empty map. The catalogue makes no
+        // further call after one, so each warning below is at most one line per request.
+        const HardwareRoutes::SchemaFn hw_action_schema_fn = [this](const std::string& plugin)
+            -> std::optional<std::unordered_map<std::string, std::string>> {
+            if (!instruction_store_) {
+                spdlog::warn("hardware actions: no instruction store, definition parameters left "
+                             "out (plugin {})",
+                             ::yuzu::log_key_token(plugin));
+                return std::nullopt;
+            }
+            InstructionQuery q;
+            q.plugin_filter = plugin;
+            q.enabled_only = true;
+            q.limit = static_cast<int>(kHwDefinitionReadCap) + 1;
+            auto defs = instruction_store_->query_definitions(q);
+            if (!defs) {
+                spdlog::warn("hardware actions: definition read failed, definition parameters left "
+                             "out (plugin {}): {}",
+                             ::yuzu::log_key_token(plugin), ::yuzu::log_key_token(defs.error()));
+                return std::nullopt;
+            }
+            std::vector<HwDefinitionSchema> read;
+            read.reserve(defs->size());
+            for (const auto& d : *defs)
+                read.push_back({d.action, d.parameter_schema});
+            auto schemas = hw_action_schemas_from_read(read);
+            if (!schemas)
+                spdlog::warn("hardware actions: more than {} enabled definitions, definition "
+                             "parameters left out (plugin {})",
+                             kHwDefinitionReadCap, ::yuzu::log_key_token(plugin));
+            return schemas;
+        };
+        // Parameter hints: the embedded plugin-docs manifest (pre-serialised, byte-identical to
+        // /api/v1/discover/plugin-docs/{name}).
+        const HardwareRoutes::ManifestFn hw_action_manifest_fn =
+            [](const std::string& plugin) -> std::optional<std::string> {
+            const auto* doc = plugin_docs_manifest(plugin);
+            if (!doc)
+                return std::nullopt;
+            return doc->json;
+        };
+        // Who the Actions lens and its twins show definition-derived parameters to: the soft
+        // InstructionDefinition:Read check /api/v1/discover/plugins makes; the helper refuses a
+        // service-scoped token.
+        const HardwareRoutes::DefinitionReadFn hw_definition_read_fn =
+            [this](const auth::Session& session) {
+                return may_read_hw_definition_parameters(session, [this](const std::string& user) {
+                    return rbac_store_ && rbac_store_->is_open() &&
+                           rbac_store_->check_permission(user, "InstructionDefinition", "Read");
+                });
+            };
         hardware_routes_ = std::make_unique<HardwareRoutes>();
         hardware_routes_->register_routes(
             *web_server_, HardwareRoutes::Deps{
@@ -23824,49 +23897,10 @@ private:
                                          .increment();
                                  },
                              .step_up_fn = step_up_fn,
-                             // Actions lens (generic action runner): the connected
-                             // agent's advertised plugins/actions, copied into the
-                             // gRPC-free HwPluginActions shape.
-                             .actions_fn =
-                                 [this](const std::string& id)
-                                     -> std::optional<std::vector<HwPluginActions>> {
-                                     auto sess = registry_.get_session(id);
-                                     if (!sess)
-                                         return std::nullopt;
-                                     std::vector<HwPluginActions> out;
-                                     out.reserve(sess->plugin_meta.size());
-                                     for (const auto& pm : sess->plugin_meta)
-                                         out.push_back({pm.name, pm.version, pm.actions});
-                                     return out;
-                                 },
-                             .classify_fn =
-                                 [this](std::string_view p, std::string_view a) {
-                                     return capability_registry_.classify(p, a);
-                                 },
-                             // Enabled definitions' parameter_schema for one plugin,
-                             // keyed by action — object-shaped schemas only (mirrors
-                             // discover_routes.cpp's catalogue join).
-                             .schema_fn =
-                                 [this](const std::string& plugin)
-                                     -> std::unordered_map<std::string, std::string> {
-                                     std::unordered_map<std::string, std::string> out;
-                                     if (!instruction_store_)
-                                         return out;
-                                     InstructionQuery q;
-                                     q.plugin_filter = plugin;
-                                     q.enabled_only = true;
-                                     q.limit = 500;
-                                     auto defs = instruction_store_->query_definitions(q);
-                                     if (!defs)
-                                         return out;
-                                     for (const auto& d : *defs) {
-                                         auto parsed =
-                                             nlohmann::json::parse(d.parameter_schema, nullptr, false);
-                                         if (!parsed.is_discarded() && parsed.is_object())
-                                             out[d.action] = d.parameter_schema;
-                                     }
-                                     return out;
-                                 },
+                             // Actions lens (generic action runner): see hw_actions_fn above.
+                             .actions_fn = hw_actions_fn,
+                             .classify_fn = hw_action_classify_fn,
+                             .schema_fn = hw_action_schema_fn,
                              // Narrow ResponseStore seam for the Actions-lens result poll
                              // (the same seam shape as DexRoutes' own responses_fn; the
                              // caller supplies the tier filter — #1634: scope the poll read
@@ -23905,15 +23939,9 @@ private:
                                      return scoped_perm_fn(req, probe, type, op, id);
                                  },
                              .action_descriptions = &detail::AgentRegistry::action_descriptions(),
-                             // Parameter hints: the embedded plugin-docs manifest (pre-serialised,
-                             // byte-identical to /api/v1/discover/plugin-docs/{name}).
-                             .manifest_fn =
-                                 [](const std::string& plugin) -> std::optional<std::string> {
-                                     const auto* doc = plugin_docs_manifest(plugin);
-                                     if (!doc)
-                                         return std::nullopt;
-                                     return doc->json;
-                                 },
+                             // Parameter hints: see hw_action_manifest_fn above.
+                             .manifest_fn = hw_action_manifest_fn,
+                             .definition_read_fn = hw_definition_read_fn,
                              // Sync-on-demand for ONE device: push_sync_now (the Guardian-push
                              // path, NOT dispatch_confined - #3511).
                              .sync_dispatch_fn =
@@ -27159,6 +27187,17 @@ private:
                 return std::nullopt;
             };
             mcp_server_->set_tool_deps(std::move(tool_deps));
+            // list_device_actions: the providers and the definition-parameter rule that
+            // HardwareRoutes::Deps received above.
+            mcp_server_->set_hardware_action_sources(
+                HwActionSources{
+                    .actions_fn = hw_actions_fn,
+                    .agent_os_fn = HardwareRoutes::agent_os_from_ci(hw_ci_detail_fn),
+                    .classify_fn = hw_action_classify_fn,
+                    .schema_fn = hw_action_schema_fn,
+                    .manifest_fn = hw_action_manifest_fn,
+                    .action_descriptions = &detail::AgentRegistry::action_descriptions()},
+                hw_definition_read_fn);
             mcp_server_->set_crypto_api(crypto_api_);
             mcp_server_->set_crypto_access_fn(crypto_access_cb);
             // ADR-0070 R1: the SAME RevocationSourceService the REST routes use.

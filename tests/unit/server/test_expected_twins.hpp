@@ -119,6 +119,9 @@ inline constexpr TwinRow kExpectedTwins[] = {
     {"get_dex_device_app_perf", "GuaranteedState", "Read", true},
     // #2146 PR B: the per-device live read twin (POST /api/v1/dex/devices/{id}/live).
     {"get_device_live", "GuaranteedState", "Read", true},
+    // #2146: the Actions lens twin (GET /api/v1/hardware/{id}/actions): the route's first gate is
+    // the scoped Inventory:Read, the handler also decides the scoped Execution:Execute.
+    {"list_device_actions", "Inventory", "Read", true},
     // #2146 PR D: the two per-device DEX echo read twins (POST /api/v1/dex/devices/{id}/perf-live and
     // /procperf-live): the route's first gate is the scoped GuaranteedState:Read, the handler also decides
     // the scoped Execution:Execute.
