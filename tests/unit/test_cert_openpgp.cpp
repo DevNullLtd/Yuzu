@@ -1040,3 +1040,53 @@ TEST_CASE("cert_openpgp: armor: each decoded body line and the CRC line are wipe
     }
     CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
 }
+
+TEST_CASE("cert_openpgp: armor: a body line that is no base64 and a CRC line that does not match leave every decode block wiped",
+          "[cert_openpgp][wipe]") {
+    // kAlice's armor as lines: the first body line follows the blank line that ends the headers, the CRC line starts with `=`
+    std::vector<std::string> lines;
+    for (std::size_t at = 0; at < fx::kAlice.armored.size();) {
+        const auto nl = fx::kAlice.armored.find('\n', at);
+        lines.emplace_back(fx::kAlice.armored.substr(at, nl == std::string_view::npos ? nl : nl - at));
+        at = nl == std::string_view::npos ? fx::kAlice.armored.size() : nl + 1;
+    }
+    const auto blank = std::ranges::find(lines, std::string{});
+    REQUIRE(blank != lines.end());
+    const auto crc = std::ranges::find_if(lines, [](const std::string& l) { return l.starts_with("="); });
+    REQUIRE(crc != lines.end());
+    const std::size_t first_body = static_cast<std::size_t>(blank - lines.begin()) + 1;
+    REQUIRE(static_cast<std::size_t>(crc - lines.begin()) >= first_body + 3); // the control: three body lines at least
+    const auto joined = [&](const std::vector<std::string>& l) {
+        std::string out;
+        for (const std::string& s : l)
+            out += s + "\n";
+        return out;
+    };
+    const auto refused_leaves_nothing_unwiped = [&](const std::string& armor) {
+        const yuzu::test::WipeProbe probe;
+        const void* block = nullptr;
+        std::size_t cap = 0;
+        {
+            yuzu::shared::SecretBytes out;
+            std::vector<cert::ArmorBlock> blocks;
+            CHECK_FALSE(cert::dearmor_public_blocks(armor, out, blocks));
+            REQUIRE(blocks.size() == 1);
+            CHECK(blocks[0].refused);
+            CHECK(yuzu::test::WipeProbe::count() >= 3); // the control: the decode blocks of the lines before the refusal
+            CHECK(yuzu::test::WipeProbe::every_record_zero());
+            block = out.data();
+            cap = out.capacity();
+        }
+        CHECK(yuzu::test::WipeProbe::wiped_once(block, cap)); // the scratch, when its owner ends
+    };
+    SECTION("a body line that is not base64, after lines that decoded") {
+        std::vector<std::string> bad = lines;
+        bad[first_body + 2] = std::string(bad[first_body + 2].size(), '!');
+        refused_leaves_nothing_unwiped(joined(bad));
+    }
+    SECTION("a CRC line that does not match the body") {
+        std::vector<std::string> bad = lines;
+        bad[static_cast<std::size_t>(crc - lines.begin())] = "=AAAA";
+        refused_leaves_nothing_unwiped(joined(bad));
+    }
+}
