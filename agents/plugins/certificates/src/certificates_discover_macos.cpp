@@ -32,10 +32,6 @@ namespace ya = ::yuzu::agent;
 
 constexpr std::string_view kKeychainDir = "/Library/Keychains";
 
-SourceStatus bounded_failure(ya::BoundedStatus status) {
-    return {"inaccessible", std::string(ya::bounded_cause(status))};
-}
-
 Source failing_source(std::string id, std::string kind, SourceStatus status) {
     Source s;
     s.id = std::move(id);
@@ -59,7 +55,7 @@ Source keychain_source(const std::string& path, const std::string& kind) {
         const ya::KeychainPage read = ya::read_keychain_page_bounded(path, floor, items, bytes, ya::kKeychainPageDeadline);
         if (read.status != ya::BoundedStatus::Completed) {
             page.ok = false;
-            page.failure = bounded_failure(read.status);
+            page.failure = *bounded_gap(read.status);
             return page;
         }
         if (read.keychain != ya::KeychainReadStatus::Completed) {
@@ -88,7 +84,7 @@ Source trust_source(ya::TrustDomain domain) {
             ya::read_trust_settings_page_bounded(domain, floor, items, bytes, ya::kTrustSettingsDeadline);
         if (read.status != ya::BoundedStatus::Completed) {
             page.ok = false;
-            page.failure = bounded_failure(read.status);
+            page.failure = *bounded_gap(read.status);
             return page;
         }
         if (read.os_status != 0) {
@@ -192,7 +188,7 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     };
     const ya::KeychainList list = ya::read_keychain_search_list_bounded(ya::kKeychainListDeadline);
     if (list.status != ya::BoundedStatus::Completed)
-        plan.push_back(failing_source("mac:search-list", "machine", bounded_failure(list.status)));
+        plan.push_back(failing_source("mac:search-list", "machine", *bounded_gap(list.status)));
     else if (list.os_status != 0)
         plan.push_back(failing_source("mac:search-list", "machine", {"inaccessible", "read_failed"}));
     else {
