@@ -1524,8 +1524,9 @@ archive with no pom or manifest, take the file name's word, and a qualifier word
 know reads as a classifier (nested `guava-31.1-jre.jar` reads `31.1`).
 
 **Bounds as built.** 2,000,000 directory entries and 43 seconds of walking per slice of a scan (one deadline
-covering the walk, the archive reads and the parsing, checked before every listing, file open and file
-read, so one blocked read is not interrupted), 32 directory levels, 50,000 names a page of a directory
+covering the walk, the archive reads and the parsing, checked before every listing and before each candidate
+file is opened; a file already open is read to its per-file caps, and `sweep` and `native` also check before
+each read, so one blocked read is not interrupted), 32 directory levels, 50,000 names a page of a directory
 listing, 3,000 rows per application folder, 20,000 rows per scan. Per archive: a 16 MiB central directory, 1,024-byte entry
 names, and the `pom.properties` and `MANIFEST.MF` entries read only up to 64 KiB compressed and 64 KiB
 inflated. ZIP64 archives are not enumerated.
@@ -1821,7 +1822,11 @@ by `gap` rows (1,000 at most in a slice, then `gaps_dropped`).
 **Bounds, per slice.** 2,000,000 directory entries, and 43 seconds of walking inside a 45 second slice (the
 last 2 seconds build the answer), counted from the call, with the clock started before the roots are planned.
 The caller's hard stop is 60 seconds. These bounds end a slice, not a pass: the slice answers with the
-position and `slice_end`, and the next call resumes from it.
+position and `slice_end`, and the next call resumes from it. Per slice: the directory entries, the walking
+time, the rows kept, the row text and the gap rows. Per pass, carried by the cursor: each kind's candidates
+against its cap, and the rows of the application folder the position lies inside (a Java archive's nested rows
+count, so over the slices of one pass a folder keeps the rows it would keep in one). A collection's slices are
+joined by the daily sync, which cuts the section at 20,000 rows (`cut=rows`).
 
 **An operator root (Decision 1).** The four on-demand actions take an optional `root`, one absolute directory
 read in place of their machine roots; `sweep` takes none and the daily collection passes none, so Decision 1's
