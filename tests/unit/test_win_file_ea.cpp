@@ -36,6 +36,7 @@
 #include <expected>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <span>
@@ -60,6 +61,7 @@ using yuzu::shared::fs_read::FileStamp;
 
 namespace {
 constexpr auto kNeverHit = 60s;
+constexpr std::size_t kTagNameBytes = yuzu::agent::win::kFileTagEaName.size();
 
 // FILE_ATTRIBUTE_* values the refusal cases set (stable Windows constants).
 constexpr std::uint32_t kAttrDirectory = 0x10;
@@ -268,6 +270,74 @@ FileEaResult write_over(const std::shared_ptr<Calls>& calls, std::string_view va
 FileEaResult write_over(const std::shared_ptr<Calls>& calls, std::string_view value,
                         std::optional<std::string_view> current) {
     return write_over(calls, value, current, regular_file().stamp);
+}
+
+/// A file that remembers: the attribute it stores, and a change time a landed set advances. Its set waits on
+/// `gate` first, so a case can hold a write inside the OS call and then let it land or fail.
+struct FakeFile {
+    std::mutex mu;
+    std::optional<std::string> stored;
+    std::int64_t ctime_s = 1000;
+    std::uint32_t set_status = 0; ///< what the set answers when released; anything but 0 stores nothing
+    OpenGate gate;
+    std::promise<void> entered; ///< the first set announces itself here
+    std::atomic<int> sets{0};
+    std::shared_ptr<Buffer> buffer = std::make_shared<Buffer>();
+
+    FileStamp stamp() {
+        const std::lock_guard<std::mutex> lock(mu);
+        auto f = regular_file().stamp;
+        f.ctime_s = ctime_s;
+        return f;
+    }
+    std::optional<std::string> value() {
+        const std::lock_guard<std::mutex> lock(mu);
+        return stored;
+    }
+};
+
+std::unique_ptr<FileEaOps> ops_over(const std::shared_ptr<FakeFile>& file, const std::shared_ptr<Calls>& calls) {
+    auto ops = counted_ops(calls, regular_file());
+    const auto facts = [file]() -> std::expected<HandleHashFacts, std::uint32_t> {
+        auto f = regular_file();
+        f.stamp = file->stamp();
+        return f;
+    };
+    ops->held_facts = [calls, facts] {
+        ++calls->held;
+        return facts();
+    };
+    ops->ea_facts = [calls, facts] {
+        ++calls->ea_facts;
+        return facts();
+    };
+    ops->query = [calls, file]() -> EaQueryReply {
+        ++calls->query;
+        const std::lock_guard<std::mutex> lock(file->mu);
+        if (!file->stored)
+            return EaQueryReply{0xC0000052, 0, {}};
+        const std::string record = record_of(*file->stored);
+        std::memcpy(file->buffer->bytes.data(), record.data(), record.size());
+        return EaQueryReply{0, record.size(), std::span<const std::byte>(file->buffer->bytes)};
+    };
+    ops->set = [calls, file](std::string_view record) -> std::uint32_t {
+        ++calls->set;
+        if (++file->sets == 1)
+            file->entered.set_value();
+        file->gate.opened.wait();
+        const std::lock_guard<std::mutex> lock(file->mu);
+        if (file->set_status != 0)
+            return file->set_status;
+        // The value follows the header, the name and its NUL.
+        file->stored = std::string(record.substr(yuzu::shared::ntfs_ea::kFullHeaderBytes + kTagNameBytes + 1));
+        file->ctime_s += 1;
+        return 0;
+    };
+    return ops;
+}
+
+FileEaSetup setup_over(const std::shared_ptr<FakeFile>& file, const std::shared_ptr<Calls>& calls) {
+    return [file, calls] { return ops_over(file, calls); };
 }
 } // namespace
 
@@ -1143,4 +1213,84 @@ TEST_CASE("write: a worker released past its deadline from a stalled query sets 
     gate.open();
     REQUIRE(slot_recovered(slot));
     CHECK(calls->set == 0); // the worker found its own stop point passed
+}
+
+TEST_CASE("write: a set that lands after TimedOut leaves the retry changed, then unchanged once it is hashed again",
+          "[win_file_ea][bounded_os_call][agent]") {
+    auto& slot = fresh_slot();
+    auto file = std::make_shared<FakeFile>();
+    const auto hashed = file->stamp();
+    auto entered_f = file->entered.get_future();
+
+    FileEaResult first;
+    yuzu::test::must_return_within(10s, "tag write, blocked in the set", [&] {
+        first = write_tag_ea_for_test(slot, setup_over(file, std::make_shared<Calls>()), "payload", hashed, 200ms);
+    });
+    CHECK(first.status == BoundedStatus::TimedOut);
+    CHECK(first.value.empty());
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+
+    // The worker is still inside the OS call: the next call is answered Abandoned and touches nothing.
+    auto blocked = std::make_shared<Calls>();
+    const auto second = write_tag_ea_for_test(slot, setup_over(file, blocked), "payload", hashed, kNeverHit);
+    CHECK(second.status == BoundedStatus::Abandoned);
+    CHECK(blocked->held + blocked->attribute_calls() == 0);
+
+    file->gate.open(); // the set lands
+    REQUIRE(slot_recovered(slot));
+    REQUIRE(file->value() == "payload");
+    CHECK(file->stamp().ctime_s == hashed.ctime_s + 1);
+
+    // A retry with the stamp from before the write: the file is not the one that was hashed.
+    auto retry = std::make_shared<Calls>();
+    const auto changed = write_tag_ea_for_test(slot, setup_over(file, retry), "payload", hashed, kNeverHit);
+    check_ended(changed, FileEaOutcome::changed);
+    CHECK(retry->held == 1);
+    CHECK(retry->reopen == 0);
+    CHECK(retry->query == 0);
+    CHECK(retry->set == 0);
+
+    // The file is hashed again (a read returns the stamp the digest would bind); the write that follows finds
+    // the stored bytes equal and sets nothing.
+    const auto seen = read_tag_ea_for_test(slot, setup_over(file, std::make_shared<Calls>()), kNeverHit);
+    CHECK(seen.status == BoundedStatus::Completed);
+    CHECK(seen.outcome == FileEaOutcome::ok);
+    CHECK(seen.value == "payload");
+    CHECK(seen.stamp.ctime_s == hashed.ctime_s + 1);
+    auto again = std::make_shared<Calls>();
+    const auto same = write_tag_ea_for_test(slot, setup_over(file, again), "payload", seen.stamp, kNeverHit);
+    check_ended(same, FileEaOutcome::unchanged);
+    CHECK(same.stamp == seen.stamp);
+    CHECK(again->set == 0);
+    CHECK(file->sets == 1); // the one set that was ever made
+}
+
+TEST_CASE("write: a set that fails after TimedOut stores nothing, and the retry with the same stamp writes",
+          "[win_file_ea][bounded_os_call][agent]") {
+    auto& slot = fresh_slot();
+    auto file = std::make_shared<FakeFile>();
+    file->set_status = 0xC0000001;
+    const auto hashed = file->stamp();
+    auto entered_f = file->entered.get_future();
+
+    const auto first = write_tag_ea_for_test(slot, setup_over(file, std::make_shared<Calls>()), "payload", hashed,
+                                             200ms);
+    CHECK(first.status == BoundedStatus::TimedOut);
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+    file->gate.open();
+    REQUIRE(slot_recovered(slot));
+    CHECK_FALSE(file->value().has_value());
+    CHECK(file->stamp() == hashed);
+
+    // Nothing landed, so the stamp still matches: the retry is a first write.
+    auto retry = std::make_shared<Calls>();
+    {
+        const std::lock_guard<std::mutex> lock(file->mu);
+        file->set_status = 0;
+    }
+    const auto written = write_tag_ea_for_test(slot, setup_over(file, retry), "payload", hashed, kNeverHit);
+    check_ended(written, FileEaOutcome::ok);
+    CHECK(retry->set == 1);
+    CHECK(file->value() == "payload");
+    CHECK(written.stamp.ctime_s == hashed.ctime_s + 1);
 }
