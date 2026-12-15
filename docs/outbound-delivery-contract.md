@@ -351,8 +351,12 @@ operator, a probe) is not decided here.
 Fail closed on a definition that was not validated: a rule outcome outside the enum gives
 `ambiguous` on a mutation and `read_failed` on a read, with `undecidable` set; on a read, a rule
 that says `ambiguous` or `effect_assumed` is read the same way; an effect outside the enum gives
-`ambiguous`; a read never extracts. These functions do not throw a JSON error; an allocation
-failure (`std::bad_alloc`) is not caught, and `pointer_get` is not `noexcept`.
+`ambiguous`; a read never extracts. On a mutation, a matched rule that breaks either of the
+validator's two status checks at the matched status is read the same way as an outcome outside the
+enum: `ambiguous` with `undecidable` set, and `by_rule` and `rule_index` still name the rule. That
+is an ambiguous-only status (`is_ambiguous_only_status`) with any outcome but `ambiguous`, or a 3xx
+status with any outcome but `ambiguous` or `effect_assumed`. These functions do not throw a JSON
+error; an allocation failure (`std::bad_alloc`) is not caught, and `pointer_get` is not `noexcept`.
 
 ## Extraction values
 

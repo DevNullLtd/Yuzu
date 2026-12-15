@@ -45,10 +45,13 @@
 ///
 /// Fail closed on a definition that was not validated: a rule outcome outside the enum gives
 /// `Ambiguous` on a mutation and `ReadFailed` on a read, with `undecidable` set; on a read a rule
-/// that says `Ambiguous` or `EffectAssumed` is read the same way; an effect outside the enum gives
-/// `Ambiguous`; a read never extracts. Reads of the body go through `pointer_get` on a const
-/// document, which never throws a JSON error; an allocation failure (`std::bad_alloc`) is not
-/// caught.
+/// that says `Ambiguous` or `EffectAssumed` is read the same way; on a mutation a matched rule
+/// that breaks either of the validator's two status checks at the matched status is read the same
+/// way too (an ambiguous-only status, by is_ambiguous_only_status, with any outcome but
+/// `Ambiguous`; a 3xx status with any outcome but `Ambiguous` or `EffectAssumed`), and `by_rule`
+/// and `rule_index` still name the rule; an effect outside the enum gives `Ambiguous`; a read never
+/// extracts. Reads of the body go through `pointer_get` on a const document, which never throws a
+/// JSON error; an allocation failure (`std::bad_alloc`) is not caught.
 ///
 /// The two enum dispatches of this file, `to_contract` and `extract_one`, are exhaustive switches
 /// with no default: a new enumerator is a compiler warning (-Wswitch) and a failed static_assert

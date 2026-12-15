@@ -95,15 +95,26 @@ void set_undecidable(Evaluation& e, bool mutation, int status) {
     e.undecidable = true;
 }
 
-/// The rule at `index` matched: its outcome, or a closed failure when the outcome is not one this
-/// kind of definition can have.
-void apply_rule(Evaluation& e, const OutcomeRule& rule, std::size_t index, bool mutation) {
+/// The rule at `index` matched at `status`: its outcome, or a closed failure when the outcome is
+/// not one this kind of definition can have, or (on a mutation) not one the validator allows at
+/// that status.
+void apply_rule(Evaluation& e, const OutcomeRule& rule, std::size_t index, bool mutation,
+                int status) {
     e.by_rule = true;
     e.rule_index = index;
     const auto c = to_contract(rule.outcome);
     const bool read_with_mutation_word =
         !mutation && c.has_value() && (*c == Out::Ambiguous || *c == Out::EffectAssumed);
-    if (!c.has_value() || read_with_mutation_word) {
+    // The validator's two status checks, made again here for a definition that skipped it: on a
+    // mutation an ambiguous-only status takes only Ambiguous, and a 3xx takes only Ambiguous or
+    // EffectAssumed. A no-effect outcome there would read a maybe-effect response as "it did not
+    // happen".
+    const bool maybe_effect = c.has_value() && (*c == Out::Ambiguous || *c == Out::EffectAssumed);
+    const bool mutation_status_refused =
+        mutation && c.has_value() &&
+        ((is_ambiguous_only_status(static_cast<unsigned>(status)) && *c != Out::Ambiguous) ||
+         (in_range(status, 300, 399) && !maybe_effect));
+    if (!c.has_value() || read_with_mutation_word || mutation_status_refused) {
         e.outcome = mutation ? Out::Ambiguous : Out::ReadFailed;
         e.undecidable = true;
         return;
@@ -156,7 +167,7 @@ void decide(const RequestDefinition& def, const CompleteResponse& response, Lazy
             if (!pointer_matches(rule, *doc))
                 continue;
         }
-        apply_rule(e, rule, i, mutation);
+        apply_rule(e, rule, i, mutation, response.status);
         return;
     }
     if (mutation && std::ranges::any_of(def.not_processed, [&](std::uint16_t s) {
