@@ -16,9 +16,10 @@
 // is a Chunk with `ok` false and a closed (state, reason): one coverage row, and never a move of another
 // source's position.
 //
-// ONE SLICE. 1. The cursor is checked (its mac, then the query it names) before any read. 2. The plan is built
-// and its hash checked against the cursor's. 3. One device-load reading: a busy device answers `busy` with the
-// cursor it was given. 4. Sources in plan order from the cursor's source index. Entering a source reserves
+// ONE SLICE. 1. The cursor is checked (its mac, then the query it names) before any read. 1b. A call another call
+// holds the slot of, or a device whose load reads busy, answers `busy` with the cursor it was given and builds no plan
+// (SliceEnv::busy_reason). 2. The plan is built and its hash checked against the cursor's. 3. Sources in plan order
+// from the cursor's source index. Entering a source reserves
 // kCoverageRowBytes of the RowByteBudget for its coverage row; a slice that cannot reserve it ends before that
 // source (kTailReserve covers only the cursor row and the trailer). Each object is decoded and filtered, then
 // for_each_row writes its group and each row is charged as it is written; identity rows are written once per
@@ -1805,7 +1806,6 @@ struct SliceEnv {
     const Request* request = nullptr;
     std::function<std::vector<Source>()> make_plan; ///< the one bound stage when `stages` is empty
     yuzu::shared::SecretArray<st::kKeyBytes> key{}; ///< the cursor key, wiped with the env
-    std::function<bool()> device_busy; ///< empty: never busy; asked after the first stage's plan is built
     std::function<bool()> stop;        ///< empty: never; true ends the slice between two objects (a deadline)
     DecodeFn decode;                   ///< decode_object (certificates_ssh_openpgp.hpp) in production: one decoder per kind
     std::size_t slice_bytes = sc::kSliceBytes;
@@ -1815,7 +1815,8 @@ struct SliceEnv {
     std::vector<Stage> stages{}; ///< empty: one bound stage of `make_plan`
     CursorShape cursor{};
     /// Asked once, after the cursor checks and before any plan is built: a token ends the slice as
-    /// `busy|<token>` with the cursor it was given; an empty answer or an empty function runs the slice.
+    /// `busy|<token>` with the cursor it was given; an empty answer or an empty function runs the slice. The one place a
+    /// call is refused for another call or for the device's load (certificates_governor.hpp).
     std::function<std::string_view()> busy_reason{};
 };
 
@@ -1944,15 +1945,7 @@ struct SourceRun {
             next.pending_row = 0;
         }
 
-        // 3. one device-load reading
-        if (first_stage && env.device_busy && env.device_busy()) {
-            if (!req.cursor.empty())
-                write(sc::cursor_row(req.cursor));
-            trailer("busy", "device_busy", cur.sequence, false); // no object was read: never `complete`
-            return result;
-        }
-
-        // 4. the sources
+        // 3. the sources
         const std::uint32_t first = resumed_stage ? cur.source_index : 0;
         try {
             for (std::size_t si = first; si < plan.size() && !ended; ++si) {

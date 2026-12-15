@@ -1155,7 +1155,12 @@ TEST_CASE("discover slices: a busy device answers busy with the cursor it was gi
     const std::string cursor = first.cursor();
     REQUIRE_FALSE(cursor.empty());
     a.page_calls = 0;
-    env.device_busy = [] { return true; };
+    int plans_built = 0;
+    env.make_plan = [&plans_built, &plan] {
+        ++plans_built;
+        return plan;
+    };
+    env.busy_reason = [] { return std::string_view("device_busy"); };
     const Answer busy = run(env, request_of({{"cursor", cursor}}));
     CHECK(busy.result.status == "busy");
     CHECK(busy.result.exit_code == 0);
@@ -1163,6 +1168,7 @@ TEST_CASE("discover slices: a busy device answers busy with the cursor it was gi
     CHECK(busy.trailer().starts_with("discover|busy|device_busy|"));
     CHECK(busy.count("cert") == 0);
     CHECK(a.page_calls == 0); // nothing was read
+    CHECK(plans_built == 0);  // and no plan was built to find that out
     // a first slice that is busy has no cursor to return
     const Answer busy_first = run(env, req);
     CHECK(busy_first.cursor().empty());
@@ -1170,6 +1176,7 @@ TEST_CASE("discover slices: a busy device answers busy with the cursor it was gi
     // a busy answer read nothing, so it never claims the search complete: not with a cursor, not without
     CHECK(busy.trailer().ends_with("|coverage=partial"));
     CHECK(busy_first.trailer().ends_with("|coverage=partial"));
+    CHECK(plans_built == 0);
 }
 
 TEST_CASE("discover slices: an object that cannot be decoded is one gap, and the slices after it go on",
@@ -1760,7 +1767,7 @@ TEST_CASE("discover cursor: a token opens only under the shape that sealed it, a
     }
 }
 
-TEST_CASE("discover busy hook: asked after the cursor checks and before any plan; discover's own check still follows its plan",
+TEST_CASE("discover busy hook: asked after the cursor checks and before any plan; no other check follows the plan",
           "[certificates_discover][busy]") {
     const auto req = request_of();
     std::vector<cd::Source> unused;
@@ -1802,12 +1809,11 @@ TEST_CASE("discover busy hook: asked after the cursor checks and before any plan
     CHECK(ran.count("cert") == 3);
     CHECK(built == 1);
 
-    // discover's own device check is asked after its plan, and an empty busy_reason does not replace it
+    // an empty function is no check at all: the slice runs, and nothing asks the device after the plan is built
     env.busy_reason = {};
-    env.device_busy = [] { return true; };
     built = 0;
-    const Answer device = run(env, req);
-    CHECK(device.trailer().starts_with("discover|busy|device_busy|"));
+    const Answer unchecked = run(env, req);
+    CHECK(unchecked.count("cert") == 3);
     CHECK(built == 1);
 }
 

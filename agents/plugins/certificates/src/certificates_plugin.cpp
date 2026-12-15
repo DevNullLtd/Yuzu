@@ -134,11 +134,13 @@ using namespace yuzu::certificates_linux;
 // builds it (the Windows leg links libcrypto for the same extractor).
 #include "certificates_contained.hpp"
 #include "certificates_discover.hpp"
+#include "certificates_governor.hpp" // the one admission rule: the action family's slot, then the device load
 #include "protocols_action.hpp" // the `protocols` action (ADR-3010): its driver, over the three OS shells
 #include "certificates_scan.hpp" // the `scan` action: its candidate rule, readers and per-OS plan
 #include "certificates_ssh_openpgp.hpp" // the decode seam: one decoder per object kind
 #include "certificates_walk.hpp" // the `walk` action: its stages, its disks and its busy answers
 #include <device_load_read.hpp> // agents/core/src: one device load reading
+#include <yuzu/agent/action_slot.hpp> // one slot per action family, held for the whole call
 #include <file_search_governor.hpp> // the slice governor the walk paces with
 #include <file_search_load.hpp> // judge_load: the limits the file search already holds
 #include <openssl/rand.h>
@@ -2293,6 +2295,23 @@ bool discover_device_busy() {
     return yuzu::shared::file_search::judge_load(0, read.reading, yuzu::shared::file_search::LoadLimits{}).busy != 0;
 }
 
+/// One device-load reading per call against a baseline the reader keeps: the rates (processor, disk) need two readings,
+/// so the first check of a call waits out its precheck window for the second. A reading the agent could not finish is
+/// every signal unchecked, which is not busy.
+yuzu::shared::file_search::LoadReader baselined_load_reader() {
+    return [baseline = yuzu::agent::DeviceLoadBaseline{}]() mutable {
+        return yuzu::agent::keep_load_read(baseline,
+                                           yuzu::agent::read_device_load(baseline, yuzu::agent::kDeviceLoadDeadline));
+    };
+}
+
+/// The device-load check ahead of one `discover` or `scan` call: true when the device reads busy. The walk keeps its
+/// tracker for the slice (its governor samples it) and calls `precheck` itself.
+bool device_refuses_call() {
+    yuzu::shared::file_search::LoadTracker load(yuzu::shared::file_search::LoadLimits{}, baselined_load_reader(), 0);
+    return load.precheck([](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); });
+}
+
 /// What a slice of `discover`, of `scan` and of `walk` shares: the action's stop predicate and, on macOS, the console
 /// user's login keychain, read through the same session hop `list` makes (`scan` never reads a keychain): the console
 /// owner is resolved and re-confirmed, and the argv runs through the bounded runner (pre-split, no shell, rung 2).
@@ -2343,6 +2362,9 @@ yuzu::certificates_discover::PlatformCtx slice_platform(std::chrono::steady_cloc
 /// secret is read from.
 int run_slice_action(YuzuPluginContext* plugin_ctx, yuzu::CommandContext& ctx, yuzu::Params params, bool scan) {
     namespace cd = yuzu::certificates_discover;
+    // The family's slot, held for the whole call: a second call of the family is answered `busy` ahead of any plan.
+    const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(
+        scan ? yuzu::agent::ActionSlotId::certificates_scan : yuzu::agent::ActionSlotId::certificates_discover);
     cd::Request req = cd::parse_request([&](std::string_view name) { return std::string(params.get(name)); },
                                         scan ? std::span<const std::string_view>(cd::kScanSourceKinds)
                                              : std::span<const std::string_view>(cd::kSourceKinds));
@@ -2367,7 +2389,9 @@ int run_slice_action(YuzuPluginContext* plugin_ctx, yuzu::CommandContext& ctx, y
                     : cd::build_platform_plan(platform);
     };
     env.key = discover_key(); // a draw that failed at init is tried again here
-    env.device_busy = [] { return discover_device_busy(); };
+    env.busy_reason = [&hold] {
+        return yuzu::certificates_governor::admit(static_cast<bool>(hold), [] { return device_refuses_call(); });
+    };
     env.stop = platform.stop;
     env.decode = yuzu::certificates_ssh_openpgp::decode_object;
     return cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
@@ -2400,12 +2424,7 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
         const auto sleep = [](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); };
         const fsr::GovernorLimits limits = cw::walk_governor_limits();
         // one reading per call against a baseline kept for the slice: the rates need two
-        fsr::LoadTracker load(limits.load,
-                              [baseline = yuzu::agent::DeviceLoadBaseline{}]() mutable {
-                                  return yuzu::agent::keep_load_read(
-                                      baseline, yuzu::agent::read_device_load(baseline, yuzu::agent::kDeviceLoadDeadline));
-                              },
-                              0);
+        fsr::LoadTracker load(limits.load, baselined_load_reader(), 0);
         fsr::SliceGovernor governor(limits, {[] { return fsr::Clock::now(); }, sleep}, &load);
         const auto stop = [&governor] { return cw::walk_stop(governor, fsr::Clock::now()); };
 

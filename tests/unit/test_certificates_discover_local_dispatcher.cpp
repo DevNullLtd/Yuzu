@@ -22,6 +22,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <yuzu/agent/action_slot.hpp>
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
@@ -485,6 +486,39 @@ TEST_CASE("certificates plugin: an invalid scan request or a forged cursor is re
     refuse("scan", {{"cursor", "cd1.AAAA.00000000000000000000000000000000"}}, "bad_cursor");
     // a named reference with nothing delivered reads nothing: no scope is installed here, so the one secret read gets NULL
     refuse("scan", {{"keystore_secret_ref", "it_ks"}}, "secret_not_delivered");
+    plugin->descriptor->shutdown(ctx.get());
+}
+
+TEST_CASE("certificates plugin: discover and scan answer busy|call_in_progress while their family slot is held, reading nothing",
+          "[certificates_discover][certificates_scan][plugin]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::StandalonePluginContext ctx("certificates", {});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    const std::string forged = "cd1.AAAA.00000000000000000000000000000000";
+    for (const auto& [action, family] :
+         {std::pair<std::string_view, yuzu::agent::ActionSlotId>{"discover", yuzu::agent::ActionSlotId::certificates_discover},
+          {"scan", yuzu::agent::ActionSlotId::certificates_scan}}) {
+        const yuzu::agent::ActionSlotHold held = yuzu::agent::try_hold_action_slot(family);
+        REQUIRE(held);
+        // the slot answers once the request and its cursor are judged: the trailer alone, no plan built, no read, no cursor
+        const auto r = run(*plugin, action, {});
+        CHECK(r.rc == 0);
+        const auto rows = captured_rows(r.captured);
+        REQUIRE(rows.size() == 1);
+        INFO(rows[0]);
+        CHECK(rows[0].starts_with("discover|busy|call_in_progress|seq=0|q="));
+        CHECK(rows[0].ends_with("|coverage=partial"));
+        // a forged cursor is refused first, as without a held slot
+        const auto bad = run(*plugin, action, {{"cursor", forged}});
+        CHECK(bad.rc == 1);
+        const auto bad_rows = captured_rows(bad.captured);
+        REQUIRE(bad_rows.size() == 1);
+        CHECK(bad_rows[0].starts_with("discover|invalid|bad_cursor|"));
+    }
     plugin->descriptor->shutdown(ctx.get());
 }
 
