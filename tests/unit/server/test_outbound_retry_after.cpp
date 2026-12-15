@@ -198,6 +198,12 @@ TEST_CASE("T30 RFC 850: a two-digit year late in a century is read in the next c
     // so the date does not exist and is refused (it is not read as 2000).
     CHECK(delay_of("Sunday, 29-Feb-04 00:00:00 GMT", now) == kSaturated);
     CHECK_FALSE(delay_of("Sunday, 29-Feb-00 00:00:00 GMT", now).has_value());
+    // 2100-02-29 does not exist. With now = 2050-01-15 (2525817600) the limit is 2100-01-15, so
+    // 29 Feb 2100 would be after it and the digits are read as 2000 (a leap year). With now =
+    // 2050-03-15 (2530915200) the limit is after 1 Mar 2100, so the date is within it and is
+    // refused.
+    CHECK(delay_of("Tuesday, 29-Feb-00 00:00:00 GMT", 2525817600) == 0);
+    CHECK_FALSE(delay_of("Tuesday, 29-Feb-00 00:00:00 GMT", 2530915200).has_value());
     // From 2026, 2100 is more than 50 years out, so 29-Feb-00 is 2000 (a leap year).
     CHECK(delay_of("Tuesday, 29-Feb-00 00:00:00 GMT", 1797206400) == 0);
     // now = 2080-06-15 00:00:00 GMT (3485635200).

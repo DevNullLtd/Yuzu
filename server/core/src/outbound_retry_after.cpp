@@ -171,7 +171,9 @@ std::int64_t floor_seconds(Clock::time_point t) noexcept {
 /// 5.6.7), looked for in the next, the current and the previous century of `now`. A candidate year
 /// later than the year 50 years after `now` is passed over without reading the date. For the first
 /// candidate year that is not, a date that does not exist (29 Feb in a year without one) is
-/// refused; a date later than now + 50 years moves the search to the year 100 earlier.
+/// refused, except in the year 50 years after `now` when now + 50 years is before 1 Mar (the date
+/// would be after the limit); a date later than now + 50 years moves the search to the year 100
+/// earlier.
 std::optional<std::int64_t> resolve(const DateFields& f, Clock::time_point now) noexcept {
     if (!f.two_digit_year)
         return epoch_seconds(f.year, f.month, f.day, f.hour, f.minute, f.second);
@@ -195,8 +197,16 @@ std::optional<std::int64_t> resolve(const DateFields& f, Clock::time_point now) 
         if (year > static_cast<int>(limit_year))
             continue;
         const auto date = epoch_seconds(year, f.month, f.day, f.hour, f.minute, f.second);
-        if (!date)
+        if (!date) {
+            // A date that does not exist is refused, except 29 Feb in the limit year when the
+            // limit is before 1 Mar: that date would be after the limit, as for the year 100
+            // earlier.
+            const auto first_of_march = epoch_seconds(year, 3, 1, 0, 0, 0);
+            if (f.month == 2 && f.day == 29 && year == static_cast<int>(limit_year) &&
+                first_of_march && limit < *first_of_march)
+                continue;
             return std::nullopt;
+        }
         if (*date <= limit)
             return date;
     }
