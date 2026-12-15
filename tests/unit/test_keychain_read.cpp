@@ -522,6 +522,27 @@ TEST_CASE("keychain field bound: a text is judged by its length, and one over th
     CHECK_FALSE(fits_field_bound(std::numeric_limits<std::uint64_t>::max())); // a length no buffer could hold
 }
 
+TEST_CASE("keychain list cut: a list asked for with a limit of cap + 1 uses at most cap entries and says it was cut",
+          "[keychain][agent][cert_store]") {
+    using yuzu::agent::kMaxKeychainPageCerts;
+    using yuzu::agent::detail::cut_list;
+    constexpr std::size_t cap = kMaxKeychainPageCerts;
+    // under the cap and at it: every entry is used and the list is whole
+    for (const std::size_t found : {std::size_t{0}, std::size_t{1}, cap - 1, cap}) {
+        INFO("found " << found);
+        CHECK(cut_list(found, cap).used == found);
+        CHECK_FALSE(cut_list(found, cap).cut);
+    }
+    // the one entry past the cap, the only one the OS is asked for: cap are used and the cut is told
+    CHECK(cut_list(cap + 1, cap).used == cap);
+    CHECK(cut_list(cap + 1, cap).cut);
+    // a list the OS built longer than asked is still cut at the cap
+    CHECK(cut_list(cap * 3, cap).used == cap);
+    CHECK(cut_list(cap * 3, cap).cut);
+    CHECK(cut_list(1, 0).cut); // no room at all: nothing is used
+    CHECK(cut_list(1, 0).used == 0);
+}
+
 TEST_CASE("keychain key association: a hash the key list holds is present; one it lacks is none only on a whole list",
           "[keychain][agent][cert_store]") {
     using yuzu::agent::KeychainKeyAssociation;

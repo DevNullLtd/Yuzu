@@ -419,6 +419,18 @@ enum class KeyListAnswer { failed, cut, whole };
     return list == KeyListAnswer::whole ? KeychainKeyAssociation::none : KeychainKeyAssociation::unknown;
 }
 
+/// A list the OS answered with `found` entries after being asked for `cap + 1`: the entries a reader uses (never more than
+/// `cap`) and whether the list held more than `cap`. An entry past `cap` is never looked at, and the cut is told to the
+/// caller, who never reads a cut list as a whole one. Pure.
+struct ListCut {
+    std::size_t used = 0;
+    bool cut = false;
+};
+
+[[nodiscard]] constexpr ListCut cut_list(std::size_t found, std::size_t cap) noexcept {
+    return found > cap ? ListCut{cap, true} : ListCut{found, false};
+}
+
 /// One constraint dictionary as canonical text: its keys in alphabetical order, `key=value` joined by `;`,
 /// at most kMaxTrustConstraintBytes (cut at a pair boundary; `cut` says so).
 [[nodiscard]] inline std::string flatten_trust_constraint(std::vector<std::pair<std::string, std::string>> kv,

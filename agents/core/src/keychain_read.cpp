@@ -359,11 +359,9 @@ struct KeyHashes {
         return out;
     ScopedCFRef<CFTypeRef> result(raw);
     std::vector<CFTypeRef> items = result_items(result.get());
-    out.answer = detail::KeyListAnswer::whole;
-    if (items.size() > kMaxKeychainPageCerts) {
-        out.answer = detail::KeyListAnswer::cut;
-        items.resize(kMaxKeychainPageCerts);
-    }
+    const detail::ListCut keys = detail::cut_list(items.size(), kMaxKeychainPageCerts);
+    out.answer = keys.cut ? detail::KeyListAnswer::cut : detail::KeyListAnswer::whole;
+    items.resize(keys.used);
     for (CFTypeRef item : items)
         if (CFGetTypeID(item) == CFDictionaryGetTypeID())
             if (auto h = cfdata_hex(CFDictionaryGetValue(static_cast<CFDictionaryRef>(item), kSecAttrApplicationLabel));
@@ -428,10 +426,9 @@ KeychainPage keychain_page_raw(const std::string& keychain_path, const std::stri
 
     // the one result array is a snapshot: ids first, in bounded memory, then the page's items
     std::vector<CFTypeRef> items = result_items(result.get());
-    if (items.size() > kMaxKeychainPageCerts) {
-        page.capped = true;
-        items.resize(kMaxKeychainPageCerts);
-    }
+    const detail::ListCut listed = detail::cut_list(items.size(), kMaxKeychainPageCerts);
+    page.capped = listed.cut;
+    items.resize(listed.used);
     const auto cert_of = [](CFTypeRef item) -> CFTypeRef {
         if (CFGetTypeID(item) == CFDictionaryGetTypeID())
             return CFDictionaryGetValue(static_cast<CFDictionaryRef>(item), kSecValueRef);
@@ -553,11 +550,9 @@ TrustSettingsRead trust_settings_raw(TrustDomain domain, const std::string& floo
         return out;
     }
     ScopedCFRef<CFArrayRef> certs(raw);
-    CFIndex count = CFArrayGetCount(certs.get());
-    if (static_cast<std::size_t>(count) > kMaxKeychainPageCerts) {
-        out.capped = true;
-        count = static_cast<CFIndex>(kMaxKeychainPageCerts);
-    }
+    const detail::ListCut listed = detail::cut_list(static_cast<std::size_t>(CFArrayGetCount(certs.get())), kMaxKeychainPageCerts);
+    out.capped = listed.cut;
+    const CFIndex count = static_cast<CFIndex>(listed.used);
     std::vector<detail::PageCandidate> candidates;
     for (CFIndex i = 0; i < count; ++i) {
         const auto der = certificate_data(CFArrayGetValueAtIndex(certs.get(), i));
