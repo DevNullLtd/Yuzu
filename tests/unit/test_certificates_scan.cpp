@@ -3135,6 +3135,167 @@ TEST_CASE("scan parser: a pubring.kbx gives OpenPGP objects; an X.509 blob, a se
     }
 }
 
+// ---- a parser the action's stop cut: read again while tries remain, delivered on the last (ADR-3010 D10f) ----
+
+namespace {
+
+/// A file source whose parser is the scan parser under the slice's own budget. The action's stop turns true at the
+/// `cut_at`-th question the PARSER asks; the walker and the reads ask a stop of their own and are never answered true.
+struct CutRoot {
+    FakeTree tree;
+    int cut_at = 0; ///< 0: the stop is never answered
+    int asked = 0;  ///< questions asked inside the current parse
+    int asks_last_parse = 0;
+    bool parsing = false;
+    std::size_t parses = 0;
+    cd::FileLeg leg;
+
+    [[nodiscard]] cd::ReadFn reader() {
+        cd::FileRoot root = root_over("/r");
+        root.parse = [this](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget& budget) {
+            ++parses;
+            asked = 0;
+            parsing = true;
+            struct Done {
+                bool& flag;
+                ~Done() { flag = false; }
+            } done{parsing};
+            yuzu::shared::SecretBytes scratch;
+            auto parsed = scan::parse_scan_file(name, bytes, budget, scratch, nullptr);
+            asks_last_parse = asked;
+            return parsed;
+        };
+        leg = tree.leg();
+        leg.stop = [this] {
+            if (!parsing)
+                return false;
+            ++asked;
+            return cut_at != 0 && asked >= cut_at;
+        };
+        return cd::file_reader(std::move(root), leg);
+    }
+};
+
+std::vector<std::string> ids_of(const std::vector<cd::Item>& items) {
+    std::vector<std::string> out;
+    for (const cd::Item& i : items)
+        out.push_back(i.id);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("scan retry: a parser the stop cut is read again while tries remain, then delivers what it decoded, once",
+          "[certificates_scan][retry][budget]") {
+    const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
+    const std::string ca = pem_of(raw_of(corpus::kRsaCaHex));
+    CutRoot c;
+    c.tree.files["/r/bundle.pem"] = leaf + ca + leaf + ca;
+    const cd::ReadFn read = c.reader();
+    const Walked whole = walk_all(read);
+    REQUIRE(whole.items.size() == 4); // the control: no stop, four objects, one parse
+    REQUIRE(whole.gaps.empty());
+    REQUIRE(c.parses == 1);
+
+    c.cut_at = 3; // the third marker is where the stop is answered: two blocks are framed ahead of it
+    std::vector<std::string> positions{""};
+    for (std::uint32_t n = 1; n < cd::kMaxReadTries; ++n) {
+        INFO("cut " << n);
+        const cd::Chunk cut = read(positions.back(), 256, 1u << 24);
+        CHECK(cut.ok);
+        CHECK(cut.interrupted); // the slice ends where it says, the try counted
+        CHECK_FALSE(cut.finished);
+        CHECK(cut.items.empty()); // no object row from a read that will be repeated
+        CHECK(cut.gaps.empty());
+        CHECK(cut.end_position == cd::detail::encode_file_pos({cd::fsr::Position{}, 0, std::nullopt, 0, n}));
+        positions.push_back(cut.end_position);
+    }
+
+    // the replay of the first cut, with the stop cleared, delivers every object exactly once
+    c.cut_at = 0;
+    const Walked replay = walk_all_from(read, positions[1]);
+    CHECK(ids_of(replay.items) == ids_of(whole.items));
+    CHECK(replay.gaps.empty());
+
+    // the last try: the objects decoded ahead of the stop are delivered with the stop's gap, and the cursor passes the file
+    c.cut_at = 3;
+    const cd::Chunk last = read(positions.back(), 256, 1u << 24);
+    CHECK_FALSE(last.interrupted);
+    const std::vector<std::string> all = ids_of(whole.items);
+    CHECK(ids_of(last.items) == std::vector<std::string>(all.begin(), all.begin() + 2));
+    REQUIRE(last.gaps.size() == 1);
+    CHECK(last.gaps[0].state == "partial");
+    CHECK(last.gaps[0].reason == "deadline_exceeded");
+    CHECK(last.end_position != positions.back());
+    c.cut_at = 0;
+    const Walked rest = walk_all_from(read, last.end_position);
+    CHECK(rest.items.empty());
+    CHECK(rest.gaps.empty());
+}
+
+TEST_CASE("scan retry: a cap stop delivers its objects at once with resource_exhausted, and the file is parsed once",
+          "[certificates_scan][retry][budget]") {
+    const std::string one = pem_of(raw_of(corpus::kRsaLeafHex));
+    CutRoot c;
+    std::string text;
+    for (std::size_t i = 0; i < sc::kMaxCertsPerSource + 1; ++i)
+        text += one;
+    c.tree.files["/r/bundle.pem"] = std::move(text);
+    const cd::ReadFn read = c.reader(); // the stop is never answered: a cap ends the read
+    const cd::Chunk got = read("", sc::kMaxCertsPerSource + 8, 1u << 26);
+    CHECK(c.parses == 1);
+    CHECK_FALSE(got.interrupted);
+    CHECK(got.items.size() == sc::kMaxCertsPerSource);
+    REQUIRE(got.gaps.size() == 1);
+    CHECK(got.gaps[0].state == "partial");
+    CHECK(got.gaps[0].reason == "resource_exhausted");
+}
+
+TEST_CASE("scan retry: a keyring cut in its framing pass delivers nothing on any try; a cut after it keeps the keys decoded, never unreadable",
+          "[certificates_scan][retry][keybox][budget]") {
+    CutRoot c;
+    c.tree.files["/r/pubring.kbx"] = text_of(sfx::kKeyboxTwoKeys.binary);
+    const cd::ReadFn read = c.reader();
+    const cd::Chunk whole = read("", 256, 1u << 24);
+    REQUIRE(whole.items.size() == 2);
+    REQUIRE(whole.gaps.empty());
+    const int asks = c.asks_last_parse;
+    REQUIRE(asks > 0);
+    const std::string last_try =
+        cd::detail::encode_file_pos({cd::fsr::Position{}, 0, std::nullopt, 0, cd::kMaxReadTries - 1});
+    std::size_t delivered = 0; // the keys a cut left: never fewer as the stop comes later
+    int cuts = 0;
+    int empty_cuts = 0;
+    for (int k = 1; k <= asks; ++k) {
+        INFO("the stop is answered at question " << k);
+        c.cut_at = k;
+        const cd::Chunk early = read("", 256, 1u << 24);      // a try with tries left
+        const cd::Chunk last = read(last_try, 256, 1u << 24); // the last try
+        if (last.gaps.empty()) { // a stop answered after the read decided: the keyring is whole
+            CHECK(last.items.size() == 2);
+            CHECK_FALSE(early.interrupted);
+            continue;
+        }
+        ++cuts;
+        REQUIRE(last.gaps.size() == 1); // the stop's reason alone, never unreadable_file
+        CHECK(last.gaps[0].state == "partial");
+        CHECK(last.gaps[0].reason == "deadline_exceeded");
+        CHECK_FALSE(last.interrupted);
+        CHECK(last.items.size() < 2);
+        CHECK(last.items.size() >= delivered);
+        delivered = last.items.size();
+        if (last.items.empty())
+            ++empty_cuts;
+        CHECK(early.interrupted); // with tries left nothing is delivered, whichever pass the stop reached
+        CHECK(early.items.empty());
+        CHECK(early.gaps.empty());
+        if (k == 1)
+            CHECK(last.items.empty()); // the first question is inside the framing pass
+    }
+    CHECK(cuts >= 1);
+    CHECK(empty_cuts >= 1);
+}
+
 TEST_CASE("scan parser: a known_hosts with more lines than a container may deliver is partial with resource_exhausted",
           "[certificates_scan][parser][ssh]") {
     std::string text;

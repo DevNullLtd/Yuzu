@@ -1313,8 +1313,12 @@ struct Located {
                     f.parsed.gaps.push_back({"partial", read.stop == rd::ReadStop::budget_bytes ? "walk_budget" : "deadline_exceeded"});
                 sc::Budget budget = sc::production_budget(leg.now, leg.stop); // a fresh budget for each file
                 ParsedFile parsed = (rule != nullptr && rule->parse ? rule->parse : root.parse)(name, read.bytes.view(), budget);
-                // a parser answers deadline_exceeded only when the action's stop cut it (a key derivation): the file
-                // is parsed whole by a later slice, not in part now
+                // A parser answers deadline_exceeded when the action's stop cut it, in a key derivation, a framing pass or
+                // any other decoder spending this budget: budget_reason gives that reason to the stop and the deadline and
+                // to nothing else (a cap is resource_exhausted and a derivation over its bound kdf_over_bound, so a file
+                // a limit refused is delivered at once, never read again). With tries left nothing of this parse is kept
+                // and a later slice reads the file whole; on the last try what the parser decoded ahead of the stop is
+                // delivered with its gap, and a parser that needs the whole file to answer (a keyring) delivers none.
                 if (tries_remain() &&
                     std::ranges::any_of(parsed.gaps, [](const SourceStatus& g) { return g.reason == "deadline_exceeded"; })) {
                     retry = true;
