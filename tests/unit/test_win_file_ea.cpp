@@ -41,6 +41,7 @@
 #include <winternl.h> // NTSTATUS, IO_STATUS_BLOCK (after windows.h)
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -1827,6 +1828,76 @@ TEST_CASE("write: a deny entry for attribute writes answers access_denied at the
     CHECK(r.os_error == static_cast<std::uint32_t>(ERROR_ACCESS_DENIED));
     CHECK(r.nt_status == 0); // refused by the open, before any attribute call
     check_ended(read_tag_ea_bounded(file.h, 5s), FileEaOutcome::absent);
+}
+
+namespace {
+
+/// The names of every stream of `path` (the default one included), sorted; empty when the volume lists none.
+std::vector<std::wstring> stream_names(const std::filesystem::path& path) {
+    std::vector<std::wstring> names;
+    WIN32_FIND_STREAM_DATA data{};
+    const HANDLE find = FindFirstStreamW(path.c_str(), FindStreamInfoStandard, &data, 0);
+    if (find == INVALID_HANDLE_VALUE)
+        return names;
+    do {
+        names.emplace_back(data.cStreamName);
+    } while (FindNextStreamW(find, &data));
+    FindClose(find);
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+/// All of the stream `path` names (a file path, or a file path and a stream name), as bytes.
+std::string stream_bytes(const std::wstring& path) {
+    const TestHandle handle{CreateFileW(path.c_str(), GENERIC_READ, kAllShares, nullptr, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr)};
+    std::string out;
+    if (!handle.ok())
+        return out;
+    char buffer[256];
+    DWORD got = 0;
+    while (ReadFile(handle.h, buffer, sizeof(buffer), &got, nullptr) && got != 0)
+        out.append(buffer, got);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("write: a handle on a named stream leaves every stream as it was; the outcome is reported",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
+    const auto path = make_file(dir, "abc.bin", "abc");
+    const std::wstring stream_path = path.wstring() + L":side";
+    {
+        const TestHandle created{CreateFileW(stream_path.c_str(), GENERIC_WRITE, kAllShares, nullptr, CREATE_NEW,
+                                             FILE_ATTRIBUTE_NORMAL, nullptr)};
+        if (!created.ok())
+            SKIP("named streams are not available on this volume");
+        DWORD put = 0;
+        REQUIRE(WriteFile(created.h, "stream-bytes", 12, &put, nullptr));
+    }
+    const auto names_before = stream_names(path);
+    REQUIRE(names_before.size() == 2);
+
+    const TestHandle on_stream{CreateFileW(stream_path.c_str(), GENERIC_READ, kAllShares, nullptr, OPEN_EXISTING,
+                                           FILE_ATTRIBUTE_NORMAL, nullptr)};
+    REQUIRE(on_stream.ok());
+    // What the calls answer through such a handle is a precondition of the caller (win_file_ea.hpp): it is
+    // reported here so a Windows run records it, and it pins nothing.
+    const auto read = read_tag_ea_bounded(on_stream.h, 5s);
+    WARN("named stream read: status=" << static_cast<int>(read.status) << " outcome=" << static_cast<int>(read.outcome)
+                                      << " os_error=" << read.os_error << " nt_status=" << read.nt_status);
+    const auto write = write_tag_ea_bounded(on_stream.h, tag_bytes(), read.stamp, 5s);
+    WARN("named stream write: status=" << static_cast<int>(write.status)
+                                       << " outcome=" << static_cast<int>(write.outcome)
+                                       << " os_error=" << write.os_error << " nt_status=" << write.nt_status);
+    CHECK(read.status == BoundedStatus::Completed);
+    CHECK(write.status == BoundedStatus::Completed);
+
+    // Whatever they answered, no stream was made, removed or altered.
+    CHECK(stream_names(path) == names_before);
+    CHECK(stream_bytes(path.wstring()) == "abc");
+    CHECK(stream_bytes(stream_path) == "stream-bytes");
 }
 
 #endif // _WIN32
