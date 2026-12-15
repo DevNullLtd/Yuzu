@@ -113,8 +113,9 @@ WHAT IT CHECKS
      `require_scoped_permission(`, with any `deps.`/`deps_.` receiver and an optional
      trailing `_`), taking its `"Securable", "Operation"` literals; plain perm vs
      scoped vs fleet-read is the gate kind. A helper on the closed _FIXED_PAIR_GATES list
-     (`admit_approval_read(`, #4654) carries no pair literal and is read as the gate its body
-     makes, checked against that body by fixed_pair_gate_errors(). The FIRST call is the route's gate; a plain
+     (`admit_approval_read(` and `refuse_owner_request(`, #4654) carries no pair literal and is read as the gate its body
+     makes, checked against that body by fixed_pair_gate_errors(); a helper that only refuses
+     (_REFUSAL_ONLY_GATES) does not on its own count as a route's gate. The FIRST call is the route's gate; a plain
      gate that comes after an unconditional service-scope refusal (`if (deny_fleet_wide_
      service_scoped(...)) return;` or `deny_service_scoped_schedule_list`, directly in the
      handler body, the call being the whole condition and the branch returning) has kind
@@ -553,10 +554,13 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # BASELINE_GENERIC_PLANNED moves by the same three.
 # The two 196-origin steps above ran on separate branches. Merged: the file search tools retire 4 rows
 # and the generic inventory reads flip 3, the sets are disjoint, so 196 - 4 - 3 = 189.
-# 189 -> 190 (execution target list route, ADR-1005 2026-12-13 entry): GET /api/v1/executions/{param}/targets
+# 189 -> 188 (hardware actions read twins): get.fragments-hardware-ci-actions is twinned
+# (GET /api/v1/hardware/{id}/actions, list_device_actions). It was the generic placeholder, so
+# BASELINE_GENERIC_PLANNED moves by the same one.
+# 188 -> 189 (execution target list route, ADR-1005 2026-12-13 entry): GET /api/v1/executions/{param}/targets
 # is one more v1-keyed `exception:#5963 revisit:2027-01-31` row. #5963 is the standing tracker for REST routes
 # that have no MCP tool; the row is retired, and this baseline lowered, when the tool lands.
-BASELINE_UNTWINNED = 190
+BASELINE_UNTWINNED = 189
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only
 # SHRINK (a row flipped to a specific issue, a twin, or an exception); a new row names a specific
@@ -576,7 +580,8 @@ GENERIC_PLANNED_ISSUE = 2146
 # and get.fragments-dex-device-procperf became twinned.
 # 66 -> 63 (generic inventory reads, see the BASELINE_UNTWINNED note): the three legacy /api/inventory
 # rows became twinned.
-BASELINE_GENERIC_PLANNED = 63
+# 63 -> 62 (hardware actions read twins): get.fragments-hardware-ci-actions became twinned.
+BASELINE_GENERIC_PLANNED = 62
 
 # A revisit date outside this window is a typo (9999-12-31), a shape error. A date at or before
 # today + REVISIT_WARN_DAYS only produces ONE aggregated warning, never a failure.
@@ -2043,12 +2048,26 @@ _GATE_KIND = {"perm_fn": "plain", "require_permission": "plain",
 # helper's definition no longer makes exactly the mapped gate. all_gate_calls also reads each such
 # call as a further gate ("helper", name, "fixed"), so a twin that does not call the same helper
 # is a check 6 mismatch.
+# `refuse_owner_request` (same header) runs that gate to refuse an owner-mode request and never
+# admits the caller; it is on the list so that the refusal is matched between twins the same way,
+# and it is in _REFUSAL_ONLY_GATES so that on its own it does not count as a route's gate.
 # The table is pinned to an exact size like the check 6 allowlists: it was introduced with one entry
-# by owner ruling 2026-12-13 (PR #10355), and raising the pin needs a ruling recorded in ADR-1005.
-_FIXED_PAIR_GATES = {"admit_approval_read": ("plain", "Approval", "Read")}
-_FIXED_PAIR_GATES_MAX = 1
+# by owner ruling 2026-12-13 (PR #10355) and took its second by owner ruling 2026-12-14; raising the
+# pin needs a ruling recorded in ADR-1005.
+_FIXED_PAIR_GATES = {"admit_approval_read": ("plain", "Approval", "Read"),
+                     "refuse_owner_request": ("plain", "Approval", "Read")}
+_FIXED_PAIR_GATES_MAX = 2
+_REFUSAL_ONLY_GATES = frozenset({"refuse_owner_request"})
 _FIXED_GATE_CALL = re.compile(r"(?<![\w])(?:\w+(?:\.|->))*(" + "|".join(_FIXED_PAIR_GATES) + r")\s*\(")
 _GATE_ARGS = re.compile(r'\s*[\w.>-]+\s*,\s*[\w.>-]+\s*,\s*"(\w+)"\s*,\s*"(\w+)"')
+
+
+def _refusal_only(span_text):
+    """True when every gate-like call in the span is a helper that only refuses: nothing there
+    admits a caller, so the span has no gate."""
+    helpers = [f.group(1) for f in _FIXED_GATE_CALL.finditer(span_text)]
+    return (bool(helpers) and all(h in _REFUSAL_ONLY_GATES for h in helpers)
+            and not _GATE_CALL.search(span_text))
 
 
 def first_gate(span_text):
@@ -2056,6 +2075,8 @@ def first_gate(span_text):
     (None, why) when there is none or its arguments are not `req, res, "Securable", "Operation"`
     literals. First means first in the text, not the strictest on any path: a handler that gates
     a branch before its main gate reports the branch gate. `span_text` is comment-blanked."""
+    if _refusal_only(span_text):
+        return None, "no recognised gate call in the handler"
     m = _GATE_CALL.search(span_text)
     f = _FIXED_GATE_CALL.search(span_text)
     if f and (not m or f.start() < m.start()):
@@ -2187,9 +2208,10 @@ def all_gate_calls(span_text):
             calls.append((m.start(), _GATE_KIND[m.group(1).rstrip("_")], a.group(1), a.group(2)))
     for f in _FIXED_GATE_CALL.finditer(span_text):
         calls.append((f.start(),) + _FIXED_PAIR_GATES[f.group(1)])
-        # The helper is WIDER than its mapped gate (it can admit a caller who fails it), so its
-        # call is also a further gate of its own, ("helper", name, "fixed"): check 6 then
-        # requires the twin to call the same helper, one call per call, in both directions.
+        # A helper call is also a further gate of its own, ("helper", name, "fixed"), because a
+        # helper is not its mapped gate (`admit_approval_read` can admit a caller who fails it;
+        # `refuse_owner_request` never admits): check 6 then requires the twin to call the same
+        # helper, one call per call, in both directions.
         calls.append((f.start(), "helper", f.group(1), "fixed"))
     calls.sort(key=lambda c: c[0])
     return calls
@@ -2207,7 +2229,7 @@ def handler_gate(span_text):
     so a second gate is never silently dropped. `span_text` is
     comment-blanked."""
     calls = all_gate_calls(span_text)
-    if not calls:
+    if not calls or _refusal_only(span_text):
         return None, "no recognised gate call in the handler"
     if calls[0][1] is None:
         return None, calls[0][3]
@@ -2841,7 +2863,8 @@ def registry_floor_errors(count):
             f"a new mcp_tool*.hpp header needs kToolHeaderFiles there, not this constant"]
 
 
-FIXED_PAIR_GATE_SOURCES = {"admit_approval_read": ROOT / "server/core/src/approval_read_admission.hpp"}
+FIXED_PAIR_GATE_SOURCES = {"admit_approval_read": ROOT / "server/core/src/approval_read_admission.hpp",
+                           "refuse_owner_request": ROOT / "server/core/src/approval_read_admission.hpp"}
 
 
 def fixed_pair_gate_errors(sources=None):
@@ -3952,7 +3975,9 @@ def _selftest_body():
     hm, hn, he = gate_parity_findings(hp_rows, set(hp_sec), hp_rest, hp_sec, {}, hp_gates, {})
     check(set(hm) == {("GET", "/api/v1/h2", "t_h2"), ("GET", "/api/v1/h3", "t_h3")} and not hn and not he,
           f"gate parity: the helper on one side only is a mismatch, on both sides a match, got {hm} {hn} {he}")
-    with tempfile.TemporaryDirectory() as fx:
+    # The body fixtures below exercise one helper, so the table is narrowed to it for them.
+    one_entry = {"admit_approval_read": ("plain", "Approval", "Read")}
+    with _patched(_FIXED_PAIR_GATES=one_entry, _FIXED_PAIR_GATES_MAX=1), tempfile.TemporaryDirectory() as fx:
         good, stale = Path(fx, "good.hpp"), Path(fx, "stale.hpp")
         decoy = Path(fx, "decoy.hpp")
         decoy.write_text('// calls perm_fn(req, res, "Approval", "Read") first\n'
@@ -3986,10 +4011,27 @@ def _selftest_body():
         check(len(e) == 1 and "cannot read" in e[0], f"fixed_pair_gate_errors: an unreadable source is an error, got {e}")
         e = fixed_pair_gate_errors({})
         check(len(e) == 1 and "no source file" in e[0], f"fixed_pair_gate_errors: an unmapped helper is an error, got {e}")
-    with _patched(_FIXED_PAIR_GATES_MAX=2):
+    with tempfile.TemporaryDirectory() as fx:
+        # The second entry is checked against its own body: a changed refusal gate is stale.
+        real = FIXED_PAIR_GATE_SOURCES["admit_approval_read"]
+        stale = Path(fx, "stale_refuse.hpp")
+        stale.write_text('inline void refuse_owner_request(R& req, S& res) {\n'
+                         '    if (perm_fn(req, res, "Approval", "Approve")) res.status = 403; }\n', encoding="utf-8")
+        e = fixed_pair_gate_errors({"admit_approval_read": real, "refuse_owner_request": stale})
+        check(len(e) == 1 and "refuse_owner_request" in e[0] and "not exactly" in e[0],
+              f"fixed_pair_gate_errors: a changed refusal helper is stale, got {e}")
+    with _patched(_FIXED_PAIR_GATES_MAX=1):
         e = fixed_pair_gate_errors()
         check(len(e) == 1 and "_FIXED_PAIR_GATES_MAX" in e[0], f"fixed_pair_gate_errors: a table off its pin is an error, got {e}")
     check(fixed_pair_gate_errors() == [], f"fixed_pair_gate_errors: the real tree's helper matches its mapping, got {fixed_pair_gate_errors()}")
+
+    # -- a refusal-only helper is not a route's gate on its own ----------------------------------
+    lone = 'if (x) { refuse_owner_request(req, res, perm_fn, w); return; }'
+    for label, got in (("first_gate", first_gate(lone)), ("handler_gate", handler_gate(lone))):
+        check(got[0] is None and isinstance(got[1], str), f"{label}: a lone refusal helper is no gate, got {got}")
+    both = 'auto a = admit_approval_read(req, res, s, perm_fn, p, w); ' + lone
+    check(handler_gate(both)[:3] == ("plain", "Approval", "Read"),
+          f"handler_gate: admit then refuse reads as the admitting gate, got {handler_gate(both)}")
 
     # -- handler_gate: every gate call, and the refusal-then-gate shape --------------------------
     def _span(body):

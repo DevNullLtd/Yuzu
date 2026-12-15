@@ -383,7 +383,7 @@ Derived directly from `server/core/src/body_cap_policy.hpp`'s `kBodyCapTable` (l
 | POST | `/api/instructions/yaml` | 3076 KiB | `instruction_yaml` | † The handler checks the FORM-DECODED `yaml_source` field at 1048576 chars (`instruction_yaml.cpp:165`); 3× worst-case percent-encoding of that value, plus 4 KiB flat headroom for field-name framing and the `id` field (save only). |
 | POST | `/api/instructions/validate-yaml` | 3076 KiB | `instruction_yaml` | † Same check, same margin — see above. |
 | POST | `/fragments/instructions/yaml-preview` | 3076 KiB | `instruction_yaml` | † Same check, same margin — see above. |
-| any | `/api/v1/hardware` | 4 KiB | `hardware` | The third `requires_measurable=true` class. Only `POST .../sync` and `POST /api/v1/hardware/sync` carry a body (a short `source` enum token, and for the fan-out a scope token or an expression of at most 1,024 bytes plus `confirm` and `last_synced_before`); the bodyless `GET /api/v1/hardware`, `GET /api/v1/hardware/{id}` and `GET /api/v1/hardware/sync/{execution_id}` list/record/status routes share the class rather than falling to the 4 MiB catch-all. |
+| any | `/api/v1/hardware` | 4 KiB | `hardware` | The third `requires_measurable=true` class. Only `POST .../sync` and `POST /api/v1/hardware/sync` carry a body (a short `source` enum token, and for the fan-out a scope token or an expression of at most 1,024 bytes plus `confirm` and `last_synced_before`); the bodyless `GET /api/v1/hardware`, `GET /api/v1/hardware/{id}`, `GET /api/v1/hardware/{id}/actions` and `GET /api/v1/hardware/sync/{execution_id}` list/record/action/status routes share the class rather than falling to the 4 MiB catch-all. |
 | any | `/api/v1/rbac/roles/` | 4 KiB | `rbac_role_assignment` | A2 global human role assignment — see "Fleet-Wide Role Assignment" below. `POST .../assignments` body is `{principal_type, principal_id}`, two short strings; `DELETE .../assignments/{principal_id}` carries none. Any method — the DELETE sibling shares this literal prefix once past the role-name path segment. |
 | any | `/api/v1/rbac/enforcement` | 1 KiB | `rbac_enforcement` | A1 enforcement enable/disable toggle. Body is `{"enabled": true}`, under 64 bytes even pretty-printed; 1 KiB is 16× headroom. A segment-boundary-distinct prefix from `rbac_role_assignment` above, so it needs its own row or it would fall to the 4 MiB catch-all. |
 | any | `/api/v1/guaranteed-state/policy-generation` | 1 KiB | `guardian_policy_generation` | The Guardian policy-generation raise (`POST .../raise`). Body is `{"target_generation": <integer>, "acknowledge_rule_set_replaced": true}`, under 128 bytes even pretty-printed; 1 KiB is 8× headroom. The row is any-method, so the read-only `GET .../policy-generation` resolves to the same class; it carries no body. A segment-boundary-distinct prefix from `guardian_rule_authoring` (`/api/v1/guaranteed-state/rules`), so it needs its own row or it would fall to the 4 MiB catch-all. |
@@ -609,7 +609,7 @@ existence-oracle closure exactly).
 
 ### Hardware
 
-The Hardware CI list, the single-device CI record and the bulk CI page: the three read routes of the OpenAPI tag `Hardware`, followed by short entries for the on-demand syncs `POST /api/v1/hardware/{id}/sync` (one device) and `POST /api/v1/hardware/sync` (a scope or the fleet) and for `GET /api/v1/hardware/sync/{execution_id}` (how a fan-out run is going). All three read routes are audited on a served read, and with `result=failure` when the device roster (or, for the bulk page, the CI store) could not be read.
+The Hardware CI list, the single-device CI record, the list of actions that device can be asked to run and the bulk CI page: read routes of the OpenAPI tag `Hardware`, followed by short entries for the on-demand syncs `POST /api/v1/hardware/{id}/sync` (one device) and `POST /api/v1/hardware/sync` (a scope or the fleet) and for `GET /api/v1/hardware/sync/{execution_id}` (how a fan-out run is going). The device list, the record and the bulk page are audited on a served read, and with `result=failure` when the device roster (or, for the bulk page, the CI store) could not be read; the action list's audit is described in its own entry.
 
 #### `GET /api/v1/hardware`
 
@@ -653,6 +653,36 @@ One device's CI record: identity, device-CI blob, the per-section hardware recor
 | `503` | Route misconfigured, audit row not persisted, the authorization store unavailable (`retry_after_ms` 5000), or the device's stored record could not be read (`retry_after_ms` set) and the device was not otherwise found (CI record readable-and-absent, no software, no tags), or the record's hardware sections could not be read after the record itself was read (message `hardware sections unavailable`, `retry_after_ms` 5000; a failure at or before the record read is a `200` with `ci: null` instead). The unreadable-record case is never a `404`, and a failed sections read is never a `200` with an empty sections list (an empty list with `sections_state` `absent` is a different answer: nothing is stored). |
 
 **Audit:** `inventory.device.ci`; `result=failure` when the roster read or the sections read failed (detail `state=roster unreadable` or `state=sections unreadable` on the `503`, `state=<...> identity=roster unreadable` on a served `200`).
+
+---
+
+#### `GET /api/v1/hardware/{id}/actions`
+
+The actions one connected device can be asked to run: every plugin action its agent reports, with the action's classification in the capability catalogue and parameter hints. It is the REST form of the **Actions** tab on the device's Hardware record. It is a read: nothing is dispatched.
+
+**Permission:** `Inventory:Read` **and** `Execution:Execute`, both checked for this device, so a management-group grant counts for the devices in the group. With RBAC off, `Execution:Execute` needs the admin role. A person's MCP token is served only at the `operator` tier: `readonly` and `supervised` tokens are refused with `403`. An engine credential, whose tier is always `readonly`, is the exception on this route: it is admitted by its RBAC grants, because the engine check runs before the tier check. The MCP twin refuses it. MCP twin: `list_device_actions` (see `docs/user-manual/mcp.md`).
+
+**Query parameters:** `plugin` (optional): only the actions of the plugin with exactly this name.
+
+**Response:** `{ "data": { "agent_id", "state", "definition_parameters_included", "actions" }, "meta" }`.
+
+- `state` is `ready`, or `offline` with an empty `actions` array when the answering server holds no live agent session for the id. An unknown id that passes both permission checks reads the same.
+- Each entry of `actions` is `{ plugin, plugin_version, action, description, dispatchable, classification, parameters, example }`. `classification` is `{ dispatch_class, mutability, securable, operation, risk_tier, execute_gate }`, or `null` when the pair is not in the capability catalogue, is ambiguous (claimed twice) or has a bad name; such an entry has no `parameters` either. `dispatchable` is `false` when `POST /api/command` would refuse the pair as unclassified, ambiguous or a bad name. `parameters` entries are `{ name, type, description, required, sensitive, default, enum }`. The firewall containment actions are listed here even where the tab hides them.
+- `definition_parameters_included` says whether parameters taken from instruction definitions are in the answer. They are included only for a caller holding a global `InstructionDefinition:Read` grant (a management-group role does not count). They are omitted, and the field is `false`, for a caller without that grant and for every service-scoped token; with RBAC off, a user with no role assignment also gets `false`. The field is also `false` when the definitions could not be read, which includes a plugin with more than 500 enabled definitions (none of the entries then carries them, and the server logs a warning), and for an `offline` answer. Without them, parameters come from the plugin documentation built into the server. The **Actions** tab applies the same permission rule and notes on the page when a caller is refused. The `default` of a `sensitive` parameter is always `null`.
+- An action whose enabled definitions disagree on parameters (names, types, required, default or enum) shows none of those definitions' parameters: it shows the plugin's own documented inputs instead (an empty list if the plugin documents none), and `definition_parameters_included` stays `true`. Definitions with identical parameters are used as usual. A definition that stores no parameter schema (empty or `{}`) is not compared; an object schema that declares no parameters (`{"type":"object"}`) disagrees with one that has some. The Actions tab does the same.
+- The plugin's documented inputs combine what its definitions say about each input name. Each of `default`, `description` and `enum` is kept only where the definitions agree on it (a dropped `description` is empty). An input is `required` only if all of them require it, and one that only some declare has no `default`. A documented input with an agreed list of values is published with that `enum`.
+
+**A listed action is not necessarily one you may run.** `POST /api/command`, `POST /api/v1/commands`, the instruction execute routes and the MCP tools `execute_instruction` and `execute_instruction_definition` check `Execution:Execute` as a **global** grant, so a caller whose grant is only a management-group role can list a device's actions and is refused (`403`) on those. Dispatch also checks a global grant of the pair in the action's `classification` (`securable` and `operation`), and its `execute_gate` can require an administrator or an approval (`AdminOrApproval`) or an approval (`AlwaysApproval`). The bundle surfaces (`POST /api/v1/bundles`, MCP `execute_bundle`) make their first check per device, but each step is still authorized at dispatch against a global grant of the step's own permission.
+
+| Status | Meaning |
+|---|---|
+| `200` | The action list, or `state: offline`. |
+| `400` | Device id longer than 256 bytes or containing a byte below `0x20`. |
+| `401` | Not authenticated. |
+| `403` | Caller lacks `Inventory:Read` or `Execution:Execute` for this device, or the token's tier or service scope does not admit it. |
+| `503` | Route not configured; or, for an engine or service-scoped caller, a store the permission check needs is unavailable. |
+
+**Audit:** `hardware.actions.view`, `target_type=Agent`, `target_id` the device id, detail `actions catalogue: <n> rows (REST)`. An `offline` answer serves no list and writes no such row. A failed audit write does not refuse the request; the response carries `Sec-Audit-Failed: true`.
 
 ---
 
@@ -9531,7 +9561,7 @@ See also `docs/scope-walking-design.md` and `docs/asset-tagging-guide.md` for th
 
 #### `GET /api/v1/discover/plugins`
 
-Plugin/action catalog observed across currently-connected agents (deduplicated by plugin name; of the differing lists reported for one plugin, the one reported by the most agents wins, then the larger recognised set, and a tie serves an empty version). Only plugins and actions the server's own capability catalogue recognises are listed (an endpoint cannot add free text to this catalogue), and an agent-reported plugin description is never served. **Not** a build-time manifest of every plugin that could ever load — a plugin no currently-connected agent reports is absent.
+Plugin/action catalog observed across currently-connected agents (deduplicated by plugin name; of the differing lists reported for one plugin, the one reported by the most agents wins, then the larger recognised set, and a tie serves an empty version). Only plugins and actions the server's own capability catalogue recognises are listed (an endpoint cannot add free text to this catalogue), and an agent-reported plugin description is never served. **Not** a build-time manifest of every plugin that could ever load: a plugin no currently-connected agent reports is absent. Where several definitions of one action disagree on parameters, this route still shows the schema of the first one by name; the device action list (`GET /api/v1/hardware/{id}/actions`) does not.
 
 **Permission:** `Infrastructure:Read`
 
@@ -16161,6 +16191,15 @@ event: command_response
 data: {"agent_id":"agent-01","command_id":"cmd-abc","status":"COMPLETED"}
 ```
 
+**Slow clients.** The server keeps at most 500 events, and at most 8 MiB, queued per connection. A client that reads more slowly than events are published has the oldest queued events discarded (an event larger than 8 MiB is discarded on its own), and the stream carries a frame that reports the gap before the events that follow it:
+
+```
+event: events-dropped
+data: {"type":"events-dropped","dropped_count":12,"reason":"per-connection queue cap exceeded"}
+```
+
+`GET /events` has no replay. After an `events-dropped` frame, re-read current state through the REST list routes.
+
 #### `GET /sse/executions/{id}`
 
 Per-execution Server-Sent Events stream introduced in v0.12.0. Backs the
@@ -16170,6 +16209,7 @@ inline drawer's live updates on the **Instructions → Executions** tab.
 - **`{id}`:** the execution id returned by `POST /api/instructions/:id/execute` or visible in the executions list (regex: `[A-Za-z0-9_-]{1,128}`).
 - **Content-Type:** `text/event-stream`
 - **Headers:** `Cache-Control: no-cache`, `X-Accel-Buffering: no` (so reverse proxies don't buffer the stream into chunks).
+- **Slow clients:** at most 500 events, and 8 MiB, stay queued per connection. When the oldest are discarded, the stream carries the same `events-dropped` frame as `GET /events` ahead of the events that follow the gap; reconnect with `Last-Event-ID` to replay what the ring buffer still holds.
 
 **Forensics-tier output is not published (#4990).** The live output events never carry a row written by a Forensics-tier plugin (`app_usage`, `browser_inventory`, `certificates`, `execution_artifacts`, `file_search`, `interaction`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), whoever is subscribed, and the failure text in the execution events of such a command is a short machine token or the fixed value `forensics_error`. Read the rows through the response routes, which require `Forensics:Read`. Such a frame publishes nothing to the live output stream, not even a notice (the timing and command-status events, which carry no plugin output, still go out), so the dashboard Console's results table stays on its "Waiting for results..." placeholder for such an action; open the execution results instead.
 

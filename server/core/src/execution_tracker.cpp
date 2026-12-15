@@ -4704,27 +4704,41 @@ std::expected<int, std::string> ExecutionTracker::poll_event_outbox_once() {
             metrics_->counter("yuzu_exec_outbox_poll_horizon_rewind_total").increment();
     }
 
-    const int n = PQntuples(res.get());
+    // Copy the rows out and give the connection back BEFORE publishing. A publish runs
+    // every subscriber of the run on this thread, so holding the lease across the loop kept
+    // one pooled connection out of use for as long as any of them took.
+    struct Pending {
+        std::string execution_id, event_type, data, wxid;
+        bool is_terminal = false;
+    };
+    std::vector<Pending> pending;
+    {
+        const int n = PQntuples(res.get());
+        pending.reserve(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            if (PQgetisnull(res.get(), i, 0))
+                continue; // empty-window sentinel (LEFT JOIN, no matching outbox row)
+            pending.push_back({col_str(res.get(), i, 1), col_str(res.get(), i, 2),
+                               col_str(res.get(), i, 3), col_str(res.get(), i, 5),
+                               std::string(col(res.get(), i, 4)) == "t"});
+        }
+    }
+    res = pg::PgResult{};
+    lease.reset();
+
     std::string first_wxid, last_wxid;
     int published = 0;
-    for (int i = 0; i < n; ++i) {
-        if (PQgetisnull(res.get(), i, 0))
-            continue; // empty-window sentinel (LEFT JOIN, no matching outbox row)
-        const std::string execution_id = col_str(res.get(), i, 1);
-        const std::string event_type = col_str(res.get(), i, 2);
-        const std::string data = col_str(res.get(), i, 3);
-        const bool is_terminal = std::string(col(res.get(), i, 4)) == "t";
-        const std::string wxid = col_str(res.get(), i, 5);
+    for (const auto& row : pending) {
         if (published == 0)
-            first_wxid = wxid;
-        last_wxid = wxid;
+            first_wxid = row.wxid;
+        last_wxid = row.wxid;
         // Re-publish onto the LOCAL bus with a per-channel counter id (HA WS-2a-2
         // Option A) — NOT the durable event_id. The durable id (col 0) drives
         // this poll's ORDER BY only; the live bus id stays the reconnect-safe
         // local counter (see the bus publish body). Resuming a subscriber on
         // another replica is the later durable-replay concern, not this live
         // re-publish.
-        event_bus_->publish(execution_id, event_type, data, is_terminal);
+        event_bus_->publish(row.execution_id, row.event_type, row.data, row.is_terminal);
         note_published();
         ++published;
     }
