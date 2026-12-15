@@ -105,14 +105,24 @@ struct KeptMounts {
 
 /// THE keep-and-bound rule of a mount-table read, applied to one parsed batch: an entry `keep` accepts (an empty
 /// `keep` accepts all) is kept, the last entry of a mount point replacing an earlier one (an overmount shadows what it
-/// covers), and the malformed-line count is added up. false when the batch would make more than `max_kept` DISTINCT
+/// covers, and one `keep` refuses removes the entry it covers), and the malformed-line count is added up. false when the batch would make more than `max_kept` DISTINCT
 /// mount points: the read has then failed, and what `kept` holds is never to be used. Pure: no read, no OS call.
 [[nodiscard]] inline bool keep_mounts(KeptMounts& kept, shared::MountTable batch, const MountKeep& keep,
                                       std::size_t max_kept) {
     kept.table.malformed += batch.malformed;
     for (auto& e : batch.entries) {
-        if (keep && !keep(e))
+        if (keep && !keep(e)) {
+            // A later mount the rule refuses still covers the earlier one at its mount point: drop what it shadows.
+            if (const auto it = kept.at.find(e.mount_point); it != kept.at.end()) {
+                const std::size_t gone = it->second;
+                kept.table.entries.erase(kept.table.entries.begin() + static_cast<std::ptrdiff_t>(gone));
+                kept.at.erase(it);
+                for (auto& [point, index] : kept.at)
+                    if (index > gone)
+                        --index;
+            }
             continue;
+        }
         // A kept table holds no options but the root overlay's (the rule of a container's root filesystem reads its
         // layers, shared::overlay_backing): a table can hold thousands of overlay mounts and the one bound that
         // counts them is their number, so no other entry carries its options. The strict rule reads them as parsed.

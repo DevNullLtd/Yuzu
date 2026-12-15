@@ -127,6 +127,28 @@ TEST_CASE("keep_mounts: a mount point listed twice counts once, and the later en
     CHECK_FALSE(keep_mounts(kept, std::move(third), {}, 2)); // a third distinct point is the refusal
 }
 
+TEST_CASE("keep_mounts: a refused entry mounted over a kept one removes the entry it covers",
+          "[mount_table_read]") {
+    KeptMounts kept;
+    const MountKeep only_fuse = [](const MountEntry& e) { return e.fstype == "fuse.sshfs"; };
+    MountTable t;
+    t.entries = {mount("/a", "fuse.sshfs"), mount("/b", "fuse.sshfs"), mount("/a", "ext4"), mount("/c", "fuse.sshfs")};
+    REQUIRE(keep_mounts(kept, std::move(t), only_fuse, 8));
+    REQUIRE(kept.table.entries.size() == 2); // /a is covered by a local mount
+    CHECK(kept.table.entries[0].mount_point == "/b");
+    CHECK(kept.table.entries[1].mount_point == "/c");
+    CHECK(kept.at.at("/b") == 0);
+    CHECK(kept.at.at("/c") == 1);
+    CHECK(kept.at.count("/a") == 0);
+
+    MountTable later; // across batches too: the covered point is gone, and a new one at it is kept again
+    later.entries = {mount("/b", "ext4"), mount("/a", "fuse.sshfs")};
+    REQUIRE(keep_mounts(kept, std::move(later), only_fuse, 8));
+    REQUIRE(kept.table.entries.size() == 2);
+    CHECK(kept.table.entries[0].mount_point == "/c");
+    CHECK(kept.table.entries[1].mount_point == "/a");
+}
+
 TEST_CASE("keep_mounts: an entry the predicate refuses is never counted, and malformed lines add up",
           "[mount_table_read]") {
     KeptMounts kept;
