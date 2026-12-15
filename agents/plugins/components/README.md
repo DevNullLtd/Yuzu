@@ -5,9 +5,9 @@
 |---|---|
 | **What it does** | Installed software components found in application trees (Java archives, native libraries, Python distributions, Node packages) |
 | **Version** | 1.3.0 |
-| **Kind** | Collector · read-only · gathered (crossplatform.components.scan, crossplatform.components.native, crossplatform.components.python, crossplatform.components.node) |
+| **Kind** | Collector · read-only · gathered (crossplatform.components.java, crossplatform.components.native, crossplatform.components.python, crossplatform.components.node) |
 | **Platforms** | Windows ✅ · macOS ✅ · Linux ✅ |
-| **Actions** | `native` (definition `crossplatform.components.native`) · `node` (definition `crossplatform.components.node`) · `python` (definition `crossplatform.components.python`) · `scan` (definition `crossplatform.components.scan`) · `sweep` |
+| **Actions** | `java` (definition `crossplatform.components.java`) · `native` (definition `crossplatform.components.native`) · `node` (definition `crossplatform.components.node`) · `python` (definition `crossplatform.components.python`) · `sweep` |
 | **Security** | securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None |
 | **Roles** | execute: endpoint-admin, endpoint-operator · author: content-author |
 <!-- END GENERATED -->
@@ -154,29 +154,29 @@ What a result proves. `supported` means the scan finished: no bound was reached 
 <!-- BEGIN GENERATED: plugin-doc-gen capability -->
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
+| `java` | ✅ supported · rung 1 · bounded read-only walk of the Program Files and Program Files (x86) directories (the shell's known-folder paths, fixed drives only); every directory and file opened relative to its volume root with no reparse point followed at any path component (NtCreateFile, OBJ_DONT_REPARSE); archive central directory, pom.properties and MANIFEST.MF read in-process; WindowsApps under each root excluded and counted | ✅ supported · rung 1 · bounded read-only walk of /Applications, /Library/Java, /usr/local and /opt/homebrew; no link followed at any path component; archive central directory, pom.properties and MANIFEST.MF read in-process; network mounts skipped via getmntinfo_r_np | ✅ supported · rung 1 · bounded read-only walk of /opt, /usr/share/java, /usr/lib/jvm, /usr/local/lib, /usr/local/share and /usr/share/maven; no link followed at any path component; archive central directory, pom.properties and MANIFEST.MF read in-process; network mounts skipped via /proc/<pid>/mountinfo |
 | `native` | ✅ supported · rung 1 · bounded read-only walk of the Program Files and Program Files (x86) directories for .dll files, at most 5,000 rows; every directory and file opened relative to its volume root with no reparse point followed at any path component (NtCreateFile, OBJ_DONT_REPARSE); the PE fixed file version read in-process within fixed bounds; WindowsApps under each root excluded and counted | ✅ supported · rung 1 · bounded read-only walk of /Applications, /usr/local and /opt/homebrew for .dylib files, at most 5,000 rows; no link followed at any path component; the Mach-O header, load commands and LC_ID_DYLIB (thin, fat or fat64) read in-process within fixed bounds; /usr/local/Cellar and /opt/homebrew/Cellar excluded and counted; network mounts skipped via getmntinfo_r_np | ✅ supported · rung 1 · bounded read-only walk of /opt and /usr/local/lib for .so and .so.<version> files, at most 5,000 rows; no link followed at any path component; the ELF program headers, dynamic section and SONAME read in-process within fixed bounds; network mounts skipped via /proc/<pid>/mountinfo |
 | `node` | 🟡 planned · rung 1 · bounded walk of the Node install roots with the same package.json reads | ✅ supported · rung 1 · bounded read-only walk of /opt/homebrew/lib/node_modules, /usr/local/lib/node_modules and /Applications for the package.json of each package under node_modules, at most 64 KiB read in-process; a package's own source tree is not listed; no link followed at any path component; network mounts skipped via getmntinfo_r_np | ✅ supported · rung 1 · bounded read-only walk of /usr/lib/node_modules, /usr/local/lib/node_modules and /opt for the package.json of each package under node_modules, at most 64 KiB read in-process; a package's own source tree is not listed; no link followed at any path component; network mounts skipped via /proc/<pid>/mountinfo |
 | `python` | 🟡 planned · rung 1 · bounded walk of the Python install roots with the same metadata reads | ✅ supported · rung 1 · bounded read-only walk of /Library/Frameworks/Python.framework/Versions and of the python3.<digits> directories under /opt/homebrew/lib and /usr/local/lib for METADATA, PKG-INFO and .egg-info files, the first 16 KiB of each read in-process; package source trees inside site-packages are not listed; no link followed at any path component; network mounts skipped via getmntinfo_r_np | ✅ supported · rung 1 · bounded read-only walk of the python3 and python3.<digits> directories under /usr/local/lib and of /opt for METADATA, PKG-INFO and .egg-info files, the first 16 KiB of each read in-process; package source trees inside site-packages are not listed; no link followed at any path component; network mounts skipped via /proc/<pid>/mountinfo |
-| `scan` | ✅ supported · rung 1 · bounded read-only walk of the Program Files and Program Files (x86) directories (the shell's known-folder paths, fixed drives only); every directory and file opened relative to its volume root with no reparse point followed at any path component (NtCreateFile, OBJ_DONT_REPARSE); archive central directory, pom.properties and MANIFEST.MF read in-process; WindowsApps under each root excluded and counted | ✅ supported · rung 1 · bounded read-only walk of /Applications, /Library/Java, /usr/local and /opt/homebrew; no link followed at any path component; archive central directory, pom.properties and MANIFEST.MF read in-process; network mounts skipped via getmntinfo_r_np | ✅ supported · rung 1 · bounded read-only walk of /opt, /usr/share/java, /usr/lib/jvm, /usr/local/lib, /usr/local/share and /usr/share/maven; no link followed at any path component; archive central directory, pom.properties and MANIFEST.MF read in-process; network mounts skipped via /proc/<pid>/mountinfo |
-| `sweep` | ✅ supported · rung 1 · one bounded read-only walk of the Program Files and Program Files (x86) directories for Java archives and .dll files, each directory listed once, every file read in-process as scan and native read it; no reparse point followed at any path component (NtCreateFile, OBJ_DONT_REPARSE); WindowsApps under each root excluded and counted | ✅ supported · rung 1 · one bounded read-only walk of the roots of scan, python, node and native, each directory listed once, every file read in-process as that action reads it; no link followed at any path component; network mounts skipped via getmntinfo_r_np | ✅ supported · rung 1 · one bounded read-only walk of the roots of scan, python, node and native, each directory listed once, every file read in-process as that action reads it; no link followed at any path component; network mounts skipped via /proc/<pid>/mountinfo |
+| `sweep` | ✅ supported · rung 1 · one bounded read-only walk of the Program Files and Program Files (x86) directories for Java archives and .dll files, each directory listed once, every file read in-process as java and native read it; no reparse point followed at any path component (NtCreateFile, OBJ_DONT_REPARSE); WindowsApps under each root excluded and counted | ✅ supported · rung 1 · one bounded read-only walk of the roots of java, python, node and native, each directory listed once, every file read in-process as that action reads it; no link followed at any path component; network mounts skipped via getmntinfo_r_np | ✅ supported · rung 1 · one bounded read-only walk of the roots of java, python, node and native, each directory listed once, every file read in-process as that action reads it; no link followed at any path component; network mounts skipped via /proc/<pid>/mountinfo |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
-- **`native` / Windows** — measured on one host (Windows 11 build 26200, elevated administrator session), where a system directory whose access list excludes Administrators was refused and the walk returned exactly 5,000 rows, the row limit, so the action answered constrained; libraries inside applications only; machine roots only; on by default; the kill switch with action=native switches it off; a reparse point is counted and never read; any budget, unreadable directory or changed file answers constrained
-- **`native` / macOS** — versioned dynamic libraries inside applications only: extension-less framework binaries are not read; machine roots only; on by default; the kill switch with action=native switches it off; any budget, unreadable directory or changed file answers constrained
-- **`native` / Linux** — versioned shared libraries inside applications only: package-owned trees (/usr/lib and friends) are not walked; machine roots only; on by default; the kill switch with action=native switches it off; any budget, unreadable directory or changed file answers constrained
+- **`java` / Windows** — measured on one host (Windows 11 build 26200, elevated administrator session), where a system directory whose access list excludes Administrators was refused and the action answered constrained (dir_unreadable); Java archives only; the machine roots unless the root parameter names one directory (per-user installs are read only that way); one slice of at most 43 seconds per call, resumed with the cursor parameter; a reparse point is counted and never read; any budget, unreadable directory or unenumerable archive answers constrained
+- **`java` / macOS** — Java archives only; the machine roots unless the root parameter names one directory (per-user installs are read only that way); one slice of at most 43 seconds, a longer pass resumed with the cursor parameter; any budget, unreadable directory or unenumerable archive answers constrained
+- **`java` / Linux** — Java archives only; the machine roots unless the root parameter names one directory (per-user installs are read only that way); one slice of at most 43 seconds, a longer pass resumed with the cursor parameter; any budget, unreadable directory or unenumerable archive answers constrained
+- **`native` / Windows** — measured on one host (Windows 11 build 26200, elevated administrator session), where a system directory whose access list excludes Administrators was refused and the walk returned exactly 5,000 rows, the row limit, so the action answered constrained; libraries inside applications only; the machine roots unless the root parameter names one directory; one slice of at most 43 seconds per call, resumed with the cursor parameter; on by default; the kill switch with action=native switches it off; a reparse point is counted and never read; any budget, unreadable directory or changed file answers constrained
+- **`native` / macOS** — versioned dynamic libraries inside applications only: extension-less framework binaries are not read; the machine roots unless the root parameter names one directory (one slice of at most 43 seconds per call, resumed with the cursor parameter); on by default; the kill switch with action=native switches it off; any budget, unreadable directory or changed file answers constrained
+- **`native` / Linux** — versioned shared libraries inside applications only: package-owned trees (/usr/lib and friends) are not walked; the machine roots unless the root parameter names one directory (one slice of at most 43 seconds per call, resumed with the cursor parameter); on by default; the kill switch with action=native switches it off; any budget, unreadable directory or changed file answers constrained
 - **`node` / Windows** — not read yet: one unsupported status row, windows:planned
-- **`node` / macOS** — Node packages under those roots only; machine roots only (per-user installs are not read); a package.json that is too large or not a JSON object is a row with an unreadable version; any budget, unreadable directory or changed file answers constrained
-- **`node` / Linux** — Node packages under those roots only; machine roots only (per-user installs are not read); a package.json that is too large or not a JSON object is a row with an unreadable version; any budget, unreadable directory or changed file answers constrained
+- **`node` / macOS** — Node packages under those roots only; the machine roots unless the root parameter names one directory (per-user installs are read only that way); one slice of at most 43 seconds per call, resumed with the cursor parameter; a package.json that is too large or not a JSON object is a row with an unreadable version; any budget, unreadable directory or changed file answers constrained
+- **`node` / Linux** — Node packages under those roots only; the machine roots unless the root parameter names one directory (per-user installs are read only that way); one slice of at most 43 seconds per call, resumed with the cursor parameter; a package.json that is too large or not a JSON object is a row with an unreadable version; any budget, unreadable directory or changed file answers constrained
 - **`python` / Windows** — not read yet: one unsupported status row, windows:planned
-- **`python` / macOS** — Python distributions in those library directories only; machine roots only (per-user installs are not read); any budget, unreadable directory or changed file answers constrained
-- **`python` / Linux** — Python distributions installed outside the package manager only (/usr/lib is not walked); machine roots only (per-user installs are not read); any budget, unreadable directory or changed file answers constrained
-- **`scan` / Windows** — measured on one host (Windows 11 build 26200, elevated administrator session), where a system directory whose access list excludes Administrators was refused and the action answered constrained (dir_unreadable); Java archives only; machine roots only (per-user installs are not read); a reparse point is counted and never read; any budget, unreadable directory or unenumerable archive answers constrained
-- **`scan` / macOS** — Java archives only; machine roots only (per-user installs are not read); any budget, unreadable directory or unenumerable archive answers constrained
-- **`scan` / Linux** — Java archives only; machine roots only (per-user installs are not read); any budget, unreadable directory or unenumerable archive answers constrained
-- **`sweep` / Windows** — Java archives and native libraries only: python and node answer a planned status row; one 45 second and 400,000 directory entry budget for both, at most 20,000 rows and 3 MiB of row text; machine roots only; not for operators: the server refuses their dispatch; any budget, unreadable directory or changed file answers constrained
-- **`sweep` / macOS** — one 45 second and 400,000 directory entry budget for all kinds, at most 20,000 rows and 3 MiB of row text; machine roots only; not for operators: the server refuses their dispatch; any budget, unreadable directory or changed file answers constrained
-- **`sweep` / Linux** — one 45 second and 400,000 directory entry budget for all kinds, at most 20,000 rows and 3 MiB of row text; machine roots only; not for operators: the server refuses their dispatch; any budget, unreadable directory or changed file answers constrained
+- **`python` / macOS** — Python distributions in those library directories only; the machine roots unless the root parameter names one directory (per-user installs are read only that way); one slice of at most 43 seconds per call, resumed with the cursor parameter; any budget, unreadable directory or changed file answers constrained
+- **`python` / Linux** — Python distributions installed outside the package manager only (/usr/lib is not walked); the machine roots unless the root parameter names one directory (per-user installs are read only that way); one slice of at most 43 seconds per call, resumed with the cursor parameter; any budget, unreadable directory or changed file answers constrained
+- **`sweep` / Windows** — Java archives and native libraries only: python and node answer a planned status row; one slice of at most 43 seconds and 2,000,000 directory entries for both, at most 20,000 rows and 3 MiB of row text, a longer pass resumed with the cursor parameter; the machine roots only, no root parameter; not for operators: the server refuses their dispatch; any budget, unreadable directory or changed file answers constrained
+- **`sweep` / macOS** — one slice of at most 43 seconds and 2,000,000 directory entries for all kinds, at most 20,000 rows and 3 MiB of row text, a longer pass resumed with the cursor parameter; the machine roots only, no root parameter; not for operators: the server refuses their dispatch; any budget, unreadable directory or changed file answers constrained
+- **`sweep` / Linux** — one slice of at most 43 seconds and 2,000,000 directory entries for all kinds, at most 20,000 rows and 3 MiB of row text, a longer pass resumed with the cursor parameter; the machine roots only, no root parameter; not for operators: the server refuses their dispatch; any budget, unreadable directory or changed file answers constrained
 <!-- END GENERATED -->
 
 ## Privileges and prerequisites
@@ -196,7 +196,16 @@ No external binaries, no subprocesses, no network use: the plugin lists director
 ### Inputs
 
 <!-- BEGIN GENERATED: plugin-doc-gen inputs -->
-No action takes parameters.
+| Definition | Parameter | Type | Required | Default | Constraints | Description |
+|---|---|---|---|---|---|---|
+| `crossplatform.components.java` | `root` | string | no | - | maxLength 4096 | Optional. One absolute directory to read in place of the machine-wide roots; leave it empty for the machine roots. On Linux and macOS a path that starts with /; on Windows a drive path on a fixed disk (C:\Apps or C:/Apps). A trailing separator is ignored; a root of /, an empty, . or .. component, a doubled separator and a control byte are refused with root_invalid. A root that is, or lies below, a network mount, a drive that is not a fixed disk, or a system pseudo-filesystem path is refused with root_refused; a link at any component is root_link, a missing path root_not_found, a file root_not_directory and a directory that cannot be read root_unreadable. The read stays on the root's own filesystem: no name of a mount below it is listed (a mount the run-start mount table names is refused by path; one made later has its directory opened and its device compared first) and the answer is constrained (other_device). A refused root answers constrained with its cause and reads nothing else. The answer is a read-only list of names, versions and paths, as over the machine roots. |
+| `crossplatform.components.java` | `cursor` | string | no | - | maxLength 65536 | The token of the cursor row of the previous slice of this same read; leave it empty for the first slice. One call is one slice of at most 43 seconds, and while work remains its answer ends with a cursor row whose token goes here on the next call. A token is valid only in the agent process that issued it, for the same kinds, root and limits: one the agent did not issue, or from before an agent restart, is refused with bad_cursor before any directory is listed or file opened, and the read starts again without one. A call made while another walk holds the agent answers walk_in_progress, and one made while the device is busy answers device_busy: repeat the call with the same cursor. A slice the device's load ended after it began answers device_busy beside its rows and a cursor row: call again with that cursor. |
+| `crossplatform.components.native` | `root` | string | no | - | maxLength 4096 | Optional. One absolute directory to read in place of the machine-wide roots; leave it empty for the machine roots. On Linux and macOS a path that starts with /; on Windows a drive path on a fixed disk (C:\Apps or C:/Apps). A trailing separator is ignored; a root of /, an empty, . or .. component, a doubled separator and a control byte are refused with root_invalid. A root that is, or lies below, a network mount, a drive that is not a fixed disk, or a system pseudo-filesystem path is refused with root_refused; a link at any component is root_link, a missing path root_not_found, a file root_not_directory and a directory that cannot be read root_unreadable. The read stays on the root's own filesystem: no name of a mount below it is listed (a mount the run-start mount table names is refused by path; one made later has its directory opened and its device compared first) and the answer is constrained (other_device). A refused root answers constrained with its cause and reads nothing else. The answer is a read-only list of names, versions and paths, as over the machine roots. |
+| `crossplatform.components.native` | `cursor` | string | no | - | maxLength 65536 | The token of the cursor row of the previous slice of this same read; leave it empty for the first slice. One call is one slice of at most 43 seconds, and while work remains its answer ends with a cursor row whose token goes here on the next call. A token is valid only in the agent process that issued it, for the same kinds, root and limits: one the agent did not issue, or from before an agent restart, is refused with bad_cursor before any directory is listed or file opened, and the read starts again without one. A call made while another walk holds the agent answers walk_in_progress, and one made while the device is busy answers device_busy: repeat the call with the same cursor. A slice the device's load ended after it began answers device_busy beside its rows and a cursor row: call again with that cursor. |
+| `crossplatform.components.node` | `root` | string | no | - | maxLength 4096 | Optional. One absolute directory to read in place of the machine-wide roots; leave it empty for the machine roots. On Linux and macOS a path that starts with /; on Windows a drive path on a fixed disk (C:\Apps or C:/Apps). A trailing separator is ignored; a root of /, an empty, . or .. component, a doubled separator and a control byte are refused with root_invalid. A root that is, or lies below, a network mount, a drive that is not a fixed disk, or a system pseudo-filesystem path is refused with root_refused; a link at any component is root_link, a missing path root_not_found, a file root_not_directory and a directory that cannot be read root_unreadable. The read stays on the root's own filesystem: no name of a mount below it is listed (a mount the run-start mount table names is refused by path; one made later has its directory opened and its device compared first) and the answer is constrained (other_device). A refused root answers constrained with its cause and reads nothing else. The answer is a read-only list of names, versions and paths, as over the machine roots. |
+| `crossplatform.components.node` | `cursor` | string | no | - | maxLength 65536 | The token of the cursor row of the previous slice of this same read; leave it empty for the first slice. One call is one slice of at most 43 seconds, and while work remains its answer ends with a cursor row whose token goes here on the next call. A token is valid only in the agent process that issued it, for the same kinds, root and limits: one the agent did not issue, or from before an agent restart, is refused with bad_cursor before any directory is listed or file opened, and the read starts again without one. A call made while another walk holds the agent answers walk_in_progress, and one made while the device is busy answers device_busy: repeat the call with the same cursor. A slice the device's load ended after it began answers device_busy beside its rows and a cursor row: call again with that cursor. |
+| `crossplatform.components.python` | `root` | string | no | - | maxLength 4096 | Optional. One absolute directory to read in place of the machine-wide roots; leave it empty for the machine roots. On Linux and macOS a path that starts with /; on Windows a drive path on a fixed disk (C:\Apps or C:/Apps). A trailing separator is ignored; a root of /, an empty, . or .. component, a doubled separator and a control byte are refused with root_invalid. A root that is, or lies below, a network mount, a drive that is not a fixed disk, or a system pseudo-filesystem path is refused with root_refused; a link at any component is root_link, a missing path root_not_found, a file root_not_directory and a directory that cannot be read root_unreadable. The read stays on the root's own filesystem: no name of a mount below it is listed (a mount the run-start mount table names is refused by path; one made later has its directory opened and its device compared first) and the answer is constrained (other_device). A refused root answers constrained with its cause and reads nothing else. The answer is a read-only list of names, versions and paths, as over the machine roots. |
+| `crossplatform.components.python` | `cursor` | string | no | - | maxLength 65536 | The token of the cursor row of the previous slice of this same read; leave it empty for the first slice. One call is one slice of at most 43 seconds, and while work remains its answer ends with a cursor row whose token goes here on the next call. A token is valid only in the agent process that issued it, for the same kinds, root and limits: one the agent did not issue, or from before an agent restart, is refused with bad_cursor before any directory is listed or file opened, and the read starts again without one. A call made while another walk holds the agent answers walk_in_progress, and one made while the device is busy answers device_busy: repeat the call with the same cursor. A slice the device's load ended after it began answers device_busy beside its rows and a cursor row: call again with that cursor. |
 <!-- END GENERATED -->
 
 The generated block above is built from the instruction definitions, which declare `root` and `cursor` for `java`, `native`, `python` and `node` (see "The operator root" and "Slices and the cursor"). `sweep` has no definition and takes `kinds` and `cursor`, described under "The `sweep` action".
@@ -217,11 +226,25 @@ A call refused for `walk_in_progress`, `device_busy` or `bad_cursor` writes its 
 `sweep` writes the same rows in another order: first `status|sweep|<level>|<tokens>`, then one status row for each requested kind, named by that kind's action (`java`, `python`, `node`, `native`) and meaning what that action's own status row means, then the `comp` rows, kind by kind, then the pass rows above. It can write up to 3 MiB of row text besides its status and pass rows.
 
 <!-- BEGIN GENERATED: plugin-doc-gen outputs -->
+**`crossplatform.components.java` — `row_kind|kind|name|version|version_source|path|size|mtime|anchor_app`**
+
+| Field | Type | Values | Available | Example | Description |
+|---|---|---|---|---|---|
+| `row_kind` | string | `status` `comp` `gap` `gaps_dropped` `coverage` `cursor` | macOS, Linux, Windows | `comp` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), comp (one per archive or nested library found). Pass rows follow the comp rows: gap (gap\|<path>\|<cause>, one per place the slice could not read), gaps_dropped (gaps_dropped\|<count> of places left out of the list), coverage (coverage\|<complete or partial>\|slices=<n>\|prior_gaps=<n>\|consistency=<single_pass or not_a_snapshot>, one per answer; complete is said only of a finished pass in which every kind was complete and no place was unread) and cursor (cursor\|<token>, only while work remains: pass it back as the cursor parameter). |
+| `kind` | string | - | macOS, Linux, Windows | `java` | Component kind. Values: java. Status rows: the action name (java). |
+| `name` | string | - | macOS, Linux, Windows | `log4j-core` | Artifact name taken from the file name, without the version and extension (log4j-core-2.17.1.jar reads log4j-core). A name with bytes outside printable ASCII is kept with those bytes shown as ?; pipes, backslashes and line breaks are escaped or flattened on the wire. Status rows: the level (supported, constrained or unsupported). |
+| `version` | string | - | macOS, Linux, Windows | `2.17.1` | Version from the file name, corrected by the archive's pom.properties or MANIFEST.MF only when the file name carries that version; when the name gives none, from pom.properties, else MANIFEST.MF; empty when none gives one. Nested libraries take it from the entry name only. A pre-release or build qualifier (rc, beta, M1, snapshot, a build number) stays in it. Status rows: the comma-joined cause tokens, or -. |
+| `version_source` | string | `filename` `pom` `manifest` `unreadable` | macOS, Linux, Windows | `filename` | Where the version came from. Values: filename, pom, manifest, unreadable (no source gave a version; the row is still listed and the scan is not made incomplete by it). |
+| `path` | string | - | macOS, Linux, Windows | `/opt/app/lib/app.war!WEB-INF/lib/log4j-core-2.17.1.jar` | Absolute path of the archive; a nested library is <archive path>!<entry name>. On Windows the separators are / (C:/Program Files/app/lib/app.war). A NUL, another control character or a byte outside valid UTF-8 in a folder, file or entry name is shown as ?. |
+| `size` | int64 | - | macOS, Linux, Windows | `1789769` | Size in bytes: the archive file size, or the nested entry's uncompressed size. |
+| `mtime` | int64 | - | macOS, Linux, Windows | `1700000000` | Modification time of the archive file as Unix seconds; a nested library carries its archive's. |
+| `anchor_app` | string | - | macOS, Linux, Windows | `app` | First path component below the scanned root: the application folder the archive sits under (the file name itself when it sits directly in a root). A NUL, another control character or a byte outside valid UTF-8 in the name is shown as ?. |
+
 **`crossplatform.components.native` — `row_kind|kind|name|version|version_source|path|size|mtime|anchor_app`**
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `row_kind` | string | `status` `comp` | macOS, Linux, Windows | `comp` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), comp (one per shared library found). |
+| `row_kind` | string | `status` `comp` `gap` `gaps_dropped` `coverage` `cursor` | macOS, Linux, Windows | `comp` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), comp (one per shared library found). Pass rows follow the comp rows: gap (gap\|<path>\|<cause>, one per place the slice could not read), gaps_dropped (gaps_dropped\|<count> of places left out of the list), coverage (coverage\|<complete or partial>\|slices=<n>\|prior_gaps=<n>\|consistency=<single_pass or not_a_snapshot>, one per answer; complete is said only of a finished pass in which every kind was complete and no place was unread) and cursor (cursor\|<token>, only while work remains: pass it back as the cursor parameter). |
 | `kind` | string | - | macOS, Linux, Windows | `native` | Component kind. Values: native. Status rows: the action name (native). |
 | `name` | string | - | macOS, Linux, Windows | `libssl` | Library name: the SONAME (Linux) or install-name leaf (macOS) without its .so or .dylib suffix and version, or the file name's equivalent when the library declares none (libssl.so.3 reads libssl); on Windows the file name without .dll. A name with bytes outside printable ASCII is kept with those bytes shown as ?; pipes, backslashes and line breaks are escaped or flattened on the wire. Status rows: the level (supported, constrained or unsupported). |
 | `version` | string | - | macOS, Linux, Windows | `3.0.13` | Linux: the version in the file name (libssl.so.3.0.13 reads 3.0.13), else the SONAME suffix. macOS: the Mach-O current_version when it is not 0.0.0, else the version in the file name (libfoo.1.2.dylib reads 1.2). Windows: the fixed file version of the PE version resource (10.0.26100.1), unless it is 0.0.0.0. Empty when none gives one. Status rows: the comma-joined cause tokens, or -. |
@@ -235,7 +258,7 @@ A call refused for `walk_in_progress`, `device_busy` or `bad_cursor` writes its 
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `row_kind` | string | `status` `comp` | macOS, Linux | `comp` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), comp (one per package found). |
+| `row_kind` | string | `status` `comp` `gap` `gaps_dropped` `coverage` `cursor` | macOS, Linux | `comp` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), comp (one per package found). Pass rows follow the comp rows: gap (gap\|<path>\|<cause>, one per place the slice could not read), gaps_dropped (gaps_dropped\|<count> of places left out of the list), coverage (coverage\|<complete or partial>\|slices=<n>\|prior_gaps=<n>\|consistency=<single_pass or not_a_snapshot>, one per answer; complete is said only of a finished pass in which every kind was complete and no place was unread) and cursor (cursor\|<token>, only while work remains: pass it back as the cursor parameter). |
 | `kind` | string | - | macOS, Linux | `node` | Component kind. Values: node. Status rows: the action name (node). |
 | `name` | string | - | macOS, Linux | `express` | Package name from its package.json, else the directory name (scoped packages keep their @scope/). A name with bytes outside printable ASCII is kept with those bytes shown as ?; pipes, backslashes and line breaks are escaped or flattened on the wire. Status rows: the level (supported, constrained or unsupported). |
 | `version` | string | - | macOS, Linux | `4.19.2` | The version field of its package.json. Empty when none gives one. Status rows: the comma-joined cause tokens, or -. |
@@ -249,7 +272,7 @@ A call refused for `walk_in_progress`, `device_busy` or `bad_cursor` writes its 
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `row_kind` | string | `status` `comp` | macOS, Linux | `comp` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), comp (one per distribution found). |
+| `row_kind` | string | `status` `comp` `gap` `gaps_dropped` `coverage` `cursor` | macOS, Linux | `comp` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), comp (one per distribution found). Pass rows follow the comp rows: gap (gap\|<path>\|<cause>, one per place the slice could not read), gaps_dropped (gaps_dropped\|<count> of places left out of the list), coverage (coverage\|<complete or partial>\|slices=<n>\|prior_gaps=<n>\|consistency=<single_pass or not_a_snapshot>, one per answer; complete is said only of a finished pass in which every kind was complete and no place was unread) and cursor (cursor\|<token>, only while work remains: pass it back as the cursor parameter). |
 | `kind` | string | - | macOS, Linux | `python` | Component kind. Values: python. Status rows: the action name (python). |
 | `name` | string | - | macOS, Linux | `requests` | Distribution name from its metadata (Name: of a METADATA or PKG-INFO), else the name in the .dist-info or .egg-info directory name, else that directory or file name itself. A name with bytes outside printable ASCII is kept with those bytes shown as ?; pipes, backslashes and line breaks are escaped or flattened on the wire. Status rows: the level (supported, constrained or unsupported). |
 | `version` | string | - | macOS, Linux | `2.31.0` | The Version: of its metadata, else the version in the .dist-info or .egg-info directory name (requests-2.31.0.dist-info reads 2.31.0). Empty when none gives one. Status rows: the comma-joined cause tokens, or -. |
@@ -258,20 +281,6 @@ A call refused for `walk_in_progress`, `device_busy` or `bad_cursor` writes its 
 | `size` | int64 | - | macOS, Linux | `6300` | Size of the distribution metadata file in bytes. |
 | `mtime` | int64 | - | macOS, Linux | `1700000000` | Modification time of the distribution metadata file as Unix seconds. |
 | `anchor_app` | string | - | macOS, Linux | `site-packages` | First path component below the scanned root: the application folder the distribution metadata file sits under (the folder name itself when it sits directly in a root). A NUL, another control character or a byte outside valid UTF-8 in the name is shown as ?. |
-
-**`crossplatform.components.scan` — `row_kind|kind|name|version|version_source|path|size|mtime|anchor_app`**
-
-| Field | Type | Values | Available | Example | Description |
-|---|---|---|---|---|---|
-| `row_kind` | string | `status` `comp` | macOS, Linux, Windows | `comp` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), comp (one per archive or nested library found). |
-| `kind` | string | - | macOS, Linux, Windows | `java` | Component kind. Values: java. Status rows: the action name (scan). |
-| `name` | string | - | macOS, Linux, Windows | `log4j-core` | Artifact name taken from the file name, without the version and extension (log4j-core-2.17.1.jar reads log4j-core). A name with bytes outside printable ASCII is kept with those bytes shown as ?; pipes, backslashes and line breaks are escaped or flattened on the wire. Status rows: the level (supported, constrained or unsupported). |
-| `version` | string | - | macOS, Linux, Windows | `2.17.1` | Version from the file name, corrected by the archive's pom.properties or MANIFEST.MF only when the file name carries that version; when the name gives none, from pom.properties, else MANIFEST.MF; empty when none gives one. Nested libraries take it from the entry name only. A pre-release or build qualifier (rc, beta, M1, snapshot, a build number) stays in it. Status rows: the comma-joined cause tokens, or -. |
-| `version_source` | string | `filename` `pom` `manifest` `unreadable` | macOS, Linux, Windows | `filename` | Where the version came from. Values: filename, pom, manifest, unreadable (no source gave a version; the row is still listed and the scan is not made incomplete by it). |
-| `path` | string | - | macOS, Linux, Windows | `/opt/app/lib/app.war!WEB-INF/lib/log4j-core-2.17.1.jar` | Absolute path of the archive; a nested library is <archive path>!<entry name>. On Windows the separators are / (C:/Program Files/app/lib/app.war). A NUL, another control character or a byte outside valid UTF-8 in a folder, file or entry name is shown as ?. |
-| `size` | int64 | - | macOS, Linux, Windows | `1789769` | Size in bytes: the archive file size, or the nested entry's uncompressed size. |
-| `mtime` | int64 | - | macOS, Linux, Windows | `1700000000` | Modification time of the archive file as Unix seconds; a nested library carries its archive's. |
-| `anchor_app` | string | - | macOS, Linux, Windows | `app` | First path component below the scanned root: the application folder the archive sits under (the file name itself when it sits directly in a root). A NUL, another control character or a byte outside valid UTF-8 in the name is shown as ?. |
 <!-- END GENERATED -->
 
 ### Result status
@@ -323,133 +332,144 @@ For `native`, `archive_changed` means a library changed or vanished between bein
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-27 · elevated administrator (scheduled task) (application, vendor and library names in paths, names and anchor columns redacted) · leg-hash cb6b4ff630c5
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-15 · interactive user (elevated) · (rows sampled evenly to 60 per action; application, vendor and library names in paths, names and anchor columns redacted) · leg-hash 79dccbdf856e
 
 ```
-== action=scan
-status|scan|constrained|windows:component_inventory:dir_unreadable
-comp|java|jarredacted1|21.0.13|manifest|C:/Program Files/App1/lib/jarredacted1.jar|110123|1792603614|App1
-comp|java|jarredacted1|21.0.12.1|manifest|C:/Program Files/App2/dir1/lib/jarredacted1.jar|110116|1786486512|App2
-comp|java|jarredacted2||unreadable|C:/Program Files/App3/dir2/java/lib/jarredacted2.ear|19101|1768953600|App3
-comp|java|jarredacted3||unreadable|C:/Program Files/App3/dir2/java/lib/jarredacted3.jar|1161454|1768953600|App3
-comp|java|jarredacted4||unreadable|C:/Program Files/App3/dir2/java/lib/jarredacted4.jar|8492458|1768953600|App3
-comp|java|jarredacted5||unreadable|C:/Program Files/App3/dir2/java/lib/jarredacted5.jar|707261|1768953600|App3
-comp|java|jarredacted6|9.4.5.0 - p945-L260121.DE|manifest|C:/Program Files/App3/dir2/java/lib/jarredacted6.jar|8489689|1768953600|App3
-comp|java|jarredacted7|p945-L260121.DE|manifest|C:/Program Files/App3/dir2/java/lib/jarredacted7.jar|783129|1768953600|App3
-comp|java|jarredacted8|9.4.5.0 - p945-L260121.DE|manifest|C:/Program Files/App3/dir2/java/lib/jarredacted8.jar|371744|1768953600|App3
-comp|java|jarredacted9|9.4.5.0 - p945-L260121.DE|manifest|C:/Program Files/App3/dir2/java/lib/jarredacted9.jar|8506775|1768953600|App3
-comp|java|jarredacted10|9.4.5.0 - p945-L260121.DE|manifest|C:/Program Files/App3/dir2/java/lib/jarredacted10.jar|401960|1768953600|App3
-… 12 of 531 rows shown
-[result_status] CONSTRAINED / PARTIAL / windows:component_inventory:dir_unreadable
+== action=java
+status|java|constrained|windows:components:dir_unreadable
+comp|java|jarredacted1|21.0.9|manifest|C:/Program Files/App1/dir1/java/jre/lib/jarredacted1.jar|110123|1761488996|App1
+comp|java|jarredacted2|9.4.5.0|filename|C:/Program Files/App1/dir1/java/lib/dir2/jarredacted2.jar|647745|1768953600|App1
+comp|java|jarredacted3|9.4.5.0 - p945-L260121.DE|manifest|C:/Program Files/App1/dir1/java/lib/jarredacted3.jar|8489689|1768953600|App1
+comp|java|jarredacted4|9.4.5.0 - p945-L260121.DE|manifest|C:/Program Files/App1/dir1/java/lib/jarredacted4.jar|3904240|1768953600|App1
+comp|java|jarredacted5||unreadable|C:/Program Files/App1/dir1/java/lib/modules/dir3/jarredacted5.jar|707261|1768953600|App1
+comp|java|jarredacted3|9.4.5.0 - p945-L260121.DE|manifest|C:/Program Files/App1/dir1/java/lib/modules/dir4/jarredacted3.jar|8489689|1768953600|App1
+comp|java|jarredacted6|1.0.108.cl251220251117-0302|pom|C:/Program Files/App1/dir1/web/bin/tools/jarredacted6.jar|2566|1763361440|App1
+comp|java|jarredacted7|1.0.108.cl251220251117-0302|manifest|C:/Program Files/App1/dir1/web/bin/tools/jarredacted7.jar|1110|1763361440|App1
+comp|java|jarredacted8|1.0.108|filename|C:/Program Files/App1/dir1/web/dev/api/dir5/jarredacted8.jar|9100|1763361440|App1
+comp|java|jarredacted9|1.2.108|filename|C:/Program Files/App1/dir1/web/dev/api/dir5/jarredacted9.jar|65026|1763361440|App1
+comp|java|jarredacted10|1.0.108|filename|C:/Program Files/App1/dir1/web/dev/api/dir5/jarredacted10.jar|7921|1763361440|App1
+… 12 of 63 rows shown
+[result_status] CONSTRAINED / PARTIAL / windows:components:dir_unreadable
 
 == action=native
-status|native|constrained|windows:component_inventory:dir_unreadable
-comp|native|libredacted1|26.5.0.0|pe|C:/Program Files/App4/libredacted1.dll|101888|1792584000|App4
-comp|native|libredacted2|26.5.0.0|pe|C:/Program Files/App4/libredacted2.dll|67584|1792584000|App4
-comp|native|libredacted3|26.5.0.0|pe|C:/Program Files/App4/libredacted3.dll|1908736|1792584000|App4
-comp|native|libredacted4||unreadable|C:/Program Files/App5/libredacted4.dll|237960|1769491130|App5
-comp|native|libredacted5||unreadable|C:/Program Files/App6/libredacted5.dll|434176|1794373721|App6
-comp|native|libredacted6|11.0.26100.1150|pe|C:/Program Files/App6/libredacted6.dll|73728|1725595366|App6
-comp|native|libredacted7|0.14.1.0|pe|C:/Program Files/App7/libredacted7.dll|427552|1791402980|App7
-comp|native|libredacted8|1.2.7391.0|pe|C:/Program Files/App8/libredacted8.dll|250168|1788398156|App8
-comp|native|libredacted9|1.0.79.0|pe|C:/Program Files/App8/libredacted9.dll|225648|1793313018|App8
-comp|native|libredacted10||unreadable|C:/Program Files/App8/libredacted10.dll|5364040|1793313042|App8
-comp|native|libredacted11||unreadable|C:/Program Files/App8/libredacted11.dll|13846880|1788398156|App8
-… 12 of 4993 rows shown
-[result_status] CONSTRAINED / PARTIAL / windows:component_inventory:dir_unreadable
+status|native|constrained|windows:components:dir_unreadable
+comp|native|libredacted60|26.5.0.0|pe|C:/Program Files/App3/libredacted60.dll|101888|1792584000|App3
+comp|native|libredacted61||unreadable|C:/Program Files/App4/dir14/dir14/libredacted61.dll|28880|1748255540|App4
+comp|native|libredacted62|6.6.3.0|pe|C:/Program Files/App4/dir14/dir14/dir15/dir16/libredacted62.dll|33488|1748255602|App4
+comp|native|libredacted63|10.0.26100.9818|pe|C:/Program Files/App5/dir17/dir18/libredacted63.dll|1712128|1794373730|App5
+comp|native|libredacted64||unreadable|C:/Program Files/App6/dir19/bin/libredacted64.dll|39699|1787237738|App6
+comp|native|libredacted65||unreadable|C:/Program Files/App6/dir19/dir20/dir21/libredacted65.dll|788364|1787237738|App6
+comp|native|libredacted66||unreadable|C:/Program Files/App6/dir22/bin/libredacted66.dll|108205|1787237740|App6
+comp|native|libredacted67||unreadable|C:/Program Files/App6/dir22/lib/dir23/dir24/dir25/dir26/dir27/libredacted67.dll|426047|1787237742|App6
+comp|native|libredacted68|9.405.0.26021|pe|C:/Program Files/App1/dir1/bin/libredacted68.dll|113272|1768953600|App1
+comp|native|libredacted69|9.4.5.0|pe|C:/Program Files/App1/dir1/bin/libredacted69.dll|14968|1768953600|App1
+comp|native|libredacted70|9.405.0.26021|pe|C:/Program Files/App1/dir1/dir28/libredacted70.dll|834680|1768953600|App1
+… 12 of 63 rows shown
+[result_status] CONSTRAINED / PARTIAL / windows:components:dir_unreadable
+
+== action=python
+status|python|unsupported|windows:planned
+[result_status] UNAVAILABLE / UNKNOWN / windows:planned
+
+== action=node
+status|node|unsupported|windows:planned
+[result_status] UNAVAILABLE / UNKNOWN / windows:planned
 
 == action=sweep
 status|sweep|supported|-
-status|scan|constrained|windows:component_inventory:dir_unreadable
+status|java|constrained|windows:components:dir_unreadable
 status|python|unsupported|windows:planned
 status|node|unsupported|windows:planned
-status|native|constrained|windows:component_inventory:dir_unreadable
-comp|java|jarredacted1|21.0.13|manifest|C:/Program Files/App1/lib/jarredacted1.jar|110123|1792603614|App1
-comp|java|jarredacted1|21.0.12.1|manifest|C:/Program Files/App2/dir1/lib/jarredacted1.jar|110116|1786486512|App2
-comp|java|jarredacted2||unreadable|C:/Program Files/App3/dir2/java/lib/jarredacted2.ear|19101|1768953600|App3
-comp|java|jarredacted3||unreadable|C:/Program Files/App3/dir2/java/lib/jarredacted3.jar|1161454|1768953600|App3
-comp|java|jarredacted4||unreadable|C:/Program Files/App3/dir2/java/lib/jarredacted4.jar|8492458|1768953600|App3
-comp|java|jarredacted5||unreadable|C:/Program Files/App3/dir2/java/lib/jarredacted5.jar|707261|1768953600|App3
-comp|java|jarredacted6|9.4.5.0 - p945-L260121.DE|manifest|C:/Program Files/App3/dir2/java/lib/jarredacted6.jar|8489689|1768953600|App3
-… 12 of 5527 rows shown
-[result_status] CONSTRAINED / PARTIAL / windows:component_inventory:dir_unreadable
+status|native|constrained|windows:components:dir_unreadable
+comp|java|jarredacted1|21.0.9|manifest|C:/Program Files/App1/dir1/java/jre/lib/jarredacted1.jar|110123|1761488996|App1
+comp|java|jarredacted120|1.0.108|filename|C:/Program Files/App1/dir1/web/dev/api/dir5/jarredacted120.jar|3922|1763361440|App1
+comp|java|jarredacted121|1.1.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted121.jar|105606|1763361440|App1
+comp|java|jarredacted122|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted122.jar|5909|1763361440|App1
+comp|java|jarredacted123|1.0.108|filename|C:/Program Files/App1/dir1/web/lib/jarredacted123.jar|20169|1763361440|App1
+comp|java|jarredacted124|1.1.108.cl251220251120-1334|filename|C:/Program Files/App1/dir1/web/lib/jarredacted124.jar|2050286|1765287332|App1
+comp|native|libredacted125|6.6.3.0|pe|C:/Program Files/App4/dir14/dir14/libredacted125.dll|1967824|1748255122|App4
+… 12 of 67 rows shown
+[result_status] CONSTRAINED / PARTIAL / windows:components:dir_unreadable
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-11-27 · euid 501 (application and library names in the native rows and application, scope and package names in the node rows outside npm redacted) · leg-hash cb6b4ff630c5
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-15 · euid 501 (application and library names in the native rows and application, scope and package names in the node rows outside npm redacted) · leg-hash 79dccbdf856e
 
 ```
-== action=scan
-status|scan|constrained|macos:component_inventory:budget_entries
+== action=java
+status|java|supported|macos:components:link_skipped,macos:components:version_unreadable
 comp|java|test||unreadable|/opt/homebrew/Library/Homebrew/test/support/fixtures/test.jar|397|1787153877|Library
 comp|java|concurrent_ruby||unreadable|/opt/homebrew/Library/Homebrew/vendor/bundle/ruby/4.0.0/gems/concurrent-ruby-1.3.8/lib/concurrent-ruby/concurrent/concurrent_ruby.jar|136802|1787153877|Library
-[result_status] CONSTRAINED / PARTIAL / macos:component_inventory:budget_entries
+coverage|complete|slices=1|prior_gaps=0|consistency=single_pass
+[result_status] OK / FULL
 
 == action=native
-status|native|constrained|macos:component_inventory:budget_entries
-comp|native|libredacted1|1.0.0|macho|/Applications/App1.app/Contents/Frameworks/libredacted1.dylib|1667840|1794983369|App1.app
-comp|native|libredacted2|7.1.1|macho|/Applications/App1.app/Contents/Frameworks/libredacted2.dylib|3298656|1794983369|App1.app
-comp|native|libredacted1|1.0.0|macho|/Applications/App2.app/Contents/Frameworks/libredacted1.dylib|1667840|1792608728|App2.app
-comp|native|libredacted1|1.0.0|macho|/Applications/App3.app/Contents/Frameworks/libredacted1.dylib|1667840|1795579615|App3.app
-comp|native|libredacted3||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted3.dylib|4239440|1794928658|App4.app
-comp|native|libredacted4||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted4.dylib|356768|1794928658|App4.app
-comp|native|libredacted5||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted5.dylib|10562560|1794928658|App4.app
-comp|native|libredacted6||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted6.dylib|22954016|1794928658|App4.app
-comp|native|libredacted7||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted7.dylib|186912|1794928658|App4.app
-comp|native|libredacted8||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted8.dylib|39055504|1794928658|App4.app
-comp|native|libredacted9||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted9.dylib|439152|1794928658|App4.app
-… 12 of 199 rows shown
-[result_status] CONSTRAINED / PARTIAL / macos:component_inventory:budget_entries
+status|native|supported|macos:components:link_skipped,macos:components:version_unreadable,macos:components:package_tree_skipped
+comp|native|libredacted1||unreadable|/Applications/App1.app/Contents/Frameworks/libredacted1.dylib|110208|1788273406|App1.app
+comp|native|libredacted2||unreadable|/Applications/App1.app/Contents/Frameworks/libredacted2.dylib|6230624|1788273406|App1.app
+comp|native|libredacted3||unreadable|/Applications/App1.app/Contents/Frameworks/libredacted3.dylib|2231888|1788273406|App1.app
+comp|native|libredacted4||unreadable|/Applications/App1.app/Contents/Frameworks/libredacted4.dylib|16625552|1788273406|App1.app
+comp|native|libredacted5|7601.4.0|macho|/Applications/App1.app/Contents/Frameworks/libredacted5.dylib|1198784|1788273412|App1.app
+comp|native|libredacted6|12.0.0|macho|/Applications/App1.app/Contents/Frameworks/libredacted6.dylib|111040|1788273412|App1.app
+comp|native|libredacted7|12.2.0|macho|/Applications/App1.app/Contents/Frameworks/libredacted7.dylib|544656|1788273412|App1.app
+comp|native|libredacted8|1.0.0|macho|/Applications/App1.app/Contents/Frameworks/libredacted8.dylib|7247360|1788273415|App1.app
+comp|native|libredacted9|1.0.0|macho|/Applications/App1.app/Contents/Frameworks/libredacted9.dylib|1195952|1788273414|App1.app
+comp|native|libredacted10|1.14.0|macho|/Applications/App1.app/Contents/Frameworks/libredacted10.dylib|3405952|1788273415|App1.app
+comp|native|libredacted11|0.118.0|macho|/Applications/App1.app/Contents/Frameworks/libredacted11.dylib|8466864|1788273415|App1.app
+… 12 of 182 rows shown
+[result_status] OK / FULL
 
 == action=python
-status|python|supported|macos:component_inventory:link_skipped
+status|python|supported|macos:components:link_skipped
 comp|python|PyYAML|6.0.3|metadata|/opt/homebrew/lib/python3.14/site-packages/pyyaml-6.0.3.dist-info/METADATA|2351|1787235380|site-packages
+coverage|complete|slices=1|prior_gaps=0|consistency=single_pass
 [result_status] OK / FULL
 
 == action=node
-status|node|constrained|macos:component_inventory:budget_entries
-comp|node|npm|11.19.0|package_json|/opt/homebrew/lib/node_modules/npm/package.json|6597|1787233796|npm
+status|node|supported|macos:components:link_skipped
+comp|node|@scope1/pkg2|2.1.323|package_json|/opt/homebrew/lib/node_modules/@scope1/pkg1/node_modules/@scope1/pkg2/package.json|277|1794573008|@scope1
 comp|node|@scope1/pkg1|2.1.323|package_json|/opt/homebrew/lib/node_modules/@scope1/pkg1/package.json|1476|1794573006|@scope1
-comp|node|@scope2/pkg2|0.38.0|package_json|/opt/homebrew/lib/node_modules/@scope2/pkg2/package.json|4363|1787235407|@scope2
-comp|node|@scope3/pkg3|0.153.4|package_json|/opt/homebrew/lib/node_modules/@scope3/pkg3/package.json|1082|1788883177|@scope3
-comp|node|abbrev|4.0.0|package_json|/opt/homebrew/lib/node_modules/npm/node_modules/abbrev/package.json|1232|1787233796|npm
-comp|node|agent-base|7.1.4|package_json|/opt/homebrew/lib/node_modules/npm/node_modules/agent-base/package.json|1059|1787233796|npm
-comp|node|aproba|2.1.0|package_json|/opt/homebrew/lib/node_modules/npm/node_modules/aproba/package.json|740|1787233796|npm
-comp|node|archy|1.0.0|package_json|/opt/homebrew/lib/node_modules/npm/node_modules/archy/package.json|978|1787233796|npm
-comp|node|balanced-match|4.0.4|package_json|/opt/homebrew/lib/node_modules/npm/node_modules/balanced-match/package.json|1596|1787233796|npm
-comp|node|bin-links|6.0.2|package_json|/opt/homebrew/lib/node_modules/npm/node_modules/bin-links/package.json|1478|1787233796|npm
-comp|node|binary-extensions|3.1.0|package_json|/opt/homebrew/lib/node_modules/npm/node_modules/binary-extensions/package.json|827|1787233796|npm
+comp|node|@scope3/pkg4|0.3.9|package_json|/opt/homebrew/lib/node_modules/@scope2/pkg3/node_modules/@scope3/pkg4/package.json|1606|1787235405|@scope2
+comp|node|@scope3/pkg5|0.3.9|package_json|/opt/homebrew/lib/node_modules/@scope2/pkg3/node_modules/@scope3/pkg5/package.json|381|1787235405|@scope2
+comp|node|@scope3/pkg6|0.3.9|package_json|/opt/homebrew/lib/node_modules/@scope2/pkg3/node_modules/@scope3/pkg6/package.json|365|1787235405|@scope2
+comp|node|pkg7|7.1.1|package_json|/opt/homebrew/lib/node_modules/@scope2/pkg3/node_modules/pkg7/package.json|10784|1787235405|@scope2
+comp|node|pkg8|1.1.0|package_json|/opt/homebrew/lib/node_modules/@scope2/pkg3/node_modules/pkg8/package.json|1615|1787235405|@scope2
+comp|node|@scope2/pkg3|0.38.0|package_json|/opt/homebrew/lib/node_modules/@scope2/pkg3/package.json|4363|1787235407|@scope2
+comp|node|@scope4/pkg9|0.153.4-darwin-arm64|package_json|/opt/homebrew/lib/node_modules/@scope4/pkg9/node_modules/@scope4/pkg10/package.json|517|1788883178|@scope4
+comp|node|@scope4/pkg9|0.153.4|package_json|/opt/homebrew/lib/node_modules/@scope4/pkg9/package.json|1082|1788883177|@scope4
+comp|node|@gar/promise-retry|1.0.3|package_json|/opt/homebrew/lib/node_modules/npm/node_modules/@gar/promise-retry/package.json|1099|1787233796|npm
 … 12 of 166 rows shown
-[result_status] CONSTRAINED / PARTIAL / macos:component_inventory:budget_entries
+[result_status] OK / FULL
 
 == action=sweep
-status|sweep|constrained|macos:component_inventory:budget_entries
-status|scan|constrained|macos:component_inventory:budget_entries
-status|python|supported|macos:component_inventory:link_skipped
-status|node|constrained|macos:component_inventory:budget_entries
-status|native|constrained|macos:component_inventory:budget_entries
+status|sweep|supported|-
+status|java|supported|macos:components:link_skipped,macos:components:version_unreadable
+status|python|supported|macos:components:link_skipped
+status|node|supported|macos:components:link_skipped
+status|native|supported|macos:components:link_skipped,macos:components:version_unreadable,macos:components:package_tree_skipped
 comp|java|test||unreadable|/opt/homebrew/Library/Homebrew/test/support/fixtures/test.jar|397|1787153877|Library
 comp|java|concurrent_ruby||unreadable|/opt/homebrew/Library/Homebrew/vendor/bundle/ruby/4.0.0/gems/concurrent-ruby-1.3.8/lib/concurrent-ruby/concurrent/concurrent_ruby.jar|136802|1787153877|Library
 comp|python|PyYAML|6.0.3|metadata|/opt/homebrew/lib/python3.14/site-packages/pyyaml-6.0.3.dist-info/METADATA|2351|1787235380|site-packages
-comp|node|npm|11.19.0|package_json|/opt/homebrew/lib/node_modules/npm/package.json|6597|1787233796|npm
+comp|node|@scope1/pkg2|2.1.323|package_json|/opt/homebrew/lib/node_modules/@scope1/pkg1/node_modules/@scope1/pkg2/package.json|277|1794573008|@scope1
 comp|node|@scope1/pkg1|2.1.323|package_json|/opt/homebrew/lib/node_modules/@scope1/pkg1/package.json|1476|1794573006|@scope1
-comp|node|@scope2/pkg2|0.38.0|package_json|/opt/homebrew/lib/node_modules/@scope2/pkg2/package.json|4363|1787235407|@scope2
-comp|node|@scope3/pkg3|0.153.4|package_json|/opt/homebrew/lib/node_modules/@scope3/pkg3/package.json|1082|1788883177|@scope3
-… 12 of 326 rows shown
-[result_status] CONSTRAINED / PARTIAL / macos:component_inventory:budget_entries
+comp|node|@scope3/pkg4|0.3.9|package_json|/opt/homebrew/lib/node_modules/@scope2/pkg3/node_modules/@scope3/pkg4/package.json|1606|1787235405|@scope2
+comp|node|@scope3/pkg5|0.3.9|package_json|/opt/homebrew/lib/node_modules/@scope2/pkg3/node_modules/@scope3/pkg5/package.json|381|1787235405|@scope2
+… 12 of 353 rows shown
+[result_status] OK / FULL
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-11-27 · euid 65534 · leg-hash cb6b4ff630c5
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-15 · euid 0 · (rows sampled evenly to 60 per action) · leg-hash 79dccbdf856e
 
 ```
-== action=scan
-status|scan|constrained|linux:component_inventory:dir_unreadable
+== action=java
+status|java|supported|linux:components:link_skipped,linux:components:version_unreadable
 comp|java|libintl|0.23.2|filename|/usr/share/java/libintl-0.23.2.jar|2594|1763054400|libintl-0.23.2.jar
 comp|java|gradle-wrapper||unreadable|/opt/vcpkg/buildtrees/grpc/src/v1.81.1-f067b41624.clean/examples/android/helloworld/gradle/wrapper/gradle-wrapper.jar|43764|1780610306|vcpkg
 comp|java|gradle-wrapper||unreadable|/opt/vcpkg/buildtrees/grpc/src/v1.81.1-f067b41624.clean/src/android/test/interop/gradle/wrapper/gradle-wrapper.jar|43764|1780610306|vcpkg
-[result_status] CONSTRAINED / PARTIAL / linux:component_inventory:dir_unreadable
+coverage|complete|slices=1|prior_gaps=0|consistency=single_pass
+[result_status] OK / FULL
 
 == action=native
-status|native|constrained|linux:component_inventory:dir_unreadable
+status|native|supported|linux:components:link_skipped,linux:components:version_unreadable
 comp|native|asn1rt_nif||unreadable|/usr/local/lib/erlang/lib/asn1-5.4.3/priv/lib/asn1rt_nif.so|63944|1795710337|erlang
 comp|native|crypto||unreadable|/usr/local/lib/erlang/lib/crypto-5.8.3/priv/lib/crypto.so|468496|1795710337|erlang
 comp|native|crypto_callback||unreadable|/usr/local/lib/erlang/lib/crypto-5.8.3/priv/lib/crypto_callback.so|23136|1795710337|erlang
@@ -459,44 +479,46 @@ comp|native|megaco_flex_scanner_drv_mt||unreadable|/usr/local/lib/erlang/lib/meg
 comp|native|dyntrace||unreadable|/usr/local/lib/erlang/lib/runtime_tools-2.3.1/priv/lib/dyntrace.so|20784|1795710336|erlang
 comp|native|trace_file_drv||unreadable|/usr/local/lib/erlang/lib/runtime_tools-2.3.1/priv/lib/trace_file_drv.so|36336|1795710336|erlang
 comp|native|trace_ip_drv||unreadable|/usr/local/lib/erlang/lib/runtime_tools-2.3.1/priv/lib/trace_ip_drv.so|40016|1795710336|erlang
-[result_status] CONSTRAINED / PARTIAL / linux:component_inventory:dir_unreadable
+coverage|complete|slices=1|prior_gaps=0|consistency=single_pass
+[result_status] OK / FULL
 
 == action=python
-status|python|constrained|linux:component_inventory:dir_unreadable
+status|python|constrained|linux:components:depth
 comp|python|meson|1.12.1|metadata|/usr/local/lib/python3.14/dist-packages/meson-1.12.1.dist-info/METADATA|1732|1795710226|dist-packages
-[result_status] CONSTRAINED / PARTIAL / linux:component_inventory:dir_unreadable
+coverage|partial|slices=1|prior_gaps=0|consistency=single_pass
+[result_status] CONSTRAINED / PARTIAL / linux:components:depth
 
 == action=node
-status|node|constrained|linux:component_inventory:dir_unreadable
+status|node|supported|linux:components:link_skipped
 comp|node|corepack|0.34.6|package_json|/usr/local/lib/node_modules/corepack/package.json|2897|1769666419|corepack
-comp|node|npm|10.8.2|package_json|/usr/local/lib/node_modules/npm/package.json|6609|1774310434|npm
-comp|node|abbrev|2.0.0|package_json|/usr/local/lib/node_modules/npm/node_modules/abbrev/package.json|1002|1774310434|npm
-comp|node|agent-base|7.1.1|package_json|/usr/local/lib/node_modules/npm/node_modules/agent-base/package.json|1106|1774310434|npm
+comp|node|string-width|5.1.2|package_json|/usr/local/lib/node_modules/npm/node_modules/@isaacs/cliui/node_modules/string-width/package.json|1044|1774310434|npm
+comp|node|@isaacs/string-locale-compare|1.1.0|package_json|/usr/local/lib/node_modules/npm/node_modules/@isaacs/string-locale-compare/package.json|696|1665485975|npm
+comp|node|@npmcli/fs|3.1.1|package_json|/usr/local/lib/node_modules/npm/node_modules/@npmcli/fs/package.json|1187|1774310434|npm
+comp|node|@npmcli/map-workspaces|3.0.6|package_json|/usr/local/lib/node_modules/npm/node_modules/@npmcli/map-workspaces/package.json|1417|1774310434|npm
+comp|node|@npmcli/node-gyp|3.0.0|package_json|/usr/local/lib/node_modules/npm/node_modules/@npmcli/node-gyp/package.json|1073|1774310434|npm
+comp|node|@npmcli/redact|2.0.1|package_json|/usr/local/lib/node_modules/npm/node_modules/@npmcli/redact/package.json|1207|1774310434|npm
+comp|node|@sigstore/bundle|2.3.2|package_json|/usr/local/lib/node_modules/npm/node_modules/@sigstore/bundle/package.json|810|1774310434|npm
+comp|node|@sigstore/tuf|2.3.4|package_json|/usr/local/lib/node_modules/npm/node_modules/@sigstore/tuf/package.json|987|1774310434|npm
+comp|node|@tufjs/models|2.0.1|package_json|/usr/local/lib/node_modules/npm/node_modules/@tufjs/models/package.json|845|1774310434|npm
 comp|node|aggregate-error|3.1.0|package_json|/usr/local/lib/node_modules/npm/node_modules/aggregate-error/package.json|694|1774310434|npm
-comp|node|ansi-regex|5.0.1|package_json|/usr/local/lib/node_modules/npm/node_modules/ansi-regex/package.json|841|1774310434|npm
-comp|node|ansi-styles|6.2.1|package_json|/usr/local/lib/node_modules/npm/node_modules/ansi-styles/package.json|1022|1774310434|npm
-comp|node|aproba|2.0.0|package_json|/usr/local/lib/node_modules/npm/node_modules/aproba/package.json|740|1774310434|npm
-comp|node|archy|1.0.0|package_json|/usr/local/lib/node_modules/npm/node_modules/archy/package.json|978|1665485975|npm
-comp|node|balanced-match|1.0.2|package_json|/usr/local/lib/node_modules/npm/node_modules/balanced-match/package.json|1069|1774310434|npm
-comp|node|bin-links|4.0.4|package_json|/usr/local/lib/node_modules/npm/node_modules/bin-links/package.json|1379|1774310434|npm
-… 12 of 204 rows shown
-[result_status] CONSTRAINED / PARTIAL / linux:component_inventory:dir_unreadable
+… 12 of 62 rows shown
+[result_status] OK / FULL
 
 == action=sweep
 status|sweep|supported|-
-status|scan|constrained|linux:component_inventory:dir_unreadable
-status|python|constrained|linux:component_inventory:dir_unreadable
-status|node|constrained|linux:component_inventory:dir_unreadable
-status|native|constrained|linux:component_inventory:dir_unreadable
+status|java|supported|linux:components:link_skipped,linux:components:version_unreadable
+status|python|constrained|linux:components:depth
+status|node|supported|linux:components:link_skipped
+status|native|supported|linux:components:link_skipped,linux:components:version_unreadable
 comp|java|libintl|0.23.2|filename|/usr/share/java/libintl-0.23.2.jar|2594|1763054400|libintl-0.23.2.jar
-comp|java|gradle-wrapper||unreadable|/opt/vcpkg/buildtrees/grpc/src/v1.81.1-f067b41624.clean/examples/android/helloworld/gradle/wrapper/gradle-wrapper.jar|43764|1780610306|vcpkg
-comp|java|gradle-wrapper||unreadable|/opt/vcpkg/buildtrees/grpc/src/v1.81.1-f067b41624.clean/src/android/test/interop/gradle/wrapper/gradle-wrapper.jar|43764|1780610306|vcpkg
 comp|python|meson|1.12.1|metadata|/usr/local/lib/python3.14/dist-packages/meson-1.12.1.dist-info/METADATA|1732|1795710226|dist-packages
-comp|node|corepack|0.34.6|package_json|/usr/local/lib/node_modules/corepack/package.json|2897|1769666419|corepack
-comp|node|npm|10.8.2|package_json|/usr/local/lib/node_modules/npm/package.json|6609|1774310434|npm
-comp|node|abbrev|2.0.0|package_json|/usr/local/lib/node_modules/npm/node_modules/abbrev/package.json|1002|1774310434|npm
-… 12 of 221 rows shown
-[result_status] CONSTRAINED / PARTIAL / linux:component_inventory:dir_unreadable
+comp|node|string-width|5.1.2|package_json|/usr/local/lib/node_modules/npm/node_modules/@isaacs/cliui/node_modules/string-width/package.json|1044|1774310434|npm
+comp|node|@isaacs/string-locale-compare|1.1.0|package_json|/usr/local/lib/node_modules/npm/node_modules/@isaacs/string-locale-compare/package.json|696|1665485975|npm
+comp|node|@npmcli/fs|3.1.1|package_json|/usr/local/lib/node_modules/npm/node_modules/@npmcli/fs/package.json|1187|1774310434|npm
+comp|node|@npmcli/metavuln-calculator|7.1.1|package_json|/usr/local/lib/node_modules/npm/node_modules/@npmcli/metavuln-calculator/package.json|1503|1774310434|npm
+comp|node|@npmcli/package-json|5.2.0|package_json|/usr/local/lib/node_modules/npm/node_modules/@npmcli/package-json/package.json|1461|1774310434|npm
+… 12 of 66 rows shown
+[result_status] CONSTRAINED / PARTIAL / linux:components:depth
 ```
 <!-- END GENERATED -->
 
@@ -511,9 +533,10 @@ comp|node|abbrev|2.0.0|package_json|/usr/local/lib/node_modules/npm/node_modules
 ## Source and tests
 
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
-- Plugin: `agents/plugins/components/src/component_fs_posix.cpp` · `agents/plugins/components/src/component_fs_win.cpp` · `agents/plugins/components/src/components_plugin.cpp` · `agents/plugins/components/src/component_java_parsers.hpp` · `agents/plugins/components/src/component_legs.hpp` · `agents/plugins/components/src/component_legs_win.hpp` · `agents/plugins/components/src/component_native_parsers.hpp` · `agents/plugins/components/src/component_native_scan.hpp` · `agents/plugins/components/src/component_node_parsers.hpp` · `agents/plugins/components/src/component_pkg_scan.hpp` · `agents/plugins/components/src/component_python_parsers.hpp` · `agents/plugins/components/src/component_scan.hpp` · `agents/plugins/components/src/component_sweep.hpp` · `agents/plugins/components/src/component_walk.hpp`
+- Plugin: `agents/plugins/components/src/component_cursor.hpp` · `agents/plugins/components/src/component_fs_posix.cpp` · `agents/plugins/components/src/component_fs_win.cpp` · `agents/plugins/components/src/component_java_parsers.hpp` · `agents/plugins/components/src/component_legs.hpp` · `agents/plugins/components/src/component_legs_win.hpp` · `agents/plugins/components/src/component_native_parsers.hpp` · `agents/plugins/components/src/component_native_scan.hpp` · `agents/plugins/components/src/component_node_parsers.hpp` · `agents/plugins/components/src/component_pkg_scan.hpp` · `agents/plugins/components/src/component_python_parsers.hpp` · `agents/plugins/components/src/component_root.hpp` · `agents/plugins/components/src/component_scan.hpp` · `agents/plugins/components/src/component_slice.hpp` · `agents/plugins/components/src/component_sweep.hpp` · `agents/plugins/components/src/component_walk.hpp` · `agents/plugins/components/src/components_plugin.cpp`
 - Definitions: `content/definitions/components.yaml`
 - Capability rows: `server/core/src/capability_decls/core_dispatch_capabilities.hpp` · `server/core/src/capability_decls/plugin_action_catalogue_components.hpp`
-- Tests: `tests/test_components_definition.py` · `tests/unit/test_components_local_dispatcher.cpp`
+- Tests: `tests/test_components_cursor_never_logged_lexical.py` · `tests/test_components_definition.py` · `tests/unit/test_components_cursor.cpp` · `tests/unit/test_components_local_dispatcher.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
+- Changelog: `changelog.d/10390-components-shared-walker.changed.md` · `changelog.d/2026-11-26-components-daily-sync.added.md` · `changelog.d/2026-11-26-native-components-on-by-default.changed.md`
 <!-- END GENERATED -->
