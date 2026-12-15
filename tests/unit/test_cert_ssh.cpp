@@ -30,6 +30,7 @@
 #include <sha256.hpp>
 
 #include "cert_ssh_openpgp_fixtures.hpp"
+#include "secret_wipe_probe.hpp"
 #include "remote_access_audit_keys_parsers.hpp"
 
 #include <algorithm>
@@ -594,4 +595,32 @@ TEST_CASE("cert_ssh: remote_access_audit reads the same decoder through its own 
     CHECK(facts->plain_blob == sb::decode_key_blob(blob)->plain_blob);
     CHECK(ra::fingerprint_sha256(facts->plain_blob) == fx::kSshCerts[0].carried_fingerprint);
     CHECK(ra::try_read_key(std::string(fx::kSshCerts[0].line), 0).key.has_value());
+}
+
+TEST_CASE("cert_ssh: the token of a key line and the blob decoded from it are wiped, whether or not the key is read",
+          "[cert_ssh][wipe]") {
+    {
+        // a token that decodes to bytes that are no key: both blocks are gone when the read returns
+        const yuzu::test::WipeProbe probe;
+        const auto refused = sb::try_read_key("ssh-rsa Zm9vYmFyZm9vYmFy", 0);
+        CHECK_FALSE(refused.key.has_value());
+        CHECK(yuzu::test::WipeProbe::count() == 2);
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+    }
+    {
+        // a token that is no base64: the token block is held, the decode is refused, and the token's block is gone on return
+        const yuzu::test::WipeProbe probe;
+        const auto refused = sb::try_read_key("ssh-rsa Zm9v!mFyZm9vYmFy", 0);
+        CHECK_FALSE(refused.key.has_value());
+        CHECK(yuzu::test::WipeProbe::count() >= 1); // the control: the token block was held
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+    }
+    {
+        // a key that is read: the token and the decode are gone, and only the public blob the result holds is left
+        const yuzu::test::WipeProbe probe;
+        const auto read = sb::try_read_key(fx::kSshKeys[0].line, 0);
+        REQUIRE(read.key.has_value());
+        CHECK(yuzu::test::WipeProbe::count() == 2);
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+    }
 }

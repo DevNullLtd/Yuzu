@@ -46,6 +46,12 @@
  * bytes than asked, no bytes without end of file, end of file with as many bytes as were asked (end of file is a
  * short read), or bytes that would carry the offset past UINT64_MAX end the read failed/invalid.
  *
+ * THE BYTES ARE A WIPING TYPE. A chunk's bytes and a read's assembled bytes are SecretBytes (secret_bytes.hpp): the
+ * block zeroes itself, whole capacity, when its owner is destroyed, on a return, a refusal and a throw alike. A
+ * read that fails answers a result with no bytes, and the block the reader held is zeroed when the reader's own
+ * result is destroyed. A caller that copies bytes out of a view into a std::string owns that copy, and the type
+ * does not cover it.
+ *
  * THE DEADLINE IS A BETWEEN-CHUNK CHECK. The loop never interrupts a chunk in flight and keeps its answer,
  * so the worst case past the deadline is ONE chunk call, which the chunk function bounds itself
  * (kFileContentDeadline for the agent-core call). The remaining time is deliberately NOT passed down as
@@ -54,6 +60,8 @@
  * deadline early.
  */
 #pragma once
+
+#include <secret_bytes.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -137,7 +145,7 @@ struct FileStamp {
 /// before and after the read, which stamped_chunk proves equal.
 struct Chunk {
     ReadStatus status{ReadStatus::unanswered};
-    std::string bytes;
+    yuzu::shared::SecretBytes bytes; // wiped when the chunk is destroyed
     FileStamp stamp;
     bool eof{false}; // a short read: fewer bytes than asked
 };
@@ -171,7 +179,7 @@ struct ReadResult {
     ReadStop stop{ReadStop::failed};
     // ok only for `complete`; partial for a stopped, budget_time or budget_bytes end; else why the read failed
     ReadStatus status{ReadStatus::unanswered};
-    std::string bytes;                         // only for complete, budget_bytes, budget_time and stopped
+    SecretBytes bytes;                         // only for complete, budget_bytes, budget_time and stopped
     std::uint64_t next_offset{0};              // the first byte not yet read; a failed read: `offset`
     /// The file's stamp: pass it back as `expect` to resume. Empty until a chunk was read or `expect` was given
     /// (a read that ended before its first chunk has seen no file), and `expect` again after a failed end, so the
@@ -190,7 +198,7 @@ template <class StampFn, class ReadFn>
         c.status = ReadStatus::io;
         return c;
     }
-    std::optional<std::string> bytes = read();
+    std::optional<yuzu::shared::SecretBytes> bytes = read();
     if (!bytes) {
         c.status = ReadStatus::io;
         return c;
@@ -223,14 +231,14 @@ template <class StampFn, class ReadFn>
     ReadResult out;
     out.next_offset = offset;
     out.stamp = expect;
-    // A failed read is not resumable past the bytes it discards: it returns to where it began.
+    // A failed read is not resumable past the bytes it discards: it returns to where it began. It answers a fresh
+    // result with no bytes and never touches `out`, whose block is zeroed when `out` is destroyed.
     const auto fail = [&](ReadStatus status) {
-        out.stop = ReadStop::failed;
-        out.status = status;
-        out.bytes.clear();
-        out.next_offset = offset;
-        out.stamp = expect;
-        return std::move(out);
+        ReadResult failed; // stop is `failed` by default
+        failed.status = status;
+        failed.next_offset = offset;
+        failed.stamp = expect;
+        return failed;
     };
     if (budget.chunk_bytes == 0)
         return fail(ReadStatus::invalid);
@@ -270,7 +278,7 @@ template <class StampFn, class ReadFn>
         else if (c.stamp != *out.stamp)
             return fail(ReadStatus::changed);
 
-        out.bytes += c.bytes;
+        out.bytes.append(c.bytes.view());
         out.next_offset += c.bytes.size();
         left -= c.bytes.size();
         if (c.eof) {
