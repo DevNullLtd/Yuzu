@@ -94,6 +94,9 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      `stamped_chunk` spell SecretBytes, so a chunk cannot be a plain string;
   9c. every `base64_decode` call in a scanned file spells the SecretBytes instantiation, so a decoded body is held in
      the wiping type from its first byte; a file that decodes no secret is named, with its reason, in BASE64_ALLOWED;
+  9d. a plain copy out of the wiping type: no scanned file builds a std::string or std::vector from the `.view()` of
+     one except the two sites of COPY_OUT_SITES (`RangeReader::read` in certificates_discover.hpp, the headers of a signed
+     PE or Mach-O image, and the blob of an accepted SSH key in cert_ssh_blob.hpp);
 
   8. no object is ever fetched (a certificate, a revocation list, a signed relative and a firmware variable all
      carry URLs: an issuer, a distribution point, an OCSP responder, a timestamp authority): no file the gate reads
@@ -1185,6 +1188,40 @@ def secret_tree_findings() -> list[str]:
     return out
 
 
+COPY_OUT_OPEN = re.compile(r"\bstd::(?:string|vector\s*<[^<>]*>)\s*(?:\w+\s*)?[({]")
+COPY_OUT_VIEW = re.compile(r"(?:\.|->)\s*view\s*\(\s*\)")
+COPY_OUT_SITES = {  # file -> the one plain copy it may make out of the wiping type: the text inside the brackets
+    # RangeReader::read: the headers of a signed PE or Mach-O image, which are public file structure
+    "certificates_discover.hpp": "bytes.view()",
+    # the blob of an accepted SSH key, reached only after decode_key_blob accepted it
+    "cert_ssh_blob.hpp": "blob->view()",
+}
+
+
+def copy_out_findings(name: str, src: str) -> list[str]:
+    """ADR-3010 D10c: a std::string or std::vector built from the view of a wiping type is a plain copy the type does not
+    wipe. The two sites in COPY_OUT_SITES are the only ones, each listed in the plugin README under "What is wiped, and
+    what is not"; a third copy, or a second of the same shape, is named. A comment, a string and an `#if 0` branch are
+    not live text."""
+    code = lexh.live_text(src)
+    site = COPY_OUT_SITES.get(name)
+    out = []
+    for m in COPY_OUT_OPEN.finditer(code):
+        opener = m.end() - 1
+        closer = _matching_paren(code, opener) if code[opener] == "(" else _matching_brace(code, opener)
+        inner = re.sub(r"\s+", "", code[opener + 1:closer])
+        if not COPY_OUT_VIEW.search(inner):
+            continue
+        if inner == site:
+            site = None  # the one site is used: a second copy of the same shape is a third copy
+        else:
+            out.append(f"{name}: copies `{inner}` out of a wiping type into a plain buffer (the type does not wipe the "
+                       "copy: only the two sites of COPY_OUT_SITES make one)")
+    if site is not None:
+        out.append(f"{name}: holds no `{site}` copy (moved? update this gate)")
+    return out
+
+
 FS_READ_FILE = ROOT / "agents/shared/fs_read.hpp"
 FS_READ_ROWS = (  # (what, where it sits, the spelling it must have)
     ("Chunk::bytes", re.compile(r"\bstruct\s+Chunk\s*\{"), re.compile(r"\bSecretBytes\s+bytes\s*;")),
@@ -1270,6 +1307,7 @@ def scan() -> list[str]:
         out.extend(read_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(holder_type_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(hand_wipe_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(copy_out_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(profile_wipe_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(pem_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(shell_pace_findings(path.name, path.read_text(encoding="utf-8")))
@@ -2061,6 +2099,23 @@ def self_check() -> list[str]:
                 errs.append(f"self-check: did not flag {old!r} -> {new!r} in {file}")
         if not holder_type_findings(file, "#if 0\n" + good + "#endif\n"):
             errs.append(f"self-check: the {file} holders were read out of a decoy")
+    # a plain copy out of the wiping type: the two named sites pass, any other is named
+    copy_good = {"certificates_discover.hpp": "return std::string(bytes.view());\n",
+                 "cert_ssh_blob.hpp": "out.key = ReadKey{a, std::string(t), std::string(blob->view())};\n"}
+    for file, good in copy_good.items():
+        site = COPY_OUT_SITES[file]
+        if copy_out_findings(file, good):
+            errs.append(f"self-check: flagged the good copy site of {file}: {copy_out_findings(file, good)}")
+        for what, bad in (("a second copy of the same shape", good + good),
+                          ("a copy of another buffer", good.replace(site, "other.view()")),
+                          ("a declared copy", good + "std::string text(other.view());\n"),
+                          ("a brace-built vector", good + "std::vector<unsigned char> v{o.view().begin(), o.view().end()};\n"),
+                          ("the site only inside #if 0", "#if 0\n" + good + "#endif\n"),
+                          ("the site only in a comment", "// " + good)):
+            if not copy_out_findings(file, bad):
+                errs.append(f"self-check: did not flag {what} in {file}")
+    if not copy_out_findings("cert_jwk.hpp", copy_good["certificates_discover.hpp"]):
+        errs.append("self-check: did not flag a plain copy out of the wiping type in a file with no site")
     # a profile's plaintext: the unwrapped property list, each payload, the text gathered for a payload, the Decode alias
     # and the decoder parse_profile passes are all SecretBytes, and no hand-wipe guard is named
     profile_good = {
