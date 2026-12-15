@@ -507,3 +507,30 @@ TEST_CASE("posix_secure_read: fdopendir failure closes its descriptor",
 }
 
 #endif // !_WIN32
+
+TEST_CASE("posix_secure_read: directory_identity_no_follow names a plain directory and refuses a link at any hop",
+          "[shared][posix_secure_read]") {
+    yuzu::test::TempDir tmp{"yuzu_test_psr_"};
+    REQUIRE(fs::create_directory(tmp.path));
+    // canonical form: the temp root itself may sit behind a link (macOS /var, /tmp)
+    const fs::path root = fs::canonical(tmp.path);
+    REQUIRE(fs::create_directories(root / "real" / "inner"));
+    fs::create_directory_symlink(root / "real", root / "alias");
+    write_file(root / "file.txt", "x");
+
+    const auto direct = directory_identity_no_follow((root / "real" / "inner").string());
+    REQUIRE(direct.has_value());
+    struct stat st {};
+    REQUIRE(::stat((root / "real" / "inner").c_str(), &st) == 0);
+    CHECK(direct->first == st.st_dev);
+    CHECK(direct->second == st.st_ino);
+
+    // a link as the leaf, as an intermediate hop, a plain file, a missing path and a relative path are all refused
+    CHECK_FALSE(directory_identity_no_follow((root / "alias").string()).has_value());
+    CHECK_FALSE(directory_identity_no_follow((root / "alias" / "inner").string()).has_value());
+    CHECK_FALSE(directory_identity_no_follow((root / "file.txt").string()).has_value());
+    CHECK_FALSE(directory_identity_no_follow((root / "missing").string()).has_value());
+    CHECK_FALSE(directory_identity_no_follow("real/inner").has_value());
+    // the root is a directory with an identity of its own
+    CHECK(directory_identity_no_follow("/").has_value());
+}
