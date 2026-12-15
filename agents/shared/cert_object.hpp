@@ -270,9 +270,9 @@ inline constexpr std::size_t kMaxPemLabel = 64;
         const char c = text[i];
         if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
             continue;
-        window.push_back(c);
-        if (window.size() == kPemWindow)
+        if (window.size() == kPemWindow) // a full window is drained before the next character, so the last one is drained final
             drain(false);
+        window.push_back(c);
     }
     if (!failed)
         drain(true);

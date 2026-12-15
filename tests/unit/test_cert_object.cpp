@@ -603,6 +603,27 @@ TEST_CASE("cert_object: a body over the object limit is hashed in a window and n
     }
 }
 
+TEST_CASE("cert_object: an oversize body whose base64 text fills whole windows and ends in padding keeps its identity",
+          "[cert_object][budget]") {
+    // 4,096 characters to a window: a body of 3,071 or 3,070 octets is one full window ending in = or ==, and 6,143 or
+    // 6,142 octets are two
+    for (const std::size_t octets : {std::size_t{3'071}, std::size_t{3'070}, std::size_t{6'143}, std::size_t{6'142}}) {
+        INFO(octets);
+        std::string body(octets, '\0');
+        for (std::size_t i = 0; i < body.size(); ++i)
+            body[i] = static_cast<char>(i % 251);
+        const std::string text = pem("CERTIFICATE", body);
+        auto budget = limited({.object = 2'000});
+        const auto scan = cert::scan_pem(text, budget);
+        REQUIRE(scan.blocks.size() == 1);
+        CHECK_FALSE(scan.blocks[0].der.has_value());
+        REQUIRE(scan.blocks[0].oversize.has_value());
+        CHECK(scan.blocks[0].oversize->id == cert::object_id(bytes_of(body)));
+        CHECK(scan.blocks[0].oversize->octets == body.size());
+        CHECK_FALSE(scan.cut);
+    }
+}
+
 TEST_CASE("cert_object: an oversize body that is not strict base64 is a malformed block, not an identity",
           "[cert_object][budget]") {
     std::string b64 = yuzu::shared::base64_encode(std::string(20'000, 'x'));
