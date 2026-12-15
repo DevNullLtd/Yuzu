@@ -514,31 +514,57 @@ enum class OverlayBacking {
 /// unlisted `fuse.<suffix>`) of `table`, wherever the mount is listed. A layer that is relative, holds an
 /// empty, `.` or `..` component, a control byte, or is the data-only separator of a layer list (an empty entry) cannot
 /// be placed on a mount by its text, and an overlay with no lowerdir has no layer to judge: both are `unjudged`, and an
-/// unjudged overlay is never read as local. The spelling is not resolved: a layer reached through a link is judged as
-/// the options name it.
-[[nodiscard]] inline OverlayBacking overlay_backing(const MountEntry& overlay, const MountTable& table) {
+/// unjudged overlay is never read as local. A layer on a network mount makes the overlay `network` even when another
+/// layer is unjudged. A layer whose own mount (the longest one holding it) is another overlay takes that overlay's
+/// answer (to a depth of four), so an overlay over an overlay over a network mount is `network` and one whose backing
+/// overlay is unjudged is `unjudged`. The spelling is not resolved: a layer reached through a link is judged as the
+/// options name it.
+[[nodiscard]] inline OverlayBacking overlay_backing(const MountEntry& overlay, const MountTable& table, int depth = 0) {
     if (detail::option_value(overlay.super_options, "lowerdir").empty())
         return OverlayBacking::unjudged;
-    for (const std::string_view key : {"lowerdir", "upperdir", "workdir"}) {
-        const auto value = detail::option_value(overlay.super_options, key);
-        std::size_t p = 0;
-        while (!value.empty() && p <= value.size()) {
-            const auto colon = value.find(':', p);
-            const auto layer = unescape_mountinfo(
-                value.substr(p, colon == std::string_view::npos ? std::string_view::npos : colon - p));
-            if (!detail::is_plain_firmlink_path(layer, true))
-                return OverlayBacking::unjudged;
-            if (colon == std::string_view::npos)
-                break;
-            p = colon + 1;
-        }
-    }
     // The strict reading: a bare `fuse` mount and a `fuse.<suffix>` the local list does not name can be network-backed.
     std::vector<std::string> network;
     for (const MountEntry& e : table.entries)
         if (is_network_mount_fstype(e.fstype) || is_strict_network_fstype(e.fstype)) // the macOS names are on the first list only
             network.push_back(e.mount_point);
-    return detail::overlay_layer_on_mount(overlay.super_options, network) ? OverlayBacking::network : OverlayBacking::local;
+    // A layer on a network mount is network whatever the other layers read: a positive match wins over unjudged.
+    bool unjudged = false;
+    std::vector<std::string> plain;
+    for (const std::string_view key : {"lowerdir", "upperdir", "workdir"}) {
+        const auto value = detail::option_value(overlay.super_options, key);
+        std::size_t p = 0;
+        while (!value.empty() && p <= value.size()) {
+            const auto colon = value.find(':', p);
+            auto layer = unescape_mountinfo(
+                value.substr(p, colon == std::string_view::npos ? std::string_view::npos : colon - p));
+            if (!detail::is_plain_firmlink_path(layer, true))
+                unjudged = true;
+            else
+                plain.push_back(std::move(layer));
+            if (colon == std::string_view::npos)
+                break;
+            p = colon + 1;
+        }
+    }
+    for (const std::string& layer : plain)
+        for (const std::string& m : network)
+            if (detail::path_on_or_under(layer, m))
+                return OverlayBacking::network;
+    if (unjudged)
+        return OverlayBacking::unjudged;
+    // A layer whose own mount (the longest one holding it) is another overlay rests on what that overlay rests on.
+    for (const std::string& layer : plain) {
+        const MountEntry* holder = nullptr;
+        for (const MountEntry& e : table.entries)
+            if (detail::path_on_or_under(layer, e.mount_point) && (holder == nullptr || e.mount_point.size() > holder->mount_point.size()))
+                holder = &e;
+        if (holder == nullptr || holder->fstype != "overlay" || holder->mount_point == overlay.mount_point)
+            continue;
+        const OverlayBacking below = depth < 4 ? overlay_backing(*holder, table, depth + 1) : OverlayBacking::unjudged;
+        if (below != OverlayBacking::local)
+            return below;
+    }
+    return OverlayBacking::local;
 }
 
 /// The firmlinks of the text of /usr/share/firmlinks: one `<absolute system path><TAB><relative data path>` per line.

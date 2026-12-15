@@ -650,6 +650,23 @@ TEST_CASE("overlay_backing: the upperdir, the workdir and any entry of the lower
     CHECK(backing("rw,lowerdir=/mnt/nfsx,upperdir=/u,workdir=/w", kNfs) == OverlayBacking::local);  // a name prefix is not a path
 }
 
+TEST_CASE("overlay_backing: a layer on a network mount wins over a layer its spelling cannot place",
+          "[network_fstype][overlay]") {
+    CHECK(backing("rw,lowerdir=/a::/mnt/nfs/b,upperdir=/u,workdir=/w", kNfs) == OverlayBacking::network);
+    CHECK(backing("rw,lowerdir=rel:/mnt/nfs/b,upperdir=/u,workdir=/w", kNfs) == OverlayBacking::network);
+    CHECK(backing("rw,lowerdir=/a::/b,upperdir=/u,workdir=/w", kNfs) == OverlayBacking::unjudged); // no network layer
+}
+
+TEST_CASE("overlay_backing: a layer on another overlay takes that overlay's answer", "[network_fstype][overlay]") {
+    const std::string over_nfs = "50 22 0:40 / /s rw - overlay overlay rw,lowerdir=/mnt/nfs/x,upperdir=/u2,workdir=/w2\n";
+    const std::string over_local = "50 22 0:40 / /s rw - overlay overlay rw,lowerdir=/x,upperdir=/u2,workdir=/w2\n";
+    const std::string over_bare = "50 22 0:40 / /s rw - overlay overlay rw\n"; // options a reader dropped
+    const std::string opts = "rw,lowerdir=/s/lower,upperdir=/u,workdir=/w";
+    CHECK(backing(opts, over_nfs + kNfs) == OverlayBacking::network);
+    CHECK(backing(opts, over_local) == OverlayBacking::local);
+    CHECK(backing(opts, over_bare) == OverlayBacking::unjudged);
+}
+
 TEST_CASE("overlay_backing: an escaped layer is decoded before it is compared", "[network_fstype][overlay]") {
     const std::string nfs = "30 22 0:25 / /mnt/my\\040share rw - nfs4 srv:/e rw\n";
     CHECK(backing("rw,lowerdir=/mnt/my\\040share/lower,upperdir=/u,workdir=/w", nfs) == OverlayBacking::network);
