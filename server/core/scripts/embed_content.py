@@ -19,7 +19,8 @@ Usage:
 
 Where <content_root> contains subdirectories ``definitions/`` and
 ``packs/`` of .yaml files. Multi-document YAML (``---`` separators)
-is handled.
+is handled. Any ``packs/**/*.json`` file is an outbound request pack and is
+embedded byte for byte as ``kBundledOutboundPacks``.
 
 The output file is rewritten only when its bytes differ from what is already
 on disk, so the build_always_stale custom_target does not force a recompile
@@ -211,6 +212,49 @@ def main() -> int:
         for path, reason in bad_manifests:
             print(f"  {path}: {reason}", file=sys.stderr)
         return 1
+    # Outbound request packs. Only the bytes are checked here (they become a C++ literal); what a
+    # pack may say is checked by the server's parser at boot. A byte that cannot sit unchanged in
+    # the literal fails the build: non-ASCII (packs write it as \uXXXX), NUL (it would cut the
+    # string short before the parser sees it), CR and the raw-string delimiter.
+    outbound_packs: list[tuple[str, str]] = []
+    bad_packs: list[tuple[str, str]] = []
+    seen_pack_names: dict[str, Path] = {}
+    for pf in sorted((root / "packs").rglob("*.json"), key=lambda p: (p.name, str(p))):
+        if not pf.is_file():
+            continue
+        if pf.name in seen_pack_names:
+            bad_packs.append((str(pf), f"same file name as {seen_pack_names[pf.name]}"))
+            continue
+        seen_pack_names[pf.name] = pf
+        try:
+            data = pf.read_bytes()
+        except OSError as e:
+            bad_packs.append((str(pf), str(e)))
+            continue
+        reason = None
+        for label, blob in (("file name", pf.name.encode("utf-8", "surrogateescape")),
+                            ("content", data)):
+            if any(b >= 0x80 for b in blob):
+                reason = f"non-ASCII byte in the {label}"
+            elif b"\x00" in blob:
+                reason = f"NUL byte in the {label}"
+            elif b"\r" in blob:
+                reason = f"CR byte in the {label}"
+            elif b")" + DELIM.encode() + b'"' in blob:
+                reason = f"raw-string delimiter sequence in the {label}"
+            if reason:
+                break
+        if reason:
+            bad_packs.append((str(pf), reason))
+            continue
+        outbound_packs.append((pf.name, data.decode("ascii")))
+    if bad_packs:
+        print(f"ERROR: embed_content.py: {len(bad_packs)} outbound pack file(s) cannot be embedded "
+              "(content/packs/**/*.json):", file=sys.stderr)
+        for path, reason in bad_packs:
+            print(f"  {path}: {reason}", file=sys.stderr)
+        return 1
+
     bad_defs: list[tuple[str, str]] = []  # (path, reason) — fail loudly at build
 
     if not root.is_dir():
@@ -329,7 +373,7 @@ def main() -> int:
     CHUNK = 12000           # bytes per literal token, well under 16380
     CHUNKS_PER_GROUP = 4    # 48000 bytes per concatenated literal, well under 65535
 
-    def emit_literal(j: str) -> bytes:
+    def render_literal(j: str) -> bytes:
         # Sanity check: rule out delimiter collision in the JSON envelope.
         if f"){DELIM}\"" in j:
             raise ValueError("JSON envelope contains raw-string delimiter")
@@ -341,8 +385,11 @@ def main() -> int:
             for group in groups
         ]
         if len(rendered) == 1:
-            return b"    " + rendered[0] + b",\n"
-        return b"    std::string(" + rendered[0] + b")\n      + " + b"\n      + ".join(rendered[1:]) + b",\n"
+            return rendered[0]
+        return b"std::string(" + rendered[0] + b")\n      + " + b"\n      + ".join(rendered[1:])
+
+    def emit_literal(j: str) -> bytes:
+        return b"    " + render_literal(j) + b",\n"
 
     out = bytearray()
     out += f"// AUTO-GENERATED from {root.name}/ by embed_content.py — do not edit.\n".encode("utf-8")
@@ -374,7 +421,11 @@ def main() -> int:
             out += emit_literal(j)
         out += b"};\n\n"
 
+        # Outbound request packs: content/packs/**/*.json, the exact file bytes (never
+        # re-serialised: a duplicate key must reach the C++ parser, which is the one authority).
         out += b"extern const std::vector<std::pair<std::string, std::string>> kBundledOutboundPacks = {\n"
+        for name, text in outbound_packs:
+            out += b"    {" + render_literal(name) + b", " + render_literal(text) + b"},\n"
         out += b"};\n\n"
     except ValueError as e:
         print(f"ERROR: {e} {DELIM}", file=sys.stderr)
@@ -398,7 +449,8 @@ def main() -> int:
         out_path.write_bytes(new_bytes)
     print(f"embed_content.py: {'unchanged' if unchanged else 'wrote'} {out_path} "
           f"({len(defs_json)} definitions, {len(sets_json)} sets, "
-          f"{len(plugin_docs_json)} plugin-docs manifests)")
+          f"{len(plugin_docs_json)} plugin-docs manifests, "
+          f"{len(outbound_packs)} outbound packs)")
     return 0
 
 

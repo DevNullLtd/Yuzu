@@ -304,19 +304,19 @@ TEST_CASE("T-PACK unknown key refused in every object", "[outbound_pack]") {
              "definitions[0]"},
             {"query entry", [](json& j) { def0(j)["query"][0]["extra"] = 1; }, Fault::UnknownKey,
              "definitions[0].query[0]"},
-            {"header entry", [](json& j) { def0(j)["headers"][0]["extra"] = 1; },
-             Fault::UnknownKey, "definitions[0].headers[0]"},
-            {"part object, a second key",
-             [](json& j) { def0(j)["path_segments"][2]["extra"] = 1; }, Fault::BadPart,
-             "definitions[0].path_segments[2]"},
+            {"header entry", [](json& j) { def0(j)["headers"][0]["extra"] = 1; }, Fault::UnknownKey,
+             "definitions[0].headers[0]"},
+            {"part object, a second key", [](json& j) { def0(j)["path_segments"][2]["extra"] = 1; },
+             Fault::BadPart, "definitions[0].path_segments[2]"},
             {"part object, one unknown key",
-             [](json& j) { def0(j)["path_segments"][2] = json{{"$extra", "a"}}; }, Fault::BadPart,
-             "definitions[0].path_segments[2]"},
+             [](json& j) {
+                 def0(j)["path_segments"][2] = json{{"$extra", "a"}};
+             },
+             Fault::BadPart, "definitions[0].path_segments[2]"},
             {"variable", [](json& j) { def0(j)["variables"][0]["extra"] = 1; }, Fault::UnknownKey,
              "definitions[0].variables[0]"},
-            {"a length bound on a boolean",
-             [](json& j) { def0(j)["variables"][1]["max_len"] = 1; }, Fault::UnknownKey,
-             "definitions[0].variables[1]"},
+            {"a length bound on a boolean", [](json& j) { def0(j)["variables"][1]["max_len"] = 1; },
+             Fault::UnknownKey, "definitions[0].variables[1]"},
             {"a range bound on a string", [](json& j) { def0(j)["variables"][0]["min"] = 1; },
              Fault::UnknownKey, "definitions[0].variables[0]"},
             {"a length bound on an integer",
@@ -341,7 +341,9 @@ TEST_CASE("T-PACK unknown key refused in every object", "[outbound_pack]") {
              [](json& j) { j["definitions"][1]["guarantee"]["header"] = "X-K"; }, Fault::UnknownKey,
              "definitions[1].guarantee"},
             {"a carrier on class none",
-             [](json& j) { def0(j)["guarantee"] = {{"class", "none"}, {"carrier", "header"}}; },
+             [](json& j) {
+                 def0(j)["guarantee"] = {{"class", "none"}, {"carrier", "header"}};
+             },
              Fault::UnknownKey, "definitions[0].guarantee"},
             {"evidence", [](json& j) { j["evidence"]["unique_key"] = json::object(); },
              Fault::UnknownKey, "evidence"},
@@ -385,8 +387,8 @@ TEST_CASE("T-PACK missing required key refused, one row per key", "[outbound_pac
              "definitions[0].variables[0].type"},
             {"variable data_class", erase(P{"/definitions/0/variables/0"}, "data_class"),
              Fault::MissingKey, "definitions[0].variables[0].data_class"},
-            {"string max_len", erase(P{"/definitions/0/variables/0"}, "max_len"),
-             Fault::MissingKey, "definitions[0].variables[0].max_len"},
+            {"string max_len", erase(P{"/definitions/0/variables/0"}, "max_len"), Fault::MissingKey,
+             "definitions[0].variables[0].max_len"},
             {"integer min", erase(P{"/definitions/0/variables/2"}, "min"), Fault::MissingKey,
              "definitions[0].variables[2].min"},
             {"integer max", erase(P{"/definitions/0/variables/2"}, "max"), Fault::MissingKey,
@@ -421,8 +423,8 @@ TEST_CASE("T-PACK missing required key refused, one row per key", "[outbound_pac
              Fault::MissingKey, "definitions[1].guarantee.body_pointer"},
             {"note source", erase(P{"/evidence/receiver_dedup"}, "source"), Fault::MissingKey,
              "evidence.receiver_dedup.source"},
-            {"note reference", erase(P{"/evidence/receiver_dedup"}, "reference"),
-             Fault::MissingKey, "evidence.receiver_dedup.reference"},
+            {"note reference", erase(P{"/evidence/receiver_dedup"}, "reference"), Fault::MissingKey,
+             "evidence.receiver_dedup.reference"},
             {"note text", erase(P{"/evidence/receiver_dedup"}, "note"), Fault::MissingKey,
              "evidence.receiver_dedup.note"},
         },
@@ -496,8 +498,7 @@ TEST_CASE("T-PACK integer ranges", "[outbound_pack]") {
             {"status_lo 65536", set("/definitions/0/rules/0/status_lo", 65536), Fault::BadNumber,
              "definitions[0].rules[0].status_lo"},
             {"status_hi -1", set("/definitions/0/rules/0/status_hi", -1), Fault::BadNumber},
-            {"not_processed 65536", set("/definitions/0/not_processed/0", 65536),
-             Fault::BadNumber},
+            {"not_processed 65536", set("/definitions/0/not_processed/0", 65536), Fault::BadNumber},
             {"negative max_len", set("/definitions/0/variables/0/max_len", -1), Fault::BadNumber,
              "definitions[0].variables[0].max_len"},
             {"min above int64", set("/definitions/0/variables/2/min", UINT64_MAX),
@@ -558,14 +559,14 @@ TEST_CASE("T-PACK enumerator spellings", "[outbound_pack]") {
         expect_ok(j);
     }
     const std::pair<RuleOutcome, int> outcomes[] = {
-        {RuleOutcome::Delivered, 200}, {RuleOutcome::Rejected, 400},
+        {RuleOutcome::Delivered, 200},  {RuleOutcome::Rejected, 400},
         {RuleOutcome::AuthFailed, 401}, {RuleOutcome::Throttled, 429},
         {RuleOutcome::Ambiguous, 500},  {RuleOutcome::EffectAssumed, 302}};
     static_assert(std::size(outcomes) == static_cast<std::size_t>(RuleOutcome::kCount));
     for (const auto& [o, status] : outcomes) {
         auto j = full();
-        def0(j)["rules"] = json::array(
-            {json{{"status_lo", status}, {"status_hi", status}, {"outcome", name(o)}}});
+        def0(j)["rules"] =
+            json::array({json{{"status_lo", status}, {"status_hi", status}, {"outcome", name(o)}}});
         INFO(name(o));
         expect_ok(j);
     }
@@ -580,17 +581,13 @@ TEST_CASE("T-PACK enumerator spellings", "[outbound_pack]") {
         expect_ok(j);
     }
     // Wrong case, "unknown" and an empty string are refused at every enum key.
-    const char* const places[] = {"/definitions/0/effect",
-                                  "/definitions/0/method",
-                                  "/definitions/0/variables/0/type",
-                                  "/definitions/0/variables/0/data_class",
-                                  "/definitions/0/rules/0/outcome",
-                                  "/definitions/0/extraction/0/source",
-                                  "/definitions/0/guarantee/class",
-                                  "/definitions/0/guarantee/carrier",
-                                  "/definitions/0/guarantee/scope",
-                                  "/definitions/0/guarantee/same_key_diff",
-                                  "/evidence/receiver_dedup/source"};
+    const char* const places[] = {
+        "/definitions/0/effect",           "/definitions/0/method",
+        "/definitions/0/variables/0/type", "/definitions/0/variables/0/data_class",
+        "/definitions/0/rules/0/outcome",  "/definitions/0/extraction/0/source",
+        "/definitions/0/guarantee/class",  "/definitions/0/guarantee/carrier",
+        "/definitions/0/guarantee/scope",  "/definitions/0/guarantee/same_key_diff",
+        "/evidence/receiver_dedup/source"};
     for (const char* at : places) {
         for (const char* bad : {"Read", "unknown", "kCount", ""}) {
             auto j = full();
@@ -605,9 +602,8 @@ TEST_CASE("T-PACK enumerator spellings", "[outbound_pack]") {
 }
 
 TEST_CASE("T-PACK template parts", "[outbound_pack]") {
-    for (const auto& [part, label] :
-         std::vector<std::pair<json, const char*>>{{json("a"), "string"},
-                                                   {json{{"$var", "region"}}, "$var"}}) {
+    for (const auto& [part, label] : std::vector<std::pair<json, const char*>>{
+             {json("a"), "string"}, {json{{"$var", "region"}}, "$var"}}) {
         auto j = full();
         def0(j)["path_segments"][0] = part;
         INFO(label);
@@ -625,9 +621,8 @@ TEST_CASE("T-PACK template parts", "[outbound_pack]") {
         {json::array(), "an array"},
     };
     for (const auto& [part, label] : bad) {
-        for (const char* at :
-             {"/definitions/0/path_segments/0", "/definitions/0/query/0/value",
-              "/definitions/0/headers/0/value/0"}) {
+        for (const char* at : {"/definitions/0/path_segments/0", "/definitions/0/query/0/value",
+                               "/definitions/0/headers/0/value/0"}) {
             auto j = full();
             j[json::json_pointer{at}] = part;
             INFO(label << " at " << at);
@@ -731,7 +726,7 @@ TEST_CASE("T-PACK pack_format and registry_version: equal accepted; older, newer
           "refused; a future format with unknown keys reports the version",
           "[outbound_pack]") {
     static_assert(kPackFormatVersion == 1);
-    CHECK(kOutboundRegistryVersion == 4);
+    static_assert(kOutboundRegistryVersion == 4);
     expect_ok(minimal());
     const auto with = [](const char* key, json v) {
         auto j = minimal();
@@ -801,7 +796,8 @@ TEST_CASE("T-PACK evidence: receiver_dedup needs a note; empty, too long, contro
              Fault::EvidenceMissing, "evidence.receiver_dedup"},
             {"empty reference", note("reference", ""), Fault::EvidenceInvalid,
              "evidence.receiver_dedup.reference"},
-            {"empty note", note("note", ""), Fault::EvidenceInvalid, "evidence.receiver_dedup.note"},
+            {"empty note", note("note", ""), Fault::EvidenceInvalid,
+             "evidence.receiver_dedup.note"},
             {"reference 257", note("reference", std::string(257, 'r')), Fault::EvidenceInvalid},
             {"note 1025", note("note", std::string(1025, 'n')), Fault::EvidenceInvalid},
             {"LF in reference", note("reference", "a\nb"), Fault::EvidenceInvalid},
@@ -906,16 +902,24 @@ TEST_CASE("T-PACK a fault never carries a pack value", "[outbound_pack]") {
         [&](json& j) { def0(j)["effect"] = s; },
         [&](json& j) { def0(j)["method"] = s; },
         [&](json& j) { def0(j)["path_segments"][0] = s + "/"; },
-        [&](json& j) { def0(j)["path_segments"][0] = json{{s, s}}; },
+        [&](json& j) {
+            def0(j)["path_segments"][0] = json{{s, s}};
+        },
         [&](json& j) { def0(j)["query"][0]["name"] = s + " x"; },
         [&](json& j) { def0(j)["query"][0]["value"] = s + "\n"; },
-        [&](json& j) { def0(j)["query"][0]["value"] = json{{"$var", s}}; },
+        [&](json& j) {
+            def0(j)["query"][0]["value"] = json{{"$var", s}};
+        },
         [&](json& j) { def0(j)["headers"][0]["name"] = s + " x"; },
         [&](json& j) { def0(j)["headers"][0]["value"][0] = s + "\n"; },
         [&](json& j) { def0(j)["variables"][0]["name"] = s; },
         [&](json& j) { def0(j)["variables"][0]["type"] = s; },
-        [&](json& j) { def0(j)["body_template"] = json{{s + "\n", 1}}; },
-        [&](json& j) { def0(j)["body_template"] = json{{"$var", s}}; },
+        [&](json& j) {
+            def0(j)["body_template"] = json{{s + "\n", 1}};
+        },
+        [&](json& j) {
+            def0(j)["body_template"] = json{{"$var", s}};
+        },
         [&](json& j) { def0(j)["rules"][0]["pointer"] = s; },
         [&](json& j) { def0(j)["rules"][0]["literal"] = s + "\n"; },
         [&](json& j) { def0(j)["rules"][0]["outcome"] = s; },
