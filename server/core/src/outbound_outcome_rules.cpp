@@ -86,8 +86,8 @@ bool pointer_matches(const OutcomeRule& rule, const Json& doc) {
     return literal_equals(*v, *rule.literal);
 }
 
-/// A rule needed the body and it was unusable (or the evaluation failed closed): a mutation with a
-/// success status is an assumed effect, any other mutation status is ambiguous, a read failed.
+/// A rule needed the body and it was unusable: a mutation with a success status is an assumed
+/// effect, any other mutation status is ambiguous, a read failed.
 void set_undecidable(Evaluation& e, bool mutation, int status) {
     e.outcome = !mutation                    ? Out::ReadFailed
                 : in_range(status, 200, 299) ? Out::EffectAssumed

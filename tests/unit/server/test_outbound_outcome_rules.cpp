@@ -192,7 +192,7 @@ TEST_CASE("T22 pointer rule: absent pointer is no match, present needs not null"
     CHECK(got(deep, 200, R"({"a":[0,{"b":1}]})").by_rule);
     check_unmatched(got(deep, 200, R"({"a":[0,{"c":1}]})"), Out::EffectAssumed);
     check_unmatched(got(deep, 200, R"({"a":[0]})"), Out::EffectAssumed);
-    // A status outside the rule's range never reads the body.
+    // A status outside the rule's range does not match, whatever the body.
     check_unmatched(got(d, 404, R"({"id":"a"})"), Out::Rejected);
 }
 
@@ -310,9 +310,9 @@ TEST_CASE("T24 unmatched mutation: every status class", "[outbound_outcome]") {
         check_unmatched(got(d, status), want);
     }
     // Every status from 0 to 700 against a hand-written oracle: the allow-listed 4xx are Rejected,
-    // 401 and 429 have their own rows, 2xx and 3xx are an assumed effect, and nothing else
-    // (every 1xx, every other 4xx, every 5xx, and a status outside 100-599) is anything but
-    // Ambiguous. Never Delivered, never NoEffect.
+    // 401 and 429 have their own rows, 2xx and 3xx are an assumed effect, and every other status
+    // (every 1xx, every other 4xx, every 5xx, and a status outside 100-599) is Ambiguous. The exact
+    // outcome is checked for each, so none is Delivered or NoEffect.
     const std::set<int> rejected = {400, 403, 404, 405, 406, 410, 411,
                                     412, 413, 414, 415, 422, 428, 431};
     for (int s = 0; s <= 700; ++s) {
@@ -807,7 +807,8 @@ TEST_CASE("T-SWEEP rule outcome: every outcome maps and evaluates", "[outbound_o
     };
     static_assert(std::size(cases) == static_cast<std::size_t>(RuleOutcome::kCount));
     // The sweep runs every enumerator through the real dispatch: evaluate_response with a rule that
-    // names it, on a response whose unmatched answer is never the rule's.
+    // names it. by_rule and rule_index are required, so the table's answer cannot stand in for the
+    // rule's.
     const auto failed =
         yuzu::server::outbound::test::sweep_failures<RuleOutcome>([&](RuleOutcome e) {
             const auto& c = cases[static_cast<std::size_t>(e)];
