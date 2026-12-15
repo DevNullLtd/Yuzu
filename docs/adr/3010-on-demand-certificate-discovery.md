@@ -693,20 +693,28 @@ can be reported twice and its later rows can carry another `ks.opened_with` or a
 certificate is left out.
 ADR-3011's residuals apply, among them that a gateway-routed agent is sent no secret. **No private key is parsed or
 returned:** key bags and key entries are skipped by their length without being parsed, and
-`tests/test_certificates_no_key_material.py` names, per file, what each reader may call. The bytes of every file read and of every step after it are held in a wiping type
-(`SecretBuffer`, `agents/shared/secret_bytes.hpp`) from the read to the owner's destruction: each chunk the shared file
+`tests/test_certificates_no_key_material.py` names, per file, what each reader may call. These buffers hold a file's bytes in a wiping
+type (`SecretBuffer`, `agents/shared/secret_bytes.hpp`) from the read to the owner's destruction: each chunk the shared file
 reader (`agents/shared/fs_read.hpp`) assembles, the buffer a read returns (the sniff, the read and the second read), each
 decrypted safe, each derived key, the decoded body of each PEM relative block and its stripped base64 text, the
-de-armored bytes of an OpenPGP block and the DER of each found item. The type's destructor is the only wipe site: it
-zeroes the whole capacity, and a block a growing read gave up is zeroed when it is replaced, a throw included. **Not
-held in a wiping type:** OpenSSL's own working copies of a decoded PKCS#12 (its structure does not expose them), the
-JSON tree built for a JWK, the document tree of each container-store metadata file read through `with_json`
-(`repositories.json`, `layers.json`, `images.json` and `containers.json`: tags, ids and container metadata), the parsed
-tree of a profile (libxml2 holds every value of the document, a payload password included, and the base64 text of an
-accepted data element until the document guard frees them, and the profile reader has unit cases and no fuzz target), the
-protocols parsers' string copies (#9493), the header bytes read from a container image layer, the vectors an OS
-certificate-store call returns, a digest that travels through a return slot the compiler does not elide, the public blob of
-an accepted SSH key, the decoded body of a sealed cursor token and the DER of an NSS certificate row. A tier 2 file is read whole only on a certificate or PKCS#7
+de-armored bytes of an OpenPGP block and the DER of each found item. The type's destructor is the only wipe site of the
+buffers it owns: it zeroes the whole capacity, and a block a growing read gave up is zeroed when it is replaced, a throw
+included. **Not held in a wiping type**, each with its reason: OpenSSL's own working copies of a decoded PKCS#12 (its
+structure does not expose them); the JSON tree built for a JWK, the document tree of each container-store metadata file
+read through `with_json` (`repositories.json`, `layers.json`, `images.json` and `containers.json`: tags, ids and
+container metadata) and the parser's transient copy of each token of an image configuration (library-owned
+allocations); the parsed tree of a profile (libxml2 holds every value of the document, a payload password included, and
+the base64 text of an accepted data element until the document guard frees them, and the profile reader has unit cases
+and no fuzz target); the protocols parsers' string copies (#9493); the header bytes of a signed PE or Mach-O image (the
+plain copy `RangeReader::read` hands the header locators: public file structure); the vectors an OS certificate-store
+call returns and the vector a firmware-variable read returns (the OS call hands back a plain vector); the bytes of an
+accepted OpenPGP certificate (`PgpCertBytes::bytes`, the splitter's working string and the fingerprint buffer: a stream
+with a secret packet delivers no certificate), of an accepted keybox certificate (`KeyboxCert::bytes`), the public blob
+of an accepted SSH key (`SshObject::blob`, `ReadKey::blob`) and the canonical bytes of an accepted JWK (`JwkKey::canonical`:
+public key members only); the working state of the hash while a found object's bytes are digested (its block buffer
+holds the last bytes of a public object) and a digest that travels through a return slot the compiler does not elide;
+the decoded body of a sealed cursor token (a signed state value handed to the caller in clear) and the DER of an NSS
+certificate row (a plain row copy). A tier 2 file is read whole only on a certificate or PKCS#7
 block at the start of a line, a DER sequence or a keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing
 bytes in memory: the claim is that none is parsed or returned, not that none is read and not that every copy is wiped.
 
