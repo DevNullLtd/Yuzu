@@ -1,11 +1,11 @@
 /**
- * secret_bytes.hpp -- the one owner of secret bytes in agent code: a heap buffer whose destructor wipes its
- * whole capacity before the block is freed.
+ * secret_bytes.hpp -- the owner of the bytes a certificate scan or the tag key custody reads: a heap buffer whose
+ * destructor wipes its whole capacity before the block is freed.
  *
  * SecretBuffer<Byte> is move-only. There is no small-string storage, so a move hands over the block itself
  * and the capacity that is wiped is the capacity that was allocated. The wipe is written in exactly one
  * place, the destructor: every operation that replaces a block builds the new block, swaps, and lets the old
- * one leave through a temporary's destructor, so no hand-written wipe exists outside a destructor.
+ * one leave through a temporary's destructor, so the type writes no wipe outside its destructor.
  *
  * Copying is explicit: the view constructor copies bytes in, view() reads them out, and nothing converts to
  * std::string, so every plain copy of a secret is visible in a diff.
@@ -170,6 +170,8 @@ public:
     /// Empties the buffer and keeps the block: its full capacity is wiped when the buffer is destroyed.
     void clear() noexcept { size_ = 0; }
 
+    /// Compares with memcmp, which stops at the first difference: it is not constant-time, so a MAC or digest check
+    /// uses CRYPTO_memcmp or mac_equal instead.
     [[nodiscard]] friend bool operator==(const SecretBuffer& a, const SecretBuffer& b) noexcept {
         return same(a.p_.get(), a.size_, b.p_.get(), b.size_);
     }
