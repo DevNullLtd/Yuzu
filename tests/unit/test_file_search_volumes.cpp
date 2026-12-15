@@ -433,6 +433,36 @@ TEST_CASE("file_search volumes: a network mount on a firmlinked directory is pru
     CHECK(std::ranges::find(data.prune, "/System/Volumes/Data/System/Volumes/VM") == data.prune.end());
 }
 
+TEST_CASE("file_search volumes: a share on a firmlinked directory stays pruned from the data tree when its pair did not verify, whatever the root",
+          "[file_search][file_search_volumes][firmlinks]") {
+    Mounts m = boot_container();
+    m.add("/usr/local", "nfs4", "9:9", "/", "server:/share");
+    std::vector<std::string> points;
+    for (const auto& e : m.table().entries)
+        points.push_back(e.mount_point);
+    // the production filter drops the pair at the share; the unrelated pairs stay, so the Data tree exists
+    const std::vector<Firmlink> probed = yuzu::shared::probeable_firmlinks(kLinks, points);
+    REQUIRE(probed.size() == 2);
+    const auto table = with_firmlinks(m, probed);
+    for (const char* root : {"/", "/System/Volumes/Data", "/System/Volumes/Data/usr"}) {
+        CAPTURE(root);
+        const VolumePlan p = build_plan(table, root, Os::macos);
+        REQUIRE(p.valid);
+        const Unit& data = unit_at(p, "/System/Volumes/Data");
+        CHECK(std::ranges::find(data.prune, "/System/Volumes/Data/usr/local") != data.prune.end());
+    }
+}
+
+TEST_CASE("file_search volumes: a local mount outside every firmlink keeps its own directory in the data tree",
+          "[file_search][file_search_volumes][firmlinks]") {
+    Mounts m = boot_container();
+    m.add("/mnt", "apfs", "9:9", "/", "/dev/disk4s1");
+    const VolumePlan p = build_plan(with_firmlinks(m, kLinks), "/", Os::macos);
+    REQUIRE(p.valid);
+    const Unit& data = unit_at(p, "/System/Volumes/Data");
+    CHECK(std::ranges::find(data.prune, "/System/Volumes/Data/mnt") == data.prune.end());
+}
+
 TEST_CASE("file_search volumes: no verified firmlinks leaves the data volume firmlinks_only",
           "[file_search][file_search_volumes][firmlinks]") {
     const Mounts m = boot_container();

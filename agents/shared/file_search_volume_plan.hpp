@@ -91,7 +91,10 @@
  * (Unit::firmlink_prune, byte order, also in its prune set) left to the walk of `/`, so every file is found once:
  * through the firmlink when a firmlink names its directory, through the Data tree otherwise. A pair that did not
  * verify prunes nothing. Without the list (never read, not read in time, or no pair verified) the Data volume stays
- * firmlinks_only. A root of the Data volume's own mount point prunes nothing: the volume is the containing mount.
+ * firmlinks_only. A root of the Data volume's own mount point prunes no firmlink directory: the volume is the containing
+ * mount. Whatever the root, and whether or not a pair verified, the Data tree prunes the Data spelling of every network
+ * or strict-network mount (a share on a firmlinked directory is never opened under either spelling), and of a local
+ * mount only when it lies on a verified firmlink.
  *
  * ALL VOLUMES. The root `*` (kAllVolumesRoot) names every local volume of the host. It is not a path on any
  * OS, so one spelling serves all three. On Linux and macOS it plans exactly as root `/`, which already
@@ -574,20 +577,35 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
         for (const auto& point : by_point)
             if (strictly_under(point.first, u.walk_root))
                 u.prune.push_back(point.first);
-        if (os == Os::macos && root == "/" && has_verified_firmlinks && e->mount_point == detail::kMacosDataVolume) {
+        const bool data_unit = os == Os::macos && e->mount_point == detail::kMacosDataVolume;
+        if (data_unit && root == "/" && has_verified_firmlinks) {
             for (const yuzu::shared::Firmlink& link : *table.firmlinks)
                 u.firmlink_prune.push_back(yuzu::shared::firmlink_data_path(link));
             std::ranges::sort(u.firmlink_prune);
             const auto dup = std::ranges::unique(u.firmlink_prune);
             u.firmlink_prune.erase(dup.begin(), dup.end());
             u.prune.insert(u.prune.end(), u.firmlink_prune.begin(), u.firmlink_prune.end());
-            // A mount made on a firmlinked directory (a share on /usr/local or /Users) is listed under its
-            // root-relative spelling only; the Data tree reaches the same directory under the Data spelling.
+        }
+        if (data_unit) {
+            // The Data tree reaches a firmlinked directory under its Data spelling, so a mount made on one (a share
+            // on /usr/local or /Users) is listed under its root-relative spelling only and the tree would open it.
+            // A network or strict-network mount is pruned at its Data spelling whatever the root and whether or not
+            // a pair verified (the boundary: it is never opened); any other mount only when it lies on a verified
+            // firmlink, since a mount elsewhere (/mnt) has its own local directory under the Data tree.
             std::vector<std::string> mount_spellings;
-            for (const auto& point : by_point)
-                if (!under(point.first, "/System/Volumes")) // the sibling volumes have no tree under the Data volume
-                    mount_spellings.push_back(point.first);
-            yuzu::shared::add_macos_data_volume_aliases(mount_spellings);
+            const auto add_alias = [&](const std::string& mp) {
+                if (mp.size() > 1 && !under(mp, "/System/Volumes"))
+                    mount_spellings.push_back(std::string{detail::kMacosDataVolume} + mp);
+            };
+            for (const auto& entry : table.entries)
+                if (!entry.mount_point.empty() && entry.mount_point.front() == '/' &&
+                    (yuzu::shared::is_network_mount_fstype(entry.fstype) || yuzu::shared::is_strict_network_fstype(entry.fstype)))
+                    add_alias(entry.mount_point);
+            if (table.firmlinks)
+                for (const auto& point : by_point)
+                    for (const yuzu::shared::Firmlink& link : *table.firmlinks)
+                        if (under(point.first, link.system))
+                            add_alias(point.first);
             for (std::string& spelling : mount_spellings)
                 if (strictly_under(spelling, u.walk_root))
                     u.prune.push_back(std::move(spelling));
