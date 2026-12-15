@@ -5679,6 +5679,16 @@ test('guardian emit-pair stamp wiring lexical gate (UP-14)',
   timeout: 60,
 )
 
+# ADR-0016 components sweep: the collection's cursor is never logged. The log line cannot be read
+# by a unit test, so this pins that no spdlog statement in the sync source or the components
+# plugin names a cursor. Carries its own in-memory mutation self-test. No build required.
+test('components sweep cursor never logged lexical gate',
+  _python3_test,
+  args: [files('test_components_cursor_never_logged_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # Command-dedup claim wiring (#3668): the claim decision is a pure function with its own unit
 # tests; this pins that agent.cpp's Subscribe loop still CALLS it and acts on every field of the
 # answer (no gRPC seam to test the loop, #1492). Carries its own in-memory mutation self-test.
