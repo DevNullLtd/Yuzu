@@ -1354,6 +1354,7 @@ public:
         // restart, a restored snapshot - handing thousands of agents the same full journal
         // scan and token burst in the same second (C0 flip-checklist item 12).
         guardian_->set_maintenance_jitter(true);
+        guardian_->set_spark_fix_disabled(cfg_.spark_fix_disable); // before wire_spark_engine()
         // start_local() (the pre-network cached-rule re-arm) is DEFERRED until after
         // the SparkEngine is constructed, started, and wired below (ADR-0021 rung
         // 7.7a): wire_spark_engine() must run before start_local() (the header
@@ -3289,6 +3290,7 @@ public:
                             kHbGuardianSparkHealth,
                             kHbGuardianSparkFaults,
                             kHbGuardianBaseline,
+                            kHbGuardianSparkFix,
                             kHbGuardianGroupCount
                         };
                         std::array<std::uint64_t, kHbGuardianGroupCount> hb_guardian_failures{};
@@ -3742,6 +3744,15 @@ public:
                                                       "Guardian heartbeat Spark fault counters "
                                                       "failed (the fault tags were skipped this "
                                                       "tick)");
+                              }
+                              // #10159, its own try: the fix path's switch and lost reports.
+                              try {
+                                  yuzu::agent::emit_guardian_spark_fix_tags(
+                                      tags, guardian_->spark_fix_stats());
+                              } catch (...) {
+                                  hb_guardian_contain(kHbGuardianSparkFix,
+                                                      "Guardian heartbeat Spark fix path tags "
+                                                      "failed (they were skipped this tick)");
                               }
                               // Group D2 (after D, its own try so it can neither drop an older
                               // tag nor be dropped by one): #4045, the Spark baseline-persist

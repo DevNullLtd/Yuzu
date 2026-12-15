@@ -59,7 +59,8 @@ std::string make_boot_nonce() {
 }
 
 /// #4415: identity of the content a push asks for, for the skip decision in attach_core. Every
-/// RuleAssertion field that changes what the rule enforces or reports, length-prefixed so no two
+/// RuleAssertion field that changes what the rule enforces or reports (mode, value type and retry
+/// policy included), length-prefixed so no two
 /// field splits collide. expected_hash is deliberately absent: attach_core compares it against the
 /// LIVE effective baseline instead (a baseline-on-arm rule's authored hash is empty and its seed
 /// differs push to push). rule_id is the lookup key, never content.
@@ -77,6 +78,14 @@ std::string make_boot_nonce() {
     put(std::to_string(a.max_bytes));
     put(a.expected_value);
     put(a.value_name);
+    put(a.enforce ? "1" : "0");
+    put(a.value_type);
+    put(std::to_string(static_cast<int>(a.resilience.mode)));
+    put(std::to_string(a.resilience.max_attempts));
+    put(std::to_string(a.resilience.quiet_reset_ms));
+    put(std::to_string(a.resilience.resume_after_ms));
+    put(std::to_string(a.resilience.backoff_initial_ms));
+    put(std::to_string(a.resilience.backoff_max_ms));
     put(emit_compliant_edge ? "1" : "0");
     return id;
 }
@@ -4447,7 +4456,8 @@ void GuardianSparkRuntime::on_event(const SparkEvent& ev) {
         trigger.handler_mono_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                        handler_mono.time_since_epoch()).count();
         trigger.seq = ev.seq;
-        evaluate_key(ev.key, EvalReason::Event, trigger);
+        if (!dispatch_event(ev.key, trigger))
+            evaluate_key(ev.key, EvalReason::Event, trigger);
         return;
     }
     case SparkEventKind::Lost:
@@ -4462,8 +4472,35 @@ void GuardianSparkRuntime::on_event(const SparkEvent& ev) {
     }
 }
 
+bool GuardianSparkRuntime::dispatch_event(const std::string& key,
+                                          const std::optional<EvalTrigger>& trigger) {
+    try {
+        FixDispatch dispatch;
+        {
+            std::lock_guard<std::mutex> lk{registry_mu_};
+            const auto kit = keys_.find(key);
+            if (stopping_ || kit == keys_.end() || (kit->second->spec.type != SparkType::Registry &&
+                                                    kit->second->spec.type != SparkType::Service))
+                return false;
+            dispatch = fix_dispatch_;
+        }
+        return dispatch && dispatch(key, [self = shared_from_this(), key,
+                                          trigger](const FixPreRead& pre) {
+                   self->evaluate_key(key, EvalReason::Event, trigger, &pre);
+               });
+    } catch (...) {
+        return false;
+    }
+}
+
+void GuardianSparkRuntime::set_fix_dispatcher(FixDispatch dispatcher) {
+    std::lock_guard<std::mutex> lk{registry_mu_};
+    fix_dispatch_ = std::move(dispatcher);
+}
+
 void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reason,
-                                        std::optional<EvalTrigger> trigger) {
+                                        std::optional<EvalTrigger> trigger,
+                                        const FixPreRead* pre) {
     std::shared_ptr<PerKey> pk;
     SparkSpec spec;
     {
@@ -4479,7 +4516,9 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
 
     // Serialise the whole pass (plan + read + fan-out + commit) for THIS key, so
     // read order == commit order and the freshest read commits last (no backward
-    // compliance). Per-key, so sibling keys run concurrently. unique_lock (not
+    // compliance). The exception is a pass given `pre`: those values were read before a
+    // write, outside this lock, so it can commit an older reading over a newer one. The
+    // recheck that follows the write's record settles the rule. Per-key, so sibling keys run concurrently. unique_lock (not
     // lock_guard) so #4606 criterion-10's deferred log emission below can explicitly
     // release it before doing any I/O.
     std::unique_lock<std::mutex> eval_lk{pk->eval_mu};
@@ -4548,10 +4587,18 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
     ReadResult<ServiceRunState> svc_read;
     if (is_file)
         file_read = reader_->read_file(std::get<FileSparkParams>(spec.params), fplan);
-    else if (is_reg)
-        reg_read = reader_->read_registry(std::get<RegistrySparkParams>(spec.params), rplan);
-    else if (is_svc)
-        svc_read = reader_->read_service(std::get<ServiceSparkParams>(spec.params));
+    else if (is_reg || is_svc) {
+        // No read when every rule brings its own from before its write: a read that
+        // blocks must not hold their report.
+        const bool own = pre && std::all_of(planned.begin(), planned.end(), [&](const auto& g) {
+            const auto* mine = pre->of(g->assertion.rule_id, g->generation);
+            return mine && (is_reg ? mine->registry.has_value() : mine->service.has_value());
+        });
+        if (!own && is_reg)
+            reg_read = reader_->read_registry(std::get<RegistrySparkParams>(spec.params), rplan);
+        else if (!own)
+            svc_read = reader_->read_service(std::get<ServiceSparkParams>(spec.params));
+    }
     else
         return; // non-event-driven type is never armed here
 
@@ -4562,6 +4609,8 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
     // the read must drop here (its new generation gets its own pass).
     bool enqueued_any = false;
     std::function<void()> outbox_waker;
+    FixObserver fix_observer;
+    std::vector<FixSignal> fix_signals;
     {
         std::lock_guard<std::mutex> lk{registry_mu_};
         if (stopping_)
@@ -4569,11 +4618,39 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
         const auto kit = keys_.find(key);
         if (kit == keys_.end() || kit->second.get() != pk.get())
             return; // key withdrawn or re-armed under a new PerKey during the read
+        try {
+            fix_observer = fix_observer_; // copy; call after releasing registry_mu_
+        } catch (...) {                   // no signals this pass; the events below are unaffected
+        }
+
+        // A service that stays between two states past the hold is unreadable, not held.
+        bool svc_hold = false;
+        if (is_svc && !svc_read.known && svc_read.pending) {
+            if (!pk->svc_pending_since)
+                pk->svc_pending_since = now;
+            svc_hold = now - *pk->svc_pending_since <
+                       std::chrono::milliseconds(cfg_.service_pending_hold_ms);
+        } else if (is_svc) {
+            pk->svc_pending_since.reset();
+        }
 
         for (const std::shared_ptr<RuleGeneration>& rg : planned) {
             const auto rrit = rules_.find(rg->assertion.rule_id);
             if (rrit == rules_.end() || rrit->second.get() != rg.get() || !rg->active)
                 continue; // withdrawn or superseded during the read
+
+            // A service between two states: no verdict, no event, eval state untouched.
+            // The rule's initial evaluation stays owed, and still leaves the priority
+            // lane by the same demotion bounds as an unreadable one.
+            // A rule that wrote in this pass is judged by what it read before its write.
+            const FixPreRead::Written* mine =
+                pre ? pre->of(rg->assertion.rule_id, rg->generation) : nullptr;
+            if (svc_hold && !(mine && mine->service)) {
+                note_unanswered_initial_locked(*pk, rg->assertion.rule_id, reason, now);
+                if (rg->force_verdict)
+                    rg->force_verdict_deferred = true;
+                continue;
+            }
 
             // copy-eval-enqueue-commit: eval mutates a COPY; commit only if what we
             // needed to buffer was accepted, else leave the eval pending for retry.
@@ -4584,7 +4661,8 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             // exists at commit time; any later change produces its own Event or lane pass and its
             // own edge, because the forced pass commits last_compliant. The staleness bound is
             // one read duration. The bit is read HERE, never in the plan snapshot, so a request
-            // that lands during the read is still served by this pass. The scratch copy and the
+            // that lands during the read is still served by this pass. A pass given `pre` answers
+            // a request with the reading from before its write. The scratch copy and the
             // commit below are one registry_mu_ hold, so the bit cannot change between them.
             // Resetting the scratch decider makes a compliant read an edge again and lets a drift
             // re-emit inside its debounce window; `suppressed` is left alone so the forced
@@ -4594,6 +4672,14 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             // the request is refused at the set site, and this commit can only consume a bit
             // that a verdict-capable generation was given.
             const bool forced = rg->force_verdict;
+            RegistryRead rule_reg = reg_read;
+            ReadResult<ServiceRunState> rule_svc = svc_read;
+            if (mine && mine->registry) {
+                rule_reg.values.insert_or_assign(rg->assertion.value_name, *mine->registry);
+                rule_reg.latency_us = mine->latency_us;
+            }
+            if (mine && mine->service)
+                rule_svc = *mine->service;
             RuleEvalState scratch = rg->eval;
             if (forced) {
                 scratch.emit.last_compliant.reset();
@@ -4601,12 +4687,55 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             }
             const EvalOutcome out =
                 eval_rule(spec, rg->assertion, scratch, now, rg->emit_compliant_edge,
-                          is_file ? &file_read : nullptr, is_reg ? &reg_read : nullptr,
-                          is_svc ? &svc_read : nullptr);
+                          is_file ? &file_read : nullptr, is_reg ? &rule_reg : nullptr,
+                          is_svc ? &rule_svc : nullptr);
             // #4606 criterion-10: T_detect — the REAL clock, never clock_() (that's the
             // injected eval-window seam for debounce logic, not a latency measurement).
             const auto detect_wall = std::chrono::system_clock::now();
             const auto detect_mono = std::chrono::steady_clock::now();
+
+            // Built BEFORE the enqueue below, so a full outbox still signals. Allocates:
+            // a failure drops the signal, never the event.
+            bool drift_report_is_signalled = false;
+            if (fix_observer && rg->assertion.enforce && (is_reg || is_svc)) {
+                try {
+                    if (fail_next_fix_signal_for_test_.exchange(false, std::memory_order_relaxed))
+                        throw std::bad_alloc{}; // test seam
+                    FixSignal sig;
+                    sig.key = key;
+                    sig.rule_id = rg->assertion.rule_id;
+                    sig.generation = rg->generation;
+                    sig.reason = reason;
+                    sig.verdict = out.verdict;
+                    sig.would_report = out.status == EvalStatus::Emit && !out.drift.compliant;
+                    sig.drift = out.drift;
+                    sig.spec = spec;
+                    sig.assertion = rg->assertion;
+                    sig.repushed = std::exchange(rg->fix_repushed, false);
+                    sig.detected_wall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                               detect_wall.time_since_epoch())
+                                               .count();
+                    // A drift that follows a compliant verdict is reported even inside the
+                    // debounce window. The server's last word is "compliant", and a drift
+                    // the observer does not write would otherwise wait for a later sweep.
+                    const bool folded_edge = !sig.would_report &&
+                                             out.verdict == ComplianceVerdict::Drifted &&
+                                             rg->eval.emit.last_compliant == true;
+                    if (folded_edge) {
+                        sig.would_report = true;
+                        // This drift was counted as folded; it is the one being reported.
+                        if (scratch.emit.suppressed > 0)
+                            sig.drift.collapsed_count = scratch.emit.suppressed - 1;
+                    }
+                    const bool would_report = sig.would_report;
+                    fix_signals.push_back(std::move(sig));
+                    drift_report_is_signalled = would_report;
+                    if (folded_edge) {
+                        scratch.emit.suppressed = 0;
+                        scratch.emit.last_emit = now;
+                    }
+                } catch (...) {}
+            }
 
             // M1 item (a): a committed repeat Unknown (edge already fired earlier in this
             // errored episode) is due a REFRESH once errored_refresh_ms has elapsed since
@@ -4615,10 +4744,12 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             // primary emission. `scratch.last_unhealthy_emit` reflects the LAST COMMITTED
             // emission (untouched by eval_rule); errored_refresh_ms == 0 disables refresh
             // entirely (edge-only, pre-F5 behaviour).
-            const bool refresh_due = out.status == EvalStatus::Unhealthy && !out.unhealthy_edge &&
-                                     cfg_.errored_refresh_ms > 0 &&
-                                     (now - scratch.last_unhealthy_emit) >=
-                                         std::chrono::milliseconds(cfg_.errored_refresh_ms);
+            const bool refresh_due =
+                out.status == EvalStatus::Unhealthy && !out.unhealthy_edge &&
+                (rg->unhealthy_resend ||
+                 (cfg_.errored_refresh_ms > 0 &&
+                  (now - scratch.last_unhealthy_emit) >=
+                      std::chrono::milliseconds(cfg_.errored_refresh_ms)));
 
             // M1 item (b), decided on the READ outcome (this pass observed Unknown),
             // independent of the WIRE-side accept/reject check below (#2992). A
@@ -4629,24 +4760,17 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             // EVERY Unknown pass regardless of reason. Only the sweep COUNTER stays
             // Convergence-only: an Event-reason eval (an OS-level change notification,
             // not a poll) must not fast-demote a rule that is merely noisy.
-            if (out.status == EvalStatus::Unhealthy) {
-                const auto pit = pk->pending_initial.find(rg->assertion.rule_id);
-                if (pit != pk->pending_initial.end() && !pit->second.demoted) {
-                    if (reason == EvalReason::Convergence)
-                        ++pit->second.unknown_sweeps;
-                    const bool sweep_due = cfg_.pending_demote_sweeps > 0 &&
-                                          pit->second.unknown_sweeps >= cfg_.pending_demote_sweeps;
-                    const bool time_due = cfg_.pending_demote_ms > 0 &&
-                                          (now - pit->second.first_seen) >=
-                                              std::chrono::milliseconds(cfg_.pending_demote_ms);
-                    if (sweep_due || time_due) {
-                        pit->second.demoted = true;
-                        priority_demoted_.fetch_add(1, std::memory_order_relaxed);
-                    }
-                }
-            }
+            if (out.status == EvalStatus::Unhealthy)
+                note_unanswered_initial_locked(*pk, rg->assertion.rule_id, reason, now);
 
             std::vector<OutboxEntry> entries = build_entries(*rg, out, agent_id, refresh_due);
+            // The observer owns the report of a drift it was signalled: it sends the fix
+            // result, or the plain drift when it does not write. A signal that could not
+            // be built leaves the drift to go out here.
+            if (drift_report_is_signalled)
+                std::erase_if(entries, [](const OutboxEntry& e) {
+                    return e.domain == OutboxDomain::Compliance && !e.drift.compliant;
+                });
             const bool had_entries = !entries.empty(); // captured BEFORE the move below
 
             // #4606 criterion-10: stage one EvalTimingRecord per entry (event_id/domain
@@ -4757,6 +4881,10 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             }
 
             rg->eval = std::move(scratch); // COMMIT
+            rg->unhealthy_resend = false;  // this pass has had its say
+            // This drift was read before a write that succeeded: the target is compliant now.
+            if (mine && mine->fixed && out.verdict == ComplianceVerdict::Drifted)
+                rg->eval.emit.last_compliant = true;
             // #5718: any committed pass satisfies the request: a Known compliant read (the
             // guard.compliant entry), a Known drifted read (drift.detected) or an Unknown edge
             // (guard.unhealthy, itself a census verdict). Both bits clear together. A REPEAT
@@ -4797,6 +4925,24 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
     // drains everything pending regardless of how many entries accumulated.
     if (outbox_waker)
         outbox_waker();
+    // Delivered with registry_mu_ released and eval_mu still held, so one key's batches
+    // arrive in evaluation order.
+    if (!fix_signals.empty()) {
+        try {
+            fix_observer(fix_signals);
+        } catch (...) { // the contract is noexcept; a throw must not escape evaluate_key
+            // The observer did not take the batch: send the drifts left to it here, or
+            // nobody reports them.
+            for (const FixSignal& s : fix_signals) {
+                if (!s.would_report)
+                    continue;
+                try {
+                    (void)report_fix(s.rule_id, s.generation, s.drift, s.detected_wall_ns);
+                } catch (...) { // out of memory twice: the next drifted pass reports again
+                }
+            }
+        }
+    }
 
     // #4606 criterion-10: release eval_lk (this key's serialisation) BEFORE any I/O
     // below, so a slow log write does not extend the window in which OTHER threads wait
@@ -5916,6 +6062,156 @@ void GuardianSparkRuntime::set_outbox_enqueue_waker(std::function<void()> waker)
 std::function<void()> GuardianSparkRuntime::outbox_enqueue_waker_for_test() const {
     std::lock_guard<std::mutex> lk{registry_mu_};
     return outbox_enqueue_waker_;
+}
+
+void GuardianSparkRuntime::note_unanswered_initial_locked(
+    PerKey& pk, const std::string& rule_id, EvalReason reason,
+    std::chrono::steady_clock::time_point now) {
+    const auto pit = pk.pending_initial.find(rule_id);
+    if (pit == pk.pending_initial.end() || pit->second.demoted)
+        return;
+    if (reason == EvalReason::Convergence)
+        ++pit->second.unknown_sweeps;
+    const bool sweep_due =
+        cfg_.pending_demote_sweeps > 0 && pit->second.unknown_sweeps >= cfg_.pending_demote_sweeps;
+    const bool time_due =
+        cfg_.pending_demote_ms > 0 &&
+        (now - pit->second.first_seen) >= std::chrono::milliseconds(cfg_.pending_demote_ms);
+    if (sweep_due || time_due) {
+        pit->second.demoted = true;
+        priority_demoted_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+bool GuardianSparkRuntime::report_fix(const std::string& rule_id, std::uint64_t generation,
+                                      const GuardDrift& record, std::int64_t detected_wall_ns) {
+    std::function<void()> waker;
+    {
+        std::lock_guard<std::mutex> lk{registry_mu_};
+        if (stopping_)
+            return true;
+        const auto it = rules_.find(rule_id);
+        const bool current =
+            it != rules_.end() && it->second->active && it->second->generation == generation;
+        // A write that was made is reported even if its rule has since changed or gone.
+        if (!current && !record.remediation_attempted)
+            return true;
+        const std::string agent_id = agent_id_fn_ ? agent_id_fn_() : std::string{};
+        const std::int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count();
+        std::vector<OutboxEntry> entries;
+        entries.push_back(OutboxEntry::compliance(
+            rule_id, generation, make_event_id(rule_id, ms, agent_id), detected_wall_ns, record));
+        {
+            std::lock_guard<std::mutex> ob{outbox_mu_};
+            for (auto& e : entries)
+                stamp_seq_locked(e);
+            if (!outbox_.enqueue_all(std::move(entries)))
+                return false;
+        }
+        // The record is now the newest word on this rule; if the rule cannot be read, the
+        // next pass must say so again, or the server keeps the record's verdict.
+        if (current && it->second->eval.in_unknown)
+            it->second->unhealthy_resend = true;
+        // A successful write restored the value: the result already says so, so the
+        // compliant read that follows is not a second edge (as the legacy guards do).
+        if (!current) {
+            // The server now holds the old rule's result as this rule id's last word. Make the
+            // live rule say its own verdict again, compliant or drifted, on its next pass.
+            if (it != rules_.end() && it->second->active) {
+                it->second->eval.emit.last_compliant.reset();
+                it->second->eval.emit.last_emit.reset();
+                it->second->unhealthy_resend = true; // and an unreadable one says so again
+            }
+        } else if (record.remediation_attempted && record.remediation_success)
+            it->second->eval.emit.last_compliant = true;
+        // A drift record can arrive after a newer pass committed compliant. Note that the
+        // last word sent is now drifted, so the next compliant pass says compliant again.
+        else if (it->second->eval.emit.last_compliant == true)
+            it->second->eval.emit.last_compliant = false;
+        waker = outbox_enqueue_waker_;
+    }
+    if (waker)
+        waker();
+    return true;
+}
+
+bool GuardianSparkRuntime::report_fix_stalled(const std::string& rule_id,
+                                              std::uint64_t generation) {
+    std::function<void()> waker;
+    {
+        std::lock_guard<std::mutex> lk{registry_mu_};
+        if (stopping_)
+            return true;
+        const auto it = rules_.find(rule_id);
+        if (it == rules_.end() || !it->second->active || it->second->generation != generation)
+            return true;
+        const std::string agent_id = agent_id_fn_ ? agent_id_fn_() : std::string{};
+        const std::int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count();
+        std::vector<OutboxEntry> entries;
+        entries.push_back(OutboxEntry::health(
+            rule_id, generation, make_event_id(rule_id, ms, agent_id), ms * 1'000'000,
+            /*healthy=*/false,
+            "fix write has not finished; its registry key or service is not written again "
+            "until it does",
+            guard_type_for(it->second->assertion.kind), it->second->assertion.rule_name));
+        entries.back().write_stalled = true; // its own slot: a later health event keeps it
+        {
+            std::lock_guard<std::mutex> ob{outbox_mu_};
+            for (auto& e : entries)
+                stamp_seq_locked(e);
+            if (!outbox_.enqueue_all(std::move(entries)))
+                return false;
+        }
+        waker = outbox_enqueue_waker_;
+    }
+    if (waker)
+        waker();
+    return true;
+}
+
+void GuardianSparkRuntime::set_fix_observer(FixObserver observer) {
+    std::lock_guard<std::mutex> lk{registry_mu_};
+    fix_observer_ = std::move(observer);
+}
+
+void GuardianSparkRuntime::mark_repushed(const std::string& rule_id) {
+    std::lock_guard<std::mutex> lk{registry_mu_};
+    if (const auto it = rules_.find(rule_id); it != rules_.end())
+        it->second->fix_repushed = true; // taken by the next fix signal
+}
+
+bool GuardianSparkRuntime::repush_marked_for_test(const std::string& rule_id) const {
+    std::lock_guard<std::mutex> lk{registry_mu_};
+    const auto it = rules_.find(rule_id);
+    return it != rules_.end() && it->second->fix_repushed;
+}
+
+void GuardianSparkRuntime::mark_fixed(const std::string& rule_id, std::uint64_t generation) {
+    std::lock_guard<std::mutex> lk{registry_mu_};
+    const auto it = rules_.find(rule_id);
+    if (it != rules_.end() && it->second->active && it->second->generation == generation)
+        it->second->eval.emit.last_compliant = true;
+}
+
+void GuardianSparkRuntime::forget_sent_verdict(const std::string& rule_id,
+                                               std::uint64_t generation) {
+    std::lock_guard<std::mutex> lk{registry_mu_};
+    const auto it = rules_.find(rule_id);
+    if (it != rules_.end() && it->second->active && it->second->generation == generation) {
+        it->second->eval.emit.last_compliant.reset();
+        it->second->eval.emit.last_emit.reset();
+    }
+}
+
+bool GuardianSparkRuntime::still_current(const std::string& rule_id,
+                                         std::uint64_t generation) const {
+    std::lock_guard<std::mutex> lk{registry_mu_};
+    const auto it = rules_.find(rule_id);
+    return it != rules_.end() && it->second->active && it->second->generation == generation;
 }
 
 void GuardianSparkRuntime::set_agent_id_provider(std::function<std::string()> provider) {

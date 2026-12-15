@@ -204,7 +204,7 @@ TEST_CASE("bks budget: an integrity iteration count above the limit is kdf_over_
     bytes[at + 2] = '\x00';
     bytes[at + 3] = '\x00';
     ks::KdfBudget budget;
-    std::string scratch;
+    yuzu::shared::SecretBytes scratch;
     std::string copy = bytes;
     const auto got = scan::parse_scan_file("a.bks", copy, budget, scratch, nullptr);
     CHECK(budget.derivations() == 0);
@@ -223,7 +223,7 @@ TEST_CASE("bks budget: an integrity iteration count above the limit is kdf_over_
 
 TEST_CASE("bks budget: the stop predicate is asked before the derivation", "[certificates_keystore][kdf_budget]") {
     ks::KdfBudget budget([] { return true; });
-    std::string scratch;
+    yuzu::shared::SecretBytes scratch;
     std::string bytes = fx::kBks2Changeit;
     const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, nullptr);
     CHECK(budget.derivations() == 0);
@@ -306,8 +306,8 @@ TEST_CASE("keystore decode: a certificate that does not decode is delivered with
     bytes[cert_at] = 0x31; // a SET where a certificate's SEQUENCE belongs
     const auto got = read("a.jks", bytes);
     REQUIRE(got.objects.size() == 3);
-    CHECK(static_cast<unsigned char>(got.objects[0].der.at(0)) == 0x31);
-    const auto record = yuzu::certificates_x509::decode_x509({got.objects[0].der.data(), got.objects[0].der.size()}, std::nullopt);
+    CHECK(static_cast<unsigned char>(got.objects[0].der.data()[0]) == 0x31);
+    const auto record = yuzu::certificates_x509::decode_x509(got.objects[0].der.view(), std::nullopt);
     CHECK(record.decode != sc::DecodeStatus::ok);
     CHECK((record.not_after.empty() || record.not_after == "unknown")); // no validity: nothing a filter can match as valid
 }
@@ -455,7 +455,7 @@ TEST_CASE("bks budget: the operator attempt asks the budget first; a stop or an 
     // exactly one derivation when the delivered password matches, and three when it does not (it, empty, default)
     {
         ks::KdfBudget budget;
-        std::string scratch;
+        yuzu::shared::SecretBytes scratch;
         std::string bytes = sealed;
         const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kPassword);
         CHECK(budget.derivations() == 1);
@@ -463,7 +463,7 @@ TEST_CASE("bks budget: the operator attempt asks the budget first; a stop or an 
     }
     {
         ks::KdfBudget budget;
-        std::string scratch;
+        yuzu::shared::SecretBytes scratch;
         std::string bytes = fx::kBks2Changeit;
         const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kWrongPassword);
         CHECK(budget.derivations() == 3);
@@ -472,7 +472,7 @@ TEST_CASE("bks budget: the operator attempt asks the budget first; a stop or an 
     // a stop that answers true at its first ask: not verified, deadline_exceeded, zero derivations
     {
         ks::KdfBudget budget([] { return true; });
-        std::string scratch;
+        yuzu::shared::SecretBytes scratch;
         std::string bytes = sealed;
         const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kPassword);
         CHECK(budget.derivations() == 0);
@@ -488,7 +488,7 @@ TEST_CASE("bks budget: the operator attempt asks the budget first; a stop or an 
         bytes[at + 2] = '\x00';
         bytes[at + 3] = '\x00';
         ks::KdfBudget budget;
-        std::string scratch;
+        yuzu::shared::SecretBytes scratch;
         const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kPassword);
         CHECK(budget.derivations() == 0);
         REQUIRE(budget.refused().has_value());

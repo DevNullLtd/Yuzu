@@ -1452,7 +1452,12 @@ place, **Hardware** and **Software**, each its own page:
     classification, authorization, the destructive gate, and audit all apply exactly as
     they do for every other caller of that route. Viewing the catalogue needs
     `Inventory:Read`; without `Execution:Execute` for the device you see an honest note
-    instead of a form that would only fail on submit. Audited as `hardware.actions.view`
+    instead of a form that would only fail on submit. Parameters taken from instruction
+    definitions are shown only to a caller with a global `InstructionDefinition:Read` grant
+    (a management-group role does not count; with RBAC off, a user with no role assignment
+    does not have it either). Anyone else gets forms built from the plugin's own documented
+    inputs, and the tab says that the definition details are not shown.
+    Audited as `hardware.actions.view`
     (the catalogue was viewed) and `hardware.action.result` (a dispatched action's
     result reached a terminal state — rendered, empty, failed, or timed out; the verb
     records that the *result view* was shown to the operator, not whether the
@@ -1488,6 +1493,39 @@ place, **Hardware** and **Software**, each its own page:
     The `hardware.action.result` audit row for a timed-out poll (`phase=4`) looks the same
     for a slow action and for an unbound poll. After an upgrade, if results never appear,
     confirm that every server replica runs this build.
+
+    **Parameter fields.** A dropdown starts blank unless its default is one of its choices. A
+    blank choice is not sent, and Run refuses a required field left blank, typed or dropdown
+    (unless blank is one of the dropdown's choices), a number field holding text that is not
+    a number, and an integer field holding anything but a whole number (such as `1e1` or `1.5`).
+
+    **Actions with several instruction definitions.** When the enabled definitions for one action
+    disagree on parameters (names, types, required, default or enum), the form on the Actions tab,
+    and the REST and MCP lists, show the plugin's own documented inputs instead of any one
+    definition's. A definition that stores no parameter schema is not compared. In those
+    documented inputs, each of default, description and choices is kept only where the plugin's
+    definitions agree on it (a dropped description is empty); an input is marked required only if
+    all of them require it, and one that only some declare has no default. Among the built-in
+    definitions this applies to `echo.sql`, `filesystem.get_version_info`, `filesystem.replace`
+    and `windows_updates.patch_connectivity`. On the Actions tab, a plugin with more than 500
+    enabled definitions uses the built-in documentation, as do the plugins after it.
+
+    **The action list over REST and MCP.** `GET /api/v1/hardware/{id}/actions`
+    ([REST API](rest-api.md)) and the MCP tool `list_device_actions` ([MCP](mcp.md)) return the
+    action list without the dashboard. Unlike the tab, both also list the firewall containment
+    actions while the containment controls are hidden. Both need `Inventory:Read` and
+    `Execution:Execute` for the device and refuse `supervised` MCP tokens. A person's `readonly`
+    token is refused on both; an engine credential (always `readonly`) is refused by MCP and
+    admitted by REST on its RBAC grants. Parameters taken from
+    instruction definitions are included only for a caller with a global
+    `InstructionDefinition:Read` grant: otherwise, and for service-scoped tokens, they are
+    omitted and `definition_parameters_included` is `false` (with RBAC off, a user with no role
+    assignment also gets `false`; it is also `false` when the definitions cannot be read and for
+    an offline device). Running an action is checked separately: `POST /api/command`
+    requires `Execution:Execute` as a global grant, so an operator whose grant is only a
+    management-group role can see a device's actions but is refused when running one there.
+    Dispatch also checks the permission named in the action's `classification`, and its
+    `execute_gate` can require an administrator or an approval.
 
 - **`/software`** — installed software by application, version and device, rebuilt on the
   catalogue model that the REST and MCP twins (`GET /api/v1/inventory/software/catalogue`,

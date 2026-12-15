@@ -8272,6 +8272,35 @@ TEST_CASE("MCP Guardian: update_guardian_rule bumps version and rejects an "
     CHECK(ts.audit_log.back() == "guaranteed_state.rule.update|denied");
 }
 
+TEST_CASE("MCP Guardian: create_guardian_rule and update_guardian_rule refuse an unwritable "
+          "DWORD expected (#10159)",
+          "[pg][mcp][integration][guardian]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.start("");
+
+    const std::string blocks =
+        R"("spark":{"type":"registry-change","params":{}},"assertion":{"type":"registry-value-equals",)"
+        R"("params":{"hive":"HKLM","key":"SOFTWARE\\YuzuTest","value_name":"Flag",)"
+        R"("value_type":"REG_DWORD","expected":"0x10"}},"remediation":{"type":"alert-only","params":{}})";
+    for (const std::string tool : {"create_guardian_rule", "update_guardian_rule"}) {
+        const std::string id = tool == "create_guardian_rule" ? "r2" : "r1";
+        auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":207,"params":{"name":")" +
+                           tool + R"(","arguments":{"rule_id":")" + id +
+                           R"(","name":"rule-)" + id + R"(",)" + blocks + "}}}");
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"].get<int>() == -32602);
+        CHECK(body["error"]["message"].get<std::string>().find("assertion.params.expected") !=
+              std::string::npos);
+    }
+}
+
 // Same exhausted-counter guard as REST: a row stored at the bound (or written out of band)
 // must refuse the bump with -32602 and a denied audit row, never overflow the increment.
 TEST_CASE("MCP Guardian: update_guardian_rule refuses an exhausted version counter",
