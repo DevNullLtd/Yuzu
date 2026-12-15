@@ -6364,8 +6364,45 @@ TEST_CASE("REST from-inventory-query: a device with a non-comparable version mak
     const auto negated = registry.evaluate_scope(*parsed, nullptr, nullptr, h.store.get(), owner);
     REQUIRE_FALSE(negated.has_value());
     CHECK(negated.error().kind == ScopeEvalError::Kind::ResultSetUnusablePermanent);
+    // Positive control: a plain reference to the same set still resolves.
+    auto plain_parsed = yuzu::scope::parse("from_result_set:" + set_id);
+    REQUIRE(plain_parsed.has_value());
+    const auto plain =
+        registry.evaluate_scope(*plain_parsed, nullptr, nullptr, h.store.get(), owner);
+    REQUIRE(plain.has_value());
+    CHECK(*plain == std::vector<std::string>{"dev-ok"});
 
-    SECTION("a set with no such device stays complete") {
+    // The read route says the device was not judged.
+    auto evaluated = h.post("/api/v1/inventory/evaluate", "{" + conditions + "}", status);
+    REQUIRE(status == 200);
+    CHECK(evaluated["data"].size() == 1);
+    CHECK(evaluated["results_unjudged_by_version"] == 1);
+
+    // With a parent, the device counts only when the parent holds it.
+    const auto parent_of = [&](const std::vector<std::string>& ids) {
+        CreateRequest cr;
+        cr.owner_principal = owner;
+        cr.source_kind = std::string(source_kind::kManualCurate);
+        auto set = h.store->create_materialized(cr, ids);
+        REQUIRE(set.has_value());
+        return set->id;
+    };
+    const auto child_of = [&](const std::string& parent_id, const std::string& name) {
+        auto j = h.post("/api/v1/result-sets/from-inventory-query",
+                        R"({"name":")" + name + R"(","parent_id":")" + parent_id + R"(",)" +
+                            conditions + "}",
+                        status);
+        REQUIRE(status == 201);
+        return j["data"];
+    };
+    const auto without = child_of(parent_of({"dev-ok", "dev-old"}), "without");
+    CHECK(without["agents_unanswered"] == 0);
+    CHECK(without["partial"] == false);
+    const auto with = child_of(parent_of({"dev-ok", "dev-build"}), "with");
+    CHECK(with["agents_unanswered"] == 1);
+    CHECK(with["partial"] == true);
+
+    SECTION("a definitive match on another condition keeps the set complete") {
         auto only = h.post("/api/v1/result-sets/from-inventory-query",
                            R"({"name":"lte",)"
                            R"("conditions":[{"plugin":"software","field":"version","op":"version_lte","value":"0.9.0"},)"
@@ -6374,6 +6411,28 @@ TEST_CASE("REST from-inventory-query: a device with a non-comparable version mak
         REQUIRE(status == 201);
         CHECK(only["data"]["agents_unanswered"] == 0);
         CHECK(only["data"]["partial"] == false);
+    }
+
+    SECTION("a set that no device leaves unjudged is complete and usable under NOT") {
+        auto clean = h.post("/api/v1/result-sets/from-inventory-query",
+                            R"({"name":"clean","conditions":[{"plugin":"software","field":"version",)"
+                            R"("op":"version_lte","value":"0.9.0"}]})",
+                            status);
+        // dev-build is non-comparable under version_lte too, so this set is partial as well.
+        REQUIRE(status == 201);
+        CHECK(clean["data"]["agents_unanswered"] == 1);
+        auto exact = h.post("/api/v1/result-sets/from-inventory-query",
+                            R"({"name":"exact","conditions":[{"plugin":"software","field":"version",)"
+                            R"("op":"==","value":"0.5.0"}]})",
+                            status);
+        REQUIRE(status == 201);
+        CHECK(exact["data"]["agents_unanswered"] == 0);
+        CHECK(exact["data"]["partial"] == false);
+        auto exact_parsed =
+            yuzu::scope::parse("NOT from_result_set:" + exact["data"]["id"].get<std::string>());
+        REQUIRE(exact_parsed.has_value());
+        CHECK(registry.evaluate_scope(*exact_parsed, nullptr, nullptr, h.store.get(), owner)
+                  .has_value());
     }
 }
 

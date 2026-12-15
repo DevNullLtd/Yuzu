@@ -467,6 +467,48 @@ TEST_CASE("InventoryEval: a non-comparable version is reported unjudged, not as 
     }
 }
 
+TEST_CASE("InventoryEval: unjudged agents across records, plugins, operators and operands",
+          "[inventory_eval][version][unjudged]") {
+    std::vector<std::string> unjudged;
+    InventoryEvalRequest req;
+
+    SECTION("two records of one agent: one non-comparable, one matching, conditions unscoped") {
+        Records records = {
+            {"dev-x|p1", R"({"version": "1.0.0+b"})"},
+            {"dev-x|p2", R"({"version": "2.0.0"})"},
+        };
+        req.conditions = {{"", "version", "version_gte", "1.0.0"}};
+        auto results = evaluate_inventory(req, records, nullptr, nullptr, &unjudged);
+        REQUIRE(results.size() == 1);
+        CHECK(results[0].agent_id == "dev-x");
+        // p1 alone is unjudged; the helper drops the agent because p2 matched.
+        CHECK(unjudged_by_version_count(unjudged, results, nullptr) == 0);
+    }
+    SECTION("a non-comparable record of another plugin than the condition's is not flagged") {
+        Records records = {{"dev-x|other", R"({"version": "1.0.0+b"})"}};
+        req.conditions = {{"software", "version", "version_gte", "1.0.0"}};
+        (void)evaluate_inventory(req, records, nullptr, nullptr, &unjudged);
+        CHECK(unjudged.empty());
+    }
+    SECTION("version_lte alone, non-comparable") {
+        Records records = {{"dev-x|software", R"({"version": "1.0.0-beta"})"}};
+        req.conditions = {{"software", "version", "version_lte", "2.0.0"}};
+        (void)evaluate_inventory(req, records, nullptr, nullptr, &unjudged);
+        CHECK(unjudged == std::vector<std::string>{"dev-x"});
+    }
+    SECTION("a non-comparable operand leaves every device that has the field unjudged") {
+        Records records = {
+            {"dev-a|software", R"({"version": "1.0.0"})"},
+            {"dev-b|software", R"({"version": "2.0.0"})"},
+            {"dev-c|software", R"({"name": "no version"})"},
+        };
+        req.conditions = {{"software", "version", "version_gte", "1.x"}};
+        auto results = evaluate_inventory(req, records, nullptr, nullptr, &unjudged);
+        CHECK(results.empty());
+        CHECK(unjudged == std::vector<std::string>{"dev-a", "dev-b"});
+    }
+}
+
 TEST_CASE("InventoryEval: version_gte no match", "[inventory_eval][version]") {
     Records records = {
         {"agent-1|software", R"({"version": "1.2.3"})"},

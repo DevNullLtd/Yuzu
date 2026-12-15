@@ -927,10 +927,6 @@ std::vector<InventoryEvalResult> evaluate_inventory(
     return results;
 }
 
-} // namespace yuzu::server
-
-namespace yuzu::server {
-
 std::size_t unjudged_by_version_count(const std::vector<std::string>& unjudged_agents,
                                       const std::vector<InventoryEvalResult>& results,
                                       const std::unordered_set<std::string>* parent_members) {

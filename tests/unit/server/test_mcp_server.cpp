@@ -54811,6 +54811,57 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a device with a non-compa
     std::string next_member;
     CHECK(rs_bundle.get()->members(payload["id"].get<std::string>(), "", 100, next_member) ==
           std::vector<std::string>{"agent-ok"});
+
+    // A scope that needs the set to be complete is refused; a plain reference still resolves.
+    {
+        yuzu::server::detail::EventBus bus;
+        yuzu::MetricsRegistry registry_metrics;
+        yuzu::server::detail::AgentRegistry registry(bus, registry_metrics);
+        for (const char* id : {"agent-ok", "agent-build", "agent-old"}) {
+            yuzu::agent::v1::AgentInfo info;
+            info.set_agent_id(id);
+            (void)registry.register_agent(info);
+        }
+        const auto owner = payload["owner_principal"].get<std::string>();
+        const auto evaluate = [&](const std::string& expression) {
+            auto parsed = yuzu::scope::parse(expression);
+            REQUIRE(parsed.has_value());
+            return registry.evaluate_scope(*parsed, nullptr, nullptr, rs_bundle.get(), owner);
+        };
+        const auto set_id = payload["id"].get<std::string>();
+        const auto negated = evaluate("NOT from_result_set:" + set_id);
+        REQUIRE_FALSE(negated.has_value());
+        CHECK(negated.error().kind ==
+              yuzu::server::ScopeEvalError::Kind::ResultSetUnusablePermanent);
+        const auto plain = evaluate("from_result_set:" + set_id);
+        REQUIRE(plain.has_value());
+        CHECK(*plain == std::vector<std::string>{"agent-ok"});
+
+        // With a parent, the device counts only when the parent holds it.
+        const auto parent_of = [&](const std::vector<std::string>& ids) {
+            yuzu::server::CreateRequest cr;
+            cr.owner_principal = owner;
+            cr.source_kind = std::string(yuzu::server::source_kind::kManualCurate);
+            auto set = rs_bundle.get()->create_materialized(cr, ids);
+            REQUIRE(set.has_value());
+            return set->id;
+        };
+        const auto child_of = [&](const std::string& parent_id, const std::string& name) {
+            auto child_args = args;
+            child_args["name"] = name;
+            child_args["parent_id"] = parent_id;
+            auto child =
+                mcp_inventory_call(ts, "create_result_set_from_inventory_query", child_args);
+            REQUIRE(child.contains("result"));
+            return mcp_inventory_text(child);
+        };
+        const auto without = child_of(parent_of({"agent-ok", "agent-old"}), "without");
+        CHECK(without["agents_unanswered"] == 0);
+        CHECK(without["partial"] == false);
+        const auto with = child_of(parent_of({"agent-ok", "agent-build"}), "with");
+        CHECK(with["agents_unanswered"] == 1);
+        CHECK(with["partial"] == true);
+    }
 }
 
 // Kills: the MCP twin not asking the store for the per-device limit, not naming the left-out

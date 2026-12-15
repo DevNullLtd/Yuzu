@@ -171,7 +171,7 @@ std::vector<InventoryEvalResult> evaluate_inventory(
 /// record matched, and, when `parent_members` is given, that are members of the parent (a
 /// device outside the parent is never in the set, so it cannot be missing from it). ONE copy
 /// for both producers (#10161 review).
-std::size_t unjudged_by_version_count(
+[[nodiscard]] std::size_t unjudged_by_version_count(
     const std::vector<std::string>& unjudged_agents,
     const std::vector<InventoryEvalResult>& results,
     const std::unordered_set<std::string>* parent_members);
