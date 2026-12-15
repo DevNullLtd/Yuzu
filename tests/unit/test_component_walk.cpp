@@ -16,6 +16,10 @@
  *    ordinary-names case, which would otherwise read complete with its jars silently missing.
  *  - trailing separator: joining without the trailing-'/' check fails the join case (a doubled '/').
  *  - root index: leaving Candidate::root at 0 fails the multiple-roots case.
+ *  - slices: handing the resume Position to the walker without rebuilding the frame stack fails every
+ *    sliced case; not carrying an application folder's row count fails the anchor case; not carrying
+ *    the started roots fails the nested-root case (a root walked twice); not carrying the first cause
+ *    fails the name_too_long case (a pass that read as complete).
  */
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_vector.hpp>
@@ -917,4 +921,211 @@ TEST_CASE("component walk: what the walk holds is bounded by the path and the li
     CHECK(r.retained_bytes_peak > 0);
     CHECK(r.retained_bytes_peak <= 600 * (sizeof(DirEntry) + 8) + 4096);
     CHECK(r.entries == 33 + 600); // 33 directory entries down the chain (the last is cut at depth 32), and the wide one
+}
+
+// ---- one pass cut into slices (SliceState) ----
+
+namespace {
+
+/// What a pass cut into slices of `per_slice` entries found, in order, and its verdict.
+struct SlicedRun {
+    std::vector<Candidate> found;
+    Stop stop{Stop::complete};
+    std::size_t slices{0};
+    bool every_slice_advanced{true};
+};
+
+SlicedRun run_sliced(MemTree& fs, const WalkLimits& lim, const std::vector<std::string>& roots, std::size_t per_slice,
+                     const FsOps* ops_in = nullptr) {
+    const FsOps ops = ops_in != nullptr ? *ops_in : fs.ops();
+    const KindWalk one{roots, WalkPolicy{}, lim.max_depth, lim.max_rows_per_anchor, lim.max_rows, {}};
+    SlicedRun run;
+    SliceState state;
+    do {
+        state.more = false;
+        const SharedWalkResult r =
+            walk_kinds({&one, 1}, {}, per_slice, lim.max_dir_entries, ops, fs.clock + 1h,
+                       [&run](std::size_t, Candidate&& c) {
+                           run.found.push_back(std::move(c));
+                           return SinkVerdict::more;
+                       },
+                       kMaxOrderedRetainedBytes, &state);
+        REQUIRE_FALSE(state.bad_resume);
+        run.stop = r.kinds[0].stop;
+        ++run.slices;
+        if (state.more) {
+            run.every_slice_advanced = run.every_slice_advanced && state.advanced;
+            state.resume = std::move(state.next);
+        }
+        REQUIRE(run.slices < 500); // a pass that does not end is a failure, not a hang
+    } while (state.more);
+    return run;
+}
+
+bool same_candidates(const std::vector<Candidate>& a, const std::vector<Candidate>& b) {
+    return std::ranges::equal(a, b, [](const Candidate& x, const Candidate& y) {
+        return x.path == y.path && x.anchor_app == y.anchor_app && x.root == y.root;
+    });
+}
+
+MemTree sliced_tree() {
+    MemTree fs;
+    dir(fs, "/opt", {D("app1"), D("app2"), F("top.jar"), F("notes.txt")});
+    dir(fs, "/opt/app1", {F("1.jar"), D("lib"), F("2.jar")});
+    dir(fs, "/opt/app1/lib", {F("3.jar"), D("deep")});
+    dir(fs, "/opt/app1/lib/deep", {F("4.jar")});
+    dir(fs, "/opt/app2", {F("5.jar"), F("readme.txt"), D("empty")});
+    dir(fs, "/opt/app2/empty", {});
+    fs.add_link("/opt/app2/ln");
+    return fs;
+}
+
+} // namespace
+
+TEST_CASE("component walk: a pass cut into slices finds what one walk finds, in the same order",
+          "[runtime][component_walk][components]") {
+    MemTree fs = sliced_tree();
+    const auto whole = run_sliced(fs, {}, {"/opt"}, 1000000);
+    REQUIRE(whole.slices == 1);
+    REQUIRE(whole.found.size() == 6);
+    CHECK(whole.stop == Stop::complete);
+
+    for (const std::size_t per_slice : {1u, 2u, 3u, 4u, 7u, 11u}) {
+        INFO("entries per slice " << per_slice);
+        const auto cut = run_sliced(fs, {}, {"/opt"}, per_slice);
+        CHECK(cut.slices > 1);
+        CHECK(cut.every_slice_advanced);
+        CHECK(cut.stop == whole.stop);
+        CHECK(same_candidates(cut.found, whole.found));
+    }
+}
+
+TEST_CASE("component walk: a slice ends with no cause recorded for any kind, and the pass is not complete until it ends",
+          "[runtime][component_walk][components]") {
+    MemTree fs = sliced_tree();
+    const std::vector<std::string> roots{"/opt"};
+    const KindWalk one{roots};
+    SliceState state;
+    const auto ops = fs.ops();
+    const auto r = walk_kinds({&one, 1}, {}, 3, 50000, ops, fs.clock + 1h,
+                              [](std::size_t, Candidate&&) { return SinkVerdict::more; },
+                              kMaxOrderedRetainedBytes, &state);
+    CHECK(state.more);
+    CHECK(r.shared_stop == Stop::budget_entries);
+    CHECK(r.kinds[0].stop == Stop::complete);
+    CHECK(state.work_left[0]);
+    CHECK(state.next.carry.kind_count == 1);
+    CHECK(state.next.carry.kinds[0].open);
+}
+
+TEST_CASE("component walk: the row count of an application folder continues across a cut",
+          "[runtime][component_walk][components]") {
+    MemTree fs;
+    dir(fs, "/r", {D("app")});
+    dir(fs, "/r/app", {F("1.jar"), F("2.jar"), D("sub"), F("6.jar")});
+    dir(fs, "/r/app/sub", {F("3.jar"), F("4.jar"), F("5.jar")});
+    WalkLimits lim;
+    lim.max_rows_per_anchor = 3;
+
+    const auto whole = run_sliced(fs, lim, {"/r"}, 1000000);
+    CHECK(whole.found.size() == 3);
+    CHECK(whole.stop == Stop::anchor_rows);
+
+    for (const std::size_t per_slice : {1u, 2u, 3u, 5u}) {
+        INFO("entries per slice " << per_slice);
+        const auto cut = run_sliced(fs, lim, {"/r"}, per_slice);
+        CHECK(same_candidates(cut.found, whole.found));
+        CHECK(cut.stop == Stop::anchor_rows);
+    }
+}
+
+TEST_CASE("component walk: a root a slice has begun is not walked again by the next",
+          "[runtime][component_walk][components]") {
+    MemTree fs;
+    dir(fs, "/r", {D("app"), F("a.jar")});
+    dir(fs, "/r/app", {F("b.jar"), D("sub")});
+    dir(fs, "/r/app/sub", {F("c.jar")});
+    const std::vector<std::string> roots{"/r", "/r/app"};
+
+    const auto whole = run_sliced(fs, {}, roots, 1000000);
+    REQUIRE(whole.found.size() == 3);
+    for (const std::size_t per_slice : {1u, 2u, 3u}) {
+        INFO("entries per slice " << per_slice);
+        const auto cut = run_sliced(fs, {}, roots, per_slice);
+        CHECK(same_candidates(cut.found, whole.found));
+        CHECK(cut.stop == whole.stop);
+    }
+}
+
+TEST_CASE("component walk: a directory that reports no identity does not restart the walk at every slice",
+          "[runtime][component_walk][components]") {
+    MemTree fs = sliced_tree();
+    const auto whole = run_sliced(fs, {}, {"/opt"}, 1000000);
+
+    // A leg that reports an identity and keeps it, and one that reports none, cut at every entry.
+    auto ops = fs.ops();
+    const auto with_ids = [&ops](const std::string& d) {
+        return static_cast<std::uint64_t>(std::hash<std::string>{}(d) | 1);
+    };
+    FsOps stable = ops;
+    stable.list = [&](const std::string& d, std::size_t cap) {
+        auto r = ops.list(d, cap);
+        r.file_id = with_ids(d);
+        return r;
+    };
+    stable.list_page = [&](const std::string& d, const yuzu::shared::fs_walk::ListFloor& f, std::size_t cap,
+                           const std::function<bool()>& stop) {
+        auto r = ops.list_page(d, f, cap, stop);
+        r.file_id = with_ids(d);
+        return r;
+    };
+    for (const FsOps* leg : {&ops, &stable}) {
+        const auto cut = run_sliced(fs, {}, {"/opt"}, 1, leg);
+        CHECK(same_candidates(cut.found, whole.found));
+        CHECK(cut.stop == Stop::complete);
+        CHECK(cut.every_slice_advanced);
+    }
+}
+
+TEST_CASE("component walk: a name the walk cannot hold is a gap, the kind reads as not complete to the end, and the position advances",
+          "[runtime][component_walk][components]") {
+    MemTree fs;
+    // The overlong name sorts first: it is met in the first slice only, and the cause must reach the last.
+    dir(fs, "/r", {F(std::string(800, '0')), F("A.jar"), F("B.jar"), F("C.jar")});
+
+    const auto whole = run_sliced(fs, {}, {"/r"}, 1000000);
+    CHECK(whole.stop == Stop::dir_unreadable);
+    CHECK(whole.found.size() == 3);
+
+    const auto cut = run_sliced(fs, {}, {"/r"}, 1);
+    CHECK(cut.slices > 1);
+    CHECK(cut.every_slice_advanced);
+    CHECK(cut.stop == Stop::dir_unreadable);
+    CHECK(same_candidates(cut.found, whole.found));
+}
+
+TEST_CASE("component walk: a resume that does not fit the plan walks nothing", "[runtime][component_walk][components]") {
+    MemTree fs = sliced_tree();
+    const std::vector<std::string> roots{"/opt"};
+    const KindWalk one{roots};
+    const auto ops = fs.ops();
+    const CandidateSink none = [](std::size_t, Candidate&&) { return SinkVerdict::more; };
+    SliceState first;
+    (void)walk_kinds({&one, 1}, {}, 3, 50000, ops, fs.clock + 1h, none, kMaxOrderedRetainedBytes, &first);
+    REQUIRE(first.more);
+
+    const auto refused = [&](auto&& alter) {
+        SliceState s;
+        s.resume = first.next;
+        alter(s.resume->carry);
+        fs.listed.clear();
+        (void)walk_kinds({&one, 1}, {}, 3, 50000, ops, fs.clock + 1h, none, kMaxOrderedRetainedBytes, &s);
+        CHECK(s.bad_resume);
+        CHECK_FALSE(s.more);
+        CHECK(fs.listed.empty());
+    };
+    refused([](WalkCarry& c) { c.kind_count = 2; });
+    refused([](WalkCarry& c) { c.started.push_back(true); });
+    refused([](WalkCarry& c) { c.order_pos = 5; });
+    refused([](WalkCarry& c) { c.started.assign(c.started.size(), false); });
 }

@@ -272,6 +272,25 @@ struct WalkCarry {
     bool operator==(const WalkCarry&) const = default;
 };
 
+/// Where a pass stands between two slices: the carried state, and the walker's Position inside the top-level
+/// root at carry.order_pos (empty = the root's start).
+struct WalkResume {
+    WalkCarry carry;
+    yuzu::shared::file_search::Position position;
+};
+
+/// One slice of a pass, in and out (see walk_kinds). `resume` empty starts the pass.
+struct SliceState {
+    std::optional<WalkResume> resume;
+    bool more{false};       // out: work remains; `next` is where the next slice starts
+    bool bad_resume{false}; // out: `resume` does not fit the plan; nothing was walked
+    bool advanced{false};   // out: `next` is further on than `resume`, or the pass ended
+    WalkResume next;        // out, when `more`
+    // out: the kinds that still had roots to read when the slice ended (a kind's own cause, if it has one,
+    // is in SharedWalkResult::kinds)
+    std::array<bool, kMaxWalkKinds> work_left{};
+};
+
 struct SharedWalkResult {
     std::array<KindOutcome, kMaxWalkKinds> kinds;
     std::size_t entries{0}; // every entry examined, counted once whichever kinds wanted it
@@ -383,8 +402,12 @@ public:
     void trip(Stop s, std::span<const At> chain) {
         out.shared_stop = s;
         for (std::size_t k = 0; k < count_; ++k)
-            if (unstarted[k] > 0 || std::ranges::any_of(chain, [k](const At& a) { return a[k].root != kNone; }))
+            if (has_work(k, chain))
                 record(k, s);
+    }
+    /// Whether kind `k` has a root not started yet or is searching in a directory of `chain`.
+    [[nodiscard]] bool has_work(std::size_t k, std::span<const At> chain) const {
+        return unstarted[k] > 0 || std::ranges::any_of(chain, [k](const At& a) { return a[k].root != kNone; });
     }
 
     /// A root starts: its kinds have one root fewer to reach.
@@ -533,6 +556,50 @@ public:
         }
     }
 
+    /// Takes the state the last slice handed on. false = it does not fit this plan: another number of kinds or
+    /// roots, a top-level root that is not in the start order or was never started.
+    [[nodiscard]] bool restore(const WalkCarry& c) {
+        if (c.kind_count != count_ || c.started.size() != roots.size() || c.order_pos >= start_order.size() ||
+            !c.started[start_order[c.order_pos]])
+            return false;
+        for (std::size_t i = 0; i < roots.size(); ++i)
+            if (c.started[i] && !roots[i].started)
+                start(roots[i]);
+        for (std::size_t k = 0; k < count_; ++k) {
+            open[k] = open[k] && c.kinds[k].open;
+            out.kinds[k].stop = c.kinds[k].stop;
+            offered_[k] = static_cast<std::size_t>(c.kinds[k].rows);
+        }
+        return true;
+    }
+
+    /// The application folder each kind is inside at `chain`'s last directory, as (root, folder name): the
+    /// one whose row quota continues across a cut. `names` are the position's directory names, root first.
+    template <class Fn>
+    void each_anchor(std::span<const At> chain, std::span<const yuzu::shared::file_search::Frame> names, Fn&& fn) {
+        for (std::size_t k = 0; k < count_; ++k) {
+            const KindAt& here = chain.back()[k];
+            if (here.root != kNone && here.anchor != kNone && here.anchor <= names.size())
+                fn(k, anchor_rows_[k][here.root][names[here.anchor - 1].name]);
+        }
+    }
+
+    /// The part of the state a slice hands on: what `restore` takes.
+    [[nodiscard]] WalkCarry carry(std::uint32_t order_pos, std::span<const At> chain,
+                                  std::span<const yuzu::shared::file_search::Frame> names) {
+        WalkCarry c;
+        c.order_pos = order_pos;
+        c.kind_count = static_cast<std::uint8_t>(count_);
+        for (const Root& r : roots)
+            c.started.push_back(r.started);
+        for (std::size_t k = 0; k < count_; ++k)
+            c.kinds[k] = {out.kinds[k].stop, open[k], offered_[k], 0};
+        each_anchor(chain, names, [&c](std::size_t k, std::size_t rows) {
+            c.kinds[k].anchor_rows = static_cast<std::uint32_t>(rows);
+        });
+        return c;
+    }
+
     /// The root that starts at `path`, or null.
     [[nodiscard]] Root* root_at(const std::string& path) {
         const auto it = root_ids.find(path);
@@ -648,19 +715,40 @@ private:
  * searching in a directory from the root down to where the walk stopped); a kind whose every root was
  * finished stays complete. A directory the ordered walk lists is held in memory until its walk of it
  * ends, at most `max_retained` bytes over all the directories on the path (see walk_ordered).
+ *
+ * SLICES. With a SliceState the walk is one slice of a pass that is carried on from one call to the next:
+ * `resume` is where the last slice ended (empty on the first), and `max_entries`, `deadline` and the
+ * sink's stop_time answer end the slice, never the pass: the kinds record no cause for it, `more` is set
+ * and `next` holds what the next call needs (the walker's Position inside the top-level root in progress,
+ * which roots have begun, each kind's first cause, row count and open flag, and the row count of the
+ * application folder the position is inside). A kind keeps the first cause recorded over the whole pass,
+ * so the last slice reports the pass. `max_entries` and the deadline count from the call; per-slice are
+ * also the stats. A resume that does not fit the plan walks nothing and sets `bad_resume`. A slice that
+ * is not `advanced` made no progress: the caller counts it.
  */
 [[nodiscard]] inline SharedWalkResult
 walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_order,
            std::size_t max_entries, std::size_t max_dir_entries, const FsOps& fs,
            std::chrono::steady_clock::time_point deadline, const CandidateSink& sink,
-           std::size_t max_retained = kMaxOrderedRetainedBytes) {
+           std::size_t max_retained = kMaxOrderedRetainedBytes, SliceState* slice = nullptr) {
     using walk_kinds_detail::At;
     using walk_kinds_detail::Descent;
     using walk_kinds_detail::kNone;
     using walk_kinds_detail::Root;
     using walk_kinds_detail::Rules;
+    namespace fsr = yuzu::shared::file_search;
     Rules rules(kinds, root_order);
     SharedWalkResult& out = rules.out;
+    const fsr::Position* resume_pos = nullptr; // inside the top-level root at `resume_at`
+    std::size_t resume_at = 0;
+    if (slice != nullptr && slice->resume) {
+        if (!rules.restore(slice->resume->carry)) {
+            slice->bad_resume = true;
+            return out;
+        }
+        resume_at = slice->resume->carry.order_pos;
+        resume_pos = &slice->resume->position;
+    }
 
     // The directories from the root down to the one the walker is in: its path, its own name and what it
     // is for each kind. At most one more than the depth the walker enters.
@@ -670,11 +758,26 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
         At at;
     };
     std::vector<Frame> stack;
+    // Re-reading the resume path, the walker lists each directory of it from the root down to the one the
+    // position is in, while `stack` holds all of them: those listings take their frame without dropping the
+    // ones below. The first entry the walker visits ends it.
+    bool descending = false;
     // The walker has moved on from a directory when it asks about another: drop what lies below it.
-    const auto frame_of = [&stack](const std::string& dir) -> const Frame& {
+    const auto frame_of = [&stack, &descending](const std::string& dir) -> const Frame& {
+        descending = false;
         while (stack.size() > 1 && stack.back().path != dir)
             stack.pop_back();
         return stack.back();
+    };
+    const auto listing_frame_of = [&](const std::string& dir) -> const Frame& {
+        if (descending) {
+            const auto it = std::ranges::find(stack, dir, &Frame::path);
+            if (it != stack.end()) {
+                descending = it != stack.end() - 1;
+                return *it;
+            }
+        }
+        return frame_of(dir);
     };
     bool timed_out = false; // the sink said the deadline passed while it read a candidate
 
@@ -686,7 +789,7 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
 
     FsOps walking = fs;
     walking.list = [&](const std::string& dir, std::size_t cap) {
-        const At here = frame_of(dir).at;
+        const At here = listing_frame_of(dir).at;
         if (!rules.any_live(here))
             return ListResult{};
         ListResult listing = fs.list(dir, cap);
@@ -700,7 +803,7 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
     if (fs.list_page)
         walking.list_page = [&](const std::string& dir, const yuzu::shared::fs_walk::ListFloor& floor,
                                 std::size_t cap, const std::function<bool()>& stop) {
-            const At here = frame_of(dir).at;
+            const At here = listing_frame_of(dir).at;
             if (!rules.any_live(here))
                 return ListResult{};
             ListResult page = fs.list_page(dir, floor, cap, stop);
@@ -735,21 +838,45 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
     };
     const std::function<bool()> done = [&] { return timed_out || !rules.any_open(); };
 
-    for (const std::size_t id : rules.start_order) {
+    // The frames of the directories the resume position is in, so the walker's re-read of that path finds
+    // them, and the row count of the application folder it is inside.
+    const auto rebuild_stack = [&](std::size_t id, const fsr::Position& pos) {
+        std::string path = stack.front().path;
+        for (const auto& f : pos.dirs)
+            path = walk_detail::join(path, f.name);
+        const auto chain = rules.kinds_at(id, path);
+        std::string cur = stack.front().path;
+        for (std::size_t i = 0; i < pos.dirs.size(); ++i) {
+            cur = walk_detail::join(cur, pos.dirs[i].name);
+            stack.push_back({cur, pos.dirs[i].name, chain[i + 1]});
+        }
+        descending = !pos.dirs.empty();
+        out.frames_peak = (std::max)(out.frames_peak, stack.size());
+        rules.each_anchor(chain, pos.dirs, [&](std::size_t k, std::size_t& rows) {
+            rows = slice->resume->carry.kinds[k].anchor_rows;
+        });
+    };
+    const fsr::Position none;
+    for (std::size_t at = resume_at; at < rules.start_order.size(); ++at) {
+        const std::size_t id = rules.start_order[at];
         Root& top = rules.roots[id];
-        if (top.started)
+        const bool resumed = resume_pos != nullptr && at == resume_at; // started by the slice before
+        if (top.started && !resumed)
             continue;
         if (!rules.any_open())
             break;
-        rules.start(top);
+        if (!resumed)
+            rules.start(top);
         At root_at;
         for (std::size_t k = 0; k < rules.count(); ++k)
             root_at[k].root = top.index[k];
         stack.assign(1, Frame{top.path, top.path, root_at});
+        if (resumed)
+            rebuild_stack(id, *resume_pos);
         limits.max_entries = max_entries - out.entries;
 
-        const OrderedResult walked =
-            walk_ordered(top.path, {}, limits, walking, deadline, visit, max_retained, done);
+        const OrderedResult walked = walk_ordered(top.path, resumed ? *resume_pos : none, limits, walking,
+                                                  deadline, visit, max_retained, done);
         out.entries += walked.stats.entries;
         out.retained_bytes_peak = (std::max)(out.retained_bytes_peak, walked.retained_bytes_peak);
         for (const OrderedGap& gap : walked.gaps)
@@ -762,11 +889,26 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
             std::string stopped = top.path; // the directory the walk was in
             for (const auto& frame : walked.position.dirs)
                 stopped = walk_detail::join(stopped, frame.name);
-            rules.trip(timed_out || walked.stop == Ended::budget_time ? Stop::budget_time : Stop::budget_entries,
-                       rules.kinds_at(id, stopped));
+            const Stop cause = timed_out || walked.stop == Ended::budget_time ? Stop::budget_time : Stop::budget_entries;
+            const auto chain = rules.kinds_at(id, stopped);
+            if (slice == nullptr) {
+                rules.trip(cause, chain);
+                return out;
+            }
+            // A slice ends: the budget is the slice's own, so no kind records it. What the next slice needs
+            // is handed on.
+            out.shared_stop = cause;
+            for (std::size_t k = 0; k < rules.count(); ++k)
+                slice->work_left[k] = rules.has_work(k, chain);
+            slice->more = true;
+            slice->next.carry = rules.carry(static_cast<std::uint32_t>(at), chain, walked.position.dirs);
+            slice->next.position = walked.position;
+            slice->advanced = at > resume_at || walked.advanced; // a root further on, or a later place in it
             return out;
         }
     }
+    if (slice != nullptr)
+        slice->advanced = true; // the pass ended
     return out;
 }
 
