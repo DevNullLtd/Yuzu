@@ -70,6 +70,8 @@ struct DenyCall {
 /// misconfigured call site that must fail closed). Both default to "admitted, unconfined".
 struct QueryGateStub {
     bool wired{true};
+    bool deny_wired{true};  // false: leave ONLY the service-scoped deny closure empty
+    bool fleet_wired{true}; // false: leave ONLY the fleet-read closure empty
     bool admitted{true};
     int deny_status{403};
     authz::VisibleSet scope{std::nullopt}; // nullopt = TOP; engaged-empty = deny-all
@@ -83,7 +85,8 @@ struct QueryGateStub {
     void install(tag::Deps& deps) {
         if (!wired)
             return;
-        deps.deny_service_scoped_fn = [this](const httplib::Request&, httplib::Response& res,
+        if (deny_wired)
+            deps.deny_service_scoped_fn = [this](const httplib::Request&, httplib::Response& res,
                                              const std::string&, const std::string&,
                                              const std::string&, const std::string&) -> bool {
             ++deny_calls;
@@ -95,7 +98,8 @@ struct QueryGateStub {
                             "application/json");
             return true;
         };
-        deps.fleet_read_fn = [this](const httplib::Request&, httplib::Response& res,
+        if (fleet_wired)
+            deps.fleet_read_fn = [this](const httplib::Request&, httplib::Response& res,
                                     const std::string& type,
                                     const std::string& op) -> authz::FleetReadGate {
             ++fleet_calls;
@@ -291,6 +295,39 @@ TEST_CASE("tag_routes: POST /api/tags/query -- an unwired gate fails closed with
     REQUIRE(r);
     CHECK(r->status == 503);
     CHECK(h.perm_calls == 0); // no fallback to the global gate
+}
+
+TEST_CASE("tag_routes: POST /api/tags/query -- the deny closure wired but the fleet-read closure "
+          "unwired fails closed with 503 before the deny is consulted",
+          "[server][routes][tag_routes]") {
+    MockHarness h;
+    h.gate.fleet_wired = false;
+    h.wire();
+    auto r = h.sink.Post("/api/tags/query", R"({"key":"role"})");
+    REQUIRE(r);
+    CHECK(r->status == 503);
+    // The unwired answer, not the null-store answer that follows a passed gate.
+    CHECK(r->body.find("service unavailable") != std::string::npos);
+    CHECK(r->body.find("tag store not available") == std::string::npos);
+    CHECK(h.gate.deny_calls == 0);
+    CHECK(h.gate.fleet_calls == 0);
+    CHECK(h.perm_calls == 0);
+}
+
+TEST_CASE("tag_routes: POST /api/tags/query -- the fleet-read closure wired but the deny closure "
+          "unwired fails closed with 503, the gate never called",
+          "[server][routes][tag_routes]") {
+    MockHarness h;
+    h.gate.deny_wired = false;
+    h.wire();
+    auto r = h.sink.Post("/api/tags/query", R"({"key":"role"})");
+    REQUIRE(r);
+    CHECK(r->status == 503);
+    CHECK(r->body.find("service unavailable") != std::string::npos);
+    CHECK(r->body.find("tag store not available") == std::string::npos);
+    CHECK(h.gate.fleet_calls == 0); // a wired gate is never reached without the deny
+    CHECK(h.gate.deny_calls == 0);
+    CHECK(h.perm_calls == 0);
 }
 
 TEST_CASE("tag_routes: POST /api/tags/set -- auth_fn is called BEFORE the null-store check; "
@@ -775,8 +812,8 @@ TEST_CASE("GET /api/tags: a missing agent_id parameter is a 400",
 TEST_CASE("POST /api/tags/query: happy path returns the agents carrying a tag, unaudited",
           "[server][routes][tag_routes][rest][pg]") {
     PgHarness h;
-    (void)h.tag_store->set_tag("agent-1", "role", "engineer", "api");
-    (void)h.tag_store->set_tag("agent-2", "role", "manager", "api");
+    REQUIRE(h.tag_store->set_tag("agent-1", "role", "engineer", "api").has_value());
+    REQUIRE(h.tag_store->set_tag("agent-2", "role", "manager", "api").has_value());
 
     auto r = h.sink.Post("/api/tags/query", R"({"key":"role","value":"engineer"})");
     REQUIRE(r);
@@ -810,7 +847,7 @@ std::set<std::string> query_ids(const std::string& body) {
 
 void seed_four_agents(PgHarness& h) {
     for (const char* id : {"agent-1", "agent-2", "agent-3", "agent-4"})
-        (void)h.tag_store->set_tag(id, "role", "web", "api");
+        REQUIRE(h.tag_store->set_tag(id, "role", "web", "api").has_value());
 }
 } // namespace
 
@@ -835,8 +872,8 @@ TEST_CASE("POST /api/tags/query: a scope naming agents that do not match yields 
           "intersection",
           "[server][routes][tag_routes][rest][pg]") {
     PgHarness h;
-    (void)h.tag_store->set_tag("agent-1", "role", "web", "api");
-    (void)h.tag_store->set_tag("agent-2", "role", "db", "api");
+    REQUIRE(h.tag_store->set_tag("agent-1", "role", "web", "api").has_value());
+    REQUIRE(h.tag_store->set_tag("agent-2", "role", "db", "api").has_value());
     h.gate.scope = std::unordered_set<std::string>{"agent-2", "agent-9"};
     auto r = h.sink.Post("/api/tags/query", R"({"key":"role","value":"web"})");
     REQUIRE(r);
@@ -916,6 +953,45 @@ TEST_CASE("tag_routes: wiring -- server.cpp still calls register_tag_routes",
     REQUIRE(in.is_open());
     std::string src{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
     CHECK(src.find("register_tag_routes(") != std::string::npos);
+}
+
+// An unwired `fleet_read_fn` / `deny_service_scoped_fn` fails POST /api/tags/query CLOSED (503),
+// so a dropped line in the production `tag::Deps{...}` initializer would pass every behavioural
+// case above (they wire the closures themselves) while the real route answered 503 to every
+// caller. Pin both designated initializers inside THAT initializer: the text from
+// `tag::Deps{` to its matching brace, so a same-named line elsewhere in server.cpp cannot satisfy
+// it. A best-effort lexical scan, not proof (it cannot tell the closure is the right one).
+TEST_CASE("tag_routes: wiring -- server.cpp's tag::Deps initializer names fleet_read_fn and "
+          "deny_service_scoped_fn",
+          "[server][routes][tag_routes]") {
+#ifndef YUZU_SERVER_SRC_DIR
+#error "YUZU_SERVER_SRC_DIR must be injected by tests/meson.build."
+#endif
+    std::ifstream in(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp",
+                     std::ios::binary);
+    REQUIRE(in.is_open());
+    std::string src{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+
+    const std::string open_token = "tag::Deps{";
+    const auto start = src.find(open_token);
+    REQUIRE(start != std::string::npos);
+    REQUIRE(src.find(open_token, start + 1) == std::string::npos); // exactly one production site
+    std::size_t depth = 0;
+    std::size_t end = std::string::npos;
+    for (std::size_t i = start + open_token.size() - 1; i < src.size(); ++i) {
+        if (src[i] == '{')
+            ++depth;
+        else if (src[i] == '}' && --depth == 0) {
+            end = i;
+            break;
+        }
+    }
+    REQUIRE(end != std::string::npos);
+    const std::string init = src.substr(start, end - start);
+    CHECK(init.find(".fleet_read_fn =") != std::string::npos);
+    CHECK(init.find(".deny_service_scoped_fn =") != std::string::npos);
+    // The store the closures guard is wired in the same initializer.
+    CHECK(init.find(".store =") != std::string::npos);
 }
 
 // #6352: best-effort lexical backstop, closed-set rather than name-only. A string scan, not

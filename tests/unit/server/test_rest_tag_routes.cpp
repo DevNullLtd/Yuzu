@@ -709,6 +709,26 @@ TEST_CASE("POST /api/v1/tags/query: a gate denial forwards the gate's status and
     CHECK(res->body.find("agent-") == std::string::npos);
 }
 
+TEST_CASE("POST /api/v1/tags/query: a gate-denied caller sending a malformed body gets the "
+          "gate's status, not a 400",
+          "[pg][rest][tag][fleetread]") {
+    TagRouteHarness h;
+    seed_role_tags(h);
+    h.fleet_admitted = false;
+    h.fleet_deny_status = 403;
+    // The body is judged only after the gate admits, so a caller the gate refuses learns
+    // nothing about the body's validity (a 400 here would let it probe the bounds).
+    for (const std::string& body : {std::string("not json"), std::string("[]"), std::string("{}"),
+                                    std::string(R"({"key":5})"),
+                                    std::string(R"({"key":")") + std::string(65, 'k') + R"("})"}) {
+        INFO("body: " << body);
+        auto res = h.query(body);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->body.find("agent-") == std::string::npos);
+    }
+}
+
 TEST_CASE("POST /api/v1/tags/query: an unwired fleet-read gate fails closed (503)",
           "[pg][rest][tag][fleetread]") {
     TagRouteHarness h(/*wire_scope=*/true, /*wire_fleet=*/false);

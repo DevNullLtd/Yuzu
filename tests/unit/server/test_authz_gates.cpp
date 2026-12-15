@@ -1129,7 +1129,7 @@ TEST_CASE("POST /api/tags/query over the real gate: a group-scoped operator sees
         CHECK(ids_for(r.mint("printers"), 403).empty());
     }
     SECTION("with RBAC enforcement off the route still answers for an admin session") {
-        r.rbac.set_rbac_enabled(false);
+        REQUIRE(r.rbac.set_rbac_enabled(false).has_value());
         CHECK(ids_for(r.mint(), 200) == std::set<std::string>{"a_p", "a_c1", "a_s"});
     }
 }

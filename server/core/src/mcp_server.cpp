@@ -1134,14 +1134,25 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{"tags":{"type":"array","items":{"type":"object","properties":{"key":{"type":"string"},"value":{"type":"string"},"source":{"type":"string"},"updated_at":{"type":"integer"}},"required":["key","value","source","updated_at"]}}},"required":["tags"]})j"},
 
     {"search_agents_by_tag",
-     "Find agents that have a specific tag key (and optionally value). Read-only. Requires "
-     "Tag:Read. Confined: when the read is scoped to the devices the caller may read, the "
-     "result lists only the matching agents inside that scope and carries scope_basis "
-     "authority_scoped, and the text content is the object {agent_ids, scope_basis} instead of "
-     "the bare array of an unscoped read. It is a status, set whether or not anything was "
-     "hidden; the number of hidden agents is never reported. A store failure is a retryable "
-     "error, never an empty list.",
-     R"({"type":"object","properties":{"key":{"type":"string","maxLength":64,"description":"Tag key"},"value":{"type":"string","maxLength":448,"description":"Optional tag value filter"}},"required":["key"]})",
+     "Find the agents that have a stored tag key (and optionally an exact value). Read-only. "
+     "Requires Tag:Read. Use it to resolve a tag to device ids; list_agents lists the agents "
+     "connected right now, query_inventory reads typed inventory, and get_tags reads one "
+     "agent's tags (global grant only, not management-group scoped). It reads STORED tags, "
+     "not live agent state, and returns the complete list with no paging, cap or truncation "
+     "flag; the order is unspecified. The ids feed targeting and dispatch, which filter them "
+     "again to the caller's authority. Confined: when the caller's authority is confined to a "
+     "management-group scope, the result lists only the matching agents inside that scope and "
+     "carries scope_basis authority_scoped, and the text content is the object {agent_ids, "
+     "scope_basis} instead of the bare array of an unscoped read (structuredContent is always "
+     "the object; REST POST /api/v1/tags/query names the field agents). scope_basis is a "
+     "status, set whether or not anything was hidden; the number of hidden agents is never "
+     "reported, so a confined caller's empty list is NOT proof that the tag is absent "
+     "fleet-wide. Errors: a key over 64 bytes, a value over 448 bytes, or any byte below 0x20 "
+     "in either is refused with kInvalidParams (the maxLength bounds are in BYTES and are "
+     "enforced; fix the argument, do not retry); a service-scoped token, or a tier or grant "
+     "that does not allow Tag:Read, is refused and is terminal; a degraded tag store, RBAC "
+     "lookup or management-group store is a retryable error, never an empty list.",
+     R"j({"type":"object","properties":{"key":{"type":"string","maxLength":64,"description":"Tag key (at most 64 bytes, no byte below 0x20)"},"value":{"type":"string","maxLength":448,"description":"Optional exact tag value filter (at most 448 bytes, no byte below 0x20); omit or empty matches any value"}},"required":["key"]})j",
      R"j({"type":"object","properties":{"agent_ids":{"type":"array","items":{"type":"string"}},"scope_basis":{"type":"string","enum":["authority_scoped"],"description":"Present only when the caller is confined to a management-group scope: agent_ids lists only the matching agents inside it, and agents outside it are not counted or named"}},"required":["agent_ids"]})j"},
 
     {"list_policies", "List compliance policies.",
@@ -10681,6 +10692,25 @@ McpServer::HandlerFn McpServer::build_handler(
                 return true;
             };
 
+            // The tag-VALUE twin, for the one tool that takes a value filter
+            // (`search_agents_by_tag`): the 448-byte bound `TagStore::validate_value` enforces
+            // on a write and the schema publishes, with no byte below 0x20. A filter is never
+            // stored, but it reaches the store read and the success audit row's target. Same
+            // contract as `refuse_unsafe_tag_key`: fixed text, no request data, no audit row.
+            const auto refuse_unsafe_tag_value = [&](const std::string& value) -> bool {
+                constexpr std::size_t kMaxTagValueBytes = 448;
+                if (value.size() <= kMaxTagValueBytes &&
+                    std::none_of(value.begin(), value.end(),
+                                 [](unsigned char c) { return c < 0x20; }))
+                    return false;
+                // retry-hint-exempt: caller-input rejection
+                res.set_content(a4_error(kInvalidParams,
+                                         "value must be at most 448 bytes with no byte below 0x20",
+                                         "fix the argument and re-call"),
+                                "application/json");
+                return true;
+            };
+
             // A4 envelope that also carries the durable execution handle. Used by
             // the two streamed-POST 500s, which are the only refusals raised AFTER
             // dispatch - the work is running, so the client needs the id to find it
@@ -16274,6 +16304,12 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 auto key = param_str(args, "key");
                 auto value = param_str(args, "value");
+                // The bounds the input schema publishes, enforced: BEFORE the store read and
+                // before any audit row, so an oversized or control-byte key never reaches
+                // `mcp_audit` (CWE-117). After the gate, so a denied caller sees the gate's
+                // answer first.
+                if (refuse_unsafe_tag_key(key) || refuse_unsafe_tag_value(value))
+                    return;
                 auto agent_ids = tag_store->agents_with_tag(key, value);
                 if (!agent_ids) {
                     // Degrade → tool error, never an empty agent list — the

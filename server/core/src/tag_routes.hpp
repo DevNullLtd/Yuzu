@@ -48,8 +48,8 @@
 /// `require_scoped_permission`, never a bare global `require_permission` —
 /// the old global `Tag:Write` gate admitted a service-scoped token with no
 /// target check, letting it rewrite the `service` tag on an out-of-scope
-/// agent and escape its own dispatch confinement. GET and /query stay
-/// global `Tag:Read` (a single-agent read, not a mutation). POST /query is
+/// agent and escape its own dispatch confinement. GET stays on the global
+/// `Tag:Read` check (a single-agent read, not a mutation). POST /query is
 /// different: it answers "which agents carry this tag" for the whole fleet, so
 /// it is an admit-then-filter list read. The fleet-read gate admits a holder of
 /// a global grant (unfiltered) or of a group-scoped grant (filtered to the
@@ -60,7 +60,10 @@
 /// management-group store is not open, and when its own authority read degrades.
 ///
 /// AUDIT ASYMMETRY (preserved verbatim, not a defect introduced by this
-/// move): GET and POST /query are UNAUDITED (pure reads). POST /set audits
+/// move): GET is UNAUDITED (a pure read), and so is a served POST /query (no row
+/// on success); only a service-scoped refusal of POST /query is audited, as
+/// `tag.query.access_denied` (written by `deny_service_scoped_fn`; the
+/// fleet-read gate's own denial is the gate's, not a row of this module). POST /set audits
 /// a store-level write failure (`"tag.set"`/`"failure"`, distinguishing a
 /// `kTagDbErrorPrefix`-prefixed DB error -> 503 from a caller/validation
 /// error -> 400) and a genuine success (`"tag.set"`/`"success"`); its own
