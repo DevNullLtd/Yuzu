@@ -284,7 +284,7 @@ BlockedQueries g_blocked_queries;
         [volume, whole] { return query_volume(volume, whole); });
     if (ran)
         return {wr::AskStatus::answered, std::move(*ran)};
-    return {g_blocked_queries.blocked(volume) ? wr::AskStatus::blocked : wr::AskStatus::not_asked, {}};
+    return {ran.error() == driver_detail::QueryFailure::blocked ? wr::AskStatus::blocked : wr::AskStatus::not_asked, {}};
 }
 
 } // namespace

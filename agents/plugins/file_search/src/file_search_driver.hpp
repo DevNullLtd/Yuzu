@@ -234,29 +234,36 @@ struct DoneOnExit {
     }
 };
 
+/// Why a blockable query gave no value: it is blocked in the system (this one timed out, or an earlier one has not
+/// returned), or no worker could be had to ask it.
+enum class QueryFailure { blocked, not_asked };
+
 /// The ONE rule of a query that can block in the system (the Windows volume reader), over an injected bounded
 /// runner so a portable test drives it. While a query for `volume` (the spelling the caller asked under) is
-/// recorded as blocked in `blocked`, nothing is asked and the answer is nullopt: each retry would leave one
+/// recorded as blocked in `blocked`, nothing is asked and the answer is `blocked`: each retry would leave one
 /// more thread behind. Otherwise `query` runs through `run` wrapped so its done flag is set when it returns,
 /// even by exception; a timeout records that flag (a flag already set records nothing: the query finished,
-/// or threw, before the record), and only a completed run yields the value.
+/// or threw, before the record), and only a completed run yields the value. A timeout answers `blocked` even when
+/// the query has returned since: its outcome was a timeout, not a worker that could not be had.
 template <typename Result>
-[[nodiscard]] std::optional<Result> bounded_blockable_query(BlockedQueries& blocked, const std::string& volume,
+[[nodiscard]] std::expected<Result, QueryFailure> bounded_blockable_query(BlockedQueries& blocked, const std::string& volume,
                                                             std::chrono::milliseconds timeout,
                                                             const BoundedRunner<Result>& run,
                                                             std::function<Result()> query) {
     if (blocked.blocked(volume))
-        return std::nullopt;
+        return std::unexpected(QueryFailure::blocked);
     const DoneFlag done = make_done_flag();
     RunOutcome<Result> ran = run(timeout, [done, query = std::move(query)]() -> Result {
         const DoneOnExit finished{done};
         return query();
     });
-    if (ran.status == RunStatus::timed_out)
+    if (ran.status == RunStatus::timed_out) {
         blocked.add(volume, done);
-    if (ran.status != RunStatus::completed)
-        return std::nullopt;
-    return std::move(ran.value);
+        return std::unexpected(QueryFailure::blocked);
+    }
+    if (ran.status != RunStatus::completed || !ran.value)
+        return std::unexpected(QueryFailure::not_asked);
+    return std::move(*ran.value);
 }
 
 struct DirTally {

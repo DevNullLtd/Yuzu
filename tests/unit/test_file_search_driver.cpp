@@ -610,10 +610,11 @@ TEST_CASE("file_search state: a volume query that timed out is not asked again u
 
     // a runner that ran the work and still says timed_out leaves nothing blocked; neither does a refusal
     mode = Run::run_then_time_out;
-    CHECK_FALSE(ask("D:").has_value());
+    // the outcome is still the volume's timeout (the Windows table gives it an unreadable row, not a dropped table)
+    CHECK(ask("D:") == std::unexpected(driver_detail::QueryFailure::blocked));
     CHECK_FALSE(q.blocked("D:"));
     mode = Run::reject;
-    CHECK_FALSE(ask("E:").has_value());
+    CHECK(ask("E:") == std::unexpected(driver_detail::QueryFailure::not_asked));
     CHECK_FALSE(q.blocked("E:"));
 
     // a query that throws still sets its flag as it unwinds: the timed_out outcome has no value, and the volume
