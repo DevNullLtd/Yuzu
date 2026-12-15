@@ -2936,6 +2936,27 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        still requires both grants for the device, and neither surface
        dispatches anything.
      - Recorded by the change author; ADR-owner acceptance pending.
+   - **2026-12-15 - the execution target list route has its MCP twin,
+     `get_execution_targets`; the 2026-12-13 exception for it is retired.** The
+     tool gates on the same fleet-read check (`Execution:Read`), reads through
+     `ExecutionTracker::get_targets_checked`, admits through
+     `execution_targets_visible`, writes the same `execution.targets.fetch`
+     verb and builds its body with the route's builder
+     (`execution_targets_page_json`). The exception row, its
+     `STRICT_EXCEPTION_PINS` entry and the ledger paragraph that recorded the
+     tool as owed are removed, and `BASELINE_UNTWINNED` falls by one (189 to
+     188). The surfaces differ in four ways, and the filter vocabulary is the
+     same on both, `none` included; only its carrier differs.
+     - **Input is strict.** A `limit` outside 1 to 1000 and an argument the
+       tool does not know are refused; the route clamps the limit.
+     - **Filters are JSON arrays** (`disposition`, `outcome`), where the route
+       takes comma-separated query parameters.
+     - **A served page writes two audit rows,** `execution.targets.fetch` and
+       the generic `mcp.get_execution_targets`, and serves no rows when either
+       cannot be saved. The route writes the first only.
+     - **A lost denied row is reported as `error.data.audit_persisted:false`,**
+       where the route sets `Sec-Audit-Failed: true`.
+     - Recorded by the change author; ADR-owner acceptance pending.
 
 ## Interim rules (until the named follow-ups ship)
 
