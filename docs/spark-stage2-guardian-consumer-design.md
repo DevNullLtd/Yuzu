@@ -2491,6 +2491,17 @@ rung-2 parity assertion — not assumed from the mechanism's edge behavior.
 
 ## Enforce path (ADR-0021 Decision 3 amendment)
 
+**Update 2026-12-13: the built design differs from the text below.** Enforce does not
+run on the queued-consumer thread and there is no enforce lane. Each evaluation of an
+enforce Registry or Service rule hands a signal to `GuardianFixCoordinator`, which
+holds the retry policy and writes on its own detached fixer threads (one per watched
+key, 64, plus one shared overflow thread for the keys beyond that), with no class
+quota and no executor deadline, so a blocking write does not block detection or the
+consumer thread; it holds its own fixer thread. A signal is derived
+from a live re-read, not from the queued edge: a dropped edge is picked up by the next
+convergence sweep. See `guardian_fix_coordinator.hpp` and delta registry B1. The text
+below is kept as the decision history.
+
 **Once the rung-3 enforce cutover lands, all Guardian enforce runs on the queued-consumer thread, not inline** (rung 2 is observe-only — see §Kill-switch for what enforces during the rung-2 window).
 
 Today, service remediation (`StartServiceW`/`ControlService` on Windows; systemd
@@ -2988,6 +2999,11 @@ paragraph above it) predate the implementation ladder's later resequencing: "run
 there is impl-rung-7 (the `prefer_spark` flip, rung 7.7); "rung 3"/"rung 5" are the
 P3 enforce cutover / P5 legacy deletion in the post-flip programme. Current gate
 state: `docs/spark-flip-gate.md`.*
+
+**Update 2026-12-13:** the built Spark path writes for Windows Registry and Service
+enforce rules (see §Enforce path), so the detect-only window described below does not
+apply to them. `--spark-fix-disable` stops those writes without selecting the legacy
+path. The paragraph below is kept as the decision history.
 
 `--spark-disable` default posture: **observe rung (2)** defaults to the spark path
 (safe, detection-only); the **enforce and deletion rungs (3, 5)** default to the

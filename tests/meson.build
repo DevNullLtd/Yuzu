@@ -428,6 +428,10 @@ agent_test_exe = executable(
     'unit/test_guardian_emit_seq.cpp',
     'unit/test_guardian_boot_epoch.cpp',
     'unit/test_guardian_spark_runtime.cpp',
+    'unit/test_guardian_fix_signal.cpp',
+    'unit/test_guardian_fix_coordinator.cpp',
+    'unit/test_guardian_fix_wiring.cpp',
+    'unit/test_guardian_fix_actions_win.cpp',
     'unit/test_guardian_state_reader.cpp',
     'unit/test_guardian_convergence_scheduler.cpp',
     'unit/test_guardian_io_executor.cpp',
@@ -889,6 +893,7 @@ agent_test_exe = executable(
     'unit/test_file_search_governor.cpp',        # file search core: slice governor with injected clock and sleep (agents/shared/file_search_governor.hpp), portable
     'unit/test_file_search_load.cpp',            # file search core: device load limits, judgement and tracker (agents/shared/file_search_load.hpp), pure
     'unit/test_fs_read.cpp',                     # walker seam: the pure bounded content reader (agents/shared/fs_read.hpp) over a fake chunk function and clock, pure
+    'unit/test_secret_bytes.cpp',                # agents/shared/secret_bytes.hpp: the wiping owner of secret bytes, observed through the wipe hook, pure
     'unit/test_file_search_resume_contract.cpp', # file search core: walk_ordered + cursor transitions + governor + coverage composed over MemTree (the resume contract), portable
     'unit/test_file_search_volumes.cpp',         # file search plugin: volume plan (agents/shared/file_search_volume_plan.hpp, re-exported by the plugin header), units and refused rows, fsv1 cursor and its transition rule, portable
     'unit/test_file_search_driver.cpp',          # file search plugin: request parsing, in-memory state and the one-slice driver over fakes (MemTree, fake clock, fake runner), portable
@@ -2211,6 +2216,10 @@ if build_server
       'unit/server/test_analytics_sink_destination.cpp', # #8277: ClickHouse sink destination guard (parse table, vetted refusal, pin, over-cap, redirect, log hygiene)
       'unit/server/test_directory_sync_tenant.cpp', # #8277: Entra tenant id shape check (pure)
       'unit/server/test_outbound_destination_guard.cpp', # (#4816): pure webhook/offload destination-address guard (refused tier, resolve-once pin)
+      'unit/server/test_outbound_encoders.cpp', # outbound REST engine (PR 1.1a): position-specific encoders + path canonicalisation (pure, no PG)
+      'unit/server/test_outbound_strict_json.cpp', # outbound REST engine (PR 1.1a): strict JSON parser cases (pure, no PG)
+      'unit/server/test_outbound_registry.cpp', # outbound REST engine (PR 1.1b): closed registry vocabulary, names, contract rows, reserved headers (pure, no PG)
+      'unit/server/test_outbound_definition_validate.cpp', # outbound REST engine (PR 1.1b): request definition model and load-time validation (pure, no PG)
       'unit/server/test_oidc_egress_policy.cpp', # #5692: pure address-class policy for OIDC fetches
       'unit/server/test_oidc_egress.cpp', # #5692: the policy applied to real fetches (pin, refusal, cross-host)
       'unit/server/test_bounded_resolver.cpp', # bounded resolver + resolver error classifier
@@ -5409,6 +5418,19 @@ test('agent outbound destination guard wiring lexical gate (#8277)',
   args: [files('test_outbound_destination_wiring_lexical.py')],
   suite: 'agent',
   timeout: 120,
+)
+
+# Outbound REST engine (PR 1.1a): the request-seam gate. The gate fails if a 1.1 file (the
+# encoders, strict JSON and their tests) includes httplib, pg/, a *_store.hpp, secret_codec,
+# secure_buffer or outbound_transport, or has a spdlog include or `spdlog::`; if an outbound_*
+# file or test under the scopes in the gate names a listed vendor word; or if the routed-concerns
+# row for the engine is missing or does not cite its contract doc. Lexical; carries its own
+# mutation self-tests.
+test('outbound REST engine seam lexical gate (PR 1.1a)',
+  _python3_test,
+  args: [files('test_outbound_seam_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
 )
 
 # The device tag key's custody rules (tag_key_store.hpp): no accessor returns the key bytes, every log

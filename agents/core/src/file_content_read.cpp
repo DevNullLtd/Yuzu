@@ -56,7 +56,7 @@ std::atomic<bool> g_dataless_guard_failure{false};
     const HANDLE h = opened->get();
     fr::ReadStatus why = fr::ReadStatus::io; // what a failed ReadFile says (fs_walk_win.hpp content_read_failure)
     fr::Chunk c = fr::stamped_chunk([h] { return fsw::content_stamp(h); },
-                                    [&] { return fsw::read_range(offset, asked, fsw::read_file_once(h, &why)); },
+                                    [&] { return fsw::read_range<yuzu::shared::SecretBytes>(offset, asked, fsw::read_file_once(h, &why)); },
                                     asked);
     if (c.status == fr::ReadStatus::io) // a failed stamp leaves `why` at io too
         c.status = why;
@@ -71,7 +71,7 @@ std::atomic<bool> g_dataless_guard_failure{false};
         return refusal(opened.error());
     const int fd = opened->file.fd();
     return fr::stamped_chunk([fd] { return fsw::content_stamp(fd); },
-                             [&] { return fsw::pread_range(fd, offset, asked); }, asked);
+                             [&] { return fsw::pread_range<yuzu::shared::SecretBytes>(fd, offset, asked); }, asked);
 #endif
 }
 
@@ -85,6 +85,10 @@ void set_file_content_for_test(FileContentFn fn, bool enable) noexcept {
 
 void set_dataless_guard_failure_for_test(bool fail) noexcept {
     g_dataless_guard_failure.store(fail);
+}
+
+void set_secret_wipe_hook_for_test(yuzu::shared::detail::WipedHook hook) noexcept {
+    yuzu::shared::detail::wiped_hook.store(hook);
 }
 
 } // namespace detail

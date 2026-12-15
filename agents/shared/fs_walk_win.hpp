@@ -620,12 +620,12 @@ using ReadOnce = std::function<std::optional<std::size_t>(std::uint64_t offset, 
 /// FileView::read_at over `read_once`: exactly `len` bytes unless the file ends first, in which case
 /// the bytes that exist (fewer than asked only at end of file). nullopt for an I/O error and for a
 /// request past what a signed 64-bit offset can address or past kMaxReadAt.
-[[nodiscard]] inline std::optional<std::string> read_range(std::uint64_t offset, std::size_t len,
-                                                           const ReadOnce& read_once) {
+template <class Buf = std::string>
+[[nodiscard]] std::optional<Buf> read_range(std::uint64_t offset, std::size_t len, const ReadOnce& read_once) {
     constexpr auto kMaxOffset = static_cast<std::uint64_t>(INT64_MAX);
     if (len > kMaxReadAt || offset > kMaxOffset || len > kMaxOffset - offset)
         return std::nullopt;
-    std::string out(len, '\0');
+    Buf out(len, '\0');
     std::size_t got = 0;
     while (got < len) {
         const auto n = read_once(offset + got, out.data() + got, len - got);
@@ -636,7 +636,7 @@ using ReadOnce = std::function<std::optional<std::size_t>(std::uint64_t offset, 
         got += (std::min)(*n, len - got);
     }
     out.resize(got);
-    return out;
+    return std::optional<Buf>{std::move(out)};
 }
 
 } // namespace yuzu::shared::fs_walk
