@@ -203,8 +203,10 @@ inline void add_macos_data_volume_aliases(std::vector<std::string>& mounts) {
 /// FUSE subtypes known to be LOCAL (a file-backed or in-kernel-adjacent view, no remote server): the
 /// strict reading of `fuse.<suffix>` treats every other FUSE mount as network-capable.
 [[nodiscard]] inline bool is_known_local_fuse_suffix(std::string_view suffix) noexcept {
-    constexpr std::string_view kLocal[] = {"portal",  "gvfsd-fuse", "lxcfs",   "snapfuse", "squashfuse",
-                                           "ntfs-3g", "ntfs3g",     "fuseiso", "archivemount", "encfs"};
+    // gvfsd-fuse (it exports SMB, SFTP and WebDAV backends) and encfs (it layers over any backing directory, a
+    // network mount included) are not here: either can be network-backed, so the strict reading keeps them out.
+    constexpr std::string_view kLocal[] = {"portal",  "lxcfs",  "snapfuse", "squashfuse",
+                                           "ntfs-3g", "ntfs3g", "fuseiso",  "archivemount"};
     for (const auto s : kLocal)
         if (suffix == s)
             return true;
