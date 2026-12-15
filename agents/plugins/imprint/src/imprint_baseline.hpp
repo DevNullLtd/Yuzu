@@ -15,6 +15,7 @@
 #include "imprint_maintenance.hpp"
 #include "imprint_volumes.hpp"
 
+#include <yuzu/agent/walk_read.hpp>     // WalkHashKind
 #include <yuzu/agent/win_file_hash.hpp> // handle_hash_deadline: the one deadline rule for a hash
 
 #include <file_search_governor.hpp>
@@ -184,23 +185,8 @@ struct StampAnswer {
     yuzu::shared::fs_read::FileStamp stamp;
 };
 
-/// How a hash ended. `interrupted`: a stop arrived between reads, nothing was hashed to the end.
-/// `changed`: the shell itself saw the file move under the read (a shell that returns the stamps around
-/// the read leaves that to `classify`) and holds no digest.
-enum class HashKind {
-    ok,
-    interrupted,
-    changed,
-    timeout,
-    busy,
-    sharing_violation,
-    placeholder,
-    link,
-    not_regular,
-    mount_refused,
-    access_denied,
-    read_failure,
-};
+/// How a hash ended: agent core's answer (walk_read.hpp).
+using HashKind = yuzu::agent::WalkHashKind;
 
 /// A hash answer: the digest and the stamps taken before and after the read (meaningful for `ok` and
 /// for the kinds that carry a stamp), so the caller proves the file did not change under it.
@@ -226,6 +212,9 @@ struct UnitFs {
     /// asks nothing between reads (Windows) leaves this false: the deadline is not stretched for a nap that
     /// never lands inside it.
     bool paces_hash{false};
+    /// True once a listing or a stamp of this unit did not complete: what the walk saw is then no statement
+    /// about the disk, and the slice stores nothing. Null: every read answers.
+    std::function<bool()> unanswered;
 };
 
 /// A guard whose destruction restores what the shell set for filesystem work (I/O priority, the

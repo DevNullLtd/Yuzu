@@ -108,8 +108,9 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
         entries.push_back(std::move(file));
         return true;
     };
+    const auto unanswered = [&fs] { return fs.unanswered && fs.unanswered(); };
     const std::function<bool()> rows_full = [&] {
-        return stop() || governor.yield_due() || cost >= kSliceBytes;
+        return stop() || unanswered() || governor.yield_due() || cost >= kSliceBytes;
     };
 
     fsw::WalkLimits limits;
@@ -125,6 +126,10 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
         }
         walked = fsw::walk_ordered(unit.walk_root, previous.position, limits, ops, governor.deadline(), visit,
                                    fsw::kMaxOrderedRetainedBytes, rows_full);
+    }
+    if (unanswered()) { // a stalled or busy read: nothing is recorded and the position stands
+        spdlog::info("Imprint: a read of a volume did not answer; the slice was not stored");
+        return SliceOutcome::store_error;
     }
 
     for (const auto& gap : walked.gaps) {

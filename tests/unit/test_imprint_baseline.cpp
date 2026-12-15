@@ -418,6 +418,7 @@ struct Rig {
         listing_ids[path] = listing_id;
     }
 
+    bool unanswered{false}; // a read of the volume did not complete
     bool scope_refused{false}; // the shell could not make filesystem work safe: no guard is handed out
     ScopeGuard scope() {
         if (scope_refused)
@@ -479,6 +480,7 @@ struct Rig {
             return hasher(path, deadline, between);
         };
         u.paces_hash = paces_hash;
+        u.unanswered = [this] { return unanswered; };
         return u;
     }
 
@@ -560,6 +562,19 @@ TEST_CASE("imprint baseline: a slice stores every name, a hard link as two names
     CHECK(r.calls_outside_scope == 0);
     CHECK(r.releases == 1);
     CHECK(r.scope_held == 0);
+}
+
+TEST_CASE("imprint baseline: a slice with a read that did not answer stores nothing", "[imprint][baseline]") {
+    Rig r;
+    r.add_file("/r/a", 1, 5);
+    r.unanswered = true;
+    CHECK(r.slice() == SliceOutcome::store_error);
+    CHECK(*r.db->entry_count() == 0);
+    CHECK(r.progress().phase == BaselinePhase::enumerating);
+    CHECK(r.progress().stalls == 0);
+    r.unanswered = false;
+    CHECK(r.slice() == SliceOutcome::finished);
+    CHECK(*r.db->entry_count() == 1);
 }
 
 TEST_CASE("imprint baseline: no walk or hash starts when the shell cannot make filesystem work safe",
