@@ -1885,7 +1885,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | msi_packages | Y | - | Y | Software |
 | pkg_inventory | Y | Y | Y | Software |
 | middleware | Y | Y | - | Software |
-| components | - | Y | Y | Software |
+| components | Y | Y | Y | Software |
 | windows_updates | Y | Y | Y | Patch |
 | software_actions | Y | Y | Y | Software |
 | sccm | Y | - | - | Software |

@@ -5489,7 +5489,7 @@ nightly.yml windows-asan) or runs `meson test` unfiltered (macOS, nightly and
 sanitizer legs); none selects the old entry name. `agent tsan-heavy checkpoints`
 is unsharded and unchanged. `components windows host walk` (Windows only, suite `agent`,
 300 s) is a separate entry too: it runs the one hidden `[.][components_host_walk]` case, which
-walks the host's real Program Files three times (`scan`, `native` and `sweep`, 45 s each at most) and has no room in a shard.
+walks the host's real Program Files three times (`java`, `native` and `sweep`, one slice of 45 s at most each) and has no room in a shard.
 `agent spark registry sweeper scale (#10013)` (Windows only, suite `agent`, 60 s) is a separate
 entry too: it runs the four hidden `[10013]` Registry sweeper cases (257 and 256 idle watches, the zero-progress pass,
 and the pass count of a full rotation at 500 watches), which arm real registry keys. The `[.]` tag hides them from every
