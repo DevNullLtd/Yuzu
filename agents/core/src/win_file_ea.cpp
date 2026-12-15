@@ -367,8 +367,9 @@ enum class EaAccess { read, write };
 
 /// What one call owns. The ops hold the only references to it, so the handles close when the ops end: on the
 /// worker, inside its body (before the slot is freed, however late the OS returns), or on the calling thread
-/// when the worker never ran. The buffers are fixed, zeroed and ULONG-aligned from construction, which is on
-/// the calling thread, so no worker allocates. The handles are declared last: they close first.
+/// when the worker never ran. The query and set buffers are fixed, zeroed and ULONG-aligned from construction,
+/// which is on the calling thread, so no OS call on the worker waits on an allocation of its buffer. The handles
+/// are declared last: they close first.
 struct OsFile {
     std::array<ULONG, kEaQueryBufferBytes / sizeof(ULONG)> query_buffer{};
     std::array<ULONG, ulongs_for(kGetListBytes)> get_list{};
