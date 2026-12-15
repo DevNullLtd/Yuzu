@@ -15,9 +15,10 @@
  *  - relatives: scan_pem_relatives framing a label that relative_pem_kind does not name, missing one it does, or
  *    decoding a body of another label, fails the relatives case; scan_pem framing anything but its three certificate
  *    labels fails the same case's control (and the mixed key and certificate case).
- *  - the base64 text of a PEM body: dropping the zeroing in WipeTextOnExit fails the guard case.
- *  - the decoded PEM bodies of a scan a throw ends: dropping the guard line of scan_pem_labelled_into, or framing a
- *    block in a local that is pushed after its body is decoded, fails the throw case (a body stays readable).
+ *  - the base64 text of a PEM body and its decoded body: holding either in a plain string fails the wipe case (a
+ *    block of the wiping type is logged at its death, all zero; a string leaves no record).
+ *  - the decoded PEM bodies of a scan a throw ends: a body held outside the scan's blocks, or in a plain string,
+ *    fails the throw case (its block never appears, wiped, in the log).
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -25,6 +26,7 @@
 #include <cert_object.hpp>
 
 #include "cert_corpus_fixtures.hpp"
+#include "secret_wipe_probe.hpp"
 
 #include <algorithm>
 #include <array>
@@ -390,35 +392,31 @@ TEST_CASE("cert_object: scan_pem_relatives frames the CRL, request and attribute
     CHECK_FALSE(bad.blocks[0].der.has_value());
 }
 
-TEST_CASE("cert_object: the guard of a PEM body's base64 text zeroes it in place on a normal exit and on a throw",
-          "[cert_object][wipe]") {
-    const auto all_zero = [](const std::string& s) {
-        return std::ranges::all_of(s, [](char c) { return c == '\0'; });
-    };
-    const std::string filled(48, 'Q');
-    std::string normal = filled;
+TEST_CASE("cert_object: a PEM body's base64 text and its decoded body are each wiped when they go", "[cert_object][wipe]") {
+    const std::string body(48, 'Q');
+    const std::string text = pem("X509 CRL", body);
+    const yuzu::test::WipeProbe probe;
+    const void* decoded = nullptr;
+    std::size_t decoded_cap = 0;
     {
-        const cert::detail::WipeTextOnExit guard{normal};
+        const cert::PemScan scan = cert::scan_pem_relatives(text);
+        REQUIRE(scan.blocks.size() == 1);
+        REQUIRE(scan.blocks[0].der.has_value());
+        CHECK(*scan.blocks[0].der == std::string_view(body)); // the control: it held the body
+        // the base64 text of the body is gone already: its block was wiped before the scan returned
+        CHECK(yuzu::test::WipeProbe::count() == 1);
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+        decoded = scan.blocks[0].der->data();
+        decoded_cap = scan.blocks[0].der->capacity();
     }
-    std::string thrown = filled;
-    try {
-        const cert::detail::WipeTextOnExit guard{thrown};
-        throw std::runtime_error("x");
-    } catch (const std::runtime_error&) {
-    }
-    for (const std::string* text : {&normal, &thrown}) {
-        CHECK(text->size() == filled.size()); // zeroed in place, never released
-        CHECK(all_zero(*text));
-    }
+    CHECK(yuzu::test::WipeProbe::wiped_once(decoded, decoded_cap));
+    CHECK(yuzu::test::WipeProbe::count() == 2);
 }
 
-TEST_CASE("cert_object: a throw that ends a PEM scan zeroes every body the scan has decoded, at its original length",
+TEST_CASE("cert_object: a throw that ends a PEM scan leaves every body it decoded in a block that is wiped at its original size",
           "[cert_object][wipe]") {
     const std::array<std::string, 3> bodies = {std::string(40, 'P'), std::string(90, 'Q'), std::string(200, 'R')};
     const std::string text = pem("X509 CRL", bodies[0]) + pem("CERTIFICATE REQUEST", bodies[1]) + pem("ATTRIBUTE CERTIFICATE", bodies[2]);
-    const auto all_zero = [](const std::string& s) {
-        return std::ranges::all_of(s, [](char c) { return c == '\0'; });
-    };
     // the third argument of the scan throws on its Nth label: the blocks before it are decoded and sit in the scan
     const auto scan_throwing_at = [&](int throw_at, cert::PemScan& scan) {
         int calls = 0;
@@ -434,19 +432,37 @@ TEST_CASE("cert_object: a throw that ends a PEM scan zeroes every body the scan 
         return false;
     };
     for (int throw_at = 1; throw_at <= 3; ++throw_at) {
-        cert::PemScan scan;
-        REQUIRE(scan_throwing_at(throw_at, scan));
-        REQUIRE(scan.blocks.size() == static_cast<std::size_t>(throw_at - 1));
-        for (std::size_t i = 0; i < scan.blocks.size(); ++i) {
-            REQUIRE(scan.blocks[i].der.has_value());
-            CHECK(scan.blocks[i].der->size() == bodies[i].size()); // zeroed in place, never released
-            CHECK(all_zero(*scan.blocks[i].der));
+        const yuzu::test::WipeProbe probe;
+        std::vector<std::pair<const void*, std::size_t>> held;
+        {
+            cert::PemScan scan;
+            REQUIRE(scan_throwing_at(throw_at, scan));
+            REQUIRE(scan.blocks.size() == static_cast<std::size_t>(throw_at - 1));
+            for (std::size_t i = 0; i < scan.blocks.size(); ++i) {
+                REQUIRE(scan.blocks[i].der.has_value());
+                CHECK(scan.blocks[i].der->size() == bodies[i].size());
+                held.emplace_back(scan.blocks[i].der->data(), scan.blocks[i].der->capacity());
+            }
         }
+        for (const auto& [block, cap] : held)
+            CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
     }
     // the control: a scan that returns hands its bodies to the caller, untouched
     cert::PemScan kept;
     REQUIRE_FALSE(scan_throwing_at(4, kept));
     REQUIRE(kept.blocks.size() == bodies.size());
     for (std::size_t i = 0; i < bodies.size(); ++i)
-        CHECK(kept.blocks[i].der == bodies[i]);
+        CHECK(*kept.blocks[i].der == std::string_view(bodies[i]));
+}
+
+TEST_CASE("cert_object: a PEM body the decoder refuses leaves its base64 text and the partial decode wiped",
+          "[cert_object][wipe]") {
+    const yuzu::test::WipeProbe probe;
+    // good characters, then ones the decoder refuses: bytes were decoded before it gave up
+    const auto scan = cert::scan_pem_relatives("-----BEGIN X509 CRL-----\nQUJDREVG@@@@\n-----END X509 CRL-----\n");
+    REQUIRE(scan.blocks.size() == 1);
+    CHECK_FALSE(scan.blocks[0].der.has_value());
+    CHECK(yuzu::test::WipeProbe::count() >= 2); // the control: the text block and the decode's block were both held
+    CHECK(yuzu::test::WipeProbe::every_record_zero());
 }

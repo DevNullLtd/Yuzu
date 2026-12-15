@@ -222,6 +222,8 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 
 **File search job routes and their MCP twins.** `POST /api/v1/file-search/jobs`, `GET /api/v1/file-search/jobs/{id}`, `POST /api/v1/file-search/jobs/{id}/cancel` and `GET /api/v1/file-search/jobs/{id}/results` are twinned by the MCP tools `create_file_search_job`, `get_file_search_job`, `cancel_file_search_job` and `get_file_search_job_results`, which call the same ports as the routes (#10065). The 2026-12-11 entry of `docs/adr/1005-headless-platform-use-case-engines.md` removes their four exception rows and records where the tools' gates differ from the routes'.
 
+**Execution target list route with its MCP twin owed (exception).** `GET /api/v1/executions/{id}/targets` (one page of a run's recorded target list, including the devices the dispatch never reached) is a REST v1 capability whose MCP tool is owed. `scripts/ci/api-parity/executions.json` keys one `exception:#5963 revisit:2027-01-31` row on the route (the v1-keyed shape described above), pinned in `STRICT_EXCEPTION_PINS`; `#5963` is the standing tracker for REST routes that have no MCP tool. The exception is recorded in the 2026-12-13 entry of `docs/adr/1005-headless-platform-use-case-engines.md`. The row counts untwinned, so the baseline above rose from 189 to 190: a reviewed decision, not a missing twin. A tool calls `ExecutionTracker::get_targets_checked` and `execution_targets_visible`, so the admission rule and the audit row are specified once.
+
 ## Summary
 
 <!-- BEGIN GENERATED: check-api-parity.py - do not hand-edit; regenerate with `python3 scripts/ci/check-api-parity.py --render-doc` and splice between these markers -->
@@ -238,7 +240,7 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | auto-verify | 3 | 1 | 2 |
 | network | 3 | 2 | 1 |
 | viz | 2 | 2 | 0 |
-| executions | 6 | 0 | 6 |
+| executions | 7 | 0 | 7 |
 | scope-result-sets | 1 | 0 | 1 |
 | instructions | 27 | 22 | 5 |
 | compliance-policy | 23 | 5 | 18 |
@@ -252,11 +254,11 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | enrollment | 21 | 4 | 17 |
 | crypto | 5 | 5 | 0 |
 | other | 82 | 37 | 45 |
-| **Total** | **355** | **167** | **188** |
+| **Total** | **356** | **167** | **189** |
 
-Registered `/api/vN/*` routes: 320. OpenAPI `paths` entries: 319. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 262.
+Registered `/api/vN/*` routes: 321. OpenAPI `paths` entries: 320. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 262.
 
-Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 188. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 62.
+Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 189. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 62.
 
 <!-- END GENERATED -->
 
