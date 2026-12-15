@@ -41,7 +41,7 @@ WalkVolumes read_walk_volumes() {
 }
 
 cd::FileLeg make_walk_leg(const WalkUnit& /*unit*/, const std::function<bool()>& stop) {
-    return cd::make_win_file_leg(stop);
+    return cd::make_held_win_file_leg(stop); // one set of volume legs for the whole walk, whichever unit
 }
 
 } // namespace yuzu::certificates_walk

@@ -1512,3 +1512,30 @@ TEST_CASE("contract rows: every swept enum has a complete table naming real test
         CHECK(r.negative_test == "T-CAR key carrier: refusals per carrier");
     }
 }
+
+TEST_CASE("T-AMB the ambiguous-only predicate is the validator's and the evaluator's one list",
+          "[outbound_definition]") {
+    // The no-effect allow-list, written out by hand (not read from the header).
+    const std::vector<unsigned> allowed = {400, 401, 403, 404, 405, 406, 410, 411,
+                                           412, 413, 414, 415, 422, 428, 429, 431};
+    STATIC_REQUIRE(kNoEffectStatuses.size() == 16);
+    for (unsigned s = 0; s <= 700; ++s) {
+        const bool listed = std::find(allowed.begin(), allowed.end(), s) != allowed.end();
+        const bool in_ranges = (s >= 100 && s <= 199) || (s >= 400 && s <= 599);
+        INFO("status " << s);
+        // ambiguous-only: every 1xx, 4xx and 5xx status that is not on the allow-list; 2xx, 3xx
+        // and anything outside 100-599 are not (they have their own rules)
+        CHECK(is_ambiguous_only_status(s) == (in_ranges && !listed));
+        CHECK(meets_ambiguous_only(s, s) == is_ambiguous_only_status(s));
+    }
+    // A range meets the predicate when any status in it does.
+    CHECK_FALSE(meets_ambiguous_only(400, 401)); // 400 and 401 are both on the allow-list
+    CHECK_FALSE(meets_ambiguous_only(410, 415));
+    CHECK(meets_ambiguous_only(400, 499)); // 402, 407, 408, 409 ...
+    CHECK(meets_ambiguous_only(500, 500));
+    CHECK(meets_ambiguous_only(199, 200)); // 199 is interim
+    CHECK_FALSE(meets_ambiguous_only(200, 399));
+    CHECK_FALSE(meets_ambiguous_only(404, 404));
+    CHECK_FALSE(meets_ambiguous_only(404, 406));
+    CHECK(meets_ambiguous_only(407, 407));
+}

@@ -4417,7 +4417,7 @@ using SqlTable = std::vector<std::vector<std::string>>;
 constexpr const char* kV3Apps = "installed_apps.list_inventory";
 constexpr const char* kV3Pkgs = "pkg_inventory.packages";
 constexpr const char* kV3Py = "runtimes.python";
-constexpr const char* kV3Comp = "component_inventory";
+constexpr const char* kV3Comp = "components";
 
 // SHA-256 of the empty byte string: the section hash of an honest-empty full section.
 constexpr const char* kEmptySectionHash =
@@ -6574,7 +6574,7 @@ TEST_CASE("v3: component sections: full stores rows, delta applies, honest-empty
     CHECK(keys[0][1] == SoftwareInventoryStore::component_row_hash(c2));
     CHECK(facet_status(pool, "agent-cp", kV3Comp) == "full/" + comp_hash_of({c1, c2}));
 
-    // The report hash now includes component_inventory.
+    // The report hash now includes components.
     CHECK(stored_hash(pool, "agent-cp") ==
           SoftwareInventoryStore::v3_report_hash(
               {{kV3Apps, section_hash_of({a1})}, {kV3Comp, comp_hash_of({c1, c2})}}));
@@ -7084,7 +7084,7 @@ TEST_CASE("ingest_inventory_report v3: slot 14 rides the wire as the attribute f
               .value() == 1.0);
 }
 
-TEST_CASE("ingest_inventory_report v3: a full component_inventory section with no records is "
+TEST_CASE("ingest_inventory_report v3: a full components section with no records is "
           "stored, not nacked",
           "[pg][software_inventory][seam][v3]") {
     SWINV_SHARED(store, pool);
@@ -7963,7 +7963,7 @@ TEST_CASE("kRowStatusCaseSql: the component facet reads its token; an installed 
             for (const auto& tok : tokens) {
                 const std::string agent = "c" + std::to_string(n++);
                 put_component(pool, agent);
-                put_facet_token(pool, agent, "component_inventory", st, enabled, tok);
+                put_facet_token(pool, agent, "components", st, enabled, tok);
             }
     // An installed facet stored with a partial-looking token stays `current`.
     REQUIRE(sql_ok(pool,
@@ -7976,7 +7976,7 @@ TEST_CASE("kRowStatusCaseSql: the component facet reads its token; an installed 
                                   "SELECT c.agent_id, " + std::string(kRowStatusCaseSql) +
                                       " FROM software_inventory_store.software_components c LEFT "
                                       "JOIN software_inventory_store.software_facet_state fs ON "
-                                      "fs.agent_id = c.agent_id AND fs.facet = 'component_inventory'"))
+                                      "fs.agent_id = c.agent_id AND fs.facet = 'components'"))
         sql_status[r[0]] = r[1];
     REQUIRE(sql_status.size() == static_cast<std::size_t>(n));
 
@@ -8009,7 +8009,7 @@ TEST_CASE("query_components: the status filter, rollup and totals read a partial
         {"d-na", "python=na,node=na"}};
     for (const auto& [agent, tok] : devices) {
         put_component(pool, agent);
-        put_facet_token(pool, agent, "component_inventory", "full", true, tok);
+        put_facet_token(pool, agent, "components", "full", true, tok);
     }
     auto agents_with = [&](const char* status) {
         SoftwareComponentQuery q;
@@ -8065,10 +8065,10 @@ TEST_CASE("query_hosts: component_incomplete lists the devices without a current
                        "'h', 1, 1)",
                        {d.id}));
         if (*d.status != '\0')
-            put_facet_token(pool, d.id, "component_inventory", d.status, d.enabled, d.token);
+            put_facet_token(pool, d.id, "components", d.status, d.enabled, d.token);
     }
     // A device that never reported installed software is on no list, filter or not.
-    put_facet_token(pool, "K", "component_inventory", "constrained", true, "");
+    put_facet_token(pool, "K", "components", "constrained", true, "");
 
     auto ids = [&](yuzu::server::SoftwareHostQuery q) {
         q.limit = 100;
@@ -8100,7 +8100,7 @@ TEST_CASE("query_hosts: component_incomplete lists the devices without a current
     V expect;
     for (const auto& r : *all) {
         const auto it = std::find_if(r.facets.begin(), r.facets.end(), [](const auto& f) {
-            return f.facet == "component_inventory";
+            return f.facet == "components";
         });
         if (it == r.facets.end() ||
             swl::derive_component_status(it->status, it->enabled, it->token) != "current")
@@ -8140,19 +8140,19 @@ TEST_CASE("query_hosts: component_incomplete lists the devices without a current
 TEST_CASE("facet_health: devices_at_limit counts enabled full | delta sections carrying lim=1",
           "[pg][software_inventory][lookup]") {
     SWINV_SHARED(store, pool);
-    put_facet_token(pool, "a", "component_inventory", "full", true, "lim=1");
-    put_facet_token(pool, "b", "component_inventory", "delta", true, "java=part,lim=1");
-    put_facet_token(pool, "c", "component_inventory", "full", true, "");
-    put_facet_token(pool, "d", "component_inventory", "constrained", true, "lim=1");
-    put_facet_token(pool, "e", "component_inventory", "full", false, "lim=1");
-    put_facet_token(pool, "f", "component_inventory", "not_collected", true, "awaiting_settings");
+    put_facet_token(pool, "a", "components", "full", true, "lim=1");
+    put_facet_token(pool, "b", "components", "delta", true, "java=part,lim=1");
+    put_facet_token(pool, "c", "components", "full", true, "");
+    put_facet_token(pool, "d", "components", "constrained", true, "lim=1");
+    put_facet_token(pool, "e", "components", "full", false, "lim=1");
+    put_facet_token(pool, "f", "components", "not_collected", true, "awaiting_settings");
     put_facet_token(pool, "a", "installed_software.dpkg", "full", true, "");
     const auto health = store.facet_health(std::nullopt);
     REQUIRE(health.has_value());
     std::map<std::string, std::int64_t> at_limit;
     for (const auto& h : *health)
         at_limit[h.facet] = h.devices_at_limit;
-    CHECK(at_limit.at("component_inventory") == 2);
+    CHECK(at_limit.at("components") == 2);
     CHECK(at_limit.at("installed_software.dpkg") == 0);
 }
 

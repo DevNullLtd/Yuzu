@@ -1,6 +1,6 @@
-# Resource Ledger: component_inventory plugin (`native` action: shared libraries, Linux and macOS legs)
+# Resource Ledger: components plugin (`native` action: shared libraries, Linux and macOS legs)
 
-What the `native` action adds to `agents/plugins/component_inventory/` and to the server. It reuses
+What the `native` action adds to `agents/plugins/components/` and to the server. It reuses
 every owner of the Java scan (`component-inventory-java-scan.md`): the directory descriptor and
 `DIR*` (`ScopedDir`), the per-candidate file descriptor (`ScopedFile` inside the `FileView`), the mount
 table snapshot and the `try/catch(...)` at the plugin ABI seam. It adds no new owner of its own; every path (normal return, early return, `bad_alloc` unwind) releases exactly
@@ -8,8 +8,9 @@ what is listed.
 
 ## Bounds (one `native` run)
 
-- **Walk:** at most 400,000 directory entries, 45 seconds (one deadline for the walk and the file
-  reads, checked between directories and between files; a blocked read is not interrupted), 32
+- **Walk:** at most 2,000,000 directory entries and 43 seconds of walking in a 45 second slice (one
+  deadline for the walk and the file reads, checked between directories and between files; a blocked
+  read is not interrupted), 32
   directory levels, 50,000 entries per listing, 3,000 rows per application folder, **5,000 rows in
   all**. The walk does not enter an excluded directory (macOS `/usr/local/Cellar`,
   `/opt/homebrew/Cellar`); each is counted, not silently skipped.
@@ -30,7 +31,7 @@ what is listed.
 ## Server side
 
 - **No kill-switch row is written at boot.** `native` is on by default, so no
-  `component_inventory.native` row exists in `plugin_config_store.kill_switches` unless an operator sets
+  `components.native` row exists in `plugin_config_store.kill_switches` unless an operator sets
   one through the existing kill-switch route; that write is the plugin-config store's own and adds no
   owner here.
 - **No new table, index, migration, metric, thread or background job.**
