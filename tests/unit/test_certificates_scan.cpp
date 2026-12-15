@@ -5344,3 +5344,25 @@ TEST_CASE("scan reader: every exit of the whole-file reader wipes every block it
             CHECK(WipeProbe::count() >= blocks.size() + 1); // the control: a block of the assembled bytes was held too
     }
 }
+
+TEST_CASE("scan profile: the unwrapped property list of a signed profile is wiped when the profile is refused early",
+          "[certificates_scan][profile][wipe]") {
+    const std::string cert = raw_of(corpus::kRsaLeafHex);
+    const auto signed_profile = [&](const std::string& plist) {
+        return signed_with_certificate("1.2.840.113549.1.7.1", sg::tlv(0x04, sg::Bytes(plist.begin(), plist.end())), cert);
+    };
+    // the list inside the SignedData is binary (no kind to read) or no list at all: the profile is refused after the
+    // content was copied into the buffer that unwraps it
+    for (const std::string plist : {"bplist00" + std::string(64, '\0'), std::string("this is no property list")}) {
+        INFO(plist);
+        const yuzu::test::WipeProbe probe;
+        scan::KdfBudget budget;
+        yuzu::shared::SecretBytes scratch;
+        const cd::ParsedFile parsed = scan::parse_scan_file("a.mobileprovision", signed_profile(plist), budget, scratch, nullptr);
+        CHECK(parsed.objects.empty());
+        REQUIRE(parsed.gaps.size() == 1);
+        CHECK(parsed.gaps[0].state == "unsupported"); // the control: the early return after the unwrap was the one taken
+        CHECK(yuzu::test::WipeProbe::count() == 1);   // the unwrapped list's block, and no other
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+    }
+}
