@@ -1497,7 +1497,6 @@ struct FakeComponent {
     std::function<void()> on_call;
     std::string sweep_tokens;           // non-empty: the sweep row is constrained with it
     std::vector<std::string> stray;     // rows appended whatever was requested
-    bool stray_has_coverage{false};     // the stray rows carry their own coverage row
     std::optional<std::string> raw;     // the answer verbatim (a fixture that is not the grammar)
     int rc{0};
     // The typed result: derived from the rows unless set (`declared` false = never reported).
@@ -1517,7 +1516,6 @@ struct FakeComponent {
             by_kind[k] = {};
         sweep_tokens.clear();
         stray.clear();
-        stray_has_coverage = false;
         raw.reset();
         rc = 0;
         declared = true;
@@ -1581,10 +1579,7 @@ int fake_component_execute(YuzuCommandContext* ctx, const char* action, const Yu
                            g_comp.sweep_tokens.empty() ? StatusLevel::supported
                                                        : StatusLevel::constrained,
                            g_comp.sweep_tokens) +
-                           "\n" + statuses + rows +
-                           (g_comp.stray_has_coverage
-                                ? std::string{}
-                                : kCoverageWhole + "\n");
+                           "\n" + statuses + rows + kCoverageWhole + "\n";
     for (const auto& r : g_comp.stray)
         out += r + "\n";
     yuzu_ctx_write_output(ctx, out.c_str());
