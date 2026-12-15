@@ -428,7 +428,7 @@ All endpoints require an authenticated session. Permissions listed are the RBAC 
 
 | Method | Path | Permission | Description |
 |---|---|---|---|
-| GET | `/api/v1/tag-compliance` | Tag:Read | List devices missing one or more category tags |
+| GET | `/api/v1/tag-compliance` | Tag:Read (global or group-scoped) | List devices missing one or more category tags. A group-scoped holder sees only the devices in its management groups |
 
 ### Tags CRUD
 
@@ -437,6 +437,7 @@ All endpoints require an authenticated session. Permissions listed are the RBAC 
 | GET | `/api/v1/tags?agent_id=X` | Tag:Read | Get all tags for a device |
 | PUT | `/api/v1/tags` | Tag:Write | Set a tag (body: `agent_id`, `key`, `value`) |
 | DELETE | `/api/v1/tags/:agent_id/:key` | Tag:Delete | Remove a tag |
+| POST | `/api/v1/tags/query` | Tag:Read (global or group-scoped) | Find the devices that carry a tag key (and optionally a value). A group-scoped holder sees only the devices in its management groups; a service-scoped token is refused |
 
 ### Management Group Role Delegation
 

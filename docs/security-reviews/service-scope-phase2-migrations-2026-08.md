@@ -239,3 +239,33 @@ has no admit path under seeded defaults.
 
 Whether a label with no admit path should read `denied` is a separate decision. This was derived by
 reading the seed and the gate code; no test exercises it.
+
+## Ninth migration: the fleet-wide tag reads (2026-12-15)
+
+`POST /api/tags/query`, `POST /api/v1/tags/query` (new), `GET /api/v1/tag-compliance` and MCP
+`search_agents_by_tag` moved from a bare global `Tag:Read` check onto `require_fleet_read`
+(admit-then-filter, ADR-0017). Premise: this is functional alignment and a REST twin, not a
+disclosure fix. No caller class saw more than it was entitled to before: a scoped-only holder was
+refused (the global-only check never consulted `ManagementGroupStore`). `Tag` is inside the
+`ITServiceOwner` ceiling, so the gate alone would admit a narrowed service-scoped token; the owner
+ruling is that service-scoped tokens stay DENIED, so each REST handler runs the service-scoped deny
+first, `kServiceScopeGlobalSafe` stays empty and the MCP tool stays `ServiceScopeClass::denied`
+(the gate-parity check compares the REST gate pair and confinement class with the MCP row, so both
+agree). The single-agent reads (`GET /api/tags`, `GET /api/v1/tags`, `get_tags`) are not migrated.
+
+| Caller class | Before | After |
+|---|---|---|
+| Global `Tag:Read` holder, RBAC on | 200, every agent | 200, every agent (`devices_omitted` is `0` on the v1 routes) |
+| RBAC enforcement off, non-engine caller | 200, every agent | 200, every agent |
+| Management-group-scoped-only holder (no global grant) | 403 (global-only check) | 200, filtered to the agents in its groups' subtree; the v1 routes report `devices_omitted`, MCP reports `scope_basis` only, the legacy route reports no count |
+| Service-scoped token | 403 | 403 (unchanged; audit action `tag.query.access_denied` / `tag.compliance.access_denied` on REST, the MCP `denied` class on MCP) |
+| Engine principal | RBAC-only; a degraded read 403 | RBAC-only at the top; a degraded read 503 |
+| Degraded RBAC read, human caller | 403 | 503 with `retry_after_ms` |
+| Management-group store null/not-open, non-engine caller | answered from the tag store alone (no management-group read on this path) | 503 Degraded: a NEW failure mode, the gate cannot decide scope without the store, and an empty or unfiltered list would be wrong in both directions |
+| Tag store null/degraded | legacy 503 `tag store unavailable`; v1 compliance 503; MCP `kInternalError` with no retry hint | v1 and MCP: 503 / `kInternalError` with `retry_after_ms: 5000`; never an empty list (#3097); the legacy body is unchanged |
+
+The existence signal is bounded and the same shape as `GET /api/v1/devices`: a count of withheld
+agents (REST v1) or a scope status (MCP), never an identifier. Repeated queries can therefore tell
+a confined caller whether a tag exists somewhere outside its scope, but not where; that is the
+precedent the `devices_omitted` ruling above already accepts. Tests pin the exact id set a scoped
+caller sees and fail if the `in_scope` filter is removed.

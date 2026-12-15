@@ -23,6 +23,18 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **Also on the tab.** Run now stops, with a message and before the confirm prompt, when a required field is blank. It used to leave the parameter out and send the command. A required dropdown with no default now starts blank; it used to send its first choice. An integer field now takes a whole number only: Run stops on `1e1` or `1.5`, which used to be sent as typed. The tab cannot send a deliberately empty value for a required field (for example the `value` of `agent.storage.set`): use `POST /api/command` for that. `windows.registry.get_value` (definition 1.2.0) no longer marks `name` required, so a blank `name` reads the key's default value. `name` stays required on `set_value`, `delete_value`, `set_user_value` and `delete_user_value`: to write or delete a default value, use `POST /api/command` and leave `name` out of `params`.
 
+## Behaviour change: tag queries and the tag compliance read admit a caller whose `Tag:Read` comes from a management group
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version deployment.
+
+**What changed.** Four reads answer "which agents carry this tag" or "which agents lack a required tag" for the whole fleet: `POST /api/tags/query`, the new `POST /api/v1/tags/query`, `GET /api/v1/tag-compliance` and the MCP tool `search_agents_by_tag`. They were gated by a global `Tag:Read` check, which refused an operator whose `Tag:Read` is held only through a management group. They now use the same fleet-read check as the device and inventory reads, so such an operator is admitted and sees only the agents inside the management-group subtree of its assignment. A caller with a global `Tag:Read`, and every caller while RBAC enforcement is off, sees the same list as before. The v1 routes also report how many agents the scope withheld (`devices_omitted`; the legacy route's response shape is frozen and carries no count); the MCP tool reports only `scope_basis: "authority_scoped"` on a confined result.
+
+**What did not change.** A service-scoped API token is still refused (`403`) on all four. The single-agent reads `GET /api/tags`, `GET /api/v1/tags` and the MCP tool `get_tags` still need a global `Tag:Read`.
+
+**New `503` answers.** While the management-group store is not open, all four reads answer `503` for every caller except an engine principal; before, they answered from the tag store alone. A degraded permission lookup is `503` with `retry_after_ms`, no longer `403`. A tag store that cannot be read is `503` with `retry_after_ms: 5000` on the v1 routes and the MCP tool (the legacy route's body is its existing `tag store unavailable` message), never an empty list. A script that treated an empty list or a `403` from these reads as "nothing found" or "not allowed" should treat `503` as "unknown, retry".
+
+**Also.** The MCP tool `search_agents_by_tag` now publishes `maxLength` bounds of 64 for `key` and 448 for `value` in its input schema, and a confined result is the object `{agent_ids, scope_basis}` in the text content where an unconfined one stays the bare array.
+
 ## Behaviour change: an agent that stays behind the Guardian policy is re-pushed less often (#5612)
 
 The server used to re-push to a behind agent about once per heartbeat for as long as it stayed behind. It now doubles the minimum spacing between pushes with each delivered one, from 25 s to at most 300 s. See [Agents that stay behind](guaranteed-state.md#agents-that-stay-behind).
