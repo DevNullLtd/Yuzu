@@ -38,6 +38,7 @@
 #include <windows.h>
 
 #include <aclapi.h>   // the deny entry of the access-denied case
+#include <lmcons.h>   // UNLEN: the account name the measurement reports
 #include <winternl.h> // NTSTATUS, IO_STATUS_BLOCK (after windows.h)
 #endif
 
@@ -57,6 +58,7 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1898,6 +1900,120 @@ TEST_CASE("write: a handle on a named stream leaves every stream as it was; the 
     CHECK(stream_names(path) == names_before);
     CHECK(stream_bytes(path.wstring()) == "abc");
     CHECK(stream_bytes(stream_path) == "stream-bytes");
+}
+
+namespace {
+
+/// `w` as ASCII, a '?' for anything else: for a log line only.
+std::string ascii_of(const std::wstring& w) {
+    std::string out;
+    for (const wchar_t c : w)
+        out.push_back(c < 0x80 ? static_cast<char>(c) : '?');
+    return out;
+}
+
+/// What the measurement records about the volume and the account a run was made under.
+std::string volume_and_account(const TestHandle& file) {
+    wchar_t fs_name[MAX_PATH + 1] = {};
+    DWORD flags = 0;
+    DWORD serial = 0;
+    DWORD longest = 0;
+    std::ostringstream out;
+    if (GetVolumeInformationByHandleW(file.h, nullptr, 0, &serial, &longest, &flags, fs_name, MAX_PATH))
+        out << "file_system=" << ascii_of(fs_name) << " flags=0x" << std::hex << flags << std::dec;
+    else
+        out << "file_system=unknown os_error=" << GetLastError();
+    wchar_t account[UNLEN + 1] = {};
+    DWORD account_chars = UNLEN + 1;
+    out << " account=" << (GetUserNameW(account, &account_chars) ? ascii_of(account) : std::string("unknown"));
+    return out.str();
+}
+
+std::string describe(const FileEaResult& r) {
+    std::ostringstream out;
+    out << "status=" << static_cast<int>(r.status) << " outcome=" << static_cast<int>(r.outcome)
+        << " os_error=" << r.os_error << " nt_status=0x" << std::hex << r.nt_status;
+    return out.str();
+}
+
+/// min, median, 99th percentile and max of `ms` (sorted here), in milliseconds.
+std::string spread(std::vector<double> ms) {
+    std::sort(ms.begin(), ms.end());
+    std::ostringstream out;
+    out << "n=" << ms.size() << " min=" << ms.front() << " median=" << ms[ms.size() / 2]
+        << " p99=" << ms[(ms.size() * 99) / 100] << " max=" << ms.back() << " (ms)";
+    return out.str();
+}
+
+} // namespace
+
+// Real-host measurement for ADR-3008 D6, run by hand on a Windows host: `yuzu_agent_tests "[win_file_ea_measure]"`.
+// It times the read and the write of one tag on a healthy volume, and reports the volume, the account and the
+// spread through the test log. The call's deadline is kFileEaDeadline; the figure there is set from the slowest
+// healthy time seen here with at least 4x margin, and a saturated volume is a recorded limit. Run it once on an
+// idle host and once while another process loads the same volume.
+TEST_CASE("time of the tag attribute read and write on a held handle", "[.][win_file_ea_measure]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_ea_rate_"};
+    const auto path = make_file(dir, "rate.bin", "abc");
+    const auto file = open_for_read(path);
+    REQUIRE(file.ok());
+    WARN("file_ea_rate " << volume_and_account(file));
+
+    constexpr int kRounds = 200;
+    std::vector<double> reads;
+    std::vector<double> writes;
+    for (int i = 0; i < kRounds; ++i) {
+        const auto read_start = std::chrono::steady_clock::now();
+        const auto seen = read_tag_ea_bounded(file.h, yuzu::agent::win::kFileEaDeadline);
+        reads.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - read_start).count());
+        REQUIRE(seen.status == BoundedStatus::Completed);
+
+        std::string value = tag_bytes();
+        value[0] = static_cast<char>(i); // a different value each round, so every write sets
+        const auto write_start = std::chrono::steady_clock::now();
+        const auto written = write_tag_ea_bounded(file.h, value, seen.stamp, yuzu::agent::win::kFileEaDeadline);
+        writes.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - write_start).count());
+        INFO(describe(written));
+        REQUIRE(written.status == BoundedStatus::Completed);
+        CHECK(written.outcome == FileEaOutcome::ok);
+    }
+    WARN("file_ea_rate read " << spread(reads));
+    WARN("file_ea_rate write " << spread(writes));
+}
+
+// Real-host check of one volume, run by hand: `YUZU_TEST_FILE_EA_DIR=<a directory on the volume> yuzu_agent_tests
+// "[win_file_ea_volume]"`. It makes one small file there, runs the read, the write and the read again, and
+// reports each answer through the test log: a volume with no extended attributes answers `unsupported`, a
+// network or filter-driver volume answers as it does. Only that every call completes is asserted.
+TEST_CASE("the tag attribute calls on a chosen volume", "[.][win_file_ea_volume]") {
+    const char* const root = std::getenv("YUZU_TEST_FILE_EA_DIR");
+    if (root == nullptr || *root == '\0')
+        SKIP("YUZU_TEST_FILE_EA_DIR names a directory on the volume to measure");
+    const auto salted = yuzu::test::unique_temp_path("yuzu_test_file_ea_volume_");
+    const auto dir = std::filesystem::path{root} / salted.filename();
+    std::filesystem::create_directories(dir);
+    yuzu::test::ScopeExit cleanup{[&] {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }};
+    const auto path = dir / "volume.bin";
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write("abc", 3);
+    }
+    const auto file = open_for_read(path);
+    REQUIRE(file.ok());
+    WARN("file_ea_volume dir=" << dir.string() << " " << volume_and_account(file));
+
+    const auto first = read_tag_ea_bounded(file.h, yuzu::agent::win::kFileEaDeadline);
+    WARN("file_ea_volume read " << describe(first));
+    const auto written = write_tag_ea_bounded(file.h, tag_bytes(), first.stamp, yuzu::agent::win::kFileEaDeadline);
+    WARN("file_ea_volume write " << describe(written));
+    const auto back = read_tag_ea_bounded(file.h, yuzu::agent::win::kFileEaDeadline);
+    WARN("file_ea_volume read after the write " << describe(back) << " value_bytes=" << back.value.size());
+    CHECK(first.status == BoundedStatus::Completed);
+    CHECK(written.status == BoundedStatus::Completed);
+    CHECK(back.status == BoundedStatus::Completed);
 }
 
 #endif // _WIN32
