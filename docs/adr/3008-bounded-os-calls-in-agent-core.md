@@ -133,7 +133,7 @@ covers the wait for the slot and the call together.
 
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
   `process_detail_read.hpp` and `open_descriptor_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
-  `file_content_read.hpp`, `efi_variable_read.hpp` and the `win_*.hpp` headers only. It does not include
+  `file_content_read.hpp`, `efi_variable_read.hpp`, `walk_read.hpp` and the `win_*.hpp` headers only. It does not include
   `bounded_single_flight.hpp`.
 - One transitive exception: `process_introspect` includes `proc_snapshot_read.hpp` for its status
   type, and that header includes the driver. Instantiating the driver there does not compile
@@ -304,6 +304,26 @@ Measurement for `read_volumes` (2026-12-10, one Windows 11 host, an elevated adm
 Measurement for `hash_file_handle_bounded` (2026-12-13, one Windows host, native MSVC debug build, idle apart from the run, a solid-state disk; the hidden case `[win_file_hash_measure]` in `tests/unit/test_win_file_hash.cpp`, run as a user token and again as LocalSystem, both I/O modes, two passes each, on files the case had just written, in a directory inside the antivirus exclusion, so their pages were warm): the 1 MiB file took 0.014 to 0.021 s per call, the 64 MiB file 0.903 to 0.915 s (69.9 to 70.9 MiB/s), the 1 GiB file 14.55 to 20.05 s (51.1 to 70.4 MiB/s) and the 4 GiB file 58.46 to 64.35 s (63.7 to 70.1 MiB/s); every call answered `Completed` with outcome `ok`. The hash is CPU-bound at about 70 MiB/s in a debug build. `kHandleHashBaseDeadline` holds only if it is at least four times the slowest healthy 1 MiB call (4 x 0.021 s = 84 ms; 2000 ms is about 95 times), `kHandleHashFloorBytesPerSecond` only if it is at most a quarter of the slowest healthy large-file rate (51.1 / 4 = 12.8 MiB/s; 4 MiB/s is about 12 times below), and `kHandleHashDeadlineCeiling` only if a 4 GiB file at the floor rate fits under it (1024 s plus the base is 17.1 minutes against the 30-minute ceiling; the slowest measured 4 GiB call took 64.35 s), so the three constants stay. The caller sizes its deadline with `handle_hash_deadline(size)` and the call clamps it to the ceiling. `ReOpenFile` with the open-reparse-point flag added the data right to a handle opened with attribute-read and synchronize only, under both tokens. Not covered by these figures: a release build, a spinning disk, a network share and ReFS. The hidden case writes each file with no cache, so its first pass is cold, and takes its directory from `YUZU_TEST_FILE_HASH_RATE_DIR`: run on a directory outside the exclusion, idle and under a saturating load, it measures a cold file, a path outside the exclusion and a loaded disk. A host that measures a healthy rate under 16 MiB/s or a healthy 1 MiB call over 500 ms raises the constant. A disk that stalls in the middle of a file is not a healthy rate: the call returns `TimedOut` at the deadline and the worker stays abandoned until the OS returns.
 
 Measurement for `hash_file_handle_bounded`, cold and loaded (2026-12-14, the same Windows host and build, on a renamed copy of the test binary and a data directory that Defender's `Get-MpPreference` does not exclude; no exclusion setting was changed). Idle host, cold and warm passes, both I/O modes: the slowest 1 MiB call took 0.023 s (the base deadline is 87 times that), the slowest healthy rate was 34.3 MiB/s on a cold 4 GiB read (the floor of 4 MiB/s has an 8.6x margin) and the slowest 4 GiB call took 119 s (four times that is 8 minutes, under the 30-minute ceiling), so all three constants hold at the D6 margin on an idle host. Known limit: under a saturating load made by another process on the same volume, a cold 1 GiB read took about 910 s (1.13 MiB/s), which is below the floor, and four times that exceeds the ceiling, so a saturated disk times out. The call answers a retryable `TimedOut` at its deadline and never a wrong digest. The loaded figure comes from a run cut short and reconstructed from a two-second sampler; it is not repeated on a release build, a spinning disk, a network share, ReFS or a milder load. Owner ruling 2026-12-14: the idle result is the healthy time the constants are set from, and the loaded limit stays recorded here.
+
+The walk reads of the Imprint baseline (`yuzu::agent`, `walk_read.hpp`, ADR-3019) run on the same driver on
+every OS. Each takes the caller's stop flag: once it is set, the wait ends within `kGiveUpGrace` (2000 ms) and
+the call reads `TimedOut`.
+
+| Function (`yuzu::agent`) | Constant | Deadline | Slot | One deadline covers |
+|---|---|---|---|---|
+| `read_walk_page` | `kWalkPageDeadline` | 60000 ms | `g_page_slot` | one directory acquired hop by hop (Windows: the volume root and each directory below it) and one page of at most the caller's cap of names |
+| `read_walk_stamp` | `kWalkStampDeadline` | 10000 ms | `g_stamp_slot` | the no-follow open of one entry and its stamp; no byte is read |
+| `hash_walk_file` | the caller's deadline plus `kWalkStampDeadline` | Imprint: `handle_hash_deadline(size)` times 100/50 (its duty percent), at most 3590000 ms, plus 10000 ms | `g_hash_slot` of `walk_read.cpp` | the open, the two stamps and the reads of one file; on Windows the reads are `hash_file_handle_bounded`, whose own ceiling applies |
+| `read_walk_mounts` (Linux, macOS) | `kWalkMountsDeadline` | 10000 ms | `g_mounts_slot` | the whole mount table |
+| `walk_thread_scope` | none | none | none | the calling thread's priority and cloud-file settings; no file or device is read |
+| `walk_hash_kind_of` | none | none | none | maps a finished hash's answer; no OS call |
+
+Measurement for the walk reads (2026-12-15, one Mac, macOS 27.2.1, arm64, 10 cores, debug build, warm file
+cache, not guaranteed idle; a temporary test case, not committed): `read_walk_page` of a directory of 50,000
+files, worst of 10 calls, 211 ms; `read_walk_stamp`, worst of 50,000 calls, 3.4 ms; `read_walk_mounts`, worst of
+100 calls, 1.2 ms; `hash_walk_file` at duty 50, a 1 GiB file, worst of 3 calls, 36.4 s, and a 1-byte file, worst
+of 1,000 calls, 0.26 ms. Linux: not measured. Windows: not measured. A cold file and a spinning disk are not
+measured.
 
 ### D7. Not covered; stays in #3925
 
