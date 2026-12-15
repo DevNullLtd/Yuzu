@@ -501,9 +501,9 @@ public:
             return std::nullopt;
         std::optional<KeptPass<State>> p;
         p.swap(pass_);
-        if (p && !(p->dir == path && p->dev == opened.dev && p->file_id == opened.file_id && p->birth == opened.birth &&
-                   p->floor.name == floor.name && p->floor.inclusive == floor.inclusive))
-            p.reset();
+        if (!p || !(p->dir == path && p->dev == opened.dev && p->file_id == opened.file_id && p->birth == opened.birth &&
+                    p->floor.name == floor.name && p->floor.inclusive == floor.inclusive))
+            return std::nullopt; // a pass that is not continued ends with `p`, its stream closing with its State
         return p;
     }
     void keep(KeptPass<State>&& pass) { pass_.emplace(std::move(pass)); }
