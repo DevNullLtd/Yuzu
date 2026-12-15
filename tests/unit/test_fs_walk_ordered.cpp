@@ -1308,11 +1308,70 @@ TEST_CASE("KeptPassSlot: only the same path, opened directory and floor continue
     CHECK(token.use_count() == 1);
 }
 
+TEST_CASE("KeptPassSlot: a call for a directory above the cut pass leaves it, any other directory destroys it",
+          "[fs_walk][kept][file_search]") {
+    ListResult opened;
+    opened.dev = 1;
+    opened.file_id = 2;
+    const ListFloor floor{"m", false};
+    const auto token = std::make_shared<int>(7);
+    KeptPassSlot<std::shared_ptr<int>> slot;
+    const auto cut = [&](const std::string& dir) {
+        slot.keep(KeptPass<std::shared_ptr<int>>{dir, opened.dev, opened.file_id, opened.birth, floor, PageSet(floor), token});
+    };
+
+    // Every directory above /r/a/b, on a component boundary, answers no pass and leaves the cut one in the slot.
+    for (const char* above : {"/", "/r", "/r/", "/r/a", "/r/a/"}) {
+        cut("/r/a/b");
+        CHECK_FALSE(slot.take(above, opened, floor));
+        CHECK(slot.holds());
+        CHECK(token.use_count() == 2);
+    }
+    // The pass is still the one cut: the call that names it continues it.
+    {
+        const auto same = slot.take("/r/a/b", opened, floor);
+        REQUIRE(same);
+        CHECK(same->state == token);
+    }
+    // A sibling, a directory below, a path that only shares a name prefix, the pass's own path with another floor, and
+    // a relative or empty path are not above it: each destroys the pass.
+    for (const char* other : {"/r/a/c", "/r/a/b/c", "/r/a/bb", "/rr", "/x", "r", ""}) {
+        cut("/r/a/b");
+        CHECK_FALSE(slot.take(other, opened, floor));
+        CHECK_FALSE(slot.holds());
+        CHECK(token.use_count() == 1);
+    }
+    // A pass the call above cuts replaces the one below it: only one pass is ever kept.
+    cut("/r/a/b");
+    CHECK_FALSE(slot.take("/r", opened, floor));
+    cut("/r");
+    CHECK(token.use_count() == 2);
+    CHECK(slot.take("/r", opened, floor));
+}
+
+TEST_CASE("walk_detail::is_proper_ancestor: a directory above another on a component boundary, never itself",
+          "[fs_walk][kept]") {
+    using walk_detail::is_proper_ancestor;
+    CHECK(is_proper_ancestor("/", "/a"));
+    CHECK(is_proper_ancestor("/a", "/a/b"));
+    CHECK(is_proper_ancestor("/a/", "/a/b"));
+    CHECK(is_proper_ancestor("C:/", "C:/a"));
+    CHECK(is_proper_ancestor("C:/a", "C:/a/b/c"));
+    CHECK_FALSE(is_proper_ancestor("/a", "/a"));
+    CHECK_FALSE(is_proper_ancestor("/a/", "/a/"));
+    CHECK_FALSE(is_proper_ancestor("/a", "/ab"));
+    CHECK_FALSE(is_proper_ancestor("/a/b", "/a"));
+    CHECK_FALSE(is_proper_ancestor("", "/a"));
+    CHECK_FALSE(is_proper_ancestor("/a", ""));
+}
+
 namespace {
 
-/// A leg whose one directory is a pass of many names that costs `per_name` of fake time each, and asks the stop hook
-/// after every name (a real leg asks every 1,024). With `keep`, a cut pass waits in the leg for the next call, as the
-/// shared legs keep it; without it the pass is thrown away and the next call starts at the first name.
+/// A leg whose one directory (`dir`) is a pass of many names that costs `per_name` of fake time each, and asks the stop
+/// hook after every name (a real leg asks every 1,024). With `keep`, a cut pass waits in the leg for the next call, as
+/// the shared legs keep it; without it the pass is thrown away and the next call starts at the first name. Every
+/// other directory is listed from the tree at no cost, and, as in the shared legs, every call of the leg goes through
+/// the slot's take(), the directories above `dir` that a resumed walk lists on its way down included.
 struct SlowPassLeg {
     MemTree& tree;
     std::string dir;
@@ -1322,12 +1381,15 @@ struct SlowPassLeg {
 
     [[nodiscard]] FsOps ops(bool keep) {
         FsOps o = tree.ops();
-        o.list_page = [this, keep](const std::string& d, const ListFloor& floor, std::size_t cap,
-                                   const std::function<bool()>& stop) {
+        const auto inner = o.list_page;
+        o.list_page = [this, keep, inner](const std::string& d, const ListFloor& floor, std::size_t cap,
+                                          const std::function<bool()>& stop) {
             ListResult opened;
             opened.dev = 1;
             opened.file_id = 2;
             auto pass = kept.take(d, opened, floor);
+            if (d != dir)
+                return inner(d, floor, cap, stop);
             if (!pass)
                 pass.emplace(KeptPass<std::size_t>{d, 1, 2, 0, floor, PageSet(floor), 0});
             for (; pass->state < names.size(); ++pass->state) {
@@ -1406,6 +1468,49 @@ TEST_CASE("walk_ordered: a directory whose one pass outlasts a slice is finished
         CHECK_FALSE(slice.advanced);
     }
     CHECK(rebuilt_visits == 0);
+}
+
+TEST_CASE("walk_ordered: a pass cut in a directory below the walk root is continued by the slice that resumes there, "
+          "though the resumed walk lists every directory above it first",
+          "[fs_walk][walk_ordered][kept][file_search]") {
+    const int depth = GENERATE(1, 2); // the slow directory is /r/a, or /r/a/b
+    Rig r;
+    r.dir("/r", {D("a")});
+    std::string slow = "/r/a";
+    if (depth == 2) {
+        r.dir("/r/a", {D("b")});
+        slow = "/r/a/b";
+    }
+    std::vector<DirEntry> names;
+    for (std::size_t i = 0; i < 25; ++i) {
+        char name[8];
+        std::snprintf(name, sizeof name, "f%03zu", i);
+        names.push_back(F(name));
+    }
+    constexpr auto kSlice = 100ms; // ten names of 10 ms each
+    WalkLimits lim;
+    lim.paged_dirs = true;
+
+    SlowPassLeg leg{r.fs, slow, names, 10ms, {}};
+    FsOps ops = leg.ops(true);
+    const auto start = r.fs.clock;
+    std::vector<OrderedResult> slices;
+    fsr::Position pos;
+    for (std::size_t i = 0; i < 6; ++i) {
+        slices.push_back(walk_ordered("/r", pos, lim, ops, r.fs.clock + kSlice, r.visitor()));
+        pos = slices.back().position;
+        if (slices.back().stop == Stop::complete)
+            break;
+    }
+    // 25 names are cut after 10 and 20 and finished in the third slice: the resumed slice lists /r (and /r/a) and the
+    // pass it continues is still there; a pass destroyed by those listings would start over every slice and never end.
+    REQUIRE(slices.size() == 3);
+    CHECK(slices[0].stop == Stop::budget_time);
+    CHECK(slices[1].stop == Stop::budget_time);
+    CHECK(slices[2].stop == Stop::complete);
+    CHECK(slices[2].gaps.empty());
+    CHECK(r.visits.size() == static_cast<std::size_t>(depth) + names.size()); // each directory and name, once
+    CHECK(r.fs.clock - start == names.size() * 10ms); // each name read once
 }
 
 TEST_CASE("gap_cause_of: every ListError enumerator maps to a gap cause", "[fs_walk][walk_ordered][file_search]") {

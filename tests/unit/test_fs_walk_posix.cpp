@@ -2211,6 +2211,7 @@ struct CutPass {
     SyntheticDir syn{3000};
     std::vector<std::size_t> cuts; // names read when the stop hook was asked
     bool fail_read{false};         // the next readdir fails with EIO
+    bool real{false};              // readdir reads the real directory, not the synthetic stream
     PosixFs fs;
 
     CutPass() : fs(make()) {}
@@ -2225,6 +2226,8 @@ struct CutPass {
                 errno = EIO;
                 return nullptr;
             }
+            if (real)
+                return ::readdir(d);
             return inner(d);
         };
         return PosixFs{std::vector<std::string>{}, {}, std::move(opts)};
@@ -2291,6 +2294,26 @@ TEST_CASE("fs_walk_posix: a floor change, another directory and a new identity e
         fs::rename(c.dir, c.dir + "_old");
         make_files(c.t.root / "d", 0);
     });
+}
+
+TEST_CASE("fs_walk_posix: a listing of a directory above a kept pass leaves it, and the next call for the cut directory "
+          "continues it",
+          "[fs_walk][fs_posix][kept]") {
+    // A walk that resumes inside a directory lists every directory above it first.
+    CutPass c;
+    const auto stop = c.always();
+    CHECK(c.fs.list_page(c.dir, {}, 5000, stop).cause == ListError::interrupted);
+    REQUIRE(c.cuts == std::vector<std::size_t>{1});
+
+    c.real = true;
+    const ListResult above = c.fs.list_page(c.t.root.string(), {}, 10, {});
+    c.real = false;
+    CHECK_FALSE(above.error);
+    CHECK(names_of(above) == std::vector<std::string>{"d"});
+
+    CHECK(c.fs.list_page(c.dir, {}, 5000, stop).cause == ListError::interrupted);
+    CHECK(c.cuts == std::vector<std::size_t>{1, 1025}); // continued: polled 1,024 names later, not at the first name
+    CHECK(c.syn.passes == 1);
 }
 
 TEST_CASE("fs_walk_posix: an error while a kept pass continues leaves nothing kept", "[fs_walk][fs_posix][kept]") {

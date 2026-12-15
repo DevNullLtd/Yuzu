@@ -2069,4 +2069,63 @@ TEST_CASE("fs_walk_win leg: a directory renamed away and replaced after the firs
         CHECK(met.file_id != id);
 }
 
+TEST_CASE("fs_walk_win leg: a pass the stop hook cut goes on from the handle it owns after a listing above it closed "
+          "the frame it was reading",
+          "[fs_walk][fs_win][leg][kept]") {
+    WinTree t;
+    REQUIRE(fs::create_directory(t.root / "d"));
+    for (int i = 0; i < 60; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof name, "n%06d", i);
+        write_file(t.root / "d" / name, "");
+    }
+    const std::string dir = walk_of(t.root / "d");
+
+    // The OS call over a small buffer: about eight records a batch, so the directory is several batches and a pass cut
+    // between two of them has read part of it. `batches` counts the calls of the source, the end of the directory
+    // included.
+    std::size_t batches = 0;
+    WinDirLegOptions options;
+    options.batch_source = [&batches](HANDLE h, win_detail::Scan& scan) -> DirBatchSource {
+        return [h, &scan, &batches]() -> std::optional<std::span<const std::byte>> {
+            constexpr DWORD kSmall = 1024;
+            const auto cls = scan.restart ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo;
+            scan.restart = false;
+            ++batches;
+            if (GetFileInformationByHandleEx(h, cls, scan.buffer.data(), kSmall))
+                return std::span<const std::byte>{reinterpret_cast<const std::byte*>(scan.buffer.data()), kSmall};
+            scan.error = GetLastError();
+            if (scan.error == ERROR_NO_MORE_FILES)
+                return std::span<const std::byte>{};
+            return std::nullopt;
+        };
+    };
+
+    // Control: one pass over the whole directory.
+    const auto control = leg_over(t.root, options);
+    const ListResult once = control->list_page(dir, {}, 100, {});
+    REQUIRE_FALSE(once.error);
+    REQUIRE(once.entries.size() == 60);
+    const std::size_t whole = batches;
+    REQUIRE(whole > 4);
+
+    // Cut after two batches. The listing of the directory above closes the frame the pass was reading (a walk that
+    // resumes inside a directory lists every directory above it first). The next call for the cut directory goes on
+    // from the batch after the second: it makes the remaining calls of the source and no more, and the page it
+    // gives is the control's.
+    batches = 0;
+    const auto leg = leg_over(t.root, options);
+    int asked = 0;
+    const ListResult cut = leg->list_page(dir, {}, 100, [&asked] { return ++asked == 3; });
+    CHECK(cut.cause == ListError::interrupted);
+    REQUIRE(batches == 2);
+    REQUIRE_FALSE(leg->list_page(walk_of(t.root), {}, 10, {}).error);
+    batches = 0;
+    const ListResult done = leg->list_page(dir, {}, 100, {});
+    REQUIRE_FALSE(done.error);
+    CHECK(batches == whole - 2);
+    CHECK(names_of(done) == names_of(once));
+    CHECK(done.file_id == once.file_id);
+}
+
 #endif // _WIN32

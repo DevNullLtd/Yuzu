@@ -243,6 +243,14 @@ inline void append(std::string& dir, const std::string& name) {
     return dir;
 }
 
+/// Whether `dir` is a directory above `below` on a component boundary ("/a" is above "/a/b" and "/a/" is too, "/ab"
+/// is not, and a root that ends in a slash is above every path under it). Never true of a path and itself.
+[[nodiscard]] inline bool is_proper_ancestor(std::string_view dir, std::string_view below) {
+    if (dir.empty() || dir.size() >= below.size() || below.compare(0, dir.size(), dir) != 0)
+        return false;
+    return dir.back() == '/' || below[dir.size()] == '/';
+}
+
 /// The order of a listing: by name bytes, an entry the leg cannot search (DirEntry::gap) before a searchable one
 /// of the same name. The ordered walk sorts every listing by it and a paging leg selects its pages by it.
 [[nodiscard]] inline bool sorts_before(const DirEntry& a, const DirEntry& b) {
@@ -476,15 +484,21 @@ struct KeptPass {
     State state;
 };
 
-/// The one cut pass a leg keeps between two list_page calls. A pass is taken out of the slot by every call and put
-/// back only by the call that cuts it again, so whatever the leg does with the call (continue, serve a page, fail)
-/// leaves the slot empty or holding the newest cut. Only a call for the same path, the same opened directory and the
-/// same floor continues the pass; any other call's take() destroys it (a stream closes with its State).
+/// The one cut pass a leg keeps between two list_page calls. A pass is taken out of the slot by the call that
+/// continues it and put back only by a call that cuts one, so whatever the leg does with the call (continue, serve a
+/// page, fail) leaves the slot empty or holding the newest cut. Only a call for the same path, the same opened
+/// directory and the same floor continues the pass; any other call's take() destroys it (a stream closes with its
+/// State), with one exception: a call for a directory ABOVE the kept one leaves it where it is. A walk that resumes
+/// inside a directory lists every directory above it on the way down (walk_ordered, resume), so the pass cut below the
+/// walk root would otherwise never survive to the slice that continues it. A call for any other directory, a sibling or
+/// one below, still destroys it, and a pass that call cuts replaces it.
 template <class State>
 class KeptPassSlot {
 public:
     [[nodiscard]] std::optional<KeptPass<State>> take(const std::string& path, const ListResult& opened,
                                                       const ListFloor& floor) {
+        if (pass_ && walk_detail::is_proper_ancestor(path, pass_->dir))
+            return std::nullopt;
         std::optional<KeptPass<State>> p;
         p.swap(pass_);
         if (p && !(p->dir == path && p->dev == opened.dev && p->file_id == opened.file_id && p->birth == opened.birth &&
