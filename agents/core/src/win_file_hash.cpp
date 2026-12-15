@@ -5,6 +5,7 @@
 #include <yuzu/agent/win_file_hash.hpp>
 
 #include "win_bounded_run.hpp"
+#include "win_held_file.hpp" // duplicate_held, facts_of (Windows only)
 
 #include <bounded_file_hash.hpp>
 #include <fs_walk_win.hpp> // content_read_refusal: pure above its Windows guard
@@ -182,22 +183,6 @@ struct OsFile {
     yuzu::win::NoReparseHandle data; ///< the ReOpenFile handle: a file object of its own, with its own position
 };
 
-/// What `h` says about its file: the attribute query, then the stamp query. The OS error of whichever failed.
-std::optional<HandleHashFacts> facts_of(HANDLE h, std::uint32_t& os_error) {
-    const auto attributes = fsw::win_detail::stamp_of(h);
-    if (!attributes) {
-        os_error = GetLastError();
-        return std::nullopt;
-    }
-    const auto stamp = fsw::content_stamp(h);
-    if (!stamp) {
-        os_error = GetLastError();
-        return std::nullopt;
-    }
-    return HandleHashFacts{static_cast<std::uint32_t>(attributes->attributes), GetFileType(h) == FILE_TYPE_DISK,
-                           *stamp};
-}
-
 /// The OS calls of one hash, over the duplicate `held_in` of the caller's handle. The handle is move-only, so
 /// the caller keeps no copy of it, and it is emptied into the one owner at once: a by-value parameter can
 /// outlive the call on some ABIs, and a second owner of the handles would close them on the calling thread,
@@ -206,7 +191,7 @@ std::unique_ptr<HandleHashOps> os_ops(yuzu::win::NoReparseHandle held_in) {
     const auto os = std::make_shared<OsFile>();
     os->held = std::move(held_in);
     auto ops = std::make_unique<HandleHashOps>();
-    ops->held_facts = [os](std::uint32_t& os_error) { return facts_of(os->held.get(), os_error); };
+    ops->held_facts = [os](std::uint32_t& os_error) { return detail::facts_of(os->held.get(), os_error); };
     ops->reopen = [os]() -> std::uint32_t {
         // The one data-right open. ReOpenFile makes a new file object on the same file, so the caller's file
         // position cannot move; no backup semantics, no privilege.
@@ -218,7 +203,7 @@ std::unique_ptr<HandleHashOps> os_ops(yuzu::win::NoReparseHandle held_in) {
         os->data = std::move(data);
         return 0;
     };
-    ops->data_facts = [os](std::uint32_t& os_error) { return facts_of(os->data.get(), os_error); };
+    ops->data_facts = [os](std::uint32_t& os_error) { return detail::facts_of(os->data.get(), os_error); };
     ops->read = [os](std::uint64_t at, char* buf, std::size_t len,
                     std::uint32_t& os_error) -> std::optional<std::size_t> {
         const auto got = fsw::read_file_once(os->data.get())(at, buf, len);
@@ -305,23 +290,15 @@ HandleHashResult hash_file_handle_bounded([[maybe_unused]] void* file_handle,
     HandleHashResult out;
     out.status = BoundedStatus::Completed;
 #ifdef _WIN32
-    const auto handle = static_cast<HANDLE>(file_handle);
-    if (handle == nullptr || handle == INVALID_HANDLE_VALUE) {
-        out.os_error = ERROR_INVALID_HANDLE; // the outcome stays `unknown`
-        return out;
-    }
     // Duplicated here, on the calling thread, into an owner: the worker then holds a handle of its own that
     // stays valid however long it lives and whatever the caller does with theirs.
-    HANDLE raw = INVALID_HANDLE_VALUE;
-    const bool duplicated =
-        DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &raw, 0, FALSE, DUPLICATE_SAME_ACCESS) != FALSE;
-    const DWORD duplicate_error = duplicated ? 0 : GetLastError();
-    yuzu::win::NoReparseHandle held{raw};
-    if (!duplicated) {
-        out.outcome = outcome_of(duplicate_error, Outcome::unknown);
-        out.os_error = duplicate_error;
+    auto duplicate = detail::duplicate_held(file_handle);
+    if (!duplicate) {
+        out.outcome = outcome_of(duplicate.error(), Outcome::unknown);
+        out.os_error = duplicate.error();
         return out;
     }
+    yuzu::win::NoReparseHandle held = std::move(*duplicate);
     return run_setup(
         g_hash_slot, [&held] { return os_ops(std::move(held)); }, max_bytes, deadline, std::move(cancel), io_mode);
 #else

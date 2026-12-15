@@ -38,8 +38,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       plugin: it hashes a handle the caller already holds, bounded and cancellable, and no plugin
       consumes it yet, so ALLOWED holds no entry for it; the file that first does adds one here, on
       purpose, in the change that adds the consumer;
-  (j) over agent-core's own win_file_hash.hpp and win_file_hash.cpp (not plugins): the unit enables no
-      privilege (no FILE_FLAG_BACKUP_SEMANTICS, AdjustTokenPrivileges, SeBackupPrivilege or its
+  (j) over agent-core's own win_file_hash.hpp, win_file_hash.cpp and win_held_file.hpp (not plugins): the
+      unit enables no privilege (no FILE_FLAG_BACKUP_SEMANTICS, AdjustTokenPrivileges, SeBackupPrivilege or its
       relatives), moves no file pointer (no SetFilePointer(Ex): reads are positioned), spells no
       spdlog (a failure is a typed outcome, never a log line per file), and the production signature
       of hash_file_handle_bounded takes no std::function and no default argument (ADR-3008 D5).
@@ -49,7 +49,7 @@ with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed
 (IOCTL_STORAGE_QUERY_PROPERTY stays allowed: disk_actions and echo use it); (b) sees a direct
 include, not a transitive one; (e) does not see `->detach(`; (f) sees the two public names only,
 not the `detail::` readers beneath them (read_dpkg, read_rpm_host); (g), (h) and (i) see the one public name each;
-(j) sees the two files' text, so a spelling behind a macro or in another file is not seen.
+(j) sees the three files' text, so a spelling behind a macro or in another file is not seen.
 Lexical only; the
 self-test plants each violation in memory and requires it flagged.
 """
@@ -177,7 +177,7 @@ HANDLE_HASH_OPS_OWNER = re.compile(
     r"os_ops\(yuzu::win::NoReparseHandle\s+(\w+)\)[^{]*\{\s*const\s+auto\s+os\s*=\s*std::make_shared<OsFile>\(\)\s*;"
     r"\s*os->held\s*=\s*std::move\(\1\)\s*;")
 HANDLE_HASH_OPS_CALL = re.compile(r"\bos_ops\(\s*std::move\(\s*\w+\s*\)\s*\)")
-HANDLE_HASH_UNIT = ("include/yuzu/agent/win_file_hash.hpp", "src/win_file_hash.cpp")
+HANDLE_HASH_UNIT = ("include/yuzu/agent/win_file_hash.hpp", "src/win_file_hash.cpp", "src/win_held_file.hpp")
 HANDLE_HASH_FORBIDDEN = re.compile(
     r"\b(FILE_FLAG_BACKUP_SEMANTICS|AdjustTokenPrivileges|SeBackupPrivilege|SE_BACKUP_NAME|"
     r"LookupPrivilegeValue[AW]?|RtlAdjustPrivilege|SetFilePointer(?:Ex)?|spdlog)\b")
@@ -441,7 +441,7 @@ class BoundedOsCall(unittest.TestCase):
                 self.assert_flagged(other, "names read_efi_variable", edits=self.append(other, line))
 
     def test_selftest_the_handle_hash_unit_stays_privilege_free(self):
-        header, source = HANDLE_HASH_UNIT
+        header, source, held = HANDLE_HASH_UNIT
         for rel, line, needle in (
             (source, "HANDLE h = CreateFileW(p, 0, 0, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);",
              "spells FILE_FLAG_BACKUP_SEMANTICS"),
@@ -453,6 +453,11 @@ class BoundedOsCall(unittest.TestCase):
             (source, "SetFilePointerEx(h, o, &n, FILE_CURRENT);", "spells SetFilePointerEx"),
             (source, "spdlog::warn(\"{}\", 1);", "spells spdlog"),
             (header, "inline auto log = spdlog::default_logger();", "spells spdlog"),
+            (held, "HANDLE h = CreateFileW(p, 0, 0, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);",
+             "spells FILE_FLAG_BACKUP_SEMANTICS"),
+            (held, "AdjustTokenPrivileges(t, FALSE, &n, 0, 0, 0);", "spells AdjustTokenPrivileges"),
+            (held, "SetFilePointerEx(h, o, &n, FILE_CURRENT);", "spells SetFilePointerEx"),
+            (held, "spdlog::warn(\"{}\", 1);", "spells spdlog"),
             (header, "YUZU_EXPORT int hash_file_handle_bounded(void* h, std::function<void()> f);", "std::function"),
             (header, "YUZU_EXPORT int hash_file_handle_bounded(void* h, int n = 3);", "'='"),
         ):
@@ -470,7 +475,11 @@ class BoundedOsCall(unittest.TestCase):
                 got = core_problems({**self.core, source: weakened})
                 self.assertEqual(len(got), 1, got)
                 self.assertIn("does not take a move-only handle", got[0])
-        self.assertEqual(len(core_problems({header: self.core[header]})), 1)  # a missing file is flagged
+        for rel in HANDLE_HASH_UNIT:  # a missing file is flagged
+            with self.subTest(missing=rel):
+                got = core_problems({k: v for k, v in self.core.items() if k != rel})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(rel + ":") and "missing" in got[0], got)
 
     def test_selftest_the_table_only_ratchets_down(self):
         name = "processes/src/processes_plugin.cpp"
@@ -499,8 +508,9 @@ class BoundedOsCall(unittest.TestCase):
         self.assertEqual(self.run_gate(edits={"shares/src/planted.cpp": text}), [])
         unit = ("// AdjustTokenPrivileges( FILE_FLAG_BACKUP_SEMANTICS SetFilePointerEx( spdlog::warn\n"
                 'auto s = "SeBackupPrivilege spdlog";\n/* hash_file_handle_bounded(h, std::function f = 1) */\n')
-        header, source = HANDLE_HASH_UNIT
-        self.assertEqual(core_problems({**self.core, source: self.core[source] + unit}), [])
+        header, source, held = HANDLE_HASH_UNIT
+        for rel in (source, held):
+            self.assertEqual(core_problems({**self.core, rel: self.core[rel] + unit}), [])
 
 
 if __name__ == "__main__":
