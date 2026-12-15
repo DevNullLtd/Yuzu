@@ -8433,6 +8433,52 @@ TEST_CASE("component facet: a pass of three slices is one collection that hands 
         CHECK(value.find("cc1.") == std::string::npos);
 }
 
+TEST_CASE("component facet: a row the parser dropped in an earlier slice leaves its kind partial after a clean last slice",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    release_hold(c);
+    auto first = slice_step(kJar, "cc1.S1.T", 1);
+    first.text += "comp|java|short\n"; // a `comp` row of the wrong width: dropped against java
+    g_comp.script = {first, last_step(kLib, 2)};
+    const auto run = run_cycle(c, true);
+    REQUIRE(run.comp.has_value());
+    CHECK(g_comp.calls == 2);
+    CHECK(run.comp->status == "full");
+    CHECK(run.comp->token == "java=part"); // the last slice alone reads clean: nothing in it names a loss
+    CHECK(sorted_bodies(run.comp->comps) == bodies({kJar, kLib}));
+
+    // the same two slices with no dropped row read whole: the mark is the drop's, not the pass's
+    fake_all_supported();
+    Collector clean(component_plugins(), must_complete_tuning());
+    release_hold(clean);
+    g_comp.script = {slice_step(kJar, "cc1.S1.T", 1), last_step(kLib, 2)};
+    const auto whole = run_cycle(clean, true);
+    REQUIRE(whole.comp.has_value());
+    CHECK(whole.comp->token.empty());
+}
+
+TEST_CASE("component facet: merge_component_loss adds part for each lost kind the token does not mark and keeps the "
+          "rest in table order",
+          "[sync][table]") {
+    const auto lost_of = [](std::initializer_list<std::size_t> kinds) {
+        yuzu::agent::ComponentKindSet lost{};
+        for (const std::size_t i : kinds)
+            lost[i] = true;
+        return lost;
+    };
+    using yuzu::agent::merge_component_loss;
+    CHECK(merge_component_loss("", {}).empty());
+    CHECK(merge_component_loss("", lost_of({0})) == "java=part");
+    CHECK(merge_component_loss("", lost_of({3, 1})) == "python=part,native=part");
+    CHECK(merge_component_loss("node=part", lost_of({0})) == "java=part,node=part");
+    CHECK(merge_component_loss("java=part", lost_of({0})) == "java=part");
+    CHECK(merge_component_loss("java=part,python=na,node=off,lim=1", lost_of({0, 1, 2, 3})) ==
+          "java=part,python=na,node=off,native=part,lim=1"); // an unsupported or switched-off kind stays so
+    CHECK(merge_component_loss("python=na,lim=1", lost_of({0})) == "java=part,python=na,lim=1");
+    CHECK(merge_component_loss("lim=1", {}) == "lim=1");
+}
+
 TEST_CASE("component facet: a sweep call names only the kinds and the cursor, and a cursor reaches no stored value or "
           "section",
           "[sync][collector][component]") {

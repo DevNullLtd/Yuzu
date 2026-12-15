@@ -328,6 +328,10 @@ struct ComponentAnswer {
     /// kind rows and a cursor row). The rows are kept and the cursor is not handed on: the collection ends
     /// unfinished and the next cycle starts the pass again.
     bool device_busy{false};
+    /// ok only: the requested kinds a line was dropped against in this slice (a `comp` row of the wrong shape, one
+    /// past the row bound, a line that names no kind). The slice's own token says so for itself, and the token of
+    /// the last slice is the collection's, so the collection carries these across the slices (merge_component_loss).
+    ComponentKindSet lost{};
     /// The answer declared no completeness: the collector counts it, as it does for a table row.
     bool completeness_unknown{false};
 };
@@ -358,6 +362,11 @@ YUZU_EXPORT ComponentSweepRead parse_component_sweep_output(const std::string& c
 YUZU_EXPORT ComponentAnswer compose_component_answer(ComponentSweepRead read,
                                                      const ComponentKindSet& requested,
                                                      bool limited);
+
+/// The token of a collection: the token of its last slice with `=part` added for every kind in `lost` that the token
+/// does not already mark (`=part`, `=off` or `=na` stay as they are), the kinds in table order, then `lim=1` if the token
+/// has it. A kind that lost a row to the parser in an earlier slice is partial whatever its last slice says.
+[[nodiscard]] YUZU_EXPORT std::string merge_component_loss(std::string_view token, const ComponentKindSet& lost);
 
 /// Classify a finished call, in this order: (b) rc not 0 -> `constrained`, `rc=<n>`; a truncated
 /// capture -> `constrained`, `truncated`; (c) not exactly one sweep row, not exactly one status row

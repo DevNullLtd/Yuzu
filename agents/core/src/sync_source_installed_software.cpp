@@ -865,6 +865,7 @@ ComponentAnswer compose_component_answer(ComponentSweepRead read, const Componen
             mark(kind, "=na");
         } else {
             std::ranges::move(k.rows, std::back_inserter(a.rows));
+            a.lost[i] = k.dropped != 0;
             if (k.status.level != yuzu::shared::StatusLevel::supported || k.dropped != 0 || k.part)
                 mark(kind, "=part");
         }
@@ -875,6 +876,28 @@ ComponentAnswer compose_component_answer(ComponentSweepRead read, const Componen
         a.token += "lim=1";
     }
     return a;
+}
+
+std::string merge_component_loss(std::string_view token, const ComponentKindSet& lost) {
+    const std::string marks = ',' + std::string(token) + ',';
+    std::string out;
+    const auto add = [&out](std::string_view text) {
+        if (!out.empty())
+            out += ',';
+        out += text;
+    };
+    for (std::size_t i = 0; i < kComponentKindCount; ++i) {
+        const std::string kind(kComponentKinds[i].kind);
+        std::string_view mark = lost[i] ? "=part" : "";
+        for (const std::string_view kept : {"=part", "=off", "=na"})
+            if (marks.find(',' + kind + std::string(kept) + ',') != std::string::npos)
+                mark = kept;
+        if (!mark.empty())
+            add(kind + std::string(mark));
+    }
+    if (marks.find(",lim=1,") != std::string::npos)
+        add("lim=1");
+    return out;
 }
 
 ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
@@ -1292,6 +1315,7 @@ struct CollectorState {
         }
         const auto began = clock();
         std::vector<SwComponent> rows;
+        ComponentKindSet lost{}; // the kinds a row was dropped against in any slice: the last slice's token cannot say
         std::string cursor;
         for (std::size_t slice = 1;; ++slice) {
             std::vector<std::pair<std::string, std::string>> params;
@@ -1330,6 +1354,8 @@ struct CollectorState {
                 break;
             }
             std::ranges::move(a.rows, std::back_inserter(rows));
+            for (std::size_t i = 0; i < kComponentKindCount; ++i)
+                lost[i] = lost[i] || a.lost[i];
             c.token = std::move(a.token);
             if (a.device_busy) {
                 spdlog::info("sync: components pass ended unfinished, the device was busy after {} slice(s)", slice);
@@ -1347,6 +1373,7 @@ struct CollectorState {
                 break;
             }
         }
+        c.token = merge_component_loss(c.token, lost);
         c.status = V3Status::full;
         c.rows = std::move(rows);
         return c;
