@@ -123,7 +123,8 @@ struct WalkStats {
 // archive_unenumerated and archive_changed are set by the scan, never by the walk.
 // dir_changed: a directory was replaced while the walk was reading it or between two slices of it, so the
 // walk read a part of it again (rows can repeat) and a root it had begun may have been entered without
-// its kinds.
+// its kinds. slice_end is only ever an answer's cause, never recorded by the walk: a slice that ended with
+// work left (component_cursor.hpp pass_cause).
 enum class Stop {
     complete,
     budget_entries,
@@ -139,6 +140,7 @@ enum class Stop {
     archive_unenumerated,
     archive_changed,
     dir_changed,
+    slice_end,
 };
 
 [[nodiscard]] constexpr std::string_view to_token(Stop s) noexcept {
@@ -157,6 +159,7 @@ enum class Stop {
     case Stop::archive_unenumerated: return "archive_unenumerated";
     case Stop::archive_changed: return "archive_changed";
     case Stop::dir_changed: return "dir_changed";
+    case Stop::slice_end: return "slice_end";
     }
     return "complete"; // unreachable for a valid enumerator
 }
@@ -290,6 +293,7 @@ struct SliceState {
     bool more{false};       // out: work remains; `next` is where the next slice starts
     bool bad_resume{false}; // out: `resume` does not fit the plan; nothing was walked
     bool advanced{false};   // out: `next` is further on than `resume`, or the pass ended
+    bool restarted{false};  // out: a directory was replaced and part of it read again
     WalkResume next;        // out, when `more`
     // out: the kinds that still had roots to read when the slice ended (a kind's own cause, if it has one,
     // is in SharedWalkResult::kinds)
@@ -306,6 +310,10 @@ struct SharedWalkResult {
     // bytes of listings (see `max_retained`).
     std::size_t frames_peak{0};
     std::size_t retained_bytes_peak{0};
+    // The places the ordered walk could not read or place, over all its roots (at most kMaxOrderedGaps each),
+    // and the count of those past the list.
+    std::vector<OrderedGap> gaps;
+    std::size_t gaps_dropped{0};
 };
 
 /// What the sink says about the candidate it was just given: more (go on), kind_full (this kind takes
@@ -757,6 +765,10 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
     SharedWalkResult& out = rules.out;
     const fsr::Position* resume_pos = nullptr; // inside the top-level root at `resume_at`
     std::size_t resume_at = 0;
+    if (slice != nullptr) {
+        slice->more = slice->bad_resume = slice->advanced = slice->restarted = false;
+        slice->work_left = {};
+    }
     if (slice != nullptr && slice->resume) {
         if (!rules.restore(slice->resume->carry)) {
             slice->bad_resume = true;
@@ -909,12 +921,18 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
                                             visit, max_retained, done);
         out.entries += walked.stats.entries;
         out.retained_bytes_peak = (std::max)(out.retained_bytes_peak, walked.retained_bytes_peak);
-        for (const OrderedGap& gap : walked.gaps)
+        for (const OrderedGap& gap : walked.gaps) {
             rules.note_gap(id, gap);
+            out.gaps.push_back(gap);
+        }
+        out.gaps_dropped += walked.gaps_dropped;
         if (walked.gaps_dropped > 0)
             rules.note_unplaced_gaps();
-        if (walked.restarted)
+        if (walked.restarted) {
             rules.note_restart();
+            if (slice != nullptr)
+                slice->restarted = true;
+        }
         if (lost.set) { // the walker counted the file as done
             walked.position.after = lost.before;
             walked.advanced = std::is_gt(fsr::walk_order(walked.position, resumed ? *resume_pos : none));

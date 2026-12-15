@@ -502,6 +502,7 @@ TEST_CASE("component walk: to_token covers every Stop value", "[runtime][compone
         {Stop::archive_unenumerated, "archive_unenumerated"},
         {Stop::archive_changed, "archive_changed"},
         {Stop::dir_changed, "dir_changed"},
+        {Stop::slice_end, "slice_end"},
     };
     std::set<std::string_view> seen;
     for (const auto& [s, tok] : all) {
@@ -509,8 +510,8 @@ TEST_CASE("component walk: to_token covers every Stop value", "[runtime][compone
         seen.insert(to_token(s));
     }
     CHECK(seen.size() == all.size());
-    // dir_changed is the last enumerator: a value appended after it is not in the list above.
-    CHECK(static_cast<std::size_t>(Stop::dir_changed) + 1 == all.size());
+    // slice_end is the last enumerator: a value appended after it is not in the list above.
+    CHECK(static_cast<std::size_t>(Stop::slice_end) + 1 == all.size());
 }
 
 TEST_CASE("component walk: default limits are the roadmap values", "[runtime][component_walk][components]") {
@@ -601,6 +602,7 @@ TEST_CASE("component walk: every Stop reports its one fixed token",
         {Stop::archive_unenumerated, "archive_unenumerated"},
         {Stop::archive_changed, "archive_changed"},
         {Stop::dir_changed, "dir_changed"},
+        {Stop::slice_end, "slice_end"},
     };
     for (const auto& [stop, token] : table)
         CHECK(to_token(stop) == token);

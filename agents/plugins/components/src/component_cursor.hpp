@@ -20,6 +20,7 @@
 
 #include <base64.hpp>
 #include <file_search_cursor.hpp> // the fs1 Cursor, QueryHash
+#include <file_search_governor.hpp> // record_slice
 #include <sealed_token.hpp>
 #include <sha256.hpp>
 
@@ -266,6 +267,67 @@ private:
         return std::nullopt;
     out.cursor = std::move(*cursor);
     return out;
+}
+
+// ---- one slice's end: the next cursor, or the end of the pass ----
+
+/// What follows a slice. `more`: the pass goes on with the token. `finished`: nothing is left. The others end
+/// the pass with work left, and the answer says so (pass_cause): `stalled` (a slice that moved nothing: it is
+/// not retried, the caller starts the pass again later), `unstable` (a directory was replaced on every slice
+/// until the governor's restart bound) and `unissuable` (the position cannot be written to a token: names
+/// that long at that depth do not fit).
+enum class PassEnd { more, finished, stalled, unstable, unissuable };
+
+struct PassStep {
+    PassEnd what{PassEnd::finished};
+    std::string token; // the cursor to hand the caller, when `what` is more
+};
+
+/// The slice governor's bounds for a components pass: one slice that moves nothing ends it (a retry would
+/// meet the same bound), and the restart bound is the governor's own.
+[[nodiscard]] inline yuzu::shared::file_search::GovernorLimits pass_limits() {
+    yuzu::shared::file_search::GovernorLimits l;
+    l.max_stalls = 1;
+    return l;
+}
+
+/// What the walk resumes from, for a cursor that was opened.
+[[nodiscard]] inline WalkResume resume_of(const WalkCursor& c) { return {c.carry, c.cursor.position}; }
+
+/// The step after `slice`, which resumed from `previous` (empty on the first). `gaps_this_slice` is the number
+/// of places the slice could not read. The new cursor must strictly advance (file_search_cursor.hpp), or be the
+/// move to a top-level root further on, or a restart; anything else is a stall.
+[[nodiscard]] inline PassStep step_pass(const std::optional<WalkCursor>& previous, const PlanHash& plan,
+                                        const CursorKey& key, const SliceState& slice, std::size_t gaps_this_slice) {
+    namespace fsr = yuzu::shared::file_search;
+    if (!slice.more)
+        return {PassEnd::finished, {}};
+    const fsr::Cursor base = previous ? previous->cursor : fsr::Cursor{plan};
+    WalkCursor next{slice.next.carry,
+                    fsr::next_cursor(base, slice.next.position, slice.restarted, gaps_this_slice)};
+    const std::uint32_t was_at = previous ? previous->carry.order_pos : 0;
+    const bool advanced = slice.next.carry.order_pos > was_at || fsr::strictly_advances(base, next.cursor);
+    const fsr::GovernorState gov = fsr::record_slice({}, pass_limits(), advanced, slice.restarted, base.generation);
+    if (gov.health == fsr::Health::stalled)
+        return {PassEnd::stalled, {}};
+    if (gov.health == fsr::Health::unstable)
+        return {PassEnd::unstable, {}};
+    std::string token = seal_cursor(next, key);
+    if (token.empty())
+        return {PassEnd::unissuable, {}};
+    return {PassEnd::more, std::move(token)};
+}
+
+/// The cause a kind's answer reports at the end of a slice: `first` is the cause it has over the pass so far,
+/// `work_left` whether it has roots left to read. A kind that is done says what the pass found. One that is
+/// not says slice_end while the pass goes on, and otherwise its own cause, or budget_time when it has none:
+/// the pass was given up, so the kind is never complete.
+[[nodiscard]] constexpr Stop pass_cause(Stop first, bool work_left, PassEnd what) noexcept {
+    if (!work_left)
+        return first;
+    if (what == PassEnd::more)
+        return Stop::slice_end;
+    return first != Stop::complete ? first : Stop::budget_time;
 }
 
 } // namespace yuzu::components

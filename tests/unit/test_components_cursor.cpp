@@ -1,6 +1,7 @@
 /**
- * test_components_cursor.cpp -- the plan hash of the components walk cursor (component_cursor.hpp). Pure:
- * no file, no clock, no key drawn from the OS; every case runs on every OS.
+ * test_components_cursor.cpp -- the plan hash, the cc1 token and the end of a slice of the components walk
+ * cursor (component_cursor.hpp). No file, no real clock, no key drawn from the OS (a pass is driven over an
+ * in-memory tree); every case runs on every OS.
  *
  * MUTATION NOTES (each assertion below FAILS if the named wiring is removed):
  *  - leaving any one input out of the hash (the OS, the action, the operator root, a kind's name, roots
@@ -14,18 +15,27 @@
  *    the plan binding, the version check, the canonical bitmap check or the trailing-byte check fails the
  *    matching refusal case: a forged, replayed or foreign token would resume a walk.
  *  - truncating a token that does not fit, instead of refusing to issue it, fails the size case.
+ *  - answering a slice that ends with work left as its kind's own cause (or complete) instead of
+ *    slice_end, or a pass given up as complete, fails the pass cases: a half-walked pass would read as
+ *    done. Dropping the carried first cause fails the gap-in-slice-one case. Letting a slice that moved
+ *    nothing issue a cursor fails the stall cases (an endless pass); letting a replaced directory restart
+ *    the pass without bound fails the restart case.
  */
 #include <catch2/catch_test_macros.hpp>
 
 #include "component_cursor.hpp"
+#include "component_fixture_tree.hpp"
 
 #include <base64.hpp>
 
+#include <array>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
 
 using namespace yuzu::components;
+using namespace yuzu::components::fixture;
 
 namespace {
 
@@ -278,4 +288,189 @@ TEST_CASE("components cursor: a position at the depth limit fits the token bound
     WalkCursor many = sample_cursor(kPlan);
     many.carry.started.assign(kMaxCursorRoots + 1, true);
     CHECK(seal_cursor(many, key).empty());
+}
+
+// ---- the end of a slice ----
+
+namespace {
+
+struct PassRun {
+    std::vector<std::string> found;
+    std::vector<PassEnd> ends;
+    std::vector<Stop> causes; // what each slice's answer says for the one kind
+};
+
+/// A pass over `roots`, a slice at a time, each handed on through a sealed token; slice n is given
+/// `entries(n)` entries.
+PassRun drive(MemTree& fs, const std::vector<std::string>& roots, const std::function<std::size_t(std::size_t)>& entries) {
+    const CursorKey key = key_of(0x33);
+    const KindWalk one{roots};
+    const auto ops = fs.ops();
+    PassRun run;
+    std::string token;
+    for (std::size_t n = 0; n < 50; ++n) {
+        std::optional<WalkCursor> previous;
+        SliceState state;
+        if (!token.empty()) {
+            previous = open_cursor(token, key, kPlan);
+            REQUIRE(previous.has_value());
+            state.resume = resume_of(*previous);
+        }
+        const SharedWalkResult r =
+            walk_kinds({&one, 1}, {}, entries(n), 50000, ops, fs.clock + std::chrono::hours(1),
+                       [&run](std::size_t, Candidate&& c) {
+                           run.found.push_back(c.path);
+                           return SinkVerdict::more;
+                       },
+                       kMaxOrderedRetainedBytes, &state);
+        REQUIRE_FALSE(state.bad_resume);
+        const PassStep step = step_pass(previous, kPlan, key, state, r.gaps.size() + r.gaps_dropped);
+        run.ends.push_back(step.what);
+        run.causes.push_back(pass_cause(r.kinds[0].stop, state.work_left[0], step.what));
+        if (step.what != PassEnd::more)
+            break;
+        token = step.token;
+    }
+    return run;
+}
+
+/// A slice that ended with work left, as the walk reports it.
+SliceState cut_at(const WalkCursor& to) {
+    SliceState s;
+    s.more = true;
+    s.next = resume_of(to);
+    return s;
+}
+
+} // namespace
+
+TEST_CASE("components cursor: the verdict of a pass cut into three slices keeps a gap found in the first",
+          "[runtime][components][components_cursor]") {
+    MemTree fs;
+    fs.dangling_dir("/r/a"); // listed in /r, but cannot be listed: a gap in the first slice
+    fs.add_file("/r/b/1.jar", "");
+    fs.add_file("/r/b/2.jar", "");
+    fs.add_file("/r/c/3.jar", "");
+
+    const auto run = drive(fs, {"/r"}, [](std::size_t) { return std::size_t{2}; });
+
+    CHECK(run.ends == std::vector<PassEnd>{PassEnd::more, PassEnd::more, PassEnd::finished});
+    // A slice that goes on says so, whatever the pass has found; the last one reports the pass.
+    CHECK(run.causes == std::vector<Stop>{Stop::slice_end, Stop::slice_end, Stop::dir_unreadable});
+    CHECK(run.found == std::vector<std::string>{"/r/b/1.jar", "/r/b/2.jar", "/r/c/3.jar"});
+}
+
+TEST_CASE("components cursor: a pass with nothing wrong is complete only in its last slice",
+          "[runtime][components][components_cursor]") {
+    MemTree fs;
+    fs.add_file("/r/b/1.jar", "");
+    fs.add_file("/r/b/2.jar", "");
+    fs.add_file("/r/c/3.jar", "");
+
+    const auto run = drive(fs, {"/r"}, [](std::size_t) { return std::size_t{2}; });
+
+    REQUIRE(run.causes.size() >= 2);
+    for (std::size_t i = 0; i + 1 < run.causes.size(); ++i)
+        CHECK(run.causes[i] == Stop::slice_end);
+    CHECK(run.causes.back() == Stop::complete);
+    CHECK(run.ends.back() == PassEnd::finished);
+}
+
+TEST_CASE("components cursor: a slice that moves nothing ends the pass and the kind never reads as complete",
+          "[runtime][components][components_cursor]") {
+    MemTree fs;
+    fs.add_file("/r/b/1.jar", "");
+    fs.add_file("/r/b/2.jar", "");
+
+    SECTION("the first slice") {
+        const auto run = drive(fs, {"/r"}, [](std::size_t) { return std::size_t{0}; });
+        CHECK(run.ends == std::vector<PassEnd>{PassEnd::stalled});
+        CHECK(run.causes == std::vector<Stop>{Stop::budget_time});
+        CHECK(run.found.empty());
+    }
+    SECTION("a later slice") {
+        const auto run = drive(fs, {"/r"}, [](std::size_t n) { return n == 0 ? std::size_t{2} : std::size_t{0}; });
+        CHECK(run.ends == std::vector<PassEnd>{PassEnd::more, PassEnd::stalled});
+        CHECK(run.causes == std::vector<Stop>{Stop::slice_end, Stop::budget_time});
+    }
+}
+
+TEST_CASE("components cursor: a cursor that does not go forward is not issued", "[runtime][components][components_cursor]") {
+    const CursorKey key = key_of(0x33);
+    const WalkCursor at = sample_cursor(kPlan);
+
+    SECTION("the same place again") {
+        const PassStep step = step_pass(at, kPlan, key, cut_at(at), 0);
+        CHECK(step.what == PassEnd::stalled);
+        CHECK(step.token.empty());
+    }
+    SECTION("a place before it") {
+        WalkCursor back = at;
+        back.cursor.position.after = "aaa";
+        back.cursor.position.dirs.pop_back();
+        CHECK(step_pass(at, kPlan, key, cut_at(back), 0).what == PassEnd::stalled);
+    }
+    SECTION("a later place") {
+        WalkCursor later = at;
+        later.cursor.position.after = "zzz";
+        const PassStep step = step_pass(at, kPlan, key, cut_at(later), 2);
+        REQUIRE(step.what == PassEnd::more);
+        const auto opened = open_cursor(step.token, key, kPlan);
+        REQUIRE(opened.has_value());
+        CHECK(opened->cursor.sequence == at.cursor.sequence + 1);
+        CHECK(opened->cursor.prior_gaps == at.cursor.prior_gaps + 2);
+        CHECK(opened->cursor.position.after == "zzz");
+    }
+    SECTION("the next top-level root, whose position is not comparable") {
+        WalkCursor next_root = at;
+        next_root.carry.order_pos = at.carry.order_pos + 1;
+        next_root.cursor.position = {};
+        CHECK(step_pass(at, kPlan, key, cut_at(next_root), 0).what == PassEnd::more);
+    }
+}
+
+TEST_CASE("components cursor: a replaced directory restarts the pass, and the governor's restart bound ends it",
+          "[runtime][components][components_cursor]") {
+    const CursorKey key = key_of(0x33);
+    WalkCursor at = sample_cursor(kPlan);
+    at.cursor.generation = 0;
+    WalkCursor back = at;
+    back.cursor.position = {};
+
+    SliceState restarted = cut_at(back);
+    restarted.restarted = true;
+
+    const PassStep first = step_pass(at, kPlan, key, restarted, 0);
+    REQUIRE(first.what == PassEnd::more); // an earlier place, but a restart is not a stall
+    CHECK(open_cursor(first.token, key, kPlan)->cursor.generation == 1);
+
+    at.cursor.generation = 2; // the third restart
+    CHECK(step_pass(at, kPlan, key, restarted, 0).what == PassEnd::unstable);
+}
+
+TEST_CASE("components cursor: a position too deep to write to a token ends the pass, never a truncated cursor",
+          "[runtime][components][components_cursor]") {
+    const CursorKey key = key_of(0x33);
+    const WalkCursor deep = deep_cursor(kPlan, fsr::kMaxPositionDepth, fsr::kMaxNameBytes);
+    const PassStep step = step_pass(std::nullopt, kPlan, key, cut_at(deep), 0);
+    CHECK(step.what == PassEnd::unissuable);
+    CHECK(step.token.empty());
+    CHECK(pass_cause(Stop::complete, true, step.what) == Stop::budget_time);
+}
+
+TEST_CASE("components cursor: a pass that is not finished never reads as complete", "[runtime][components][components_cursor]") {
+    for (const PassEnd end : {PassEnd::more, PassEnd::stalled, PassEnd::unstable, PassEnd::unissuable}) {
+        for (const Stop first : {Stop::complete, Stop::dir_unreadable, Stop::anchor_rows}) {
+            INFO(to_token(first));
+            // work left: slice_end while it goes on, else its own cause, else budget_time
+            const Stop got = pass_cause(first, true, end);
+            CHECK(got != Stop::complete);
+            CHECK(got == (end == PassEnd::more ? Stop::slice_end
+                          : first != Stop::complete ? first
+                                                    : Stop::budget_time));
+            // no work left: what the pass found
+            CHECK(pass_cause(first, false, end) == first);
+        }
+    }
+    CHECK(pass_cause(Stop::complete, false, PassEnd::finished) == Stop::complete);
 }
