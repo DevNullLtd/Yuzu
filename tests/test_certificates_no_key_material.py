@@ -742,6 +742,7 @@ HOLDER_ROWS = {  # file -> (what, the scope it is read in (None: the whole file)
             ("long-key hash context", "kh", r"\bSecretValue<Sha256>\s+kh\b"),
             ("long-key digest", "d", r"\bSecretArray<32>\s+d\b"),
             ("inner hash context", "inner", r"\bSecretValue<Sha256>\s+inner\b"),
+            ("inner digest", "inner_digest", r"\bSecretArray<32>\s+inner_digest\b"),
             ("outer hash context", "outer", r"\bSecretValue<Sha256>\s+outer\b"),
         )),
     SEAL_FILE: (
@@ -2024,6 +2025,7 @@ def self_check() -> list[str]:
                  "  SecretArray<kSha256BlockBytes> ipad{};\n"
                  "  SecretArray<kSha256BlockBytes> opad{};\n"
                  "  SecretValue<Sha256> inner;\n"
+                 "  const SecretArray<32> inner_digest{inner.value.raw_digest()};\n"
                  "  SecretValue<Sha256> outer;\n"
                  "}\n")
     seal_good = ("inline void xor_keystream(const Key& key, std::string_view label, std::string_view mac, std::string& body) {\n"
@@ -2035,7 +2037,8 @@ def self_check() -> list[str]:
                                     ("SecretArray<kSha256BlockBytes> ipad", "std::array<unsigned char, 64> ipad"),
                                     ("SecretArray<kSha256BlockBytes> opad", "std::array<unsigned char, 64> opad"),
                                     ("SecretValue<Sha256> kh", "Sha256 kh"), ("SecretArray<32> d", "const auto d"),
-                                    ("SecretValue<Sha256> inner", "Sha256 inner"), ("SecretValue<Sha256> outer", "Sha256 outer"))),
+                                    ("SecretValue<Sha256> inner", "Sha256 inner"), ("SecretValue<Sha256> outer", "Sha256 outer"),
+                                    ("SecretArray<32> inner_digest", "const auto inner_digest"))),
             (SEAL_FILE, seal_good, (("SecretArray<32> seal_key", "const auto seal_key"), ("SecretArray<32> pad", "const auto pad")))):
         if holder_type_findings(file, good):
             errs.append(f"self-check: flagged the good {file} holders: {holder_type_findings(file, good)}")

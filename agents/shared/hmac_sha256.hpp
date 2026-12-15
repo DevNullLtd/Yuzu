@@ -51,11 +51,11 @@ inline constexpr std::size_t kSha256BlockBytes = 64;
     SecretValue<Sha256> inner;
     inner.value.update(ipad.value.data(), ipad.value.size());
     inner.value.update(msg.data(), msg.size());
-    const auto inner_digest = inner.value.raw_digest();
+    const SecretArray<32> inner_digest{inner.value.raw_digest()};
 
     SecretValue<Sha256> outer;
     outer.value.update(opad.value.data(), opad.value.size());
-    outer.value.update(inner_digest.data(), inner_digest.size());
+    outer.value.update(inner_digest.value.data(), inner_digest.value.size());
     return outer.value.raw_digest();
 }
 
