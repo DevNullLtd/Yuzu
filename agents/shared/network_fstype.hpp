@@ -339,6 +339,13 @@ namespace detail {
 
 } // namespace detail
 
+/// The strict reading of one filesystem type: a listed network type, a bare `fuse`, or a `fuse.<suffix>` whose suffix is
+/// not a known-local one (an unlisted FUSE client can be network-backed).
+[[nodiscard]] inline bool is_strict_network_fstype(std::string_view fstype) {
+    return is_network_fstype(fstype) || fstype == "fuse" ||
+           (fstype.starts_with("fuse.") && !is_known_local_fuse_suffix(fstype.substr(5)));
+}
+
 /// The strict reading of a mount table (the path guard's, and the certificates discover, scan and protocols reads on
 /// Linux), as a rule over parsed mounts.
 /// It reports (1) every mount of a listed network type (is_network_fstype), (2) every `fuse` / `fuse.<suffix>` mount
@@ -351,17 +358,10 @@ class StrictNetworkMounts {
 public:
     /// One parsed mount, in table order. `m.mount_point` is decoded; `m.super_options` is read only for an overlay.
     void add(const MountEntry& m) {
-        bool network = is_network_fstype(m.fstype);
-        if (!network) {
-            if (m.fstype == "fuse")
-                network = true;
-            else if (m.fstype.starts_with("fuse."))
-                network = !is_known_local_fuse_suffix(std::string_view{m.fstype}.substr(5));
-            else if (m.fstype == "overlay")
-                overlays_.push_back({m.mount_point, m.super_options});
-        }
-        if (network)
+        if (is_strict_network_fstype(m.fstype))
             out_.push_back(m.mount_point);
+        else if (m.fstype == "overlay")
+            overlays_.push_back({m.mount_point, m.super_options});
     }
 
     /// The mount points in table order, then the overlays over a network mount. Ends the rule: call it once.
@@ -535,8 +535,7 @@ enum class OverlayBacking {
     // The strict reading: a bare `fuse` mount and a `fuse.<suffix>` the local list does not name can be network-backed.
     std::vector<std::string> network;
     for (const MountEntry& e : table.entries)
-        if (is_network_mount_fstype(e.fstype) || e.fstype == "fuse" ||
-            (e.fstype.starts_with("fuse.") && !is_known_local_fuse_suffix(std::string_view{e.fstype}.substr(5))))
+        if (is_network_mount_fstype(e.fstype) || is_strict_network_fstype(e.fstype))
             network.push_back(e.mount_point);
     return detail::overlay_layer_on_mount(overlay.super_options, network) ? OverlayBacking::network : OverlayBacking::local;
 }
