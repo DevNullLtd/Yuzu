@@ -8,6 +8,11 @@
  * FIFO or device node swapped in after the listing is refused on that descriptor and never waited on. A hash
  * reads through the same confined open and then reads the held descriptor, never the path again; the stop
  * flag is read before every 64 KiB.
+ *
+ * WINDOWS: each call builds the shared directory leg (fsw::WinDirLeg) for the volume root with the cloud policy
+ * of the file search, so every directory is opened relative to the handle of its parent and a letter re-pointed
+ * at a removable or network drive is refused. A file is opened attributes-only (no data right, so that handle
+ * can neither read nor recall it), judged again on the handle, and hashed by hash_file_handle_bounded.
  */
 
 #include <yuzu/agent/walk_read.hpp>
@@ -15,6 +20,29 @@
 #include "win_bounded_run.hpp" // new_slot
 
 #include <yuzu/agent/bounded_single_flight.hpp>
+#if defined(_WIN32)
+#include <yuzu/agent/confined_fs.hpp>
+#include <yuzu/agent/win_file_hash.hpp>
+
+#include <fs_walk_win.hpp>
+#include <win_placeholder_view.hpp>
+#include <win_thread_error_mode.hpp>
+
+#include <limits>
+#include <optional>
+#include <string_view>
+#include <utility>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <yuzu/agent/win_file_hash.hpp> // walk_hash_kind_of is declared for every OS
+#endif
 
 #if !defined(_WIN32)
 #include <bounded_file_hash.hpp>
@@ -242,18 +270,185 @@ WalkHashRead hash_os(const WalkVolume& volume, const std::string& path, const st
     return out;
 }
 
+#else
+
+namespace wr = yuzu::shared::fs_walk::win_rules;
+namespace cfs = yuzu::agent::confined_fs;
+
+/// The thread environment of a walk or a hash. Declaration order is the order each part is set; the
+/// destructor ends background mode first and the members then put back the rest.
+class ThreadScope {
+public:
+    ThreadScope() = default;
+    ~ThreadScope() {
+        if (background_)
+            (void)::SetThreadPriority(::GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+    }
+    ThreadScope(const ThreadScope&) = delete; // a copy would end the mode twice
+    ThreadScope& operator=(const ThreadScope&) = delete;
+
+private:
+    yuzu::win::ThreadErrorModeGuard errors_{SEM_FAILCRITICALERRORS};
+    bool background_{::SetThreadPriority(::GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0};
+    yuzu::win::ScopedExposedPlaceholderView view_;
+};
+
+/// What an opened handle says about its entry.
+enum class Judgement { file, recalled, link, other };
+
+[[nodiscard]] Judgement judge(const cfs::OpenFileResult& opened) noexcept {
+    if (wr::has_recall(opened.attributes))
+        return Judgement::recalled;
+    const wr::Listed now = wr::classify(opened.attributes, opened.reparse_tag);
+    if (now.type == fsw::DirEntry::Type::file && !now.gap)
+        return Judgement::file;
+    return now.type == fsw::DirEntry::Type::link ? Judgement::link : Judgement::other;
+}
+
+/// The directory leg of one call. The drive class is asked before the volume root is opened.
+[[nodiscard]] fsw::WinDirLeg leg_of(const WalkVolume& volume) {
+    const char drive = fsw::drive_of_walk_path(volume.walk_root).value_or('\0');
+    fsw::WinDirLegOptions options;
+    options.reparse = cfs::ReparseDirs::allow_populated_cloud;
+    options.fs_name = volume.fs_type;
+    options.admit = [drive] { return drive != '\0' && fsw::live_drive_class(drive) == fsw::DriveClass::fixed; };
+    return fsw::WinDirLeg{
+        std::string{drive, ':', '\\'}, {},
+        [drive](const std::string& dir) -> std::optional<std::vector<std::string>> {
+            if (fsw::drive_of_walk_path(dir) != drive)
+                return std::nullopt;
+            return fsw::walk_components(dir);
+        },
+        std::move(options)};
+}
+
+WalkPageRead page_os(const WalkVolume& volume, const std::string& dir, const fsw::ListFloor& floor,
+                     std::size_t cap, const std::atomic<bool>* cancel) {
+    auto leg = leg_of(volume);
+    WalkPageRead out;
+    out.list = leg.list_page(dir, floor, cap,
+                             [cancel] { return cancel != nullptr && cancel->load(std::memory_order_acquire); });
+    return out;
+}
+
+WalkStampRead stamp_os(const WalkVolume& volume, const std::string& dir, const std::string& name) {
+    auto leg = leg_of(volume);
+    WalkStampRead out;
+    const auto held = leg.acquire(dir);
+    if (held.failure)
+        return out;
+    const cfs::OpenFileResult opened = cfs::open_file_attributes_at(held.handle, name, leg.identity());
+    if (!opened.h.valid() || judge(opened) != Judgement::file)
+        return out; // unreadable for this slice
+    if (const auto stamp = fsw::content_stamp(opened.h.get())) {
+        out.kind = WalkStampKind::stamped;
+        out.stamp = *stamp;
+    }
+    return out;
+}
+
+/// The file at `path`, whose directory is a directory of the volume's drive.
+WalkHashRead hash_os(const WalkVolume& volume, const std::string& path,
+                     const std::shared_ptr<std::atomic<bool>>& cancel, std::chrono::milliseconds deadline) {
+    WalkHashRead out; // read_failure until something better is known
+    const std::size_t slash = path.rfind('/');
+    if (slash == std::string::npos || slash + 1 >= path.size())
+        return out;
+    const std::string dir = path.substr(0, slash == 2 ? 3 : slash); // "X:/f" is the root's entry
+    auto leg = leg_of(volume);
+    const auto held = leg.acquire(dir);
+    if (held.failure) {
+        if (held.failure->list == fsw::ListError::permission_denied)
+            out.kind = WalkHashKind::access_denied;
+        else if (held.failure->list == fsw::ListError::dataless)
+            out.kind = WalkHashKind::placeholder;
+        return out;
+    }
+    const cfs::OpenFileResult opened = cfs::open_file_attributes_at(held.handle, path.substr(slash + 1), leg.identity());
+    if (!opened.h.valid()) {
+        if (wr::list_error_of(opened.reason, static_cast<std::uint32_t>(opened.os_error), opened.reparse_tag) ==
+            fsw::ListError::permission_denied)
+            out.kind = WalkHashKind::access_denied;
+        return out;
+    }
+    switch (judge(opened)) {
+    case Judgement::file:
+        break;
+    case Judgement::recalled: // no hash call is made for a placeholder
+        out.kind = WalkHashKind::placeholder;
+        return out;
+    case Judgement::link:
+        out.kind = WalkHashKind::link;
+        return out;
+    case Judgement::other:
+        out.kind = WalkHashKind::not_regular;
+        return out;
+    }
+    const win::HandleHashResult hashed = win::hash_file_handle_bounded(
+        opened.h.get(), (std::numeric_limits<std::uint64_t>::max)(), deadline, cancel, win::HashIoMode::background);
+    out.kind = walk_hash_kind_of(hashed);
+    if (out.kind != WalkHashKind::ok)
+        return out;
+    out.hex = hashed.hex;
+    out.before = hashed.stamp; // the call proved the stamp equal before the first read and after the last
+    out.after = hashed.stamp;
+    return out;
+}
+
 #endif // !_WIN32
 
 } // namespace
 
-#if !defined(_WIN32)
 std::shared_ptr<void> walk_thread_scope() {
     auto scope = std::make_shared<ThreadScope>();
+#if !defined(_WIN32)
     if (!scope->safe())
         return nullptr;
+#endif
     return scope;
 }
-#endif
+
+/// What a bounded handle hash's answer means for the file's row.
+WalkHashKind walk_hash_kind_of(const win::HandleHashResult& r) noexcept {
+    using win::HandleHashOutcome;
+    switch (r.status) {
+    case BoundedStatus::Completed:
+        break;
+    case BoundedStatus::TimedOut:
+        return WalkHashKind::timeout;
+    case BoundedStatus::Busy:
+    case BoundedStatus::Abandoned:
+    case BoundedStatus::Rejected:
+        return WalkHashKind::busy; // another hash is in flight or its worker has not returned: a later batch
+    }
+    switch (r.outcome) {
+    case HandleHashOutcome::ok:
+        return WalkHashKind::ok;
+    case HandleHashOutcome::cancelled:
+        return WalkHashKind::interrupted;
+    case HandleHashOutcome::timeout:
+        return WalkHashKind::timeout;
+    case HandleHashOutcome::not_regular:
+        return WalkHashKind::not_regular;
+    case HandleHashOutcome::link:
+        return WalkHashKind::link;
+    case HandleHashOutcome::placeholder:
+        return WalkHashKind::placeholder;
+    case HandleHashOutcome::changed:
+        return WalkHashKind::changed;
+    case HandleHashOutcome::sharing_violation:
+        return WalkHashKind::sharing_violation;
+    case HandleHashOutcome::access_denied:
+        return WalkHashKind::access_denied;
+    case HandleHashOutcome::oversize: // no cap is asked for
+    case HandleHashOutcome::read_failed:
+    case HandleHashOutcome::reopen_failed:
+    case HandleHashOutcome::unsupported:
+    case HandleHashOutcome::unknown:
+        break;
+    }
+    return WalkHashKind::read_failure;
+}
 
 namespace detail {
 
@@ -281,7 +476,11 @@ WalkHashRead hash_walk_file(const WalkVolume& volume, const std::string& path,
                             std::shared_ptr<std::atomic<bool>> cancel, std::chrono::milliseconds deadline) {
     return bounded<WalkHashRead>(g_hash_slot, deadline + kWalkStampDeadline, cancel,
                                  [volume = volume, path = path, cancel = cancel, deadline] {
+#if defined(_WIN32)
+                                     return hash_os(volume, path, cancel, deadline);
+#else
                                      return hash_os(volume, path, cancel.get(), deadline);
+#endif
                                  });
 }
 
