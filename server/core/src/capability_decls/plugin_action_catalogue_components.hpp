@@ -22,8 +22,9 @@
 /// gate). What a `root` can reach is what the action already returns: the names, versions, paths, sizes
 /// and modification times of component files, read from bounded headers and version entries, never
 /// file content. The agent refuses a root that is, or lies below, a link, a network mount, a drive that
-/// is not a fixed disk or a system pseudo-filesystem path, follows no link below it, does not enter
-/// another local mount, and answers constrained when it could not read all of what the root holds.
+/// is not a fixed disk or a system pseudo-filesystem path, follows no link below it, lists no name of
+/// another local mount (one made after the run-start mount table was read has its directory opened and its
+/// device compared first), and answers constrained when it could not read all of what the root holds.
 /// Putting `root` behind a gate, or the rows behind the Forensics tier, is a security decision; the
 /// rows below are pinned by tests/unit/server/test_capability_catalogue.cpp.
 ///

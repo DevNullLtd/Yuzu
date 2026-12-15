@@ -17,7 +17,7 @@
  *     dir_unreadable  a directory could not be listed, or an entry's name is one the leg cannot spell
  *                     (DirEntry::gap): never searched, so never read as absent
  *     dir_truncated   a listing was cut at max_dir_entries
- *     other_device    a directory on a device the walk was pinned away from was not entered
+ *     other_device    a directory on a device the walk was pinned away from was refused: none of its names was listed
  *     memory_cap      a listing was too large for the walk's retained-memory bound and was not entered
  *     budget_row_bytes the text of the rows a kind holds reached its byte bound: the kind takes no more
  *     anchor_rows     an anchor produced more than max_rows_per_anchor candidates
@@ -457,7 +457,7 @@ public:
     }
 
     /// An entry that is examined: it counts for each kind active in its directory, and a link or network
-    /// mount is counted as skipped (it is never entered).
+    /// mount is counted as skipped (none of its names is listed).
     void note_entry(const At& at, const DirEntry& e) {
         each_live(at, [&](std::size_t k) {
             ++out.kinds[k].stats.entries;

@@ -108,8 +108,9 @@ spec:
           disk, or a system pseudo-filesystem path is refused with root_refused; a link at any
           component is root_link, a missing path root_not_found, a file root_not_directory and a
           directory that cannot be read root_unreadable. The read stays on the root's own
-          filesystem: a local mount below it is not entered and the answer is constrained
-          (other_device). A refused root answers constrained with its cause and reads nothing
+          filesystem: no name of a mount below it is listed (a mount the run-start mount table
+          names is refused by path; one made later has its directory opened and its device compared
+          first) and the answer is constrained (other_device). A refused root answers constrained with its cause and reads nothing
           else. The answer is a read-only list of names, versions and paths, as over the machine roots.
         validation:
           maxLength: 4096
@@ -310,8 +311,9 @@ spec:
           disk, or a system pseudo-filesystem path is refused with root_refused; a link at any
           component is root_link, a missing path root_not_found, a file root_not_directory and a
           directory that cannot be read root_unreadable. The read stays on the root's own
-          filesystem: a local mount below it is not entered and the answer is constrained
-          (other_device). A refused root answers constrained with its cause and reads nothing
+          filesystem: no name of a mount below it is listed (a mount the run-start mount table
+          names is refused by path; one made later has its directory opened and its device compared
+          first) and the answer is constrained (other_device). A refused root answers constrained with its cause and reads nothing
           else. The answer is a read-only list of names, versions and paths, as over the machine roots.
         validation:
           maxLength: 4096
@@ -456,8 +458,9 @@ spec:
           disk, or a system pseudo-filesystem path is refused with root_refused; a link at any
           component is root_link, a missing path root_not_found, a file root_not_directory and a
           directory that cannot be read root_unreadable. The read stays on the root's own
-          filesystem: a local mount below it is not entered and the answer is constrained
-          (other_device). A refused root answers constrained with its cause and reads nothing
+          filesystem: no name of a mount below it is listed (a mount the run-start mount table
+          names is refused by path; one made later has its directory opened and its device compared
+          first) and the answer is constrained (other_device). A refused root answers constrained with its cause and reads nothing
           else. The answer is a read-only list of names, versions and paths, as over the machine roots.
         validation:
           maxLength: 4096
@@ -601,8 +604,9 @@ spec:
           disk, or a system pseudo-filesystem path is refused with root_refused; a link at any
           component is root_link, a missing path root_not_found, a file root_not_directory and a
           directory that cannot be read root_unreadable. The read stays on the root's own
-          filesystem: a local mount below it is not entered and the answer is constrained
-          (other_device). A refused root answers constrained with its cause and reads nothing
+          filesystem: no name of a mount below it is listed (a mount the run-start mount table
+          names is refused by path; one made later has its directory opened and its device compared
+          first) and the answer is constrained (other_device). A refused root answers constrained with its cause and reads nothing
           else. The answer is a read-only list of names, versions and paths, as over the machine roots.
         validation:
           maxLength: 4096
