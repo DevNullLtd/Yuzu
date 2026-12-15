@@ -164,11 +164,18 @@ covers the wait for the slot and the call together.
 - The gate allow-lists no plugin for `hash_file_handle_bounded`, `read_tag_ea_bounded` or
   `write_tag_ea_bounded`: the file that first names one adds itself to the gate, on purpose, in the change
   that adds the consumer. Over `win_file_ea.hpp` and `win_file_ea.cpp` the gate also refuses a privilege or
-  backup spelling, any data or control right (`GENERIC_*`, `FILE_WRITE_DATA`, `FILE_APPEND_DATA`,
-  `FILE_READ_DATA`, `FILE_WRITE_ATTRIBUTES`, `WRITE_DAC`, `WRITE_OWNER`, `DELETE`, `MAXIMUM_ALLOWED`,
-  `FILE_ALL_ACCESS`), any `CreateFile`, `spdlog`, a second `NtSetEaFile` call, `NtQueryEaFile` call or
+  backup spelling, any `CreateFile`, `spdlog`, a second `NtSetEaFile` call, `NtQueryEaFile` call or
   `FILE_WRITE_EA` spelling, a `std::function` or a default argument on the two functions, a second owner made
-  from another owner's `get()`, and a `run` call that does not hand `os_ops` a moved handle.
+  from another owner's `get()`, and a `run` call that does not hand `os_ops` a moved handle. It refuses every
+  access right it names other than the unit's own four (`FILE_READ_EA`, `FILE_WRITE_EA`,
+  `FILE_READ_ATTRIBUTES`, `SYNCHRONIZE`): `GENERIC_*`, `FILE_GENERIC_*`, `STANDARD_RIGHTS_*`,
+  `SPECIFIC_RIGHTS_ALL`, `FILE_WRITE_DATA`, `FILE_APPEND_DATA`, `FILE_READ_DATA`, `FILE_WRITE_ATTRIBUTES`,
+  `FILE_LIST_DIRECTORY`, `FILE_ADD_FILE`, `FILE_ADD_SUBDIRECTORY`, `FILE_EXECUTE`, `FILE_TRAVERSE`,
+  `FILE_DELETE_CHILD`, `FILE_CREATE_PIPE_INSTANCE`, `WRITE_DAC`, `WRITE_OWNER`, `READ_CONTROL`,
+  `ACCESS_SYSTEM_SECURITY`, `DELETE`, `MAXIMUM_ALLOWED` and `FILE_ALL_ACCESS`, and refuses the same access-right
+  and open spellings in `win_held_file.hpp`, which makes the duplicate and opens nothing of its own. The gate is
+  a best-effort lexical pin on the spellings it lists: a numeric mask, or a right reached through a macro or a
+  variable, is not seen.
 
 ### D6. Deadline sizing
 
