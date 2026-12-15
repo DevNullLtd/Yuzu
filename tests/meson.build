@@ -2016,6 +2016,8 @@ if build_server
       'unit/server/fake_vendor/test_fake_vendor.cpp', # #9380: [fake_vendor] fixture self-tests (no PG)
       'unit/server/test_outbound_transport.cpp', # #9380: outbound transport over the fake vendor, [outbound_transport] (no PG)
       'unit/server/test_outbound_transport_partb.cpp', # #9380: outbound transport Part B (N-run timing and fault runs), hidden tag [outbound_transport_partb][.] (no PG)
+      'unit/server/test_outbound_prepare.cpp', # outbound REST engine (PR 1.1c-2): 0.2 adapter and result mapping, fake vendor round trip (no PG)
+      'unit/server/test_outbound_injection.cpp', # outbound REST engine (PR 1.1c-2): credential injection (pure, no PG)
       'unit/server/test_http_response_policy.cpp', # HEAD refusal + measured-quality brotli composed into HttplibRouteSink (pure, no socket, no PG)
       'unit/server/test_model_param_to_params.cpp', # model_detail::to_params: key-sorted copy of httplib params for the pure parsers (no PG)
       'unit/server/test_step_up_null_store.cpp', # the two unwired-auth-store 503 sites (server.cpp step_up_fn, auth_routes elevation_step_up); [stepup][null_store] pure + [pg] route cases
@@ -2219,6 +2221,8 @@ if build_server
       'unit/server/test_outbound_definition_validate.cpp', # outbound REST engine (PR 1.1b): request definition model and load-time validation (pure, no PG)
       'unit/server/test_outbound_render.cpp', # outbound REST engine (PR 1.1c-1): request renderer, digest bytes, sweeps (pure, no PG)
       'unit/server/test_outbound_retry_after.cpp', # outbound REST engine (PR 1.1c-1): Retry-After delta and HTTP-date forms, horizon (pure, no PG)
+      'unit/server/test_outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response rules, unmatched tables, A3 (pure, no PG)
+      'unit/server/test_outbound_extraction.cpp', # outbound REST engine (PR 1.1c-2): value and header extraction (pure, no PG)
       'unit/server/test_oidc_egress_policy.cpp', # #5692: pure address-class policy for OIDC fetches
       'unit/server/test_oidc_egress.cpp', # #5692: the policy applied to real fetches (pin, refusal, cross-host)
       'unit/server/test_bounded_resolver.cpp', # bounded resolver + resolver error classifier
@@ -2959,7 +2963,8 @@ if build_server
   #     is untouched, and the partition invariant below proves the property.
   #     ci.yml DOES still hardcode BY NAME: the 3 non-pg server test names
   #     (A/B/C), 'mcp bridge teardown allocation budget', 'guardian cache
-  #     allocation-failure sweep', 'server pg shard
+  #     allocation-failure sweep', 'outbound credential injection freed blocks',
+  #     'server pg shard
   #     partition invariant', and (Phase 2) 'server pg smoke' — renaming any
   #     of those, or adding a new top-level `suite:`
   #     anywhere in the build (tests/meson.build or the root meson.build —
@@ -3978,6 +3983,29 @@ if build_server
     test(
       'guardian cache allocation-failure sweep',
       guardian_cache_alloc_sweep_exe,
+      args: ['--durations=yes'],
+      suite: ['server', 'server-checks'],
+      timeout: 60,
+    )
+
+    # ── outbound credential injection freed-block scan (PR 1.1c-2) ───────────
+    # Replaces the global operator new/delete and scans every block released during
+    # inject_credential for the credential bytes (a hidden copy or a regrown block that is freed
+    # unzeroed). Same reasons as the probes above: its own binary, absent from sanitizer builds,
+    # Linux-only (malloc_usable_size). Pure: no socket, no PG.
+    outbound_injection_freed_exe = executable(
+      'yuzu_outbound_injection_freed_tests',
+      files('unit/server/test_outbound_injection_freed.cpp'),
+      include_directories: [include_directories('../server/core/src')],  # private header (outbound_credential_injection.hpp)
+      cpp_args: https_cpp_args + test_partial_init_args +
+                (cxx.get_id() == 'msvc' ? ['/bigobj'] : []),
+      # yuzu_sdk_dep: outbound_credential_injection.hpp includes <yuzu/secure_zero.hpp>
+      dependencies: [yuzu_server_core_dep, yuzu_sdk_dep, catch2_dep,
+                     dependency('openssl', required: true, include_type: 'system')],
+    )
+    test(
+      'outbound credential injection freed blocks',
+      outbound_injection_freed_exe,
       args: ['--durations=yes'],
       suite: ['server', 'server-checks'],
       timeout: 60,
@@ -5400,8 +5428,9 @@ test('server outbound destination guard wiring lexical gate (#8277)',
 
 # #9380: the outbound transport (outbound_transport.{hpp,cpp}) keeps httplib out of its header,
 # lets only outbound_transport.cpp and the outcome unit test include outbound_send_classify.hpp,
-# lets no other file under server/core/src include the transport header (unit tests include it
-# too), has one hardened client site with set_path_encode(false), cuts only through the close
+# lets no other file under server/core/src include the transport header except the two engine
+# headers outbound_prepare.hpp and outbound_credential_injection.hpp (unit tests include it too),
+# has one hardened client site with set_path_encode(false), cuts only through the close
 # guard and never follows a redirect. Lexical; carries its own mutation self-test.
 test('outbound transport lexical gate (#9380)',
   _python3_test,
@@ -5420,13 +5449,16 @@ test('agent outbound destination guard wiring lexical gate (#8277)',
   timeout: 120,
 )
 
-# Outbound REST engine (PR 1.1a, extended by 1.1b and 1.1c-1): the request-seam gate. The gate fails
-# if a 1.1 file (the encoders, strict JSON, the registry, the definition model, the renderer, the
-# Retry-After reader and their tests) includes httplib, pg/, a *_store.hpp, secret_codec,
-# secure_buffer or outbound_transport, or has a spdlog include or `spdlog::`; if an outbound_*
-# file or test under the scopes in the gate names a listed vendor word; if the routed-concerns
-# row for the engine is missing or does not cite its contract doc; or if a contract-row test title
-# in a 1.1 header is not a TEST_CASE title. Lexical; carries its own mutation self-tests.
+# Outbound REST engine (PR 1.1a, extended by 1.1b, 1.1c-1 and 1.1c-2): the request-seam gate. The
+# gate fails if a 1.1 file (the encoders, strict JSON, the registry, the definition model, the
+# renderer, the Retry-After reader, the response evaluator, the transport adapter, the credential
+# injector and their tests) includes httplib, pg/, a *_store.hpp, secret_codec, secure_buffer or
+# outbound_transport (the adapter and the injector may include the transport header; no other 1.1
+# file may), or has a spdlog include or `spdlog::`; if an outbound_* file or test under the scopes
+# in the gate names a listed vendor word; if the routed-concerns row for the engine is missing or
+# does not cite its contract doc; if a contract-row test title in a 1.1 header is not a TEST_CASE
+# title; or if a header name the transport refuses is not reserved by the registry. Lexical;
+# carries its own mutation self-tests.
 test('outbound REST engine seam lexical gate (PR 1.1a)',
   _python3_test,
   args: [files('test_outbound_seam_lexical.py')],

@@ -55,9 +55,9 @@ constexpr ContractRow kTwoRows[] = {
 
 } // namespace
 
-TEST_CASE("registry: the version is 2 and every enum is closed at its pinned size",
+TEST_CASE("registry: the version is 3 and every enum is closed at its pinned size",
           "[outbound_registry]") {
-    STATIC_REQUIRE(kOutboundRegistryVersion == 2);
+    STATIC_REQUIRE(kOutboundRegistryVersion == 3);
     STATIC_REQUIRE(count_of<Effect>() == 2);
     STATIC_REQUIRE(count_of<HttpMethod>() == 6);
     STATIC_REQUIRE(count_of<AuthScheme>() == 4);
@@ -176,6 +176,10 @@ TEST_CASE("registry: bounds are the pinned numbers", "[outbound_registry]") {
     STATIC_REQUIRE(kMaxPathAndQueryBytes == 8192);
     STATIC_REQUIRE(kMaxRetryAfterSaturation == std::chrono::seconds{366LL * 24 * 3600});
     STATIC_REQUIRE(kRetryAfterHorizonCap == std::chrono::seconds{72 * 3600});
+    // Added in PR 1.1c-2 (registry version 3): the response body the evaluator parses, and one
+    // extracted value.
+    STATIC_REQUIRE(kMaxResponseBodyBytes == 1024 * 1024);
+    STATIC_REQUIRE(kMaxExtractedBytes == 1024);
     STATIC_REQUIRE(kMinDedupWindow == std::chrono::seconds{1});
     STATIC_REQUIRE(kMaxDedupWindow == std::chrono::seconds{30 * 24 * 3600});
 }
