@@ -265,8 +265,9 @@ Owner: `server/core/src/outbound_retry_after.{hpp,cpp}` (`parse_retry_after`, `r
 - Delta-seconds: digits only, leading zeros allowed. A value over 366 days, however many digits,
   is held at 366 days.
 - Dates, case-sensitive, zone the literal `GMT`: IMF-fixdate `Sun, 06 Nov 1994 08:49:37 GMT`,
-  RFC 850 `Sunday, 06-Nov-94 08:49:37 GMT` (a two-digit year is read in the century of `now`, and
-  is the year 100 earlier when that is more than 50 years after `now`) and asctime
+  RFC 850 `Sunday, 06-Nov-94 08:49:37 GMT` (a two-digit year is the latest year with those two
+  digits that is not more than 50 years after `now`, in whichever century that falls; when that
+  year has no 29 Feb, a 29 Feb is unreadable) and asctime
   `Sun Nov  6 08:49:37 1994`. The weekday must be a valid name but is not matched to the date.
   The date must exist; hour 0 to 23, minute and second 0 to 59 (a second of 60 is unreadable).
 - A date at or before `now` is a delay of 0; a later date is the time to it rounded up to a whole

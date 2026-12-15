@@ -20,8 +20,9 @@
 ///     GMT" and asctime "Sun Nov  6 08:49:37 1994". Names are case-sensitive and the zone is the
 ///     literal GMT. The weekday must be a valid name of its form but is not matched to the date.
 ///     The date must exist, the hour is 0 to 23, the minute and second 0 to 59 (a second of 60 is
-///     unreadable). The two-digit year of RFC 850 is read in the century of `now`; if that is more
-///     than 50 years after `now`, it is the year 100 earlier (RFC 9110 section 5.6.7).
+///     unreadable). The two-digit year of RFC 850 is the latest year with those two digits that is
+///     not more than 50 years after `now`, whichever century that falls in (RFC 9110 section
+///     5.6.7); when that year has no 29 Feb, a 29 Feb is unreadable.
 ///   - A date at or before `now` is a delay of 0. A later date is the time to it, rounded up to a
 ///     whole second.
 ///   - Anything else, including a list of values ("120, 130"), is unreadable. A date holds a comma
