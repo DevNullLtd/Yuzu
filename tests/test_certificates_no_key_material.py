@@ -210,7 +210,9 @@ OPERATOR_FILES = {"certificates_plugin.cpp", "certificates_scan.hpp", "certifica
                   "certificates_scan_macos.cpp", "certificates_scan_win.cpp", KEYSTORE_FILE}
 PASSWORD_FORBIDDEN = re.compile(
     r"\b(?:spdlog|fmt|format|format_to|snprintf|sprintf|printf|write_output|text_prop|throw|trailer_row|"
-    r"coverage_row|cursor_row|static|thread_local|std::to_string|std::ostringstream|std::stringstream)\b")
+    r"coverage_row|cursor_row|static|thread_local|std::to_string|std::ostringstream|std::stringstream|"
+    r"fprintf|vfprintf|fputs|puts|std::cerr|std::cout|std::clog|strdup|strndup|memcpy|memmove|strcpy|strncpy|"
+    r"std::copy|std::copy_n|std::wstring|std::u8string|std::u16string|std::u32string)\b")
 UTF82UNI = re.compile(r"\bOPENSSL_utf82uni\s*\(")
 
 # ---- 2. Windows ----
@@ -439,12 +441,14 @@ def operator_password_findings(name: str, ident: str) -> list[str]:
                 seen.add(key)
                 out.append(f"{name}: a statement that names {ident_name} also names {m.group(0)} (the password is "
                            "never formatted, logged, thrown, stored or put in a row)")
-    for pattern in (rf"std::string(?:_view)?\s*[({{][^;]*(?<![\w:])operator_password\b",
-                    rf"std::string(?:_view)?\s+\w+\s*[({{=][^;]*(?<![\w:])operator_password\b"):
+    for pattern in (rf"std::(?:basic_)?string(?:_view)?(?:<[^>]*>)?\s*[({{][^;]*(?<![\w:])operator_password\b",
+                    rf"std::(?:basic_)?string(?:_view)?(?:<[^>]*>)?\s+\w+\s*[({{=][^;]*(?<![\w:])operator_password\b",
+                    rf"\.(?:assign|append)\s*\([^;]*(?<![\w:])operator_password\b"):
         for m in re.finditer(pattern, ident):
             out.append(f"{name}: builds a std::string from operator_password (no copy of the password is ever made)")
     if name == KEYSTORE_FILE:
-        for m in re.finditer(r"std::string(?:_view)?\s*[({][^;]*\bpw\b|std::string(?:_view)?\s+\w+\s*[({=][^;]*\bpw\b", ident):
+        for m in re.finditer(r"std::(?:basic_)?string(?:_view)?(?:<[^>]*>)?\s*[({][^;]*\bpw\b|std::(?:basic_)?string(?:_view)?(?:<[^>]*>)?\s+\w+\s*[({=][^;]*\bpw\b|"
+                             r"\.(?:assign|append)\s*\([^;]*\bpw\b", ident):
             out.append(f"{name}: builds a std::string from the resolved password pw (no copy of the password is ever made)")
     return out
 
@@ -522,7 +526,11 @@ def secret_call_findings(sources: dict[str, str]) -> list[str]:
     out, calls = [], []
     for name, text in sources.items():
         ident = lexh.lex(text, keep_strings=False)
-        calls.extend((name, ident, m.start()) for m in re.finditer(r"\byuzu_ctx_get_secret\s*\(", ident))
+        for m in re.finditer(r"\byuzu_ctx_get_secret\b", ident):
+            if re.match(r"\s*\(", ident[m.end():]) and not ident[:m.start()].rstrip().endswith("("):
+                calls.append((name, ident, m.start()))
+            else:  # `(yuzu_ctx_get_secret)(...)`, `&yuzu_ctx_get_secret`, `= yuzu_ctx_get_secret;`: a second way to reach it
+                out.append(f"{name}: names yuzu_ctx_get_secret other than as a direct call (the one secret read is a plain call in run_slice_action)")
         for m in re.finditer(r"\bget_secret\s*\(", ident):
             out.append(f"{name}: calls the wrapper get_secret( (the one secret read is yuzu_ctx_get_secret in run_slice_action)")
     if len(calls) != 1:
@@ -1430,6 +1438,11 @@ def self_check() -> list[str]:
         'std::string copy = operator_password;', 'auto copy = std::string(operator_password);',
         'std::string_view v{operator_password};', 'auto n = std::to_string(operator_password);',
         'snprintf(buf, 9, "%s", operator_password);',
+        'fprintf(stderr, "%s", operator_password);', 'std::cerr << operator_password;', 'std::cout << operator_password;',
+        'auto* d = strdup(operator_password);', 'memcpy(buf, operator_password, 8);', 'strcpy(buf, operator_password);',
+        'std::basic_string<char> copy(operator_password);', 'std::wstring w(operator_password, operator_password + 4);',
+        'buf.assign(operator_password);', 'buf.append(operator_password);',
+        'std::copy(operator_password, operator_password + 8, buf);',
     )
     for bad in spellings:
         for bad_file in (PLUGIN_FILE, "certificates_scan.hpp", KEYSTORE_FILE):
@@ -1524,7 +1537,11 @@ def self_check() -> list[str]:
             ("a call in another file", {PLUGIN_FILE: action_good, "certificates_scan.hpp": "auto t = yuzu_ctx_get_secret(c, k);\n"}),
             ("a call outside run_slice_action", {PLUGIN_FILE: "void other() { yuzu_ctx_get_secret(c, r); }\n" + action_good}),
             ("no call at all", {PLUGIN_FILE: "int run_slice_action(Ctx* c, Ctx& ctx, Params p, bool scan) {}\n"}),
-            ("the wrapper", {PLUGIN_FILE: action_good + "void g() { auto v = PluginContext{c}.get_secret(r); }\n"})):
+            ("the wrapper", {PLUGIN_FILE: action_good + "void g() { auto v = PluginContext{c}.get_secret(r); }\n"}),
+            ("a parenthesised call", {PLUGIN_FILE: action_good.replace("yuzu_ctx_get_secret(c, ref)", "(yuzu_ctx_get_secret)(c, ref)")}),
+            ("a pointer to it", {PLUGIN_FILE: action_good + "auto* fn = &yuzu_ctx_get_secret;\n"}),
+            ("a bare name", {PLUGIN_FILE: action_good + "auto fn = yuzu_ctx_get_secret;\n"}),
+            ("a pointer beside a good call", {PLUGIN_FILE: action_good, "certificates_scan.hpp": "auto fn = yuzu_ctx_get_secret;\n"})):
         if not secret_call_findings(sources):
             errs.append(f"self-check: did not flag the secret read mutation: {what}")
     # paging is spelled in the file source only, and SQLite only on :memory: in the NSS reader
