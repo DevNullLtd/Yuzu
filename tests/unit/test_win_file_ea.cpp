@@ -40,6 +40,8 @@
 #include <aclapi.h>   // the deny entry of the access-denied case
 #include <lmcons.h>   // UNLEN: the account name the measurement reports
 #include <winternl.h> // NTSTATUS, IO_STATUS_BLOCK (after windows.h)
+
+#include <fs_walk_win.hpp> // content_stamp: the stamp a handle shows
 #endif
 
 #include <algorithm>
@@ -1490,6 +1492,55 @@ TestHandle open_for_read(const std::filesystem::path& path) {
                                   FILE_ATTRIBUTE_NORMAL, nullptr)};
 }
 
+/// `w` as ASCII, a '?' for anything else: for a log line only.
+std::string ascii_of(const std::wstring& w) {
+    std::string out;
+    for (const wchar_t c : w)
+        out.push_back(c < 0x80 ? static_cast<char>(c) : '?');
+    return out;
+}
+
+/// FILE_SUPPORTS_EXTENDED_ATTRIBUTES: the volume flag that says a file system keeps extended attributes.
+constexpr DWORD kVolumeKeepsAttributes = 0x00800000;
+
+/// What the volume under a handle says about itself: its file system name and its flags.
+struct VolumeInfo {
+    bool known = false; ///< false when the OS would not answer
+    DWORD flags = 0;
+    std::string file_system; ///< ASCII, for a log line only
+    [[nodiscard]] bool keeps_attributes() const { return known && (flags & kVolumeKeepsAttributes) != 0; }
+};
+
+VolumeInfo volume_info(HANDLE h) {
+    VolumeInfo out;
+    wchar_t fs_name[MAX_PATH + 1] = {};
+    if (GetVolumeInformationByHandleW(h, nullptr, 0, nullptr, nullptr, &out.flags, fs_name, MAX_PATH)) {
+        out.known = true;
+        out.file_system = ascii_of(fs_name);
+    }
+    return out;
+}
+
+/// A new file for a case that reads or writes the tag attribute. The case SKIPs, with a WARN naming the file
+/// system, when the scratch volume keeps no extended attributes: there the calls answer `unsupported`, which
+/// the volume case pins on its own, and a case built on a stored attribute cannot say what it pins. A volume
+/// that will not answer is a failure, not a skip.
+std::filesystem::path make_ea_file(const yuzu::test::TempDir& dir, const std::string& name,
+                                   const std::string& bytes) {
+    const auto path = make_file(dir, name, bytes);
+    const TestHandle on_volume{CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kAllShares, nullptr,
+                                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    REQUIRE(on_volume.ok());
+    const auto volume = volume_info(on_volume.h);
+    REQUIRE(volume.known);
+    if (!volume.keeps_attributes()) {
+        WARN("the scratch volume keeps no extended attributes (file_system=" << volume.file_system
+             << "): the case is skipped");
+        SKIP("the scratch volume keeps no extended attributes");
+    }
+    return path;
+}
+
 } // namespace
 
 TEST_CASE("read: a handle that is null or invalid is unknown with ERROR_INVALID_HANDLE and runs no worker",
@@ -1504,7 +1555,7 @@ TEST_CASE("read: a handle that is null or invalid is unknown with ERROR_INVALID_
 TEST_CASE("read: a file with no attribute is absent, with the file's stamp, and the caller's handle is untouched",
           "[win_file_ea][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
-    const auto path = make_file(dir, "abc.bin", "abc");
+    const auto path = make_ea_file(dir, "abc.bin", "abc");
     const auto file = open_for_read(path);
     REQUIRE(file.ok());
     LARGE_INTEGER one{};
@@ -1527,7 +1578,7 @@ TEST_CASE("read: a file with no attribute is absent, with the file's stamp, and 
 TEST_CASE("read: an attribute-only handle is enough: no data right is needed or used",
           "[win_file_ea][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
-    const auto path = make_file(dir, "abc.bin", "abc");
+    const auto path = make_ea_file(dir, "abc.bin", "abc");
     const TestHandle file{CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kAllShares, nullptr,
                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
     REQUIRE(file.ok());
@@ -1552,7 +1603,7 @@ TEST_CASE("read: a directory handle and a file with the offline attribute are re
 TEST_CASE("read: when the call returns every handle it opened is closed, and the slot admits the next call",
           "[win_file_ea][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
-    const auto path = make_file(dir, "abc.bin", "abc");
+    const auto path = make_ea_file(dir, "abc.bin", "abc");
     for (int round = 0; round < 2; ++round) {
         INFO(round);
         {
@@ -1596,7 +1647,7 @@ void wait_for_clock_tick() {
 TEST_CASE("write: a tag written through a held handle reads back byte for byte with the stamp the write returns",
           "[win_file_ea][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
-    const auto path = make_file(dir, "abc.bin", "abc");
+    const auto path = make_ea_file(dir, "abc.bin", "abc");
     const auto file = open_for_read(path);
     REQUIRE(file.ok());
 
@@ -1626,7 +1677,7 @@ TEST_CASE("write: a tag written through a held handle reads back byte for byte w
 TEST_CASE("write: the same bytes again are unchanged, and a stamp from before the write is changed whatever the bytes",
           "[win_file_ea][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
-    const auto path = make_file(dir, "abc.bin", "abc");
+    const auto path = make_ea_file(dir, "abc.bin", "abc");
     const auto file = open_for_read(path);
     REQUIRE(file.ok());
     const auto before = read_tag_ea_bounded(file.h, 5s);
@@ -1659,7 +1710,7 @@ TEST_CASE("write: the same bytes again are unchanged, and a stamp from before th
 TEST_CASE("write: a file that grew after it was hashed is changed and keeps no attribute",
           "[win_file_ea][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
-    const auto path = make_file(dir, "abc.bin", "abc");
+    const auto path = make_ea_file(dir, "abc.bin", "abc");
     const auto file = open_for_read(path);
     REQUIRE(file.ok());
     const auto hashed = read_tag_ea_bounded(file.h, 5s);
@@ -1675,7 +1726,7 @@ TEST_CASE("write: a file that grew after it was hashed is changed and keeps no a
 TEST_CASE("write: a directory handle and an offline file are refused with nothing written",
           "[win_file_ea][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
-    const auto path = make_file(dir, "offline.bin", "abc");
+    const auto path = make_ea_file(dir, "offline.bin", "abc");
     const auto file = open_for_read(path);
     REQUIRE(file.ok());
     const auto hashed = read_tag_ea_bounded(file.h, 5s);
@@ -1697,7 +1748,7 @@ TEST_CASE("write: a directory handle and an offline file are refused with nothin
 TEST_CASE("write: when the call returns every handle it opened is closed: a share-none open succeeds",
           "[win_file_ea][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
-    const auto path = make_file(dir, "abc.bin", "abc");
+    const auto path = make_ea_file(dir, "abc.bin", "abc");
     {
         const auto file = open_for_read(path);
         REQUIRE(file.ok());
@@ -1779,7 +1830,7 @@ std::optional<std::string> get_ea_by_hand(const std::filesystem::path& path, std
 TEST_CASE("read: a value over the cap or over the buffer is truncated with no bytes, and a write replaces it",
           "[win_file_ea][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
-    const auto path = make_file(dir, "abc.bin", "abc");
+    const auto path = make_ea_file(dir, "abc.bin", "abc");
     const auto file = open_for_read(path);
     REQUIRE(file.ok());
     const std::string tag = tag_bytes();
@@ -1802,7 +1853,7 @@ TEST_CASE("read: a value over the cap or over the buffer is truncated with no by
 TEST_CASE("write: a write behind a refusal leaves the attribute and the file as they were",
           "[win_file_ea][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
-    const auto path = make_file(dir, "abc.bin", "abc");
+    const auto path = make_ea_file(dir, "abc.bin", "abc");
     const auto file = open_for_read(path);
     REQUIRE(file.ok());
     const std::string tag = tag_bytes();
@@ -1880,7 +1931,7 @@ void deny_attribute_writes(const std::filesystem::path& path) {
 TEST_CASE("write: another attribute of the file is byte-identical after the write",
           "[win_file_ea][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
-    const auto path = make_file(dir, "abc.bin", "abc");
+    const auto path = make_ea_file(dir, "abc.bin", "abc");
     const std::string other(300, '\x5a');
     REQUIRE(set_ea_by_hand(path, "OTHER.ATTR", other) == 0);
     const auto file = open_for_read(path);
@@ -1903,7 +1954,7 @@ TEST_CASE("write: another attribute of the file is byte-identical after the writ
 TEST_CASE("write: a file whose attribute space is full answers ea_limit and nothing is removed to make room",
           "[win_file_ea][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
-    const auto path = make_file(dir, "abc.bin", "abc");
+    const auto path = make_ea_file(dir, "abc.bin", "abc");
     const std::size_t filler = fill_attribute_space(path, "FILLER.ATTR");
     INFO(filler);
     const auto file = open_for_read(path);
@@ -1921,7 +1972,7 @@ TEST_CASE("write: a file whose attribute space is full answers ea_limit and noth
 TEST_CASE("write: a deny entry for attribute writes answers access_denied at the open, and the read still answers",
           "[win_file_ea][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
-    const auto path = make_file(dir, "abc.bin", "abc");
+    const auto path = make_ea_file(dir, "abc.bin", "abc");
     const auto file = open_for_read(path);
     REQUIRE(file.ok());
     deny_attribute_writes(path); // changes the file's change time: the stamp is read after it
@@ -1971,7 +2022,7 @@ std::string stream_bytes(const std::wstring& path) {
 TEST_CASE("write: a handle on a named stream leaves every stream as it was; the outcome is reported",
           "[win_file_ea][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
-    const auto path = make_file(dir, "abc.bin", "abc");
+    const auto path = make_ea_file(dir, "abc.bin", "abc");
     const std::wstring stream_path = path.wstring() + L":side";
     {
         const TestHandle created{CreateFileW(stream_path.c_str(), GENERIC_WRITE, kAllShares, nullptr, CREATE_NEW,
@@ -2007,23 +2058,11 @@ TEST_CASE("write: a handle on a named stream leaves every stream as it was; the 
 
 namespace {
 
-/// `w` as ASCII, a '?' for anything else: for a log line only.
-std::string ascii_of(const std::wstring& w) {
-    std::string out;
-    for (const wchar_t c : w)
-        out.push_back(c < 0x80 ? static_cast<char>(c) : '?');
-    return out;
-}
-
 /// What the measurement records about the volume and the account a run was made under.
 std::string volume_and_account(const TestHandle& file) {
-    wchar_t fs_name[MAX_PATH + 1] = {};
-    DWORD flags = 0;
-    DWORD serial = 0;
-    DWORD longest = 0;
     std::ostringstream out;
-    if (GetVolumeInformationByHandleW(file.h, nullptr, 0, &serial, &longest, &flags, fs_name, MAX_PATH))
-        out << "file_system=" << ascii_of(fs_name) << " flags=0x" << std::hex << flags << std::dec;
+    if (const auto volume = volume_info(file.h); volume.known)
+        out << "file_system=" << volume.file_system << " flags=0x" << std::hex << volume.flags << std::dec;
     else
         out << "file_system=unknown os_error=" << GetLastError();
     wchar_t account[UNLEN + 1] = {};
@@ -2057,7 +2096,7 @@ std::string spread(std::vector<double> ms) {
 // idle host and once while another process loads the same volume.
 TEST_CASE("time of the tag attribute read and write on a held handle", "[.][win_file_ea_measure]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_rate_"};
-    const auto path = make_file(dir, "rate.bin", "abc");
+    const auto path = make_ea_file(dir, "rate.bin", "abc");
     const auto file = open_for_read(path);
     REQUIRE(file.ok());
     WARN("file_ea_rate " << volume_and_account(file));
