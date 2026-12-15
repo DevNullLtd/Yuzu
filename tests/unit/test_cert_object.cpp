@@ -25,6 +25,7 @@
 
 #include <cert_object.hpp>
 
+#include "cert_budget_shims.hpp"
 #include "cert_corpus_fixtures.hpp"
 #include "secret_wipe_probe.hpp"
 
@@ -183,7 +184,8 @@ TEST_CASE("cert_object: CRLF line ends, a missing final newline and a 5,000-bloc
         const std::string one = pem("CERTIFICATE", der);
         for (int i = 0; i < 5000; ++i)
             text += one;
-        const auto scan = cert::scan_pem(text);
+        cert::Budget room(cert::BudgetLimits{.objects = 5000}, {}, std::nullopt, {}); // above the one cap: only the framing is under test
+        const auto scan = cert::scan_pem(text, room);
         REQUIRE(scan.blocks.size() == 5000);
         CHECK(scan.blocks[4999].offset == one.size() * 4999);
         CHECK(scan.blocks[4999].der == std::optional<std::string>{der});
@@ -193,7 +195,8 @@ TEST_CASE("cert_object: CRLF line ends, a missing final newline and a 5,000-bloc
         std::string text;
         for (int i = 0; i < 5000; ++i)
             text += "-----BEGIN CERTIFICATE-----\nAAAA\n";
-        const auto scan = cert::scan_pem(text);
+        cert::Budget room(cert::BudgetLimits{.objects = 5000}, {}, std::nullopt, {});
+        const auto scan = cert::scan_pem(text, room);
         CHECK(scan.blocks.size() == 5000);
     }
 }
@@ -420,12 +423,16 @@ TEST_CASE("cert_object: a throw that ends a PEM scan leaves every body it decode
     // the third argument of the scan throws on its Nth label: the blocks before it are decoded and sit in the scan
     const auto scan_throwing_at = [&](int throw_at, cert::PemScan& scan) {
         int calls = 0;
+        auto budget = cert::production_budget({}, {});
         try {
-            cert::detail::scan_pem_labelled_into(scan, text, [&](std::string_view) {
-                if (++calls == throw_at)
-                    throw std::bad_alloc();
-                return true;
-            });
+            cert::detail::scan_pem_labelled_into(
+                scan, text,
+                [&](std::string_view) {
+                    if (++calls == throw_at)
+                        throw std::bad_alloc();
+                    return true;
+                },
+                budget);
         } catch (const std::bad_alloc&) {
             return true;
         }
@@ -465,4 +472,87 @@ TEST_CASE("cert_object: a PEM body the decoder refuses leaves its base64 text an
     CHECK_FALSE(scan.blocks[0].der.has_value());
     CHECK(yuzu::test::WipeProbe::count() >= 2); // the control: the text block and the decode's block were both held
     CHECK(yuzu::test::WipeProbe::every_record_zero());
+}
+
+// ---- the read budget ----
+
+namespace {
+
+/// `n` certificate blocks of a three-octet body.
+std::string small_blocks(const std::string& label, std::size_t n) {
+    std::string out;
+    for (std::size_t i = 0; i < n; ++i)
+        out += pem(label, "abc");
+    return out;
+}
+
+cert::Budget limited(cert::BudgetLimits limits, cert::Budget::StopFn stop = {}) {
+    return cert::Budget(limits, {}, std::nullopt, std::move(stop));
+}
+
+} // namespace
+
+TEST_CASE("cert_object: the PEM framing admits each accepted block to the budget and keeps the blocks framed before a refusal",
+          "[cert_object][budget]") {
+    // the cap is the budget's one cap on objects: cap blocks are framed whole, one more is refused
+    auto exact = cert::production_budget({}, {});
+    const auto at_cap = cert::scan_pem(small_blocks("CERTIFICATE", cert::kMaxCertsPerSource), exact);
+    CHECK(at_cap.blocks.size() == cert::kMaxCertsPerSource);
+    CHECK_FALSE(at_cap.cut);
+    CHECK(exact.ok());
+    auto over = cert::production_budget({}, {});
+    const auto past = cert::scan_pem(small_blocks("CERTIFICATE", cert::kMaxCertsPerSource + 1), over);
+    CHECK(past.blocks.size() == cert::kMaxCertsPerSource);
+    CHECK(past.cut);
+    CHECK(over.stopped() == cert::BudgetStop::objects);
+    CHECK(cert::budget_reason(over.stopped()) == "resource_exhausted");
+    // a block with no END line is held (as a block with no body), so it counts against the cap too
+    auto malformed = limited({.objects = 2});
+    const auto bare = cert::scan_pem("-----BEGIN CERTIFICATE-----\nAAAA\n-----BEGIN CERTIFICATE-----\nAAAA\n"
+                                     "-----BEGIN CERTIFICATE-----\nAAAA\n",
+                                     malformed);
+    CHECK(bare.blocks.size() == 2);
+    CHECK(bare.cut);
+    // the relatives scan spends the same budget
+    auto relatives = limited({.objects = 2});
+    const auto crls = cert::scan_pem_relatives(small_blocks("X509 CRL", 3), relatives);
+    CHECK(crls.blocks.size() == 2);
+    CHECK(crls.cut);
+    CHECK(relatives.stopped() == cert::BudgetStop::objects);
+}
+
+TEST_CASE("cert_object: every BEGIN marker is a step, whatever its label, so a run of blocks the scan skips is bounded",
+          "[cert_object][budget]") {
+    auto steps = limited({.steps = 3});
+    const auto scan = cert::scan_pem(small_blocks("PRIVATE KEY", 6), steps);
+    CHECK(scan.blocks.empty());
+    CHECK(scan.other_blocks == 3); // three markers stepped, the fourth refused
+    CHECK(scan.cut);
+    CHECK(steps.stopped() == cert::BudgetStop::steps);
+    CHECK(steps.steps() == 3);
+    // the control: a budget with room for every marker counts them all and is not cut
+    auto roomy = limited({.steps = 6});
+    const auto whole = cert::scan_pem(small_blocks("PRIVATE KEY", 6), roomy);
+    CHECK(whole.other_blocks == 6);
+    CHECK_FALSE(whole.cut);
+}
+
+TEST_CASE("cert_object: the action's stop ends the PEM framing and a refused body is never held",
+          "[cert_object][budget][wipe]") {
+    const std::string text = small_blocks("CERTIFICATE", 4);
+    int asked = 0;
+    auto stopped = limited({}, [&] { return ++asked > 2; });
+    const auto scan = cert::scan_pem(text, stopped);
+    CHECK(scan.blocks.size() == 2); // the first two markers were stepped before the stop turned true
+    CHECK(scan.cut);
+    CHECK(stopped.stopped() == cert::BudgetStop::stop);
+    CHECK(cert::budget_reason(stopped.stopped()) == "deadline_exceeded");
+    // a body whose octets the budget refuses is asked about before any buffer is made for it
+    const yuzu::test::WipeProbe probe;
+    auto tight = limited({.bytes = 10});
+    const auto refused = cert::scan_pem(pem("CERTIFICATE", std::string(48, 'Q')), tight);
+    CHECK(refused.blocks.empty());
+    CHECK(refused.cut);
+    CHECK(tight.stopped() == cert::BudgetStop::bytes);
+    CHECK(yuzu::test::WipeProbe::count() == 0); // neither the base64 text nor a decode was held
 }

@@ -18,6 +18,13 @@
  * frames no label but its three. Each decoded body, and the base64 text it was decoded from, is held in
  * SecretBytes (secret_bytes.hpp), so a refusal, a throw and the end of the scan each wipe it.
  *
+ * THE BUDGET. A scan takes the file's Budget (cert_budget.hpp): each BEGIN marker met, whatever its label, is one
+ * step, and each block with an accepted label is one admitted object whose octets are the decoded size its body
+ * can hold, asked BEFORE the block is held. A refusal (the one cap on certificates, the step limit, the action's
+ * stop or deadline) ends the scan with `cut` set and the blocks framed so far kept: the budget is the one place
+ * that names the reason, and the caller reads it through budget_reason(). A file's scan is bounded by the budget,
+ * not by streaming: the blocks of a file are all held at once, up to the cap.
+ *
  * IDENTITY. `object_id` is the SHA-256 of an object's exact bytes, 64 lowercase hex digits. The identity
  * of one place an object sits is `occ_id`: the first 16 bytes of SHA-256 over the object id and the fields
  * that name the place, each written as an 8-byte big-endian length and then its bytes (so moving a byte
@@ -28,6 +35,7 @@
 #pragma once
 
 #include <base64.hpp>
+#include <cert_budget.hpp>
 #include <cert_der.hpp>
 #include <secret_bytes.hpp>
 #include <sha256.hpp>
@@ -180,6 +188,7 @@ struct PemBlock {
 struct PemScan {
     std::vector<PemBlock> blocks;
     std::size_t other_blocks{0};
+    bool cut{false}; ///< the budget refused: the blocks before the refusal are kept and the rest of the text was not framed
 };
 
 namespace detail {
@@ -203,12 +212,29 @@ inline constexpr std::size_t kMaxPemLabel = 64;
     return std::string_view::npos;
 }
 
+/// The octets the base64 text between `from` and `to` can decode to: its characters other than white space, in whole
+/// groups of four, three octets each (padding is not subtracted: an upper bound). No allocation.
+[[nodiscard]] inline std::uint64_t base64_octets(std::string_view text, std::size_t from, std::size_t to) noexcept {
+    std::uint64_t chars = 0;
+    for (std::size_t i = from; i < to; ++i) {
+        const char c = text[i];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+            ++chars;
+    }
+    return chars / 4 * 3;
+}
+
 /// The framing of `scan_pem`, for the labels `accept` names, into `scan`: every other label is counted in `other_blocks`.
-/// A block is framed in place, so a decoded body is only ever held by `scan`, whose blocks wipe their own bodies.
+/// A block is framed in place, so a decoded body is only ever held by `scan`, whose blocks wipe their own bodies. Each
+/// marker is one step of `budget` and each accepted block one admitted object; a refusal sets `scan.cut` and returns.
 template <class Accept>
-void scan_pem_labelled_into(PemScan& scan, std::string_view text, Accept accept) {
+void scan_pem_labelled_into(PemScan& scan, std::string_view text, Accept accept, Budget& budget) {
     std::size_t at = detail::next_begin(text, 0);
     while (at != std::string_view::npos) {
+        if (!budget.step()) {
+            scan.cut = true;
+            return;
+        }
         const std::size_t after_begin = at + detail::kPemBegin.size();
         const std::size_t next = detail::next_begin(text, after_begin);
         const std::size_t limit = next == std::string_view::npos ? text.size() : next;
@@ -223,12 +249,17 @@ void scan_pem_labelled_into(PemScan& scan, std::string_view text, Accept accept)
             at = next;
             continue;
         }
+        const std::size_t body_start = dashes + detail::kPemDashes.size();
+        const std::string end_marker = std::string(detail::kPemEnd) + std::string(label) + "-----";
+        const std::size_t end = text.substr(0, limit).find(end_marker, body_start);
+        // the octets the body can decode to, asked before the block is held; a block with no END holds none
+        if (!budget.admit_object(end == std::string_view::npos ? 0 : detail::base64_octets(text, body_start, end))) {
+            scan.cut = true;
+            return;
+        }
         PemBlock& block = scan.blocks.emplace_back();
         block.label = std::string(label);
         block.offset = at;
-        const std::size_t body_start = dashes + detail::kPemDashes.size();
-        const std::string end_marker = std::string(detail::kPemEnd) + block.label + "-----";
-        const std::size_t end = text.substr(0, limit).find(end_marker, body_start);
         if (end == std::string_view::npos) {
             block.length = limit - at; // malformed: no END before the next BEGIN
             at = next;
@@ -250,22 +281,22 @@ void scan_pem_labelled_into(PemScan& scan, std::string_view text, Accept accept)
 
 /// The framing of `scan_pem`, for the labels `accept` names: every other label is counted in `other_blocks`.
 template <class Accept>
-[[nodiscard]] PemScan scan_pem_labelled(std::string_view text, Accept accept) {
+[[nodiscard]] PemScan scan_pem_labelled(std::string_view text, Accept accept, Budget& budget) {
     PemScan scan;
-    scan_pem_labelled_into(scan, text, accept);
+    scan_pem_labelled_into(scan, text, accept, budget);
     return scan;
 }
 
 } // namespace detail
 
 /// The certificate blocks of `text` (see the banner).
-[[nodiscard]] inline PemScan scan_pem(std::string_view text) {
-    return detail::scan_pem_labelled(text, detail::is_certificate_label);
+[[nodiscard]] inline PemScan scan_pem(std::string_view text, Budget& budget) {
+    return detail::scan_pem_labelled(text, detail::is_certificate_label, budget);
 }
 
 /// The blocks of `text` that hold a CRL, a certification request or an attribute certificate (see the banner).
-[[nodiscard]] inline PemScan scan_pem_relatives(std::string_view text) {
-    return detail::scan_pem_labelled(text, [](std::string_view label) { return relative_pem_kind(label).has_value(); });
+[[nodiscard]] inline PemScan scan_pem_relatives(std::string_view text, Budget& budget) {
+    return detail::scan_pem_labelled(text, [](std::string_view label) { return relative_pem_kind(label).has_value(); }, budget);
 }
 
 } // namespace yuzu::shared::cert

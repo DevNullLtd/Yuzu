@@ -32,6 +32,7 @@
 #include <fs_walk_posix.hpp>
 #include <fs_walk_win.hpp> // the pure FILETIME helpers compile on every OS
 
+#include "cert_budget_shims.hpp"
 #include "cert_corpus_fixtures.hpp"
 #include "test_helpers.hpp"
 
@@ -787,6 +788,34 @@ TEST_CASE("discover p11-kit parser: trust attributes, distrust-after times, and 
     std::string other = pem("CERTIFICATE", a);
     CHECK(cd::parse_cert_file("other.pem", other, /*p11kit_only=*/true).objects.empty());
     CHECK(cd::parse_cert_file("other.pem", other, /*p11kit_only=*/false).objects.size() == 1);
+}
+
+TEST_CASE("p11-kit: the stanzas are bounded by the read budget, and the file is partial with the budget's reason",
+          "[certificates_discover][p11kit][budget]") {
+    std::string text;
+    const std::string stanza = "[p11-kit-object-v1]\nlabel: \"x\"\n" + pem("CERTIFICATE", "abc");
+    for (std::size_t i = 0; i < sc::kMaxCertsPerSource; ++i)
+        text += stanza;
+    const auto exact = yuzu::certificates_p11kit::parse(text);
+    CHECK(exact.objects.size() == sc::kMaxCertsPerSource);
+    CHECK_FALSE(exact.cut); // the control: exactly the cap is whole
+    text += stanza;
+    const auto past = yuzu::certificates_p11kit::parse(text);
+    CHECK(past.objects.size() == sc::kMaxCertsPerSource);
+    CHECK(past.cut);
+    const auto file = cd::parse_cert_file("big.p11-kit", text);
+    CHECK(file.objects.size() == sc::kMaxCertsPerSource);
+    REQUIRE(file.gaps.size() == 1);
+    CHECK(file.gaps[0].state == "partial");
+    CHECK(file.gaps[0].reason == "resource_exhausted");
+    // the action's stop ends the read between two stanzas and is the deadline's reason: each stanza asks it twice, once
+    // for the stanza and once for its block
+    int asked = 0;
+    auto budget = sc::production_budget({}, [&] { return ++asked > 4; });
+    const auto stopped = yuzu::certificates_p11kit::parse(text, budget);
+    CHECK(stopped.objects.size() == 2);
+    CHECK(stopped.cut);
+    CHECK(budget.stopped() == sc::BudgetStop::stop);
 }
 
 // ---- the Windows shell's decisions, as pure functions over plain data (they run on every OS) ----

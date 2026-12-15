@@ -329,13 +329,10 @@ inline constexpr std::array<shc::Kind, 6> kRelativeKinds = {shc::Kind::crl,     
 /// after the certificate blocks of `out`. A block whose body is not base64, or that its decoder does not accept, is a gap
 /// and no object. Every other label is counted by the framing and never decoded. The decoded bodies are wiped on every
 /// exit; each object holds its own copy of its body (object_of), which the driver wipes when it is done with the item.
-inline void add_pem_relatives(std::string_view text, cd::ParsedFile& out) {
-    const shc::PemScan scan = shc::scan_pem_relatives(text); // each decoded body is a SecretBytes: wiped when the scan ends
+/// The framing spends the file's budget: a refusal keeps the blocks framed before it and is a gap with the budget's reason.
+inline void add_pem_relatives(std::string_view text, cd::ParsedFile& out, shc::Budget& budget) {
+    const shc::PemScan scan = shc::scan_pem_relatives(text, budget); // each decoded body is a SecretBytes: wiped when the scan ends
     for (const shc::PemBlock& block : scan.blocks) {
-        if (out.objects.size() >= shc::kMaxCertsPerSource) {
-            cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
-            break;
-        }
         const shc::Kind kind = *shc::relative_pem_kind(block.label); // scan_pem_relatives frames no other label
         if (!block.der || !first_accepting(block.der->view(), std::span<const shc::Kind>(&kind, 1))) {
             cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
@@ -343,6 +340,8 @@ inline void add_pem_relatives(std::string_view text, cd::ParsedFile& out) {
         }
         out.objects.push_back(ssh::detail::object_of(block.der->view(), kind, block.offset, std::nullopt, "pem", false));
     }
+    if (scan.cut)
+        cd::detail::push_unique(out.gaps, {"partial", std::string(shc::budget_reason(budget.stopped()))});
 }
 
 [[nodiscard]] inline bool has_relative_extension(const std::string& name) {
@@ -606,7 +605,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
             else
                 cd::detail::push_unique(part.gaps, {"partial", "format_unsupported"});
         } else {
-            part = cd::parse_cert_file(name, payload.bytes.view());
+            part = cd::parse_cert_file(name, payload.bytes.view(), budget);
             if (part.objects.empty() && part.gaps.empty()) // a payload that is no certificate is no silent miss
                 cd::detail::push_unique(part.gaps, {"partial", "format_unsupported"});
         }
@@ -680,7 +679,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     case Magic::ssh:
         return ssh::parse_key_file(name, bytes, ssh::KeyFormat::ssh, false, budget);
     case Magic::pem: {
-        out = cd::parse_cert_file(name, bytes);
+        out = cd::parse_cert_file(name, bytes, budget);
         detail::set_format(out, "pem");
         cd::ParsedFile p7 = keystore::parse_pkcs7_pem(bytes);
         detail::set_format(p7, "pkcs7");
@@ -696,7 +695,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
             for (cd::SourceStatus& g : pgp.gaps)
                 cd::detail::push_unique(out.gaps, std::move(g));
         }
-        detail::add_pem_relatives(bytes, out);
+        detail::add_pem_relatives(bytes, out, budget);
         if (relative_name && out.objects.empty() && out.gaps.empty())
             unsupported(); // no block of the file is an object of its kind
         return out;
@@ -710,7 +709,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         return out;
     }
     case Magic::der: {
-        out = cd::parse_cert_file(name, bytes);
+        out = cd::parse_cert_file(name, bytes, budget);
         if (!out.objects.empty()) {
             detail::set_format(out, "der");
             return out;

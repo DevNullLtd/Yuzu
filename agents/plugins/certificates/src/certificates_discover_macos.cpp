@@ -115,7 +115,7 @@ Source login_source(const PlatformCtx& ctx) {
     Source s;
     s.id = "mac:login";
     s.kind = "user";
-    s.read = [login = ctx.login_keychain](const std::string& position, std::size_t, std::size_t) {
+    s.read = [login = ctx.login_keychain, stop = ctx.stop](const std::string& position, std::size_t, std::size_t) {
         Chunk chunk;
         if (!login) {
             chunk.ok = false;
@@ -133,7 +133,10 @@ Source login_source(const PlatformCtx& ctx) {
             chunk.failure = {"inaccessible", "read_failed"};
             return chunk;
         }
-        const sc::PemScan scan = sc::scan_pem(lk.pem);
+        sc::Budget budget = sc::production_budget({}, stop); // the login keychain's own read: one budget for its framing
+        const sc::PemScan scan = sc::scan_pem(lk.pem, budget);
+        if (scan.cut)
+            chunk.gaps.push_back({"partial", std::string(sc::budget_reason(budget.stopped()))});
         std::vector<const sc::PemBlock*> blocks; // the blocks that frame, in order
         std::vector<std::string> ids;
         for (const sc::PemBlock& block : scan.blocks) {

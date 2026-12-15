@@ -1482,14 +1482,16 @@ struct Located {
 /// `openssl.aux.*` properties) and `X509 CERTIFICATE` blocks, every block of a file, and a file with no PEM
 /// marker that frames as one DER certificate. A `.p11-kit` file goes through the p11-kit parser. A block with
 /// any other label is counted by scan_pem and never decoded. A DER file is accepted only when its opening walks
-/// as a certificate (CertWalk::certificate_shaped), so a DER key, request or CRL is not one.
-[[nodiscard]] inline ParsedFile parse_cert_file(const std::string& name, std::string_view bytes, bool p11kit_only = false) {
+/// as a certificate (CertWalk::certificate_shaped), so a DER key, request or CRL is not one. The framing spends
+/// `budget` (cert_object.hpp): a refusal delivers the blocks framed before it, with `partial` and the budget's reason.
+[[nodiscard]] inline ParsedFile parse_cert_file(const std::string& name, std::string_view bytes, sc::Budget& budget,
+                                                bool p11kit_only = false) {
     ParsedFile out;
     const auto as_span = [](std::string_view s) {
         return std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(s.data()), s.size());
     };
     if (name.ends_with(".p11-kit")) {
-        auto parsed = yuzu::certificates_p11kit::parse(bytes);
+        auto parsed = yuzu::certificates_p11kit::parse(bytes, budget);
         for (auto& o : parsed.objects) {
             if (o.malformed) {
                 detail::push_unique(out.gaps, {"partial", "unreadable_file"});
@@ -1502,13 +1504,13 @@ struct Located {
             out.objects.push_back(std::move(object));
         }
         if (parsed.cut)
-            detail::push_unique(out.gaps, {"partial", "walk_budget"});
+            detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))});
         return out;
     }
     if (p11kit_only)
         return out;
     if (bytes.find("-----BEGIN ") != std::string::npos) {
-        const sc::PemScan scan = sc::scan_pem(bytes);
+        const sc::PemScan scan = sc::scan_pem(bytes, budget);
         for (const sc::PemBlock& block : scan.blocks) {
             if (!block.der) {
                 detail::push_unique(out.gaps, {"partial", "unreadable_file"});
@@ -1531,6 +1533,8 @@ struct Located {
             }
             out.objects.push_back(std::move(o));
         }
+        if (scan.cut) // the budget refused: the blocks framed before it are delivered, the file is partial
+            detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))});
         return out;
     }
     if (const auto len = sc::der_object_length(as_span(bytes)); len && *len == bytes.size()) {

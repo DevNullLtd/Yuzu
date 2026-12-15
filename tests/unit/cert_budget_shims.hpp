@@ -98,6 +98,17 @@ namespace yuzu::shared::cert {
     return parse_ssh_text(text, grammar, budget);
 }
 
+/// The PEM framing under a fresh production budget.
+[[nodiscard]] inline PemScan scan_pem(std::string_view text) {
+    Budget budget = production_budget({}, {});
+    return scan_pem(text, budget);
+}
+
+[[nodiscard]] inline PemScan scan_pem_relatives(std::string_view text) {
+    Budget budget = production_budget({}, {});
+    return scan_pem_relatives(text, budget);
+}
+
 } // namespace yuzu::shared::cert
 
 namespace yuzu::certificates_ssh_openpgp {
@@ -159,3 +170,23 @@ namespace yuzu::certificates_keystore {
 }
 
 } // namespace yuzu::certificates_keystore
+
+namespace yuzu::certificates_discover {
+
+/// One trust file under a fresh production budget.
+[[nodiscard]] inline ParsedFile parse_cert_file(const std::string& name, std::string_view bytes, bool p11kit_only = false) {
+    auto budget = ::yuzu::shared::cert::production_budget({}, {});
+    return parse_cert_file(name, bytes, budget, p11kit_only);
+}
+
+} // namespace yuzu::certificates_discover
+
+namespace yuzu::certificates_p11kit {
+
+/// One p11-kit file under a fresh production budget.
+[[nodiscard]] inline Parsed parse(std::string_view text) {
+    auto budget = ::yuzu::shared::cert::production_budget({}, {});
+    return parse(text, budget);
+}
+
+} // namespace yuzu::certificates_p11kit

@@ -46,7 +46,7 @@ struct Object {
 
 struct Parsed {
     std::vector<Object> objects;
-    bool cut = false; ///< more than sc::kMaxCertsPerSource stanzas: the rest were not read
+    bool cut = false; ///< the budget refused (the cap, the steps, the stop): the rest of the file was not read
 };
 
 namespace detail {
@@ -94,8 +94,9 @@ namespace detail {
 } // namespace detail
 
 /// Parses `text`. A stanza that does not start with the marker line is ignored; attributes after the first
-/// PEM line are ignored.
-[[nodiscard]] inline Parsed parse(std::string_view text) {
+/// PEM line are ignored. Each stanza is one step of `budget` and each certificate block one admitted object
+/// (cert_object.hpp's scan_pem): a refusal ends the read with `cut` set and the objects before it kept.
+[[nodiscard]] inline Parsed parse(std::string_view text, sc::Budget& budget) {
     Parsed out;
     std::size_t at = 0;
     while (at < text.size()) {
@@ -106,7 +107,7 @@ namespace detail {
         const std::size_t next = text.find(kStanza, body);
         const std::string_view stanza = text.substr(body, (next == std::string_view::npos ? text.size() : next) - body);
         at = next == std::string_view::npos ? text.size() : next;
-        if (out.objects.size() >= sc::kMaxCertsPerSource) {
+        if (!budget.step()) {
             out.cut = true;
             break;
         }
@@ -142,16 +143,20 @@ namespace detail {
             obj.props.push_back(detail::bool_prop("p11kit.trusted", trusted));
         if (have_distrusted)
             obj.props.push_back(detail::bool_prop("p11kit.distrusted", distrusted));
-        sc::PemScan scan = sc::scan_pem(stanza);
-        if (scan.blocks.empty())
-            continue; // an object with no certificate: nothing to report
-        sc::PemBlock& block = scan.blocks.front();
-        obj.offset = body + block.offset;
-        if (block.der)
-            obj.der = std::move(*block.der);
-        else
-            obj.malformed = true;
-        out.objects.push_back(std::move(obj));
+        sc::PemScan scan = sc::scan_pem(stanza, budget);
+        if (!scan.blocks.empty()) { // an object with no certificate block yields nothing
+            sc::PemBlock& block = scan.blocks.front();
+            obj.offset = body + block.offset;
+            if (block.der)
+                obj.der = std::move(*block.der);
+            else
+                obj.malformed = true;
+            out.objects.push_back(std::move(obj));
+        }
+        if (scan.cut) {
+            out.cut = true;
+            break;
+        }
     }
     return out;
 }

@@ -321,7 +321,12 @@ namespace detail {
         if (status != ReadStatus::ok) {
             facts = detail::fixed_facts(map_read_status(status));
         } else {
-            auto parsed = yuzu::certificates_discover::parse_cert_file(detail::last_component(b.ref), scratch.view());
+            auto budget = yuzu::shared::cert::production_budget({}, bd.out_of_time); // the file's own budget, the slice's clock as its stop
+            auto parsed = yuzu::certificates_discover::parse_cert_file(detail::last_component(b.ref), scratch.view(), budget);
+            if (budget.stopped() == yuzu::shared::cert::BudgetStop::stop) { // the clock ran out in the framing: as for a read cut by it
+                res.out_of_time = true;
+                return res;
+            }
             // every object's DER is a wiping buffer: a throw mid-loop leaves no rejected key body behind
             facts.undecodable_block = !parsed.gaps.empty();
             for (auto& object : parsed.objects) {

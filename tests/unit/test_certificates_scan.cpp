@@ -1300,6 +1300,38 @@ TEST_CASE("scan parser: a catalogue's signature walk is held to the one cap by t
     CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "resource_exhausted"; }));
 }
 
+TEST_CASE("scan parser: a PEM file with more blocks than the cap is the cap's objects and partial|resource_exhausted; a stop in the framing is deadline_exceeded",
+          "[certificates_scan][parser][pem][budget]") {
+    const std::string one = pem_of(raw_of(corpus::kRsaLeafHex));
+    const auto reasons = [](const cd::ParsedFile& f) {
+        std::vector<std::string> out;
+        for (const cd::SourceStatus& g : f.gaps)
+            out.push_back(g.state + "|" + g.reason);
+        return out;
+    };
+    std::string exact;
+    for (std::size_t i = 0; i < sc::kMaxCertsPerSource; ++i)
+        exact += one;
+    const auto full = scan::parse_scan_file("bundle.pem", exact);
+    CHECK(full.objects.size() == sc::kMaxCertsPerSource);
+    CHECK(full.gaps.empty()); // the control: exactly the cap is complete
+    const std::string over = exact + one;
+    const auto past = scan::parse_scan_file("bundle.pem", over);
+    CHECK(past.objects.size() == sc::kMaxCertsPerSource);
+    CHECK(reasons(past) == std::vector<std::string>{"partial|resource_exhausted"});
+    // the action's stop turns true at the third marker: the two blocks framed before it are kept, and the reason is the stop's
+    int asked = 0;
+    const auto cut = scan::parse_scan_file("bundle.pem", one + one + one + one, [&] { return ++asked > 2; });
+    CHECK(cut.objects.size() == 2);
+    CHECK(reasons(cut) == std::vector<std::string>{"partial|deadline_exceeded"});
+    // a CRL block is bounded by the same budget: the framing stops at the cap and says so
+    std::string relatives;
+    for (std::size_t i = 0; i < sc::kMaxCertsPerSource + 1; ++i)
+        relatives += "-----BEGIN X509 CRL-----\nYWJj\n-----END X509 CRL-----\n";
+    const auto crls = scan::parse_scan_file("lists.pem", relatives);
+    CHECK(std::ranges::any_of(crls.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "resource_exhausted"; }));
+}
+
 TEST_CASE("scan parser: an allocation failure in the signature walk is partial|resource_exhausted, never unreadable_file",
           "[certificates_scan][parser][budget]") {
     std::string two = pkcs7_of(2);
@@ -4688,12 +4720,15 @@ TEST_CASE("scan relatives: a throw inside the scan leaves the decoded request bo
         sc::PemScan scan;
         int calls = 0;
         // the relative-label rule of scan_pem_relatives, throwing on the second block: the request is decoded and held by the scan
-        CHECK_THROWS_AS(sc::detail::scan_pem_labelled_into(scan, text,
-                                                           [&](std::string_view label) {
-                                                               if (++calls == 2)
-                                                                   throw std::bad_alloc();
-                                                               return sc::relative_pem_kind(label).has_value();
-                                                           }),
+        auto budget = sc::production_budget({}, {});
+        CHECK_THROWS_AS(sc::detail::scan_pem_labelled_into(
+                            scan, text,
+                            [&](std::string_view label) {
+                                if (++calls == 2)
+                                    throw std::bad_alloc();
+                                return sc::relative_pem_kind(label).has_value();
+                            },
+                            budget),
                         std::bad_alloc);
         REQUIRE(scan.blocks.size() == 1);
         REQUIRE(scan.blocks[0].der.has_value());
