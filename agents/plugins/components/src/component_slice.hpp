@@ -18,8 +18,8 @@
  * rows the answer builds after the walk (the listing tail is never what the reserve is spent on: the walk's
  * deadline is the governor's, and the governor never sleeps to or past it). paced() puts the governor's pace
  * before every listing and every file open and times each listing for its back-off; a device that has stayed
- * busy turns yield_due on, which the caller hands the walk as SliceState::yield: the slice ends as an ordinary
- * slice end, with its position, its coverage row and its cursor.
+ * busy turns yield_due on, which the caller hands the walk as SliceState::yield: the slice ends with its rows, its
+ * position, its coverage row and its cursor, and answers `device_busy` as its cause.
  */
 #pragma once
 
