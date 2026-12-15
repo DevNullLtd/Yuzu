@@ -1842,13 +1842,19 @@ putting `root` behind a gate or the rows in the Forensics tier is a security dec
 
 **Continuation (ADR-3013 D4, D5 and D9).** A pass is the slices of one read. The cursor is a `cc1`
 token sealed under a key drawn once per agent process, bound to a hash of the plan (OS, action, kinds, roots or
-operator root, the refused mount lists and the limits that change a verdict), checked before the slot is tried
-and before any listing or file open, and kept out of the execution record. A token that is not this process's
-or this plan's answers `bad_cursor`. One walk runs at a time: a second call answers `walk_in_progress`, and a
-busy device (the file search's load signals, read before the slice and during it) answers `device_busy`, each
-with one status row and no rows. A pass is not a snapshot: the `coverage` row says `complete` only of a
+operator root, the refused mount lists and the limits that change a verdict), kept out of the execution
+record. Its seal and the request it was issued for (OS, action, kinds, operator root, limits) are checked
+before the slot is tried and before any boundary call; the full plan is checked after the targets are planned
+and before any listing or file open. A token that is not this process's or this request's, or whose plan the
+disk changed between two slices, answers `bad_cursor`. One walk runs at a time: a second call answers
+`walk_in_progress`, and a busy device (the file search's load signals, read before the slice and during it)
+answers `device_busy`; both are answered before the targets are planned, each with one status row and no rows.
+A slice the device's load ends after it began answers `device_busy` beside its rows, its coverage row and a
+cursor row. A pass is not a snapshot: the `coverage` row says `complete` only of a
 finished pass with no unread place in any slice. The daily sync drives the pass, at most 8 slices and 6 minutes
-for a collection, and an unfinished pass is partial (`<kind>=part`, `lim=1`).
+for a collection, and an unfinished pass is partial (`<kind>=part`, `lim=1`): a later slice refused for
+`walk_in_progress`, `device_busy` or `bad_cursor`, or ended by the device's load, ends the collection that way
+and keeps the rows already gathered.
 
 **Not built.** A Windows directory call that does not return is not interrupted (#8498); the open and fstat of
 a directory on another device still happen before its enumeration is refused, and a refusal before the open

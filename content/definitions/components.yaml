@@ -53,7 +53,7 @@
 ## A `constrained` status means a bound was hit, a directory
 ## or an archive could not be read in full, or the mount table was unreadable: the list may be
 ## incomplete, and it names its one cause. The rows already read are still returned. A slice that
-## reaches the time or entry bound ends at its position with a cursor row and `slice_end`, and a candidate still
+## reaches the time or entry bound ends at its position with a cursor row and `slice_end` (`device_busy` when the device's load ended it), and a candidate still
 ## being read at the deadline gives no row and is offered again by the next slice.
 
 ---
@@ -75,12 +75,12 @@ metadata:
     token any link, network mount or package tree it passed over; a `constrained` status means a bound was hit
     or something could not be read in full, so the list may be incomplete, and it names its one
     cause. A read that does not fit one slice ends at its position with a cursor row and
-    slice_end: call again with the cursor. A candidate still being read at the deadline gives no row and is
+    slice_end (or device_busy beside a cursor row): call again with the cursor. A candidate still being read at the deadline gives no row and is
     offered again by the next slice. Use it for software no package manager owns; for packaged applications
     use crossplatform.software.inventory and for installed Java runtimes crossplatform.runtimes.jvm.
     `supported` with no component rows means none was found at the roots, not that none is
     installed. The result is a live read made when the instruction runs, not a stored snapshot,
-    at a cost of up to 45 seconds and 2,000,000 directory entries for each slice, and a slice cannot be cancelled once started. Not an end: slice_end (call again with the cursor). Terminal causes (a repeat gives the same answer): section_rows, anchor_rows, depth, dir_truncated, budget_row_bytes, memory_cap, other_device, archive_unenumerated, and a refused root (root_invalid, root_refused, root_link, root_not_found, root_not_directory). Retryable causes: budget_time (a pass given up), dir_unreadable, dir_changed, archive_changed, mount_table_unreadable, root_unreadable, walk_in_progress, device_busy, bad_cursor (start again without the cursor), internal_error. The version comes from
+    at a cost of up to 45 seconds and 2,000,000 directory entries for each slice, and a slice cannot be cancelled once started. Not an end: slice_end, or device_busy beside a cursor row (call again with the cursor). Terminal causes (a repeat gives the same answer): section_rows, anchor_rows, depth, dir_truncated, budget_row_bytes, memory_cap, other_device, archive_unenumerated, and a refused root (root_invalid, root_refused, root_link, root_not_found, root_not_directory). Retryable causes: budget_time (a pass given up), dir_unreadable, dir_changed, archive_changed, mount_table_unreadable, root_unreadable, walk_in_progress, device_busy, bad_cursor (start again without the cursor), internal_error. The version comes from
     the file name; the archive corrects it only when the name carries the archive's version.
   tags: [components, java, inventory]
 
@@ -122,10 +122,11 @@ spec:
           first slice. One call is one slice of at most 43 seconds, and while work remains its answer
           ends with a cursor row whose token goes here on the next call. A token is valid only in the
           agent process that issued it, for the same kinds, root and limits: one the agent did not
-          issue, or from before an agent restart, is refused with bad_cursor before anything is read,
+          issue, or from before an agent restart, is refused with bad_cursor before any directory is listed or file opened,
           and the read starts again without one. A call made while another walk holds the agent
           answers walk_in_progress, and one made while the device is busy answers device_busy: repeat
-          the call with the same cursor.
+          the call with the same cursor. A slice the device's load ended after it began answers
+          device_busy beside its rows and a cursor row: call again with that cursor.
         validation:
           maxLength: 65536
 
@@ -283,7 +284,7 @@ metadata:
     gets a row from its file name. `supported` with no rows means none was found at those roots,
     not that none is installed. The result is a live read made when the instruction runs, not a
     stored snapshot, at a cost of up to 45 seconds and 2,000,000 directory entries for each slice, and a slice cannot be cancelled once started. For Java archives use crossplatform.components.java, and for packaged
-    applications crossplatform.software.inventory. Not an end: slice_end (call again with the cursor). Terminal causes (a repeat gives the same
+    applications crossplatform.software.inventory. Not an end: slice_end, or device_busy beside a cursor row (call again with the cursor). Terminal causes (a repeat gives the same
     answer): section_rows, anchor_rows, depth, dir_truncated, budget_row_bytes, memory_cap, other_device, and a refused root (root_invalid, root_refused, root_link, root_not_found, root_not_directory). Retryable causes: budget_time (a pass given up), dir_unreadable, dir_changed, archive_changed (a library changed or vanished while read), mount_table_unreadable, root_unreadable, walk_in_progress, device_busy, bad_cursor (start again without the cursor), internal_error.
   tags: [components, native, inventory]
 
@@ -325,10 +326,11 @@ spec:
           first slice. One call is one slice of at most 43 seconds, and while work remains its answer
           ends with a cursor row whose token goes here on the next call. A token is valid only in the
           agent process that issued it, for the same kinds, root and limits: one the agent did not
-          issue, or from before an agent restart, is refused with bad_cursor before anything is read,
+          issue, or from before an agent restart, is refused with bad_cursor before any directory is listed or file opened,
           and the read starts again without one. A call made while another walk holds the agent
           answers walk_in_progress, and one made while the device is busy answers device_busy: repeat
-          the call with the same cursor.
+          the call with the same cursor. A slice the device's load ended after it began answers
+          device_busy beside its rows and a cursor row: call again with that cursor.
         validation:
           maxLength: 65536
 
@@ -428,7 +430,7 @@ metadata:
     version_source `unreadable`; that does not make the scan incomplete. The directories the walk
     skips by design are not named on the status row; their count is logged by the plugin at info level. `supported`
     with no rows means none was found at those roots, not that none is installed. The result is a
-    live read made when the instruction runs, not a stored snapshot, at a cost of up to 45 seconds and 2,000,000 directory entries for each slice, and a slice cannot be cancelled once started. Not an end: slice_end (call again with the cursor). Terminal causes (a
+    live read made when the instruction runs, not a stored snapshot, at a cost of up to 45 seconds and 2,000,000 directory entries for each slice, and a slice cannot be cancelled once started. Not an end: slice_end, or device_busy beside a cursor row (call again with the cursor). Terminal causes (a
     repeat gives the same answer): section_rows, anchor_rows, depth, dir_truncated, budget_row_bytes, memory_cap, other_device, and a refused root (root_invalid, root_refused, root_link, root_not_found, root_not_directory).
     Retryable causes: budget_time (a pass given up), dir_unreadable, dir_changed, archive_changed (a file's size or modification
     time changed while it was read), mount_table_unreadable, root_unreadable, walk_in_progress, device_busy, bad_cursor (start again without the cursor), internal_error.
@@ -472,10 +474,11 @@ spec:
           first slice. One call is one slice of at most 43 seconds, and while work remains its answer
           ends with a cursor row whose token goes here on the next call. A token is valid only in the
           agent process that issued it, for the same kinds, root and limits: one the agent did not
-          issue, or from before an agent restart, is refused with bad_cursor before anything is read,
+          issue, or from before an agent restart, is refused with bad_cursor before any directory is listed or file opened,
           and the read starts again without one. A call made while another walk holds the agent
           answers walk_in_progress, and one made while the device is busy answers device_busy: repeat
-          the call with the same cursor.
+          the call with the same cursor. A slice the device's load ended after it began answers
+          device_busy beside its rows and a cursor row: call again with that cursor.
         validation:
           maxLength: 65536
 
@@ -574,7 +577,7 @@ metadata:
     version_source `unreadable`; that does not make the scan incomplete. The directories the walk
     skips by design are not named on the status row; their count is logged by the plugin at info level. `supported`
     with no rows means none was found at those roots, not that none is installed. The result is a
-    live read made when the instruction runs, not a stored snapshot, at a cost of up to 45 seconds and 2,000,000 directory entries for each slice, and a slice cannot be cancelled once started. Not an end: slice_end (call again with the cursor). Terminal causes (a
+    live read made when the instruction runs, not a stored snapshot, at a cost of up to 45 seconds and 2,000,000 directory entries for each slice, and a slice cannot be cancelled once started. Not an end: slice_end, or device_busy beside a cursor row (call again with the cursor). Terminal causes (a
     repeat gives the same answer): section_rows, anchor_rows, depth, dir_truncated, budget_row_bytes, memory_cap, other_device, and a refused root (root_invalid, root_refused, root_link, root_not_found, root_not_directory).
     Retryable causes: budget_time (a pass given up), dir_unreadable, dir_changed, archive_changed (a file's size or modification
     time changed while it was read), mount_table_unreadable, root_unreadable, walk_in_progress, device_busy, bad_cursor (start again without the cursor), internal_error.
@@ -618,10 +621,11 @@ spec:
           first slice. One call is one slice of at most 43 seconds, and while work remains its answer
           ends with a cursor row whose token goes here on the next call. A token is valid only in the
           agent process that issued it, for the same kinds, root and limits: one the agent did not
-          issue, or from before an agent restart, is refused with bad_cursor before anything is read,
+          issue, or from before an agent restart, is refused with bad_cursor before any directory is listed or file opened,
           and the read starts again without one. A call made while another walk holds the agent
           answers walk_in_progress, and one made while the device is busy answers device_busy: repeat
-          the call with the same cursor.
+          the call with the same cursor. A slice the device's load ended after it began answers
+          device_busy beside its rows and a cursor row: call again with that cursor.
         validation:
           maxLength: 65536
 

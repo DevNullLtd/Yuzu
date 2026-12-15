@@ -422,8 +422,12 @@ slice, not per kind and not per day; the sync does not run four walks, one per k
   first cause are carried across the slices of a pass, so the last slice reports the pass.
 - **A slice the device refuses ends the collection.** While another walk holds the plugin the
   call answers `walk_in_progress`, and while the device is busy it answers `device_busy`; each is
-  one status row and searched nothing. A refusal of the first slice is a status-only section (see
-  "When a walk stops at a limit"); a refusal of a later slice ends the pass unfinished.
+  one status row and searched nothing. The same `device_busy` answers a slice the device's load
+  ended after it began: that answer carries its rows and a cursor, the collection keeps the rows
+  and ends unfinished. A token the plugin cannot use for the next slice (the mounts or roots
+  changed between two slices) answers `bad_cursor`, which also ends the pass unfinished. A refusal
+  of the first slice is a status-only section (see "When a walk stops at a limit"); a refusal of a
+  later slice ends the pass unfinished.
 - **An on-demand action is a separate walk of one kind.** `java`, `native`, `python` and `node`
   each have their own 43 seconds and 2,000,000 directory entries per slice, and an operator carries
   a pass with `cursor`; they do not share the collection's budget and do not change it.
@@ -510,7 +514,7 @@ its own, built from these words, in this order:
 | `<kind>=part` | That kind's walk did not finish, a row of it was dropped by the parser (#9130), or two of its rows shared a path (one is kept): it sends what it reached; the rows it did not reach are removed. The device reads `unconfirmed` |
 | `<kind>=off` | That kind is switched off (see "How to opt out"): it is not walked and its rows are not in the list. Not a partial marker |
 | `<kind>=na` | That kind has no reader on this OS (`python=na,node=na` on Windows). Not a partial marker |
-| `lim=1` | The pass ended unfinished: the plugin gave it up, or it was still going at the collection's 8-slice or 6-minute bound, or its next slice was refused (`walk_in_progress`, `device_busy`). Not a partial marker on its own; every kind that has a reader is `=part` |
+| `lim=1` | The pass ended unfinished: the plugin gave it up, or it was still going at the collection's 8-slice or 6-minute bound, or its next slice was refused (`walk_in_progress`, `device_busy`, `bad_cursor`) or ended by the device's load. Not a partial marker on its own; every kind that has a reader is `=part` |
 | `cut=rows` | The section was cut at 20,000 rows. A partial marker |
 | `cut=bytes` | The section was cut to fit the report's byte budget. A partial marker |
 

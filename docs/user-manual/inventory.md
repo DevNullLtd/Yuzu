@@ -572,15 +572,17 @@ unpacked (the archive's directory and, when needed, two small entries are read).
   the status row reads `constrained` with `slice_end` and a `cursor|<token>` row follows. Send that
   token back as the `cursor` parameter and the next call continues from the same place (a token
   is bound to the call that issued it and to this agent process, and a refused one answers
-  `bad_cursor` before anything is read). The optional `root` parameter names one directory to walk
+  `bad_cursor` before any directory is listed or file opened). The optional `root` parameter names one directory to walk
   in place of the standard roots; a refused root answers one cause (`root_invalid`, `root_refused`,
   `root_link`, `root_not_found`, `root_not_directory` or `root_unreadable`) with no rows. One walk
-  runs on a device at a time (`walk_in_progress`), and a busy device answers `device_busy`. The
+  runs on a device at a time (`walk_in_progress`), and a busy device answers `device_busy`. A slice
+  the device's load ends after it began keeps its rows and answers `device_busy` beside them, with a
+  `cursor|<token>` row to send back. The
   places the walk could not read are listed as `gap|<path>|<cause>` rows, followed by a
   `coverage|<complete|partial>|...` row. The plugin README ("The walk", "The operator root",
   "Slices and the cursor") gives the rows and tokens in full.
 - **When the list may be incomplete.** The status row reads `constrained` when any bound was
-  reached (`slice_end`, `budget_time`, `section_rows`, `anchor_rows`, `depth`,
+  reached (`slice_end`, `device_busy`, `budget_time`, `section_rows`, `anchor_rows`, `depth`,
   `budget_row_bytes`), a directory could not be listed (`dir_unreadable`), was cut at its cap
   (`dir_truncated`), was too large for the walk's memory bound (`memory_cap`), was replaced while it
   was read (`dir_changed`) or lies on another device than an operator root (`other_device`), an archive could
@@ -611,7 +613,7 @@ unpacked (the archive's directory and, when needed, two small entries are read).
   when the Program Files directories cannot be named, `dir_unreadable` when a named root cannot be listed.
 - **What to do about a token.** Terminal (a repeat gives the same answer):
   `section_rows`, `anchor_rows`, `depth`, `dir_truncated`, and `archive_unenumerated` for that
-  archive. Continue: `slice_end` (send the `cursor` row back). Retryable: `budget_time` (run again
+  archive. Continue: `slice_end`, or `device_busy` when a `cursor` row comes with it (send the `cursor` row back). Retryable: `budget_time` (run again
   off-peak), `archive_changed`, `dir_changed`, `mount_table_unreadable`, `dir_unreadable` (after
   checking what the agent account may read), `walk_in_progress`, `device_busy` and `internal_error`
   (retry once, then report). Fix the call: `bad_cursor` (start without a cursor) and the `root_*`
@@ -692,13 +694,13 @@ no process is started.
   never a partial answer. A universal Mach-O file is read through its first slice that has no error and is a
   dynamic library.
 - **When the list may be incomplete.** The status row reads `constrained` for the same causes as
-  `java` (`slice_end`, `budget_time`, `section_rows`, `anchor_rows`, `depth`, `dir_unreadable`,
+  `java` (`slice_end`, `device_busy`, `budget_time`, `section_rows`, `anchor_rows`, `depth`, `dir_unreadable`,
   `dir_truncated`, `memory_cap`, `dir_changed`, `other_device`, `mount_table_unreadable`), and `archive_changed` when a library changed or
   vanished while it was read. On a `supported` answer, the package-owned trees the scan did not
   enter (the Homebrew Cellar trees on macOS, `WindowsApps` on Windows) are named by the informational
   token `package_tree_skipped`, beside the `java` tokens.
   A Mac with very large application bundles can use a whole slice in `/Applications`, so
-  read a `slice_end` answer as the part of the host reached and send its `cursor` row back.
+  read a `slice_end` or `device_busy` answer as the part of the host reached and send its `cursor` row back.
 - **What it costs, and who can run it.** The same roles and `Inventory` read grant as `java`; a live
   read of up to 45 seconds a slice on one device that cannot be cancelled once started. `native` publishes
   no heartbeat cost counters.
@@ -750,7 +752,7 @@ file in-process; no process is started, no `python` or `node` is run and no scri
   and the count of directories passed over is logged by the plugin at info level, not put on the
   status row.
 - **When the list may be incomplete.** The status row reads `constrained` and names one cause: a
-  bound that was reached (`slice_end`, `budget_time`, `section_rows`, `anchor_rows`, `depth`,
+  bound that was reached (`slice_end`, `device_busy`, `budget_time`, `section_rows`, `anchor_rows`, `depth`,
   `budget_row_bytes`, `dir_truncated`, `memory_cap`), a directory or the mount table that could not
   be read (`dir_unreadable`, `dir_changed`, `other_device`, `mount_table_unreadable`), `archive_changed` when a metadata file's size or modification time
   changed while it was read, or `internal_error`. `supported` with no rows means none was found at

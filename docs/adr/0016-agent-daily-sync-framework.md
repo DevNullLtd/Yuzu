@@ -2322,7 +2322,7 @@ only call it can resume.
 - **The bounds of a collection.** At most 8 slices and 6 minutes. A pass still going at either bound ends
   unfinished.
 - **An unfinished pass is partial.** A pass that ends at its bound, or whose next slice is answered
-  `walk_in_progress` or `device_busy`, sends the rows it gathered with every kind that has a leg marked
+  `walk_in_progress`, `device_busy` or `bad_cursor`, or is ended by the device's load, sends the rows it gathered with every kind that has a leg marked
   `<kind>=part` and `lim=1` (the kinds switched off or not read on this OS keep `=off` and `=na`). The device
   reads `unconfirmed`, and the rows the pass did not reach are deleted as for any partial kind. A refusal of
   the FIRST slice searched nothing and is a status-only section: the rows the server holds are kept.
