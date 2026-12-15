@@ -2390,11 +2390,14 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
     const cd::Request req = cd::parse_request([&](std::string_view name) { return std::string(params.get(name)); },
                                               std::span<const std::string_view>(cw::kWalkSourceKinds));
     return cw::with_walk_slot(walk_slot(), [&](bool in_progress) {
-        // A held leg is released by the first call that finds it expired, by one that starts a new pass, by a plan
-        // change (the key it was built for), by a slice that does not continue the pass, and at shutdown.
+        // A held leg is released by the first call that finds it expired, by one that starts a new pass, by a slice that
+        // does not continue the pass and at shutdown; on POSIX a plan change (the key it was built for) releases it
+        // too. The Windows legs are one set under one key, so there a changed plan is a refused cursor, which ends the
+        // call with `invalid`.
         cd::HeldLeg& held = cd::walk_held_leg();
-        if (!in_progress && (req.cursor.empty() || held.expired(cd::HeldLeg::Clock::now())))
+        if (cd::release_before_slice(in_progress, req.cursor.empty(), held.expired(cd::HeldLeg::Clock::now())))
             held.drop();
+        cd::HeldLegRelease release(held, !in_progress); // the end of the call: a refused cursor or a failed slice drops it
 #if defined(__APPLE__)
         const yuzu::shared::DatalessMaterializationOff dataless;
         const bool view_ok = dataless.engaged();
@@ -2442,8 +2445,7 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
             volumes,
             [](const cw::WalkUnit& unit, const std::function<bool()>& unit_stop) { return cw::make_walk_leg(unit, unit_stop); });
         const cd::SliceResult result = cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); });
-        if (!in_progress && (result.status == "invalid" || result.status == "internal_error"))
-            held.drop(); // a refused cursor or a failed slice has no pass to continue
+        release.settle(result.status);
         return result.exit_code;
     });
 }
@@ -2772,8 +2774,9 @@ public:
     // `ctx_` is left alone: a write here would race an `execute` still running on a pool thread.
     void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {
         // Only the slot's holder may touch the leg. A walk still running owns it and the leg ends with the process.
-        if (const std::unique_lock<std::mutex> lock(walk_slot(), std::try_to_lock); lock.owns_lock())
-            yuzu::certificates_discover::walk_held_leg().drop();
+        const std::unique_lock<std::mutex> lock(walk_slot(), std::try_to_lock);
+        const yuzu::certificates_discover::HeldLegRelease release(yuzu::certificates_discover::walk_held_leg(),
+                                                                  lock.owns_lock());
     }
 
     int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {

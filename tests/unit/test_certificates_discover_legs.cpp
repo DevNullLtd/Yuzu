@@ -39,9 +39,12 @@
 #include <openssl/x509v3.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1208,3 +1211,140 @@ TEST_CASE("discover macos mapping: a trust-settings certificate carries one prop
     CHECK(count_props(k.occ, "mac.trust.admin") == 2);
     CHECK(k.occ.props[0].value == "result=trustRoot;policy=ssl");
 }
+
+// ---- the leg `walk` keeps between slices: the rules that release it ----
+
+namespace {
+
+/// The held leg over a fake clock: a leg that tells when it is destroyed (`alive`).
+struct HeldRig {
+    using Clock = cd::HeldLeg::Clock;
+    cd::HeldLeg held{cd::kWalkHeldIdleLimit};
+    Clock::time_point now{Clock::time_point{} + std::chrono::hours(1)};
+    std::weak_ptr<void> leg;
+
+    void take(const std::string& key) {
+        (void)held.take(key, now, [this] {
+            auto made = std::make_shared<int>(1);
+            leg = made;
+            return std::static_pointer_cast<void>(made);
+        });
+    }
+    [[nodiscard]] bool alive() const { return !leg.expired(); }
+    /// What run_walk does before a slice: the entry rule, over the holder's own expiry.
+    void enter(bool slot_busy, bool cursor_empty) {
+        if (cd::release_before_slice(slot_busy, cursor_empty, held.expired(now)))
+            held.drop();
+    }
+};
+
+} // namespace
+
+TEST_CASE("held leg: the entry rule releases a leg for a new pass or an expired one, never for a call refused the slot",
+          "[certificates_discover_legs][held_leg]") {
+    CHECK(cd::release_before_slice(false, true, false));          // no cursor: a new pass
+    CHECK(cd::release_before_slice(false, false, true));          // unused past the idle limit
+    CHECK(cd::release_before_slice(false, true, true));
+    CHECK_FALSE(cd::release_before_slice(false, false, false));   // a slice that continues a pass
+    CHECK_FALSE(cd::release_before_slice(true, true, true));      // refused the slot: it does not own the leg
+    CHECK_FALSE(cd::release_before_slice(true, false, true));
+
+    HeldRig r;
+    r.take("plan");
+    REQUIRE(r.alive());
+    r.now += std::chrono::minutes(1);
+    r.enter(false, false); // continuing slice, within the idle limit: kept
+    CHECK(r.alive());
+    r.enter(true, true); // busy call: nothing touched
+    CHECK(r.alive());
+    r.enter(false, true); // a new pass
+    CHECK_FALSE(r.alive());
+    CHECK_FALSE(r.held.holds());
+
+    r.take("plan");
+    REQUIRE(r.alive());
+    r.now += cd::kWalkHeldIdleLimit; // exactly the limit: still held
+    r.enter(false, false);
+    CHECK(r.alive());
+    r.now += std::chrono::seconds(1); // past it
+    r.enter(false, false);
+    CHECK_FALSE(r.alive());
+}
+
+TEST_CASE("held leg: a slice that continues a pass keeps the leg and a refused cursor or a failed slice releases it",
+          "[certificates_discover_legs][held_leg]") {
+    for (const char* status : {"complete", "partial", "busy", "walk_in_progress"})
+        CHECK(cd::leaves_pass_to_continue(status));
+    CHECK_FALSE(cd::leaves_pass_to_continue("invalid"));
+    CHECK_FALSE(cd::leaves_pass_to_continue("internal_error"));
+
+    HeldRig r;
+    r.take("plan");
+    REQUIRE(r.alive());
+    {
+        cd::HeldLegRelease release(r.held, true);
+        release.settle("partial"); // a pass to continue
+    }
+    CHECK(r.alive());
+    r.take("plan"); // the next slice takes the same leg, not a new one
+    CHECK(r.alive());
+    {
+        cd::HeldLegRelease release(r.held, true);
+        release.settle("invalid");
+    }
+    CHECK_FALSE(r.alive());
+
+    r.take("plan");
+    {
+        cd::HeldLegRelease release(r.held, true);
+        release.settle("internal_error");
+    }
+    CHECK_FALSE(r.alive());
+
+    r.take("plan");
+    try { // a slice that throws never settles
+        cd::HeldLegRelease release(r.held, true);
+        throw std::runtime_error("slice");
+    } catch (const std::runtime_error&) {
+    }
+    CHECK_FALSE(r.alive());
+
+    r.take("plan"); // shutdown: a holder of the slot that has no slice to settle
+    {
+        const cd::HeldLegRelease release(r.held, true);
+    }
+    CHECK_FALSE(r.alive());
+}
+
+TEST_CASE("held leg: a call that does not own the slot never releases it, whatever its slice answers",
+          "[certificates_discover_legs][held_leg]") {
+    HeldRig r;
+    r.take("plan");
+    for (const char* status : {"invalid", "internal_error", "busy"}) {
+        {
+            cd::HeldLegRelease release(r.held, false);
+            release.settle(status);
+        }
+        CHECK(r.alive());
+    }
+    {
+        const cd::HeldLegRelease release(r.held, false); // shutdown while a walk holds the slot
+    }
+    CHECK(r.alive());
+    CHECK(r.held.holds());
+}
+
+TEST_CASE("held leg: a plan under another key replaces the leg, and the old one is gone before the new is built",
+          "[certificates_discover_legs][held_leg]") {
+    HeldRig r;
+    r.take("root-a");
+    const std::weak_ptr<void> first = r.leg;
+    REQUIRE_FALSE(first.expired());
+    r.now += std::chrono::minutes(1);
+    r.take("root-a"); // the same plan: the same leg
+    CHECK_FALSE(first.expired());
+    r.take("root-b"); // another plan
+    CHECK(first.expired());
+    CHECK(r.alive());
+}
+

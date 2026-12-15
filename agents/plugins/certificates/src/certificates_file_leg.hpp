@@ -11,15 +11,18 @@
 
 #include <chrono>
 #include <memory>
+#include <string_view>
 
 namespace yuzu::certificates_discover {
 
 /// The walker leg the `walk` action keeps between two slices, type-erased: a shared PosixFs on POSIX, the volume legs
 /// on Windows (a directory pass a slice cut stays in it, with the descriptor or handle it reads). One per process,
 /// touched only by the call that holds the walk slot and by shutdown (certificates_plugin.cpp). The next walk call that
-/// finds it unused for kWalkHeldIdleLimit drops it, as do a plan change, a pass that does not continue and shutdown:
-/// ADR-3008 forbids a timer thread that would release it sooner, and until then the directory it holds open cannot be
-/// unmounted (POSIX) or renamed (Windows).
+/// finds it unused for kWalkHeldIdleLimit drops it, as do a call that starts a new pass, a pass that does not continue
+/// and shutdown, and on POSIX a plan change (the key a leg is taken under is the unit's root and refused mounts; the
+/// Windows set is one leg under one key, so a changed plan there is a refused cursor and ends the call): ADR-3008
+/// forbids a timer thread that would release it sooner, and until then the directory it holds open cannot be unmounted
+/// (POSIX) or renamed (Windows).
 using HeldLeg = ::yuzu::shared::fs_walk::KeptLeg<std::shared_ptr<void>>;
 inline constexpr std::chrono::minutes kWalkHeldIdleLimit{5};
 
@@ -27,6 +30,41 @@ inline constexpr std::chrono::minutes kWalkHeldIdleLimit{5};
     static HeldLeg held{kWalkHeldIdleLimit};
     return held;
 }
+
+/// Whether a walk call drops the held leg before its slice runs: it owns the walk slot (`slot_busy` false) and starts a
+/// new pass (no cursor) or finds the leg unused past the idle limit. A call refused the slot touches nothing.
+[[nodiscard]] constexpr bool release_before_slice(bool slot_busy, bool cursor_empty, bool leg_expired) noexcept {
+    return !slot_busy && (cursor_empty || leg_expired);
+}
+
+/// Whether a slice that answered `status` leaves the held leg for the next call: a refused cursor (`invalid`) and a
+/// failed slice (`internal_error`) have no pass to continue; every other answer may.
+[[nodiscard]] constexpr bool leaves_pass_to_continue(std::string_view status) noexcept {
+    return status != "invalid" && status != "internal_error";
+}
+
+/// The release of the held leg when a walk call ends, as a destructor: built right after the call took the walk slot,
+/// it drops the leg unless settle() was told a slice left a pass to continue (so a slice that throws drops it too),
+/// and does nothing for a call that does not own the slot. The call that owns the slot is the only one that may touch
+/// the leg (certificates_plugin.cpp), and shutdown builds one with no slice to settle.
+class HeldLegRelease {
+public:
+    HeldLegRelease(HeldLeg& held, bool owns_slot) noexcept : held_(held), owns_(owns_slot) {}
+    HeldLegRelease(const HeldLegRelease&) = delete;
+    HeldLegRelease& operator=(const HeldLegRelease&) = delete;
+    ~HeldLegRelease() {
+        if (owns_ && !keep_)
+            held_.drop();
+    }
+
+    /// The slice ended with the answer `status`.
+    void settle(std::string_view status) noexcept { keep_ = leaves_pass_to_continue(status); }
+
+private:
+    HeldLeg& held_;
+    bool owns_;
+    bool keep_{false};
+};
 
 } // namespace yuzu::certificates_discover
 
