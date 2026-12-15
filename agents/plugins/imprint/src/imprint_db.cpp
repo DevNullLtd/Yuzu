@@ -1673,6 +1673,10 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
         return fail(std::move(r.error()));
     if (auto c = txn->commit(); !c)
         return fail(std::move(c.error()));
+    // A slice writes many rows with no log check of its own: fold the log back into the file now, so the
+    // next admission reads a log that this slice did not grow past its allowance. A busy checkpoint is not
+    // an error; the log is read again at the next admission.
+    (void)sqlite3_wal_checkpoint_v2(db_.get(), nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
     return EnumerationStore::stored;
 }
 
