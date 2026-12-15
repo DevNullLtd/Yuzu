@@ -281,7 +281,8 @@ Three properties hold the layers together:
 
 A leg that is built once and called for several slices keeps the one directory pass the slice's stop cut, in the leg and
 not in the position, and continues it at the next name when the next call names the same directory, opened identity and
-floor; any other call drops it. While it is kept its stream or handle is open, so the directory cannot be unmounted
+floor; a call for a directory above it leaves it (a resumed walk lists each directory above the one it resumes in),
+and any other call drops it. While it is kept its stream or handle is open, so the directory cannot be unmounted
 (POSIX) or renamed (Windows). `certificates` `walk` keeps its leg between slices through `KeptLeg` and releases it on a
 plan change, after five minutes unused (the next walk call finds it expired), when a pass ends refused or failed, and at
 shutdown. A page a kept pass serves may be as old as the pass.

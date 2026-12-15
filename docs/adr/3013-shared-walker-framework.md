@@ -121,7 +121,8 @@ timer, continues it with the position until a slice returns none. A slice that s
 says so; it does not look finished.
 
 A walker leg that outlives a slice may keep the one directory pass a slice's stop cut. The pass is leg state,
-never part of the position: a call for the same directory, opened identity and floor continues it, and any
+never part of the position: a call for the same directory, opened identity and floor continues it, a call
+for a directory above it leaves it (a resumed walk lists each directory above the one it resumes in), and any
 other call drops it. While it is kept, its stream or handle is held open; the owner of the leg releases it on a
 plan change, at an idle limit (the next call that finds the leg expired) and at shutdown, and no plugin timer
 thread does. The names and types a kept pass serves may be as old as the idle limit.

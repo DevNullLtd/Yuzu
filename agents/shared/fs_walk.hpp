@@ -1136,11 +1136,13 @@ private:
  * reports advanced or restarted true.
  *
  * KEPT PASS. A leg built once and called for several slices (PosixFs, WinDirLeg) keeps the pass the stop hook cut: the
- * stream it reads (POSIX: the open directory stream the pass owns; Windows: the held handle and its scan position), the
- * names the pass has taken and how far its hook has polled, in one slot per leg (KeptPassSlot). The next list_page for
- * the same directory, the same opened directory (device, file id and creation stamp) and the same floor continues from
- * the next name; any other call, a failure and a finished pass leave the slot empty, and a directory whose identity
- * changed starts again from its first name. A page served from a kept pass may be as old as the pass: a name made after
+ * stream it reads (POSIX: the open directory stream the pass owns; Windows: a handle of its own, a duplicate of the
+ * frame's, and its scan position), the names the pass has taken and how far its hook has polled, in one slot per leg
+ * (KeptPassSlot). The next list_page for the same directory, the same opened directory (device, file id and creation
+ * stamp) and the same floor continues from the next name. A call for a directory above the cut one leaves the pass: a
+ * walk that resumes inside a directory lists each directory above it first, then reaches it. Any other call, a
+ * failure and a finished pass leave the slot empty, and a directory whose identity changed starts again from its first
+ * name. A page served from a kept pass may be as old as the pass: a name made after
  * it began is not in it. While a pass is kept its stream or handle stays open, so the directory cannot be unmounted
  * (POSIX) or renamed (Windows) until the pass is continued, dropped by another call, or its leg is destroyed (KeptLeg,
  * fs_walk_kept.hpp, is the holder a plugin uses to destroy it on a plan change, an idle limit or shutdown). A leg over
