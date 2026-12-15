@@ -74,7 +74,8 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
         governor, boundary.now, judge);
 
     std::vector<EnumeratedFile> entries;
-    std::map<std::string, int64_t> unreadable; // per directory
+    std::map<std::string, int64_t> unreadable;   // per directory
+    std::map<std::string, int64_t> placeholders; // cloud files per directory
     std::unordered_set<std::string> seen_dirs;
     int64_t cost = 0;
     const auto charge = [&](const std::string& rel_dir, const std::string& name) {
@@ -100,6 +101,7 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
             file.file.volume_id = volume_id;
             file.file.file_id = file_id_of(e.file_id);
             file.skipped_reason = "placeholder";
+            ++placeholders[dir];
         } else {
             ++unreadable[dir];
             return false;
@@ -142,6 +144,8 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
         note(unit.mount_path, CoverageKind::gap, "directory_replaced", 0);
     for (const auto& [dir, count] : unreadable)
         note(dir, CoverageKind::failed, "entry_unreadable", count);
+    for (const auto& [dir, count] : placeholders)
+        note(dir, CoverageKind::excluded, "placeholder", count);
 
     const bool ended_by_us = stop() || governor.yield_due();
     SliceOutcome outcome = SliceOutcome::more;

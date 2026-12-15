@@ -727,6 +727,7 @@ TEST_CASE("imprint baseline: a cloud placeholder is stored skipped and a datales
     CHECK(raw_text(r.db_path(), "SELECT hash_state || '/' || hash_reason FROM files WHERE size = 0") ==
           "skipped/placeholder");
     CHECK(has(r.coverage_of_volume(), "excluded placeholder /r/cloud"));
+    CHECK(has(r.coverage_of_volume(), "excluded placeholder /r")); // the directory that holds the cloud file
 }
 
 TEST_CASE("imprint baseline: an entry that cannot be stamped is counted once per directory", "[imprint][baseline]") {
