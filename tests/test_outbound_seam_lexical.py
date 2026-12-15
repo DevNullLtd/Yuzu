@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """PR 1.1 outbound REST engine: the request-seam lexical gate (one definition, one file).
 
-The engine's pure leaf code (position encoders, strict JSON, later the registry, renderer and
-evaluator) must stay neutral and pure: no vendor names, no transport, store or secret types, no
-logging. This gate is lexical, so it is a floor under the unit tests, not a proof.
+The engine's pure leaf code (position encoders, strict JSON, the registry, the definition model,
+the request renderer and the Retry-After reader; the response evaluator comes later) must stay
+neutral and pure: no vendor names, no transport, store or secret types, no logging. This gate is
+lexical, so it is a floor under the unit tests, not a proof.
 
-Checks live in PR 1.1a (1 and 5 extended to the 1.1b files):
+Checks live in PR 1.1a (1 and 5 extended to the 1.1b and 1.1c-1 files):
   1. purity: 1.1 files include no `httplib.h`, `pg/`, `*_store.hpp`, `secret_codec`,
      `secure_buffer` or `outbound_transport`.
   5. no `spdlog` include or `spdlog::` in any 1.1 file.
@@ -18,9 +19,9 @@ Checks live in PR 1.1a (1 and 5 extended to the 1.1b files):
 Live from PR 1.1b:
   9. every test title named in a `kRows*` contract-row table of a 1.1 header exists as a
      `TEST_CASE` title in a `tests/unit/server/test_outbound_*.cpp` file.
-Checks 2 and 3 have no target yet: they are functions with a synthetic mutant (a self-test
-input that must fail) so a target-less check cannot rot. Later PRs make them live and extend
-ONE_ONE_FILES.
+Checks 2 and 3 have no target yet (PR 1.1c-1 adds no file that includes the transport header or an
+outbound store): they are functions with a synthetic mutant (a self-test input that must fail) so
+a target-less check cannot rot. Later PRs make them live and extend ONE_ONE_FILES.
 
 The self-test mutates synthetic in-memory inputs only; the real-tree tests run the live checks
 over the tree this file sits in.
@@ -114,6 +115,13 @@ ONE_ONE_FILES = (
     "tests/unit/server/test_outbound_strict_json.cpp",
     "tests/unit/server/test_outbound_registry.cpp",
     "tests/unit/server/test_outbound_definition_validate.cpp",
+    "server/core/src/outbound_render.hpp",
+    "server/core/src/outbound_render.cpp",
+    "server/core/src/outbound_retry_after.hpp",
+    "server/core/src/outbound_retry_after.cpp",
+    "tests/unit/server/outbound_sweep_support.hpp",
+    "tests/unit/server/test_outbound_render.cpp",
+    "tests/unit/server/test_outbound_retry_after.cpp",
 )
 
 _INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"]+)[>"]', re.MULTILINE)
@@ -270,8 +278,9 @@ class Check9RealTree(unittest.TestCase):
                if rel.startswith("server/core/src/")}
         tests = read_scope(ROOT, (("tests/unit/server", "test_outbound_"),))
         tables = [b for text in src.values() for b in _ROWS_RE.findall(text)]
-        # not vacuous: the 1.1b definition header holds three tables, seven rows, six distinct titles
-        self.assertGreaterEqual(len(tables), 3)
+        # not vacuous: the definition header holds three tables, the render header two and the
+        # Retry-After header one
+        self.assertGreaterEqual(len(tables), 6)
         self.assertEqual([], check9(src, tests))
 
 
