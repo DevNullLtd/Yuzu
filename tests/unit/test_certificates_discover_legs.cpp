@@ -1334,7 +1334,7 @@ TEST_CASE("held leg: a call that does not own the slot never releases it, whatev
     CHECK(r.held.holds());
 }
 
-TEST_CASE("held leg: a plan under another key replaces the leg, and the old one is gone before the new is built",
+TEST_CASE("held leg: a plan under another key replaces the leg, and the first leg is closed by the time the second is built",
           "[certificates_discover_legs][held_leg]") {
     HeldRig r;
     r.take("root-a");
