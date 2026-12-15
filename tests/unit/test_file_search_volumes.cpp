@@ -51,6 +51,7 @@
 #include <base64.hpp>
 #include <file_search_cursor.hpp>
 #include <hmac_sha256.hpp>
+#include <mount_table_read.hpp>
 #include <network_fstype.hpp>
 
 #include <algorithm>
@@ -1709,3 +1710,31 @@ TEST_CASE("file_search volumes: the firmlink read is given both spellings of eve
     CHECK(std::ranges::find(probe, "/System/Volumes/Data/usr/share") != probe.end());
     CHECK_FALSE(yuzu::shared::firmlink_list_on_root(probe, &yuzu::shared::macos_mount_spelling));
 }
+
+#if !defined(_WIN32)
+TEST_CASE("file_search volumes: an overlay over NFS that an overlay root rests on survives the production keep rule",
+          "[file_search][file_search_volumes][overlay]") {
+    Mounts m;
+    add_overlay(m, "/", "rw,lowerdir=/var/c/merged/lower,upperdir=/u,workdir=/w");
+    m.add("/home", "ext4", "8:2");
+    add_overlay(m, "/var/c/merged", "rw,lowerdir=/mnt/nfs/lower,upperdir=/u2,workdir=/w2", "0:41");
+    m.add("/mnt/nfs", "nfs4", "0:60", "/", "srv:/e");
+    for (const std::string root : {std::string{"/"}, std::string{"/home"}}) {
+        CAPTURE(root);
+        std::size_t at = 0;
+        const auto table = yuzu::shared::fs_walk::read_mount_entries_stream(
+            [&](char* buf, std::size_t len) {
+                const std::size_t n = m.text.copy(buf, len, at);
+                at += n;
+                return static_cast<ssize_t>(n);
+            },
+            [&](const yuzu::shared::MountEntry& e) { return fsr::kept_for_plan(e, root, Os::linux_os); });
+        REQUIRE(table);
+        const VolumePlan p = build_plan(*table, root, Os::linux_os);
+        REQUIRE(p.valid);
+        CHECK(p.units.empty());
+        CHECK(reason_at(p, root) ==
+              (root == "/" ? fsr::Reason::network_mount : fsr::Reason::behind_network_mount));
+    }
+}
+#endif

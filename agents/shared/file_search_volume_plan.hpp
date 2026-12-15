@@ -465,15 +465,16 @@ namespace detail {
 } // namespace detail
 
 /// Whether a mount-table entry is kept for the plan of `root` (the reader's keep rule, so the table is never held
-/// whole): in scope of the root (at or under it, or containing it), any entry for the all-volumes root, and every
-/// network-type or strict-network (bare or unlisted FUSE) mount, which the plan never walks but which the judgement of
-/// an overlay's layers reads.
+/// whole): in scope of the root (at or under it, or containing it), any entry for the all-volumes root, every
+/// network-type or strict-network (bare or unlisted FUSE) mount and, on Linux, every overlay: the plan never walks
+/// these out of scope, but the judgement of an overlay root's layers reads them.
 [[nodiscard]] inline bool kept_for_plan(const yuzu::shared::MountEntry& e, std::string_view root, Os os) {
     // Compared in the plan's own spelling, so a root typed in another case keeps the mounts the plan will judge.
     const std::string mount = detail::plan_spelling(os, e.mount_point);
     const std::string named = detail::plan_spelling(os, root);
     return root == kAllVolumesRoot || under(mount, named) || under(named, mount) ||
-           yuzu::shared::is_network_mount_fstype(e.fstype) || yuzu::shared::is_strict_network_fstype(e.fstype);
+           yuzu::shared::is_network_mount_fstype(e.fstype) || yuzu::shared::is_strict_network_fstype(e.fstype) ||
+           (os == Os::linux_os && e.fstype == "overlay");
 }
 
 
