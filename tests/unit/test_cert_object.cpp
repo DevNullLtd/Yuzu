@@ -455,3 +455,14 @@ TEST_CASE("cert_object: a throw that ends a PEM scan leaves every body it decode
     for (std::size_t i = 0; i < bodies.size(); ++i)
         CHECK(*kept.blocks[i].der == std::string_view(bodies[i]));
 }
+
+TEST_CASE("cert_object: a PEM body the decoder refuses leaves its base64 text and the partial decode wiped",
+          "[cert_object][wipe]") {
+    const yuzu::test::WipeProbe probe;
+    // good characters, then ones the decoder refuses: bytes were decoded before it gave up
+    const auto scan = cert::scan_pem_relatives("-----BEGIN X509 CRL-----\nQUJDREVG@@@@\n-----END X509 CRL-----\n");
+    REQUIRE(scan.blocks.size() == 1);
+    CHECK_FALSE(scan.blocks[0].der.has_value());
+    CHECK(yuzu::test::WipeProbe::count() >= 2); // the control: the text block and the decode's block were both held
+    CHECK(yuzu::test::WipeProbe::every_record_zero());
+}
