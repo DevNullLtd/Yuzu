@@ -852,11 +852,41 @@ TEST_CASE("T-VAL rule table on a mutation", "[outbound_definition]") {
              std::nullopt},
             {"Rejected 400-499 meets 408", with_rule(rule(400, 499, R::Rejected)),
              Code::RuleOnAmbiguousOnlyStatus},
-            {"Rejected 400-407", with_rule(rule(400, 407, R::Rejected)), std::nullopt},
+            {"Rejected 400-407 meets 402 and 407", with_rule(rule(400, 407, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 400-404 meets 402", with_rule(rule(400, 404, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
             {"Rejected 409-499 meets 425 and 499", with_rule(rule(409, 499, R::Rejected)),
              Code::RuleOnAmbiguousOnlyStatus},
-            {"Rejected 409-424", with_rule(rule(409, 424, R::Rejected)), std::nullopt},
-            {"Rejected 426-498", with_rule(rule(426, 498, R::Rejected)), std::nullopt},
+            {"Rejected 409-424 meets 409", with_rule(rule(409, 424, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 426-498 meets 426", with_rule(rule(426, 498, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 409", with_rule(rule(409, 409, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Throttled 409", with_rule(rule(409, 409, R::Throttled)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Ambiguous 409", with_rule(rule(409, 409, R::Ambiguous)), std::nullopt},
+            {"Rejected 444", with_rule(rule(444, 444, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 460", with_rule(rule(460, 460, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 494-497", with_rule(rule(494, 497, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 494", with_rule(rule(494, 494, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 497", with_rule(rule(497, 497, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 407", with_rule(rule(407, 407, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 402", with_rule(rule(402, 402, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
+            {"Rejected 400-401", with_rule(rule(400, 401, R::Rejected)), std::nullopt},
+            {"Rejected 403-406", with_rule(rule(403, 406, R::Rejected)), std::nullopt},
+            {"Rejected 410-415", with_rule(rule(410, 415, R::Rejected)), std::nullopt},
+            {"Rejected 431", with_rule(rule(431, 431, R::Rejected)), std::nullopt},
+            {"Rejected 431-432 meets 432", with_rule(rule(431, 432, R::Rejected)),
+             Code::RuleOnAmbiguousOnlyStatus},
             {"Rejected 425", with_rule(rule(425, 425, R::Rejected)),
              Code::RuleOnAmbiguousOnlyStatus},
             {"Rejected 499", with_rule(rule(499, 499, R::Rejected)),
@@ -1014,12 +1044,24 @@ TEST_CASE("T-VAL rule table on a read", "[outbound_definition]") {
         read_plain);
 }
 
-TEST_CASE("T-VAL not_processed: mutations only, 400-499 bar 408, 425 and 499, at most 16",
+TEST_CASE("T-VAL not_processed: mutations only, the allow-listed 4xx statuses, at most 16",
           "[outbound_definition]") {
     run(
         {
-            {"400, 409, 422, 424, 426, 498",
-             [](auto& d) { d.not_processed = {400, 409, 422, 424, 426, 498}; }, std::nullopt},
+            {"400, 404, 410, 422, 428, 431",
+             [](auto& d) { d.not_processed = {400, 404, 410, 422, 428, 431}; }, std::nullopt},
+            {"409", [](auto& d) { d.not_processed = {409}; }, Code::NotProcessedNotAllowed},
+            {"402", [](auto& d) { d.not_processed = {402}; }, Code::NotProcessedNotAllowed},
+            {"407", [](auto& d) { d.not_processed = {407}; }, Code::NotProcessedNotAllowed},
+            {"424", [](auto& d) { d.not_processed = {424}; }, Code::NotProcessedNotAllowed},
+            {"426", [](auto& d) { d.not_processed = {426}; }, Code::NotProcessedNotAllowed},
+            {"444", [](auto& d) { d.not_processed = {444}; }, Code::NotProcessedNotAllowed},
+            {"460", [](auto& d) { d.not_processed = {460}; }, Code::NotProcessedNotAllowed},
+            {"494", [](auto& d) { d.not_processed = {494}; }, Code::NotProcessedNotAllowed},
+            {"495", [](auto& d) { d.not_processed = {495}; }, Code::NotProcessedNotAllowed},
+            {"496", [](auto& d) { d.not_processed = {496}; }, Code::NotProcessedNotAllowed},
+            {"497", [](auto& d) { d.not_processed = {497}; }, Code::NotProcessedNotAllowed},
+            {"498", [](auto& d) { d.not_processed = {498}; }, Code::NotProcessedNotAllowed},
             {"425", [](auto& d) { d.not_processed = {425}; }, Code::NotProcessedNotAllowed},
             {"499", [](auto& d) { d.not_processed = {499}; }, Code::NotProcessedNotAllowed},
             {"400, 499",
@@ -1040,12 +1082,10 @@ TEST_CASE("T-VAL not_processed: mutations only, 400-499 bar 408, 425 and 499, at
             {"503", [](auto& d) { d.not_processed = {503}; }, Code::NotProcessedNotAllowed},
             {"504", [](auto& d) { d.not_processed = {504}; }, Code::NotProcessedNotAllowed},
             {"600", [](auto& d) { d.not_processed = {600}; }, Code::NotProcessedNotAllowed},
-            {"16 entries",
+            {"16 entries, every allow-listed status once",
              [](auto& d) {
-                 for (std::uint16_t s = 400; s < 416; ++s)
-                     if (s != 408)
-                         d.not_processed.push_back(s);
-                 d.not_processed.push_back(409); // 15 distinct values plus one repeat
+                 d.not_processed = {400, 401, 403, 404, 405, 406, 410, 411,
+                                    412, 413, 414, 415, 422, 428, 429, 431};
              },
              std::nullopt},
             {"17 entries", [](auto& d) { d.not_processed.assign(17, 400); },
@@ -1057,6 +1097,48 @@ TEST_CASE("T-VAL not_processed: mutations only, 400-499 bar 408, 425 and 499, at
             {"on a read", [](auto& d) { d.not_processed = {500}; }, Code::NotProcessedNotAllowed},
         },
         read_plain);
+}
+
+TEST_CASE("T-VAL no-effect statuses on a mutation: an allow-list, every other 1xx, 4xx and 5xx "
+          "is ambiguous-only",
+          "[outbound_definition]") {
+    constexpr std::uint16_t kAllowed[] = {400, 401, 403, 404, 405, 406, 410, 411,
+                                          412, 413, 414, 415, 422, 428, 429, 431};
+    const auto allowed = [&](unsigned s) {
+        return std::ranges::find(kAllowed, s) != std::end(kAllowed);
+    };
+    for (unsigned s = 100; s <= 599; ++s) {
+        INFO("status " << s);
+        const bool no_effect_ok = allowed(s);
+        for (const auto o :
+             {RuleOutcome::Rejected, RuleOutcome::AuthFailed, RuleOutcome::Throttled}) {
+            auto d = mutation_d();
+            d.rules = {rule(static_cast<std::uint16_t>(s), static_cast<std::uint16_t>(s), o)};
+            if (s >= 200 && s <= 299) {
+                // 2xx keeps its own rules (a pointer for rejected, never auth_failed or throttled).
+                continue;
+            }
+            if (s >= 300 && s <= 399) {
+                CHECK(code_of(d) == Code::RuleOnRedirect);
+            } else if (no_effect_ok) {
+                CHECK(code_of(d) == std::nullopt);
+            } else {
+                CHECK(code_of(d) == Code::RuleOnAmbiguousOnlyStatus);
+            }
+        }
+        if (s < 200 || s > 399) {
+            auto d = mutation_d();
+            d.rules = {rule(static_cast<std::uint16_t>(s), static_cast<std::uint16_t>(s),
+                            RuleOutcome::Ambiguous)};
+            CHECK(code_of(d) == std::nullopt);
+        }
+        if (s >= 400) {
+            auto d = mutation_d();
+            d.not_processed = {static_cast<std::uint16_t>(s)};
+            CHECK(code_of(d) ==
+                  (no_effect_ok ? std::nullopt : std::optional{Code::NotProcessedNotAllowed}));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
