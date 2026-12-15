@@ -113,6 +113,20 @@ spec:
           else. The answer is a read-only list of names, versions and paths, as over the machine roots.
         validation:
           maxLength: 4096
+      cursor:
+        type: string
+        displayName: Resume Cursor
+        description: >
+          The token of the cursor row of the previous slice of this same read; leave it empty for the
+          first slice. One call is one slice of at most 43 seconds, and while work remains its answer
+          ends with a cursor row whose token goes here on the next call. A token is valid only in the
+          agent process that issued it, for the same kinds, root and limits: one the agent did not
+          issue, or from before an agent restart, is refused with bad_cursor before anything is read,
+          and the read starts again without one. A call made while another walk holds the agent
+          answers walk_in_progress, and one made while the device is busy answers device_busy: repeat
+          the call with the same cursor.
+        validation:
+          maxLength: 65536
 
   result:
     # status|java|<level>|<tokens or ->   (always first)
@@ -120,8 +134,8 @@ spec:
     columns:
       - name: row_kind
         type: string
-        description: 'Row shape discriminator (the wire row''s leading tag). Values: status (exactly one per result, always first), comp (one per archive or nested library found).'
-        values: [status, comp]
+        description: 'Row shape discriminator (the wire row''s leading tag). Values: status (exactly one per result, always first), comp (one per archive or nested library found). Pass rows follow the comp rows: gap (gap|<path>|<cause>, one per place the slice could not read), gaps_dropped (gaps_dropped|<count> of places left out of the list), coverage (coverage|<complete or partial>|slices=<n>|prior_gaps=<n>|consistency=<single_pass or not_a_snapshot>, one per answer; complete is said only of a finished pass in which every kind was complete and no place was unread) and cursor (cursor|<token>, only while work remains: pass it back as the cursor parameter).'
+        values: [status, comp, gap, gaps_dropped, coverage, cursor]
         example: comp
         platforms: [darwin, linux, windows]
       - name: kind
@@ -303,6 +317,20 @@ spec:
           else. The answer is a read-only list of names, versions and paths, as over the machine roots.
         validation:
           maxLength: 4096
+      cursor:
+        type: string
+        displayName: Resume Cursor
+        description: >
+          The token of the cursor row of the previous slice of this same read; leave it empty for the
+          first slice. One call is one slice of at most 43 seconds, and while work remains its answer
+          ends with a cursor row whose token goes here on the next call. A token is valid only in the
+          agent process that issued it, for the same kinds, root and limits: one the agent did not
+          issue, or from before an agent restart, is refused with bad_cursor before anything is read,
+          and the read starts again without one. A call made while another walk holds the agent
+          answers walk_in_progress, and one made while the device is busy answers device_busy: repeat
+          the call with the same cursor.
+        validation:
+          maxLength: 65536
 
   result:
     # status|native|<level>|<tokens or ->   (always first)
@@ -310,8 +338,8 @@ spec:
     columns:
       - name: row_kind
         type: string
-        description: 'Row shape discriminator (the wire row''s leading tag). Values: status (exactly one per result, always first), comp (one per shared library found).'
-        values: [status, comp]
+        description: 'Row shape discriminator (the wire row''s leading tag). Values: status (exactly one per result, always first), comp (one per shared library found). Pass rows follow the comp rows: gap (gap|<path>|<cause>, one per place the slice could not read), gaps_dropped (gaps_dropped|<count> of places left out of the list), coverage (coverage|<complete or partial>|slices=<n>|prior_gaps=<n>|consistency=<single_pass or not_a_snapshot>, one per answer; complete is said only of a finished pass in which every kind was complete and no place was unread) and cursor (cursor|<token>, only while work remains: pass it back as the cursor parameter).'
+        values: [status, comp, gap, gaps_dropped, coverage, cursor]
         example: comp
         platforms: [darwin, linux, windows]
       - name: kind
@@ -436,6 +464,20 @@ spec:
           else. The answer is a read-only list of names, versions and paths, as over the machine roots.
         validation:
           maxLength: 4096
+      cursor:
+        type: string
+        displayName: Resume Cursor
+        description: >
+          The token of the cursor row of the previous slice of this same read; leave it empty for the
+          first slice. One call is one slice of at most 43 seconds, and while work remains its answer
+          ends with a cursor row whose token goes here on the next call. A token is valid only in the
+          agent process that issued it, for the same kinds, root and limits: one the agent did not
+          issue, or from before an agent restart, is refused with bad_cursor before anything is read,
+          and the read starts again without one. A call made while another walk holds the agent
+          answers walk_in_progress, and one made while the device is busy answers device_busy: repeat
+          the call with the same cursor.
+        validation:
+          maxLength: 65536
 
   result:
     # status|python|<level>|<tokens or ->   (always first)
@@ -443,8 +485,8 @@ spec:
     columns:
       - name: row_kind
         type: string
-        description: 'Row shape discriminator (the wire row''s leading tag). Values: status (exactly one per result, always first), comp (one per distribution found).'
-        values: [status, comp]
+        description: 'Row shape discriminator (the wire row''s leading tag). Values: status (exactly one per result, always first), comp (one per distribution found). Pass rows follow the comp rows: gap (gap|<path>|<cause>, one per place the slice could not read), gaps_dropped (gaps_dropped|<count> of places left out of the list), coverage (coverage|<complete or partial>|slices=<n>|prior_gaps=<n>|consistency=<single_pass or not_a_snapshot>, one per answer; complete is said only of a finished pass in which every kind was complete and no place was unread) and cursor (cursor|<token>, only while work remains: pass it back as the cursor parameter).'
+        values: [status, comp, gap, gaps_dropped, coverage, cursor]
         example: comp
         platforms: [darwin, linux]
       - name: kind
@@ -568,6 +610,20 @@ spec:
           else. The answer is a read-only list of names, versions and paths, as over the machine roots.
         validation:
           maxLength: 4096
+      cursor:
+        type: string
+        displayName: Resume Cursor
+        description: >
+          The token of the cursor row of the previous slice of this same read; leave it empty for the
+          first slice. One call is one slice of at most 43 seconds, and while work remains its answer
+          ends with a cursor row whose token goes here on the next call. A token is valid only in the
+          agent process that issued it, for the same kinds, root and limits: one the agent did not
+          issue, or from before an agent restart, is refused with bad_cursor before anything is read,
+          and the read starts again without one. A call made while another walk holds the agent
+          answers walk_in_progress, and one made while the device is busy answers device_busy: repeat
+          the call with the same cursor.
+        validation:
+          maxLength: 65536
 
   result:
     # status|node|<level>|<tokens or ->   (always first)
@@ -575,8 +631,8 @@ spec:
     columns:
       - name: row_kind
         type: string
-        description: 'Row shape discriminator (the wire row''s leading tag). Values: status (exactly one per result, always first), comp (one per package found).'
-        values: [status, comp]
+        description: 'Row shape discriminator (the wire row''s leading tag). Values: status (exactly one per result, always first), comp (one per package found). Pass rows follow the comp rows: gap (gap|<path>|<cause>, one per place the slice could not read), gaps_dropped (gaps_dropped|<count> of places left out of the list), coverage (coverage|<complete or partial>|slices=<n>|prior_gaps=<n>|consistency=<single_pass or not_a_snapshot>, one per answer; complete is said only of a finished pass in which every kind was complete and no place was unread) and cursor (cursor|<token>, only while work remains: pass it back as the cursor parameter).'
+        values: [status, comp, gap, gaps_dropped, coverage, cursor]
         example: comp
         platforms: [darwin, linux]
       - name: kind

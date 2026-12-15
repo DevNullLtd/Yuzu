@@ -2,7 +2,7 @@
 """test_components_definition.py -- ties the C++ row grammar of the components
 plugin (component_scan.hpp format_component_row:
 `comp|<java|native|python|node>|<name>|<version>|<version_source>|<path>|<size>|<mtime>|<anchor_app>`) to the
-definitions YAML that ships it (one per action: scan, native, python and node), so a reordered or renamed result column fails here rather than only in a
+definitions YAML that ships it (one per action: java, native, python and node), so a reordered or renamed result column fails here rather than only in a
 dashboard.
 
 Runnable standalone: `python3 tests/test_components_definition.py` (how meson runs it).
@@ -40,8 +40,8 @@ class ComponentInventoryDefinitionColumns(unittest.TestCase):
             d = _definition(action)
             self.assertEqual(d["metadata"]["id"], f"crossplatform.components.{action}")
             self.assertEqual(d["spec"]["execution"]["plugin"], "components")
-            # One optional parameter: the root read in place of the machine roots.
-            self.assertEqual(list(d["spec"]["parameters"]["properties"]), ["root"], action)
+            # Two optional parameters: the root read in place of the machine roots, and the resume cursor.
+            self.assertEqual(list(d["spec"]["parameters"]["properties"]), ["root", "cursor"], action)
             self.assertNotIn("required", d["spec"]["parameters"], action)
             # python and node have no Windows leg yet (planned, #8440): their definitions stay off Windows.
             want = ["darwin", "linux", "windows"] if action in ("java", "native") else ["darwin", "linux"]
@@ -57,6 +57,16 @@ class ComponentInventoryDefinitionColumns(unittest.TestCase):
                            "root_not_directory", "root_unreadable", "other_device", "machine roots"):
                 self.assertIn(needle, text, f"{action}: {needle}")
 
+    def test_the_cursor_parameter_is_bounded_and_names_its_refusals(self):
+        for action in ACTIONS:
+            cursor = _definition(action)["spec"]["parameters"]["properties"]["cursor"]
+            self.assertEqual(cursor["type"], "string", action)
+            # The agent refuses a token past its own cap (65,408 bytes) before reading it.
+            self.assertEqual(cursor["validation"]["maxLength"], 65536, action)
+            text = " ".join(cursor["description"].split())
+            for needle in ("bad_cursor", "walk_in_progress", "device_busy", "cursor row", "43 seconds"):
+                self.assertIn(needle, text, f"{action}: {needle}")
+
     def test_no_text_says_the_machine_roots_are_the_only_ones(self):
         raw = DEFINITION.read_text(encoding="utf-8")
         text = " ".join(raw.split())
@@ -69,9 +79,14 @@ class ComponentInventoryDefinitionColumns(unittest.TestCase):
             names = [c["name"] for c in _definition(action)["spec"]["result"]["columns"]]
             self.assertEqual(names, EXPECTED_COLUMNS, action)
 
-    def test_row_kind_values_are_the_status_row_and_comp(self):
+    def test_row_kind_values_are_the_status_row_comp_and_the_pass_rows(self):
         for action in ACTIONS:
-            self.assertEqual(_definition(action)["spec"]["result"]["columns"][0]["values"], ["status", "comp"])
+            col = _definition(action)["spec"]["result"]["columns"][0]
+            self.assertEqual(col["values"], ["status", "comp", "gap", "gaps_dropped", "coverage", "cursor"], action)
+            text = " ".join(col["description"].split())
+            for needle in ("gap|<path>|<cause>", "gaps_dropped|<count>", "coverage|<complete or partial>",
+                           "cursor|<token>", "not_a_snapshot"):
+                self.assertIn(needle, text, f"{action}: {needle}")
 
     def test_native_row_grammar_and_closed_version_sources(self):
         cols = {c["name"]: c for c in _definition("native")["spec"]["result"]["columns"]}
