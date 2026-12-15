@@ -167,6 +167,15 @@ TEST_CASE("native scan: the section cap, the anchor cap and the deadline end the
         CHECK(r.rows.size() == 1);
         CHECK(tree.total_opens == 1); // the one deadline is checked between files
     }
+    SECTION("a read that passes the deadline ends the walk: no later directory is listed") {
+        MemTree tree;
+        tree.add_file("/opt/a/libx.so.1", "x");
+        tree.add_file("/opt/z/liby.so.1", "x");
+        tree.open_step = 46s;
+        const auto r = run(tree, linux_policy(), CountingParse{&calls});
+        CHECK(r.stop == Stop::budget_time);
+        CHECK(std::ranges::find(tree.listed, "/opt/z") == tree.listed.end());
+    }
 }
 
 TEST_CASE("native scan: an excluded directory is not listed, is counted, and is reported on a complete scan",

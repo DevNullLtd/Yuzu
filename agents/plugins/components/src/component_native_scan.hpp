@@ -98,7 +98,7 @@ inline void read_native(const Candidate& c, const FsOps& fs, const NativeParse& 
 } // namespace native_detail
 
 /**
- * Walk `roots` under `policy`, then read every candidate library through `parse`.
+ * Walk `roots` under `policy`, reading each candidate library through `parse` as the walk finds it.
  */
 [[nodiscard]] inline ScanResult scan_native(std::span<const std::string> roots, const WalkLimits& limits,
                                             const FsOps& fs, const WalkPolicy& policy, const NativeParse& parse) {
@@ -106,31 +106,20 @@ inline void read_native(const Candidate& c, const FsOps& fs, const NativeParse& 
     const auto started = fs.now();
     const auto deadline = started + limits.max_wall;
 
-    WalkResult walked = walk(roots, limits, fs, deadline, policy);
-    out.stats = walked.stats;
-    out.stop = walked.stop;
-    const auto record = [&out](Stop s) {
-        if (out.stop == Stop::complete)
-            out.stop = s;
-    };
-
     // The deadline holds inside a parse: a read after it answers nullopt, which the shared readers
     // report as io (unreadable).
     const FsOps bounded = deadline_bounded(fs, deadline);
     // One row per candidate at most, and the walk already holds its candidates to the section and
-    // per-anchor caps: neither can be exceeded here, so this loop keeps no quota of its own.
-    for (const auto& c : walked.candidates) {
-        if (fs.now() >= deadline) {
-            record(Stop::budget_time);
-            break;
-        }
+    // per-anchor caps: neither can be exceeded here, so this reader keeps no quota of its own.
+    scan_detail::walk_and_read(out, roots, limits, fs, deadline, policy, [&](const Candidate& c, auto& record) {
         native_detail::read_native(c, bounded, parse, record,
                                    [&out](Row&& row) { scan_detail::keep_row(out, std::move(row)); });
-    }
+        return SinkVerdict::more;
+    });
 
     const auto finished = fs.now();
-    if (finished >= deadline)
-        record(Stop::budget_time);
+    if (finished >= deadline && out.stop == Stop::complete)
+        out.stop = Stop::budget_time;
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(finished - started).count();
     out.elapsed_ms = elapsed > 0 ? static_cast<std::uint64_t>(elapsed) : 0;
     return out;
