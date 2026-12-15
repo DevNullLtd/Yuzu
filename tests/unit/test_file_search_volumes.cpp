@@ -1538,3 +1538,21 @@ TEST_CASE("file_search volumes: the keep rule reads the mounts in scope, every m
     // a network mount kept out of scope never changes the plan of a root it does not touch
     CHECK(mount_points(build_plan(m.table(), "/home", Os::linux_os)) == Strs{"/home"});
 }
+
+TEST_CASE("file_search volumes: an unlisted fuse mount is kept out of scope, so an overlay root resting on it refuses a path root's mounts",
+          "[file_search][file_search_volumes]") {
+    Mounts m;
+    add_overlay(m, "/", "rw,lowerdir=/mnt/f/lower,upperdir=/u,workdir=/w");
+    m.add("/home", "ext4", "8:2").add("/mnt/f", "fuse.unlisted", "0:60");
+    const auto kept = [&](std::string_view root) {
+        Strs out;
+        for (const auto& e : m.table().entries)
+            if (fsr::kept_for_plan(e, root))
+                out.push_back(e.mount_point);
+        return out;
+    };
+    CHECK(kept("/home") == Strs{"/", "/home", "/mnt/f"});
+    // the kept table lets the overlay judgement see the fuse mount: the root rests on it, so /home is refused behind it
+    const VolumePlan plan = build_plan(m.table(), "/home", Os::linux_os);
+    CHECK(plan.units.empty());
+}

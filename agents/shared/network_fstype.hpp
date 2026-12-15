@@ -503,14 +503,15 @@ namespace detail {
 
 /// What the layers of an overlay mount rest on, judged from the mount table alone (overlay_backing).
 enum class OverlayBacking {
-    local,    ///< every layer is a plain absolute directory and none is on or under a network-type mount of the table
-    network,  ///< a lowerdir, upperdir or workdir is on or under a network-type mount of the table
+    local,    ///< every layer is a plain absolute directory and none is on or under a network or strict-network mount of the table
+    network,  ///< a lowerdir, upperdir or workdir is on or under a network or strict-network mount of the table
     unjudged, ///< a layer cannot be judged from its spelling: no lowerdir, or a layer that is not a plain absolute path
 };
 
 /// Whether the overlay `overlay` (an entry whose super_options the reader kept) is backed by local directories. A
 /// layer is judged by its spelling in the options, unescaped, on a component boundary against every network-type
-/// mount point (is_network_mount_fstype) of `table`, wherever the mount is listed. A layer that is relative, holds an
+/// mount point (is_network_mount_fstype) and every strict-network one (is_strict_network_fstype: a bare `fuse`, an
+/// unlisted `fuse.<suffix>`) of `table`, wherever the mount is listed. A layer that is relative, holds an
 /// empty, `.` or `..` component, a control byte, or is the data-only separator of a layer list (an empty entry) cannot
 /// be placed on a mount by its text, and an overlay with no lowerdir has no layer to judge: both are `unjudged`, and an
 /// unjudged overlay is never read as local. The spelling is not resolved: a layer reached through a link is judged as
@@ -535,7 +536,7 @@ enum class OverlayBacking {
     // The strict reading: a bare `fuse` mount and a `fuse.<suffix>` the local list does not name can be network-backed.
     std::vector<std::string> network;
     for (const MountEntry& e : table.entries)
-        if (is_network_mount_fstype(e.fstype) || is_strict_network_fstype(e.fstype))
+        if (is_network_mount_fstype(e.fstype) || is_strict_network_fstype(e.fstype)) // the macOS names are on the first list only
             network.push_back(e.mount_point);
     return detail::overlay_layer_on_mount(overlay.super_options, network) ? OverlayBacking::network : OverlayBacking::local;
 }
