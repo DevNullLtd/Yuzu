@@ -718,6 +718,7 @@ agent_test_exe = executable(
     'unit/test_win_etw_sessions.cpp',           # agent-core bounded ETW session read
     'unit/test_win_physical_drives.cpp',        # agent-core bounded physical-drive bus and seek-penalty read
     'unit/test_win_file_hash.cpp',              # agent-core bounded, cancellable SHA-256 of a held file handle
+    'unit/test_win_file_ea.cpp',                # agent-core bounded read and write of the one file tag extended attribute on a held file handle
     'unit/test_win_volumes.cpp',                # agent-core bounded volume read (mount points, filesystem, backing drives)
     'unit/test_msi_packages_actions.cpp',     # Wave 4 PR4.3a remediation: real msi_packages.dylib driven
                                                 # end to end via LocalDispatcher (macOS and Windows, self-gated)

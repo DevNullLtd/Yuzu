@@ -1,0 +1,128 @@
+// win_file_ea.cpp -- read_tag_ea_bounded() and write_tag_ea_bounded(): bounded read and write of the one file
+// tag attribute on a file the caller holds open. See yuzu/agent/win_file_ea.hpp for what one call does, what it
+// refuses and why this lives in agent-core.
+
+#include <yuzu/agent/win_file_ea.hpp>
+
+#include "win_bounded_run.hpp"
+
+#include <fs_walk_win.hpp> // content_read_refusal: pure above its Windows guard
+#include <ntfs_ea_parsers.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+
+namespace yuzu::agent::win {
+
+namespace {
+
+namespace fr = yuzu::shared::fs_read;
+using Outcome = FileEaOutcome;
+using Clock = std::chrono::steady_clock;
+
+// The OS errors every open and query can answer that keep a value of their own.
+constexpr std::uint32_t kErrorAccessDenied = 5;      // ERROR_ACCESS_DENIED
+constexpr std::uint32_t kErrorSharingViolation = 32; // ERROR_SHARING_VIOLATION
+constexpr std::uint32_t kErrorLockViolation = 33;    // ERROR_LOCK_VIOLATION
+
+/// The outcome of a failed OS call: a refusal for rights or for another handle's hold keeps its own value at
+/// every stage; any other code is the stage's `otherwise`, and the result keeps the code.
+[[nodiscard]] constexpr Outcome outcome_of(std::uint32_t os_error, Outcome otherwise) noexcept {
+    switch (os_error) {
+    case kErrorAccessDenied:
+        return Outcome::access_denied;
+    case kErrorSharingViolation:
+    case kErrorLockViolation:
+        return Outcome::sharing_violation;
+    default:
+        return otherwise;
+    }
+}
+
+/// The refusal a handle's facts call for, from its attributes alone; nullopt when it may be used.
+[[nodiscard]] std::optional<Outcome> refusal_of(const HandleHashFacts& facts) noexcept {
+    if (!facts.disk_file)
+        return Outcome::not_regular;
+    switch (yuzu::shared::fs_walk::content_read_refusal(facts.attributes)) {
+    case fr::ReadStatus::not_regular:
+        return Outcome::not_regular;
+    case fr::ReadStatus::placeholder:
+        return Outcome::placeholder;
+    case fr::ReadStatus::link:
+        return Outcome::link;
+    default:
+        return std::nullopt;
+    }
+}
+
+[[nodiscard]] FileEaResult answer(Outcome why, std::uint32_t os_error = 0, std::uint32_t nt_status = 0) {
+    FileEaResult out;
+    out.outcome = why;
+    out.os_error = os_error;
+    out.nt_status = nt_status;
+    return out;
+}
+
+/// Everything a read does after the handle is duplicated, on the bounded worker. `stop_at` is the call's own
+/// deadline.
+FileEaResult read_flow(const FileEaOps& ops, Clock::time_point /*stop_at*/) {
+    const auto held = ops.held_facts();
+    if (!held)
+        return answer(outcome_of(held.error(), Outcome::unknown), held.error());
+    // Judged on the held handle's attributes BEFORE any attribute-right open.
+    if (const auto why = refusal_of(*held))
+        return answer(*why);
+    return answer(Outcome::unknown);
+}
+
+/// One call, built on the calling thread. The worker owns it: it can outlive the call.
+struct Call {
+    std::unique_ptr<FileEaOps> ops;
+};
+
+FileEaResult run_flow(const Call& call, Clock::time_point stop_at) {
+    return read_flow(*call.ops, stop_at);
+}
+
+/// The one flow behind the exported functions and the test seams. The driver is instantiated here so every
+/// byte the detached thread runs is agent-core text. `make` builds the ops on the calling thread: a setup that
+/// throws (std::bad_alloc) or builds no ops answers Rejected with no worker started (ADR-3008 D2).
+template <typename Make>
+FileEaResult run(SingleFlightSlot& slot, Make&& make, std::chrono::milliseconds deadline) {
+    // Both ends: a huge budget would overflow the clock below, and so would the most negative one.
+    deadline = (std::clamp)(deadline, std::chrono::milliseconds::zero(), kFileEaDeadline);
+    // Taken before the driver's own, so the worker's checks end no later than the driver gives up.
+    const auto stop_at = Clock::now() + deadline;
+    auto call = detail::contained_setup([&make] { return Call{make()}; });
+    if (!call || !call->ops)
+        return FileEaResult{};
+    // One call in flight; a second waits inside its own deadline. The worker owns everything it touches.
+    auto flight = ::yuzu::agent::detail::bounded_single_flight(
+        slot, deadline, SlotWait::within_deadline, [call = std::move(*call), stop_at]() mutable {
+            // Moved into a local: the ops (and with them both handles) end with this body, before the driver
+            // frees the slot, however late the OS returns. A moved-from unique_ptr is empty, so no other copy
+            // of the closures is left to close them later or elsewhere.
+            const Call mine = std::move(call);
+            try {
+                return run_flow(mine, stop_at);
+            } catch (...) {
+                return answer(Outcome::unknown); // a throw in the worker is never read as a timeout
+            }
+        });
+    FileEaResult out = flight.value ? std::move(*flight.value) : FileEaResult{};
+    out.status = flight.status; // a call that did not complete keeps no answer
+    return out;
+}
+
+} // namespace
+
+FileEaResult read_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& setup,
+                                  std::chrono::milliseconds deadline) {
+    return run(slot, setup, deadline);
+}
+
+} // namespace yuzu::agent::win

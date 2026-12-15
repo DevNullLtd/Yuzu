@@ -114,6 +114,10 @@
 #include <yuzu/agent/win_file_hash.hpp> // HandleHashFacts: what a handle says about its file
 #include <yuzu/plugin.h>                // YUZU_EXPORT
 
+namespace yuzu::agent {
+class SingleFlightSlot; // bounded_single_flight.hpp: agent-core and test images only
+}
+
 namespace yuzu::agent::win {
 
 /// The one attribute the calls read and write. Not a parameter.
@@ -178,5 +182,11 @@ struct FileEaOps {
 
 /// Builds the ops on the calling thread; a throw, or null ops, is `Rejected`.
 using FileEaSetup = std::function<std::unique_ptr<FileEaOps>()>;
+
+/// Test seams: the same driver, flows and results as the two calls, over ops built by `setup` on the calling
+/// thread and a slot of the test's own (it must outlive any abandoned worker: never destroy it). For test
+/// binaries only. No default arguments (see keychain_read.hpp).
+YUZU_EXPORT FileEaResult read_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& setup,
+                                              std::chrono::milliseconds deadline);
 
 } // namespace yuzu::agent::win
