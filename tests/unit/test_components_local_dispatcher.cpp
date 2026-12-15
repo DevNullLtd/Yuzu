@@ -41,11 +41,14 @@
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
 
+#include "component_fixture_tree.hpp" // build_zip: a planted archive
 #include "local_dispatcher.hpp"
+#include "test_helpers.hpp" // yuzu::test::TempDir
 
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -228,6 +231,138 @@ TEST_CASE("components plugin: `sweep` with an unknown kind is refused with one n
     }
 }
 
+// ---- the `root` parameter: one directory read in place of the machine roots ----
+
+namespace {
+
+#if defined(_WIN32)
+constexpr std::string_view kHostOs = "windows";
+#elif defined(__APPLE__)
+constexpr std::string_view kHostOs = "macos";
+#else
+constexpr std::string_view kHostOs = "linux";
+#endif
+
+/// A salted scratch directory in its canonical spelling, so that no component of the root the plugin is
+/// given is a link (macOS keeps its temporary directory behind one).
+struct RootTree {
+    yuzu::test::TempDir tmp{"yuzu_test_cmp_root_"};
+    fs::path root;
+    RootTree() {
+        fs::create_directories(tmp.path);
+        root = fs::canonical(tmp.path);
+    }
+    void write(const fs::path& rel, const std::string& bytes) const {
+        fs::create_directories((root / rel).parent_path());
+        std::ofstream f(root / rel, std::ios::binary);
+        f << bytes;
+    }
+};
+
+[[nodiscard]] std::string status_prefix(std::string_view action, std::string_view level) {
+    return "status|" + std::string(action) + "|" + std::string(level) + "|";
+}
+
+} // namespace
+
+TEST_CASE("components plugin: java and native read the one root a request names and nothing else",
+          "[runtime][components][operator_root]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    RootTree t;
+    t.write("app/lib/widget-1.2.3.jar", yuzu::components::fixture::build_zip({yuzu::components::fixture::stored("a.class", "x")}).bytes);
+    const std::string root = t.root.string();
+    const YuzuParam param{"root", root.c_str()};
+
+    yuzu::agent::LocalDispatcher dispatcher;
+    const auto result = dispatcher.run(plugin->descriptor, "java", {&param, 1});
+    CHECK(result.rc == 0);
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(rows.size() == 2); // the status row, then the one archive under the root
+    CHECK(rows[0].starts_with(status_prefix("java", "supported")));
+    CHECK(rows[1].starts_with("comp|java|widget|1.2.3|filename|"));
+    CHECK(result.result_status == YUZU_RESULT_STATUS_OK);
+
+    // native over the same root: no shared library there, so nothing is read, and the answer says it is whole.
+    const auto native = dispatcher.run(plugin->descriptor, "native", {&param, 1});
+    const auto nrows = captured_rows(native.captured);
+    REQUIRE(nrows.size() == 1);
+    CHECK(nrows[0].starts_with(status_prefix("native", "supported")));
+}
+
+TEST_CASE("components plugin: a root that cannot be read is a constrained answer naming why, and nothing is walked",
+          "[runtime][components][operator_root]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    RootTree t;
+    t.write("a-file.txt", "text");
+    const std::string missing = (t.root / "missing").string();
+    const std::string a_file = (t.root / "a-file.txt").string();
+    struct Case {
+        const char* what;
+        std::string root;
+        const char* cause;
+    };
+    std::vector<Case> cases = {{"relative", "relative/dir", "root_invalid"},
+                               {"dot component", t.root.string() + "/../x", "root_invalid"},
+                               {"missing", missing, "root_not_found"},
+                               {"a file", a_file, "root_not_directory"}};
+#if !defined(_WIN32)
+    cases.push_back({"the filesystem root", "/", "root_invalid"});
+    cases.push_back({"a pseudo filesystem", "/proc/self", "root_refused"});
+    std::error_code ec;
+    fs::create_directory_symlink(t.root, t.root / "link", ec);
+    if (!ec)
+        cases.push_back({"a link at the root", (t.root / "link").string(), "root_link"});
+#endif
+    yuzu::agent::LocalDispatcher dispatcher;
+    for (const Case& c : cases) {
+        INFO(c.what);
+        const YuzuParam param{"root", c.root.c_str()};
+        for (const char* action : {"java", "native"}) {
+            INFO(action);
+            const auto result = dispatcher.run(plugin->descriptor, action, {&param, 1});
+            CHECK(result.rc == 0); // a degraded read is not a failed command
+            CHECK(captured_rows(result.captured) ==
+                  std::vector<std::string>{status_prefix(action, "constrained") + std::string(kHostOs) +
+                                           ":components:" + c.cause});
+            CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+        }
+    }
+}
+
+#if !defined(_WIN32)
+TEST_CASE("components plugin: python and node read the root a request names",
+          "[runtime][components][operator_root]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    RootTree t;
+    t.write("lib/node_modules/leftpad/package.json", R"({"name":"leftpad","version":"1.3.0"})");
+    t.write("lib/python3.12/site-packages/demo-2.0.dist-info/METADATA", "Name: demo\nVersion: 2.0\n");
+    const std::string root = t.root.string();
+    const YuzuParam param{"root", root.c_str()};
+    yuzu::agent::LocalDispatcher dispatcher;
+
+    const auto node = captured_rows(dispatcher.run(plugin->descriptor, "node", {&param, 1}).captured);
+    REQUIRE(node.size() == 2);
+    CHECK(node[0].starts_with(status_prefix("node", "supported")));
+    CHECK(node[1].starts_with("comp|node|leftpad|1.3.0|"));
+    const auto py = captured_rows(dispatcher.run(plugin->descriptor, "python", {&param, 1}).captured);
+    REQUIRE(py.size() == 2);
+    CHECK(py[0].starts_with(status_prefix("python", "supported")));
+    CHECK(py[1].starts_with("comp|python|demo|2.0|"));
+}
+#endif
+
 #if defined(_WIN32)
 namespace {
 
@@ -358,8 +493,9 @@ TEST_CASE("components plugin: on Windows python and node answer the planned row 
         return;
     }
     yuzu::agent::LocalDispatcher dispatcher;
+    const YuzuParam bad_root{"root", "not a root at all"}; // never read: the planned row comes first
     for (const char* action : {"python", "node"}) {
-        const auto result = dispatcher.run(plugin->descriptor, action);
+        const auto result = dispatcher.run(plugin->descriptor, action, {&bad_root, 1});
         CHECK(result.rc == 0); // a planned leg is not a failed command
         const auto rows = captured_rows(result.captured);
         REQUIRE(rows.size() == 1);

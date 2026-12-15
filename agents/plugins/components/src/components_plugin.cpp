@@ -5,8 +5,11 @@
  * distributions and Node packages installed outside a package manager. A software-inventory fact read
  * from the files themselves, so it sees components no package manager owns.
  *
- * Actions (only `sweep` takes a parameter, the kinds to read; the roots come from the OS leg and from
- * nothing a request can supply):
+ * Actions. `sweep` takes the kinds to read and no root. `java`, `native`, `python` and `node` read the
+ * machine roots the OS leg names, unless the request carries the optional parameter `root`: one absolute
+ * directory read in place of them (component_root.hpp judges it; a bad one is a constrained answer
+ * with a `root_*` cause, never a walk of anything else). Windows `python` and `node` answer planned
+ * before any parameter is read:
  *   "java"   -- Java archives. Roots: scan_targets(); on Windows the WindowsApps tree under each root is
  *               excluded and counted.
  *   "native" -- shared libraries (ELF .so, Mach-O .dylib, PE .dll), capped at 5,000 rows. Roots:
@@ -21,7 +24,7 @@
  *               scan_node_targets(). Pruned the same way. Neither publishes heartbeat keys. Not on
  *               Windows: planned there.
  *   "sweep"  -- all four kinds in ONE walk under one time and entry budget (component_sweep.hpp), each
- *               candidate read as the action above reads it. Optional parameter `kinds`: a
+ *               candidate read as the action above reads it, over the machine roots only. Optional parameter `kinds`: a
  *               comma-separated list of java, python, node, native (default all four). The server never
  *               dispatches it and refuses an operator who does (a system-reserved capability row); it
  *               is for the agent's own daily software sync, which calls it once per collection.
@@ -40,7 +43,7 @@
  * archive that changed while read answers constrained and CONSTRAINED/PARTIAL with the cause as a
  * `<os>:components:<cause>` token. The rows that were reachable are written at both levels.
  *
- * SHIPPED LEGS. Linux and macOS (machine roots only), and Windows for `java` and `native` (the two
+ * SHIPPED LEGS. Linux and macOS, and Windows for `java` and `native` (the two
  * Program Files trees on fixed drives, through a filesystem binding that follows no reparse point;
  * component_fs_win.cpp). The Windows leg is declared SUPPORTED on the measured scope (one host,
  * Windows 11 build 26200, elevated administrator session; docs/samples/windows.txt) and answers
@@ -127,14 +130,14 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "/usr/local/share and /usr/share/maven; no link followed at any path component; archive "
          "central directory, pom.properties and MANIFEST.MF read in-process; network mounts skipped "
          "via /proc/<pid>/mountinfo",
-         "Java archives only; machine roots only (per-user installs are not read); any budget, "
+         "Java archives only; the machine roots unless the root parameter names one directory (per-user installs are read only that way); any budget, "
          "unreadable directory or unenumerable archive answers constrained"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
          "bounded read-only walk of /Applications, /Library/Java, /usr/local and /opt/homebrew; no "
          "link followed at any path component; archive central directory, pom.properties and "
          "MANIFEST.MF read in-process; network mounts skipped via getmntinfo_r_np",
-         "Java archives only; machine roots only (per-user installs are not read); any budget, "
+         "Java archives only; the machine roots unless the root parameter names one directory (per-user installs are read only that way); any budget, "
          "unreadable directory or unenumerable archive answers constrained"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1,
@@ -145,8 +148,8 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "each root excluded and counted",
          "measured on one host (Windows 11 build 26200, elevated administrator session), where a "
          "system directory whose access list excludes Administrators was refused and the action "
-         "answered constrained (dir_unreadable); Java archives only; machine roots only (per-user "
-         "installs are not read); a reparse point is counted and never read; any budget, unreadable "
+         "answered constrained (dir_unreadable); Java archives only; the machine roots unless the root "
+         "parameter names one directory (per-user installs are read only that way); a reparse point is counted and never read; any budget, unreadable "
          "directory or unenumerable archive answers constrained"},
     },
     {
@@ -158,7 +161,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "section and SONAME read in-process within fixed bounds; network mounts skipped via "
          "/proc/<pid>/mountinfo",
          "versioned shared libraries inside applications only: package-owned trees (/usr/lib and "
-         "friends) are not walked; machine roots only; on by default; the kill switch with action=native "
+         "friends) are not walked; the machine roots unless the root parameter names one directory; on by default; the kill switch with action=native "
          "switches it off; any budget, unreadable directory or changed file answers constrained"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
@@ -167,7 +170,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "and LC_ID_DYLIB (thin, fat or fat64) read in-process within fixed bounds; /usr/local/Cellar "
          "and /opt/homebrew/Cellar excluded and counted; network mounts skipped via getmntinfo_r_np",
          "versioned dynamic libraries inside applications only: extension-less framework binaries "
-         "are not read; machine roots only; on by default; the kill switch with action=native switches it off; "
+         "are not read; the machine roots unless the root parameter names one directory; on by default; the kill switch with action=native switches it off; "
          "any budget, unreadable directory or changed file answers constrained"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1,
@@ -177,8 +180,8 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "version read in-process within fixed bounds; WindowsApps under each root excluded and counted",
          "measured on one host (Windows 11 build 26200, elevated administrator session), where a "
          "system directory whose access list excludes Administrators was refused and the walk returned "
-         "exactly 5,000 rows, the row limit, so the action answered constrained; libraries inside applications only; machine "
-         "roots only; on by default; the kill switch with action=native switches it off; a reparse point is counted "
+         "exactly 5,000 rows, the row limit, so the action answered constrained; libraries inside applications only; the machine "
+         "roots unless the root parameter names one directory; on by default; the kill switch with action=native switches it off; a reparse point is counted "
          "and never read; any budget, unreadable directory or changed file answers constrained"},
     },
     {
@@ -190,7 +193,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "in-process; package source trees inside site-packages are not listed; no link followed at "
          "any path component; network mounts skipped via /proc/<pid>/mountinfo",
          "Python distributions installed outside the package manager only (/usr/lib is not walked); "
-         "machine roots only (per-user installs are not read); any budget, unreadable directory or "
+         "the machine roots unless the root parameter names one directory (per-user installs are read only that way); any budget, unreadable directory or "
          "changed file answers constrained"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
@@ -199,8 +202,8 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "PKG-INFO and .egg-info files, the first 16 KiB of each read in-process; package source "
          "trees inside site-packages are not listed; no link followed at any path component; network "
          "mounts skipped via getmntinfo_r_np",
-         "Python distributions in those library directories only; machine roots only (per-user "
-         "installs are not read); any budget, unreadable directory or changed file answers "
+         "Python distributions in those library directories only; the machine roots unless the root "
+         "parameter names one directory (per-user installs are read only that way); any budget, unreadable directory or changed file answers "
          "constrained"},
         /* .windows_leg = */
         {YUZU_SUPPORT_PLANNED, 1, "bounded walk of the Python install roots with the same metadata reads",
@@ -214,7 +217,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "the package.json of each package under node_modules, at most 64 KiB read in-process; a "
          "package's own source tree is not listed; no link followed at any path component; network "
          "mounts skipped via /proc/<pid>/mountinfo",
-         "Node packages under those roots only; machine roots only (per-user installs are not read); "
+         "Node packages under those roots only; the machine roots unless the root parameter names one directory (per-user installs are read only that way); "
          "a package.json that is too large or not a JSON object is a row with an unreadable version; "
          "any budget, unreadable directory or changed file answers constrained"},
         /* .macos_leg   = */
@@ -223,7 +226,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "/Applications for the package.json of each package under node_modules, at most 64 KiB read "
          "in-process; a package's own source tree is not listed; no link followed at any path "
          "component; network mounts skipped via getmntinfo_r_np",
-         "Node packages under those roots only; machine roots only (per-user installs are not read); "
+         "Node packages under those roots only; the machine roots unless the root parameter names one directory (per-user installs are read only that way); "
          "a package.json that is too large or not a JSON object is a row with an unreadable version; "
          "any budget, unreadable directory or changed file answers constrained"},
         /* .windows_leg = */
@@ -238,7 +241,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "listed once, every file read in-process as that action reads it; no link followed at any path "
          "component; network mounts skipped via /proc/<pid>/mountinfo",
          "one 45 second and 2,000,000 directory entry budget for all kinds, at most 20,000 rows and 3 MiB "
-         "of row text; machine roots only; not for operators: the server refuses their dispatch; any "
+         "of row text; the machine roots only, no root parameter; not for operators: the server refuses their dispatch; any "
          "budget, unreadable directory or changed file answers constrained"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
@@ -246,7 +249,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "listed once, every file read in-process as that action reads it; no link followed at any path "
          "component; network mounts skipped via getmntinfo_r_np",
          "one 45 second and 2,000,000 directory entry budget for all kinds, at most 20,000 rows and 3 MiB "
-         "of row text; machine roots only; not for operators: the server refuses their dispatch; any "
+         "of row text; the machine roots only, no root parameter; not for operators: the server refuses their dispatch; any "
          "budget, unreadable directory or changed file answers constrained"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1,
@@ -256,7 +259,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "OBJ_DONT_REPARSE); WindowsApps under each root excluded and counted",
          "Java archives and native libraries only: python and node answer a planned status row; one 45 "
          "second and 2,000,000 directory entry budget for both, at most 20,000 rows and 3 MiB of row "
-         "text; machine roots only; not for operators: the server refuses their dispatch; any budget, "
+         "text; the machine roots only, no root parameter; not for operators: the server refuses their dispatch; any budget, "
          "unreadable directory or changed file answers constrained"},
     },
 };
@@ -295,6 +298,27 @@ yuzu::components::WalkPolicy native_policy([[maybe_unused]] const yuzu::componen
 #endif
     p.is_candidate = kNativeCandidate;
     return p;
+}
+
+// The targets of the one directory a request names with `root`, read in place of the machine roots: the
+// text is judged (component_root.hpp), then the OS leg checks the directory on disk (operator_targets). A
+// root that fails either gives targets with no roots and its cause, which the answer reports; nothing
+// else is walked in its place.
+yuzu::components::Targets operator_root_targets(std::string_view raw) {
+    namespace ci = yuzu::components;
+#if defined(_WIN32)
+    auto parsed = ci::parse_windows_root(raw, [](char letter) -> unsigned {
+        return ci::live_drive_class(letter) == ci::DriveClass::fixed ? ci::kDriveFixed : 0u;
+    });
+#else
+    auto parsed = ci::parse_posix_root(raw);
+#endif
+    if (!parsed) {
+        ci::Targets t;
+        t.root_cause = parsed.error();
+        return t;
+    }
+    return ci::operator_targets(*parsed);
 }
 
 } // namespace
@@ -379,30 +403,35 @@ public:
             // The Windows leg of python and node is a later change (#8440): the planned row, never a walk.
             if (action == ci::kPythonAction || action == ci::kNodeAction)
                 return yuzu::shared::report_planned(ctx, answered);
-#else
+#endif
+            // The optional operator root (empty = the request names none). Read here, after the Windows
+            // planned answer above: that one is given before any parameter is read.
+            const std::string_view root = params.get("root");
+#if !defined(_WIN32)
             if (action == ci::kPythonAction || action == ci::kNodeAction) {
                 // No heartbeat keys, as for native.
                 const bool py = action == ci::kPythonAction;
                 ci::WalkLimits limits = py ? ci::python_limits() : ci::WalkLimits{};
                 limits.clock_start = began;
-                const ci::Answer a =
-                    py ? ci::answer_python(kOs, ci::scan_python_targets(began + limits.max_wall), make_fs,
-                                           log_pruned, limits)
-                       : ci::answer_node(kOs, ci::scan_node_targets(), make_fs, log_pruned, limits);
+                const ci::Targets pt = !root.empty() ? operator_root_targets(root)
+                                       : py          ? ci::scan_python_targets(began + limits.max_wall)
+                                                     : ci::scan_node_targets();
+                const ci::Answer a = py ? ci::answer_python(kOs, pt, make_fs, log_pruned, limits)
+                                        : ci::answer_node(kOs, pt, make_fs, log_pruned, limits);
                 ci::emit_answer(ctx, static_cast<yuzu::PluginContext*>(nullptr), a, wrote);
                 return 0;
             }
 #endif
             if (action == ci::kNativeAction) {
                 // No heartbeat keys: java and sweep use all 8 keys a plugin may publish.
-                const ci::Targets nt = ci::scan_native_targets();
+                const ci::Targets nt = !root.empty() ? operator_root_targets(root) : ci::scan_native_targets();
                 ci::WalkLimits limits = ci::native_limits();
                 limits.clock_start = began;
                 const ci::Answer a = ci::answer_native(kOs, nt, make_fs, limits, native_policy(nt), kNativeParse);
                 ci::emit_answer(ctx, static_cast<yuzu::PluginContext*>(nullptr), a, wrote);
                 return 0;
             }
-            const ci::Targets t = ci::scan_targets();
+            const ci::Targets t = !root.empty() ? operator_root_targets(root) : ci::scan_targets();
             ci::WalkLimits limits;
             limits.clock_start = began;
             const ci::Answer a = ci::answer_scan(kOs, t, make_fs, limits, scan_policy(t));

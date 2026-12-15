@@ -173,7 +173,7 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
 
     const auto walk_of = [&roots](Kind k, WalkPolicy policy, const WalkLimits& l) {
         return KindWalk{roots[static_cast<std::size_t>(k)], std::move(policy), l.max_depth,
-                        l.max_rows_per_anchor, l.max_rows};
+                        l.max_rows_per_anchor, l.max_rows, {}};
     };
     const std::array<KindWalk, kKinds> kinds{
         walk_of(Kind::java, readers.java, WalkLimits{}),
