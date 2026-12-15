@@ -563,12 +563,27 @@ unpacked (the archive's directory and, when needed, two small entries are read).
   version, when its file name has no version (`app.jar`, `ROOT.war`); a name that carries a version
   keeps it (`myapp-2.0.jar` is not affected) unless the archive's value sits in the name.
   A nested row, and an archive with no pom or manifest, take the file name's word.
-- **Bounds.** One scan stops at 400,000 directory entries or 45 seconds, reads at most 32
-  directory levels, 50,000 entries per directory, 3,000 rows per application folder under each root and 20,000 rows
-  in all, and reads at most a 16 MiB archive directory and 64 KiB per version entry.
+- **Bounds.** One call is one slice. It walks depth first with the shared ordered walker, so the
+  same tree always gives the same order, and it stops at 2,000,000 directory entries or 43 seconds
+  of walking in a 45 second slice. It reads at most 32 directory levels, 50,000 names a page of a
+  directory listing, 3,000 rows per application folder under each root, 20,000 rows and 8 MiB of
+  row text in all, and at most a 16 MiB archive directory and 64 KiB per version entry.
+- **Carrying on and narrowing.** A slice that stops at its time or entry bound ends at its position:
+  the status row reads `constrained` with `slice_end` and a `cursor|<token>` row follows. Send that
+  token back as the `cursor` parameter and the next call continues from the same place (a token
+  is bound to the call that issued it and to this agent process, and a refused one answers
+  `bad_cursor` before anything is read). The optional `root` parameter names one directory to walk
+  in place of the standard roots; a refused root answers one cause (`root_invalid`, `root_refused`,
+  `root_link`, `root_not_found`, `root_not_directory` or `root_unreadable`) with no rows. One walk
+  runs on a device at a time (`walk_in_progress`), and a busy device answers `device_busy`. The
+  places the walk could not read are listed as `gap|<path>|<cause>` rows, followed by a
+  `coverage|<complete|partial>|...` row. The plugin README ("The walk", "The operator root",
+  "Slices and the cursor") gives the rows and tokens in full.
 - **When the list may be incomplete.** The status row reads `constrained` when any bound was
-  reached (`budget_entries`, `budget_time`, `section_rows`, `anchor_rows`, `depth`), a directory
-  could not be listed (`dir_unreadable`) or was cut at its cap (`dir_truncated`), an archive could
+  reached (`slice_end`, `budget_time`, `section_rows`, `anchor_rows`, `depth`,
+  `budget_row_bytes`), a directory could not be listed (`dir_unreadable`), was cut at its cap
+  (`dir_truncated`), was too large for the walk's memory bound (`memory_cap`), was replaced while it
+  was read (`dir_changed`) or lies on another device than an operator root (`other_device`), an archive could
   not be enumerated or changed while it was read (`archive_unenumerated`, `archive_changed`), or the
   mount table could not be read so nothing was walked (`mount_table_unreadable`; on Windows, where
   there is no mount table, a Program Files location could not be named or is not a walkable
@@ -577,11 +592,13 @@ unpacked (the archive's directory and, when needed, two small entries are read).
   runs out archives not yet read give no rows, and a walk that used the whole budget returns none.
   Only `supported` means the scan finished: no bound was reached and every directory and archive
   it opened was read in full.
-- **Reading `budget_entries`.** The 400,000-entry budget is shared by every root, which is why the
-  roots are walked cheapest first. A host whose early roots use it all (a Mac with many large
-  applications under `/Applications`, which is walked last on macOS) answers `constrained` with
-  `budget_entries` and the later roots are not walked, so read the list as the part of the host
-  reached, not as everything. Re-running gives the same answer.
+- **Reading `slice_end`.** The 2,000,000-entry budget and the 43 seconds are shared by every root
+  in one slice, which is why the roots are walked cheapest first. A host whose early roots use the
+  slice (a Mac with many large applications under `/Applications`, which is walked last on macOS)
+  answers `constrained` with `slice_end` and a `cursor` row, and the later roots wait for the next
+  call. Read a list without its last slice as the part of the host reached, not as everything.
+  `budget_time` is a pass that was given up (a slice that moved nothing, a directory replaced on
+  every slice, or a position too long for a token); start it again later.
 - **Reported without blocking the answer.** On a `supported` answer, a root dropped because it is a
   link (`root_link_skipped`), a link met inside a tree (`link_skipped`: the scan follows no link, so
   the link is neither entered nor listed), a root or directory on a network mount that was passed
@@ -592,16 +609,19 @@ unpacked (the archive's directory and, when needed, two small entries are read).
   Windows Overlay Filter) is counted in `link_skipped` and not read. A `constrained` answer names its one cause only. A missing root is
   skipped silently on Linux and macOS. On Windows the answer is `constrained`: `mount_table_unreadable`
   when the Program Files directories cannot be named, `dir_unreadable` when a named root cannot be listed.
-- **What to do about a token.** Terminal (a repeat gives the same answer): `budget_entries`,
+- **What to do about a token.** Terminal (a repeat gives the same answer):
   `section_rows`, `anchor_rows`, `depth`, `dir_truncated`, and `archive_unenumerated` for that
-  archive. Retryable: `budget_time` (run again off-peak), `archive_changed`,
-  `mount_table_unreadable`, `dir_unreadable` (after checking what the agent account may read) and
-  `internal_error` (retry once, then report). The informational tokens need no action.
+  archive. Continue: `slice_end` (send the `cursor` row back). Retryable: `budget_time` (run again
+  off-peak), `archive_changed`, `dir_changed`, `mount_table_unreadable`, `dir_unreadable` (after
+  checking what the agent account may read), `walk_in_progress`, `device_busy` and `internal_error`
+  (retry once, then report). Fix the call: `bad_cursor` (start without a cursor) and the `root_*`
+  causes. Narrow the call: `memory_cap`, `budget_row_bytes` (name a smaller `root`), `other_device`.
+  The informational tokens need no action.
 - **Who can run it, and what it costs.** The roles that may run instructions on a device
   (`endpoint-admin`, `endpoint-operator`) with the `Inventory` read grant; the result is an
   ordinary instruction result, read over the responses API like any other. A scan is a live read
-  made when the instruction runs, and it can take up to 45 seconds and 400,000 directory entries
-  on one device. It cannot be cancelled once started: the budget is checked between directories and
+  made when the instruction runs, and one slice can take up to 45 seconds and 2,000,000 directory
+  entries on one device. It cannot be cancelled once started: the budget is checked between directories and
   between archives, so one blocked read is not interrupted. On the packaged Linux unit the agent
   holds `CAP_DAC_READ_SEARCH`, so permission-restricted directories are readable there and
   `dir_unreadable` is rare.
@@ -617,8 +637,8 @@ unpacked (the archive's directory and, when needed, two small entries are read).
   the daily software sync, one walk for all kinds, and appear in the software inventory views
   (`GET /api/v1/inventory/software/components`). See [The Daily Sync](daily-sync.md#components-in-the-daily-sync).
 - **When the walk stops at a limit.** The daily collection holds its bounds per collection, for all
-  kinds together, with the 45 seconds and 400,000 directory entries of one cycle. When a walk stops
-  at a limit, the rows it did not reach this time are **removed** from that device's list (all of a
+  kinds together: the sync collects over at most 8 slices and 6 minutes, each slice of at most 45
+  seconds and 2,000,000 directory entries. When a pass stops before it reached everything, the rows it did not reach this time are **removed** from that device's list (all of a
   kind's rows when it reached none), and they return when a later walk reaches them. One shared
   budget for all kinds makes this more frequent on large hosts. The device reads `unconfirmed`,
   never `current`, and is listed by the coverage filter of the hosts route; absence from a
@@ -640,7 +660,7 @@ no process is started.
   operator sets one, and a switch an operator set is kept (see [Upgrading](upgrading.md)).
 - **Where.** Linux: `/opt` and `/usr/local/lib`. macOS: `/Applications`, `/usr/local` and
   `/opt/homebrew`. Windows: `Program Files` and `Program Files (x86)` on fixed local drives, the same
-  roots as `scan` (declared `supported` on the measured scope, one host, Windows 11 build 26200, an elevated administrator session; it answers `constrained` at the 5,000-row cap or when a directory is refused). The
+  roots as `java` (declared `supported` on the measured scope, one host, Windows 11 build 26200, an elevated administrator session; it answers `constrained` at the 5,000-row cap or when a directory is refused). The
   package manager's own trees are not read: on Linux `/usr/lib` and the other system library
   directories are not roots, on macOS the Homebrew Cellar trees (`/usr/local/Cellar`,
   `/opt/homebrew/Cellar`) are not entered, and on Windows `WindowsApps` under each root is not
@@ -662,8 +682,9 @@ no process is started.
   `unreadable`; that is a gap in one row and does not make the scan incomplete. A file whose name
   looks like a library but whose header says it is not one is not listed, even when the rest of it
   is damaged.
-- **Bounds.** The scan's (400,000 directory entries, 45 seconds, 32 levels, 50,000 entries per
-  directory, 3,000 rows per application folder) with 5,000 rows in all. A file that matches by name
+- **Bounds.** The slice bounds of `java` (2,000,000 directory entries, 43 seconds of walking in a
+  45 second slice, 8 MiB of row text, 32 levels, 50,000 names a page, 3,000 rows per application
+  folder) with 5,000 rows in all. `native` takes the same `root` and `cursor` parameters. A file that matches by name
   counts toward those row caps even when it gives no row. Per library, at most 128
   ELF program headers, 4,096 dynamic entries, a 255-byte name, 16 fat slices and 1,024 load
   commands in 512 KiB, and for a PE 96 sections, 4,096 resource directory entries, 256 KiB of
@@ -671,15 +692,15 @@ no process is started.
   never a partial answer. A universal Mach-O file is read through its first slice that has no error and is a
   dynamic library.
 - **When the list may be incomplete.** The status row reads `constrained` for the same causes as
-  `scan` (`budget_entries`, `budget_time`, `section_rows`, `anchor_rows`, `depth`, `dir_unreadable`,
-  `dir_truncated`, `mount_table_unreadable`), and `archive_changed` when a library changed or
+  `java` (`slice_end`, `budget_time`, `section_rows`, `anchor_rows`, `depth`, `dir_unreadable`,
+  `dir_truncated`, `memory_cap`, `dir_changed`, `other_device`, `mount_table_unreadable`), and `archive_changed` when a library changed or
   vanished while it was read. On a `supported` answer, the package-owned trees the scan did not
   enter (the Homebrew Cellar trees on macOS, `WindowsApps` on Windows) are named by the informational
-  token `package_tree_skipped`, beside the `scan` tokens.
-  A Mac with very large application bundles can use the whole entry budget in `/Applications`, so
-  read a `budget_entries` answer as the part of the host reached.
-- **What it costs, and who can run it.** The same roles and `Inventory` read grant as `scan`; a live
-  read of up to 45 seconds on one device that cannot be cancelled once started. `native` publishes
+  token `package_tree_skipped`, beside the `java` tokens.
+  A Mac with very large application bundles can use a whole slice in `/Applications`, so
+  read a `slice_end` answer as the part of the host reached and send its `cursor` row back.
+- **What it costs, and who can run it.** The same roles and `Inventory` read grant as `java`; a live
+  read of up to 45 seconds a slice on one device that cannot be cancelled once started. `native` publishes
   no heartbeat cost counters.
 - **When it runs.** On demand, as an instruction, and with the daily sync (one walk for all
   kinds, see [The Daily Sync](daily-sync.md#components-in-the-daily-sync)). A native walk that
@@ -696,7 +717,7 @@ file in-process; no process is started, no `python` or `node` is run and no scri
 - **Switching it off.** Either action can be turned off with the kill switch:
   `PUT /api/v1/plugin-config/components/kill-switch?action=python` (or `?action=node`)
   with the JSON body `{"enabled": false}` and an optional `reason`. The row is separate for each
-  action and from `scan` and `native`.
+  action and from `java` and `native`.
 - **Where.** Linux and macOS only, in machine-wide locations only, walked in this order. `python`
   on Linux: each `python3` or `python3.<digits>` directory in `/usr/local/lib`, then `/opt`; on
   macOS: `/Library/Frameworks/Python.framework/Versions`, then each `python3.<digits>` directory in
@@ -720,21 +741,22 @@ file in-process; no process is started, no `python` or `node` is run and no scri
   one that is not a JSON object or nests too deeply, is still listed from its directory name with
   `version_source` `unreadable`. An unreadable metadata file is a gap in one row and does not make
   the scan incomplete.
-- **Bounds.** The scan's (400,000 directory entries, 45 seconds, 3,000 rows per application folder)
-  with 20,000 rows in all. `python` walks to a depth of 8; `node` nests at most 8 levels of
+- **Bounds.** The slice bounds of `java` (2,000,000 directory entries, 43 seconds of walking in a
+  45 second slice, 8 MiB of row text, 3,000 rows per application folder) with 20,000 rows in all;
+  both take the same `root` and `cursor` parameters. `python` walks to a depth of 8; `node` nests at most 8 levels of
   `node_modules`. Inside `site-packages` and `dist-packages` only the `.dist-info` and `.egg-info`
   directories are listed, and for `node` nothing below a package other than its own `node_modules`
   is listed, so an installed package's source tree is never walked; that is by design, not a gap,
   and the count of directories passed over is logged by the plugin at info level, not put on the
   status row.
 - **When the list may be incomplete.** The status row reads `constrained` and names one cause: a
-  bound that was reached (`budget_entries`, `budget_time`, `section_rows`, `anchor_rows`, `depth`,
-  `dir_truncated`), a directory or the mount table that could not be read (`dir_unreadable`,
-  `mount_table_unreadable`), `archive_changed` when a metadata file's size or modification time
+  bound that was reached (`slice_end`, `budget_time`, `section_rows`, `anchor_rows`, `depth`,
+  `budget_row_bytes`, `dir_truncated`, `memory_cap`), a directory or the mount table that could not
+  be read (`dir_unreadable`, `dir_changed`, `other_device`, `mount_table_unreadable`), `archive_changed` when a metadata file's size or modification time
   changed while it was read, or `internal_error`. `supported` with no rows means none was found at
   those roots, not that none is installed.
-- **What it costs, and who can run it.** The same roles and `Inventory` read grant as `scan`; a live
-  read of up to 45 seconds on one device that cannot be cancelled once started. `python` and `node`
+- **What it costs, and who can run it.** The same roles and `Inventory` read grant as `java`; a live
+  read of up to 45 seconds a slice on one device that cannot be cancelled once started. `python` and `node`
   publish no heartbeat cost counters.
 - **When it runs.** On demand, as an instruction, and with the daily sync (one walk for all kinds,
   see [The Daily Sync](daily-sync.md#components-in-the-daily-sync)); the rows appear in the
