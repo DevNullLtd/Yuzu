@@ -33,7 +33,7 @@ enum class ActionSlotId : std::uint8_t {
 };
 
 namespace detail {
-/// True when `id` was free and is now held by the caller; false when it is held or `id` names no family.
+/// True when `id` was free and the caller holds it on return; false when it is held or `id` names no family.
 /// Out-of-line (agent-core only). Reached through try_hold_action_slot, never directly.
 YUZU_EXPORT bool acquire_action_slot(ActionSlotId id) noexcept;
 /// Frees `id`. Only the hold's destructor calls it, once, for a slot its owner acquired.
