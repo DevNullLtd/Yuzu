@@ -582,6 +582,49 @@ successor PR that restructures `gc_terminal_channels` or adds a new path
 that erases from `channels_` while holding a channel mutex must preserve
 this ordering. Lock hierarchy is `map_mu_` → `ch->mu`, never reversed.
 
+### Locks across blocking work
+
+A listener runs on the publisher's thread, under the channel mutex (and, on the
+legacy `EventBus`, under its one bus-wide mutex). It must not block: the stream
+listeners append to their connection's queue under that connection's mutex and
+notify. Three rules keep publishers independent of how fast a client reads:
+
+1. **A content provider never writes with the connection mutex held.** It moves the
+   queue out with `detail::take_queued_events` (`event_bus.hpp`), which releases the
+   mutex, and writes the batch afterwards. This holds for the shared
+   `sse_content_provider` and for the inline providers in `workflow_routes.cpp` and
+   the `/api/v1/events` handler in `rest_api_v1.cpp`.
+2. **Every per-connection queue is bounded.** Listeners use
+   `detail::enqueue_bounded` (500 events and 8 MiB, drop-oldest, counted in `dropped_total`;
+   an event larger than the byte budget is dropped on its own), so a client that reads
+   slowly costs bounded memory instead of a held publisher. The MCP stream's sink queue uses
+   `enqueue_capped` with a count alone; its replay ring has its own byte cap. Every
+   provider takes the count with its batch and writes an `events-dropped` frame ahead of
+   the events that follow the gap (`detail::events_dropped_frame` on the legacy `/events`
+   and workflow streams; the `/api/v1/events` envelope with its `execution_id` on that
+   route).
+3. **The sweep never waits on a channel.** `gc_terminal_channels` claims the sweep
+   with a compare-and-swap on `last_gc_at_ms_` before it starts, and takes each
+   channel mutex with `try_lock`, skipping a busy channel (in use, so not a victim).
+   `subscribers_total` reads the channels with the map lock released.
+
+The cross-replica poll (`ExecutionTracker::poll_event_outbox_once`) copies its rows out
+and returns its database connection before it publishes.
+
+A stalled stream holds at most the bounded queue plus the batch its provider has taken
+(about twice the byte budget), plus the transient copies made while an event is formatted,
+and the number of streams is bounded by `StreamBudget`. The legacy `output` event is
+counted as published, with its text HTML-escaped, so a long line of escaped characters can
+exceed the budget by itself and is dropped whole.
+
+`GET /sse/executions/{id}` replays the run's buffered events (up to the ring's 1000) into
+the same bounded queue when a client attaches, so a client attaching to a run with more
+than 500 buffered events sees the oldest of them reported as dropped. The drawer re-reads
+the run's state on every transition, so it loses nothing it relies on.
+
+`tests/unit/server/test_sse_blocked_writer.cpp` pins these with a blocked writer and a
+blocked listener.
+
 ### Terminal-visit primitive (#2409)
 
 `ExecutionEventBus::unsubscribe_and_visit_terminal(execution_id, sub_id, f)`
@@ -719,8 +762,9 @@ than letting them go silent.
   `kPerConnectionQueueCapDefault=500` (event_bus.hpp) with drop-oldest
   semantics. Drops accumulate in `SseSinkState::dropped_total` and the
   content provider emits one `events-dropped` envelope per batch on the
-  next wake, then resets the counter. The dashboard sibling does NOT
-  enforce a cap currently — same follow-up.
+  next wake, then resets the counter. The dashboard sibling (`/sse/executions/{id}`)
+  and the legacy `/events` stream enforce the same cap and write the same frame
+  without the `execution_id` field.
 - **Restart loss.** The bus is in-process and in-memory. On server
   restart the buffer is empty; clients that reconnect with
   `Last-Event-ID` after a restart will not receive events that occurred
