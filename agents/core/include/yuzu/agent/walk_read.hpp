@@ -1,0 +1,122 @@
+#pragma once
+
+/**
+ * walk_read.hpp -- agent core's bounded reads of a walked volume: one page of a directory, one file's stamp,
+ * one file's SHA-256 (ADR-3008). The open, the listing and the read block on a stalled disk, so each runs on
+ * an agent-core worker behind the single-flight driver, with a process-wide slot of its own, and the caller
+ * gets its thread back within the deadline it passes. `cancel`, the caller's stop flag from
+ * make_hash_cancel_flag() (may be null), also ends the wait: a worker still blocked in the OS
+ * yuzu::shared::kGiveUpGrace after the flag is set is left behind and the call reads TimedOut.
+ *
+ * Every call opens what it needs through the walker's legs (fs_walk_posix.hpp, fs_walk_win.hpp) and closes it
+ * on its own worker: nothing is held between calls, and the caller receives copied data only. A read that did
+ * not complete (`status`) says nothing about the disk: it is never an empty directory or a missing file.
+ *
+ * The worker takes the walk's own thread scope (walk_thread_scope) before it opens anything. Where that
+ * cannot be had (macOS, dataless materialisation cannot be switched off) nothing is opened and the call reads
+ * `Rejected`.
+ */
+
+#include <yuzu/agent/bounded_status.hpp>
+#include <yuzu/plugin.h> // YUZU_EXPORT
+
+#include <fs_read.hpp> // FileStamp (agents/shared)
+#include <fs_walk.hpp> // ListResult, ListFloor
+
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace yuzu::agent {
+
+namespace win {
+struct HandleHashResult;
+}
+
+/// The longest a page or a stamp waits. A page is at most the walker's page cap of names.
+inline constexpr std::chrono::milliseconds kWalkPageDeadline{60'000};
+inline constexpr std::chrono::milliseconds kWalkStampDeadline{10'000};
+
+/// The volume a read is made on.
+struct WalkVolume {
+    std::string walk_root;          ///< Windows: "X:/". Not read on POSIX.
+    std::vector<std::string> prune; ///< POSIX: mount points that are never opened or listed.
+    std::string fs_type;            ///< Windows: the volume's filesystem name.
+};
+
+struct WalkPageRead {
+    BoundedStatus status{BoundedStatus::Rejected};
+    yuzu::shared::fs_walk::ListResult list; ///< meaningful only when Completed
+};
+
+enum class WalkStampKind { stamped, placeholder, unreadable };
+
+struct WalkStampRead {
+    BoundedStatus status{BoundedStatus::Rejected};
+    WalkStampKind kind{WalkStampKind::unreadable};
+    yuzu::shared::fs_read::FileStamp stamp;
+};
+
+/// How a hash ended. `interrupted`: the stop flag was seen, nothing was hashed to the end.
+enum class WalkHashKind {
+    ok,
+    interrupted,
+    changed,
+    timeout,
+    busy,
+    sharing_violation,
+    placeholder,
+    link,
+    not_regular,
+    mount_refused,
+    access_denied,
+    read_failure,
+};
+
+struct WalkHashRead {
+    BoundedStatus status{BoundedStatus::Rejected};
+    WalkHashKind kind{WalkHashKind::read_failure};
+    std::string hex; ///< lower-case SHA-256 when `ok`
+    yuzu::shared::fs_read::FileStamp before;
+    yuzu::shared::fs_read::FileStamp after;
+};
+
+/// What a bounded handle hash's answer means (Windows).
+[[nodiscard]] YUZU_EXPORT WalkHashKind walk_hash_kind_of(const win::HandleHashResult& r) noexcept;
+
+/// The calling thread's scope for filesystem work, until the guard is released: lower disk priority; macOS,
+/// cloud files are not materialised; Windows, no hard-error dialog and cloud files shown as they are. Null
+/// when the work cannot be made safe (macOS).
+[[nodiscard]] YUZU_EXPORT std::shared_ptr<void> walk_thread_scope();
+
+/// The page of `dir` above `floor`, at most `cap` entries in name order (FsOps::list_page). A pruned mount
+/// point is not in it.
+[[nodiscard]] YUZU_EXPORT WalkPageRead read_walk_page(const WalkVolume& volume, const std::string& dir,
+                                                      const yuzu::shared::fs_walk::ListFloor& floor,
+                                                      std::size_t cap, std::shared_ptr<std::atomic<bool>> cancel,
+                                                      std::chrono::milliseconds deadline);
+
+/// The stamp of the entry `name` of `dir`, from the descriptor or handle of its own no-follow open. No byte
+/// of the file is read.
+[[nodiscard]] YUZU_EXPORT WalkStampRead read_walk_stamp(const WalkVolume& volume, const std::string& dir,
+                                                        const std::string& name,
+                                                        std::shared_ptr<std::atomic<bool>> cancel,
+                                                        std::chrono::milliseconds deadline);
+
+/// The SHA-256 of the file at `path`, read through one held descriptor or handle that is stamped before the
+/// first read and after the last. `deadline` bounds the reads; the open before them has its own
+/// kWalkStampDeadline on top.
+[[nodiscard]] YUZU_EXPORT WalkHashRead hash_walk_file(const WalkVolume& volume, const std::string& path,
+                                                      std::shared_ptr<std::atomic<bool>> cancel,
+                                                      std::chrono::milliseconds deadline);
+
+namespace detail {
+/// Test seam: run on the worker of every walk read before it opens anything (null: nothing).
+YUZU_EXPORT void set_walk_read_hook_for_test(void (*hook)()) noexcept;
+} // namespace detail
+
+} // namespace yuzu::agent
