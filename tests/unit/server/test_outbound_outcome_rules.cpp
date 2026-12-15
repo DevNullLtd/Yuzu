@@ -411,10 +411,14 @@ TEST_CASE("T26 not_processed: NoEffect; a rule outranks it; none on a read", "[o
     CHECK(stop.outcome == Out::Ambiguous);
     CHECK(stop.undecidable);
 
-    // A read has no not-processed list (the validator refuses one); a hand-built one is ignored.
+    // A read has no not-processed list: the validator refuses one, so a hand-built one makes the
+    // evaluator read the whole definition as undecidable (ReadFailed), never as NoEffect.
     auto r = read({});
     r.not_processed = {404};
-    check_unmatched(got(r, 404), Out::Rejected);
+    const auto rg = got(r, 404);
+    CHECK(rg.outcome == Out::ReadFailed);
+    CHECK(rg.undecidable);
+    CHECK_FALSE(rg.by_rule);
 }
 
 TEST_CASE("T-3XX redirects: unmatched, Ambiguous rule, EffectAssumed rule, empty body with a "
@@ -778,10 +782,13 @@ TEST_CASE("T28 extraction runs only on a Delivered mutation", "[outbound_outcome
     // An unmatched 2xx is an assumed effect and is not Delivered, so it does not extract either.
     const auto unmatched = mutation({}, {}, spec);
     CHECK(extracted(unmatched, 200) == std::pair{Out::EffectAssumed, false});
-    // A read never extracts: not on its Delivered, and not when its extraction was hand-built.
-    auto r = read({});
+    // A read never extracts: not on its Delivered, and a hand-built extraction on a read (the
+    // validator refuses one) makes the definition undecidable: ReadFailed, nothing extracted.
+    const auto rd = read({status_rule(200, 299, RuleOutcome::Delivered)});
+    CHECK(extracted(rd, 200) == std::pair{Out::Delivered, false});
+    auto r = rd;
     r.extraction = spec;
-    CHECK(extracted(r, 200) == std::pair{Out::Delivered, false});
+    CHECK(extracted(r, 200) == std::pair{Out::ReadFailed, false});
     // An undecidable evaluation does not extract.
     const auto stop = mutation({lit_rule(200, 299, "/ok", true, RuleOutcome::Delivered)}, {}, spec);
     CHECK(eval(stop, Resp{200, "", {}, false}).extracted.faults.empty());
@@ -872,8 +879,9 @@ TEST_CASE("T-SWEEP rule outcome: every outcome maps and evaluates", "[outbound_o
 }
 
 TEST_CASE("T-OUT rule outcome: refusals and fail closed", "[outbound_outcome]") {
-    // A rule outcome outside the enum (a definition that was never validated): a mutation is
-    // Ambiguous, a read is ReadFailed, both undecidable and neither Delivered nor NoEffect.
+    // A rule outcome outside the enum (a definition that was never validated): the validator
+    // refuses it, so a mutation is Ambiguous and a read is ReadFailed, both undecidable, no rule
+    // named, and neither Delivered nor NoEffect.
     for (const auto bad : {RuleOutcome::kCount, static_cast<RuleOutcome>(99)}) {
         RequestDefinition m;
         m.id = "bad_outcome";
@@ -884,8 +892,8 @@ TEST_CASE("T-OUT rule outcome: refusals and fail closed", "[outbound_outcome]") 
         const auto a = eval(m, Resp{200, "", {}, false}).evaluation;
         CHECK(a.outcome == Out::Ambiguous);
         CHECK(a.undecidable);
-        CHECK(a.by_rule);
-        CHECK(a.rule_index == std::optional<std::size_t>{0});
+        CHECK_FALSE(a.by_rule);
+        CHECK_FALSE(a.rule_index.has_value());
 
         RequestDefinition r;
         r.id = "bad_outcome_read";
@@ -896,7 +904,8 @@ TEST_CASE("T-OUT rule outcome: refusals and fail closed", "[outbound_outcome]") 
         CHECK(b.outcome == Out::ReadFailed);
         CHECK(b.undecidable);
     }
-    // A read whose rule says Ambiguous or EffectAssumed (a mutation-only word): fail closed.
+    // A read whose rule says Ambiguous or EffectAssumed (a mutation-only word): the validator
+    // refuses it, so ReadFailed and undecidable.
     for (const auto word : {RuleOutcome::Ambiguous, RuleOutcome::EffectAssumed}) {
         RequestDefinition r;
         r.id = "read_mutation_word";
@@ -906,13 +915,14 @@ TEST_CASE("T-OUT rule outcome: refusals and fail closed", "[outbound_outcome]") 
         const auto v = eval(r, Resp{404, "", {}, false}).evaluation;
         CHECK(v.outcome == Out::ReadFailed);
         CHECK(v.undecidable);
-        CHECK(v.by_rule);
+        CHECK_FALSE(v.by_rule);
     }
-    // A read with an extraction (refused by the validator) evaluates and extracts nothing.
+    // A read with an extraction (refused by the validator) is undecidable and extracts nothing.
     auto read_ext = read({status_rule(200, 299, RuleOutcome::Delivered)});
     read_ext.extraction = {json_spec("id", "/id", true)};
     const auto v = eval(read_ext, Resp{200, R"({"id":"abc"})", {}, false});
-    CHECK(v.evaluation.outcome == Out::Delivered);
+    CHECK(v.evaluation.outcome == Out::ReadFailed);
+    CHECK(v.evaluation.undecidable);
     CHECK_FALSE(v.extracted.reference.has_value());
     CHECK(v.extracted.values.empty());
     CHECK(v.extracted.faults.empty());
@@ -932,14 +942,11 @@ TEST_CASE("T-OUT unvalidated mutation rule on a maybe-effect status fails closed
           "[outbound_outcome]") {
     // A definition that skipped validate_definition (or was validated under older rules) holds a
     // rule the validator refuses: a no-effect outcome on a status that can only be read as
-    // ambiguous, or on a redirect. The evaluator must not report "it did not happen" for it:
-    // Ambiguous, undecidable, and the rule still named.
+    // ambiguous, or on a redirect. The evaluator validates the definition itself, so it does not
+    // report "it did not happen" for it: Ambiguous, undecidable, no rule named.
     const auto unvalidated = [](std::uint16_t lo, std::uint16_t hi, RuleOutcome o) {
-        RequestDefinition m;
-        m.id = "unvalidated";
-        m.effect = Effect::Mutation;
-        m.method = HttpMethod::Post;
-        m.guarantee = NoGuaranteeDecl{};
+        // A valid definition (so that only the rule can be at fault), then the rule swapped in.
+        auto m = mutation({status_rule(204, 204, RuleOutcome::Delivered)});
         m.rules = {status_rule(lo, hi, o)};
         return m;
     };
@@ -955,8 +962,9 @@ TEST_CASE("T-OUT unvalidated mutation rule on a maybe-effect status fails closed
         {407, 407, 407, RuleOutcome::Throttled},  {499, 499, 499, RuleOutcome::Rejected},
         {100, 199, 100, RuleOutcome::Rejected},   {100, 199, 199, RuleOutcome::Delivered},
         {400, 499, 409, RuleOutcome::Rejected},   {200, 599, 500, RuleOutcome::Rejected},
-        {300, 399, 302, RuleOutcome::Rejected},   {300, 399, 300, RuleOutcome::Delivered},
-        {300, 399, 399, RuleOutcome::Throttled},  {302, 302, 302, RuleOutcome::AuthFailed},
+        {500, 599, 404, RuleOutcome::Rejected},   {300, 399, 302, RuleOutcome::Rejected},
+        {300, 399, 300, RuleOutcome::Delivered},  {300, 399, 399, RuleOutcome::Throttled},
+        {302, 302, 302, RuleOutcome::AuthFailed},
     };
     for (const auto& c : closed) {
         INFO("rule " << c.lo << "-" << c.hi << " outcome " << static_cast<int>(c.outcome)
@@ -964,8 +972,8 @@ TEST_CASE("T-OUT unvalidated mutation rule on a maybe-effect status fails closed
         const auto g = got(unvalidated(c.lo, c.hi, c.outcome), c.status);
         CHECK(g.outcome == Out::Ambiguous);
         CHECK(g.undecidable);
-        CHECK(g.by_rule);
-        CHECK(g.rule_index == std::optional<std::size_t>{0});
+        CHECK_FALSE(g.by_rule);
+        CHECK_FALSE(g.rule_index.has_value());
     }
     // The outcomes the validator allows there are untouched: Ambiguous on a maybe-effect status,
     // Ambiguous or EffectAssumed on a redirect, and a no-effect outcome on the allow-listed 4xx.
@@ -975,7 +983,7 @@ TEST_CASE("T-OUT unvalidated mutation rule on a maybe-effect status fails closed
         {100, 199, 100, RuleOutcome::Ambiguous},     {300, 399, 302, RuleOutcome::Ambiguous},
         {300, 399, 302, RuleOutcome::EffectAssumed}, {404, 404, 404, RuleOutcome::Rejected},
         {401, 401, 401, RuleOutcome::AuthFailed},    {429, 429, 429, RuleOutcome::Throttled},
-        {200, 299, 200, RuleOutcome::Delivered},     {500, 599, 404, RuleOutcome::Rejected},
+        {200, 299, 200, RuleOutcome::Delivered},
     };
     for (const auto& c : open) {
         INFO("rule " << c.lo << "-" << c.hi << " outcome " << static_cast<int>(c.outcome)
@@ -1000,11 +1008,6 @@ TEST_CASE("T-OUT unvalidated mutation rule on a maybe-effect status fails closed
             }
             return Out::Ambiguous;
         }();
-        // The {500, 599, 404} row is a rule that does not hold the status: the table decides.
-        if (c.lo == 500 && c.status == 404) {
-            check_unmatched(g, Out::Rejected);
-            continue;
-        }
         CHECK(g.outcome == want);
         CHECK_FALSE(g.undecidable);
         CHECK(g.by_rule);

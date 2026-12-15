@@ -95,26 +95,14 @@ void set_undecidable(Evaluation& e, bool mutation, int status) {
     e.undecidable = true;
 }
 
-/// The rule at `index` matched at `status`: its outcome, or a closed failure when the outcome is
-/// not one this kind of definition can have, or (on a mutation) not one the validator allows at
-/// that status.
-void apply_rule(Evaluation& e, const OutcomeRule& rule, std::size_t index, bool mutation,
-                int status) {
+/// The rule at `index` matched: its outcome. The definition passed validate_definition (the caller
+/// checks), so the outcome is one of the six the enum names; to_contract's empty answer cannot
+/// happen and is read as Ambiguous / ReadFailed rather than dereferenced.
+void apply_rule(Evaluation& e, const OutcomeRule& rule, std::size_t index, bool mutation) {
     e.by_rule = true;
     e.rule_index = index;
     const auto c = to_contract(rule.outcome);
-    const bool read_with_mutation_word =
-        !mutation && c.has_value() && (*c == Out::Ambiguous || *c == Out::EffectAssumed);
-    // The validator's two status checks, made again here for a definition that skipped it: on a
-    // mutation an ambiguous-only status takes only Ambiguous, and a 3xx takes only Ambiguous or
-    // EffectAssumed. A no-effect outcome there would read a maybe-effect response as "it did not
-    // happen".
-    const bool maybe_effect = c.has_value() && (*c == Out::Ambiguous || *c == Out::EffectAssumed);
-    const bool mutation_status_refused =
-        mutation && c.has_value() &&
-        ((is_ambiguous_only_status(static_cast<unsigned>(status)) && *c != Out::Ambiguous) ||
-         (in_range(status, 300, 399) && !maybe_effect));
-    if (!c.has_value() || read_with_mutation_word || mutation_status_refused) {
+    if (!c.has_value()) {
         e.outcome = mutation ? Out::Ambiguous : Out::ReadFailed;
         e.undecidable = true;
         return;
@@ -167,7 +155,7 @@ void decide(const RequestDefinition& def, const CompleteResponse& response, Lazy
             if (!pointer_matches(rule, *doc))
                 continue;
         }
-        apply_rule(e, rule, i, mutation, response.status);
+        apply_rule(e, rule, i, mutation);
         return;
     }
     if (mutation && std::ranges::any_of(def.not_processed, [&](std::uint16_t s) {
@@ -287,13 +275,19 @@ ResponseVerdict evaluate_response(const RequestDefinition& def, const CompleteRe
     Evaluation& e = verdict.evaluation;
     e.retry_after = read_throttle(ThrottleSource::RetryAfter, response.headers, ctx);
 
-    const bool mutation = def.effect == Effect::Mutation;
-    if (!mutation && def.effect != Effect::Read) {
-        e.outcome = Out::Ambiguous;
+    // The verdict is only as good as the definition: one the validator refuses can hold a rule or a
+    // not-processed status that reads a maybe-effect response as "it did not happen" (or a refusal
+    // as "done"). So the definition is validated here, on every call, and a refused one decides
+    // nothing: Ambiguous on a mutation (and on an effect outside the enum), ReadFailed on a read,
+    // undecidable, no rule named, nothing extracted. Retry-After above is a fact of the response
+    // and is kept.
+    if (validate_definition(def).has_value()) {
+        e.outcome = def.effect == Effect::Read ? Out::ReadFailed : Out::Ambiguous;
         e.undecidable = true;
         return verdict;
     }
 
+    const bool mutation = def.effect == Effect::Mutation;
     LazyBody body{response};
     decide(def, response, body, mutation, e);
 
