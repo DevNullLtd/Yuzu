@@ -212,6 +212,15 @@ Targets plan_operator_targets(const std::string& root, const std::vector<std::st
     return t;
 }
 
+void pin_operator_root(Targets& t, std::uint64_t device) {
+    if (device == 0) {
+        t.roots.clear();
+        t.root_cause = RootCause::unreadable;
+        return;
+    }
+    t.only_device = device;
+}
+
 void check_operator_root(Targets& t, AccessLog on_access) {
     if (t.roots.empty())
         return;
@@ -228,7 +237,7 @@ void check_operator_root(Targets& t, AccessLog on_access) {
         t.root_cause = *cause;
         return;
     }
-    t.only_device = fs.device_of(root);
+    pin_operator_root(t, fs.device_of(root));
 }
 
 Targets operator_targets(const std::string& root) {

@@ -375,6 +375,23 @@ TEST_CASE("component_legs: an operator root is judged on the disk before anythin
     }
 }
 
+TEST_CASE("component_legs: an operator root whose device cannot be read is refused, never walked with no device pin",
+          "[runtime][components][legs][operator_root]") {
+    auto unread = plan_operator_targets("/data/app", {}, {}, true);
+    REQUIRE(unread.roots.size() == 1);
+    pin_operator_root(unread, 0);
+    CHECK(unread.roots.empty());
+    REQUIRE(unread.root_cause.has_value());
+    CHECK(*unread.root_cause == RootCause::unreadable);
+    CHECK(unread.only_device == 0);
+
+    auto read = plan_operator_targets("/data/app", {}, {}, true);
+    pin_operator_root(read, 42);
+    CHECK(read.roots == std::vector<std::string>{"/data/app"});
+    CHECK_FALSE(read.root_cause.has_value());
+    CHECK(read.only_device == 42);
+}
+
 TEST_CASE("component_legs: an operator root under a pseudo filesystem path is refused",
           "[runtime][components][legs][operator_root]") {
     auto targets = plan_operator_targets("/dev", {}, {}, true);

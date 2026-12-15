@@ -169,6 +169,11 @@ using ChildLister = std::function<std::optional<std::vector<std::string>>(const 
                                             const std::vector<std::string>& network_mount_points,
                                             const std::vector<std::string>& local_mount_points, bool table_ok);
 
+/// Pure. Pins the one root of `t` to `device`, the device it is on. A device that could not be read (0) is no
+/// pin, and a walk with no pin would enter whatever is mounted below the root, so the root is refused instead:
+/// no roots, root_unreadable.
+void pin_operator_root(Targets& t, std::uint64_t device);
+
 /// Judges the one root of `t` (from plan_operator_targets) against the disk and sets what the answer reads:
 /// the root's cause (a link at any component, missing, not a directory, a /proc, /sys or /dev path or a
 /// filesystem the leg refuses, unreadable) with roots emptied, else the device the root is on (only_device).
