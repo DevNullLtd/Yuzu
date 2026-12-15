@@ -1820,7 +1820,8 @@ struct SliceResult {
     int exit_code = 0; ///< 1 for `invalid`, 0 for every answered slice
     std::string status;
     std::string reason; ///< the trailer's reason: empty for a plain `ok`
-    bool complete = false; ///< the trailer's `complete` flag: the slice named no gap
+    /// This slice's own coverage rows named a gap (a gap a prior slice named, carried by the cursor, is not counted).
+    bool slice_gap = false;
 };
 
 namespace detail {
@@ -1850,7 +1851,6 @@ struct SourceRun {
         write(sc::trailer_row(status, reason, seq, q8, req.as_of, complete));
         result.status = std::string(status);
         result.reason = std::string(reason);
-        result.complete = complete;
     };
     const auto invalid = [&](std::string_view reason) {
         trailer("invalid", reason, 0, false);
@@ -2145,6 +2145,7 @@ struct SourceRun {
     }
 
     // coverage rows (their room was reserved), the cursor, the trailer
+    result.slice_gap = gaps != cur.prior_gaps;
     for (const detail::SourceRun& run : runs) {
         write(sc::coverage_row(run.id, run.kind, run.status.state, run.status.reason, run.objects));
     }

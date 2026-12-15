@@ -557,7 +557,6 @@ struct Covered {
         write(protocols_trailer_row(status, why, seq, q8, complete));
         result.status = std::string(status);
         result.reason = std::string(why);
-        result.complete = complete;
     };
     const auto invalid = [&](std::string_view why) {
         trailer("invalid", why, 0, false);
@@ -736,6 +735,8 @@ struct Covered {
     }
 
     // coverage rows (their room was reserved), the cursor, the trailer
+    result.slice_gap = std::ranges::any_of(
+        covered, [](const detail::Covered& c) { return is_gap(c.state, c.why) && c.why != reason::slice_continues; });
     for (const auto& c : covered)
         write(sc::coverage_row(c.id, c.kind, token(c.state), c.why, c.rows, "rows"));
     next.gaps = gaps;

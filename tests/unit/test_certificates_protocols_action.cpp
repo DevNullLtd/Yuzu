@@ -811,6 +811,7 @@ struct Answer {
     std::string cursor;  ///< the token of the `cursor|` row, empty for none
     std::string trailer; ///< the last row
     int exit_code = 0;
+    bool slice_gap = false; ///< what the plugin's counter is told: this slice's own rows named a gap
     [[nodiscard]] std::vector<std::string> with(std::string_view prefix) const {
         std::vector<std::string> out;
         for (const auto& l : lines)
@@ -895,6 +896,7 @@ struct World {
                 a.cursor = std::string(row.substr(7));
         });
         a.exit_code = res.exit_code;
+        a.slice_gap = res.slice_gap;
         a.trailer = a.lines.empty() ? std::string{} : a.lines.back();
         return a;
     }
@@ -1085,6 +1087,9 @@ TEST_CASE("protocols paging: a plan that exceeds one slice is delivered once and
     CHECK(slices.back().cursor.empty());
     CHECK(slices.back().trailer.starts_with("protocols|ok|-|"));
     CHECK(slices.back().trailer.ends_with("|coverage=complete"));
+    // a slice that only continues names no gap of its own, whatever its trailer says: it counts `ok`
+    for (const auto& a : slices)
+        CHECK_FALSE(a.slice_gap);
     // a source that continues says so, and the final slice says it is complete
     CHECK(slices.front().first("coverage|") == "coverage|t.a|file|partial|slice_continues|rows=" +
                                                          std::to_string(slices.front().with("proto|").size()));
@@ -1334,6 +1339,8 @@ TEST_CASE("protocols trailer: only a gap makes the answer partial", "[protocols]
     const auto slices = i.run_all();
     REQUIRE(slices.size() > 1);
     CHECK(slices.back().trailer.ends_with("|coverage=partial"));
+    CHECK(slices.front().slice_gap);       // the slice that named the source's gap counts `gapped`
+    CHECK_FALSE(slices.back().slice_gap);  // the last slice's own rows name none: it counts `ok`
 
     // the is_gap table, directly
     CHECK_FALSE(is_gap(CoverageState::complete, ""));

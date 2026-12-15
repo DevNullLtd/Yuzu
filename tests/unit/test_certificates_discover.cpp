@@ -36,6 +36,7 @@
 #include <certificates_discover.hpp>
 #include <certificates_discover_linux_plan.hpp>
 #include <certificates_firmware.hpp>
+#include <certificates_governor.hpp>
 
 #include "secret_wipe_probe.hpp"
 
@@ -831,6 +832,13 @@ TEST_CASE("discover slices: one source failing leaves the others' rows and posit
     REQUIRE(many.size() > 2);
     for (const auto& ans2 : many)
         CHECK(ans2.trailer().ends_with("|coverage=partial")); // the first slice's gap is carried by the cursor
+    // ... but the counter is per slice: only the slice whose own rows name a gap counts `gapped`
+    const auto outcome = [](const cd::SliceResult& r) {
+        return yuzu::certificates_governor::outcome_of(r.status, r.reason, !r.slice_gap);
+    };
+    CHECK(outcome(many.front().result) == yuzu::certificates_governor::Outcome::gapped);
+    for (std::size_t i = 1; i < many.size(); ++i)
+        CHECK(outcome(many[i].result) == yuzu::certificates_governor::Outcome::ok);
 }
 
 TEST_CASE("discover slices: an empty store and a filter that matches nothing still return coverage and a trailer",

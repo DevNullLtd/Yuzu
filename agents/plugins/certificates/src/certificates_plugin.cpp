@@ -2358,7 +2358,7 @@ yuzu::certificates_governor::Heartbeat g_heartbeat;
 /// The one place a call's answer is governed after the slice: its log line and its counter.
 void governed_answer(std::string_view action, const yuzu::certificates_discover::SliceResult& result) noexcept {
     yuzu::certificates_governor::log_answer(action, result.status, result.reason);
-    g_heartbeat.count_answer(result.status, result.reason, result.complete);
+    g_heartbeat.count_answer(result.status, result.reason, !result.slice_gap);
 }
 
 /// One slice of `discover` or of `scan`: the same driver, cursor key, load check, decode and rows, with the plan, the

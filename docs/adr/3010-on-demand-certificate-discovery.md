@@ -981,7 +981,7 @@ name or exception text can reach a line, and a token that is not plain lower-cas
 server did not deliver are warnings. A call the device load refused, ended early or slowed writes one more line with
 the signals and the values of the last reading judged busy. The plugin keeps eight totals since the agent started and
 publishes each when it changes as `heartbeat.<key>` in its own storage, which the agent reports as the status tag
-`yuzu.plugin.certificates.<key>` (docs/observability-conventions.md): `ok`, `gapped` (an `ok` answer with a gap),
+`yuzu.plugin.certificates.<key>` (docs/observability-conventions.md): `ok`, `gapped` (an `ok` answer for a slice whose own rows named a gap),
 `busy_slot`, `busy_device`, `invalid`, `secret_refused`, `failed` and `load_yields` (a walk slice the load ended early).
 A key is absent until its event happens, and a value is a number. A slot a call never gives up keeps its action refused
 until the agent restarts: the log shows the action whose `start` line has no answer line, and the counters show that no

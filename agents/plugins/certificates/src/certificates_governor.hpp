@@ -17,6 +17,8 @@
 // EIGHT HEARTBEAT COUNTERS, one per kind of answer: the totals since the agent started, published into the plugin's own
 // KV namespace under `heartbeat.<key>` (docs/observability-conventions.md, "Plugin heartbeat-tag bridge") when a total
 // changes. A key is absent until its event happens. A count is a number: no path, cursor, row text or reason string.
+// `ok` and `gapped` are judged per slice: by the gaps that slice's own rows name, not by the trailer's `coverage`, which
+// also carries the gaps of prior slices.
 #pragma once
 
 #include <file_search_load.hpp>
