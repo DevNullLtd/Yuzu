@@ -8,7 +8,7 @@
 // second. A call the slot refuses reads no load, because the action that holds the slot is the one the load belongs to.
 // A call the load check refuses reads nothing else. Either answer is `busy` with the cursor the call was given.
 //
-// ONE LOG LINE PER GOVERNED EVENT: a call's start, its answer when it is not a plain `ok`, and a load check that refused,
+// ONE LOG LINE PER GOVERNED EVENT: a call's start, its answer (a plain `ok` at debug), and a load check that refused,
 // slowed or ended a slice. Every line is `certificates: <action> <token>` (or the load text below): the action is one of
 // the four action names and the token is the trailer's status and reason, both closed vocabularies. A path, a cursor, a
 // row, a certificate name or an exception's text is never an argument, and a token that is not plain lower-case words is
