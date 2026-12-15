@@ -566,6 +566,20 @@ TEST_CASE("file_search volumes: a local mount under a network-backed overlay roo
     CHECK(reason_at(p, "/data") == fsr::Reason::behind_network_mount);
 }
 
+TEST_CASE("file_search volumes: a local mount under a bare or unlisted fuse mount is behind_network_mount",
+          "[file_search][file_search_volumes][overlay]") {
+    Mounts m;
+    m.add("/", "ext4", "8:1")
+        .add("/mnt/f", "fuse.unlisted", "0:70", "/", "unlisted")
+        .add("/mnt/f/disk", "ext4", "8:2")
+        .add("/mnt/l", "fuse.lxcfs", "0:71", "/", "lxcfs")
+        .add("/mnt/l/disk", "ext4", "8:3");
+    const VolumePlan p = build_plan(m.table(), "/", Os::linux_os);
+    CHECK(reason_at(p, "/mnt/f/disk") == fsr::Reason::behind_network_mount);
+    // a known-local fuse suffix is no network mount: its disk stays a unit
+    CHECK(mount_points(p) == Strs{"/", "/mnt/l/disk"});
+}
+
 TEST_CASE("file_search volumes: an overlay that is not the root, and the overlay root on another OS, stay fstype_not_allowed",
           "[file_search][file_search_volumes][overlay]") {
     // a host with its own ext4 root and a container's merged directory under /var/lib/docker, bound twice
