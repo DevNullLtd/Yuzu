@@ -1539,7 +1539,7 @@ TEST_CASE("write: the same bytes again are unchanged, and a stamp from before th
     check_ended(same, FileEaOutcome::unchanged);
     CHECK(same.stamp == written.stamp);
 
-    // The stamp from before the write names a file that no longer exists: changed, even for the same bytes
+    // The stamp from before the write names a file the write changed: changed, even for the same bytes
     // and for other ones, and nothing is written.
     check_ended(write_tag_ea_bounded(file.h, tag, before.stamp, 5s), FileEaOutcome::changed);
     check_ended(write_tag_ea_bounded(file.h, "other", before.stamp, 5s), FileEaOutcome::changed);
