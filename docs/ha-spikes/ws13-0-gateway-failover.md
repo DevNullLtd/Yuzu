@@ -296,7 +296,7 @@ could not resolve, so both of its probes failed); they were not used for any cla
    heartbeat flushes do not. That matches the full-partition runs: when the node was cut off completely the
    agents left, and the breaker opened at +156 to +162 s in all seven F2p runs. A node with a dead
    upstream path and live agents is therefore invisible to a VIP's `/readyz` check only while nothing feeds
-   the breaker. Whether a production fleet's registration and sync traffic would open it, and so let a VIP
+   the breaker. A later single run with inventory, DEX, Spark and registration churn (`ws13-0-f3-dropped-upstream-100-agents.md`) saw the breaker open at +14 s and the victim's `/readyz` go non-200; one run, rig-only. Whether a production fleet's registration and sync traffic would open it, and so let a VIP
    eject such a node, was **not measured**, and the multi-replica case was not tested.
 5. **Agent failover and command dispatch are separate things.** With the server's management address on
    one gateway, killing that gateway left every probe undelivered (0 of 4 to agents on surviving nodes and 0 of 2 to agents on the dead
@@ -344,7 +344,7 @@ could not resolve, so both of its probes failed); they were not used for any cla
 | H1 | Clean kill: agents re-attach to survivors, TLS passes | Observed (about 9-10 s DNS) |
 | H2 | Silent partition: detection bounded by keepalive; a VIP with a health check is faster | Observed for a full partition (about 47 s DNS, about 24-27 s VIP); the green-health-check case is a lower bound (over 118 s) |
 | H3 | Node up, server path dropped: agents stay; routes expire; routable again after the path returns | Observed (single replica, 6 runs; the return was timed in 2 of them, both 300 agents) |
-| H3b | `/readyz` stays 200, a VIP will not eject the node | Observed in this rig for the dropped-upstream fault with a quiet fleet; in the full partitions the breaker did open (+156-162 s); **not established for a production fleet** |
+| H3b | `/readyz` stays 200, a VIP will not eject the node | Observed in this rig for the dropped-upstream fault with a quiet fleet; in the full partitions the breaker did open (+156-162 s); **not established for a production fleet**; one later run with features and churn saw the breaker open at +14 s (`ws13-0-f3-dropped-upstream-100-agents.md`) |
 | H4 | Reconnect of a third of the fleet with 13.1 jitter does not overload Register | Recovery times observed up to 114 agents at once; capacity was **not** tested (finding 9) |
 | H5 | A restored node stays empty | Seen informally in early runs; no retained artefact; unverified here |
 | H6 | DNS: a replaced node on a new IP is found only after the resolver cooldown | **Not run** |
@@ -358,7 +358,7 @@ could not resolve, so both of its probes failed); they were not used for any cla
   1. the port-only VIP fault (finding 3) with a window long enough that every victim has re-registered;
   2. an F3 run with inventory, DEX and Spark enabled and some registration churn, recording the gateway's
      `yuzu_gw_upstream_circuit_transitions_total` and the victim's `/readyz` once a second, to see whether
-     the breaker opens and a VIP ejects the node (finding 4);
+     the breaker opens and a VIP ejects the node (finding 4); a later single run (`ws13-0-f3-dropped-upstream-100-agents.md`) did this with registration churn and saw the breaker open at +14 s;
   3. a positive control for refusals: lower the gateway's register queue limit (`upstream_register_queue_max`)
      until "the gateway is busy" is produced and appears in an agent log, then repeat a kill (finding 9);
   4. an H7 control that proves the management address was the only difference;
