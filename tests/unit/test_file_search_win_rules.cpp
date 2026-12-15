@@ -660,6 +660,9 @@ std::string label_guid(unsigned n) {
     return g;
 }
 
+/// The spelling a volume is asked about: the GUID the listing named, upper case as listed.
+std::string asked_guid(unsigned n) { return ntfs_volume_name(volume_name(n)); }
+
 Volumes listing_of(const std::vector<std::vector<std::string>>& mounts_per_volume) {
     Volumes v;
     v.status = BoundedStatus::Completed;
@@ -751,7 +754,8 @@ TEST_CASE("windows_mount_table: lettered, drive-less, folder-mounted and double-
     const auto table = world.table(listing);
     REQUIRE(table.has_value());
     CHECK(mount_points_of(table) == std::vector<std::string>{"/C:", "/" + label_guid(1), "/" + label_guid(2), "/F:"});
-    CHECK(world.asked == std::vector<std::string>{"C:", label_guid(1), label_guid(2), "F:"});
+    // every volume is asked by the GUID it was listed with, a lettered one included
+    CHECK(world.asked == std::vector<std::string>{asked_guid(0), asked_guid(1), asked_guid(2), asked_guid(3)});
     for (const auto& e : table->entries) {
         CHECK(e.fstype == "NTFS");
         CHECK(e.dev_minor == 7);
@@ -783,7 +787,7 @@ TEST_CASE("windows_mount_table: a listing that did not complete is never a table
 TEST_CASE("windows_mount_table: a blocked volume is reported unreadable and the answered ones are kept",
           "[file_search][win_rules]") {
     FakeVolumes world;
-    world.blocked = {"D:"};
+    world.blocked = {asked_guid(1)};
     const auto table = world.table(listing_of({{"C:\\"}, {"D:\\"}, {"E:\\"}}));
     REQUIRE(table.has_value());
     REQUIRE(table->entries.size() == 3);
@@ -801,7 +805,7 @@ TEST_CASE("windows_mount_table: a blocked volume is reported unreadable and the 
     REQUIRE(partial->entries.size() == 2);
     CHECK(partial->entries[1].mount_point == "/" + label_guid(1));
     CHECK(partial->entries[1].fstype == std::string(fsr::kUnreadableVolume));
-    CHECK(other.asked == std::vector<std::string>{"C:"});
+    CHECK(other.asked == std::vector<std::string>{asked_guid(0)});
 }
 
 TEST_CASE("windows_mount_table: no worker to ask, a malformed name or a label shared by two volumes is no table",

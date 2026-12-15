@@ -691,7 +691,9 @@ windows_mount_table(const yuzu::agent::win::Volumes& listing, const VolumeAsk& a
             table.entries.push_back(unreadable_entry_of(*label));
             continue;
         }
-        const Asked asked = ask(*label, (std::min)(per_volume, left));
+        // Asked by the GUID the listing named, never by the label's drive letter: a letter moved between the listing
+        // and the query would answer for another volume (or none) and drop this one with no row.
+        const Asked asked = ask(ntfs_volume_name(listed.name), (std::min)(per_volume, left));
         switch (asked.status) {
         case AskStatus::answered:
             table.entries.push_back(mount_entry_of(*label, asked.facts));
