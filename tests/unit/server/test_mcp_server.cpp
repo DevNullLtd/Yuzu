@@ -22739,6 +22739,20 @@ yuzu::server::authz::VisibleSet mcp_visible(std::initializer_list<const char*> i
         std::unordered_set<std::string>(ids.begin(), ids.end())};
 }
 
+/// An error answer with what differs between two calls taken out: the correlation id, and the
+/// execution id the caller itself sent.
+std::string stable_error(const nlohmann::json& envelope, const std::string& execution_id) {
+    REQUIRE(envelope.contains("error"));
+    auto error = envelope.at("error");
+    if (error.contains("data"))
+        error["data"].erase("correlation_id");
+    auto message = error.at("message").get<std::string>();
+    if (const auto at = message.find(execution_id); at != std::string::npos)
+        message.replace(at, execution_id.size(), "<id>");
+    error["message"] = message;
+    return error.dump();
+}
+
 std::vector<std::string> mcp_target_ids(const nlohmann::json& page) {
     std::vector<std::string> ids;
     for (const auto& t : page.at("targets"))
@@ -22895,6 +22909,123 @@ TEST_CASE("MCP get_execution_targets: a service-scoped token is admitted by an i
     // A service scope with no tagged agent is admitted with an empty scope: it sees nothing.
     rig.scope = yuzu::server::authz::deny_all();
     CHECK(rig.call({{"execution_id", mixed}}).contains("error"));
+}
+
+TEST_CASE("MCP get_execution_targets: a hidden run and an unknown id answer alike, and only a "
+          "confined caller leaves a denied row",
+          "[pg][mcp][integration][execution][targets][scope][notfound]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    const auto hidden =
+        rig.make_run("carol", {{"z1", yuzu::server::TargetDisposition::Offline}});
+    const std::string unknown = "no-such-run";
+    rig.scope = mcp_visible({"a1"});
+
+    const auto hidden_answer = rig.call({{"execution_id", hidden}});
+    REQUIRE(rig.ts.audit_log ==
+            std::vector<std::string>{"execution.targets.fetch|denied"});
+    CHECK(rig.ts.audit_target_ids.back() == hidden);
+    // The row carries the correlation id of the answer it records.
+    CHECK(rig.ts.audit_details.back().ends_with(
+        "correlation_id=" +
+        hidden_answer.at("error").at("data").at("correlation_id").get<std::string>()));
+    const auto unknown_answer = rig.call({{"execution_id", unknown}});
+    CHECK(stable_error(hidden_answer, hidden) == stable_error(unknown_answer, unknown));
+    CHECK(hidden_answer.at("error").at("code") == kInvalidParams);
+    CHECK(hidden_answer.at("error").at("message") == "Execution not found: " + hidden);
+    CHECK_FALSE(hidden_answer.at("error").at("data").contains("audit_persisted"));
+    CHECK(hidden_answer.dump().find("z1") == std::string::npos);
+
+    // An unrestricted caller's unknown id is an ordinary not-found with no audit row.
+    rig.ts.audit_log.clear();
+    rig.scope = std::nullopt;
+    CHECK(rig.call({{"execution_id", unknown}}).contains("error"));
+    CHECK(rig.ts.audit_log.empty());
+}
+
+TEST_CASE("MCP get_execution_targets: a lost denied row is reported and the answer stays not found",
+          "[pg][mcp][integration][execution][targets][scope][notfound]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.audit_succeeds_ = false;
+    rig.ts.start("operator");
+    rig.scope = mcp_visible({"a1"});
+
+    const auto answer = rig.call({{"execution_id", "no-such-run"}});
+    REQUIRE(answer.contains("error"));
+    CHECK(answer.at("error").at("message") == "Execution not found: no-such-run");
+    CHECK(answer.at("error").at("data").at("audit_persisted") == false);
+}
+
+TEST_CASE("MCP get_execution_targets: a bad argument answers alike for a hidden and an unknown "
+          "run",
+          "[pg][mcp][integration][execution][targets][scope][notfound]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    const auto hidden =
+        rig.make_run("carol", {{"z1", yuzu::server::TargetDisposition::Offline}});
+    rig.scope = mcp_visible({"a1"});
+
+    for (const auto& bad : {nlohmann::json{{"limit", 0}}, nlohmann::json{{"outcomes", {"none"}}}}) {
+        INFO(bad.dump());
+        auto for_hidden = bad;
+        for_hidden["execution_id"] = hidden;
+        auto for_unknown = bad;
+        for_unknown["execution_id"] = "no-such-run";
+        const auto a = rig.call(for_hidden);
+        CHECK(a.at("error").at("code") == kInvalidParams);
+        CHECK(stable_error(a, hidden) == stable_error(rig.call(for_unknown), "no-such-run"));
+    }
+    CHECK(rig.ts.audit_log.empty());
+}
+
+TEST_CASE("MCP get_execution_targets: a degraded read is a retryable error, alike for every id, "
+          "never an empty page",
+          "[pg][mcp][integration][execution][targets][scope]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    const auto hidden = rig.make_run("carol", {{"z1", TargetDisposition::Offline}});
+    const auto visible = rig.make_run("carol", {{"a1", TargetDisposition::Offline}});
+
+    // Break ONLY the target read: the run row and the gate stay healthy.
+    yuzu::test::SqlFault fault(
+        rig.bundle.pool(), "ALTER TABLE execution_tracker.execution_target RENAME TO target_hidden",
+        "ALTER TABLE execution_tracker.target_hidden RENAME TO execution_target");
+    fault.arm();
+    for (const bool confined : {false, true}) {
+        INFO("confined=" << confined);
+        rig.scope = confined ? mcp_visible({"a1"}) : yuzu::server::authz::VisibleSet{std::nullopt};
+        const auto broken = rig.call({{"execution_id", visible}});
+        REQUIRE(broken.contains("error"));
+        CHECK_FALSE(broken.contains("result"));
+        CHECK(broken.at("error").at("code") == kInternalError);
+        CHECK(broken.at("error").at("data").at("retry_after_ms") == 5000);
+        CHECK(stable_error(broken, visible) ==
+              stable_error(rig.call({{"execution_id", hidden}}), hidden));
+        CHECK(stable_error(broken, visible) ==
+              stable_error(rig.call({{"execution_id", "no-such-run"}}), "no-such-run"));
+    }
+    CHECK(rig.ts.audit_log.empty());
+    fault.repair();
+}
+
+TEST_CASE("MCP get_execution_targets: an unresolved identity under a confined scope fails closed",
+          "[pg][mcp][integration][execution][targets][scope]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "";
+    rig.ts.start("operator");
+    const auto id = rig.make_run("bob", {{"a1", yuzu::server::TargetDisposition::Offline}});
+    rig.scope = mcp_visible({"a1"});
+
+    const auto answer = rig.call({{"execution_id", id}});
+    REQUIRE(answer.contains("error"));
+    CHECK(answer.at("error").at("code") == kInternalError);
+    CHECK(answer.at("error").at("data").at("retry_after_ms") == 5000);
+    CHECK(rig.ts.audit_log.empty());
 }
 
 // #4030 Gate 8 fix: get_workflow_execution had ZERO prior MCP-level test
