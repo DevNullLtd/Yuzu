@@ -195,6 +195,11 @@ struct FileEaOps {
 /// Builds the ops on the calling thread; a throw, or null ops, is `Rejected`.
 using FileEaSetup = std::function<std::unique_ptr<FileEaOps>()>;
 
+/// Reads the one attribute of the file the caller holds `file_handle` on (a HANDLE as `void*`; this header
+/// names no Windows type), within `deadline` clamped to [0, kFileEaDeadline]. No default arguments (see
+/// keychain_read.hpp). A build with no such handle answers Completed with `unsupported`.
+YUZU_EXPORT FileEaResult read_tag_ea_bounded(void* file_handle, std::chrono::milliseconds deadline);
+
 /// Test seams: the same driver, flows and results as the two calls, over ops built by `setup` on the calling
 /// thread and a slot of the test's own (it must outlive any abandoned worker: never destroy it). For test
 /// binaries only. No default arguments (see keychain_read.hpp).

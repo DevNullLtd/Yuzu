@@ -28,12 +28,24 @@
 
 #include <ntfs_ea_parsers.hpp>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <expected>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -55,6 +67,7 @@ using yuzu::agent::win::FileEaOutcome;
 using yuzu::agent::win::FileEaResult;
 using yuzu::agent::win::FileEaSetup;
 using yuzu::agent::win::HandleHashFacts;
+using yuzu::agent::win::read_tag_ea_bounded;
 using yuzu::agent::win::read_tag_ea_for_test;
 using yuzu::agent::win::write_tag_ea_for_test;
 using yuzu::shared::fs_read::FileStamp;
@@ -1294,3 +1307,129 @@ TEST_CASE("write: a set that fails after TimedOut stores nothing, and the retry 
     CHECK(file->value() == "payload");
     CHECK(written.stamp.ctime_s == hashed.ctime_s + 1);
 }
+
+#ifndef _WIN32
+TEST_CASE("read: a build with no handle to read answers unsupported, with no worker and no value",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const auto r = read_tag_ea_bounded(nullptr, 5s);
+    CHECK(r.status == BoundedStatus::Completed);
+    CHECK(r.outcome == FileEaOutcome::unsupported);
+    CHECK(r.value.empty());
+    CHECK(r.os_error == 0);
+    CHECK(r.nt_status == 0);
+}
+#endif
+
+#ifdef _WIN32
+
+// ---- real files: the Windows body over handles the OS opened ----
+
+namespace {
+
+/// Owns a handle the test opened.
+struct TestHandle {
+    HANDLE h;
+    explicit TestHandle(HANDLE x) : h(x) {}
+    TestHandle(const TestHandle&) = delete;
+    TestHandle& operator=(const TestHandle&) = delete;
+    ~TestHandle() {
+        if (h != INVALID_HANDLE_VALUE)
+            CloseHandle(h);
+    }
+    [[nodiscard]] bool ok() const { return h != INVALID_HANDLE_VALUE; }
+};
+
+constexpr DWORD kAllShares = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+/// A new file `name` of `bytes` under the scratch directory `dir`, which is created here.
+std::filesystem::path make_file(const yuzu::test::TempDir& dir, const std::string& name, const std::string& bytes) {
+    std::filesystem::create_directories(dir.path);
+    const auto path = dir.path / name;
+    std::ofstream out(path, std::ios::binary);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    return path;
+}
+
+/// The handle the caller of the call under test holds: data rights, every share mode.
+TestHandle open_for_read(const std::filesystem::path& path) {
+    return TestHandle{CreateFileW(path.c_str(), GENERIC_READ, kAllShares, nullptr, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr)};
+}
+
+} // namespace
+
+TEST_CASE("read: a handle that is null or invalid is unknown with ERROR_INVALID_HANDLE and runs no worker",
+          "[win_file_ea][bounded_os_call][agent]") {
+    for (void* handle : {static_cast<void*>(nullptr), static_cast<void*>(INVALID_HANDLE_VALUE)}) {
+        const auto r = read_tag_ea_bounded(handle, 5s);
+        check_ended(r, FileEaOutcome::unknown);
+        CHECK(r.os_error == static_cast<std::uint32_t>(ERROR_INVALID_HANDLE));
+    }
+}
+
+TEST_CASE("read: a file with no attribute is absent, with the file's stamp, and the caller's handle is untouched",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
+    const auto path = make_file(dir, "abc.bin", "abc");
+    const auto file = open_for_read(path);
+    REQUIRE(file.ok());
+    LARGE_INTEGER one{};
+    one.QuadPart = 1;
+    REQUIRE(SetFilePointerEx(file.h, one, nullptr, FILE_BEGIN));
+
+    const auto r = read_tag_ea_bounded(file.h, 5s);
+    check_ended(r, FileEaOutcome::absent);
+    CHECK(r.stamp.size == 3);
+
+    LARGE_INTEGER zero{};
+    LARGE_INTEGER where{};
+    REQUIRE(SetFilePointerEx(file.h, zero, &where, FILE_CURRENT));
+    CHECK(where.QuadPart == 1); // the caller's file position is where the caller left it
+    std::ifstream again(path, std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(again)), std::istreambuf_iterator<char>());
+    CHECK(bytes == "abc");
+}
+
+TEST_CASE("read: an attribute-only handle is enough: no data right is needed or used",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
+    const auto path = make_file(dir, "abc.bin", "abc");
+    const TestHandle file{CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kAllShares, nullptr,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    REQUIRE(file.ok());
+    check_ended(read_tag_ea_bounded(file.h, 5s), FileEaOutcome::absent);
+}
+
+TEST_CASE("read: a directory handle and a file with the offline attribute are refused before any attribute-right open",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
+    const auto path = make_file(dir, "offline.bin", "abc");
+    const TestHandle directory{CreateFileW(dir.path.c_str(), GENERIC_READ, kAllShares, nullptr, OPEN_EXISTING,
+                                           FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+    REQUIRE(directory.ok());
+    check_ended(read_tag_ea_bounded(directory.h, 5s), FileEaOutcome::not_regular);
+
+    REQUIRE(SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_OFFLINE));
+    const auto file = open_for_read(path);
+    REQUIRE(file.ok());
+    check_ended(read_tag_ea_bounded(file.h, 5s), FileEaOutcome::placeholder);
+}
+
+TEST_CASE("read: when the call returns every handle it opened is closed, and the slot admits the next call",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
+    const auto path = make_file(dir, "abc.bin", "abc");
+    for (int round = 0; round < 2; ++round) {
+        INFO(round);
+        {
+            const auto file = open_for_read(path);
+            REQUIRE(file.ok());
+            check_ended(read_tag_ea_bounded(file.h, 5s), FileEaOutcome::absent);
+        } // the test's own handle is closed: nothing else may still hold the file
+        const TestHandle exclusive{CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                               FILE_ATTRIBUTE_NORMAL, nullptr)};
+        CHECK(exclusive.ok());
+    }
+}
+
+#endif // _WIN32

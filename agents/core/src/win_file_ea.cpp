@@ -5,16 +5,25 @@
 #include <yuzu/agent/win_file_ea.hpp>
 
 #include "win_bounded_run.hpp"
+#include "win_held_file.hpp" // duplicate_held, facts_of (Windows only)
 
 #include <fs_walk_win.hpp> // content_read_refusal: pure above its Windows guard
 #include <ntfs_ea_parsers.hpp>
+#ifdef _WIN32
+#include <win_no_reparse_open.hpp> // NoReparseHandle: the owner of each handle
+#endif
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstddef>
+#include <cstring>
 #include <expected>
 #include <memory>
 #include <optional>
 #include <string>
+#include <span>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 
@@ -289,7 +298,178 @@ FileEaResult run(SingleFlightSlot& slot, Make&& make, const WriteView* write, st
     return out;
 }
 
+#ifdef _WIN32
+
+static_assert(kErrorAccessDenied == ERROR_ACCESS_DENIED);
+static_assert(kErrorSharingViolation == ERROR_SHARING_VIOLATION);
+static_assert(kErrorLockViolation == ERROR_LOCK_VIOLATION);
+
+namespace ntfs = yuzu::shared::ntfs_ea;
+
+// Process-wide: one attribute call in flight, read or write.
+SingleFlightSlot& g_file_ea_slot = detail::new_slot();
+
+/// The NTSTATUS an invalid argument answers (stable value; <ntstatus.h> collides with <winnt.h>'s macros).
+constexpr std::uint32_t kNtInvalidParameter = 0xC000000D;
+
+// ntdll's two attribute calls: the SDK's user-mode headers do not declare them, so they are resolved by name,
+// once (as resolve_ntcreatefile is in win_no_reparse_open.hpp). A member that is null means this system does
+// not export it, and the call that needs it answers `unsupported`.
+using NtQueryEaFileFn = NTSTATUS(NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, BOOLEAN, PVOID, ULONG, PULONG,
+                                         BOOLEAN);
+using NtSetEaFileFn = NTSTATUS(NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG);
+
+struct NtEaApi {
+    NtQueryEaFileFn NtQueryEaFile = nullptr;
+    NtSetEaFileFn NtSetEaFile = nullptr;
+};
+
+const NtEaApi& nt_ea_api() {
+    static const NtEaApi api = [] {
+        NtEaApi found;
+        if (const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
+            found.NtQueryEaFile = reinterpret_cast<NtQueryEaFileFn>(
+                reinterpret_cast<void*>(GetProcAddress(ntdll, "NtQueryEaFile")));
+            found.NtSetEaFile = reinterpret_cast<NtSetEaFileFn>(
+                reinterpret_cast<void*>(GetProcAddress(ntdll, "NtSetEaFile")));
+        }
+        return found;
+    }();
+    return api;
+}
+
+/// Whole ULONGs for `bytes`: the OS reads and writes the attribute buffers from ULONG-aligned memory.
+constexpr std::size_t ulongs_for(std::size_t bytes) noexcept {
+    return (bytes + sizeof(ULONG) - 1) / sizeof(ULONG);
+}
+
+/// The list that names the one attribute, and the record that sets it at the longest value.
+constexpr std::size_t kGetListBytes = ntfs::kGetHeaderBytes + kFileTagEaName.size() + 1;
+constexpr std::size_t kSetRecordBytes = ntfs::kFullHeaderBytes + kFileTagEaName.size() + 1 + kFileTagEaMaxValueBytes;
+static_assert(!kFileTagEaName.empty() && kFileTagEaName.size() <= ntfs::kMaxNameBytes);
+static_assert(kFileTagEaMaxValueBytes <= ntfs::kMaxValueBytes);
+static_assert(kEaQueryBufferBytes % sizeof(ULONG) == 0);
+// A record for a value of the cap fits the query buffer: only a longer one can be `truncated` by it.
+static_assert(kSetRecordBytes <= kEaQueryBufferBytes);
+
+/// Which rights the one attribute-right open asks for.
+enum class EaAccess { read, write };
+
+/// What one call owns. The ops hold the only references to it, so the handles close when the ops end: on the
+/// worker, inside its body (before the slot is freed, however late the OS returns), or on the calling thread
+/// when the worker never ran. The buffers are fixed, zeroed and ULONG-aligned from construction, which is on
+/// the calling thread, so no worker allocates. The handles are declared last: they close first.
+struct OsFile {
+    std::array<ULONG, kEaQueryBufferBytes / sizeof(ULONG)> query_buffer{};
+    std::array<ULONG, ulongs_for(kGetListBytes)> get_list{};
+    std::array<ULONG, ulongs_for(kSetRecordBytes)> set_buffer{};
+    ULONG get_list_bytes = 0;
+    yuzu::win::NoReparseHandle held; ///< the duplicate of the caller's handle: queried, never written through
+    yuzu::win::NoReparseHandle ea;   ///< the ReOpenFile handle: a file object of its own, with its own rights
+};
+
+/// What `handle` says about its file, or the OS error of the query that failed.
+std::expected<HandleHashFacts, std::uint32_t> facts_or_error(const yuzu::win::NoReparseHandle& handle) {
+    std::uint32_t os_error = 0;
+    if (auto facts = detail::facts_of(handle.get(), os_error))
+        return *facts;
+    return std::unexpected(os_error);
+}
+
+/// The OS calls of one attribute call, over the duplicate `held_in` of the caller's handle. The handle is
+/// move-only and is emptied into the one owner at once: a by-value parameter can outlive the call on some
+/// ABIs, and a second owner would close it on the calling thread after the worker is done. A throw here
+/// (std::bad_alloc) is a setup that failed: the duplicate closes with this parameter, on the calling thread.
+std::unique_ptr<FileEaOps> os_ops(yuzu::win::NoReparseHandle held_in, EaAccess access) {
+    const auto os = std::make_shared<OsFile>();
+    os->held = std::move(held_in);
+    const std::string list = ntfs::encode_get_ea(kFileTagEaName).value();
+    if (list.size() > sizeof(os->get_list))
+        throw std::length_error("attribute list does not fit its buffer");
+    std::memcpy(os->get_list.data(), list.data(), list.size());
+    os->get_list_bytes = static_cast<ULONG>(list.size());
+
+    auto ops = std::make_unique<FileEaOps>();
+    ops->held_facts = [os] { return facts_or_error(os->held); };
+    ops->reopen = [os, access]() -> std::uint32_t {
+        // The one attribute-right open. ReOpenFile makes a new file object on the same file, so the caller's
+        // handle and position are never used; attribute rights only (no data right), no backup semantics, no
+        // privilege.
+        DWORD rights = FILE_READ_EA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        if (access == EaAccess::write)
+            rights |= FILE_WRITE_EA;
+        yuzu::win::NoReparseHandle opened{ReOpenFile(os->held.get(), rights,
+                                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                                     FILE_FLAG_OPEN_REPARSE_POINT)};
+        if (opened.get() == INVALID_HANDLE_VALUE)
+            return GetLastError();
+        os->ea = std::move(opened);
+        return 0;
+    };
+    ops->ea_facts = [os] { return facts_or_error(os->ea); };
+    ops->query = [os]() -> EaQueryReply {
+        const NtEaApi& nt = nt_ea_api();
+        if (nt.NtQueryEaFile == nullptr)
+            return EaQueryReply{ntfs::kNtEasNotSupported, 0, {}};
+        os->query_buffer.fill(0); // nothing of an earlier answer can be read as this one's
+        IO_STATUS_BLOCK iosb{};
+        const NTSTATUS status = nt.NtQueryEaFile(os->ea.get(), &iosb, os->query_buffer.data(),
+                                                 static_cast<ULONG>(sizeof(os->query_buffer)), TRUE,
+                                                 os->get_list.data(), os->get_list_bytes, nullptr, TRUE);
+        return EaQueryReply{static_cast<std::uint32_t>(status), static_cast<std::uint64_t>(iosb.Information),
+                            std::as_bytes(std::span<const ULONG>(os->query_buffer))};
+    };
+    ops->set = [os](std::string_view record) -> std::uint32_t {
+        const NtEaApi& nt = nt_ea_api();
+        if (nt.NtSetEaFile == nullptr)
+            return ntfs::kNtEasNotSupported;
+        if (record.size() > sizeof(os->set_buffer))
+            return kNtInvalidParameter;
+        os->set_buffer.fill(0);
+        std::memcpy(os->set_buffer.data(), record.data(), record.size());
+        IO_STATUS_BLOCK iosb{};
+        return static_cast<std::uint32_t>(
+            nt.NtSetEaFile(os->ea.get(), &iosb, os->set_buffer.data(), static_cast<ULONG>(record.size())));
+    };
+    return ops;
+}
+
+/// One call on the caller's handle: duplicated here, on the calling thread, into an owner, so the worker holds
+/// a handle of its own that stays valid however long it lives and whatever the caller does with theirs.
+FileEaResult run_on_handle(void* file_handle, EaAccess access, const WriteView* write,
+                           std::chrono::milliseconds deadline) {
+    auto duplicate = detail::duplicate_held(file_handle);
+    if (!duplicate) {
+        FileEaResult out = answer(outcome_of(duplicate.error(), Outcome::unknown), duplicate.error());
+        out.status = BoundedStatus::Completed;
+        return out;
+    }
+    yuzu::win::NoReparseHandle held = std::move(*duplicate);
+    return run(
+        g_file_ea_slot, [&held, access] { return os_ops(std::move(held), access); }, write, deadline);
+}
+
+#else
+
+/// This build has no handle to read an attribute of: answered before any worker starts.
+FileEaResult no_handle_here() {
+    FileEaResult out = answer(Outcome::unsupported);
+    out.status = BoundedStatus::Completed;
+    return out;
+}
+
+#endif // _WIN32
+
 } // namespace
+
+FileEaResult read_tag_ea_bounded([[maybe_unused]] void* file_handle,
+                                 [[maybe_unused]] std::chrono::milliseconds deadline) {
+#ifdef _WIN32
+    return run_on_handle(file_handle, EaAccess::read, nullptr, deadline);
+#else
+    return no_handle_here();
+#endif
+}
 
 FileEaResult read_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& setup,
                                   std::chrono::milliseconds deadline) {
