@@ -204,8 +204,8 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
     return SliceOutcome::no_space;
 }
 
-BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const ImprintPlan& plan,
-                          const std::set<int64_t>& synced_volumes, const ExclusionPolicy& policy, const Boundary& boundary,
+BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const std::vector<SyncedUnit>& synced,
+                          const ExclusionPolicy& policy, const Boundary& boundary,
                           const fsr::GovernorLimits& limits, fsr::LoadTracker* load,
                           const std::function<bool()>& stop, int64_t now) {
     if (stop())
@@ -263,17 +263,12 @@ BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const ImprintP
         auto at = volumes.find(file.volume_id);
         if (at == volumes.end()) {
             Volume found;
-            const auto record = db.volume(file.volume_id);
-            if (!record) {
-                spdlog::warn("Imprint: a volume could not be read: {}", record.error());
-                return BatchOutcome::store_error;
-            }
-            const auto unit = std::ranges::find(plan.units, record->volume_key, &ImprintUnit::volume_key);
             // A volume this step did not confirm (its root could not be read) is not hashed: the stored
             // identity was not compared with the volume now at that path.
-            if (unit != plan.units.end() && synced_volumes.contains(file.volume_id)) {
-                found.unit = &*unit;
-                found.fs = boundary.open_unit(*unit);
+            const auto unit = std::ranges::find(synced, file.volume_id, &SyncedUnit::volume_id);
+            if (unit != synced.end()) {
+                found.unit = unit->unit;
+                found.fs = boundary.open_unit(*unit->unit);
             }
             at = volumes.emplace(file.volume_id, std::move(found)).first;
         }
@@ -783,10 +778,7 @@ TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& s
         }
         return TickOutcome::store_error;
     }
-    std::set<int64_t> synced_volumes;
-    for (const SyncedUnit& unit : synced.units)
-        synced_volumes.insert(unit.volume_id);
-    switch (digest_batch(db, fence, plan, synced_volumes, policy, boundary, limits, &load, stop, now)) {
+    switch (digest_batch(db, fence, synced.units, policy, boundary, limits, &load, stop, now)) {
     case BatchOutcome::more:
     case BatchOutcome::stale:
         return TickOutcome::more;

@@ -523,11 +523,12 @@ struct Rig {
     TickOutcome step() { return baseline_step(*db, boundary, step_state, stop, now); }
     std::set<int64_t> unsynced; // volumes a step did not confirm; the rest count as synced
     BatchOutcome batch() {
-        std::set<int64_t> synced_volumes;
+        std::vector<SyncedUnit> synced;
         for (const auto& v : *db->volumes())
-            if (!unsynced.contains(v.volume_id))
-                synced_volumes.insert(v.volume_id);
-        return digest_batch(*db, fence, plan, synced_volumes, policy, boundary, limits, load.get(), stop, now);
+            for (const ImprintUnit& u : plan.units)
+                if (u.volume_key == v.volume_key && !unsynced.contains(v.volume_id))
+                    synced.push_back({&u, v.volume_id});
+        return digest_batch(*db, fence, synced, policy, boundary, limits, load.get(), stop, now);
     }
     /// Walks the whole volume, so every file is a pending row.
     void enumerate_all() {

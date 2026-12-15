@@ -34,7 +34,6 @@
 #include <limits>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -369,29 +368,6 @@ enum class SliceOutcome {
                                            yuzu::shared::file_search::SliceGovernor& governor,
                                            const std::function<bool()>& stop, int64_t now);
 
-// ---- hashing what was enumerated ----
-
-enum class BatchOutcome {
-    more,        // pending files remain, or a stop arrived: nothing was lost
-    pass_done,   // the pass ran off the end of the pending files and the position went back to the start
-    yielded,     // the device is busy: what was recorded stands and the step ends
-    stale,       // the settings changed under the batch: the last write stored nothing
-    store_error, // the store failed: the position stands
-};
-
-/// Hashes the next pending files, smallest first, from the position the store holds: up to
-/// kDigestBatchFiles of them, for at most kDigestBatchWindow. ONE governor paces the batch and is asked before
-/// each file, so a busy device ends the batch after the file in hand; inside a hash the shell's worker paces
-/// its own reads. A file the policy excludes, or whose volume is not a unit of `plan` or not in `synced_volumes`
-/// (a volume this step did not confirm against its stored identity), is passed over and stays pending. Every
-/// result is stored with the position in one fenced transaction after the filesystem scope is released; a hash
-/// a stop interrupted stores nothing. `load` may be null.
-[[nodiscard]] BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const ImprintPlan& plan,
-                                        const std::set<int64_t>& synced_volumes, const ExclusionPolicy& policy, const Boundary& boundary,
-                                        const yuzu::shared::file_search::GovernorLimits& limits,
-                                        yuzu::shared::file_search::LoadTracker* load,
-                                        const std::function<bool()>& stop, int64_t now);
-
 // ---- keeping the volumes ----
 
 /// Names removed from an emptied volume per call, so a stop is read between batches.
@@ -429,6 +405,29 @@ struct SyncResult {
                                       const std::vector<std::string>& excluded_dirs, const FoldFn& fold,
                                       const Boundary& boundary, const std::function<bool()>& stop, int64_t now);
 
+
+// ---- hashing what was enumerated ----
+
+enum class BatchOutcome {
+    more,        // pending files remain, or a stop arrived: nothing was lost
+    pass_done,   // the pass ran off the end of the pending files and the position went back to the start
+    yielded,     // the device is busy: what was recorded stands and the step ends
+    stale,       // the settings changed under the batch: the last write stored nothing
+    store_error, // the store failed: the position stands
+};
+
+/// Hashes the next pending files, smallest first, from the position the store holds: up to
+/// kDigestBatchFiles of them, for at most kDigestBatchWindow. ONE governor paces the batch and is asked before
+/// each file, so a busy device ends the batch after the file in hand; inside a hash the shell's worker paces
+/// its own reads. A file the policy excludes, or whose volume is not in `synced`
+/// (the units this step confirmed against their stored identity), is passed over and stays pending. Every
+/// result is stored with the position in one fenced transaction after the filesystem scope is released; a hash
+/// a stop interrupted stores nothing. `load` may be null.
+[[nodiscard]] BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const std::vector<SyncedUnit>& synced,
+                                        const ExclusionPolicy& policy, const Boundary& boundary,
+                                        const yuzu::shared::file_search::GovernorLimits& limits,
+                                        yuzu::shared::file_search::LoadTracker* load,
+                                        const std::function<bool()>& stop, int64_t now);
 
 // ---- an exclusion change ----
 
