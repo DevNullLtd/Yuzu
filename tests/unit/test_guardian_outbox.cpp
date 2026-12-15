@@ -504,3 +504,16 @@ TEST_CASE("#3972 empty_epoch: GuardianLifecycleLog::pop_front_if bumps only on r
     CHECK_FALSE(log.pop_front_if("l2"));
     CHECK(log.empty_epoch() == 1);
 }
+
+TEST_CASE("guardian outbox: a later health event keeps an unsent stalled-write report",
+          "[spark][outbox]") {
+    GuardianOutbox ob{8};
+    auto stall = OutboxEntry::health("a", 1, "s", 100, false, "fix write has not finished");
+    stall.write_stalled = true;
+    REQUIRE(ob.enqueue(std::move(stall)));
+    REQUIRE(ob.enqueue(OutboxEntry::health("a", 1, "h1", 101, false, "io error")));
+    REQUIRE(ob.enqueue(OutboxEntry::health("a", 1, "h2", 102, true, "")));
+    CHECK(ob.size() == 2);
+    ob.drop_rule("a"); // a withdrawn rule sends neither
+    CHECK(ob.size() == 0);
+}
