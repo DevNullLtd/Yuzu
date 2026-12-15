@@ -70,8 +70,8 @@ tus=(
     agents/plugins/runtimes/src/runtimes_linux.cpp # empty on Windows: checks the portable half of the Linux walk header
     agents/plugins/middleware/src/middleware_win.cpp
     agents/plugins/middleware/src/middleware_linux.cpp # empty on Windows: checks the portable half
-    agents/plugins/component_inventory/src/component_inventory_plugin.cpp # the Windows branch of execute and the portable scan headers
-    agents/plugins/component_inventory/src/component_fs_win.cpp
+    agents/plugins/components/src/components_plugin.cpp # the Windows branch of execute and the portable scan headers
+    agents/plugins/components/src/component_fs_win.cpp
     agents/plugins/process_introspect/src/process_introspect_plugin.cpp # the Windows descriptor and dispatch; checks the portable parsers and seam headers
     agents/plugins/process_introspect/src/process_introspect_windows.cpp
     agents/core/src/proc_snapshot_read.cpp # the Windows reader behind the process_introspect leg

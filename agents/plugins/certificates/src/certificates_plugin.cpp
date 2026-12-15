@@ -135,6 +135,7 @@ using namespace yuzu::certificates_linux;
 #include "certificates_contained.hpp"
 #include "certificates_discover.hpp"
 #include "certificates_governor.hpp" // the one admission rule: the action family's slot, then the device load
+#include "certificates_file_leg.hpp" // the walker leg the `walk` action keeps between slices
 #include "protocols_action.hpp" // the `protocols` action (ADR-3010): its driver, over the three OS shells
 #include "certificates_scan.hpp" // the `scan` action: its candidate rule, readers and per-OS plan
 #include "certificates_ssh_openpgp.hpp" // the decode seam: one decoder per object kind
@@ -2434,6 +2435,15 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
     const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_walk);
     const yuzu::certificates_governor::HoldStamp stamp(held_since(yuzu::agent::ActionSlotId::certificates_walk),
                                                        static_cast<bool>(hold), std::chrono::steady_clock::now());
+    // The walker leg kept between slices is touched only by the call that holds the walk slot. The guard drops it at its
+    // construction when this call starts a new pass or finds it expired, and at the end of the call unless the slice
+    // left a pass to continue: a refused cursor, a failed slice and a throw drop it. A call refused the slot touches
+    // nothing. On POSIX a plan change (the key it was built for) releases it too; the Windows legs are one set under one
+    // key, so there a changed plan is a refused cursor, which ends the call with `invalid`.
+    cd::HeldLeg& held = cd::walk_held_leg();
+    cd::HeldLegRelease release(held, static_cast<bool>(hold),
+                               cd::release_before_slice(!hold, req.cursor.empty(),
+                                                        [&held] { return held.expired(cd::HeldLeg::Clock::now()); }));
 #if defined(__APPLE__)
     const yuzu::shared::DatalessMaterializationOff dataless;
     const bool view_ok = dataless.engaged();
@@ -2478,6 +2488,7 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
         volumes,
         [](const cw::WalkUnit& unit, const std::function<bool()>& unit_stop) { return cw::make_walk_leg(unit, unit_stop); });
     const cd::SliceResult result = cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); });
+    release.settle(result.status);
     yuzu::certificates_governor::log_load("walk", load.report(), result.status);
     if (load.report().yielded)
         g_heartbeat.count(yuzu::certificates_governor::Outcome::load_yield);
@@ -2824,8 +2835,14 @@ public:
         return {};
     }
     // `ctx_` is left alone: a write here would race an `execute` still running on a pool thread. The counters stop
-    // publishing: nothing below writes through the context again.
-    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override { g_heartbeat.unbind(); }
+    // publishing: nothing below writes through the context again. The held walker leg is dropped only when shutdown
+    // takes the walk slot: a walk still running owns the leg, and it ends with the process.
+    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {
+        g_heartbeat.unbind();
+        const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_walk);
+        const yuzu::certificates_discover::HeldLegRelease release(yuzu::certificates_discover::walk_held_leg(),
+                                                                  static_cast<bool>(hold));
+    }
 
     int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
 

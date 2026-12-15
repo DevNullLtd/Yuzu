@@ -83,12 +83,12 @@ std::optional<std::string> known_folder_program_data() {
     return ::yuzu::certificates_scan::known_folder(FOLDERID_ProgramData);
 }
 
-FileLeg make_win_file_leg(std::function<bool()> stop) {
-    const fsw::DriveClassTest drive_class = fsw::live_drive_class;
+namespace {
+
+FileLeg win_file_leg(const std::shared_ptr<fsw::WinVolumeLegs>& legs, std::function<bool()> stop) {
     FileLeg leg;
     // One set of volume legs for the listing and the root check: a root is judged by the same open a listing makes.
-    const auto legs = std::make_shared<fsw::WinVolumeLegs>(drive_class);
-    leg.fs = fsw::make_fs_ops(legs, drive_class);
+    leg.fs = fsw::make_fs_ops(legs, fsw::live_drive_class);
     leg.root_state = [legs](const std::string& path) { return legs->root_state(path); };
     leg.read_chunk = [](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
         return yuzu::agent::chunk_of(
@@ -96,6 +96,19 @@ FileLeg make_win_file_leg(std::function<bool()> stop) {
     };
     leg.stop = std::move(stop);
     return leg;
+}
+
+} // namespace
+
+FileLeg make_win_file_leg(std::function<bool()> stop) {
+    return win_file_leg(std::make_shared<fsw::WinVolumeLegs>(fsw::live_drive_class), std::move(stop));
+}
+
+FileLeg make_held_win_file_leg(std::function<bool()> stop) {
+    std::shared_ptr<void>& legs = walk_held_leg().take("windows", HeldLeg::Clock::now(), [] {
+        return std::static_pointer_cast<void>(std::make_shared<fsw::WinVolumeLegs>(fsw::live_drive_class));
+    });
+    return win_file_leg(std::static_pointer_cast<fsw::WinVolumeLegs>(legs), std::move(stop));
 }
 
 } // namespace yuzu::certificates_discover

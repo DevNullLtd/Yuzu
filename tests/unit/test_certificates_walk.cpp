@@ -340,6 +340,108 @@ std::size_t rows_of_kind(const std::vector<Answer>& answers, std::string_view ki
 
 } // namespace
 
+TEST_CASE("walk held leg: slices that share one leg finish a directory whose pass outlasts a slice, a leg rebuilt per "
+          "slice gives it up",
+          "[certificates_walk][kept]") {
+    // /r/big is a pass of 25 names; the action's stop is true once a slice has read ten, as the governor's deadline is.
+    // The directory leg keeps a cut pass for the next slice only when the same leg serves the next slice (the plugin's
+    // held leg); a leg built per slice starts the pass over, so each slice is a stall and the third gives the directory up.
+    const auto walk = [](bool held) {
+        Rig rig;
+        for (int i = 0; i < 25; ++i) {
+            char name[16];
+            std::snprintf(name, sizeof name, "/r/big/f%02d.pem", i);
+            rig.add(name, leaf_pem());
+        }
+        std::size_t read_in_slice = 0;
+        bool listing = false; // the stop is true only while the directory is being read, not while its files are
+        const auto stop = [&read_in_slice, &listing] { return listing && read_in_slice >= 10; };
+        fsw::KeptPassSlot<std::size_t> kept; // lives across the slices of this walk: the held leg's slot
+        std::optional<fsw::HeldPages> kept_pages; // and the set a finished pass leaves for the pages after the first
+        std::vector<Answer> answers;
+        std::string cursor;
+        for (int slice = 0; slice < 8; ++slice) {
+            read_in_slice = 0;
+            fsw::KeptPassSlot<std::size_t> own; // the slot of a leg built for this slice alone
+            std::optional<fsw::HeldPages> own_pages;
+            fsw::KeptPassSlot<std::size_t>& slot = held ? kept : own;
+            std::optional<fsw::HeldPages>& pages = held ? kept_pages : own_pages;
+            const cd::Request req = request_of(cursor.empty() ? std::map<std::string, std::string>{}
+                                                              : std::map<std::string, std::string>{{"cursor", cursor}});
+            cw::WalkCtx ctx;
+            ctx.platform.stop = stop;
+            const cw::VolumesFn volumes = [] {
+                cw::WalkVolumes v;
+                v.units.push_back({"/r", "/r", {}});
+                return v;
+            };
+            auto stages = cw::walk_stages(
+                ctx, no_sources(), no_sources(), volumes,
+                [&](const cw::WalkUnit&, const std::function<bool()>& s) {
+                    cd::FileLeg leg = rig.leg();
+                    const auto inner = leg.fs.list_page;
+                    leg.fs.list_page = [&, inner](const std::string& dir, const fsw::ListFloor& floor, std::size_t cap,
+                                                  const std::function<bool()>& page_stop) {
+                        if (dir != "/r/big")
+                            return inner(dir, floor, cap, page_stop);
+                        fsw::ListResult opened;
+                        opened.dev = 1;
+                        opened.file_id = 2;
+                        if (pages && pages->serves(dir, opened, floor, cap)) { // a later page of a finished pass
+                            fsw::ListResult served = pages->set.page(floor, cap);
+                            served.dev = 1;
+                            served.file_id = 2;
+                            return served;
+                        }
+                        auto pass = slot.take(dir, opened, floor);
+                        if (!pass)
+                            pass.emplace(fsw::KeptPass<std::size_t>{dir, 1, 2, 0, floor, fsw::PageSet(floor), 0});
+                        const auto& names = rig.mem.dirs.at(dir);
+                        listing = true;
+                        for (; pass->state < names.size(); ++pass->state) {
+                            ++read_in_slice;
+                            pass->set.add(names[pass->state]);
+                            if (page_stop && page_stop()) {
+                                ++pass->state;
+                                listing = false;
+                                slot.keep(std::move(*pass));
+                                return fsw::interrupted_page();
+                            }
+                        }
+                        listing = false;
+                        pass->set.seal();
+                        fsw::ListResult page = pass->set.page(floor, cap);
+                        page.dev = 1;
+                        page.file_id = 2;
+                        pages.emplace(fsw::HeldPages{dir, 1, 2, 0, std::move(pass->set)});
+                        return page;
+                    };
+                    leg.stop = s;
+                    return leg;
+                });
+            answers.push_back(run(walk_env(req, std::move(stages), stop), req));
+            cursor = answers.back().cursor();
+            if (cursor.empty())
+                break;
+        }
+        return answers;
+    };
+    const auto walk_state = [](const std::vector<Answer>& answers) {
+        for (const auto& row : answers.back().rows)
+            if (row.starts_with("coverage|walk:/r|"))
+                return columns(row)[3] + "/" + columns(row)[4];
+        return std::string{"no coverage row"};
+    };
+
+    const auto held = walk(true);
+    CHECK(held.size() == 3); // cut after ten, cut after twenty, finished with the last five
+    CHECK(walk_state(held) == "complete/-");
+    CHECK(rows_of_kind(held, "cert") >= 1);
+
+    const auto rebuilt = walk(false);
+    CHECK(walk_state(rebuilt) == "partial/no_progress"); // every slice began again: the third gave the directory up
+}
+
 // ---- vocabulary ----
 
 TEST_CASE("walk kinds: the walk's vocabulary is discover's seven, file and disk; the other actions refuse disk",

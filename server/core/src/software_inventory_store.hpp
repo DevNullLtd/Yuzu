@@ -253,7 +253,7 @@ struct SoftwareFleetQuery {
 };
 
 /// One component row (`software_components`, SAM-14) with its facet state
-/// (`component_inventory`). Agents send components with the daily software sync; a device whose
+/// (`components`). Agents send components with the daily software sync; a device whose
 /// section is flagged partial lists what the walk reached and reads `unconfirmed`.
 struct SoftwareComponentRow {
     std::string agent_id;
@@ -265,10 +265,10 @@ struct SoftwareComponentRow {
     std::string path;
     std::string anchor_app;
     std::int64_t first_seen{0};
-    std::string facet_status; ///< as SoftwareFleetRow::facet_status, for `component_inventory`
+    std::string facet_status; ///< as SoftwareFleetRow::facet_status, for `components`
     bool facet_enabled{true};
     std::int64_t last_confirmed_at{0};
-    /// software_facet_state.token of `component_inventory` ('' = no state row): the partial
+    /// software_facet_state.token of `components` ('' = no state row): the partial
     /// markers `<kind>=part` / `cut=` the status derivation reads (derive_component_status).
     std::string facet_token;
 };
@@ -339,7 +339,7 @@ struct SoftwareHostRow {
 /// no SQL). `last_synced_before` > 0 keeps devices with last_seen < that epoch. Resume with
 /// `after_agent_id` = the last row's agent_id ("" = head). `limit` <= 0 means 100 and is clamped
 /// to kFleetQueryRowCap. `skip` > 0 passes over that many rows after the anchor.
-/// `component_incomplete` keeps only devices WITHOUT a `component_inventory` facet row that reads
+/// `component_incomplete` keeps only devices WITHOUT a `components` facet row that reads
 /// `current` under kRowStatusCaseSql: a device that never sent the section, one whose collector
 /// is disabled, one whose last section was status-only (constrained, timeout, not_collected,
 /// oversize or the first-cycle `awaiting_settings`), and one flagged `=part` or `cut=`. With
@@ -434,14 +434,14 @@ struct SoftwareSummary {
 /// state joined as `fs` (LEFT JOIN: a missing row is unconfirmed). Its C++ twin is
 /// software_list_model.hpp derive_status (derive_component_status for the component facet); a
 /// [pg] case materialises every (status, enabled, token) triple.
-/// A component_inventory section whose token carries a partial marker (`=part`: a kind's walk
+/// A components section whose token carries a partial marker (`=part`: a kind's walk
 /// stopped at a bound; `cut=`: the section was cut by rows or bytes) is never `current`. The two
 /// literals are mirrored in software_list_model.cpp derive_component_status; `=off`, `=na` and
 /// `lim=1` are not partial markers.
 inline constexpr std::string_view kRowStatusCaseSql =
     "CASE WHEN fs.enabled IS FALSE OR fs.status = 'disabled' THEN 'disabled' "
     "WHEN fs.status IN ('full', 'delta') "
-    "AND NOT (fs.facet = 'component_inventory' "
+    "AND NOT (fs.facet = 'components' "
     "AND (position('=part' in fs.token) > 0 OR position('cut=' in fs.token) > 0)) "
     "THEN 'current' ELSE 'unconfirmed' END";
 
@@ -723,7 +723,7 @@ public:
     ///    against the held rows, so a status-only section followed by a full one, or an
     ///    honest-empty full followed by a populated one, yields the right rows. There are
     ///    NO tombstones on `installed_software`: a removal is a hard delete plus a `remove` row.
-    ///  - `component_inventory`: full replaces the agent's `software_components` rows, delta
+    ///  - `components`: full replaces the agent's `software_components` rows, delta
     ///    applies `-` row_hash / `comp` changes (same verification), in THIS store's schema and
     ///    transaction so the section hash joins the report hash atomically. An honest-empty full
     ///    deletes the rows. A primary-key collision inside one section is a producer defect:

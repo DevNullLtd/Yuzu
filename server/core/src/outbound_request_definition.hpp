@@ -38,7 +38,7 @@
 ///   - not checked: rules are matched in order and the first match wins, and a rule that an
 ///     earlier rule shadows is not detected.
 ///   - not checked: the connection's auth header name is not visible to validation; the renderer
-///     (a later PR) is required to refuse a definition header that equals it.
+///     (outbound_render.hpp) refuses a definition header that equals it, ignoring case.
 ///   - a fault names the place that failed ("headers[2].name"), and that place never holds a
 ///     value from the pack. The fault also carries the definition's id, but only when it is a
 ///     valid identifier, and for a duplicate id that id.
@@ -50,6 +50,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -254,6 +256,39 @@ struct DefinitionFault {
 /// (`DuplicateId`, reported on the first member whose id repeats an earlier one).
 [[nodiscard]] std::optional<DefinitionFault>
 validate_definitions(std::span<const RequestDefinition> defs);
+
+// --- the no-effect status list, shared with the response evaluator
+// -------------------------------- One list and one predicate, used by the validator (a rule's
+// range, the not-processed list) and by the evaluator's table for a response no rule matched
+// (outbound_outcome_rules.cpp), so the two cannot disagree on which statuses may be read as "the
+// vendor did not act".
+
+/// The only statuses in 100-199 and 400-599 that, on a mutation, may be read as "the vendor did
+/// not act": a rule may map one to an outcome other than `Ambiguous`, and `not_processed` may list
+/// one. Every other status in those two ranges (409, 408, 425, 499 and all 1xx and 5xx among them)
+/// can only be read as ambiguous. 2xx and 3xx have their own rules.
+inline constexpr std::array<unsigned, 16> kNoEffectStatuses = {
+    400, 401, 403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429, 431};
+
+/// Is `s` a status that, on a mutation, can only be read as ambiguous: any in 100-199 or 400-599
+/// that is not in `kNoEffectStatuses`?
+[[nodiscard]] constexpr bool is_ambiguous_only_status(unsigned s) noexcept {
+    if ((s < 100 || s > 199) && (s < 400 || s > 599))
+        return false;
+    return std::ranges::find(kNoEffectStatuses, s) == kNoEffectStatuses.end();
+}
+
+/// Does the status range `lo` to `hi` (inclusive) hold an ambiguous-only status? A mutation rule
+/// that meets one must be `Ambiguous`, and the not-processed list may not hold one. The one
+/// predicate both validator checks use (the rule check calls it on the range, the list check on
+/// one status).
+[[nodiscard]] constexpr bool meets_ambiguous_only(unsigned lo, unsigned hi) noexcept {
+    for (unsigned s = lo; s <= hi; ++s) {
+        if (is_ambiguous_only_status(s))
+            return true;
+    }
+    return false;
+}
 
 // --- contract rows ---------------------------------------------------------------------------
 // One table per enum that validation dispatches on. rows_complete proves each enumerator has a
