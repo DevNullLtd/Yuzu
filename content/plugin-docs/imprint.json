@@ -275,19 +275,19 @@
             "provenance": "",
             "status": "OK"
           },
-          "row_count": 8,
+          "row_count": 9,
           "rows": [
             "setting|enabled|true",
             "setting|tags_enabled|true",
             "setting|budget_bytes|4294967296",
             "setting|free_disk_floor_bytes|1073741824",
-            "indexing|state|active"
+            "setting|excluded_dirs|[]"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-12-13",
+        "date": "2026-12-15",
         "host_class": "bare-metal",
         "leg_hash": "a4739f4dab72",
         "os": "macos",

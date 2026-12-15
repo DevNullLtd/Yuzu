@@ -126,7 +126,7 @@ store|entries|0
 [result_status] OK / FULL
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-13 · euid 501 · leg-hash a4739f4dab72
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-15 · euid 501 · leg-hash a4739f4dab72
 
 ```
 == action=configure
@@ -134,9 +134,10 @@ setting|enabled|true
 setting|tags_enabled|true
 setting|budget_bytes|4294967296
 setting|free_disk_floor_bytes|1073741824
+setting|excluded_dirs|[]
 indexing|state|active
-store|data_bytes|69632
-store|physical_bytes|139704
+store|data_bytes|86016
+store|physical_bytes|172568
 store|entries|0
 [result_status] OK / FULL
 ```
