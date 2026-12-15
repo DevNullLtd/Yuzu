@@ -56,7 +56,7 @@
 /// outcome on an ambiguous-only status or a 3xx; `EffectAssumed` outside 3xx; a rule outcome
 /// outside the enum; `Ambiguous` or `EffectAssumed` in a read; a not-processed list or an
 /// extraction on a read; a pointer whose parsed and text halves disagree. A definition that
-/// passes validation never reaches this paragraph, so for it every rule below is as written.
+/// passes validation never reaches this paragraph, so for it the steps above are as written.
 /// Reads of the body go through `pointer_get` on a const document, which never throws a JSON
 /// error; an allocation failure (`std::bad_alloc`) is not caught.
 ///
