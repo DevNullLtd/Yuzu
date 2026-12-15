@@ -637,6 +637,19 @@ TEST_CASE("scan: one deadline covers the archive phase, and no archive is opened
         REQUIRE(r.rows.size() == 1); // what was read is still reported
         CHECK(r.elapsed_ms == 11000);
     }
+    SECTION("an archive that runs past the deadline ends the walk: no later directory is listed") {
+        MemTree tree;
+        tree.add_file("/opt/a/only-1.0.jar", build_zip({stored("x", "y")}).bytes);
+        tree.add_file("/opt/z/other-1.0.jar", build_zip({stored("x", "y")}).bytes);
+        tree.open_step = 11s;
+        WalkLimits limits;
+        limits.max_wall = 10s;
+        const auto r = run(tree, {"/opt"}, limits);
+        CHECK(r.stop == Stop::budget_time);
+        CHECK(tree.total_opens == 1);
+        CHECK(tree.listed == std::vector<std::string>{"/opt", "/opt/a"}); // /opt/z is never listed
+        CHECK(r.rows.size() == 1);
+    }
     SECTION("the last directory listing runs past the deadline with no archive to read") {
         MemTree tree;
         tree.add_dir("/opt"); // the root is the only listing: the walk's own check precedes it

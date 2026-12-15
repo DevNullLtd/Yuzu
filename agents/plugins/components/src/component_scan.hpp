@@ -297,6 +297,31 @@ inline void keep_row(ScanResult& out, Row&& r) {
     out.rows.push_back(std::move(r));
 }
 
+/**
+ * Walks `roots` for one kind and reads each candidate as the walk finds it: `read(c, record)` answers
+ * SinkVerdict::more, or kind_full when no more rows are wanted (and `record(Stop)` takes a cause of its
+ * own). A candidate found after `deadline` is not read and ends the walk. The walk's cause, when it
+ * has one, is the result's `stop` and replaces what `record` took first; `stats` are the walk's.
+ */
+template <class Read>
+inline void walk_and_read(ScanResult& out, std::span<const std::string> roots, const WalkLimits& limits,
+                          const FsOps& fs, std::chrono::steady_clock::time_point deadline,
+                          const WalkPolicy& policy, Read&& read) {
+    Stop readers = Stop::complete;
+    const auto record = [&readers](Stop s) {
+        if (readers == Stop::complete)
+            readers = s;
+    };
+    const KindWalk one{roots, policy, limits.max_depth, limits.max_rows_per_anchor, limits.max_rows};
+    const SharedWalkResult walked = walk_kinds(
+        {&one, 1}, {}, limits.max_entries, limits.max_dir_entries, fs, deadline,
+        [&](std::size_t, Candidate&& c) {
+            return fs.now() >= deadline ? SinkVerdict::stop_time : read(c, record);
+        });
+    out.stats = walked.kinds[0].stats;
+    out.stop = walked.kinds[0].stop != Stop::complete ? walked.kinds[0].stop : readers;
+}
+
 /// Outer + nested rows per (root, application folder): the walk counts its candidates the same way,
 /// so same-named folders under different roots (/opt/acme, /usr/local/lib/acme) never share a quota.
 struct AnchorQuota {
@@ -380,8 +405,8 @@ bool read_java(const Candidate& c, const FsOps& fs, Add&& add, Record&& record) 
 } // namespace scan_detail
 
 /**
- * Walk `roots`, then read every candidate archive. `policy` is the walk's directory exclusion
- * (WalkPolicy::skip_dir); the default excludes nothing, which is every POSIX leg's scan. Its
+ * Walk `roots` and read each candidate archive as the walk finds it. `policy` is the walk's directory
+ * exclusion (WalkPolicy::skip_dir); the default excludes nothing, which is every POSIX leg's scan. Its
  * `is_candidate` is left at the default: the scan reads Java archives.
  */
 [[nodiscard]] inline ScanResult scan(std::span<const std::string> roots, const WalkLimits& limits,
@@ -390,25 +415,13 @@ bool read_java(const Candidate& c, const FsOps& fs, Add&& add, Record&& record) 
     const auto started = fs.now();
     const auto deadline = started + limits.max_wall;
 
-    WalkResult walked = walk(roots, limits, fs, deadline, policy);
-    out.stats = walked.stats;
-    out.stop = walked.stop;
-    const auto record = [&out](Stop s) {
-        if (out.stop == Stop::complete)
-            out.stop = s;
-    };
-
     scan_detail::AnchorQuota quota{limits.max_rows_per_anchor, {}};
     using scan_detail::Added;
-    for (const auto& c : walked.candidates) {
-        if (fs.now() >= deadline) {
-            record(Stop::budget_time);
-            break;
-        }
+    scan_detail::walk_and_read(out, roots, limits, fs, deadline, policy, [&](const Candidate& c, auto& record) {
         // A full anchor takes no more rows, so its archives are not opened (the cause is still recorded).
         if (quota.full(c.root, c.anchor_app)) {
             record(Stop::anchor_rows);
-            continue;
+            return SinkVerdict::more;
         }
         // section_full = stop reading archives; anchor_full = this anchor takes no more rows.
         const auto add = [&](Row&& r) {
@@ -423,15 +436,14 @@ bool read_java(const Candidate& c, const FsOps& fs, Add&& add, Record&& record) 
             scan_detail::keep_row(out, std::move(r));
             return Added::ok;
         };
-        if (scan_detail::read_java(c, fs, add, record))
-            break;
-    }
+        return scan_detail::read_java(c, fs, add, record) ? SinkVerdict::kind_full : SinkVerdict::more;
+    });
 
     // The last archive (or the walk's last listing) can itself run past the deadline, and no later
     // check would see it: the budget covers the whole scan, so the final clock read is checked too.
     const auto finished = fs.now();
-    if (finished >= deadline)
-        record(Stop::budget_time);
+    if (finished >= deadline && out.stop == Stop::complete)
+        out.stop = Stop::budget_time;
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(finished - started).count();
     out.elapsed_ms = elapsed > 0 ? static_cast<std::uint64_t>(elapsed) : 0;
     return out;
