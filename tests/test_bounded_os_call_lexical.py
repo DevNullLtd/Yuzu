@@ -48,22 +48,28 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       consumes them yet, so ALLOWED holds no entry for either; the file that first does adds one here, on purpose,
       in the change that adds the consumer;
   (l) over agent-core's own win_file_ea.hpp and win_file_ea.cpp (not plugins): the unit enables no privilege and
-      opens nothing with backup intent, asks for no data right and no right over the file's security or name
-      (no GENERIC_*, FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_READ_DATA, FILE_WRITE_ATTRIBUTES, WRITE_DAC,
-      WRITE_OWNER, DELETE, MAXIMUM_ALLOWED or FILE_ALL_ACCESS) and calls no CreateFile (its one open is ReOpenFile on
-      the duplicate), spells no spdlog, makes exactly one NtSetEaFile call, one NtQueryEaFile call and one
+      opens nothing with backup intent, spells no access right but its own four (FILE_READ_EA, FILE_WRITE_EA,
+      FILE_READ_ATTRIBUTES, SYNCHRONIZE): not GENERIC_*, FILE_GENERIC_*, STANDARD_RIGHTS_*, SPECIFIC_RIGHTS_ALL,
+      FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_READ_DATA, FILE_WRITE_ATTRIBUTES, FILE_LIST_DIRECTORY, FILE_ADD_FILE,
+      FILE_ADD_SUBDIRECTORY, FILE_EXECUTE, FILE_TRAVERSE, FILE_DELETE_CHILD, FILE_CREATE_PIPE_INSTANCE, WRITE_DAC,
+      WRITE_OWNER, READ_CONTROL, ACCESS_SYSTEM_SECURITY, DELETE, MAXIMUM_ALLOWED or FILE_ALL_ACCESS, and calls no
+      CreateFile (its one open is ReOpenFile on the duplicate), spells no spdlog, makes exactly one NtSetEaFile
+      call, one NtQueryEaFile call and one
       FILE_WRITE_EA spelling between the two files, gives its two exported functions no std::function and no
       default argument, makes no second owner of a handle from another owner's `.get()`, and keeps ONE
       `run(g_file_ea_slot, ...)` call, whose setup takes the duplicate by a move into the one owner `os_ops`
-      empties it into (ADR-3008 D3, D5).
+      empties it into (ADR-3008 D3, D5). The helper that makes the duplicate (win_held_file.hpp) is held to the
+      same open and access-right spellings, since it opens nothing of its own (DuplicateHandle with
+      DUPLICATE_SAME_ACCESS).
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
 (IOCTL_STORAGE_QUERY_PROPERTY stays allowed: disk_actions and echo use it); (b) sees a direct
 include, not a transitive one; (e) does not see `->detach(`; (f) sees the two public names only,
 not the `detail::` readers beneath them (read_dpkg, read_rpm_host); (g), (h) and (i) see the one public name each;
-(j) and (l) see the named files' text, so a spelling behind a macro or in another file is not seen; (k) sees the
-two public names only.
+(j) and (l) see the named files' text, so a spelling behind a macro or in another file is not seen; (l) refuses
+the access-right spellings it lists, so a numeric mask or a right reached through a variable is not seen;
+(k) sees the two public names only.
 Lexical only; the
 self-test plants each violation in memory and requires it flagged.
 """
@@ -198,13 +204,22 @@ HANDLE_HASH_FORBIDDEN = re.compile(
 HANDLE_HASH_SIGNATURE = re.compile(r"\bhash_file_handle_bounded\s*\([^)]*(std::function|=)")
 FILE_EA = re.compile(r"\b(read_tag_ea_bounded|write_tag_ea_bounded)\b")
 # (l): agent-core's tag attribute unit, relative to agents/core. Its one open is ReOpenFile on the duplicate with
-# attribute rights only, so no data or control right, no CreateFile and no privilege or backup spelling.
+# attribute rights only (FILE_READ_EA, FILE_WRITE_EA, FILE_READ_ATTRIBUTES, SYNCHRONIZE), so no other access right
+# the gate can name, no CreateFile and no privilege or backup spelling. A list of spellings: a numeric mask, or a
+# right reached through a macro or a variable, is not seen.
 FILE_EA_UNIT = ("include/yuzu/agent/win_file_ea.hpp", "src/win_file_ea.cpp")
+# The open and access-right spellings: also what the helper that makes the duplicate (win_held_file.hpp) must not
+# spell, since it opens nothing of its own (DuplicateHandle with DUPLICATE_SAME_ACCESS).
+FILE_EA_OPEN_AND_RIGHTS = (
+    r"SeRestorePrivilege|SE_RESTORE_NAME|CreateFile\w*|GENERIC_\w+|FILE_GENERIC_\w+|STANDARD_RIGHTS_\w+|"
+    r"SPECIFIC_RIGHTS_ALL|FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_READ_DATA|FILE_WRITE_ATTRIBUTES|FILE_LIST_DIRECTORY|"
+    r"FILE_ADD_FILE|FILE_ADD_SUBDIRECTORY|FILE_EXECUTE|FILE_TRAVERSE|FILE_DELETE_CHILD|FILE_CREATE_PIPE_INSTANCE|"
+    r"WRITE_DAC|WRITE_OWNER|READ_CONTROL|ACCESS_SYSTEM_SECURITY|DELETE|MAXIMUM_ALLOWED|FILE_ALL_ACCESS")
 FILE_EA_FORBIDDEN = re.compile(
-    r"\b(FILE_FLAG_BACKUP_SEMANTICS|AdjustTokenPrivileges|SeBackupPrivilege|SeRestorePrivilege|SE_BACKUP_NAME|"
-    r"SE_RESTORE_NAME|LookupPrivilegeValue[AW]?|RtlAdjustPrivilege|spdlog|CreateFile\w*|GENERIC_\w+|"
-    r"FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_READ_DATA|FILE_WRITE_ATTRIBUTES|WRITE_DAC|WRITE_OWNER|DELETE|"
-    r"MAXIMUM_ALLOWED|FILE_ALL_ACCESS)\b")
+    r"\b(FILE_FLAG_BACKUP_SEMANTICS|AdjustTokenPrivileges|SeBackupPrivilege|SE_BACKUP_NAME|"
+    r"LookupPrivilegeValue[AW]?|RtlAdjustPrivilege|spdlog|" + FILE_EA_OPEN_AND_RIGHTS + r")\b")
+HELD_FILE_FORBIDDEN = re.compile(r"\b(" + FILE_EA_OPEN_AND_RIGHTS + r")\b")
+HELD_FILE = "src/win_held_file.hpp"
 # What the two files together spell exactly once: the one set, the one query, the one write right.
 FILE_EA_ONCE = (("NtSetEaFile call", re.compile(r"\bNtSetEaFile\s*\(")),
                 ("NtQueryEaFile call", re.compile(r"\bNtQueryEaFile\s*\(")),
@@ -347,6 +362,11 @@ def core_problems(core_srcs):
         for m in HANDLE_HASH_FORBIDDEN.finditer(code):
             found.append(f"{rel}: spells {m[1]}: the handle hash enables no privilege, moves no file pointer "
                          "and logs nothing per file (ADR-3008)")
+        if rel == HELD_FILE:
+            for m in HELD_FILE_FORBIDDEN.finditer(code):
+                found.append(f"{rel}: spells {m[1]}: the helper that makes the duplicate opens nothing of its own and "
+                             "asks for no access right, so the tag attribute calls keep the attribute rights "
+                             "their one open asks for (ADR-3008)")
         if rel.endswith("win_file_hash.cpp") and not (HANDLE_HASH_OPS_OWNER.search(code)
                                                       and HANDLE_HASH_OPS_CALL.search(code)):
             found.append(f"{rel}: os_ops does not take a move-only handle, empty it into its one owner and get it "
@@ -542,8 +562,7 @@ class BoundedOsCall(unittest.TestCase):
             (source, "SetFilePointerEx(h, o, &n, FILE_CURRENT);", "spells SetFilePointerEx"),
             (source, "spdlog::warn(\"{}\", 1);", "spells spdlog"),
             (header, "inline auto log = spdlog::default_logger();", "spells spdlog"),
-            (held, "HANDLE h = CreateFileW(p, 0, 0, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);",
-             "spells FILE_FLAG_BACKUP_SEMANTICS"),
+            (held, "auto f = FILE_FLAG_BACKUP_SEMANTICS;", "spells FILE_FLAG_BACKUP_SEMANTICS"),
             (held, "AdjustTokenPrivileges(t, FALSE, &n, 0, 0, 0);", "spells AdjustTokenPrivileges"),
             (held, "SetFilePointerEx(h, o, &n, FILE_CURRENT);", "spells SetFilePointerEx"),
             (held, "spdlog::warn(\"{}\", 1);", "spells spdlog"),
@@ -593,6 +612,23 @@ class BoundedOsCall(unittest.TestCase):
             (source, "DWORD r = DELETE | SYNCHRONIZE;", "spells DELETE"),
             (source, "DWORD r = MAXIMUM_ALLOWED;", "spells MAXIMUM_ALLOWED"),
             (source, "DWORD r = FILE_ALL_ACCESS;", "spells FILE_ALL_ACCESS"),
+            (source, "DWORD r = FILE_GENERIC_WRITE;", "spells FILE_GENERIC_WRITE"),
+            (source, "DWORD r = FILE_GENERIC_READ | SYNCHRONIZE;", "spells FILE_GENERIC_READ"),
+            (source, "DWORD r = FILE_GENERIC_EXECUTE;", "spells FILE_GENERIC_EXECUTE"),
+            (source, "DWORD r = STANDARD_RIGHTS_ALL;", "spells STANDARD_RIGHTS_ALL"),
+            (source, "DWORD r = STANDARD_RIGHTS_REQUIRED;", "spells STANDARD_RIGHTS_REQUIRED"),
+            (source, "DWORD r = SPECIFIC_RIGHTS_ALL;", "spells SPECIFIC_RIGHTS_ALL"),
+            (source, "DWORD r = FILE_LIST_DIRECTORY;", "spells FILE_LIST_DIRECTORY"),
+            (source, "DWORD r = FILE_ADD_FILE;", "spells FILE_ADD_FILE"),
+            (source, "DWORD r = FILE_ADD_SUBDIRECTORY;", "spells FILE_ADD_SUBDIRECTORY"),
+            (source, "DWORD r = FILE_EXECUTE;", "spells FILE_EXECUTE"),
+            (source, "DWORD r = FILE_TRAVERSE;", "spells FILE_TRAVERSE"),
+            (source, "DWORD r = FILE_DELETE_CHILD;", "spells FILE_DELETE_CHILD"),
+            (source, "DWORD r = FILE_CREATE_PIPE_INSTANCE;", "spells FILE_CREATE_PIPE_INSTANCE"),
+            (source, "DWORD r = READ_CONTROL;", "spells READ_CONTROL"),
+            (source, "DWORD r = ACCESS_SYSTEM_SECURITY;", "spells ACCESS_SYSTEM_SECURITY"),
+            (header, "constexpr DWORD kRights = FILE_GENERIC_WRITE;", "spells FILE_GENERIC_WRITE"),
+            (header, "constexpr DWORD kRights = FILE_LIST_DIRECTORY;", "spells FILE_LIST_DIRECTORY"),
             (source, "NtSetEaFile(h, &i, b, 1);", "2 NtSetEaFile calls"),
             (header, "NtSetEaFile(h, &i, b, 1);", "2 NtSetEaFile calls"),
             (source, "NtQueryEaFile(h, &i, b, 1, 1, 0, 0, 0, 1);", "2 NtQueryEaFile calls"),
@@ -638,6 +674,56 @@ class BoundedOsCall(unittest.TestCase):
                 self.assertEqual(len(got), 1, got)
                 self.assertTrue(got[0].startswith(rel + ":") and "missing" in got[0], got)
 
+    def test_selftest_the_held_file_helper_opens_nothing_and_asks_for_no_right(self):
+        held = HELD_FILE
+        self.assertIn(held, self.core)
+        for line, needle in (
+            ("HANDLE h = CreateFileW(p, 0, 0, 0, OPEN_EXISTING, 0, 0);", "spells CreateFileW"),
+            ("HANDLE h = CreateFile2(p, 0, 0, OPEN_EXISTING, 0);", "spells CreateFile2"),
+            ("auto n = SE_RESTORE_NAME;", "spells SE_RESTORE_NAME"),
+            ("auto n = SeRestorePrivilege;", "spells SeRestorePrivilege"),
+            ("DWORD r = GENERIC_READ;", "spells GENERIC_READ"),
+            ("DWORD r = FILE_GENERIC_WRITE;", "spells FILE_GENERIC_WRITE"),
+            ("DWORD r = STANDARD_RIGHTS_ALL;", "spells STANDARD_RIGHTS_ALL"),
+            ("DWORD r = SPECIFIC_RIGHTS_ALL;", "spells SPECIFIC_RIGHTS_ALL"),
+            ("DWORD r = FILE_READ_DATA;", "spells FILE_READ_DATA"),
+            ("DWORD r = FILE_WRITE_DATA;", "spells FILE_WRITE_DATA"),
+            ("DWORD r = FILE_APPEND_DATA;", "spells FILE_APPEND_DATA"),
+            ("DWORD r = FILE_WRITE_ATTRIBUTES;", "spells FILE_WRITE_ATTRIBUTES"),
+            ("DWORD r = FILE_LIST_DIRECTORY;", "spells FILE_LIST_DIRECTORY"),
+            ("DWORD r = FILE_ADD_FILE;", "spells FILE_ADD_FILE"),
+            ("DWORD r = FILE_ADD_SUBDIRECTORY;", "spells FILE_ADD_SUBDIRECTORY"),
+            ("DWORD r = FILE_EXECUTE;", "spells FILE_EXECUTE"),
+            ("DWORD r = FILE_TRAVERSE;", "spells FILE_TRAVERSE"),
+            ("DWORD r = FILE_DELETE_CHILD;", "spells FILE_DELETE_CHILD"),
+            ("DWORD r = FILE_CREATE_PIPE_INSTANCE;", "spells FILE_CREATE_PIPE_INSTANCE"),
+            ("DWORD r = WRITE_DAC;", "spells WRITE_DAC"),
+            ("DWORD r = WRITE_OWNER;", "spells WRITE_OWNER"),
+            ("DWORD r = READ_CONTROL;", "spells READ_CONTROL"),
+            ("DWORD r = ACCESS_SYSTEM_SECURITY;", "spells ACCESS_SYSTEM_SECURITY"),
+            ("DWORD r = DELETE | SYNCHRONIZE;", "spells DELETE"),
+            ("DWORD r = MAXIMUM_ALLOWED;", "spells MAXIMUM_ALLOWED"),
+            ("DWORD r = FILE_ALL_ACCESS;", "spells FILE_ALL_ACCESS"),
+        ):
+            with self.subTest(line=line):
+                got = core_problems({**self.core, held: self.core[held] + "\n" + line + "\n"})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(held + ":") and needle in got[0], got)
+
+    def test_selftest_the_attribute_rights_and_the_duplicate_are_allowed(self):
+        # What the unit's own open asks for, and what the duplicate is made with, are not findings.
+        allowed = ("DWORD r = FILE_READ_EA | FILE_WRITE_EA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;\n"
+                   "BOOL d = DuplicateHandle(p, h, p, &o, 0, FALSE, DUPLICATE_SAME_ACCESS);\n"
+                   "DWORD s = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE | FILE_FLAG_OPEN_REPARSE_POINT;\n"
+                   "bool b = GetFileType(h) == FILE_TYPE_DISK; auto kFileGenericNote = 1; auto my_DELETE = 2;\n")
+        header, source = FILE_EA_UNIT
+        for rel in (HELD_FILE,):
+            with self.subTest(rel=rel):
+                self.assertEqual(core_problems({**self.core, rel: self.core[rel] + "\n" + allowed}), [])
+        # the unit may spell the write right once more only as the one-spelling rule says, so plant the rest
+        rest = allowed.replace(" | FILE_WRITE_EA", "")
+        self.assertEqual(core_problems({**self.core, source: self.core[source] + "\n" + rest}), [])
+
     def test_selftest_the_table_only_ratchets_down(self):
         name = "processes/src/processes_plugin.cpp"
         self.assert_flagged(name, "lower GRANDFATHERED", table={**GRANDFATHERED, name: 3})
@@ -675,6 +761,10 @@ class BoundedOsCall(unittest.TestCase):
                    "/* run(g_file_ea_slot, f) read_tag_ea_bounded(h, std::function f = 1) */\n")
         for rel in FILE_EA_UNIT:
             self.assertEqual(core_problems({**self.core, rel: self.core[rel] + ea_unit}), [])
+        rights = ("// FILE_GENERIC_WRITE STANDARD_RIGHTS_ALL FILE_LIST_DIRECTORY CreateFileW( READ_CONTROL\n"
+                  'auto s = "FILE_ADD_FILE FILE_EXECUTE ACCESS_SYSTEM_SECURITY";\n')
+        for rel in (*FILE_EA_UNIT, HELD_FILE):
+            self.assertEqual(core_problems({**self.core, rel: self.core[rel] + rights}), [])
 
 
 if __name__ == "__main__":
