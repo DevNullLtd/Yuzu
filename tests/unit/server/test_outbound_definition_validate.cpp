@@ -128,6 +128,12 @@ void run(const std::vector<Case>& cases, RequestDefinition (*base)()) {
     }
 }
 
+/// The place of the fault, or "" when the definition is valid.
+std::string where_of(const RequestDefinition& d) {
+    const auto f = validate_definition(d);
+    return f ? f->where : std::string{};
+}
+
 OutcomeRule rule(std::uint16_t lo, std::uint16_t hi, RuleOutcome o, bool with_pointer = false) {
     OutcomeRule r{lo, hi, std::nullopt, std::nullopt, o};
     if (with_pointer)
@@ -1372,7 +1378,7 @@ TEST_CASE("T-VAL not_processed repeats refused, and 401 and 429 are not listed",
         mutation_d);
     auto d = mutation_d();
     d.not_processed = {404, 404};
-    CHECK(validate_definition(d)->where == "not_processed[1]");
+    CHECK(where_of(d) == "not_processed[1]");
 }
 
 TEST_CASE("T-VAL an unused variable is refused; use in any of path, query, header, body counts",
@@ -1387,7 +1393,7 @@ TEST_CASE("T-VAL an unused variable is refused; use in any of path, query, heade
         return d;
     };
     CHECK(code_of(only()) == Code::UnusedVariable);
-    CHECK(validate_definition(only())->where == "variables[0].name");
+    CHECK(where_of(only()) == "variables[0].name");
     auto d = only();
     d.path_segments.push_back(VariableRef{"item"});
     CHECK_FALSE(code_of(d).has_value());
@@ -1405,7 +1411,7 @@ TEST_CASE("T-VAL an unused variable is refused; use in any of path, query, heade
     d.path_segments.push_back(VariableRef{"item"});
     d.variables.push_back(string_var("spare"));
     CHECK(code_of(d) == Code::UnusedVariable);
-    CHECK(validate_definition(d)->where == "variables[1].name");
+    CHECK(where_of(d) == "variables[1].name");
 }
 
 TEST_CASE("T-VAL a variable and an extraction of one name are refused", "[outbound_definition]") {
