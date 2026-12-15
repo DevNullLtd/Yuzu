@@ -50,7 +50,10 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       (agents/shared/win_profiles.hpp) in the certificates plugin: the registry walks have no wall-clock bound of
       their own, so its Windows shells read the ProfileList and the HKEY_USERS names through the one bounded
       agent-core call `read_profile_list`, and a WIRED row keeps each shell's handling of an answer that did not
-      come (the other plugins that call those helpers are outside this rule).
+      come (the other plugins that call those helpers are outside this rule);
+  (m) over agent-core's own action_slot.hpp and action_slot.cpp (not plugins): the production functions of the action
+      slot (try_hold_action_slot and the two it calls) take no std::function and no default argument (ADR-3008 D5), and
+      both files exist, so the export cannot be moved out from under the gate.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -206,6 +209,9 @@ HANDLE_HASH_SIGNATURE = re.compile(r"\bhash_file_handle_bounded\s*\([^)]*(std::f
 # std::function: the pattern ends the name at the open parenthesis, so it matches the production function only.
 PROFILE_LIST_UNIT = ("include/yuzu/agent/win_profile_list_read.hpp", "src/win_profile_list_read.cpp")
 PROFILE_LIST_SIGNATURE = re.compile(r"\bread_profile_list\s*\([^)]*(std::function|=)")
+# (m): agent-core's action slot, relative to agents/core. A production function takes no std::function and no default.
+ACTION_SLOT_UNIT = ("include/yuzu/agent/action_slot.hpp", "src/action_slot.cpp")
+ACTION_SLOT_SIGNATURE = re.compile(r"\b(?:try_hold|acquire|release)_action_slot\s*\([^)]*(std::function|=)")
 INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\b", re.M)
 DRIVER = re.compile(r'[ \t]*[<"][^<>"\n]*\bbounded_single_flight\.hpp[>"]')
 TOKEN = re.compile(
@@ -284,13 +290,15 @@ def scan(name, raw, seam):
 
 def core_sources():
     core = ROOT / "agents" / "core"
-    return {rel: (core / rel).read_text(encoding="utf-8") for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT)}
+    return {rel: (core / rel).read_text(encoding="utf-8")
+            for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT)}
 
 
 def core_problems(core_srcs):
-    """(j): what the handle hash unit in agent-core must not spell. (k): the profile list read's signature."""
+    """(j): what the handle hash unit in agent-core must not spell. (k): the profile list read's signature. (m): the
+    action slot's signatures."""
     found = [f"{rel}: missing: the unit is gated here (ADR-3008)"
-             for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT) if rel not in core_srcs]
+             for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT) if rel not in core_srcs]
     for rel in sorted(core_srcs):
         code = blank(core_srcs[rel])
         if rel in HANDLE_HASH_UNIT:
@@ -308,6 +316,10 @@ def core_problems(core_srcs):
         if rel in PROFILE_LIST_UNIT:
             for m in PROFILE_LIST_SIGNATURE.finditer(code):
                 found.append(f"{rel}: read_profile_list takes {m[1]!r}: an exported production function "
+                             "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in ACTION_SLOT_UNIT:
+            for m in ACTION_SLOT_SIGNATURE.finditer(code):
+                found.append(f"{rel}: the action slot takes {m[1]!r}: an exported production function "
                              "takes no std::function and no default argument (ADR-3008 D5)")
     return found
 
@@ -517,7 +529,7 @@ class BoundedOsCall(unittest.TestCase):
                 got = core_problems({**self.core, source: weakened})
                 self.assertEqual(len(got), 1, got)
                 self.assertIn("does not take a move-only handle", got[0])
-        others = {rel: self.core[rel] for rel in PROFILE_LIST_UNIT}
+        others = {rel: self.core[rel] for rel in (*PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT)}
         self.assertEqual(len(core_problems({header: self.core[header], **others})), 1)  # a missing file is flagged
 
     def test_selftest_the_profile_list_read_takes_no_default_or_function(self):
@@ -534,6 +546,22 @@ class BoundedOsCall(unittest.TestCase):
         # the seam may take a std::function: it is not the production function
         seam = "YUZU_EXPORT ProfileListRead read_profile_list_for_test(int d, const std::function<int()>& r);"
         self.assertEqual(core_problems({**self.core, header: self.core[header] + "\n" + seam + "\n"}), [])
+        # a missing file is flagged
+        self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
+
+    def test_selftest_the_action_slot_takes_no_default_or_function(self):
+        header, source = ACTION_SLOT_UNIT
+        for rel, line, needle in (
+            (header, "[[nodiscard]] inline ActionSlotHold try_hold_action_slot(std::function<int()> f) noexcept;",
+             "std::function"),
+            (header, "[[nodiscard]] inline ActionSlotHold try_hold_action_slot(ActionSlotId id = Walk) noexcept;", "'='"),
+            (header, "YUZU_EXPORT bool acquire_action_slot(ActionSlotId id, int n = 1) noexcept;", "'='"),
+            (source, "void release_action_slot(ActionSlotId id, std::function<void()> f) noexcept {}", "std::function"),
+        ):
+            with self.subTest(line=line):
+                got = core_problems({**self.core, rel: self.core[rel] + "\n" + line + "\n"})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
         # a missing file is flagged
         self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
 
