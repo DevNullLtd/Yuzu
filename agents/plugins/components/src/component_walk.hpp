@@ -128,8 +128,9 @@ struct WalkStats {
 // archive_unenumerated and archive_changed are set by the scan, never by the walk.
 // dir_changed: a directory was replaced while the walk was reading it or between two slices of it, so the
 // walk read a part of it again (rows can repeat) and a root it had begun may have been entered without
-// its kinds. slice_end is only ever an answer's cause, never recorded by the walk: a slice that ended with
-// work left (component_cursor.hpp pass_cause).
+// its kinds. slice_end and device_busy are only ever an answer's cause, never recorded by a kind and never
+// carried in a cursor (the decoder refuses both): a slice that ended with work left, and one the device's
+// load ended (SliceState::yielded). component_cursor.hpp pass_cause says which.
 enum class Stop {
     complete,
     budget_entries,
@@ -146,6 +147,7 @@ enum class Stop {
     archive_changed,
     dir_changed,
     slice_end,
+    device_busy,
 };
 
 [[nodiscard]] constexpr std::string_view to_token(Stop s) noexcept {
@@ -165,6 +167,7 @@ enum class Stop {
     case Stop::archive_changed: return "archive_changed";
     case Stop::dir_changed: return "dir_changed";
     case Stop::slice_end: return "slice_end";
+    case Stop::device_busy: return "device_busy";
     }
     return "complete"; // unreachable for a valid enumerator
 }
@@ -295,13 +298,15 @@ struct WalkResume {
 /// One slice of a pass, in and out (see walk_kinds). `resume` empty starts the pass.
 struct SliceState {
     std::optional<WalkResume> resume;
-    // in, optional: asked before every listing and entry; true ends the slice as a slice end, with its position
-    // and no cause of its own (a device that has stayed busy). Unset, nothing but the budgets ends a slice.
+    // in, optional: asked before every listing and entry; true ends the slice with its position and no cause of
+    // its own among the kinds' (a device that has stayed busy): `yielded` says so, and the answer's cause is
+    // device_busy. Unset, nothing but the budgets ends a slice.
     std::function<bool()> yield;
     bool more{false};       // out: work remains; `next` is where the next slice starts
     bool bad_resume{false}; // out: `resume` does not fit the plan; nothing was walked
     bool advanced{false};   // out: `next` is further on than `resume`, or the pass ended
     bool restarted{false};  // out: a directory was replaced and part of it read again
+    bool yielded{false};    // out, when `more`: the slice was ended by `yield`, not by a budget
     WalkResume next;        // out, when `more`
     // out: the kinds that still had roots to read when the slice ended (a kind's own cause, if it has one,
     // is in SharedWalkResult::kinds)
@@ -779,7 +784,7 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
     const fsr::Position* resume_pos = nullptr; // inside the top-level root at `resume_at`
     std::size_t resume_at = 0;
     if (slice != nullptr) {
-        slice->more = slice->bad_resume = slice->advanced = slice->restarted = false;
+        slice->more = slice->bad_resume = slice->advanced = slice->restarted = slice->yielded = false;
         slice->work_left = {};
     }
     if (slice != nullptr && slice->resume) {
@@ -961,8 +966,10 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
             std::string stopped = top.path; // the directory the walk was in
             for (const auto& frame : walked.position.dirs)
                 stopped = walk_detail::join(stopped, frame.name);
-            const Stop cause =
-                timed_out || yielded || walked.stop == Ended::budget_time ? Stop::budget_time : Stop::budget_entries;
+            // A yield is the device's, not a budget: the cause says so, and is never budget_time.
+            const Stop cause = yielded ? Stop::device_busy
+                               : timed_out || walked.stop == Ended::budget_time ? Stop::budget_time
+                                                                                 : Stop::budget_entries;
             const auto chain = rules.kinds_at(id, stopped);
             if (slice == nullptr) {
                 rules.trip(cause, chain);
@@ -974,6 +981,7 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
             for (std::size_t k = 0; k < rules.count(); ++k)
                 slice->work_left[k] = rules.has_work(k, chain);
             slice->more = true;
+            slice->yielded = yielded;
             slice->next.carry = rules.carry(static_cast<std::uint32_t>(at), chain, walked.position.dirs);
             slice->next.position = walked.position;
             slice->advanced = at > resume_at || walked.advanced; // a root further on, or a later place in it

@@ -1207,6 +1207,12 @@ TEST_CASE("sweep pass: a slice a yield ends, wherever it falls, hands on its cur
             comps.insert(comps.end(), lines.begin(), lines.end());
             CHECK(has(cut[i], "cursor|") == !last);
             CHECK(has(cut[i], "coverage|partial") == !last); // a slice that ends early says so, at the last moment too
+            // the slice a yield ended says the device was busy on its sweep row and on the kinds with work left,
+            // beside its rows and its cursor, and none says slice_end or budget_time
+            CHECK((cut[i].lines[0] == "status|sweep|constrained|linux:components:device_busy") == !last);
+            CHECK(has(cut[i], "status|java|constrained|linux:components:device_busy") == !last);
+            CHECK_FALSE(has(cut[i], "status|sweep|constrained|linux:components:slice_end"));
+            CHECK_FALSE(has(cut[i], "status|sweep|constrained|linux:components:budget_time"));
         }
         CHECK(sorted(comps) == sorted(comp_lines(whole[0])));
         yields += cut.size() > 1 ? 1 : 0;

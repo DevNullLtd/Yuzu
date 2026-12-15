@@ -503,6 +503,7 @@ TEST_CASE("component walk: to_token covers every Stop value", "[runtime][compone
         {Stop::archive_changed, "archive_changed"},
         {Stop::dir_changed, "dir_changed"},
         {Stop::slice_end, "slice_end"},
+        {Stop::device_busy, "device_busy"},
     };
     std::set<std::string_view> seen;
     for (const auto& [s, tok] : all) {
@@ -510,8 +511,8 @@ TEST_CASE("component walk: to_token covers every Stop value", "[runtime][compone
         seen.insert(to_token(s));
     }
     CHECK(seen.size() == all.size());
-    // slice_end is the last enumerator: a value appended after it is not in the list above.
-    CHECK(static_cast<std::size_t>(Stop::slice_end) + 1 == all.size());
+    // device_busy is the last enumerator: a value appended after it is not in the list above.
+    CHECK(static_cast<std::size_t>(Stop::device_busy) + 1 == all.size());
 }
 
 TEST_CASE("component walk: default limits are the roadmap values", "[runtime][component_walk][components]") {
@@ -603,6 +604,7 @@ TEST_CASE("component walk: every Stop reports its one fixed token",
         {Stop::archive_changed, "archive_changed"},
         {Stop::dir_changed, "dir_changed"},
         {Stop::slice_end, "slice_end"},
+        {Stop::device_busy, "device_busy"},
     };
     for (const auto& [stop, token] : table)
         CHECK(to_token(stop) == token);
@@ -1272,7 +1274,7 @@ TEST_CASE("component walk: the gaps it reports are the places that cost a kind i
     CHECK(r.kinds[0].stats.mounts_skipped == 2);
 }
 
-TEST_CASE("component walk: a slice a yield ends hands on its position and records no cause, wherever it falls",
+TEST_CASE("component walk: a slice a yield ends hands on its position and says the device ended it, wherever it falls",
           "[runtime][component_walk][components][slice]") {
     MemTree fs = sliced_tree();
     const auto whole = run_sliced(fs, {}, {"/opt"}, 1000000);
@@ -1297,7 +1299,12 @@ TEST_CASE("component walk: a slice a yield ends hands on its position and record
                 },
                 kMaxOrderedRetainedBytes, &state);
             REQUIRE_FALSE(state.bad_resume);
-            CHECK(r.kinds[0].stop == Stop::complete); // a yield is no cause of the walk's own
+            CHECK(r.kinds[0].stop == Stop::complete); // a yield is no cause of a kind's own
+            CHECK(state.yielded == state.more);       // the slice a yield ended says so, and only that one
+            if (state.more) {
+                CHECK(r.shared_stop == Stop::device_busy); // never budget_time
+                CHECK(r.shared_stop != Stop::budget_time);
+            }
             if (!state.more)
                 break;
             ++yields;

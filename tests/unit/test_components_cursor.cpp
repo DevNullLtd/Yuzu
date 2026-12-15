@@ -343,7 +343,7 @@ PassRun drive(MemTree& fs, const std::vector<std::string>& roots, const std::fun
         REQUIRE_FALSE(state.bad_resume);
         const PassStep step = step_pass(previous, kPlan, kRequest, key, state, r.gaps.size() + r.gaps_dropped);
         run.ends.push_back(step.what);
-        run.causes.push_back(pass_cause(r.kinds[0].stop, state.work_left[0], step.what));
+        run.causes.push_back(pass_cause(r.kinds[0].stop, state.work_left[0], step.what, state.yielded));
         if (step.what != PassEnd::more)
             break;
         token = step.token;
@@ -472,7 +472,7 @@ TEST_CASE("components cursor: a position too deep to write to a token ends the p
     const PassStep step = step_pass(std::nullopt, kPlan, kRequest, key, cut_at(deep), 0);
     CHECK(step.what == PassEnd::unissuable);
     CHECK(step.token.empty());
-    CHECK(pass_cause(Stop::complete, true, step.what) == Stop::budget_time);
+    CHECK(pass_cause(Stop::complete, true, step.what, false) == Stop::budget_time);
 }
 
 TEST_CASE("components cursor: a pass that is not finished never reads as complete", "[runtime][components][components_cursor]") {
@@ -480,14 +480,36 @@ TEST_CASE("components cursor: a pass that is not finished never reads as complet
         for (const Stop first : {Stop::complete, Stop::dir_unreadable, Stop::anchor_rows}) {
             INFO(to_token(first));
             // work left: slice_end while it goes on, else its own cause, else budget_time
-            const Stop got = pass_cause(first, true, end);
+            const Stop got = pass_cause(first, true, end, false);
             CHECK(got != Stop::complete);
             CHECK(got == (end == PassEnd::more ? Stop::slice_end
                           : first != Stop::complete ? first
                                                     : Stop::budget_time));
             // no work left: what the pass found
-            CHECK(pass_cause(first, false, end) == first);
+            CHECK(pass_cause(first, false, end, false) == first);
+            CHECK(pass_cause(first, false, end, true) == first);
         }
     }
-    CHECK(pass_cause(Stop::complete, false, PassEnd::finished) == Stop::complete);
+    CHECK(pass_cause(Stop::complete, false, PassEnd::finished, false) == Stop::complete);
+}
+
+TEST_CASE("components cursor: a slice the device ended says device_busy, and a yield never reports budget_time",
+          "[runtime][components][components_cursor]") {
+    // work left, the device ended the slice: the slice that goes on, and the pass given up with no cause of its
+    // own, both say device_busy; a kind with a cause of its own keeps it when the pass is given up
+    CHECK(pass_cause(Stop::complete, true, PassEnd::more, true) == Stop::device_busy);
+    CHECK(pass_cause(Stop::dir_unreadable, true, PassEnd::more, true) == Stop::device_busy);
+    for (const PassEnd end : {PassEnd::stalled, PassEnd::unstable, PassEnd::unissuable}) {
+        CHECK(pass_cause(Stop::complete, true, end, true) == Stop::device_busy);
+        CHECK(pass_cause(Stop::dir_unreadable, true, end, true) == Stop::dir_unreadable);
+    }
+    // it is an answer's cause, never carried: a token that names it as a kind's stop is refused
+    const CursorKey key = key_of(0x5a);
+    const WalkCursor c = sample_cursor(kPlan);
+    std::string b = cursor_detail::encode_body(c);
+    const std::size_t kinds_at = 1 + 16 + 4 + 2 + 2 + 1;
+    b[kinds_at] = static_cast<char>(Stop::device_busy);
+    CHECK_FALSE(open_cursor(st::seal(kCursorTokenPrefix, kCursorTokenLabel, b, key), key, kRequest).has_value());
+    b[kinds_at] = static_cast<char>(Stop::slice_end);
+    CHECK_FALSE(open_cursor(st::seal(kCursorTokenPrefix, kCursorTokenLabel, b, key), key, kRequest).has_value());
 }

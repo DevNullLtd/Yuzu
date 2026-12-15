@@ -193,6 +193,7 @@ TEST_CASE("the component facet's budget causes are the plugin's tokens, and a fu
     CHECK(yuzu::agent::kComponentBudgetEntries == ci::to_token(ci::Stop::budget_entries));
     CHECK(yuzu::agent::kComponentWalkInProgress == ci::kWalkInProgress);
     CHECK(yuzu::agent::kComponentDeviceBusy == ci::kDeviceBusy);
+    CHECK(yuzu::agent::kComponentDeviceBusy == ci::to_token(ci::Stop::device_busy));
     CHECK(yuzu::agent::kComponentBadCursor == ci::kBadCursor);
     // The sweep's row-text budget plus 64 KiB for its status rows stays under the sync's capture
     // cap, or a dense host would read `truncated` and send nothing.

@@ -684,7 +684,7 @@ template <class Targets>
     if (pass != nullptr) {
         step = step_pass(pass->previous, pass->plan, pass->request, pass->key, pass->state,
                          a.res.gaps.size() + a.res.gaps_dropped);
-        a.res.stop = pass_cause(a.res.stop, pass->state.work_left[0], step.what);
+        a.res.stop = pass_cause(a.res.stop, pass->state.work_left[0], step.what, pass->state.yielded);
     }
     a.roots_skipped = t.roots_link_skipped + t.roots_network_skipped;
     a.verdict = scan_verdict(os, a.res.stop, t.mount_table_unreadable, t.roots_link_skipped,

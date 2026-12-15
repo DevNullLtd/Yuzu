@@ -354,15 +354,18 @@ struct PassContext {
 }
 
 /// The cause a kind's answer reports at the end of a slice: `first` is the cause it has over the pass so far,
-/// `work_left` whether it has roots left to read. A kind that is done says what the pass found. One that is
-/// not says slice_end while the pass goes on, and otherwise its own cause, or budget_time when it has none:
-/// the pass was given up, so the kind is never complete.
-[[nodiscard]] constexpr Stop pass_cause(Stop first, bool work_left, PassEnd what) noexcept {
+/// `work_left` whether it has roots left to read, `yielded` whether the device's load ended the slice
+/// (SliceState::yielded). A kind that is done says what the pass found. One that is not says slice_end while the
+/// pass goes on, or device_busy when the device ended the slice (its position and rows are kept, as for any
+/// slice end), and otherwise its own cause, or the cause of the slice's end (device_busy, else budget_time) when
+/// it has none: the pass was given up, so the kind is never complete.
+[[nodiscard]] constexpr Stop pass_cause(Stop first, bool work_left, PassEnd what, bool yielded) noexcept {
     if (!work_left)
         return first;
+    const Stop end = yielded ? Stop::device_busy : Stop::budget_time;
     if (what == PassEnd::more)
-        return Stop::slice_end;
-    return first != Stop::complete ? first : Stop::budget_time;
+        return yielded ? Stop::device_busy : Stop::slice_end;
+    return first != Stop::complete ? first : end;
 }
 
 } // namespace yuzu::components

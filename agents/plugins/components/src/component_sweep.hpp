@@ -332,9 +332,10 @@ answer_sweep(std::string_view os, const KindSet& requested, const Targets& t,
         step = step_pass(pass->previous, pass->plan, pass->request, pass->key, pass->state,
                          res.gaps.size() + res.gaps_dropped);
         const bool work = std::ranges::any_of(pass->state.work_left, [](bool w) { return w; });
-        shared = pass_cause(Stop::complete, work, step.what);
+        shared = pass_cause(Stop::complete, work, step.what, pass->state.yielded);
         for (std::size_t i = 0; i < kKinds; ++i)
-            res.kinds[i].res.stop = pass_cause(res.kinds[i].res.stop, pass->state.work_left[i], step.what);
+            res.kinds[i].res.stop = pass_cause(res.kinds[i].res.stop, pass->state.work_left[i], step.what,
+                                                  pass->state.yielded);
     }
     yuzu::shared::ConstraintAccumulator why;
     std::string token;

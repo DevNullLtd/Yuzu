@@ -1580,6 +1580,41 @@ TEST_CASE("pass rows: a slice that goes on says slice_end and hands on a cursor;
     CHECK(comps == 6);
 }
 
+TEST_CASE("pass rows: a slice the device's load ended says device_busy beside its rows and its cursor, never budget_time",
+          "[runtime][component_scan][answer][components][pass_rows]") {
+    MemTree tree;
+    for (int i = 0; i < 6; ++i)
+        tree.add_file("/opt/a" + std::to_string(i) + "/x.jar", build_zip({stored("a.class", "x")}).bytes);
+    const auto fs_of = [&tree](const FakeTargets&) { return tree.ops(); };
+    CursorKey key{};
+    key.fill(0x44);
+
+    PassContext busy;
+    busy.key = key;
+    std::size_t asked = 0;
+    busy.state.yield = [&asked] { return ++asked == 6; };
+    WalkLimits lim;
+    lim.pass = &busy;
+    const Answer first = answer_scan("linux", FakeTargets{}, fs_of, lim);
+    REQUIRE(with_prefix(first, "cursor|").size() == 1);
+    CHECK(first.verdict.tokens == "linux:components:device_busy");
+    CHECK_FALSE(first.verdict.complete);
+    CHECK(first.res.stop == Stop::device_busy);
+    CHECK_FALSE(with_prefix(first, "comp|").empty()); // what it had read is kept
+    CHECK(with_prefix(first, "coverage|")[0].starts_with("coverage|partial|slices=1"));
+
+    // the pass goes on from the cursor the busy slice handed back and finds the rest, once
+    PassContext next;
+    next.key = key;
+    next.previous = open_cursor(with_prefix(first, "cursor|")[0].substr(7), key, PlanHash{});
+    REQUIRE(next.previous.has_value());
+    next.state.resume = resume_of(*next.previous);
+    lim.pass = &next;
+    const Answer second = answer_scan("linux", FakeTargets{}, fs_of, lim);
+    CHECK(with_prefix(second, "cursor|").empty());
+    CHECK(with_prefix(first, "comp|").size() + with_prefix(second, "comp|").size() == 6);
+}
+
 TEST_CASE("pass rows: a pass that cannot be walked is one finished slice with its cause",
           "[runtime][component_scan][answer][components][pass_rows]") {
     PassContext pass;
