@@ -255,11 +255,11 @@ Check check_path(const Ctx& ctx) {
 }
 
 /// Do two query names read the same? They do when they are equal after ASCII case-folding and
-/// after reading `.` and space as `_`: a receiver may merge such names into one parameter. A
-/// space is refused earlier as a bad name, so only `.` can reach here today.
+/// after reading `.`, `-` and space as `_`: a receiver may merge such names into one parameter.
+/// A space is refused earlier as a bad name, so only `.` and `-` can reach here today.
 bool query_names_repeat(std::string_view a, std::string_view b) noexcept {
     const auto fold = [](char c) noexcept {
-        return (c == '.' || c == ' ') ? '_' : detail::ascii_lower(c);
+        return (c == '.' || c == '-' || c == ' ') ? '_' : detail::ascii_lower(c);
     };
     if (a.size() != b.size())
         return false;

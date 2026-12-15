@@ -458,9 +458,24 @@ TEST_CASE("T7d query: a constant name, a clean value, no repeats", "[outbound_de
                  d.query = {QueryParam{"ab", Constant{"x"}}, QueryParam{"a_b", Constant{"y"}}};
              },
              std::nullopt},
-            {"names a-b and a_b are not a repeat",
+            {"names a-b and a_b are a repeat",
              [](auto& d) {
                  d.query = {QueryParam{"a-b", Constant{"x"}}, QueryParam{"a_b", Constant{"y"}}};
+             },
+             Code::DuplicateQueryName},
+            {"names a_b and a-b are a repeat",
+             [](auto& d) {
+                 d.query = {QueryParam{"a_b", Constant{"x"}}, QueryParam{"a-b", Constant{"y"}}};
+             },
+             Code::DuplicateQueryName},
+            {"names a-b and A.B are a repeat",
+             [](auto& d) {
+                 d.query = {QueryParam{"a-b", Constant{"x"}}, QueryParam{"A.B", Constant{"y"}}};
+             },
+             Code::DuplicateQueryName},
+            {"names a-b and ab are not a repeat",
+             [](auto& d) {
+                 d.query = {QueryParam{"a-b", Constant{"x"}}, QueryParam{"ab", Constant{"y"}}};
              },
              std::nullopt},
             {"names that only share a prefix",

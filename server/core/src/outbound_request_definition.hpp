@@ -20,7 +20,7 @@
 ///     A request header name, including the wire key carrier header, may not contain `_`: a
 ///     receiver may read it as `-`. A response header name that an extraction reads may.
 ///     No query name repeats either: two query names are a repeat when they are equal after ASCII
-///     case-folding and after reading `.` and space as `_`.
+///     case-folding and after reading `.`, `-` and space as `_`.
 ///   - on a mutation, the only statuses in 100-199 and 400-599 that an outcome rule may read as
 ///     anything but ambiguous, and the only ones the not-processed list may hold, are 400, 401,
 ///     403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429 and 431. Every other status
@@ -78,7 +78,7 @@ enum class DefinitionFaultCode : std::uint8_t {
     BadConstant,            ///< a constant is too long, not clean text or breaks its position
     BadPathConstant,        ///< a path constant is not plain unreserved bytes, or is a dot segment
     BadQueryName,           ///< a query name is empty, too long or not unreserved bytes
-    DuplicateQueryName,     ///< two query names repeat (case, `.` and space as `_`)
+    DuplicateQueryName,     ///< two query names repeat (case, `.`, `-` and space as `_`)
     BadHeaderName,          ///< a header name is not a token or is too long
     ReservedHeader,         ///< a header the engine or transport owns
     DuplicateHeader,        ///< two headers share a name, ignoring case
