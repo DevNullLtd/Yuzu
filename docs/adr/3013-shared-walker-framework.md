@@ -45,7 +45,7 @@ way.
 - `filesystem` has a walk of its own for directory search and for finding a file by content hash. It folds
   no case and has no resumable position. It reports some bounds and failures, but has no shared coverage
   statement, and a file beyond its depth limit is absent from the answer without a word.
-- `component_inventory` has a walk of its own, breadth-first, shaped for archives.
+- `components` lists directories through the same ordered walk and is paced by the same slice governor and load checks. Its four kinds' per-entry rules, its operator root and its cursor are its own.
 
 A real-host incident-response drill across a Windows, macOS and Linux fleet showed what the difference
 costs. The same name, asked of two plugins on the same device, gave different answers because one
@@ -224,18 +224,21 @@ step as done before the devices have answered.
 
 ### D13. Consumers move to the framework wholesale
 
-Every plugin that walks a disk does so on the framework alone. The `filesystem` plugin's disk-search actions
-and the `component_inventory` plugin are rewritten onto it and carry no walk of their own. The certificate
+Every plugin that walks a disk does so on the framework alone. The `components` plugin walks on it and carries
+no walk of its own, and the `filesystem` plugin's disk-search actions are rewritten onto it. The certificate
 plugin's `scan` and `walk` list directories through the shared ordered walk, and `walk` plans volumes through
 the shared plan and is paced by the shared slice governor and load checks. What is its own (its cursor and
 stages, its user-directory rule and having no operator-chosen root) and what `scan` does not take from the
-framework (the governor and the load checks during the slice) are listed under Migration debt. Where a
+framework (the governor and the load checks during the slice) are listed under Migration debt. The
+`components` plugin's own parts are its four kinds' reading rules, its operator root and its `cc1` cursor, which
+seals the framework's position together with the plan; the admission bound across plugins stays named under
+Migration debt. Where a
 consumer's behaviour differs from D3, D7 or D9 it changes to meet them; there is no mode that keeps a plugin's
 own rules.
 
 The plugins converge on three names. `files` carries every action of `file_search` and `filesystem`,
-`components` replaces `component_inventory`, and `certificates` keeps its name. No alias is kept for a name
-that goes.
+`components` carries the component inventory, and `certificates` carries the certificate discovery. No alias
+is kept for a name that goes.
 
 ## Initial shape
 
@@ -302,11 +305,10 @@ gains a caller of a walk listed here.
 | D1, D2, D3, D4, D9, D13, invariants 1, 2, 3, 8 | `filesystem` walks with its own `walk_bounded` for `search_dir` and `find_by_hash`. Names compare as bytes, there is no resumable position and no shared coverage statement, and in `find_by_hash` a file beyond the depth limit has no row. | `agents/plugins/filesystem/src/filesystem_find_by_hash.hpp` (`walk_bounded`) |
 | D7 | `search_dir` has no dispatch gate, and the stored rows of `search_dir` and `find_by_hash` are not in the restricted read tier (`find_by_hash` already needs an administrator or an approval). | `server/core/src/capability_decls/plugin_action_catalogue_a.hpp` |
 | D8 | The content hasher of `find_by_hash` opens the file it hashes by its path, refusing a link in the path where the operating system offers that as one call and otherwise only in the final component. It does not hold a directory. | `agents/plugins/filesystem/src/filesystem_find_by_hash.hpp` (the no-follow open) |
-| D1, D2, D3, D4, D6, D9, D13, invariants 3, 8 | `component_inventory` walks breadth first with its own `walk_shared`. The roots come from the operating-system leg and nothing a request supplies, its status words are its own, and a walk that a bound ends is not continued from a position. | `agents/plugins/components/src/component_walk.hpp` (`walk_shared`) |
 | D3, D6, D9, D13 | `certificates` `scan` and `walk` list directories through the shared ordered walk, and `walk` plans volumes through the shared plan and paces on the shared slice governor. Their cursor and stages are their own, they take no operator root, their coverage rows use words of their own (`inaccessible`, `not_attempted`), a directory they cannot list is a reason on its source's row and not a named path, and a link seen on Linux or macOS is not counted. | `agents/plugins/certificates/src/certificates_discover.hpp`, `certificates_walk.hpp` |
 | D6 | `file_search` searches one root per search and has no all-volumes root. A filesystem of type `overlay` is refused as `fstype_not_allowed`, so the root filesystem of a container reads `not_searched`. On macOS each retained mount is its own unit, not one unit per disk container; the data volume under a root of `/` reads `firmlinks_only`. | `agents/plugins/file_search/README.md`, "What is searched, and what is not" |
-| D5, invariant 4 | `filesystem` and `component_inventory` judge no device load before or during a walk. `certificates` `scan` takes one device-load reading, with no baseline, before its first stage; it is not paced by the shared slice governor, and load is not judged again during the slice. | `agents/plugins/filesystem/src/filesystem_find_by_hash.hpp` (`walk_bounded`), `agents/plugins/components/src/component_walk.hpp` (`walk_shared`), `agents/plugins/certificates/src/certificates_plugin.cpp` (`run_slice_action`, `discover_device_busy`) |
-| D5 | `file_search` and `certificates` `walk` each keep a slot of their own that admits one walk at a time on a device, and a second call is answered busy. `filesystem` and `component_inventory` have no such slot. No bound on walk slices running at once spans plugins. | `agents/plugins/file_search/src/file_search_driver.hpp` (the atomic slot), `agents/plugins/certificates/src/certificates_plugin.cpp` (`with_walk_slot`) |
+| D5, invariant 4 | `filesystem` judges no device load before or during a walk. `certificates` `scan` takes one device-load reading, with no baseline, before its first stage; it is not paced by the shared slice governor, and load is not judged again during the slice. | `agents/plugins/filesystem/src/filesystem_find_by_hash.hpp` (`walk_bounded`), `agents/plugins/certificates/src/certificates_plugin.cpp` (`run_slice_action`, `discover_device_busy`) |
+| D5 | `file_search`, `certificates` `walk` and `components` each keep a slot of their own that admits one walk at a time on a device, and a second call is answered busy (`components` answers `walk_in_progress`). `filesystem` has no such slot. No bound on walk slices running at once spans plugins: a slice of one plugin does not wait for, or count, a slice of another. | `agents/plugins/file_search/src/file_search_driver.hpp` (the atomic slot), `agents/plugins/certificates/src/certificates_plugin.cpp` (`with_walk_slot`), `agents/plugins/components/src/components_plugin.cpp` (`walk_slot`) |
 | D10 | A job takes explicit `agent_ids` only: it has no group, scope or all-devices form. | `docs/user-manual/rest-api.md`, "File Search Jobs" |
 | D10 | A device ends `capped` when a match does not fit the job's retained bound, and its search is not continued past that point. | `server/core/src/file_search_job_store.hpp` (`record_answer`, `kMaxMatchRows`) |
 | D11 | A workflow step carries no parameters, so a step cannot supply the search's mandatory root and pattern. The one wired step dispatch returns a fixed-shape acknowledgment and does not correlate the agent's response, so a step is recorded as done from the dispatch and not from the answers of the devices. | `server/core/src/workflow_engine.cpp` (step parsing and step dispatch) |
@@ -314,7 +316,7 @@ gains a caller of a walk listed here.
 
 ## Alternatives considered
 
-- **Each plugin keeps its own walk (today's `filesystem` and `component_inventory`).** Rejected: it is the
+- **Each plugin keeps its own walk (today's `filesystem`).** Rejected: it is the
   source of the differing answers. The rules for case, depth, coverage and device protection are written
   more than once, and every fix has to be made more than once.
 - **Merge the plugins into one as the means of unifying the walk.** Rejected. Plugins differ in what they
@@ -335,7 +337,7 @@ gains a caller of a walk listed here.
 
 - The same question gets the same answer from every plugin. Where two plugins differ (case, depth gaps,
   coverage, the default kind of match), one of them changes.
-- `filesystem`'s disk-search actions and `component_inventory` are rewritten onto the framework, and the
+- `filesystem`'s disk-search actions are rewritten onto the framework (`components` walks on it), and the
   actions of `file_search` and `filesystem` are offered by one plugin, `files` (D13); the work lands in
   separate changes, each one area.
 - A cross-tree search action gains the dispatch gate and the restricted stored-result tier together (D7),
@@ -347,9 +349,10 @@ gains a caller of a walk listed here.
 - A reader meets the property of D8: a directory swapped for a link during the walk cannot redirect it. This
   ADR amends neither ADR-3008 nor ADR-3010. A change that moves a reader to a held-directory model amends
   ADR-3008 D3, D5 and D6 and ADR-3010 D10f, in its own pull request with its own `amends` field.
-- The agent's daily inventory sync is a consumer of the component sweep. Its migration keeps one useful
-  inventory per cycle, so the sync drives continuation and applies the shared coverage words instead of
-  keeping its own completeness rules.
+- The agent's daily inventory sync is a consumer of the component sweep. It keeps one useful inventory per
+  cycle: the sync drives continuation, at most 8 slices and 6 minutes for one collection, and reads the
+  shared `gap`, `gaps_dropped` and `coverage` rows instead of keeping completeness rules of its own. A pass
+  still going at either bound, or whose next slice is refused, is reported partial.
 - An estate-wide search becomes one server job; its results are bounded, and the answer says whether it was
   cut for coverage or for retention (D10).
 - A search of a device whose volumes are all unsupported is visibly empty of coverage, not of matches.
