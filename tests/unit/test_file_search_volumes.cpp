@@ -469,7 +469,30 @@ TEST_CASE("file_search volumes: a share listed with a trailing slash or in anoth
     // a root typed in another case reaches the same Data volume and prunes the same share
     const VolumePlan named = build_plan(with_firmlinks(m, {kLinks[1], kLinks[2]}), "/system/volumes/data/usr", Os::macos);
     REQUIRE(named.valid);
-    CHECK_FALSE(named.units.empty());
+    REQUIRE_FALSE(named.units.empty());
+    const bool share_pruned = std::ranges::any_of(named.units, [](const Unit& u) {
+        return std::ranges::any_of(u.prune, [](const std::string& s) { return s.find("/Usr/Local") != std::string::npos; });
+    });
+    CHECK(share_pruned);
+}
+
+TEST_CASE("file_search volumes: a mount listed under two spellings is judged by the network entry on macOS",
+          "[file_search][file_search_volumes][firmlinks]") {
+    Mounts m = boot_container();
+    m.add("/Volumes/NAS", "apfs", "9:9", "/", "/dev/disk9s1");
+    m.add("/volumes/nas/", "nfs4", "9:9", "/", "server:/share");
+    const VolumePlan p = build_plan(m.table(), "/", Os::macos);
+    REQUIRE(p.valid);
+    for (const Unit& u : p.units)
+        CHECK(u.mount_point.find("olumes/") == std::string::npos); // neither spelling is searched
+    // the local-typed entry listed later does not displace the network one either
+    Mounts r = boot_container();
+    r.add("/volumes/nas/", "nfs4", "9:9", "/", "server:/share");
+    r.add("/Volumes/NAS", "apfs", "9:9", "/", "/dev/disk9s1");
+    const VolumePlan q = build_plan(r.table(), "/", Os::macos);
+    REQUIRE(q.valid);
+    for (const Unit& u : q.units)
+        CHECK(u.mount_point.find("olumes/") == std::string::npos);
 }
 
 TEST_CASE("file_search volumes: a local mount outside every firmlink keeps its own directory in the data tree",
@@ -1600,7 +1623,7 @@ TEST_CASE("file_search volumes: the keep rule reads the mounts in scope, every m
     const auto kept = [&](std::string_view root) {
         Strs out;
         for (const auto& e : m.table().entries)
-            if (fsr::kept_for_plan(e, root))
+            if (fsr::kept_for_plan(e, root, fsr::Os::linux_os))
                 out.push_back(e.mount_point);
         return out;
     };
@@ -1622,7 +1645,7 @@ TEST_CASE("file_search volumes: an unlisted fuse mount is kept out of scope, so 
     const auto kept = [&](std::string_view root) {
         Strs out;
         for (const auto& e : m.table().entries)
-            if (fsr::kept_for_plan(e, root))
+            if (fsr::kept_for_plan(e, root, fsr::Os::linux_os))
                 out.push_back(e.mount_point);
         return out;
     };
@@ -1630,7 +1653,7 @@ TEST_CASE("file_search volumes: an unlisted fuse mount is kept out of scope, so 
     // the planner is fed the kept table, as the shell feeds it: the overlay judgement sees the fuse mount, the root
     // rests on it, so /home is refused behind it
     auto filtered = m.table();
-    std::erase_if(filtered.entries, [](const auto& e) { return !fsr::kept_for_plan(e, "/home"); });
+    std::erase_if(filtered.entries, [](const auto& e) { return !fsr::kept_for_plan(e, "/home", fsr::Os::linux_os); });
     const VolumePlan plan = build_plan(filtered, "/home", Os::linux_os);
     CHECK(plan.units.empty());
 }

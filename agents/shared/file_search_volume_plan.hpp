@@ -441,15 +441,6 @@ inline constexpr std::string_view kWindowsRemoteDrive = "remote";
 /// volume answered and its filesystem could not be named (file_search_win_rules.hpp). Not on the allow-list.
 inline constexpr std::string_view kUnreadableVolume = "unreadable";
 
-/// Whether a mount-table entry is kept for the plan of `root` (the reader's keep rule, so the table is never held
-/// whole): in scope of the root (at or under it, or containing it), any entry for the all-volumes root, and every
-/// network-type or strict-network (bare or unlisted FUSE) mount, which the plan never walks but which the judgement of
-/// an overlay's layers reads.
-[[nodiscard]] inline bool kept_for_plan(const yuzu::shared::MountEntry& e, std::string_view root) {
-    return root == kAllVolumesRoot || under(e.mount_point, root) || under(root, e.mount_point) ||
-           yuzu::shared::is_network_mount_fstype(e.fstype) || yuzu::shared::is_strict_network_fstype(e.fstype);
-}
-
 namespace detail {
 /// The spelling the plan compares mount paths in. macOS: macos_mount_spelling (trailing slashes dropped, ASCII case
 /// folded) and, on Apple builds, the NFC-plus-case fold of macos_name_fold.hpp, the rule the checked file read judges a
@@ -464,6 +455,19 @@ namespace detail {
     return spelled;
 }
 } // namespace detail
+
+/// Whether a mount-table entry is kept for the plan of `root` (the reader's keep rule, so the table is never held
+/// whole): in scope of the root (at or under it, or containing it), any entry for the all-volumes root, and every
+/// network-type or strict-network (bare or unlisted FUSE) mount, which the plan never walks but which the judgement of
+/// an overlay's layers reads.
+[[nodiscard]] inline bool kept_for_plan(const yuzu::shared::MountEntry& e, std::string_view root, Os os) {
+    // Compared in the plan's own spelling, so a root typed in another case keeps the mounts the plan will judge.
+    const std::string mount = detail::plan_spelling(os, e.mount_point);
+    const std::string named = detail::plan_spelling(os, root);
+    return root == kAllVolumesRoot || under(mount, named) || under(named, mount) ||
+           yuzu::shared::is_network_mount_fstype(e.fstype) || yuzu::shared::is_strict_network_fstype(e.fstype);
+}
+
 
 /// Plans the search of `requested` over `table`. `requested` is absolute and normalised (request parser), or
 /// kAllVolumesRoot.
@@ -488,12 +492,27 @@ namespace detail {
     };
 
     // In scope: at or under the root, or containing it. One entry per mount point, the last one wins.
+    // A mount listed under two spellings of one path is one mount: the later entry wins unless the earlier one is a
+    // network mount, which is never displaced by a local-typed spelling (the local copy would be searched).
+    const auto network_typed = [](const MountEntry& m) {
+        return yuzu::shared::is_network_mount_fstype(m.fstype) || yuzu::shared::is_strict_network_fstype(m.fstype);
+    };
     std::map<std::string, const MountEntry*> by_point; // byte order
+    std::unordered_map<std::string, std::string> point_of; // folded mount point -> the spelling held in by_point
     for (const auto& e : table.entries) {
         if (e.mount_point.empty() || e.mount_point.front() != '/' || e.mount_point.find('\0') != std::string::npos)
             continue;
-        if (every_volume || in(e.mount_point, root) || in(root, e.mount_point))
-            by_point[e.mount_point] = &e;
+        if (!(every_volume || in(e.mount_point, root) || in(root, e.mount_point)))
+            continue;
+        const auto [held, fresh] = point_of.try_emplace(fold(e.mount_point), e.mount_point);
+        if (!fresh) {
+            const auto prior = by_point.find(held->second);
+            if (prior != by_point.end() && network_typed(*prior->second) && !network_typed(e))
+                continue;
+            by_point.erase(held->second);
+            held->second = e.mount_point;
+        }
+        by_point[e.mount_point] = &e;
     }
 
     const MountEntry* containing = nullptr;

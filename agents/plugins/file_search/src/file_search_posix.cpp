@@ -90,7 +90,7 @@ namespace {
 /// The mounts one search reads (fsr::kept_for_plan): those in scope of the root, every mount for the all-volumes
 /// root, and every network-type mount.
 [[nodiscard]] fsw::MountKeep keep_for(const std::string& root) {
-    return [&root](const yuzu::shared::MountEntry& e) { return fsr::kept_for_plan(e, root); };
+    return [&root](const yuzu::shared::MountEntry& e) { return fsr::kept_for_plan(e, root, kOs); };
 }
 
 #if defined(__APPLE__)
