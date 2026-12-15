@@ -111,6 +111,9 @@ enum class VariableType : std::uint8_t { String, Integer, Boolean, kCount };
 /// How a variable's value is treated downstream.
 enum class DataClass : std::uint8_t { Operational, Personal, kCount };
 
+/// Where a pack's evidence for a guarantee class comes from.
+enum class EvidenceSource : std::uint8_t { VendorDocumentation, RecordedTest, kCount };
+
 /// The names of one enum's enumerators, in enumerator order.
 template <class E, std::size_t N> struct NameTable {
     std::array<std::string_view, N> names;
@@ -168,6 +171,9 @@ template <class E, std::size_t N> struct NameTable {
 }
 [[nodiscard]] constexpr std::string_view name(DataClass v) noexcept {
     return NameTable<DataClass, 2>{{"operational", "personal"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(EvidenceSource v) noexcept {
+    return NameTable<EvidenceSource, 2>{{"vendor_documentation", "recorded_test"}}(v);
 }
 
 /// One contract row: an enumerator and the titles of the unit tests that exercise it, one that
@@ -233,6 +239,18 @@ inline constexpr std::size_t kMaxExtractedBytes = 1024;
 /// Shortest and longest window in which a vendor treats a repeated key as a repeat.
 inline constexpr std::chrono::seconds kMinDedupWindow{1};
 inline constexpr std::chrono::seconds kMaxDedupWindow{30 * 24 * 3600};
+
+// Pack bounds (outbound_pack.hpp).
+/// Largest pack document, in bytes.
+inline constexpr std::size_t kMaxPackBytes = 1024 * 1024;
+/// Most definitions in one pack, and in one set given to validate_definitions.
+inline constexpr std::size_t kMaxDefinitionsPerPack = 64;
+/// Most parts in one header value.
+inline constexpr std::size_t kMaxHeaderValueParts = 16;
+/// Longest evidence reference, in bytes.
+inline constexpr std::size_t kMaxEvidenceReferenceBytes = 256;
+/// Longest evidence note, in bytes.
+inline constexpr std::size_t kMaxEvidenceNoteBytes = 1024;
 
 // --- reserved headers --------------------------------------------------------------------------
 

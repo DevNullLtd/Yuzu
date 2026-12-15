@@ -347,7 +347,7 @@ def main() -> int:
     out = bytearray()
     out += f"// AUTO-GENERATED from {root.name}/ by embed_content.py — do not edit.\n".encode("utf-8")
     out += f"// Definitions: {len(defs_json)}, Sets: {len(sets_json)}.\n\n".encode("ascii")
-    out += b"#include <string>\n#include <vector>\n\n"
+    out += b"#include <string>\n#include <utility>\n#include <vector>\n\n"
     out += b"namespace yuzu::server {\n\n"
 
     try:
@@ -372,6 +372,9 @@ def main() -> int:
         out += b"extern const std::vector<std::string> kBundledPluginDocs = {\n"
         for j in plugin_docs_json:
             out += emit_literal(j)
+        out += b"};\n\n"
+
+        out += b"extern const std::vector<std::pair<std::string, std::string>> kBundledOutboundPacks = {\n"
         out += b"};\n\n"
     except ValueError as e:
         print(f"ERROR: {e} {DELIM}", file=sys.stderr)

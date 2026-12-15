@@ -740,6 +740,7 @@ yuzu_server_core_lib = static_library(
     'src/outbound_render.cpp', # outbound REST engine (PR 1.1c-1): request renderer and variable digest bytes (pure leaf, no caller yet)
     'src/outbound_retry_after.cpp', # outbound REST engine (PR 1.1c-1): Retry-After delta and HTTP-date reading, horizon (pure leaf, no caller yet)
     'src/outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response evaluator and extraction (pure leaf, no caller yet)
+    'src/outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1 parser and loader (pure; server.cpp calls it at boot)
     'src/app_shell.cpp',
     'src/enrolment_render.cpp', # Groups and enrolment page: pure enrolment fragment renderers
     'src/groups_render.cpp', # Groups and enrolment page: pure group tree / detail / members renderers

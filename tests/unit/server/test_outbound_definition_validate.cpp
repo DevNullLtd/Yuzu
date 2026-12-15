@@ -11,6 +11,8 @@
  */
 #include "outbound_request_definition.hpp"
 
+#include "outbound_header_names.hpp"
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
@@ -20,6 +22,7 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -272,8 +275,12 @@ TEST_CASE("T-SHP variables: names, count, type bounds and use", "[outbound_defin
              Code::DuplicateVariable},
             {"32 variables",
              [](auto& d) {
-                 for (int i = 1; i < 32; ++i)
+                 nlohmann::json body = nlohmann::json::array();
+                 for (int i = 1; i < 32; ++i) {
                      d.variables.push_back(string_var("v" + std::to_string(i)));
+                     body.push_back({{"$var", "v" + std::to_string(i)}});
+                 }
+                 d.body_template = body;
              },
              std::nullopt},
             {"33 variables",
@@ -369,6 +376,11 @@ TEST_CASE("T6d path constants: unreserved bytes only, never a dot segment",
             {"dotted version", with_const("v68.0"), std::nullopt},
             {"tilde and underscore", with_const("a~b_c-d"), std::nullopt},
             {"colon", with_const("x:y"), Code::BadPathConstant},
+            {"two dots inside", with_const("a..b"), Code::BadPathConstant},
+            {"three dots", with_const("..."), Code::BadPathConstant},
+            {"two dots at the end", with_const("x.."), Code::BadPathConstant},
+            {"two dots at the start", with_const("..x"), Code::BadPathConstant},
+            {"one dot inside", with_const("a.b"), std::nullopt},
             {"percent", with_const("a%20"), Code::BadPathConstant},
             {"single dot", with_const("."), Code::BadPathConstant},
             {"double dot", with_const(".."), Code::BadPathConstant},
@@ -1111,10 +1123,10 @@ TEST_CASE("T-VAL not_processed: mutations only, the allow-listed 4xx statuses, a
             {"503", [](auto& d) { d.not_processed = {503}; }, Code::NotProcessedNotAllowed},
             {"504", [](auto& d) { d.not_processed = {504}; }, Code::NotProcessedNotAllowed},
             {"600", [](auto& d) { d.not_processed = {600}; }, Code::NotProcessedNotAllowed},
-            {"16 entries, every allow-listed status once",
+            {"14 entries, every allow-listed status but 401 and 429 once",
              [](auto& d) {
-                 d.not_processed = {400, 401, 403, 404, 405, 406, 410, 411,
-                                    412, 413, 414, 415, 422, 428, 429, 431};
+                 d.not_processed = {400, 403, 404, 405, 406, 410, 411,
+                                    412, 413, 414, 415, 422, 428, 431};
              },
              std::nullopt},
             {"17 entries", [](auto& d) { d.not_processed.assign(17, 400); },
@@ -1339,6 +1351,271 @@ TEST_CASE("T-SHP extraction: no credential-bearing response header and no root p
 // ---------------------------------------------------------------------------------------------
 // Sets of definitions, and what a fault says
 // ---------------------------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------------------------
+// PR 1.2 tightenings (registry version 4)
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("T-VAL not_processed repeats refused, and 401 and 429 are not listed",
+          "[outbound_definition]") {
+    run(
+        {
+            {"one of each",
+             [](auto& d) { d.not_processed = {400, 404}; }, std::nullopt},
+            {"400 twice", [](auto& d) { d.not_processed = {400, 400}; },
+             Code::NotProcessedNotAllowed},
+            {"repeat later", [](auto& d) { d.not_processed = {404, 410, 404}; },
+             Code::NotProcessedNotAllowed},
+            {"401", [](auto& d) { d.not_processed = {401}; }, Code::NotProcessedNotAllowed},
+            {"429", [](auto& d) { d.not_processed = {429}; }, Code::NotProcessedNotAllowed},
+        },
+        mutation_d);
+    auto d = mutation_d();
+    d.not_processed = {404, 404};
+    CHECK(validate_definition(d)->where == "not_processed[1]");
+}
+
+TEST_CASE("T-VAL an unused variable is refused; use in any of path, query, header, body counts",
+          "[outbound_definition]") {
+    // `only` declares one variable and uses it nowhere; each row then uses it in one position.
+    const auto only = [] {
+        auto d = mutation_d();
+        d.path_segments = {Constant{"records"}};
+        d.query.clear();
+        d.headers.clear();
+        d.body_template = json::parse(R"({"a":1})");
+        return d;
+    };
+    CHECK(code_of(only()) == Code::UnusedVariable);
+    CHECK(validate_definition(only())->where == "variables[0].name");
+    auto d = only();
+    d.path_segments.push_back(VariableRef{"item"});
+    CHECK_FALSE(code_of(d).has_value());
+    d = only();
+    d.query.push_back(QueryParam{"q", VariableRef{"item"}});
+    CHECK_FALSE(code_of(d).has_value());
+    d = only();
+    d.headers.push_back(HeaderTemplate{"X-H", {VariableRef{"item"}}});
+    CHECK_FALSE(code_of(d).has_value());
+    d = only();
+    d.body_template = json::parse(R"({"a":[{"$var":"item"}]})");
+    CHECK_FALSE(code_of(d).has_value());
+    // The second of two variables is named.
+    d = only();
+    d.path_segments.push_back(VariableRef{"item"});
+    d.variables.push_back(string_var("spare"));
+    CHECK(code_of(d) == Code::UnusedVariable);
+    CHECK(validate_definition(d)->where == "variables[1].name");
+}
+
+TEST_CASE("T-VAL a variable and an extraction of one name are refused", "[outbound_definition]") {
+    auto d = mutation_d();
+    ExtractionSpec e;
+    e.name = "item";
+    e.pointer = ptr("/id");
+    d.extraction = {e};
+    const auto f = validate_definition(d);
+    REQUIRE(f.has_value());
+    CHECK(f->code == Code::ExtractionFault);
+    CHECK(f->where == "extraction[0].name");
+    d.extraction[0].name = "ref";
+    CHECK_FALSE(validate_definition(d).has_value());
+}
+
+TEST_CASE("T8d header value parts: 16 accepted, 17 refused", "[outbound_definition]") {
+    auto d = mutation_d();
+    d.headers[0].value.assign(16, Constant{"a"});
+    d.path_segments = {Constant{"records"}, VariableRef{"item"}};
+    CHECK_FALSE(validate_definition(d).has_value());
+    d.headers[0].value.assign(17, Constant{"a"});
+    const auto f = validate_definition(d);
+    REQUIRE(f.has_value());
+    CHECK(f->code == Code::TooManyEntries);
+    CHECK(f->where == "headers[0].value");
+    // The count is judged before the parts: a bad part past the cap is not the fault.
+    d.headers[0].value.assign(17, VariableRef{"nope"});
+    CHECK(code_of(d) == Code::TooManyEntries);
+}
+
+TEST_CASE("T8d override and hop header names are reserved, and a name holds letters, digits and "
+          "hyphens only",
+          "[outbound_definition]") {
+    for (const auto h : yuzu::test::kOverrideAndHopHeaders) {
+        for (const bool upper : {false, true}) {
+            const auto n = yuzu::test::header_in_case(h, upper);
+            INFO(n);
+            auto d = mutation_d();
+            d.headers[0].name = n;
+            CHECK(code_of(d) == Code::ReservedHeader);
+            d = mutation_a_header();
+            decl_of(d).header = n;
+            CHECK(code_of(d) == Code::ReservedHeader);
+        }
+    }
+    for (const auto n : yuzu::test::kNonAlnumHeaderNames) {
+        INFO(n);
+        auto d = mutation_d();
+        d.headers[0].name = std::string{n};
+        CHECK(code_of(d) == Code::BadHeaderName);
+        d = mutation_a_header();
+        decl_of(d).header = std::string{n};
+        CHECK(code_of(d) == Code::BadHeaderName);
+    }
+    // A response header an extraction reads is not held to the rule.
+    auto d = mutation_d();
+    ExtractionSpec e;
+    e.name = "ref";
+    e.source = ExtractionSource::ResponseHeader;
+    e.header = "X.Record_Id";
+    d.extraction = {e};
+    CHECK_FALSE(validate_definition(d).has_value());
+}
+
+TEST_CASE("T-VAL pointer text with a control byte, NUL or bad UTF-8 is refused",
+          "[outbound_definition]") {
+    const std::string bad[] = {"/a\nb"s, "/a\x7F"s, "/a\0b"s, "/\xC0\xAF"s, "/\xE2\x82"s};
+    for (const auto& text : bad) {
+        INFO("pointer of " << text.size() << " bytes");
+        CHECK_FALSE(parse_pack_pointer(text).has_value());
+        // A hand-built pair whose halves agree is refused too.
+        const PackPointer built{text, nlohmann::json::json_pointer{text}};
+        auto d = mutation_d();
+        d.rules = {OutcomeRule{200, 299, built, std::nullopt, RuleOutcome::Delivered}};
+        CHECK(code_of(d) == Code::BadPointer);
+        d = mutation_d();
+        ExtractionSpec e;
+        e.name = "ref";
+        e.pointer = built;
+        d.extraction = {e};
+        CHECK(code_of(d) == Code::ExtractionFault);
+        d = mutation_a_body();
+        decl_of(d).body_pointer = built;
+        CHECK(code_of(d) == Code::CarrierFault);
+    }
+    // A pair whose halves disagree, on an extraction and on the body pointer.
+    const PackPointer disagree{"/ref", nlohmann::json::json_pointer{"/other"}};
+    auto d = mutation_d();
+    ExtractionSpec e;
+    e.name = "ref";
+    e.pointer = disagree;
+    d.extraction = {e};
+    CHECK(code_of(d) == Code::ExtractionFault);
+    d = mutation_a_body();
+    decl_of(d).body_pointer = disagree;
+    CHECK(code_of(d) == Code::CarrierFault);
+    // Ordinary and non-ASCII text still parses.
+    CHECK(parse_pack_pointer("/caf\xC3\xA9").has_value());
+}
+
+TEST_CASE("T33d two wire key segments are refused", "[outbound_definition]") {
+    auto d = mutation_a_body();
+    d.path_segments = {Constant{"a"}, WireKeyRef{}, WireKeyRef{}};
+    const auto f = validate_definition(d);
+    REQUIRE(f.has_value());
+    CHECK(f->code == Code::KeyPointerFault);
+    CHECK(f->where == "path_segments[2]");
+}
+
+TEST_CASE("T33d 100,000 wire key placeholders are refused without a crash",
+          "[outbound_definition]") {
+    const auto with = [](std::size_t n) {
+        auto d = mutation_a_body();
+        d.variables.clear();
+        d.headers.clear();
+        d.path_segments = {Constant{"records"}};
+        d.query.clear();
+        json a = json::array();
+        for (std::size_t i = 0; i < n; ++i)
+            a.push_back(json{{"$wire_key", true}});
+        d.body_template = a;
+        return code_of(d);
+    };
+    CHECK(with(10'000) == Code::KeyPointerFault);
+    CHECK(with(100'000) == Code::BodyTemplateFault);
+}
+
+TEST_CASE("T9d the body walk stops at the size bound", "[outbound_definition]") {
+    // 1,100 strings of 256 bytes are over 256 KiB; a placeholder that names no variable after
+    // them is not reached.
+    auto d = mutation_d();
+    d.path_segments = {Constant{"records"}, VariableRef{"item"}};
+    json a = json::array();
+    for (int i = 0; i < 1100; ++i)
+        a.push_back(std::string(256, 'x'));
+    a.push_back(json{{"$var", "nope"}});
+    d.body_template = a;
+    CHECK(code_of(d) == Code::BodyTemplateFault);
+    // A template of exactly 256 KiB serialised is still accepted. 1,015 strings of 255 bytes
+    // serialise to 261,871 bytes; the rest is made up with shorter strings.
+    json exact = json::array();
+    for (int i = 0; i < 1015; ++i)
+        exact.push_back(std::string(255, 'x'));
+    const std::size_t so_far = exact.dump().size();
+    REQUIRE(so_far < kMaxRequestBodyBytes);
+    std::size_t need = kMaxRequestBodyBytes - so_far; // each extra string adds its length + 3
+    while (need > 256 + 3) {
+        exact.push_back(std::string(200, 'y'));
+        need -= 203;
+    }
+    exact.push_back(std::string(need - 3, 'z'));
+    REQUIRE(exact.dump().size() == kMaxRequestBodyBytes);
+    d = mutation_d();
+    d.body_template = exact;
+    d.headers.clear();
+    d.query.clear();
+    CHECK_FALSE(code_of(d).has_value());
+    d.body_template->push_back(1);
+    CHECK(code_of(d) == Code::BodyTemplateFault);
+}
+
+TEST_CASE("validate_definitions: 64 accepted, 65 refused; a fault carries the member index",
+          "[outbound_definition]") {
+    std::vector<RequestDefinition> defs;
+    for (int i = 0; i < 64; ++i) {
+        auto d = read_plain();
+        d.id = "r" + std::to_string(i);
+        defs.push_back(d);
+    }
+    CHECK_FALSE(validate_definitions(defs).has_value());
+    auto last = read_plain();
+    last.id = "r64";
+    defs.push_back(last);
+    const auto over = validate_definitions(defs);
+    REQUIRE(over.has_value());
+    CHECK(over->code == Code::TooManyEntries);
+    CHECK(over->where == "definitions");
+    CHECK_FALSE(over->index.has_value());
+    // The count is judged before any member.
+    defs[0].method = HttpMethod::Post;
+    CHECK(validate_definitions(defs)->code == Code::TooManyEntries);
+
+    defs.resize(3);
+    defs[0].method = HttpMethod::Get;
+    defs[2].method = HttpMethod::Post;
+    const auto bad = validate_definitions(defs);
+    REQUIRE(bad.has_value());
+    CHECK(bad->index == std::optional<std::size_t>{2});
+    CHECK(bad->where == "method");
+    defs[2] = defs[0];
+    const auto dup = validate_definitions(defs);
+    REQUIRE(dup.has_value());
+    CHECK(dup->code == Code::DuplicateId);
+    CHECK(dup->index == std::optional<std::size_t>{2});
+    CHECK_FALSE(validate_definition(mutation_d()).has_value());
+}
+
+TEST_CASE("validate_definition: a part with no value is refused, not read as a wire key",
+          "[outbound_definition]") {
+    struct Thrower {
+        operator std::string() const { throw std::runtime_error("no value"); }
+    };
+    auto d = mutation_a_body();
+    TemplatePart broken = Constant{"a"};
+    CHECK_THROWS_AS(broken.emplace<Constant>(Thrower{}), std::runtime_error);
+    REQUIRE(broken.valueless_by_exception());
+    d.path_segments = {broken};
+    CHECK(code_of(d) == Code::BadPlaceholder);
+}
 
 TEST_CASE("validate_definitions: ids are unique across the set and each member is valid",
           "[outbound_definition]") {

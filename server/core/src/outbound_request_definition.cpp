@@ -33,14 +33,6 @@ Check fail(Code code, std::string where) {
     return Fail{code, std::move(where)};
 }
 
-/// `[a-z][a-z0-9_]{0,63}`: the shape of an id, a variable name and an extraction name.
-bool is_identifier(std::string_view s) noexcept {
-    if (s.empty() || s.size() > 64 || s.front() < 'a' || s.front() > 'z')
-        return false;
-    return std::ranges::all_of(
-        s, [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; });
-}
-
 /// Well-formed UTF-8 with no control byte: the text rule for a constant in a query value, the
 /// body or a rule literal. It is the query value encoder's own acceptance rule.
 bool is_clean_text(std::string_view s) {
@@ -624,6 +616,13 @@ Check check_all(const RequestDefinition& d) {
 }
 
 } // namespace
+
+bool is_identifier(std::string_view s) noexcept {
+    if (s.empty() || s.size() > 64 || s.front() < 'a' || s.front() > 'z')
+        return false;
+    return std::ranges::all_of(
+        s, [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; });
+}
 
 bool is_request_header_name(std::string_view name) noexcept {
     return is_token(name) && name.find('_') == std::string_view::npos;

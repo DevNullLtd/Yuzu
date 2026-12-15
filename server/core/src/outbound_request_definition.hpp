@@ -110,9 +110,19 @@ enum class DefinitionFaultCode : std::uint8_t {
     RuleOnRedirect,            ///< a mutation rule on 3xx that is neither ambiguous nor assumed
     EffectAssumedRange,        ///< "effect assumed" outside 300-399 or off a mutation
     TooManyEntries,            ///< more than kMaxTemplateEntries path segments, params or headers
+    UnusedVariable,            ///< a declared variable no path, query, header or body uses
     Unimplemented,             ///< an enumerator with no validation case (the sweep catches this)
     kCount,
 };
+
+/// Stable snake_case name of a fault code, for logs. "unknown" for kCount and beyond.
+[[nodiscard]] constexpr std::string_view definition_fault_name(DefinitionFaultCode) noexcept {
+    return "unknown";
+}
+
+/// `[a-z][a-z0-9_]{0,63}`: the shape of a definition id, a variable name, an extraction name and
+/// a pack name.
+[[nodiscard]] bool is_identifier(std::string_view s) noexcept;
 
 /// A JSON pointer as the pack wrote it and as parsed. `ptr` is built from `text` by
 /// parse_pack_pointer; a hand-built pair whose two halves disagree is refused by validation.
@@ -241,6 +251,8 @@ struct DefinitionFault {
     std::string definition_id;
     DefinitionFaultCode code;
     std::string where;
+    /// The member at fault; set by validate_definitions for a fault of one member.
+    std::optional<std::size_t> index = std::nullopt;
 };
 
 /// A request header name that a definition may declare, and that the renderer sends: a token

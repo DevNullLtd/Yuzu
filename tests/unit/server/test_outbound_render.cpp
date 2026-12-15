@@ -12,6 +12,9 @@
  */
 #include "outbound_render.hpp"
 
+#include "outbound_encoders.hpp"
+#include "outbound_header_names.hpp"
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstddef>
@@ -905,6 +908,38 @@ TEST_CASE("T-ORD render faults: the first failing phase wins", "[outbound_render
 // ---------------------------------------------------------------------------------------------
 // Auth
 // ---------------------------------------------------------------------------------------------
+
+TEST_CASE("T8r render headers: override and hop names, and names with other bytes, are refused",
+          "[outbound_render]") {
+    const auto refused = [](const std::string& n) {
+        INFO("name " << n);
+        RequestDefinition h = bare();
+        h.headers = {HeaderTemplate{n, {Constant{"1"}}}};
+        CHECK(fault_of(h, {}) == Fault::BadDefinition);
+        RequestDefinition c = mutation_a_header();
+        std::get<ReceiverDedupDecl>(*c.guarantee).header = n;
+        CHECK(fault_of(c, kHello, "", "abc") == Fault::BadDefinition);
+        const auto a = go(mutation_a_header(), kHello, "", "abc",
+                          AuthInjection{AuthScheme::ApiKeyHeader, n});
+        REQUIRE_FALSE(a.has_value());
+        CHECK(a.error() == Fault::BadAuthHeader);
+    };
+    for (const auto n : yuzu::test::kOverrideAndHopHeaders)
+        for (const bool upper : {false, true})
+            refused(yuzu::test::header_in_case(n, upper));
+    for (const auto n : yuzu::test::kNonAlnumHeaderNames)
+        refused(std::string{n});
+}
+
+TEST_CASE("T-POS header byte rule agrees with check_header_value for all 256 bytes",
+          "[outbound_render]") {
+    for (int b = 0; b < 256; ++b) {
+        const std::string text{'x', static_cast<char>(b), 'x'};
+        INFO("byte " << b);
+        CHECK(encode_for(EncoderPosition::HeaderValue, text).has_value() ==
+              check_header_value(text).has_value());
+    }
+}
 
 TEST_CASE("T12r render auth: checked, never applied", "[outbound_render]") {
     const RequestDefinition d =
