@@ -112,7 +112,8 @@ namespace yuzu::imprint {
 // ---- the three things each OS shell defines ----
 
 /// The plan of this device: its mount table or volume list through plan_posix or plan_windows.
-[[nodiscard]] ImprintPlan plan_of_host();
+/// `cancel` ends the wait for the mount table (Linux and macOS; the Windows volume list has its own deadline).
+[[nodiscard]] ImprintPlan plan_of_host(std::shared_ptr<std::atomic<bool>> cancel = nullptr);
 
 /// The filesystem of one unit, for the length of one slice or batch. `cancel` is the plugin's flag that a
 /// shutdown sets (null: none).
@@ -131,7 +132,7 @@ namespace yuzu::imprint {
                                             std::function<std::optional<int64_t>()> free_disk,
                                             std::shared_ptr<std::atomic<bool>> cancel) {
     Boundary b;
-    b.plan = &plan_of_host;
+    b.plan = [cancel] { return plan_of_host(cancel); };
     b.open_unit = [cancel = std::move(cancel)](const ImprintUnit& unit) { return make_unit_fs(unit, cancel); };
     b.load = [baseline = yuzu::agent::DeviceLoadBaseline{}]() mutable {
         return yuzu::agent::keep_load_read(

@@ -11,17 +11,16 @@
 
 #include "imprint_fs.hpp"
 
-#include <fs_walk_posix.hpp> // read_mount_table
-
 #include <utility>
 
 namespace yuzu::imprint {
 
 /// Mounts are read whole: a table with more kept mounts than the reader's cap is a failed read, and a failed
 /// read is a plan that is not ok (nothing detached).
-ImprintPlan plan_of_host() {
-    namespace fsw = yuzu::shared::fs_walk;
-    return plan_posix(fsw::read_mount_table(fsw::MountKeep{}), kHostOs);
+ImprintPlan plan_of_host(std::shared_ptr<std::atomic<bool>> cancel) {
+    // A read that did not complete holds no table: a plan that is not ok.
+    return plan_posix(yuzu::agent::read_walk_mounts(std::move(cancel), yuzu::agent::kWalkMountsDeadline).table,
+                      kHostOs);
 }
 
 ScopeGuard make_fs_scope() {

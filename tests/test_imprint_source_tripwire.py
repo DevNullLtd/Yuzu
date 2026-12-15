@@ -12,11 +12,11 @@ home file, named below; a call anywhere else is a finding.
       getattrlistbulk, FindFirstFile/FindNextFile, NtQueryDirectoryFile and std::filesystem's
       (recursive_)directory_iterator. The one shared walker (`walk_ordered`) is called only in
       imprint_baseline.cpp;
-  (a2) the mount table is read only in imprint_fs_posix.cpp and the volume list only in imprint_fs_win.cpp.
-      Every listing, stamp and hash is agent core's (yuzu/agent/walk_read.hpp, ADR-3008), so the plugin names
+  (a2) the volume list is read only in imprint_fs_win.cpp.
+      The mount table, every listing, stamp and hash are agent core's (yuzu/agent/walk_read.hpp, ADR-3008), so the plugin names
       none of the walker's legs, hashers or opens: PosixFs, open_checked, match_facts, hash_stream_bounded,
       WinDirLeg, open_file_attributes_at, hash_file_handle_bounded, ScopedExposedPlaceholderView,
-      hash_fd_regular, open_file_read_at, open_file_no_reparse;
+      read_mount_table, hash_fd_regular, open_file_read_at, open_file_no_reparse;
   (b) no process spawn: system, popen, fork, vfork, exec*, posix_spawn, CreateProcess*, ShellExecute*,
       WinExec, and no include of the argv runner;
   (c) no detached thread (`.detach(` or `->detach(`), and no thread of any other spelling than the
@@ -78,14 +78,13 @@ PERMISSIONS_HOME = "imprint_db.cpp"
 # Names with one home file each. A name is a site wherever it is spelled in code, other than its home.
 HOMES = (
     ("walk_ordered", "imprint_baseline.cpp"),
-    ("read_mount_table", "imprint_fs_posix.cpp"),
     ("read_volumes", "imprint_fs_win.cpp"),
 )
 HOME_NAME = {n: re.compile(rf"\b{n}\b") for n, _ in HOMES}
 # The walker's legs, the hashers and the opens are agent core's (walk_read.cpp): no plugin text names them.
 NOWHERE = ("hash_fd_regular", "open_file_read_at", "open_file_no_reparse", "PosixFs", "open_checked", "match_facts",
            "hash_stream_bounded", "WinDirLeg", "open_file_attributes_at", "hash_file_handle_bounded",
-           "ScopedExposedPlaceholderView")
+           "ScopedExposedPlaceholderView", "read_mount_table")
 NOWHERE_NAME = {n: re.compile(rf"\b{n}\b") for n in NOWHERE}
 PLUGIN_HOME = "imprint_plugin.cpp"
 # The ABI entries and the containment each must call inside its body.

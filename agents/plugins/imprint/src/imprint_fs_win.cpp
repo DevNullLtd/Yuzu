@@ -62,7 +62,7 @@ std::string windows_upcase(std::string_view name) {
     return out.empty() ? std::string(name) : out;
 }
 
-ImprintPlan plan_of_host() {
+ImprintPlan plan_of_host(std::shared_ptr<std::atomic<bool>> /*cancel*/) {
     return plan_windows(yuzu::agent::win::read_volumes(yuzu::agent::win::kVolumesDeadline), &fsw::live_drive_class);
 }
 
