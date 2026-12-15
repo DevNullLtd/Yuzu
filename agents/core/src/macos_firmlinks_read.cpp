@@ -12,6 +12,8 @@
 #endif
 
 #include <exception>
+#include <optional>
+#include <string>
 #include <span>
 #include <utility>
 
@@ -32,12 +34,33 @@ constexpr const char* kFirmlinksList = "/usr/share/firmlinks";
 // 256 lines of at most 1 KiB (the parser's bounds), the most a list the parser accepts can hold.
 constexpr std::size_t kMaxListBytes = yuzu::shared::kMaxFirmlinkLines * (yuzu::shared::kMaxFirmlinkLineBytes + 1);
 
-/// The two paths are one directory: both are directories under a no-follow stat and share a device and an inode.
+/// The device and inode of the directory at the plain absolute path `path`, reached one component at a time from `/`
+/// with no link followed at any hop, so a link planted inside the path is refused, never crossed.
+std::optional<std::pair<dev_t, ino_t>> directory_identity(const std::string& path) {
+    yuzu::shared::DirOpen current = yuzu::shared::open_dir_no_follow("/");
+    if (!current.opened())
+        return std::nullopt;
+    std::size_t at = 1;
+    while (at < path.size()) {
+        const std::size_t end = path.find('/', at);
+        const std::string name = path.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        yuzu::shared::DirOpen next = yuzu::shared::open_dir_no_follow_at(current.dir.fd(), name.c_str());
+        if (!next.opened())
+            return std::nullopt;
+        current = std::move(next);
+        at = end == std::string::npos ? path.size() : end + 1;
+    }
+    struct stat st {};
+    if (::fstat(current.dir.fd(), &st) != 0 || !S_ISDIR(st.st_mode))
+        return std::nullopt;
+    return std::pair{st.st_dev, st.st_ino};
+}
+
+/// The two paths are one directory: both open as directories without a link at any hop and share a device and an inode.
 bool same_directory(const std::string& a, const std::string& b) {
-    struct stat sa {};
-    struct stat sb {};
-    return ::lstat(a.c_str(), &sa) == 0 && ::lstat(b.c_str(), &sb) == 0 && S_ISDIR(sa.st_mode) && S_ISDIR(sb.st_mode) &&
-           sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+    const auto ia = directory_identity(a);
+    const auto ib = directory_identity(b);
+    return ia && ib && *ia == *ib;
 }
 
 /// The whole OS side, on the worker: nothing unless the list lies on the root mount, then read, parse, filter, verify.
