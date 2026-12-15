@@ -214,6 +214,19 @@ PASSWORD_FORBIDDEN = re.compile(
     r"fprintf|vfprintf|fputs|puts|std::cerr|std::cout|std::clog|strdup|strndup|memcpy|memmove|strcpy|strncpy|"
     r"std::copy|std::copy_n|std::wstring|std::u8string|std::u16string|std::u32string)\b")
 UTF82UNI = re.compile(r"\bOPENSSL_utf82uni\s*\(")
+# The callees the password is handed to: the plan builders and readers that carry it down, the resolver, and the four
+# OpenSSL calls that derive from it. The list is the code as it stands; a new callee is added here on purpose, never by
+# loosening the check to a pattern.
+PASSWORD_CALLEES = frozenset({
+    "yuzu::certificates_scan::build_scan_plan", "yuzu::certificates_scan::apply_secret_ref", "build_scan_plan",
+    "scan_plan", "linux_scan_plan", "macos_scan_plan", "windows_scan_plan", "push_root_sources", "scan_source",
+    "scan_file_root", "scan_dir_rule", "scan_parser", "parse_scan_file", "keystore::parse_pkcs12",
+    "keystore::verify_java_integrity", "keystore::verify_bks_integrity", "parse_pkcs12", "verify_java_integrity",
+    "verify_bks_integrity", "budgeted_bks_mac", "budgeted_decrypt", "candidates", "password_of",
+    "OPENSSL_utf82uni", "PKCS12_key_gen_utf8_ex", "PKCS12_verify_mac", "PKCS12_pbe_crypt_ex",
+})
+PASSWORD_ARG_KEYWORDS = frozenset({"if", "while", "for", "switch", "return", "sizeof", "static_cast", "decltype"})
+PASSWORD_OF = re.compile(r"\bpassword_of\s*\([^)]*\)[^{;]*\{")
 
 # ---- 2. Windows ----
 WIN_KEY_API = re.compile(
@@ -421,6 +434,49 @@ def _whole_statement(code: str, pos: int) -> str:
     return code[start:min(ends) if ends else len(code)]
 
 
+def _callee_of(ident: str, pos: int) -> str | None:
+    """The name of the call whose argument list holds `pos`, or None when `pos` is not inside one."""
+    depth = 0
+    for i in range(pos - 1, -1, -1):
+        c = ident[i]
+        if c == ")":
+            depth += 1
+        elif c == "(":
+            if depth == 0:
+                m = re.search(r"([\w:]+)\s*$", ident[:i])
+                return m.group(1) if m else "?"
+            depth -= 1
+        elif c in ";{}" and depth == 0:
+            return None
+    return None
+
+
+def password_alias_findings(name: str, ident: str, names: list[tuple[int, str, int]]) -> list[str]:
+    """No second name for the password: it is not bound to another name (`p = pw`, `{pw}`, `[p = pw]`, a `?:` arm), not
+    dereferenced, indexed, addressed or stepped (`*pw`, `pw[i]`, `&pw`, `pw + 1`), not returned except by password_of,
+    and handed only to the callees of PASSWORD_CALLEES. A declaration (`const char* pw`), an assignment to the name and
+    a plain lambda capture hold nothing new and are not looked at."""
+    out = []
+    of = _function_span(ident, PASSWORD_OF)
+    for pos, shown, end in names:
+        pre, post = ident[:pos].rstrip(), ident[end:].lstrip()
+        if re.search(r"char\s*\*\s*(?:const\s*)?$", pre) or (post.startswith("=") and not post.startswith("==")):
+            continue  # a declaration, or the name written to
+        bind = (pre.endswith("=") and not re.search(r"[=!<>+\-*/%&|^]=$", pre)) or pre.endswith(("{", "?")) or \
+            (pre.endswith(":") and not pre.endswith("::"))
+        if bind and post[:1] in (";", ",", ")", "}", "]", ":"):
+            out.append(f"{name}: binds {shown} to another name (a second name for the password: use it through password_of)")
+        if (pre.endswith("*") and not pre.endswith("**")) or (pre.endswith("&") and not pre.endswith("&&")) or \
+                post.startswith(("[", "->", "++", "--")) or re.match(r"[+-](?![=>])", post):
+            out.append(f"{name}: dereferences, indexes, addresses or steps {shown} (the password stays an opaque pointer)")
+        if re.search(r"\breturn$", pre) and post[:1] in (";", ")", "}", ",") and not (of and of[0] <= pos < of[1]):
+            out.append(f"{name}: returns {shown} outside password_of (a second way to hand the password on)")
+        callee = _callee_of(ident, pos)
+        if callee and callee not in PASSWORD_CALLEES and callee not in PASSWORD_ARG_KEYWORDS:
+            out.append(f"{name}: passes {shown} to {callee}, which is not on the list of callees that may take the password")
+    return out
+
+
 def operator_password_findings(name: str, ident: str) -> list[str]:
     """The delivered keystore password stays a pointer: named in the files that hand it down and read it, and in no
     statement that could copy, format, log, throw or keep it."""
@@ -432,6 +488,7 @@ def operator_password_findings(name: str, ident: str) -> list[str]:
         out.append(f"{name}: names operator_password (the delivered keystore password is read by the scan action "
                    f"and handed to the keystore readers only: {', '.join(sorted(OPERATOR_FILES))})")
         return out
+    out.extend(password_alias_findings(name, ident, [(pos, shown, pos + len(shown)) for pos, shown in names]))
     seen = set()
     for pos, ident_name in names:
         text = _whole_statement(ident, pos)
@@ -1416,6 +1473,9 @@ def self_check() -> list[str]:
     # the delivered keystore password stays a pointer (a positive control first, then every forbidden spelling)
     pointer_good = ("void f(const char* operator_password) {\n"
                     "  const char* pw = password_of(candidate, operator_password);\n"
+                    "  const bool given = operator_password != nullptr;\n"
+                    "  auto keep = [stop, operator_password] { return stop(); };\n"
+                    "  with_password.parse = scan_parser(stop, operator_password);\n"
                     "  // operator_password is never logged: spdlog::warn(operator_password)\n"
                     "  auto doc = \"operator_password never throw std::string(operator_password)\";\n"
                     "  return OpenedWith::operator_password;\n"
@@ -1443,6 +1503,12 @@ def self_check() -> list[str]:
         'std::basic_string<char> copy(operator_password);', 'std::wstring w(operator_password, operator_password + 4);',
         'buf.assign(operator_password);', 'buf.append(operator_password);',
         'std::copy(operator_password, operator_password + 8, buf);',
+        # a second name, or a way round the closed callee list (review P5)
+        'const char* p = operator_password;', 'auto q{operator_password};', 'auto f = [p = operator_password] { return p; };',
+        'char c = operator_password[0];', 'char c = *operator_password;', 'auto a = &operator_password;',
+        'const char* n = operator_password + 1;', 'const char* t = x ? operator_password : nullptr;',
+        'const char* t = x ? nullptr : operator_password;', 'return operator_password;', 'leak(operator_password);',
+        'const char* p = nullptr; p = operator_password; use(p);',
     )
     for bad in spellings:
         for bad_file in (PLUGIN_FILE, "certificates_scan.hpp", KEYSTORE_FILE):
