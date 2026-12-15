@@ -1906,6 +1906,58 @@ TEST_CASE("protocols legs: a parser that throws propagates out of the file read,
     CHECK(yuzu::test::WipeProbe::wiped_once(f.text_blocks[0], 27));
 }
 
+TEST_CASE("protocols legs: a file with a byte-order mark is parsed from its fourth byte, by view, and the one block is wiped when the parser throws",
+          "[protocols][legs][wipe]") {
+    yuzu::test::WipeProbe probe;
+    Fake f;
+    const std::string text = "\xEF\xBB\xBF" "[priorities]\nSYSTEM=NORMAL\n";
+    f.files["/etc/gnutls/config"] = text;
+    std::string seen;
+    const char* seen_at = nullptr;
+    auto spec = detail::file_source("t.bom", Family::tls, "t", {"/etc/gnutls/config"},
+                                    [&](Src&, const std::string&, std::string_view view) -> bool {
+                                        seen = std::string(view);
+                                        seen_at = view.data();
+                                        throw std::runtime_error("a parser threw");
+                                    });
+    CHECK_THROWS_AS(collect(spec, f), std::runtime_error);
+    CHECK(seen == "[priorities]\nSYSTEM=NORMAL\n"); // the parser starts after the mark
+    REQUIRE(f.text_blocks.size() == 1);
+    CHECK(seen_at == static_cast<const char*>(f.text_blocks[0]) + 3); // a view into the one block: no copy of the file text
+    CHECK(yuzu::test::WipeProbe::wiped_once(f.text_blocks[0], text.size()));
+}
+
+TEST_CASE("protocols legs: a certificate file read fills the caller's buffer, and every block is wiped when the read fails or ends",
+          "[protocols][legs][wipe]") {
+    using yuzu::test::WipeProbe;
+    for (const bool good : {true, false}) {
+        INFO((good ? "a file that reads" : "a file whose read fails"));
+        WipeProbe probe;
+        FakeReader r;
+        r.bytes.assign(1000, 'x');
+        if (!good)
+            r.status = fr::ReadStatus::io; // ok_calls is 0: the first chunk is the refusal
+        const void* kept = nullptr;
+        {
+            yuzu::shared::SecretBytes out;
+            const ReadStatus status = read_cert_object("/etc/ssl/a.pem", std::vector<std::string>{}, kNever, r.fn(), kFrozenClock, out);
+            CHECK(status == (good ? ReadStatus::ok : ReadStatus::unreadable));
+            if (good) {
+                CHECK(out.size() == 1000);
+                kept = out.data();
+            } else {
+                CHECK(out.empty());
+            }
+        }
+        for (const void* b : r.blocks)
+            CHECK(WipeProbe::wiped(b)); // every chunk the reader handed out
+        if (kept != nullptr)
+            CHECK(WipeProbe::wiped(kept)); // and the buffer the caller was given, when its owner ended
+        CHECK(WipeProbe::every_record_zero());
+        CHECK(r.blocks.empty() == !good); // the control: a file that fails on its first chunk handed out none
+    }
+}
+
 TEST_CASE("protocols legs: a file read hands every chunk block and its own block back wiped, whatever answer it maps",
           "[protocols][legs][wipe]") {
     using S = fr::ReadStatus;
