@@ -206,8 +206,8 @@ public:
         // The worker's destructor signals its thread and joins it. A nap ends on the stop request and a step
         // between its batches. A listing, stamp, hash or mount table read is a bounded agent-core call that the
         // cancel flag ends within the give-up grace, stalled in the kernel or not; the Windows volume list and
-        // the load reading return at their own deadlines. The store's own I/O and the free-space probe of its
-        // volume have no deadline. The store closes after.
+        // the load reading return at their own deadlines, and the free-space probe is a bounded call too. The
+        // store's own I/O has no deadline. The store closes after.
         worker.reset();
         db.reset();
     }

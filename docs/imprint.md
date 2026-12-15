@@ -152,8 +152,9 @@ smallest first, in batches of at most 32 files or ten seconds.
 busy device ends the step; the check repeats during a walk and during a digest pass, and a device that stays
 busy ends the slice or batch. Inside a slice, listing is paced by a duty cycle and by a back-off for slow
 listings. Every listing, stamp and hash runs on an agent-core worker at lowered disk priority. While a
-file is hashed, the Linux and macOS worker naps between its reads; on Windows the hash runs at background I/O
-priority. The load reading and the busy pause are applied between files. Every pause is the worker's own wait, which a stop request ends, so
+file is hashed, the Linux and macOS worker reads the device's load between its reads and naps and pauses by it;
+on Windows the hash runs at background I/O priority, and the load reading and the busy pause are applied
+between files. Every pause is the worker's own wait, which a stop request ends, so
 unloading the plugin does not wait out a pause.
 
 **After the switch is turned off.** Every baseline write is checked against the settings it ran under, in
@@ -186,10 +187,13 @@ filesystem mounted at the same place) has its entries removed by row and is walk
   volume never reads `current`.
 - **Bounded calls.** A directory listing, a file stamp, a hash, the Linux and macOS mount table read, the
   Windows volume list and the device load reading are agent-core calls with a deadline (ADR-3008). A listing
-  or stamp that does not answer drops its slice, and the walk position stands. A shutdown ends the wait for a
-  stalled listing, stamp, hash or mount table read within two seconds. The store's own reads and writes and
-  the free-space probe of the store's volume run on the worker with no deadline.
+  or stamp that does not answer drops its slice, and the walk position stands; at the third deadline passed in a
+  row the slice is kept, what did not answer is a `failed` coverage row, and the walk goes on. A shutdown ends
+  the wait for a stalled listing, stamp, hash, mount table read or free-space probe within two seconds. The
+  store's own reads and writes run on the worker with no deadline.
 - A file whose hash timed out is pending and is retried by the hourly rule above.
+- When a volume's coverage rows reach their ceiling, merging a group of rows also removes the parent's
+  remaining names (ADR-3019 D8 item 3), and a volume is walked once, so they are not indexed again.
 - Coverage rows stay in the device's own store: nothing in this build sends them to the server or shows them
   to an operator.
 - A stored name that names another object after the walk (a file replaced by a rename-save or a package

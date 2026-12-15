@@ -317,14 +317,14 @@ the call reads `TimedOut`.
 | `read_walk_mounts` (Linux, macOS) | `kWalkMountsDeadline` | 10000 ms | `g_mounts_slot` | the whole mount table |
 | `read_free_space` | `kWalkSpaceDeadline` | 5000 ms | `g_space_slot` | one free-space query of the volume holding one directory |
 | `walk_thread_scope` | none | none | none | the calling thread's priority and cloud-file settings; no file or device is read |
-| `walk_hash_kind_of` | none | none | none | maps a finished hash's answer; no OS call |
+| `walk_hash_kind_of` (Windows) | none | none | none | maps a finished hash's answer; no OS call |
 
 Measurement for the walk reads (2026-12-15, one Mac, macOS 27.2.1, arm64, 10 cores, debug build, warm file
 cache, not guaranteed idle; a temporary test case, not committed): `read_walk_page` of a directory of 50,000
 files, worst of 10 calls, 211 ms; `read_walk_stamp`, worst of 50,000 calls, 3.4 ms; `read_walk_mounts`, worst of
 100 calls, 1.2 ms; `hash_walk_file` at duty 50, a 1 GiB file, worst of 3 calls, 36.4 s, and a 1-byte file, worst
-of 1,000 calls, 0.26 ms. Linux: not measured. Windows: not measured. A cold file and a spinning disk are not
-measured.
+of 1,000 calls, 0.26 ms; `read_free_space` of the temporary directory, worst of 1,000 calls, 0.27 ms. Linux:
+not measured. Windows: not measured. A cold file and a spinning disk are not measured.
 
 ### D7. Not covered; stays in #3925
 

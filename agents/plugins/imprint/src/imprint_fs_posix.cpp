@@ -4,7 +4,7 @@
  * Listing, stamping and hashing are agent core's (yuzu/agent/walk_read.hpp): no link followed at any hop, a
  * pruned mount never opened, a FIFO or device node refused on its descriptor, a dataless file (macOS) a
  * placeholder, and the digest read through one held descriptor that is stamped before and after. The hash
- * worker naps between its reads; the governor's load reading and busy pause act between files.
+ * worker paces its reads by the device's load.
  */
 
 #ifndef _WIN32
