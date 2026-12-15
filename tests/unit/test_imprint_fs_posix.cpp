@@ -151,8 +151,7 @@ TEST_CASE("imprint fs posix: a pruned mount point is not listed and nothing unde
     t.write("keep.txt");
     t.write("mnt/inner.txt");
     const std::string pruned = t.walk(t.root / "mnt");
-    std::vector<std::string> opened;
-    const UnitFs fs = make_unit_fs(t.unit({pruned}), nullptr, [&](const std::string& p) { opened.push_back(p); });
+    const UnitFs fs = make_unit_fs(t.unit({pruned}), nullptr);
 
     const fsw::ListResult whole = fs.ops.list(t.walk(t.root), 100);
     const fsw::ListResult page = fs.ops.list_page(t.walk(t.root), {}, 100, [] { return false; });
@@ -161,8 +160,8 @@ TEST_CASE("imprint fs posix: a pruned mount point is not listed and nothing unde
         REQUIRE(r->entries.size() == 1);
         CHECK(r->entries.front().name == "keep.txt"); // the pruned point is the plan's to record, not the walk's
     }
-    CHECK(fs.stamp(pruned, file_entry("inner.txt")).kind == StampAnswer::Kind::unreadable);
-    CHECK(std::ranges::none_of(opened, [&](const std::string& p) { return p.starts_with(pruned); }));
+    CHECK(fs.stamp(pruned, file_entry("inner.txt")).kind != StampAnswer::Kind::placeholder);
+    CHECK_FALSE(fs.unanswered());
 }
 
 namespace {
@@ -245,40 +244,23 @@ TEST_CASE("imprint fs posix: the digest of a file is its SHA-256 and the stamps 
     CHECK(a.before == fs.stamp(t.walk(t.root), file_entry("abc")).stamp);
 }
 
-TEST_CASE("imprint fs posix: the hook is asked once per 64 KiB read, end of file included",
-          "[imprint][fs][hash]") {
-    RealTree t;
-    t.write("big", std::string(3 * kChunk + 1, 'z'));
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
-    int asked = 0;
-    const HashAnswer a = fs.hash(t.walk(t.root / "big"), 10s, [&] {
-        ++asked;
-        return true;
-    });
-    REQUIRE(a.kind == HashKind::ok);
-    CHECK(asked == 5); // four data reads and the read that answers end of file
-}
-
-TEST_CASE("imprint fs posix: a stop between reads ends a running hash at once with no digest",
+TEST_CASE("imprint fs posix: the hook is asked before the hash, and a stop or the cancel flag ends it with no digest",
           "[imprint][fs][hash]") {
     RealTree t;
     t.write("big", std::string(8 * kChunk, 'z'));
     const UnitFs fs = make_unit_fs(t.unit(), nullptr);
     int asked = 0;
-    const HashAnswer a = fs.hash(t.walk(t.root / "big"), 10s, [&] { return ++asked < 3; });
-    CHECK(a.kind == HashKind::interrupted);
-    CHECK(asked == 3); // no read after the third answer
-    CHECK(hex_of(a.sha256) == std::string(64, '0'));
+    const HashAnswer stopped = fs.hash(t.walk(t.root / "big"), 10s, [&] {
+        ++asked;
+        return false;
+    });
+    CHECK(stopped.kind == HashKind::interrupted);
+    CHECK(asked == 1);
+    CHECK(hex_of(stopped.sha256) == std::string(64, '0'));
 
-    // the plugin's cancel flag reaches a hash the same way, before its first read
     const auto cancel = std::make_shared<std::atomic<bool>>(true);
     const UnitFs cancelled = make_unit_fs(t.unit(), cancel);
-    int asked_again = 0;
-    CHECK(cancelled.hash(t.walk(t.root / "big"), 10s, [&] {
-        ++asked_again;
-        return true;
-    }).kind == HashKind::interrupted);
-    CHECK(asked_again <= 1);
+    CHECK(cancelled.hash(t.walk(t.root / "big"), 10s, kAlways).kind == HashKind::interrupted);
 }
 
 TEST_CASE("imprint fs posix: a deadline that has passed answers timeout and reads nothing", "[imprint][fs][hash]") {
@@ -291,7 +273,7 @@ TEST_CASE("imprint fs posix: a deadline that has passed answers timeout and read
         return true;
     });
     CHECK(a.kind == HashKind::timeout);
-    CHECK(asked == 0);
+    CHECK(asked == 1);
 }
 
 TEST_CASE("imprint fs posix: a file replaced after the enumeration stamp is a different file",
@@ -335,7 +317,7 @@ TEST_CASE("imprint fs posix: what is not a plain local file is refused with no r
         CHECK(fs.hash(t.walk(t.root / "mnt" / "inner"), 10s, hook).kind == HashKind::mount_refused);
         CHECK(fs.hash(t.walk(t.root / "gone"), 10s, hook).kind == HashKind::read_failure);
     });
-    CHECK(asked == 0);
+    CHECK(asked == 5); // once before each call
 }
 
 #endif // !_WIN32

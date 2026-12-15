@@ -35,8 +35,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       timeout of their own, so a plugin reaches them through the bounded agent-core function and a second caller
       is added to ALLOWED here, on purpose, in the change that adds it;
   (i) no spelling of `hash_file_handle_bounded` (agents/core/include/yuzu/agent/win_file_hash.hpp) in a
-      plugin except the files in ALLOWED (today the Windows shell of the Imprint baseline): it hashes a
-      handle the caller already holds, bounded and cancellable, and a second consumer adds its file to
+      plugin except the files in ALLOWED (today none; agent core's walk_read.cpp calls it): it hashes a
+      handle the caller already holds, bounded and cancellable, and a plugin consumer adds its file to
       ALLOWED here, on purpose, in the change that adds it;
   (j) over agent-core's own win_file_hash.hpp and win_file_hash.cpp (not plugins): the unit enables no
       privilege (no FILE_FLAG_BACKUP_SEMANTICS, AdjustTokenPrivileges, SeBackupPrivilege or its
@@ -86,10 +86,7 @@ ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            ("certificates/src/certificates_scan_win.cpp", "read_file_content_chunk"),
            ("certificates/src/protocols_reader.cpp", "read_file_content_chunk"),
            # the one consumer of the bounded firmware variable read (ADR-3010 D5: the Secure Boot and MOK sources of `discover` on Linux)
-           ("certificates/src/certificates_discover_linux.cpp", "read_efi_variable"),
-           # the one consumer of the bounded handle hash: the Windows shell of the Imprint baseline, which hands it the
-           # attribute-only handle it has already judged a plain file (never a placeholder)
-           ("imprint/src/imprint_fs_win.cpp", "hash_file_handle_bounded")}
+           ("certificates/src/certificates_discover_linux.cpp", "read_efi_variable")}
 
 # Frozen plugin-local sites, relative to agents/plugins: definitions of bounded_call* wrappers
 # count too. Lower a number when a site moves to agent-core; never raise one (ADR-3008 D7 repeats

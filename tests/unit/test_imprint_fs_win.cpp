@@ -101,7 +101,7 @@ TEST_CASE("imprint fs win: every answer of the bounded handle hash maps to its o
         HandleHashResult r;
         r.status = status;
         r.outcome = outcome;
-        return hash_kind_of(r);
+        return yuzu::agent::walk_hash_kind_of(r);
     };
     // the call did not complete: the file stays pending for a later batch, or timed out
     CHECK(of(BoundedStatus::TimedOut, HandleHashOutcome::ok) == HashKind::timeout);
