@@ -370,7 +370,7 @@ TEST_CASE("T-0.2d the transport refuses each of its six names and the registry r
     HttplibOutboundTransport t(tst::test_config(), counting,
                                std::make_shared<tst::net::ResolverPool>());
     const auto send_with = [&](std::string name) {
-        auto req = tst::request("http://127.0.0.1:9/x", "POST", "{}", "application/json");
+        auto req = tst::request("http://vendor.test:9/x", "POST", "{}", "application/json");
         req.headers.emplace_back(std::move(name), "x");
         return t.send(req, tst::deadline_in(2s));
     };

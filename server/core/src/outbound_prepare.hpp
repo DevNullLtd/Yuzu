@@ -59,10 +59,66 @@ struct PreparedSend {
     AuthInjection auth;
 };
 
+namespace detail {
+
+/// The upper-case method name the transport takes, or empty for a value outside the enum.
+[[nodiscard]] constexpr std::string_view method_name(HttpMethod m) noexcept {
+    switch (m) {
+    case HttpMethod::Get:
+        return "GET";
+    case HttpMethod::Post:
+        return "POST";
+    case HttpMethod::Put:
+        return "PUT";
+    case HttpMethod::Patch:
+        return "PATCH";
+    case HttpMethod::Delete:
+        return "DELETE";
+    case HttpMethod::Head:
+        return "HEAD";
+    case HttpMethod::kCount:
+        break;
+    }
+    return "";
+}
+
+/// Is `host_port` something the adapter may put after "://"? Non-empty, and no byte of 0x20 or
+/// below, DEL, 0x80 or above, or one of `/ ? # @ \`.
+[[nodiscard]] constexpr bool host_port_ok(std::string_view host_port) noexcept {
+    if (host_port.empty())
+        return false;
+    for (const char c : host_port) {
+        const auto u = static_cast<unsigned char>(c);
+        if (u <= 0x20 || u == 0x7F || u >= 0x80)
+            return false;
+        if (c == '/' || c == '?' || c == '#' || c == '@' || c == '\\')
+            return false;
+    }
+    return true;
+}
+
+} // namespace detail
+
 /// Makes the transport's request from a rendered one. See the file comment.
-[[nodiscard]] std::expected<PreparedSend, PrepareFault>
+[[nodiscard]] inline std::expected<PreparedSend, PrepareFault>
 to_prepared_request(RenderedRequest&& rendered, std::string_view scheme, std::string_view host_port,
-                    DestinationPolicy policy);
+                    DestinationPolicy policy) {
+    const std::string_view method = detail::method_name(rendered.method);
+    if (method.empty())
+        return std::unexpected(PrepareFault::BadMethod);
+    if (scheme != "http" && scheme != "https")
+        return std::unexpected(PrepareFault::BadScheme);
+    if (!detail::host_port_ok(host_port))
+        return std::unexpected(PrepareFault::BadHostPort);
+
+    std::string url;
+    url.reserve(scheme.size() + 3 + host_port.size() + rendered.path_and_query.size());
+    url.append(scheme).append("://").append(host_port).append(rendered.path_and_query);
+    return PreparedSend{PreparedRequest{std::move(url), std::string{method},
+                                        std::move(rendered.headers), std::move(rendered.body),
+                                        std::move(rendered.content_type), policy},
+                        std::move(rendered.auth)};
+}
 
 /// The engine's verdict on one send. The reason is the transport's, for logs.
 struct SendVerdict {
@@ -71,7 +127,48 @@ struct SendVerdict {
 };
 
 /// The verdict on `result` for a send of `def`. See the file comment.
-[[nodiscard]] SendVerdict classify_send_result(const RequestDefinition& def,
-                                               const SendResult& result, const EvalContext& ctx);
+[[nodiscard]] inline SendVerdict classify_send_result(const RequestDefinition& def,
+                                                      const SendResult& result,
+                                                      const EvalContext& ctx) {
+    const SendCore& core = result.core;
+    SendVerdict out;
+    out.transport_reason = core.reason;
+    Evaluation& e = out.verdict.evaluation;
+
+    const bool mutation = def.effect == Effect::Mutation;
+    if (!mutation && def.effect != Effect::Read) {
+        e.outcome = ContractOutcome::Ambiguous;
+        e.undecidable = true;
+        return out;
+    }
+    const auto closed = [&] {
+        e.outcome = mutation ? ContractOutcome::Ambiguous : ContractOutcome::ReadFailed;
+        e.undecidable = true;
+    };
+    if (core.outcome != outcome_of(core.reason)) {
+        closed();
+        return out;
+    }
+    switch (core.outcome) {
+    case SendOutcome::Definite:
+        out.verdict = evaluate_response(
+            def,
+            CompleteResponse{core.status, HeaderView{core.response_headers}, core.response_body,
+                             core.body_not_identity},
+            ctx);
+        return out;
+    case SendOutcome::NotSent:
+        e.outcome = mutation ? ContractOutcome::NoEffect : ContractOutcome::ReadFailed;
+        return out;
+    case SendOutcome::Ambiguous:
+        e.outcome = mutation ? ContractOutcome::Ambiguous : ContractOutcome::ReadFailed;
+        return out;
+    case SendOutcome::EffectAssumed:
+        e.outcome = mutation ? ContractOutcome::EffectAssumed : ContractOutcome::ReadFailed;
+        return out;
+    }
+    closed();
+    return out;
+}
 
 } // namespace yuzu::server::outbound
