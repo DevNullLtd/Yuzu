@@ -502,11 +502,11 @@ TEST_CASE("sweep: every listing is asked at the per-directory cap, whatever the 
     CHECK(caps == Caps{{"/r", full}, {"/r/big", full}});
 
     caps.clear();
-    limits.max_entries = 2 + 100; // used up exactly by /r/big
+    limits.max_entries = 2 + 100; // used up exactly by /r/big and the entry for /r/next
     const auto spent = walk(roots, limits, fs, tree.clock + 1h);
     CHECK(spent.stop == Stop::budget_entries);
     CHECK(spent.stats.entries == 102);
-    CHECK(caps == Caps{{"/r", full}, {"/r/big", full}, {"/r/next", full}});
+    CHECK(caps == Caps{{"/r", full}, {"/r/big", full}}); // /r/next is entered with the budget spent: not listed
 }
 
 TEST_CASE("sweep: a cut at the per-directory cap is dir_truncated",
