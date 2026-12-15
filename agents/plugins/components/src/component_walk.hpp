@@ -577,6 +577,11 @@ private:
  * section_rows: it is offered nothing more and nothing is listed for it. The walk ends when every kind
  * is closed.
  *
+ * LARGE DIRECTORIES. A directory over max_dir_entries is read in pages of that many names where the leg
+ * pages (FsOps::list_page, reporting the directory's identity), so it is walked to its end; the deadline
+ * is asked inside a page, and a page it cuts ends the walk with the pages before it kept. Where the leg
+ * cannot page it, the directory is a dir_truncated gap and none of it is read.
+ *
  * GAPS. What the ordered walk could not read or place (an unreadable directory, a listing cut at
  * max_dir_entries or too large for `max_retained`, a name it cannot spell, a directory past its depth)
  * is a gap; gap_rule() gives the cause each kind that was searching there records. Past
@@ -621,6 +626,7 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
     limits.max_rows = (std::numeric_limits<std::size_t>::max)();
     limits.max_depth = yuzu::shared::file_search::kMaxPositionDepth;
     limits.max_dir_entries = max_dir_entries;
+    limits.paged_dirs = true; // a directory over max_dir_entries is walked in pages, where the leg can page
 
     FsOps walking = fs;
     walking.list = [&](const std::string& dir, std::size_t cap) {
@@ -634,6 +640,19 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
             rules.note_unvisited(here, listing.entries);
         return listing;
     };
+
+    if (fs.list_page)
+        walking.list_page = [&](const std::string& dir, const yuzu::shared::fs_walk::ListFloor& floor,
+                                std::size_t cap, const std::function<bool()>& stop) {
+            const At here = frame_of(dir).at;
+            if (!rules.any_live(here))
+                return ListResult{};
+            ListResult page = fs.list_page(dir, floor, cap, stop);
+            page.dev = 0;
+            if (!page.error)
+                rules.note_unvisited(here, page.entries);
+            return page;
+        };
 
     const OrderedVisit visit = [&](const std::string& dir, const DirEntry& e, std::uint64_t) {
         const At here = frame_of(dir).at;

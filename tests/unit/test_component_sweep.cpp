@@ -484,6 +484,11 @@ TEST_CASE("sweep: every listing is asked at the per-directory cap, whatever the 
         caps.emplace_back(dir, cap);
         return inner(dir, cap);
     };
+    fs.list_page = [&caps, inner = fs.list_page](const std::string& dir, const yuzu::shared::fs_walk::ListFloor& floor, std::size_t cap,
+                                                 const std::function<bool()>& stop) {
+        caps.emplace_back(dir, cap);
+        return inner(dir, floor, cap, stop);
+    };
     const std::vector<std::string> roots{"/r"};
     WalkLimits limits;
 

@@ -379,6 +379,7 @@ TEST_CASE("component walk: a leg that over-delivers entries is still cut at max_
           "[runtime][component_walk][components]") {
     MemTree fs;
     auto ops = fs.ops();
+    ops.list_page = nullptr; // a leg that does not page
     ops.list = [](const std::string&, std::size_t) { // ignores the cap and does not say truncated
         ListResult r;
         r.entries = {F("1.jar"), F("2.jar"), F("3.jar")};
@@ -781,4 +782,106 @@ TEST_CASE("component walk: gaps past the walker's list leave no kind complete",
     CHECK(r.kinds[0].stop == Stop::dir_unreadable);
     // The places of the gaps past the list are not kept, so the second kind cannot be told clear of them.
     CHECK(r.kinds[1].stop == Stop::dir_unreadable);
+}
+
+// ---- large directories are walked in pages, and the deadline holds inside a listing ----
+
+namespace {
+
+/// The leg's page with the identity a paging leg reports: one directory id, and the device of the
+/// directory (`dev_of` answers for each).
+void with_identity(FsOps& ops, std::function<std::uint64_t(const std::string&)> dev_of = {}) {
+    ops.list_page = [inner = ops.list_page, dev_of](const std::string& d, const yuzu::shared::fs_walk::ListFloor& f,
+                                                    std::size_t cap, const std::function<bool()>& stop) {
+        ListResult r = inner(d, f, cap, stop);
+        if (!r.error) {
+            r.file_id = 5;
+            r.dev = dev_of ? dev_of(d) : 1;
+        }
+        return r;
+    };
+}
+
+std::vector<DirEntry> jars(int n) {
+    std::vector<DirEntry> v;
+    for (int i = 0; i < n; ++i)
+        v.push_back(F("j" + std::to_string(i) + ".jar"));
+    return v;
+}
+
+} // namespace
+
+TEST_CASE("component walk: a directory over max_dir_entries is walked in pages to its end",
+          "[runtime][component_walk][components]") {
+    MemTree fs;
+    dir(fs, "/r", jars(7));
+    auto ops = fs.ops();
+    with_identity(ops);
+    WalkLimits lim;
+    lim.max_dir_entries = 3;
+    const std::vector<std::string> roots{"/r"};
+
+    const auto r = walk(roots, lim, ops, fs.clock + 1h);
+
+    CHECK(r.stop == Stop::complete);
+    CHECK(r.candidates.size() == 7);
+    CHECK(r.stats.entries == 7);
+    CHECK(fs.page_calls.size() == 3); // 3 + 3 + 1
+}
+
+TEST_CASE("component walk: a directory a leg cannot page past the cap is dir_truncated and none of it is read",
+          "[runtime][component_walk][components]") {
+    MemTree fs;
+    dir(fs, "/r", jars(7)); // MemTree's pages carry no identity
+    dir(fs, "/s", jars(2));
+    auto ops = fs.ops();
+    WalkLimits lim;
+    lim.max_dir_entries = 3;
+    const std::vector<std::string> roots{"/r", "/s"};
+
+    const auto r = walk(roots, lim, ops, fs.clock + 1h);
+
+    CHECK(r.stop == Stop::dir_truncated);
+    CHECK(r.candidates.size() == 2); // /s only
+}
+
+TEST_CASE("component walk: a deadline inside a listing ends the walk with the pages read so far kept",
+          "[runtime][component_walk][components]") {
+    MemTree fs;
+    dir(fs, "/r", jars(7));
+    auto ops = fs.ops();
+    with_identity(ops);
+    // Each page costs 10 ms and asks the stop hook once, as a leg does while it reads.
+    ops.list_page = [&fs, inner = ops.list_page](const std::string& d, const yuzu::shared::fs_walk::ListFloor& f,
+                                                 std::size_t cap, const std::function<bool()>& stop) {
+        fs.clock += 10ms;
+        if (stop && stop())
+            return yuzu::shared::fs_walk::interrupted_page();
+        return inner(d, f, cap, stop);
+    };
+    WalkLimits lim;
+    lim.max_dir_entries = 3;
+    const std::vector<std::string> roots{"/r"};
+
+    const auto r = walk(roots, lim, ops, fs.clock + 15ms);
+
+    CHECK(r.stop == Stop::budget_time);
+    CHECK(r.candidates.size() == 3); // the first page; the second was cut at 20 ms
+}
+
+TEST_CASE("component walk: a paged directory on another device under a fixed root is walked to its end",
+          "[runtime][component_walk][components]") {
+    MemTree fs;
+    dir(fs, "/r", {D("mnt")});
+    dir(fs, "/r/mnt", jars(5)); // a mount inside the root: the roots are fixed and it is walked
+    auto ops = fs.ops();
+    with_identity(ops, [](const std::string& d) { return d == "/r" ? 1U : 2U; });
+    WalkLimits lim;
+    lim.max_dir_entries = 2;
+    const std::vector<std::string> roots{"/r"};
+
+    const auto r = walk(roots, lim, ops, fs.clock + 1h);
+
+    CHECK(r.stop == Stop::complete);
+    CHECK(r.candidates.size() == 5);
 }
