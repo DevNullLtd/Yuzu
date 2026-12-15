@@ -164,7 +164,8 @@ inline constexpr auto read_node = [](const Candidate& c, const FsOps& fs, auto&&
 };
 
 /**
- * The shared body: walk under `policy`, then give each candidate to `read` (read_python or read_node).
+ * The shared body: walk under `policy`, giving each candidate to `read` (read_python or read_node) as the
+ * walk finds it.
  */
 template <class Read>
 [[nodiscard]] inline ScanResult scan_pkg(std::span<const std::string> roots, const WalkLimits& limits,
@@ -173,30 +174,19 @@ template <class Read>
     const auto started = fs.now();
     const auto deadline = started + limits.max_wall;
 
-    WalkResult walked = walk(roots, limits, fs, deadline, policy);
-    out.stats = walked.stats;
-    out.stop = walked.stop;
-    const auto record = [&out](Stop s) {
-        if (out.stop == Stop::complete)
-            out.stop = s;
-    };
-
     // At most one row per candidate, and the walk already holds its candidates to the section and
-    // per-anchor caps: this loop keeps no quota of its own. The caps therefore count candidates
+    // per-anchor caps: this reader keeps no quota of its own. The caps therefore count candidates
     // before the reader judges the path (the walk sees only the leaf name), so same-named files of the
     // wrong shape use the quota and a noisy tree can end `anchor_rows` or `section_rows` with fewer
     // rows than the cap; the answer is still honestly constrained.
-    for (const auto& c : walked.candidates) {
-        if (fs.now() >= deadline) {
-            record(Stop::budget_time);
-            break;
-        }
+    scan_detail::walk_and_read(out, roots, limits, fs, deadline, policy, [&](const Candidate& c, auto& record) {
         read(c, fs, record, [&out](Row&& row) { scan_detail::keep_row(out, std::move(row)); });
-    }
+        return SinkVerdict::more;
+    });
 
     const auto finished = fs.now();
-    if (finished >= deadline)
-        record(Stop::budget_time);
+    if (finished >= deadline && out.stop == Stop::complete)
+        out.stop = Stop::budget_time;
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(finished - started).count();
     out.elapsed_ms = elapsed > 0 ? static_cast<std::uint64_t>(elapsed) : 0;
     return out;

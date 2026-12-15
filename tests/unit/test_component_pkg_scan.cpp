@@ -434,6 +434,16 @@ TEST_CASE("pkg scan: the entry budget, the wall budget and the row caps give the
         l.max_rows_per_anchor = 2;
         CHECK(token_of(tree, false, l) == "status|node|constrained|linux:components:anchor_rows");
     }
+    SECTION("a read that passes the deadline ends the walk: no later directory is listed") {
+        MemTree tree;
+        tree.add_file("/r/a/x-1.0.dist-info/METADATA", "Name: x\nVersion: 1.0\n");
+        tree.add_file("/r/z/y-1.0.dist-info/METADATA", "Name: y\nVersion: 1.0\n");
+        tree.open_step = 46s;
+        const auto r = py(tree);
+        CHECK(r.stop == Stop::budget_time);
+        CHECK(r.rows.size() == 1);
+        CHECK(std::ranges::find(tree.listed, "/r/z") == tree.listed.end());
+    }
     SECTION("the deadline is checked between files") {
         MemTree tree;
         build_py(tree);
