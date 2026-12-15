@@ -12,6 +12,8 @@
 
 #include <array>
 #include <optional>
+#include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 using yuzu::agent::ActionSlotHold;
@@ -45,6 +47,22 @@ TEST_CASE("action slot: a hold released on scope exit admits the next", "[action
         const ActionSlotHold next = try_hold_action_slot(id);
         CHECK(next);
     }
+}
+
+TEST_CASE("action slot: a hold is neither copied nor assigned over, and an exception that leaves its scope frees the slot",
+          "[action_slot][agent]") {
+    STATIC_REQUIRE_FALSE(std::is_copy_constructible_v<ActionSlotHold>);
+    STATIC_REQUIRE_FALSE(std::is_copy_assignable_v<ActionSlotHold>);
+    STATIC_REQUIRE_FALSE(std::is_move_assignable_v<ActionSlotHold>);
+    CHECK_THROWS_AS(
+        [] {
+            const ActionSlotHold held = try_hold_action_slot(ActionSlotId::certificates_scan);
+            REQUIRE(held);
+            throw std::runtime_error("unwind");
+        }(),
+        std::runtime_error);
+    const ActionSlotHold next = try_hold_action_slot(ActionSlotId::certificates_scan);
+    CHECK(next);
 }
 
 TEST_CASE("action slot: the four families are independent", "[action_slot][agent]") {
