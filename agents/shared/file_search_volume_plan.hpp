@@ -549,34 +549,34 @@ struct NetworkSpelling {
     };
 
     // In scope: at or under the root, or containing it. One entry per mount point, the last one wins.
-    // A mount listed under two spellings of one path is one mount: the later entry wins unless the earlier one is a
-    // network mount, which is never displaced by a local-typed spelling (the local copy would be searched).
+    // One entry per listed spelling (trailing slashes dropped), the last one wins unless the earlier one is a
+    // network mount, which a local entry never displaces. Spellings that differ by more are two mounts, each with
+    // its own unit or row (a case-sensitive volume holds both; the network spellings still fold).
     const auto network_typed = [](const MountEntry& m) {
         return yuzu::shared::is_network_mount_fstype(m.fstype) || yuzu::shared::is_strict_network_fstype(m.fstype);
     };
     std::map<std::string, const MountEntry*> by_point; // byte order
-    std::unordered_map<std::string, std::string> point_of; // folded mount point -> the spelling held in by_point
     for (const auto& e : table.entries) {
         if (e.mount_point.empty() || e.mount_point.front() != '/' || e.mount_point.find('\0') != std::string::npos)
             continue;
         if (!(every_volume || in(e.mount_point, root) || in(root, e.mount_point)))
             continue;
-        const auto [held, fresh] = point_of.try_emplace(fold(e.mount_point), e.mount_point);
-        if (!fresh) {
-            const auto prior = by_point.find(held->second);
-            if (prior != by_point.end() && network_typed(*prior->second) && !network_typed(e))
-                continue;
-            by_point.erase(held->second);
-            held->second = e.mount_point;
-        }
-        by_point[e.mount_point] = &e;
+        const auto [held, fresh] =
+            by_point.try_emplace(std::string{yuzu::shared::detail::without_trailing_separators(e.mount_point)}, &e);
+        if (!fresh && !(network_typed(*held->second) && !network_typed(e)))
+            held->second = &e;
     }
 
     const MountEntry* containing = nullptr;
-    for (const auto& point : by_point)
-        if (!every_volume && in(root, point.first) &&
-            (containing == nullptr || point.first.size() > containing->mount_point.size()))
-            containing = point.second;
+    std::string_view containing_at;
+    for (const auto& [at, entry] : by_point)
+        // the longest; of two spellings of one length, the one spelled as the root is
+        if (!every_volume && in(root, at) &&
+            (containing == nullptr || at.size() > containing_at.size() ||
+             (at.size() == containing_at.size() && under(root, at)))) {
+            containing = entry;
+            containing_at = at;
+        }
     if (every_volume ? by_point.empty() : containing == nullptr)
         return plan; // the table does not describe the root
     plan.valid = true;
@@ -702,7 +702,7 @@ struct NetworkSpelling {
                 std::ranges::any_of(by_point, [&](const auto& other) { // another tree or row holds it
                     return strictly_in(other.first, u.walk_root) && in(n.path, other.first);
                 }) ||
-                (by_point.contains(n.mount->mount_point) &&
+                (by_point.contains(listed) &&
                  (!in(n.path, detail::kMacosDataVolume) || on_firmlink(listed))))
                 continue;
             refused.push_back({n.path, n.mount->fstype.substr(0, kMaxFstypeBytes), Reason::network_mount});
@@ -726,7 +726,7 @@ struct NetworkSpelling {
                     !on_firmlink(listed))
                     continue;
                 std::string alias = std::string{detail::kMacosDataVolume} + listed;
-                const bool planned = by_point.contains(m.mount_point);
+                const bool planned = by_point.contains(listed);
                 if (!strictly_in(alias, u.walk_root) ||
                     (!planned && yuzu::shared::is_searchable_local_fstype(m.fstype)))
                     continue;

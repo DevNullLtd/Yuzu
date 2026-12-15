@@ -483,18 +483,34 @@ TEST_CASE("file_search volumes: a mount listed under two spellings is judged by 
     Mounts m = boot_container();
     m.add("/Volumes/NAS", "apfs", "9:9", "/", "/dev/disk9s1");
     m.add("/volumes/nas/", "nfs4", "9:9", "/", "server:/share");
+    const auto nas_searched = [](const VolumePlan& plan) {
+        return std::ranges::any_of(trees(plan), [](const Unit* u) {
+            return fsr::detail::plan_spelling(Os::macos, u->mount_point) == "/volumes/nas";
+        });
+    };
     const VolumePlan p = build_plan(m.table(), "/", Os::macos);
     REQUIRE(p.valid);
-    for (const Unit& u : p.units)
-        CHECK(u.mount_point.find("olumes/") == std::string::npos); // neither spelling is searched
+    CHECK_FALSE(nas_searched(p)); // neither spelling is searched
+    CHECK(reason_at(p, "/volumes/nas") == fsr::Reason::network_mount);
+    CHECK(reason_at(p, "/Volumes/NAS") == fsr::Reason::behind_network_mount);
     // the local-typed entry listed later does not displace the network one either
     Mounts r = boot_container();
     r.add("/volumes/nas/", "nfs4", "9:9", "/", "server:/share");
     r.add("/Volumes/NAS", "apfs", "9:9", "/", "/dev/disk9s1");
     const VolumePlan q = build_plan(r.table(), "/", Os::macos);
     REQUIRE(q.valid);
-    for (const Unit& u : q.units)
-        CHECK(u.mount_point.find("olumes/") == std::string::npos);
+    CHECK_FALSE(nas_searched(q));
+}
+
+TEST_CASE("file_search volumes: two local mounts that differ only in case are two units",
+          "[file_search][file_search_volumes]") {
+    Mounts m = boot_container();
+    m.add("/Volumes/NAS", "apfs", "9:8", "/", "/dev/disk8s1").add("/Volumes/nas", "apfs", "9:9", "/", "/dev/disk9s1");
+    const VolumePlan p = build_plan(m.table(), "/", Os::macos);
+    CHECK(unit_at(p, "/Volumes/NAS").mount_point == "/Volumes/NAS");
+    CHECK(unit_at(p, "/Volumes/nas").mount_point == "/Volumes/nas");
+    // a named root is walked on the volume spelled as it is
+    CHECK(mount_points(build_plan(m.table(), "/Volumes/nas", Os::macos)).front() == "/Volumes/nas");
 }
 
 TEST_CASE("file_search volumes: a local mount outside every firmlink keeps its own directory in the data tree",
