@@ -324,18 +324,28 @@ ImprintDb::ImprintDb(std::unique_ptr<sqlite3, DbCloser> db, std::filesystem::pat
 ImprintDb::~ImprintDb() = default;
 
 std::expected<std::unique_ptr<ImprintDb>, std::string>
-ImprintDb::open(const std::filesystem::path& path, const OpenSeams& seams) {
+ImprintDb::open(const std::filesystem::path& configured, const OpenSeams& seams) {
     namespace fs = std::filesystem;
     const int busy_ms = seams.busy_timeout_ms > 0 ? seams.busy_timeout_ms : kBusyTimeoutMs;
 
     std::error_code ec;
-    if (const auto parent = path.parent_path(); !parent.empty()) {
+    if (const auto parent = configured.parent_path(); !parent.empty()) {
         fs::create_directories(parent, ec);
         if (ec) {
             return std::unexpected(
                 std::format("failed to create directory {}: {}", parent.string(), ec.message()));
         }
     }
+
+    // The directory is resolved once, and every check and the open below take the file through that one
+    // spelling: a data directory legitimately sits behind a link (macOS /var -> /private/var, a Windows
+    // junction), and SQLITE_OPEN_NOFOLLOW refuses a link in any component of the name it is given.
+    const auto resolved_dir = fs::canonical(fs::absolute(configured).parent_path(), ec);
+    if (ec) {
+        return std::unexpected(std::format("cannot resolve the directory of {}: {}",
+                                           configured.string(), ec.message()));
+    }
+    const fs::path path = resolved_dir / configured.filename();
 
     if (auto refusal = refuse_linked_db_files(path))
         return std::unexpected(*refusal);
@@ -367,26 +377,9 @@ ImprintDb::open(const std::filesystem::path& path, const OpenSeams& seams) {
     };
     if (auto refusal = secure())
         return std::unexpected(*refusal);
-    const std::string open_name = path.string();
-    // The store is opened as given; the directory's spelling is resolved for the exclusion, so a data
-    // directory behind a junction or a directory symbolic link is excluded under its real spelling.
-    const fs::path absolute_dir = fs::absolute(path, ec).parent_path();
-    const fs::path resolved_dir = ec ? fs::path{} : fs::canonical(absolute_dir, ec);
-    if (ec) {
-        return std::unexpected(std::format("cannot resolve the directory of {}: {}",
-                                           path.string(), ec.message()));
-    }
-#else
-    // The name SQLite is given. SQLITE_OPEN_NOFOLLOW refuses a link in ANY component of it, and a
-    // data directory legitimately sits behind a link on macOS (/var -> /private/var), so the
-    // DIRECTORY is resolved once here and only a link at the final name trips the flag.
-    const auto resolved_dir = fs::canonical(fs::absolute(path).parent_path(), ec);
-    if (ec) {
-        return std::unexpected(std::format("cannot resolve the directory of {}: {}",
-                                           path.string(), ec.message()));
-    }
-    const std::string open_name = (resolved_dir / path.filename()).string();
 #endif
+    const std::u8string utf8 = path.u8string(); // SQLite takes UTF-8 on every OS
+    const std::string open_name(utf8.begin(), utf8.end());
 
     std::unique_ptr<sqlite3, DbCloser> guard;
     const auto open_main = [&]() -> std::expected<void, std::string> {
@@ -521,7 +514,7 @@ ImprintDb::open(const std::filesystem::path& path, const OpenSeams& seams) {
             return std::unexpected(std::format("failed to commit the schema: {}", r.error()));
     }
 
-    std::unique_ptr<ImprintDb> db{new ImprintDb(std::move(guard), path, resolved_dir)};
+    std::unique_ptr<ImprintDb> db{new ImprintDb(std::move(guard), configured, resolved_dir)};
     db->wal_bytes_ = seams.wal_bytes;
     if (seams.max_coverage_rows > 0)
         db->max_coverage_rows_ = seams.max_coverage_rows;
@@ -548,7 +541,8 @@ ImprintDb::open(const std::filesystem::path& path, const OpenSeams& seams) {
     // swapped in since the check above does not have its target changed. The handle SQLite holds is
     // released by `db` on every early return.
     for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
-        const fs::path file = path.string() + suffix;
+        fs::path file = path;
+        file += suffix;
         std::error_code pec;
         if (seams.set_owner_only) {
             pec = seams.set_owner_only(file);
