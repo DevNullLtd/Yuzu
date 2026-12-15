@@ -200,6 +200,14 @@ using FileEaSetup = std::function<std::unique_ptr<FileEaOps>()>;
 /// keychain_read.hpp). A build with no such handle answers Completed with `unsupported`.
 YUZU_EXPORT FileEaResult read_tag_ea_bounded(void* file_handle, std::chrono::milliseconds deadline);
 
+/// Writes `value` (1 to kFileTagEaMaxValueBytes bytes: anything else is `invalid_value` with no OS call) as the
+/// one attribute of the file the caller holds `file_handle` on, if the file still has the stamp `expected`
+/// (what `changed` means, above). No default arguments. A build with no such handle answers Completed with
+/// `unsupported`.
+YUZU_EXPORT FileEaResult write_tag_ea_bounded(void* file_handle, std::string_view value,
+                                              const yuzu::shared::fs_read::FileStamp& expected,
+                                              std::chrono::milliseconds deadline);
+
 /// Test seams: the same driver, flows and results as the two calls, over ops built by `setup` on the calling
 /// thread and a slot of the test's own (it must outlive any abandoned worker: never destroy it). For test
 /// binaries only. No default arguments (see keychain_read.hpp).

@@ -69,6 +69,7 @@ using yuzu::agent::win::FileEaSetup;
 using yuzu::agent::win::HandleHashFacts;
 using yuzu::agent::win::read_tag_ea_bounded;
 using yuzu::agent::win::read_tag_ea_for_test;
+using yuzu::agent::win::write_tag_ea_bounded;
 using yuzu::agent::win::write_tag_ea_for_test;
 using yuzu::shared::fs_read::FileStamp;
 
@@ -1320,6 +1321,28 @@ TEST_CASE("read: a build with no handle to read answers unsupported, with no wor
 }
 #endif
 
+TEST_CASE("write: the exported call refuses an empty or over-cap value on every OS, with no OS call",
+          "[win_file_ea][bounded_os_call][agent]") {
+    for (const std::string& value : {std::string{}, std::string(yuzu::agent::win::kFileTagEaMaxValueBytes + 1, 'v')}) {
+        INFO(value.size());
+        const auto r = write_tag_ea_bounded(nullptr, value, regular_file().stamp, 5s);
+        CHECK(r.status == BoundedStatus::Completed);
+        CHECK(r.outcome == FileEaOutcome::invalid_value);
+        CHECK(r.os_error == 0);
+    }
+}
+
+#ifndef _WIN32
+TEST_CASE("write: a build with no handle to write answers unsupported, with no worker",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const auto r = write_tag_ea_bounded(nullptr, "tag", regular_file().stamp, 5s);
+    CHECK(r.status == BoundedStatus::Completed);
+    CHECK(r.outcome == FileEaOutcome::unsupported);
+    CHECK(r.os_error == 0);
+    CHECK(r.nt_status == 0);
+}
+#endif
+
 #ifdef _WIN32
 
 // ---- real files: the Windows body over handles the OS opened ----
@@ -1430,6 +1453,151 @@ TEST_CASE("read: when the call returns every handle it opened is closed, and the
                                                FILE_ATTRIBUTE_NORMAL, nullptr)};
         CHECK(exclusive.ok());
     }
+}
+
+namespace {
+
+/// A tag-sized value with every kind of byte in it: a NUL and a high byte included.
+std::string tag_bytes() {
+    std::string v(50, '\0');
+    for (std::size_t i = 0; i < v.size(); ++i)
+        v[i] = static_cast<char>((i * 37 + 11) & 0xFF);
+    v[3] = '\0';
+    v[4] = static_cast<char>(0xFF);
+    return v;
+}
+
+/// The file system stamps with the coarse system clock: a write made in the tick a file was created in would
+/// carry the change time the file already had. Waits for the clock to move, so every stamp the cases below
+/// compare differs when it should. It ends within one tick; nothing under test is waited for.
+void wait_for_clock_tick() {
+    FILETIME first{};
+    GetSystemTimeAsFileTime(&first);
+    FILETIME now{};
+    do {
+        std::this_thread::yield();
+        GetSystemTimeAsFileTime(&now);
+    } while (now.dwLowDateTime == first.dwLowDateTime && now.dwHighDateTime == first.dwHighDateTime);
+}
+
+} // namespace
+
+TEST_CASE("write: a tag written through a held handle reads back byte for byte with the stamp the write returns",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
+    const auto path = make_file(dir, "abc.bin", "abc");
+    const auto file = open_for_read(path);
+    REQUIRE(file.ok());
+
+    const auto before = read_tag_ea_bounded(file.h, 5s);
+    check_ended(before, FileEaOutcome::absent);
+    wait_for_clock_tick();
+
+    const std::string tag = tag_bytes();
+    const auto written = write_tag_ea_bounded(file.h, tag, before.stamp, 5s);
+    check_ended(written, FileEaOutcome::ok);
+    CHECK(written.stamp.id == before.stamp.id);
+    CHECK(written.stamp.size == before.stamp.size);
+    CHECK_FALSE(written.stamp == before.stamp); // the write moved the change time
+
+    const auto back = read_tag_ea_bounded(file.h, 5s);
+    CHECK(back.status == BoundedStatus::Completed);
+    CHECK(back.outcome == FileEaOutcome::ok);
+    CHECK(back.value == tag);
+    CHECK(back.stamp == written.stamp);
+
+    // The file's bytes are as they were.
+    std::ifstream again(path, std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(again)), std::istreambuf_iterator<char>());
+    CHECK(bytes == "abc");
+}
+
+TEST_CASE("write: the same bytes again are unchanged, and a stamp from before the write is changed whatever the bytes",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
+    const auto path = make_file(dir, "abc.bin", "abc");
+    const auto file = open_for_read(path);
+    REQUIRE(file.ok());
+    const auto before = read_tag_ea_bounded(file.h, 5s);
+    check_ended(before, FileEaOutcome::absent);
+    wait_for_clock_tick();
+
+    const std::string tag = tag_bytes();
+    const auto written = write_tag_ea_bounded(file.h, tag, before.stamp, 5s);
+    check_ended(written, FileEaOutcome::ok);
+
+    // The stamp the write returned names the file as it is: the same bytes are already there.
+    const auto same = write_tag_ea_bounded(file.h, tag, written.stamp, 5s);
+    check_ended(same, FileEaOutcome::unchanged);
+    CHECK(same.stamp == written.stamp);
+
+    // The stamp from before the write names a file that no longer exists: changed, even for the same bytes
+    // and for other ones, and nothing is written.
+    check_ended(write_tag_ea_bounded(file.h, tag, before.stamp, 5s), FileEaOutcome::changed);
+    check_ended(write_tag_ea_bounded(file.h, "other", before.stamp, 5s), FileEaOutcome::changed);
+    const auto back = read_tag_ea_bounded(file.h, 5s);
+    CHECK(back.outcome == FileEaOutcome::ok);
+    CHECK(back.value == tag);
+
+    // Other bytes with the current stamp replace the attribute.
+    const auto replaced = write_tag_ea_bounded(file.h, "other", written.stamp, 5s);
+    check_ended(replaced, FileEaOutcome::ok);
+    CHECK(read_tag_ea_bounded(file.h, 5s).value == "other");
+}
+
+TEST_CASE("write: a file that grew after it was hashed is changed and keeps no attribute",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
+    const auto path = make_file(dir, "abc.bin", "abc");
+    const auto file = open_for_read(path);
+    REQUIRE(file.ok());
+    const auto hashed = read_tag_ea_bounded(file.h, 5s);
+    check_ended(hashed, FileEaOutcome::absent);
+    {
+        std::ofstream more(path, std::ios::binary | std::ios::app);
+        more.write("def", 3);
+    }
+    check_ended(write_tag_ea_bounded(file.h, tag_bytes(), hashed.stamp, 5s), FileEaOutcome::changed);
+    check_ended(read_tag_ea_bounded(file.h, 5s), FileEaOutcome::absent);
+}
+
+TEST_CASE("write: a directory handle and an offline file are refused with nothing written",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
+    const auto path = make_file(dir, "offline.bin", "abc");
+    const auto file = open_for_read(path);
+    REQUIRE(file.ok());
+    const auto hashed = read_tag_ea_bounded(file.h, 5s);
+    check_ended(hashed, FileEaOutcome::absent);
+
+    const TestHandle directory{CreateFileW(dir.path.c_str(), GENERIC_READ, kAllShares, nullptr, OPEN_EXISTING,
+                                           FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+    REQUIRE(directory.ok());
+    check_ended(write_tag_ea_bounded(directory.h, tag_bytes(), hashed.stamp, 5s), FileEaOutcome::not_regular);
+
+    REQUIRE(SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_OFFLINE));
+    const auto offline = open_for_read(path);
+    REQUIRE(offline.ok());
+    check_ended(write_tag_ea_bounded(offline.h, tag_bytes(), hashed.stamp, 5s), FileEaOutcome::placeholder);
+    REQUIRE(SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL));
+    check_ended(read_tag_ea_bounded(file.h, 5s), FileEaOutcome::absent);
+}
+
+TEST_CASE("write: when the call returns every handle it opened is closed: a share-none open succeeds",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
+    const auto path = make_file(dir, "abc.bin", "abc");
+    {
+        const auto file = open_for_read(path);
+        REQUIRE(file.ok());
+        const auto hashed = read_tag_ea_bounded(file.h, 5s);
+        check_ended(hashed, FileEaOutcome::absent);
+        wait_for_clock_tick();
+        check_ended(write_tag_ea_bounded(file.h, tag_bytes(), hashed.stamp, 5s), FileEaOutcome::ok);
+    }
+    const TestHandle exclusive{CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                           FILE_ATTRIBUTE_NORMAL, nullptr)};
+    CHECK(exclusive.ok());
 }
 
 #endif // _WIN32

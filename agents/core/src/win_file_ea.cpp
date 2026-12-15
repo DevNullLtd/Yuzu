@@ -256,6 +256,16 @@ FileEaResult run_flow(const Call& call, Clock::time_point stop_at) {
     return call.write ? write_flow(*call.ops, *call.write, stop_at) : read_flow(*call.ops, stop_at);
 }
 
+/// A value no OS call is made for: an empty one would delete the attribute, and one past the cap is not a tag.
+/// Answered Completed, before any setup, handle or worker.
+[[nodiscard]] std::optional<FileEaResult> refuse_value(std::string_view value) {
+    if (!value.empty() && value.size() <= kFileTagEaMaxValueBytes)
+        return std::nullopt;
+    FileEaResult out = answer(Outcome::invalid_value);
+    out.status = BoundedStatus::Completed;
+    return out;
+}
+
 /// What a write passes to `run`: borrowed for the call, copied into the worker's own state on the calling thread.
 struct WriteView {
     std::string_view value;
@@ -471,6 +481,19 @@ FileEaResult read_tag_ea_bounded([[maybe_unused]] void* file_handle,
 #endif
 }
 
+FileEaResult write_tag_ea_bounded([[maybe_unused]] void* file_handle, std::string_view value,
+                                  [[maybe_unused]] const fr::FileStamp& expected,
+                                  [[maybe_unused]] std::chrono::milliseconds deadline) {
+    if (auto refused = refuse_value(value))
+        return *refused;
+#ifdef _WIN32
+    const WriteView write{value, expected};
+    return run_on_handle(file_handle, EaAccess::write, &write, deadline);
+#else
+    return no_handle_here();
+#endif
+}
+
 FileEaResult read_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& setup,
                                   std::chrono::milliseconds deadline) {
     return run(slot, setup, nullptr, deadline);
@@ -478,11 +501,8 @@ FileEaResult read_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& set
 
 FileEaResult write_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& setup, std::string_view value,
                                    const fr::FileStamp& expected, std::chrono::milliseconds deadline) {
-    if (value.empty() || value.size() > kFileTagEaMaxValueBytes) { // an empty set would delete the attribute
-        FileEaResult refused = answer(Outcome::invalid_value);
-        refused.status = BoundedStatus::Completed;
-        return refused;
-    }
+    if (auto refused = refuse_value(value))
+        return *refused;
     const WriteView write{value, expected};
     return run(slot, setup, &write, deadline);
 }
