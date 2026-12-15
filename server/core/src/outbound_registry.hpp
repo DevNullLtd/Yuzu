@@ -2,9 +2,9 @@
 
 /// @file outbound_registry.hpp
 /// The closed, versioned vocabulary of the outbound REST engine (PR 1.1b): the enums a request
-/// definition may use, their stable names, the numeric bounds the validator, the renderer and the
-/// Retry-After reader read from here, and the reserved header list. Pure and header-only: no I/O,
-/// no store, no transport, no secret type.
+/// definition may use, their stable names, the numeric bounds the validator, the renderer, the
+/// Retry-After reader and the response evaluator read from here, and the reserved header list. Pure
+/// and header-only: no I/O, no store, no transport, no secret type.
 ///
 /// Closed means closed. Each enum below has a fixed number of enumerators, ending in `kCount`
 /// (the count, not a value), and `name()` is the spelling a pack uses for each. The rule for
@@ -19,11 +19,13 @@
 /// has a caller yet; each would arrive with its caller, as new enumerators, under a new registry
 /// version.
 ///
-/// Used so far by the definition model (outbound_request_definition.hpp), the renderer
-/// (outbound_render.hpp) and the Retry-After reader (outbound_retry_after.hpp). The renderer acts
-/// on `EncoderPosition` and `BodyEncoding`, and checks the auth header name for `AuthScheme`;
-/// the Retry-After reader acts on `ThrottleSource`. Nothing applies a credential and nothing
-/// evaluates a response yet: those are separate, later code.
+/// Used by the definition model (outbound_request_definition.hpp), the renderer
+/// (outbound_render.hpp), the Retry-After reader (outbound_retry_after.hpp), the response
+/// evaluator (outbound_outcome_rules.hpp) and the credential injector
+/// (outbound_credential_injection.hpp). The renderer acts on `EncoderPosition` and
+/// `BodyEncoding`, and checks the auth header name for `AuthScheme`; the injector acts on
+/// `AuthScheme`; the Retry-After reader acts on `ThrottleSource`; the evaluator acts on
+/// `RuleOutcome` and `ExtractionSource`.
 
 #include <array>
 #include <chrono>
@@ -37,8 +39,9 @@ namespace yuzu::server::outbound {
 
 /// Version of this vocabulary. A change to any enum below or to a bound raises it. Version 2 (PR
 /// 1.1c-1) added the three bounds that follow kMaxTemplateEntries and widened what
-/// kMaxRequestBodyBytes bounds.
-inline constexpr std::uint32_t kOutboundRegistryVersion = 2;
+/// kMaxRequestBodyBytes bounds. Version 3 (PR 1.1c-2) added kMaxResponseBodyBytes and
+/// kMaxExtractedBytes.
+inline constexpr std::uint32_t kOutboundRegistryVersion = 3;
 
 /// Whether a request may change the vendor's state.
 enum class Effect : std::uint8_t { Read, Mutation, kCount };
@@ -195,8 +198,8 @@ template <class E>
 }
 
 // --- bounds ------------------------------------------------------------------------------------
-// The numeric bounds the validator, the renderer and the Retry-After reader read from here. The
-// contract doc lists these and the rest.
+// The numeric bounds the validator, the renderer, the Retry-After reader and the response evaluator
+// read from here. The contract doc lists these and the rest.
 // Not here, as literals in outbound_request_definition.cpp: the 64-byte name length, the 20 and 5
 // byte worst cases of an Integer and a Boolean in a header value, and the 100 to 599 status range.
 
@@ -222,6 +225,11 @@ inline constexpr std::size_t kMaxPathAndQueryBytes = 8192;
 inline constexpr std::chrono::seconds kMaxRetryAfterSaturation{366LL * 24 * 3600};
 /// Longest request life a Retry-After comparison counts (72 hours): the horizon is capped here.
 inline constexpr std::chrono::seconds kRetryAfterHorizonCap{72 * 3600};
+/// Largest response body the evaluator parses, in bytes. The unit tests pin it equal to the
+/// transport's cap (`OutboundBodyCap::StatusOnly`); this header cannot include that one.
+inline constexpr std::size_t kMaxResponseBodyBytes = 1024 * 1024;
+/// Longest value one extraction may keep, in bytes.
+inline constexpr std::size_t kMaxExtractedBytes = 1024;
 /// Shortest and longest window in which a vendor treats a repeated key as a repeat.
 inline constexpr std::chrono::seconds kMinDedupWindow{1};
 inline constexpr std::chrono::seconds kMaxDedupWindow{30 * 24 * 3600};
