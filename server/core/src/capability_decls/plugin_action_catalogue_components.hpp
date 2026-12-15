@@ -21,7 +21,11 @@
 /// AN OPERATOR ROOT HAS NO GATE OF ITS OWN (owner ruling, 2026-12-14: keep this tier, add no new
 /// gate). What a `root` can reach is what the action already returns: the names, versions, paths, sizes
 /// and modification times of component files, read from bounded headers and version entries, never
-/// file content. The agent refuses a root that is, or lies below, a link, a network mount, a drive that
+/// file content. The root itself reaches any directory the agent can read that a caller with Inventory
+/// read and dispatch rights names, per-user installs included, and the answer tells that caller about the
+/// paths it names: a gap row names a directory below the root that could not be read, and root_not_found,
+/// root_not_directory and root_unreadable show whether a path exists, is a directory and is readable.
+/// The agent refuses a root that is, or lies below, a link, a network mount, a drive that
 /// is not a fixed disk or a system pseudo-filesystem path, follows no link below it, lists no name of
 /// another local mount (one made after the run-start mount table was read has its directory opened and its
 /// device compared first), and answers constrained when it could not read all of what the root holds.

@@ -1837,8 +1837,11 @@ not fixed), `root_link`, `root_not_found`, `root_not_directory` or `root_unreada
 root's device: a mount below it is refused by path when the run-start mount table names it, and otherwise its
 directory is opened, its device read and compared, and the directory is refused before one name of it is
 listed (`other_device`). Owner ruling 2026-12-14: a root adds no gate and no tier; what it reaches is what the
-action already returns (names, versions, paths, sizes and times, never content), under `Inventory` read, and
-putting `root` behind a gate or the rows in the Forensics tier is a security decision.
+action already returns (names, versions, paths, sizes and times, never content), under `Inventory` read. The
+root itself reaches any directory the agent can read, per-user installs included, and the answer names the
+directories it could not read (`gap` rows) and shows whether a path exists, is a directory and is readable
+(`root_not_found`, `root_not_directory`, `root_unreadable`). Putting `root` behind a gate or the rows in the
+Forensics tier is a security decision.
 
 **Continuation (ADR-3013 D4, D5 and D9).** A pass is the slices of one read. The cursor is a `cc1`
 token sealed under a key drawn once per agent process, bound to a hash of the plan (OS, action, kinds, roots or

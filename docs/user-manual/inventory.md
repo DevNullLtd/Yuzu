@@ -574,7 +574,10 @@ unpacked (the archive's directory and, when needed, two small entries are read).
   is bound to the call that issued it and to this agent process, and a refused one answers
   `bad_cursor` before any directory is listed or file opened). The optional `root` parameter names one directory to walk
   in place of the standard roots; a refused root answers one cause (`root_invalid`, `root_refused`,
-  `root_link`, `root_not_found`, `root_not_directory` or `root_unreadable`) with no rows. One walk
+  `root_link`, `root_not_found`, `root_not_directory` or `root_unreadable`) with no rows. A `root` reaches
+  any directory the agent can read, per-user install locations included, and the answer discloses what
+  it names: a `gap` row names a directory that could not be read, and the refusal causes show whether
+  a path exists, is a directory and is readable. One walk
   runs on a device at a time (`walk_in_progress`), and a busy device answers `device_busy`. A slice
   the device's load ends after it began keeps its rows and answers `device_busy` beside them, with a
   `cursor|<token>` row to send back. The
