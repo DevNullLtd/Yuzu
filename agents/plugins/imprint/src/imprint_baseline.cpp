@@ -409,6 +409,21 @@ SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPla
             continuity = volume_continuity(identity, root);
             if (continuity == Continuity::unknown) {
                 spdlog::info("Imprint: the root of a volume could not be read; the volume was left as stored");
+                // A volume the store already holds says so in its coverage; its walk position and rows stand.
+                if (known != stored->end()) {
+                    VolumeSync unread;
+                    unread.volume_key = unit.volume_key;
+                    unread.mount_path = unit.mount_path;
+                    unread.fs_type = unit.fs_type;
+                    unread.notes.push_back({unit.mount_path, CoverageKind::failed, "root_unreadable", 0});
+                    const auto noted = db.apply_volume_sync(fence, unread, now);
+                    if (!noted)
+                        return failed(noted.error());
+                    if (noted->stale) {
+                        out.outcome = SyncOutcome::stale;
+                        return out;
+                    }
+                }
                 continue;
             }
             identity = volume_identity_of(root);

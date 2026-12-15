@@ -248,8 +248,8 @@ naming the scope, so what was dropped is always reported. When the coverage rows
 ceiling (4096), a group of sibling rows is replaced by one row naming their parent, which also evicts what the
 parent still holds. One such merge covers at most 4096 directories and removes at most 4096 names, counted
 before any is removed (this build's bounds); a group beyond either bound is not merged, nothing is deleted
-and the volume reads `capped`. A volume root is never named by a coverage row, and a volume that cannot be
-coalesced further reads `capped`. For the same reason
+and the volume reads `capped`. Eviction and merging never name a volume root in a coverage row, and a volume that cannot be
+coalesced further reads `capped`. A stored volume whose root cannot be read at the start of a step keeps its rows and walk position and gains a `failed` row named `root_unreadable` for its mount path. For the same reason
 a name directly in a volume's root is never evicted: a store over its budget that holds nothing else is
 left as it is, and the worker logs that there is nothing left to evict.
 

@@ -1260,6 +1260,23 @@ TEST_CASE("imprint baseline: an unreadable root leaves a stored volume as it is 
     CHECK(*r.db->progress(r.volume_id) == before);
 }
 
+TEST_CASE("imprint baseline: a stored volume whose root cannot be read says so in its coverage",
+          "[imprint][baseline][volumes]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    REQUIRE(r.sync().outcome == SyncOutcome::synced);
+    r.listing_ids.erase("/r"); // the root now answers with no file id
+    const auto before = *r.db->progress(r.volume_id);
+    const auto result = r.sync();
+    CHECK(result.outcome == SyncOutcome::synced);
+    CHECK(result.units.empty());
+    CHECK(*r.db->progress(r.volume_id) == before);
+    bool named = false;
+    for (const auto& row : *r.db->coverage(r.volume_id))
+        named = named || (row.kind == "failed" && row.reason == "root_unreadable");
+    CHECK(named);
+}
+
 TEST_CASE("imprint baseline: a plan that could not be read changes nothing and opens nothing",
           "[imprint][baseline][volumes]") {
     Rig r;
