@@ -643,18 +643,13 @@ TEST_CASE("T8d headers: a token name that is not reserved, a clean value, no rep
 
 TEST_CASE("T-SHP worst-case header length counts an integer as 20 bytes and a boolean as 5",
           "[outbound_definition]") {
-    // `constants_of(n)`: constants of at most 256 bytes each that total exactly n bytes.
-    const auto constants_of = [](std::size_t n) {
-        std::vector<TemplatePart> parts;
-        for (; n > 0; n -= std::min<std::size_t>(n, 256))
-            parts.emplace_back(Constant{std::string(std::min<std::size_t>(n, 256), 'a')});
-        return parts;
-    };
-    const auto header_with = [&](VariableType type, std::size_t constant_bytes) {
+    // A second String variable fills the other `filler_bytes` of the value: a value has at most
+    // 16 parts, so constants of 256 bytes cannot reach the bound.
+    const auto header_with = [&](VariableType type, std::size_t filler_bytes) {
         auto d = mutation_d();
         d.variables[0].type = type;
-        d.headers[0].value = constants_of(constant_bytes);
-        d.headers[0].value.emplace_back(VariableRef{"item"});
+        d.variables.push_back(string_var("fill", filler_bytes));
+        d.headers[0].value = {VariableRef{"fill"}, VariableRef{"item"}};
         return code_of(d);
     };
     CHECK(header_with(VariableType::Integer, 4076) == std::nullopt); // 4076 + 20 == 4096
@@ -1182,8 +1177,11 @@ TEST_CASE("T-VAL no-effect statuses on a mutation: an allow-list, every other 1x
         if (s >= 400) {
             auto d = mutation_d();
             d.not_processed = {static_cast<std::uint16_t>(s)};
+            // 401 and 429 may be read by a rule but not listed: the status table reads them as
+            // auth_failed and throttled.
+            const bool listable = no_effect_ok && s != 401 && s != 429;
             CHECK(code_of(d) ==
-                  (no_effect_ok ? std::nullopt : std::optional{Code::NotProcessedNotAllowed}));
+                  (listable ? std::nullopt : std::optional{Code::NotProcessedNotAllowed}));
         }
     }
 }
