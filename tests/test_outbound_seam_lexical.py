@@ -493,7 +493,7 @@ class Check1And5Mutants(unittest.TestCase):
         transport = '#include "outbound_transport.hpp"\n'
         for rel in sorted(_TRANSPORT_INCLUDERS):
             self.assertEqual([], check1({rel: transport}), rel)
-            # still refused in them: httplib, a store, a secret type, spdlog's neighbours, and a
+            # still refused in them: httplib, a `pg/` header, a store, a secret type, and a
             # transport-named file that is not the transport header
             for inc in ("<httplib.h>", '"outbound_queue_store.hpp"', '"yuzu/secure_buffer.hpp"',
                         '"secret_codec.hpp"', "<pg/conn.hpp>", '"outbound_transport_x.hpp"',

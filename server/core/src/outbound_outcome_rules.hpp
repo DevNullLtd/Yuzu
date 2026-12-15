@@ -18,8 +18,9 @@
 ///      and never changes the outcome.
 ///   1. The rules, in order; the first rule whose status range holds the status and whose body
 ///      condition holds decides. A rule with a pointer needs the response body as strict JSON
-///      (parse_strict, at most kMaxResponseBodyBytes), parsed at most once and only when such a
-///      rule is reached. If the body is not usable (empty, not identity-encoded, or refused by the
+///      (parse_strict, at most kMaxResponseBodyBytes), parsed at most once; the rules parse it
+///      only when such a rule is reached (extraction parses it too, when a spec reads a JSON
+///      pointer). If the body is not usable (empty, not identity-encoded, or refused by the
 ///      parser), the rule cannot be decided and the evaluation stops: a mutation with a 2xx status
 ///      is `EffectAssumed`, any other status on a mutation is `Ambiguous`, a read is `ReadFailed`,
 ///      and `undecidable` is set. A rule whose status range does not hold the status is skipped

@@ -5,8 +5,8 @@
  * transport's result. Each case below is a request that must not be built, or a transport result
  * that must not be read as more than it says (a send that may have reached the vendor read as "no
  * effect", a result that disagrees with itself read as a success). Two end-to-end cases send a
- * rendered request to the fake vendor fixture over loopback and read the answer back through the
- * evaluator.
+ * rendered request to the fake vendor fixture over loopback; the second also reads the answer back
+ * through the evaluator.
  *
  * Loopback only (127.0.0.1, a fixed lookup); no PostgreSQL. Linux, like the server (ADR-0035).
  * Expected values are written out by hand, never derived from the code under test.

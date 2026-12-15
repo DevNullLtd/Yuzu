@@ -303,13 +303,14 @@ The steps, in order:
    the outcome and never changes it.
 1. The rules, in order. A rule is considered when its status range holds the status (both ends
    included). A rule with no pointer matches. A rule with a pointer needs the body as strict JSON
-   (`parse_strict`, at most 1 MiB), read at most once and only when such a rule is reached. With
-   the body parsed, the value at the pointer is read with a const lookup (`pointer_get`): a
-   missing value, `/-` and a non-canonical index such as `/01` read nothing and do not match. With
-   no literal, the rule matches when the value is present and not null. With a literal: a string
-   matches the same string; an integer literal matches a JSON integer of the same value (an
-   unsigned value above `INT64_MAX` matches no literal, and a float never matches); a boolean
-   matches the same boolean; the null literal matches a present JSON null. The first matching rule
+   (`parse_strict`, at most 1 MiB), read at most once; the rules read it only when such a rule is
+   reached (extraction reads it too, when a spec reads a JSON pointer). With the body parsed, the
+   value at the pointer is read with a const lookup (`pointer_get`): a missing value, `/-` and a
+   non-canonical index such as `/01` read nothing and do not match. With no literal, the rule
+   matches when the value is present and not null. With a literal: a string matches the same
+   string; an integer literal matches a JSON integer of the same value (an unsigned value above
+   `INT64_MAX` matches no literal, and a float never matches); a boolean matches the same boolean;
+   the null literal matches a present JSON null. The first matching rule
    decides, with `by_rule` and `rule_index` set.
    If the body is not usable (empty, not identity-encoded, or refused by the parser: a duplicate
    key, too deep, too many values, not UTF-8, malformed, over 1 MiB), a pointer rule that is
