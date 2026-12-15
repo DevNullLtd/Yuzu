@@ -47,9 +47,10 @@
  * short read), or bytes that would carry the offset past UINT64_MAX end the read failed/invalid.
  *
  * THE BYTES ARE A WIPING TYPE. A chunk's bytes and a read's assembled bytes are SecretBytes (secret_bytes.hpp): the
- * block zeroes itself, whole capacity, when its owner is destroyed, on a return, a refusal and a throw alike, and a
- * read that fails assigns an empty buffer, so the block it held leaves through that assignment's wipe. A caller
- * that copies bytes out of a view into a std::string owns that copy, and the type does not cover it.
+ * block zeroes itself, whole capacity, when its owner is destroyed, on a return, a refusal and a throw alike. A
+ * read that fails answers a result with no bytes, and the block the reader held is zeroed when the reader's own
+ * result is destroyed. A caller that copies bytes out of a view into a std::string owns that copy, and the type
+ * does not cover it.
  *
  * THE DEADLINE IS A BETWEEN-CHUNK CHECK. The loop never interrupts a chunk in flight and keeps its answer,
  * so the worst case past the deadline is ONE chunk call, which the chunk function bounds itself
@@ -230,14 +231,14 @@ template <class StampFn, class ReadFn>
     ReadResult out;
     out.next_offset = offset;
     out.stamp = expect;
-    // A failed read is not resumable past the bytes it discards: it returns to where it began.
+    // A failed read is not resumable past the bytes it discards: it returns to where it began. It answers a fresh
+    // result with no bytes and never touches `out`, whose block is zeroed when `out` is destroyed.
     const auto fail = [&](ReadStatus status) {
-        out.stop = ReadStop::failed;
-        out.status = status;
-        out.bytes = SecretBytes{}; // the held block leaves through the temporary's destructor, wiped
-        out.next_offset = offset;
-        out.stamp = expect;
-        return std::move(out);
+        ReadResult failed; // stop is `failed` by default
+        failed.status = status;
+        failed.next_offset = offset;
+        failed.stamp = expect;
+        return failed;
     };
     if (budget.chunk_bytes == 0)
         return fail(ReadStatus::invalid);
