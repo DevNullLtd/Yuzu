@@ -261,8 +261,9 @@ std::vector<std::string> coverage_ids(const Answer& a) {
     return ids;
 }
 
-sc::ObjectRecord real_decode(sc::Kind kind, std::span<const unsigned char> der, std::optional<std::int64_t> as_of) {
-    return yuzu::certificates_ssh_openpgp::decode_object(kind, der, as_of);
+sc::ObjectRecord real_decode(sc::Kind kind, std::span<const unsigned char> der, std::optional<std::int64_t> as_of,
+                             sc::Budget& budget) {
+    return yuzu::certificates_ssh_openpgp::decode_object(kind, der, as_of, budget);
 }
 
 cd::SliceEnv walk_env(const cd::Request& req, std::vector<cd::Stage> stages, std::function<bool()> stop = {},

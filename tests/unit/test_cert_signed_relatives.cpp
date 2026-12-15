@@ -14,6 +14,7 @@
 #include <cert_cms.hpp>
 #include <cert_signed_relatives.hpp>
 
+#include "cert_budget_shims.hpp"
 #include "cert_signed_relatives_fixtures.hpp"
 
 #include <algorithm>

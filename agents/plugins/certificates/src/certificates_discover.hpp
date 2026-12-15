@@ -1790,8 +1790,10 @@ inline void put_be(std::string& out, std::uint64_t v, int bytes) {
 
 // ---- one slice ----
 
+/// The decode of one delivered object under the budget the driver built for it (one budget per object, carrying the
+/// action's stop): a decoder spends it and never builds one.
 using DecodeFn =
-    std::function<sc::ObjectRecord(sc::Kind, std::span<const unsigned char>, std::optional<std::int64_t>)>;
+    std::function<sc::ObjectRecord(sc::Kind, std::span<const unsigned char>, std::optional<std::int64_t>, sc::Budget&)>;
 using RowWriter = std::function<void(std::string_view)>;
 
 /// One plan of a slice's walk over a sequence of plans. A stage's plan is built only when a slice reaches it.
@@ -2049,7 +2051,24 @@ struct SourceRun {
                                     run.status = {"partial", "over_object_bound"};
                                 ++gaps;
                             } else {
-                                rec = env.decode(item.kind, {item.bytes.data(), item.bytes.size()}, req.as_of);
+                                // the object's own budget: the action's stop, the production limits, and nothing else
+                                sc::Budget decode_budget = sc::production_budget({}, [&env] { return env.stop && env.stop(); });
+                                rec = env.decode(item.kind, {item.bytes.data(), item.bytes.size()}, req.as_of, decode_budget);
+                                if (decode_budget.stopped() == sc::BudgetStop::stop) { // the stop cut the decode: a deadline between two objects
+                                    next.source_index = static_cast<std::uint32_t>(si);
+                                    next.position = item.position_before;
+                                    next.pending_occ = pending;
+                                    next.pending_row = pending_row;
+                                    run.continues = true;
+                                    ended = true;
+                                    break;
+                                }
+                                if (!decode_budget.ok()) { // another refusal of the budget: the object is unread, not malformed
+                                    if (run.status.state == "complete")
+                                        run.status = {"partial", std::string(sc::budget_reason(decode_budget.stopped()))};
+                                    ++gaps;
+                                    continue;
+                                }
                                 if (!rec.walked_as_certificate) {
                                     // framed as a certificate by a label or a store, but neither reader reads it as one
                                     // through its validity period (a PKCS#8 body, a foreign DER): no row of it and none

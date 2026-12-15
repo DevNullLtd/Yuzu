@@ -42,8 +42,10 @@ namespace cd = ::yuzu::certificates_discover;
 
 /// The decode of one object: the decoder of its kind. SHA-1 for an OpenPGP fingerprint is libcrypto's, injected. The
 /// decoders of the relative kinds leave `kind` to the caller: it is stamped here, the one place a kind picks a decoder.
+/// The two signed kinds read their SignedData under `budget`, the caller's: the slice driver's for one delivered object,
+/// the file's for a sniff of its bytes. No decoder builds a budget.
 [[nodiscard]] inline sc::ObjectRecord decode_object(sc::Kind kind, std::span<const unsigned char> bytes,
-                                                    std::optional<std::int64_t> as_of) {
+                                                    std::optional<std::int64_t> as_of, sc::Budget& budget) {
     const auto stamped = [kind](sc::ObjectRecord rec) {
         rec.kind = kind;
         return rec;
@@ -61,7 +63,7 @@ namespace cd = ::yuzu::certificates_discover;
     case sc::Kind::crl:
         return stamped(sc::decode_crl(bytes));
     case sc::Kind::ctl:
-        return stamped(sc::decode_ctl(bytes));
+        return stamped(sc::decode_ctl(bytes, budget));
     case sc::Kind::csr:
         return stamped(sc::decode_csr(bytes));
     case sc::Kind::attr_cert:
@@ -69,7 +71,7 @@ namespace cd = ::yuzu::certificates_discover;
     case sc::Kind::ocsp_response:
         return stamped(sc::decode_ocsp_response(bytes));
     case sc::Kind::timestamp_token:
-        return stamped(sc::decode_timestamp_token(bytes));
+        return stamped(sc::decode_timestamp_token(bytes, budget));
     case sc::Kind::cvc:
         return stamped(sc::decode_cvc(bytes));
     case sc::Kind::jwk: {

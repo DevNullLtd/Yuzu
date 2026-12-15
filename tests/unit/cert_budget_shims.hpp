@@ -13,6 +13,7 @@
 #include <cert_jwk.hpp>
 #include <cert_keybox.hpp>
 #include <cert_openpgp.hpp>
+#include <cert_signed_relatives.hpp>
 #include <cert_ssh.hpp>
 
 #include <cstddef>
@@ -48,6 +49,12 @@ namespace yuzu::shared::cert::cms {
     return content_info_length(der, budget);
 }
 
+/// One signed object that is its own container (a signed relative), read under a fresh production budget.
+[[nodiscard]] inline std::optional<SignedData> read_signed_data(std::span<const unsigned char> der) {
+    Budget budget = production_budget({}, {});
+    return read_signed_data(der, budget);
+}
+
 } // namespace yuzu::shared::cert::cms
 
 namespace yuzu::shared::cert::efi {
@@ -61,6 +68,17 @@ namespace yuzu::shared::cert::efi {
 } // namespace yuzu::shared::cert::efi
 
 namespace yuzu::shared::cert {
+
+/// A trust list or a timestamp token under a fresh production budget.
+[[nodiscard]] inline ObjectRecord decode_ctl(std::span<const unsigned char> der) {
+    Budget budget = production_budget({}, {});
+    return decode_ctl(der, budget);
+}
+
+[[nodiscard]] inline ObjectRecord decode_timestamp_token(std::span<const unsigned char> der) {
+    Budget budget = production_budget({}, {});
+    return decode_timestamp_token(der, budget);
+}
 
 /// A reader whose cap on certificates or objects is `max`: a budget with that object limit and the production limits
 /// for everything else. The pure readers take the budget the slice driver builds; these forms let a test name the cap.

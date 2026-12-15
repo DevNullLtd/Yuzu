@@ -21,8 +21,7 @@
  * taken is one admitted object, so the limits hold over the whole container however many SignedData values are nested in
  * it, and the action's stop ends a long decode between two reads. A stop of the budget reads as nullopt from
  * `read_signed_data` and as Stop::budget from `signer_roles`, which keeps what it had found; the budget's own
- * `stopped()` says which limit it was. `read_signed_data(der)` with no budget reads a signed object that is its own
- * container (a signed relative) under a production budget of its own.
+ * `stopped()` says which limit it was. No reader here builds a budget.
  *
  * TOTALITY. Nothing escapes: a throw (an allocation failure, in practice) reads as nullopt from
  * `read_signed_data` and as no roles with Stop::failed from `signer_roles`, and is recorded on the budget as memory. Nothing reads outside its span. Every
@@ -518,13 +517,6 @@ inline void note(Stop& stop, Stop why) noexcept {
 } catch (...) {
     budget.note_memory(); // an allocation failure
     return std::nullopt;
-}
-
-/// The same for a signed object that is its own container (a signed relative: one token of at most kMaxObjectBytes),
-/// under a production budget of its own and no stop.
-[[nodiscard]] inline std::optional<SignedData> read_signed_data(std::span<const unsigned char> der) {
-    Budget budget = production_budget({}, {});
-    return read_signed_data(der, budget);
 }
 
 /// The byte length of the ContentInfo that `der` starts with: its first element, in either length form, when that is a

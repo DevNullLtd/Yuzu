@@ -6,7 +6,9 @@
  *
  * Both take the whole ContentInfo, so the object id is the SHA-256 of the whole token, and both accept only their
  * own content type: a token of the other type, however well formed its content, is a failed decode. A signature is
- * read and never verified; the certificates a SignedData carries are not walked here.
+ * read and never verified; the certificates a SignedData carries are not walked here. Both read the SignedData under
+ * the caller's `Budget` (cert_budget.hpp) and never build one: a refusal of the budget (the action's stop included) is
+ * a failed decode, and the budget says why.
  *
  * TOTALITY AND BOUNDS. A decode refuses (a failed decode that is not a certificate, as `decode_ssh` does) input over
  * kMaxObjectBytes, any byte after a structure, and a value that would not fit kMaxPropBytes; it never emits a cut
@@ -86,10 +88,11 @@ struct SrContent {
     sr_d::Tlv root;                       ///< its SEQUENCE, offsets into `bytes`
 };
 
-[[nodiscard]] inline std::optional<SrContent> sr_content(std::span<const unsigned char> der, std::string_view type) {
+[[nodiscard]] inline std::optional<SrContent> sr_content(std::span<const unsigned char> der, std::string_view type,
+                                                         Budget& budget) {
     if (der.size() > kMaxObjectBytes)
         return std::nullopt;
-    const auto sd = cms::read_signed_data(der);
+    const auto sd = cms::read_signed_data(der, budget);
     if (!sd || sd->econtent_type != type)
         return std::nullopt;
     const auto root = sr_d::read(sd->econtent, 0, sd->econtent.size());
@@ -100,9 +103,9 @@ struct SrContent {
     return SrContent{sd->econtent, *root};
 }
 
-[[nodiscard]] inline std::optional<ObjectRecord> sr_ctl(ObjectRecord rec, std::span<const unsigned char> der) {
+[[nodiscard]] inline std::optional<ObjectRecord> sr_ctl(ObjectRecord rec, std::span<const unsigned char> der, Budget& budget) {
     namespace d = sr_d;
-    const auto c = sr_content(der, kSrOidCtl);
+    const auto c = sr_content(der, kSrOidCtl, budget);
     if (!c)
         return std::nullopt;
     const std::size_t base = sr_offset(der, c->bytes);
@@ -176,9 +179,10 @@ struct SrContent {
     return rec;
 }
 
-[[nodiscard]] inline std::optional<ObjectRecord> sr_timestamp(ObjectRecord rec, std::span<const unsigned char> der) {
+[[nodiscard]] inline std::optional<ObjectRecord> sr_timestamp(ObjectRecord rec, std::span<const unsigned char> der,
+                                                              Budget& budget) {
     namespace d = sr_d;
-    const auto c = sr_content(der, kSrOidTstInfo);
+    const auto c = sr_content(der, kSrOidTstInfo, budget);
     if (!c)
         return std::nullopt;
     const std::size_t base = sr_offset(der, c->bytes);
@@ -246,19 +250,19 @@ struct SrContent {
 /// `ctl.usage` (the subject usage OIDs, comma-joined), `ctl.sequence` (the sequence number, hex), `ctl.entries`
 /// (the number of trusted subjects); not_before is thisUpdate and not_after nextUpdate. A token the decoder refuses is a failed
 /// decode that is not a certificate.
-[[nodiscard]] inline ObjectRecord decode_ctl(std::span<const unsigned char> der) {
+[[nodiscard]] inline ObjectRecord decode_ctl(std::span<const unsigned char> der, Budget& budget) {
     ObjectRecord rec;
     rec.id = object_id(der);
-    return detail::sr_ctl(rec, der).value_or(rec);
+    return detail::sr_ctl(rec, der, budget).value_or(rec);
 }
 
 /// Decodes an RFC 3161 timestamp token (content type 1.2.840.113549.1.9.16.1.4, a TSTInfo). Fields: `tst.policy`,
 /// `tst.serial` (hex), `tst.hash_alg` (the message imprint's algorithm), `tst.tsa` (the TSA's name when the token
 /// names one); not_before is genTime. A token the decoder refuses is a failed decode that is not a certificate.
-[[nodiscard]] inline ObjectRecord decode_timestamp_token(std::span<const unsigned char> der) {
+[[nodiscard]] inline ObjectRecord decode_timestamp_token(std::span<const unsigned char> der, Budget& budget) {
     ObjectRecord rec;
     rec.id = object_id(der);
-    return detail::sr_timestamp(rec, der).value_or(rec);
+    return detail::sr_timestamp(rec, der, budget).value_or(rec);
 }
 
 } // namespace yuzu::shared::cert

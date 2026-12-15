@@ -57,8 +57,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     const std::span<const unsigned char> body(data + 1, size - 1);
     const std::string_view text(reinterpret_cast<const char*>(data + 1), size - 1);
     switch (data[0] % 4) {
-    case 0:
-        if (const auto sd = cms::read_signed_data(body)) {
+    case 0: {
+        auto read_budget = yuzu::shared::cert::production_budget({}, {});
+        if (const auto sd = cms::read_signed_data(body, read_budget)) {
             require(inside(body, sd->econtent));
             for (const auto& c : sd->certificates)
                 require(inside(body, c));
@@ -66,6 +67,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 require(inside(body, s.issuer) && inside(body, s.serial) && inside(body, s.unsigned_attrs));
         }
         break;
+    }
     case 1: {
         auto budget = yuzu::shared::cert::production_budget({}, {});
         const auto roles = cms::signer_roles(body, budget);

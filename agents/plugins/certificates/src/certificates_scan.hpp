@@ -318,10 +318,15 @@ inline constexpr std::array<shc::Kind, 6> kRelativeKinds = {shc::Kind::crl,     
                                                             shc::Kind::ocsp_response, shc::Kind::ctl, shc::Kind::timestamp_token};
 
 /// The first of `kinds` whose decoder accepts `bytes` (decode_object: `walked_as_certificate` is the acceptance), or none.
-[[nodiscard]] inline std::optional<shc::Kind> first_accepting(std::string_view bytes, std::span<const shc::Kind> kinds) {
-    for (const shc::Kind kind : kinds)
-        if (ssh::decode_object(kind, as_bytes(bytes), std::nullopt).walked_as_certificate)
+/// The decoders read under the file's `budget`: a refusal of it ends the search, and the caller names it.
+[[nodiscard]] inline std::optional<shc::Kind> first_accepting(std::string_view bytes, std::span<const shc::Kind> kinds,
+                                                              shc::Budget& budget) {
+    for (const shc::Kind kind : kinds) {
+        if (!budget.ok())
+            break;
+        if (ssh::decode_object(kind, as_bytes(bytes), std::nullopt, budget).walked_as_certificate)
             return kind;
+    }
     return std::nullopt;
 }
 
@@ -334,14 +339,15 @@ inline void add_pem_relatives(std::string_view text, cd::ParsedFile& out, shc::B
     const shc::PemScan scan = shc::scan_pem_relatives(text, budget); // each decoded body is a SecretBytes: wiped when the scan ends
     for (const shc::PemBlock& block : scan.blocks) {
         const shc::Kind kind = *shc::relative_pem_kind(block.label); // scan_pem_relatives frames no other label
-        if (!block.der || !first_accepting(block.der->view(), std::span<const shc::Kind>(&kind, 1))) {
+        if (!block.der || !first_accepting(block.der->view(), std::span<const shc::Kind>(&kind, 1), budget)) {
+            if (!budget.ok()) // refused by the budget, not malformed: named below, and the file's read ends
+                break;
             cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
             continue;
         }
         out.objects.push_back(ssh::detail::object_of(block.der->view(), kind, block.offset, std::nullopt, "pem", false));
     }
-    if (scan.cut)
-        cd::detail::push_unique(out.gaps, {"partial", std::string(shc::budget_reason(budget.stopped()))});
+    gap_of_budget(out, budget);
 }
 
 [[nodiscard]] inline bool has_relative_extension(const std::string& name) {
@@ -666,7 +672,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
 
     // the DER of a relative that no decoder before it claimed: the object of the first decoder that accepts the bytes
     const auto relative_der = [&] {
-        const auto kind = detail::first_accepting(bytes, detail::kRelativeKinds);
+        const auto kind = detail::first_accepting(bytes, detail::kRelativeKinds, budget);
         if (kind)
             out.objects.push_back(ssh::detail::object_of(bytes, *kind, 0, std::nullopt, "der", false));
         return kind.has_value();
@@ -704,8 +710,12 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         return out;
     }
     case Magic::cvc: {
-        if (shc::Kind kind = shc::Kind::cvc; detail::first_accepting(bytes, std::span<const shc::Kind>(&kind, 1))) {
+        if (shc::Kind kind = shc::Kind::cvc; detail::first_accepting(bytes, std::span<const shc::Kind>(&kind, 1), budget)) {
             out.objects.push_back(ssh::detail::object_of(bytes, kind, 0, std::nullopt, "der", false));
+            return out;
+        }
+        if (!budget.ok()) { // the decode was refused, not declined
+            detail::gap_of_budget(out, budget);
             return out;
         }
         unsupported();
@@ -721,8 +731,9 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
             detail::set_format(*p7, "pkcs7");
             // a SignedData that carries a trust list or a timestamp token is that object too, first; its certificates are the
             // ones the PKCS#7 reader just returned
-            if (const auto kind = detail::first_accepting(bytes, std::span<const shc::Kind>(detail::kRelativeKinds).last(2)))
+            if (const auto kind = detail::first_accepting(bytes, std::span<const shc::Kind>(detail::kRelativeKinds).last(2), budget))
                 p7->objects.insert(p7->objects.begin(), ssh::detail::object_of(bytes, *kind, 0, std::nullopt, "pkcs7", false));
+            detail::gap_of_budget(*p7, budget);
             return std::move(*p7);
         }
         if (auto p12 = keystore::parse_pkcs12(bytes, budget, scratch, operator_password)) {
@@ -731,6 +742,10 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         }
         if (relative_der())
             return out;
+        if (!budget.ok()) { // the decode was refused, not declined
+            detail::gap_of_budget(out, budget);
+            return out;
+        }
         unsupported();
         return out;
     }

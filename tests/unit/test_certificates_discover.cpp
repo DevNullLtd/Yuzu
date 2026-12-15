@@ -79,7 +79,7 @@ cd::Request request_of(std::map<std::string, std::string> params = {}) {
 }
 
 /// A decoder over fake bytes: the id is the hash of the bytes, the subject the bytes as text.
-sc::ObjectRecord fake_decode(sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t>) {
+sc::ObjectRecord fake_decode(sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t>, sc::Budget&) {
     sc::ObjectRecord rec;
     rec.id = sc::object_id(bytes);
     rec.decode = sc::DecodeStatus::ok;
@@ -549,7 +549,7 @@ TEST_CASE("discover slices: an object whose row group is several slices pages in
     std::vector<cd::Source> plan = {src};
     const auto req = request_of();
     auto env = env_for(req, &plan, 2u << 20, 512u << 10);
-    env.decode = [](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t>) {
+    env.decode = [](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t>, sc::Budget&) {
         sc::ObjectRecord rec;
         rec.id = sc::object_id(bytes);
         rec.decode = sc::DecodeStatus::ok;
@@ -635,7 +635,7 @@ TEST_CASE("discover slices: the object replaced between two slices starts at row
     std::vector<cd::Source> plan = {src};
     const auto req = request_of();
     auto env = env_for(req, &plan, 600u << 10, 300u << 10);
-    env.decode = [](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t>) {
+    env.decode = [](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t>, sc::Budget&) {
         sc::ObjectRecord rec;
         rec.id = sc::object_id(bytes);
         rec.decode = sc::DecodeStatus::ok;
@@ -928,7 +928,7 @@ TEST_CASE("discover slices: a file whose stamp moved restarts, with generation +
     std::vector<cd::Source> plan = {src};
     const auto req = request_of();
     auto env = env_for(req, &plan, 400u << 10, 300u << 10);
-    env.decode = [](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t>) {
+    env.decode = [](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t>, sc::Budget&) {
         sc::ObjectRecord rec;
         rec.id = sc::object_id(bytes);
         rec.decode = sc::DecodeStatus::ok;
@@ -1191,10 +1191,10 @@ TEST_CASE("discover slices: an object that cannot be decoded is one gap, and the
     const auto req = request_of();
     // small slices, so the cursor passes the poisoned object: a replay must not meet it again
     auto env = env_for(req, &plan, 24u << 10, 8u << 10);
-    env.decode = [&](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of) {
+    env.decode = [&](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of, sc::Budget& dbudget) {
         if (std::string(bytes.begin(), bytes.end()) == "poison")
             throw std::runtime_error("a decoder fault on one object");
-        return fake_decode(sc::Kind::x509, bytes, as_of);
+        return fake_decode(sc::Kind::x509, bytes, as_of, dbudget);
     };
     const auto answers = run_all(env, {}, 200);
     REQUIRE(answers.size() < 200); // finished: no slice repeated for ever
@@ -1217,6 +1217,75 @@ TEST_CASE("discover slices: an object that cannot be decoded is one gap, and the
     CHECK(states["win:B"].count("partial/read_failed") == 1);
     CHECK(answers.back().trailer().ends_with("|coverage=partial"));
     CHECK(answers.back().trailer().starts_with("discover|ok|-|seq="));
+}
+
+TEST_CASE("discover slices: a stop that lands inside one object's decode leaves it with no row, and the next slice decodes it",
+          "[certificates_discover][budget]") {
+    FakeStore a;
+    for (int i = 0; i < 5; ++i)
+        a.certs.push_back("cert-" + std::to_string(i));
+    std::vector<cd::Source> plan = {keyed("win:A", "machine", a)};
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    bool stop = false;
+    env.stop = [&] { return stop; };
+    int decodes = 0;
+    std::string cut_object; // the store lists by identity, so the third decode is whichever object that is
+    env.decode = [&](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of, sc::Budget& dbudget) {
+        if (++decodes == 3) {
+            cut_object.assign(bytes.begin(), bytes.end());
+            stop = true;         // the action's stop lands while this object is decoded
+            (void)dbudget.step(); // and the decoder's first nested read sees it
+        }
+        return fake_decode(sc::Kind::x509, bytes, as_of, dbudget);
+    };
+    const Answer one = run(env, req);
+    std::set<std::string> ids;
+    for (const auto& r : one.rows)
+        if (r.starts_with("cert|") && col(r)[1].size() == 64)
+            ids.insert(col(r)[1]);
+    CHECK(ids.size() == 2); // the objects before the cut object only
+    CHECK(ids.count(sc::object_id(bytes_of(cut_object))) == 0);
+    REQUIRE_FALSE(one.cursor().empty()); // the cut object is read again from the cursor
+    stop = false;
+    const Answer two = run(env, request_of({{"cursor", one.cursor()}}));
+    for (const auto& r : two.rows)
+        if (r.starts_with("cert|") && col(r)[1].size() == 64)
+            ids.insert(col(r)[1]);
+    CHECK(ids.size() == 5); // every object once, the cut one included
+    CHECK(ids.count(sc::object_id(bytes_of(cut_object))) == 1);
+    CHECK(two.cursor().empty());
+    CHECK(decodes == 3 + 3); // the third object decoded again with the two after it
+}
+
+TEST_CASE("discover slices: a decode the budget refuses for a cap is the source's partial with the budget's reason, not a malformed object",
+          "[certificates_discover][budget]") {
+    FakeStore a;
+    for (int i = 0; i < 4; ++i)
+        a.certs.push_back("cert-" + std::to_string(i));
+    std::vector<cd::Source> plan = {keyed("win:A", "machine", a)};
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    env.decode = [&](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of, sc::Budget& dbudget) {
+        if (std::string(bytes.begin(), bytes.end()) == "cert-1")
+            (void)dbudget.admit_object(~std::uint64_t{0}); // a byte cap: the one object is over it
+        return fake_decode(sc::Kind::x509, bytes, as_of, dbudget);
+    };
+    const auto answers = run_all(env, {}, 50);
+    std::set<std::string> ids;
+    std::set<std::string> states;
+    for (const auto& ans : answers)
+        for (const auto& r : ans.rows) {
+            if (r.starts_with("cert|") && col(r)[1].size() == 64)
+                ids.insert(col(r)[1]);
+            if (r.starts_with("coverage|"))
+                states.insert(col(r)[3] + "/" + col(r)[4]);
+        }
+    CHECK(ids.size() == 3);
+    CHECK(ids.count(sc::object_id(bytes_of("cert-1"))) == 0);
+    CHECK(states.count("partial/resource_exhausted") == 1);
+    CHECK(states.count("partial/read_failed") == 0);
+    CHECK(answers.back().trailer().ends_with("|coverage=partial"));
 }
 
 TEST_CASE("discover slices: a property over its bound makes the source partial, whichever shell produced it",
@@ -1283,8 +1352,8 @@ TEST_CASE("discover slices: an object whose decode failed is delivered under a f
     std::vector<cd::Source> plan = {keyed("win:A", "machine", a)};
     const auto req = request_of({{"subject", "readable"}});
     auto env = env_for(req, &plan);
-    env.decode = [](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of) {
-        auto rec = fake_decode(sc::Kind::x509, bytes, as_of);
+    env.decode = [](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of, sc::Budget& dbudget) {
+        auto rec = fake_decode(sc::Kind::x509, bytes, as_of, dbudget);
         if (std::string(bytes.begin(), bytes.end()) == "unreadable") { // walks as a certificate, libcrypto rejects it
             rec.decode = sc::DecodeStatus::failed;
             rec.fields.clear();
@@ -1956,9 +2025,9 @@ TEST_CASE("discover slices: the driver hands each object's kind to the decoder",
     const auto req = request_of();
     auto env = env_for(req, &plan);
     std::vector<sc::Kind> seen;
-    env.decode = [&seen](sc::Kind kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of) {
+    env.decode = [&seen](sc::Kind kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of, sc::Budget& dbudget) {
         seen.push_back(kind);
-        auto rec = fake_decode(kind, bytes, as_of);
+        auto rec = fake_decode(kind, bytes, as_of, dbudget);
         rec.kind = kind;
         return rec;
     };
@@ -1978,9 +2047,9 @@ TEST_CASE("discover slices: an over-bound object keeps its kind on the cert row 
     const auto req = request_of();
     auto env = env_for(req, &plan);
     int decodes = 0;
-    env.decode = [&decodes](sc::Kind kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of) {
+    env.decode = [&decodes](sc::Kind kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of, sc::Budget& dbudget) {
         ++decodes;
-        return fake_decode(kind, bytes, as_of);
+        return fake_decode(kind, bytes, as_of, dbudget);
     };
     const auto answers = run_all(env);
     REQUIRE(answers.size() == 1);
@@ -1995,8 +2064,8 @@ TEST_CASE("discover slices: an SSH blob its decoder refuses is not delivered and
     std::vector<cd::Source> plan = {kinds_source({sc::Kind::ssh_key, sc::Kind::ssh_cert})};
     const auto req = request_of();
     auto env = env_for(req, &plan);
-    env.decode = [](sc::Kind kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of) {
-        auto rec = fake_decode(kind, bytes, as_of);
+    env.decode = [](sc::Kind kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of, sc::Budget& dbudget) {
+        auto rec = fake_decode(kind, bytes, as_of, dbudget);
         rec.kind = kind;
         if (kind == sc::Kind::ssh_key) { // the decoder refused it: failed, and not an object of its kind
             rec.decode = sc::DecodeStatus::failed;
