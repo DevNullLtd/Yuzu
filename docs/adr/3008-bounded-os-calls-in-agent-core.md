@@ -202,7 +202,7 @@ One macOS read of the file search (`yuzu::agent`, `macos_firmlinks_read.hpp`, th
 
 | Function (`yuzu::agent`) | Header | Constant | Deadline | Slot | One deadline covers |
 |---|---|---|---|---|---|
-| `read_macos_firmlinks` | `macos_firmlinks_read.hpp` | `kFirmlinksReadDeadline` | 2000 ms | `g_firmlinks_slot` | one no-follow read of `/usr/share/firmlinks` and an `lstat` of both sides of each probeable pair |
+| `read_macos_firmlinks` | `macos_firmlinks_read.hpp` | `kFirmlinksReadDeadline` | 2000 ms | `g_firmlinks_slot` | one no-follow read of `/usr/share/firmlinks` and an open of both sides of each probeable pair as directories, with no link at any hop |
 
 Measurement for `read_macos_firmlinks` (2026-12-14, one macOS 27.2.1 arm64 host under a build load, a debug build of agent-core, a list of 19 pairs of which 18 verified; a throwaway program with the same call, not committed): 96 calls in eight processes, the first call of each included, every one answered `Completed` with a verified list. The calls took 0.111 ms at the fastest, about 0.12 ms at the median and 1.742 ms at the slowest, the first call of one process. `kFirmlinksReadDeadline` holds only if the worst healthy time is 500 ms or less (4x, D6): it is, by a factor of about 290, so the constant stays at 2000 ms. Not covered: a host whose root volume is slow or network-backed, and a cold boot.
 

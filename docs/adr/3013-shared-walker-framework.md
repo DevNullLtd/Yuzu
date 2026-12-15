@@ -132,10 +132,10 @@ engineering choice.
 
 ### D6. A search starts from a root the caller names, or from every local volume
 
-A search covers either one root the caller names, or every eligible local volume on the device. Both are
+A search covers either one root the caller names, or the eligible local volumes on the device (at most 64 per search). Both are
 spelled the same way on every operating system. The framework decides which volumes are eligible: fixed
 local disks whose filesystem is on an allow-list; never a network mount, a pseudo-filesystem or a cloud placeholder it would
-have to recall. A volume it cannot search is reported as not searched, with its cause, so a device whose
+have to recall. A volume it cannot search is reported as not searched, with its cause, while it is inside the cap (a volume past the cap is counted and makes the verdict partial, with no row), so a device whose
 only volume is unsupported is visibly different from one with nothing to find. Where an operating system
 presents one disk under several names (snapshots, firmlinked data volumes, bind mounts), the framework
 searches each distinct searchable tree once. Equivalent views of the same tree are searched once; separate

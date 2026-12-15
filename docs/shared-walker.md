@@ -160,7 +160,7 @@ device's outcome.
 
 - **Trial.** A job of up to five devices starts running; a larger one first runs on five devices as a trial.
 - **Confirmation.** A job over 100 distinct devices needs `confirm: true` on the create request, once.
-- **Root.** A job's root is a search's root: an absolute path, or `*` for every local volume of each device.
+- **Root.** A job's root is a search's root: an absolute path, or `*` for the eligible local volumes of each device, at most 64 of them: a volume past the cap, or one that cannot be placed in the plan, is counted and makes the verdict partial, without a row of its own.
 - **Approval.** An administrator's job starts at once. Anyone else makes two requests: the first returns an
   `approval_id`, a different person approves it, and the second spends it. One approval covers the job's
   slices for the cover window stated in the REST reference.
