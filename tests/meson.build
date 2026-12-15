@@ -428,6 +428,10 @@ agent_test_exe = executable(
     'unit/test_guardian_emit_seq.cpp',
     'unit/test_guardian_boot_epoch.cpp',
     'unit/test_guardian_spark_runtime.cpp',
+    'unit/test_guardian_fix_signal.cpp',
+    'unit/test_guardian_fix_coordinator.cpp',
+    'unit/test_guardian_fix_wiring.cpp',
+    'unit/test_guardian_fix_actions_win.cpp',
     'unit/test_guardian_state_reader.cpp',
     'unit/test_guardian_convergence_scheduler.cpp',
     'unit/test_guardian_io_executor.cpp',
@@ -2015,6 +2019,10 @@ if build_server
       'unit/server/test_outbound_http_client.cpp', # #8209: harden_outbound_client policy over a loopback httplib::Server (no PG)
       'unit/server/test_outbound_close_guard.cpp', # #9380: outbound close guard (SO_LINGER release decided at return) over loopback TCP; reads YUZU_SERVER_SRC_DIR (no PG)
       'unit/server/test_outbound_send_outcome.cpp', # #9380: outbound send outcome taxonomy + classify, exhaustive fact walk (pure, no socket, no PG)
+      'unit/server/fake_vendor/fake_vendor.cpp', # #9380: loopback fake vendor fixture (raw sockets + OpenSSL server) for the outbound transport tests
+      'unit/server/fake_vendor/test_fake_vendor.cpp', # #9380: [fake_vendor] fixture self-tests (no PG)
+      'unit/server/test_outbound_transport.cpp', # #9380: outbound transport over the fake vendor, [outbound_transport] (no PG)
+      'unit/server/test_outbound_transport_partb.cpp', # #9380: outbound transport Part B (N-run timing and fault runs), hidden tag [outbound_transport_partb][.] (no PG)
       'unit/server/test_http_response_policy.cpp', # HEAD refusal + measured-quality brotli composed into HttplibRouteSink (pure, no socket, no PG)
       'unit/server/test_model_param_to_params.cpp', # model_detail::to_params: key-sorted copy of httplib params for the pure parsers (no PG)
       'unit/server/test_step_up_null_store.cpp', # the two unwired-auth-store 503 sites (server.cpp step_up_fn, auth_routes elevation_step_up); [stepup][null_store] pure + [pg] route cases
@@ -2170,6 +2178,7 @@ if build_server
       'unit/server/test_checked_pending_count.cpp', # #2146 D7: MCP approval mint pending-count throw-folding wrapper
 
       'unit/server/test_execution_event_bus.cpp',
+      'unit/server/test_sse_blocked_writer.cpp', # a slow SSE client's socket write must not hold a publisher: shared provider, take_queued_events, execution bus sweep
       'unit/server/test_approval_manager.cpp',
       'unit/server/test_approval_manager_bound.cpp', # #6062: origin-declared consume, bound request, excluded roots
       'unit/server/test_approval_read_tier.cpp', # #4654: the approval read tier (full vs reduced) pure rule
@@ -2211,6 +2220,10 @@ if build_server
       'unit/server/test_analytics_sink_destination.cpp', # #8277: ClickHouse sink destination guard (parse table, vetted refusal, pin, over-cap, redirect, log hygiene)
       'unit/server/test_directory_sync_tenant.cpp', # #8277: Entra tenant id shape check (pure)
       'unit/server/test_outbound_destination_guard.cpp', # (#4816): pure webhook/offload destination-address guard (refused tier, resolve-once pin)
+      'unit/server/test_outbound_encoders.cpp', # outbound REST engine (PR 1.1a): position-specific encoders + path canonicalisation (pure, no PG)
+      'unit/server/test_outbound_strict_json.cpp', # outbound REST engine (PR 1.1a): strict JSON parser cases (pure, no PG)
+      'unit/server/test_outbound_registry.cpp', # outbound REST engine (PR 1.1b): closed registry vocabulary, names, contract rows, reserved headers (pure, no PG)
+      'unit/server/test_outbound_definition_validate.cpp', # outbound REST engine (PR 1.1b): request definition model and load-time validation (pure, no PG)
       'unit/server/test_oidc_egress_policy.cpp', # #5692: pure address-class policy for OIDC fetches
       'unit/server/test_oidc_egress.cpp', # #5692: the policy applied to real fetches (pin, refusal, cross-host)
       'unit/server/test_bounded_resolver.cpp', # bounded resolver + resolver error classifier
@@ -2328,6 +2341,7 @@ if build_server
       'unit/server/test_device_routes.cpp',
       'unit/server/test_device_lens_routes.cpp', # ADR-0031 WS-A4 wave 2: DEX/Guardian device lenses (no public twin — outside the seam)
       'unit/server/test_hardware_list_model.cpp', # round-3: Hardware CI list/record pure model
+      'unit/server/test_hardware_actions_model.cpp', # the action catalogue shared by the lens and its twins
       'unit/server/test_bulk_ci_page_model.cpp', # bulk device-CI keyset page: params, cursor, scope walk, JSON
       'unit/server/test_device_removals_page_model.cpp', # device removals feed page model: params, cursor, page walk, refusals, JSON
       'unit/server/test_device_removals_feed_pg.cpp', # [pg] the removals feed over a real store: decommission, then read it back
@@ -2337,6 +2351,8 @@ if build_server
       'unit/server/test_quarantine_read_model.cpp', # Seam PR2: shared quarantine list JSON builder (key order, escaping)
       'unit/server/test_hardware_ui.cpp',         # round-3: Hardware CI list/record HTML fragment
       'unit/server/test_hardware_routes.cpp',     # round-3: Hardware CI list/record routes + REST twin
+      'unit/server/test_hardware_actions_routes.cpp', # GET /api/v1/hardware/{id}/actions: fake gates + [pg] real scoped gate
+      'unit/server/test_mcp_hardware_actions.cpp', # MCP list_device_actions: same object as the REST route, fake gates + [pg] real scoped gate
       'unit/server/test_mcp_tools_hardware.cpp',  # Seam PR2: list_hardware_ci / get_hardware_ci MCP twins (REST byte identity, fail-closed audit, confinement)
       'unit/server/test_software_sync_decision.cpp', # Software "Sync now": pure request grammar, partition, fleet-administrator and confirm rules, run key, join, cooldown, audit wording
       'unit/server/test_software_sync_runner.cpp',   # Software sync: the shared Runner (REST + MCP) - run key and join, cooldown, pacing ledger, live-send bound, audit-before-send
@@ -4223,13 +4239,26 @@ test('agent-only release lint',
 # already requires PyYAML at configure (server/core/meson.build), so the SKIP is
 # reached only where the server is not built, or where PyYAML was removed after
 # configure. Docs Lint runs it with
-# YUZU_REQUIRE_PYYAML=1, so the gating copy cannot skip. It takes about 9 s on
-# Linux and 17 s on Windows; the timeout leaves room for its overrun self-tests
-# to retry under load, and the file checks that
-# (test_overrun_budget_fits_meson_timeout).
+# YUZU_REQUIRE_PYYAML=1, so the gating copy cannot skip. Its git listing goes
+# through scripts/ci/bounded_git.py (#9637). It takes about 1 s on Linux and
+# 4 to 6 s on Windows; the timeout leaves room for one hung listing to be named
+# (tests/test_bounded_git.py checks that).
 test('metadata-action latest flavor lint',
   _python3_test,
   args: [files('test_metadata_action_flavor.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# The one bounded way the lints run git on the real repository (#9637):
+# scripts/ci/bounded_git.py's self-tests (overrun, environment, fsmonitor,
+# skip-worktree), and the check that every lint listing files with
+# `git ls-files` uses it or records why not. The timeout leaves room for its
+# overrun self-tests to retry under load, and the file checks that
+# (test_overrun_budget_fits_meson_timeout).
+test('bounded git helper',
+  _python3_test,
+  args: [files('test_bounded_git.py')],
   suite: 'docs',
   timeout: 60,
 )
@@ -4413,6 +4442,16 @@ test('compose wizard certs',
 test('shell bell script behaviour',
   _python3_test,
   args: [files('test_bell_script_behaviour.py')],
+  suite: ['server', 'docs'],
+  timeout: 60,
+)
+
+# Hardware Actions tab Run button: runs hwRunAction (cut from
+# server/core/src/guardian_page_ui.cpp) under node against a fake form and asserts the two
+# refusals (unreadable number, blank required field) and what is sent; skips (77) without node.
+test('hardware action run behaviour',
+  _python3_test,
+  args: [files('test_hw_run_action_behaviour.py')],
   suite: ['server', 'docs'],
   timeout: 60,
 )
@@ -5363,6 +5402,18 @@ test('server outbound destination guard wiring lexical gate (#8277)',
   timeout: 120,
 )
 
+# #9380: the outbound transport (outbound_transport.{hpp,cpp}) keeps httplib out of its header,
+# lets only outbound_transport.cpp and the outcome unit test include outbound_send_classify.hpp,
+# lets no other file under server/core/src include the transport header (unit tests include it
+# too), has one hardened client site with set_path_encode(false), cuts only through the close
+# guard and never follows a redirect. Lexical; carries its own mutation self-test.
+test('outbound transport lexical gate (#9380)',
+  _python3_test,
+  args: [files('test_outbound_transport_lexical.py')],
+  suite: 'docs',
+  timeout: 120,
+)
+
 # #8277: every outbound connection construct under agents/ is classified (guarded by the shared
 # destination guard, or intentionally fixed/local with a reason), guarded files call the guard, and
 # content_dist's clients never follow redirects. Lexical; carries its own mutation self-test.
@@ -5371,6 +5422,19 @@ test('agent outbound destination guard wiring lexical gate (#8277)',
   args: [files('test_outbound_destination_wiring_lexical.py')],
   suite: 'agent',
   timeout: 120,
+)
+
+# Outbound REST engine (PR 1.1a): the request-seam gate. The gate fails if a 1.1 file (the
+# encoders, strict JSON and their tests) includes httplib, pg/, a *_store.hpp, secret_codec,
+# secure_buffer or outbound_transport, or has a spdlog include or `spdlog::`; if an outbound_*
+# file or test under the scopes in the gate names a listed vendor word; or if the routed-concerns
+# row for the engine is missing or does not cite its contract doc. Lexical; carries its own
+# mutation self-tests.
+test('outbound REST engine seam lexical gate (PR 1.1a)',
+  _python3_test,
+  args: [files('test_outbound_seam_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
 )
 
 # The device tag key's custody rules (tag_key_store.hpp): no accessor returns the key bytes, every log
@@ -6511,7 +6575,7 @@ test('issue lifecycle docs',
   _python3_test,
   args: [files('test_issue_docs.py')],
   suite: 'docs',
-  timeout: 10,
+  timeout: 30,  # room for one bounded git listing (tests/test_bounded_git.py)
 )
 
 # The old standalone containment agent plugin is removed and nothing names it again (device
@@ -6762,6 +6826,14 @@ test('file_search source tripwire selftest',
 test('forensics tier wiring lexical',
   _python3_test,
   args: [files('test_forensics_tier_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+# #2146: server.cpp's wiring of the device action list and its definition-parameter rule. Self-checks
+# by deleting each pinned statement in memory; also runs in .github/workflows/docs-lint.yml.
+test('device actions wiring lexical',
+  _python3_test,
+  args: [files('test_device_actions_wiring_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )

@@ -84,6 +84,7 @@
 #include <yuzu/agent/guardian_rebuild_tally.hpp> // GuardianRebuildReason (#5719)
 
 #include "guardian_emit_seq.hpp"    // GuardianEmitSeqSource (UP-14)
+#include "guardian_fix_types.hpp"   // FixSignal
 #include "guardian_io_executor.hpp" // GuardianIoExecutor, IoClass (#2233 item 3)
 #include "guardian_journal_format.hpp" // JournalRecord + caps (item 7 PR-Ag)
 #include "guardian_outbox.hpp"
@@ -118,11 +119,6 @@
 namespace yuzu::agent {
 
 class SparkKeyRuleIndex; // spark_key_rule_index.hpp (fwd - kept out of this header's include set)
-
-/// Why an evaluation is running. Initial and Convergence come from the runtime /
-/// scheduler; Event comes from a SparkEvent hint. The verdict path is identical
-/// (always a live re-read); the reason only tunes pending-initial bookkeeping.
-enum class EvalReason { Initial, Event, Convergence };
 
 /// What the file reader must resolve for a key. One watcher serves rules with
 /// different caps, so the reader hashes ONCE at the largest admitting cap and the
@@ -347,6 +343,8 @@ public:
         /// Checked on every Unknown pass regardless of reason or enqueue outcome
         /// (#2992). 0 disables the elapsed-time demotion arm.
         std::uint64_t pending_demote_ms{120'000};
+        /// How long a service may stay between two states before it reads as unreadable.
+        std::uint64_t service_pending_hold_ms{30'000};
         /// UP-14: the engine-owned emit ordinal this runtime stamps OutboxEntry::seq /
         /// boot_epoch from, shared with the legacy sink executor so one sequence covers both
         /// emit paths. Null means a private epoch-0 source: seq is still drawn (the cross-lane
@@ -466,15 +464,17 @@ public:
     /// (it observes the stopping flag and commits nothing).
     void on_event(const SparkEvent& ev);
 
-    /// Evaluate every active rule on `key` against a single live re-read. The sole
-    /// eval path for all reasons. Serialised per key; commits a verdict to the
+    /// Evaluate every active rule on `key` against a single live re-read. A rule that `pre`
+    /// (used only during the call) says wrote is judged by its read from before that write,
+    /// and if every rule has one there is no live read. The sole eval path for all reasons. Serialised per key; commits a verdict to the
     /// outbox (or a health event on Unknown). No-op if stopping or the key is gone.
     /// `trigger` (#4606 criterion-10): the T_mechanism/T_handler context this pass was
     /// invoked with, when it was invoked from on_event() for a real Fired SparkEvent;
     /// absent for a Convergence-reason (or other no-event) pass. Purely diagnostic —
     /// never consulted by any eval/dispatch/commit decision.
     void evaluate_key(const std::string& key, EvalReason reason,
-                       std::optional<EvalTrigger> trigger = std::nullopt);
+                       std::optional<EvalTrigger> trigger = std::nullopt,
+                      const FixPreRead* pre = nullptr);
 
     /// #2818 poll backstop: scan every armed key and query the backend's
     /// subscription_health() for it, cheaply (no I/O). A Dead subscription is
@@ -1303,6 +1303,49 @@ public:
     /// GuardianEngine's drain worker (rung 7.5) wake immediately instead of
     /// waiting for the next reconnect or periodic tick. Pass {} to clear.
     void set_outbox_enqueue_waker(std::function<void()> waker);
+    /// The consumer of fix signals: one batch per evaluate_key pass that evaluated an
+    /// enforce Registry or Service rule. It is called on the evaluating thread with this
+    /// key's eval_mu held and registry_mu_ released. It must not throw, must not block,
+    /// and must not call evaluate_key (self-deadlock on eval_mu). still_current() is safe.
+    /// With no observer set, no signal is built. With one set, a drift whose signal was
+    /// built is NOT enqueued by the evaluation: the observer reports it via report_fix(),
+    /// and if the observer throws, the runtime sends the drift itself.
+    using FixObserver = std::function<void(const std::vector<FixSignal>&)>;
+    void set_fix_observer(FixObserver observer);
+    /// Given a Registry or Service event, the dispatcher may take it (true): another
+    /// thread fixes first, then calls the report function with what it read, which
+    /// evaluates the event. False = the event thread evaluates it. Pass {} to clear.
+    using FixReport = std::function<void(const FixPreRead&)>;
+    using FixDispatch = std::function<bool(const std::string&, FixReport)>;
+    void set_fix_dispatcher(FixDispatch dispatcher);
+    /// A fix of `rule_id` just succeeded: a compliant read is not a new edge. The result
+    /// record says so when it is stored; this covers the time until then.
+    void mark_fixed(const std::string& rule_id, std::uint64_t generation);
+
+    /// The next pass over `rule_id` that reaches a verdict sends it, changed or not.
+    void forget_sent_verdict(const std::string& rule_id, std::uint64_t generation);
+    /// guard.unhealthy for a rule whose fix write is not finished past its deadline.
+    /// False = the outbox refused it. A stale generation returns true: nothing is sent.
+    [[nodiscard]] bool report_fix_stalled(const std::string& rule_id, std::uint64_t generation);
+    /// A push re-delivered this unchanged rule on purpose: its next fix signal says so, and
+    /// the fix path restarts its retry policy.
+    void mark_repushed(const std::string& rule_id);
+    [[nodiscard]] bool repush_marked_for_test(const std::string& rule_id) const;
+
+    /// True while `generation` is the active generation of `rule_id`.
+    [[nodiscard]] bool still_current(const std::string& rule_id, std::uint64_t generation) const;
+
+    /// Buffer the fix observer's record for an armed generation: a fix result, or the
+    /// plain drift. For a signalled drift this is the only drift report, because the
+    /// evaluation does not enqueue its own. False = the outbox is full, try again.
+    /// True otherwise. A record of a write already made is buffered even for a stale
+    /// generation; any other stale record, and anything while stopping, is dropped.
+    [[nodiscard]] bool report_fix(const std::string& rule_id, std::uint64_t generation,
+                                  const GuardDrift& record, std::int64_t detected_wall_ns);
+    /// Test seam: the next signal build fails as an allocation failure would.
+    void fail_next_fix_signal_for_test() {
+        fail_next_fix_signal_for_test_.store(true, std::memory_order_relaxed);
+    }
     /// Test seam: a copy of the currently-installed waker.
     [[nodiscard]] std::function<void()> outbox_enqueue_waker_for_test() const;
     /// Count of Lifecycle audit entries rejected for capacity (arm/disarm still
@@ -1389,6 +1432,11 @@ private:
         /// keys_with_forced_verdict(). force_verdict stays set; a pass that runs for another
         /// reason still serves it. Cleared with force_verdict, or by a new request (a new SET).
         bool force_verdict_deferred{false};
+        /// A fix record or an old generation's result was sent over an unreadable rule:
+        /// the next Unknown pass sends guard.unhealthy again, whatever the refresh clock.
+        bool unhealthy_resend{false};
+        /// A push re-delivered this unchanged rule; the next fix signal says so.
+        bool fix_repushed{false};
     };
 
     /// M1 item (b) bookkeeping for one rule_id still awaiting its first Known eval.
@@ -1414,6 +1462,8 @@ private:
     /// evaluate_key pass (read + fan-out + commit) for this key. Heap-stable
     /// (shared_ptr) because it holds a mutex.
     struct PerKey {
+        /// First of an unbroken run of mid-transition service reads. registry_mu_.
+        std::optional<std::chrono::steady_clock::time_point> svc_pending_since;
         SparkSpec spec;
         std::uint64_t subscription{0};
         std::mutex eval_mu;
@@ -1443,6 +1493,10 @@ private:
         /// probe repair on the thread that is attaching.
         GuardianRebuildReason unhealthy_why{GuardianRebuildReason::None};
     };
+
+    /// An evaluation gave this rule no verdict: count it toward leaving the priority lane.
+    void note_unanswered_initial_locked(PerKey& pk, const std::string& rule_id, EvalReason reason,
+                                        std::chrono::steady_clock::time_point now);
 
     /// rung 9c R5.2: the per-key claim/queue state machine (replaces #2233 item 3's
     /// single-slot `arming_keys_` busy marker). One KeyClaim is one operation a
@@ -2990,6 +3044,10 @@ private:
     /// registry_mu_: evaluate_key's commit section, attach_rule, detach_rule[_locked]).
     /// Called outside BOTH locks after any outbox_/lifecycle_log_ mutation.
     std::function<void()> outbox_enqueue_waker_;
+    FixObserver fix_observer_; ///< registry_mu_-guarded, like the wakers above
+    FixDispatch fix_dispatch_; ///< registry_mu_-guarded
+    bool dispatch_event(const std::string& key, const std::optional<EvalTrigger>& trigger);
+    std::atomic<bool> fail_next_fix_signal_for_test_{false};
     std::function<std::string()> agent_id_fn_;    ///< registry_mu_-guarded; wired by GuardianEngine::wire_spark_engine (#2237)
     /// #4045: baseline-on-arm captures awaiting the engine-owned persister, keyed by rule_id
     /// (registry_mu_-guarded). Bounded by the number of distinct rule_ids with a capture not
