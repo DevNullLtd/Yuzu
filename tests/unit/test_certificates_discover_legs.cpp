@@ -790,6 +790,26 @@ TEST_CASE("discover p11-kit parser: trust attributes, distrust-after times, and 
     CHECK(cd::parse_cert_file("other.pem", other, /*p11kit_only=*/false).objects.size() == 1);
 }
 
+TEST_CASE("parse_cert_file: a PEM block over the object bound is an object named by its id and length, never held",
+          "[certificates_discover][budget]") {
+    std::string body(sc::kMaxObjectBytes + 1, 'a');
+    std::string text = pem("CERTIFICATE", body);
+    const auto parsed = cd::parse_cert_file("big.pem", text);
+    CHECK(parsed.gaps.empty()); // not an unreadable block: a block over the bound
+    REQUIRE(parsed.objects.size() == 1);
+    CHECK(parsed.objects[0].der.empty());
+    REQUIRE(parsed.objects[0].over_bound.has_value());
+    CHECK(parsed.objects[0].over_bound->octets == body.size());
+    CHECK(parsed.objects[0].over_bound->id == object_id_of(body));
+    // the control: one octet less is held whole, with no identity of its own
+    body.pop_back();
+    text = pem("CERTIFICATE", body);
+    const auto held = cd::parse_cert_file("big.pem", text);
+    REQUIRE(held.objects.size() == 1);
+    CHECK(held.objects[0].der.size() == body.size());
+    CHECK_FALSE(held.objects[0].over_bound.has_value());
+}
+
 TEST_CASE("p11-kit: the stanzas are bounded by the read budget, and the file is partial with the budget's reason",
           "[certificates_discover][p11kit][budget]") {
     std::string text;

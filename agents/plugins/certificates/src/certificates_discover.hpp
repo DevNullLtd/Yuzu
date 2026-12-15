@@ -446,6 +446,7 @@ namespace ya = ::yuzu::agent;
 // must fail the build, not drift.
 static_assert(ya::kMaxTrustConstraintBytes == sc::kMaxPropBytes, "a trust constraint is a property: bounded alike");
 static_assert(ya::kMaxKeychainObjectBytes == sc::kMaxObjectBytes, "the keychain reader and the row layer bound an object alike");
+static_assert(sc::BudgetLimits{}.object == sc::kMaxObjectBytes, "the read budget and the row layer bound an object alike");
 
 [[nodiscard]] inline std::string_view key_association_name(ya::KeychainKeyAssociation a) noexcept {
     switch (a) {
@@ -594,6 +595,10 @@ struct FileObject {
     /// The object is delivered only from a read that covered the file to its end: a decoder that proves a file holds
     /// no secret packet can prove it only over the bytes it was given, so a cut read delivers none of these.
     bool needs_whole_file{false};
+    /// Set instead of `der` for an object that decodes to more than the object bound and was never held (a PEM body
+    /// hashed in a window, cert_object.hpp): its id and length are all that is known, and the driver reports it as
+    /// `skipped` with `over_object_bound`.
+    std::optional<sc::PemOversize> over_bound;
 };
 
 struct ParsedFile {
@@ -1442,10 +1447,10 @@ struct Located {
         for (std::size_t k = skip; k < found->parsed.objects.size(); ++k) {
             FileObject& o = found->parsed.objects[k];
             Item item;
-            item.id = sc::object_id(o.der.view());
+            item.id = o.over_bound ? o.over_bound->id : sc::object_id(o.der.view());
             item.kind = o.kind;
-            item.der_len = o.der.size();
-            item.over_object_bound = o.der.size() > sc::kMaxObjectBytes;
+            item.der_len = o.over_bound ? o.over_bound->octets : o.der.size();
+            item.over_object_bound = o.over_bound.has_value() || o.der.size() > sc::kMaxObjectBytes;
             if (!item.over_object_bound)
                 item.bytes = std::move(o.der);
             item.occ.source_kind = root.kind;
@@ -1512,6 +1517,13 @@ struct Located {
     if (bytes.find("-----BEGIN ") != std::string::npos) {
         const sc::PemScan scan = sc::scan_pem(bytes, budget);
         for (const sc::PemBlock& block : scan.blocks) {
+            if (block.oversize) { // over the object bound: never held, named by its id and length
+                FileObject o;
+                o.offset = block.offset;
+                o.over_bound = block.oversize;
+                out.objects.push_back(std::move(o));
+                continue;
+            }
             if (!block.der) {
                 detail::push_unique(out.gaps, {"partial", "unreadable_file"});
                 continue;

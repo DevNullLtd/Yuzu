@@ -140,24 +140,27 @@ Source login_source(const PlatformCtx& ctx) {
         std::vector<const sc::PemBlock*> blocks; // the blocks that frame, in order
         std::vector<std::string> ids;
         for (const sc::PemBlock& block : scan.blocks) {
-            if (!block.der) {
+            if (!block.der && !block.oversize) {
                 chunk.gaps.push_back({"partial", "unreadable_file"});
                 continue;
             }
             blocks.push_back(&block);
-            ids.push_back(sc::object_id({reinterpret_cast<const unsigned char*>(block.der->data()), block.der->size()}));
+            ids.push_back(block.oversize ? block.oversize->id
+                                         : sc::object_id({reinterpret_cast<const unsigned char*>(block.der->data()), block.der->size()}));
         }
         // the position names an index and the object there: a list that shifted between two slices is found by id
         for (std::size_t index = indexed_resume(position, ids); index < blocks.size(); ++index) {
             const sc::PemBlock& block = *blocks[index];
             Item item;
             item.id = ids[index];
-            item.bytes.assign(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(block.der->data()),
-                                                             block.der->size()));
-            item.der_len = item.bytes.size();
-            item.over_object_bound = item.bytes.size() > sc::kMaxObjectBytes;
-            if (item.over_object_bound)
-                item.bytes.clear();
+            item.over_object_bound = block.oversize.has_value();
+            if (block.der) {
+                item.bytes.assign(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(block.der->data()),
+                                                                 block.der->size()));
+                item.der_len = item.bytes.size();
+            } else {
+                item.der_len = block.oversize->octets; // never held: named by its id and length
+            }
             item.occ.source_kind = "user";
             item.occ.source_id = "mac:login";
             item.occ.store_id = lk.path;

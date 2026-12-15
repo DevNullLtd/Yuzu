@@ -101,6 +101,9 @@ struct BudgetLimits {
     std::uint64_t kdf_call = kKdfMaxIterations;
     std::uint64_t kdf_total = kKdfMaxTotalIterations;
     std::size_t kdf_safes = kKdfMaxEncryptedSafes;
+    /// The most octets one object is held whole: a body that decodes to more is hashed in windows and never held (a PEM
+    /// framing). It is the row layer's kMaxObjectBytes, pinned equal by a static_assert in certificates_discover.hpp.
+    std::uint64_t object = 4u * 1024 * 1024;
 };
 
 /// `safe` is a decrypt of one encrypted safe and counts against the safe limit.

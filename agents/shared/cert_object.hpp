@@ -23,7 +23,9 @@
  * can hold, asked BEFORE the block is held. A refusal (the one cap on certificates, the step limit, the action's
  * stop or deadline) ends the scan with `cut` set and the blocks framed so far kept: the budget is the one place
  * that names the reason, and the caller reads it through budget_reason(). A file's scan is bounded by the budget,
- * not by streaming: the blocks of a file are all held at once, up to the cap.
+ * not by streaming: the blocks of a file are all held at once, up to the cap. A body that can decode to more than the
+ * budget's object limit is not held at all: it is read through a fixed window, hashed, and returned as `oversize`
+ * (its id and length) with no `der`, so no allocation is the size of such a body.
  *
  * IDENTITY. `object_id` is the SHA-256 of an object's exact bytes, 64 lowercase hex digits. The identity
  * of one place an object sits is `occ_id`: the first 16 bytes of SHA-256 over the object id and the fields
@@ -178,11 +180,19 @@ struct Occurrence {
     return der::frame_object(bytes);
 }
 
+/// The identity of a body that decodes to more than the budget's object limit: it is never held, so it is named by what
+/// `object_id` would give the whole decoded body, and by its length.
+struct PemOversize {
+    std::string id;
+    std::uint64_t octets{0};
+};
+
 struct PemBlock {
     std::string label;
     std::size_t offset{0}; // of the BEGIN line, in the text scanned
     std::size_t length{0}; // from there to the end of the END line (or to where a malformed block stopped)
-    std::optional<SecretBytes> der; // the decoded body; empty for a malformed block
+    std::optional<SecretBytes> der; // the decoded body; empty for a malformed block, and for an oversize one
+    std::optional<PemOversize> oversize; // set instead of `der` when the body decodes to more than the object limit
 };
 
 struct PemScan {
@@ -212,16 +222,64 @@ inline constexpr std::size_t kMaxPemLabel = 64;
     return std::string_view::npos;
 }
 
-/// The octets the base64 text between `from` and `to` can decode to: its characters other than white space, in whole
-/// groups of four, three octets each (padding is not subtracted: an upper bound). No allocation.
+/// The octets the base64 text between `from` and `to` decodes to when it is well formed: its characters other than white
+/// space, in whole groups of four, three octets each, less one per trailing `=` (at most two). Text that is not whole
+/// groups, or whose padding is misplaced, is malformed and decodes to nothing: the figure is then only the bound the
+/// text could have had. No allocation.
 [[nodiscard]] inline std::uint64_t base64_octets(std::string_view text, std::size_t from, std::size_t to) noexcept {
     std::uint64_t chars = 0;
+    char last = 0, before = 0; // the last two characters other than white space
     for (std::size_t i = from; i < to; ++i) {
         const char c = text[i];
-        if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
             ++chars;
+            before = last;
+            last = c;
+        }
     }
-    return chars / 4 * 3;
+    const std::uint64_t pad = chars % 4 == 0 ? (last == '=' ? (before == '=' ? 2u : 1u) : 0u) : 0u;
+    return chars / 4 * 3 - pad;
+}
+
+/// The identity of the body between `from` and `to` without holding it: its base64 text is read through one window of
+/// kPemWindow characters and each window is decoded, hashed and dropped, so no allocation is the size of the body.
+/// nullopt when the body is not strict base64 (the whole of base64_decode's rules, applied across windows: padding
+/// only at the very end).
+[[nodiscard]] inline std::optional<PemOversize> hash_pem_body(std::string_view text, std::size_t from, std::size_t to) {
+    constexpr std::size_t kPemWindow = 4096; // a multiple of four
+    SecretBytes window;
+    window.reserve(kPemWindow);
+    Sha256 hash;
+    PemOversize out;
+    bool failed = false;
+    const auto drain = [&](bool final) {
+        if (window.empty())
+            return;
+        if (!final && window.view().back() == '=') // padding only ends the body
+            failed = true;
+        auto decoded = base64_decode<SecretBytes>(window.view());
+        if (!decoded)
+            failed = true;
+        else {
+            hash.update(decoded->data(), decoded->size());
+            out.octets += decoded->size();
+        }
+        window.clear();
+    };
+    for (std::size_t i = from; i < to && !failed; ++i) {
+        const char c = text[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+            continue;
+        window.push_back(c);
+        if (window.size() == kPemWindow)
+            drain(false);
+    }
+    if (!failed)
+        drain(true);
+    if (failed || out.octets == 0)
+        return std::nullopt;
+    out.id = hash.hex_digest();
+    return out;
 }
 
 /// The framing of `scan_pem`, for the labels `accept` names, into `scan`: every other label is counted in `other_blocks`.
@@ -253,7 +311,8 @@ void scan_pem_labelled_into(PemScan& scan, std::string_view text, Accept accept,
         const std::string end_marker = std::string(detail::kPemEnd) + std::string(label) + "-----";
         const std::size_t end = text.substr(0, limit).find(end_marker, body_start);
         // the octets the body can decode to, asked before the block is held; a block with no END holds none
-        if (!budget.admit_object(end == std::string_view::npos ? 0 : detail::base64_octets(text, body_start, end))) {
+        const std::uint64_t octets = end == std::string_view::npos ? 0 : detail::base64_octets(text, body_start, end);
+        if (!budget.admit_object(octets)) {
             scan.cut = true;
             return;
         }
@@ -266,6 +325,11 @@ void scan_pem_labelled_into(PemScan& scan, std::string_view text, Accept accept,
             continue;
         }
         block.length = end + end_marker.size() - at;
+        if (octets > budget.limits().object) { // never held whole: only its identity is kept
+            block.oversize = detail::hash_pem_body(text, body_start, end);
+            at = detail::next_begin(text, end + end_marker.size());
+            continue;
+        }
         SecretBytes stripped; // the body's base64 text
         stripped.reserve(end - body_start);
         for (std::size_t i = body_start; i < end; ++i) {
