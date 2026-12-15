@@ -703,7 +703,7 @@ TEST_CASE("a dashboard reader that stalls loses the oldest frames and is told ho
     const auto exec = r.ids.run;
     auto res = L.attach(exec, ExecutionOwnerRig::bearer(r.creds.mina));
     REQUIRE(res);
-    const int cap = static_cast<int>(ExecutionEventBus::kBufferCap);
+    const int cap = static_cast<int>(detail::kPerConnectionQueueCapDefault);
     for (int i = 0; i < cap + 5; ++i)
         L.publish_agent(exec, "a1");
 

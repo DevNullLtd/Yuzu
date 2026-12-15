@@ -82,22 +82,42 @@ private:
 
 // -- SSE sink state (per-connection, shared with content provider) -------------
 
-/// Default per-connection queue cap, used by routes that opt into slow-
-/// consumer protection. A slow / blackholed TCP consumer can otherwise
-/// grow `SseSinkState::queue` without bound (publisher runs synchronously
-/// under the bus channel mutex, listener enqueues, content provider may
-/// not drain for 3 s+ during `wait_for` waits). With ~hundreds of
-/// agentic clients per server, an unbounded queue is the primary memory
-/// growth risk on this path. 500 events is roughly half of
+/// Default per-connection queue cap. A slow / blackholed TCP consumer
+/// grows `SseSinkState::queue` while its content provider is inside a
+/// socket write (the publisher runs synchronously under the bus channel
+/// mutex and its listener enqueues; the provider writes with the connection
+/// mutex released, see `take_queued_events`). With ~hundreds of agentic
+/// clients per server, an unbounded queue is the primary memory growth risk
+/// on this path. 500 events is roughly half of
 /// `ExecutionEventBus::kBufferCap` — large enough to absorb a normal
-/// burst, small enough that a stalled consumer is dropped before any
-/// realistic OOM. governance round unhappy-R3 / sre-OBS-MED.
+/// burst. The count alone does not bound memory (see `kPerConnectionQueueBytesDefault`).
+/// Every SSE route except the MCP stream uses it, and every provider reports a drop with an
+/// `events-dropped` frame. governance round unhappy-R3 / sre-OBS-MED.
 inline constexpr std::size_t kPerConnectionQueueCapDefault = 500;
+
+/// Default per-connection queue BYTE budget, applied together with the count cap by every
+/// SSE route except the MCP stream. A count cap alone does not bound memory: one plugin output
+/// line can be 2 MiB (`kMaxOutputLineBytes`), and the legacy bus hands every `output`
+/// event to every open stream. With the per-principal stream limit (16) and the global
+/// one (128), 8 MiB keeps a stalled stream's queue, and the batch its provider holds, to a
+/// bounded share of memory. The size counted is the event as published: the legacy `output`
+/// event carries HTML-escaped text, which can be several times the raw line, so a line made
+/// of escaped characters can exceed the budget on its own. An event larger than the budget
+/// is dropped and counted.
+inline constexpr std::size_t kPerConnectionQueueBytesDefault = 8ull * 1024 * 1024;
 
 struct SseSinkState {
     std::mutex mu;
     std::condition_variable cv;
     std::deque<SseEvent> queue;
+    /// Bytes held in `queue` (event type + data), under `mu`. Kept only by `enqueue_capped`
+    /// calls that pass a byte budget, `requeue_unwritten` (given the same budget), and
+    /// `take_queued_events`, which clears it. A sink that uses a byte budget must add and remove
+    /// events only through those three: a queue swapped out directly leaves the count too high
+    /// (the stream then drops events for a queue that is empty), and one fed by a count-only call
+    /// leaves it too low (the budget no longer bounds the queue). A count-only sink (the MCP
+    /// stream) never touches it.
+    std::size_t queued_bytes = 0;
     std::atomic<bool> closed = false;
     /// The streamed-POST wake signal (2f PR 3b). The POST pump takes its frames
     /// from the BRIDGE, not from `queue`, so `queue` can never satisfy its wait
@@ -112,16 +132,17 @@ struct SseSinkState {
     /// Total events dropped before reaching this per-connection queue.
     /// Usually a drop-oldest on cap overflow (a slow consumer); the MCP
     /// stream also feeds it a rare producer-side post-commit enqueue
-    /// allocation failure (#2366) — same recovery either way. Routes that
-    /// enforce a cap use this counter to emit a synthetic `events-dropped`
-    /// envelope on the next provider invocation so the client knows a gap
-    /// exists. Routes that do NOT enforce a cap leave this at 0. Atomic so the listener
+    /// allocation failure (#2366) — same recovery either way. Every route
+    /// uses this counter to emit a synthetic `events-dropped` frame on the
+    /// next provider invocation so the client knows a gap exists. Atomic so the listener
     /// (publisher thread) and provider (httplib worker thread) can both
     /// touch it without taking `mu`.
     std::atomic<std::uint64_t> dropped_total{0};
     /// Sticky pre-emit slot for a synthetic envelope that MUST reach the
     /// client even under per-connection-queue overflow. Routes set this
-    /// during handler setup; the content provider drains it on first
+    /// during handler setup; the content provider of the route that sets it
+    /// (today `GET /api/v1/events` only; the shared `sse_content_provider` of the legacy
+    /// `/events` never reads it) drains it on first
     /// invocation BEFORE the bounded `queue` drain so the synthetic is
     /// never subject to `enqueue_capped`'s drop-oldest eviction. Set
     /// once per connection (or never); `take_pre_emit()` empties the
@@ -150,20 +171,78 @@ struct SseSinkState {
     }
 };
 
-/// Enqueue with drop-oldest cap. Routes that opt into slow-consumer
-/// protection call this from their bus listener instead of a raw
-/// `queue.push_back`. Lives next to `SseSinkState` so it's directly
-/// unit-testable; the `/api/v1/events` handler calls it via a capturing
-/// lambda. Holds the per-connection mutex, no condition_variable notify
-/// (the caller controls that — replay shouldn't wake the provider).
+/// Enqueue with drop-oldest bounds. Every SSE route calls this from its
+/// bus listener instead of a raw `queue.push_back`. Lives next to `SseSinkState` so it's
+/// directly unit-testable. The queue holds at most `cap` events and, when `max_bytes` is
+/// non-zero, at most `max_bytes` bytes; the oldest events are dropped to make room and
+/// counted in `dropped_total`. An event that alone exceeds `max_bytes` is dropped and
+/// counted. Holds the per-connection mutex, no condition_variable notify (the caller
+/// controls that — replay shouldn't wake the provider). The MCP stream passes no byte
+/// budget to its sink queue: its replay ring has its own byte cap.
 inline void enqueue_capped(const std::shared_ptr<SseSinkState>& state, SseEvent ev,
-                           std::size_t cap = kPerConnectionQueueCapDefault) {
+                           std::size_t cap = kPerConnectionQueueCapDefault,
+                           std::size_t max_bytes = 0) {
+    const std::size_t size = ev.event_type.size() + ev.data.size();
     std::lock_guard<std::mutex> lk(state->mu);
-    while (state->queue.size() >= cap) {
+    if (max_bytes != 0 && size > max_bytes) {
+        state->dropped_total.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    while (!state->queue.empty() &&
+           (state->queue.size() >= cap ||
+            (max_bytes != 0 && state->queued_bytes + size > max_bytes))) {
+        if (max_bytes != 0) {
+            const auto& front = state->queue.front();
+            state->queued_bytes -= front.event_type.size() + front.data.size();
+        }
         state->queue.pop_front();
         state->dropped_total.fetch_add(1, std::memory_order_relaxed);
     }
+    if (max_bytes != 0)
+        state->queued_bytes += size;
     state->queue.push_back(std::move(ev));
+}
+
+/// The bounds every SSE route except the MCP stream uses: `kPerConnectionQueueCapDefault` events
+/// and `kPerConnectionQueueBytesDefault` bytes.
+inline void enqueue_bounded(const std::shared_ptr<SseSinkState>& state, SseEvent ev) {
+    enqueue_capped(state, std::move(ev), kPerConnectionQueueCapDefault,
+                   kPerConnectionQueueBytesDefault);
+}
+
+/// The gap marker: `dropped` frames meant for THIS connection are not coming on it. An
+/// `execution_id` is added where the stream names one (ids are `[A-Za-z0-9_-]`, never escaped).
+inline std::string
+format_dropped_marker(std::uint64_t dropped, std::string_view execution_id = {},
+                      std::string_view reason = "per-connection queue cap exceeded") {
+    std::string out = "event: events-dropped\ndata: {";
+    if (!execution_id.empty())
+        out.append("\"execution_id\":\"").append(execution_id).append("\",");
+    std::format_to(std::back_inserter(out), "\"type\":\"events-dropped\",\"dropped_count\":{}",
+                   dropped);
+    out.append(",\"reason\":\"").append(reason).append("\"}\n\n");
+    return out;
+}
+
+/// The frame that tells a client `n` events were dropped from its queue, with no stream name.
+/// ONE builder: this is `format_dropped_marker` without an execution id.
+inline std::string events_dropped_frame(std::uint64_t n) { return format_dropped_marker(n); }
+
+/// Take everything queued for a connection, and release its mutex before the caller writes.
+///
+/// A content provider must never hold `state->mu` across a socket write. A bus listener
+/// takes that mutex to enqueue, and the publisher that called the listener is usually
+/// holding a bus-wide or per-run lock, so a client that reads slowly would make every
+/// publisher on that bus wait for its socket. The provider therefore moves the whole
+/// queue out under the mutex, lets go of it, and only then writes. `lk` must own
+/// `state.mu` on entry and does not on return.
+inline std::deque<SseEvent> take_queued_events(std::unique_lock<std::mutex>& lk,
+                                               SseSinkState& state) {
+    std::deque<SseEvent> batch;
+    batch.swap(state.queue);
+    state.queued_bytes = 0;
+    lk.unlock();
+    return batch;
 }
 
 // -- SSE helpers --------------------------------------------------------------
@@ -213,20 +292,6 @@ inline std::string format_sse(const SseEvent& ev) {
 
 // -- Batch writing, shared by the three rechecked providers (#7815) ----------
 
-/// The gap marker: `dropped` frames meant for THIS connection are not coming on it. An
-/// `execution_id` is added where the stream names one (ids are `[A-Za-z0-9_-]`, never escaped).
-inline std::string
-format_dropped_marker(std::uint64_t dropped, std::string_view execution_id = {},
-                      std::string_view reason = "per-connection queue cap exceeded") {
-    std::string out = "event: events-dropped\ndata: {";
-    if (!execution_id.empty())
-        out.append("\"execution_id\":\"").append(execution_id).append("\",");
-    std::format_to(std::back_inserter(out), "\"type\":\"events-dropped\",\"dropped_count\":{}",
-                   dropped);
-    out.append(",\"reason\":\"").append(reason).append("\"}\n\n");
-    return out;
-}
-
 /// A queued event of the two execution routes, whose `data` is `<id>\n<payload>`, as its wire
 /// frame (the `id:` line is what a browser resumes from).
 inline std::string format_id_prefixed_sse(const SseEvent& ev) {
@@ -274,17 +339,43 @@ SseBatchWrite write_sse_batch(httplib::DataSink& sink, const std::deque<SseEvent
 }
 
 /// Put the frames a pass did not write back at the FRONT of the queue (they are older than anything
-/// published since), under the same cap: the oldest are discarded and counted.
+/// published since), under the same bounds as `enqueue_capped`: the oldest are discarded and counted.
+/// `max_bytes` is the sink's byte budget (0 = none) and has NO default, as `sse_content_provider`'s
+/// `watch` has none: a sink with a budget has `queued_bytes` kept right here (`take_queued_events`
+/// cleared it when the batch was taken), and a count-only sink must pass 0 so that nothing is added
+/// that no one subtracts. A route uses `requeue_bounded`.
 inline void requeue_unwritten(const std::shared_ptr<SseSinkState>& state,
-                              std::deque<SseEvent>& batch, std::size_t from, std::size_t cap) {
+                              std::deque<SseEvent>& batch, std::size_t from, std::size_t cap,
+                              std::size_t max_bytes) {
+    const auto frame_bytes = [](const SseEvent& ev) {
+        return ev.event_type.size() + ev.data.size();
+    };
+    const auto first = batch.begin() + static_cast<std::ptrdiff_t>(from);
+    std::size_t added = 0;
+    if (max_bytes != 0) {
+        for (auto it = first; it != batch.end(); ++it)
+            added += frame_bytes(*it);
+    }
     std::lock_guard<std::mutex> lk(state->mu);
-    state->queue.insert(state->queue.begin(),
-                        std::make_move_iterator(batch.begin() + static_cast<std::ptrdiff_t>(from)),
+    state->queue.insert(state->queue.begin(), std::make_move_iterator(first),
                         std::make_move_iterator(batch.end()));
-    while (state->queue.size() > cap) {
+    // After the insert, so a throwing insert leaves the count where it was.
+    state->queued_bytes += added;
+    while (!state->queue.empty() &&
+           (state->queue.size() > cap || (max_bytes != 0 && state->queued_bytes > max_bytes))) {
+        if (max_bytes != 0)
+            state->queued_bytes -= frame_bytes(state->queue.front());
         state->queue.pop_front();
         state->dropped_total.fetch_add(1, std::memory_order_relaxed);
     }
+}
+
+/// `requeue_unwritten` under the bounds every SSE route except the MCP stream uses: the twin of
+/// `enqueue_bounded`, so a route names neither number.
+inline void requeue_bounded(const std::shared_ptr<SseSinkState>& state,
+                            std::deque<SseEvent>& batch, std::size_t from) {
+    requeue_unwritten(state, batch, from, kPerConnectionQueueCapDefault,
+                      kPerConnectionQueueBytesDefault);
 }
 
 /// Runs `fn` on scope exit unless `dismiss()`ed: what a route holds between a bus subscription and
@@ -365,14 +456,19 @@ inline bool sse_content_provider(const std::shared_ptr<SseSinkState>& state, siz
         if (watch && watch->wait_cap)
             wait = std::min(kPassWait, watch->wait_cap(kPassWait));
         state->cv.wait_for(lk, wait, [&state, budget] {
-            return !state->queue.empty() || state->closed.load() || (budget && budget->closing());
+            // A drop with nothing left to send (an event over the byte budget) still wakes the
+            // provider, so the gap frame is not held back to the next 3 s tick.
+            return !state->queue.empty() || state->dropped_total.load() > 0 ||
+                   state->closed.load() || (budget && budget->closing());
         });
 
         if (state->closed.load() || (budget && budget->closing())) {
             return false;
         }
-        batch.swap(state->queue);
+        // Writes happen with the connection mutex released (see take_queued_events). The drop
+        // count is taken with the batch so a gap is reported ahead of the events that follow it.
         dropped = state->dropped_total.exchange(0);
+        batch = take_queued_events(lk, *state);
     }
     if (dropped > 0 && watch && watch->on_dropped)
         watch->on_dropped(dropped);
@@ -402,7 +498,7 @@ inline bool sse_content_provider(const std::shared_ptr<SseSinkState>& state, siz
         return client_gone();
     if (done.next < batch.size()) {
         // The watch is due: go straight back to it, ahead of the rest of the batch.
-        requeue_unwritten(state, batch, done.next, kPerConnectionQueueCapDefault);
+        requeue_bounded(state, batch, done.next);
         return true;
     }
 

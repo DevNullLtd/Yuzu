@@ -928,7 +928,10 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      source text, so the first gate call in a handler is taken as its gate (a call to a
      helper on the closed `_FIXED_PAIR_GATES` list, pinned by `_FIXED_PAIR_GATES_MAX`, is read
      as the gate the helper's body makes and as a further gate the twin must match by calling
-     the same helper; `admit_approval_read` is its one entry, owner ruling 2026-12-13, #4654;
+     the same helper; its entries are `admit_approval_read`, owner ruling 2026-12-13, and
+     `refuse_owner_request`, which refuses an owner-mode request through the same
+     `Approval:Read` gate and never admits (on its own it does not count as a route's gate),
+     owner ruling 2026-12-14, both #4654;
      raising the pin needs a ruling recorded here) and
      each further gate call must agree or be matched, one to one, by a gate call the MCP
      handler makes, and, for a row with a REST object twin whose MCP handler body can be
@@ -2886,6 +2889,21 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        Design: `docs/security-reviews/1398-dispatch-approval-gate-design.md`
        (the `continuation_binding` paragraph); wire reference:
        `docs/user-manual/mcp.md` ("Retrying a first step").
+     - Recorded by the change author; ADR-owner acceptance pending.
+   - **2026-12-14 - `list_device_actions` refuses an engine credential that
+     `GET /api/v1/hardware/{id}/actions` admits (#2146).** The two read the same
+     list behind the same pair, `Inventory:Read` and `Execution:Execute` on the
+     device. Apart from `/mcp/v1/` admission, which refuses a tierless
+     credential for every tool (#4309), they differ for this one caller class.
+     - **What the code shows.** An engine credential's MCP tier is always
+       `readonly` (`api_token_store.cpp`). The REST route's scoped gate decides
+       an engine principal by its RBAC grants before any tier check. The MCP
+       handler checks the tier first, which refuses `Execution:Execute` to
+       `readonly`, and its remediation names the REST route
+       (`mcp_server.cpp`). Pinned in `test_mcp_hardware_actions.cpp`.
+     - **The exception relaxes no control.** MCP is the narrower surface, REST
+       still requires both grants for the device, and neither surface
+       dispatches anything.
      - Recorded by the change author; ADR-owner acceptance pending.
 
 ## Interim rules (until the named follow-ups ship)

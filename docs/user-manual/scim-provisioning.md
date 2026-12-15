@@ -358,7 +358,9 @@ has the same effect:
   `GET /api/v1/events` or `GET /sse/executions/{id}` stream that was already open is rechecked while
   it is held. When its credential has been revoked it ends with a `stream-closed` event
   (`reason=credential_revoked`). The bound is stated once, in "SSE stream revalidation and lifetime"
-  in [`docs/executions-history-ladder.md`](../executions-history-ladder.md); no restart is needed.
+  in [`docs/executions-history-ladder.md`](../executions-history-ladder.md); no restart is needed
+  unless the database was unreachable around the deprovision, when a recheck may be parked and the
+  stream can stay open for about 150 seconds or longer: then restart or drain the replica that holds it.
   The MCP stream is rechecked on its own pump. A credential the deprovision does not revoke (the
   carve-outs and residuals described in this guide) keeps its stream open and able to reconnect.
   To check a deprovision:

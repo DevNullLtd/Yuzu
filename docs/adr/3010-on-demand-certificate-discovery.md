@@ -54,9 +54,10 @@ answer carries is the sealed token, stored like every other row of the plugin, i
 Every row of the plugin (`list`, `details`, `delete`, `discover`, `protocols`, `scan`, `walk`) carries
 `StoredRowTier::ForensicsRead`. The tier is per plugin because the response store records the
 plugin, not the action, and `derive_forensics_plugin_set` refuses a plugin whose rows disagree. No
-new read path, permission or audit verb is added: a stored certificates result is read through
-the paths every restricted plugin uses, which need the global `Forensics:Read` permission and
-write `response.forensics.read`. The tier of a stored row is decided when the row is read, by the
+permission or audit verb is added. An operator reads a stored certificates result through the paths
+every restricted plugin uses, which need the global `Forensics:Read` permission and write
+`response.forensics.read`; the one server-internal read beside them is the policy evaluator's verdict
+read (`ResponseTierFilter::policy_verdict_read`, one call site). The tier of a stored row is decided when the row is read, by the
 plugin that wrote it. With RBAC off, which is how it ships, the reader is an Administrator. RBAC controls
 are out of scope here.
 
@@ -64,9 +65,14 @@ What the tier means for a certificates action, stated once:
 
 - Nothing is published to the live output stream for any caller, and the text of a failure is reduced
   before it reaches a sink.
-- A policy check on a certificates read action (`list`, `details`, `discover` or `protocols`) is dispatched, but its answer
-  is withheld from the evaluator, so the target reads `unknown`; a check on `certificates.scan` or `certificates.walk` is gated
-  (D10, D12) and shows `blocked`, because it is refused before anything is sent.
+- A policy check on a certificates read action (`list`, `details`, `discover` or `protocols`) is dispatched and the
+  policy evaluator reads its stored answer for one purpose, the verdict. `policy_status` stores `compliant`,
+  `non_compliant` or `error` and the fixed token `{"reason":"restricted_answer"}`; no row, value or excerpt of the
+  answer is copied to a policy result, a log line, an audit row or a metric label, so a reader without
+  `Forensics:Read` sees the verdict and nothing else. Storing a fragment that checks one of these actions, or a
+  policy that uses such a fragment, needs the global `Forensics:Read` permission. A check on `certificates.scan`,
+  `certificates.walk` or `certificates.delete` is gated (D10, D12) and shows `blocked`, because it is refused
+  before anything is sent. (Owner ruling 2026-12-14.)
 - A certificates result cannot seed a result set.
 - The demo pack's certificates chart is empty for a reader without `Forensics:Read`.
 

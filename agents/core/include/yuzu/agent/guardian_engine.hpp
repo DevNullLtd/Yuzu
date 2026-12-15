@@ -79,9 +79,12 @@ struct GuardianJournalAgeStats;
 struct GuardianArmStats;
 struct GuardianHealthStats;
 struct GuardianSparkFaultStats;
+struct GuardianSparkFixStats;
 class GuardianStateReader;
 class GuardianSparkEngineBackend;
 class GuardianLegacySinkExecutor;
+class GuardianFixCoordinator;
+class IFixActions;
 struct GuardianEmitSeqSource;
 struct OutboxEntry;
 enum class SendResult;
@@ -536,6 +539,8 @@ public:
     /// frozen file for a read made once per heartbeat; the cost is that a heartbeat can wait behind
     /// a long apply_rules.
     [[nodiscard]] std::optional<GuardianSparkFaultStats> spark_fault_stats() const;
+    /// #10159: the fix path's switch and lost-report count; nullopt while Spark is not the path.
+    [[nodiscard]] std::optional<GuardianSparkFixStats> spark_fix_stats() const;
     /// #7658: rules the Spark runtime SKIPPED re-arming because the arm was healthy and
     /// unchanged, counted at the CONFIRMED skip only (an Armed outcome), at every site that runs
     /// reconcile_rule_locked: a full push, a delta push (apply_rules) and the boot re-arm walk
@@ -882,11 +887,25 @@ public:
         test_spark_backend_op_deadline_ = deadline;
     }
 
+    /// --spark-fix-disable: the Spark path reports enforce drifts and writes nothing.
+    /// The legacy guards are not affected. MUST be called BEFORE wire_spark_engine().
+    void set_spark_fix_disabled(bool disabled) { spark_fix_disabled_ = disabled; }
+    /// TEST-ONLY: fix actions to use instead of the platform's. Before wire_spark_engine().
+    void set_fix_actions_for_test(std::shared_ptr<IFixActions> actions) {
+        test_fix_actions_ = std::move(actions);
+    }
+    /// TEST-ONLY: the fix path was constructed (prefer_spark and actions exist).
+    [[nodiscard]] bool fix_path_wired_for_test() const { return fix_coordinator_ != nullptr; }
+    /// TEST-ONLY: null when the fix path was not constructed.
+    [[nodiscard]] GuardianFixCoordinator* fix_coordinator_for_test() {
+        return fix_coordinator_.get();
+    }
+
     /// TEST-ONLY (#5718): set GuardianSparkRuntime::Config::outbox_capacity (production 4096; the
-    /// runtime floors it at its own minimum of 2) so a case can fill the Spark outbox with a handful
-    /// of rules instead of thousands. Same ordering constraint and same ABI-boundary reason as
-    /// set_spark_backend_op_deadline_for_test above: MUST be called BEFORE wire_spark_engine(), a
-    /// call afterward is silently inert. No production caller.
+    /// runtime floors it at its own minimum of 2) so a case can fill the Spark outbox with a
+    /// handful of rules instead of thousands. Same ordering constraint and same ABI-boundary reason
+    /// as set_spark_backend_op_deadline_for_test above: MUST be called BEFORE wire_spark_engine(),
+    /// a call afterward is silently inert. No production caller.
     void set_spark_outbox_capacity_for_test(std::size_t capacity) {
         test_spark_outbox_capacity_ = capacity;
     }
@@ -1093,6 +1112,8 @@ public:
     /// at the start of every apply_rules' rule loop, so it reads 0 after an unflagged push.
     /// Locked. No production caller.
     [[nodiscard]] std::size_t last_verdict_resync_marked_for_test() const;
+    /// Unchanged rules the last applied push marked to restart their fix policy.
+    [[nodiscard]] std::size_t last_fix_repush_marks_for_test() const;
 
     /// TEST-ONLY (#5718): the exact `Guardian: census resync requested (marked=N, full_sync=B,
     /// path=P)` line the most recent FLAGGED apply_rules emitted (empty before the first). Recorded
@@ -1685,6 +1706,11 @@ private:
     /// preserved_tally_ at the start of each apply_rules' rule loop, incremented by
     /// reconcile_rule_locked when attach_rule reports an Armed skip it marked).
     std::size_t verdict_resync_marked_{0};
+    // mtx_. Spark fix path: an automatic retry of a push must not restart a retry policy.
+    bool repush_is_retry_{false};
+    std::string last_applied_content_id_;
+    std::uint64_t last_applied_generation_{0};
+    std::size_t fix_repush_marks_{0};
     /// TEST-ONLY (see last_census_resync_line_for_test); empty = none emitted yet.
     std::string last_census_resync_line_for_test_;
     /// TEST-ONLY (see census_resync_line_count_for_test).
@@ -1777,6 +1803,11 @@ private:
     std::atomic<std::uint64_t> journal_stop_pending_logs_{0};
     std::unique_ptr<ConvergenceScheduler> spark_scheduler_;
     std::unique_ptr<GuardianOutboxDrainWorker> spark_drain_worker_;
+    /// Fixes drifted enforce rules on the Spark path. Null unless prefer_spark_ and the
+    /// platform has fix actions. Declared after the runtime: destroyed before it.
+    std::unique_ptr<GuardianFixCoordinator> fix_coordinator_;
+    std::shared_ptr<IFixActions> test_fix_actions_;
+    bool spark_fix_disabled_{false};
 };
 
 /// Test-support helper: builds a __guard__ `CommandRequest` inside the

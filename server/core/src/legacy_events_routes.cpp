@@ -53,9 +53,10 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
         // AUTHENTICATED thread-pinning path, not a pre-auth one.
         // A session that no longer resolves after the gates admitted it is refused
         // (503) below, never served as "anonymous". The per-connection queue is
-        // capped (`kPerConnectionQueueCapDefault`, drop-oldest with an
+        // bounded by count and bytes (`enqueue_bounded`, drop-oldest with an
         // `events-dropped` frame), so a slow reader loses frames instead of growing
-        // the server's memory without bound.
+        // the server's memory without bound; the lease bounds how many streams are
+        // open — see ADR-0034 Decision 1.
         // guardian-confinement-2298 PR3 §3e: this legacy stream has NO
         // in-handler auth at all beyond the pre-routing 401 (see the
         // block comment above) — `event_bus_.subscribe` below fans out
@@ -243,9 +244,12 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
         };
 
         auto sink_state = std::make_shared<detail::SseSinkState>();
+        // Bounded, drop-oldest. The provider writes with the connection mutex released, so
+        // a client that reads slowly does not hold a publisher; its queue grows, and this
+        // cap bounds it. The provider reports a drop with an `events-dropped` frame.
         detail::EventBus* bus = deps.event_bus;
         sink_state->sub_id = bus->subscribe([sink_state](const detail::SseEvent& ev) {
-            detail::enqueue_capped(sink_state, ev);
+            detail::enqueue_bounded(sink_state, ev);
             sink_state->cv.notify_one();
         });
         // Until the releaser below is installed, a throw must not leave the listener on the bus.

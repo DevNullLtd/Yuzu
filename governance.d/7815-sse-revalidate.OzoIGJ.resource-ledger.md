@@ -1,6 +1,6 @@
 # Resource ledger: #7815 (SSE stream revalidation)
 
-Base: Gate 1 table at 485b02f0e7, updated for the fix commits up to 3c994c5f73.
+Base: Gate 1 table at 485b02f0e7, updated for the fix commits up to 3c994c5f73 and for the origin/dev merge (ae1d159c0a): the three queues are now bounded in bytes as well as events.
 cpp-safety judged the ledger complete at 485b02f0e7 and reported no new raw resources in its later passes (a472aae6c3, 2c31dbfe01, and at 954dd971bb: no new raw resource boundary; at 551e580772: ledger unchanged, session copies and credential ids owned by value).
 
 | Resource | Owner | Acquire | Release |
@@ -10,7 +10,7 @@ cpp-safety judged the ledger complete at 485b02f0e7 and reported no new raw reso
 | `StreamCloseInfo::request` (809d7fe0b8: shared ownership, was a raw borrow) | the close info and the watch closure share the copy above | per stream | refcount |
 | `StreamAuthorityWatch` state | provider closure (`shared_ptr`) | attach | with the provider |
 | StreamBudget lease, bus subscription | existing RAII and `noexcept` releaser | unchanged | releaser; before it is installed, `UnwindGuard` on all three routes (f1e8ac29bd, separate try blocks 5b4bbe56e2) |
-| `SseSinkState` queue batch | provider pass (swap under mutex); remainder requeued when a check falls due | per pass | scope exit; queues capped at 500 (legacy) and 1000 (dashboard) frames, not bytes |
+| `SseSinkState` queue batch | provider pass (swap under mutex); remainder requeued when a check falls due | per pass | scope exit; every queue bounded at 500 events and 8 MiB (`enqueue_bounded`; `take_queued_events` and `requeue_unwritten` keep `queued_bytes`) |
 | `AuditProbeScope` injected session | thread_local scope object | `fleet_read_for_stream_recheck` | scope destructor restores the outer value |
 | thread_local closing predicate | RAII scope in `stream_authority_api.cpp` | per recheck | restored on return and throw |
 | `set_recheck_gate_hooks_for_test` hooks (`std::function`, test only) | the seam object | tests, before streams run | with the object; unsynchronised |

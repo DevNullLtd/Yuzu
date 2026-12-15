@@ -107,6 +107,7 @@
 #include "guardian_backend_fleet_tags.hpp" // yuzu.guardian_backend fleet gauge names + HELP (#2240)
 #include "guardian_baseline_fleet_tags.hpp" // Guardian baseline-persistence fleet gauge names + HELP (#5605)
 #include "guardian_health_fleet_tags.hpp" // Guardian M1 health-stream fleet gauge names + HELP (#2298 item 6d)
+#include "guardian_fix_fleet_tags.hpp"
 #include "spark_file_verify_fleet_tags.hpp" // File verification set names + HELP (#7658)
 #include "spark_registry_verify_fleet_tags.hpp" // Registry verification set names + HELP (#7658)
 #include "guardian_io_ceiling_fleet_tags.hpp" // Guardian io-ceiling fleet gauge names + HELP (rung 9c PR-3)
@@ -3614,6 +3615,13 @@ public:
                           detail::kSparkFileVerifyReportingHelp, "gauge");
         metrics_.describe(detail::kSparkFileVerifyTagRejectedGauge,
                           detail::kSparkFileVerifyTagRejectedHelp, "gauge");
+        // #10159: the Spark fix path set (two counts of agents and two `{os}` meta gauges).
+        for (const auto& m : detail::kGuardianSparkFixRows)
+            metrics_.describe(m.gauge, m.help, "gauge");
+        metrics_.describe(detail::kGuardianSparkFixReportingGauge,
+                          detail::kGuardianSparkFixReportingHelp, "gauge");
+        metrics_.describe(detail::kGuardianSparkFixTagRejectedGauge,
+                          detail::kGuardianSparkFixTagRejectedHelp, "gauge");
         // #7658 PR 3: the Registry mechanism's verification set (seven counts of agents, one fleet
         // MAX gauge and two `{os}` meta gauges), from the SAME tables AgentHealthStore::
         // recompute_metrics clears and publishes from.
@@ -7653,8 +7661,9 @@ public:
             // audit row (the counter and a once-a-minute log line are its whole signal).
             metrics_.describe("yuzu_server_guardian_reconciles_total",
                               "Guardian heartbeat reconcile outcomes by result: sent (re-push "
-                              "dispatched), rate_limited (per-agent 25 s slot, or an earlier "
-                              "push still in flight), shed (admission "
+                              "dispatched), rate_limited (the agent's slot, 25 s growing to "
+                              "300 s while pushes do not bring it up to date, or an earlier push "
+                              "still in flight), shed (admission "
                               "budget or per-second ceiling exhausted, or in-flight cap reached, "
                               "nothing sent, no audit row), degraded "
                               "(a store read failed, re-push aborted, incl. the route directory), "
@@ -7730,6 +7739,13 @@ public:
                               "agent has at most one; bounded by the claim sweep)",
                               "gauge");
             metrics_.gauge("yuzu_server_guardian_reconcile_claims").set(0.0);
+            metrics_.describe("yuzu_server_guardian_agents_persistently_behind",
+                              "Agents on this replica that were re-pushed until their back-off "
+                              "reached its 300 s cap and have not caught up with the Guardian "
+                              "policy generation since (a policy edit or agent restart does "
+                              "not remove them)",
+                              "gauge");
+            metrics_.gauge("yuzu_server_guardian_agents_persistently_behind").set(0.0);
             yuzu::Histogram* const reconcile_duration = &metrics_.histogram(
                 "yuzu_server_guardian_reconcile_duration_seconds",
                 std::vector<double>{0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0,
@@ -11686,6 +11702,8 @@ public:
                         .set(guardian_reconcile_budget_.balance_ms());
                     metrics_.gauge("yuzu_server_guardian_reconcile_claims")
                         .set(static_cast<double>(guardian_reconcile_gate_.claims_size()));
+                    metrics_.gauge("yuzu_server_guardian_agents_persistently_behind")
+                        .set(static_cast<double>(guardian_reconcile_gate_.persistently_behind()));
                 } catch (const std::exception& e) {
                     spdlog::warn("Guardian reconcile gauge publish failed: {}", e.what());
                 } catch (...) {
@@ -11694,11 +11712,11 @@ public:
                 // Reap Subscribe streams for agents that missed heartbeats
                 registry_.reap_stale_sessions(cfg_.session_timeout);
                 // #5513: bound the Guardian reconcile per-agent claim map. In-memory,
-                // steady_clock cutoff over no store: a claim older than the 25 s
-                // rate-limit interval with no push in flight can no longer limit
-                // anything, so an entry older than twice that is erased unless its push
-                // is in flight (retention reasoning and the per-call erase
-                // and scan caps are in guardian_reconcile_gate.hpp). Not a retention pass
+                // steady_clock cutoff over no store: an entry is erased once older than 50 s, or,
+                // when it carries a back-off count or stuck mark, once 600 s have passed since
+                // the agent was last seen behind or could not be judged, unless its push is in
+                // flight (retention reasoning and the per-call erase and scan caps are in
+                // guardian_reconcile_gate.hpp). Not a retention pass
                 // over durable data, and it adds no thread.
                 try {
                     YUZU_ASSERT_BACKGROUND_JOB("guardian_reconcile_gate.sweep"); // WS-10 ReplicaSafe
@@ -23792,6 +23810,79 @@ private:
         const software_sync::UnfilteredFn sync_unfiltered_fn = [this](const auth::Session& sess) {
             return !derive_exec_visible(sess).has_value();
         };
+        // The action-catalogue providers. Named so HardwareRoutes (the Actions lens and its REST
+        // twin) and MCP list_device_actions receive the SAME closures.
+        // The connected agent's advertised plugins/actions, copied into the gRPC-free
+        // HwPluginActions shape.
+        const HardwareRoutes::ActionsFn hw_actions_fn =
+            [this](const std::string& id) -> std::optional<std::vector<HwPluginActions>> {
+            auto sess = registry_.get_session(id);
+            if (!sess)
+                return std::nullopt;
+            std::vector<HwPluginActions> out;
+            out.reserve(sess->plugin_meta.size());
+            for (const auto& pm : sess->plugin_meta)
+                out.push_back({pm.name, pm.version, pm.actions});
+            return out;
+        };
+        const HardwareRoutes::ClassifyFn hw_action_classify_fn = [this](std::string_view p,
+                                                                        std::string_view a) {
+            return capability_registry_.classify(p, a);
+        };
+        // Enabled definitions' parameter_schema for one plugin, keyed by action; an action whose
+        // definitions disagree has none (agreed_hw_action_schemas).
+        // One past the cap is read, so a set too large to compare is told apart.
+        // A read that cannot be made answers nullopt, never an empty map. The catalogue makes no
+        // further call after one, so each warning below is at most one line per request.
+        const HardwareRoutes::SchemaFn hw_action_schema_fn = [this](const std::string& plugin)
+            -> std::optional<std::unordered_map<std::string, std::string>> {
+            if (!instruction_store_) {
+                spdlog::warn("hardware actions: no instruction store, definition parameters left "
+                             "out (plugin {})",
+                             ::yuzu::log_key_token(plugin));
+                return std::nullopt;
+            }
+            InstructionQuery q;
+            q.plugin_filter = plugin;
+            q.enabled_only = true;
+            q.limit = static_cast<int>(kHwDefinitionReadCap) + 1;
+            auto defs = instruction_store_->query_definitions(q);
+            if (!defs) {
+                spdlog::warn("hardware actions: definition read failed, definition parameters left "
+                             "out (plugin {}): {}",
+                             ::yuzu::log_key_token(plugin), ::yuzu::log_key_token(defs.error()));
+                return std::nullopt;
+            }
+            std::vector<HwDefinitionSchema> read;
+            read.reserve(defs->size());
+            for (const auto& d : *defs)
+                read.push_back({d.action, d.parameter_schema});
+            auto schemas = hw_action_schemas_from_read(read);
+            if (!schemas)
+                spdlog::warn("hardware actions: more than {} enabled definitions, definition "
+                             "parameters left out (plugin {})",
+                             kHwDefinitionReadCap, ::yuzu::log_key_token(plugin));
+            return schemas;
+        };
+        // Parameter hints: the embedded plugin-docs manifest (pre-serialised, byte-identical to
+        // /api/v1/discover/plugin-docs/{name}).
+        const HardwareRoutes::ManifestFn hw_action_manifest_fn =
+            [](const std::string& plugin) -> std::optional<std::string> {
+            const auto* doc = plugin_docs_manifest(plugin);
+            if (!doc)
+                return std::nullopt;
+            return doc->json;
+        };
+        // Who the Actions lens and its twins show definition-derived parameters to: the soft
+        // InstructionDefinition:Read check /api/v1/discover/plugins makes; the helper refuses a
+        // service-scoped token.
+        const HardwareRoutes::DefinitionReadFn hw_definition_read_fn =
+            [this](const auth::Session& session) {
+                return may_read_hw_definition_parameters(session, [this](const std::string& user) {
+                    return rbac_store_ && rbac_store_->is_open() &&
+                           rbac_store_->check_permission(user, "InstructionDefinition", "Read");
+                });
+            };
         hardware_routes_ = std::make_unique<HardwareRoutes>();
         hardware_routes_->register_routes(
             *web_server_, HardwareRoutes::Deps{
@@ -23829,49 +23920,10 @@ private:
                                          .increment();
                                  },
                              .step_up_fn = step_up_fn,
-                             // Actions lens (generic action runner): the connected
-                             // agent's advertised plugins/actions, copied into the
-                             // gRPC-free HwPluginActions shape.
-                             .actions_fn =
-                                 [this](const std::string& id)
-                                     -> std::optional<std::vector<HwPluginActions>> {
-                                     auto sess = registry_.get_session(id);
-                                     if (!sess)
-                                         return std::nullopt;
-                                     std::vector<HwPluginActions> out;
-                                     out.reserve(sess->plugin_meta.size());
-                                     for (const auto& pm : sess->plugin_meta)
-                                         out.push_back({pm.name, pm.version, pm.actions});
-                                     return out;
-                                 },
-                             .classify_fn =
-                                 [this](std::string_view p, std::string_view a) {
-                                     return capability_registry_.classify(p, a);
-                                 },
-                             // Enabled definitions' parameter_schema for one plugin,
-                             // keyed by action — object-shaped schemas only (mirrors
-                             // discover_routes.cpp's catalogue join).
-                             .schema_fn =
-                                 [this](const std::string& plugin)
-                                     -> std::unordered_map<std::string, std::string> {
-                                     std::unordered_map<std::string, std::string> out;
-                                     if (!instruction_store_)
-                                         return out;
-                                     InstructionQuery q;
-                                     q.plugin_filter = plugin;
-                                     q.enabled_only = true;
-                                     q.limit = 500;
-                                     auto defs = instruction_store_->query_definitions(q);
-                                     if (!defs)
-                                         return out;
-                                     for (const auto& d : *defs) {
-                                         auto parsed =
-                                             nlohmann::json::parse(d.parameter_schema, nullptr, false);
-                                         if (!parsed.is_discarded() && parsed.is_object())
-                                             out[d.action] = d.parameter_schema;
-                                     }
-                                     return out;
-                                 },
+                             // Actions lens (generic action runner): see hw_actions_fn above.
+                             .actions_fn = hw_actions_fn,
+                             .classify_fn = hw_action_classify_fn,
+                             .schema_fn = hw_action_schema_fn,
                              // Narrow ResponseStore seam for the Actions-lens result poll
                              // (the same seam shape as DexRoutes' own responses_fn; the
                              // caller supplies the tier filter — #1634: scope the poll read
@@ -23910,15 +23962,9 @@ private:
                                      return scoped_perm_fn(req, probe, type, op, id);
                                  },
                              .action_descriptions = &detail::AgentRegistry::action_descriptions(),
-                             // Parameter hints: the embedded plugin-docs manifest (pre-serialised,
-                             // byte-identical to /api/v1/discover/plugin-docs/{name}).
-                             .manifest_fn =
-                                 [](const std::string& plugin) -> std::optional<std::string> {
-                                     const auto* doc = plugin_docs_manifest(plugin);
-                                     if (!doc)
-                                         return std::nullopt;
-                                     return doc->json;
-                                 },
+                             // Parameter hints: see hw_action_manifest_fn above.
+                             .manifest_fn = hw_action_manifest_fn,
+                             .definition_read_fn = hw_definition_read_fn,
                              // Sync-on-demand for ONE device: push_sync_now (the Guardian-push
                              // path, NOT dispatch_confined - #3511).
                              .sync_dispatch_fn =
@@ -24982,9 +25028,12 @@ private:
         // approving keeps the stored fragment live. The approver is stored
         // (`approved_by`/`approved_at`, readable by SQL only; no API surface shows it), and nothing
         // re-checks them on demotion; a re-approve that changes the pairs replaces the record.
+        // #9402: a check on a Forensics-tier action stores a verdict over a restricted answer, so
+        // the principal also needs the global Forensics:Read permission
+        // (`restricted_verdict_refusal`, given the one production resolver unmapped).
         const AuthorizeInstructionFn authorize_instruction =
-            [this, authorize_dispatch](const httplib::Request& req,
-                                       const std::string& instruction_id) -> InstructionAuthority {
+            [this, authorize_dispatch, forensics_visibility_fn](
+                const httplib::Request& req, const std::string& instruction_id) -> InstructionAuthority {
             InstructionAuthority out;
             auto sess = auth_routes_ ? auth_routes_->resolve_session(req) : std::nullopt;
             if (!sess) {
@@ -25036,6 +25085,10 @@ private:
                               (*def)->plugin + "." + (*def)->action + "): " + text.message;
                 return out;
             }
+            if (auto refusal = yuzu::server::restricted_verdict_refusal(
+                    forensics_plugins(), (*def)->plugin, (*def)->action,
+                    [&] { return forensics_visibility_fn(req); }))
+                return *refusal;
             out.ok = true;
             out.status = 200;
             out.plugin = (*def)->plugin;
@@ -25046,6 +25099,17 @@ private:
         wf_deps.authorize_instruction_fn = authorize_instruction;
         if (policy_admin_routes_)
             policy_admin_routes_->set_authorize_instruction_fn(authorize_instruction);
+        // #9402: creating a policy that uses a fragment on a restricted action needs the same
+        // global Forensics:Read permission, asked over the fragment's stored pair snapshot (what
+        // dispatch enforces). PolicyStore has no other policy writer than the two creation sites.
+        const yuzu::server::PolicyBindingRefusalFn policy_binding_refusal =
+            [this, forensics_visibility_fn](const httplib::Request& req, const std::string& pairs) {
+                return yuzu::server::restricted_binding_refusal(
+                    forensics_plugins(), pairs, [&] { return forensics_visibility_fn(req); });
+            };
+        if (policy_admin_routes_)
+            policy_admin_routes_->set_policy_binding_refusal_fn(policy_binding_refusal);
+        wf_deps.policy_binding_refusal_fn = policy_binding_refusal;
         // The operator of a manual remediation reaches only the devices they may execute on: the
         // SAME `derive_dispatch_caller` the closure above authorises through, so the two cannot
         // disagree about who the operator is. No session means no devices (never unfiltered).
@@ -26355,7 +26419,7 @@ private:
                 // row (kPushAuditRefused) alike. The invalidations move the bundle cache epoch
                 // and withhold every reconcile in flight on this replica, so during an
                 // audit-store outage each refused push withholds them again, each withheld
-                // agent being admitted again when its 25 s claim expires. Nothing is sent and
+                // agent being admitted again when its claim interval expires. Nothing is sent and
                 // no per-agent state is touched by a refused push; the heartbeat reconcile
                 // converges the fleet once the store recovers. The parsed expression is used
                 // for the target resolution further down.
@@ -26374,7 +26438,7 @@ private:
                 // The REST and MCP pushes do not bump the generation but reach the same
                 // invalidations before the store reads, so a push against a degraded store also
                 // withholds the reconciles in flight on this replica; each withheld agent is
-                // admitted again when its 25 s claim expires.
+                // admitted again when its claim interval expires.
                 // Rule create/update/delete on this replica reach the same two invalidations
                 // through GuaranteedStateStore::set_on_rule_mutation, as does a policy-generation
                 // raise (only when the stored value rose), and a Baseline update,
@@ -27151,6 +27215,17 @@ private:
                 return std::nullopt;
             };
             mcp_server_->set_tool_deps(std::move(tool_deps));
+            // list_device_actions: the providers and the definition-parameter rule that
+            // HardwareRoutes::Deps received above.
+            mcp_server_->set_hardware_action_sources(
+                HwActionSources{
+                    .actions_fn = hw_actions_fn,
+                    .agent_os_fn = HardwareRoutes::agent_os_from_ci(hw_ci_detail_fn),
+                    .classify_fn = hw_action_classify_fn,
+                    .schema_fn = hw_action_schema_fn,
+                    .manifest_fn = hw_action_manifest_fn,
+                    .action_descriptions = &detail::AgentRegistry::action_descriptions()},
+                hw_definition_read_fn);
             mcp_server_->set_crypto_api(crypto_api_);
             mcp_server_->set_crypto_access_fn(crypto_access_cb);
             // ADR-0070 R1: the SAME RevocationSourceService the REST routes use.
@@ -28417,10 +28492,11 @@ private:
     // policy bump makes a large share of the fleet eligible at once. Three bounds, all
     // decided inside `guardian_reconcile_gate_.decide()` under one mutex (the order is the
     // safety invariant, see guardian_reconcile_gate.hpp): a per-agent claim (at most one
-    // re-push per agent per 25 s, and at most one in flight: the claim is kept while it is
-    // younger than 25 s or its push is in flight even if the agent converges meanwhile, and
-    // erased on convergence after that; a genuinely-once-lagging agent still converges on its
-    // first heartbeat), an in-flight cap and a per-replica leaky-bucket budget debited by the
+    // re-push per agent per interval, 25 s doubling to 300 s while delivered pushes do not
+    // bring it up to date (#5612), and at most one in flight: the claim is kept while it is
+    // younger than its interval or its push is in flight even if the agent converges
+    // meanwhile, and erased on convergence after that; a genuinely-once-lagging agent still
+    // converges on its first push), an in-flight cap and a per-replica leaky-bucket budget debited by the
     // charged time of each admitted push (its wall time less the wait on another thread's
     // rule-set load and the time inside the send to its agent) (`guardian_reconcile_budget_`,
     // the three --guardian-reconcile-* flags). In memory and per replica: it protects per-replica

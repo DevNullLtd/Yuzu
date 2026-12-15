@@ -1729,10 +1729,12 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                              detail::SseEvent sse;
                              sse.event_type = served->event_type;
                              sse.data = std::to_string(served->id) + "\n" + served->data;
-                             // Capped at the ring's own size, so a replay at subscribe
-                             // never drops; a reader that stalls past that loses the oldest.
-                             detail::enqueue_capped(sink_state, std::move(sse),
-                                                    ExecutionEventBus::kBufferCap);
+                             // Bounded, drop-oldest, by count and bytes: the provider writes
+                             // with the connection mutex released, so a slow client's queue is
+                             // what grows, and the bounds stop it. A replay longer than the
+                             // count cap loses its oldest frames and the provider reports the
+                             // gap with an `events-dropped` frame.
+                             detail::enqueue_bounded(sink_state, std::move(sse));
                              sink_state->cv.notify_one();
                          } catch (...) {
                              // A projection failure drops the event for this stream.
@@ -1767,6 +1769,12 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                          // write) runs with it released, so a stalled reader or a slow auth store
                          // never blocks a publisher (publishers take the bus mutex, then this
                          // one). The wait is shortened to the watch's next check.
+                         // A close is final. httplib does not call a provider again after it
+                         // has ended the body, but a second call must still write nothing and
+                         // audit nothing (one close, one row, one count). Checked first, like the
+                         // /api/v1/events route, before anything is taken from the queue.
+                         if (watch->closed())
+                             return false;
                          std::deque<detail::SseEvent> batch;
                          std::uint64_t dropped_now = 0;
                          {
@@ -1777,24 +1785,20 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                              sink_state->cv.wait_for(
                                  lk, watch->wait_hint(std::chrono::seconds(3)), [&] {
                                      return !sink_state->queue.empty() ||
+                                            sink_state->dropped_total.load() > 0 ||
                                             sink_state->closed.load() ||
                                             (stream_budget && stream_budget->closing());
                                  });
                              if (sink_state->closed.load() ||
                                  (stream_budget && stream_budget->closing()))
                                  return false;
-                             batch.swap(sink_state->queue);
                              dropped_now = sink_state->dropped_total.exchange(0);
+                             // Swaps the queue out, clears its byte count and releases `lk`.
+                             batch = detail::take_queued_events(lk, *sink_state);
                          }
                          stream_revalidate::note_frames_dropped(*stream_authority_api,
                                                                 detail::SseSurface::kDashboardExec,
                                                                 dropped_now);
-
-                         // A close is final. httplib does not call a provider again after it
-                         // has ended the body, but a second call must still write nothing and
-                         // audit nothing (one close, one row, one count).
-                         if (watch->closed())
-                             return false;
 
                          // The recheck, only when due, with NO mutex held. A close for lost or
                          // unconfirmed authority discards the swapped frames unwritten: they
@@ -1832,8 +1836,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                          }
                          if (done.next < batch.size()) {
                              // The watch is due: go straight back to it.
-                             detail::requeue_unwritten(sink_state, batch, done.next,
-                                                       ExecutionEventBus::kBufferCap);
+                             detail::requeue_bounded(sink_state, batch, done.next);
                              return true;
                          }
                          static const char* keepalive = "event: heartbeat\ndata: \n\n";
@@ -4612,7 +4615,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     // POST /api/product-packs -- install product pack from YAML bundle
     sink.Post("/api/product-packs", [auth_fn, perm_fn, audit_fn, emit_fn, product_pack_store,
                                      instruction_store, policy_store, workflow_engine,
-                                     authorize_instruction_fn = deps.authorize_instruction_fn](
+                                     authorize_instruction_fn = deps.authorize_instruction_fn,
+                                     policy_binding_refusal_fn = deps.policy_binding_refusal_fn](
                                         const httplib::Request& req, httplib::Response& res) {
         if (!perm_fn(req, res, "ProductPack", "Write"))
             return;
@@ -4666,8 +4670,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 return; // auth_fn answered 401
         }
         auto install_fn =
-            [instruction_store, policy_store, workflow_engine, authorize_instruction_fn, &audit_fn,
-             &installer, &req](
+            [instruction_store, policy_store, workflow_engine, authorize_instruction_fn,
+             policy_binding_refusal_fn, &audit_fn, &installer, &req](
                 const std::string& kind,
                 const std::string& yaml_source) -> std::expected<std::string, std::string> {
             if (kind == "InstructionDefinition") {
@@ -4773,6 +4777,53 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             } else if (kind == "Policy") {
                 if (!policy_store || !policy_store->is_open())
                     return std::unexpected("policy store not available");
+                // #9402: a Policy document is asked the same Forensics:Read decision as
+                // POST /api/policies, over its fragment's stored pair snapshot, before it is stored.
+                // An unreadable fragment and an unwired function refuse, and an unknown fragment
+                // is refused as the store would answer it, never left to create_policy (a fragment
+                // committed after this lookup would be bound with no decision asked). Each refusal
+                // but the unknown fragment leaves one `policy.create` audit row with the route's
+                // result and reason tokens.
+                if (const auto fragment_ref = PolicyStore::peek_policy_fragment(yaml_source);
+                    !fragment_ref.empty()) {
+                    const auto name = PolicyStore::peek_fragment_name(yaml_source);
+                    const auto audit_refused = [&](std::string_view result, const std::string& detail) {
+                        if (audit_fn)
+                            audit_fn(req, "policy.create", std::string(result), "policy", name,
+                                     detail + " source=product_pack");
+                    };
+                    const auto frag = policy_store->get_fragment(fragment_ref);
+                    if (!frag) {
+                        audit_refused("error", "reason=authorization_unavailable");
+                        return std::unexpected(std::string(kProductPackDbErrorPrefix) +
+                                               "policy " + name + ": its fragment could not be read");
+                    }
+                    if (!*frag)
+                        return std::unexpected("fragment '" + fragment_ref + "' not found");
+                    if (!(*frag)->instruction_pairs.empty()) {
+                        if (!policy_binding_refusal_fn) {
+                            audit_refused("error", "reason=authorize_unwired");
+                            return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
+                                                   "policy authorization is not available");
+                        }
+                        if (const auto refusal =
+                                policy_binding_refusal_fn(req, (*frag)->instruction_pairs)) {
+                            const auto cls = classify_authority_refusal(refusal->status);
+                            std::string detail = "reason=" + std::string(cls.reason);
+                            if (!refusal->denial_reason.empty())
+                                detail += " dispatch_reason=" + audit_token(refusal->denial_reason);
+                            audit_refused(cls.result, detail);
+                            if (refusal->status == 503)
+                                return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
+                                                       "policy " + name + " could not be authorized: " +
+                                                       refusal->message);
+                            return std::unexpected(std::string(kProductPackAuthzDeniedPrefix) +
+                                                   "policy " + name +
+                                                   " is not authorized for the installing principal: " +
+                                                   refusal->message);
+                        }
+                    }
+                }
                 return policy_store->create_policy(yaml_source);
             } else if (kind == "Workflow") {
                 // kProductPackDbErrorPrefix-tagged (ADR-0064 governance fix): a null/unopen

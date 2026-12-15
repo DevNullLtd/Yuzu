@@ -51,11 +51,12 @@ literals on purpose. Wired into tests/meson.build (suite 'docs') and docs-lint.y
 """
 import importlib.util
 import re
-import subprocess
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts" / "ci"))
+import bounded_git  # noqa: E402  (bounded git listing, #9637)
 AUTH = "server/core/src/auth.cpp"
 OWNER = "server/core/src/rbac_admin_authority_owner.cpp"
 SOFT_DELETE_FILE = "server/core/src/auth_db_sql_helpers.hpp"
@@ -416,10 +417,8 @@ def _selfcheck() -> None:
 
 def main() -> int:
     _selfcheck()
-    tracked = subprocess.run(
-        ["git", "ls-files", "--", "server"], cwd=REPO_ROOT, capture_output=True, text=True,
-        check=True,
-    ).stdout.splitlines()
+    # Only the .cpp/.hpp sources are read, so only a skip-worktree one of them is refused.
+    tracked = bounded_git.ls_files(REPO_ROOT, "--", "server", reads=lambda rel: rel.endswith((".cpp", ".hpp")))
     sources = {f: (REPO_ROOT / f).read_text(encoding="utf-8", errors="replace")
                for f in tracked if f.endswith((".cpp", ".hpp"))}
     failures = []

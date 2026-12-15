@@ -124,6 +124,7 @@
 #include <yuzu/server/auto_approve.hpp>
 #include "deployment_routes.hpp"    // deployment_row_json (shared REST/MCP builder)
 #include "deployment_run_store.hpp" // list_deployments / get_deployment
+#include "policy_restricted_verdict.hpp"
 #include "preflight_run_store.hpp" // #4036: PreflightRunStore for list_preflight_runs / get_deployment_preview
 #include "result_set_store.hpp" // #2146 Batch B2: ResultSetStore for the 12 result-set MCP tools
 #include "custom_properties_store.hpp" // #4981 PR-2: props.<key> preview_scope_targets [pg] coverage
@@ -8279,6 +8280,35 @@ TEST_CASE("MCP Guardian: update_guardian_rule bumps version and rejects an "
     CHECK(ts.audit_log.back() == "guaranteed_state.rule.update|denied");
 }
 
+TEST_CASE("MCP Guardian: create_guardian_rule and update_guardian_rule refuse an unwritable "
+          "DWORD expected (#10159)",
+          "[pg][mcp][integration][guardian]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.start("");
+
+    const std::string blocks =
+        R"("spark":{"type":"registry-change","params":{}},"assertion":{"type":"registry-value-equals",)"
+        R"("params":{"hive":"HKLM","key":"SOFTWARE\\YuzuTest","value_name":"Flag",)"
+        R"("value_type":"REG_DWORD","expected":"0x10"}},"remediation":{"type":"alert-only","params":{}})";
+    for (const std::string tool : {"create_guardian_rule", "update_guardian_rule"}) {
+        const std::string id = tool == "create_guardian_rule" ? "r2" : "r1";
+        auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":207,"params":{"name":")" +
+                           tool + R"(","arguments":{"rule_id":")" + id +
+                           R"(","name":"rule-)" + id + R"(",)" + blocks + "}}}");
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"].get<int>() == -32602);
+        CHECK(body["error"]["message"].get<std::string>().find("assertion.params.expected") !=
+              std::string::npos);
+    }
+}
+
 // Same exhausted-counter guard as REST: a row stored at the bound (or written out of band)
 // must refuse the bump with -32602 and a denied audit row, never overflow the increment.
 TEST_CASE("MCP Guardian: update_guardian_rule refuses an exhausted version counter",
@@ -12137,6 +12167,40 @@ TEST_CASE("MCP Integration: resources/read yuzu://compliance/fleet returns the "
     CHECK(fc["non_compliant"] == 10);
     CHECK(fc["unknown"] == 5);
     CHECK(fc["compliance_pct"].get<double>() == 62.5);
+}
+
+// #9402: a restricted check row is served as its status and the fixed token only.
+TEST_CASE("MCP Integration: tools/call get_policy_agent_statuses serves a restricted check row as "
+          "the fixed token",
+          "[mcp][compliance]") {
+    McpTestServer ts;
+    auto capi = std::make_shared<yuzu::server::test::FnComplianceApi>();
+    capi->policy_agent_statuses_fn =
+        [](const std::string& policy_id)
+        -> std::expected<std::vector<yuzu::server::PolicyAgentStatus>,
+                        yuzu::server::PolicyReadError> {
+        yuzu::server::PolicyAgentStatus st;
+        st.policy_id = policy_id;
+        st.agent_id = "agent-001";
+        st.status = "non_compliant";
+        st.last_check_at = 10;
+        st.check_result = std::string(yuzu::server::kRestrictedCheckResult);
+        return std::vector<yuzu::server::PolicyAgentStatus>{st};
+    };
+    ts.compliance_api_for_test = capi;
+    ts.start();
+
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":307,)"
+        R"("params":{"name":"get_policy_agent_statuses","arguments":{"policy_id":"pol-1"}}})");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    auto body = nlohmann::json::parse(res->body);
+    auto text = nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+    REQUIRE(text["agents"].size() == 1);
+    CHECK(text["agents"][0]["status"] == "non_compliant");
+    CHECK(text["agents"][0]["check_result"] == R"({"reason":"restricted_answer"})");
+    CHECK(text["agents"][0].size() == 5); // agent_id, status, last_check_at, last_fix_at, check_result
 }
 
 // get_policy_agent_statuses's SOLE authorization gate is fleet_read_fn_

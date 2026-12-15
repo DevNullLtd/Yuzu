@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(os.path.dirname(HERE), "scripts", "ci", "check-personal-data.py")
@@ -400,6 +401,20 @@ class T(unittest.TestCase):
         rc, out = self.r.run("--ratchet", "--base", "basebr")
         self.assertEqual(rc, 0, out)
         self.assertIn("ratchet skipped", out)
+    def test_ratchet_git_failure_at_the_merge_base_is_error(self):
+        # A git failure reading the baseline at the merge-base is exit 2, never "ratchet
+        # skipped": only an ls-tree that lists nothing means the baseline is absent (#9637).
+        self._ratchet_repo(1, 1)
+        real = cpd.bounded_git.run_repo_git
+        for failing in ("ls-tree", "show"):
+            def run(root, *args, _failing=failing, **kw):
+                if args[0] == _failing:
+                    raise RuntimeError(f"git {_failing} failed (test)")
+                return real(root, *args, **kw)
+            with self.subTest(failing=failing), mock.patch.object(cpd.bounded_git, "run_repo_git", side_effect=run):
+                rc, out = self.r.run("--ratchet", "--base", "basebr")
+            self.assertEqual(rc, 2, out)
+            self.assertNotIn("ratchet skipped", out)
     def test_ratchet_unresolvable_base_is_error(self):
         self._ratchet_repo(1, 1)
         rc, _ = self.r.run("--ratchet", "--base", "no-such-ref")

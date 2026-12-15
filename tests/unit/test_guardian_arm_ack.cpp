@@ -1445,13 +1445,59 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): safety valve - kWedgeSuppressMa
         CHECK(g.retry() == RD::Suppress);
 }
 
-// The operator docs (user manual and flip gate) state the valve as "10 suppressions, about
-// 330 s at the 30 s heartbeat". Pin the number itself so a change to the constant is a
-// decision that has to touch those docs, not an accident (the budget tests below are written
-// in terms of the constant and would follow it silently).
+TEST_CASE("GuardianArmAckLedger::decide_retry(): safety valve - a push kWedgeSuppressMaxAge "
+          "after the application opened is a Reapply whatever the count (#10432)",
+          "[spark][ack][5459]") {
+    std::chrono::steady_clock::time_point now{std::chrono::hours{1}};
+    Rig5459 f; // after `now`: its ledger's clock refers to it
+    f.ledger.set_clock_for_test([&now] { return now; });
+    auto w = f.wedge("r1", "/a");
+    f.open_app();
+    f.ledger.add_pending("r1", w);
+    REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+
+    now += kWedgeSuppressMaxAge - std::chrono::nanoseconds{1};
+    CHECK(f.retry() == RD::Suppress);
+    now += std::chrono::nanoseconds{1};
+    CHECK(f.retry() == RD::Reapply);
+    CHECK_FALSE(f.ledger.can_advance()); // the valve forces a re-apply, never an ack
+
+    // The application that Reapply opens starts a new age.
+    f.open_app();
+    f.ledger.add_pending("r1", accept(*f.rt, "r1", "/a"));
+    REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+    CHECK(f.retry() == RD::Suppress);
+
+    // A full-sync application is stamped too: young means Suppress, old means Reapply.
+    Rig5459 h;
+    h.ledger.set_clock_for_test([&now] { return now; });
+    auto hw = h.wedge("r1", "/a");
+    h.open_full();
+    h.ledger.add_pending("r1", hw);
+    REQUIRE(h.ledger.drain_locked(*h.rt, 10) == 1);
+    CHECK(h.retry_full() == RD::Suppress);
+    now += kWedgeSuppressMaxAge;
+    CHECK(h.retry_full() == RD::Reapply);
+
+    // Pending-only suppression is not bounded by age either.
+    Rig5459 g;
+    g.ledger.set_clock_for_test([&now] { return now; });
+    auto p = g.pending_sibling("r1", "/a");
+    g.open_app();
+    g.ledger.add_pending("r1", p);
+    now += 10 * kWedgeSuppressMaxAge;
+    CHECK(g.retry() == RD::Suppress);
+}
+
+// The operator docs state the valve as 10 suppressions or 270 s. Pin both numbers so a change
+// to either is a decision that has to touch those docs, not an accident (the budget tests below
+// are written in terms of the constants and would follow them silently).
+static_assert(kWedgeSuppressMaxAge == std::chrono::seconds{270},
+              "the operator docs state the wedge-suppression age bound as 270 s: update them in "
+              "the same change");
 static_assert(kWedgeSuppressMaxDecisions == 10,
-              "the operator docs state the wedge-suppression valve as 10 decisions (~330 s at a "
-              "30 s heartbeat): update them in the same change");
+              "the operator docs state the wedge-suppression valve as 10 decisions: update "
+              "them in the same change");
 
 TEST_CASE("GuardianArmAckLedger::decide_retry(): the safety valve bounds EVERY wedge Suppress "
           "branch - a retained compensating wedge, and an outstanding wedge (hung or "
