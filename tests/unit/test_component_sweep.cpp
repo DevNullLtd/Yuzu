@@ -1213,3 +1213,116 @@ TEST_CASE("sweep pass: a slice a yield ends, wherever it falls, hands on its cur
     }
     CHECK(yields > 5); // the yield fell inside the walk for many questions
 }
+
+// ---- the cursor and the plan a slice is run under ----
+
+TEST_CASE("slice: a plan is the roots, the kind's bounds and the mount lists, and nothing else",
+          "[runtime][component_sweep][components][slice]") {
+    Targets t;
+    t.roots = {"/r"};
+    const PlanHash base = plan_hash(plan_of_action("linux", Kind::java, "", t));
+    CHECK(plan_hash(plan_of_action("linux", Kind::java, "", t)) == base);
+    CHECK(plan_hash(plan_of_action("macos", Kind::java, "", t)) != base);
+    CHECK(plan_hash(plan_of_action("linux", Kind::native, "", t)) != base);
+    CHECK(plan_hash(plan_of_action("linux", Kind::java, "/r", t)) != base); // the operator root is named
+    Targets other = t;
+    other.roots = {"/r", "/s"};
+    CHECK(plan_hash(plan_of_action("linux", Kind::java, "", other)) != base);
+    other = t;
+    other.network_mounts = {"/r/nfs"};
+    CHECK(plan_hash(plan_of_action("linux", Kind::java, "", other)) != base);
+    other = t;
+    other.local_mounts_below = {"/r/disk"};
+    CHECK(plan_hash(plan_of_action("linux", Kind::java, "", other)) != base);
+    other = t;
+    other.roots_link_skipped = 3; // a count the answer reports, no part of what is walked
+    CHECK(plan_hash(plan_of_action("linux", Kind::java, "", other)) == base);
+
+    // the sweep's: the kinds asked for, each with its roots; the order they are asked in is no part of it
+    const SweepTargets st = targets_of(all_kinds("/r"));
+    const PlanHash all = plan_hash(plan_of_sweep("linux", {true, true, true, true}, st, SweepLimits{}));
+    CHECK(plan_hash(plan_of_sweep("linux", {true, true, true, false}, st, SweepLimits{})) != all);
+    SweepLimits other_rows;
+    other_rows.max_output_bytes = 1;
+    CHECK(plan_hash(plan_of_sweep("linux", {true, true, true, true}, st, other_rows)) != all);
+    SweepLimits other_slice;
+    other_slice.max_entries = 7; // a per-slice bound: the same walk
+    other_slice.max_wall = 1s;
+    CHECK(plan_hash(plan_of_sweep("linux", {true, true, true, true}, st, other_slice)) == all);
+}
+
+TEST_CASE("slice: a cursor is opened against the plan before the slot or the device is asked, and a pass resumes from it",
+          "[runtime][component_sweep][components][slice]") {
+    MemTree tree;
+    shared_root(tree);
+    const SweepTargets targets = targets_of(all_kinds("/r"));
+    const KindSet kinds{true, true, true, true};
+    CursorKey key{};
+    key.fill(0x66);
+    const WalkPlan plan = plan_of_sweep("linux", kinds, targets, SweepLimits{});
+    int readings = 0;
+    const std::function<bool()> device = [&readings] {
+        ++readings;
+        return false;
+    };
+    std::mutex slot;
+    int walks = 0;
+    const auto slice = [&](std::string_view cursor, const WalkPlan& p, std::size_t entries) {
+        SweepLimits lim;
+        lim.max_entries = entries;
+        return run_slice(
+            slot, cursor, key, p, device, {},
+            [&](PassContext& pass) {
+                ++walks;
+                lim.pass = &pass;
+                return answer(tree, targets, kinds, lim).answer;
+            },
+            [](std::string_view cause) { return refusal_sweep("linux", cause); });
+    };
+    const auto cursor_of = [](const SweepAnswer& a) {
+        for (const auto& l : a.lines)
+            if (l.starts_with("cursor|"))
+                return l.substr(7);
+        return std::string{};
+    };
+
+    // two slices of one pass, the second resumed from the token the first handed back
+    const SweepAnswer first = slice("", plan, 4);
+    REQUIRE(first.lines.size() > 1);
+    const std::string token = cursor_of(first);
+    REQUIRE_FALSE(token.empty());
+    const SweepAnswer second = slice(token, plan, 1000000);
+    CHECK(cursor_of(second).empty());
+    CHECK(walks == 2);
+    CHECK(readings == 2);
+
+    // a token that is not this walk's is refused, holding the slot or not, and nothing is asked
+    WalkPlan other_plan = plan;
+    other_plan.operator_root = "/elsewhere";
+    std::promise<void> held, release;
+    std::thread holder([&] {
+        std::lock_guard<std::mutex> hold(slot);
+        held.set_value();
+        release.get_future().wait();
+    });
+    held.get_future().wait();
+    walks = readings = 0;
+    for (const auto& [cursor, p] : {std::pair<std::string, WalkPlan>{"cc1.garbage.00", plan},
+                                    std::pair<std::string, WalkPlan>{token, other_plan},
+                                    std::pair<std::string, WalkPlan>{std::string(70000, 'a'), plan}}) {
+        const SweepAnswer refused = slice(cursor, p, 4);
+        REQUIRE(refused.lines.size() == 1);
+        CHECK(refused.lines[0] == "status|sweep|constrained|linux:components:bad_cursor");
+    }
+    CHECK(walks == 0);
+    CHECK(readings == 0);
+    const SweepAnswer busy = slice(token, plan, 4); // the same token under its own plan: the held slot answers
+    release.set_value();
+    holder.join();
+    CHECK(busy.lines[0] == "status|sweep|constrained|linux:components:walk_in_progress");
+
+    // a token sealed under another key is refused
+    CursorKey other_key{};
+    other_key.fill(0x67);
+    CHECK_FALSE(open_cursor(token, other_key, plan_hash(plan)).has_value());
+}

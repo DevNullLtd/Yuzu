@@ -9,6 +9,11 @@
  * Both answers are one status row (refusal_answer, refusal_sweep) built before any plan, listing or open: a
  * refused slice searched nothing and takes no cursor. The caller counts them as an unfinished collection.
  *
+ * THE CURSOR. run_slice opens the request's cursor against the plan first: a token this walk does not accept (not
+ * ours, another key, another plan, damaged) is answered `bad_cursor` before the slot is tried and before the load
+ * reading or any listing or open. The plan is built from the targets, so the plugin has read the mount table and
+ * checked the roots by then, as every request does.
+ *
  * ONE SLICE. A slice is kSliceWall long. The walk's own wall is kWalkWall, so kAnswerReserve is left for the
  * rows the answer builds after the walk (the listing tail is never what the reserve is spent on: the walk's
  * deadline is the governor's, and the governor never sleeps to or past it). paced() puts the governor's pace
@@ -18,6 +23,8 @@
  */
 #pragma once
 
+#include "component_cursor.hpp"
+#include "component_legs.hpp" // Targets, SweepTargets (the portable part)
 #include "component_scan.hpp"
 #include "component_sweep.hpp"
 
@@ -26,6 +33,7 @@
 #include <chrono>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -42,6 +50,7 @@ static_assert(kWalkWall + kAnswerReserve == kSliceWall);
 
 inline constexpr std::string_view kWalkInProgress = "walk_in_progress";
 inline constexpr std::string_view kDeviceBusy = "device_busy";
+inline constexpr std::string_view kBadCursor = "bad_cursor";
 
 /// The governor's limits for a slice: the pass's (one stall ends it) over the walk's wall.
 [[nodiscard]] inline fsr::GovernorLimits slice_limits() {
@@ -68,6 +77,87 @@ template <class Run, class Refuse>
     std::unique_lock<std::mutex> lock(slot, std::try_to_lock);
     const std::string_view cause = slice_busy(!lock.owns_lock(), device_busy);
     return cause.empty() ? std::forward<Run>(run)() : std::forward<Refuse>(refuse)(cause);
+}
+
+/// The limits of one kind's walk, as the sweep applies them to it.
+[[nodiscard]] inline WalkLimits limits_of(Kind k) {
+    switch (k) {
+    case Kind::python:
+        return python_limits();
+    case Kind::native:
+        return native_limits();
+    case Kind::java:
+    case Kind::node:
+        break;
+    }
+    return WalkLimits{};
+}
+
+[[nodiscard]] inline PlanKind plan_kind_of(Kind k, const std::vector<std::string>& roots) {
+    const WalkLimits l = limits_of(k);
+    return {std::string(kind_action(k)), roots, l.max_depth, l.max_rows_per_anchor, l.max_rows};
+}
+
+/// What the cursor of `kind`'s own action is bound to: the roots (or the one operator root) the leg planned and
+/// the mount lists it refuses.
+[[nodiscard]] inline WalkPlan plan_of_action(std::string_view os, Kind kind, std::string_view operator_root,
+                                             const Targets& t) {
+    WalkPlan p;
+    p.os = os;
+    p.action = kind_action(kind);
+    p.operator_root = operator_root;
+    p.kinds.push_back(plan_kind_of(kind, t.roots));
+    p.network_mounts = t.network_mounts;
+    p.local_mounts = t.local_mounts_below;
+    p.max_dir_entries = limits_of(kind).max_dir_entries;
+    p.max_row_bytes = limits_of(kind).max_row_bytes;
+    return p;
+}
+
+/// The same for `sweep`: each requested kind that has a leg, over the union's mount list.
+[[nodiscard]] inline WalkPlan plan_of_sweep(std::string_view os, const KindSet& requested, const SweepTargets& st,
+                                            const SweepLimits& limits) {
+    WalkPlan p;
+    p.os = os;
+    p.action = kSweepAction;
+    for (std::size_t i = 0; i < kKinds; ++i)
+        if (requested[i] && st.kinds[i])
+            p.kinds.push_back(plan_kind_of(static_cast<Kind>(i), st.kinds[i]->roots));
+    p.network_mounts = st.all.network_mounts;
+    p.max_dir_entries = limits.max_dir_entries;
+    p.max_row_bytes = limits.max_output_bytes;
+    return p;
+}
+
+/// The pass a request names: a new one when `cursor` is empty, else the one its token resumes. nullopt: a token
+/// this walk does not accept.
+[[nodiscard]] inline std::optional<PassContext> open_pass(std::string_view cursor, const CursorKey& key,
+                                                          const PlanHash& plan) {
+    PassContext pass;
+    pass.plan = plan;
+    pass.key = key;
+    if (cursor.empty())
+        return pass;
+    pass.previous = open_cursor(cursor, key, plan);
+    if (!pass.previous)
+        return std::nullopt;
+    pass.state.resume = resume_of(*pass.previous);
+    return pass;
+}
+
+/// One slice of a pass: the cursor is opened against `plan` (refused: `bad_cursor`), the slot tried and the
+/// device checked (refused: `walk_in_progress`, `device_busy`), and only then does `walk(pass)` run, with
+/// `yield` set as the slice's yield hook. `refuse(cause)` builds the answer of a refused slice.
+template <class Walk, class Refuse>
+[[nodiscard]] auto run_slice(std::mutex& slot, std::string_view cursor, const CursorKey& key, const WalkPlan& plan,
+                             const std::function<bool()>& device_busy, const std::function<bool()>& yield,
+                             Walk&& walk, Refuse&& refuse) -> std::invoke_result_t<Walk, PassContext&> {
+    std::optional<PassContext> pass = open_pass(cursor, key, plan_hash(plan));
+    if (!pass)
+        return std::forward<Refuse>(refuse)(kBadCursor);
+    pass->state.yield = yield;
+    return admit_slice(
+        slot, device_busy, [&] { return std::forward<Walk>(walk)(*pass); }, std::forward<Refuse>(refuse));
 }
 
 /// The answer of a refused slice for one of java, native, python and node: its status row alone, constrained,
