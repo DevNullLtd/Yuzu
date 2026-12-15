@@ -42,8 +42,8 @@
  * THE DEFAULT DATA STREAM. The tag is one attribute of the file and describes the file's default data
  * stream. The caller holds a handle on that stream. The calls open, create, alter and remove no stream, and
  * a handle on another stream is not told apart: that is a precondition on the caller, not something the
- * call checks. tests/unit/test_win_file_ea.cpp pins what such a handle does and that every stream is left as
- * it was.
+ * call checks. tests/unit/test_win_file_ea.cpp reports what such a handle answers and pins that every stream
+ * is left as it was.
  *
  * WHAT `changed` MEANS
  * --------------------
