@@ -2268,15 +2268,19 @@ bool delete_cert_macos(yuzu::CommandContext& ctx, std::string_view thumbprint,
 constexpr std::chrono::seconds kDiscoverActionBudget{60};
 
 /// The cursor key: drawn once for the process, and drawn again after a failed draw. Dispatches run on any thread,
-/// so the draw and every copy of the key sit under one lock; the key stays all zero (refused by the driver as
-/// `key_unavailable`) until a draw succeeds.
-yuzu::shared::sealed_token::Key discover_key() noexcept {
+/// so the draw and every copy of the key sit under one lock. A draw lands in a local SecretArray and is copied into
+/// the static only when it succeeded and is not all zero, so a failed or all-zero draw is zeroed by the local's
+/// destructor; the key stays all zero (refused by the driver as `key_unavailable`) until a draw succeeds.
+yuzu::shared::SecretArray<yuzu::shared::sealed_token::kKeyBytes> discover_key() noexcept {
     static std::mutex mu;
-    static yuzu::shared::sealed_token::Key key{}; // never destroyed before the last use: a static of the plugin image
+    static yuzu::shared::SecretArray<yuzu::shared::sealed_token::kKeyBytes> key{}; // a static of the plugin image
     const std::lock_guard lock(mu);
-    if (!yuzu::shared::sealed_token::key_is_set(key) &&
-        (RAND_bytes(key.data(), static_cast<int>(key.size())) != 1 || !yuzu::shared::sealed_token::key_is_set(key)))
-        key = {}; // a failed or all-zero draw is no key: never seal under it
+    if (!yuzu::shared::sealed_token::key_is_set(key.value)) {
+        yuzu::shared::SecretArray<yuzu::shared::sealed_token::kKeyBytes> drawn{};
+        if (RAND_bytes(drawn.value.data(), static_cast<int>(drawn.value.size())) == 1 &&
+            yuzu::shared::sealed_token::key_is_set(drawn.value))
+            key.value = drawn.value;
+    }
     return key;
 }
 

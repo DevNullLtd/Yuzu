@@ -264,9 +264,9 @@ namespace detail {
 
 } // namespace detail
 
-/// Resolves the certificate `b` names, in place (cert_id and resolve). `scratch` is the caller's buffer for a
-/// certificate file; it is zero-filled before this returns, by return or by a throw.
-[[nodiscard]] inline ResolveResult resolve_binding(Binding& b, const Boundaries& bd, ResolveMemo& memo, std::string& scratch) {
+/// Resolves the certificate `b` names, in place (cert_id and resolve). The certificate file is read into a wiping
+/// buffer local to the read.
+[[nodiscard]] inline ResolveResult resolve_binding(Binding& b, const Boundaries& bd, ResolveMemo& memo) {
     ResolveResult res;
     if (b.resolve == Resolve::unsupported_ref || b.ref_kind == RefKind::none)
         return res; // a reference make_binding cut, or none: nothing to read
@@ -312,7 +312,7 @@ namespace detail {
         facts.fixed = Resolve::not_attempted;
     } else {
         const std::string path = memo.macos() ? macos_private_alias(b.ref) : b.ref;
-        const detail::WipeOnExit wipe_scratch{scratch}; // it may hold a private key block
+        yuzu::shared::SecretBytes scratch; // it may hold a private key block
         const auto status = bd.read_cert_file(path, scratch);
         if (status == ReadStatus::out_of_time) {
             res.out_of_time = true;
@@ -321,19 +321,17 @@ namespace detail {
         if (status != ReadStatus::ok) {
             facts = detail::fixed_facts(map_read_status(status));
         } else {
-            auto parsed = yuzu::certificates_discover::parse_cert_file(detail::last_component(b.ref), scratch);
-            // every object's DER is wiped when this block ends, on every way out of it (the decoder and
-            // object_id allocate, so a throw mid-loop must not leave a rejected key body behind)
-            const detail::WipeObjectsOnExit wipe_objects{parsed.objects};
+            auto parsed = yuzu::certificates_discover::parse_cert_file(detail::last_component(b.ref), scratch.view());
+            // every object's DER is a wiping buffer: a throw mid-loop leaves no rejected key body behind
             facts.undecodable_block = !parsed.gaps.empty();
             for (auto& object : parsed.objects) {
                 // discover's own recognition rule, by its own production decoder: an object counts as a
                 // certificate only when it walked as one, so a body framed by a label alone (a PKCS#8 key under
                 // CERTIFICATE) is handed to the decoder and rejected: never counted, its digest discarded and
                 // nothing of it in a row, and discover never lists what is not counted here
-                if (yuzu::certificates_x509::decode_x509(object.der, std::nullopt).walked_as_certificate) {
+                if (yuzu::certificates_x509::decode_x509(object.der.view(), std::nullopt).walked_as_certificate) {
                     if (facts.certificates++ == 0)
-                        facts.first_id = yuzu::shared::cert::object_id(object.der);
+                        facts.first_id = yuzu::shared::cert::object_id(object.der.view());
                 } else {
                     facts.undecodable_block = true;
                 }
@@ -488,7 +486,7 @@ using ::yuzu::certificates_discover::detail::put_be;
 struct ProtoEnv {
     const ProtoRequest* request = nullptr;
     std::span<const SourceSpec> plan; ///< plan_windows(), plan_linux() or plan_macos()
-    st::Key key{};
+    yuzu::shared::SecretArray<st::kKeyBytes> key{}; ///< the cursor key, wiped with the env
     std::function<bool()> device_busy; ///< empty: never busy
     /// The real boundaries with `deadline` as the slice's work deadline (out_of_time and every file read use it).
     std::function<Boundaries(std::chrono::steady_clock::time_point deadline)> make_boundaries;
@@ -558,7 +556,7 @@ struct Covered {
     };
     if (!req.error.empty())
         return invalid(req.error);
-    if (!st::key_is_set(env.key)) {
+    if (!st::key_is_set(env.key.value)) {
         trailer("internal_error", "key_unavailable", 0, false);
         return result;
     }
@@ -566,7 +564,7 @@ struct Covered {
     // 1. the cursor, before any boundary call
     ProtoCursor cur;
     if (!req.cursor.empty()) {
-        const auto decoded = decode_cursor(req.cursor, env.key);
+        const auto decoded = decode_cursor(req.cursor, env.key.value);
         if (!decoded || decoded->query != req.query_hash)
             return invalid("bad_cursor");
         cur = *decoded;
@@ -600,7 +598,6 @@ struct Covered {
         return result;
     }
     ResolveMemo memo(env.macos, env.windows);
-    std::string scratch;
     yuzu::shared::RowByteBudget budget;
     budget.max_bytes = env.slice_bytes - env.tail_reserve;
     std::vector<detail::Covered> covered;
@@ -653,7 +650,7 @@ struct Covered {
             Row out = row;
             bool gap = false;
             if (auto* binding = std::get_if<Binding>(&out)) {
-                const auto r = resolve_binding(*binding, bd, memo, scratch);
+                const auto r = resolve_binding(*binding, bd, memo);
                 if (r.out_of_time) {
                     stop = Stop::clock;
                     return false;
@@ -732,7 +729,7 @@ struct Covered {
     next.gaps = gaps;
     next.sequence = cur.sequence + 1;
     if (ended) {
-        const std::string tok = encode_cursor(next, env.key);
+        const std::string tok = encode_cursor(next, env.key.value);
         if (tok.empty()) { // a key that cannot seal: refuse rather than loop
             trailer("internal_error", "cursor_unavailable", cur.sequence, false);
             return result;
