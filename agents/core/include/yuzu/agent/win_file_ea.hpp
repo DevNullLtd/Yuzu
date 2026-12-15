@@ -75,6 +75,9 @@
  * ---------
  *   - Change detection is by stamp (fs_read.hpp lists what a stamp cannot see: a rewrite inside one timestamp
  *     tick, a volume that keeps no change time, a writer that resets it).
+ *   - The comparison is not atomic with the set, and the check after the set does not compare the change time:
+ *     a same-size rewrite that restores the last-write time between the last comparison and the set answers
+ *     `ok`. `ok` alone does not prove the tag was written over the bytes the caller hashed.
  *   - A volume that keeps no extended attributes answers `unsupported`. A file the OS reports no attribute for
  *     is `absent`, so `absent` on a volume this header does not name is not proof that attributes are kept.
  *   - A handle on a named stream is not told apart from one on the default stream. Through one, a read answers
