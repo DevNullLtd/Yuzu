@@ -19,8 +19,8 @@ follow-up the answer raises: if some never do, why not.
 - **Rig [measured].** `scripts/ha/ha-gateway-failover-spike.sh up --agents 100 --mgmt vip --dns-order
   fixed`: server, Postgres, three clustered gateways, an HAProxy L4 VIP (`gw-vip.ha.test:50051`), CoreDNS
   and 100 real agents over TLS, on one host. The run's recorded `script_sha` is `fdfa178ce268`.
-- **Images [measured].** `yuzu-spike-{server,gateway,agent}:s6-57f31114f8`, one consistent set. Nothing
-  here tests that servers and gateways of different builds work together.
+- **Images [measured].** `yuzu-spike-{server,gateway,agent}:s6-57f31114f8` (the run's recorded tag). All three
+  share one tag; mixed builds were not run and are not supported.
 - **Fault [measured].** `F2`: DROP agent-edge traffic (`:50051`) in and out on the node holding the most
   agents (the victim, 34 agents in each run). It blackholes **only the agent port**. The VIP's health
   check is `GET /readyz` on `:8081` (`deploy/docker/ha-gateway-failover/haproxy.cfg`) [code], which the
@@ -48,25 +48,28 @@ total sessions, backend connect errors, status), which is not part of the script
 | Lost the connection, median / max | 117.8 / 129.4 s | 115.3 / 128.2 s | 117.8 / 129.0 s |
 | Re-registered in the window, count | 24 | 24 | 24 |
 | Re-registered, median / max | 119.8 / 139.1 s | 117.4 / 137.9 s | 121.3 / 134.8 s |
-| Never re-registered in the window | 10 | 10 | 10 |
+| Never re-registered in the window (victims) | 10 | 10 | 10 |
 | Peak registrations per second | 2 | 2 | 3 |
 | `busy` / refusal in any agent or gateway log | 0 | 0 | 0 |
 | Any gateway `/readyz` non-200 | never | never | never |
 | Recovery after undoing the fault: victim `/readyz` 200 | not recorded | 1 s | 1 s |
 | Recovery: all 100 routable | not recorded | 361 s | 264 s |
 
+The script's own `agents_that_never_reregistered_in_window` reads 76 because it counts the whole fleet, not the
+victims; the 10 here is 34 minus 24.
+
 The 24 that moved all changed gateway node and none reverted to the first node, in every run [measured].
-The same 24 / 10 split in three runs on different victims suggests a deterministic cause, not chance
+The same 24 / 10 split in three runs on different victims suggests a repeatable cause, not chance
 [inferred]; the runs do not show which agents are in which group.
 
 The window length does not change the result: 10 stay down at 400, 600 and 1000 s [measured]. The
 re-registration figures here agree with the 13.0 record's F2 VIP row (24 of 34, 114.8-116.5 s noticed,
-117.6-121.9 s re-registered), so this is a confirmation of that row plus the longer windows, not a new
+117.6-121.9 s re-registered), [measured, comparing the two records] so this is a confirmation of that row plus the longer windows, not a new
 figure for it.
 
 ## Why the ten stay down
 
-Read from run 2's agent logs and run 3's HAProxy sampler [measured]:
+Read from run 2's agent logs and run 3's HAProxy sampler [measured, one run each]:
 
 - Each of the ten logs "Connection lost", then 9 to 32 `Failed to register ... UNAVAILABLE ... Handshake
   read failed`, and never `Subscribe stream opened`. Every error names the VIP address
@@ -74,21 +77,31 @@ Read from run 2's agent logs and run 3's HAProxy sampler [measured]:
 - The reconnect delay grows to a 300 s cap (seven of the ten reached 300 s, three reached 168 to 172 s).
 - Run 3's sampler shows the victim `UP` in HAProxy's own state for the whole fault, its backend connect
   errors rising from 0 to 122 during it, and the two healthy gateways taking 12 agents each (33 to 45).
-  Sessions HAProxy held to the victim fell only from 44 to 34 over the window.
-- The VIP uses `balance leastconn` [code]. **[inferred]** Once the victim's agents disconnect it holds the
+  The strongest figure is total sessions: over the run HAProxy opened about 510 new sessions to the victim
+  (302 to 812) and 12 each to the healthy gateways (934 to 946, 715 to 727), flat after about 220 s.
+  Current sessions to the victim stayed near 34 to 44 and fell to 10 only after the fault was undone, so
+  HAProxy held sessions to the victim that no live agent was using (the fault gives no FIN or RST and the
+  timeouts are 1 h). That makes current-session counts a weak basis for the leastconn explanation.
+- The VIP uses `balance leastconn` [code].
+- **[inferred]** Once the victim's agents disconnect it holds the
   fewest connections, so leastconn keeps choosing it for new attempts. The runs do not show why 24
   agents' attempts went elsewhere and ten did not; the sampler gives the aggregate, not each attempt's
   choice.
 
-So the tail is not a finite worst case: it runs until the fault is removed, then up to the reconnect cap.
-Recovery after removal took 361 s and 264 s, both below the 300 s cap plus an attempt of about 20 s, which
-fits stuck agents waiting out a backoff [inferred]. **This is a property of a health check that cannot see
-the fault, on this rig. It is not a finding about the agent's reconnect logic**, and it says nothing about a
-fault the VIP's check does see.
+So the tail was not bounded within the longest window (1000 s): ten agents were still down when the fault was
+removed, and then recovered after it.
+Recovery after removal took 361 s (run 2) and 264 s (run 3). Run 3 is within a 300 s cap plus an attempt of
+about 20 s; run 2 is about 40 s past it, so the cap alone does not explain run 2. Both are consistent with
+agents waiting out a backoff, which was not tested [inferred]. **The reason the ten stay down is a health
+check that cannot see the fault, on this rig.** The agent's reconnect rule shapes how long recovery takes
+once the cause is gone: it dials only the VIP, and its delay is the previous delay times up to three, capped
+at 300 s (`agents/core/include/yuzu/agent/reconnect_backoff.hpp` [code]), which that header says can leave an
+agent waiting up to 300 s. This record does not test that rule against a fault the VIP's check does see.
 
 ## Dispatch while the fault is on (#7082's trigger, single replica)
 
-Probes are one `os_info` command to an agent attached to the victim and to an agent on another node
+Probes are one `os_info` command to an agent attached to the victim (a route row on the victim with a session id, which can outlive the real
+stream until its lease expires) and to an agent on another node
 [measured, runs 1 and 3; run 2's are invalid].
 
 | Probe | Run 1 | Run 3 |
@@ -101,7 +114,7 @@ Probes are one `os_info` command to an agent attached to the victim and to an ag
 | +300 s, other node | delivered | delivered |
 
 An agent still attached to the victim was not dispatchable at +10 s or +120 s in either run [measured].
-No victim-attached probe was sent at +300 s in either run, because the script found no agent listed on the
+No victim-attached probe was sent at +300 s in either run, because the script sent none, apparently because no agent was listed on the
 victim by then [inferred from the missing probe line; the route table was not re-read for that instant]. **So
 this run shows undispatchability at 120 s and says nothing about 300 s.** It is one agent per probe on one
 single-replica rig, not an answer to #7082's two-replica question, and it does not decide whether slice
