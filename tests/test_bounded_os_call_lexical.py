@@ -181,6 +181,11 @@ WIRED = (
     ("certificates/src/certificates_scan_win.cpp", r"\bread_profile_list\s*\(",
      r"[^;]*;\s*if\s*\(\s*const\s+auto\s+gap\s*=\s*cd::bounded_gap\s*\(\s*listing\.status\s*\)\s*\)\s*\{"
      r"\s*out\.profiles\.cause\s*=\s*gap->reason\s*;\s*return\s+out\s*;", 1),
+    # The Linux leg of `scan` reads /etc/passwd through the bounded content read only, whole or not at all: the file
+    # names no other reader.
+    ("certificates/src/certificates_scan_linux.cpp", r"\bread_small_file\s*\(",
+     r"\s*,\s*kPasswdCap\s*,\s*cd::bounded_chunk_reader\s*\(", 1),
+    ("certificates/src/certificates_scan_linux.cpp", r"\b(?:read_file_no_follow|ifstream|fopen)\b", "", 0),
     # The one allowed spelling of read_host_packages (see ALLOWED) is the HostReader default.
     ("installed_apps/src/installed_apps_pkgdb_read.hpp", r"\bread_host_packages\b",
      r"\s*\)\s*\{", 1),
@@ -471,6 +476,7 @@ class BoundedOsCall(unittest.TestCase):
             (new, "auto r = yuzu::agent::read_efi_variable(yuzu::agent::EfiVar::pk, d);",
              "names read_efi_variable"),
             (wrapper, "auto p = read_host_packages(r, l, {});", "1 of 2"),
+            ("certificates/src/certificates_scan_linux.cpp", "std::ifstream in(name);", "0 expected"),
             (new, "void f() { WTSEnumerateSessions(0); }", "calls WTSEnumerateSessions"),
             (new, "void f() { ::WTSEnumerateSessionsExW(0); }", "calls WTSEnumerateSessionsExW"),
             (new, "void f() { WTSQuerySessionInformationA(0); }",
@@ -492,6 +498,7 @@ class BoundedOsCall(unittest.TestCase):
         disks = "disk_actions/src/disk_actions_win.cpp"
         certs_discover = "certificates/src/certificates_discover_win.cpp"
         certs_scan = "certificates/src/certificates_scan_win.cpp"
+        certs_scan_linux = "certificates/src/certificates_scan_linux.cpp"
         guard = r"if \(yuzu::agent::forward_bounded_failure\("
         # (file, what to break, its replacement, how often it occurs): one occurrence at a time.
         for name, pattern, replacement, expected in (
@@ -519,6 +526,7 @@ class BoundedOsCall(unittest.TestCase):
             (certs_discover, r"(?s)(bounded_gap\(listing\.status\)\) \{.*?)return plan;", r"\1", 1),
             (certs_scan, r"out\.profiles\.cause = gap->reason;", "", 1),
             (certs_scan, r"yuzu::agent::win::read_profile_list\(", "yuzu::agent::win::read_other(", 1),
+            (certs_scan_linux, r"cd::bounded_chunk_reader\(\{\}\)", "reader", 1),
         ):
             src = self.srcs[name]
             matches = list(re.finditer(pattern, src))
