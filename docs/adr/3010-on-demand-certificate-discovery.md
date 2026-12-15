@@ -303,26 +303,29 @@ operating system.
   `resource_exhausted`. The variable's budget also carries the action's stop: a stop ends the walk with the lists already
   read kept and the source `partial` with `deadline_exceeded`.
 - One read budget per container (`agents/shared/cert_budget.hpp`). A container handed to a parser (a file with every
-  PEM block, nested structure and key derivation in it, an image with all its signature regions, a firmware
-  variable, the login keychain export, a protocols file, the decode of one delivered row) spends one `Budget`, built only
-  by `production_budget()` at those named sites: the lexical gate refuses any other construction in the shared
-  certificate headers and the plugin source and any other call of the factory, and a nested decoder (a trust list, a
-  timestamp token, an SSH or OpenPGP object, a signed relative) takes the caller's `Budget&` and never builds one, so a
-  limit holds across the whole container and not per decoder. The row decode's budget carries the action's stop: a
-  stop that lands inside one object's decode leaves that object with no row and the next slice decodes it, and any
-  other refusal is the source's `partial` with the budget's reason, never a malformed object. The budget
-  carries at most 4,096 delivered objects (`kMaxCertsPerSource`, the one per-source cap), 16,777,216 nested reads
-  (`kMaxDecodeSteps`, one per octet of the largest 16 MiB window), 16 MiB of delivered octets (`kMaxDecodedBytes`),
-  the key-derivation limits of D10, and the action's stop and deadline, asked at every nested read, so a long
-  decode ends between two reads. Its first refusal is final and its cause is one table: the stop or the
-  deadline is `deadline_exceeded`, one derivation over its limit is `kdf_over_bound`, and every other limit (a
-  count, the octets, the nested reads, the derivation total or the safe count, an allocation failure) is
-  `resource_exhausted`. What the container delivered before the refusal is reported, and a read that ends at a
-  budget never says the container held nothing more: a secret check the budget cut gives no object (D10a). A
-  parser the action's stop cut is read again by the next slice while tries remain (D10f); a cap refusal is
-  delivered at once with `resource_exhausted`. A PKCS#12 file (every safe of it, a bag being one nested read and a
-  certificate one delivered object) and the regions of one signed image together spend the same budget and
-  report the same cap as `resource_exhausted` (D10b); no reader keeps a count of its own.
+  PEM block, nested structure and key derivation in it, an image with all its signature regions, a firmware variable,
+  the login keychain export, a protocols file, the decode of one delivered row) spends one `Budget`, built only by
+  `production_budget()` at those named sites: the lexical gate refuses any other construction in the shared
+  certificate headers and the plugin source and any other call of the factory, and a nested reader (the SignedData
+  reader and its signer walk, the trust-list and timestamp-token decoders, and the signature-list, PEM, PKCS#7,
+  PKCS#12, JKS and JCEKS, BKS, cert9, keybox, OpenPGP stream, SSH text, JWK, p11-kit and profile readers) takes the
+  caller's `Budget&` and never builds one, so a limit holds across the whole container and not per reader. The row
+  decode's budget carries the action's stop: a stop that cuts the SignedData read of a trust list or a timestamp
+  token leaves that object with no row and the next slice decodes it; the decode of every other kind is one bounded
+  object of at most 4 MiB, charges no nested read and runs to its end, its rows are written, and the driver asks the
+  stop before the next object. Any other refusal is the source's `partial` with the budget's reason, never a
+  malformed object. The budget carries at most 4,096 delivered objects (`kMaxCertsPerSource`, the one per-source
+  cap), 16,777,216 nested reads (`kMaxDecodeSteps`, one per octet of the largest 16 MiB window), 16 MiB of delivered
+  octets (`kMaxDecodedBytes`), the key-derivation limits of D10, and the action's stop and deadline, asked at every
+  nested read, so a long decode ends between two reads (a decoder of one bounded object charges none). Its first
+  refusal is final and its cause is one table: the stop or the deadline is `deadline_exceeded`, one derivation over
+  its limit is `kdf_over_bound`, and every other limit (a count, the octets, the nested reads, the derivation total
+  or the safe count, an allocation failure) is `resource_exhausted`. What the container delivered before the refusal
+  is reported, and a read that ends at a budget never says the container held nothing more: a secret check the budget
+  cut gives no object (D10a). A parser the action's stop cut is read again by the next slice while tries remain
+  (D10f); a cap refusal is delivered at once with `resource_exhausted`. A PKCS#12 file (every safe of it, a bag being
+  one nested read and a certificate one delivered object) and the regions of one signed image together spend the same
+  budget and report the same cap as `resource_exhausted` (D10b); no reader keeps a count of its own.
 - A slice is 8 MiB less a 1 MiB tail reserve (`kSliceBytes`, `kTailReserve`); the largest row is
   192 KiB, and a `static_assert` proves a fresh slice always writes at least one row, so no
   cursor can repeat forever.
