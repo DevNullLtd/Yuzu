@@ -2962,7 +2962,8 @@ if build_server
   #     is untouched, and the partition invariant below proves the property.
   #     ci.yml DOES still hardcode BY NAME: the 3 non-pg server test names
   #     (A/B/C), 'mcp bridge teardown allocation budget', 'guardian cache
-  #     allocation-failure sweep', 'server pg shard
+  #     allocation-failure sweep', 'outbound credential injection freed blocks',
+  #     'server pg shard
   #     partition invariant', and (Phase 2) 'server pg smoke' — renaming any
   #     of those, or adding a new top-level `suite:`
   #     anywhere in the build (tests/meson.build or the root meson.build —
