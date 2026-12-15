@@ -48,6 +48,7 @@
 // report the table unreadable itself.
 #pragma once
 
+#include <algorithm>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -552,21 +553,24 @@ enum class OverlayBacking {
         for (const std::string& m : network)
             if (detail::path_on_or_under(layer, m))
                 return OverlayBacking::network;
-    if (unjudged)
-        return OverlayBacking::unjudged;
     // A layer whose own mount (the longest one holding it) is another overlay rests on what that overlay rests on.
+    // Every layer is judged before unjudged is answered, each holder once.
+    std::vector<const MountEntry*> judged;
     for (const std::string& layer : plain) {
         const MountEntry* holder = nullptr;
         for (const MountEntry& e : table.entries)
             if (detail::path_on_or_under(layer, e.mount_point) && (holder == nullptr || e.mount_point.size() > holder->mount_point.size()))
                 holder = &e;
-        if (holder == nullptr || holder->fstype != "overlay" || holder->mount_point == overlay.mount_point)
+        if (holder == nullptr || holder->fstype != "overlay" || holder->mount_point == overlay.mount_point ||
+            std::find(judged.begin(), judged.end(), holder) != judged.end())
             continue;
+        judged.push_back(holder);
         const OverlayBacking below = depth < 4 ? overlay_backing(*holder, table, depth + 1) : OverlayBacking::unjudged;
-        if (below != OverlayBacking::local)
+        if (below == OverlayBacking::network)
             return below;
+        unjudged = unjudged || below == OverlayBacking::unjudged;
     }
-    return OverlayBacking::local;
+    return unjudged ? OverlayBacking::unjudged : OverlayBacking::local;
 }
 
 /// The firmlinks of the text of /usr/share/firmlinks: one `<absolute system path><TAB><relative data path>` per line.

@@ -704,6 +704,16 @@ TEST_CASE("overlay_backing: a layer on another overlay takes that overlay's answ
     CHECK(backing(opts, over_bare) == OverlayBacking::unjudged);
 }
 
+TEST_CASE("overlay_backing: a layer on a network mount wins over an earlier one that cannot be judged",
+          "[network_fstype][overlay]") {
+    // the first layer sits on an overlay that cannot be judged, the second on one over NFS
+    const std::string stacked = "50 22 0:40 / /s rw - overlay overlay rw,lowerdir=rel\n"
+                                "51 22 0:41 / /t rw - overlay overlay rw,lowerdir=/mnt/nfs/x\n" + kNfs;
+    CHECK(backing("rw,lowerdir=/s/a:/t/b", stacked) == OverlayBacking::network);
+    CHECK(backing("rw,lowerdir=rel:/t/b", stacked) == OverlayBacking::network);
+    CHECK(backing("rw,lowerdir=/s/a:/plain", stacked) == OverlayBacking::unjudged);
+}
+
 TEST_CASE("overlay_backing: an escaped layer is decoded before it is compared", "[network_fstype][overlay]") {
     const std::string nfs = "30 22 0:25 / /mnt/my\\040share rw - nfs4 srv:/e rw\n";
     CHECK(backing("rw,lowerdir=/mnt/my\\040share/lower,upperdir=/u,workdir=/w", nfs) == OverlayBacking::network);
