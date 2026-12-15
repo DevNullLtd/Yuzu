@@ -298,7 +298,7 @@ std::string insert_defaults_sql() {
     return std::format("INSERT OR IGNORE INTO config(key, value) VALUES "
                        "('schema_version', '{}'), ('enabled', '{}'), ('tags_enabled', '{}'), "
                        "('budget_bytes', '{}'), ('free_disk_floor_bytes', '{}'), "
-                       "('excluded_dirs', '{}'), "
+                       "('excluded_dirs', '{}'), ('settings_generation', '0'), "
                        "('digest_after_size', '0'), ('digest_after_row', '0'), "
                        "('digest_pass_started_at', '0'), ('digest_pass_completed_at', '0')",
                        kSchemaVersion, defaults.enabled ? 1 : 0, defaults.tags_enabled ? 1 : 0,
@@ -628,18 +628,6 @@ namespace {
 constexpr const char* kDropCountRowsSql =
     "DELETE FROM coverage WHERE volume_id = ?1 AND reason IN ('placeholder', 'entry_unreadable')";
 
-/// The settings generation: 0 until the first configure that changes a setting writes it.
-std::expected<int64_t, std::string> read_generation(sqlite3* db) {
-    auto stmt = prepare(db, "SELECT value FROM config WHERE key = 'settings_generation'");
-    if (!stmt)
-        return std::unexpected(std::move(stmt.error()));
-    const int rc = sqlite3_step(stmt->get());
-    if (rc == SQLITE_DONE)
-        return int64_t{0};
-    if (rc != SQLITE_ROW)
-        return std::unexpected(std::format("config settings_generation: {}", sqlite3_errmsg(db)));
-    return read_int(db, "settings_generation");
-}
 } // namespace
 
 std::expected<FencedSettings, std::string> ImprintDb::fenced_settings() {
@@ -647,7 +635,7 @@ std::expected<FencedSettings, std::string> ImprintDb::fenced_settings() {
     auto settings = settings_locked();
     if (!settings)
         return std::unexpected(std::move(settings.error()));
-    auto generation = read_generation(db_.get());
+    auto generation = read_int(db_.get(), "settings_generation");
     if (!generation)
         return std::unexpected(std::move(generation.error()));
     WriteFence fence{canonical_text(settings->excluded_dirs), *generation};
@@ -712,7 +700,7 @@ std::expected<Settings, std::string> ImprintDb::update_settings(const SettingsCh
             return std::unexpected(std::format("excluded_dirs: {}", dirs.error()));
         rows.emplace_back("excluded_dirs", canonical_text(*dirs));
     }
-    auto generation = read_generation(db_.get());
+    auto generation = read_int(db_.get(), "settings_generation");
     if (!generation)
         return std::unexpected(std::move(generation.error()));
     rows.emplace_back("settings_generation", std::to_string(*generation + 1));
@@ -1291,7 +1279,7 @@ ImprintDb::fenced_settings_locked(const WriteFence& fence) {
         return std::unexpected(std::move(stored.error()));
     if (!stored->enabled || canonical_text(stored->excluded_dirs) != fence.policy)
         return std::optional<Settings>{};
-    auto generation = read_generation(db_.get());
+    auto generation = read_int(db_.get(), "settings_generation");
     if (!generation)
         return std::unexpected(std::move(generation.error()));
     if (*generation != fence.generation)
