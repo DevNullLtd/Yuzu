@@ -41,11 +41,14 @@
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
 
+#include "component_cursor.hpp"        // seal_cursor: a token sealed under a key that is not the plugin's
 #include "component_fixture_tree.hpp" // build_zip: a planted archive
+#include "file_search_test_support.hpp" // QuietDeviceLoad
 #include "local_dispatcher.hpp"
 #include "test_helpers.hpp" // yuzu::test::TempDir
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -263,6 +266,10 @@ struct RootTree {
     return "status|" + std::string(action) + "|" + std::string(level) + "|";
 }
 
+// Every answer of a slice ends with its coverage row; a pass that ends in one slice has no cursor row.
+constexpr std::string_view kWhole = "coverage|complete|slices=1|prior_gaps=0|consistency=single_pass";
+constexpr std::string_view kNotWhole = "coverage|partial|slices=1|prior_gaps=0|consistency=single_pass";
+
 } // namespace
 
 TEST_CASE("components plugin: java and native read the one root a request names and nothing else",
@@ -272,6 +279,7 @@ TEST_CASE("components plugin: java and native read the one root a request names 
         require_plugin_or_skip();
         return;
     }
+    const yuzu::file_search_test::QuietDeviceLoad quiet; // the host's load is not what this case tests
     RootTree t;
     t.write("app/lib/widget-1.2.3.jar", yuzu::components::fixture::build_zip({yuzu::components::fixture::stored("a.class", "x")}).bytes);
     const std::string root = t.root.string();
@@ -281,16 +289,18 @@ TEST_CASE("components plugin: java and native read the one root a request names 
     const auto result = dispatcher.run(plugin->descriptor, "java", {&param, 1});
     CHECK(result.rc == 0);
     const auto rows = captured_rows(result.captured);
-    REQUIRE(rows.size() == 2); // the status row, then the one archive under the root
+    REQUIRE(rows.size() == 3); // the status row, the one archive under the root, the coverage row: no cursor row
     CHECK(rows[0].starts_with(status_prefix("java", "supported")));
     CHECK(rows[1].starts_with("comp|java|widget|1.2.3|filename|"));
+    CHECK(rows[2] == kWhole);
     CHECK(result.result_status == YUZU_RESULT_STATUS_OK);
 
     // native over the same root: no shared library there, so nothing is read, and the answer says it is whole.
     const auto native = dispatcher.run(plugin->descriptor, "native", {&param, 1});
     const auto nrows = captured_rows(native.captured);
-    REQUIRE(nrows.size() == 1);
+    REQUIRE(nrows.size() == 2);
     CHECK(nrows[0].starts_with(status_prefix("native", "supported")));
+    CHECK(nrows[1] == kWhole);
 }
 
 TEST_CASE("components plugin: a root that cannot be read is a constrained answer naming why, and nothing is walked",
@@ -300,6 +310,7 @@ TEST_CASE("components plugin: a root that cannot be read is a constrained answer
         require_plugin_or_skip();
         return;
     }
+    const yuzu::file_search_test::QuietDeviceLoad quiet;
     RootTree t;
     t.write("a-file.txt", "text");
     const std::string missing = (t.root / "missing").string();
@@ -331,7 +342,8 @@ TEST_CASE("components plugin: a root that cannot be read is a constrained answer
             CHECK(result.rc == 0); // a degraded read is not a failed command
             CHECK(captured_rows(result.captured) ==
                   std::vector<std::string>{status_prefix(action, "constrained") + std::string(kHostOs) +
-                                           ":components:" + c.cause});
+                                               ":components:" + c.cause,
+                                           std::string(kNotWhole)});
             CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
         }
     }
@@ -345,6 +357,7 @@ TEST_CASE("components plugin: python and node read the root a request names",
         require_plugin_or_skip();
         return;
     }
+    const yuzu::file_search_test::QuietDeviceLoad quiet;
     RootTree t;
     t.write("lib/node_modules/leftpad/package.json", R"({"name":"leftpad","version":"1.3.0"})");
     t.write("lib/python3.12/site-packages/demo-2.0.dist-info/METADATA", "Name: demo\nVersion: 2.0\n");
@@ -353,15 +366,67 @@ TEST_CASE("components plugin: python and node read the root a request names",
     yuzu::agent::LocalDispatcher dispatcher;
 
     const auto node = captured_rows(dispatcher.run(plugin->descriptor, "node", {&param, 1}).captured);
-    REQUIRE(node.size() == 2);
+    REQUIRE(node.size() == 3);
     CHECK(node[0].starts_with(status_prefix("node", "supported")));
     CHECK(node[1].starts_with("comp|node|leftpad|1.3.0|"));
+    CHECK(node[2] == kWhole);
     const auto py = captured_rows(dispatcher.run(plugin->descriptor, "python", {&param, 1}).captured);
-    REQUIRE(py.size() == 2);
+    REQUIRE(py.size() == 3);
     CHECK(py[0].starts_with(status_prefix("python", "supported")));
     CHECK(py[1].starts_with("comp|python|demo|2.0|"));
+    CHECK(py[2] == kWhole);
 }
 #endif
+
+// ---- the `cursor` parameter: a token this walk does not accept is refused before anything is walked ----
+
+TEST_CASE("components plugin: a cursor this walk does not accept answers bad_cursor and walks nothing",
+          "[runtime][components][operator_root][cursor]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const yuzu::file_search_test::QuietDeviceLoad quiet;
+    RootTree t;
+    t.write("app/lib/widget-1.2.3.jar", yuzu::components::fixture::build_zip({yuzu::components::fixture::stored("a.class", "x")}).bytes);
+    const std::string root = t.root.string();
+
+    // A well-formed token sealed under a key that is not the plugin's (the plugin's is drawn in its own process
+    // memory and never leaves it), for a walk of this very root.
+    yuzu::components::CursorKey other_key{};
+    other_key.fill(0x5a);
+    yuzu::components::WalkPlan plan;
+    plan.os = std::string(kHostOs);
+    plan.action = "java";
+    plan.operator_root = root;
+    plan.kinds.push_back({"java", {root}, 32, 3000, 20000});
+    yuzu::components::WalkCursor other;
+    other.cursor = yuzu::shared::file_search::Cursor{yuzu::components::plan_hash(plan)};
+    other.carry.kind_count = 1;
+    other.carry.started = {true};
+    other.cursor.sequence = 1;
+    other.cursor.position.after = "x";
+    const std::string foreign = yuzu::components::seal_cursor(other, other_key);
+    REQUIRE_FALSE(foreign.empty());
+
+    yuzu::agent::LocalDispatcher dispatcher;
+    for (const std::string& cursor : {std::string("cc1.garbage.00000000000000000000000000000000"), foreign,
+                                      std::string(70000, 'a')}) {
+        INFO(cursor.substr(0, 40));
+        const std::array<YuzuParam, 2> params{{{"root", root.c_str()}, {"cursor", cursor.c_str()}}};
+        for (const char* action : {"java", "native"}) {
+            INFO(action);
+            const auto result = dispatcher.run(plugin->descriptor, action, {params.data(), params.size()});
+            CHECK(result.rc == 0);
+            // the one status row: nothing was walked, so no component row and no coverage row
+            CHECK(captured_rows(result.captured) ==
+                  std::vector<std::string>{status_prefix(action, "constrained") + std::string(kHostOs) +
+                                           ":components:bad_cursor"});
+            CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+        }
+    }
+}
 
 #if defined(_WIN32)
 namespace {

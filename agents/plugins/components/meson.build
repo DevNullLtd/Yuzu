@@ -16,6 +16,8 @@ if not components_zlib_dep.found()
 endif
 
 components_deps = [yuzu_sdk_dep, yuzu_agent_core_dep, spdlog_dep, nlohmann_dep, components_zlib_dep]
+# libcrypto on every OS: the cursor key's random draw and the sealed token's MAC (agents/shared/sealed_token.hpp).
+components_deps += dependency('openssl', required: true, include_type: 'system')
 if host_machine.system() == 'windows'
   # shell32: SHGetKnownFolderPath (the Program Files roots); ole32: CoTaskMemFree for its result.
   components_deps += [cxx.find_library('shell32'), cxx.find_library('ole32')]
@@ -37,7 +39,10 @@ components_plugin_lib = shared_library(
     'src/component_fs_win.cpp',
   ),
   name_prefix: '',
-  include_directories: include_directories('../../shared'),
+  include_directories: [
+    include_directories('../../shared'),
+    include_directories('../../core/src'),  # device_load_read.hpp: agent core's device load reading
+  ],
   dependencies: components_deps,
   install: true,
   install_dir: get_option('libdir') / 'yuzu' / 'plugins',
