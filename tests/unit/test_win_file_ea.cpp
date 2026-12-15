@@ -37,6 +37,7 @@
 #endif
 #include <windows.h>
 
+#include <aclapi.h>   // the deny entry of the access-denied case
 #include <winternl.h> // NTSTATUS, IO_STATUS_BLOCK (after windows.h)
 #endif
 
@@ -1715,6 +1716,117 @@ TEST_CASE("write: a write behind a refusal leaves the attribute and the file as 
     std::ifstream again(path, std::ios::binary);
     const std::string bytes((std::istreambuf_iterator<char>(again)), std::istreambuf_iterator<char>());
     CHECK(bytes == "abc");
+}
+
+namespace {
+
+/// Grows the attribute `name` to the largest value the file's attribute space takes, by bisecting on the
+/// OS's own refusal: the byte after it does not fit. Answers that length.
+std::size_t fill_attribute_space(const std::filesystem::path& path, std::string_view name) {
+    std::size_t fits = 0;
+    std::size_t most = 65535; // the longest value a record's two-byte length can name
+    while (fits < most) {
+        const std::size_t next = fits + (most - fits + 1) / 2;
+        if (set_ea_by_hand(path, name, std::string(next, 'f')) == 0)
+            fits = next;
+        else
+            most = next - 1;
+    }
+    REQUIRE(set_ea_by_hand(path, name, std::string(fits, 'f')) == 0);
+    return fits;
+}
+
+/// Denies the account this test runs as the right to write attributes of `path`, keeping every other entry
+/// of its access list.
+void deny_attribute_writes(const std::filesystem::path& path) {
+    HANDLE raw_token = nullptr;
+    REQUIRE(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token));
+    const TestHandle token{raw_token};
+    DWORD needed = 0;
+    GetTokenInformation(token.h, TokenUser, nullptr, 0, &needed);
+    std::vector<unsigned char> user_bytes(needed);
+    REQUIRE(GetTokenInformation(token.h, TokenUser, user_bytes.data(), needed, &needed));
+    const auto* user = reinterpret_cast<const TOKEN_USER*>(user_bytes.data());
+
+    PACL current = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    REQUIRE(GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &current,
+                                  nullptr, &descriptor) == ERROR_SUCCESS);
+    const std::unique_ptr<void, void (*)(void*)> descriptor_owner{descriptor, [](void* p) { LocalFree(p); }};
+
+    EXPLICIT_ACCESSW deny{};
+    deny.grfAccessPermissions = FILE_WRITE_EA;
+    deny.grfAccessMode = DENY_ACCESS;
+    deny.grfInheritance = NO_INHERITANCE;
+    deny.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    deny.Trustee.TrusteeType = TRUSTEE_IS_USER;
+    deny.Trustee.ptstrName = reinterpret_cast<LPWSTR>(user->User.Sid);
+    PACL changed = nullptr;
+    REQUIRE(SetEntriesInAclW(1, &deny, current, &changed) == ERROR_SUCCESS);
+    const std::unique_ptr<void, void (*)(void*)> changed_owner{changed, [](void* p) { LocalFree(p); }};
+    std::wstring name = path.wstring();
+    REQUIRE(SetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, changed,
+                                  nullptr) == ERROR_SUCCESS);
+}
+
+} // namespace
+
+TEST_CASE("write: another attribute of the file is byte-identical after the write",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
+    const auto path = make_file(dir, "abc.bin", "abc");
+    const std::string other(300, '\x5a');
+    REQUIRE(set_ea_by_hand(path, "OTHER.ATTR", other) == 0);
+    const auto file = open_for_read(path);
+    REQUIRE(file.ok());
+    const auto hashed = read_tag_ea_bounded(file.h, 5s);
+    check_ended(hashed, FileEaOutcome::absent);
+
+    const std::string tag = tag_bytes();
+    check_ended(write_tag_ea_bounded(file.h, tag, hashed.stamp, 5s), FileEaOutcome::ok);
+    CHECK(get_ea_by_hand(path, "OTHER.ATTR") == other);
+    CHECK(get_ea_by_hand(path, yuzu::agent::win::kFileTagEaName) == tag);
+
+    // A second write replaces only the tag.
+    const auto seen = read_tag_ea_bounded(file.h, 5s);
+    check_ended(write_tag_ea_bounded(file.h, "other tag", seen.stamp, 5s), FileEaOutcome::ok);
+    CHECK(get_ea_by_hand(path, "OTHER.ATTR") == other);
+    CHECK(get_ea_by_hand(path, yuzu::agent::win::kFileTagEaName) == "other tag");
+}
+
+TEST_CASE("write: a file whose attribute space is full answers ea_limit and nothing is removed to make room",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
+    const auto path = make_file(dir, "abc.bin", "abc");
+    const std::size_t filler = fill_attribute_space(path, "FILLER.ATTR");
+    INFO(filler);
+    const auto file = open_for_read(path);
+    REQUIRE(file.ok());
+    const auto hashed = read_tag_ea_bounded(file.h, 5s);
+    check_ended(hashed, FileEaOutcome::absent);
+
+    const auto r = write_tag_ea_bounded(file.h, tag_bytes(), hashed.stamp, 5s);
+    check_ended(r, FileEaOutcome::ea_limit);
+    INFO(r.nt_status);
+    CHECK(get_ea_by_hand(path, "FILLER.ATTR") == std::string(filler, 'f'));
+    check_ended(read_tag_ea_bounded(file.h, 5s), FileEaOutcome::absent);
+}
+
+TEST_CASE("write: a deny entry for attribute writes answers access_denied at the open, and the read still answers",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
+    const auto path = make_file(dir, "abc.bin", "abc");
+    const auto file = open_for_read(path);
+    REQUIRE(file.ok());
+    deny_attribute_writes(path); // changes the file's change time: the stamp is read after it
+    const auto hashed = read_tag_ea_bounded(file.h, 5s);
+    check_ended(hashed, FileEaOutcome::absent);
+
+    const auto r = write_tag_ea_bounded(file.h, tag_bytes(), hashed.stamp, 5s);
+    check_ended(r, FileEaOutcome::access_denied);
+    CHECK(r.os_error == static_cast<std::uint32_t>(ERROR_ACCESS_DENIED));
+    CHECK(r.nt_status == 0); // refused by the open, before any attribute call
+    check_ended(read_tag_ea_bounded(file.h, 5s), FileEaOutcome::absent);
 }
 
 #endif // _WIN32
