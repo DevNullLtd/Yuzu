@@ -1332,6 +1332,90 @@ TEST_CASE("scan parser: a PEM file with more blocks than the cap is the cap's ob
     CHECK(std::ranges::any_of(crls.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "resource_exhausted"; }));
 }
 
+TEST_CASE("scan parser: the PKCS#7 blocks of one PEM file share the one cap, and each says so past it",
+          "[certificates_scan][parser][pem][budget]") {
+    const auto blocks = [](std::initializer_list<std::size_t> counts) {
+        std::string text;
+        for (const std::size_t n : counts)
+            text += pem_block("PKCS7", pkcs7_of(n));
+        return text;
+    };
+    const std::size_t cap = sc::kMaxCertsPerSource;
+    const std::size_t third = cap / 3;
+    REQUIRE(third * 3 < cap); // the three blocks below are under the cap one by one: only a budget they share can refuse
+    const auto exact = scan::parse_scan_file("chain.p7b", blocks({third, third, cap - 2 * third}));
+    CHECK(exact.objects.size() == cap);
+    CHECK(exact.gaps.empty()); // the control: exactly the cap across three blocks is complete
+    const auto past = scan::parse_scan_file("chain.p7b", blocks({third, third, cap - 2 * third + 1}));
+    CHECK(past.objects.size() == cap);
+    REQUIRE(past.gaps.size() == 1);
+    CHECK(past.gaps[0].state == "partial");
+    CHECK(past.gaps[0].reason == "resource_exhausted");
+}
+
+TEST_CASE("scan budget: each file of one slice is read under a budget of its own, spent by no file before it",
+          "[certificates_scan][budget]") {
+    struct Entry {
+        std::string name;
+        std::size_t objects = 0;
+        std::uint64_t steps = 0;
+        bool ok = false;
+    };
+    std::vector<Entry> seen;
+    cd::FileRoot root = root_over("/r");
+    root.parse = [&](const std::string& name, std::string_view, yuzu::shared::cert::Budget& budget) {
+        seen.push_back({name, budget.objects(), budget.steps(), budget.ok()});
+        cd::ParsedFile parsed;
+        if (name == "a.pem") { // the first file spends its whole budget and is refused at the cap
+            while (budget.admit_object(1)) {
+            }
+            parsed.gaps.push_back({"partial", std::string(yuzu::shared::cert::budget_reason(budget.stopped()))});
+        }
+        return parsed;
+    };
+    FakeTree tree;
+    tree.files["/r/a.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    tree.files["/r/b.pem"] = pem_of(raw_of(corpus::kRsaCaHex));
+    (void)walk_all(cd::file_reader(root, tree.leg()));
+    REQUIRE(seen.size() == 2);
+    CHECK(seen[0].name == "a.pem");
+    CHECK(seen[1].name == "b.pem");
+    for (const Entry& e : seen) {
+        CHECK(e.objects == 0);
+        CHECK(e.steps == 0);
+        CHECK(e.ok);
+    }
+}
+
+TEST_CASE("scan budget: the action's stop raised inside a file reaches the decoder that file nests, and keeps what came before",
+          "[certificates_scan][parser][pem][budget]") {
+    const std::string text = pem_block("PKCS7", pkcs7_of(2)) + pem_block("PKCS7", pkcs7_of(2)) + pem_block("PKCS7", pkcs7_of(2));
+    int total = 0;
+    const auto whole = scan::parse_scan_file("chain.p7b", text, [&] { ++total; return false; });
+    REQUIRE(whole.objects.size() == 6);
+    REQUIRE(whole.gaps.empty());
+    REQUIRE(total > 0);
+    // the stop turns true at each question in turn: what is kept is whole blocks, never more as the stop comes earlier,
+    // and a cut that lands inside the PKCS#7 reader (some blocks kept, some not) names the stop's reason
+    std::size_t last = 0;
+    bool cut_inside_the_reader = false;
+    for (int k = 0; k <= total; ++k) {
+        int asked = 0;
+        const auto got = scan::parse_scan_file("chain.p7b", text, [&] { return ++asked > k; });
+        CHECK(got.objects.size() % 2 == 0);
+        CHECK(got.objects.size() >= last);
+        last = got.objects.size();
+        if (k < total) {
+            REQUIRE(got.gaps.size() == 1);
+            CHECK(got.gaps[0].state == "partial");
+            CHECK(got.gaps[0].reason == "deadline_exceeded");
+        }
+        cut_inside_the_reader = cut_inside_the_reader || (!got.objects.empty() && got.objects.size() < 6);
+    }
+    CHECK(cut_inside_the_reader);
+    CHECK(last == 6);
+}
+
 TEST_CASE("scan parser: an allocation failure in the signature walk is partial|resource_exhausted, never unreadable_file",
           "[certificates_scan][parser][budget]") {
     std::string two = pkcs7_of(2);

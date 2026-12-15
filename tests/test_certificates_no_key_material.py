@@ -1302,6 +1302,34 @@ def one_cap_findings(name: str, src: str) -> list[str]:
     return out
 
 
+# ---- one read budget per container, built one way (ADR-3010 D7) ----
+# Production text builds a Budget only through production_budget(), so the limits are the production limits and no
+# reader carries a cap of its own. cert_budget.hpp defines the class and that function; tests build a Budget directly
+# (they are not read here). A variable of type Budget, a temporary of it, or a smart pointer or optional of it is a
+# construction; a reference or a pointer to one is a parameter and is not.
+BUDGET_TYPE = r"(?:\w+::)*Budget"
+BUDGET_VARIABLE = re.compile(rf"(?<![\w:]){BUDGET_TYPE}\s+[A-Za-z_]\w*\s*([({{=;])")
+BUDGET_TEMPORARY = re.compile(rf"(?<![\w:]){BUDGET_TYPE}\s*[({{]")
+BUDGET_WRAPPED = re.compile(rf"<\s*{BUDGET_TYPE}\s*>")
+BUDGET_FROM_FACTORY = re.compile(r"\s*(?:\w+::)*production_budget\s*\(")
+
+
+def budget_construction_findings(name: str, src: str) -> list[str]:
+    if name == CAP_FILE:
+        return []
+    code = lexh.code_only(src)
+    out = []
+    for m in BUDGET_VARIABLE.finditer(code):
+        if m.group(1) == "=" and BUDGET_FROM_FACTORY.match(code, m.end()):
+            continue
+        out.append(f"{name}: builds a Budget without production_budget() ({code[m.start():m.end()].strip()}): the "
+                   "limits are the production limits and a reader carries no cap of its own")
+    for rule in (BUDGET_TEMPORARY, BUDGET_WRAPPED):
+        out.extend(f"{name}: builds a Budget without production_budget() ({m.group(0).strip()})"
+                   for m in rule.finditer(code))
+    return out
+
+
 def scanned_files() -> list[pathlib.Path]:
     plugin = sorted(p for p in PLUGIN_DIR.rglob("*") if p.is_file())
     return plugin + [WIN_READ_CPP, WIN_READ_HPP, KEYCHAIN_CPP, KEYCHAIN_HPP] + [ROOT / "agents/shared" / n for n in SHARED_NAMES]
@@ -1352,6 +1380,7 @@ def scan() -> list[str]:
         out.extend(fetch_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(base64_decode_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(one_cap_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(budget_construction_findings(path.name, path.read_text(encoding="utf-8")))
         if path.name == KEYSTORE_FILE:
             out.extend(password_constant_findings(path.read_text(encoding="utf-8")))
             out.extend(wipe_guard_findings(path.read_text(encoding="utf-8")))
@@ -2327,6 +2356,28 @@ def self_check() -> list[str]:
             errs.append(f"self-check: did not flag {what}")
     if one_cap_findings("p.hpp", "// kMaxFooCerts = 4096;\nconstexpr auto s = \"kMaxBar = 4096;\";\n"):
         errs.append("self-check: flagged a comment or a string that names a 4096 constant")
+    # the one way to build a Budget: production_budget() and parameters pass; any other construction does not
+    budget_good = (
+        "sc::Budget budget = sc::production_budget(leg.now, leg.stop);\n"
+        "yuzu::shared::cert::Budget b2 = production_budget({}, {});\n"
+        "auto b3 = shc::production_budget({}, stop);\n"
+        "bool f(sc::Budget& b, const shc::Budget& c, Budget* p, BudgetLimits l = {}) { return true; }\n"
+        "// sc::Budget c(limits, now, {}, stop);\n"
+        "constexpr auto s = \"Budget d{limits}\";\n")
+    if budget_construction_findings("p.hpp", budget_good):
+        errs.append(f"self-check: flagged a good Budget: {budget_construction_findings('p.hpp', budget_good)}")
+    if budget_construction_findings(CAP_FILE, "Budget b(limits, now, {}, stop);\n"):
+        errs.append(f"self-check: flagged the Budget class's own file {CAP_FILE}")
+    for what, bad in (
+            ("a Budget built from its limits", "sc::Budget b(sc::BudgetLimits{}, {}, std::nullopt, {});\n"),
+            ("a brace-built Budget", "Budget b{limits, now, deadline, stop};\n"),
+            ("a Budget assigned from another source", "sc::Budget b = make_budget();\n"),
+            ("a Budget declared without a factory", "sc::Budget b;\n"),
+            ("a Budget temporary", "return Budget(BudgetLimits{}, now, std::nullopt, stop);\n"),
+            ("a Budget in a smart pointer", "auto b = std::make_unique<sc::Budget>(limits);\n"),
+            ("a Budget in an optional", "std::optional<Budget> b;\n")):
+        if not budget_construction_findings("p.hpp", bad):
+            errs.append(f"self-check: did not flag {what}")
     return errs
 
 
