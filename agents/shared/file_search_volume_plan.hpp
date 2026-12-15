@@ -627,6 +627,14 @@ namespace detail {
             if (strictly_in(point.first, u.walk_root))
                 u.prune.push_back(point.first);
         const bool data_unit = os == Os::macos && fold(e->mount_point) == fold(detail::kMacosDataVolume);
+        if (os == Os::macos && !data_unit)
+            // The system lists a mount it creates on a firmlinked directory under the Data volume (autofs /home as
+            // /System/Volumes/Data/home); the walk reaches it by its root-relative spelling.
+            for (const auto& entry : table.entries)
+                if (yuzu::shared::is_network_mount_fstype(entry.fstype) || yuzu::shared::is_strict_network_fstype(entry.fstype))
+                    if (auto relative = yuzu::shared::macos_data_volume_alias(entry.mount_point);
+                        relative && strictly_in(*relative, u.walk_root))
+                        u.prune.push_back(std::move(*relative));
         if (data_unit && root == "/" && has_verified_firmlinks) {
             for (const yuzu::shared::Firmlink& link : *table.firmlinks)
                 u.firmlink_prune.push_back(yuzu::shared::firmlink_data_path(link));
@@ -643,8 +651,12 @@ namespace detail {
             // firmlink, since a mount elsewhere (/mnt) has its own local directory under the Data tree.
             std::vector<std::string> mount_spellings;
             const auto add_alias = [&](const std::string& mp) {
-                if (mp.size() > 1 && !in(mp, "/System/Volumes"))
-                    mount_spellings.push_back(std::string{detail::kMacosDataVolume} + mp);
+                if (mp.size() > 1 && !in(mp, "/System/Volumes")) {
+                    std::string spelled = std::string{detail::kMacosDataVolume} + mp;
+                    while (spelled.size() > 1 && spelled.back() == '/')
+                        spelled.pop_back();
+                    mount_spellings.push_back(std::move(spelled));
+                }
             };
             for (const auto& entry : table.entries)
                 if (!entry.mount_point.empty() && entry.mount_point.front() == '/' &&

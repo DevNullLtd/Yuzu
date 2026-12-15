@@ -465,6 +465,7 @@ TEST_CASE("file_search volumes: a share listed with a trailing slash or in anoth
         return std::ranges::any_of(data.prune, [&](const std::string& s) { return s.find(part) != std::string::npos; });
     };
     CHECK(pruned("/System/Volumes/Data/Usr/Local")); // the Data spelling of the share
+    CHECK(std::ranges::none_of(data.prune, [](const std::string& s) { return s.size() > 1 && s.back() == '/'; }));
     CHECK(pruned("/System/Volumes/Data/MNT/share")); // listed under the Data volume: pruned as listed
     // a root typed in another case reaches the same Data volume and prunes the same share
     const VolumePlan named = build_plan(with_firmlinks(m, {kLinks[1], kLinks[2]}), "/system/volumes/data/usr", Os::macos);
@@ -1656,4 +1657,14 @@ TEST_CASE("file_search volumes: an unlisted fuse mount is kept out of scope, so 
     std::erase_if(filtered.entries, [](const auto& e) { return !fsr::kept_for_plan(e, "/home", fsr::Os::linux_os); });
     const VolumePlan plan = build_plan(filtered, "/home", Os::linux_os);
     CHECK(plan.units.empty());
+}
+
+TEST_CASE("file_search volumes: a network share listed only under the Data volume is pruned from the root unit by its root-relative spelling",
+          "[file_search][file_search_volumes][firmlinks]") {
+    Mounts m = boot_container();
+    m.add("/System/Volumes/Data/home", "nfs4", "9:9", "/", "server:/home");
+    const VolumePlan p = build_plan(with_firmlinks(m, {kLinks[1], kLinks[2]}), "/", Os::macos);
+    REQUIRE(p.valid);
+    const Unit& root = unit_at(p, "/");
+    CHECK(std::ranges::find(root.prune, "/home") != root.prune.end());
 }
