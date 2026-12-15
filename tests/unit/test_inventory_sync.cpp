@@ -8291,16 +8291,16 @@ TEST_CASE("component sweep: a slice end with its cursor is an ok answer that car
         CHECK(a.rows.empty());
         CHECK(a.cursor.empty());
     };
-    malformed(slice({"cursor|cc1.AAAA.BBBB", "cursor|cc1.CCCC.DDDD"}));                       // two cursors
+    malformed(slice({kCoveragePartial, "cursor|cc1.AAAA.BBBB", "cursor|cc1.CCCC.DDDD"}));      // two cursors
     malformed(slice({kCoveragePartial, kCoveragePartial, "cursor|cc1.AAAA.BBBB"}));            // two coverage rows
     malformed(slice({kCoverageWhole, "cursor|cc1.AAAA.BBBB"}));                                // a cursor beside complete
     // a cursor beside a pass that is over
     malformed("status|sweep|supported|-\nstatus|java|supported|-\nstatus|python|supported|-\nstatus|node|supported|-\n"
-              "status|native|supported|-\ncursor|cc1.AAAA.BBBB\n",
+              "status|native|supported|-\n" + kCoveragePartial + "\ncursor|cc1.AAAA.BBBB\n",
               YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL);
     // a slice end with no kind that still had work
     malformed("status|sweep|constrained|linux:components:slice_end\nstatus|java|supported|-\nstatus|python|supported|-\n"
-              "status|node|supported|-\nstatus|native|supported|-\ncursor|cc1.AAAA.BBBB\n");
+              "status|node|supported|-\nstatus|native|supported|-\n" + kCoveragePartial + "\ncursor|cc1.AAAA.BBBB\n");
 }
 
 TEST_CASE("component sweep: an answer without its coverage row is malformed, never a whole answer",
