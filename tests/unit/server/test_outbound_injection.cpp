@@ -32,7 +32,7 @@ using Bytes = std::vector<std::uint8_t>;
 namespace {
 
 Bytes bytes(std::string_view s) {
-    return Bytes(s.begin(), s.end());
+    return {s.begin(), s.end()};
 }
 
 PreparedRequest request() {
@@ -123,7 +123,7 @@ TEST_CASE("T20 base64 vectors 0 to 6 bytes and 0x00 / 0xFF bytes", "[outbound_in
         {"\xFF\xFF\xFF", "////"},
         {"\0\0\0"s, "AAAA"},
         {"\xFB\xEF\xBE", "++++"},
-        {"\x3E\x3F", "Pj8="},
+        {">?", "Pj8="},
     };
     for (const auto& [in, want] : vectors) {
         std::string out;

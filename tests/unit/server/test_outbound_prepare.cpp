@@ -128,7 +128,7 @@ TEST_CASE("T-0.2c the response cap constant equals OutboundBodyCap::StatusOnly",
           "[outbound_prepare]") {
     STATIC_REQUIRE(kMaxResponseBodyBytes ==
                    static_cast<std::size_t>(yuzu::server::OutboundBodyCap::StatusOnly));
-    STATIC_REQUIRE(kMaxResponseBodyBytes == 1024 * 1024);
+    STATIC_REQUIRE(kMaxResponseBodyBytes == std::size_t{1024} * 1024);
 }
 
 TEST_CASE("T-0.2b to_prepared_request: url, upper-case method, headers, body, content_type, "
@@ -182,12 +182,14 @@ TEST_CASE("T-0.2b to_prepared_request faults: scheme, host_port, method", "[outb
         INFO(scheme << " " << hp);
         REQUIRE_FALSE(res.has_value());
         CHECK(res.error() == want);
-        // Nothing was moved out of the input.
+        // Nothing was moved out of the input: reading `r` after the call is the point of the check.
+        // NOLINTBEGIN(bugprone-use-after-move)
         CHECK(r.path_and_query == before.path_and_query);
         CHECK(r.headers == before.headers);
         CHECK(r.body == before.body);
         CHECK(r.content_type == before.content_type);
         CHECK(r.auth.header_name == before.auth.header_name);
+        // NOLINTEND(bugprone-use-after-move)
     };
     for (const auto bad : {HttpMethod::kCount, static_cast<HttpMethod>(99)})
         refuse(rendered(bad), "https", "host.example", PrepareFault::BadMethod);

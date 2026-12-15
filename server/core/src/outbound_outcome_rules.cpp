@@ -53,7 +53,7 @@ private:
 
 /// An int64 literal equals a JSON integer of the same value. An unsigned value above INT64_MAX
 /// matches no literal, and a float never matches.
-bool integer_equals(const Json& v, std::int64_t literal) noexcept {
+bool integer_equals(const Json& v, std::int64_t literal) {
     if (v.is_number_unsigned()) {
         const auto u = v.get<std::uint64_t>();
         return u <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) &&
