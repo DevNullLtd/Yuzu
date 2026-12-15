@@ -57,7 +57,9 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
   (n) over agent-core's own src/keychain_read.cpp (not plugins): kSecMatchLimit is set only inside set_match_limit (the
       numeric cap plus one) and kSecMatchLimitAll is spelled nowhere, so no query asks for a whole keychain; no
       CFStringGetCString, CFStringGetCStringPtr or CFStringGetMaximumSizeForEncoding is spelled, and cfstring_text
-      judges a string's UTF-8 length with fits_field_bound before it builds a buffer for it.
+      judges a string's UTF-8 length with fits_field_bound before it builds a buffer for it;
+  (o) over agent-core's own bounded_single_flight.hpp (not plugins): a static_assert requires the late-return hook to be
+      nothrow-move-constructible and nothrow-invocable, because it runs where the worker releases the slot.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -222,6 +224,10 @@ PROFILE_LIST_SIGNATURE = re.compile(r"\bread_profile_list\s*\([^)]*(std::functio
 ACTION_SLOT_UNIT = ("include/yuzu/agent/action_slot.hpp", "src/action_slot.cpp")
 ACTION_SLOT_SIGNATURE = re.compile(r"\b(?:try_hold|acquire|release)_action_slot\s*\([^)]*(std::function|=)")
 KEYCHAIN_UNIT = ("src/keychain_read.cpp",)
+# (o): the bounded driver, relative to agents/core. The late-return hook runs where the worker releases the slot.
+DRIVER_UNIT = ("include/yuzu/agent/bounded_single_flight.hpp",)
+ON_LATE_NOTHROW = re.compile(r"static_assert\s*\(\s*std::is_nothrow_move_constructible_v<OnLate>\s*&&\s*"
+                             r"std::is_nothrow_invocable_v<OnLate&>\s*,")
 MATCH_LIMIT = re.compile(r"\bkSecMatchLimit\b")
 MATCH_LIMIT_ALL = re.compile(r"\bkSecMatchLimitAll\b")
 UNSIZED_CFSTRING = re.compile(r"\b(CFStringGetCString|CFStringGetCStringPtr|CFStringGetMaximumSizeForEncoding)\s*\(")
@@ -334,14 +340,15 @@ def keychain_problems(rel, code):
 def core_sources():
     core = ROOT / "agents" / "core"
     return {rel: (core / rel).read_text(encoding="utf-8")
-            for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT)}
+            for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT, *DRIVER_UNIT)}
 
 
 def core_problems(core_srcs):
     """(j): what the handle hash unit in agent-core must not spell. (k): the profile list read's signature. (m): the
-    action slot's signatures."""
+    action slot's signatures. (o): the driver's late-return hook."""
     found = [f"{rel}: missing: the unit is gated here (ADR-3008)"
-             for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT) if rel not in core_srcs]
+             for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT, *DRIVER_UNIT)
+             if rel not in core_srcs]
     for rel in sorted(core_srcs):
         code = blank(core_srcs[rel])
         if rel in HANDLE_HASH_UNIT:
@@ -366,6 +373,9 @@ def core_problems(core_srcs):
                              "takes no std::function and no default argument (ADR-3008 D5)")
         if rel in KEYCHAIN_UNIT:
             found += keychain_problems(rel, code)
+        if rel in DRIVER_UNIT and not ON_LATE_NOTHROW.search(code):
+            found.append(f"{rel}: the late-return hook is not statically required to be nothrow: it runs where the "
+                         "worker releases the slot, so it cannot throw (ADR-3008)")
     return found
 
 
@@ -577,7 +587,7 @@ class BoundedOsCall(unittest.TestCase):
                 got = core_problems({**self.core, source: weakened})
                 self.assertEqual(len(got), 1, got)
                 self.assertIn("does not take a move-only handle", got[0])
-        others = {rel: self.core[rel] for rel in (*PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT)}
+        others = {rel: self.core[rel] for rel in (*PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT, *DRIVER_UNIT)}
         self.assertEqual(len(core_problems({header: self.core[header], **others})), 1)  # a missing file is flagged
 
     def test_selftest_the_profile_list_read_takes_no_default_or_function(self):
@@ -634,6 +644,23 @@ class BoundedOsCall(unittest.TestCase):
                 got = core_problems({**self.core, source: mutated})
                 self.assertEqual(len(got), 1, got)
                 self.assertTrue(got[0].startswith(source + ":") and needle in got[0], got)
+
+    def test_selftest_the_late_return_hook_cannot_throw(self):
+        (header,) = DRIVER_UNIT
+        real = self.core[header]
+        clause = "std::is_nothrow_invocable_v<OnLate&>"
+        for what, mutated in (
+            ("the clause dropped", real.replace(clause, "true")),
+            ("a hook that may throw", real.replace(clause, "std::is_invocable_v<OnLate&>")),
+            ("the assert commented out", real.replace("static_assert(std::is_nothrow_move_constructible_v<OnLate>",
+                                                      "// static_assert(std::is_nothrow_move_constructible_v<OnLate>")),
+        ):
+            with self.subTest(what):
+                self.assertNotEqual(mutated, real, what)  # the mutation found its text
+                got = core_problems({**self.core, header: mutated})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(header + ":") and "late-return hook" in got[0], got)
+        self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != header})), 1)
 
     def test_selftest_the_table_only_ratchets_down(self):
         name = "processes/src/processes_plugin.cpp"
