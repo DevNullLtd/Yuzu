@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <map>
 #include <set>
 #include <string>
 #include <string_view>
@@ -683,6 +684,8 @@ struct FakeVolumes {
     Clock::time_point start{t};
     std::chrono::milliseconds takes{10ms};
     std::set<std::string> blocked;
+    /// A volume named here answers this drive type and filesystem instead of a fixed NTFS volume.
+    std::map<std::string, std::pair<unsigned, std::string>> kinds;
     bool not_asked{false};
     std::vector<std::string> asked;
     std::vector<std::chrono::milliseconds> allowances;
@@ -707,6 +710,10 @@ struct FakeVolumes {
                 a.facts.guid_path = "\\\\?\\" + (volume.starts_with("Volume{") ? volume : "Volume{" + volume + "}") + "\\";
                 a.facts.drive_type = kDriveFixed;
                 a.facts.fs_name = "NTFS";
+                if (const auto k = kinds.find(volume); k != kinds.end()) {
+                    a.facts.drive_type = k->second.first;
+                    a.facts.fs_name = k->second.second;
+                }
                 a.facts.info_ok = true;
                 a.facts.serial = 7;
             }
@@ -765,6 +772,24 @@ TEST_CASE("windows_mount_table: lettered, drive-less, folder-mounted and double-
     REQUIRE(plan.valid);
     CHECK(plan.units.size() == 4);
     CHECK(plan.refused.empty());
+}
+
+TEST_CASE("windows_mount_table: a removable or optical volume is a refused entry and the fixed one is still walked",
+          "[file_search][win_rules]") {
+    FakeVolumes world;
+    world.kinds[asked_guid(1)] = {kDriveRemovable, "NTFS"};
+    world.kinds[asked_guid(2)] = {kDriveCdrom, "CDFS"};
+    const auto table = world.table(listing_of({{"C:\\"}, {"E:\\"}, {"F:\\"}}));
+    REQUIRE(table.has_value());
+    REQUIRE(table->entries.size() == 3);
+    CHECK(table->entries[0].fstype == "NTFS");
+    CHECK(table->entries[1].fstype == "removable");
+    CHECK(table->entries[2].fstype == "cdrom");
+    const VolumePlan plan = build_plan(*table, std::string(fsr::kAllVolumesRoot), Os::windows);
+    REQUIRE(plan.valid);
+    REQUIRE(plan.units.size() == 1);
+    CHECK(plan.units[0].walk_root == "/C:");
+    CHECK(plan.refused.size() == 2);
 }
 
 TEST_CASE("windows_mount_table: a listing that did not complete is never a table", "[file_search][win_rules]") {
