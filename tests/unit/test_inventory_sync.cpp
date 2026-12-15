@@ -1466,6 +1466,11 @@ YUZU_FAKE_DESC(kFakeMiddleware, "middleware", kFakeMiddlewareActions, 5);
 YUZU_FAKE_DESC(kFakeHw, "hardware", kFakeHwActions, 6);
 #undef YUZU_FAKE_DESC
 
+namespace {
+// The one coverage row of a whole, single-pass components answer.
+const std::string kCoverageWhole = "coverage|complete|slices=1|prior_gaps=0|consistency=single_pass";
+} // namespace
+
 // The components fake: ONE `sweep` answer, built from the request the way the plugin
 // builds it (a status row for the sweep and one per requested kind, then the rows of the requested
 // kinds), and a record of what the sync asked.
@@ -1579,7 +1584,7 @@ int fake_component_execute(YuzuCommandContext* ctx, const char* action, const Yu
                            "\n" + statuses + rows +
                            (g_comp.stray_has_coverage
                                 ? std::string{}
-                                : "coverage|complete|slices=1|prior_gaps=0|consistency=single_pass\n");
+                                : kCoverageWhole + "\n");
     for (const auto& r : g_comp.stray)
         out += r + "\n";
     yuzu_ctx_write_output(ctx, out.c_str());
@@ -7714,7 +7719,7 @@ TEST_CASE("component facet: rows over the cap in an earlier kind leave the later
         out += CompFix{"java", "n" + std::to_string(i)}.line() + "\n";
     out += sweep_text({kPyOk, kNodeOk});
     out += kLib.line() + "\n";
-    out += kNativeOk + "\ncoverage|complete|slices=1|prior_gaps=0|consistency=single_pass\n";
+    out += kNativeOk + "\n" + kCoverageWhole + "\n";
     g_comp.raw = out;
     const auto run = run_cycle(c, true);
     REQUIRE(run.comp.has_value());
@@ -8105,7 +8110,7 @@ TEST_CASE("component sweep: the classification runs in its declared order", "[sy
         yuzu::agent::LocalDispatcher::Result r;
         // every answer that reads as a sweep carries its one coverage row; the cases below are about the rest
         if (text.starts_with("status|") && text.find("coverage|") == std::string::npos)
-            text += "coverage|complete|slices=1|prior_gaps=0|consistency=single_pass\n";
+            text += kCoverageWhole + "\n";
         r.captured = std::move(text);
         r.rc = rc;
         r.truncated = truncated;
@@ -8143,8 +8148,9 @@ TEST_CASE("component sweep: the classification runs in its declared order", "[sy
             classify_component_sweep(call(one_na + line + "\n", 0, false, kOk, kFull), all).token ==
             "malformed");
     }
-    CHECK(classify_component_sweep(call(one_na + "comp|bogus|b\ncoverage|complete|slices=1|prior_gaps=0|consistency=single_pass\n", 0, false, kOk, kFull), all)
-              .token == "java=part,python=na,node=part,native=part");
+    const auto bogus = classify_component_sweep(
+        call(one_na + "comp|bogus|b\n" + kCoverageWhole + "\n", 0, false, kOk, kFull), all);
+    CHECK(bogus.token == "java=part,python=na,node=part,native=part");
     // (d) outranks (f): an unreadable mount table keeps what the server holds, and counts nothing.
     const auto m = classify_component_sweep(call(mount, 0, false, YUZU_RESULT_STATUS_CONSTRAINED, kUnknown), all);
     CHECK(m.status == Status::constrained);
@@ -8208,7 +8214,6 @@ yuzu::agent::LocalDispatcher::Result slice_call(std::string text, YuzuResultStat
 }
 
 const std::string kJavaRow = "comp|java|a|1.0|manifest|/opt/a|1|2|acme";
-const std::string kCoverageWhole = "coverage|complete|slices=1|prior_gaps=0|consistency=single_pass";
 const std::string kCoveragePartial = "coverage|partial|slices=2|prior_gaps=0|consistency=single_pass";
 
 } // namespace
