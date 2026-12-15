@@ -75,14 +75,13 @@
 
 namespace yuzu::components {
 
-// ---- the shared seam (agents/shared/fs_walk.hpp), re-exported so this plugin's code is unchanged ----
+// ---- the shared seam (agents/shared/fs_walk.hpp): the names this plugin's walk uses from it ----
 
 using yuzu::shared::fs_walk::DirEntry;
 using yuzu::shared::fs_walk::FileView;
 using yuzu::shared::fs_walk::FsOps;
 using yuzu::shared::fs_walk::ListError;
 using yuzu::shared::fs_walk::ListResult;
-using yuzu::shared::fs_walk::MatchFacts;
 using yuzu::shared::fs_walk::OrderedGap;
 using yuzu::shared::fs_walk::OrderedResult;
 using yuzu::shared::fs_walk::OrderedVisit;
