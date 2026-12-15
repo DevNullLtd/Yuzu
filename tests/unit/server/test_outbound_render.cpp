@@ -387,6 +387,33 @@ TEST_CASE("T8r render headers: parts concatenate and the whole value is checked"
     CHECK(fault_of(k, {}, "", "abc") == Fault::BadDefinition);
 }
 
+TEST_CASE("T8r render headers: a request header name with an underscore is refused",
+          "[outbound_render]") {
+    // The validator refuses a request header name containing `_` (is_request_header_name);
+    // render() applies the same rule to a definition it was not given validated.
+    for (const char* bad : {"X_Api_Key", "X_Custom", "a_b", "_", "X-Custom_"}) {
+        RequestDefinition h = bare();
+        h.headers = {HeaderTemplate{bad, {Constant{"1"}}}};
+        INFO("header name " << bad);
+        CHECK(validate_definition(h).has_value());
+        CHECK(fault_of(h, {}) == Fault::BadDefinition);
+    }
+    // The twin without `_` still renders, in the definition's letter case.
+    RequestDefinition ok = bare();
+    ok.headers = {HeaderTemplate{"X-Custom", {Constant{"1"}}}};
+    REQUIRE_FALSE(validate_definition(ok).has_value());
+    CHECK(go(ok, {})->headers == HeaderList{{"X-Custom", "1"}});
+
+    // The same rule holds for the header that carries the wire key.
+    for (const char* bad : {"Idempotency_Key", "X_Idem", "_"}) {
+        RequestDefinition c = mutation_a_header();
+        std::get<ReceiverDedupDecl>(*c.guarantee).header = bad;
+        INFO("carrier name " << bad);
+        CHECK(validate_definition(c).has_value());
+        CHECK(fault_of(c, kHello, "", "abc") == Fault::BadDefinition);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Body
 // ---------------------------------------------------------------------------------------------
