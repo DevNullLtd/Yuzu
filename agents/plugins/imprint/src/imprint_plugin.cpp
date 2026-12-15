@@ -205,12 +205,11 @@ public:
             if (cancel_)
                 cancel_->store(true); // a hash in flight ends at its next read, before the stop request
         }
-        // The worker's destructor signals its thread and joins it. A nap ends on the stop request, a
-        // step between its batches and a hash at its next read, but each of those is a cooperative
-        // check: a read stalled in the kernel holds the worker, and this join, until it returns, and
-        // on Windows a hash in flight ends only at its own deadline. This join is therefore not
-        // bounded by the agent's shutdown grace (ADR-3019 D6 asks that every blocking call be
-        // bounded; docs/imprint.md states where this build does not meet it). The store closes after.
+        // The worker's destructor signals its thread and joins it. A nap ends on the stop request and a step
+        // between its batches. A listing, stamp, hash or mount table read is a bounded agent-core call that the
+        // cancel flag ends within the give-up grace, stalled in the kernel or not; the Windows volume list and
+        // the load reading return at their own deadlines. The store's own I/O and the free-space probe of its
+        // volume have no deadline. The store closes after.
         worker.reset();
         db.reset();
     }

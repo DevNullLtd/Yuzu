@@ -50,11 +50,10 @@ A host that passes the plugin no data directory (a test harness) gets the plugin
 
 The file is owner-only (POSIX mode 0600; on Windows an owner-only access list). A link at `imprint.db` or at
 one of its three sidecar names (`-wal`, `-shm`, `-journal`) is refused, and a store that is not a regular
-file is refused. On POSIX the data directory is resolved once and the store is opened through the resolved
-path, so a link at the directory itself is followed (a data directory legitimately sits behind a link on
-macOS). On Windows the store is opened as given, and the directory's own spelling is resolved for the
-exclusion, so a data directory reached through a junction or a directory symbolic link is excluded under its
-real spelling too. On Windows a file that another account owns, or that has more than one name, is
+file is refused. The data directory is resolved once, and the link check, the owner-only pass and the open
+all take the store through that resolved path, so a link or junction at the directory itself is followed (a
+data directory legitimately sits behind a link on macOS). The directory is excluded from the index under the
+resolved spelling and under the configured one. On Windows a file that another account owns, or that has more than one name, is
 refused as well.
 A store that cannot be made owner-only is not opened: on POSIX a mode that cannot be set, and on Windows
 a pass that left a file with the access list it already had or could not read a file's owner, refuse the
@@ -152,9 +151,9 @@ smallest first, in batches of at most 32 files or ten seconds.
 **Pace.** The baseline yields to the device. Before a step lists anything it reads the device's load, and a
 busy device ends the step; the check repeats during a walk and during a digest pass, and a device that stays
 busy ends the slice or batch. Inside a slice, listing is paced by a duty cycle and by a back-off for slow
-listings. While a file is hashed, on Linux and macOS the thread's disk priority is lowered and the hash is
-paced between its reads; on Windows the hash runs in one bounded agent-core call at background I/O priority
-and the pace is applied between files. Every pause is the worker's own wait, which a stop request ends, so
+listings. Every listing, stamp and hash runs on an agent-core worker at lowered disk priority. While a
+file is hashed, the Linux and macOS worker naps between its reads; on Windows the hash runs at background I/O
+priority. The load reading and the busy pause are applied between files. Every pause is the worker's own wait, which a stop request ends, so
 unloading the plugin does not wait out a pause.
 
 **After the switch is turned off.** Every baseline write is checked against the settings it ran under, in
@@ -179,21 +178,20 @@ filesystem mounted at the same place) has its entries removed by row and is walk
 
 **Limits.**
 
-- A stamp is a file's identity, size and times. Content rewritten with the same size and times is not seen
-  until one of them changes.
+- A stamp is a file's identity, size and times, and a volume is walked once. A file rewritten after its digest
+  was recorded keeps the old digest until the volume is walked again.
 - The walk is not a snapshot, and a volume is walked once: again only after the exclusion list changes or
   the volume is replaced. A name created behind the walk's position (between two slices, or between two pages
   of a directory being listed) can be missing from the index, and nothing in this build finds it later. The
   volume never reads `current`.
-- **Not every blocking call is bounded.** ADR-3019 D6 asks that every blocking call be bounded under
-  ADR-3008, and this build does not meet it. The Windows volume list, the Windows hash and the device load
-  reading are agent-core calls that return at a deadline. A directory listing or a file open on any
-  operating system, the mount table read on Linux and macOS and every read of a hash on Linux and macOS run
-  on the worker, which checks its deadline and the stop request between calls: one that blocks in the kernel
-  on a failing local disk holds the worker, and with it the join at shutdown, until it returns, so shutdown
-  can outlast the agent's grace. On Windows a hash in flight runs on to its own deadline (at most 30
-  minutes), and a file whose hash timed out stays pending.
+- **Bounded calls.** A directory listing, a file stamp, a hash, the Linux and macOS mount table read, the
+  Windows volume list and the device load reading are agent-core calls with a deadline (ADR-3008). A listing
+  or stamp that does not answer drops its slice, and the walk position stands. A shutdown ends the wait for a
+  stalled listing, stamp, hash or mount table read within two seconds. The store's own reads and writes and
+  the free-space probe of the store's volume run on the worker with no deadline.
 - A file whose hash timed out is pending and is retried by the hourly rule above.
+- Coverage rows stay in the device's own store: nothing in this build sends them to the server or shows them
+  to an operator.
 - A stored name that names another object after the walk (a file replaced by a rename-save or a package
   update) stays pending as `identity_mismatch`, and the pass hashes it in full again each hour: nothing in
   this build walks the volume again to store the other object.
@@ -356,16 +354,13 @@ flowchart LR
 | `imprint_exclusions.hpp` | Pure: the exclusion list's parsing, its normalised spelling and the match of a walked path against it |
 | `imprint_volumes.hpp` | Pure: the plan of a device's volumes from its mount table or volume list, with a stable key for each |
 | `imprint_baseline.hpp`, `imprint_baseline.cpp` | The baseline: how a walk's answers become rows, and the step that syncs volumes, walks, hashes and keeps the position, over an injected boundary |
-| `imprint_fs.hpp`, `imprint_fs_posix.cpp`, `imprint_fs_win.cpp` | The operating system's side: the plan, listing, stamping and hashing of one volume, and the scope held around them |
+| `imprint_fs.hpp`, `imprint_fs_posix.cpp`, `imprint_fs_win.cpp` | The operating system's side: the plan, and one volume's listings, stamps and hashes through agent core's bounded reads (`agents/core/src/walk_read.cpp`) |
 
 - **One thread.** The worker owns the plugin's one `std::thread` and joins it in its destructor, so no
   thread outlives the plugin. A tick is a bounded number of batches that checks for a stop between batches,
   so a join returns within one batch, or within one merge of coverage rows (at most 4096 names). A step of
   the baseline waits only through the worker's own wait, which a stop request ends, and the plugin's cancel
-  flag ends a hash in flight at its next read. Every one of those is a cooperative check, so the join is
-  not bounded by the agent's shutdown grace: a read stalled in the kernel holds the worker, and the join,
-  until it returns, and on Windows a hash in flight ends at its own deadline (ADR-3019 D6 asks that every
-  blocking call be bounded; the Limits list in section 4 names where this build does not meet it). Each batch
+  flag ends a hash in flight and the wait for a stalled disk read (section 4, Limits). Each batch
   reads the stored switch and budget under the store lock it runs in, so a switch-off or a corrected budget
   takes effect at the next batch, and with the switch off a batch reads the settings and writes nothing.
 - **One containment.** `execute` runs its body inside `execute_contained`, so an exception becomes one
