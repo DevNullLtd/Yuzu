@@ -1103,6 +1103,7 @@ yuzu_server_routes_lib = static_library(
     'src/device_estate_routes.cpp',
     'src/hardware_routes.cpp',
     'src/hardware_ui.cpp',
+    'src/hardware_actions_model.cpp',
     'src/hardware_actions_ui.cpp',
     'src/sle_routes.cpp',
     'src/crypto_routes.cpp',  # /crypto slice 1: page + fragments + REST v1 route owner

@@ -2325,6 +2325,7 @@ if build_server
       'unit/server/test_device_routes.cpp',
       'unit/server/test_device_lens_routes.cpp', # ADR-0031 WS-A4 wave 2: DEX/Guardian device lenses (no public twin — outside the seam)
       'unit/server/test_hardware_list_model.cpp', # round-3: Hardware CI list/record pure model
+      'unit/server/test_hardware_actions_model.cpp', # the action catalogue shared by the lens and its twins
       'unit/server/test_bulk_ci_page_model.cpp', # bulk device-CI keyset page: params, cursor, scope walk, JSON
       'unit/server/test_device_removals_page_model.cpp', # device removals feed page model: params, cursor, page walk, refusals, JSON
       'unit/server/test_device_removals_feed_pg.cpp', # [pg] the removals feed over a real store: decommission, then read it back
@@ -2334,6 +2335,8 @@ if build_server
       'unit/server/test_quarantine_read_model.cpp', # Seam PR2: shared quarantine list JSON builder (key order, escaping)
       'unit/server/test_hardware_ui.cpp',         # round-3: Hardware CI list/record HTML fragment
       'unit/server/test_hardware_routes.cpp',     # round-3: Hardware CI list/record routes + REST twin
+      'unit/server/test_hardware_actions_routes.cpp', # GET /api/v1/hardware/{id}/actions: fake gates + [pg] real scoped gate
+      'unit/server/test_mcp_hardware_actions.cpp', # MCP list_device_actions: same object as the REST route, fake gates + [pg] real scoped gate
       'unit/server/test_mcp_tools_hardware.cpp',  # Seam PR2: list_hardware_ci / get_hardware_ci MCP twins (REST byte identity, fail-closed audit, confinement)
       'unit/server/test_software_sync_decision.cpp', # Software "Sync now": pure request grammar, partition, fleet-administrator and confirm rules, run key, join, cooldown, audit wording
       'unit/server/test_software_sync_runner.cpp',   # Software sync: the shared Runner (REST + MCP) - run key and join, cooldown, pacing ledger, live-send bound, audit-before-send
@@ -4423,6 +4426,16 @@ test('compose wizard certs',
 test('shell bell script behaviour',
   _python3_test,
   args: [files('test_bell_script_behaviour.py')],
+  suite: ['server', 'docs'],
+  timeout: 60,
+)
+
+# Hardware Actions tab Run button: runs hwRunAction (cut from
+# server/core/src/guardian_page_ui.cpp) under node against a fake form and asserts the two
+# refusals (unreadable number, blank required field) and what is sent; skips (77) without node.
+test('hardware action run behaviour',
+  _python3_test,
+  args: [files('test_hw_run_action_behaviour.py')],
   suite: ['server', 'docs'],
   timeout: 60,
 )
@@ -6784,6 +6797,14 @@ test('file_search source tripwire selftest',
 test('forensics tier wiring lexical',
   _python3_test,
   args: [files('test_forensics_tier_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+# #2146: server.cpp's wiring of the device action list and its definition-parameter rule. Self-checks
+# by deleting each pinned statement in memory; also runs in .github/workflows/docs-lint.yml.
+test('device actions wiring lexical',
+  _python3_test,
+  args: [files('test_device_actions_wiring_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )
