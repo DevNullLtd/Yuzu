@@ -89,8 +89,8 @@ ft::Binding sample_binding() {
     return b;
 }
 
-// The committed message for sample_digest(), sample_binding() and generation 2 (laid out by hand from the
-// banner's table, not by the code under test).
+// The committed message for sample_digest(), sample_binding() and generation 2, built from the banner's
+// table by a separate script, not by the code under test.
 constexpr unsigned char kCommittedMessage[94] = {
     0x59, 0x5A, 0x46, 0x49, 0x4C, 0x54, 0x41, 0x47, 0x01, 0x02, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
     0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25,
