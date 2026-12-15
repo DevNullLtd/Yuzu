@@ -2213,4 +2213,207 @@ TEST_CASE("fs_walk_posix: a big directory is walked completely across slices (re
     CHECK(std::ranges::is_sorted(visits));
 }
 
+TEST_CASE("fs_walk_posix: only_device refuses a directory on another device before one name of it is read",
+          "[fs_walk][fs_posix][device]") {
+    Tree t;
+    make_files(t.root / "d", 3);
+    const std::string dir = (t.root / "d").string();
+    std::size_t reads = 0; // every readdir(3) the leg makes: the enumeration the pin must not reach
+    const auto leg = [&reads](std::uint64_t only_device) {
+        PosixFsOptions opts;
+        opts.only_device = only_device;
+        opts.read_dir = [&reads](DIR* d) {
+            ++reads;
+            return ::readdir(d);
+        };
+        return PosixFs{std::vector<std::string>{}, {}, std::move(opts)};
+    };
+    const std::uint64_t dev = leg(0).device_of(dir);
+    REQUIRE(dev != 0);
+    CHECK(leg(0).device_of((t.root / "missing").string()) == 0);
+
+    reads = 0;
+    const ListResult equal = leg(dev).list_page(dir, {}, 10, {});
+    CHECK_FALSE(equal.error);
+    CHECK(equal.entries.size() == 3);
+    CHECK(equal.dev == dev);
+    CHECK(reads > 0);
+
+    reads = 0;
+    CHECK(leg(0).list_page(dir, {}, 10, {}).entries.size() == 3); // 0 is off
+    CHECK(leg(0).list(dir, 10).entries.size() == 3);
+
+    // another device: fails closed on both listings, with no entry, no identity and not one name read
+    reads = 0;
+    const PosixFs pinned = leg(dev + 1);
+    for (const ListResult& refused : {pinned.list_page(dir, {}, 10, {}), pinned.list(dir, 10)}) {
+        CHECK(refused.error);
+        CHECK(refused.cause == ListError::other_device);
+        CHECK(refused.entries.empty());
+        CHECK(refused.file_id == 0);
+    }
+    CHECK(reads == 0);
+}
+
+// A kept pass: the stop hook cuts a directory pass, the next call for the same directory, opened directory and floor
+// continues the same stream. The synthetic reader below ignores the DIR* it is given, so the stream's position is
+// `syn.at`; the test leaves it where the cut put it and never rewinds it before a continuing call.
+namespace {
+
+struct CutPass {
+    Tree t;
+    std::string dir;
+    SyntheticDir syn{3000};
+    std::vector<std::size_t> cuts; // names read when the stop hook was asked
+    bool fail_read{false};         // the next readdir fails with EIO
+    bool real{false};              // readdir reads the real directory, not the synthetic stream
+    bool untyped_first{false};     // the first entry is one whose type cannot be learned: DT_UNKNOWN under a regular file
+    struct dirent odd {};
+    PosixFs fs;
+
+    CutPass() : fs(make()) {}
+
+    [[nodiscard]] PosixFs make() {
+        make_files(t.root / "d", 0); // the real directory stays empty: its names come from the seam
+        dir = (t.root / "d").string();
+        PosixFsOptions opts;
+        const ReadDirFn inner = syn.reader();
+        opts.read_dir = [this, inner](DIR* d) -> struct dirent* {
+            if (fail_read) {
+                errno = EIO;
+                return nullptr;
+            }
+            if (real)
+                return ::readdir(d);
+            if (untyped_first && syn.at == 0) { // "f.jar/x": the stat of it fails with ENOTDIR, not ENOENT
+                ++syn.passes;
+                syn.at = 1;
+                std::memset(&odd, 0, sizeof odd);
+                std::strncpy(odd.d_name, "f.jar/x", sizeof odd.d_name - 1);
+                odd.d_type = DT_UNKNOWN;
+                odd.d_ino = 1;
+                return &odd;
+            }
+            return inner(d);
+        };
+        return PosixFs{std::vector<std::string>{}, {}, std::move(opts)};
+    }
+
+    // A stop hook that is true every time it is asked, and records how many names had been read.
+    [[nodiscard]] std::function<bool()> always() {
+        return [this] {
+            cuts.push_back(syn.at);
+            return true;
+        };
+    }
+};
+
+} // namespace
+
+TEST_CASE("fs_walk_posix: a pass the stop hook cut is continued by the next call and equals one uninterrupted pass",
+          "[fs_walk][fs_posix][kept]") {
+    CutPass c;
+    const auto stop = c.always();
+    // The hook is asked on the first name and then every kStopPollNames names, counted over every call that
+    // continues the pass: three cuts, then the end of the stream.
+    for (int call = 0; call < 3; ++call) {
+        const ListResult cut = c.fs.list_page(c.dir, {}, 5000, stop);
+        CHECK(cut.cause == ListError::interrupted);
+        CHECK(cut.entries.empty());
+    }
+    CHECK(c.cuts == std::vector<std::size_t>{1, 1025, 2049});
+    const ListResult done = c.fs.list_page(c.dir, {}, 5000, stop);
+    CHECK_FALSE(done.error);
+    CHECK(c.cuts.size() == 3);   // the last call never reached another poll
+    CHECK(c.syn.passes == 1);    // one stream, read once from its first name
+
+    CutPass whole;
+    const ListResult once = whole.fs.list_page(whole.dir, {}, 5000, {});
+    CHECK(names_of(done) == names_of(once));
+    CHECK(names_of(done).size() == 3000);
+    CHECK(done.dev == once.dev);
+    CHECK(done.file_id != 0);
+}
+
+TEST_CASE("fs_walk_posix: a floor change, another directory and a new identity each drop a kept pass",
+          "[fs_walk][fs_posix][kept]") {
+    // Each case cuts a pass at the first name, then makes the call that must NOT continue it: a new pass polls its
+    // first name again (one name read), where a continued one would poll 1,024 names later.
+    const auto dropped = [](const std::function<void(CutPass&, const std::function<bool()>&)>& other) {
+        CutPass c;
+        const auto stop = c.always();
+        CHECK(c.fs.list_page(c.dir, {}, 5000, stop).cause == ListError::interrupted);
+        REQUIRE(c.cuts == std::vector<std::size_t>{1});
+        other(c, stop);
+        c.syn.at = 0; // the stream a new pass opens starts at its first name
+        CHECK(c.fs.list_page(c.dir, {}, 5000, stop).cause == ListError::interrupted);
+        CHECK(c.cuts.back() == 1);
+    };
+    dropped([](CutPass& c, const auto&) { // the same directory above another floor
+        CHECK(c.fs.list_page(c.dir, {"n00100", false}, 5000, [] { return false; }).error == false);
+    });
+    dropped([](CutPass& c, const auto&) { // a page of another directory
+        make_files(c.t.root / "other", 2);
+        CHECK_FALSE(c.fs.list_page((c.t.root / "other").string(), {}, 10, {}).error);
+    });
+    dropped([](CutPass& c, const auto&) { // the directory made again: another identity under the same path
+        fs::rename(c.dir, c.dir + "_old");
+        make_files(c.t.root / "d", 0);
+    });
+}
+
+TEST_CASE("fs_walk_posix: a listing of a directory above a kept pass leaves it, and the next call for the cut directory "
+          "continues it",
+          "[fs_walk][fs_posix][kept]") {
+    // A walk that resumes inside a directory lists every directory above it first.
+    CutPass c;
+    const auto stop = c.always();
+    CHECK(c.fs.list_page(c.dir, {}, 5000, stop).cause == ListError::interrupted);
+    REQUIRE(c.cuts == std::vector<std::size_t>{1});
+
+    c.real = true;
+    const ListResult above = c.fs.list_page(c.t.root.string(), {}, 10, {});
+    c.real = false;
+    CHECK_FALSE(above.error);
+    CHECK(names_of(above) == std::vector<std::string>{"d"});
+
+    CHECK(c.fs.list_page(c.dir, {}, 5000, stop).cause == ListError::interrupted);
+    CHECK(c.cuts == std::vector<std::size_t>{1, 1025}); // continued: polled 1,024 names later, not at the first name
+    CHECK(c.syn.passes == 1);
+}
+
+TEST_CASE("fs_walk_posix: a pass that could not type a name answers that error and is never kept, though the stop hook "
+          "cut it at that name",
+          "[fs_walk][fs_posix][kept]") {
+    CutPass c;
+    write_file(c.t.root / "d" / "f.jar", "x"); // the real directory holds a file, so "f.jar/x" is ENOTDIR
+    c.untyped_first = true;
+    const auto stop = c.always();
+    const ListResult failed = c.fs.list_page(c.dir, {}, 5000, stop);
+    CHECK(failed.error);
+    CHECK(failed.cause != ListError::interrupted); // the error, not a cut page
+    CHECK(c.cuts == std::vector<std::size_t>{1});
+
+    // The next call is a new pass: it meets the name again, and polls at its first name, not 1,024 names on.
+    c.syn.at = 0;
+    CHECK(c.fs.list_page(c.dir, {}, 5000, stop).error);
+    CHECK(c.cuts == std::vector<std::size_t>{1, 1});
+    CHECK(c.syn.passes == 2);
+}
+
+TEST_CASE("fs_walk_posix: an error while a kept pass continues leaves nothing kept", "[fs_walk][fs_posix][kept]") {
+    CutPass c;
+    const auto stop = c.always();
+    CHECK(c.fs.list_page(c.dir, {}, 5000, stop).cause == ListError::interrupted);
+    c.fail_read = true;
+    const ListResult failed = c.fs.list_page(c.dir, {}, 5000, stop);
+    CHECK(failed.error);
+    CHECK(failed.cause != ListError::interrupted);
+    CHECK(failed.entries.empty());
+    c.fail_read = false;
+    c.syn.at = 0;
+    CHECK(c.fs.list_page(c.dir, {}, 5000, stop).cause == ListError::interrupted);
+    CHECK(c.cuts.back() == 1); // a new pass: polled at its first name
+}
+
 #endif // !_WIN32

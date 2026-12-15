@@ -879,16 +879,19 @@ agent_test_exe = executable(
     'unit/test_system_hardening_trace_parsers.cpp',      # PR13.2-b: pure trace_sessions allowlist, row grammar and status decision
     'unit/test_system_hardening_local_dispatcher.cpp',   # Wave 8 PR8.1-b: real system_hardening dylib/.so/.dll via LocalDispatcher, unguarded on every OS
     'unit/test_runtimes_parsers.cpp',            # Wave 10 PR10.1-b: pure parsers over REAL CAPTURE fixtures, unguarded on every OS
-    'unit/test_component_zip.cpp',               # component_inventory: bounded zip reader (wave 1)
-    'unit/test_component_java_parsers.cpp',      # component_inventory: Java manifest/pom parsers (wave 1)
-    'unit/test_component_native_parsers.cpp',    # component_inventory: the native adapter over the shared binary_header readers (outcome mapping, universal slice choice), name and version rules, deterministic sweep (SAM-22)
-    'unit/test_component_python_parsers.cpp',    # component_inventory: Python distribution metadata parsers over real captured METADATA, PKG-INFO and egg-info fixtures (SAM-49)
-    'unit/test_component_node_parsers.cpp',      # component_inventory: Node package.json reader and node_modules path shape over real captured fixtures (SAM-49)
-    'unit/test_component_walk.cpp',              # component_inventory: bounded walk policy over an in-memory tree and a fake clock, unguarded on every OS
+    'unit/test_component_zip.cpp',               # components: bounded zip reader (wave 1)
+    'unit/test_component_java_parsers.cpp',      # components: Java manifest/pom parsers (wave 1)
+    'unit/test_component_native_parsers.cpp',    # components: the native adapter over the shared binary_header readers (outcome mapping, universal slice choice), name and version rules, deterministic sweep (SAM-22)
+    'unit/test_component_python_parsers.cpp',    # components: Python distribution metadata parsers over real captured METADATA, PKG-INFO and egg-info fixtures (SAM-49)
+    'unit/test_component_node_parsers.cpp',      # components: Node package.json reader and node_modules path shape over real captured fixtures (SAM-49)
+    'unit/test_component_walk.cpp',              # components: bounded walk policy over an in-memory tree and a fake clock, unguarded on every OS
+    'unit/test_component_root.cpp',              # components: the operator root parse and the causes of a refused root, pure, unguarded on every OS
     'unit/test_fs_walk_ordered.cpp',             # walker seam (agents/shared/fs_walk.hpp): sorted depth-first resumable walk_ordered over MemTree and a fake clock, unguarded on every OS
+    'unit/test_fs_walk_kept.cpp',                # walker seam (agents/shared/fs_walk_kept.hpp): KeptLeg keeps one walk leg between dispatches, fake clock, unguarded on every OS
     'unit/test_file_search_walk_win_macros.cpp', # file search core: the walker and the driver compile with min and max defined as function-like macros (the #8272 acceptance; the macros are Windows-only)
     'unit/test_network_fstype_mounts.cpp',       # shared mount-table entries + local filesystem allow-list (agents/shared/network_fstype.hpp), portable
     'unit/test_mount_table_read.cpp',            # shared mount-table read: the keep-and-bound rule and the stream readers (agents/shared/mount_table_read.hpp), body POSIX-only
+    'unit/test_components_cursor.cpp',           # components: the plan hash and the sealed cc1 walk cursor (component_cursor.hpp), pure, unguarded on every OS
     'unit/test_file_search_cursor.cpp',          # file search core: walk position order + fs1 cursor codec (agents/shared/file_search_{position,cursor}.hpp), portable
     'unit/test_file_search_names.cpp',           # file search core: reversible name encoding, file identity, match row (agents/shared/file_search_names.hpp), portable
     'unit/test_file_search_query.cpp',           # file search core: leaf-name pattern + query hash (agents/shared/file_search_query.hpp), portable
@@ -908,15 +911,15 @@ agent_test_exe = executable(
     'unit/test_file_search_win_shell.cpp',       # file search plugin: the Windows shell over a salted temp tree -- listing, root check, facts and the two ioctls, volume reader, name rule, key, profile roots (body Windows-only)
     'unit/test_file_search_posix_shell.cpp',     # file search plugin: the POSIX shell's own pieces -- extents of real files, the macOS name rule and mount converter, the thread-capability planner (body POSIX-only; the capability syscalls Linux-only and root-only)
     'unit/test_file_search_local_dispatcher.cpp', # file search plugin: real plugin via LocalDispatcher, unguarded on every OS (one real slice over a fixture under the build root on POSIX)
-    'unit/test_component_scan.cpp',              # component_inventory: portable scan over an in-memory tree and a fake clock, archives built as bytes; one POSIX-only case through the real leg
-    'unit/test_component_native_scan.cpp',       # component_inventory: native-library scan over an in-memory tree and a fake clock; one POSIX-only case through the real leg and parsers (SAM-22)
-    'unit/test_component_pkg_scan.cpp',          # component_inventory: Python and Node scans over an in-memory tree and a fake clock (SAM-49)
-    'unit/test_component_sweep.cpp',             # component_inventory: the shared walk and the sweep action over an in-memory tree and a fake clock
-    'unit/test_component_fs_posix.cpp',          # component_inventory: candidate roots, mount-table planning, scan and sweep targets (body POSIX-only)
+    'unit/test_component_scan.cpp',              # components: portable scan over an in-memory tree and a fake clock, archives built as bytes; one POSIX-only case through the real leg
+    'unit/test_component_native_scan.cpp',       # components: native-library scan over an in-memory tree and a fake clock; one POSIX-only case through the real leg and parsers (SAM-22)
+    'unit/test_component_pkg_scan.cpp',          # components: Python and Node scans over an in-memory tree and a fake clock (SAM-49)
+    'unit/test_component_sweep.cpp',             # components: the shared walk and the sweep action over an in-memory tree and a fake clock
+    'unit/test_component_fs_posix.cpp',          # components: candidate roots, mount-table planning, scan and sweep targets (body POSIX-only)
     'unit/test_fs_walk_posix.cpp',               # walker seam: the shared POSIX leg (agents/shared/fs_walk_posix.hpp) over a real temporary tree (body POSIX-only)
-    'unit/test_component_fs_win.cpp',            # SAM-49: component_inventory Windows roots, exclusions and targets, live known-folder roots; root planning portable
+    'unit/test_component_fs_win.cpp',            # SAM-49: components Windows roots, exclusions and targets, live known-folder roots; root planning portable
     'unit/test_fs_walk_win.cpp',                 # walker seam: the shared Windows leg (agents/shared/fs_walk_win.hpp): WTF-8, walk paths, drive class, records and ranged reads portable; the leg over a salted real tree (reparse refusal, read_at, unchanged) and over a real drive root (the root open, its listing and page identity, the fixed-drive gate, a root is no file) Windows-only
-    'unit/test_component_inventory_local_dispatcher.cpp',  # component_inventory: real plugin via LocalDispatcher, unguarded on every OS (scan and native are dispatched on Windows only, as a hidden host-walk entry)
+    'unit/test_components_local_dispatcher.cpp',  # components: real plugin via LocalDispatcher, unguarded on every OS (scan and native are dispatched on Windows only, as a hidden host-walk entry)
     'unit/test_runtimes_linux_parsers.cpp',      # Wave 10 PR10.1-b: Linux walk over materialized tree manifests (REAL CAPTURE structure plus labelled reconstructions; walk bodies POSIX-only)
     'unit/test_runtimes_local_dispatcher.cpp',   # Wave 10 PR10.1-b: real plugin via LocalDispatcher, unguarded on every OS
     'unit/test_runtimes_python_parsers.cpp',     # runtimes python: pure python layer + macOS framework walk over a materialized fixture tree (walk body POSIX-only)
@@ -935,8 +938,8 @@ agent_test_exe = executable(
     'unit/test_middleware_win_parsers.cpp',         # SAM-47: Windows registry leg over FakeOps (dual-view merge, caps, tokens), unguarded on every OS
     'unit/test_middleware_local_dispatcher.cpp',    # SAM.2: real middleware plugin via LocalDispatcher and the table-generated descriptors, unguarded on every OS
     '../agents/plugins/middleware/src/middleware_linux.cpp', # SAM.2: run_linux (self-gated to __linux__, empty elsewhere)
-    '../agents/plugins/component_inventory/src/component_fs_posix.cpp',  # SAM-16: the plugin's POSIX roots, planning and targets, over the shared leg in agents/shared (self-gated to non-Windows, empty on Windows)
-    '../agents/plugins/component_inventory/src/component_fs_win.cpp',  # SAM-49: the plugin's Windows roots and targets, over the shared leg in agents/shared (self-gated to _WIN32, empty elsewhere)
+    '../agents/plugins/components/src/component_fs_posix.cpp',  # SAM-16: the plugin's POSIX roots, planning and targets, over the shared leg in agents/shared (self-gated to non-Windows, empty on Windows)
+    '../agents/plugins/components/src/component_fs_win.cpp',  # SAM-49: the plugin's Windows roots and targets, over the shared leg in agents/shared (self-gated to _WIN32, empty elsewhere)
     '../agents/plugins/file_search/src/file_search_shell.cpp',          # file search plugin: the OS-neutral shell (slot, stop flag, search state, cursor key, worker runner, live slice)
     '../agents/plugins/file_search/src/file_search_posix.cpp',          # file search plugin: the POSIX shell (self-gated to non-Windows, empty on Windows)
     '../agents/plugins/file_search/src/file_search_win.cpp',            # file search plugin: the Windows shell (self-gated to Windows, empty elsewhere)
@@ -960,7 +963,7 @@ agent_test_exe = executable(
     include_directories('../agents/plugins/printing/src'),  # printing_ipp.hpp / printing_parsers.hpp (pure helpers)
     include_directories('../agents/plugins/browser_policy/src'),  # browser_policy_*.hpp (Wave 10 PR10.2-b)
     include_directories('../agents/plugins/runtimes/src'),  # runtimes_*parsers.hpp / runtimes_legs.hpp (Wave 10 PR10.1-b pure helpers)
-    include_directories('../agents/plugins/component_inventory/src'),  # component_walk.hpp / component_*.hpp (pure helpers)
+    include_directories('../agents/plugins/components/src'),  # component_walk.hpp / component_*.hpp (pure helpers)
     include_directories('../agents/plugins/file_search/src'),  # file_search_*.hpp (pure helpers)
     include_directories('../agents/plugins/browser_inventory/src'),  # browser_inventory_*_parsers.hpp (pure helpers)
     include_directories('../agents/plugins/local_security_policy/src'),  # Wave 8 PR8.3
@@ -1079,7 +1082,7 @@ agent_test_exe = executable(
   # libxml2_dep: test_autoruns_parsers.cpp #includes autoruns_parsers.hpp,
   # which parses Task Scheduler XML via real libxml2 unconditionally on
   # every platform -- this test TU needs it on its include/link path too.
-  dependencies: [yuzu_agent_core_dep, yuzu_sdk_dep, agent_test_proto_dep, nlohmann_dep, catch2_nomain_dep, agent_test_openssl_dep, spdlog_dep, sqlite3_dep, libxml2_dep, component_inventory_zlib_dep] + agent_test_native_deps,
+  dependencies: [yuzu_agent_core_dep, yuzu_sdk_dep, agent_test_proto_dep, nlohmann_dep, catch2_nomain_dep, agent_test_openssl_dep, spdlog_dep, sqlite3_dep, libxml2_dep, components_zlib_dep] + agent_test_native_deps,
   # Ensure the fixture plugins are built before the test runs so the lookups
   # inside test_plugin_loader.cpp / test_capability_descriptor.cpp find them
   # under MESON_BUILD_ROOT/tests/.
@@ -1202,7 +1205,7 @@ agent_test_exe = executable(
                 runtimes_plugin_lib,  # Wave 10 PR10.1-b
                 pkg_inventory_plugin_lib,  # Wave 10 PR10.1-c
                 middleware_plugin_lib,  # SAM.2: test_middleware_local_dispatcher.cpp loads the real plugin by path
-                component_inventory_plugin_lib,  # SAM-16: test_component_inventory_local_dispatcher.cpp loads the real plugin by path
+                components_plugin_lib,  # SAM-16: test_components_local_dispatcher.cpp loads the real plugin by path
                 file_search_plugin_lib,  # test_file_search_local_dispatcher.cpp loads the real plugin by path
                 ],
 )
@@ -1633,18 +1636,18 @@ foreach shard, spec : agent_shard_specs
   )
 endforeach
 
-# The component_inventory dispatcher's Windows host walk (SAM-49). The case dispatches the real plugin's
+# The components dispatcher's Windows host walk (SAM-49). The case dispatches the real plugin's
 # `scan`, `native` and `sweep` over this host's own Program Files; each walk ends only at the plugin's own
-# budget (400,000 entries, 45 s), so three walks bound the case at about 135 s, under 50% of this
+# budget (2,000,000 entries, 45 s), so three walks bound the case at about 135 s, under 50% of this
 # entry's 300 s (docs/testing/unit-test-conventions.md "Budget rule"). No shard has that room (A
 # measures 98-102 s on the Windows MSVC debug leg, above), so the case is hidden from every shard by
 # its [.] tag and runs here alone. Windows only: the case does not exist elsewhere. No
 # --allow-running-no-tests, so a renamed tag fails loudly, as on 'agent tsan-heavy checkpoints'.
 if host_machine.system() == 'windows'
   test(
-    'component_inventory windows host walk',
+    'components windows host walk',
     agent_test_exe,
-    args: ['[component_inventory_host_walk]', '--durations=yes'],
+    args: ['[components_host_walk]', '--durations=yes'],
     suite: 'agent',
     timeout: 300,
     depends: agent_shard_deps,
@@ -1654,7 +1657,7 @@ endif
 # The Registry sweeper scale cases (#10013), four hidden cases. They arm 257, 256 and 500 real
 # registry watches and watch the sweeper's pass counter, which costs seconds per case, and agent
 # shards B and D have almost no headroom (see the shard budget notes above), so the cases are hidden
-# from every shard by their [.] tag and run here alone, the same pattern as the component_inventory
+# from every shard by their [.] tag and run here alone, the same pattern as the components
 # entry above. Windows only: the cases do not exist elsewhere (the Registry mechanism is
 # Windows-only). No --allow-running-no-tests, so a renamed tag fails loudly.
 #
@@ -4756,12 +4759,12 @@ test('runtimes definition columns',
   timeout: 30,
 )
 
-# component_inventory's definition-column contract (content/definitions/component_inventory.yaml):
+# The components definition-column contract (content/definitions/components.yaml):
 # row_kind first and the column order match the comp wire row component_scan.hpp emits; parses the
 # YAML directly.
-test('component_inventory definition columns',
+test('components definition columns',
   _python3_test,
-  args: [files('test_component_inventory_definition.py')],
+  args: [files('test_components_definition.py')],
   suite: 'docs',
   timeout: 30,
 )
@@ -5741,6 +5744,16 @@ test('guardian emit-pair stamp wiring lexical gate (UP-14)',
   args: [files('test_guardian_emit_stamp_lexical.py')],
   suite: 'agent',
   timeout: 60,
+)
+
+# ADR-0016 components sweep: the collection's cursor is never logged. The log line cannot be read
+# by a unit test, so this pins that no spdlog statement in the sync source or the components
+# plugin names a cursor. Carries its own in-memory mutation self-test. No build required.
+test('components sweep cursor never logged lexical gate',
+  _python3_test,
+  args: [files('test_components_cursor_never_logged_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
 )
 
 # Command-dedup claim wiring (#3668): the claim decision is a pure function with its own unit
