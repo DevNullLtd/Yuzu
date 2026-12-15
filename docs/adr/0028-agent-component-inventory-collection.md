@@ -1847,8 +1847,8 @@ Forensics tier is a security decision.
 token sealed under a key drawn once per agent process, bound to a hash of the plan (OS, action, kinds, roots or
 operator root, the refused mount lists and the limits that change a verdict), kept out of the execution
 record. Its seal and the request it was issued for (OS, action, kinds, operator root, limits) are checked
-before the slot is tried and before any boundary call; the full plan is checked after the targets are planned
-and after the targets are planned (the mount table is read, the roots are opened and the Python parents are listed first) and before the walk. A token that is not this process's or this request's, or whose plan the
+before the slot is tried and before any boundary call; the full plan is checked
+after the targets are planned (the mount table is read, the roots are opened and the Python parents are listed first) and before the walk. A token that is not this process's or this request's, or whose plan the
 disk changed between two slices, answers `bad_cursor`. One walk runs at a time: a second call answers
 `walk_in_progress`, and a busy device (the file search's load signals, read before the slice and during it)
 answers `device_busy`; both are answered before the targets are planned, each with one status row and no rows.
