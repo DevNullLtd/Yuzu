@@ -88,7 +88,7 @@ template <typename Result, typename Fn>
 Result bounded(SingleFlightSlot& slot, std::chrono::milliseconds deadline,
                const std::shared_ptr<std::atomic<bool>>& cancel, Fn fn) {
     auto flight = ::yuzu::agent::detail::bounded_single_flight(
-        slot, deadline, SlotWait::none,
+        slot, deadline, SlotWait::within_deadline,
         [fn = std::move(fn), hook = g_test_hook.load()]() mutable -> std::optional<Result> {
             if (hook != nullptr)
                 hook();
