@@ -74,8 +74,8 @@ def main() -> int:
     # The unmutated tree is clean (the tripwire itself is green), every check individually.
     for label, fn in t.CHECKS:
         expect(fn(files) == [], f"the real tree must pass {label}: {fn(files)[:2]}")
-    expect(len(t.BOUND_OWNER_KEYS) == 13 and sum(t.BOUND_OWNER_KEYS.values()) == 13,
-           "thirteen guarded owner-key handlers are frozen")
+    expect(len(t.BOUND_OWNER_KEYS) == 14 and sum(t.BOUND_OWNER_KEYS.values()) == 14,
+           "fourteen guarded owner-key handlers are frozen")
 
     # ---- CHECK 1: dispatched_by compares and uses --------------------------------------------
     anchor_rt = "            scope_arg = confined_list_scope(owner, gate.scope);\n"

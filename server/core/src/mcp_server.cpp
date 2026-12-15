@@ -11,6 +11,7 @@
 #include "engine_store_error_class.hpp" // shared REST/MCP store-error classifier
 #include "mcp_agentic_catalog.hpp" // agentic demo catalog: incident playbooks
 #include "mcp_approval_error.hpp" // shared approval-store failure body (#2786)
+#include "mcp_execution_targets.hpp" // get_execution_targets argument parser
 #include "mcp_input_schema.hpp" // input-schema subset compiler (#2405 C8 pre-approval gate)
 #include "mcp_instruction_execute.hpp" // execute_instruction_definition: bounds + rendering over instruction_execute (#2146)
 #include "mcp_instruction_authoring.hpp" // the nine instruction-definition / instruction-set authoring twins (#2146 batch C)
@@ -1410,6 +1411,28 @@ static const ToolDef kTools[] = {
      "this caller can see was returned.",
      R"({"type":"object","properties":{"execution_id":{"type":"string","minLength":1,"description":"Parent execution ID"}},"required":["execution_id"]})",
      R"j({"type":"object","properties":{"children":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"status":{"type":"string"},"dispatched_at":{"type":"integer"}},"required":["id","status","dispatched_at"]}},"result_truncated_by_cap":{"type":"boolean","description":"Present (true) only when the 100-row cap dropped rows; absent otherwise."}},"required":["children"]})j"},
+
+    {"get_execution_targets",
+     "List the per-device target list of ONE execution, including devices the dispatch never "
+     "reached (disposition offline, not_sent, withheld, quarantined and the other non-contacted "
+     "values). Each row has agent_id, disposition (what dispatch did; only contacted means the "
+     "command was accepted for sending), outcome (what is known of the answer; empty means "
+     "undecided), resolved_at and last_signal_at. Filter with the disposition and outcome arrays; "
+     "none in outcome selects devices with no outcome decided, which a row shows as an empty "
+     "outcome. Rows are ordered by agent_id: while has_more is true, pass next_cursor back as "
+     "cursor (follow has_more, not the cursor: a stored id can be empty). The list can be "
+     "partial: targets_incomplete true means devices may be missing or a send's list is not "
+     "saved yet; targets_state is empty when no list was recorded, expected while it is being "
+     "saved and recorded once saved; population connected_only means only connected agents were "
+     "considered, and population is null for a confined caller. A confined caller sees only its "
+     "visible devices; a run it cannot see and a run that does not exist give the same not-found "
+     "error. Input is strict: an unknown argument, a token outside the vocabulary or a limit "
+     "outside 1-1000 is an error, never ignored. Each served page is audited and is refused if "
+     "the audit row cannot be saved; the denied row for a confined caller's not-found is best "
+     "effort. A read that cannot be served is a retryable error with retry_after_ms, never an "
+     "empty page. Twin of GET /api/v1/executions/{id}/targets.",
+     R"j({"type":"object","properties":{"execution_id":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,128}$","description":"Execution ID"},"disposition":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","enum":["contacted","offline","not_sent","quarantined","plugin_absent","os_kill_switched","concurrency_skipped","withheld"]},"description":"Keep only rows with one of these dispositions"},"outcome":{"type":"array","minItems":1,"maxItems":9,"items":{"type":"string","enum":["success","failure","timeout","rejected","timed_out","unknown","not_delivered","undetermined","none"]},"description":"Keep only rows with one of these outcomes; none selects rows with no outcome decided"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100,"description":"Rows per page"},"cursor":{"type":"string","maxLength":512,"description":"next_cursor of the previous page (at most 512 bytes); omit for the first page"}},"required":["execution_id"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"execution_id":{"type":"string"},"population":{"type":["string","null"],"description":"listed, or connected_only when a scope or broadcast chose the targets; null for a confined caller and for a run with no saved list"},"targets_state":{"type":"string","description":"Empty when the list was not recorded, expected while it is being saved, recorded once saved"},"targets_incomplete":{"type":"boolean","description":"True when the list may be partial or a send's list is not saved yet"},"targets":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"disposition":{"type":"string","enum":["contacted","offline","not_sent","quarantined","plugin_absent","os_kill_switched","concurrency_skipped","withheld"]},"outcome":{"type":"string","enum":["","success","failure","timeout","rejected","timed_out","unknown","not_delivered","undetermined"],"description":"Empty while undecided"},"resolved_at":{"type":"integer","description":"Epoch seconds the outcome was decided; 0 while undecided"},"last_signal_at":{"type":"integer","description":"Epoch seconds of the last signal from the device for this run; 0 if none"}},"required":["agent_id","disposition","outcome","resolved_at","last_signal_at"]}},"page_size":{"type":"integer","description":"The limit used"},"has_more":{"type":"boolean"},"next_cursor":{"type":"string"}},"required":["execution_id","population","targets_state","targets_incomplete","targets","page_size","has_more","next_cursor"]})j"},
 
     // Cancel/rerun twins (#2146 batch B). Both run execution_mutation.hpp's
     // apply_execution_mutation, the same sequence POST /api/v1/executions/{id}/cancel and
@@ -6711,6 +6734,9 @@ static const ToolSecurityEntry kToolSecurityRows[] = {
     // #2146 A2-R1 - same fleet_read_fn_-gated confinement mechanism as
     // get_execution_status/list_executions above.
     {"get_execution_children", {"Execution", "Read", ServiceScopeClass::confined}},
+    // fleet_read_fn_ is the sole gate; a service-scoped token is admitted on a target row of
+    // an in-scope agent (execution_targets_visible).
+    {"get_execution_targets", {"Execution", "Read", ServiceScopeClass::confined}},
     // Cancel/rerun twins (#2146 batch B). ServiceScopeClass is the `denied` default for BOTH:
     // the REST twins' perm_fn(Execution:Execute) refuses a service-scoped token (the pair is not
     // on kServiceScopeGlobalSafe, which is empty), and the only confinement these handlers have
@@ -7697,6 +7723,7 @@ static const std::unordered_map<std::string, ToolAnnotation> kToolAnnotation = {
      {ToolEffect::ReadOnly, true, "Get RBAC enforcement state and my administrator hint"}},
     {"get_execution_status", {ToolEffect::ReadOnly, true, "Get execution status"}},
     {"get_execution_children", {ToolEffect::ReadOnly, true, "List execution children"}},
+    {"get_execution_targets", {ToolEffect::ReadOnly, true, "List execution targets"}},
     {"list_executions", {ToolEffect::ReadOnly, true, "List executions"}},
     {"list_schedules", {ToolEffect::ReadOnly, true, "List schedules"}},
     {"list_workflows", {ToolEffect::ReadOnly, true, "List workflows"}},
@@ -18218,6 +18245,130 @@ McpServer::HandlerFn McpServer::build_handler(
                     result_obj.add("result_truncated_by_cap", true);
                 res.set_content(
                     success_response(id, tool_result(result_obj.str(), kObjectOutputSchema)),
+                    "application/json");
+                return;
+            }
+
+            // ── get_execution_targets ─────────────────────────────────────
+            // MCP twin of GET /api/v1/executions/{id}/targets (rest_api_v1.cpp): the same order
+            // of operations, the same admission predicate (execution_targets_visible), audit
+            // verb and body builder (docs/api-twin-recipe.md Rule 1).
+            if (tool_name == "get_execution_targets") {
+                if (!fleet_read_fn_) {
+                    spdlog::error("get_execution_targets: fleet_read_fn_ unwired; failing closed");
+                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                                    "application/json");
+                    return;
+                }
+                auto gate = fleet_read_fn_(req, res, "Execution", "Read");
+                if (!gate.admitted)
+                    return; // gate already wrote the response.
+                if (!execution_tracker) {
+                    res.set_content(
+                        a4_error(kInternalError, "Execution tracker unavailable", {},
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                        "application/json");
+                    return;
+                }
+                const ExecutionOwnerKey owner = execution_owner_key(*session);
+                // An empty username under an engaged scope is a failed session resolution:
+                // fail closed rather than fall through to agent-only visibility.
+                if (gate.scope && session->username.empty()) {
+                    spdlog::error("get_execution_targets: confined session has empty username; "
+                                  "failing closed");
+                    res.set_content(
+                        a4_error(kInternalError,
+                                 "unable to resolve caller identity for a confined read", {},
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                        "application/json");
+                    return;
+                }
+                const auto scope_arg = confined_list_scope(owner, gate.scope);
+
+                // Parsed before any tracker read, so a hidden and an unknown run get the same
+                // validation answer.
+                const auto parsed = mcp::parse_execution_targets_args(args);
+                if (!parsed) {
+                    res.set_content(a4_error(kInvalidParams, parsed.error()), // retry-hint-exempt: caller-input rejection
+                                    "application/json");
+                    return;
+                }
+                const std::string& exec_id = parsed->execution_id;
+                const auto degraded = [&] {
+                    res.set_content(a4_error(kInternalError, "execution tracker degraded", {},
+                                             /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                    "application/json");
+                };
+
+                auto exec_r = execution_tracker->get_execution_checked(exec_id);
+                if (!exec_r) {
+                    degraded();
+                    return;
+                }
+                const auto& exec_opt = *exec_r;
+
+                std::vector<AgentExecStatus> statuses;
+                if (gate.scope) {
+                    auto statuses_opt = execution_tracker->get_agent_statuses_checked(
+                        exec_id, std::optional(scope_arg->visible_agents));
+                    if (!statuses_opt) {
+                        degraded();
+                        return;
+                    }
+                    statuses = std::move(*statuses_opt);
+                }
+
+                // Read for an unknown id too: an unreadable target table must answer the same
+                // for a run that does not exist and one the caller cannot see.
+                auto page =
+                    execution_tracker->get_targets_checked(exec_id, parsed->query, scope_arg);
+                if (!page) {
+                    degraded();
+                    return;
+                }
+
+                if (!exec_opt || !execution_targets_visible(*exec_opt, statuses, page->visible_any,
+                                                            gate.scope, owner)) {
+                    // Audited only under an engaged scope, best effort: nothing is served, so
+                    // the not-found answer stands and a lost row reads audit_persisted:false.
+                    const std::string cid = yuzu::server::detail::make_correlation_id();
+                    bool audit_ok = true;
+                    if (gate.scope) {
+                        audit_ok = yuzu::server::detail::try_persist_audit(
+                            audit_fn, req, "execution.targets.fetch", "denied", "Execution",
+                            exec_id,
+                            "surface=mcp not found or outside caller's fleet-read scope "
+                            "correlation_id=" + cid);
+                    }
+                    res.set_content(a4_error(kInvalidParams, "Execution not found: " + exec_id, {}, -1, cid, audit_ok), // retry-hint-exempt: not found
+                                    "application/json");
+                    return;
+                }
+
+                // The page names devices, so both rows are durable before it is built; either
+                // one lost withholds the data (the error carries no audit_persisted field).
+                const bool domain_audit_ok = yuzu::server::detail::try_persist_audit(
+                    audit_fn, req, "execution.targets.fetch", "success", "Execution", exec_id,
+                    "surface=mcp rows=" + std::to_string(page->rows.size()));
+                const bool tool_audit_ok = mcp_audit("success", exec_id);
+                if (!domain_audit_ok || !tool_audit_ok) {
+                    res.set_content(
+                        a4_error(kInternalError,
+                                 "audit subsystem unavailable; refusing to serve target data "
+                                 "without durable evidence",
+                                 "retry the request",
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                        "application/json");
+                    return;
+                }
+
+                const auto data = execution_targets_page_json(exec_id, *page, parsed->query.limit,
+                                                              gate.scope.has_value());
+                res.set_content(
+                    success_response(
+                        id, tool_result(data.dump(-1, ' ', false,
+                                                  nlohmann::json::error_handler_t::replace),
+                                        kObjectOutputSchema)),
                     "application/json");
                 return;
             }

@@ -22675,6 +22675,121 @@ TEST_CASE("MCP get_execution_children: invisible parent collapses to the same no
     CHECK(missing_json["error"]["message"].get<std::string>().starts_with("Execution not found:"));
 }
 
+// get_execution_targets -- the MCP twin of GET /api/v1/executions/{id}/targets.
+
+namespace {
+
+/// get_execution_targets over a real tracker, behind a fake fleet-read gate that records what it
+/// was asked. Set `scope` / `ts` before `start()`.
+struct McpTargetsRig {
+    yuzu::test::ExecutionTrackerPg bundle;
+    yuzu::server::ExecutionTracker& tracker{*bundle};
+    McpTestServer ts;
+    yuzu::server::authz::VisibleSet scope{std::nullopt}; // nullopt = unrestricted
+    std::vector<std::pair<std::string, std::string>> gate_calls;
+
+    McpTargetsRig() {
+        ts.execution_tracker_for_test = &tracker;
+        ts.fleet_read_fn_for_test = [this](const httplib::Request&, httplib::Response&,
+                                           const std::string& securable,
+                                           const std::string& operation)
+            -> yuzu::server::authz::FleetReadGate {
+            gate_calls.emplace_back(securable, operation);
+            return {true, scope};
+        };
+    }
+
+    std::string make_run(const std::string& dispatched_by,
+                         const std::vector<yuzu::server::DispatchTarget>& targets) {
+        yuzu::server::Execution e;
+        e.definition_id = "def-mcp-targets";
+        e.scope_expression = "SECRET-SCOPE-EXPRESSION";
+        e.parameter_values = R"({"k":"SECRET-PARAMETER-VALUE"})";
+        e.dispatched_by = dispatched_by;
+        e.status = "running";
+        auto id = tracker.create_execution(e);
+        REQUIRE(id.has_value());
+        REQUIRE(tracker.record_dispatch_targets(*id, targets, /*connected_only=*/false));
+        return *id;
+    }
+
+    /// The whole JSON-RPC envelope of one tools/call.
+    nlohmann::json call(const nlohmann::json& arguments) {
+        const nlohmann::json request{
+            {"jsonrpc", "2.0"},
+            {"method", "tools/call"},
+            {"id", 770},
+            {"params", {{"name", "get_execution_targets"}, {"arguments", arguments}}}};
+        auto res = ts.call(request.dump());
+        REQUIRE(res);
+        return nlohmann::json::parse(res->body);
+    }
+
+    /// The structured body of a call that must succeed.
+    nlohmann::json page(const nlohmann::json& arguments) {
+        const auto envelope = call(arguments);
+        INFO(envelope.dump());
+        REQUIRE(envelope.contains("result"));
+        return envelope.at("result").at("structuredContent");
+    }
+};
+
+std::vector<std::string> mcp_target_ids(const nlohmann::json& page) {
+    std::vector<std::string> ids;
+    for (const auto& t : page.at("targets"))
+        ids.push_back(t.at("agent_id").get<std::string>());
+    return ids;
+}
+
+} // namespace
+
+TEST_CASE("MCP get_execution_targets: an unrestricted caller sees never-reached devices, behind "
+          "one Execution:Read gate and both audit rows",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    const auto id = rig.make_run("carol", {{"a-offline", TargetDisposition::Offline},
+                                           {"b-contacted", TargetDisposition::Contacted},
+                                           {"c-withheld", TargetDisposition::Withheld}});
+
+    const auto page = rig.page({{"execution_id", id}});
+    CHECK(rig.gate_calls ==
+          std::vector<std::pair<std::string, std::string>>{{"Execution", "Read"}});
+    CHECK(mcp_target_ids(page) ==
+          std::vector<std::string>{"a-offline", "b-contacted", "c-withheld"});
+    CHECK(page.at("targets")[0].at("disposition") == "offline");
+    CHECK(page.at("targets")[2].at("disposition") == "withheld");
+    CHECK(page.at("population") == "listed");
+    CHECK(page.at("targets_state") == "recorded");
+    CHECK(rig.ts.audit_log ==
+          std::vector<std::string>{"execution.targets.fetch|success",
+                                   "mcp.get_execution_targets|success"});
+    CHECK(rig.ts.audit_target_ids.front() == id);
+    CHECK(rig.ts.audit_details.front() == "surface=mcp rows=3");
+}
+
+TEST_CASE("MCP get_execution_targets: a lost audit row serves no rows",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    const std::string lost =
+        GENERATE(std::string("execution.targets.fetch"), std::string("mcp.get_execution_targets"));
+    rig.ts.audit_succeeds_for_action_ = [lost](const std::string& action) {
+        return action != lost;
+    };
+    rig.ts.start("operator");
+    const auto id = rig.make_run(
+        "carol", {{"agent-secret", yuzu::server::TargetDisposition::Offline}});
+
+    const auto envelope = rig.call({{"execution_id", id}});
+    INFO(lost);
+    REQUIRE(envelope.contains("error"));
+    CHECK(envelope.at("error").at("code") == kInternalError);
+    CHECK(envelope.at("error").at("data").at("retry_after_ms") == 5000);
+    CHECK_FALSE(envelope.at("error").at("data").contains("audit_persisted"));
+    CHECK(envelope.dump().find("agent-secret") == std::string::npos);
+}
+
 // #4030 Gate 8 fix: get_workflow_execution had ZERO prior MCP-level test
 // coverage (quality-engineer + cpp-safety, Gate 3) -- the confinement fix
 // (security-guardian, Gate 2 HIGH: workflow_execution_detail_json had no
