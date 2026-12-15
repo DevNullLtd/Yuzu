@@ -481,7 +481,9 @@ TEST_CASE("InventoryEval: unjudged agents across records, plugins, operators and
         auto results = evaluate_inventory(req, records, nullptr, nullptr, &unjudged);
         REQUIRE(results.size() == 1);
         CHECK(results[0].agent_id == "dev-x");
-        // p1 alone is unjudged; the helper drops the agent because p2 matched.
+        // p1 alone is unjudged, so the evaluator lists the agent; the helper then drops it
+        // because p2 matched.
+        CHECK(unjudged == std::vector<std::string>{"dev-x"});
         CHECK(unjudged_by_version_count(unjudged, results, nullptr) == 0);
     }
     SECTION("a non-comparable record of another plugin than the condition's is not flagged") {

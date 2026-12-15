@@ -11,6 +11,15 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## ⚠️ Breaking: `version_gte` / `version_lte` compare exact digit strings, and a version with a suffix matches neither (#10161)
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version fleet.
+
+- **What changed:** `version_gte` and `version_lte` read each dotted segment of a stored or operand version as an exact run of ASCII digits. A version such as `1.2rc1`, `2.1.0+build5`, `1.0.0-beta` or `v2.5`, or one with a signed or empty segment, used to be read as 0 or as its leading number, so it could match. It is now not comparable and matches under neither operator, so `version_lte` is not the complement of `version_gte`.
+- **Affected:** a stored scope, policy condition, inventory query or automation that uses `version_gte` or `version_lte` over a fleet that reports suffix versions. A device with such a version drops out of both a `version_gte` and a `version_lte` match.
+- **Result sets:** a result set made from an inventory query counts such a device, when no condition matched it, in `agents_unanswered`, so the set reads `partial` and a `NOT from_result_set:` scope over it is refused (permanent; a re-run does not help until the device reports a comparable version). `POST /api/v1/inventory/evaluate` reports their number as `results_unjudged_by_version`.
+- **What to do:** list the stored versions that contain `-`, `+`, a letter or a leading `v` to find the affected devices. Select them with `==` or `contains` on the suffix form, match the other cohort positively instead of using `NOT`, or normalise the version at the source. A positive `from_result_set:` reference still resolves.
+
 ## Behaviour change: an agent that stays behind the Guardian policy is re-pushed less often (#5612)
 
 The server used to re-push to a behind agent about once per heartbeat for as long as it stayed behind. It now doubles the minimum spacing between pushes with each delivered one, from 25 s to at most 300 s. See [Agents that stay behind](guaranteed-state.md#agents-that-stay-behind).

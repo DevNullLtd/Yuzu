@@ -6413,7 +6413,7 @@ TEST_CASE("REST from-inventory-query: a device with a non-comparable version mak
         CHECK(only["data"]["partial"] == false);
     }
 
-    SECTION("a set that no device leaves unjudged is complete and usable under NOT") {
+    SECTION("version_lte also leaves dev-build unjudged; an == set is complete and usable under NOT") {
         auto clean = h.post("/api/v1/result-sets/from-inventory-query",
                             R"({"name":"clean","conditions":[{"plugin":"software","field":"version",)"
                             R"("op":"version_lte","value":"0.9.0"}]})",
@@ -6428,6 +6428,9 @@ TEST_CASE("REST from-inventory-query: a device with a non-comparable version mak
         REQUIRE(status == 201);
         CHECK(exact["data"]["agents_unanswered"] == 0);
         CHECK(exact["data"]["partial"] == false);
+        std::string exact_next;
+        CHECK(h.store->members(exact["data"]["id"].get<std::string>(), "", 100, exact_next) ==
+              std::vector<std::string>{"dev-old"});
         auto exact_parsed =
             yuzu::scope::parse("NOT from_result_set:" + exact["data"]["id"].get<std::string>());
         REQUIRE(exact_parsed.has_value());
