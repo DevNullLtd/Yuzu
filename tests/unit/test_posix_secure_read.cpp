@@ -506,8 +506,6 @@ TEST_CASE("posix_secure_read: fdopendir failure closes its descriptor",
     CHECK(state_errno == EBADF);
 }
 
-#endif // !_WIN32
-
 TEST_CASE("posix_secure_read: directory_identity_no_follow names a plain directory and refuses a link at any hop",
           "[shared][posix_secure_read]") {
     yuzu::test::TempDir tmp{"yuzu_test_psr_"};
@@ -534,3 +532,5 @@ TEST_CASE("posix_secure_read: directory_identity_no_follow names a plain directo
     // the root is a directory with an identity of its own
     CHECK(directory_identity_no_follow("/").has_value());
 }
+
+#endif // !_WIN32
