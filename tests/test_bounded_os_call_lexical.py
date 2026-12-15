@@ -53,7 +53,11 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       come (the other plugins that call those helpers are outside this rule);
   (m) over agent-core's own action_slot.hpp and action_slot.cpp (not plugins): the production functions of the action
       slot (try_hold_action_slot and the two it calls) take no std::function and no default argument (ADR-3008 D5), and
-      both files exist, so the export cannot be moved out from under the gate.
+      both files exist, so the export cannot be moved out from under the gate;
+  (n) over agent-core's own src/keychain_read.cpp (not plugins): kSecMatchLimit is set only inside set_match_limit (the
+      numeric cap plus one) and kSecMatchLimitAll is spelled nowhere, so no query asks for a whole keychain; no
+      CFStringGetCString, CFStringGetCStringPtr or CFStringGetMaximumSizeForEncoding is spelled, and cfstring_text
+      judges a string's UTF-8 length with fits_field_bound before it builds a buffer for it.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -212,6 +216,12 @@ PROFILE_LIST_SIGNATURE = re.compile(r"\bread_profile_list\s*\([^)]*(std::functio
 # (m): agent-core's action slot, relative to agents/core. A production function takes no std::function and no default.
 ACTION_SLOT_UNIT = ("include/yuzu/agent/action_slot.hpp", "src/action_slot.cpp")
 ACTION_SLOT_SIGNATURE = re.compile(r"\b(?:try_hold|acquire|release)_action_slot\s*\([^)]*(std::function|=)")
+KEYCHAIN_UNIT = ("src/keychain_read.cpp",)
+MATCH_LIMIT = re.compile(r"\bkSecMatchLimit\b")
+MATCH_LIMIT_ALL = re.compile(r"\bkSecMatchLimitAll\b")
+UNSIZED_CFSTRING = re.compile(r"\b(CFStringGetCString|CFStringGetCStringPtr|CFStringGetMaximumSizeForEncoding)\s*\(")
+SET_MATCH_LIMIT_DEFINITION = re.compile(r"\bbool\s+set_match_limit\s*\(")
+CFSTRING_TEXT_DEFINITION = re.compile(r"\bFieldText\s+cfstring_text\s*\(")
 INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\b", re.M)
 DRIVER = re.compile(r'[ \t]*[<"][^<>"\n]*\bbounded_single_flight\.hpp[>"]')
 TOKEN = re.compile(
@@ -288,17 +298,45 @@ def scan(name, raw, seam):
     return tuple(found), len(SITE.findall(code))
 
 
+def body_of(code, definition):
+    """The text between the braces of the first function `definition` matches, or "" when there is none."""
+    m = definition.search(code)
+    open_at = code.find("{", m.end()) if m else -1
+    depth = 0
+    for i in range(open_at, len(code)) if open_at >= 0 else ():
+        depth += {"{": 1, "}": -1}.get(code[i], 0)
+        if depth == 0:
+            return code[open_at:i + 1]
+    return ""
+
+
+def keychain_problems(rel, code):
+    """(n): the match limit of a keychain query and the buffer of a keychain string."""
+    found = []
+    limit_body, string_body = body_of(code, SET_MATCH_LIMIT_DEFINITION), body_of(code, CFSTRING_TEXT_DEFINITION)
+    if len(MATCH_LIMIT.findall(code)) != 1 or len(MATCH_LIMIT.findall(limit_body)) != 1:
+        found.append(f"{rel}: kSecMatchLimit is set once, inside set_match_limit (the cap plus one), and nowhere else")
+    if MATCH_LIMIT_ALL.search(code):
+        found.append(f"{rel}: spells kSecMatchLimitAll: a keychain query asks for at most the cap plus one")
+    for m in UNSIZED_CFSTRING.finditer(code):
+        found.append(f"{rel}: spells {m[1]}: the buffer of a keychain string is sized from its UTF-8 length")
+    judged, built = string_body.find("fits_field_bound("), string_body.find(".text.resize(")
+    if judged < 0 or built < 0 or judged > built:
+        found.append(f"{rel}: cfstring_text must judge a string's length with fits_field_bound before it builds a buffer")
+    return found
+
+
 def core_sources():
     core = ROOT / "agents" / "core"
     return {rel: (core / rel).read_text(encoding="utf-8")
-            for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT)}
+            for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT)}
 
 
 def core_problems(core_srcs):
     """(j): what the handle hash unit in agent-core must not spell. (k): the profile list read's signature. (m): the
     action slot's signatures."""
     found = [f"{rel}: missing: the unit is gated here (ADR-3008)"
-             for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT) if rel not in core_srcs]
+             for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT) if rel not in core_srcs]
     for rel in sorted(core_srcs):
         code = blank(core_srcs[rel])
         if rel in HANDLE_HASH_UNIT:
@@ -321,6 +359,8 @@ def core_problems(core_srcs):
             for m in ACTION_SLOT_SIGNATURE.finditer(code):
                 found.append(f"{rel}: the action slot takes {m[1]!r}: an exported production function "
                              "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in KEYCHAIN_UNIT:
+            found += keychain_problems(rel, code)
     return found
 
 
@@ -529,7 +569,7 @@ class BoundedOsCall(unittest.TestCase):
                 got = core_problems({**self.core, source: weakened})
                 self.assertEqual(len(got), 1, got)
                 self.assertIn("does not take a move-only handle", got[0])
-        others = {rel: self.core[rel] for rel in (*PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT)}
+        others = {rel: self.core[rel] for rel in (*PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT)}
         self.assertEqual(len(core_problems({header: self.core[header], **others})), 1)  # a missing file is flagged
 
     def test_selftest_the_profile_list_read_takes_no_default_or_function(self):
@@ -564,6 +604,28 @@ class BoundedOsCall(unittest.TestCase):
                 self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
         # a missing file is flagged
         self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
+
+    def test_selftest_the_keychain_match_limit_and_string_buffer(self):
+        (source,) = KEYCHAIN_UNIT
+        real = self.core[source]
+        limit = "CFDictionarySetValue(query, kSecMatchLimit, number.get());"
+        for what, mutated, needle in (
+            ("a limit set elsewhere", real + "\nvoid f() { CFDictionarySetValue(q, kSecMatchLimit, n); }\n",
+             "set once, inside set_match_limit"),
+            ("a limit not set inside set_match_limit", real.replace(limit, ";"), "set once, inside set_match_limit"),
+            ("a query for everything", real + "\nauto v = kSecMatchLimitAll;\n", "spells kSecMatchLimitAll"),
+            ("an unsized string read", real + "\nvoid g() { CFStringGetCString(s, b, n, e); }\n",
+             "spells CFStringGetCString"),
+            ("a buffer built from the maximum size",
+             real + "\nvoid h() { CFStringGetMaximumSizeForEncoding(n, e); }\n", "CFStringGetMaximumSizeForEncoding"),
+            ("a buffer built before the bound is judged",
+             real.replace("detail::fits_field_bound(out.length)", "true"), "before it builds a buffer"),
+        ):
+            with self.subTest(what):
+                self.assertNotEqual(mutated, real, what)  # the mutation found its text
+                got = core_problems({**self.core, source: mutated})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(source + ":") and needle in got[0], got)
 
     def test_selftest_the_table_only_ratchets_down(self):
         name = "processes/src/processes_plugin.cpp"
