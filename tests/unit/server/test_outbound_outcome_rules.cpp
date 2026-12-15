@@ -1020,6 +1020,80 @@ TEST_CASE("T-OUT unvalidated mutation rule on a maybe-effect status fails closed
     CHECK_FALSE(rv.undecidable);
 }
 
+TEST_CASE("T-OUT evaluator validates the definition on entry (G8-B1..B3)", "[outbound_outcome]") {
+    // A definition that skipped validate_definition may hold something the validator refuses, and
+    // some of those would be read as "it did not happen" or as "it happened" when the response
+    // does not say so. Each case below starts from a valid definition, then breaks one thing the
+    // validator refuses. The verdict must be Ambiguous (a mutation) or ReadFailed (a read), with
+    // undecidable set, no rule named, and nothing extracted.
+    const auto broken_mutation = [](std::vector<OutcomeRule> rules,
+                                    std::vector<std::uint16_t> not_processed = {}) {
+        auto m = mutation({status_rule(204, 204, RuleOutcome::Delivered)});
+        m.rules = std::move(rules);
+        m.not_processed = std::move(not_processed);
+        const auto fault = validate_definition(m);
+        INFO("the broken definition must fail validation");
+        REQUIRE(fault.has_value());
+        return m;
+    };
+    const auto check_closed = [](const RequestDefinition& d, int status) {
+        INFO("status " << status);
+        const auto v = eval(d, Resp{status, R"({"id":"abc"})", {{"Location", "/x"}}, false});
+        const auto want = d.effect == Effect::Mutation ? Out::Ambiguous : Out::ReadFailed;
+        CHECK(v.evaluation.outcome == want);
+        CHECK(v.evaluation.undecidable);
+        CHECK_FALSE(v.evaluation.by_rule);
+        CHECK_FALSE(v.evaluation.rule_index.has_value());
+        CHECK_FALSE(v.extracted.reference.has_value());
+        CHECK(v.extracted.values.empty());
+        CHECK(v.extracted.faults.empty());
+    };
+
+    // G8-B1: a not-processed status the validator refuses (not in 400-599, or ambiguous-only), no
+    // rule matching, the response at that status: not "NoEffect".
+    for (const int s : {500, 408, 409, 302, 200, 150, 600, 0})
+        check_closed(broken_mutation({}, {static_cast<std::uint16_t>(s)}), s);
+
+    // G8-B2: a 2xx rule that says Rejected, AuthFailed or Throttled with no pointer.
+    for (const auto o : {RuleOutcome::Rejected, RuleOutcome::AuthFailed, RuleOutcome::Throttled}) {
+        check_closed(broken_mutation({status_rule(200, 299, o)}), 200);
+        check_closed(broken_mutation({status_rule(200, 299, o)}), 204);
+    }
+    // Delivered outside 2xx.
+    check_closed(broken_mutation({status_rule(404, 404, RuleOutcome::Delivered)}), 404);
+    check_closed(broken_mutation({status_rule(0, 999, RuleOutcome::Delivered)}), 600);
+    check_closed(broken_mutation({status_rule(0, 999, RuleOutcome::Delivered)}), 0);
+    // A matched rule at a status outside 100-599.
+    for (const int s : {0, 99, 600})
+        check_closed(broken_mutation({status_rule(0, 999, RuleOutcome::Rejected)}), s);
+
+    // G8-B3: EffectAssumed outside 3xx.
+    for (const int s : {404, 401, 429, 200})
+        check_closed(broken_mutation(
+                         {status_rule(static_cast<std::uint16_t>(s), static_cast<std::uint16_t>(s),
+                                      RuleOutcome::EffectAssumed)}),
+                     s);
+
+    // A read with a rule the validator refuses (Rejected on 2xx with no pointer), and one with a
+    // not-processed list.
+    auto bad_read = read({status_rule(200, 299, RuleOutcome::Delivered)});
+    bad_read.rules = {status_rule(200, 299, RuleOutcome::Rejected)};
+    REQUIRE(validate_definition(bad_read).has_value());
+    check_closed(bad_read, 200);
+    auto read_np = read({status_rule(200, 299, RuleOutcome::Delivered)});
+    read_np.not_processed = {404};
+    REQUIRE(validate_definition(read_np).has_value());
+    check_closed(read_np, 404);
+
+    // A valid definition is untouched: the rule decides and is named.
+    const auto ok = mutation({status_rule(204, 204, RuleOutcome::Delivered)}, {404});
+    const auto g = got(ok, 204);
+    CHECK(g.outcome == Out::Delivered);
+    CHECK(g.by_rule);
+    CHECK_FALSE(g.undecidable);
+    CHECK(got(ok, 404).outcome == Out::NoEffect);
+}
+
 TEST_CASE("T31e neutral definitions through evaluate_response", "[outbound_outcome]") {
     // A create that answers 201 with a Location header, a record id in the body and a vendor error
     // code; and an update with a not-processed list.

@@ -385,6 +385,33 @@ TEST_CASE("T-0.2a an inconsistent outcome and reason fails closed", "[outbound_p
     }
 }
 
+TEST_CASE("T-0.2a classify_send_result reads a definition the validator refuses as undecidable",
+          "[outbound_prepare]") {
+    // classify_send_result sends a Definite result through evaluate_response, which validates the
+    // definition itself (G8-B1..B3). A not-processed status of 500 would read a 500 as "it did not
+    // happen", and an assumed effect at 404 would read a refusal as "done": neither may stand.
+    auto np = create_item();
+    np.rules = {};
+    np.not_processed = {500};
+    REQUIRE(validate_definition(np).has_value());
+    auto assumed = create_item();
+    assumed.rules = {OutcomeRule{404, 404, std::nullopt, std::nullopt, RuleOutcome::EffectAssumed}};
+    REQUIRE(validate_definition(assumed).has_value());
+    for (const auto* def : {&np, &assumed}) {
+        SendResult r;
+        r.core.outcome = SendOutcome::Definite;
+        r.core.reason = Reason::Complete;
+        r.core.status = def == &np ? 500 : 404;
+        r.core.response_headers = {{"Location", "/items/x"}};
+        r.core.response_body = R"({"id":"abc"})";
+        const auto v = classify_send_result(*def, r, ctx());
+        CHECK(v.verdict.evaluation.outcome == Out::Ambiguous);
+        CHECK(v.verdict.evaluation.undecidable);
+        CHECK_FALSE(v.verdict.evaluation.by_rule);
+        CHECK_FALSE(v.verdict.extracted.reference.has_value());
+    }
+}
+
 TEST_CASE("T-0.2d the transport refuses each of its six names and the registry reserves each",
           "[outbound_prepare]") {
     // A send with one of these headers is NotSent InvalidRequest before the destination is looked
