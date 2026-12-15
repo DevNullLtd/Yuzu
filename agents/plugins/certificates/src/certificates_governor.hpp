@@ -1,6 +1,7 @@
 // certificates_governor.hpp -- what the certificates actions share about running at all: whether a call is admitted,
 // before any plan is built and before any read is made. Pure: STL only; the slot's answer and the device-load check are
-// handed in, so no OS call, clock, lock or file lives here and every OS runs the same cases.
+// handed in, so no OS call, clock or file lives here (the heartbeat counters' one lock aside) and every OS runs the same
+// cases.
 //
 // ONE ADMISSION RULE, for `discover`, `scan`, `walk` and `protocols` alike: the action's family slot first (agent-core's
 // action slot, yuzu/agent/action_slot.hpp: a family runs one action at a time per process), the device-load check
@@ -12,13 +13,22 @@
 // the four action names and the token is the trailer's status and reason, both closed vocabularies. A path, a cursor, a
 // row, a certificate name or an exception's text is never an argument, and a token that is not plain lower-case words is
 // logged as `unlisted`, so a caller cannot put one in.
+//
+// EIGHT HEARTBEAT COUNTERS, one per kind of answer: the totals since the agent started, published into the plugin's own
+// KV namespace under `heartbeat.<key>` (docs/observability-conventions.md, "Plugin heartbeat-tag bridge") when a total
+// changes. A key is absent until its event happens. A count is a number: no path, cursor, row text or reason string.
 #pragma once
 
 #include <file_search_load.hpp>
 
 #include <spdlog/spdlog.h>
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -104,5 +114,102 @@ inline void log_load(std::string_view action, const yuzu::shared::file_search::L
     } catch (...) { // NOLINT(bugprone-empty-catch)
     }
 }
+
+/// What a governed call ended as, one counter each. A call is counted once: an answer is one of the first seven, and the
+/// eighth counts a walk slice the device load ended early on top of its answer.
+enum class Outcome : std::size_t {
+    ok,             ///< answered `ok` with no gap named in its coverage rows
+    gapped,         ///< answered `ok` with at least one gap
+    busy_slot,      ///< `busy`, the family slot was held
+    busy_device,    ///< `busy`, the device-load check refused the call
+    invalid,        ///< `invalid` (a refused request or cursor)
+    secret_refused, ///< `invalid`, a keystore password the server did not deliver
+    failed,         ///< `internal_error`
+    load_yield,     ///< a walk slice ended early because the device stayed busy
+};
+
+inline constexpr std::size_t kOutcomeCount = 8;
+
+/// The KV keys of the counters, indexed by `Outcome`: `heartbeat.` and a key of `[a-z0-9_]{1,32}`.
+inline constexpr std::array<const char*, kOutcomeCount> kHeartbeatKeys = {
+    "heartbeat.ok",          "heartbeat.gapped",  "heartbeat.busy_slot", "heartbeat.busy_device",
+    "heartbeat.invalid",     "heartbeat.secret_refused", "heartbeat.failed", "heartbeat.load_yields"};
+
+/// The counter of one trailer: its status, its reason and whether the slice named no gap. Nothing for a pair the trailer
+/// does not make (a reason outside the closed busy pair is not counted as either).
+[[nodiscard]] constexpr std::optional<Outcome> outcome_of(std::string_view status, std::string_view reason,
+                                                          bool complete) noexcept {
+    if (status == "ok")
+        return complete ? Outcome::ok : Outcome::gapped;
+    if (status == "busy") {
+        if (reason == busy::kCallInProgress)
+            return Outcome::busy_slot;
+        if (reason == busy::kDevice)
+            return Outcome::busy_device;
+        return std::nullopt;
+    }
+    if (status == "invalid")
+        return reason == "secret_not_delivered" ? Outcome::secret_refused : Outcome::invalid;
+    if (status == "internal_error")
+        return Outcome::failed;
+    return std::nullopt;
+}
+
+/// The totals since the agent started and their publication. `bind` (the plugin's `init`) zeroes the totals and deletes
+/// every key, so a key this process never counts is absent and not the last process's value; `count` publishes the one
+/// total that changed; `unbind` (`shutdown`) ends publication. The publish and delete steps are handed in, so a test
+/// feeds a fake context and the plugin feeds the host's storage calls. Thread-safe: actions run on pool threads.
+class Heartbeat {
+public:
+    using SetFn = std::function<void(const char* key, const std::string& value)>;
+    using DeleteFn = std::function<void(const char* key)>;
+
+    void bind(SetFn set, const DeleteFn& remove) noexcept {
+        try {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            totals_.fill(0);
+            set_ = std::move(set);
+            if (remove)
+                for (const char* key : kHeartbeatKeys)
+                    remove(key);
+        } catch (...) { // NOLINT(bugprone-empty-catch): a counter that cannot be kept is not worth a failed init
+        }
+    }
+
+    void unbind() noexcept {
+        try {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            set_ = nullptr;
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+        }
+    }
+
+    void count(Outcome outcome) noexcept {
+        try {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            const auto i = static_cast<std::size_t>(outcome);
+            ++totals_[i];
+            if (set_)
+                set_(kHeartbeatKeys[i], std::to_string(totals_[i]));
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+        }
+    }
+
+    /// Counts a trailer's answer; nothing for a pair `outcome_of` does not name.
+    void count_answer(std::string_view status, std::string_view reason, bool complete) noexcept {
+        if (const auto outcome = outcome_of(status, reason, complete))
+            count(*outcome);
+    }
+
+    [[nodiscard]] std::uint64_t total(Outcome outcome) const {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return totals_[static_cast<std::size_t>(outcome)];
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::array<std::uint64_t, kOutcomeCount> totals_{};
+    SetFn set_;
+};
 
 } // namespace yuzu::certificates_governor

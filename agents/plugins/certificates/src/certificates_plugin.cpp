@@ -2351,6 +2351,16 @@ yuzu::certificates_discover::PlatformCtx slice_platform(std::chrono::steady_cloc
     return platform;
 }
 
+/// The totals of the governed answers, published through the plugin's heartbeat keys (certificates_governor.hpp): `init`
+/// binds the host's storage, `shutdown` unbinds it.
+yuzu::certificates_governor::Heartbeat g_heartbeat;
+
+/// The one place a call's answer is governed after the slice: its log line and its counter.
+void governed_answer(std::string_view action, const yuzu::certificates_discover::SliceResult& result) noexcept {
+    yuzu::certificates_governor::log_answer(action, result.status, result.reason);
+    g_heartbeat.count_answer(result.status, result.reason, result.complete);
+}
+
 /// One slice of `discover` or of `scan`: the same driver, cursor key, load check, decode and rows, with the plan, the
 /// `source_kinds` vocabulary and, for `scan`, the keystore password as the only differences. A cursor of one action is
 /// refused by the other (its query and its plan differ). `plugin_ctx` is the C context `init` kept: the one place a
@@ -2392,7 +2402,7 @@ int run_slice_action(YuzuPluginContext* plugin_ctx, yuzu::CommandContext& ctx, y
     env.stop = platform.stop;
     env.decode = yuzu::certificates_ssh_openpgp::decode_object;
     const cd::SliceResult result = cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); });
-    yuzu::certificates_governor::log_answer(action, result.status, result.reason);
+    governed_answer(action, result);
     return result.exit_code;
 }
 
@@ -2456,7 +2466,9 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
         [](const cw::WalkUnit& unit, const std::function<bool()>& unit_stop) { return cw::make_walk_leg(unit, unit_stop); });
     const cd::SliceResult result = cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); });
     yuzu::certificates_governor::log_load("walk", load.report(), result.status);
-    yuzu::certificates_governor::log_answer("walk", result.status, result.reason);
+    if (load.report().yielded)
+        g_heartbeat.count(yuzu::certificates_governor::Outcome::load_yield);
+    governed_answer("walk", result);
     return result.exit_code;
 }
 
@@ -2488,7 +2500,7 @@ int run_protocols(yuzu::CommandContext& ctx, yuzu::Params params) {
     env.make_boundaries = [](std::chrono::steady_clock::time_point deadline) { return cp::make_os_boundaries(deadline); };
     env.clock = [] { return std::chrono::steady_clock::now(); };
     const auto result = cp::run_protocols_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); });
-    yuzu::certificates_governor::log_answer("protocols", result.status, result.reason);
+    governed_answer("protocols", result);
     return result.exit_code;
 }
 
@@ -2498,6 +2510,7 @@ int run_protocols_contained(yuzu::CommandContext& ctx, yuzu::Params params) noex
     return yuzu::certificates::run_contained(
         [&] { return run_protocols(ctx, params); },
         [&] {
+            g_heartbeat.count(yuzu::certificates_governor::Outcome::failed);
             ctx.write_output(yuzu::certificates_protocols::protocols_trailer_row("internal_error", "action_failed", 0,
                                                                                 "00000000", false));
         },
@@ -2521,6 +2534,7 @@ int run_slice_contained(YuzuPluginContext* plugin_ctx, yuzu::CommandContext& ctx
                                     : run_slice_action(plugin_ctx, ctx, params, action == "scan");
         },
         [&] {
+            g_heartbeat.count(yuzu::certificates_governor::Outcome::failed);
             ctx.write_output(::yuzu::shared::cert::trailer_row("internal_error", "action_failed", 0, "00000000",
                                                                 std::nullopt, false));
         },
@@ -2784,13 +2798,19 @@ public:
     yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
         // Keep the C context: a secret is read through it, and `execute` is handed only a CommandContext.
         ctx_ = ctx.raw();
+        // The heartbeat counters publish through the same context. "Since the agent started": the KV outlives the
+        // process, so `bind` deletes every key (a counter that never fired is absent, not zero).
+        g_heartbeat.bind(
+            [c = ctx_](const char* key, const std::string& value) { (void)yuzu_ctx_storage_set(c, key, value.c_str()); },
+            [c = ctx_](const char* key) { (void)yuzu_ctx_storage_delete(c, key); });
         // A failed draw does not fail the plugin: list, details and delete need no key. `discover`, `scan` and `protocols`
         // retry the draw on each call and answer internal_error/key_unavailable while there is none.
         (void)discover_key();
         return {};
     }
-    // `ctx_` is left alone: a write here would race an `execute` still running on a pool thread.
-    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {}
+    // `ctx_` is left alone: a write here would race an `execute` still running on a pool thread. The counters stop
+    // publishing: nothing below writes through the context again.
+    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override { g_heartbeat.unbind(); }
 
     int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
 
