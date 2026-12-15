@@ -14,7 +14,9 @@
  *  - KDF: the per-call, total and safe limits each answer their own stop; a refused derivation that is charged, or
  *    a refusal that is not sticky, fails the KDF case.
  *  - reason table: a stop with no reason, or a reason outside the three table tokens, fails the table case.
- *  - nesting: a decoder that builds its own budget instead of taking the caller's fails the two-decoder case.
+ *  - nesting: closed through the production decoders, not stand-ins: a decoder that builds its own budget fails the
+ *    cap-of-one case of signed_data_objects (test_certificates_scan.cpp) and the stopped-caller case of decode_ctl and
+ *    decode_timestamp_token (test_cert_signed_relatives.cpp).
  *  - a stop or a clock that throws: a call that lets it out, or that is not recorded as a stop with the reason
  *    `deadline_exceeded`, fails the throwing case; a budget that can be copied or moved fails the trait case.
  */
@@ -48,21 +50,6 @@ cert::BudgetLimits small(std::uint64_t steps = 8, std::size_t objects = 4, std::
     l.objects = objects;
     l.bytes = bytes;
     return l;
-}
-
-/// Two stand-ins for nested decoders: each reads `n` items of the caller's budget and never builds one.
-std::size_t inner_decoder(cert::Budget& budget, std::size_t n) {
-    std::size_t done = 0;
-    for (; done < n && budget.step(); ++done) {
-    }
-    return done;
-}
-
-std::size_t outer_decoder(cert::Budget& budget, std::size_t n) {
-    std::size_t done = 0;
-    for (std::size_t i = 0; i < 2; ++i)
-        done += inner_decoder(budget, n);
-    return done;
 }
 
 } // namespace
@@ -248,13 +235,6 @@ TEST_CASE("cert budget: every stop has a reason and the reasons are the three ta
     b.note_memory();
     REQUIRE(b.stopped() == S::memory);
     REQUIRE_FALSE(b.step());
-}
-
-TEST_CASE("cert budget: one budget passed through two nested decoders stops at the cap in total", "[cert][budget]") {
-    cert::Budget b(small(10), {}, std::nullopt, {});
-    // the outer decoder runs the inner one twice with 8 items each: 16 asked, 10 allowed in total
-    REQUIRE(outer_decoder(b, 8) == 10);
-    REQUIRE(b.stopped() == cert::BudgetStop::steps);
 }
 
 TEST_CASE("cert budget: a stop or a clock that throws is a stop with the reason deadline_exceeded", "[cert][budget]") {

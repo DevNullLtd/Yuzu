@@ -1366,6 +1366,34 @@ TEST_CASE("scan parser: a catalogue's signature walk is held to the one cap by t
     CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "resource_exhausted"; }));
 }
 
+TEST_CASE("scan parser: signed_data_objects charges the caller's budget once per certificate and names why it stopped",
+          "[certificates_scan][parser][budget]") {
+    const std::string blob = pkcs7_of(3); // the corpus leaf, the CA, the leaf again: three occurrences
+    const auto stopped_with = [](const cd::ParsedFile& f, std::string_view reason) {
+        return std::ranges::any_of(f.gaps, [&](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == reason; });
+    };
+    // a cap of exactly the three: each is admitted once (the walker's admission and the listing's are one), so no gap
+    sc::Budget three = sc::budget_with_cap(3);
+    const auto full = scan::detail::signed_data_objects(blob, "catalogue", three);
+    CHECK(full.objects.size() == 3);
+    CHECK(three.objects() == 3);
+    CHECK(three.ok());
+    CHECK(full.gaps.empty());
+    // a cap of one: one object, the budget stops at the objects cap and the file says resource_exhausted
+    sc::Budget one = sc::budget_with_cap(1);
+    const auto cut = scan::detail::signed_data_objects(blob, "catalogue", one);
+    CHECK(cut.objects.size() == 1);
+    CHECK(one.objects() == 1);
+    CHECK(one.stopped() == sc::BudgetStop::objects);
+    CHECK(stopped_with(cut, "resource_exhausted"));
+    // a stop already raised: no object, and the reason is the action's deadline
+    sc::Budget stopped = sc::production_budget({}, [] { return true; });
+    const auto none = scan::detail::signed_data_objects(blob, "catalogue", stopped);
+    CHECK(none.objects.empty());
+    CHECK(stopped.stopped() == sc::BudgetStop::stop);
+    CHECK(stopped_with(none, "deadline_exceeded"));
+}
+
 TEST_CASE("scan parser: a PEM file with more blocks than the cap is the cap's objects and partial|resource_exhausted; a stop in the framing is deadline_exceeded",
           "[certificates_scan][parser][pem][budget]") {
     const std::string one = pem_of(raw_of(corpus::kRsaLeafHex));

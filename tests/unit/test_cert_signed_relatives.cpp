@@ -418,6 +418,29 @@ TEST_CASE("decode_timestamp_token: the optional tsa and a fractional genTime", "
     }
 }
 
+// The decoders spend the budget of the caller and build none of their own (cert_signed_relatives.hpp): a budget the
+// caller has already stopped reads nothing, whatever the token, and the refusal is recorded on that budget.
+TEST_CASE("decode_ctl and decode_timestamp_token: a budget the caller stopped reads nothing and keeps its own reason",
+          "[cert][cms][budget]") {
+    const auto stopped_budget = [] { return cert::Budget(cert::BudgetLimits{}, {}, std::nullopt, [] { return true; }); };
+    cert::Budget ctl = stopped_budget();
+    CHECK(refused(cert::decode_ctl(span_of(fx::ctl_token()), ctl)));
+    CHECK(ctl.stopped() == cert::BudgetStop::stop);
+    cert::Budget tst = stopped_budget();
+    CHECK(refused(cert::decode_timestamp_token(span_of(fx::tst_token()), tst)));
+    CHECK(tst.stopped() == cert::BudgetStop::stop);
+    // a budget with no nested read left is the steps cap, not the stop: the decoder reads what the caller allows
+    cert::BudgetLimits none;
+    none.steps = 0;
+    cert::Budget exhausted(none, {}, std::nullopt, {});
+    CHECK(refused(cert::decode_ctl(span_of(fx::ctl_token()), exhausted)));
+    CHECK(exhausted.stopped() == cert::BudgetStop::steps);
+    // the control: the production budget reads the same token
+    cert::Budget production = cert::production_budget({}, {});
+    CHECK(accepted(cert::decode_ctl(span_of(fx::ctl_token()), production)));
+    CHECK(production.ok());
+}
+
 // Pins `sd->econtent_type != type` in sr_content, the one content-type compare both decoders share. Each token
 // that pins it holds the other kind's WELL-FORMED content, so a decoder without the compare would accept it:
 // `ctl_as_tst` for decode_ctl, `tst_as_ctl` for decode_timestamp_token. The other refusals below are also made by

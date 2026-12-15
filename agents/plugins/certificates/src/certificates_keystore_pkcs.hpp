@@ -151,9 +151,10 @@ struct Pkcs7Deleter {
 /// The certificates of one DER or BER PKCS#7, or nullopt when `bytes` is not a SignedData OpenSSL reads.
 /// `offset` is where the PKCS#7 starts in its file (0, or a PEM block's offset). Each certificate is one object of
 /// `budget`, charged with its octets: a refusal ends the set with `partial` and the budget's reason, the certificates
-/// before it kept.
+/// before it kept. The first `charged` certificates were charged to `budget` by the caller already (signed_data_objects:
+/// its walker admits the certificates of the SignedData it takes, outer set first) and are listed without a second charge.
 [[nodiscard]] inline std::optional<cd::ParsedFile> parse_pkcs7_der(std::string_view bytes, std::uint64_t offset,
-                                                                   sc::Budget& budget) {
+                                                                   sc::Budget& budget, std::size_t charged = 0) {
     if (bytes.empty() || bytes.size() > static_cast<std::size_t>(LONG_MAX))
         return std::nullopt;
     const unsigned char* p = reinterpret_cast<const unsigned char*>(bytes.data());
@@ -168,7 +169,7 @@ struct Pkcs7Deleter {
         // sized first and encoded into the object's own buffer: no OpenSSL allocation is ever left to free by hand
         const X509* x = sk_X509_value(certs, i);
         const int len = i2d_X509(x, nullptr);
-        if (!budget.admit_object(len > 0 ? static_cast<std::uint64_t>(len) : 0)) {
+        if (static_cast<std::size_t>(i) >= charged && !budget.admit_object(len > 0 ? static_cast<std::uint64_t>(len) : 0)) {
             cd::detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))});
             break;
         }
