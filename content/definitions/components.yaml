@@ -6,8 +6,8 @@
 ##
 ## ---- java ----
 ##
-## SHIPPED LEGS: Linux, macOS and Windows, machine-wide roots only (the root list holds no per-user
-## location). The Windows leg is declared supported on the measured scope (one host, Windows 11 build 26200,
+## SHIPPED LEGS: Linux, macOS and Windows, the machine-wide roots by default (the root list holds no per-user
+## location; the optional root parameter reads one named directory instead). The Windows leg is declared supported on the measured scope (one host, Windows 11 build 26200,
 ## elevated administrator session) and may answer constrained when a directory is refused or a bound is reached.
 ##   Linux:   /opt, /usr/share/java, /usr/lib/jvm, /usr/local/lib, /usr/local/share and
 ##            /usr/share/maven.
@@ -67,7 +67,7 @@ metadata:
     (name, version and where the version came from, path, size, modification time and the
     application folder it sits under). Linux, macOS and Windows (Program Files and Program Files
     (x86) on fixed drives, WindowsApps not entered; the Windows leg was measured on one host,
-    Windows 11 build 26200, in an elevated administrator session); per-user locations are not read. No process is started, no reparse
+    Windows 11 build 26200, in an elevated administrator session); per-user locations are read only when named with the root parameter. No process is started, no reparse
     point is followed on Windows and no nested archive is unpacked. A
     `supported` status means the scan finished and read everything it opened in full, naming in a
     token any link, network mount or package tree it passed over; a `constrained` status means a bound was hit
@@ -95,7 +95,24 @@ spec:
 
   parameters:
     type: object
-    properties: {}
+    properties:
+      root:
+        type: string
+        displayName: Root Directory
+        description: >
+          Optional. One absolute directory to read in place of the machine-wide roots; leave it
+          empty for the machine roots. On Linux and macOS a path that starts with /; on Windows a
+          drive path on a fixed disk (C:\Apps or C:/Apps). A trailing separator is ignored; a root
+          of /, an empty, . or .. component, a doubled separator and a control byte are refused with
+          root_invalid. A root that is, or lies below, a network mount, a drive that is not a fixed
+          disk, or a system pseudo-filesystem path is refused with root_refused; a link at any
+          component is root_link, a missing path root_not_found, a file root_not_directory and a
+          directory that cannot be read root_unreadable. The read stays on the root's own
+          filesystem: a local mount below it is not entered and the answer is constrained
+          (other_device). A refused root answers constrained with its cause and reads nothing
+          else. The answer is a read-only list of names, versions and paths, as over the machine roots.
+        validation:
+          maxLength: 4096
 
   result:
     # status|java|<level>|<tokens or ->   (always first)
@@ -174,7 +191,8 @@ status:
 ## switches it off with PUT /api/v1/plugin-config/components/kill-switch and action=native
 ## (an action-level row; components.java is unaffected).
 ##
-## SHIPPED LEGS: Linux, macOS and Windows, machine-wide roots only. The Windows leg is declared
+## SHIPPED LEGS: Linux, macOS and Windows, the machine-wide roots by default (the root parameter reads one named
+## directory instead). The Windows leg is declared
 ## supported on the measured scope (one host, Windows 11 build 26200, elevated administrator session)
 ## and may answer constrained when a directory is refused or the row cap is reached.
 ##   Linux:   /opt and /usr/local/lib. The package manager's own trees (/usr/lib and the other
@@ -241,8 +259,8 @@ metadata:
     trees, naming that in the package_tree_skipped token; Windows reads Program Files and Program
     Files (x86) on fixed drives, takes the version from the file's fixed file version, does not
     enter WindowsApps (also named in package_tree_skipped) and was measured on one host, Windows 11
-    build 26200, in an elevated administrator session. Extension-less macOS framework binaries are not read; per-user locations are not
-    read. No process is started and no reparse point is followed.
+    build 26200, in an elevated administrator session. Extension-less macOS framework binaries are not read; per-user locations are read only when named
+    with the root parameter. No process is started and no reparse point is followed.
     A `supported` status means the scan finished with no bound reached; a `constrained` status
     means a bound was hit or something could not be read in full, so the list may be incomplete,
     and it names its one cause. A library whose header cannot be read inside the fixed bounds still
@@ -267,7 +285,24 @@ spec:
 
   parameters:
     type: object
-    properties: {}
+    properties:
+      root:
+        type: string
+        displayName: Root Directory
+        description: >
+          Optional. One absolute directory to read in place of the machine-wide roots; leave it
+          empty for the machine roots. On Linux and macOS a path that starts with /; on Windows a
+          drive path on a fixed disk (C:\Apps or C:/Apps). A trailing separator is ignored; a root
+          of /, an empty, . or .. component, a doubled separator and a control byte are refused with
+          root_invalid. A root that is, or lies below, a network mount, a drive that is not a fixed
+          disk, or a system pseudo-filesystem path is refused with root_refused; a link at any
+          component is root_link, a missing path root_not_found, a file root_not_directory and a
+          directory that cannot be read root_unreadable. The read stays on the root's own
+          filesystem: a local mount below it is not entered and the answer is constrained
+          (other_device). A refused root answers constrained with its cause and reads nothing
+          else. The answer is a read-only list of names, versions and paths, as over the machine roots.
+        validation:
+          maxLength: 4096
 
   result:
     # status|native|<level>|<tokens or ->   (always first)
@@ -383,7 +418,24 @@ spec:
 
   parameters:
     type: object
-    properties: {}
+    properties:
+      root:
+        type: string
+        displayName: Root Directory
+        description: >
+          Optional. One absolute directory to read in place of the machine-wide roots; leave it
+          empty for the machine roots. On Linux and macOS a path that starts with /; on Windows a
+          drive path on a fixed disk (C:\Apps or C:/Apps). A trailing separator is ignored; a root
+          of /, an empty, . or .. component, a doubled separator and a control byte are refused with
+          root_invalid. A root that is, or lies below, a network mount, a drive that is not a fixed
+          disk, or a system pseudo-filesystem path is refused with root_refused; a link at any
+          component is root_link, a missing path root_not_found, a file root_not_directory and a
+          directory that cannot be read root_unreadable. The read stays on the root's own
+          filesystem: a local mount below it is not entered and the answer is constrained
+          (other_device). A refused root answers constrained with its cause and reads nothing
+          else. The answer is a read-only list of names, versions and paths, as over the machine roots.
+        validation:
+          maxLength: 4096
 
   result:
     # status|python|<level>|<tokens or ->   (always first)
@@ -471,7 +523,7 @@ metadata:
     /usr/local/lib/node_modules and /Applications. Packages nested inside other packages'
     node_modules are listed down to 8 levels of node_modules; a package's own source tree and .bin
     are not read. At most 64 KiB of a package.json is read. Packages packed into an asar archive and
-    per-user installs are not read; Windows is not read yet. No process is started and no script is
+    per-user installs are read only when named with the root parameter; Windows is not read yet. No process is started and no script is
     run. This action ships enabled and is dispatched by an operator; its rows are also sent with the
     daily software sync.
     A `supported` status means the scan finished with no bound reached; a `constrained` status
@@ -498,7 +550,24 @@ spec:
 
   parameters:
     type: object
-    properties: {}
+    properties:
+      root:
+        type: string
+        displayName: Root Directory
+        description: >
+          Optional. One absolute directory to read in place of the machine-wide roots; leave it
+          empty for the machine roots. On Linux and macOS a path that starts with /; on Windows a
+          drive path on a fixed disk (C:\Apps or C:/Apps). A trailing separator is ignored; a root
+          of /, an empty, . or .. component, a doubled separator and a control byte are refused with
+          root_invalid. A root that is, or lies below, a network mount, a drive that is not a fixed
+          disk, or a system pseudo-filesystem path is refused with root_refused; a link at any
+          component is root_link, a missing path root_not_found, a file root_not_directory and a
+          directory that cannot be read root_unreadable. The read stays on the root's own
+          filesystem: a local mount below it is not entered and the answer is constrained
+          (other_device). A refused root answers constrained with its cause and reads nothing
+          else. The answer is a read-only list of names, versions and paths, as over the machine roots.
+        validation:
+          maxLength: 4096
 
   result:
     # status|node|<level>|<tokens or ->   (always first)

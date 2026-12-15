@@ -1282,6 +1282,39 @@ TEST_CASE("capability catalogue: components's four rows pin their exact classifi
     }
 }
 
+/// The five `components` rows together, the operator root's ruling in code: reading a named directory is
+/// the read the rows already are (names, versions and paths), so the rows stay ReadOnly, ungated,
+/// `Inventory`-typed and in the tier they store in, and none declares a continuation (the sealed `cursor` is
+/// the agent's own, erased from records, and covers no spent approval). `sweep` alone is system-reserved.
+/// Moving a row to a gate, the Forensics tier or a continuation is a security decision (owner ruling
+/// 2026-12-14); this case is what makes it a visible diff.
+TEST_CASE("capability catalogue: the five components rows keep today's tier, no gate and no continuation",
+          "[server][dispatch][capability]") {
+    std::vector<CommandCapability> rows;
+    for (const auto& r : capdecls::plugin_action_catalogue_components())
+        rows.push_back(r);
+    const auto core = capdecls::core_dispatch_capabilities();
+    const auto sweep = std::find_if(core.begin(), core.end(), [](const auto& r) {
+        return r.plugin == "components" && r.action == "sweep";
+    });
+    REQUIRE(sweep != core.end());
+    rows.push_back(*sweep);
+    REQUIRE(rows.size() == 5);
+    for (const auto& row : rows) {
+        INFO("action " << row.action);
+        CHECK(row.plugin == "components");
+        CHECK(row.dispatch_class == DispatchClass::ReadOnly);
+        CHECK(row.mutability == Mutability::None);
+        CHECK(row.securable == "Inventory");
+        CHECK(row.operation == authz::Operation::Read);
+        CHECK(row.risk_tier == authz::RiskTier::Low);
+        CHECK(row.execute_gate == ExecuteGate::None);
+        CHECK(row.stored_rows == StoredRowTier::Ordinary);
+        CHECK(row.continuation_param.empty());
+        CHECK(row.system_reserved == (row.action == "sweep"));
+    }
+}
+
 /// Exact-row pin for `platform_security` (Wave 8): both rows read fixed boot-integrity
 /// / code-signing state, no write, so ReadOnly/None on the `Security` securable, the
 /// antivirus/bitlocker/firewall class (2026-09-21 decision). Pinned literally:

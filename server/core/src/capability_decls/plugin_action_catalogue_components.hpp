@@ -13,21 +13,35 @@
 /// is system-reserved and its row is in core_dispatch_capabilities.hpp. Classified by READING the
 /// implementation.
 ///
-/// `scan` is ReadOnly/None: it lists directories and reads bounded, link-free file bytes
-/// (archive directories, two small entries per archive) under fixed machine roots, plus the
-/// mount table, all in-process with no subprocess. It writes nothing on the host beyond the
-/// plugin's own heartbeat keys, and it takes no parameter, so a request cannot choose a path.
+/// `java` is ReadOnly/None: it lists directories and reads bounded, link-free file bytes
+/// (archive directories, two small entries per archive) under the machine roots, or under the one
+/// directory a request names with the optional `root` parameter, plus the mount table, all
+/// in-process with no subprocess. It writes nothing on the host beyond the plugin's own heartbeat keys.
+///
+/// AN OPERATOR ROOT HAS NO GATE OF ITS OWN (owner ruling, 2026-12-14: keep this tier, add no new
+/// gate). What a `root` can reach is what the action already returns: the names, versions, paths, sizes
+/// and modification times of component files, read from bounded headers and version entries, never
+/// file content. The agent refuses a root that is, or lies below, a link, a network mount, a drive that
+/// is not a fixed disk or a system pseudo-filesystem path, follows no link below it, does not enter
+/// another local mount, and answers constrained when it could not read all of what the root holds.
+/// Putting `root` behind a gate, or the rows behind the Forensics tier, is a security decision; the
+/// rows below are pinned by tests/unit/server/test_capability_catalogue.cpp.
 ///
 /// `native` is the same shape for shared libraries (ELF, Mach-O, PE): bounded, link-free, in-process
-/// reads of fixed machine roots, no subprocess, no parameter, nothing written. It is ReadOnly/None
-/// and `ExecuteGate::None` like `scan`; it is on by default, and an operator switches it off with
+/// reads of the machine roots or the one `root`, no subprocess, nothing written. It is ReadOnly/None
+/// and `ExecuteGate::None` like `java`; it is on by default, and an operator switches it off with
 /// PUT /api/v1/plugin-config/components/kill-switch with action=native, which the dispatch
 /// gate honours.
 ///
 /// `python` and `node` are the same shape again, for interpreter installs and package trees
-/// (header and package.json reads, bounded and link-free, fixed machine roots, no subprocess, no
-/// parameter, nothing written). Both are ReadOnly/None and `ExecuteGate::None` and ship ENABLED: there
+/// (header and package.json reads, bounded and link-free, the machine roots or the one `root`, no
+/// subprocess, nothing written). Both are ReadOnly/None and `ExecuteGate::None` and ship ENABLED: there
 /// is no kill-switch seed for either.
+///
+/// None of the four declares a `continuation_param`: the optional `cursor` parameter is the agent's own
+/// sealed resume token, erased from the execution record and the approval's arguments through
+/// `kUnretainedInstructionParamKeys`, and no spent approval ticket is carried over it (only
+/// `file_search.search` and `certificates.walk` declare one).
 ///
 /// The `Inventory` securable is deliberate: the Java archives and libraries found are a
 /// software-inventory fact, not a security-posture fact (Security:Read is for posture

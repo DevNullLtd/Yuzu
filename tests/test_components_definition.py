@@ -40,10 +40,29 @@ class ComponentInventoryDefinitionColumns(unittest.TestCase):
             d = _definition(action)
             self.assertEqual(d["metadata"]["id"], f"crossplatform.components.{action}")
             self.assertEqual(d["spec"]["execution"]["plugin"], "components")
-            self.assertEqual(d["spec"]["parameters"]["properties"], {})
+            # One optional parameter: the root read in place of the machine roots.
+            self.assertEqual(list(d["spec"]["parameters"]["properties"]), ["root"], action)
+            self.assertNotIn("required", d["spec"]["parameters"], action)
             # python and node have no Windows leg yet (planned, #8440): their definitions stay off Windows.
             want = ["darwin", "linux", "windows"] if action in ("java", "native") else ["darwin", "linux"]
             self.assertEqual(d["spec"]["platforms"], want, action)
+
+    def test_the_root_parameter_names_every_refusal_and_is_bounded(self):
+        for action in ACTIONS:
+            root = _definition(action)["spec"]["parameters"]["properties"]["root"]
+            self.assertEqual(root["type"], "string", action)
+            self.assertEqual(root["validation"]["maxLength"], 4096, action)
+            text = " ".join(root["description"].split())
+            for needle in ("root_invalid", "root_refused", "root_link", "root_not_found",
+                           "root_not_directory", "root_unreadable", "other_device", "machine roots"):
+                self.assertIn(needle, text, f"{action}: {needle}")
+
+    def test_no_text_says_the_machine_roots_are_the_only_ones(self):
+        raw = DEFINITION.read_text(encoding="utf-8")
+        text = " ".join(raw.split())
+        self.assertNotIn("per-user locations are not read", text)
+        self.assertNotIn("per-user installs are not read", text)
+        self.assertNotIn("machine-wide roots only", text)
 
     def test_row_kind_leads_and_the_columns_match_the_wire_row(self):
         for action in ACTIONS:

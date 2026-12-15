@@ -42,8 +42,12 @@
 ///     collection settings sent to an agent whose reported version differs. Mutating-but-
 ///     reversible: a later push supersedes it and a replay is idempotent.
 ///   - `components.sweep` — the one bounded walk for all component
-///     kinds. Read-only. For the agent's daily software sync, which calls it
-///     in process once per collection; the server never sends it.
+///     kinds. Read-only: it returns names, versions and paths of component files under the machine
+///     roots, never content, and takes no root (an operator's `root` is a parameter of the four
+///     operator-dispatchable `components` actions, which have no gate of their own: owner ruling
+///     2026-12-14). For the agent's daily software sync, which calls it in process once per
+///     collection, with the sealed `cursor` it issued when the walk is longer than one slice; the
+///     server never sends it.
 namespace yuzu::server::capdecls {
 
 namespace detail {
@@ -118,7 +122,7 @@ inline constexpr std::array<CommandCapability, 6> kCoreDispatchCapabilities{{
     {
         // One walk for all component kinds, for the agent to call in process; the server never
         // sends it, and this row is what refuses an operator who tries. Read-only: nothing on the
-        // endpoint changes but the plugin's own cost keys. The securable/operation never admit
+        // endpoint changes but the plugin's own cost keys. It takes no operator root. The securable/operation never admit
         // anyone (system_reserved); they name the data the rows are.
         .plugin = "components",
         .action = "sweep",
