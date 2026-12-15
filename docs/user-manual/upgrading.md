@@ -764,7 +764,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **Known limits.**
 
-- Coverage gives counts. `?include=agents` and the MCP `get_execution_status` list the devices the server gave up on as `timed_out` or `unknown`; no read lists the devices that were never reached.
+- Coverage gives counts. `?include=agents` and the MCP `get_execution_status` list the devices the server gave up on as `timed_out` or `unknown`; `GET /api/v1/executions/{id}/targets` and the MCP `get_execution_targets` list every target, the devices never reached included.
 - The server's gateway forward ends after 300 seconds, so a longer response window does not help a gateway-routed command: a command still running then is recorded as `unknown`, and its later answer does not reach the server.
 - An agent does not re-send the result of a command that finishes while it is disconnected.
 - The per-device target rows (`execution_target`) have no retention or pruning and no erasure path.
