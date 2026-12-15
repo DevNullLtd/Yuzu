@@ -63,6 +63,7 @@
 #include "cert_ssh_openpgp_fixtures.hpp"
 #include "certificates_operator_password_fixtures.hpp"
 #include "fs_walk_fixture_tree.hpp"
+#include "secret_wipe_probe.hpp"
 #include "test_log_capture.hpp"
 
 
@@ -195,7 +196,7 @@ struct FakeTree {
             const std::size_t at = static_cast<std::size_t>(std::min<std::uint64_t>(offset, served.size()));
             const std::size_t n = std::min({max_bytes, chunk_limit, served.size() - at});
             c.status = cd::rd::ReadStatus::ok;
-            c.bytes = served.substr(at, n);
+            c.bytes = yuzu::shared::SecretBytes(std::string_view(served.substr(at, n)));
             c.eof = n < max_bytes; // a short read: fewer bytes than asked
             c.stamp.size = it->second.size(); // the stamp never moves: only the content does
             c.stamp.mtime_s = 1;
@@ -217,7 +218,7 @@ cd::FileRoot root_over(const std::string& root, std::function<cd::Admit(const st
     r.kind = "file";
     r.root = root;
     r.store_id = root;
-    r.parse = [](const std::string& name, std::string& bytes) { return cd::parse_cert_file(name, bytes); };
+    r.parse = [](const std::string& name, std::string_view bytes) { return cd::parse_cert_file(name, bytes); };
     r.admit = std::move(admit);
     return r;
 }
@@ -337,10 +338,10 @@ TEST_CASE("scan file source: a container's alias and key answer reach the occurr
     FakeTree tree;
     tree.files["/r/a.pem"] = pem_of(der);
     cd::FileRoot root = root_over("/r");
-    root.parse = [&](const std::string&, std::string&) {
+    root.parse = [&](const std::string&, std::string_view) {
         cd::ParsedFile p;
         cd::FileObject o;
-        o.der.assign(der.begin(), der.end());
+        cd::assign_der(o, der);
         o.alias = "my|alias\nline"; // escaped by the row layer, never here
         o.key_association = "present";
         p.objects.push_back(std::move(o));
@@ -522,7 +523,7 @@ std::shared_ptr<const scan::Accounts> accounts_for(const std::vector<scan::Local
 cd::FileRoot scan_root(const std::string& root, std::size_t* parsed_size = nullptr, int* parse_calls = nullptr) {
     cd::FileRoot r = root_over(root, scan::candidate);
     r.sniff_hit = scan::sniff_hit;
-    r.parse = [parsed_size, parse_calls](const std::string& name, std::string& bytes) {
+    r.parse = [parsed_size, parse_calls](const std::string& name, std::string_view bytes) {
         if (parsed_size)
             *parsed_size = bytes.size();
         if (parse_calls)
@@ -632,7 +633,7 @@ TEST_CASE("scan stop: the stop fired once at the n-th call of a run loses no cer
         int calls = 0;
         cd::FileLeg leg = tree.leg();
         leg.stop = [&] { return ++calls == fire_at; };
-        const Walked walked = walk_all(scan::scan_source({"/r", 2}, leg, nullptr).read);
+        Walked walked = walk_all(scan::scan_source({"/r", 2}, leg, nullptr).read);
         calls_made = calls;
         return walked;
     };
@@ -739,10 +740,10 @@ TEST_CASE("scan kdf budget: several keystores whose derivations outlast the stop
     // the next slice has a whole clock: the rest is delivered, each certificate once
     stopped = false;
     tree.mutate = {};
-    const Walked rest = walk_all_from(read, position);
+    Walked rest = walk_all_from(read, position);
     CHECK(rest.gaps.empty());
     for (auto& item : rest.items)
-        delivered.push_back(item);
+        delivered.push_back(std::move(item));
     Walked together;
     together.items = std::move(delivered);
     CHECK(identities(together) == identities(clean));
@@ -818,7 +819,7 @@ TEST_CASE("scan stop: a parse the stop cut is parsed whole by the next slice, an
     bool cut_parse = true;
     int parses = 0;
     cd::FileRoot root = root_over("/r");
-    root.parse = [&](const std::string& name, std::string& bytes) {
+    root.parse = [&](const std::string& name, std::string_view bytes) {
         cd::ParsedFile parsed = cd::parse_cert_file(name, bytes);
         if (name == "store.pem") {
             ++parses;
@@ -908,7 +909,7 @@ TEST_CASE("scan throw: a throw from the reader or the parser of one file is that
             tree.files["/r/b.pem"] = leaf;
             tree.files["/r/c.pem"] = leaf;
             cd::FileRoot root = scan_root("/r");
-            root.parse = [&](const std::string& name, std::string& bytes) -> cd::ParsedFile {
+            root.parse = [&](const std::string& name, std::string_view bytes) -> cd::ParsedFile {
                 if (name == "b.pem")
                     throw_kind(kind);
                 return cd::parse_cert_file(name, bytes);
@@ -1292,11 +1293,11 @@ TEST_CASE("scan occurrences: equal bytes held twice in a container are two occur
     CHECK(walked.items[0].occ.discriminator != walked.items[2].occ.discriminator);
     // a container object with no file offset leaves the offset empty (`-`), and its discriminator says so
     cd::FileRoot root = scan_root("/r");
-    root.parse = [&](const std::string&, std::string&) {
+    root.parse = [&](const std::string&, std::string_view) {
         cd::ParsedFile p;
         for (int i = 0; i < 2; ++i) {
             cd::FileObject o;
-            o.der = {0x30, 0x03, 0x02, 0x01, 0x00};
+            cd::assign_der(o, std::vector<unsigned char>{0x30, 0x03, 0x02, 0x01, 0x00});
             o.offset.reset();
             o.index = static_cast<std::size_t>(i);
             p.objects.push_back(std::move(o));
@@ -1353,56 +1354,31 @@ TEST_CASE("scan parser: an unknown or unreadable format is format_unsupported, n
     CHECK_FALSE(unsupported(pem_of(raw_of(corpus::kRsaLeafHex))));
 }
 
-TEST_CASE("scan parser: the file buffer is zero after the parse, and after a throw", "[certificates_scan][wipe]") {
-    const std::string text = pem_of(raw_of(corpus::kRsaLeafHex));
-    const auto all_zero = [](const std::string& s) {
-        return std::ranges::all_of(s, [](char c) { return c == '\0'; });
-    };
-    // returns: read the buffer AFTER parse_and_wipe came back
-    std::string bytes = text;
-    REQUIRE_FALSE(all_zero(bytes)); // the control: it held something
-    const auto parsed = cd::parse_and_wipe(
-        [](const std::string& name, std::string& b) { return scan::parse_scan_file(name, b); }, "c.pem", bytes);
-    CHECK(parsed.objects.size() == 1);
-    CHECK(bytes.size() == text.size());
-    CHECK(all_zero(bytes));
-    // throws: the same, observed in the buffer after the exception left the function
-    std::string thrown = text;
-    CHECK_THROWS_AS(cd::parse_and_wipe([](const std::string&, std::string&) -> cd::ParsedFile { throw std::runtime_error("x"); },
-                                       "c.pem", thrown),
-                    std::runtime_error);
-    CHECK(thrown.size() == text.size());
-    CHECK(all_zero(thrown));
-}
-
-TEST_CASE("scan wipe: the object guard zeroes its bytes on a normal exit, on a continue and on a throw", "[certificates_scan][wipe]") {
-    // the driver declares one WipeBytesOnExit per object (run_slice): the guard is the whole contract of that exit, and
-    // the buffers it wipes are the item's own (a test cannot read a driver local after the driver returns)
-    const auto all_zero = [](const std::vector<unsigned char>& v) {
-        return std::ranges::all_of(v, [](unsigned char c) { return c == 0; });
-    };
-    const std::vector<unsigned char> filled(48, 0x5A);
-    std::vector<unsigned char> control = filled; // no guard: the bytes stay
-    std::vector<unsigned char> normal = filled;
+TEST_CASE("scan wipe: an item's bytes are zeroed when the item is destroyed, on a normal exit and on a throw",
+          "[certificates_scan][wipe]") {
+    const std::array<unsigned char, 48> filled = [] {
+        std::array<unsigned char, 48> a{};
+        a.fill(0x5A);
+        return a;
+    }();
+    const yuzu::test::WipeProbe probe;
+    unsigned char* normal = nullptr;
+    unsigned char* thrown = nullptr;
     {
-        const cd::WipeBytesOnExit guard{normal};
+        cd::Item item;
+        item.bytes.assign(std::span<const unsigned char>(filled));
+        normal = item.bytes.data();
     }
-    std::vector<unsigned char> skipped = filled;
-    for (int i = 0; i < 1; ++i) { // an object that is not a certificate leaves the loop body by `continue`
-        const cd::WipeBytesOnExit guard{skipped};
-        continue;
-    }
-    std::vector<unsigned char> thrown = filled;
     try {
-        const cd::WipeBytesOnExit guard{thrown};
+        cd::Item item;
+        item.bytes.assign(std::span<const unsigned char>(filled));
+        thrown = item.bytes.data();
         throw std::runtime_error("x");
     } catch (const std::runtime_error&) {
     }
-    CHECK_FALSE(all_zero(control));
-    for (const auto* buffer : {&normal, &skipped, &thrown}) {
-        CHECK(buffer->size() == filled.size()); // wiped in place, never released
-        CHECK(all_zero(*buffer));
-    }
+    CHECK(yuzu::test::WipeProbe::wiped(normal));
+    CHECK(yuzu::test::WipeProbe::wiped(thrown));
+    CHECK(yuzu::test::WipeProbe::every_record_zero());
 }
 
 TEST_CASE("scan keys: every property key a scan reader sets is a filter key and a typo is unknown_key",
@@ -1721,7 +1697,7 @@ Slice run_slice_rows(std::vector<cd::Source> plan, const cd::Request& req, std::
     cd::SliceEnv env;
     env.request = &req;
     env.make_plan = [&plan] { return std::move(plan); };
-    env.key.fill(0x42);
+    env.key.value.fill(0x42);
     env.slice_bytes = slice_bytes;
     env.tail_reserve = tail_reserve;
     env.decode = yuzu::certificates_ssh_openpgp::decode_object;
@@ -1869,7 +1845,7 @@ TEST_CASE("scan rows: a scan cursor is refused by discover and a discover cursor
         for (int i = 0; i < 2; ++i) {
             cd::Item item;
             item.id = sc::object_id({reinterpret_cast<const unsigned char*>(der.data()), der.size()});
-            item.bytes.assign(der.begin(), der.end());
+            item.bytes.assign(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(der.data()), der.size()));
             item.der_len = der.size();
             item.occ.source_kind = "trust";
             item.occ.source_id = "linux:/etc/ssl/certs";
@@ -1935,7 +1911,7 @@ TEST_CASE("scan rows: a parser that throws is one partial gap on its root, the s
     tree.files["/r/b.pem"] = leaf;
     tree.files["/r/c.pem"] = leaf;
     cd::FileRoot root = scan_root("/r");
-    root.parse = [&](const std::string& name, std::string& bytes) -> cd::ParsedFile {
+    root.parse = [&](const std::string& name, std::string_view bytes) -> cd::ParsedFile {
         if (name == "b.pem")
             throw std::runtime_error("parser failed");
         return cd::parse_cert_file(name, bytes);
@@ -2383,7 +2359,7 @@ TEST_CASE("scan log: an exception whose what() holds a path and a subject reache
     tree.files["/r/a.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
     tree.files["/r/b.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
     cd::FileRoot root = root_over("/r");
-    root.parse = [&](const std::string& name, std::string& bytes) -> cd::ParsedFile {
+    root.parse = [&](const std::string& name, std::string_view bytes) -> cd::ParsedFile {
         if (name == "a.pem")
             throw std::runtime_error(secret);
         return cd::parse_cert_file(name, bytes);
@@ -2895,20 +2871,19 @@ TEST_CASE("scan parser: an OpenPGP signature hash outside the table is format_un
     CHECK(has_gap(padded_n, "partial", "unreadable_file"));
 }
 
-TEST_CASE("scan parser: the de-armor buffer and the file buffer are zero after an OpenPGP parse", "[certificates_scan][wipe][openpgp]") {
-    const auto all_zero = [](const std::string& s) { return std::ranges::all_of(s, [](char c) { return c == '\0'; }); };
-    std::string bytes(sfx::kAlice.armored);
-    REQUIRE_FALSE(all_zero(bytes));
-    std::string scratch;
-    const auto parsed = cd::parse_and_wipe(
-        [&scratch](const std::string&, std::string& b) {
-            return yuzu::certificates_ssh_openpgp::parse_openpgp_file(b, false, scratch);
-        },
-        "k.asc", bytes);
-    CHECK(parsed.objects.size() == 1);
-    CHECK_FALSE(scratch.empty());
-    CHECK(all_zero(scratch));
-    CHECK(all_zero(bytes));
+TEST_CASE("scan parser: the de-armor buffer is wiped after an OpenPGP parse", "[certificates_scan][wipe][openpgp]") {
+    const yuzu::test::WipeProbe probe;
+    const void* block = nullptr;
+    std::size_t cap = 0;
+    {
+        yuzu::shared::SecretBytes scratch;
+        const auto parsed = yuzu::certificates_ssh_openpgp::parse_openpgp_file(sfx::kAlice.armored, false, scratch);
+        CHECK(parsed.objects.size() == 1);
+        REQUIRE(scratch.size() > 0); // the control: it held the armored text
+        block = scratch.data();
+        cap = scratch.capacity();
+    }
+    CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
 }
 
 TEST_CASE("scan parser: an armored block that opens with a marker packet is read, and a private key under an admitted name emits nothing",
@@ -2921,7 +2896,7 @@ TEST_CASE("scan parser: an armored block that opens with a marker packet is read
     for (std::size_t at = 0; at < b64.size(); at += 64)
         armored += b64.substr(at, 64) + "\n";
     armored += "-----END PGP PUBLIC KEY BLOCK-----\n";
-    std::string scratch;
+    yuzu::shared::SecretBytes scratch;
     const auto parsed = yuzu::certificates_ssh_openpgp::parse_openpgp_file(armored, false, scratch);
     CHECK(parsed.objects.size() == 1);
     CHECK(parsed.gaps.empty());
@@ -2940,11 +2915,11 @@ TEST_CASE("scan whole file: an object that needs the whole file is not delivered
     tree.files["/r/cut.dat"] = cut;
     tree.files["/r/whole.dat"] = whole;
     cd::FileRoot root = root_over("/r");
-    root.parse = [](const std::string&, std::string&) {
+    root.parse = [](const std::string&, std::string_view) {
         cd::ParsedFile p;
         for (const bool marked : {true, false}) {
             cd::FileObject o;
-            o.der = {0x01, 0x02, static_cast<unsigned char>(marked ? 1 : 2)};
+            cd::assign_der(o, std::vector<unsigned char>{0x01, 0x02, static_cast<unsigned char>(marked ? 1 : 2)});
             o.needs_whole_file = marked;
             p.objects.push_back(std::move(o));
         }
@@ -3137,7 +3112,7 @@ cd::Source counted_source(const scan::ScanRoot& root, FakeTree& tree, std::size_
     fr.root = root.path;
     fr.store_id = root.path;
     const auto real = yuzu::certificates_ssh_openpgp::key_dir_parser();
-    fr.parse = [&parser_calls, real](const std::string& name, std::string& bytes) {
+    fr.parse = [&parser_calls, real](const std::string& name, std::string_view bytes) {
         ++parser_calls;
         return real(name, bytes);
     };
@@ -3364,7 +3339,7 @@ TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line w
     constexpr const char* kStopMarker = "stop-marker-4417";
     const auto make_plan = [&] {
         cd::FileRoot root = scan_root("/r");
-        root.parse = [](const std::string& name, std::string& bytes) {
+        root.parse = [](const std::string& name, std::string_view bytes) {
             // the real parser; one file's stop predicate throws while the delivered password is the live candidate
             const std::function<bool()> stop = name == "c_throws.p12" ? std::function<bool()>([]() -> bool {
                 throw std::runtime_error(kStopMarker);
@@ -3375,7 +3350,7 @@ TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line w
         plan.push_back(source_of(std::move(root), tree));
         return plan;
     };
-    decltype(cd::SliceEnv{}.key) key;
+    yuzu::shared::sealed_token::Key key;
     key.fill(0x42);
     std::vector<std::string> rows;
     std::vector<std::string> positions;
@@ -3448,7 +3423,7 @@ TEST_CASE("scan nondisclosure: the recovery at the plugin ABI seam logs a fixed 
                 plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), op::kPassword, accounts_for({})));
                 return plan;
             };
-            env.key.fill(0x42);
+            env.key.value.fill(0x42);
             env.decode = yuzu::certificates_ssh_openpgp::decode_object;
             return cd::run_slice(env, [&](std::string_view row) {
                        if (row.starts_with("discover|"))
@@ -3537,7 +3512,7 @@ struct Rotation {
 Rotation rotate(const char* first_password, const char* second_password) {
     FakeTree tree;
     tree.files["/r/rot.p12"] = rotation_file();
-    decltype(cd::SliceEnv{}.key) key;
+    yuzu::shared::sealed_token::Key key;
     key.fill(0x42);
     Rotation r;
     std::string cursor;
@@ -4225,7 +4200,7 @@ TEST_CASE("scan key directories: the owner and link rule is applied before a sni
     fr.kind = "file";
     fr.root = "/home/alice/.ssh";
     fr.store_id = fr.root;
-    fr.parse = [](const std::string& name, std::string& bytes) { return scan::parse_scan_file(name, bytes); };
+    fr.parse = [](const std::string& name, std::string_view bytes) { return scan::parse_scan_file(name, bytes); };
     fr.admit = [](const std::string&) { return cd::Admit::sniff; };
     fr.sniff_hit = [&hits_asked](std::string_view bytes) {
         ++hits_asked;
@@ -4640,56 +4615,54 @@ TEST_CASE("scan relatives: a request, bare or in a PEM block, has no bytes rows 
     CHECK(any_row_has(slice, "bytes|" + crl_id + "|0|" + std::to_string(crl.size()) + "|" + yuzu::shared::base64_encode(crl)));
 }
 
-TEST_CASE("scan relatives: the decoded body of a PEM relative block is zero at its original length once its guard is gone",
+TEST_CASE("scan relatives: the decoded body of a PEM relative block is wiped, at its original size, when its scan ends",
           "[certificates_scan][relatives][wipe]") {
     const std::string csr = str_of(rq::from_hex(rq::kRealCsrHex));
     REQUIRE(csr.find(rq::kChallengeSentinel) != std::string::npos); // the body holds the challenge password in clear
-    // a request block and a block whose body is not base64 (it has no decoded body, and the guard passes it by)
+    // a request block and a block whose body is not base64 (it has no decoded body)
     const std::string text = pem_labelled("CERTIFICATE REQUEST", csr) + "-----BEGIN X509 CRL-----\n@@@@\n-----END X509 CRL-----\n";
-    const auto all_zero = [](const std::string& s) {
-        return std::ranges::all_of(s, [](char c) { return c == '\0'; });
-    };
-    sc::PemScan normal = sc::scan_pem_relatives(text);
-    REQUIRE(normal.blocks.size() == 2);
-    REQUIRE(normal.blocks[0].der.has_value());
-    REQUIRE_FALSE(normal.blocks[1].der.has_value());
-    CHECK(*normal.blocks[0].der == csr); // the control: until the guard leaves, the body is there
+    const yuzu::test::WipeProbe probe;
+    const void* block = nullptr;
+    std::size_t cap = 0;
     {
-        const cd::WipePemBodiesOnExit guard{normal};
+        const sc::PemScan scan = sc::scan_pem_relatives(text);
+        REQUIRE(scan.blocks.size() == 2);
+        REQUIRE(scan.blocks[0].der.has_value());
+        REQUIRE_FALSE(scan.blocks[1].der.has_value());
+        CHECK(*scan.blocks[0].der == std::string_view(csr)); // the control: until the scan ends, the body is there
+        block = scan.blocks[0].der->data();
+        cap = scan.blocks[0].der->capacity();
     }
-    CHECK(normal.blocks[0].der->size() == csr.size()); // wiped in place, never released
-    CHECK(all_zero(*normal.blocks[0].der));
-    // a throw leaves the same way
-    sc::PemScan thrown = sc::scan_pem_relatives(text);
-    REQUIRE(thrown.blocks[0].der.has_value());
-    try {
-        const cd::WipePemBodiesOnExit guard{thrown};
-        throw std::runtime_error("x");
-    } catch (const std::runtime_error&) {
-    }
-    CHECK(thrown.blocks[0].der->size() == csr.size());
-    CHECK(all_zero(*thrown.blocks[0].der));
+    CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
+    CHECK(yuzu::test::WipeProbe::every_record_zero()); // the base64 texts of both blocks, wiped inside the scan, included
 }
 
-TEST_CASE("scan relatives: a throw inside the scan zeroes the decoded request body at its original length, with no caller guard",
+TEST_CASE("scan relatives: a throw inside the scan leaves the decoded request body in a block that is wiped when the scan dies",
           "[certificates_scan][relatives][wipe]") {
     const std::string csr = str_of(rq::from_hex(rq::kRealCsrHex));
     REQUIRE(csr.find(rq::kChallengeSentinel) != std::string::npos); // the body holds the challenge password in clear
     const std::string text = pem_labelled("CERTIFICATE REQUEST", csr) + pem_labelled("X509 CRL", str_of(rv::from_hex(rv::kCrlHex)));
-    sc::PemScan scan;
-    int calls = 0;
-    // the relative-label rule of scan_pem_relatives, throwing on the second block: the request is decoded and held by the scan
-    CHECK_THROWS_AS(sc::detail::scan_pem_labelled_into(scan, text,
-                                                       [&](std::string_view label) {
-                                                           if (++calls == 2)
-                                                               throw std::bad_alloc();
-                                                           return sc::relative_pem_kind(label).has_value();
-                                                       }),
-                    std::bad_alloc);
-    REQUIRE(scan.blocks.size() == 1);
-    REQUIRE(scan.blocks[0].der.has_value());
-    CHECK(scan.blocks[0].der->size() == csr.size()); // zeroed in place, never released
-    CHECK(std::ranges::all_of(*scan.blocks[0].der, [](char c) { return c == '\0'; }));
+    const yuzu::test::WipeProbe probe;
+    const void* block = nullptr;
+    std::size_t cap = 0;
+    {
+        sc::PemScan scan;
+        int calls = 0;
+        // the relative-label rule of scan_pem_relatives, throwing on the second block: the request is decoded and held by the scan
+        CHECK_THROWS_AS(sc::detail::scan_pem_labelled_into(scan, text,
+                                                           [&](std::string_view label) {
+                                                               if (++calls == 2)
+                                                                   throw std::bad_alloc();
+                                                               return sc::relative_pem_kind(label).has_value();
+                                                           }),
+                        std::bad_alloc);
+        REQUIRE(scan.blocks.size() == 1);
+        REQUIRE(scan.blocks[0].der.has_value());
+        CHECK(scan.blocks[0].der->size() == csr.size());
+        block = scan.blocks[0].der->data();
+        cap = scan.blocks[0].der->capacity();
+    }
+    CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
 }
 
 TEST_CASE("scan relatives: a PEM file with a certificate, a CRL block and a request block gives three objects of three kinds; another label is only counted",
@@ -5201,4 +5174,195 @@ TEST_CASE("scan plan: a macOS user directory below a scan root is not entered, o
     (void)run_slice_rows(std::move(boot_plan), request_with({}, cd::kScanSourceKinds));
     CHECK_FALSE(boot.reads.contains("/Users/alice/k.pem")); // a scan root that is the users directory itself
     CHECK(boot.reads.contains("/Users/Shared/k.pem"));
+}
+
+TEST_CASE("scan reader: every exit of the whole-file reader wipes every block it held", "[certificates_scan][wipe]") {
+    using yuzu::test::WipeProbe;
+    struct Block {
+        const void* p;
+    };
+    // the leg a reader is given: it records the block of every chunk it hands out
+    const auto tracked = [](cd::FileLeg leg, std::vector<Block>& blocks) {
+        const auto inner = leg.read_chunk;
+        leg.read_chunk = [inner, &blocks](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
+            cd::rd::Chunk c = inner(path, offset, max_bytes);
+            if (c.bytes.data() != nullptr)
+                blocks.push_back({c.bytes.data()});
+            return c;
+        };
+        return leg;
+    };
+    struct Exit {
+        const char* what;
+        bool throws;
+        std::function<void(std::vector<Block>&)> run;
+    };
+    const std::string der = raw_of(corpus::kRsaLeafHex);
+    const auto big = [] {
+        FakeTree t;
+        t.files["/r/big.pem"] = padded_pem(1536 * 1024); // two chunk calls
+        return t;
+    };
+    cd::FileRoot multi = root_over("/r");
+    multi.verify_multi_chunk = true;
+    cd::FileRoot sniffed = root_over("/r", [](const std::string&) { return cd::Admit::sniff; });
+    sniffed.sniff_hit = [](std::string_view bytes) { return bytes.starts_with("-----BEGIN"); };
+
+    const std::vector<Exit> exits{
+        {"a complete read", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t;
+             t.files["/r/a.pem"] = pem_of(der);
+             CHECK(walk_all(cd::file_reader(root_over("/r"), tracked(t.leg(), blocks))).items.size() == 1);
+         }},
+        {"a read that fails", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t;
+             t.files["/r/a.pem"] = pem_of(der);
+             t.deny_from_read["/r/a.pem"] = 1;
+             (void)walk_all(cd::file_reader(root_over("/r"), tracked(t.leg(), blocks)));
+         }},
+        {"a second read that matches", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t = big();
+             CHECK(walk_all(cd::file_reader(multi, tracked(t.leg(), blocks))).items.size() == 1);
+         }},
+        {"a second read that differs", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t = big();
+             t.mutate = [](const std::string&, std::size_t read_number, std::string& served) {
+                 if (read_number == 2)
+                     served[served.size() - 10] ^= 0x01;
+             };
+             CHECK(walk_all(cd::file_reader(multi, tracked(t.leg(), blocks))).items.empty());
+         }},
+        {"a second read that fails", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t = big();
+             t.deny_from_read["/r/big.pem"] = 2;
+             CHECK(walk_all(cd::file_reader(multi, tracked(t.leg(), blocks))).items.empty());
+         }},
+        {"a stop during the first read", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t;
+             t.files["/r/big.pem"] = padded_pem(2560 * 1024); // three chunk calls
+             cd::FileLeg leg = tracked(t.leg(), blocks);
+             bool fired = false;
+             leg.stop = [&] {
+                 if (fired || t.reads["/r/big.pem"] < 2)
+                     return false;
+                 fired = true;
+                 return true;
+             };
+             (void)cd::file_reader(multi, leg)("", 256, 1u << 24);
+         }},
+        {"a stop during the second read", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t = big();
+             bool stop = false;
+             t.mutate = [&](const std::string&, std::size_t read_number, std::string&) {
+                 if (read_number == 2)
+                     stop = true;
+             };
+             cd::FileLeg leg = tracked(t.leg(), blocks);
+             leg.stop = [&] { return stop; };
+             (void)cd::file_reader(multi, leg)("", 256, 1u << 24);
+         }},
+        {"a sniff that misses", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t;
+             t.files["/r/a.dat"] = "not a certificate";
+             CHECK(walk_all(cd::file_reader(sniffed, tracked(t.leg(), blocks))).items.empty());
+         }},
+        {"a sniff that hits and a read that completes", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t;
+             t.files["/r/a.dat"] = pem_of(der);
+             CHECK(walk_all(cd::file_reader(sniffed, tracked(t.leg(), blocks))).items.size() == 1);
+         }},
+        {"a file the owner rule refuses after its sniff", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t;
+             t.files["/r/a.dat"] = pem_of(der);
+             t.owners["/r/a.dat"] = 4242;
+             t.link_counts["/r/a.dat"] = 1;
+             cd::FileRoot owned = sniffed;
+             owned.owner = 1000;
+             CHECK(walk_all(cd::file_reader(owned, tracked(t.leg(), blocks))).items.empty());
+         }},
+        {"a file the owner rule refuses after its whole read", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t;
+             t.files["/r/a.pem"] = pem_of(der);
+             t.owners["/r/a.pem"] = 4242;
+             t.link_counts["/r/a.pem"] = 1;
+             cd::FileRoot owned = root_over("/r");
+             owned.owner = 1000;
+             CHECK(walk_all(cd::file_reader(owned, tracked(t.leg(), blocks))).items.empty());
+         }},
+        {"a parser that throws, which the reader contains", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t;
+             t.files["/r/a.pem"] = pem_of(der);
+             cd::FileRoot throwing = root_over("/r");
+             throwing.parse = [](const std::string&, std::string_view) -> cd::ParsedFile { throw std::bad_alloc(); };
+             (void)walk_all(cd::file_reader(throwing, tracked(t.leg(), blocks)));
+         }},
+        {"a parser cut by the action's stop, so the file is read again", false,
+         [&](std::vector<Block>& blocks) {
+             FakeTree t;
+             t.files["/r/a.pem"] = pem_of(der);
+             cd::FileRoot cut = root_over("/r");
+             int calls = 0;
+             cut.parse = [&calls](const std::string& name, std::string_view bytes) {
+                 if (++calls == 1) {
+                     cd::ParsedFile p;
+                     p.gaps.push_back({"partial", "deadline_exceeded"});
+                     return p;
+                 }
+                 return cd::parse_cert_file(name, bytes);
+             };
+             CHECK(walk_all(cd::file_reader(cut, tracked(t.leg(), blocks))).items.size() == 1);
+             CHECK(calls == 2);
+         }},
+    };
+    for (const Exit& e : exits) {
+        INFO(e.what);
+        WipeProbe probe;
+        std::vector<Block> blocks;
+        bool threw = false;
+        try {
+            e.run(blocks);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        CHECK(threw == e.throws);
+        for (const Block& b : blocks)
+            CHECK(WipeProbe::wiped(b.p)); // every chunk the reader was handed
+        CHECK(WipeProbe::every_record_zero());
+        if (!blocks.empty())
+            CHECK(WipeProbe::count() >= blocks.size() + 1); // the control: a block of the assembled bytes was held too
+    }
+}
+
+TEST_CASE("scan profile: the unwrapped property list of a signed profile is wiped when the profile is refused early",
+          "[certificates_scan][profile][wipe]") {
+    const std::string cert = raw_of(corpus::kRsaLeafHex);
+    const auto signed_profile = [&](const std::string& plist) {
+        return signed_with_certificate("1.2.840.113549.1.7.1", sg::tlv(0x04, sg::Bytes(plist.begin(), plist.end())), cert);
+    };
+    // the list inside the SignedData is binary (no kind to read) or no list at all: the profile is refused after the
+    // content was copied into the buffer that unwraps it
+    for (const std::string plist : {"bplist00" + std::string(64, '\0'), std::string("this is no property list")}) {
+        INFO(plist);
+        const yuzu::test::WipeProbe probe;
+        scan::KdfBudget budget;
+        yuzu::shared::SecretBytes scratch;
+        const cd::ParsedFile parsed = scan::parse_scan_file("a.mobileprovision", signed_profile(plist), budget, scratch, nullptr);
+        CHECK(parsed.objects.empty());
+        REQUIRE(parsed.gaps.size() == 1);
+        CHECK(parsed.gaps[0].state == "unsupported"); // the control: the early return after the unwrap was the one taken
+        CHECK(yuzu::test::WipeProbe::count() == 1);   // the unwrapped list's block, and no other
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+    }
 }

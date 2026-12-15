@@ -928,7 +928,10 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      source text, so the first gate call in a handler is taken as its gate (a call to a
      helper on the closed `_FIXED_PAIR_GATES` list, pinned by `_FIXED_PAIR_GATES_MAX`, is read
      as the gate the helper's body makes and as a further gate the twin must match by calling
-     the same helper; `admit_approval_read` is its one entry, owner ruling 2026-12-13, #4654;
+     the same helper; its entries are `admit_approval_read`, owner ruling 2026-12-13, and
+     `refuse_owner_request`, which refuses an owner-mode request through the same
+     `Approval:Read` gate and never admits (on its own it does not count as a route's gate),
+     owner ruling 2026-12-14, both #4654;
      raising the pin needs a ruling recorded here) and
      each further gate call must agree or be matched, one to one, by a gate call the MCP
      handler makes, and, for a row with a REST object twin whose MCP handler body can be
@@ -2849,6 +2852,41 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      - **Earlier statement superseded.** The 2026-08-15 entry says no MCP tool
        reads `errored_rules`; `get_guardian_status` does. That entry is not
        edited.
+   - **2026-12-13 - the execution target list route (`GET
+     /api/v1/executions/{id}/targets`) is REST only for now; its MCP twin is
+     owed and recorded as an exception.** The route serves one page of a run's
+     recorded target list, including the devices the dispatch never reached
+     (offline, not_sent, withheld, quarantined): they have no per-device status
+     row, so they never appear in the per-device expansion of `GET
+     /api/v1/executions/{id}`. It is audited: a served page writes one
+     `execution.targets.fetch` row, and a caller whose fleet-read scope is
+     engaged and who asks about a run it cannot see writes a denied row of the
+     same verb (`docs/user-manual/audit-log.md`). The routed invariant is "REST
+     and MCP, or a recorded ledger exception", so the absent tool is recorded
+     rather than left implicit. The owner ruled the exception for this change
+     on 2026-12-13, and this entry records that ruling; the revisit date is the
+     one the file search entries above use, and moves with the row.
+     - **A dated exception.** The v1-keyed row
+       `get.api-v1-executions-param-targets` in
+       `scripts/ci/api-parity/executions.json` reads
+       `exception:#5963 revisit:2027-01-31`, is pinned in
+       `STRICT_EXCEPTION_PINS`, and counts untwinned, which is why
+       `BASELINE_UNTWINNED` rose by one (189 to 190). #5963 is the standing
+       tracker for REST routes that have no MCP tool; this route is added to its
+       table once this change is on dev. The row is retired, and the baseline
+       lowered, when the tool lands. The tool calls
+       `ExecutionTracker::get_targets_checked` and `execution_targets_visible`,
+       so the admission rule and the audit row are specified once.
+     - **The exception relaxes no control.** The route requires the fleet-read
+       check (`Execution:Read`), applies the caller's scope in the query before
+       the page limit, answers a run that does not exist and a run the caller
+       cannot see with the same 404, never admits a service-scoped token because
+       its minting account dispatched the run, and answers 503 without rows when
+       the audit row of a served page cannot be saved. The parity ledger carries
+       the matching paragraph (`docs/api-parity-ledger.md`, "Execution target
+       list route with its MCP twin owed"). Wire reference:
+       `docs/user-manual/rest-api.md`; audit row:
+       `docs/user-manual/audit-log.md`.
      - Recorded by the change author; ADR-owner acceptance pending.
 
    - **2026-12-13 - the file search start-token retry (#8890) is answered only
@@ -2882,6 +2920,21 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        Design: `docs/security-reviews/1398-dispatch-approval-gate-design.md`
        (the `continuation_binding` paragraph); wire reference:
        `docs/user-manual/mcp.md` ("Retrying a first step").
+     - Recorded by the change author; ADR-owner acceptance pending.
+   - **2026-12-14 - `list_device_actions` refuses an engine credential that
+     `GET /api/v1/hardware/{id}/actions` admits (#2146).** The two read the same
+     list behind the same pair, `Inventory:Read` and `Execution:Execute` on the
+     device. Apart from `/mcp/v1/` admission, which refuses a tierless
+     credential for every tool (#4309), they differ for this one caller class.
+     - **What the code shows.** An engine credential's MCP tier is always
+       `readonly` (`api_token_store.cpp`). The REST route's scoped gate decides
+       an engine principal by its RBAC grants before any tier check. The MCP
+       handler checks the tier first, which refuses `Execution:Execute` to
+       `readonly`, and its remediation names the REST route
+       (`mcp_server.cpp`). Pinned in `test_mcp_hardware_actions.cpp`.
+     - **The exception relaxes no control.** MCP is the narrower surface, REST
+       still requires both grants for the device, and neither surface
+       dispatches anything.
      - Recorded by the change author; ADR-owner acceptance pending.
 
 ## Interim rules (until the named follow-ups ship)

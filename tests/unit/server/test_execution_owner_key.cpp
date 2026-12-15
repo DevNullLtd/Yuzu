@@ -406,6 +406,35 @@ TEST_CASE("execution_visible (typed): an engaged scope admits on agent evidence 
     CHECK_FALSE(execution_visible(dispatched_by("mina"), {}, authz::deny_all(), svc));
 }
 
+TEST_CASE("execution_targets_visible: unrestricted, owner, status row, target row only, neither",
+          "[execution][owner_key][targets]") {
+    const auto bob = execution_owner_key(make_session("bob"));
+    const auto svc = execution_owner_key(service_scoped("mina", "A"));
+    const auto none_key = ExecutionOwnerKey{};
+    const auto scope = agents({"a1", "a2"});
+    const auto carol_run = dispatched_by("carol");
+
+    // Unrestricted: visible whatever the key and the target evidence say.
+    CHECK(execution_targets_visible(carol_run, {}, false, std::nullopt, none_key));
+    // Owner: a non-service caller sees its own run with no rows at all.
+    CHECK(execution_targets_visible(dispatched_by("bob"), {}, false, scope, bob));
+    // A visible status row admits.
+    CHECK(execution_targets_visible(carol_run, {status_row("a2")}, false, scope, svc));
+    // A visible target row alone admits: the never-reached device the route exists to list.
+    CHECK(execution_targets_visible(carol_run, {}, true, scope, bob));
+    CHECK(execution_targets_visible(carol_run, {}, true, scope, svc));
+    // Neither: refused, even with an out-of-scope status row.
+    CHECK_FALSE(execution_targets_visible(carol_run, {}, false, scope, bob));
+    CHECK_FALSE(execution_targets_visible(carol_run, {status_row("z1")}, false, scope, svc));
+    // A service-scoped key never admits through ownership of the minting account's own run.
+    CHECK_FALSE(execution_targets_visible(dispatched_by("mina"), {}, false, scope, svc));
+    // An empty key with nothing visible, over an engaged-empty scope: nobody.
+    CHECK_FALSE(execution_targets_visible(dispatched_by("mina"), {}, false, authz::deny_all(),
+                                          none_key));
+    // visible_target_exists is only meaningful under an engaged scope.
+    CHECK(execution_targets_visible(carol_run, {}, false, std::nullopt, svc));
+}
+
 TEST_CASE("admit_confined_mutation (typed): the zero-row window admits the dispatcher only, "
           "never an empty key",
           "[execution][owner_key][5557]") {

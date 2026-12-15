@@ -62,7 +62,7 @@ TagKeyFileRead read_file(const std::filesystem::path& file) {
     if (out.reason != TagKeyReason::none)
         return out;
     // One byte past the cap: a longer file is oversize without being read to its end.
-    out.bytes.assign(tk::kMaxFileBytes + 1, '\0');
+    out.bytes.resize(tk::kMaxFileBytes + 1);
     std::size_t total = 0;
     while (total < out.bytes.size()) {
         const ssize_t got = ::read(fd.fd(), out.bytes.data() + total, out.bytes.size() - total);

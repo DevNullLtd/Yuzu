@@ -148,20 +148,21 @@ HKEY parse_hive_local(const std::string& hive) {
 ReadResult<RegistrySnapshot> read_one_value(HKEY h, const std::string& value_name) {
     const std::wstring wv = yuzu::win::to_wide(value_name);
     DWORD type = 0;
-    DWORD size = 0;
-    LONG rc = RegQueryValueExW(h, wv.c_str(), nullptr, &type, nullptr, &size);
+    BYTE small[512]; // one call for the usual value; a longer one takes a second
+    std::vector<BYTE> large;
+    BYTE* data = small;
+    DWORD data_size = sizeof(small);
+    LONG rc = RegQueryValueExW(h, wv.c_str(), nullptr, &type, data, &data_size);
+    if (rc == ERROR_MORE_DATA) {
+        large.resize(data_size ? data_size : 1);
+        data = large.data();
+        data_size = static_cast<DWORD>(large.size());
+        rc = RegQueryValueExW(h, wv.c_str(), nullptr, &type, data, &data_size);
+    }
     if (rc == ERROR_FILE_NOT_FOUND)
         return read_known(RegistrySnapshot{}) /* default: present=false -> "<absent>" */;
     if (rc != ERROR_SUCCESS)
-        return read_unknown<RegistrySnapshot>("RegQueryValueExW(size) rc=" + std::to_string(rc));
-
-    std::vector<BYTE> data(size ? size : 1);
-    DWORD data_size = size;
-    rc = RegQueryValueExW(h, wv.c_str(), nullptr, &type, data.data(), &data_size);
-    if (rc == ERROR_FILE_NOT_FOUND)
-        return read_known(RegistrySnapshot{}) /* default: present=false -> "<absent>" */;
-    if (rc != ERROR_SUCCESS)
-        return read_unknown<RegistrySnapshot>("RegQueryValueExW(data) rc=" + std::to_string(rc));
+        return read_unknown<RegistrySnapshot>("RegQueryValueExW rc=" + std::to_string(rc));
 
     RegistrySnapshot snap;
     snap.present = true;
@@ -175,7 +176,7 @@ ReadResult<RegistrySnapshot> read_one_value(HKEY h, const std::string& value_nam
             break;
         }
         DWORD dw = 0;
-        std::memcpy(&dw, data.data(), sizeof(DWORD));
+        std::memcpy(&dw, data, sizeof(DWORD));
         snap.value = std::to_string(dw);
         break;
     }
@@ -185,7 +186,7 @@ ReadResult<RegistrySnapshot> read_one_value(HKEY h, const std::string& value_nam
             break;
         }
         std::uint64_t qw = 0;
-        std::memcpy(&qw, data.data(), sizeof(std::uint64_t));
+        std::memcpy(&qw, data, sizeof(std::uint64_t));
         snap.value = std::to_string(qw);
         break;
     }
@@ -200,7 +201,7 @@ ReadResult<RegistrySnapshot> read_one_value(HKEY h, const std::string& value_nam
         // NUL terminator(s).
         std::wstring w(data_size / sizeof(wchar_t), L'\0');
         if (!w.empty())
-            std::memcpy(w.data(), data.data(), data_size);
+            std::memcpy(w.data(), data, data_size);
         while (!w.empty() && w.back() == L'\0')
             w.pop_back();
         snap.value = yuzu::win::from_wide(w.c_str(), static_cast<int>(w.size()));
@@ -669,7 +670,7 @@ ReadResult<ServiceRunState> read_service_blocking(const ServiceSparkParams& p) {
     case SERVICE_STOP_PENDING:
     case SERVICE_CONTINUE_PENDING:
     case SERVICE_PAUSE_PENDING:
-        return read_unknown<ServiceRunState>("service mid-transition: pending");
+        return read_pending<ServiceRunState>(); // held, as the legacy guard holds
     default:
         return read_unknown<ServiceRunState>("unknown SCM state " +
                                              std::to_string(ssp.dwCurrentState));
@@ -708,6 +709,12 @@ std::string io_failure_detail(const char* kind, IoFailure f) {
 }
 
 } // namespace
+
+#ifdef _WIN32
+ReadResult<RegistrySnapshot> read_registry_value(HKEY key, const std::string& value_name) {
+    return read_one_value(key, value_name);
+}
+#endif
 
 // Public overrides: route each read through the bounded executor (single-flight on
 // the canonical spark_key, bulkheaded per type, deadline captured at entry) and map
