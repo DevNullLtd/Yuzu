@@ -431,6 +431,7 @@ SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPla
         sync.mount_path = unit.mount_path;
         sync.fs_type = unit.fs_type;
         sync.retract_plan_partial = !plan.partial;
+        sync.retract_root_unreadable = !whole; // an unread root has left the loop above
         if (const auto noted = plan_notes.find(unit.volume_key); noted != plan_notes.end())
             sync.notes = noted->second;
 
@@ -463,6 +464,7 @@ SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPla
             restart = true;
         }
         if (restart) {
+            sync.recount = true;
             BaselineProgress fresh;
             fresh.phase = whole ? BaselinePhase::enumerated : BaselinePhase::enumerating;
             fresh.policy = fence.policy;

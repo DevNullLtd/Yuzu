@@ -624,6 +624,10 @@ std::expected<Settings, std::string> ImprintDb::settings() {
 }
 
 namespace {
+/// The rows that count what a walk could not take, dropped when the walk starts again.
+constexpr const char* kDropCountRowsSql =
+    "DELETE FROM coverage WHERE volume_id = ?1 AND reason IN ('placeholder', 'entry_unreadable')";
+
 /// The settings generation: 0 until the first configure that changes a setting writes it.
 std::expected<int64_t, std::string> read_generation(sqlite3* db) {
     auto stmt = prepare(db, "SELECT value FROM config WHERE key = 'settings_generation'");
@@ -1021,8 +1025,10 @@ ImprintDb::record_coverage_locked(int64_t volume_id, std::string_view scope_path
         db_.get(),
         "INSERT INTO coverage(volume_id, scope_path, kind, reason, entries, recorded_at) "
         "VALUES (?1, ?2, ?3, ?4, ?5, ?6) "
+        // The two per-directory counts add up over the slices of one walk; every other row is replaced.
         "ON CONFLICT(volume_id, scope_path, kind) DO UPDATE SET reason = excluded.reason, "
-        "entries = excluded.entries, recorded_at = excluded.recorded_at");
+        "entries = CASE WHEN excluded.reason IN ('placeholder', 'entry_unreadable') AND reason = excluded.reason "
+        "THEN entries + excluded.entries ELSE excluded.entries END, recorded_at = excluded.recorded_at");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
     if (!bind_all(stmt->get(), volume_id, scope_path, std::string_view{to_string(kind)}, reason,
@@ -1444,6 +1450,17 @@ std::expected<VolumeSynced, std::string> ImprintDb::apply_volume_sync(const Writ
             if (auto r = record_coverage_locked(id, note.scope_path, note.kind, note.reason, note.entries, now); !r)
                 return std::unexpected(std::move(r.error()));
         }
+        if (sync.retract_root_unreadable) {
+            if (auto r = run_write(db_.get(),
+                                   "DELETE FROM coverage WHERE volume_id = ?1 AND kind = 'failed' AND reason = 'root_unreadable'",
+                                   id);
+                !r)
+                return std::unexpected(std::move(r.error()));
+        }
+        if (sync.recount) {
+            if (auto r = run_write(db_.get(), kDropCountRowsSql, id); !r)
+                return std::unexpected(std::move(r.error()));
+        }
         if (sync.retract_plan_partial) {
             if (auto r = run_write(db_.get(),
                                    "DELETE FROM coverage WHERE volume_id = ?1 AND kind = 'gap' AND reason = 'plan_partial'",
@@ -1469,6 +1486,8 @@ ImprintDb::apply_exclusion_change(const WriteFence& fence, int64_t volume_id, co
                                "reason = 'operator_excluded'",
                                volume_id);
             !r)
+            return std::unexpected(std::move(r.error()));
+        if (auto r = run_write(db_.get(), kDropCountRowsSql, volume_id); !r) // the walk starts again
             return std::unexpected(std::move(r.error()));
         for (const auto& note : excluded) {
             if (auto r = record_coverage_locked(volume_id, note.scope_path, note.kind, note.reason, note.entries, now); !r)

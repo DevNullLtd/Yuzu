@@ -319,6 +319,8 @@ struct VolumeSync {
     std::optional<BaselineProgress> progress;
     std::vector<CoverageNote> notes;
     bool retract_plan_partial{false};
+    bool retract_root_unreadable{false}; ///< the root was read: its failed row goes
+    bool recount{false};                 ///< the walk starts again from the root: per-directory counts go
 };
 
 /// What apply_volume_sync did: `stale` stored nothing; `volume_id` is 0 for a detached volume the

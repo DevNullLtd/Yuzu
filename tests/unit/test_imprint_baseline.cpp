@@ -731,6 +731,20 @@ TEST_CASE("imprint baseline: a cloud placeholder is stored skipped and a datales
     CHECK(has(r.coverage_of_volume(), "excluded placeholder /r")); // the directory that holds the cloud file
 }
 
+TEST_CASE("imprint baseline: the cloud files of a directory add up over the slices that walk it", "[imprint][baseline]") {
+    Rig r;
+    r.add_placeholder("/r/a.doc", 71);
+    r.add_placeholder("/r/b.doc", 72);
+    r.stop = [&r] { return r.stamp_calls >= 1; };
+    CHECK(r.slice() == SliceOutcome::more);
+    r.stop = [] { return false; };
+    CHECK(r.slice() == SliceOutcome::finished);
+    for (const auto& row : *r.db->coverage(r.volume_id))
+        if (row.reason == "placeholder")
+            CHECK(row.entries == 2);
+    CHECK(has(r.coverage_of_volume(), "excluded placeholder /r"));
+}
+
 TEST_CASE("imprint baseline: an entry that cannot be stamped is counted once per directory", "[imprint][baseline]") {
     Rig r;
     r.add_file("/r/ok", 1);
@@ -1292,6 +1306,9 @@ TEST_CASE("imprint baseline: a stored volume whose root cannot be read says so i
     for (const auto& row : *r.db->coverage(r.volume_id))
         named = named || (row.kind == "failed" && row.reason == "root_unreadable");
     CHECK(named);
+    r.listing_ids["/r"] = 77; // the root answers again
+    REQUIRE(r.sync().outcome == SyncOutcome::synced);
+    CHECK_FALSE(has(r.coverage_of_volume(), "failed root_unreadable /r"));
 }
 
 TEST_CASE("imprint baseline: a plan that could not be read changes nothing and opens nothing",
