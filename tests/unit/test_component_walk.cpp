@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -500,6 +501,7 @@ TEST_CASE("component walk: to_token covers every Stop value", "[runtime][compone
         {Stop::budget_row_bytes, "budget_row_bytes"},
         {Stop::archive_unenumerated, "archive_unenumerated"},
         {Stop::archive_changed, "archive_changed"},
+        {Stop::dir_changed, "dir_changed"},
     };
     std::set<std::string_view> seen;
     for (const auto& [s, tok] : all) {
@@ -507,8 +509,8 @@ TEST_CASE("component walk: to_token covers every Stop value", "[runtime][compone
         seen.insert(to_token(s));
     }
     CHECK(seen.size() == all.size());
-    // archive_changed is the last enumerator: a value appended after it is not in the list above.
-    CHECK(static_cast<std::size_t>(Stop::archive_changed) + 1 == all.size());
+    // dir_changed is the last enumerator: a value appended after it is not in the list above.
+    CHECK(static_cast<std::size_t>(Stop::dir_changed) + 1 == all.size());
 }
 
 TEST_CASE("component walk: default limits are the roadmap values", "[runtime][component_walk][components]") {
@@ -598,6 +600,7 @@ TEST_CASE("component walk: every Stop reports its one fixed token",
         {Stop::budget_row_bytes, "budget_row_bytes"},
         {Stop::archive_unenumerated, "archive_unenumerated"},
         {Stop::archive_changed, "archive_changed"},
+        {Stop::dir_changed, "dir_changed"},
     };
     for (const auto& [stop, token] : table)
         CHECK(to_token(stop) == token);
@@ -936,7 +939,8 @@ struct SlicedRun {
 };
 
 SlicedRun run_sliced(MemTree& fs, const WalkLimits& lim, const std::vector<std::string>& roots, std::size_t per_slice,
-                     const FsOps* ops_in = nullptr) {
+                     const FsOps* ops_in = nullptr, const std::function<void(std::size_t)>& between = {},
+                     const std::function<SinkVerdict(const Candidate&)>& judge = {}) {
     const FsOps ops = ops_in != nullptr ? *ops_in : fs.ops();
     const KindWalk one{roots, WalkPolicy{}, lim.max_depth, lim.max_rows_per_anchor, lim.max_rows, {}};
     SlicedRun run;
@@ -945,7 +949,10 @@ SlicedRun run_sliced(MemTree& fs, const WalkLimits& lim, const std::vector<std::
         state.more = false;
         const SharedWalkResult r =
             walk_kinds({&one, 1}, {}, per_slice, lim.max_dir_entries, ops, fs.clock + 1h,
-                       [&run](std::size_t, Candidate&& c) {
+                       [&run, &judge](std::size_t, Candidate&& c) {
+                           if (judge)
+                               if (const SinkVerdict v = judge(c); v != SinkVerdict::more)
+                                   return v;
                            run.found.push_back(std::move(c));
                            return SinkVerdict::more;
                        },
@@ -956,6 +963,8 @@ SlicedRun run_sliced(MemTree& fs, const WalkLimits& lim, const std::vector<std::
         if (state.more) {
             run.every_slice_advanced = run.every_slice_advanced && state.advanced;
             state.resume = std::move(state.next);
+            if (between)
+                between(run.slices);
         }
         REQUIRE(run.slices < 500); // a pass that does not end is a failure, not a hang
     } while (state.more);
@@ -1128,4 +1137,112 @@ TEST_CASE("component walk: a resume that does not fit the plan walks nothing", "
     refused([](WalkCarry& c) { c.started.push_back(true); });
     refused([](WalkCarry& c) { c.order_pos = 5; });
     refused([](WalkCarry& c) { c.started.assign(c.started.size(), false); });
+}
+
+TEST_CASE("component walk: a file the sink did not read is read again by the next slice, not lost",
+          "[runtime][component_walk][components]") {
+    MemTree fs;
+    dir(fs, "/r", {F("A.jar"), F("B.jar"), F("C.jar")});
+
+    // The deadline passes while B.jar is read, once: its row is not kept, and the walker has counted it done.
+    bool refused = false;
+    const auto judge = [&refused](const Candidate& c) {
+        if (c.path == "/r/B.jar" && !refused) {
+            refused = true;
+            return SinkVerdict::stop_time;
+        }
+        return SinkVerdict::more;
+    };
+    const auto run = run_sliced(fs, {}, {"/r"}, 1000000, nullptr, {}, judge);
+    CHECK(run.slices == 2);
+    CHECK(run.every_slice_advanced);
+    CHECK(run.stop == Stop::complete);
+    CHECK(paths(WalkResult{run.found, {}, {}}) == std::vector<std::string>{"/r/A.jar", "/r/B.jar", "/r/C.jar"});
+}
+
+TEST_CASE("component walk: a slice that read nothing before the deadline made no progress, and is not a lost file",
+          "[runtime][component_walk][components]") {
+    MemTree fs;
+    dir(fs, "/r", {F("A.jar"), F("B.jar")});
+    const std::vector<std::string> roots{"/r"};
+    const KindWalk one{roots};
+    const auto ops = fs.ops();
+    SliceState state;
+    const auto r = walk_kinds({&one, 1}, {}, 100, 50000, ops, fs.clock + 1h,
+                              [](std::size_t, Candidate&&) { return SinkVerdict::stop_time; },
+                              kMaxOrderedRetainedBytes, &state);
+    CHECK(state.more);
+    CHECK_FALSE(state.advanced);
+    CHECK(state.next.position.after.empty());
+    CHECK(r.kinds[0].stop == Stop::complete);
+}
+
+TEST_CASE("component walk: a candidate the deadline took does not count against the row cap of its kind",
+          "[runtime][component_walk][components]") {
+    MemTree fs;
+    dir(fs, "/r", {F("A.jar"), F("B.jar"), F("C.jar")});
+    WalkLimits lim;
+    lim.max_rows = 2;
+    bool refused = false;
+    const auto judge = [&refused](const Candidate& c) {
+        if (c.path == "/r/B.jar" && !refused) {
+            refused = true;
+            return SinkVerdict::stop_time;
+        }
+        return SinkVerdict::more;
+    };
+    const auto run = run_sliced(fs, lim, {"/r"}, 1000000, nullptr, {}, judge);
+    CHECK(paths(WalkResult{run.found, {}, {}}) == std::vector<std::string>{"/r/A.jar", "/r/B.jar"});
+    CHECK(run.stop == Stop::section_rows);
+}
+
+TEST_CASE("component walk: a directory replaced between two slices is read again, and no kind reads as complete",
+          "[runtime][component_walk][components]") {
+    MemTree fs;
+    dir(fs, "/r", {D("app"), F("z.jar")});
+    dir(fs, "/r/app", {F("1.jar"), F("2.jar"), F("3.jar")});
+    std::map<std::string, std::uint64_t> ids{{"/r", 1}, {"/r/app", 5}};
+    FsOps ops = fs.ops();
+    const FsOps base = ops;
+    ops.list = [&](const std::string& d, std::size_t cap) {
+        auto r = base.list(d, cap);
+        r.file_id = ids[d];
+        return r;
+    };
+    ops.list_page = [&](const std::string& d, const yuzu::shared::fs_walk::ListFloor& f, std::size_t cap,
+                        const std::function<bool()>& stop) {
+        auto r = base.list_page(d, f, cap, stop);
+        r.file_id = ids[d];
+        return r;
+    };
+    // Cut after the first entry in /r/app: the position is inside it.
+    const auto run = run_sliced(fs, {}, {"/r"}, 2, &ops, [&ids](std::size_t slice) {
+        if (slice == 1)
+            ids["/r/app"] = 6; // the directory is made again between the slices
+    });
+    CHECK(run.stop == Stop::dir_changed);
+    // Every file is found; the ones before the cut can be found twice, never fewer.
+    for (const char* leaf : {"/r/app/1.jar", "/r/app/2.jar", "/r/app/3.jar", "/r/z.jar"})
+        CHECK(std::ranges::count(paths(WalkResult{run.found, {}, {}}), std::string(leaf)) >= 1);
+}
+
+TEST_CASE("component walk: a directory replaced between two pages of its listing ends not complete",
+          "[runtime][component_walk][components]") {
+    MemTree fs;
+    dir(fs, "/r", {F("1.jar"), F("2.jar"), F("3.jar"), F("4.jar")});
+    FsOps ops = fs.ops();
+    const FsOps base = ops;
+    int pages = 0;
+    ops.list_page = [&](const std::string& d, const yuzu::shared::fs_walk::ListFloor& f, std::size_t cap,
+                        const std::function<bool()>& stop) {
+        auto r = base.list_page(d, f, cap, stop);
+        r.file_id = pages++ == 0 ? 7 : 8; // the second page is another directory's: the walk starts it again
+        return r;
+    };
+    WalkLimits lim;
+    lim.max_dir_entries = 2; // two pages
+    const std::vector<std::string> roots{"/r"};
+    const auto r = walk(roots, lim, ops, fs.clock + 1h);
+    CHECK(r.stop == Stop::dir_changed);
+    CHECK(r.candidates.size() >= 4);
 }

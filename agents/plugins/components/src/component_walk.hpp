@@ -121,6 +121,9 @@ struct WalkStats {
 };
 
 // archive_unenumerated and archive_changed are set by the scan, never by the walk.
+// dir_changed: a directory was replaced while the walk was reading it or between two slices of it, so the
+// walk read a part of it again (rows can repeat) and a root it had begun may have been entered without
+// its kinds.
 enum class Stop {
     complete,
     budget_entries,
@@ -135,6 +138,7 @@ enum class Stop {
     budget_row_bytes,
     archive_unenumerated,
     archive_changed,
+    dir_changed,
 };
 
 [[nodiscard]] constexpr std::string_view to_token(Stop s) noexcept {
@@ -152,6 +156,7 @@ enum class Stop {
     case Stop::budget_row_bytes: return "budget_row_bytes";
     case Stop::archive_unenumerated: return "archive_unenumerated";
     case Stop::archive_changed: return "archive_changed";
+    case Stop::dir_changed: return "dir_changed";
     }
     return "complete"; // unreachable for a valid enumerator
 }
@@ -478,6 +483,14 @@ public:
                 record(k, Stop::dir_unreadable);
     }
 
+    /// A directory was replaced while the walk read it: a part of it was read again, so no kind with a root
+    /// reads as complete.
+    void note_restart() {
+        for (std::size_t k = 0; k < count_; ++k)
+            if (!kinds_[k].roots.empty())
+                record(k, Stop::dir_changed);
+    }
+
     /// Offers the file `name` of `dir_path` to each kind active there: its is_candidate, then its
     /// (root, anchor) quota, then its max_rows, then `sink`. A kind that reaches max_rows, or is answered
     /// kind_full, is closed with section_rows. `anchor_name(node)` is the name of an anchor directory's
@@ -512,7 +525,10 @@ public:
                 record(k, Stop::budget_row_bytes);
                 open[k] = false;
                 break;
-            case SinkVerdict::stop_time: return false;
+            case SinkVerdict::stop_time:
+                --rows; // the candidate was not read: the next slice offers it again
+                --offered_[k];
+                return false;
             }
         }
         return true;
@@ -756,6 +772,7 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
         std::string path;
         std::string name;
         At at;
+        std::string prev; // the entry of this directory the walk visited last, or the position's place in it
     };
     std::vector<Frame> stack;
     // Re-reading the resume path, the walker lists each directory of it from the root down to the one the
@@ -763,13 +780,13 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
     // ones below. The first entry the walker visits ends it.
     bool descending = false;
     // The walker has moved on from a directory when it asks about another: drop what lies below it.
-    const auto frame_of = [&stack, &descending](const std::string& dir) -> const Frame& {
+    const auto frame_of = [&stack, &descending](const std::string& dir) -> Frame& {
         descending = false;
         while (stack.size() > 1 && stack.back().path != dir)
             stack.pop_back();
         return stack.back();
     };
-    const auto listing_frame_of = [&](const std::string& dir) -> const Frame& {
+    const auto listing_frame_of = [&](const std::string& dir) -> Frame& {
         if (descending) {
             const auto it = std::ranges::find(stack, dir, &Frame::path);
             if (it != stack.end()) {
@@ -813,8 +830,16 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
             return page;
         };
 
+    // The file the sink did not read before the deadline, and the place in its directory the position goes
+    // back to so the next slice reads it.
+    struct Lost {
+        bool set{false};
+        std::string before;
+    } lost;
     const OrderedVisit visit = [&](const std::string& dir, const DirEntry& e, std::uint64_t) {
-        const At here = frame_of(dir).at;
+        Frame& frame = frame_of(dir);
+        const At here = frame.at;
+        const std::string before = std::exchange(frame.prev, e.name);
         rules.note_entry(here, e);
         if (e.type == DirEntry::Type::dir) {
             const std::string child = walk_detail::join(dir, e.name);
@@ -825,15 +850,17 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
             rules.note_cuts(next, own_root);
             if (own_root != nullptr)
                 rules.start(*own_root);
-            stack.push_back({child, e.name, next.at});
+            stack.push_back({child, e.name, next.at, {}});
             out.frames_peak = (std::max)(out.frames_peak, stack.size());
             return true;
         }
         const auto anchor_name = [&stack](std::uint32_t frame) -> const std::string& {
             return stack[frame].name;
         };
-        if (!rules.offer(here, dir, e.name, anchor_name, sink))
+        if (!rules.offer(here, dir, e.name, anchor_name, sink)) {
             timed_out = true;
+            lost = {true, before < e.name ? before : std::string{}};
+        }
         return true;
     };
     const std::function<bool()> done = [&] { return timed_out || !rules.any_open(); };
@@ -848,8 +875,10 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
         std::string cur = stack.front().path;
         for (std::size_t i = 0; i < pos.dirs.size(); ++i) {
             cur = walk_detail::join(cur, pos.dirs[i].name);
-            stack.push_back({cur, pos.dirs[i].name, chain[i + 1]});
+            stack.push_back({cur, pos.dirs[i].name, chain[i + 1], {}});
         }
+        for (std::size_t i = 0; i < stack.size(); ++i)
+            stack[i].prev = i < pos.dirs.size() ? pos.dirs[i].name : pos.after;
         descending = !pos.dirs.empty();
         out.frames_peak = (std::max)(out.frames_peak, stack.size());
         rules.each_anchor(chain, pos.dirs, [&](std::size_t k, std::size_t& rows) {
@@ -870,19 +899,26 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
         At root_at;
         for (std::size_t k = 0; k < rules.count(); ++k)
             root_at[k].root = top.index[k];
-        stack.assign(1, Frame{top.path, top.path, root_at});
+        stack.assign(1, Frame{top.path, top.path, root_at, {}});
         if (resumed)
             rebuild_stack(id, *resume_pos);
         limits.max_entries = max_entries - out.entries;
 
-        const OrderedResult walked = walk_ordered(top.path, resumed ? *resume_pos : none, limits, walking,
-                                                  deadline, visit, max_retained, done);
+        lost = {};
+        OrderedResult walked = walk_ordered(top.path, resumed ? *resume_pos : none, limits, walking, deadline,
+                                            visit, max_retained, done);
         out.entries += walked.stats.entries;
         out.retained_bytes_peak = (std::max)(out.retained_bytes_peak, walked.retained_bytes_peak);
         for (const OrderedGap& gap : walked.gaps)
             rules.note_gap(id, gap);
         if (walked.gaps_dropped > 0)
             rules.note_unplaced_gaps();
+        if (walked.restarted)
+            rules.note_restart();
+        if (lost.set) { // the walker counted the file as done
+            walked.position.after = lost.before;
+            walked.advanced = std::is_gt(fsr::walk_order(walked.position, resumed ? *resume_pos : none));
+        }
 
         using Ended = yuzu::shared::fs_walk::Stop;
         if (timed_out || walked.stop == Ended::budget_entries || walked.stop == Ended::budget_time) {

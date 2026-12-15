@@ -251,7 +251,7 @@ private:
         std::uint64_t open = 0;
         std::uint64_t rows = 0;
         std::uint64_t anchor = 0;
-        if (!r.uint(stop, 1) || stop > static_cast<std::uint64_t>(Stop::archive_changed) || !r.uint(open, 1) ||
+        if (!r.uint(stop, 1) || stop > static_cast<std::uint64_t>(Stop::dir_changed) || !r.uint(open, 1) ||
             open > 1 || !r.uint(rows, 8) || !r.uint(anchor, 4))
             return std::nullopt;
         kc.stop = static_cast<Stop>(stop);
