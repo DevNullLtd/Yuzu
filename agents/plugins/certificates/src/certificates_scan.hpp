@@ -518,18 +518,10 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
     }
     if (file.dropped)
         cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
-    if (file.stopped) // the walk ended after the check for a private member: what was read is delivered
+    if (file.stopped) // the walk ended after the check for a private member: what was admitted is delivered
         cd::detail::push_unique(out.gaps, {"partial", std::string(shc::budget_reason(budget.stopped()))});
-    const auto room = [&](std::size_t octets) {
-        if (budget.admit_object(octets))
-            return true;
-        cd::detail::push_unique(out.gaps, {"partial", std::string(shc::budget_reason(budget.stopped()))});
-        return false;
-    };
     std::size_t index = 0;
     for (const jwk::JwkKey& key : file.keys) {
-        if (!room(key.canonical.size()))
-            return out;
         cd::FileObject o;
         cd::assign_der(o, key.canonical);
         o.kind = shc::Kind::jwk;
@@ -548,8 +540,6 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
     }
     for (const jwk::JwkKey& key : file.keys) {
         for (const yuzu::shared::SecretBytes& der : key.x5c) {
-            if (!room(der.size()))
-                return out;
             cd::FileObject o;
             cd::assign_der(o, der.view());
             o.offset.reset();

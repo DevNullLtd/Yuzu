@@ -3462,6 +3462,29 @@ TEST_CASE("scan parser: a JWKS is bounded by the file's budget: the cap names re
         CHECK(parsed.objects.size() == 2);
         CHECK(says(parsed, "resource_exhausted"));
     }
+    SECTION("a stop at the third key of the walk keeps the two admitted before it") {
+        int asked = 0, total = 0;
+        auto counting = sc::production_budget({}, [&] {
+            ++total;
+            return false;
+        });
+        REQUIRE(scan::detail::parse_jwk_text(jwks, counting).objects.size() == 3);
+        auto budget = sc::production_budget({}, [&] { return ++asked >= total; }); // the walk's last ask is the third key
+        const auto parsed = scan::detail::parse_jwk_text(jwks, budget);
+        CHECK(parsed.objects.size() == 2);
+        CHECK(says(parsed, "deadline_exceeded"));
+    }
+    SECTION("past the production cap the first 4,096 keys and x5c certificates are kept") {
+        const std::string chained = key.substr(0, key.size() - 1) + R"(,"x5c":["AA==","AQ==","Ag==","Aw=="]})";
+        std::string many = R"({"keys":[)" + chained;
+        for (int i = 1; i < 1024; ++i)
+            many += "," + chained;
+        many += "]}";
+        auto budget = sc::production_budget({}, {});
+        const auto parsed = scan::detail::parse_jwk_text(many, budget);
+        CHECK(parsed.objects.size() == sc::kMaxCertsPerSource);
+        CHECK(says(parsed, "resource_exhausted"));
+    }
     SECTION("an action stop in the scan for a private member delivers nothing and says deadline_exceeded") {
         auto budget = sc::production_budget({}, [] { return true; });
         const auto parsed = scan::detail::parse_jwk_text(jwks, budget);

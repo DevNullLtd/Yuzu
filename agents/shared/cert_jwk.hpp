@@ -40,7 +40,8 @@
  * THE BUDGET. `parse_jwk_file` spends the caller's Budget (cert_budget.hpp): one step per value of the scan, per key and
  * per `x5c` entry. The scan is the check for a private member, so a budget that ends it leaves the file unchecked and
  * yields nothing (`stopped`, not `ok`); a budget that ends the walk after the scan keeps the keys and certificates read
- * so far (`stopped`, `ok`). The cap on delivered objects is the budget's, taken by the caller as it builds the objects.
+ * so far (`stopped`, `ok`). The cap on delivered objects is the budget's, taken here as each key and each `x5c`
+ * certificate is decoded: a stop or a cap cuts the rest of the walk and keeps what was admitted before it.
  *
  * Nothing here verifies a signature or a certificate chain, and no exception leaves either function.
  */
@@ -388,6 +389,10 @@ struct KeyFacts {
                 out.dropped = out.dropped || !kty || *kty == "RSA" || *kty == "EC" || *kty == "OKP";
                 continue;
             }
+            if (!budget.admit_object(facts->canonical.size())) {
+                out.stopped = true;
+                break;
+            }
             JwkKey& out_key = out.keys.emplace_back();
             out_key.canonical = facts->canonical;
             out_key.kid = detail::bounded_text(*key, "kid", out_key.kid_over);
@@ -410,10 +415,14 @@ struct KeyFacts {
                 // a base64 text of more than this many characters decodes past kMaxObjectBytes
                 const bool in_bound = b64 && b64->size() <= (kMaxObjectBytes / 3 + 1) * 4;
                 auto der = in_bound ? yuzu::shared::base64_decode<yuzu::shared::SecretBytes>(*b64) : std::nullopt;
-                if (der && !der->empty() && der->size() <= kMaxObjectBytes)
-                    out_key.x5c.push_back(std::move(*der));
-                else
+                if (!der || der->empty() || der->size() > kMaxObjectBytes) {
                     out.dropped = true;
+                } else if (!budget.admit_object(der->size())) {
+                    out.stopped = true;
+                    break;
+                } else {
+                    out_key.x5c.push_back(std::move(*der));
+                }
             }
         }
         out.ok = true;
