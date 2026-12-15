@@ -25,6 +25,7 @@
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
 #include "win_bounded_run.hpp" // agents/core/src
+#include "win_junction_test_support.hpp" // empty off Windows
 
 #include <ntfs_ea_parsers.hpp>
 
@@ -1862,10 +1863,11 @@ std::uint32_t set_ea_by_hand(const std::filesystem::path& path, std::string_view
 
 /// What the file holds under `name`, read by hand with a buffer that takes the whole attribute space; nullopt
 /// when the OS answers anything but success.
-std::optional<std::string> get_ea_by_hand(const std::filesystem::path& path, std::string_view name) {
+std::optional<std::string> get_ea_by_hand(const std::filesystem::path& path, std::string_view name,
+                                          DWORD flags = FILE_ATTRIBUTE_NORMAL) {
     static const auto nt_query = ntdll_export<NtQueryEaFileFn>("NtQueryEaFile");
     REQUIRE(nt_query != nullptr);
-    const auto handle = open_with(path, FILE_READ_EA);
+    const auto handle = open_with(path, FILE_READ_EA, flags);
     REQUIRE(handle.ok());
     const auto list = yuzu::shared::ntfs_ea::encode_get_ea(name);
     REQUIRE(list.has_value());
@@ -1874,14 +1876,26 @@ std::optional<std::string> get_ea_by_hand(const std::filesystem::path& path, std
     IO_STATUS_BLOCK iosb{};
     const NTSTATUS status = nt_query(handle.h, &iosb, out.data(), static_cast<ULONG>(out.size() * sizeof(ULONG)),
                                      TRUE, list_storage.data(), static_cast<ULONG>(list->size()), nullptr, TRUE);
-    if (status != 0)
+    if (status != 0) {
+        // The only other answer a healthy volume gives is that the file has no such attribute.
+        INFO(status);
+        REQUIRE(yuzu::shared::ntfs_ea::classify_ea_status(static_cast<std::uint32_t>(status)) ==
+                yuzu::shared::ntfs_ea::EaStatus::no_attribute);
         return std::nullopt;
+    }
     const auto bytes = yuzu::shared::ntfs_ea::returned_prefix(std::as_bytes(std::span<const ULONG>(out)),
                                                               static_cast<std::uint64_t>(iosb.Information));
     REQUIRE(bytes.has_value());
     const auto value = yuzu::shared::ntfs_ea::decode_full_ea(*bytes, name);
     REQUIRE(value.has_value());
     return std::string(*value);
+}
+
+/// True when the file `path` names (opened with `flags`) keeps no attribute under the tag name: the OS answers
+/// that there is none, or a record with no value.
+bool holds_no_tag(const std::filesystem::path& path, DWORD flags = FILE_ATTRIBUTE_NORMAL) {
+    const auto stored = get_ea_by_hand(path, yuzu::agent::win::kFileTagEaName, flags);
+    return !stored || stored->empty();
 }
 
 } // namespace
@@ -1932,6 +1946,48 @@ TEST_CASE("write: a write behind a refusal leaves the attribute and the file as 
     std::ifstream again(path, std::ios::binary);
     const std::string bytes((std::istreambuf_iterator<char>(again)), std::istreambuf_iterator<char>());
     CHECK(bytes == "abc");
+}
+
+TEST_CASE("read and write: a junction or a file symbolic link opened as the reparse point itself is refused and "
+          "nothing holds the attribute",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
+    const auto file = make_ea_file(dir, "abc.bin", "abc");
+    std::filesystem::create_directories(dir.path / "target_dir");
+    REQUIRE(yuzu::test::create_junction(dir.path / "junc", dir.path / "target_dir"));
+
+    struct Row {
+        const char* what;
+        std::filesystem::path link;
+        DWORD link_flags; ///< opens the link itself
+        std::filesystem::path target;
+        DWORD target_flags;
+        FileEaOutcome why;
+    };
+    // A junction is a directory first: the directory bit is judged before the reparse tag.
+    std::vector<Row> rows{{"junction", dir.path / "junc", FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                           dir.path / "target_dir", FILE_FLAG_BACKUP_SEMANTICS, FileEaOutcome::not_regular}};
+    std::error_code ec;
+    std::filesystem::create_symlink(file, dir.path / "abc_link.bin", ec); // may need a privilege
+    if (ec)
+        WARN("symbolic-link row skipped: the account cannot create a symbolic link");
+    else
+        rows.push_back({"file symbolic link", dir.path / "abc_link.bin", FILE_FLAG_OPEN_REPARSE_POINT, file,
+                        FILE_ATTRIBUTE_NORMAL, FileEaOutcome::link});
+
+    const std::string tag = tag_bytes();
+    for (const Row& row : rows) {
+        INFO(row.what);
+        const auto link = open_with(row.link, 0, row.link_flags);
+        REQUIRE(link.ok());
+        const auto shown = stamp_of(link.h);
+        check_ended(read_tag_ea_bounded(link.h, 5s), row.why);
+        check_ended(write_tag_ea_bounded(link.h, tag, shown, 5s), row.why);
+        // The refusal comes before any attribute-right open (the injected cases count the opens); here the
+        // observable is that neither the link itself nor what it points at holds the attribute afterwards.
+        CHECK(holds_no_tag(row.link, row.link_flags));
+        CHECK(holds_no_tag(row.target, row.target_flags));
+    }
 }
 
 namespace {
