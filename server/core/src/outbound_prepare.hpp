@@ -22,9 +22,11 @@
 ///
 /// classify_send_result maps on `core.outcome`, after checking that it is the outcome of
 /// `core.reason` (outcome_of); a result that disagrees with itself fails closed. For a mutation:
-/// Definite is evaluate_response on the response the transport read; NotSent is `NoEffect`;
-/// Ambiguous is `Ambiguous`; EffectAssumed is `EffectAssumed`. For a read, Definite is
-/// evaluate_response and every other outcome is `ReadFailed`. A result that is not Definite
+/// Definite is evaluate_response on the response the transport read (which validates the
+/// definition: one the validator refuses is `Ambiguous` and undecidable); NotSent is `NoEffect`;
+/// Ambiguous is `Ambiguous`; EffectAssumed is `EffectAssumed`; those three read nothing of the
+/// definition but its effect. For a read, Definite is evaluate_response and every other outcome
+/// is `ReadFailed`. A result that is not Definite
 /// carries no Retry-After fact and no extracted value. A definition whose effect is outside the
 /// enum is `Ambiguous` and undecidable. `transport_reason` is the transport's reason, for logs; it
 /// takes no part in the verdict. An exception that leaves classify_send_result after the request

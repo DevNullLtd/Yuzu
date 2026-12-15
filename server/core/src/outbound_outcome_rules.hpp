@@ -10,8 +10,11 @@
 /// response is borrowed for one call. The evaluator keeps no state, so it may be called from
 /// several threads at once.
 ///
-/// Precondition: the definition passed validate_definition. The functions here still return a
-/// verdict for one that did not: see "Fail closed" below.
+/// Validation: evaluate_response runs validate_definition (outbound_request_definition.hpp) on the
+/// definition on every call, and a definition the validator refuses decides nothing: see "Fail
+/// closed" below. A caller validates at load all the same, to learn why a definition is refused;
+/// the evaluator's check does not rely on that. extract_one is handed one spec and does not
+/// validate.
 ///
 /// What evaluate_response does, in this order (the contract doc has the table):
 ///   0. Retry-After is read from the headers of every response, whatever its status and outcome,
@@ -43,15 +46,19 @@
 /// A rule that yields `Ambiguous` has `by_rule` set; the table's `Ambiguous` does not. What an
 /// `Ambiguous` leads to (a wait for an operator, a probe) is the caller's, not decided here.
 ///
-/// Fail closed on a definition that was not validated: a rule outcome outside the enum gives
-/// `Ambiguous` on a mutation and `ReadFailed` on a read, with `undecidable` set; on a read a rule
-/// that says `Ambiguous` or `EffectAssumed` is read the same way; on a mutation a matched rule
-/// that breaks either of the validator's two status checks at the matched status is read the same
-/// way too (an ambiguous-only status, by is_ambiguous_only_status, with any outcome but
-/// `Ambiguous`; a 3xx status with any outcome but `Ambiguous` or `EffectAssumed`), and `by_rule`
-/// and `rule_index` still name the rule; an effect outside the enum gives `Ambiguous`; a read never
-/// extracts. Reads of the body go through `pointer_get` on a const document, which never throws a
-/// JSON error; an allocation failure (`std::bad_alloc`) is not caught.
+/// Fail closed on a definition that validate_definition refuses: the verdict is `Ambiguous` on a
+/// mutation and `ReadFailed` on a read, with `undecidable` set, `by_rule` false and no
+/// `rule_index`; an effect outside the enum gives `Ambiguous`. The rules, the not-processed list
+/// and the table are not consulted, nothing is extracted, and Retry-After (step 0) is still read.
+/// Every refusal of the validator does this, among them: a not-processed status outside 400-599
+/// or ambiguous-only; a 2xx rule that says `Rejected`, `AuthFailed` or `Throttled` with no
+/// pointer; `Delivered` outside 2xx; a rule whose range reaches outside 100-599; a no-effect
+/// outcome on an ambiguous-only status or a 3xx; `EffectAssumed` outside 3xx; a rule outcome
+/// outside the enum; `Ambiguous` or `EffectAssumed` in a read; a not-processed list or an
+/// extraction on a read; a pointer whose parsed and text halves disagree. A definition that
+/// passes validation never reaches this paragraph, so for it every rule below is as written.
+/// Reads of the body go through `pointer_get` on a const document, which never throws a JSON
+/// error; an allocation failure (`std::bad_alloc`) is not caught.
 ///
 /// An exception that leaves evaluate_response after the request was sent says nothing about what
 /// the vendor did: a caller that catches it records the mutation as `Ambiguous` and never retries
@@ -167,8 +174,9 @@ struct ResponseVerdict {
     Extracted extracted;
 };
 
-/// THE entry point: the verdict on `response` under `def`, with `ctx` for Retry-After. See the
-/// file comment for the order of the steps. An exception from here after the request was sent
+/// THE entry point: the verdict on `response` under `def`, with `ctx` for Retry-After. It
+/// validates `def` first (see "Fail closed" above). See the file comment for the order of the
+/// steps. An exception from here after the request was sent
 /// means `Ambiguous`, never a retry.
 [[nodiscard]] ResponseVerdict evaluate_response(const RequestDefinition& def,
                                                 const CompleteResponse& response,

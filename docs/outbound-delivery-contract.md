@@ -293,7 +293,8 @@ Owner: `server/core/src/outbound_retry_after.{hpp,cpp}` (`parse_retry_after`, `r
 
 Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`evaluate_response`, `to_contract`).
 Pure: no I/O, no clock (`now` is passed in), no secret type; stateless, so safe to call from
-several threads. The definition must have passed `validate_definition`. The outcomes are
+several threads. `evaluate_response` runs `validate_definition` on the definition on every call
+(see "Fail closed" below). The outcomes are
 `delivered`, `rejected`, `auth_failed`, `throttled`, `ambiguous`, `effect_assumed`, `no_effect`
 and `read_failed` (`ContractOutcome`); there is no conflict outcome.
 
@@ -348,15 +349,19 @@ A rule may map a status range to `ambiguous` on a mutation, which overrides the 
 rule that yields `ambiguous` has `by_rule` set. What happens after an `ambiguous` (waiting for an
 operator, a probe) is not decided here.
 
-Fail closed on a definition that was not validated: a rule outcome outside the enum gives
-`ambiguous` on a mutation and `read_failed` on a read, with `undecidable` set; on a read, a rule
-that says `ambiguous` or `effect_assumed` is read the same way; an effect outside the enum gives
-`ambiguous`; a read never extracts. On a mutation, a matched rule that breaks either of the
-validator's two status checks at the matched status is read the same way as an outcome outside the
-enum: `ambiguous` with `undecidable` set, and `by_rule` and `rule_index` still name the rule. That
-is an ambiguous-only status (`is_ambiguous_only_status`) with any outcome but `ambiguous`, or a 3xx
-status with any outcome but `ambiguous` or `effect_assumed`. These functions do not throw a JSON
-error; an allocation failure (`std::bad_alloc`) is not caught, and `pointer_get` is not `noexcept`.
+Fail closed on a definition that `validate_definition` refuses. `evaluate_response` validates the
+definition itself, first (after reading Retry-After, which is kept). A refused definition decides
+nothing: `ambiguous` on a mutation and `read_failed` on a read, with `undecidable` set, `by_rule`
+false and no `rule_index`; an effect outside the enum gives `ambiguous`. The rules, the
+not-processed list and the table are not consulted and nothing is extracted. Every refusal of the
+validator does this, among them: a not-processed status outside 400-599 or ambiguous-only; a 2xx
+rule that says `rejected`, `auth_failed` or `throttled` with no pointer; `delivered` outside 2xx; a
+rule whose range reaches outside 100-599; a no-effect outcome on an ambiguous-only status or a
+3xx; `effect_assumed` outside 3xx; a rule outcome outside the enum; `ambiguous` or
+`effect_assumed` in a read; a not-processed list or an extraction on a read; a pointer whose
+parsed and text halves disagree. For a definition that passes validation none of this applies and
+the steps above are as written. These functions do not throw a JSON error; an allocation failure
+(`std::bad_alloc`) is not caught, and `pointer_get` is not `noexcept`.
 
 An exception that leaves `evaluate_response` or `classify_send_result` after the request was sent
 says nothing about what the vendor did: a caller that catches it records the mutation as
@@ -402,7 +407,8 @@ the only 1.1 code that includes the transport header (`outbound_transport.hpp`).
 - `classify_send_result` maps the transport's result on its outcome, after checking that the
   outcome is the one its reason implies; a result that disagrees with itself is `ambiguous` on a
   mutation and `read_failed` on a read, undecidable. A complete response (`Definite`) goes through
-  `evaluate_response`. On a mutation, `NotSent` is `no_effect`, `Ambiguous` is `ambiguous` and
+  `evaluate_response`, which validates the definition (a refused one is `ambiguous` on a mutation
+  and `read_failed` on a read, undecidable). On a mutation, `NotSent` is `no_effect`, `Ambiguous` is `ambiguous` and
   `EffectAssumed` is `effect_assumed`; on a read each of these is `read_failed`. Only a complete
   response carries a Retry-After fact or extracted values. The transport's reason is returned for
   logs and takes no part in the verdict.
@@ -452,7 +458,12 @@ secret; this is the one place a credential is put into a request.
   length), does not refuse a repeated status in the not-processed list, and does not refuse a
   variable that is declared and never used. The evaluator reads the parsed half of a rule's or
   an extraction's pointer, never its text; a hand-built pair whose two halves disagree is refused
-  by validation, not by the evaluator.
+  by validation, and `evaluate_response` runs validation, so such a definition is undecidable
+  there. `extract_one`, which is handed one spec, does not validate and reads the parsed half.
+- `evaluate_response` runs `validate_definition` on every call, so a caller that validated at
+  load pays for the check again on each response. `classify_send_result` reaches it only for a
+  complete response (`Definite`); a result that is not one never reads the definition but for its
+  effect.
 - `Definite` from the transport means a complete response was read, not that the server acted on
   the request body.
 - The evaluator reports facts. It does not retry, wait, probe or give up, and it does not check a
