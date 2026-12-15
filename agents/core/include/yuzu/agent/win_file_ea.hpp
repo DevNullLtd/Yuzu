@@ -42,8 +42,8 @@
  * THE DEFAULT DATA STREAM. The tag is one attribute of the file and describes the file's default data
  * stream. The caller holds a handle on that stream. The calls open, create, alter and remove no stream, and
  * a handle on another stream is not told apart: that is a precondition on the caller, not something the
- * call checks. tests/unit/test_win_file_ea.cpp reports what such a handle answers and pins that every stream
- * is left as it was.
+ * call checks. tests/unit/test_win_file_ea.cpp pins what such a handle answers (RESIDUALS, below) and that
+ * every stream is left as it was.
  *
  * WHAT `changed` MEANS
  * --------------------
@@ -77,7 +77,9 @@
  *     tick, a volume that keeps no change time, a writer that resets it).
  *   - A volume that keeps no extended attributes answers `unsupported`. A file the OS reports no attribute for
  *     is `absent`, so `absent` on a volume this header does not name is not proof that attributes are kept.
- *   - What the OS answers through a handle on a named stream is measured by the Windows test, not assumed.
+ *   - A handle on a named stream is not told apart from one on the default stream. Through one, a read answers
+ *     `query_failed` with STATUS_INVALID_PARAMETER (0xC000000D) and no value, a write makes no set, and no
+ *     stream of the file is changed; tests/unit/test_win_file_ea.cpp pins each.
  *
  * ONE CALL IN FLIGHT, ABANDONED WORKERS
  * -------------------------------------

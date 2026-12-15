@@ -262,7 +262,7 @@ What the code guarantees:
 
 What it does not defend against:
 
-- **A handle on a named stream.** The tag describes the file's default data stream and the caller holds a handle on that stream. The calls do not check it, so that is a precondition on the caller; the Windows test reports what the calls answer through a named-stream handle and pins that every stream is left as it was.
+- **A handle on a named stream.** The tag describes the file's default data stream and the caller holds a handle on that stream. The calls do not check it, so that is a precondition on the caller; the Windows test pins that a read through a named-stream handle answers `query_failed` (NTSTATUS `0xC000000D`) with no value, that a write through it sets nothing and that every stream is left as it was.
 - **An unauthenticated tag.** A decoded tag is bytes until `TagKey::verify` answers; the calls authenticate nothing.
 - **A write that lands after its deadline.** It answers `TimedOut` and can still land. The change time it moves makes the retry with the same stamp `changed`, so the file is hashed again, and the write that follows finds the stored bytes equal and sets nothing.
 - **A rewrite that leaves the stamp alone.** Change detection is by stamp, and `agents/shared/fs_read.hpp` lists what a stamp cannot see.
