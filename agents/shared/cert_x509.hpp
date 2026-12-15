@@ -93,6 +93,13 @@ struct BioDeleter {
 };
 using BioPtr = std::unique_ptr<BIO, BioDeleter>;
 
+/// The PEM password callback of every read here, and it refuses. A null callback makes OpenSSL ask the terminal or
+/// standard input for a passphrase when a block carries an encryption header; this code has no passphrase and no one
+/// to ask, so such a block fails to read (tests/test_certificates_no_key_material.py pins the callback on every read).
+inline int refuse_pem_password(char*, int, int, void*) noexcept {
+    return 0;
+}
+
 struct X509Deleter {
     void operator()(X509* x) const noexcept {
         if (x)
@@ -299,7 +306,7 @@ inline std::vector<CertFields> parse_pem_certs(std::string_view pem) {
     if (!bio)
         return out;
     for (;;) {
-        detail::X509Ptr cert(PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr));
+        detail::X509Ptr cert(PEM_read_bio_X509(bio.get(), nullptr, detail::refuse_pem_password, nullptr));
         if (!cert) {
             ERR_clear_error(); // expected EOF/no-start-line failure
             break;

@@ -1302,6 +1302,28 @@ def one_cap_findings(name: str, src: str) -> list[str]:
     return out
 
 
+# ---- a PEM read never prompts (ADR-3010 D10) ----
+# A null PEM password callback makes OpenSSL ask the terminal or standard input for a passphrase when a block carries an
+# encryption header. Every PEM_read call in the shared certificate headers, the plugin source and agent_csr.cpp passes
+# the one named refusing callback as its third argument, never null and never a callback written inline.
+PEM_CALLBACK = "refuse_pem_password"
+PEM_READ_CALL = re.compile(r"\bPEM_read\w*\s*\(")
+AGENT_CSR_CPP = ROOT / "agents/core/src/agent_csr.cpp"
+PEM_READS_EXPECTED = 3  # the loop of cert_x509.hpp and the certificate and key reads of agent_csr.cpp
+
+
+def pem_prompt_findings(name: str, src: str) -> list[str]:
+    code = lexh.code_only(src)
+    out = []
+    for m in PEM_READ_CALL.finditer(code):
+        args = _call_args(code, m.start())
+        callback = args[2] if len(args) > 2 else ""
+        if not re.fullmatch(rf"(?:\w+::)*{PEM_CALLBACK}", callback):
+            out.append(f"{name}: {m.group(0).rstrip(' (')} does not pass {PEM_CALLBACK} as its callback "
+                       f"({callback or 'none'}): a null or inline callback lets OpenSSL prompt a terminal for a passphrase")
+    return out
+
+
 # ---- one read budget per container, built one way (ADR-3010 D7) ----
 # Production text builds a Budget only through production_budget(), so the limits are the production limits and no
 # reader carries a cap of its own. cert_budget.hpp defines the class and that function; tests build a Budget directly
@@ -1381,9 +1403,18 @@ def scan() -> list[str]:
         out.extend(base64_decode_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(one_cap_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(budget_construction_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(pem_prompt_findings(path.name, path.read_text(encoding="utf-8")))
         if path.name == KEYSTORE_FILE:
             out.extend(password_constant_findings(path.read_text(encoding="utf-8")))
             out.extend(wipe_guard_findings(path.read_text(encoding="utf-8")))
+    if AGENT_CSR_CPP.is_file():
+        out.extend(pem_prompt_findings(AGENT_CSR_CPP.name, AGENT_CSR_CPP.read_text(encoding="utf-8")))
+    else:
+        out.append(f"{AGENT_CSR_CPP.name}: not found")
+    reads = sum(len(PEM_READ_CALL.findall(lexh.code_only(p.read_text(encoding="utf-8"))))
+                for p in [*files, AGENT_CSR_CPP] if p.is_file())
+    if reads < PEM_READS_EXPECTED:
+        out.append(f"found {reads} PEM_read calls, expected at least {PEM_READS_EXPECTED} (renamed? update this gate)")
     out.extend(secret_call_findings({p.name: p.read_text(encoding="utf-8") for p in files
                                      if p.is_file() and p.parent == PLUGIN_DIR}))
     if FIXTURES.is_file():
@@ -2377,6 +2408,25 @@ def self_check() -> list[str]:
             ("a Budget in a smart pointer", "auto b = std::make_unique<sc::Budget>(limits);\n"),
             ("a Budget in an optional", "std::optional<Budget> b;\n")):
         if not budget_construction_findings("p.hpp", bad):
+            errs.append(f"self-check: did not flag {what}")
+    # a PEM read passes the named refusing callback: the named function in either spelling passes, anything else does not
+    pem_good = (
+        "auto a = PEM_read_bio_X509(bio.get(), nullptr, detail::refuse_pem_password, nullptr);\n"
+        "auto b = PEM_read_bio_PrivateKey(bio.get(), nullptr, refuse_pem_password, nullptr);\n"
+        "// PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);\n"
+        "constexpr auto s = \"PEM_read_bio_X509(b, 0, 0, 0)\";\n")
+    if pem_prompt_findings("p.hpp", pem_good):
+        errs.append(f"self-check: flagged a good PEM read: {pem_prompt_findings('p.hpp', pem_good)}")
+    for what, bad in (
+            ("a null callback", "auto c = PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr);\n"),
+            ("a NULL callback", "auto c = PEM_read_bio_X509(bio, NULL, NULL, NULL);\n"),
+            ("a zero callback", "auto c = PEM_read_bio_PrivateKey(bio, nullptr, 0, nullptr);\n"),
+            ("an inline callback", "auto c = PEM_read_bio_PrivateKey(bio, nullptr, [](char*, int, int, void*) { return 0; }, nullptr);\n"),
+            ("another named callback", "auto c = PEM_read_bio_X509(bio, nullptr, pem_def_callback, nullptr);\n"),
+            ("the stdio form with a null callback", "auto c = PEM_read_X509(fp, nullptr, nullptr, nullptr);\n"),
+            ("a call with the callback left out", "auto c = PEM_read_bio_X509(bio);\n"),
+            ("an _ex read with a null callback", "auto c = PEM_read_bio_X509_ex(bio, nullptr, nullptr, nullptr, ctx, nullptr);\n")):
+        if not pem_prompt_findings("p.hpp", bad):
             errs.append(f"self-check: did not flag {what}")
     return errs
 
