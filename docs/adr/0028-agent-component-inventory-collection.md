@@ -1835,7 +1835,7 @@ listed (`other_device`). Owner ruling 2026-12-14: a root adds no gate and no tie
 action already returns (names, versions, paths, sizes and times, never content), under `Inventory` read, and
 putting `root` behind a gate or the rows in the Forensics tier is a security decision.
 
-**Continuation (Decision 3, ADR-3013 D4, D5 and D9).** A pass is the slices of one read. The cursor is a `cc1`
+**Continuation (ADR-3013 D4, D5 and D9).** A pass is the slices of one read. The cursor is a `cc1`
 token sealed under a key drawn once per agent process, bound to a hash of the plan (OS, action, kinds, roots or
 operator root, the refused mount lists and the limits that change a verdict), checked before the slot is tried
 and before any listing or file open, and kept out of the execution record. A token that is not this process's
