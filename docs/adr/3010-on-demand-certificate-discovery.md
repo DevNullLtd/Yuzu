@@ -469,8 +469,10 @@ under either attribute and a nested signature, so the certificates of a nested t
 `signer`, `timestamp_signer`, `timestamp_chain` and `chain`. The signer of a countersignature is `timestamp_signer`; the rest
 of the certificates of the set that carries it stay `chain`, because roles come from the signer match and no chain is built.
 The walk descends at most 3 nested levels, reads at most 64 signer infos, countersignatures or nested values of one level
-and reports at most 4,096 certificates in all. A walk cut by depth or count is `partial` with `walk_budget`, a malformed part
-is `partial` with `format_unsupported`, and in both cases the certificates found are still objects. **A signature is read and
+and reports at most 4,096 certificates in all, every nested level together, each nested read being one step of the read budget. A
+walk cut by depth or by the signer count is `partial` with `walk_budget`, a walk the budget ended (the certificate cap, the
+steps, the action's stop or an allocation failure) is `partial` with the budget's reason, a malformed part is `partial` with
+`format_unsupported`, and in every case the certificates found are still objects. **A signature is read and
 never verified:** no row says that a binary or a catalogue is validly signed, that a signer is trusted or that a timestamp is
 genuine.
 

@@ -8,8 +8,12 @@
 #include "certificates_scan.hpp"
 
 #include <cert_budget.hpp>
+#include <cert_cms.hpp>
 
+#include <cstddef>
 #include <functional>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -25,3 +29,18 @@ namespace yuzu::certificates_scan {
 }
 
 } // namespace yuzu::certificates_scan
+
+namespace yuzu::shared::cert::cms {
+
+/// The roles of one SignedData under a fresh production budget.
+[[nodiscard]] inline Roles signer_roles(std::span<const unsigned char> der) {
+    Budget budget = production_budget({}, {});
+    return signer_roles(der, budget);
+}
+
+[[nodiscard]] inline std::optional<std::size_t> content_info_length(std::span<const unsigned char> der) noexcept {
+    Budget budget = production_budget({}, {});
+    return content_info_length(der, budget);
+}
+
+} // namespace yuzu::shared::cert::cms

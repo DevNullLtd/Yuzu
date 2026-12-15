@@ -305,8 +305,9 @@ inline void gap_of_end(cd::ParsedFile& out, keystore::StoreEnd end, bool foreign
     return out;
 }
 
-/// A refusal of the read budget as the coverage gap that ends the file's key derivations.
-inline void gap_of_refusal(cd::ParsedFile& out, const shc::Budget& budget) {
+/// A refusal of the read budget (any limit, the action's stop, or an allocation failure) as the coverage gap that ends
+/// the file's read.
+inline void gap_of_budget(cd::ParsedFile& out, const shc::Budget& budget) {
     if (!budget.ok())
         cd::detail::push_unique(out.gaps, {"partial", std::string(shc::budget_reason(budget.stopped()))});
 }
@@ -382,9 +383,9 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
 /// reader 1 to 7 zero bytes after its ContentInfo. The strict readers refuse a byte after the ContentInfo, so the PE blob
 /// is narrowed to the length of its ContentInfo when what follows is 1 to 7 zero bytes and nothing else: a longer tail or
 /// a byte that is not zero is left in place and read as the fault it is. A view of the same buffer: nothing is copied.
-[[nodiscard]] inline std::string_view without_pe_padding(std::string_view blob) noexcept {
+[[nodiscard]] inline std::string_view without_pe_padding(std::string_view blob, shc::Budget& budget) noexcept {
     constexpr std::size_t kMaxPad = 7;
-    const auto length = cms::content_info_length(as_bytes(blob));
+    const auto length = cms::content_info_length(as_bytes(blob), budget);
     if (!length || *length >= blob.size() || blob.size() - *length > kMaxPad)
         return blob;
     const std::string_view tail = blob.substr(*length);
@@ -399,13 +400,15 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
 /// inside a timestamp token or a nested signature), in its order. `sign.role` comes from the walker's entry with equal bytes
 /// (a certificate it did not return has none) and `sign.format` is `format` (`authenticode`, `macho` or `catalogue`). Offsets
 /// are the blob's own (0): the reader adds the blob's place in the file, so one certificate held by two signatures of a file is
-/// two occurrences. Completeness: a walk that ended at the depth or count bound is `partial|walk_budget`, one that met a
-/// malformed part `partial|format_unsupported`, and the certificates found are reported in both; a walk that threw (an
-/// allocation failure) and a blob neither input reads are `partial|unreadable_file`. The SignedData is read and never verified.
-[[nodiscard]] inline cd::ParsedFile signed_data_objects(std::string_view blob, std::string_view format) {
+/// two occurrences. Completeness: a walk that ended at the depth or signer-info bound is `partial|walk_budget`, one that met a
+/// malformed part `partial|format_unsupported`, and the certificates found are reported in both; a walk the budget ended
+/// (its cap on certificates or on nested reads, the action's stop, or an allocation failure) is `partial` with the
+/// budget's reason and reports what it found; a blob neither input reads is `partial|unreadable_file`. The SignedData is
+/// read and never verified.
+[[nodiscard]] inline cd::ParsedFile signed_data_objects(std::string_view blob, std::string_view format, shc::Budget& budget) {
     cd::ParsedFile out;
     std::optional<cd::ParsedFile> outer = keystore::parse_pkcs7_der(blob);
-    const cms::Roles roles = cms::signer_roles(as_bytes(blob));
+    const cms::Roles roles = cms::signer_roles(as_bytes(blob), budget);
     if (!outer && roles.certs.empty() && roles.stop == cms::Stop::malformed) {
         cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
         return out;
@@ -441,19 +444,21 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
         o.index = index++;
         o.props.push_back(keystore::text_prop(std::string(kSignFormatKey), format));
     }
+    gap_of_budget(out, budget);
     switch (roles.stop) {
-    case cms::Stop::none: break;
+    case cms::Stop::none:
+    case cms::Stop::budget: break; // the budget's own gap is above
     case cms::Stop::depth:
     case cms::Stop::count: cd::detail::push_unique(out.gaps, {"partial", "walk_budget"}); break;
     case cms::Stop::malformed: cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"}); break;
-    case cms::Stop::failed: cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"}); break;
+    case cms::Stop::failed: break; // an allocation failure: the budget holds it as resource_exhausted
     }
     return out;
 }
 
 /// A `.cat` catalogue: a PKCS#7 SignedData, so every certificate it carries with its role, and `container.format` `pkcs7`.
-[[nodiscard]] inline cd::ParsedFile parse_catalogue(std::string_view bytes) {
-    cd::ParsedFile out = signed_data_objects(bytes, "catalogue");
+[[nodiscard]] inline cd::ParsedFile parse_catalogue(std::string_view bytes, shc::Budget& budget) {
+    cd::ParsedFile out = signed_data_objects(bytes, "catalogue", budget);
     set_format(out, "pkcs7");
     return out;
 }
@@ -564,9 +569,11 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     yuzu::shared::SecretBytes unwrapped; // the property list of a signed profile
     std::string_view plist = bytes;
     if (!bytes.empty() && static_cast<unsigned char>(bytes[0]) == 0x30) { // a DER SEQUENCE: the SignedData of a signed profile
-        const auto signed_data = cms::read_signed_data(as_bytes(bytes));
+        const auto signed_data = cms::read_signed_data(as_bytes(bytes), budget);
         if (!signed_data) {
-            cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+            // a read the budget refused is the budget's reason; a SignedData that does not read is format_unsupported
+            cd::detail::push_unique(out.gaps, budget.ok() ? cd::SourceStatus{"partial", "format_unsupported"}
+                                                          : cd::SourceStatus{"partial", std::string(shc::budget_reason(budget.stopped()))});
             return out;
         }
         unwrapped.assign(std::string_view(reinterpret_cast<const char*>(signed_data->econtent.data()), signed_data->econtent.size()));
@@ -643,7 +650,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     {
         const std::string lower = lower_of(name);
         if (extension_of(lower) == ".cat")
-            return detail::parse_catalogue(bytes);
+            return detail::parse_catalogue(bytes, budget);
         if (detail::is_jwk_name(lower))
             return detail::parse_jwk_text(bytes);
         if (detail::is_profile_name(lower))
@@ -774,7 +781,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
             out = detail::java_objects(store->entries, opened);
             detail::set_format(out, "bks");
             detail::gap_of_end(out, store->end, store->tally.foreign);
-            detail::gap_of_refusal(out, budget);
+            detail::gap_of_budget(out, budget);
             return out;
         }
     }
@@ -799,10 +806,10 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
 /// Mach-O image, each with its role and `authenticode` or `macho` as the format. A PE blob is read without the zero
 /// padding of its table entry (detail::without_pe_padding); a Mach-O blob is read as it is. Nothing is verified.
 [[nodiscard]] inline cd::SignatureParser signature_parser() {
-    return [](const std::string&, cd::BinaryFormat format, std::string_view blob, shc::Budget&) {
+    return [](const std::string&, cd::BinaryFormat format, std::string_view blob, shc::Budget& budget) {
         if (format == cd::BinaryFormat::pe)
-            return detail::signed_data_objects(detail::without_pe_padding(blob), "authenticode");
-        return detail::signed_data_objects(blob, "macho");
+            return detail::signed_data_objects(detail::without_pe_padding(blob, budget), "authenticode", budget);
+        return detail::signed_data_objects(blob, "macho", budget);
     };
 }
 

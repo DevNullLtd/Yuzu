@@ -67,7 +67,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         }
         break;
     case 1: {
-        const auto roles = cms::signer_roles(body);
+        auto budget = yuzu::shared::cert::production_budget({}, {});
+        const auto roles = cms::signer_roles(body, budget);
         require(roles.certs.size() <= yuzu::shared::cert::kMaxCertsPerSource);
         for (const auto& rc : roles.certs)
             require(inside(body, rc.der));

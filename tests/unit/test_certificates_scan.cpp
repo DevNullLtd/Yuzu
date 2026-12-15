@@ -1286,6 +1286,31 @@ TEST_CASE("scan parser: more certificates than the cap is partial with walk_budg
     CHECK(full.gaps.empty());
 }
 
+TEST_CASE("scan parser: a catalogue's signature walk is held to the one cap by the budget, and says so",
+          "[certificates_scan][parser][budget]") {
+    // exactly the cap: every certificate is admitted, none refused, so the walk is complete and the file is clean
+    std::string exact = pkcs7_of(sc::kMaxCertsPerSource);
+    const auto full = scan::parse_scan_file("exact.cat", exact);
+    CHECK(full.objects.size() == sc::kMaxCertsPerSource);
+    CHECK(full.gaps.empty());
+    // one more: the cap's certificates are kept and the budget's reason is the gap
+    std::string over = pkcs7_of(sc::kMaxCertsPerSource + 1);
+    const auto got = scan::parse_scan_file("over.cat", over);
+    CHECK(got.objects.size() == sc::kMaxCertsPerSource);
+    CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "resource_exhausted"; }));
+}
+
+TEST_CASE("scan parser: an allocation failure in the signature walk is partial|resource_exhausted, never unreadable_file",
+          "[certificates_scan][parser][budget]") {
+    std::string two = pkcs7_of(2);
+    const auto got = scan::parse_scan_file("two.cat", two, [] { return true; });
+    CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "deadline_exceeded"; }));
+    const auto bad_alloc = scan::parse_scan_file("two.cat", two, []() -> bool { throw std::bad_alloc(); });
+    CHECK(bad_alloc.objects.size() == 2); // the outer set the PKCS#7 reader enumerated
+    CHECK(std::ranges::any_of(bad_alloc.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "resource_exhausted"; }));
+    CHECK_FALSE(std::ranges::any_of(bad_alloc.gaps, [](const cd::SourceStatus& g) { return g.reason == "unreadable_file"; }));
+}
+
 TEST_CASE("scan parser: an unknown or unreadable format is format_unsupported, never a clean answer",
           "[certificates_scan][parser]") {
     const auto unsupported = [](std::string bytes) {
