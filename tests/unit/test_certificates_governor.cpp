@@ -207,6 +207,7 @@ TEST_CASE("governor counters: eight keys the host's bridge accepts, one total pe
     const cg::Heartbeat::SetFn set = [&](const char* key, const std::string& value) {
         kv[key] = value;
         writes.push_back(std::string(key) + "=" + value);
+        return true;
     };
     const cg::Heartbeat::DeleteFn remove = [&](const char* key) { kv.erase(key); };
     cg::Heartbeat beat;
@@ -245,5 +246,26 @@ TEST_CASE("governor counters: eight keys the host's bridge accepts, one total pe
     CHECK(beat.total(cg::Outcome::ok) == 0);
     beat.count(cg::Outcome::failed);
     CHECK(kv.size() == 1);
+    CHECK(kv["heartbeat.failed"] == "1");
+}
+
+TEST_CASE("governor counters: a write the host refuses is made again with the next count", "[certificates_governor][counters]") {
+    std::map<std::string, std::string> kv;
+    int refusals = 1;
+    cg::Heartbeat beat;
+    beat.bind(
+        [&](const char* key, const std::string& value) {
+            if (refusals > 0) {
+                --refusals;
+                return false;
+            }
+            kv[key] = value;
+            return true;
+        },
+        {});
+    beat.count(cg::Outcome::ok);
+    CHECK(kv.empty());
+    beat.count(cg::Outcome::failed); // the refused total goes out with the next one
+    CHECK(kv["heartbeat.ok"] == "1");
     CHECK(kv["heartbeat.failed"] == "1");
 }

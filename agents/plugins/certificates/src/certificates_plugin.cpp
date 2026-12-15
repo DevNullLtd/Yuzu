@@ -2813,10 +2813,10 @@ public:
     yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
         // Keep the C context: a secret is read through it, and `execute` is handed only a CommandContext.
         ctx_ = ctx.raw();
-        // The heartbeat counters publish through the same context. "Since the agent started": the KV outlives the
+        // The heartbeat counters publish through the same context. "Since the plugin was loaded": the KV outlives the
         // process, so `bind` deletes every key (a counter that never fired is absent, not zero).
         g_heartbeat.bind(
-            [c = ctx_](const char* key, const std::string& value) { (void)yuzu_ctx_storage_set(c, key, value.c_str()); },
+            [c = ctx_](const char* key, const std::string& value) { return yuzu_ctx_storage_set(c, key, value.c_str()) == 0; },
             [c = ctx_](const char* key) { (void)yuzu_ctx_storage_delete(c, key); });
         // A failed draw does not fail the plugin: list, details and delete need no key. `discover`, `scan` and `protocols`
         // retry the draw on each call and answer internal_error/key_unavailable while there is none.

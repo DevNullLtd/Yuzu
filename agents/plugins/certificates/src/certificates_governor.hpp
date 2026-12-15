@@ -14,9 +14,10 @@
 // row, a certificate name or an exception's text is never an argument, and a token that is not plain lower-case words is
 // logged as `unlisted`, so a caller cannot put one in.
 //
-// EIGHT HEARTBEAT COUNTERS, one per kind of answer: the totals since the agent started, published into the plugin's own
-// KV namespace under `heartbeat.<key>` (docs/observability-conventions.md, "Plugin heartbeat-tag bridge") when a total
-// changes. A key is absent until its event happens. A count is a number: no path, cursor, row text or reason string.
+// EIGHT HEARTBEAT COUNTERS, one per kind of answer: the totals since the plugin was loaded, published into the plugin's
+// own KV namespace under `heartbeat.<key>` (docs/observability-conventions.md, "Plugin heartbeat-tag bridge") when a
+// total changes; a write the host refuses is made again with the next count. A key is absent until its event happens.
+// A count is a number: no path, cursor, row text or reason string.
 // `ok` and `gapped` are judged per slice: by the gaps that slice's own rows name, not by the trailer's `coverage`, which
 // also carries the gaps of prior slices.
 #pragma once
@@ -215,19 +216,21 @@ inline constexpr std::array<const char*, kOutcomeCount> kHeartbeatKeys = {
     return std::nullopt;
 }
 
-/// The totals since the agent started and their publication. `bind` (the plugin's `init`) zeroes the totals and deletes
-/// every key, so a key this process never counts is absent and not the last process's value; `count` publishes the one
-/// total that changed; `unbind` (`shutdown`) ends publication. The publish and delete steps are handed in, so a test
-/// feeds a fake context and the plugin feeds the host's storage calls. Thread-safe: actions run on pool threads.
+/// The totals since the plugin was loaded and their publication. `bind` (the plugin's `init`) zeroes the totals and
+/// deletes every key, so a key this process never counts is absent and not the last process's value; `count` publishes
+/// every total that differs from its last published value, so a write the host refused goes out with the next count;
+/// `unbind` (`shutdown`) ends publication. The publish (true: stored) and delete steps are handed in, so a test feeds a
+/// fake context and the plugin feeds the host's storage calls. Thread-safe: actions run on pool threads.
 class Heartbeat {
 public:
-    using SetFn = std::function<void(const char* key, const std::string& value)>;
+    using SetFn = std::function<bool(const char* key, const std::string& value)>;
     using DeleteFn = std::function<void(const char* key)>;
 
     void bind(SetFn set, const DeleteFn& remove) noexcept {
         try {
             const std::lock_guard<std::mutex> lock(mutex_);
             totals_.fill(0);
+            published_.fill(0);
             set_ = std::move(set);
             if (remove)
                 for (const char* key : kHeartbeatKeys)
@@ -247,10 +250,10 @@ public:
     void count(Outcome outcome) noexcept {
         try {
             const std::lock_guard<std::mutex> lock(mutex_);
-            const auto i = static_cast<std::size_t>(outcome);
-            ++totals_[i];
-            if (set_)
-                set_(kHeartbeatKeys[i], std::to_string(totals_[i]));
+            ++totals_[static_cast<std::size_t>(outcome)];
+            for (std::size_t i = 0; set_ && i < kOutcomeCount; ++i)
+                if (totals_[i] != published_[i] && set_(kHeartbeatKeys[i], std::to_string(totals_[i])))
+                    published_[i] = totals_[i];
         } catch (...) { // NOLINT(bugprone-empty-catch)
         }
     }
@@ -269,6 +272,7 @@ public:
 private:
     mutable std::mutex mutex_;
     std::array<std::uint64_t, kOutcomeCount> totals_{};
+    std::array<std::uint64_t, kOutcomeCount> published_{};
     SetFn set_;
 };
 
