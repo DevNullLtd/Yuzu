@@ -556,6 +556,7 @@ struct Covered {
     const auto trailer = [&](std::string_view status, std::string_view why, std::uint64_t seq, bool complete) {
         write(protocols_trailer_row(status, why, seq, q8, complete));
         result.status = std::string(status);
+        result.reason = std::string(why);
     };
     const auto invalid = [&](std::string_view why) {
         trailer("invalid", why, 0, false);

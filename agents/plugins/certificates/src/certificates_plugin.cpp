@@ -2296,11 +2296,15 @@ yuzu::shared::file_search::LoadReader baselined_load_reader() {
     };
 }
 
-/// The device-load check ahead of one `discover` or `scan` call: true when the device reads busy. The walk keeps its
-/// tracker for the slice (its governor samples it) and calls `precheck` itself.
-bool device_refuses_call() {
+/// The device-load check ahead of one `discover`, `scan` or `protocols` call: true when the device reads busy, and the
+/// refusal is logged with the signals and values that made it so. The walk keeps its tracker for the slice (its governor
+/// samples it) and calls `precheck` itself.
+bool device_refuses_call(std::string_view action) {
     yuzu::shared::file_search::LoadTracker load(yuzu::shared::file_search::LoadLimits{}, baselined_load_reader(), 0);
-    return load.precheck([](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); });
+    const bool refused = load.precheck([](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); });
+    if (refused)
+        yuzu::certificates_governor::log_load(action, load.report(), "busy");
+    return refused;
 }
 
 /// What a slice of `discover`, of `scan` and of `walk` shares: the action's stop predicate and, on macOS, the console
@@ -2353,6 +2357,8 @@ yuzu::certificates_discover::PlatformCtx slice_platform(std::chrono::steady_cloc
 /// secret is read from.
 int run_slice_action(YuzuPluginContext* plugin_ctx, yuzu::CommandContext& ctx, yuzu::Params params, bool scan) {
     namespace cd = yuzu::certificates_discover;
+    const std::string_view action = scan ? "scan" : "discover";
+    yuzu::certificates_governor::log_event(action, "start");
     // The family's slot, held for the whole call: a second call of the family is answered `busy` ahead of any plan.
     const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(
         scan ? yuzu::agent::ActionSlotId::certificates_scan : yuzu::agent::ActionSlotId::certificates_discover);
@@ -2380,12 +2386,14 @@ int run_slice_action(YuzuPluginContext* plugin_ctx, yuzu::CommandContext& ctx, y
                     : cd::build_platform_plan(platform);
     };
     env.key = discover_key(); // a draw that failed at init is tried again here
-    env.busy_reason = [&hold] {
-        return yuzu::certificates_governor::admit(static_cast<bool>(hold), [] { return device_refuses_call(); });
+    env.busy_reason = [&hold, action] {
+        return yuzu::certificates_governor::admit(static_cast<bool>(hold), [action] { return device_refuses_call(action); });
     };
     env.stop = platform.stop;
     env.decode = yuzu::certificates_ssh_openpgp::decode_object;
-    return cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
+    const cd::SliceResult result = cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); });
+    yuzu::certificates_governor::log_answer(action, result.status, result.reason);
+    return result.exit_code;
 }
 
 /// One slice of `walk` (ADR-3010 D12): the same driver, cursor key and rows, over the stages of certificates_walk.hpp
@@ -2400,6 +2408,7 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
     namespace fsr = yuzu::shared::file_search;
     const cd::Request req = cd::parse_request([&](std::string_view name) { return std::string(params.get(name)); },
                                               std::span<const std::string_view>(cw::kWalkSourceKinds));
+    yuzu::certificates_governor::log_event("walk", "start");
     // The walk slot, held for the whole call: a second walk is answered `busy` ahead of any plan.
     const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_walk);
 #if defined(__APPLE__)
@@ -2445,7 +2454,10 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
         },
         volumes,
         [](const cw::WalkUnit& unit, const std::function<bool()>& unit_stop) { return cw::make_walk_leg(unit, unit_stop); });
-    return cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
+    const cd::SliceResult result = cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); });
+    yuzu::certificates_governor::log_load("walk", load.report(), result.status);
+    yuzu::certificates_governor::log_answer("walk", result.status, result.reason);
+    return result.exit_code;
 }
 
 /// The protocols action: the sources of this OS, one slice at a time under a sealed cursor (protocols_action.hpp).
@@ -2453,6 +2465,7 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
 /// check is the one discover and scan make: a second call or a busy device answers `busy` ahead of any boundary.
 int run_protocols(yuzu::CommandContext& ctx, yuzu::Params params) {
     namespace cp = yuzu::certificates_protocols;
+    yuzu::certificates_governor::log_event("protocols", "start");
     const yuzu::agent::ActionSlotHold hold =
         yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_protocols);
     const cp::ProtoRequest req =
@@ -2470,11 +2483,13 @@ int run_protocols(yuzu::CommandContext& ctx, yuzu::Params params) {
 #endif
     env.key = discover_key(); // a draw that failed at init is tried again here
     env.busy_reason = [&hold] {
-        return yuzu::certificates_governor::admit(static_cast<bool>(hold), [] { return device_refuses_call(); });
+        return yuzu::certificates_governor::admit(static_cast<bool>(hold), [] { return device_refuses_call("protocols"); });
     };
     env.make_boundaries = [](std::chrono::steady_clock::time_point deadline) { return cp::make_os_boundaries(deadline); };
     env.clock = [] { return std::chrono::steady_clock::now(); };
-    return cp::run_protocols_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
+    const auto result = cp::run_protocols_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); });
+    yuzu::certificates_governor::log_answer("protocols", result.status, result.reason);
+    return result.exit_code;
 }
 
 /// The protocols action's containment (certificates_contained.hpp): the trailer is `internal_error`, reason

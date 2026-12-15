@@ -3867,7 +3867,7 @@ TEST_CASE("scan nondisclosure: the recovery at the plugin ABI seam logs a fixed 
     CHECK(recovery[0].starts_with("discover|internal_error|action_failed|"));
     CHECK(statuses == 1);
     CHECK(any_row_has(Slice{rows, {}, 0}, "operator_password"));
-    CHECK(logged.find("certificates: scan ended with an escaping exception (internal_error)") != std::string::npos);
+    CHECK(logged.find("certificates: scan internal_error|action_failed") != std::string::npos);
     CHECK(logged.find(kMarker) == std::string::npos);
     // the password, its UTF-16BE bytes and its hex are in no emitted row, not in the recovery trailer, not in the log
     for (const std::string& form : password_forms(op::kPassword)) {

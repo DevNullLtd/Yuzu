@@ -1823,6 +1823,7 @@ struct SliceEnv {
 struct SliceResult {
     int exit_code = 0; ///< 1 for `invalid`, 0 for every answered slice
     std::string status;
+    std::string reason; ///< the trailer's reason: empty for a plain `ok`
 };
 
 namespace detail {
@@ -1851,6 +1852,7 @@ struct SourceRun {
     const auto trailer = [&](std::string_view status, std::string_view reason, std::uint64_t seq, bool complete) {
         write(sc::trailer_row(status, reason, seq, q8, req.as_of, complete));
         result.status = std::string(status);
+        result.reason = std::string(reason);
     };
     const auto invalid = [&](std::string_view reason) {
         trailer("invalid", reason, 0, false);

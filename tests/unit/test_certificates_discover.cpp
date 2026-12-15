@@ -1166,6 +1166,7 @@ TEST_CASE("discover slices: a busy device answers busy with the cursor it was gi
     CHECK(busy.result.exit_code == 0);
     CHECK(busy.cursor() == cursor); // the same cursor: the caller retries it
     CHECK(busy.trailer().starts_with("discover|busy|device_busy|"));
+    CHECK(busy.result.reason == "device_busy"); // the trailer's reason is what the call's log line carries
     CHECK(busy.count("cert") == 0);
     CHECK(a.page_calls == 0); // nothing was read
     CHECK(plans_built == 0);  // and no plan was built to find that out
