@@ -17,8 +17,13 @@
  *    labels fails the same case's control (and the mixed key and certificate case).
  *  - the base64 text of a PEM body and its decoded body: holding either in a plain string fails the wipe case (a
  *    block of the wiping type is logged at its death, all zero; a string leaves no record).
- *  - the decoded PEM bodies of a scan a throw ends: a body held outside the scan's blocks, or in a plain string,
- *    fails the throw case (its block never appears, wiped, in the log).
+ *  - the decoded PEM bodies of a scan a throw ends: the throw case reads the address and the capacity of each block
+ *    the scan kept, so a decoded body held in a plain string (it leaves no record) or in a buffer that is not
+ *    zeroed when the scan goes fails it. A copy of a body held outside the scan's blocks in a plain string leaves no
+ *    record either, and that case does not see it.
+ *  - the read budget: charging a block ahead of its framing, charging a malformed block, or taking no step for a
+ *    marker whose label the scan skips fails the budget cases; holding a body over the object limit whole, not in
+ *    a window, fails the oversize case's count of wiped blocks.
  */
 
 #include <catch2/catch_test_macros.hpp>
