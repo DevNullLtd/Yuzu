@@ -3,8 +3,8 @@
 /// @file outbound_credential_injection.hpp
 /// Attaching the connection's credential to one prepared request (PR 1.1c-2). The renderer
 /// (outbound_render.hpp) holds no secret and only records the scheme and the auth header name
-/// (AuthInjection); this is the one place that puts a credential into a request, as exactly one
-/// more header, at send time. Header only.
+/// (AuthInjection); this is the one place in the engine that puts a credential into a request, as
+/// exactly one more header, at send time. Header only.
 ///
 /// The header is `Authorization` for `Basic` and `BearerStatic`, and `auth.header_name` for
 /// `ApiKeyHeader` (which must pass the request header name rule of a definition,
@@ -19,18 +19,19 @@
 /// For the last two the secret must be non-empty and every byte in 0x21 to 0x7E.
 ///
 /// All or nothing: on a fault the request is unchanged. No fault carries a credential byte: the
-/// fault is a one-byte code. The credential is read from caller-owned spans and is never stored
-/// here. The temporaries this function builds from it (the `user:secret` text, and the header
-/// value until it is moved into the request) are sized before they are filled, so no earlier copy
-/// of the bytes is left behind by a reallocation, and are zeroed with yuzu::secure_zero when the
-/// function ends, including when it ends by an exception. After success the request holds the
-/// secret by value in its new header: the caller wipes that header after the send returns (1.7),
-/// and copies that httplib makes of it are not reachable from here.
+/// fault is a one-byte code. The credential is read from caller-owned spans; nothing here keeps a
+/// copy of it beyond the header it adds. The temporaries this function builds from it (the
+/// `user:secret` text, and the header value until it is moved into the request) are sized before
+/// they are filled, so no earlier copy of the bytes is left behind by a reallocation, and are
+/// zeroed with yuzu::secure_zero when the function ends, including when it ends by an exception.
+/// After success the request holds the secret by value in its new header: the caller is to wipe
+/// that header after the send returns, and copies that httplib makes of it are not reachable from
+/// here.
 ///
 /// This function changes its argument in place (docs/cpp-conventions.md forbids output parameters
-/// in new code). The reason: the request is built by the caller, and the credential must be added
-/// without making a second copy of a request that then holds a secret; the all-or-nothing rule
-/// above is what keeps the in-place change safe.
+/// in new code). The reason: it adds one header to a request the caller owns, without copying a
+/// request that then holds a secret; the all-or-nothing rule above is what keeps the in-place
+/// change safe.
 ///
 /// This function does not look at the request's URL: a credential is attached to an `http`
 /// request as readily as to an `https` one.

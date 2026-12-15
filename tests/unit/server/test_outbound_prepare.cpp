@@ -122,6 +122,28 @@ std::string lower(std::string s) {
     return s;
 }
 
+/// The value of the first header line named `name` (compared ignoring case) in a request head,
+/// exactly as it was sent; nullopt when there is none.
+std::optional<std::string> header_value(const std::string& head, std::string_view name) {
+    std::size_t end = head.find("\r\n");
+    while (end != std::string::npos) {
+        const std::size_t start = end + 2;
+        end = head.find("\r\n", start);
+        if (end == std::string::npos || end == start)
+            break;
+        const std::string_view line{head.data() + start, end - start};
+        const auto colon = line.find(':');
+        if (colon == std::string_view::npos ||
+            lower(std::string{line.substr(0, colon)}) != lower(std::string{name}))
+            continue;
+        auto value = line.substr(colon + 1);
+        if (!value.empty() && value.front() == ' ')
+            value.remove_prefix(1);
+        return std::string{value};
+    }
+    return std::nullopt;
+}
+
 } // namespace
 
 TEST_CASE("T-0.2c the response cap constant equals OutboundBodyCap::StatusOnly",
@@ -437,12 +459,11 @@ TEST_CASE("T-E2E a rendered request reaches the fake vendor: request line byte f
     CHECK(head.substr(0, eol) == "POST /api/v1/items/a%20b?mode=strict HTTP/1.1");
     // Each rendered header, the credential header and the content headers arrive with their exact
     // values (the transport and httplib add others of their own).
-    const auto lowered = lower(head);
-    CHECK(lowered.find("\r\nx-request-id: req-a b\r\n") != std::string::npos);
-    CHECK(lowered.find("\r\nauthorization: bearer tok-0123456789\r\n") != std::string::npos);
-    CHECK(lowered.find("\r\ncontent-type: application/json\r\n") != std::string::npos);
-    CHECK(lowered.find("\r\ncontent-length: " + std::to_string(expected_body.size()) + "\r\n") !=
-          std::string::npos);
+    CHECK(header_value(head, "X-Request-Id") == std::optional<std::string>{"req-a b"});
+    CHECK(header_value(head, "Authorization") == std::optional<std::string>{"Bearer " + token});
+    CHECK(header_value(head, "Content-Type") == std::optional<std::string>{"application/json"});
+    CHECK(header_value(head, "Content-Length") ==
+          std::optional<std::string>{std::to_string(expected_body.size())});
     // The body arrives whole. The fixture records its length, not its bytes.
     CHECK(cs[0].body_complete);
     CHECK(cs[0].body_bytes_received == expected_body.size());

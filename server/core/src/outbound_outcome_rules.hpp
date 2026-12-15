@@ -10,8 +10,8 @@
 /// response is borrowed for one call. The evaluator keeps no state, so it may be called from
 /// several threads at once.
 ///
-/// Precondition: the definition passed validate_definition. The functions here are still total on
-/// one that did not, in the sense of the next paragraph.
+/// Precondition: the definition passed validate_definition. The functions here still return a
+/// verdict for one that did not: see "Fail closed" below.
 ///
 /// What evaluate_response does, in this order (the contract doc has the table):
 ///   0. Retry-After is read from the headers of every response, whatever its status and outcome,

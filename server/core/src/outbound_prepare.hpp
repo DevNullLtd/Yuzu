@@ -13,7 +13,7 @@
 /// unchanged (the transport sends the target as given, byte for byte); `method` is the upper-case
 /// name; the headers, body and content type are moved in; `policy` is the caller's. The auth
 /// record travels beside the request in `PreparedSend` (the request holds no credential yet; the
-/// caller attaches it with inject_credential just before the send). It refuses a method outside
+/// caller attaches it with inject_credential before the send). It refuses a method outside
 /// the enum (BadMethod), a scheme other than exactly `http` or `https` (BadScheme), and a
 /// `host_port` that is empty or holds a byte of 0x20 or below, DEL, a byte of 0x80 or above, or
 /// one of `/ ? # @ \` (BadHostPort). The checks run in that order and the input is moved from only
@@ -26,8 +26,8 @@
 /// Ambiguous is `Ambiguous`; EffectAssumed is `EffectAssumed`. For a read, Definite is
 /// evaluate_response and every other outcome is `ReadFailed`. A result that is not Definite
 /// carries no Retry-After fact and no extracted value. A definition whose effect is outside the
-/// enum is `Ambiguous` and undecidable. `transport_reason` is the
-/// transport's reason, for logs; it takes no part in the verdict.
+/// enum is `Ambiguous` and undecidable. `transport_reason` is the transport's reason, for logs; it
+/// takes no part in the verdict.
 
 #include <cstdint>
 #include <expected>
