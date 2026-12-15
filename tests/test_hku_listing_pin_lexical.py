@@ -67,8 +67,9 @@ RETURNS = {  # callers whose refusal arm ends the function before the names are 
     "agents/plugins/echo/src/echo_mapdrive_collector.cpp",
     "agents/plugins/certificates/src/certificates_discover_win.cpp",
 }
-ELSEWHERE = {  # the definition, and the sweep (test_echo_mapdrive_pin_lexical.py)
+ELSEWHERE = {  # the definition, the bounded read that hands the listing's error on, and the sweep (test_echo_mapdrive_pin_lexical.py)
     "agents/shared/win_profiles.hpp",
+    "agents/core/src/win_profile_list_read.cpp",
     "agents/plugins/echo/src/echo_registry_source.cpp",
 }
 HINT = (" (this gate pins the HKEY_USERS listing callers; if a caller was legitimately"
