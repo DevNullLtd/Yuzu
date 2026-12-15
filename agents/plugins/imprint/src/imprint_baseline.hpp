@@ -197,6 +197,9 @@ struct HashAnswer {
     yuzu::shared::fs_read::FileStamp after;
 };
 
+/// A listing or stamp that did not complete: never started (another call held the slot), or past its deadline.
+enum class Unanswered { none, not_asked, timed_out };
+
 /// The filesystem one unit is read through, for the length of one slice or batch. Nothing here is held
 /// between ticks.
 struct UnitFs {
@@ -212,9 +215,9 @@ struct UnitFs {
     /// asks nothing between reads (Windows) leaves this false: the deadline is not stretched for a nap that
     /// never lands inside it.
     bool paces_hash{false};
-    /// True once a listing or a stamp of this unit did not complete: what the walk saw is then no statement
-    /// about the disk, and the slice stores nothing. Null: every read answers.
-    std::function<bool()> unanswered;
+    /// What the first listing or stamp of this unit that did not complete was: what the walk saw is then no
+    /// statement about the disk. Null: every read answers.
+    std::function<Unanswered()> unanswered;
 };
 
 /// A guard whose destruction restores what the shell set for filesystem work (I/O priority, the

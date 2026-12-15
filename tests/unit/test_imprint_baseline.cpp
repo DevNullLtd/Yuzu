@@ -418,7 +418,9 @@ struct Rig {
         listing_ids[path] = listing_id;
     }
 
-    bool unanswered{false}; // a read of the volume did not complete
+    Unanswered unanswered{Unanswered::none}; // a read of the volume did not complete
+    std::set<std::string> silent_dirs;       // directories whose listing runs past its deadline
+    std::shared_ptr<Unanswered> silent;      // what this unit's silent listings have set
     bool scope_refused{false}; // the shell could not make filesystem work safe: no guard is handed out
     ScopeGuard scope() {
         if (scope_refused)
@@ -480,7 +482,18 @@ struct Rig {
             return hasher(path, deadline, between);
         };
         u.paces_hash = paces_hash;
-        u.unanswered = [this] { return unanswered; };
+        silent = std::make_shared<Unanswered>(Unanswered::none);
+        u.unanswered = [this, silent = silent] { return unanswered != Unanswered::none ? unanswered : *silent; };
+        u.ops.list_page = [this, silent = silent, inner = u.ops.list_page](
+                              const std::string& d, const fsw::ListFloor& f, std::size_t cap,
+                              const std::function<bool()>& stop) {
+            if (!silent_dirs.contains(d))
+                return inner(d, f, cap, stop);
+            *silent = Unanswered::timed_out;
+            fsw::ListResult r;
+            r.error = true;
+            return r;
+        };
         return u;
     }
 
@@ -567,14 +580,33 @@ TEST_CASE("imprint baseline: a slice stores every name, a hard link as two names
 TEST_CASE("imprint baseline: a slice with a read that did not answer stores nothing", "[imprint][baseline]") {
     Rig r;
     r.add_file("/r/a", 1, 5);
-    r.unanswered = true;
+    r.unanswered = Unanswered::not_asked;
     CHECK(r.slice() == SliceOutcome::store_error);
     CHECK(*r.db->entry_count() == 0);
     CHECK(r.progress().phase == BaselinePhase::enumerating);
     CHECK(r.progress().stalls == 0);
-    r.unanswered = false;
+    r.unanswered = Unanswered::none;
     CHECK(r.slice() == SliceOutcome::finished);
     CHECK(*r.db->entry_count() == 1);
+}
+
+TEST_CASE("imprint baseline: a directory that keeps running past its deadline is left as a gap and the walk goes on",
+          "[imprint][baseline]") {
+    Rig r;
+    r.add_file("/r/a", 1);
+    r.add_file("/r/slow/x", 2);
+    r.add_file("/r/z", 3);
+    r.silent_dirs = {"/r/slow"};
+    for (int attempt = 1; attempt < 3; ++attempt) {
+        CHECK(r.slice() == SliceOutcome::store_error);
+        CHECK(r.progress().stalls == attempt);
+        CHECK(*r.db->entry_count() == 0);
+    }
+    CHECK(r.slice() == SliceOutcome::more); // the third time the slice is kept
+    CHECK(r.progress().stalls == 0);
+    CHECK(has(r.coverage_of_volume(), "failed dir_unreadable /r/slow"));
+    CHECK(r.slice() == SliceOutcome::finished);
+    CHECK(*r.db->entry_count() == 2);
 }
 
 TEST_CASE("imprint baseline: no walk or hash starts when the shell cannot make filesystem work safe",

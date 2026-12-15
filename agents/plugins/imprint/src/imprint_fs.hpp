@@ -51,11 +51,15 @@ namespace yuzu::imprint {
     namespace fsw = yuzu::shared::fs_walk;
     namespace ya = yuzu::agent;
     const auto vol = std::make_shared<const ya::WalkVolume>(std::move(volume));
-    const auto unanswered = std::make_shared<bool>(false); // read and written on the calling thread only
-    const auto page = [vol, cancel, unanswered](const std::string& dir, const fsw::ListFloor& floor, std::size_t cap) {
+    const auto missed = std::make_shared<Unanswered>(Unanswered::none); // the calling thread only
+    const auto note_missed = [missed](ya::BoundedStatus status) {
+        if (*missed == Unanswered::none)
+            *missed = status == ya::BoundedStatus::TimedOut ? Unanswered::timed_out : Unanswered::not_asked;
+    };
+    const auto page = [vol, cancel, note_missed](const std::string& dir, const fsw::ListFloor& floor, std::size_t cap) {
         ya::WalkPageRead r = ya::read_walk_page(*vol, dir, floor, cap, cancel, ya::kWalkPageDeadline);
         if (r.status != ya::BoundedStatus::Completed) {
-            *unanswered = true;
+            note_missed(r.status);
             r.list = {};
             r.list.error = true;
         }
@@ -67,11 +71,11 @@ namespace yuzu::imprint {
                               const std::function<bool()>&) { return page(dir, floor, cap); };
     fs.ops.open_file = [](const std::string&) -> std::optional<fsw::FileView> { return std::nullopt; }; // never read
     fs.ops.now = [] { return std::chrono::steady_clock::now(); };
-    fs.stamp = [vol, cancel, unanswered](const std::string& dir, const fsw::DirEntry& entry) {
+    fs.stamp = [vol, cancel, note_missed](const std::string& dir, const fsw::DirEntry& entry) {
         const ya::WalkStampRead r = ya::read_walk_stamp(*vol, dir, entry.name, cancel, ya::kWalkStampDeadline);
         StampAnswer answer;
         if (r.status != ya::BoundedStatus::Completed) {
-            *unanswered = true;
+            note_missed(r.status);
             return answer;
         }
         if (r.kind == ya::WalkStampKind::placeholder)
@@ -105,7 +109,7 @@ namespace yuzu::imprint {
         return answer;
     };
     fs.paces_hash = paces_hash;
-    fs.unanswered = [unanswered] { return *unanswered; };
+    fs.unanswered = [missed] { return *missed; };
     return fs;
 }
 

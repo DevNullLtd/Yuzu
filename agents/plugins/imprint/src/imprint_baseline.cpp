@@ -110,9 +110,9 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
         entries.push_back(std::move(file));
         return true;
     };
-    const auto unanswered = [&fs] { return fs.unanswered && fs.unanswered(); };
+    const auto unanswered = [&fs] { return fs.unanswered ? fs.unanswered() : Unanswered::none; };
     const std::function<bool()> rows_full = [&] {
-        return stop() || unanswered() || governor.yield_due() || cost >= kSliceBytes;
+        return stop() || unanswered() != Unanswered::none || governor.yield_due() || cost >= kSliceBytes;
     };
 
     fsw::WalkLimits limits;
@@ -129,9 +129,21 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
         walked = fsw::walk_ordered(unit.walk_root, previous.position, limits, ops, governor.deadline(), visit,
                                    fsw::kMaxOrderedRetainedBytes, rows_full);
     }
-    if (unanswered()) { // a stalled or busy read: nothing is recorded and the position stands
-        spdlog::info("Imprint: a read of a volume did not answer; the slice was not stored");
-        return SliceOutcome::store_error;
+    // A read that never started says nothing: nothing is recorded and the position stands. One past its deadline
+    // is a stall of this position; at kMaxStalls the slice is kept, its gap with it, so the walk moves past what
+    // does not answer. (A shutdown also ends a wait at TimedOut: no stall.)
+    if (const Unanswered missed = unanswered(); missed != Unanswered::none) {
+        const bool stalled = missed == Unanswered::timed_out && !stop();
+        if (!stalled || (*stored)->stalls + 1 < kMaxStalls) {
+            spdlog::warn("Imprint: a read of a volume did not answer; the slice was not stored");
+            if (stalled) {
+                BaselineProgress held = **stored;
+                ++held.stalls;
+                if (const auto counted = db.apply_enumeration(fence, volume_id, {}, {}, held, now); !counted)
+                    spdlog::warn("Imprint: a stalled slice could not be counted: {}", counted.error());
+            }
+            return SliceOutcome::store_error;
+        }
     }
 
     for (const auto& gap : walked.gaps) {
