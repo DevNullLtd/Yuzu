@@ -1335,4 +1335,3 @@ TEST_CASE("held leg: a plan under another key replaces the leg, and the first le
     CHECK(first.expired());
     CHECK(r.alive());
 }
-
