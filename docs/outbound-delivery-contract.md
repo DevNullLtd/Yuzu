@@ -127,8 +127,8 @@ definition's id, but only when it is a valid identifier, and for a duplicate id 
   worst-case length, counting a String variable at
   its `max_len`, an Integer at 20 bytes and a Boolean at 5, is at most 4096 bytes, and a
   constant may not start or end the value with a space. Validation cannot see the connection's
-  auth header name; the renderer (a later PR) is required to refuse a definition header that
-  equals it.
+  auth header name; the renderer refuses a definition header that equals it, ignoring case
+  (`AuthHeaderClash`).
 - Body template: JSON; depth at most 32 (counted as for strict JSON) and at most 100,000 nodes
   (`kMaxJsonValues`; every value counts once); strings and keys are constants; no non-finite
   number; at most 256 KiB when serialised. A key beginning `$` is allowed only as a placeholder
@@ -181,10 +181,10 @@ The wire key is the key a `receiver_dedup` mutation sends so the vendor can reco
 It may appear only in a `receiver_dedup` mutation, and where it appears depends on the declared
 carrier. With carrier `body_pointer` it may be a whole path segment and must appear once in the
 body at exactly the declared pointer (placeholder `{"$wire_key":true}`). With carrier `header` the
-renderer adds the header (the name must be a token, not reserved, and not among the definition's
-headers) and the wire key may not appear anywhere in the definition, path included. Refusing a
-wire key in the path of a header-carrier mutation is a deliberate fail-closed rule, kept until a
-pack needs it. The refusal code is `WireKeyWithoutClass`.
+renderer adds the header (the name must be a token without `_`, not reserved, and not among the
+definition's headers) and the wire key may not appear anywhere in the definition, path included.
+Refusing a wire key in the path of a header-carrier mutation is a deliberate fail-closed rule,
+kept until a pack needs it. The refusal code is `WireKeyWithoutClass`.
 A window of 1 second to 30 days is declared with it.
 
 ### Extraction
@@ -218,8 +218,12 @@ it is total on one that was never validated, and a definition it cannot render a
   query together are at most 8192 bytes (`PathAndQueryTooLong`).
 - Headers: in definition order; the value is the parts joined, and the whole value is checked (no
   control byte, no byte of 0x80 or above, no leading or trailing space) and is at most 4096
-  bytes (`HeaderValue`). An empty value is allowed. The header names are the definition's.
-  `Content-Type` is never among them: the renderer sets `content_type` for a body.
+  bytes (`HeaderValue`). An empty value is allowed. `Content-Type` is never a definition header:
+  the renderer sets `content_type` for a body. A header name, and the carrier header's name, must
+  be a token without `_` and not reserved (the validator's rule, `is_request_header_name` and
+  `header_reserved`: the exact reserved names in any letter case, and the `Proxy-` prefix), else
+  `BadDefinition`. A name that differs from a reserved one by a separator other than `_` is not
+  refused.
 - Body: present exactly when the definition has a body template; `{"$var":"<name>"}` is a JSON
   string, number or boolean by the variable's type, `{"$wire_key":true}` is the wire key as a
   string, every other part is copied. Keys are sorted and the text is compact, so equal input
