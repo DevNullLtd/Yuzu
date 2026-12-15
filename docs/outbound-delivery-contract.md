@@ -108,9 +108,9 @@ definition's id, but only when it is a valid identifier, and for a duplicate id 
   constant is pack text and is not scanned for a secret; a definition has no credential field,
   and `Authorization` and `Cookie` are reserved.
 - Query names: non-empty, unreserved bytes, at most 256 bytes, and no two names that are equal
-  after ASCII case folding and after reading `.` and space as `_` (the refusal is
+  after ASCII case folding and after reading `.`, `-` and space as `_` (the refusal is
   `DuplicateQueryName`; a receiver may merge such names into one parameter). A space is already
-  refused as a bad name, so in practice only `.` and `_` differ.
+  refused as a bad name, so in practice only `.`, `-` and `_` differ.
 - Headers: a token name, at most 256 bytes; not on the reserved list (below); no repeat,
   ignoring case; no wire key. A header value's worst-case length, counting a String variable at
   its `max_len`, an Integer at 20 bytes and a Boolean at 5, is at most 4096 bytes, and a
