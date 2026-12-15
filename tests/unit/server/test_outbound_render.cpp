@@ -924,6 +924,22 @@ TEST_CASE("T12r render auth: checked, never applied", "[outbound_render]") {
         INFO("name " << bad);
         CHECK(go_auth(AuthScheme::ApiKeyHeader, bad).error() == Fault::BadAuthHeader);
     }
+    // A name with `_` is refused as BadAuthHeader, the same rule as a definition header name
+    // (is_request_header_name): a receiver may read `_` as `-`, so `X_Api_Key` would reach the
+    // reserved X-Api-Key and `X_Request_Id` would reach a definition header.
+    for (const char* bad : {"X_Api_Key", "x_api_key", "X_Vendor_Key", "X_Request_Id",
+                            "Idempotency_Key", "a_b", "_", "X-Custom_"}) {
+        INFO("name " << bad);
+        CHECK(go_auth(AuthScheme::ApiKeyHeader, bad).error() == Fault::BadAuthHeader);
+    }
+    // The same name spelled with `-` is judged by the clash rule, and the `_` spelling is
+    // refused before it: BadAuthHeader, not AuthHeaderClash and not accepted.
+    CHECK(go_auth(AuthScheme::ApiKeyHeader, "X-Request-Id").error() == Fault::AuthHeaderClash);
+    CHECK(go_auth(AuthScheme::ApiKeyHeader, "X_Request_Id").error() == Fault::BadAuthHeader);
+    CHECK(go_auth(AuthScheme::ApiKeyHeader, "Idempotency-Key").error() == Fault::AuthHeaderClash);
+    CHECK(go_auth(AuthScheme::ApiKeyHeader, "Idempotency_Key").error() == Fault::BadAuthHeader);
+    CHECK(go_auth(AuthScheme::ApiKeyHeader, "X-Api-Key").error() == Fault::BadAuthHeader);
+    CHECK(go_auth(AuthScheme::ApiKeyHeader, "X_Api_Key").error() == Fault::BadAuthHeader);
     // A name that clashes, ignoring case, with a definition header or the carrier header.
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "x-request-id").error() == Fault::AuthHeaderClash);
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "X-REQUEST-ID").error() == Fault::AuthHeaderClash);
