@@ -446,7 +446,9 @@ const char* const kGuardianDetailPageTemplate =
     // instruction_ui.cpp. Keep prose OUT of this literal; explain here instead.
     //
     // hwRunAction(btn): reads the enclosing <form>'s data-plugin/data-action/
-    // data-agent/data-host/data-class + its p_*/kv inputs, confirms (message
+    // data-agent/data-host/data-class + its p_*/kv inputs, refuses a number
+    // input the browser cannot read (it would report '' and be left out) and a
+    // blank `data-required` field, confirms (message
     // keyed by data-class), then POSTs straight to the EXISTING /api/command
     // route (no new dispatch endpoint -- that route's classify/authorize/
     // destructive-gate/audit/executions-tracking all apply unmodified). On
@@ -463,19 +465,23 @@ const char* const kGuardianDetailPageTemplate =
       var agent = form.getAttribute('data-agent');
       var host = form.getAttribute('data-host') || agent;
       var cls = form.getAttribute('data-class') || 'Read-only';
-      var msg = 'Run ' + plugin + '.' + action + ' on ' + host + '?';
-      if (cls === 'Destructive') {
-        msg = 'DESTRUCTIVE — may be irreversible on ' + host + '. Run ' + plugin + '.' + action + '?';
-      } else if (cls === 'Mutating') {
-        msg = 'This changes state on ' + host + '. Run ' + plugin + '.' + action + '?';
-      }
-      if (!window.confirm(msg)) return;
-
       var params = {};
-      form.querySelectorAll('input[name^="p_"],select[name^="p_"]').forEach(function (inp) {
+      var fields = form.querySelectorAll('input[name^="p_"],select[name^="p_"]');
+      for (var i = 0; i < fields.length; i++) {
+        var inp = fields[i];
         var key = inp.name.replace(/^p_/, '');
+        var refused = '';
+        if (inp.validity && inp.validity.badInput) refused = key + ' is not a number';
+        else if (inp.value === '' && inp.hasAttribute('data-required')) refused = 'A value is required for ' + key;
+        // A number box also accepts 1e1 and 1.5, which a plugin can read as 1.
+        else if (inp.value !== '' && inp.hasAttribute('data-integer') && !/^-?[0-9]+$/.test(inp.value)) refused = key + ' must be a whole number';
+        if (refused) {
+          if (typeof showToast === 'function') showToast(refused, 'error');
+          else window.alert(refused);
+          return;
+        }
         if (inp.value !== '') params[key] = inp.value;
-      });
+      }
       var kv = form.querySelector('textarea[name="kv"]');
       if (kv && kv.value) {
         kv.value.split('\n').forEach(function (line) {
@@ -487,6 +493,14 @@ const char* const kGuardianDetailPageTemplate =
           }
         });
       }
+
+      var msg = 'Run ' + plugin + '.' + action + ' on ' + host + '?';
+      if (cls === 'Destructive') {
+        msg = 'DESTRUCTIVE — may be irreversible on ' + host + '. Run ' + plugin + '.' + action + '?';
+      } else if (cls === 'Mutating') {
+        msg = 'This changes state on ' + host + '. Run ' + plugin + '.' + action + '?';
+      }
+      if (!window.confirm(msg)) return;
 
       btn.disabled = true;
       fetch('/api/command', {

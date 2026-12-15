@@ -107,9 +107,12 @@
     "method": "GET",
     "path": "/fragments/hardware/ci/actions",
     "capability_id": "get.fragments-hardware-ci-actions",
-    "rest_v1_twin": null,
-    "mcp_twin": null,
-    "status": "planned:#2146"
+    "rest_v1_twin": {
+      "method": "GET",
+      "path": "/api/v1/hardware/{param}/actions"
+    },
+    "mcp_twin": "list_device_actions",
+    "status": "twinned"
   },
   {
     "method": "GET",
