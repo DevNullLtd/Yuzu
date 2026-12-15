@@ -606,3 +606,80 @@ TEST_CASE("component walk: every gap cause the ordered walk reports has one rule
     CHECK(gap_rule(Cause::name_too_long).where == Where::parent);
     CHECK(gap_rule(Cause::dir_unreadable).where == Where::directory);
 }
+
+TEST_CASE("component walk: walk_order_before is the order walk_ordered visits entries in",
+          "[runtime][component_walk][components]") {
+    MemTree fs;
+    // "a" is a directory, "a-b" a file whose name sorts between "a" and the slash of "a/x" as text.
+    dir(fs, "/r", {D("b"), F("a-b"), D("a"), F("A"), F("a.jar"), D("a0")});
+    dir(fs, "/r/a", {F("x"), D("m"), F("Z")});
+    dir(fs, "/r/a/m", {F("1")});
+    dir(fs, "/r/a0", {F("y")});
+    dir(fs, "/r/b", {F("c"), F("b")});
+
+    std::vector<std::string> visited;
+    auto ops = fs.ops();
+    const auto walked =
+        walk_ordered("/r", {}, yuzu::shared::fs_walk::WalkLimits{}, ops, fs.clock + 1h,
+                     [&visited](const std::string& dir_path, const DirEntry& e, std::uint64_t) {
+                         visited.push_back(walk_detail::join(dir_path, e.name));
+                         return true;
+                     });
+    REQUIRE(walked.stop == yuzu::shared::fs_walk::Stop::complete);
+    REQUIRE(visited.size() == 13);
+    // A byte comparison of the whole strings would put "/r/a-b" before "/r/a/Z".
+    CHECK_FALSE(walk_order_before("/r/a-b", "/r/a/Z"));
+    CHECK(walk_order_before("/r/a/Z", "/r/a-b"));
+    for (std::size_t i = 0; i < visited.size(); ++i)
+        for (std::size_t j = 0; j < visited.size(); ++j)
+            CHECK(walk_order_before(visited[i], visited[j]) == (i < j));
+    // A directory comes before its content, and a path is not before itself.
+    CHECK(walk_order_before("/r/a", "/r/a/x"));
+    CHECK_FALSE(walk_order_before("/r/a", "/r/a"));
+    CHECK_FALSE(walk_order_before("/r/a/x", "/r/a"));
+}
+
+TEST_CASE("component walk: kinds_at names the kinds searching a path, from the roots alone",
+          "[runtime][component_walk][components]") {
+    using walk_shared_detail::kNone;
+    using walk_shared_detail::Rules;
+    const std::vector<std::string> outer{"/r"};
+    const std::vector<std::string> nested{"/r/a"};
+    WalkPolicy pruned;
+    pruned.skip_dir = [](const std::string& d) { return d == "/r/skip"; };
+    std::array<KindWalk, 3> kinds{KindWalk{outer, pruned}, KindWalk{nested}, KindWalk{outer}};
+    kinds[2].max_depth = 1;
+    Rules rules(kinds, {});
+    const auto top = rules.root_ids.at("/r");
+
+    SECTION("the root itself: each kind with a root there, at depth 0") {
+        const auto chain = rules.kinds_at(top, "/r");
+        REQUIRE(chain.size() == 1);
+        CHECK(chain[0][0].root == 0);
+        CHECK(chain[0][1].root == kNone);
+        CHECK(chain[0][2].root == 0);
+    }
+    SECTION("a nested root activates its kind there, at depth 0 and with no anchor") {
+        const auto chain = rules.kinds_at(top, "/r/a/deep/er");
+        REQUIRE(chain.size() == 4);
+        CHECK(chain[1][0].depth == 1);
+        CHECK(chain[1][0].anchor == 1); // the depth-1 directory under /r
+        CHECK(chain[1][1].root == 0);   // python's root /r/a starts here
+        CHECK(chain[1][1].depth == 0);
+        CHECK(chain[1][1].anchor == kNone);
+        CHECK(chain[3][1].depth == 2);
+        CHECK(chain[3][1].anchor == 2); // anchored below its own root, not below /r
+        CHECK(chain[3][0].anchor == 1);
+    }
+    SECTION("a skip_dir and a depth limit end a kind's part, and only that kind's") {
+        const auto skipped = rules.kinds_at(top, "/r/skip/x");
+        CHECK(skipped[1][0].root == kNone);
+        CHECK(skipped[2][0].root == kNone);
+        CHECK(skipped[2][2].root == kNone); // depth 1 is the third kind's last listed level
+        CHECK(skipped[1][2].root == 0);
+        const auto deep = rules.kinds_at(top, "/r/q/w");
+        CHECK(deep[1][2].root == 0);
+        CHECK(deep[2][2].root == kNone);
+        CHECK(deep[2][0].root == 0);
+    }
+}

@@ -180,6 +180,27 @@ struct GapRule {
     return {Where::directory, Stop::dir_unreadable}; // unreachable for a valid enumerator
 }
 
+/// Whether the ordered walk meets `a` before `b`: component by component in the byte order of the
+/// names, and a directory before everything below it. (A byte comparison of the whole strings is not
+/// this order: "a-b" sorts before "a/b" as text, but the walk enters the directory "a" first.)
+[[nodiscard]] inline bool walk_order_before(std::string_view a, std::string_view b) noexcept {
+    const auto next = [](std::string_view& rest) {
+        while (!rest.empty() && rest.front() == '/')
+            rest.remove_prefix(1);
+        const std::string_view name = rest.substr(0, (std::min)(rest.find('/'), rest.size()));
+        rest.remove_prefix(name.size());
+        return name;
+    };
+    for (;;) {
+        const std::string_view x = next(a);
+        const std::string_view y = next(b);
+        if (x.empty() || y.empty())
+            return x.empty() && !y.empty(); // an ancestor first; the same path is not before itself
+        if (x != y)
+            return x < y;
+    }
+}
+
 // ---- policy ----
 
 struct Candidate {
@@ -281,11 +302,28 @@ public:
     SharedWalkResult out;
     std::array<std::size_t, kMaxWalkKinds> work{}; // unstarted roots plus current and queued directories
     std::array<bool, kMaxWalkKinds> open{};
+    std::vector<Root> roots; // distinct, in kind order
+    std::unordered_map<std::string, std::size_t> root_ids;
+    std::vector<std::size_t> start_order; // indices into `roots`: top-level roots first, in the walk's order
 
-    explicit Rules(std::span<const KindWalk> kinds)
+    /// `root_order` ranks the top-level roots (see walk_shared); kinds past kMaxWalkKinds are ignored.
+    Rules(std::span<const KindWalk> kinds, std::span<const std::string> root_order)
         : kinds_(kinds), count_((std::min)(kinds.size(), kMaxWalkKinds)) {
-        for (std::size_t k = 0; k < count_; ++k)
+        for (std::size_t k = 0; k < count_; ++k) {
+            open[k] = true;
             anchor_rows_[k].resize(kinds[k].roots.size());
+            for (std::size_t j = 0; j < kinds[k].roots.size(); ++j) {
+                const auto [it, added] = root_ids.try_emplace(kinds[k].roots[j], roots.size());
+                if (added)
+                    roots.emplace_back().path = kinds[k].roots[j];
+                auto& index = roots[it->second].index[k];
+                if (index == kNone) {
+                    index = static_cast<std::uint32_t>(j);
+                    ++work[k];
+                }
+            }
+        }
+        plan_starts(root_order);
     }
 
     [[nodiscard]] std::size_t count() const noexcept { return count_; }
@@ -426,7 +464,73 @@ public:
         }
     }
 
+    /// The root that starts at `path`, or null.
+    [[nodiscard]] Root* root_at(const std::string& path) {
+        const auto it = root_ids.find(path);
+        return it == root_ids.end() ? nullptr : &roots[it->second];
+    }
+
+    /// What each directory from walk root `top` down to `path` is for every kind, root first: `path` is
+    /// the root's own path or lies under it. Pure: it reads the roots and the policies, never what the
+    /// walk has done, so a gap recorded far below a root names the kinds that were searching there.
+    [[nodiscard]] std::vector<At> kinds_at(std::size_t top, std::string_view path) const {
+        std::vector<At> chain(1);
+        for (std::size_t k = 0; k < count_; ++k)
+            chain[0][k].root = roots[top].index[k];
+        std::string cur = roots[top].path;
+        std::string_view rest = path.substr((std::min)(cur.size(), path.size()));
+        while (!rest.empty()) {
+            if (rest.front() == '/') {
+                rest.remove_prefix(1);
+                continue;
+            }
+            const std::size_t end = (std::min)(rest.find('/'), rest.size());
+            cur = walk_detail::join(cur, std::string(rest.substr(0, end)));
+            rest.remove_prefix(end);
+            const auto it = root_ids.find(cur);
+            const Root* own = it == root_ids.end() ? nullptr : &roots[it->second];
+            chain.push_back(descend(chain.back(), static_cast<std::uint32_t>(chain.size()), cur, own).at);
+        }
+        return chain;
+    }
+
 private:
+    // Start order: by the top-level root each root lies under (itself when none), unnamed ones first,
+    // then by path, which puts every root after the roots above it.
+    void plan_starts(std::span<const std::string> root_order) {
+        struct Start {
+            bool named;
+            std::size_t rank;
+            std::size_t id;
+        };
+        std::vector<Start> starts;
+        starts.reserve(roots.size());
+        for (std::size_t id = 0; id < roots.size(); ++id) {
+            const std::string& path = roots[id].path;
+            std::size_t top = id;
+            // The shortest root above it: every prefix that ends before, or with, a '/'.
+            for (std::size_t slash = path.find('/'); slash != std::string::npos && top == id;
+                 slash = path.find('/', slash + 1)) {
+                for (const std::size_t len : {slash, slash + 1}) {
+                    if (len == 0 || len >= path.size())
+                        continue;
+                    if (const auto above = root_ids.find(path.substr(0, len)); above != root_ids.end()) {
+                        top = above->second;
+                        break;
+                    }
+                }
+            }
+            const auto pos = std::ranges::find(root_order, roots[top].path);
+            const bool named = pos != root_order.end();
+            starts.push_back({named, named ? static_cast<std::size_t>(pos - root_order.begin()) : top, id});
+        }
+        std::sort(starts.begin(), starts.end(), [this](const Start& a, const Start& b) {
+            return std::tie(a.named, a.rank, roots[a.id].path) < std::tie(b.named, b.rank, roots[b.id].path);
+        });
+        for (const Start& st : starts)
+            start_order.push_back(st.id);
+    }
+
     std::span<const KindWalk> kinds_;
     std::size_t count_;
     std::array<std::size_t, kMaxWalkKinds> offered_{};
@@ -470,59 +574,12 @@ private:
     using walk_shared_detail::Root;
     using walk_shared_detail::Rules;
     using walk_shared_detail::Slot;
-    Rules rules(kinds);
+    Rules rules(kinds, root_order);
     SharedWalkResult& out = rules.out;
     const std::size_t count = rules.count();
-
-    std::vector<Root> roots; // distinct, in kind order
-    std::unordered_map<std::string, std::size_t> root_ids;
+    auto& roots = rules.roots;
+    auto& root_ids = rules.root_ids;
     auto& work = rules.work;
-    auto& open = rules.open;
-    for (std::size_t k = 0; k < count; ++k) {
-        open[k] = true;
-        for (std::size_t j = 0; j < kinds[k].roots.size(); ++j) {
-            const auto [it, added] = root_ids.try_emplace(kinds[k].roots[j], roots.size());
-            if (added)
-                roots.emplace_back().path = kinds[k].roots[j];
-            auto& index = roots[it->second].index[k];
-            if (index == kNone) {
-                index = static_cast<std::uint32_t>(j);
-                ++work[k];
-            }
-        }
-    }
-
-    // Start order: by the top-level root each root lies under (itself when none), unnamed ones first,
-    // then by path, which puts every root after the roots above it.
-    struct Start {
-        bool named;
-        std::size_t rank;
-        std::size_t id;
-    };
-    std::vector<Start> starts;
-    starts.reserve(roots.size());
-    for (std::size_t id = 0; id < roots.size(); ++id) {
-        const std::string& path = roots[id].path;
-        std::size_t top = id;
-        // The shortest root above it: every prefix that ends before, or with, a '/'.
-        for (std::size_t slash = path.find('/'); slash != std::string::npos && top == id;
-             slash = path.find('/', slash + 1)) {
-            for (const std::size_t len : {slash, slash + 1}) {
-                if (len == 0 || len >= path.size())
-                    continue;
-                if (const auto above = root_ids.find(path.substr(0, len)); above != root_ids.end()) {
-                    top = above->second;
-                    break;
-                }
-            }
-        }
-        const auto pos = std::ranges::find(root_order, roots[top].path);
-        const bool named = pos != root_order.end();
-        starts.push_back({named, named ? static_cast<std::size_t>(pos - root_order.begin()) : top, id});
-    }
-    std::sort(starts.begin(), starts.end(), [&roots](const Start& a, const Start& b) {
-        return std::tie(a.named, a.rank, roots[a.id].path) < std::tie(b.named, b.rank, roots[b.id].path);
-    });
 
     // One per directory queued under the current start: its parent and its own name (the first one's
     // name is the root path as given). Slots refer to these by index.
@@ -549,8 +606,8 @@ private:
         return path;
     };
 
-    for (const Start& start : starts) {
-        Root& first = roots[start.id];
+    for (const std::size_t start : rules.start_order) {
+        Root& first = roots[start];
         if (first.started)
             continue;
         first.started = true;
