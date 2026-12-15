@@ -173,10 +173,43 @@ TEST_CASE("T30 RFC 850: two-digit year pivot", "[outbound_retry_after]") {
     // 29 Feb in a two-digit year whose chosen year is not a leap year is refused: 2026-12-14
     // reads 95 as 1995 (2095 is more than 50 years out).
     CHECK_FALSE(delay_of("Wednesday, 29-Feb-95 00:00:00 GMT", now).has_value());
-    // A "now" in 2090: the century of now is used, so 39 is 2039 (in the past).
-    CHECK(delay_of("Sunday, 01-Jan-39 00:00:00 GMT", 3799958400) == 0);
+    // A "now" of 2090-06-01 00:00:00 GMT (3799958400): 01-Jan-39 is 2139, 49 years out, so it
+    // is not more than 50 years ahead and is read as 2139 (saturates); 01-Jan-41 would be 2141,
+    // more than 50 years out, so it is 2041 (in the past).
+    CHECK(delay_of("Sunday, 01-Jan-39 00:00:00 GMT", 3799958400) == kSaturated);
+    CHECK(delay_of("Monday, 01-Jan-41 00:00:00 GMT", 3799958400) == 0);
     // The anchor in 1994 reads as 1994.
     CHECK(delay_of("Sunday, 06-Nov-94 08:49:37 GMT", kT0 - 100) == 100);
+}
+
+TEST_CASE("T30 RFC 850: a two-digit year late in a century is read in the next century",
+          "[outbound_retry_after]") {
+    // RFC 9110 5.6.7: a date that appears more than 50 years ahead is the most recent past year
+    // with the same last two digits; otherwise it is the year ahead. Epoch values are written out.
+    // now = 2099-12-14 00:00:00 GMT (4100889600).
+    const std::int64_t now = 4100889600;
+    CHECK(delay_of("Friday, 01-Jan-00 00:00:00 GMT", now) ==
+          1555200); // 2100, 18 days out, not 2000
+    CHECK(delay_of("Friday, 01-Jan-01 00:00:00 GMT", now) == kSaturated); // 2101, not 2001
+    CHECK(delay_of("Sunday, 14-Dec-49 00:00:00 GMT", now) == kSaturated); // 2149, exactly 50 years
+    CHECK(delay_of("Sunday, 14-Dec-49 00:00:01 GMT", now) == 0); // 2149 is over 50 years out: 2049
+    CHECK(delay_of("Saturday, 31-Dec-99 00:00:00 GMT", now) == 1468800); // 2099, 17 days out
+    // 29 Feb: 2104 is a leap year within 50 years; 2100 is not a leap year and is within 50 years,
+    // so the date does not exist and is refused (it is not read as 2000).
+    CHECK(delay_of("Sunday, 29-Feb-04 00:00:00 GMT", now) == kSaturated);
+    CHECK_FALSE(delay_of("Sunday, 29-Feb-00 00:00:00 GMT", now).has_value());
+    // From 2026, 2100 is more than 50 years out, so 29-Feb-00 is 2000 (a leap year).
+    CHECK(delay_of("Tuesday, 29-Feb-00 00:00:00 GMT", 1797206400) == 0);
+    // now = 2080-06-15 00:00:00 GMT (3485635200).
+    const std::int64_t later = 3485635200;
+    CHECK(delay_of("Friday, 01-Jan-01 00:00:00 GMT", later) == kSaturated); // 2101, not 2001
+    CHECK(delay_of("Friday, 15-Jun-30 00:00:00 GMT", later) ==
+          kSaturated);                                             // 2130, exactly 50 years
+    CHECK(delay_of("Friday, 15-Jun-30 00:00:01 GMT", later) == 0); // 2030
+    CHECK(delay_of("Friday, 31-Dec-99 00:00:00 GMT", later) == kSaturated); // 2099, not 2199
+    // now = 2051-01-01 00:00:00 GMT (2556144000): the first year the old reading is wrong.
+    CHECK(delay_of("Friday, 01-Jan-01 00:00:00 GMT", 2556144000) == kSaturated); // 2101, 50 years
+    CHECK(delay_of("Friday, 01-Jan-01 00:00:01 GMT", 2556144000) == 0); // 2101 is over 50 years out
 }
 
 TEST_CASE("T30 asctime: padded and unpadded day", "[outbound_retry_after]") {
