@@ -18,7 +18,8 @@
  *    native 5,000), and all kinds together hold at most max_rows rows and max_output_bytes bytes of
  *    row text, newlines counted. A sixteenth of each of those two budgets is kept for every walked
  *    kind, and rows take what is left as they are found. The first row that does not fit closes its
- *    kind with section_rows; a kind with no further row is unaffected.
+ *    kind with section_rows, and one whose text does not fit the byte budget closes it with budget_row_bytes;
+ *    a kind with no further row is unaffected.
  *  - INTERLEAVED: each candidate is read as it is found, so at the deadline every kind has the rows
  *    found so far (a walk that used the whole budget would otherwise return none). A candidate
  *    whose reader returned after the deadline contributes NO row: its rows are dropped, so a

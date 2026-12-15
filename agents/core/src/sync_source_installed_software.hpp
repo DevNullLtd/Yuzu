@@ -504,7 +504,7 @@ struct CollectorTuning {
 /// The component facet (`components`) is one more section beside the table's, with its own
 /// state (`components.acked` / `.need_full` / `.token` beside the table's). It is built from
 /// ONE dispatch of the plugin's `sweep` action with the parameter `kinds` (the kinds whose switch
-/// `components_<scan|python|node|native>` is on; an absent switch reads as on), never from
+/// `components_<java|python|node|native>` is on; an absent switch reads as on), never from
 /// the four kind actions. Its answer is classified in this order: busy / rejected / timed out
 /// (`timeout`); rc not 0 or a truncated capture, an answer that is not exactly one sweep row and one
 /// status row per requested kind, a sweep row constrained for any cause but the shared budget (an
