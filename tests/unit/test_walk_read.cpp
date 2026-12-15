@@ -61,6 +61,28 @@ TEST_CASE("walk read: the free-space probe answers bytes, and a stalled one is l
     }));
 }
 
+TEST_CASE("walk read: a second caller waits behind a healthy read", "[walk_read][bounded_os_call][agent]") {
+    std::promise<void> release;
+    stall() = release.get_future().share();
+    static std::atomic<int> entered;
+    entered = 0;
+    yuzu::agent::detail::set_walk_read_hook_for_test(+[] {
+        if (entered.fetch_add(1) == 0)
+            stall().wait();
+    });
+    const yuzu::test::ScopeExit unhook{[] { yuzu::agent::detail::set_walk_read_hook_for_test(nullptr); }};
+    const yuzu::agent::WalkVolume volume{};
+    auto read = [&volume] { return yuzu::agent::read_walk_stamp(volume, "/", "x", nullptr, 30s).status; };
+    auto first = std::async(std::launch::async, read);
+    CHECK(yuzu::test::spin_until([] { return entered.load() == 1; }));
+    auto second = std::async(std::launch::async, read);
+    // It cannot be answered while the first holds the slot: an immediate answer would be `Busy`.
+    CHECK(second.wait_for(200ms) == std::future_status::timeout);
+    release.set_value();
+    CHECK(first.get() == yuzu::agent::BoundedStatus::Completed);
+    CHECK(second.get() == yuzu::agent::BoundedStatus::Completed);
+}
+
 #if !defined(_WIN32)
 TEST_CASE("walk read: a hash reads the device's load between its reads", "[walk_read][agent]") {
     yuzu::test::TempDir tmp{"yuzu_test_walk_read_"};

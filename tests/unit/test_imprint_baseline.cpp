@@ -570,6 +570,9 @@ TEST_CASE("imprint baseline: a slice stores every name, a hard link as two names
     CHECK(r.slice() == SliceOutcome::finished);
     CHECK(*r.db->entry_count() == 3);
     CHECK(r.db->pending_batch(0, 0, 100)->size() == 2); // two files
+    std::error_code wal_ec; // the slice's log is folded back, so the next admission does not count it
+    const auto wal = stdfs::file_size(r.db_path().string() + "-wal", wal_ec);
+    CHECK((wal_ec || wal == 0));
     CHECK(r.progress().phase == BaselinePhase::enumerated);
     CHECK(r.progress().stalls == 0);
     // every filesystem call saw the scope guard held, and it was released before the store was written
@@ -1679,24 +1682,31 @@ TEST_CASE("imprint baseline: at the admission target a step evicts the coldest d
                  "d.newest_change_at = (SELECT max(newest_change_at) FROM dirs WHERE name LIKE 'fill%')") != "0");
 }
 
-TEST_CASE("imprint baseline: a budget under the minimum adds no eviction to the maintenance tick",
+TEST_CASE("imprint baseline: a step over a budget under the minimum evicts nothing of its own",
           "[imprint][baseline][step]") {
-    // Two identical stores: one runs the maintenance tick alone, the other the tick and then the baseline.
-    const auto leftover = [](bool with_baseline) {
-        Rig r;
-        r.listing_ids["/r"] = 77;
-        r.add_file("/r/a", 1);
-        fill_store(r, 40, 100, 3000);
-        SettingsChange lowbudget;
-        lowbudget.budget_bytes = 8 * kMiB;
-        REQUIRE(r.db->update_settings(lowbudget).has_value());
-        const std::function<bool()> go = [] { return false; };
-        (void)run_tick(*r.db, go, 5);
-        if (with_baseline)
-            (void)r.step();
-        return std::pair{r.text("SELECT count(*) FROM paths"), r.text("SELECT count(*) FROM coverage")};
-    };
-    CHECK(leftover(true) == leftover(false));
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 1);
+    fill_store(r, 40, 100, 3000);
+    SettingsChange lowbudget;
+    lowbudget.budget_bytes = 8 * kMiB; // the store is over it: eviction is the maintenance tick's, never the step's
+    REQUIRE(r.db->update_settings(lowbudget).has_value());
+    const auto rows = *r.db->entry_count();
+    CHECK(r.step() == TickOutcome::idle);
+    CHECK(*r.db->entry_count() == rows);
+    CHECK(evicted_rows(r) == "0");
+    CHECK(r.stamp_calls == 0);
+}
+
+TEST_CASE("imprint baseline: a step leaves out the store's directory the boundary names", "[imprint][baseline][step]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.boundary.store_dirs = {"/r/data"};
+    r.add_file("/r/data/kv_store.db", 21);
+    r.add_file("/r/keep/a", 24);
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(*r.db->entry_count() == 1);
+    CHECK(has(r.coverage_of_volume(), "excluded own_store /r/data"));
 }
 
 TEST_CASE("imprint baseline: a switch turned off mid-slice commits nothing and keeps the position",

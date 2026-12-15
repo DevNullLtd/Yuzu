@@ -406,6 +406,18 @@ TEST_CASE("imprint db: a data directory reached through a link is opened through
     CHECK((*opened)->path().parent_path() == link);
 }
 
+TEST_CASE("imprint db: a store in a directory with a non-ASCII name opens and keeps its settings",
+          "[imprint][db][open]") {
+    ScratchDir dir{"yuzu_test_imprint_utf8_"};
+    const auto data = dir.path / std::filesystem::path{u8"d\u00e9-\u4e2d"};
+    for (int pass = 0; pass < 2; ++pass) {
+        auto opened = ImprintDb::open(data / "imprint.db");
+        REQUIRE(opened.has_value());
+        CHECK((*opened)->settings().has_value());
+    }
+    CHECK(std::filesystem::exists(data / "imprint.db")); // one file, under the directory's own name
+}
+
 TEST_CASE("imprint db: a store that cannot be made owner-only is not opened",
           "[imprint][db][open][hardening]") {
     // Class 1 (a hardening result is never discarded): the injected operation fails on the main

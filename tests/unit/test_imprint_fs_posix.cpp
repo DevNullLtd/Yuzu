@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <future>
 #include <filesystem>
 #include <atomic>
 #include <format>
@@ -222,6 +223,27 @@ TEST_CASE("imprint fs posix: the boundary plans this device and carries its own 
         CHECK(u.walk_root.starts_with('/'));
         CHECK_FALSE(u.volume_key.empty());
     }
+}
+
+TEST_CASE("imprint fs posix: a listing or stamp that does not come back is unanswered, never an empty directory",
+          "[imprint][fs]") {
+    static std::shared_future<void> gate;
+    std::promise<void> release;
+    gate = release.get_future().share();
+    RealTree t;
+    t.write("a.txt");
+    const auto cancel = std::make_shared<std::atomic<bool>>(true); // a set flag ends the wait after the grace
+    const UnitFs fs = make_unit_fs(t.unit(), cancel);
+    CHECK(fs.unanswered() == Unanswered::none);
+    yuzu::agent::detail::set_walk_read_hook_for_test(+[] { gate.wait(); });
+    yuzu::test::must_return_within(60s, "a stalled listing", [&] {
+        CHECK(fs.ops.list_page(t.walk(t.root), {}, 100, [] { return false; }).error);
+    });
+    yuzu::agent::detail::set_walk_read_hook_for_test(nullptr);
+    release.set_value();
+    CHECK(fs.unanswered() == Unanswered::timed_out);
+    const UnitFs again = make_unit_fs(t.unit(), nullptr);
+    CHECK(yuzu::test::spin_until([&] { return !again.ops.list_page(t.walk(t.root), {}, 100, [] { return false; }).error; }));
 }
 
 // ---- hashing ----
