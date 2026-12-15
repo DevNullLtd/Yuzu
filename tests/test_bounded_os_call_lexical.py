@@ -54,10 +54,11 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
   (m) over agent-core's own action_slot.hpp and action_slot.cpp (not plugins): the production functions of the action
       slot (try_hold_action_slot and the two it calls) take no std::function and no default argument (ADR-3008 D5), and
       both files exist, so the export cannot be moved out from under the gate;
-  (n) over agent-core's own src/keychain_read.cpp (not plugins): kSecMatchLimit is set only inside set_match_limit (the
-      numeric cap plus one) and kSecMatchLimitAll is spelled nowhere, so no query asks for a whole keychain; no
-      CFStringGetCString, CFStringGetCStringPtr or CFStringGetMaximumSizeForEncoding is spelled, and cfstring_text
-      judges a string's UTF-8 length with fits_field_bound before it builds a buffer for it;
+  (n) over agent-core's own src/keychain_read.cpp (not plugins): kSecMatchLimit is set only inside set_match_limit,
+      whose body holds the numeric cap plus one, and kSecMatchLimitAll is spelled nowhere, so no query asks for a whole
+      keychain; no CFStringGetCString, CFStringGetCStringPtr or CFStringGetMaximumSizeForEncoding is spelled, and
+      cfstring_text judges a string's UTF-8 length with fits_field_bound and returns for one over the bound before it
+      builds a buffer;
   (o) over agent-core's own bounded_single_flight.hpp (not plugins): a static_assert requires the late-return hook to be
       nothrow-move-constructible and nothrow-invocable, because it runs where the worker releases the slot.
 
@@ -232,6 +233,8 @@ MATCH_LIMIT = re.compile(r"\bkSecMatchLimit\b")
 MATCH_LIMIT_ALL = re.compile(r"\bkSecMatchLimitAll\b")
 UNSIZED_CFSTRING = re.compile(r"\b(CFStringGetCString|CFStringGetCStringPtr|CFStringGetMaximumSizeForEncoding)\s*\(")
 SET_MATCH_LIMIT_DEFINITION = re.compile(r"\bbool\s+set_match_limit\s*\(")
+CAP_PLUS_ONE = re.compile(r"\bstatic_cast\s*<\s*long\s+long\s*>\s*\(\s*cap\s*\)\s*\+\s*1\b")
+RETURN_OUT = re.compile(r"\breturn\s+out\s*;")
 CFSTRING_TEXT_DEFINITION = re.compile(r"\bFieldText\s+cfstring_text\s*\(")
 INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\b", re.M)
 DRIVER = re.compile(r'[ \t]*[<"][^<>"\n]*\bbounded_single_flight\.hpp[>"]')
@@ -327,6 +330,8 @@ def keychain_problems(rel, code):
     limit_body, string_body = body_of(code, SET_MATCH_LIMIT_DEFINITION), body_of(code, CFSTRING_TEXT_DEFINITION)
     if len(MATCH_LIMIT.findall(code)) != 1 or len(MATCH_LIMIT.findall(limit_body)) != 1:
         found.append(f"{rel}: kSecMatchLimit is set once, inside set_match_limit (the cap plus one), and nowhere else")
+    if not CAP_PLUS_ONE.search(limit_body):
+        found.append(f"{rel}: set_match_limit must set the cap plus one, so a list cut at the cap is told from a whole one")
     if MATCH_LIMIT_ALL.search(code):
         found.append(f"{rel}: spells kSecMatchLimitAll: a keychain query asks for at most the cap plus one")
     for m in UNSIZED_CFSTRING.finditer(code):
@@ -334,6 +339,8 @@ def keychain_problems(rel, code):
     judged, built = string_body.find("fits_field_bound("), string_body.find(".text.resize(")
     if judged < 0 or built < 0 or judged > built:
         found.append(f"{rel}: cfstring_text must judge a string's length with fits_field_bound before it builds a buffer")
+    elif not RETURN_OUT.search(string_body, judged, built):
+        found.append(f"{rel}: cfstring_text must return for a string over the bound before it builds a buffer")
     return found
 
 
@@ -638,6 +645,12 @@ class BoundedOsCall(unittest.TestCase):
              real + "\nvoid h() { CFStringGetMaximumSizeForEncoding(n, e); }\n", "CFStringGetMaximumSizeForEncoding"),
             ("a buffer built before the bound is judged",
              real.replace("detail::fits_field_bound(out.length)", "true"), "before it builds a buffer"),
+            ("the limit is the cap itself", real.replace("static_cast<long long>(cap) + 1", "static_cast<long long>(cap)"),
+             "must set the cap plus one"),
+            ("no return for a string over the bound",
+             real.replace("out.state = detail::FieldText::State::over_bound;\n        return out;",
+                          "out.state = detail::FieldText::State::over_bound;"),
+             "must return for a string over the bound"),
         ):
             with self.subTest(what):
                 self.assertNotEqual(mutated, real, what)  # the mutation found its text
