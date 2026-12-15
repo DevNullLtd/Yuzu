@@ -89,10 +89,12 @@
  * Reads and writes share one slot and one deadline, kFileEaDeadline: the calls take milliseconds. A call that
  * finds a healthy call in flight waits for it inside its own deadline. A call past its deadline answers
  * `TimedOut`; its worker stays blocked until the OS returns, and callers are answered `Abandoned` until it
- * has. A refusal by the outstanding-call ceiling, and a setup that cannot be made (the call's buffers cannot
- * be allocated), is `Rejected`: no worker runs and the duplicate is closed on the calling thread. A throw
- * inside the worker answers `Completed` with outcome `unknown`, never `TimedOut`. The write has no cancel
- * flag: one short call under a ceiling checks its own stop point before the set.
+ * has. The slot is one for the whole process, not one per volume: a call blocked on one volume answers
+ * `Abandoned` to the tag calls on every volume until the OS returns. A refusal by the outstanding-call
+ * ceiling, and a setup that cannot be made (the call's buffers cannot be allocated), is `Rejected`: no worker
+ * runs and the duplicate is closed on the calling thread. A throw inside the worker answers `Completed` with
+ * outcome `unknown`, never `TimedOut`. The write has no cancel flag: one short call under a ceiling checks its
+ * own stop point before the set.
  *
  * WHO CLOSES THE HANDLES. The duplicate is made on the calling thread, the only thread on which the caller's
  * handle is known to be open, and handed to the worker: once a call is admitted the worker is the sole owner
