@@ -643,6 +643,26 @@ TEST_CASE("walk windows: the profile list is judged whole before any record is d
     CHECK_FALSE(walks_no_drive(cw::windows_volumes(drives(), good_list())));
 }
 
+TEST_CASE("walk windows: an unanswered ProfileList read walks no drive, and the disk stage carries its cause",
+          "[certificates_walk][profiles]") {
+    auto facts = good_list();
+    facts.cause = "call_in_progress";
+    const auto v = cw::windows_volumes(drives(), facts);
+    CHECK(walks_no_drive(v));
+    cw::WalkCtx ctx;
+    ctx.view_ok = true;
+    auto stages = cw::walk_stages(ctx, no_sources(), no_sources(), [v] { return v; },
+                                  [](const cw::WalkUnit&, const std::function<bool()>&) { return cd::FileLeg{}; });
+    const std::vector<cd::Source> disk = stages[3].make_plan();
+    REQUIRE(disk.size() == 1);
+    CHECK(disk[0].id == "walk:disks");
+    CHECK(disk[0].unanswered == "call_in_progress"); // a resumed disk stage answers busy with it, not bad_cursor
+    // the control: a list that answered, and failed, carries no cause
+    auto failed = good_list();
+    failed.root_rc = 5;
+    CHECK(cw::windows_volumes(drives(), failed).unanswered.empty());
+}
+
 TEST_CASE("walk windows: a profile path that is not the walker's spelling (an empty, dot or dot-dot component) walks no drive",
           "[certificates_walk][profiles]") {
     // the controls: the plain path, with or without a trailing separator, is the walker's own label

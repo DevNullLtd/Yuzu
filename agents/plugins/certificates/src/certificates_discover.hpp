@@ -182,6 +182,13 @@ struct SourceStatus {
     return SourceStatus{"inaccessible", std::string(yuzu::agent::bounded_cause(status))};
 }
 
+/// The cause a status-only plan source carries when the read behind it did not answer (`Source::unanswered`): one of
+/// the three causes of a bounded call that did not complete, on an `inaccessible` status. Empty otherwise.
+[[nodiscard]] inline std::string unanswered_cause(const SourceStatus& s) {
+    const bool cause = s.reason == "deadline_exceeded" || s.reason == "call_in_progress" || s.reason == "abandoned_call_pending";
+    return s.state == "inaccessible" && cause ? s.reason : std::string{};
+}
+
 /// One object occurrence a source delivers: its exact bytes (empty when over the object bound), where it
 /// sits, and the position from which a re-read yields it first.
 struct Item {
@@ -225,6 +232,9 @@ struct Source {
     std::string id;
     std::string kind;
     ReadFn read;
+    /// Set only on a status-only source for a plan read that did not answer (unanswered_cause): a resumed stage whose plan
+    /// that read changed is answered `busy` with it, not `bad_cursor`. Empty: the plan's reads answered.
+    std::string unanswered{};
     [[nodiscard]] bool content_reader() const noexcept { return read.content_reader; }
 };
 
@@ -1929,12 +1939,22 @@ struct SourceRun {
             park();
             break;
         }
+        // taken before the kind filter: a read that did not answer can change any part of the plan
+        std::string plan_unanswered;
+        if (const auto missed = std::ranges::find_if(plan, [](const Source& s) { return !s.unanswered.empty(); }); missed != plan.end())
+            plan_unanswered = missed->unanswered;
         if (!req.source_kinds.empty())
             std::erase_if(plan, [&](const Source& s) { return std::ranges::find(req.source_kinds, s.kind) == req.source_kinds.end(); });
         const auto plan_h = plan_hash(plan);
         const bool resumed_stage = first_stage && stages[sg].bound && !req.cursor.empty() && cur.plan_set;
-        if (resumed_stage && (cur.plan != plan_h || cur.source_index > plan.size()))
+        if (resumed_stage && (cur.plan != plan_h || cur.source_index > plan.size())) {
+            if (cur.plan != plan_h && !plan_unanswered.empty()) { // the read behind the difference did not answer: ask again
+                write(sc::cursor_row(req.cursor));
+                trailer("busy", plan_unanswered, cur.sequence, false); // nothing was read
+                return result;
+            }
             return invalid("bad_cursor");
+        }
         next.stage = static_cast<std::uint8_t>(sg);
         next.plan = plan_h;
         next.plan_set = true;

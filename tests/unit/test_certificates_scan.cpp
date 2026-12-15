@@ -4983,6 +4983,7 @@ TEST_CASE("scan passwd: a read that never answers is one users row with its caus
             CHECK_FALSE(row.ok);
             CHECK(row.failure.state == "inaccessible");
             CHECK(row.failure.reason == cause);
+            CHECK(plan.back().unanswered == cause); // a resumed scan answers busy with it
         }
     }
 
@@ -4994,6 +4995,7 @@ TEST_CASE("scan passwd: a read that never answers is one users row with its caus
             const cd::Chunk row = plan.back().read("", 256, 1u << 20);
             CHECK(row.failure.state == "inaccessible");
             CHECK(row.failure.reason == "read_failed");
+            CHECK(plan.back().unanswered.empty()); // a read that answered with a failure is not an unanswered one
         }
     }
 }

@@ -841,6 +841,62 @@ TEST_CASE("discover slices: one source failing leaves the others' rows and posit
         CHECK(outcome(many[i].result) == yuzu::certificates_governor::Outcome::ok);
 }
 
+TEST_CASE("discover slices: a resumed stage whose plan an unanswered read changed answers busy with that cause, not bad_cursor",
+          "[certificates_discover]") {
+    FakeStore big, other;
+    for (int i = 0; i < 400; ++i)
+        big.certs.push_back("big-" + std::to_string(i));
+    other.certs.push_back("other-1");
+    // the settled plan, and the plan of a call whose plan read did not answer: the store it names is replaced by one
+    // status-only source that carries the cause, so the plan's ids differ
+    cd::Source missed;
+    missed.id = "scan:users";
+    missed.kind = "user";
+    missed.unanswered = "deadline_exceeded";
+    missed.read = [](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk c;
+        c.ok = false;
+        c.failure = {"inaccessible", "deadline_exceeded"};
+        return c;
+    };
+    std::vector<cd::Source> settled = {keyed("win:BIG", "machine", big), keyed("win:OTHER", "machine", other)};
+    std::vector<cd::Source> degraded = {settled[0], missed};
+    const auto env = [](const cd::Request& r, std::vector<cd::Source>* plan) { return env_for(r, plan, 96u << 10, 24u << 10); };
+
+    for (const std::map<std::string, std::string>& params :
+         {std::map<std::string, std::string>{}, std::map<std::string, std::string>{{"source_kinds", "machine"}}}) {
+        const auto first_req = request_of(params);
+        const Answer first = run(env(first_req, &settled), first_req);
+        REQUIRE_FALSE(first.cursor().empty());
+        auto next_params = params;
+        next_params["cursor"] = first.cursor();
+        const auto next_req = request_of(next_params);
+        // the read did not answer: the cursor that was sent comes back with busy and the read's cause, and no row is read
+        // (under `source_kinds`, which drops the status source itself, too)
+        const Answer refused = run(env(next_req, &degraded), next_req);
+        CHECK(refused.result.exit_code == 0);
+        REQUIRE(refused.rows.size() == 2);
+        CHECK(refused.cursor() == first.cursor());
+        CHECK(refused.trailer().starts_with("discover|busy|deadline_exceeded|seq=1|q="));
+        CHECK_FALSE(refused.result.slice_gap);
+        // asked again once it answers, the run goes on from where it was
+        const Answer after = run(env(next_req, &settled), next_req);
+        CHECK(after.trailer().starts_with("discover|ok|-|seq=2|"));
+        CHECK(after.count("cert") > 0);
+    }
+
+    // unanswered on both calls: the plan is the same, so the run goes on
+    const auto req = request_of();
+    const Answer first = run(env(req, &degraded), req);
+    REQUIRE_FALSE(first.cursor().empty());
+    const auto next_req = request_of({{"cursor", first.cursor()}});
+    CHECK(run(env(next_req, &degraded), next_req).trailer().starts_with("discover|ok|-|seq=2|"));
+    // unanswered when the cursor was made and answered afterwards: the plan changed under a settled read
+    const Answer stale = run(env(next_req, &settled), next_req);
+    CHECK(stale.trailer().starts_with("discover|invalid|bad_cursor|"));
+    CHECK(stale.result.exit_code == 1);
+}
+
 TEST_CASE("discover slices: an empty store and a filter that matches nothing still return coverage and a trailer",
           "[certificates_discover]") {
     FakeStore empty;

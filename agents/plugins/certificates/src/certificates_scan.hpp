@@ -1210,6 +1210,7 @@ struct DirVerdict {
     cd::Source s;
     s.id = std::move(id);
     s.kind = std::string(cd::kScanSourceKinds[0]);
+    s.unanswered = cd::unanswered_cause(status);
     s.read = [status = std::move(status), finished_gap](const std::string&, std::size_t, std::size_t) {
         cd::Chunk c;
         if (finished_gap)

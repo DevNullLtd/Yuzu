@@ -57,6 +57,7 @@ Source failing_source(std::string id, std::string kind, SourceStatus status) {
     Source s;
     s.id = std::move(id);
     s.kind = std::move(kind);
+    s.unanswered = unanswered_cause(status);
     s.read = [status](const std::string&, std::size_t, std::size_t) {
         Chunk c;
         c.ok = false;

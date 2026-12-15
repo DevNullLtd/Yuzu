@@ -137,6 +137,9 @@ struct WalkVolumes {
     /// Windows: the drives and ProfileList these volumes were judged from, so a scan stage of the same slice judges the same
     /// facts (read_once) instead of reading the list again.
     std::optional<scan::WindowsFacts> windows;
+    /// Windows: the cause of a ProfileList read that did not answer (ProfileListFacts::cause), which leaves no unit; the
+    /// disk stage says so and carries it (cd::Source::unanswered). Empty: it answered.
+    std::string unanswered{};
 };
 
 using scan::without_volume;
@@ -229,6 +232,7 @@ using scan::WinDrive;
     WalkVolumes v;
     v.os = fsr::Os::windows;
     scan::ProfileJudgement judged = scan::judge_profile_list(drives, facts);
+    v.unanswered = facts.cause;
     if (drives.empty()) // a running Windows device has a system drive: no letter is a drive list that could not be read
         v.notes.push_back({"walk:disks", {"inaccessible", "read_failed"}});
     if (const auto status = judged.status()) {
@@ -390,6 +394,10 @@ using LegFn = std::function<cd::FileLeg(const WalkUnit&, const std::function<boo
                               return plan;
                           }
                           const auto all = volumes();
+                          if (!all->unanswered.empty()) { // no unit: the disks were not walked, and why is the read's cause
+                              plan.push_back(note_source({"walk:disks", {"inaccessible", all->unanswered}}));
+                              return plan;
+                          }
                           for (const WalkUnit& unit : all->units)
                               plan.push_back(disk_source(unit, cd::paced(pruned(leg_for(unit, ctx.platform.stop), all), ctx.platform.pace),
                                                          ctx.links_are_gaps));

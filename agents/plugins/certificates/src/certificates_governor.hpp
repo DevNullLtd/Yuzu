@@ -19,7 +19,8 @@
 // total changes; a write the host refuses is made again with the next count. A key is absent until its event happens.
 // A count is a number: no path, cursor, row text or reason string.
 // `ok` and `gapped` are judged per slice: by the gaps that slice's own rows name, not by the trailer's `coverage`, which
-// also carries the gaps of prior slices.
+// also carries the gaps of prior slices. A continuation answered `busy` with the cause of a plan read that did not
+// answer (certificates_discover.hpp, Source::unanswered) is counted only when that cause is `call_in_progress`.
 #pragma once
 
 #include <file_search_load.hpp>
@@ -197,7 +198,7 @@ inline constexpr std::array<const char*, kOutcomeCount> kHeartbeatKeys = {
     "heartbeat.invalid",     "heartbeat.secret_refused", "heartbeat.failed", "heartbeat.load_yields"};
 
 /// The counter of one trailer: its status, its reason and whether the slice named no gap. Nothing for a pair the trailer
-/// does not make (a reason outside the closed busy pair is not counted as either).
+/// does not make (a `busy` reason outside the admission pair, a plan read's cause, is not counted).
 [[nodiscard]] constexpr std::optional<Outcome> outcome_of(std::string_view status, std::string_view reason,
                                                           bool complete) noexcept {
     if (status == "ok")

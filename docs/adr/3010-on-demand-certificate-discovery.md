@@ -516,7 +516,7 @@ the same plugin and under the same tier: every `scan` row is `StoredRowTier::For
 list of fixed roots, each one walk of one tree to a fixed depth, source kind `file` (a second `source_kinds`
 vocabulary: `discover` refuses `file` and `scan` refuses discover's seven, both with `bad_source_kinds`, so neither
 silently reads nothing). A cursor of one action is refused by the other because the plan it names differs; on
-Linux a changed list of local users is a changed plan (`bad_cursor`).
+Linux a changed list of local users is a changed plan (`bad_cursor`), except a change a read that did not answer made (D10c).
 
 **Gate.** `scan` is `ReadOnly` at `Security:Read` with risk `Medium` and `ExecuteGate::AdminOrApproval`,
 `StoredRowTier::ForensicsRead`, no continuation parameter (an approval covers one dispatch, a resumed slice is
@@ -756,6 +756,13 @@ certificate row (a plain row copy). A tier 2 file is read whole only on a certif
 block at the start of a line, a DER sequence or a keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing
 bytes in memory: the claim is that none is parsed or returned, not that none is read and not that every copy is wiped.
 
+**A plan read that did not answer is not a changed plan.** The reads that build a list of sources (the account list,
+the ProfileList, the certificate store names, the keychain search list) are bounded; one that did not answer
+(`deadline_exceeded`, `call_in_progress` or `abandoned_call_pending`) can change the list. A resumed stage whose
+plan such a read changed is answered `busy` with that cause and the cursor it was given, reading nothing, never
+`bad_cursor`. The residual: a cursor made while such a read was unanswered is refused with `bad_cursor` once the
+read answers. A caller whose `busy` persists starts the run again with no cursor.
+
 **OpenPGP and keybox files.** A packet stream (a binary file, or each decoded public key block) is framed from its first
 byte to its last before any certificate is emitted, and an OpenPGP object is delivered only from a file the read covered
 to its end: a file over the read window, or a read cut by the deadline, gives `walk_budget` or `deadline_exceeded` and no
@@ -906,7 +913,9 @@ plan, the notes (a mount the walk refuses, the user directories it leaves, a dis
 unit per local mount, or per fixed drive on Windows. A stage's plan is built only when a slice reaches it. The cursor names the
 stage and carries the plan hash of that stage only: a changed list in a stage already finished, or in the notes (which are
 read again from their first source, never refused), does not refuse the cursor, and a changed list in the current bound stage
-answers `bad_cursor`. A slice that ends between two stages, or whose next stage's plan throws, leaves a cursor at that stage
+answers `bad_cursor`, except a change made by a plan read that did not answer, which is answered `busy` with that read's
+cause and the cursor it was given and reads nothing (D10c); a ProfileList read that did not answer leaves no unit, and
+the disk stage says so in a `walk:disks` row that carries the cause. A slice that ends between two stages, or whose next stage's plan throws, leaves a cursor at that stage
 marked *plan not set*: it carries no hash, index or position, and the next slice builds that plan and starts the stage from its
 first source. A plan that throws again answers `internal_error` with `plan_failed`, and the cursor that was sent stays the one to
 send. The cursor is sealed under its own label (`yuzu.certificates.walk.cursor`), so a `discover` or `scan` cursor never opens as
