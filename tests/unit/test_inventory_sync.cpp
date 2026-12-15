@@ -8270,8 +8270,8 @@ TEST_CASE("component sweep: a slice end with its cursor is an ok answer that car
     CHECK(given_up.rows.size() == 1);
 
     // contradictions are malformed, and keep nothing
-    const auto malformed = [&](const std::string& text, YuzuResultStatus st = kConstrained,
-                               YuzuResultCompleteness completeness = kPartial) {
+    const auto malformed = [&](const std::string& text, YuzuResultStatus st = YUZU_RESULT_STATUS_CONSTRAINED,
+                               YuzuResultCompleteness completeness = YUZU_RESULT_COMPLETENESS_PARTIAL) {
         const auto a = classify_component_sweep(slice_call(text, st, completeness), all);
         CHECK(a.status == Status::constrained);
         CHECK(a.token == "malformed");
