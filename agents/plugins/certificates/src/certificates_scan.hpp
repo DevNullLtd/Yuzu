@@ -348,13 +348,14 @@ inline constexpr std::array<shc::Kind, 6> kRelativeKinds = {shc::Kind::crl,     
 /// and no object. Every other label is counted by the framing and never decoded. The decoded bodies are wiped on every
 /// exit; each object holds its own copy of its body (object_of), which the driver wipes when it is done with the item.
 /// The framing spends the file's budget: a refusal keeps the blocks framed before it and is a gap with the budget's reason.
+/// Each framed block is decoded by the one decoder of its label, none of which reads the budget, so a refusal in the
+/// framing drops no block it admitted.
 inline void add_pem_relatives(std::string_view text, cd::ParsedFile& out, shc::Budget& budget) {
     const shc::PemScan scan = shc::scan_pem_relatives(text, budget); // each decoded body is a SecretBytes: wiped when the scan ends
     for (const shc::PemBlock& block : scan.blocks) {
         const shc::Kind kind = *shc::relative_pem_kind(block.label); // scan_pem_relatives frames no other label
-        if (!block.der || !first_accepting(block.der->view(), std::span<const shc::Kind>(&kind, 1), budget)) {
-            if (!budget.ok()) // refused by the budget, not malformed: named below, and the file's read ends
-                break;
+        if (!block.der ||
+            !ssh::decode_object(kind, as_bytes(block.der->view()), std::nullopt, budget).walked_as_certificate) {
             cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
             continue;
         }

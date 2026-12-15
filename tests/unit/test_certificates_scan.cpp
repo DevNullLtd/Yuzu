@@ -1477,6 +1477,44 @@ TEST_CASE("scan parser: a PEM file with more blocks than the cap is the cap's ob
     CHECK(std::ranges::any_of(crls.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "resource_exhausted"; }));
 }
 
+TEST_CASE("scan parser: a capped PEM file of relative blocks delivers the blocks framed before the refusal",
+          "[certificates_scan][parser][pem][budget]") {
+    const auto list = rv::from_hex(rv::kCrlHex);
+    const std::string crl = pem_block("X509 CRL", std::string(list.begin(), list.end()));
+    const std::string cert = pem_of(raw_of(corpus::kRsaLeafHex));
+    const auto capped = [](const std::string& text) {
+        yuzu::shared::SecretBytes scratch;
+        sc::Budget budget = sc::budget_with_cap(3);
+        return scan::parse_scan_file("lists.pem", text, budget, scratch, nullptr);
+    };
+    const auto past_the_cap = [](const cd::ParsedFile& f) {
+        return f.gaps.size() == 1 && f.gaps[0].state == "partial" && f.gaps[0].reason == "resource_exhausted";
+    };
+    const auto at = capped(crl + crl + crl);
+    CHECK(at.objects.size() == 3);
+    CHECK(at.gaps.empty()); // the control: exactly the cap is complete
+    const auto past = capped(crl + crl + crl + crl);
+    CHECK(past.objects.size() == 3);
+    CHECK(past_the_cap(past));
+    // certificate blocks and lists that pass the cap together: the certificates, then the lists framed before the cap
+    const auto mixed = capped(cert + cert + crl + crl);
+    REQUIRE(mixed.objects.size() == 3);
+    CHECK(mixed.objects[2].kind == sc::Kind::crl);
+    CHECK(past_the_cap(mixed));
+    // a stop raised in the framing delivers the blocks framed before it
+    int total = 0;
+    REQUIRE(scan::parse_scan_file("lists.pem", crl + crl + crl, [&] { ++total; return false; }).objects.size() == 3);
+    bool cut_in_the_framing = false;
+    for (int k = 0; k < total; ++k) {
+        int asked = 0;
+        const auto got = scan::parse_scan_file("lists.pem", crl + crl + crl, [&] { return ++asked > k; });
+        REQUIRE(got.gaps.size() == 1);
+        CHECK(got.gaps[0].reason == "deadline_exceeded");
+        cut_in_the_framing = cut_in_the_framing || (!got.objects.empty() && got.objects.size() < 3);
+    }
+    CHECK(cut_in_the_framing);
+}
+
 TEST_CASE("scan parser: the PKCS#7 blocks of one PEM file share the one cap, and each says so past it",
           "[certificates_scan][parser][pem][budget]") {
     const auto blocks = [](std::initializer_list<std::size_t> counts) {
