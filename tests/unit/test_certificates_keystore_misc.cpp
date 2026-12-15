@@ -22,6 +22,7 @@
 
 #include "certificates_keystore_nss.hpp"
 #include "certificates_scan.hpp"
+#include "cert_budget_shims.hpp"
 
 #include "certificates_keystore_fixtures.hpp"
 

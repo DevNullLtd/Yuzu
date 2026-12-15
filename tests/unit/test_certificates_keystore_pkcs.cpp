@@ -40,6 +40,7 @@
 
 #include "certificates_keystore_pkcs.hpp"
 #include "certificates_scan.hpp"
+#include "cert_budget_shims.hpp"
 
 #include "cert_corpus_fixtures.hpp"
 #include "certificates_keystore_fixtures.hpp"
@@ -521,8 +522,7 @@ TEST_CASE("pkcs12 resume: a resume inside a file parses it again with a fresh bu
     root.root = "/r";
     root.store_id = "/r";
     root.admit = yuzu::certificates_scan::candidate;
-    root.parse = [&](const std::string& name, std::string_view file_bytes) {
-        auto budget = sc::production_budget({}, {}); // what scan_parser builds per call: a fresh one for each parse of a file
+    root.parse = [&](const std::string& name, std::string_view file_bytes, yuzu::shared::cert::Budget& budget) {
         yuzu::shared::SecretBytes scratch;
         auto parsed = yuzu::certificates_scan::parse_scan_file(name, file_bytes, budget, scratch, nullptr);
         ++parses;

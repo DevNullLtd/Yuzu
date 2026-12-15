@@ -2027,7 +2027,7 @@ TEST_CASE("walk acceptance: the disk unit opens only the files scan's candidate 
     root.kind = "disk";
     root.root = "/r";
     root.store_id = "/r";
-    root.parse = scan::scan_parser({}, nullptr);
+    root.parse = scan::scan_parser(nullptr);
     const cd::ReadFn read_all = cd::file_reader(root, open.leg());
     for (std::string position;;) {
         const cd::Chunk c = read_all(position, 256, 1u << 24);

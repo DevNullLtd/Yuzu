@@ -786,21 +786,12 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     return out;
 }
 
-/// The same, for one file with a fresh production budget that asks `stop` before every derivation. `scan_parser` calls
-/// it with the delivered password, or none for a per-user root; a test may leave both defaults.
-[[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string_view bytes,
-                                                    const std::function<bool()>& stop = {},
-                                                    const char* operator_password = nullptr) {
-    shc::Budget budget = shc::production_budget({}, stop);
-    yuzu::shared::SecretBytes scratch;
-    return parse_scan_file(name, bytes, budget, scratch, operator_password);
-}
-
-/// The FileParser of a scan root: each file is parsed with a read budget of its own and the action's stop predicate. The
-/// closure holds `operator_password` for as long as the plan lives, which is the execute call that read it.
-[[nodiscard]] inline cd::FileParser scan_parser(std::function<bool()> stop, const char* operator_password) {
-    return [stop = std::move(stop), operator_password](const std::string& name, std::string_view bytes) {
-        return parse_scan_file(name, bytes, stop, operator_password);
+/// The FileParser of a scan root: each file is parsed under the read budget the slice driver built for it. The closure
+/// holds `operator_password` for as long as the plan lives, which is the execute call that read it.
+[[nodiscard]] inline cd::FileParser scan_parser(const char* operator_password) {
+    return [operator_password](const std::string& name, std::string_view bytes, shc::Budget& budget) {
+        yuzu::shared::SecretBytes scratch;
+        return parse_scan_file(name, bytes, budget, scratch, operator_password);
     };
 }
 
@@ -808,7 +799,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
 /// Mach-O image, each with its role and `authenticode` or `macho` as the format. A PE blob is read without the zero
 /// padding of its table entry (detail::without_pe_padding); a Mach-O blob is read as it is. Nothing is verified.
 [[nodiscard]] inline cd::SignatureParser signature_parser() {
-    return [](const std::string&, cd::BinaryFormat format, std::string_view blob) {
+    return [](const std::string&, cd::BinaryFormat format, std::string_view blob, shc::Budget&) {
         if (format == cd::BinaryFormat::pe)
             return detail::signed_data_objects(detail::without_pe_padding(blob), "authenticode");
         return detail::signed_data_objects(blob, "macho");
@@ -1244,13 +1235,12 @@ retyped_listings(cd::FileLeg leg, std::function<void(const std::string& dir, std
 /// `accounts` null: an account list that is not known, so no directory is machine and the delivered password reaches none
 /// (the seam fails closed by default). Without a password the rule is the same either way.
 [[nodiscard]] inline std::function<const cd::DirRule*(std::string_view)>
-scan_dir_rule(const ScanRoot& root, const std::function<bool()>& stop, const char* operator_password,
-              std::shared_ptr<const Accounts> accounts) {
+scan_dir_rule(const ScanRoot& root, const char* operator_password, std::shared_ptr<const Accounts> accounts) {
     if (!accounts)
         accounts = std::make_shared<const Accounts>(Accounts{.complete = false});
     cd::DirRule with_password;
     if (operator_password != nullptr)
-        with_password.parse = scan_parser(stop, operator_password);
+        with_password.parse = scan_parser(operator_password);
     return [path = root.path, dedicated = static_cast<bool>(root.admit), accounts = std::move(accounts), skip = cd::DirRule{.skip = true},
             with_password = std::move(with_password), password = operator_password != nullptr,
             keys = std::array<cd::DirRule, 2>{{{false, ssh::ssh_user_dir_admit, ssh::key_dir_parser(), ssh::ssh_key_sibling, true},
@@ -1280,11 +1270,11 @@ scan_dir_rule(const ScanRoot& root, const std::function<bool()>& stop, const cha
     fr.kind = std::string(cd::kScanSourceKinds[0]);
     fr.root = root.path;
     fr.store_id = root.path;
-    fr.parse = root.admit ? ssh::key_dir_parser() : scan_parser(leg.stop, nullptr);
+    fr.parse = root.admit ? ssh::key_dir_parser() : scan_parser(nullptr);
     fr.depth = root.depth;
     fr.user = root.user;
     fr.admit = root.admit ? root.admit : std::function<cd::Admit(const std::string&)>(candidate);
-    fr.dir_rule = scan_dir_rule(root, leg.stop, operator_password, std::move(accounts));
+    fr.dir_rule = scan_dir_rule(root, operator_password, std::move(accounts));
     fr.owner = root.owner;
     if (root.key_sibling)
         fr.key_sibling = ssh::ssh_key_sibling;

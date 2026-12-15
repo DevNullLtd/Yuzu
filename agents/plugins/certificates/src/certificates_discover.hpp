@@ -617,8 +617,9 @@ inline void assign_der(FileObject& o, const Range& r) {
     return d;
 }
 
-/// Reads `bytes`, a view of the buffer that holds the file: the parser keeps no copy of it.
-using FileParser = std::function<ParsedFile(const std::string& name, std::string_view bytes)>;
+/// Reads `bytes`, a view of the buffer that holds the file: the parser keeps no copy of it. `budget` is the file's read
+/// budget, built by the slice driver for this one file on the action's stop, and spent by every decoder the parser calls.
+using FileParser = std::function<ParsedFile(const std::string& name, std::string_view bytes, sc::Budget& budget)>;
 
 struct FileLeg {
     fsw::FsOps fs;
@@ -709,8 +710,10 @@ enum class BinaryFormat : std::uint8_t {
 
 /// The certificates one signature blob of an image carries, in the form of a file parse. `blob` is the bytes of ONE range;
 /// the reader holds them in a SecretBytes, which wipes its block when the read is done, so the parser keeps nothing. Offsets of the objects it
-/// returns are relative to the blob: the reader adds the blob's place in the file.
-using SignatureParser = std::function<ParsedFile(const std::string& name, BinaryFormat format, std::string_view blob)>;
+/// returns are relative to the blob: the reader adds the blob's place in the file. `budget` is the image's: one for every
+/// signature region of the image, so the limits hold across the regions together.
+using SignatureParser =
+    std::function<ParsedFile(const std::string& name, BinaryFormat format, std::string_view blob, sc::Budget& budget)>;
 
 /// What a root does in one directory below itself (FileRoot::dir_rule): the verdict of the one classifier, as the file source
 /// consumes it. `skip`: the directory is another source's, or is never entered, so no file in it is opened, sniffed or
@@ -1118,7 +1121,8 @@ struct Located {
         // ended short (a header read made through the locator's Source, the first or the second read of a region) is
         // classified by ended_short BEFORE the locator's own error or any compare is looked at, and the file ends with
         // that alone: nothing read so far is parsed or reported. The action's stop is the existing `cut(path)` and
-        // nowhere else: no gap, the cursor does not pass the file, the next slice reads it again from the same position.
+        // nowhere else, whether it ends a read or reaches a decoder through the image's budget: no gap, the cursor does
+        // not pass the file, the next slice reads it again from the same position.
         // An image with no signature or an ad hoc one has no region, so it yields nothing and no gap. A certificate table
         // with an entry of another type than PKCS#7 is partial|format_unsupported, and one with more PKCS#7 entries than the
         // locator lists is partial|walk_budget with the listed ones read. The objects of every region together are at most
@@ -1146,6 +1150,7 @@ struct Located {
             Found f;
             f.path = path;
             f.stamp = stamp;
+            sc::Budget budget = sc::production_budget(leg.now, leg.stop); // one for the image's regions together
             // what the locator left out is a gap before any blob is read: the file is partial whatever the blobs hold
             if (located->other_type) // a certificate-table entry that is no PKCS#7 SignedData is not read
                 detail::push_unique(f.parsed.gaps, {"partial", "format_unsupported"});
@@ -1172,7 +1177,9 @@ struct Located {
                     return ended_short();
                 if (first != second) // both buffers are in memory: compared as they are
                     return emit_gap(path, {"partial", "store_changed_during_read"});
-                ParsedFile parsed = root.parse_signature(name, format, first.view());
+                ParsedFile parsed = root.parse_signature(name, format, first.view(), budget);
+                if (budget.stopped() == sc::BudgetStop::stop) // the action's stop cut the decode: as a cut read, the next slice reads the image again
+                    return cut(path);
                 for (FileObject& o : parsed.objects) {
                     if (f.parsed.objects.size() >= sc::kMaxCertsPerSource) {
                         detail::push_unique(f.parsed.gaps, {"partial", "walk_budget"});
@@ -1299,7 +1306,8 @@ struct Located {
                     return emit_gap(path, {"partial", "owner_or_link_refused"});
                 if (read.stop != rd::ReadStop::complete) // a file over the window, or out of time: what was read is parsed
                     f.parsed.gaps.push_back({"partial", read.stop == rd::ReadStop::budget_bytes ? "walk_budget" : "deadline_exceeded"});
-                ParsedFile parsed = (rule != nullptr && rule->parse ? rule->parse : root.parse)(name, read.bytes.view());
+                sc::Budget budget = sc::production_budget(leg.now, leg.stop); // a fresh budget for each file
+                ParsedFile parsed = (rule != nullptr && rule->parse ? rule->parse : root.parse)(name, read.bytes.view(), budget);
                 // a parser answers deadline_exceeded only when the action's stop cut it (a key derivation): the file
                 // is parsed whole by a later slice, not in part now
                 if (tries_remain() &&

@@ -35,6 +35,7 @@
 
 #include "certificates_discover.hpp"
 #include "certificates_scan.hpp"
+#include "cert_budget_shims.hpp"
 #include "certificates_ssh_openpgp.hpp"
 #include "certificates_walk.hpp"
 
@@ -396,7 +397,7 @@ struct Tree {
 /// The parser of a signature blob in the ranged cases: one object, the blob's own bytes, so that only the reads are under
 /// test. The cases that read a real signature use scan::signature_parser, through scan::scan_source.
 cd::SignatureParser blob_parser() {
-    return [](const std::string&, cd::BinaryFormat, std::string_view blob) {
+    return [](const std::string&, cd::BinaryFormat, std::string_view blob, yuzu::shared::cert::Budget&) {
         cd::ParsedFile out;
         cd::FileObject o;
         cd::assign_der(o, blob);
@@ -412,7 +413,7 @@ cd::FileRoot carried_root(const std::string& root, const cd::FileLeg&) {
     r.kind = "file";
     r.root = root;
     r.store_id = root;
-    r.parse = [](const std::string&, std::string_view) { return cd::ParsedFile{}; };
+    r.parse = [](const std::string&, std::string_view, yuzu::shared::cert::Budget&) { return cd::ParsedFile{}; };
     r.parse_signature = blob_parser();
     r.admit = [](const std::string&) { return cd::Admit::sniff; };
     r.sniff_hit = [](std::string_view) { return false; };
@@ -461,7 +462,7 @@ Walked walk_root_parsed(Tree& tree, cd::SignatureParser parser) {
 
 /// A stand-in signature parser that yields `n` objects from every blob, each its own (a SignedData holding many certificates).
 cd::SignatureParser many_objects_parser(std::size_t n) {
-    return [n](const std::string&, cd::BinaryFormat, std::string_view blob) {
+    return [n](const std::string&, cd::BinaryFormat, std::string_view blob, yuzu::shared::cert::Budget&) {
         cd::ParsedFile out;
         for (std::size_t i = 0; i < n; ++i) {
             cd::FileObject o;
@@ -1069,7 +1070,7 @@ TEST_CASE("carried ranged: a second region that cannot be read, and a parser tha
     // the blocks the parser sees: the region's own block (a view of it is what the parser gets) and the block of the object it makes
     std::vector<const void*> blocks;
     bool throws = false;
-    const cd::SignatureParser parser = [&blocks, &throws](const std::string&, cd::BinaryFormat, std::string_view blob) {
+    const cd::SignatureParser parser = [&blocks, &throws](const std::string&, cd::BinaryFormat, std::string_view blob, yuzu::shared::cert::Budget&) {
         blocks.push_back(blob.data());
         cd::ParsedFile out;
         cd::FileObject o;
@@ -1302,12 +1303,14 @@ TEST_CASE("carried roles: the zero padding of a PE table entry is not read as a 
     }
     SECTION("a Mach-O blob is read as it is: one trailing zero byte is still the gap") {
         std::string blob = pki.blob + Bytes(1, '\0');
-        const cd::ParsedFile parsed = scan::signature_parser()("", cd::BinaryFormat::macho, blob);
+        auto budget = yuzu::shared::cert::production_budget({}, {});
+        const cd::ParsedFile parsed = scan::signature_parser()("", cd::BinaryFormat::macho, blob, budget);
         CHECK(has_gap(parsed.gaps, "partial", "format_unsupported"));
     }
     SECTION("the same one byte after a PE blob is not") {
         std::string blob = pki.blob + Bytes(1, '\0');
-        const cd::ParsedFile parsed = scan::signature_parser()("", cd::BinaryFormat::pe, blob);
+        auto budget = yuzu::shared::cert::production_budget({}, {});
+        const cd::ParsedFile parsed = scan::signature_parser()("", cd::BinaryFormat::pe, blob, budget);
         CHECK(parsed.gaps.empty());
         CHECK(parsed.objects.size() == 4);
     }

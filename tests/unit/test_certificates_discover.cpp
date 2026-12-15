@@ -1404,7 +1404,7 @@ cd::FileLeg one_file_leg(const std::string& text) {
 /// that object owns in `der_block`.
 cd::FileRoot one_object_root(std::size_t der_size, std::optional<cd::SourceStatus> gap, const void*& der_block) {
     return cd::FileRoot{"test:/certs", "trust", "/certs", "/certs",
-                        [der_size, gap, &der_block](const std::string&, std::string_view) {
+                        [der_size, gap, &der_block](const std::string&, std::string_view, yuzu::shared::cert::Budget&) {
                             cd::ParsedFile parsed;
                             cd::FileObject o;
                             const std::vector<unsigned char> der(der_size, 0x5a);
@@ -2086,7 +2086,7 @@ cd::FileRoot one_object_root(const std::string& root) {
     r.kind = "file";
     r.root = root;
     r.store_id = root;
-    r.parse = [](const std::string&, std::string_view) {
+    r.parse = [](const std::string&, std::string_view, yuzu::shared::cert::Budget&) {
         cd::ParsedFile parsed;
         parsed.objects.push_back(object_with_der({0x30, 0x00}));
         return parsed;
@@ -2158,7 +2158,7 @@ TEST_CASE("file source dir_rule: the rule's names, parser and owner rule replace
     cd::DirRule rule;
     rule.dir_owner = true;
     rule.admit = [](const std::string& name) { return name.ends_with(".pem") ? cd::Admit::read : cd::Admit::skip; };
-    rule.parse = [&rule_parses](const std::string&, std::string_view) {
+    rule.parse = [&rule_parses](const std::string&, std::string_view, yuzu::shared::cert::Budget&) {
         ++rule_parses;
         cd::ParsedFile parsed;
         parsed.objects.push_back(object_with_der({0x30, 0x00}));

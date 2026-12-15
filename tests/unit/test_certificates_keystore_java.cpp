@@ -35,6 +35,7 @@
 #include "certificates_keystore_java.hpp"
 #include "certificates_keystore_pkcs.hpp"
 #include "certificates_scan.hpp"
+#include "cert_budget_shims.hpp"
 
 #include "certificates_keystore_fixtures.hpp"
 #include "certificates_operator_password_fixtures.hpp"

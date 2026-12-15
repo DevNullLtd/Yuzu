@@ -132,7 +132,7 @@ cd::FileLeg real_leg() {
 cd::FileRoot root_of(const fs::path& path) {
     const std::string p = path.string();
     return cd::FileRoot{"test:" + p, "trust", p, p,
-                        [](const std::string& name, std::string_view bytes) { return cd::parse_cert_file(name, bytes); }};
+                        [](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) { return cd::parse_cert_file(name, bytes); }};
 }
 
 struct Walked {
@@ -672,7 +672,7 @@ TEST_CASE("discover file leg: file.birth comes from the creation time the read s
         leg.now = [] { return std::chrono::steady_clock::now(); };
         leg.fs.now = leg.now;
         const cd::FileRoot root{"test:/certs", "trust", "/certs", "/certs",
-                                [](const std::string& name, std::string_view bytes) { return cd::parse_cert_file(name, bytes); }};
+                                [](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) { return cd::parse_cert_file(name, bytes); }};
         const cd::Chunk chunk = cd::file_reader(root, leg)("", 256, 1u << 24);
         REQUIRE(chunk.items.size() == 1);
         std::vector<std::string> out;
@@ -719,7 +719,7 @@ TEST_CASE("discover file leg: a directory over the listing cap is skipped whole 
     leg.now = [] { return std::chrono::steady_clock::now(); };
     leg.fs.now = leg.now;
     const cd::FileRoot root{"test:/certs", "trust", "/certs", "/certs",
-                            [](const std::string& name, std::string_view bytes) { return cd::parse_cert_file(name, bytes); }};
+                            [](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) { return cd::parse_cert_file(name, bytes); }};
     const cd::Chunk chunk = cd::file_reader(root, leg)("", 256, 1u << 24);
     CHECK(chunk.ok);
     CHECK(chunk.items.empty());

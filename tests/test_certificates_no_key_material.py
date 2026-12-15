@@ -1564,7 +1564,7 @@ def self_check() -> list[str]:
                     "  const char* pw = password_of(candidate, operator_password);\n"
                     "  const bool given = operator_password != nullptr;\n"
                     "  auto keep = [stop, operator_password] { return stop(); };\n"
-                    "  with_password.parse = scan_parser(stop, operator_password);\n"
+                    "  with_password.parse = scan_parser(operator_password);\n"
                     "  // operator_password is never logged: spdlog::warn(operator_password)\n"
                     "  auto doc = \"operator_password never throw std::string(operator_password)\";\n"
                     "  return OpenedWith::operator_password;\n"

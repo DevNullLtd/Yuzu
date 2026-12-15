@@ -283,7 +283,7 @@ namespace detail {
 /// keyring), and a file opened by name that holds no key and is not blank is `unsupported`, except a keybox that frames
 /// whole with no key blob (the file GnuPG writes on its first use), which says nothing.
 [[nodiscard]] inline cd::FileParser key_dir_parser() {
-    return [](const std::string& name, std::string_view bytes) {
+    return [](const std::string& name, std::string_view bytes, ::yuzu::shared::cert::Budget&) {
         const std::string lower = detail::ascii_lower(name);
         const KeyFormat format = ssh_grammar_of(lower) ? KeyFormat::ssh : lower.ends_with(".kbx") ? KeyFormat::keybox : KeyFormat::openpgp;
         return parse_key_file(name, bytes, format, true);
