@@ -122,7 +122,9 @@ definition's id, but only when it is a valid identifier, and for a duplicate id 
   `DuplicateQueryName`; a receiver may merge such names into one parameter). A space is already
   refused as a bad name, so in practice only `.`, `-` and `_` differ.
 - Headers: a token name without `_`, at most 256 bytes (a receiver may read `_` as `-`, so
-  `X_Api_Key` is refused as `BadHeaderName`; the same holds for the wire key carrier header);
+  `X_Api_Key` is refused as `BadHeaderName`; the same holds for the wire key carrier header, and
+  the renderer applies the rule to the connection's `ApiKeyHeader` name too, refusing `_` there
+  as `BadAuthHeader`);
   not on the reserved list (below); no repeat, ignoring case; no wire key. A header value's
   worst-case length, counting a String variable at
   its `max_len`, an Integer at 20 bytes and a Boolean at 5, is at most 4096 bytes, and a
@@ -237,9 +239,11 @@ it is total on one that was never validated, and a definition it cannot render a
   header-carrier definition, a header or query value, `$wire_key` outside a body carrier) gives
   `BadDefinition`.
 - Auth check: `None`, `Basic` and `BearerStatic` take no header name here (`BadAuthHeader` if one
-  is given). `ApiKeyHeader` takes a token that is not reserved (`BadAuthHeader`) and is not a
-  header of the request or the carrier header, ignoring case (`AuthHeaderClash`). The check never
-  applies a credential: `RenderedRequest` holds the scheme and the header name and no secret.
+  is given). `ApiKeyHeader` takes a token without `_` that is not reserved (`BadAuthHeader`: the
+  header name rule of definition headers, `is_request_header_name` and `header_reserved`) and is
+  not a header of the request or the carrier header, ignoring case (`AuthHeaderClash`). The
+  check never applies a credential: `RenderedRequest` holds the scheme and the header name and
+  no secret.
 - Digest bytes: `canonical_variable_bytes` runs the value checks, then for each variable in name
   order writes `u32be(len) name`, `u32be(len) type-name` (`string`, `integer` or `boolean`) and
   `u32be(len) value`. The wire key, the auth, the definition id and the registry version are not
