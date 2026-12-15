@@ -25,10 +25,14 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -41,6 +45,52 @@ namespace busy {
 inline constexpr std::string_view kCallInProgress = "call_in_progress";
 inline constexpr std::string_view kDevice = "device_busy";
 } // namespace busy
+
+using SteadyClock = std::chrono::steady_clock;
+
+/// When a family's slot was taken: the busy line of a call the slot refused says how long the holder has had it, so a
+/// call that has not returned shows in the log. One per family; empty while no holder has stamped it.
+class HeldSince {
+public:
+    void set(SteadyClock::time_point now) noexcept { at_.store(now.time_since_epoch().count()); }
+    void clear() noexcept { at_.store(kEmpty); }
+    [[nodiscard]] std::optional<std::chrono::milliseconds> age(SteadyClock::time_point now) const noexcept {
+        const auto at = at_.load();
+        if (at == kEmpty)
+            return std::nullopt;
+        const auto held = now - SteadyClock::time_point(SteadyClock::duration(at));
+        return std::max(std::chrono::duration_cast<std::chrono::milliseconds>(held), std::chrono::milliseconds::zero());
+    }
+
+private:
+    static constexpr auto kEmpty = std::numeric_limits<SteadyClock::rep>::min();
+    std::atomic<SteadyClock::rep> at_{kEmpty};
+};
+
+/// One call's part in its family's stamp, for as long as the call runs. Declare it AFTER the slot's hold, so it is
+/// cleared while the slot is still this call's. A call that holds the slot stamps it; a call the slot refused reads the
+/// holder's age (`held_for`) and stamps nothing.
+class HoldStamp {
+public:
+    HoldStamp(HeldSince& since, bool held, SteadyClock::time_point now) noexcept
+        : since_(held ? &since : nullptr), refused_(held ? std::nullopt : since.age(now)) {
+        if (since_)
+            since_->set(now);
+    }
+    ~HoldStamp() {
+        if (since_)
+            since_->clear();
+    }
+    HoldStamp(const HoldStamp&) = delete;
+    HoldStamp& operator=(const HoldStamp&) = delete;
+
+    /// How long the holder had the slot when this call was refused; empty for a holder or an unstamped slot.
+    [[nodiscard]] std::optional<std::chrono::milliseconds> held_for() const noexcept { return refused_; }
+
+private:
+    HeldSince* since_;
+    std::optional<std::chrono::milliseconds> refused_;
+};
 
 /// The admission of one call. `slot_admitted` is the family slot's answer (the hold is true); `device_busy` runs the load
 /// check and answers true when it refuses the call, and is asked only of a call the slot admitted. Empty `device_busy`:
@@ -78,27 +128,35 @@ namespace detail {
 
 } // namespace detail
 
-/// One line for one governed event of a call. Never throws: a log that cannot be written is not worth ending a call.
-inline void log_event(std::string_view action, std::string_view token) noexcept {
+/// One line for one governed event of a call; `held` adds `held_ms=<n>`, a number. Never throws: a log that cannot be
+/// written is not worth ending a call.
+inline void log_event(std::string_view action, std::string_view token,
+                      std::optional<std::chrono::milliseconds> held = std::nullopt) noexcept {
     try {
         if (!detail::is_log_token(action))
             action = "unlisted";
         if (!detail::is_log_token(token))
             token = "unlisted";
-        spdlog::log(detail::level_of(token), "certificates: {} {}", action, token);
+        if (held)
+            spdlog::log(detail::level_of(token), "certificates: {} {} held_ms={}", action, token, held->count());
+        else
+            spdlog::log(detail::level_of(token), "certificates: {} {}", action, token);
     } catch (...) { // NOLINT(bugprone-empty-catch)
     }
 }
 
-/// The line for a call's answer: the trailer's status, then its reason when it has one.
-inline void log_answer(std::string_view action, std::string_view status, std::string_view reason) noexcept {
+/// The line for a call's answer: the trailer's status, then its reason when it has one. A `busy|call_in_progress` line
+/// carries `held`, the age of the holder's slot, when the call read one.
+inline void log_answer(std::string_view action, std::string_view status, std::string_view reason,
+                       std::optional<std::chrono::milliseconds> held = std::nullopt) noexcept {
     try {
         std::string token(status);
         if (!reason.empty() && reason != "-") {
             token += '|';
             token += reason;
         }
-        log_event(action, token);
+        const bool refused_by_slot = status == "busy" && reason == busy::kCallInProgress;
+        log_event(action, token, refused_by_slot ? held : std::nullopt);
     } catch (...) { // NOLINT(bugprone-empty-catch)
     }
 }

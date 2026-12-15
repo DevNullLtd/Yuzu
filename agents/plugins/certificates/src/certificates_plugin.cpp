@@ -2355,9 +2355,17 @@ yuzu::certificates_discover::PlatformCtx slice_platform(std::chrono::steady_cloc
 /// binds the host's storage, `shutdown` unbinds it.
 yuzu::certificates_governor::Heartbeat g_heartbeat;
 
+/// The stamp of each family's slot (certificates_governor.hpp, HeldSince), indexed by ActionSlotId.
+std::array<yuzu::certificates_governor::HeldSince, 4> g_held_since;
+
+yuzu::certificates_governor::HeldSince& held_since(yuzu::agent::ActionSlotId id) {
+    return g_held_since[static_cast<std::size_t>(id)];
+}
+
 /// The one place a call's answer is governed after the slice: its log line and its counter.
-void governed_answer(std::string_view action, const yuzu::certificates_discover::SliceResult& result) noexcept {
-    yuzu::certificates_governor::log_answer(action, result.status, result.reason);
+void governed_answer(std::string_view action, const yuzu::certificates_discover::SliceResult& result,
+                     std::optional<std::chrono::milliseconds> held) noexcept {
+    yuzu::certificates_governor::log_answer(action, result.status, result.reason, held);
     g_heartbeat.count_answer(result.status, result.reason, !result.slice_gap);
 }
 
@@ -2370,8 +2378,11 @@ int run_slice_action(YuzuPluginContext* plugin_ctx, yuzu::CommandContext& ctx, y
     const std::string_view action = scan ? "scan" : "discover";
     yuzu::certificates_governor::log_event(action, "start");
     // The family's slot, held for the whole call: a second call of the family is answered `busy` ahead of any plan.
-    const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(
-        scan ? yuzu::agent::ActionSlotId::certificates_scan : yuzu::agent::ActionSlotId::certificates_discover);
+    const yuzu::agent::ActionSlotId family =
+        scan ? yuzu::agent::ActionSlotId::certificates_scan : yuzu::agent::ActionSlotId::certificates_discover;
+    const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(family);
+    const yuzu::certificates_governor::HoldStamp stamp(held_since(family), static_cast<bool>(hold),
+                                                       std::chrono::steady_clock::now());
     cd::Request req = cd::parse_request([&](std::string_view name) { return std::string(params.get(name)); },
                                         scan ? std::span<const std::string_view>(cd::kScanSourceKinds)
                                              : std::span<const std::string_view>(cd::kSourceKinds));
@@ -2402,7 +2413,7 @@ int run_slice_action(YuzuPluginContext* plugin_ctx, yuzu::CommandContext& ctx, y
     env.stop = platform.stop;
     env.decode = yuzu::certificates_ssh_openpgp::decode_object;
     const cd::SliceResult result = cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); });
-    governed_answer(action, result);
+    governed_answer(action, result, stamp.held_for());
     return result.exit_code;
 }
 
@@ -2421,6 +2432,8 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
     yuzu::certificates_governor::log_event("walk", "start");
     // The walk slot, held for the whole call: a second walk is answered `busy` ahead of any plan.
     const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_walk);
+    const yuzu::certificates_governor::HoldStamp stamp(held_since(yuzu::agent::ActionSlotId::certificates_walk),
+                                                       static_cast<bool>(hold), std::chrono::steady_clock::now());
 #if defined(__APPLE__)
     const yuzu::shared::DatalessMaterializationOff dataless;
     const bool view_ok = dataless.engaged();
@@ -2468,7 +2481,7 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
     yuzu::certificates_governor::log_load("walk", load.report(), result.status);
     if (load.report().yielded)
         g_heartbeat.count(yuzu::certificates_governor::Outcome::load_yield);
-    governed_answer("walk", result);
+    governed_answer("walk", result, stamp.held_for());
     return result.exit_code;
 }
 
@@ -2480,6 +2493,8 @@ int run_protocols(yuzu::CommandContext& ctx, yuzu::Params params) {
     yuzu::certificates_governor::log_event("protocols", "start");
     const yuzu::agent::ActionSlotHold hold =
         yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_protocols);
+    const yuzu::certificates_governor::HoldStamp stamp(held_since(yuzu::agent::ActionSlotId::certificates_protocols),
+                                                       static_cast<bool>(hold), std::chrono::steady_clock::now());
     const cp::ProtoRequest req =
         cp::parse_protocols_request([&](std::string_view name) { return std::string(params.get(name)); });
     cp::ProtoEnv env;
@@ -2500,7 +2515,7 @@ int run_protocols(yuzu::CommandContext& ctx, yuzu::Params params) {
     env.make_boundaries = [](std::chrono::steady_clock::time_point deadline) { return cp::make_os_boundaries(deadline); };
     env.clock = [] { return std::chrono::steady_clock::now(); };
     const auto result = cp::run_protocols_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); });
-    governed_answer("protocols", result);
+    governed_answer("protocols", result, stamp.held_for());
     return result.exit_code;
 }
 

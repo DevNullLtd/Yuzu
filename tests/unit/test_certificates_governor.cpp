@@ -23,6 +23,8 @@
 #include <yuzu/agent/action_slot.hpp>
 
 #include <cstddef>
+#include <optional>
+#include <chrono>
 #include <map>
 #include <set>
 #include <string>
@@ -94,6 +96,35 @@ TEST_CASE("governor log: one fixed line per event, the action and the token only
     REQUIRE(at != std::string::npos);
     REQUIRE(at + head.size() < bare.size());
     CHECK((bare[at + head.size()] == '\n' || bare[at + head.size()] == '\r'));
+}
+
+TEST_CASE("governor hold stamp: a refused call reads how long the holder has had the slot", "[certificates_governor]") {
+    using std::chrono::milliseconds;
+    using std::chrono::seconds;
+    cg::HeldSince since;
+    const auto t0 = cg::SteadyClock::time_point(std::chrono::hours(1));
+    CHECK_FALSE(cg::HoldStamp(since, false, t0).held_for().has_value()); // no stamp: no age
+    {
+        const cg::HoldStamp holder(since, true, t0);
+        CHECK_FALSE(holder.held_for().has_value()); // the holder reports no age of its own
+        CHECK(cg::HoldStamp(since, false, t0 + seconds(61)).held_for() == std::optional<milliseconds>{seconds(61)});
+        CHECK(since.age(t0 + seconds(90)) == std::optional<milliseconds>{seconds(90)}); // a refused call leaves the stamp
+        CHECK(since.age(t0 - seconds(1)) == std::optional<milliseconds>{milliseconds(0)}); // never negative
+    }
+    CHECK_FALSE(since.age(t0 + seconds(90)).has_value()); // the holder cleared it on its way out
+}
+
+TEST_CASE("governor log: a held slot's busy line carries held_ms as a number, and no other line does",
+          "[certificates_governor][log]") {
+    const std::optional<std::chrono::milliseconds> held{61000};
+    const auto line = [&](const char* status, const char* reason, std::optional<std::chrono::milliseconds> h) {
+        return logged_at(spdlog::level::info, [&] { cg::log_answer("walk", status, reason, h); });
+    };
+    CHECK(line("busy", "call_in_progress", held).find("certificates: walk busy|call_in_progress held_ms=61000") !=
+          std::string::npos);
+    CHECK(line("busy", "call_in_progress", std::nullopt).find("held_ms") == std::string::npos);
+    CHECK(line("busy", "device_busy", held).find("held_ms") == std::string::npos);
+    CHECK(line("invalid", "bad_cursor", held).find("held_ms") == std::string::npos);
 }
 
 TEST_CASE("governor log: a path, a cursor, a row or an exception's text is never logged", "[certificates_governor][log]") {

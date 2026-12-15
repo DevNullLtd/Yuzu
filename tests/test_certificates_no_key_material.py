@@ -938,8 +938,8 @@ def wiring_findings(name: str, src: str) -> list[str]:
 # line itself is pinned by the governor's unit tests. A held slot's `busy` answer goes through the same call.
 GOVERNED_ANSWER = re.compile(r"\bvoid\s+governed_answer\s*\([^)]*\)\s*noexcept\s*\{")
 GOVERNED_ANSWER_PINS = (
-    (re.compile(r"\bcertificates_governor::log_answer\s*\(\s*action\s*,\s*result\.status\s*,\s*result\.reason\s*\)"),
-     "the answer's log line (log_answer(action, status, reason))"),
+    (re.compile(r"\bcertificates_governor::log_answer\s*\(\s*action\s*,\s*result\.status\s*,\s*result\.reason\s*,\s*held\s*\)"),
+     "the answer's log line (log_answer(action, status, reason, the holder's age))"),
     (re.compile(r"\bg_heartbeat\.count_answer\s*\(\s*result\.status\s*,\s*result\.reason\s*,\s*!\s*result\.slice_gap\s*\)"),
      "the answer's counter (count_answer(status, reason, !slice_gap): this slice's gap, not the cursor's)"),
 )
@@ -2032,7 +2032,7 @@ def self_check() -> list[str]:
             errs.append(f"self-check: did not flag a mutated walk_stages: {bad!r}")
     governed_good = (
         "void governed_answer(std::string_view action, const R& result) noexcept {\n"
-        "    yuzu::certificates_governor::log_answer(action, result.status, result.reason);\n"
+        "    yuzu::certificates_governor::log_answer(action, result.status, result.reason, held);\n"
         "    g_heartbeat.count_answer(result.status, result.reason, !result.slice_gap);\n"
         "}\n"
         "int run_slice_action(C* c, yuzu::Params params) {\n    governed_answer(action, result);\n}\n"
@@ -2048,7 +2048,7 @@ def self_check() -> list[str]:
         errs.append("self-check: did not flag a load check outside a busy_reason lambda")
     if governed_findings(PLUGIN_FILE, governed_good + "// " + stray):
         errs.append("self-check: flagged a load check named in a comment")
-    for line in ("    yuzu::certificates_governor::log_answer(action, result.status, result.reason);\n",
+    for line in ("    yuzu::certificates_governor::log_answer(action, result.status, result.reason, held);\n",
                  "    g_heartbeat.count_answer(result.status, result.reason, !result.slice_gap);\n",
                  "    governed_answer(action, result);\n", "    governed_answer(\"walk\", result);\n",
                  "    governed_answer(\"protocols\", result);\n"):
