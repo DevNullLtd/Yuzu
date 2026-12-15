@@ -2210,6 +2210,8 @@ if build_server
       'unit/server/test_outbound_destination_guard.cpp', # (#4816): pure webhook/offload destination-address guard (refused tier, resolve-once pin)
       'unit/server/test_outbound_encoders.cpp', # outbound REST engine (PR 1.1a): position-specific encoders + path canonicalisation (pure, no PG)
       'unit/server/test_outbound_strict_json.cpp', # outbound REST engine (PR 1.1a): strict JSON parser cases (pure, no PG)
+      'unit/server/test_outbound_registry.cpp', # outbound REST engine (PR 1.1b): closed registry vocabulary, names, contract rows, reserved headers (pure, no PG)
+      'unit/server/test_outbound_definition_validate.cpp', # outbound REST engine (PR 1.1b): request definition model and load-time validation (pure, no PG)
       'unit/server/test_oidc_egress_policy.cpp', # #5692: pure address-class policy for OIDC fetches
       'unit/server/test_oidc_egress.cpp', # #5692: the policy applied to real fetches (pin, refusal, cross-host)
       'unit/server/test_bounded_resolver.cpp', # bounded resolver + resolver error classifier

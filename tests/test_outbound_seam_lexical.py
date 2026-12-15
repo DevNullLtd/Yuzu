@@ -5,7 +5,7 @@ The engine's pure leaf code (position encoders, strict JSON, later the registry,
 evaluator) must stay neutral and pure: no vendor names, no transport, store or secret types, no
 logging. This gate is lexical, so it is a floor under the unit tests, not a proof.
 
-Checks live in PR 1.1a:
+Checks live in PR 1.1a (1 and 5 extended to the 1.1b files):
   1. purity: 1.1 files include no `httplib.h`, `pg/`, `*_store.hpp`, `secret_codec`,
      `secure_buffer` or `outbound_transport`.
   5. no `spdlog` include or `spdlog::` in any 1.1 file.
@@ -15,7 +15,10 @@ Checks live in PR 1.1a:
      allow-list below; tests ARE in scope (core code and tests in 1.1 use neutral names only).
  10. the routed row for the outbound REST engine exists in
      `.claude/routed-concerns-security-posture.md` and cites `docs/outbound-delivery-contract.md`.
-Checks 2, 3 and 9 have no target yet: they are functions with a synthetic mutant (a self-test
+Live from PR 1.1b:
+  9. every test title named in a `kRows*` contract-row table of a 1.1 header exists as a
+     `TEST_CASE` title in a `tests/unit/server/test_outbound_*.cpp` file.
+Checks 2 and 3 have no target yet: they are functions with a synthetic mutant (a self-test
 input that must fail) so a target-less check cannot rot. Later PRs make them live and extend
 ONE_ONE_FILES.
 
@@ -104,8 +107,13 @@ ONE_ONE_FILES = (
     "server/core/src/outbound_encoders.hpp",
     "server/core/src/outbound_strict_json.hpp",
     "server/core/src/outbound_strict_json.cpp",
+    "server/core/src/outbound_registry.hpp",
+    "server/core/src/outbound_request_definition.hpp",
+    "server/core/src/outbound_request_definition.cpp",
     "tests/unit/server/test_outbound_encoders.cpp",
     "tests/unit/server/test_outbound_strict_json.cpp",
+    "tests/unit/server/test_outbound_registry.cpp",
+    "tests/unit/server/test_outbound_definition_validate.cpp",
 )
 
 _INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"]+)[>"]', re.MULTILINE)
@@ -166,6 +174,27 @@ def check10(routed_text, doc_exists):
     return problems
 
 
+# --- contract rows (check 9) -----------------------------------------------------------------
+_ROWS_RE = re.compile(r"\bkRows\w*\s*\[\s*\]\s*=\s*\{(.*?)\n\s*\};", re.DOTALL)
+_STR_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_TEST_CASE_RE = re.compile(r'\bTEST_CASE\(\s*"((?:[^"\\]|\\.)*)"')
+
+
+def check9(src_files, test_files):
+    """(file, name) for every string literal in an initialiser of the form `kRows...[] = { ... };`
+    whose closing `};` starts a line (other forms, such as a std::array, are not matched) that is
+    not a TEST_CASE title in `test_files`. Every string literal in the initialiser is checked,
+    not only test names."""
+    titles = {t for text in test_files.values() for t in _TEST_CASE_RE.findall(text)}
+    return sorted(
+        (rel, name)
+        for rel, text in src_files.items()
+        for body in _ROWS_RE.findall(text)
+        for name in _STR_RE.findall(body)
+        if name not in titles
+    )
+
+
 # --- checks with no target yet: mutant only --------------------------------------------------
 _TRANSPORT_INCLUDERS = frozenset({
     "server/core/src/outbound_prepare.hpp",
@@ -193,26 +222,6 @@ def check3(files):
         for rel, text in files.items()
         if not re.match(r"(test_)?outbound_", rel.rpartition("/")[2])
         and any(re.search(r"(^|/)outbound_\w+_store\.hpp$", i) for i in _INCLUDE_RE.findall(text))
-    )
-
-
-_ROWS_RE = re.compile(r"\bkRows\w*\s*\[\s*\]\s*=\s*\{(.*?)\n\s*\};", re.DOTALL)
-_STR_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
-_TEST_CASE_RE = re.compile(r'\bTEST_CASE\(\s*"((?:[^"\\]|\\.)*)"')
-
-
-def check9(src_files, test_files):
-    """(file, name) for every string literal in an initialiser of the form `kRows...[] = { ... };`
-    whose closing `};` starts a line (other forms, such as a std::array, are not matched) that is
-    not a TEST_CASE title in `test_files`. Every string literal in the initialiser is checked,
-    not only test names."""
-    titles = {t for text in test_files.values() for t in _TEST_CASE_RE.findall(text)}
-    return sorted(
-        (rel, name)
-        for rel, text in src_files.items()
-        for body in _ROWS_RE.findall(text)
-        for name in _STR_RE.findall(body)
-        if name not in titles
     )
 
 
@@ -251,6 +260,19 @@ class Check1And5RealTree(unittest.TestCase):
 
     def test_no_spdlog(self):
         self.assertEqual([], check5(self.files))
+
+
+class Check9RealTree(unittest.TestCase):
+    """Every contract-row test title in the 1.1 headers is a real TEST_CASE title."""
+
+    def test_row_titles_are_real_test_cases(self):
+        src = {rel: text for rel, text in read_files(ROOT, ONE_ONE_FILES).items()
+               if rel.startswith("server/core/src/")}
+        tests = read_scope(ROOT, (("tests/unit/server", "test_outbound_"),))
+        tables = [b for text in src.values() for b in _ROWS_RE.findall(text)]
+        # not vacuous: the 1.1b definition header holds three tables, seven rows, six distinct titles
+        self.assertGreaterEqual(len(tables), 3)
+        self.assertEqual([], check9(src, tests))
 
 
 class Check7Mutants(unittest.TestCase):
