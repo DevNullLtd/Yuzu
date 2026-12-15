@@ -418,6 +418,55 @@ TEST_CASE("InventoryEval: version not comparable fails closed for both operators
     }
 }
 
+// A version that cannot be compared is unjudged, not a definitive non-member (#10161 review):
+// a producer that materialises a set must be able to tell the two apart.
+TEST_CASE("InventoryEval: a non-comparable version is reported unjudged, not as a non-member",
+          "[inventory_eval][version][unjudged]") {
+    Records records = {
+        {"dev-ok|software", R"({"version": "1.0.0"})"},
+        {"dev-build|software", R"({"version": "1.0.0+build5"})"},
+        {"dev-old|software", R"({"version": "0.5.0"})"},
+        {"dev-absent|software", R"({"name": "x"})"},
+    };
+    InventoryEvalRequest req;
+    req.conditions = {{"software", "version", "version_gte", "1.0.0"}};
+    std::vector<std::string> unjudged;
+    auto results = evaluate_inventory(req, records, nullptr, nullptr, &unjudged);
+    REQUIRE(results.size() == 1);
+    CHECK(results[0].agent_id == "dev-ok");
+    // Only the device whose version could not be compared; a lower version and an absent field
+    // are definitive non-members.
+    CHECK(unjudged == std::vector<std::string>{"dev-build"});
+    CHECK(unjudged_by_version_count(unjudged, results, nullptr) == 1);
+
+    SECTION("a device another condition matched definitively is not counted (any)") {
+        req.combine = "any";
+        req.conditions.push_back({"software", "version", "==", "1.0.0+build5"});
+        results = evaluate_inventory(req, records, nullptr, nullptr, &unjudged);
+        CHECK(unjudged.empty());
+    }
+    SECTION("a device that fails an earlier condition outright is not counted (all)") {
+        req.conditions.insert(req.conditions.begin(), {"software", "version", "==", "9.9.9"});
+        results = evaluate_inventory(req, records, nullptr, nullptr, &unjudged);
+        CHECK(unjudged.empty());
+    }
+    SECTION("a device matched through another record is not counted, a parent filters the rest") {
+        const std::vector<InventoryEvalResult> matched = {
+            {.agent_id = "dev-build", .match = true, .matched_value = "", .plugin = "p",
+             .collected_at = 0}};
+        CHECK(unjudged_by_version_count({"dev-build"}, matched, nullptr) == 0);
+        const std::unordered_set<std::string> parent{"dev-x"};
+        CHECK(unjudged_by_version_count({"dev-build"}, {}, &parent) == 0);
+        const std::unordered_set<std::string> holder{"dev-build"};
+        CHECK(unjudged_by_version_count({"dev-build"}, {}, &holder) == 1);
+    }
+    SECTION("the out-parameter is cleared on every call") {
+        unjudged = {"stale"};
+        (void)evaluate_inventory(req, {}, nullptr, nullptr, &unjudged);
+        CHECK(unjudged.empty());
+    }
+}
+
 TEST_CASE("InventoryEval: version_gte no match", "[inventory_eval][version]") {
     Records records = {
         {"agent-1|software", R"({"version": "1.2.3"})"},

@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 
@@ -151,11 +152,28 @@ struct InventoryEvalResult {
 ///        same "results may be missing matches" implication as
 ///        `excluded_by_depth` and every production caller must surface it
 ///        the same way.
+/// @param unjudged_agents
+///        Optional out-parameter (#10161 review). When non-null, cleared and filled with the
+///        distinct agent ids of records that matched no condition and on which a version_gte /
+///        version_lte condition could not be compared (a non-numeric segment, build metadata).
+///        Such an agent is NOT a definitive non-member: a producer that materialises a set
+///        counts it as unanswered so the set reads partial (see unjudged_by_version_count).
 /// @return          Results for agents whose inventory matches the request conditions.
 std::vector<InventoryEvalResult> evaluate_inventory(
     const InventoryEvalRequest& req,
     const std::vector<std::pair<std::string, std::string>>& records,
     std::size_t* excluded_by_depth = nullptr,
-    std::size_t* excluded_by_parse_error = nullptr);
+    std::size_t* excluded_by_parse_error = nullptr,
+    std::vector<std::string>* unjudged_agents = nullptr);
+
+/// Devices a result-set producer must count in `agents_unanswered` after evaluate_inventory():
+/// those it listed in `unjudged_agents` (a version condition could not be compared) that no
+/// record matched, and, when `parent_members` is given, that are members of the parent (a
+/// device outside the parent is never in the set, so it cannot be missing from it). ONE copy
+/// for both producers (#10161 review).
+std::size_t unjudged_by_version_count(
+    const std::vector<std::string>& unjudged_agents,
+    const std::vector<InventoryEvalResult>& results,
+    const std::unordered_set<std::string>* parent_members);
 
 } // namespace yuzu::server

@@ -17854,8 +17854,10 @@ void RestApiV1::register_routes(
                       // /api/v1/inventory/evaluate) use instead.
                       std::size_t excluded_by_poison = 0;
                       std::size_t excluded_by_parse_error = 0;
+                      std::vector<std::string> unjudged_by_version;
                       auto results = evaluate_inventory(eval_req, records, &excluded_by_poison,
-                                                         &excluded_by_parse_error);
+                                                         &excluded_by_parse_error,
+                                                         &unjudged_by_version);
                       if (excluded_by_poison > 0) {
                           if (metrics_registry)
                               metrics_registry
@@ -17905,6 +17907,11 @@ void RestApiV1::register_routes(
                       // inherit_completeness, which assigns the parent's counts.
                       cr.agents_unanswered += inventory_read::unjudged_count(
                           read_info, parent_members ? &*parent_members : nullptr);
+                      // A device whose version could not be compared is not a definitive
+                      // non-member: count it so the set reads partial and a NOT over it is
+                      // refused (#10161 review).
+                      cr.agents_unanswered += unjudged_by_version_count(
+                          unjudged_by_version, results, parent_members ? &*parent_members : nullptr);
                       auto created = result_set_store->create_materialized(cr, members);
                       if (!created) {
                           if (metrics_registry &&

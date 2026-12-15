@@ -6321,6 +6321,62 @@ TEST_CASE("REST inventory evaluate and from-inventory-query leave out a device o
     CHECK(cut["partial"] == true);
 }
 
+// Kills: a producer that materialises a set from version_gte without counting a device whose
+// version could not be compared, so the set reads complete and a NOT over it reaches that device.
+TEST_CASE("REST from-inventory-query: a device with a non-comparable version makes the set partial "
+          "and a NOT over it is refused",
+          "[pg][result_set][inventory][version][unjudged]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    inventory.upsert("dev-ok", "software", R"({"version":"1.0.0"})", 100);
+    inventory.upsert("dev-build", "software", R"({"version":"1.0.0+build5"})", 100);
+    inventory.upsert("dev-old", "software", R"({"version":"0.5.0"})", 100);
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    int status = 0;
+    const std::string conditions =
+        R"("conditions":[{"plugin":"software","field":"version","op":"version_gte","value":"1.0.0"}])";
+    auto created = h.post("/api/v1/result-sets/from-inventory-query",
+                          R"({"name":"gte",)" + conditions + "}", status);
+    REQUIRE(status == 201);
+    CHECK(created["data"]["device_count"] == 1);
+    CHECK(created["data"]["agents_unanswered"] == 1);
+    CHECK(created["data"]["agents_failed"] == 0);
+    CHECK(created["data"]["partial"] == true);
+    std::string next_member;
+    CHECK(h.store->members(created["data"]["id"].get<std::string>(), "", 100, next_member) ==
+          std::vector<std::string>{"dev-ok"});
+
+    yuzu::server::detail::EventBus bus;
+    yuzu::MetricsRegistry registry_metrics;
+    yuzu::server::detail::AgentRegistry registry(bus, registry_metrics);
+    for (const char* id : {"dev-ok", "dev-build", "dev-old"}) {
+        yuzu::agent::v1::AgentInfo info;
+        info.set_agent_id(id);
+        (void)registry.register_agent(info);
+    }
+    const auto owner = created["data"]["owner_principal"].get<std::string>();
+    const auto set_id = created["data"]["id"].get<std::string>();
+    auto parsed = yuzu::scope::parse("NOT from_result_set:" + set_id);
+    REQUIRE(parsed.has_value());
+    const auto negated = registry.evaluate_scope(*parsed, nullptr, nullptr, h.store.get(), owner);
+    REQUIRE_FALSE(negated.has_value());
+    CHECK(negated.error().kind == ScopeEvalError::Kind::ResultSetUnusablePermanent);
+
+    SECTION("a set with no such device stays complete") {
+        auto only = h.post("/api/v1/result-sets/from-inventory-query",
+                           R"({"name":"lte",)"
+                           R"("conditions":[{"plugin":"software","field":"version","op":"version_lte","value":"0.9.0"},)"
+                           R"({"plugin":"software","field":"version","op":"==","value":"1.0.0+build5"}],"combine":"any"})",
+                           status);
+        REQUIRE(status == 201);
+        CHECK(only["data"]["agents_unanswered"] == 0);
+        CHECK(only["data"]["partial"] == false);
+    }
+}
+
 TEST_CASE("from-instruction-result: a malformed secret reference is refused before the execution row, "
           "the result-set row and the dispatch, and the literal is stored nowhere",
           "[pg][result_set][async][security][dispatch_secrets]") {

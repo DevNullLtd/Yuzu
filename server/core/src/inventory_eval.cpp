@@ -17,6 +17,7 @@
 #include <optional>
 #include <string_view>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 
@@ -529,7 +530,7 @@ bool plain_decimal_out_of_range(const std::string& s) {
 
 /// Evaluate a single condition against parsed JSON data.
 bool eval_condition(const nlohmann::json& data, const InventoryCondition& cond,
-                    std::string& matched_value_out) {
+                    std::string& matched_value_out, bool* version_not_comparable = nullptr) {
     // "exists" checks presence and non-null
     if (cond.op == "exists") {
         auto val = json_path(data, cond.field);
@@ -558,7 +559,12 @@ bool eval_condition(const nlohmann::json& data, const InventoryCondition& cond,
     // Version comparisons
     if (cond.op == "version_gte" || cond.op == "version_lte") {
         const auto cmp = compare_versions(val_str, cond.value);
-        if (!cmp) return false; // not comparable: fail closed for both operators
+        if (!cmp) {
+            // Not comparable: fail closed for both operators, and say so, so the caller can tell
+            // "judged not a match" from "could not be judged" (#10161 review).
+            if (version_not_comparable) *version_not_comparable = true;
+            return false;
+        }
         return cond.op == "version_gte" ? *cmp >= 0 : *cmp <= 0;
     }
 
@@ -732,8 +738,12 @@ std::vector<InventoryEvalResult> evaluate_inventory(
     const InventoryEvalRequest& req,
     const std::vector<std::pair<std::string, std::string>>& records,
     std::size_t* excluded_by_depth,
-    std::size_t* excluded_by_parse_error) {
+    std::size_t* excluded_by_parse_error,
+    std::vector<std::string>* unjudged_agents) {
 
+    if (unjudged_agents) {
+        unjudged_agents->clear();
+    }
     // #4496: zero the out-param up front (including on the early returns
     // below) so a caller can never read a garbage/stale count.
     if (excluded_by_depth) {
@@ -762,6 +772,7 @@ std::vector<InventoryEvalResult> evaluate_inventory(
     // once, after the loop.
     std::size_t depth_excluded_total = 0;
     std::size_t parse_error_excluded_total = 0;
+    std::unordered_set<std::string> unjudged_seen; // dedupes unjudged_agents in O(1)
 
     for (const auto& [key, data_json] : records) {
         // Parse the composite key: "agent_id|plugin"
@@ -832,6 +843,7 @@ std::vector<InventoryEvalResult> evaluate_inventory(
 
         bool overall_match = combine_all;  // true for AND, false for OR
         std::string last_matched_value;
+        bool version_not_comparable = false; // a version condition could not judge this record
 
         for (const auto& cond : req.conditions) {
             // If condition specifies a plugin, skip records from other plugins
@@ -844,7 +856,7 @@ std::vector<InventoryEvalResult> evaluate_inventory(
             }
 
             std::string matched_value;
-            bool cond_result = eval_condition(data, cond, matched_value);
+            bool cond_result = eval_condition(data, cond, matched_value, &version_not_comparable);
 
             if (cond_result) {
                 last_matched_value = matched_value;
@@ -862,6 +874,14 @@ std::vector<InventoryEvalResult> evaluate_inventory(
                 }
             }
         }
+
+        // A record no condition matched, on which a version condition could not be judged, is
+        // unjudged, not a definitive non-member: a caller that materialises a set must not let
+        // it read as complete (a NOT over the set would otherwise reach the device). A record
+        // another condition matched definitively is never counted.
+        if (!overall_match && version_not_comparable && unjudged_agents &&
+            unjudged_seen.insert(record_agent_id).second)
+            unjudged_agents->push_back(record_agent_id);
 
         if (overall_match) {
             int64_t collected_at = 0;
@@ -905,6 +925,28 @@ std::vector<InventoryEvalResult> evaluate_inventory(
     }
 
     return results;
+}
+
+} // namespace yuzu::server
+
+namespace yuzu::server {
+
+std::size_t unjudged_by_version_count(const std::vector<std::string>& unjudged_agents,
+                                      const std::vector<InventoryEvalResult>& results,
+                                      const std::unordered_set<std::string>* parent_members) {
+    std::unordered_set<std::string> matched;
+    for (const auto& r : results)
+        if (r.match)
+            matched.insert(r.agent_id);
+    std::size_t n = 0;
+    for (const auto& a : unjudged_agents) {
+        if (matched.count(a))
+            continue; // another record of this device matched: it is a member
+        if (parent_members && !parent_members->count(a))
+            continue; // not in the parent: never in the set, so not missing from it
+        ++n;
+    }
+    return n;
 }
 
 } // namespace yuzu::server

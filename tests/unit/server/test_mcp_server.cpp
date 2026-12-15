@@ -54780,6 +54780,39 @@ TEST_CASE("MCP inventory tools: get_agent_inventory defaults to a page of 1000, 
               .size() == 7);
 }
 
+// Kills: the MCP twin materialising a version_gte set without counting a device whose version
+// could not be compared, so the set reads complete (the REST twin has the same test).
+TEST_CASE("MCP create_result_set_from_inventory_query: a device with a non-comparable version "
+          "makes the set partial",
+          "[pg][mcp][integration][inventory][result-sets][version][unjudged]") {
+    yuzu::test::ResultSetStorePg rs_bundle;
+    yuzu::server::InventoryStore inventory{rs_bundle.pool()};
+    REQUIRE(inventory.is_open());
+    McpTestServer ts;
+    ts.inventory_store_for_test = &inventory;
+    ts.result_set_store_for_test = rs_bundle.get();
+    ts.start();
+    inventory.upsert("agent-ok", "software", R"({"version":"1.0.0"})", 100);
+    inventory.upsert("agent-build", "software", R"({"version":"1.0.0+build5"})", 100);
+    inventory.upsert("agent-old", "software", R"({"version":"0.5.0"})", 100);
+    const nlohmann::json args{
+        {"name", "gte"},
+        {"conditions", nlohmann::json::array({{{"plugin", "software"},
+                                               {"field", "version"},
+                                               {"op", "version_gte"},
+                                               {"value", "1.0.0"}}})}};
+    auto call = mcp_inventory_call(ts, "create_result_set_from_inventory_query", args);
+    REQUIRE(call.contains("result"));
+    const auto payload = mcp_inventory_text(call);
+    CHECK(payload["device_count"] == 1);
+    CHECK(payload["agents_unanswered"] == 1);
+    CHECK(payload["agents_failed"] == 0);
+    CHECK(payload["partial"] == true);
+    std::string next_member;
+    CHECK(rs_bundle.get()->members(payload["id"].get<std::string>(), "", 100, next_member) ==
+          std::vector<std::string>{"agent-ok"});
+}
+
 // Kills: the MCP twin not asking the store for the per-device limit, not naming the left-out
 // devices, or not recording their number on the audit row.
 TEST_CASE("MCP create_result_set_from_inventory_query: a device over the per-device limit is left "
