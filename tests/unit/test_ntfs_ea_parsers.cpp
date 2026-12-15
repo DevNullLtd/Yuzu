@@ -12,6 +12,8 @@
  *  - decode: reading a length field without checking it against the bytes given fails the truncation sweep and
  *    the length case; a name compare that is case-sensitive, or that accepts another name, fails the name
  *    cases; a zero-length value that is not an empty view fails the zero-length case.
+ *  - status: a status that moves to another class, or an unlisted one that is not `other`, fails the table;
+ *    only success and no_attribute may lead to a value or to an absence.
  *  - returned_prefix: clamping a count past the buffer instead of refusing it, or returning more than the
  *    count, fails the prefix case.
  */
@@ -153,4 +155,29 @@ TEST_CASE("[ntfs_ea] returned_prefix answers exactly the returned bytes of a lar
     REQUIRE_FALSE(past.has_value());
     CHECK(past.error() == ea::EaDecodeError::returned_past_buffer);
     CHECK_FALSE(ea::returned_prefix(storage, ~std::uint64_t{0}).has_value());
+}
+
+TEST_CASE("[ntfs_ea] classify_ea_status: each listed NTSTATUS maps to its class and an unlisted one is other",
+          "[ntfs_ea][agent]") {
+    using S = ea::EaStatus;
+    struct Row {
+        std::uint32_t status;
+        S expected;
+    };
+    const Row rows[] = {
+        {0x00000000, S::success},          {0xC0000052, S::no_attribute},
+        {0xC0000051, S::no_attribute},     {0x80000005, S::overflow},
+        {0xC0000023, S::overflow},         {0xC0000050, S::space_full},
+        {0xC000004F, S::not_supported},    {0xC0000010, S::not_supported},
+        {0xC0000022, S::access_denied},    {0xC0000043, S::sharing_violation},
+        {0xC00000A2, S::write_protected},
+    };
+    for (const auto& row : rows)
+        CHECK(ea::classify_ea_status(row.status) == row.expected);
+    // The constants carry the values the table is written in.
+    static_assert(ea::kNtNoEasOnFile == 0xC0000052 && ea::kNtEaTooLarge == 0xC0000050);
+    // Neighbours of listed values and the usual failures are `other`, so none can read as success or absent.
+    for (const std::uint32_t unlisted : {0x00000001u, 0x80000013u, 0xC0000001u, 0xC0000053u, 0xC000000Du,
+                                         0xC00000BBu, 0xC0000034u, 0xFFFFFFFFu})
+        CHECK(ea::classify_ea_status(unlisted) == S::other);
 }

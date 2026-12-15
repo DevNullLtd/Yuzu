@@ -14,6 +14,10 @@
  * caller hands it only the bytes the OS says it returned: returned_prefix() cuts a storage buffer to that
  * count and refuses a count past the buffer, so the rest of a fixed buffer is never read as a record.
  * Names match without regard to ASCII case (NTFS keeps attribute names in upper case).
+ *
+ * classify_ea_status() sorts the NTSTATUS an attribute call answers into the few classes the callers act on.
+ * Only `success` and `no_attribute` can lead to a value or to "no attribute"; every other status, listed or
+ * not, is a failure the caller reports as it is.
  */
 #pragma once
 
@@ -37,6 +41,58 @@ enum class EaDecodeError {
     other_name,            ///< the first record names another attribute
     returned_past_buffer,  ///< the OS reported more returned bytes than the buffer holds
 };
+
+/// The NTSTATUS values an attribute call answers (stable values, MS-ERREF; <ntstatus.h> collides with
+/// <winnt.h>'s macros, so the SDK's user-mode headers have no spelling of them).
+inline constexpr std::uint32_t kNtSuccess = 0;
+inline constexpr std::uint32_t kNtBufferOverflow = 0x80000005;
+inline constexpr std::uint32_t kNtAccessDenied = 0xC0000022;
+inline constexpr std::uint32_t kNtBufferTooSmall = 0xC0000023;
+inline constexpr std::uint32_t kNtSharingViolation = 0xC0000043;
+inline constexpr std::uint32_t kNtEasNotSupported = 0xC000004F;
+inline constexpr std::uint32_t kNtInvalidDeviceRequest = 0xC0000010;
+inline constexpr std::uint32_t kNtEaTooLarge = 0xC0000050;
+inline constexpr std::uint32_t kNtNonexistentEaEntry = 0xC0000051;
+inline constexpr std::uint32_t kNtNoEasOnFile = 0xC0000052;
+inline constexpr std::uint32_t kNtMediaWriteProtected = 0xC00000A2;
+
+enum class EaStatus {
+    success,
+    no_attribute,     ///< the named attribute, or every attribute, is not on the file
+    overflow,         ///< the answer does not fit the buffer
+    space_full,       ///< the file's attribute space cannot take the record
+    not_supported,    ///< the volume keeps no extended attributes
+    access_denied,
+    sharing_violation,
+    write_protected,
+    other,
+};
+
+[[nodiscard]] constexpr EaStatus classify_ea_status(std::uint32_t nt_status) noexcept {
+    switch (nt_status) {
+    case kNtSuccess:
+        return EaStatus::success;
+    case kNtNoEasOnFile:
+    case kNtNonexistentEaEntry:
+        return EaStatus::no_attribute;
+    case kNtBufferOverflow:
+    case kNtBufferTooSmall:
+        return EaStatus::overflow;
+    case kNtEaTooLarge:
+        return EaStatus::space_full;
+    case kNtEasNotSupported:
+    case kNtInvalidDeviceRequest:
+        return EaStatus::not_supported;
+    case kNtAccessDenied:
+        return EaStatus::access_denied;
+    case kNtSharingViolation:
+        return EaStatus::sharing_violation;
+    case kNtMediaWriteProtected:
+        return EaStatus::write_protected;
+    default:
+        return EaStatus::other;
+    }
+}
 
 namespace detail {
 
