@@ -157,3 +157,39 @@ TEST_CASE("parse_execution_targets_args: the outcome filter, none being the unde
                               json(std::vector<std::string>(10, "none"))})
         CHECK(refusal(with_id("outcome", value)) == message);
 }
+
+TEST_CASE("parse_execution_targets_args: limit is a strict integer from 1 to 1000",
+          "[mcp][execution][targets]") {
+    const auto absent = mcp::parse_execution_targets_args({{"execution_id", "e1"}});
+    REQUIRE(absent);
+    CHECK(absent->query.limit == 100);
+    for (const int n : {1, 1000}) {
+        const auto ok = mcp::parse_execution_targets_args(with_id("limit", n));
+        REQUIRE(ok);
+        CHECK(ok->query.limit == n);
+    }
+    // Parsed text, so a positive value arrives unsigned as it does over the transport.
+    CHECK(refusal(json::parse(R"({"execution_id":"e1","limit":5})")) == "(accepted)");
+    for (const char* text : {"0", "1001", "-1", "1.5", "\"10\"", "true", "null",
+                             "18446744073709551615", "1e30"})
+        CHECK(refusal(with_id("limit", json::parse(text))) ==
+              "limit must be an integer from 1 to 1000");
+}
+
+TEST_CASE("parse_execution_targets_args: the cursor is bounded to what a stored id can be",
+          "[mcp][execution][targets]") {
+    const auto absent = mcp::parse_execution_targets_args({{"execution_id", "e1"}});
+    REQUIRE(absent);
+    CHECK_FALSE(absent->query.after_agent_id.has_value());
+    const auto empty = mcp::parse_execution_targets_args(with_id("cursor", ""));
+    REQUIRE(empty);
+    REQUIRE(empty->query.after_agent_id.has_value());
+    CHECK(empty->query.after_agent_id->empty());
+
+    CHECK(refusal(with_id("cursor", std::string(kMaxTargetIdBytes, 'a'))) == "(accepted)");
+    CHECK(refusal(with_id("cursor", "a\tb")) == "(accepted)");
+    for (const json& value :
+         {json(std::string(kMaxTargetIdBytes + 1, 'a')), json(std::string("a\0b", 3)),
+          json(std::string("\xff")), json(7), json(nullptr)})
+        CHECK(refusal(with_id("cursor", value)) == "invalid cursor; restart from the first page");
+}

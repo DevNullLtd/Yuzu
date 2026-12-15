@@ -7,12 +7,14 @@
 /// error and never ignored. Every message is built from server literals, never caller bytes.
 
 #include "execution_tracker.hpp"
+#include "model_param_helpers.hpp"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <string>
 #include <string_view>
@@ -98,6 +100,24 @@ parse_execution_targets_args(const nlohmann::json& args) {
                                     out.query.outcomes)}) {
         if (!bad.empty())
             return std::unexpected(bad);
+    }
+
+    if (const auto limit = args.find("limit"); limit != args.end()) {
+        // A value above int64 wraps negative in the conversion, so the range check refuses it.
+        const auto n = limit->is_number_integer() ? limit->get<std::int64_t>() : 0;
+        if (n < 1 || n > kExecutionTargetPageMax)
+            return std::unexpected("limit must be an integer from 1 to " +
+                                   std::to_string(kExecutionTargetPageMax));
+        out.query.limit = static_cast<int>(n);
+    }
+
+    // The cursor is the agent_id of the last row of the previous page, so it is held to what a
+    // stored id can be. An empty id and an id holding a control byte are stored as given.
+    if (const auto cursor = args.find("cursor"); cursor != args.end()) {
+        if (!cursor->is_string() || cursor->get_ref<const std::string&>().size() > kMaxTargetIdBytes ||
+            !model_detail::valid_text(cursor->get_ref<const std::string&>()))
+            return std::unexpected("invalid cursor; restart from the first page");
+        out.query.after_agent_id = cursor->get<std::string>();
     }
     return out;
 }
