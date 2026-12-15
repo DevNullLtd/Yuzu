@@ -590,7 +590,7 @@ enum class OverlayBacking {
 }
 
 /// The pairs of `pairs` whose two sides are one directory: `same_dir(system path, data path)` is the caller's identity
-/// test (the device and inode of a no-follow lstat of each side). Order is kept.
+/// test (the device and inode of each side, opened without following a link at any hop). Order is kept.
 template <typename SameDir>
 [[nodiscard]] inline std::vector<Firmlink> verified_firmlinks(const std::vector<Firmlink>& pairs, SameDir&& same_dir) {
     std::vector<Firmlink> out;

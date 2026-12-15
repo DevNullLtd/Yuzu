@@ -28,7 +28,7 @@
  * Nothing is read unless the longest mount point at or above the list's path is `/` (a list that lies on another
  * mount is never opened). Then: one no-follow bounded read of /usr/share/firmlinks, parse_firmlinks, the pairs
  * probeable_firmlinks keeps (a side on any other mount than `/` and the Data volume is never looked up), and one
- * lstat of both sides of each kept pair, whose device and inode must be equal (verified_firmlinks). The answer is
+ * open of both sides of each kept pair, with no link followed at any hop, whose device and inode must be equal (verified_firmlinks). The answer is
  * the status plus the verified pairs, and `verified` is set ONLY for a Completed read of a list that parsed: a list
  * that was not read, not parsed or not looked up is never an empty verified list. No status but Completed keeps
  * anything. Non-macOS builds answer Completed with no list.
