@@ -1492,6 +1492,36 @@ TestHandle open_for_read(const std::filesystem::path& path) {
                                   FILE_ATTRIBUTE_NORMAL, nullptr)};
 }
 
+/// A handle with `rights` and the attribute rights, every share mode; `flags` are CreateFileW's.
+TestHandle open_with(const std::filesystem::path& path, DWORD rights, DWORD flags = FILE_ATTRIBUTE_NORMAL) {
+    return TestHandle{CreateFileW(path.c_str(), rights | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kAllShares, nullptr,
+                                  OPEN_EXISTING, flags, nullptr)};
+}
+
+/// The handle a real caller holds when it only identifies the file: attribute rights and nothing else.
+TestHandle open_attribute_only(const std::filesystem::path& path) {
+    return open_with(path, 0);
+}
+
+/// The stamp a handle shows: what the hash returns for it, and what the calls compare against `expected`.
+FileStamp stamp_of(HANDLE h) {
+    const auto stamp = yuzu::shared::fs_walk::content_stamp(h);
+    REQUIRE(stamp.has_value());
+    return *stamp;
+}
+
+/// The stamp of the file at `path`, taken through a handle of its own opened by name.
+FileStamp stamp_by_name(const std::filesystem::path& path) {
+    const auto handle = open_attribute_only(path);
+    REQUIRE(handle.ok());
+    return stamp_of(handle.h);
+}
+
+/// True when the change time of `after` is later than that of `before`.
+bool change_time_advanced(const FileStamp& before, const FileStamp& after) {
+    return std::pair{after.ctime_s, after.ctime_ns} > std::pair{before.ctime_s, before.ctime_ns};
+}
+
 /// `w` as ASCII, a '?' for anything else: for a log line only.
 std::string ascii_of(const std::wstring& w) {
     std::string out;
@@ -1648,12 +1678,13 @@ TEST_CASE("write: a tag written through a held handle reads back byte for byte w
           "[win_file_ea][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
     const auto path = make_ea_file(dir, "abc.bin", "abc");
-    const auto file = open_for_read(path);
+    const auto file = open_attribute_only(path); // what a real caller holds: no data right
     REQUIRE(file.ok());
 
     const auto before = read_tag_ea_bounded(file.h, 5s);
     check_ended(before, FileEaOutcome::absent);
     wait_for_clock_tick();
+    const auto named_before = stamp_by_name(path);
 
     const std::string tag = tag_bytes();
     const auto written = write_tag_ea_bounded(file.h, tag, before.stamp, 5s);
@@ -1661,6 +1692,12 @@ TEST_CASE("write: a tag written through a held handle reads back byte for byte w
     CHECK(written.stamp.id == before.stamp.id);
     CHECK(written.stamp.size == before.stamp.size);
     CHECK_FALSE(written.stamp == before.stamp); // the write moved the change time
+    // Read by name, through a handle of the test's own: an attribute write leaves the last-write time as it was
+    // and moves the change time.
+    const auto named_after = stamp_by_name(path);
+    REQUIRE(named_after.mtime_s == named_before.mtime_s);
+    REQUIRE(named_after.mtime_ns == named_before.mtime_ns);
+    REQUIRE(change_time_advanced(named_before, named_after));
 
     const auto back = read_tag_ea_bounded(file.h, 5s);
     CHECK(back.status == BoundedStatus::Completed);
@@ -1678,7 +1715,7 @@ TEST_CASE("write: the same bytes again are unchanged, and a stamp from before th
           "[win_file_ea][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
     const auto path = make_ea_file(dir, "abc.bin", "abc");
-    const auto file = open_for_read(path);
+    const auto file = open_attribute_only(path);
     REQUIRE(file.ok());
     const auto before = read_tag_ea_bounded(file.h, 5s);
     check_ended(before, FileEaOutcome::absent);
@@ -1692,6 +1729,7 @@ TEST_CASE("write: the same bytes again are unchanged, and a stamp from before th
     const auto same = write_tag_ea_bounded(file.h, tag, written.stamp, 5s);
     check_ended(same, FileEaOutcome::unchanged);
     CHECK(same.stamp == written.stamp);
+    CHECK(stamp_by_name(path) == written.stamp); // and nothing was set: the change time did not move
 
     // The stamp from before the write names a file the write changed: changed, even for the same bytes
     // and for other ones, and nothing is written.
@@ -1711,7 +1749,7 @@ TEST_CASE("write: a file that grew after it was hashed is changed and keeps no a
           "[win_file_ea][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
     const auto path = make_ea_file(dir, "abc.bin", "abc");
-    const auto file = open_for_read(path);
+    const auto file = open_attribute_only(path);
     REQUIRE(file.ok());
     const auto hashed = read_tag_ea_bounded(file.h, 5s);
     check_ended(hashed, FileEaOutcome::absent);
@@ -1779,11 +1817,6 @@ std::vector<ULONG> aligned_copy(std::string_view bytes) {
     std::vector<ULONG> out((bytes.size() + sizeof(ULONG) - 1) / sizeof(ULONG), 0);
     std::memcpy(out.data(), bytes.data(), bytes.size());
     return out;
-}
-
-TestHandle open_with(const std::filesystem::path& path, DWORD rights) {
-    return TestHandle{CreateFileW(path.c_str(), rights | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kAllShares, nullptr,
-                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
 }
 
 /// Sets one attribute by hand, as another writer of the file would: the call under test is not used. Answers
