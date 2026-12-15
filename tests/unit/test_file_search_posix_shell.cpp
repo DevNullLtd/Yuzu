@@ -681,6 +681,48 @@ TEST_CASE("file_search names: the rule of this OS is named and compiles a patter
 #endif
 }
 
+// ---- the walk and the plan's network spellings ----
+
+TEST_CASE("file_search walk: no hop looks up a share the plan pruned, however the path spells it",
+          "[file_search][file_search_shell][firmlinks]") {
+    const Fixture fx{"yuzu_test_fs_share"};
+    const std::string top = fx.root.string();
+    fs::create_directories(fx.root / "nas" / "inner");
+    fs::create_directories(fx.root / "keep");
+    const std::string data = "/System/Volumes/Data";
+#if defined(__APPLE__)
+    const std::string share = "/NAS"; // the table's case is not the directory's: one directory on this volume
+    const std::vector<std::string> forms{"", data};
+#else
+    const std::string share = "/nas";
+    const std::vector<std::string> forms{""}; // no Data volume to walk
+#endif
+    for (const std::string& listed : {top + share, data + top + share}) {
+        for (const std::string& form : forms) {
+            CAPTURE(listed, form);
+            yuzu::file_search_test::Mounts m;
+            m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1").add(data, "apfs", "1:5", "/", "/dev/disk3s5");
+            m.add(listed, "nfs4", "9:9", "/", "server:/share");
+            const VolumePlan plan = build_plan(m.table(), form + top, Os::macos);
+            REQUIRE(plan.units.size() == 1);
+            const Unit& unit = plan.units[0];
+            const std::string hop = unit.walk_root + "/nas";
+            std::vector<std::string> log;
+            auto leg = fsw::make_search_leg(
+                unit.prune, [&log](const std::string& path) { log.push_back(path); }, {}, {}, unit.network);
+            const auto top_listing = leg.ops.list(unit.walk_root, 100);
+            REQUIRE_FALSE(top_listing.error);
+            REQUIRE(top_listing.entries.size() == 1);
+            CHECK(top_listing.entries[0].name == "keep");
+            CHECK(leg.ops.list(hop, 100).error);
+            CHECK(leg.ops.list(hop + "/inner", 100).error);
+            CHECK(leg.root_state(hop) != fsw::RootState::ok);
+            CHECK(std::ranges::none_of(log, [&](const std::string& s) { return s.starts_with(hop); }));
+            CHECK(os_make_leg(unit).ops.list(hop, 100).error); // the shell's own leg is given the same set
+        }
+    }
+}
+
 #if defined(__APPLE__)
 TEST_CASE("file_search names: macOS folds ASCII inline and normalises and folds everything else",
           "[file_search][file_search_shell][file_search_names]") {
