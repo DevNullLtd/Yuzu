@@ -1420,6 +1420,31 @@ TEST_CASE("scan parser: signed_data_objects charges the caller's budget once per
     CHECK(stopped_with(none, "deadline_exceeded"));
 }
 
+TEST_CASE("scan parser: a signature never gives more certificates than the budget admitted",
+          "[certificates_scan][parser][budget]") {
+    // the CA in definite length and the leaf in indefinite length: the SignedData walker and the PKCS#7 reader count
+    // this set apart
+    const std::string leaf = raw_of(corpus::kRsaLeafHex);
+    const std::string ca = raw_of(corpus::kRsaCaHex);
+    REQUIRE(leaf.substr(0, 2) == std::string("\x30\x82", 2)); // a header of four octets
+    sg::Bytes carried{0x30, 0x80};
+    carried.insert(carried.end(), leaf.begin() + 4, leaf.end());
+    carried.insert(carried.end(), {0x00, 0x00});
+    carried.insert(carried.end(), ca.begin(), ca.end());
+    const sg::Bytes sd = sg::sequence(sg::cat({sg::integer({1}), sg::tlv(0x31, sg::Bytes{}),
+                                               sg::sequence(sg::oid("1.2.840.113549.1.7.1")), sg::tlv(0xA0, carried),
+                                               sg::tlv(0x31, sg::Bytes{})}));
+    const sg::Bytes whole = sg::sequence(sg::cat({sg::oid("1.2.840.113549.1.7.2"), sg::tlv(0xA0, sd)}));
+    const std::string blob(whole.begin(), whole.end());
+    // the control: with room for both, both are delivered
+    sc::Budget room = sc::budget_with_cap(2);
+    CHECK(scan::detail::signed_data_objects(blob, "catalogue", room).objects.size() == 2);
+    sc::Budget one = sc::budget_with_cap(1);
+    const auto got = scan::detail::signed_data_objects(blob, "catalogue", one);
+    REQUIRE(got.objects.size() <= one.objects());
+    CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "resource_exhausted"; }));
+}
+
 TEST_CASE("scan parser: a PEM file with more blocks than the cap is the cap's objects and partial|resource_exhausted; a stop in the framing is deadline_exceeded",
           "[certificates_scan][parser][pem][budget]") {
     const std::string one = pem_of(raw_of(corpus::kRsaLeafHex));
