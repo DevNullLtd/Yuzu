@@ -30,10 +30,12 @@
 #include <chrono>
 #include <cstdint>
 #include <expected>
+#include <future>
 #include <memory>
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 using namespace std::chrono_literals;
@@ -128,6 +130,68 @@ void check_ended(const FileEaResult& r, FileEaOutcome why) {
     CHECK(r.outcome == why);
     CHECK(r.value.empty());
 }
+
+/// A gate-controlled stall of the held-facts query: the first call into it announces itself on `entered`, then
+/// waits for `opened`.
+std::unique_ptr<FileEaOps> stalled_ops(const std::shared_ptr<Calls>& calls, std::shared_future<void> opened,
+                                       std::shared_ptr<std::promise<void>> entered) {
+    auto ops = counted_ops(calls, regular_file());
+    ops->held_facts = [opened = std::move(opened), entered = std::move(entered),
+                      calls]() -> std::expected<HandleHashFacts, std::uint32_t> {
+        if (++calls->held == 1)
+            entered->set_value();
+        opened.wait();
+        return regular_file();
+    };
+    return ops;
+}
+
+/// Where and when a Sentinel was destroyed. Shared with the test, so it outlives an abandoned worker.
+struct Destroyed {
+    std::atomic<bool> done{false};
+    std::thread::id thread;
+    bool slot_held = false; ///< the slot was still held (busy or abandoned) at that moment
+};
+
+/// Stands for a handle: owned only by the ops of one call, so it is destroyed when the last of their closures
+/// is. It records the thread it was destroyed on and whether `slot` was still held.
+struct Sentinel {
+    std::shared_ptr<Destroyed> record;
+    SingleFlightSlot& slot;
+    Sentinel(std::shared_ptr<Destroyed> r, SingleFlightSlot& s) : record(std::move(r)), slot(s) {}
+    Sentinel(const Sentinel&) = delete;
+    Sentinel& operator=(const Sentinel&) = delete;
+    ~Sentinel() {
+        record->slot_held = slot.try_acquire().result != SingleFlightSlot::Acquire::acquired;
+        if (!record->slot_held)
+            slot.release(); // the probe took it: give it back
+        record->thread = std::this_thread::get_id();
+        record->done = true;
+    }
+};
+
+/// Gives `ops` a Sentinel that only their closures own, and says where it was destroyed.
+std::shared_ptr<Destroyed> own_a_sentinel(FileEaOps& ops, SingleFlightSlot& slot) {
+    auto where = std::make_shared<Destroyed>();
+    ops.reopen = [sentinel = std::make_shared<Sentinel>(where, slot), inner = std::move(ops.reopen)] {
+        return inner();
+    };
+    return where;
+}
+
+/// Opens a gate on scope exit, and waits for the slot to admit a call again: a failing REQUIRE must not leave a
+/// worker wedged.
+struct OpenGate {
+    std::promise<void> promise;
+    std::shared_future<void> opened = promise.get_future().share();
+    bool is_open = false;
+    void open() {
+        if (!is_open) {
+            is_open = true;
+            promise.set_value();
+        }
+    }
+};
 } // namespace
 
 TEST_CASE("read: a handle that is not a plain disk file is refused before any attribute-right open",
@@ -239,4 +303,184 @@ TEST_CASE("read: an op that throws on the worker is Completed/unknown, never Tim
         check_ended(r, FileEaOutcome::unknown);
         CHECK(slot_recovered(slot));
     }
+}
+
+TEST_CASE("read: 0 ms, -1 ms and milliseconds::min() are TimedOut at once; milliseconds::max() completes",
+          "[win_file_ea][bounded_os_call][agent]") {
+    // The most negative budget would overflow the clock's own unit if it were added as given.
+    for (const auto budget : {0ms, -1ms, std::chrono::milliseconds::min()}) {
+        INFO(budget.count());
+        auto& slot = fresh_slot();
+        auto calls = std::make_shared<Calls>();
+        const auto where = std::make_shared<std::shared_ptr<Destroyed>>();
+        const auto r = read_tag_ea_for_test(
+            slot,
+            [&] {
+                auto ops = counted_ops(calls, regular_file());
+                *where = own_a_sentinel(*ops, slot);
+                return ops;
+            },
+            budget);
+        CHECK(r.status == BoundedStatus::TimedOut);
+        CHECK(r.value.empty());
+        CHECK(calls->held == 0); // no op ran
+        REQUIRE((*where)->done.load()); // never admitted: the unused ops end on the calling thread
+        CHECK((*where)->thread == std::this_thread::get_id());
+        CHECK(slot.try_acquire().result == SingleFlightSlot::Acquire::acquired); // and the slot is free
+        slot.release();
+    }
+    // Added to the clock as given, the largest budget wraps to a stop point in the past and ends the call
+    // TimedOut: it is held to the ceiling instead, so a healthy call completes.
+    auto calls = std::make_shared<Calls>();
+    const auto r = read_tag_ea_for_test(fresh_slot(), setup_of(calls, regular_file()),
+                                        std::chrono::milliseconds::max());
+    CHECK(r.status == BoundedStatus::Completed);
+    CHECK(calls->held == 1);
+}
+
+TEST_CASE("read: a stalled query is TimedOut, then Abandoned, then the slot recovers",
+          "[win_file_ea][bounded_os_call][agent]") {
+    auto& slot = fresh_slot();
+    OpenGate gate;
+    yuzu::test::ScopeExit opener{[&] {
+        gate.open();
+        slot_recovered(slot);
+    }};
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_f = entered->get_future();
+    auto calls = std::make_shared<Calls>();
+
+    FileEaResult first;
+    yuzu::test::must_return_within(10s, "tag read, never returns", [&] {
+        first = read_tag_ea_for_test(slot, [&] { return stalled_ops(calls, gate.opened, entered); }, 200ms);
+    });
+    CHECK(first.status == BoundedStatus::TimedOut);
+    CHECK(first.value.empty());
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+
+    FileEaResult second;
+    std::shared_ptr<Destroyed> where;
+    yuzu::test::must_return_within(10s, "tag read on an abandoned slot", [&] {
+        second = read_tag_ea_for_test(
+            slot,
+            [&] {
+                auto ops = stalled_ops(calls, gate.opened, entered);
+                where = own_a_sentinel(*ops, slot);
+                return ops;
+            },
+            kNeverHit);
+    });
+    CHECK(second.status == BoundedStatus::Abandoned);
+    CHECK(calls->held == 1); // the second call started no worker
+    // The call never ran, so its unused ops end on the calling thread (ADR-3008 D3).
+    REQUIRE(where);
+    REQUIRE(where->done.load());
+    CHECK(where->thread == std::this_thread::get_id());
+
+    gate.open();
+    REQUIRE(slot_recovered(slot));
+    // The worker released from the stalled query found its own stop point passed: no attribute-right open.
+    CHECK(calls->reopen == 0);
+}
+
+TEST_CASE("read: a call that finds a healthy call in flight waits inside its own deadline, then answers Busy",
+          "[win_file_ea][bounded_os_call][agent]") {
+    auto& slot = fresh_slot();
+    OpenGate gate;
+    // Declared BEFORE the guard: locals die in reverse order, so the guard opens the gate before an async
+    // future's destructor waits for its call.
+    std::future<FileEaResult> first;
+    yuzu::test::ScopeExit opener{[&] {
+        gate.open();
+        slot_recovered(slot);
+    }};
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_f = entered->get_future();
+    auto healthy_calls = std::make_shared<Calls>();
+    first = std::async(std::launch::async, [&] {
+        return read_tag_ea_for_test(slot, [&] { return stalled_ops(healthy_calls, gate.opened, entered); },
+                                    kNeverHit);
+    });
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+
+    auto other_calls = std::make_shared<Calls>();
+    std::shared_ptr<Destroyed> where;
+    FileEaResult second;
+    yuzu::test::must_return_within(10s, "tag read behind a healthy one", [&] {
+        second = read_tag_ea_for_test(
+            slot,
+            [&] {
+                auto ops = counted_ops(other_calls, regular_file());
+                where = own_a_sentinel(*ops, slot);
+                return ops;
+            },
+            150ms);
+    });
+    CHECK(second.status == BoundedStatus::Busy);
+    CHECK(second.value.empty());
+    CHECK(other_calls->held == 0);
+    REQUIRE(where);
+    REQUIRE(where->done.load()); // never admitted: its ops end on the calling thread
+    CHECK(where->thread == std::this_thread::get_id());
+
+    gate.open();
+    CHECK(first.get().status == BoundedStatus::Completed);
+}
+
+TEST_CASE("read: ops end on the worker before the slot is freed; after the OS returns when abandoned",
+          "[win_file_ea][bounded_os_call][agent]") {
+    // A call that completes and a refusal both end on the worker, which destroys the ops before it returns.
+    for (const bool refused : {false, true}) {
+        INFO((refused ? "refused" : "completed"));
+        auto& slot = fresh_slot();
+        auto calls = std::make_shared<Calls>();
+        auto facts = regular_file();
+        facts.disk_file = !refused;
+        std::shared_ptr<Destroyed> where;
+        const auto r = read_tag_ea_for_test(
+            slot,
+            [&] {
+                auto ops = counted_ops(calls, facts);
+                where = own_a_sentinel(*ops, slot);
+                return ops;
+            },
+            kNeverHit);
+        CHECK(r.status == BoundedStatus::Completed);
+        REQUIRE(where);
+        REQUIRE(where->done.load()); // gone by the time the call returns
+        CHECK(where->thread != std::this_thread::get_id());
+        CHECK(where->slot_held);
+    }
+
+    // An abandoned worker destroys its ops after the OS returns, and before it frees the slot.
+    auto& slot = fresh_slot();
+    OpenGate gate;
+    yuzu::test::ScopeExit opener{[&] {
+        gate.open();
+        slot_recovered(slot);
+    }};
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_f = entered->get_future();
+    std::shared_ptr<Destroyed> where;
+    FileEaResult r;
+    yuzu::test::must_return_within(10s, "tag read, never returns", [&] {
+        r = read_tag_ea_for_test(
+            slot,
+            [&] {
+                auto ops = stalled_ops(std::make_shared<Calls>(), gate.opened, entered);
+                where = own_a_sentinel(*ops, slot);
+                return ops;
+            },
+            200ms);
+    });
+    CHECK(r.status == BoundedStatus::TimedOut);
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+    REQUIRE(where);
+    CHECK_FALSE(where->done.load()); // the worker still holds them: the caller has gone and closed nothing
+
+    gate.open();
+    REQUIRE(slot_recovered(slot));
+    REQUIRE(where->done.load());
+    CHECK(where->thread != std::this_thread::get_id());
+    CHECK(where->slot_held); // destroyed while the worker still held the slot
 }
