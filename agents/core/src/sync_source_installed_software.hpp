@@ -271,6 +271,9 @@ YUZU_EXPORT std::vector<std::pair<std::string_view, std::string_view>> component
 /// reached are kept and the token carries `lim=1`. Pinned against the plugin's to_token(Stop).
 inline constexpr std::string_view kComponentBudgetTime = "budget_time";
 inline constexpr std::string_view kComponentBudgetEntries = "budget_entries";
+/// The cause of a sweep row that is one slice of a pass that goes on (a `cursor` row follows). Pinned
+/// against the plugin's to_token(Stop).
+inline constexpr std::string_view kComponentSliceEnd = "slice_end";
 
 /// A status row as read: how many rows of the action the answer held, and the first one's level
 /// (nullopt: a level outside the vocabulary) and tokens.
@@ -285,12 +288,21 @@ struct ComponentKindRead {
     ComponentStatusRead status;
     std::vector<SwComponent> rows;
     std::size_t dropped{0};
+    bool part{false}; ///< marked partial by something other than its own status row or a dropped row
 };
 /// A sweep answer as read; `kinds` is indexed as components_kinds(). A status row is
 /// counted for every kind, requested or not.
 struct ComponentSweepRead {
     ComponentStatusRead sweep;
     std::array<ComponentKindRead, kComponentKindCount> kinds;
+    // The pass rows of a slice (component_cursor.hpp): how many of each the answer held, whether its
+    // first coverage row says complete, how many places it could not read (gap rows, plus the count of
+    // those past the plugin's list), and the first cursor row's token. A token is never logged.
+    std::size_t coverage_rows{0};
+    bool coverage_complete{false};
+    std::size_t cursor_rows{0};
+    std::size_t gaps{0};
+    std::string cursor;
 };
 
 /// What one sweep answers: `ok` = rows (the token lists the kinds that are partial, switched off or
@@ -300,11 +312,17 @@ struct ComponentAnswer {
     AdaptedRows::Status status{AdaptedRows::Status::constrained};
     std::string token;
     std::vector<SwComponent> rows; ///< ok only
+    /// ok only: this is one slice of a pass that goes on, and the token to give the next call (the rows are
+    /// this slice's, the token is not yet the collection's). Empty: the pass ends with this answer.
+    std::string cursor;
     /// The answer declared no completeness: the collector counts it, as it does for a table row.
     bool completeness_unknown{false};
 };
 
-/// Parse a `sweep` answer. Every line is split with the pipe escape on at most ten tokens (a
+/// Parse a `sweep` answer. A `gap` row of three tokens, a `gaps_dropped` row of two (a count), a `coverage` row
+/// of five (`complete` or `partial` first) and a `cursor` row of two are the pass rows of a slice: counted,
+/// never offered as a data row and never charged as an unattributed line; one that does not have that shape is
+/// an unattributed line. Every line is split with the pipe escape on at most ten tokens (a
 /// ten-token row is never read as nine). The sweep's own status row and each kind's, whether the
 /// kind was requested or not, are read with yuzu::shared::parse_status_row. A `comp` row of exactly
 /// nine tokens, of a requested kind, with a name the field clamp leaves non-empty becomes an
@@ -332,7 +350,10 @@ YUZU_EXPORT ComponentAnswer compose_component_answer(ComponentSweepRead read,
 /// capture -> `constrained`, `truncated`; (c) not exactly one sweep row, not exactly one status row
 /// per requested kind, a status row for a kind not requested, an unknown level, a sweep row that is
 /// `unsupported`, or a requested kind that is `unsupported` with a row, kept or dropped ->
-/// `constrained`, `malformed`; (d) the sweep row constrained with a cause other than
+/// `constrained`, `malformed`; more than one coverage row or cursor row, a cursor row beside a sweep row
+/// that does not say kComponentSliceEnd or beside a coverage row that says complete, or a kComponentSliceEnd
+/// sweep row with a cursor row and no constrained requested kind -> `constrained`, `malformed`; (d) the sweep
+/// row constrained with a cause other than
 /// kComponentBudgetTime / kComponentBudgetEntries (the text after the last colon of its token; the
 /// unreadable mount table is one: nothing was walked) -> `constrained` with that cause, so the
 /// server keeps what it holds, and a budget cause beside no constrained requested kind row ->
@@ -340,8 +361,11 @@ YUZU_EXPORT ComponentAnswer compose_component_answer(ComponentSweepRead read,
 /// result is not read); (f) completeness UNKNOWN -> `constrained`, `unknown`,
 /// `completeness_unknown`; (g) a typed result other than CONSTRAINED and PARTIAL beside a
 /// constrained sweep or kind row, or other than OK and FULL beside none -> `constrained`,
-/// `malformed`; (h) compose_component_answer. A busy, rejected or timed-out call never reaches
-/// here.
+/// `malformed`; (h) compose_component_answer. A kComponentSliceEnd sweep row with a cursor row is a slice of
+/// a pass that goes on: its answer is ok with the rows it holds and the cursor to hand the next call; one
+/// without a cursor row is a pass given up, read as a shared budget (`lim=1`). A gap, or a coverage row that
+/// says partial, beside requested kinds that are all supported marks every one of them part: the answer does
+/// not say which kind it was. A busy, rejected or timed-out call never reaches here.
 YUZU_EXPORT ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
                                                      const ComponentKindSet& requested);
 

@@ -8154,3 +8154,143 @@ TEST_CASE("component sweep: the classification runs in its declared order", "[sy
     CHECK(clean.token.empty());
     CHECK(clean.rows.empty());
 }
+
+// ---- the pass rows of a slice: gap, gaps_dropped, coverage and cursor ----
+
+namespace {
+
+yuzu::agent::LocalDispatcher::Result slice_call(std::string text, YuzuResultStatus st, YuzuResultCompleteness completeness) {
+    yuzu::agent::LocalDispatcher::Result r;
+    r.captured = std::move(text);
+    r.result_status = st;
+    r.result_completeness = completeness;
+    return r;
+}
+
+const std::string kJavaRow = "comp|java|a|1.0|manifest|/opt/a|1|2|acme";
+const std::string kCoverageWhole = "coverage|complete|slices=1|prior_gaps=0|consistency=single_pass";
+const std::string kCoveragePartial = "coverage|partial|slices=2|prior_gaps=0|consistency=single_pass";
+
+} // namespace
+
+TEST_CASE("component sweep: the pass rows of a slice are counted, never offered as data and never an unattributed line",
+          "[sync][component][parse]") {
+    const yuzu::agent::ComponentKindSet all{true, true, true, true};
+    const std::string text = nl({
+        "status|sweep|supported|-", "status|java|supported|-", "status|python|supported|-",
+        "status|node|supported|-", "status|native|supported|-", kJavaRow,
+        "gap|/opt/x|dir_unreadable",
+        "gap|/opt/y\\|z|name_too_long", // an escaped pipe in a path is one token
+        "gaps_dropped|3",
+        kCoveragePartial,
+        "cursor|cc1.AAAA.BBBB",
+    });
+    const auto read = yuzu::agent::parse_component_sweep_output(text, all);
+    CHECK(read.gaps == 2 + 3);
+    CHECK(read.coverage_rows == 1);
+    CHECK_FALSE(read.coverage_complete);
+    CHECK(read.cursor_rows == 1);
+    CHECK(read.cursor == "cc1.AAAA.BBBB");
+    for (const auto& k : read.kinds)
+        CHECK(k.dropped == 0); // none of them was charged against a kind
+    CHECK(read.kinds[0].rows.size() == 1);
+
+    // a row that is not of the shape is an unattributed line, charged against every requested kind
+    const std::string bad = nl({"status|sweep|supported|-", "status|java|supported|-", "status|python|supported|-",
+                                "status|node|supported|-", "status|native|supported|-", "gap|/opt/x",
+                                "coverage|maybe|slices=1|prior_gaps=0|consistency=single_pass", "cursor|", "cursor|a|b"});
+    const auto odd = yuzu::agent::parse_component_sweep_output(bad, all);
+    CHECK(odd.gaps == 0);
+    CHECK(odd.coverage_rows == 0);
+    CHECK(odd.cursor_rows == 0);
+    for (const auto& k : odd.kinds)
+        CHECK(k.dropped == 4);
+}
+
+TEST_CASE("component sweep: a slice end with its cursor is an ok answer that carries it; with none it is the shared budget",
+          "[sync][component][parse]") {
+    using yuzu::agent::classify_component_sweep;
+    using Status = AdaptedRows::Status;
+    const yuzu::agent::ComponentKindSet all{true, true, true, true};
+    constexpr auto kPartial = YUZU_RESULT_COMPLETENESS_PARTIAL;
+    constexpr auto kConstrained = YUZU_RESULT_STATUS_CONSTRAINED;
+    const auto slice = [](std::initializer_list<std::string> extra) {
+        std::vector<std::string> lines{"status|sweep|constrained|linux:components:slice_end",
+                                       "status|java|constrained|linux:components:slice_end",
+                                       "status|python|supported|-",
+                                       "status|node|supported|-",
+                                       "status|native|supported|-",
+                                       kJavaRow};
+        lines.insert(lines.end(), extra.begin(), extra.end());
+        std::string out;
+        for (const auto& l : lines)
+            out += l + "\n";
+        return out;
+    };
+
+    const auto more = classify_component_sweep(
+        slice_call(slice({kCoveragePartial, "cursor|cc1.AAAA.BBBB"}), kConstrained, kPartial), all);
+    CHECK(more.status == Status::ok);
+    CHECK(more.cursor == "cc1.AAAA.BBBB");
+    CHECK(more.rows.size() == 1);
+    CHECK(more.token == "java=part"); // not yet the collection's token: no lim=1
+
+    const auto given_up =
+        classify_component_sweep(slice_call(slice({kCoveragePartial}), kConstrained, kPartial), all);
+    CHECK(given_up.status == Status::ok);
+    CHECK(given_up.cursor.empty());
+    CHECK(given_up.token == "java=part,lim=1");
+    CHECK(given_up.rows.size() == 1);
+
+    // contradictions are malformed, and keep nothing
+    const auto malformed = [&](const std::string& text, YuzuResultStatus st = kConstrained,
+                               YuzuResultCompleteness completeness = kPartial) {
+        const auto a = classify_component_sweep(slice_call(text, st, completeness), all);
+        CHECK(a.status == Status::constrained);
+        CHECK(a.token == "malformed");
+        CHECK(a.rows.empty());
+        CHECK(a.cursor.empty());
+    };
+    malformed(slice({"cursor|cc1.AAAA.BBBB", "cursor|cc1.CCCC.DDDD"}));                       // two cursors
+    malformed(slice({kCoveragePartial, kCoveragePartial, "cursor|cc1.AAAA.BBBB"}));            // two coverage rows
+    malformed(slice({kCoverageWhole, "cursor|cc1.AAAA.BBBB"}));                                // a cursor beside complete
+    // a cursor beside a pass that is over
+    malformed("status|sweep|supported|-\nstatus|java|supported|-\nstatus|python|supported|-\nstatus|node|supported|-\n"
+              "status|native|supported|-\ncursor|cc1.AAAA.BBBB\n",
+              YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL);
+    // a slice end with no kind that still had work
+    malformed("status|sweep|constrained|linux:components:slice_end\nstatus|java|supported|-\nstatus|python|supported|-\n"
+              "status|node|supported|-\nstatus|native|supported|-\ncursor|cc1.AAAA.BBBB\n");
+}
+
+TEST_CASE("component sweep: a place no kind owns, or partial coverage, marks every kind the answer covers",
+          "[sync][component][parse]") {
+    using yuzu::agent::classify_component_sweep;
+    const yuzu::agent::ComponentKindSet all{true, true, true, true};
+    const std::string supported = nl({"status|sweep|supported|-", "status|java|supported|-", "status|python|supported|-",
+                                      "status|node|supported|-", "status|native|supported|-", kJavaRow});
+    constexpr auto kOk = YUZU_RESULT_STATUS_OK;
+    constexpr auto kFull = YUZU_RESULT_COMPLETENESS_FULL;
+    // the control: complete coverage, nothing unread
+    const auto whole = classify_component_sweep(slice_call(supported + kCoverageWhole + "\n", kOk, kFull), all);
+    CHECK(whole.token.empty());
+    CHECK(whole.cursor.empty());
+    for (const std::string& row : {std::string("gap|/opt/x|dir_unreadable"), std::string("gaps_dropped|1"), kCoveragePartial}) {
+        INFO(row);
+        const auto a = classify_component_sweep(slice_call(supported + row + "\n", kOk, kFull), all);
+        CHECK(a.status == AdaptedRows::Status::ok);
+        CHECK(a.token == "java=part,python=part,node=part,native=part");
+        CHECK(a.rows.size() == 1); // the rows it kept are kept
+    }
+    // one kind's own row names the loss: the others stay whole
+    const std::string java_lost = nl({"status|sweep|supported|-", "status|java|constrained|linux:components:dir_unreadable",
+                                      "status|python|supported|-", "status|node|supported|-", "status|native|supported|-",
+                                      kJavaRow, "gap|/opt/x|dir_unreadable", kCoveragePartial});
+    const auto b = classify_component_sweep(
+        slice_call(java_lost, YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL), all);
+    CHECK(b.token == "java=part");
+    // a kind that has no leg is not part
+    const std::string no_python = nl({"status|sweep|supported|-", "status|java|supported|-", "status|python|unsupported|linux:planned",
+                                      "status|node|supported|-", "status|native|supported|-", kJavaRow, "gap|/opt/x|dir_unreadable"});
+    CHECK(classify_component_sweep(slice_call(no_python, kOk, kFull), all).token == "java=part,python=na,node=part,native=part");
+}

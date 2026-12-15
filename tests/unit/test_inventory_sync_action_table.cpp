@@ -188,6 +188,7 @@ TEST_CASE("the component facet's budget causes are the plugin's tokens, and a fu
           "[sync][table]") {
     namespace ci = yuzu::components;
     CHECK(yuzu::agent::kComponentBudgetTime == ci::to_token(ci::Stop::budget_time));
+    CHECK(yuzu::agent::kComponentSliceEnd == ci::to_token(ci::Stop::slice_end));
     CHECK(yuzu::agent::kComponentBudgetEntries == ci::to_token(ci::Stop::budget_entries));
     // The sweep's row-text budget plus 64 KiB for its status rows stays under the sync's capture
     // cap, or a dense host would read `truncated` and send nothing.

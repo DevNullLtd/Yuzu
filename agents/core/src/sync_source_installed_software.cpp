@@ -782,6 +782,25 @@ ComponentSweepRead parse_component_sweep_output(const std::string& captured,
         }
         if (yuzu::shared::is_status_line(tok))
             return true; // another action's status row: never offered as a data row
+        // The pass rows of a slice (component_cursor.hpp). One of another shape is an unattributed line.
+        if (tok[0] == "gap" && tok.size() == 3) {
+            ++read.gaps;
+            return true;
+        }
+        if (tok[0] == "gaps_dropped" && tok.size() == 2) {
+            read.gaps += static_cast<std::size_t>(component_count(tok[1]));
+            return true;
+        }
+        if (tok[0] == "coverage" && tok.size() == 5 && (tok[1] == "complete" || tok[1] == "partial")) {
+            if (read.coverage_rows++ == 0)
+                read.coverage_complete = tok[1] == "complete";
+            return true;
+        }
+        if (tok[0] == "cursor" && tok.size() == 2 && !tok[1].empty()) {
+            if (read.cursor_rows++ == 0)
+                read.cursor = std::string(tok[1]);
+            return true;
+        }
         // Only a comp row names a kind; any other line here is dropped as one that names none.
         std::optional<std::size_t> kind;
         for (std::size_t i = 0; tok[0] == "comp" && tok.size() > 1 && i < kComponentKindCount; ++i)
@@ -842,7 +861,7 @@ ComponentAnswer compose_component_answer(ComponentSweepRead read, const Componen
             mark(kind, "=na");
         } else {
             std::ranges::move(k.rows, std::back_inserter(a.rows));
-            if (k.status.level != yuzu::shared::StatusLevel::supported || k.dropped != 0)
+            if (k.status.level != yuzu::shared::StatusLevel::supported || k.dropped != 0 || k.part)
                 mark(kind, "=part");
         }
     }
@@ -881,20 +900,28 @@ ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
         malformed = malformed || (requested[i] ? unreadable(k.status) || unsupported_with_rows
                                                : k.status.found != 0);
     }
+    // At most one coverage row and one cursor row; a cursor is the slice's own and goes with a pass that goes on.
+    const bool continues = read.cursor_rows == 1;
+    malformed = malformed || read.coverage_rows > 1 || read.cursor_rows > 1 ||
+                (continues && read.coverage_rows == 1 && read.coverage_complete);
     if (malformed)
         return status_only(Status::constrained, "malformed");
 
-    // The sweep row is constrained for a shared budget (rows kept, `lim=1`) or for another cause
-    // (the unreadable mount table: nothing was walked), which keeps what the server holds.
+    // The sweep row is constrained for a shared budget (rows kept, `lim=1`), for the end of a slice of a pass that
+    // goes on (rows kept, the cursor handed back) or for another cause (the unreadable mount table: nothing was
+    // walked), which keeps what the server holds. A slice end with no cursor row is a pass given up: a budget.
     const bool sweep_constrained = read.sweep.level == Level::constrained;
     bool limited = false;
     if (sweep_constrained) {
         const std::string_view tokens = read.sweep.tokens;
         const std::string_view cause = tokens.substr(tokens.rfind(':') + 1); // npos + 1 == 0
-        limited = cause == kComponentBudgetTime || cause == kComponentBudgetEntries;
-        if (!limited)
+        limited = cause == kComponentBudgetTime || cause == kComponentBudgetEntries ||
+                  (cause == kComponentSliceEnd && !continues);
+        if (!limited && !(cause == kComponentSliceEnd && continues))
             return status_only(Status::constrained,
                                cause.empty() || cause == "-" ? "constrained" : std::string(cause));
+    } else if (continues) {
+        return status_only(Status::constrained, "malformed"); // a cursor beside a pass that is over
     }
 
     bool any_leg = false;
@@ -905,8 +932,9 @@ ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
         any_leg = any_leg || read.kinds[i].status.level != Level::unsupported;
         kind_constrained = kind_constrained || read.kinds[i].status.level == Level::constrained;
     }
-    // A shared budget ends the walk only while a kind still has work, and that kind is constrained.
-    if (limited && !kind_constrained)
+    // A shared budget, or the end of a slice, ends the walk only while a kind still has work, and that kind is
+    // constrained.
+    if ((limited || continues) && !kind_constrained)
         return status_only(Status::constrained, "malformed");
     if (!any_leg) // the typed result (UNAVAILABLE, UNKNOWN) is not a failure and is not read
         return status_only(Status::unsupported, "unsupported");
@@ -924,7 +952,16 @@ ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
                                call.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL;
     if (!(kind_constrained ? typed_partial : typed_full)) // the rows and the typed result disagree
         return status_only(Status::constrained, "malformed");
-    return compose_component_answer(std::move(read), requested, limited);
+    // A place the pass could not read, which no kind's status row owns: the answer does not say which kind lost
+    // it, so none of the kinds it covers is whole.
+    if (!kind_constrained && (read.gaps != 0 || (read.coverage_rows == 1 && !read.coverage_complete)))
+        for (std::size_t i = 0; i < kComponentKindCount; ++i)
+            read.kinds[i].part = requested[i] && read.kinds[i].status.level != Level::unsupported;
+    std::string cursor = std::move(read.cursor);
+    ComponentAnswer a = compose_component_answer(std::move(read), requested, limited);
+    if (continues)
+        a.cursor = std::move(cursor);
+    return a;
 }
 
 void vendor_or_origin(SwEntry& e) {
