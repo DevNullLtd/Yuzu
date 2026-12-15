@@ -166,18 +166,18 @@ std::int64_t floor_seconds(Clock::time_point t) noexcept {
     return chr::floor<chr::seconds>(t).time_since_epoch().count();
 }
 
-/// The epoch second of `f`, or nullopt when the date does not exist. A two-digit year is read in
-/// the century of `now`, and is the year 100 earlier when that is more than 50 years after `now`.
+/// The epoch second of `f`, or nullopt when the date does not exist. A two-digit year is the
+/// latest year with those two digits that is not more than 50 years after `now` (RFC 9110 section
+/// 5.6.7), looked for in the next, the current and the previous century of `now`. A candidate year
+/// later than the year 50 years after `now` is passed over without reading the date. For the first
+/// candidate year that is not, a date that does not exist (29 Feb in a year without one) is
+/// refused; a date later than now + 50 years moves the search to the year 100 earlier.
 std::optional<std::int64_t> resolve(const DateFields& f, Clock::time_point now) noexcept {
     if (!f.two_digit_year)
         return epoch_seconds(f.year, f.month, f.day, f.hour, f.minute, f.second);
     const chr::sys_days today = chr::floor<chr::days>(now);
     const chr::year_month_day today_ymd{today};
     const int century = (static_cast<int>(today_ymd.year()) / 100) * 100;
-    int year = century + f.year;
-    const auto date = epoch_seconds(year, f.month, f.day, f.hour, f.minute, f.second);
-    if (!date)
-        return std::nullopt;
     // now + 50 years, to the second: the same month and time of day, the day held to the month's
     // length (29 Feb becomes 28 Feb when the later year has none).
     const chr::year limit_year = today_ymd.year() + chr::years{50};
@@ -187,10 +187,20 @@ std::optional<std::int64_t> resolve(const DateFields& f, Clock::time_point now) 
     const std::int64_t limit =
         static_cast<std::int64_t>(limit_days.time_since_epoch().count()) * 86400 +
         (floor_seconds(now) - static_cast<std::int64_t>(today.time_since_epoch().count()) * 86400);
-    if (*date <= limit)
-        return date;
-    year -= 100;
-    return epoch_seconds(year, f.month, f.day, f.hour, f.minute, f.second);
+    // Latest candidate first. A year after limit_year is more than 50 years ahead whatever the
+    // date. The previous century's candidate is before the year of `now`, so it is never past the
+    // limit.
+    for (int offset = 100; offset >= -100; offset -= 100) {
+        const int year = century + offset + f.year;
+        if (year > static_cast<int>(limit_year))
+            continue;
+        const auto date = epoch_seconds(year, f.month, f.day, f.hour, f.minute, f.second);
+        if (!date)
+            return std::nullopt;
+        if (*date <= limit)
+            return date;
+    }
+    return std::nullopt;
 }
 
 /// Delta-seconds, held at kMaxRetryAfterSaturation; nullopt when `s` is not all digits.
