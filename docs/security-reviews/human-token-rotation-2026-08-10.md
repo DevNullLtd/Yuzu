@@ -727,6 +727,8 @@ post-commit cache write racing a revoke — remains bounded by the existing
 `successor_rotation_still_pending` guard and is unchanged by this round;
 see `api_token_store.hpp`'s `revoke_for_principal` doc comment.)
 
+*Update 2026-12-14 (#10225):* residual B is closed for human-owned tokens: `rotate_token` now writes the grace-cache entry under the principal lock before its commit and evicts it if the commit does not succeed, so no resolver can run between the commit and the cache write. It remains open, bounded by `successor_rotation_still_pending`, for engine credentials (`rotate_engine_credential` still writes after its commit).
+
 Full detail: the #3015 commit itself, `docs/user-manual/rest-api.md`'s
 confirm-route error matrices, and `docs/user-manual/authentication.md`
 "Rotating a Token".
