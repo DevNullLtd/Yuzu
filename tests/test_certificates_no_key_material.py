@@ -548,7 +548,9 @@ def password_constant_findings(src: str) -> list[str]:
 # password: the blocking OS calls it makes are the agent-core bounded reads, and the file legs it reuses (ADR-3008 D5).
 WALK_FILE_PREFIX = "certificates_walk"
 WALK_BANNED = (
-    (re.compile(r"\bstd::(?:thread|jthread|async)\b"), "a thread or an async task (a detached thread in a plugin is a use-after-unload)"),
+    (re.compile(r"\bstd\s*::\s*(?:thread|jthread|async|packaged_task)\b|\bpthread_create\b|\bCreateThread\b|\b_beginthread\w*\b"),
+     "a thread or an async task (a detached thread in a plugin is a use-after-unload)"),
+    (re.compile(r"#\s*include\s*<\s*(?:thread|future|pthread\.h)\s*>"), "a thread header (the walk starts no thread)"),
     (re.compile(r"\bbounded_call\b"), "bounded_call (a plugin-local bounded call is frozen: ADR-3008 D5)"),
     (re.compile(r"\bstd::filesystem\b|\bfilesystem::"), "std::filesystem (its exceptions carry paths; the walk uses the shared walker)"),
     (re.compile(r"\w*[Pp]assword\w*"), "a password name (the walk has no password parameter and never calls the secret plane)"),
@@ -561,7 +563,7 @@ UNIT_TESTS = ROOT / "tests" / "unit"
 def walk_file_findings(name: str, src: str) -> list[str]:
     if not name.startswith(WALK_FILE_PREFIX):
         return []
-    ident = lexh.lex(src, keep_strings=False)
+    ident = lexh.code_only(src)
     return [f"{name}: names {m.group(0)} ({why})" for rx, why in WALK_BANNED for m in rx.finditer(ident)]
 
 
@@ -597,11 +599,13 @@ RUN_WALK_PINS = (
     (re.compile(r"\bplatform\.stop\s*=\s*stop\b"), "the stop handed to the file legs (platform.stop = stop)"),
     (re.compile(r"\benv\.stop\s*=\s*stop\b"), "the stop handed to the driver (env.stop = stop)"),
     (re.compile(r"\bplatform\.pace\s*=[^;]*\bgovernor\.pace\s*\("), "the pace hook taken from the governor"),
+    (re.compile(r"\bwalk\.view_ok\s*=\s*view_ok\b"), "the thread's view of the disks (walk.view_ok = view_ok)"),
     (re.compile(r"\bwalk\.links_are_gaps\s*=\s*true\b"), "the Windows link gap (walk.links_are_gaps = true)"),
     (re.compile(r"\benv\.busy_reason\s*=[^;]*\bcw::walk_busy\s*\("), "the busy answer before any plan (busy_reason = walk_busy)"),
     (re.compile(r"\benv\.cursor\s*=\s*cw::kWalkCursor\b"), "the walk's own cursor label (env.cursor = kWalkCursor)"),
     (re.compile(r"\benv\.stages\s*=\s*cw::walk_stages\s*\("), "the stages (env.stages = walk_stages)"),
 )
+RUN_WALK_STAGES_PIN = RUN_WALK_PINS[-1][0]  # env.stages = cw::walk_stages(: every other pin precedes it
 WALK_STAGES_PINS = (
     (re.compile(r"\bpaced_sources\s*\("), "the pace before every source read of the discover and scan stages"),
     (re.compile(r"\bcd::paced\s*\("), "the pace before every listing and read of a unit"),
@@ -832,11 +836,17 @@ def shell_pace_findings(name: str, src: str) -> list[str]:
     return out
 
 
-def _span_findings(name: str, ident: str, header: re.Pattern, pins, what: str) -> list[str]:
+def _span_findings(name: str, ident: str, header: re.Pattern, pins, what: str, last: re.Pattern | None = None) -> list[str]:
+    """Each pin is spelled in the function's code; with `last`, every other pin sits before the first match of `last`."""
     body = _function_body(ident, header)
     if not body:
         return [f"{name}: {what} is not found (renamed? update this gate)"]
-    return [f"{name}: {what} does not spell {why} in code" for rx, why in pins if not rx.search(body)]
+    out = [f"{name}: {what} does not spell {why} in code" for rx, why in pins if not rx.search(body)]
+    end = last.search(body) if last is not None else None
+    if end is not None:
+        out.extend(f"{name}: {what} spells {why} after the stages are built (it must come before `env.stages =`)"
+                   for rx, why in pins if rx is not last and (m := rx.search(body)) and m.start() > end.start())
+    return out
 
 
 def wiring_findings(name: str, src: str) -> list[str]:
@@ -846,7 +856,7 @@ def wiring_findings(name: str, src: str) -> list[str]:
         return []
     ident = lexh.lex(src, keep_strings=False)
     if name == PLUGIN_FILE:
-        return _span_findings(name, ident, RUN_WALK, RUN_WALK_PINS, "run_walk")
+        return _span_findings(name, ident, RUN_WALK, RUN_WALK_PINS, "run_walk", RUN_WALK_STAGES_PIN)
     return _span_findings(name, ident, WALK_STAGES, WALK_STAGES_PINS, "walk_stages")
 
 
@@ -1153,7 +1163,8 @@ def scan() -> list[str]:
                  "certificates_keystore_bks.hpp", "certificates_keystore_nss.hpp", "certificates_file_leg.hpp",
                  "certificates_scan_win.cpp", "certificates_scan_linux.cpp", "certificates_scan_macos.cpp",
                  "certificates_discover.hpp", "certificates_discover_win.cpp", "certificates_discover_linux.cpp",
-                 "certificates_discover_macos.cpp", "certificates_plugin.cpp", "certificates_walk.hpp", WIN_READ, KEYCHAIN,
+                 "certificates_discover_macos.cpp", "certificates_plugin.cpp", "certificates_walk.hpp",
+                 "certificates_walk_linux.cpp", "certificates_walk_macos.cpp", "certificates_walk_win.cpp", WIN_READ, KEYCHAIN,
                  *SHARED_NAMES):
         if need not in names:
             out.append(f"{need}: expected among the scanned files and missing (renamed? update this gate)")
@@ -1525,7 +1536,9 @@ def self_check() -> list[str]:
         errs.append("self-check: flagged paged_dirs in the file source, the one file that spells it")
     # the walk's files: no thread, no async, no bounded_call, no std::filesystem, no password name. Each spelling is
     # flagged in code and is not flagged in a line comment, a block comment or a string
-    for spelling in ("std::thread t([] {});", "auto f = std::async(g);", "bounded_call(op);", "std::filesystem::path p;",
+    for spelling in ("std::thread t([] {});", "std :: thread t([] {});", "std::jthread t([] {});", "auto f = std::async(g);",
+                     "std::packaged_task<int()> t(g);", "pthread_create(&t, nullptr, g, nullptr);", "CreateThread(0, 0, g, 0, 0, 0);",
+                     "_beginthreadex(0, 0, g, 0, 0, 0);", "bounded_call(op);", "std::filesystem::path p;",
                      "void use(const std::string& password);"):
         code = f"void f() {{ {spelling} }}\n"
         if not walk_file_findings("certificates_walk_linux.cpp", code):
@@ -1535,6 +1548,15 @@ def self_check() -> list[str]:
         for hidden in (f"// {spelling}\n", f"/* {spelling} */\n", f'auto s = "{spelling.replace(chr(34), "")}";\n'):
             if walk_file_findings("certificates_walk.hpp", hidden):
                 errs.append(f"self-check: flagged {spelling!r} in a comment or a string: {hidden!r}")
+    for header in ("thread", "future"):  # a thread header in a walk file; a comment or a dead branch is not one
+        include = f"#include <{header}>\n"
+        if not walk_file_findings("certificates_walk_win.cpp", include):
+            errs.append(f"self-check: did not flag #include <{header}> in a walk file")
+        for hidden in (f"// {include}", f"/* {include} */\n", "#if 0\n" + include + "#endif\n"):
+            if walk_file_findings("certificates_walk_win.cpp", hidden):
+                errs.append(f"self-check: flagged #include <{header}> in a comment or a dead branch: {hidden!r}")
+    if walk_file_findings("certificates_walk.hpp", "#if 0\nstd::thread t;\n#endif\n"):
+        errs.append("self-check: flagged a thread in a dead branch of a walk file")
     # no unit test names a walk shell function: in code it is flagged, in a comment or a string it is not
     for seam in ("read_walk_volumes", "make_walk_leg"):
         if not walk_seam_findings("test_x.cpp", f"auto v = {seam}();\n"):
@@ -1647,7 +1669,7 @@ def self_check() -> list[str]:
         unpaced = good.replace("paced(", "(").replace(", ctx.pace)", ")") if "cd::paced(" not in good else good.replace("cd::paced(", "(").replace(", ctx.pace)", ")")
         for bad in (unpaced,                                                                             # no wrapper
                     good.replace(", ctx.pace)", ", {})"),                                                # a wrapper with no hook
-                    good.replace("paced(", "// paced(") if False else "// " + good.splitlines()[-2].strip() + "\n"
+                    "// " + good.splitlines()[-2].strip() + "\n"
                     + "\n".join(good.splitlines()[:-2] + ["  const auto leg = make_posix_file_leg(m, ctx.stop);", "}"]),  # comment + bare call
                     good.replace("ctx.pace", "other.pace"),
                     "int none;\n"):                                                                      # no leg at all
@@ -1663,6 +1685,7 @@ def self_check() -> list[str]:
         "    walk.platform = slice_platform(governor.deadline());\n"
         "    walk.platform.stop = stop;\n"
         "    walk.platform.pace = [&governor] { governor.pace(); };\n"
+        "    walk.view_ok = view_ok;\n"
         "    walk.links_are_gaps = true;\n"
         "    env.stop = stop;\n"
         "    env.cursor = cw::kWalkCursor;\n"
@@ -1685,6 +1708,13 @@ def self_check() -> list[str]:
                 continue  # the opening line changes the function's shape: covered by the removal above
             if not wiring_findings(PLUGIN_FILE, hidden):
                 errs.append(f"self-check: counted a comment or a string as run_walk's {line.strip()!r}")
+    # every pin precedes `env.stages =`: moving the stages line above another pin is named
+    stages_line = "    env.stages = cw::walk_stages(walk, a, b, c, d);\n"
+    for line in (ln for ln in run_walk_good.splitlines() if any(rx.search(ln) for rx, _ in RUN_WALK_PINS) and "with_walk_slot" not in ln
+                 and "env.stages" not in ln):
+        reordered = run_walk_good.replace(stages_line, "").replace(line + "\n", stages_line + line + "\n")
+        if not wiring_findings(PLUGIN_FILE, reordered):
+            errs.append(f"self-check: did not flag the stages built before {line.strip()!r}")
     if wiring_findings(PLUGIN_FILE, "int other() { return 0; }\n") == []:
         errs.append("self-check: did not flag a plugin file with no run_walk")
     stages_good = (
@@ -2090,7 +2120,7 @@ def self_check() -> list[str]:
 
 def main(argv: list[str]) -> int:
     if "--selftest" in argv:
-        errs = self_check()
+        errs = self_check() + scan()  # the planted spellings are named, and the tree itself passes
         for e in errs:
             print(e, file=sys.stderr)
         print("test_certificates_no_key_material --selftest:", "FAILED" if errs else "OK")
