@@ -2018,6 +2018,8 @@ struct DirRuleTree {
     std::map<std::string, std::uint64_t> links;
     std::map<std::string, std::uint64_t> dir_owner;
     std::set<std::string> opened;
+    std::map<std::string, std::string_view> unanswered; ///< path -> the cause its reads answer `unanswered` with
+    std::vector<std::string> read_log;                   ///< the path of every chunk call, in order
 
     [[nodiscard]] cd::FileLeg leg() {
         cd::FileLeg l;
@@ -2047,9 +2049,15 @@ struct DirRuleTree {
         l.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
         l.read_chunk = [this](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
             cd::rd::Chunk c;
+            read_log.push_back(path);
             const auto it = files.find(path);
             if (it == files.end()) {
                 c.status = cd::rd::ReadStatus::not_found;
+                return c;
+            }
+            if (const auto u = unanswered.find(path); u != unanswered.end()) {
+                c.status = cd::rd::ReadStatus::unanswered;
+                c.cause = u->second;
                 return c;
             }
             opened.insert(path);
@@ -2140,6 +2148,65 @@ TEST_CASE("file source dir_rule: a skipped directory is neither opened nor repor
     open.files = tree.files;
     root.dir_rule = {};
     CHECK(run_to_end(root, open).paths.size() == 4);
+}
+
+TEST_CASE("file source: a read the content reader did not answer is one row with its cause and the source ends there",
+          "[certificates_discover][unanswered]") {
+    for (const std::string_view cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
+        DirRuleTree tree;
+        tree.files = {{"/r/a.pem", "a"}, {"/r/b.pem", "b"}, {"/r/c.pem", "c"}, {"/r/sub/d.pem", "d"}};
+        tree.unanswered["/r/b.pem"] = cause;
+        cd::FileRoot root = one_object_root("/r");
+        root.depth = 2;
+        const DirRuleRun run = run_to_end(root, tree);
+        CHECK(run.paths == std::vector<std::string>{"/r/a.pem"});
+        REQUIRE(run.gaps.size() == 1);
+        CHECK(run.gaps[0].state == "inaccessible");
+        CHECK(run.gaps[0].reason == cause);
+        CHECK(cd::known_reason(run.gaps[0].reason));
+        // the one call that went unanswered is the last: the files after it were never asked for
+        CHECK(tree.read_log == std::vector<std::string>{"/r/a.pem", "/r/b.pem"});
+        // the control: every file answered, every file read
+        DirRuleTree answered;
+        answered.files = tree.files;
+        CHECK(run_to_end(root, answered).paths.size() == 4);
+    }
+}
+
+TEST_CASE("file source: the reader of an image's ranges keeps the cause of a read that went unanswered",
+          "[certificates_discover][unanswered]") {
+    for (const std::string_view cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
+        std::size_t calls = 0;
+        cd::FileLeg leg;
+        leg.now = [] { return std::chrono::steady_clock::now(); };
+        leg.read_chunk = [&](const std::string&, std::uint64_t, std::size_t) {
+            ++calls;
+            cd::rd::Chunk c;
+            c.status = cd::rd::ReadStatus::unanswered;
+            c.cause = cause;
+            return c;
+        };
+        const std::string path = "/r/image.exe";
+        cd::rd::FileStamp stamp;
+        stamp.size = 4096;
+        cd::detail::RangeReader ranges(leg, path, stamp, leg.now() + std::chrono::seconds(60));
+        CHECK_FALSE(ranges.read(0, 16).has_value());
+        CHECK(ranges.stop() == cd::detail::RangeStop::failed);
+        CHECK(ranges.status() == cd::rd::ReadStatus::unanswered);
+        CHECK(ranges.cause() == cause);
+        const cd::SourceStatus gap = cd::detail::range_gap(ranges);
+        CHECK(gap.state == "inaccessible");
+        CHECK(gap.reason == cause);
+        CHECK_FALSE(ranges.read(16, 16).has_value()); // the first end is kept: no second call is made
+        CHECK(calls == 1);
+    }
+    // a failed read that gave no cause, or one outside the closed table, is the file's unreadable_file gap
+    for (const std::string_view cause : {std::string_view{}, std::string_view{"made_up"}}) {
+        const auto gap = cd::detail::read_gap(cd::rd::ReadStatus::unanswered, cause);
+        REQUIRE(gap.has_value());
+        CHECK(gap->state == "partial");
+        CHECK(gap->reason == "unreadable_file");
+    }
 }
 
 TEST_CASE("file source dir_rule: the rule's names, parser and owner rule replace the root's for its directory only",

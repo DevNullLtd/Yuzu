@@ -129,7 +129,8 @@ struct FakeTree {
     std::function<void(const std::string& path, std::size_t read_number, std::string& served)> mutate;
     std::map<std::string, std::size_t> read_number;
     std::set<std::string> deny; ///< paths whose every read answers permission_denied
-    std::set<std::string> unanswered; ///< paths whose every read the reader never answers
+    std::map<std::string, std::string_view> unanswered; ///< path -> the cause its every read answers `unanswered` with
+    std::size_t unanswered_calls = 0;                    ///< chunk calls the reader answered `unanswered`
     std::map<std::string, std::size_t> deny_from_read; ///< path -> read number from which its reads answer permission_denied
     std::size_t chunk_limit = 1024 * 1024; ///< the most one call serves: the real reader's chunk size
     std::map<std::string, std::uint64_t> owners;      ///< path -> the uid its stamp reports (absent: the stamp reports none)
@@ -178,8 +179,10 @@ struct FakeTree {
                 c.status = cd::rd::ReadStatus::permission_denied;
                 return c;
             }
-            if (unanswered.contains(path)) {
+            if (const auto u = unanswered.find(path); u != unanswered.end()) {
+                ++unanswered_calls;
                 c.status = cd::rd::ReadStatus::unanswered;
+                c.cause = u->second;
                 return c;
             }
             ++reads[path];
@@ -857,18 +860,61 @@ TEST_CASE("scan stop: a parse the stop cut is parsed whole by the next slice, an
     CHECK(last.gaps[0].reason == "deadline_exceeded");
 }
 
-TEST_CASE("scan unanswered: a read the reader never answered is a gap for that file, and the next file is read",
+TEST_CASE("scan unanswered: a read the content reader did not answer reports its cause and ends the source",
           "[certificates_scan][unanswered]") {
-    FakeTree tree;
-    tree.files["/r/a.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
-    tree.files["/r/b.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
-    tree.unanswered.insert("/r/a.pem");
-    const Walked walked = walk_all(cd::file_reader(root_over("/r"), tree.leg()));
-    REQUIRE(walked.items.size() == 1);
-    CHECK(walked.items[0].occ.store_or_path == "/r/b.pem");
-    REQUIRE(walked.gaps.size() == 1);
-    CHECK(walked.gaps[0].state == "partial");
-    CHECK(walked.gaps[0].reason == "unreadable_file"); // never a clean miss, and the root is never complete
+    const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
+    // the three causes of a bounded call that did not complete, at each read of a file: the sniff, the whole read and the
+    // second read that verifies a file of more than one chunk
+    for (const std::string_view cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
+        SECTION("the whole read, cause " + std::string(cause)) {
+            FakeTree tree;
+            tree.files["/r/a.pem"] = leaf;
+            tree.files["/r/b.pem"] = leaf;
+            tree.files["/r/c.pem"] = leaf;
+            tree.unanswered["/r/b.pem"] = cause;
+            const Walked walked = walk_all(cd::file_reader(root_over("/r"), tree.leg()));
+            REQUIRE(walked.items.size() == 1);
+            CHECK(walked.items[0].occ.store_or_path == "/r/a.pem");
+            REQUIRE(walked.gaps.size() == 1); // one row, never one per file left
+            CHECK(walked.gaps[0].state == "inaccessible");
+            CHECK(walked.gaps[0].reason == cause);
+            CHECK(cd::known_reason(walked.gaps[0].reason));
+            CHECK(tree.unanswered_calls == 1);
+            CHECK_FALSE(tree.reads.contains("/r/c.pem")); // no later file is read
+        }
+        SECTION("the sniff, cause " + std::string(cause)) {
+            FakeTree tree;
+            tree.files["/r/a.conf"] = leaf;
+            tree.files["/r/b.conf"] = leaf;
+            tree.files["/r/c.conf"] = leaf;
+            tree.unanswered["/r/a.conf"] = cause;
+            cd::FileRoot root = scan_root("/r");
+            const Walked walked = walk_all(cd::file_reader(root, tree.leg()));
+            CHECK(walked.items.empty());
+            REQUIRE(walked.gaps.size() == 1);
+            CHECK(walked.gaps[0].state == "inaccessible");
+            CHECK(walked.gaps[0].reason == cause);
+            CHECK(tree.unanswered_calls == 1);
+            CHECK(tree.reads.empty()); // the files after it are not sniffed
+        }
+        SECTION("the second read of a file of two chunks, cause " + std::string(cause)) {
+            FakeTree tree;
+            tree.files["/r/big.pem"] = padded_pem(1536 * 1024); // two chunk calls, so the file is read twice
+            tree.files["/r/z.pem"] = leaf;
+            tree.mutate = [&](const std::string& path, std::size_t read_number, std::string&) {
+                if (path == "/r/big.pem" && read_number == 2)
+                    tree.unanswered[path] = cause; // the file's second read goes unanswered
+            };
+            cd::FileRoot root = root_over("/r");
+            root.verify_multi_chunk = true;
+            const Walked walked = walk_all(cd::file_reader(root, tree.leg()));
+            CHECK(walked.items.empty()); // nothing of a file that was not verified
+            REQUIRE(walked.gaps.size() == 1);
+            CHECK(walked.gaps[0].state == "inaccessible");
+            CHECK(walked.gaps[0].reason == cause);
+            CHECK_FALSE(tree.reads.contains("/r/z.pem"));
+        }
+    }
 }
 
 TEST_CASE("scan stop: a sniff that is stopped is read again, and nothing was read when the cut came first",

@@ -861,8 +861,10 @@ inline constexpr fsr::QueryHash kZeroQuery{};
     return out;
 }
 
-/// What a failed or cut read of one file is, as a coverage status; nothing for a file that is gone.
-[[nodiscard]] inline std::optional<SourceStatus> read_gap(rd::ReadStatus s) {
+/// What a failed or cut read of one file is, as a coverage status; nothing for a file that is gone. A read the content
+/// reader did not answer (`unanswered`) is `inaccessible` with the cause the bounded call gave (`deadline_exceeded`,
+/// `call_in_progress` or `abandoned_call_pending`): the file was never judged, so it is not a `partial` one.
+[[nodiscard]] inline std::optional<SourceStatus> read_gap(rd::ReadStatus s, std::string_view cause = {}) {
     switch (s) {
     case rd::ReadStatus::ok:
     case rd::ReadStatus::not_found:
@@ -870,6 +872,10 @@ inline constexpr fsr::QueryHash kZeroQuery{};
     case rd::ReadStatus::not_regular: return std::nullopt; // gone or not a file any more: nothing to say
     case rd::ReadStatus::mount_refused: return SourceStatus{"partial", "network_mount"};
     case rd::ReadStatus::permission_denied: return SourceStatus{"partial", "permission_denied"};
+    case rd::ReadStatus::unanswered:
+        if (!cause.empty() && known_reason(cause))
+            return SourceStatus{"inaccessible", std::string(cause)};
+        return SourceStatus{"partial", "unreadable_file"};
     default: return SourceStatus{"partial", "unreadable_file"};
     }
 }
@@ -943,6 +949,7 @@ public:
         case rd::ReadStop::failed:
             stop_ = r.status == rd::ReadStatus::changed ? RangeStop::changed : RangeStop::failed;
             status_ = r.status;
+            cause_ = r.cause;
             break;
         }
         return false;
@@ -959,6 +966,8 @@ public:
 
     [[nodiscard]] RangeStop stop() const noexcept { return stop_; }
     [[nodiscard]] rd::ReadStatus status() const noexcept { return status_; }
+    /// The cause the failed read gave (static storage); empty for every other end.
+    [[nodiscard]] std::string_view cause() const noexcept { return cause_; }
 
 private:
     /// The most calls one image's reads make, the default of binary_header::ReadBudget::max_reads.
@@ -971,6 +980,7 @@ private:
     std::size_t calls_ = 0;
     RangeStop stop_ = RangeStop::none;
     rd::ReadStatus status_ = rd::ReadStatus::ok;
+    std::string_view cause_{};
 };
 
 /// What a ranged read that the action's stop did not cut and that ended short is, as a coverage status: the file's own
@@ -982,7 +992,7 @@ private:
     case RangeStop::budget: return {"partial", "walk_budget"};
     case RangeStop::deadline: return {"partial", "deadline_exceeded"};
     case RangeStop::failed:
-        if (const auto gap = read_gap(r.status()))
+        if (const auto gap = read_gap(r.status(), r.cause()))
             return *gap;
         break;
     case RangeStop::stopped:
@@ -1092,6 +1102,7 @@ struct Located {
         std::optional<Found> found;
         bool stop_seen = false; // the walker's own check of the stop answered true
         bool retry = false; // the action's stop cut the read of the file at this position: the next slice reads it again
+        bool ended = false; // a read the content reader did not answer: the file's gap is the source's one row and no later file is read
         fsw::WalkLimits limits;
         limits.max_depth = root.depth;
         limits.paged_dirs = root.paged_dirs;
@@ -1113,6 +1124,12 @@ struct Located {
         // The stop predicate cut a read of the file at this position: the next slice starts at the same position with the
         // count raised, and the third cut consumes the file as a gap. True: the walk stops at this file.
         const auto tries_remain = [&] { return resume->tries + 1 < kMaxReadTries; };
+        // A read the content reader did not answer (a bounded call that timed out, was rejected, found the slot busy or
+        // abandoned) ends the source: its gap row names the cause, and a call made after it would meet the same answer.
+        const auto note_unanswered = [&](rd::ReadStatus status) {
+            if (status == rd::ReadStatus::unanswered)
+                ended = true;
+        };
         const auto cut = [&](const std::string& path) {
             if (tries_remain()) {
                 retry = true;
@@ -1139,6 +1156,7 @@ struct Located {
             const auto ended_short = [&]() -> bool {
                 if (ranges.stop() == detail::RangeStop::stopped)
                     return cut(path);
+                note_unanswered(ranges.status());
                 return emit_gap(path, detail::range_gap(ranges));
             };
             const bh::Source src{[&](std::uint64_t off, std::size_t n) { return ranges.read(off, n); }, stamp.size};
@@ -1241,7 +1259,8 @@ struct Located {
                     [&](std::uint64_t off, std::size_t n) { return leg.read_chunk(path, off, n); }, 0,
                     budget_of(kSniffBytes, kSniffBytes), leg.now, leg.stop);
                 if (sniff.stop == rd::ReadStop::failed) { // a file that could not be sniffed is a gap, never a clean miss
-                    if (const auto gap = detail::read_gap(sniff.status))
+                    note_unanswered(sniff.status);
+                    if (const auto gap = detail::read_gap(sniff.status, sniff.cause))
                         return emit_gap(path, *gap);
                     return false;
                 }
@@ -1291,7 +1310,8 @@ struct Located {
                 // The second read is classified BEFORE its content is compared: one that failed or was cut is that,
                 // never a content change. In every case nothing from the file is parsed or emitted.
                 if (again.stop == rd::ReadStop::failed && again.status != rd::ReadStatus::changed) {
-                    if (const auto gap = detail::read_gap(again.status))
+                    note_unanswered(again.status);
+                    if (const auto gap = detail::read_gap(again.status, again.cause))
                         return emit_gap(path, *gap);
                     return emit_gap(path, {"partial", "store_changed_during_read"}); // gone or no longer a file: changed
                 }
@@ -1304,7 +1324,8 @@ struct Located {
             }
             f.stamp = read.stamp;
             if (read.stop == rd::ReadStop::failed) {
-                if (const auto gap = detail::read_gap(read.status))
+                note_unanswered(read.status);
+                if (const auto gap = detail::read_gap(read.status, read.cause))
                     f.parsed.gaps.push_back(*gap); // what a failed read left is not parsed
             } else {
                 if (stamp_refused(f.stamp)) // the parser is never called: nothing of the file reaches a row
@@ -1439,7 +1460,7 @@ struct Located {
             chunk.interrupted = !chunk.finished && stop_seen;
             return chunk;
         }
-        chunk.finished = false; // the next read finds what follows, or nothing
+        chunk.finished = ended; // the next read finds what follows, or nothing; an unanswered read ends the source
         for (auto& g : found->parsed.gaps)
             detail::push_unique(chunk.gaps, std::move(g));
         std::size_t skip = resume->skip;
