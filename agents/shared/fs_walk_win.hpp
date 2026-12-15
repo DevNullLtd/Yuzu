@@ -728,6 +728,16 @@ struct Scan {
     DWORD error{0};
 };
 
+/// A pass the stop hook cut, as WinDirLeg keeps it: the scan position and the handle that position is on. An open
+/// directory handle holds its own enumeration position, so the cut pass owns a handle (a duplicate of the frame's: both
+/// name one file object and so one position) and goes on reading from it whatever becomes of the frame. A walk that
+/// resumes inside a directory lists every directory above it first, which closes the frames below those, and the
+/// pass would otherwise go on from a position of a reopened handle that is not the one it had reached.
+struct KeptScan {
+    Scan scan;
+    yuzu::agent::confined_fs::WinHandle held; // empty until the pass is cut
+};
+
 /// The batches of directory records of an open directory handle, as one pass over it: an empty span is the end of
 /// the directory and nullopt is an OS failure (its error is left in `scan.error`). `scan` must outlive the source.
 [[nodiscard]] inline DirBatchSource batch_source(HANDLE h, Scan& scan) {
@@ -870,9 +880,11 @@ public:
     /// (device, file id and creation stamp, HeldPages::serves), whose floor the set covers is served from it with no
     /// second pass; a set that cannot answer takes a new pass, which replaces it. `stop` (may be empty) is asked
     /// before every batch of a pass and a true answer ends the call as an `interrupted` one with no page. The pass is
-    /// kept, not abandoned: the handle stays held in its frame and the names taken so far and the scan position stay
-    /// with the leg, and the next call for the same directory, identity and floor continues from the next batch (any
-    /// other call drops the pass; a failure leaves none). The error rules are list()'s.
+    /// kept, not abandoned: it keeps a handle of its own (win_detail::KeptScan), the names taken so far and the scan
+    /// position stay with the leg, and the next call for the same directory, identity and floor continues from the
+    /// next batch on that handle, whatever the calls between did to the frames. A call for a directory above the cut
+    /// one leaves the pass (KeptPassSlot::take); any other call drops it, and a failure leaves none. The error rules
+    /// are list()'s.
     [[nodiscard]] ListResult list_page(const std::string& dir, const ListFloor& floor, std::size_t cap,
                                        const std::function<bool()>& stop) {
         ListResult out;
@@ -891,16 +903,23 @@ public:
                 return out;
             }
             pages_.reset(); // a pass replaces the set; one that fails or is stopped leaves none
-            pass.emplace(KeptPass<win_detail::Scan>{dir, out.dev, out.file_id, out.birth, floor,
-                                                    PageSet(floor, options_.page_set_bytes), win_detail::Scan{}});
+            pass.emplace(KeptPass<win_detail::KeptScan>{dir, out.dev, out.file_id, out.birth, floor,
+                                                        PageSet(floor, options_.page_set_bytes),
+                                                        win_detail::KeptScan{}});
         }
-        switch (fill_page_set(source_of(a.handle, pass->state), pass->set, stop, [this](DirEntry& e) { finish(e); })) {
+        // A continued pass reads from the handle it owns; a new one from the held frame's, which it duplicates if it is cut.
+        const HANDLE reading = pass->state.held.valid() ? pass->state.held.get() : a.handle;
+        switch (fill_page_set(source_of(reading, pass->state.scan), pass->set, stop,
+                              [this](DirEntry& e) { finish(e); })) {
         case PassEnd::interrupted:
-            kept_.keep(std::move(*pass));
+            if (!pass->state.held.valid())
+                pass->state.held = yuzu::agent::confined_fs::WinHandle(duplicate_of(a.handle));
+            if (pass->state.held.valid()) // no handle to keep the position on: the pass is not kept
+                kept_.keep(std::move(*pass));
             return interrupted_page();
         case PassEnd::failed:
             out.error = true;
-            out.cause = win_rules::list_error_of(yuzu::agent::confined_fs::Reason::OsError, pass->state.error, 0);
+            out.cause = win_rules::list_error_of(yuzu::agent::confined_fs::Reason::OsError, pass->state.scan.error, 0);
             return out;
         case PassEnd::done:
             break;
@@ -1042,7 +1061,7 @@ private:
     std::vector<Frame> stack_; // [0] the walk root, then one frame per directory below it
 
     std::optional<HeldPages> pages_; // the last paged pass (list_page)
-    KeptPassSlot<win_detail::Scan> kept_; // the pass the stop hook cut, continued by the next matching list_page
+    KeptPassSlot<win_detail::KeptScan> kept_; // the pass the stop hook cut, continued by the next matching list_page
 };
 
 /// One positioned ReadFile on `h` as read_range's ReadOnce: the count read (0 at end of file), nullopt when the
