@@ -340,8 +340,25 @@ def main() -> int:
               mutate(files, "execution_routes.cpp", "            if (username.empty()) {",
                      "            if (owner.empty()) {"), "CHECK 6")
     must_fail("an MCP guard replaced by a check on the key", t.check_guards,
-              mutate(files, "mcp_server.cpp", "if (gate.scope && session->username.empty()) {",
-                     "if (gate.scope && owner.empty()) {"), "CHECK 6")
+              mutate(files, "mcp_server.cpp",
+                     r'(tool_name == "list_executions".*?)if \(gate\.scope && session->username\.empty\(\)\) \{',
+                     r"\1if (gate.scope && owner.empty()) {", regex=True), "CHECK 6")
+    # MCP get_execution_targets. Each mutation is anchored after its `tool_name ==` header, so it
+    # cannot land in a sibling handler with the same lines.
+    mcp_targets = r'(tool_name == "get_execution_targets".*?)'
+    must_fail("the MCP targets handler passes session->username as the owner", t.check_predicate_calls,
+              mutate(files, "mcp_server.cpp", mcp_targets + r"gate\.scope, owner\)\) \{",
+                     r"\1gate.scope, session->username)) {", regex=True), "CHECK 4")
+    must_fail("the scope dropped from the MCP targets read", t.check_scope_args,
+              mutate(files, "mcp_server.cpp", "parsed->query, scope_arg)", "parsed->query)"),
+              "CHECK 3")
+    must_fail("the MCP targets handler's raw-username guard removed", t.check_guards,
+              mutate(files, "mcp_server.cpp", mcp_targets + r"session->username\.empty\(\)",
+                     r"\1owner_unresolved", regex=True), "CHECK 6")
+    must_fail("a four-argument execution_targets_visible call in the MCP handler",
+              t.check_predicate_calls,
+              mutate(files, "mcp_server.cpp", mcp_targets + r"statuses, page->visible_any,",
+                     r"\1statuses,", regex=True), "CHECK 4")
     must_fail("a new unguarded owner-key binding", t.check_guards,
               mutate(files, "workflow_routes.cpp", anchor_rt.strip() + "\n",
                      anchor_rt.strip() + "\n            const ExecutionOwnerKey extra = execution_owner_key(*session);\n"),
