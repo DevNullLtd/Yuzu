@@ -60,8 +60,15 @@ std::vector<std::string> paths(const WalkResult& r) {
 }
 
 /// What a walk finds, without an order the walk does not promise.
+/// The matcher owns its list: Catch2's UnorderedEquals keeps a reference to the vector it is given,
+/// which a by-value parameter would leave dangling once this function returns.
 auto same_paths(std::vector<std::string> want) {
-    return Catch::Matchers::UnorderedEquals(std::move(want));
+    std::string description = "same paths as " + Catch::Detail::stringify(want);
+    return Catch::Matchers::Predicate<std::vector<std::string>>(
+        [want = std::move(want)](const std::vector<std::string>& got) {
+            return got.size() == want.size() && std::ranges::is_permutation(got, want);
+        },
+        description);
 }
 
 const Candidate& at_path(const WalkResult& r, const std::string& path) {
