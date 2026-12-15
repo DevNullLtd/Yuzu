@@ -15,9 +15,10 @@
 //     On macOS the rule is a path rule (/Users/<name>, /private/var/root and the same paths below /Volumes/<volume>):
 //     a macOS home kept anywhere else is read.
 //     The rule is applied to every entry of a listing, to every unit root and to every refused mount (in_user_dir);
-//   - one walk at a time per device (with_walk_slot), a busy device or walk answered before any plan is built
-//     (walk_busy), the slice governor's pace before every listing and read of every stage (cd::paced for a file leg,
-//     paced_sources for the discover and scan sources, whose store and keychain reads have no leg).
+//   - one walk at a time (the walk family's action slot) and a busy device, answered before any plan is built through
+//     the shared admission rule (certificates_governor.hpp), the slice governor's pace before every listing and read of
+//     every stage (cd::paced for a file leg, paced_sources for the discover and scan sources, whose store and keychain
+//     reads have no leg).
 //
 // WHAT IS WALKED IS BOUNDED: depth kWalkDiskDepth, pinned to the 64 KiB instruction-parameter limit the cursor must
 // fit; a directory over the walker's entry cap is read in pages, and only this root sets FileRoot::paged_dirs.
@@ -396,26 +397,6 @@ using LegFn = std::function<cd::FileLeg(const WalkUnit&, const std::function<boo
                       },
                       true});
     return stages;
-}
-
-// ---- one walk at a time, and the busy answers ----
-
-/// Runs `fn(in_progress)` holding the one walk slot of the process when it is free. The slot is only tried, never
-/// waited on, and a guard releases it on every exit, a throw included.
-template <class Fn>
-[[nodiscard]] auto with_walk_slot(std::mutex& slot, Fn&& fn) {
-    std::unique_lock<std::mutex> lock(slot, std::try_to_lock);
-    return std::forward<Fn>(fn)(!lock.owns_lock());
-}
-
-/// The walk's busy answer, asked before any plan is built: another walk holds the slot (no load reading is taken), or
-/// the device says it is busy. Empty: the slice runs.
-[[nodiscard]] inline std::string_view walk_busy(bool in_progress, const std::function<bool()>& device_busy) {
-    if (in_progress)
-        return "walk_in_progress";
-    if (device_busy && device_busy())
-        return "device_busy";
-    return {};
 }
 
 // ---- the shells ----

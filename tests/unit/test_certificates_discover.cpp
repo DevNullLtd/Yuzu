@@ -1774,7 +1774,7 @@ TEST_CASE("discover busy hook: asked after the cursor checks and before any plan
     FakeStore a = store_of("a", 3);
     int built = 0;
     int asked = 0;
-    std::string_view reason = "walk_in_progress";
+    std::string_view reason = "call_in_progress";
     auto env = env_for(req, &unused);
     env.stages = {{[&] { ++built; return one_source("win:A", "machine", a); }, true}};
     env.busy_reason = [&] {
@@ -1783,7 +1783,7 @@ TEST_CASE("discover busy hook: asked after the cursor checks and before any plan
     };
 
     const Answer none = run(env, req);
-    CHECK(none.trailer().starts_with("discover|busy|walk_in_progress|"));
+    CHECK(none.trailer().starts_with("discover|busy|call_in_progress|"));
     CHECK(built == 0);
     CHECK(a.page_calls == 0);
     CHECK(none.cursor().empty());
@@ -1793,7 +1793,7 @@ TEST_CASE("discover busy hook: asked after the cursor checks and before any plan
     good.query = req.query_hash;
     const std::string token = cd::encode_cursor(good, test_key());
     const Answer held = run(env, request_of({{"cursor", token}}));
-    CHECK(held.trailer().starts_with("discover|busy|walk_in_progress|"));
+    CHECK(held.trailer().starts_with("discover|busy|call_in_progress|"));
     CHECK(held.cursor() == token);
     CHECK(built == 0);
 

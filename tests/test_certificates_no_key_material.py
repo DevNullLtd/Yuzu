@@ -663,14 +663,17 @@ PACED_LEG = re.compile(r"\bpaced\s*\(\s*(?:cd::)?make_(?:posix|win)_file_leg\s*\
 RUN_WALK = re.compile(r"\bint\s+run_walk\s*\([^)]*\)\s*\{")
 WALK_STAGES = re.compile(r"\binline\s+std::vector<cd::Stage>\s+walk_stages\s*\([^)]*\)\s*\{")
 RUN_WALK_PINS = (
-    (re.compile(r"\bcw::with_walk_slot\s*\("), "the one-walk slot (with_walk_slot)"),
+    (re.compile(r"\btry_hold_action_slot\s*\(\s*(?:yuzu::agent::)?ActionSlotId::certificates_walk\s*\)"),
+     "the one-walk slot (the walk family's action slot, held for the call)"),
     (re.compile(r"\bcw::walk_stop\s*\("), "the stop (walk_stop: the deadline or the governor's yield)"),
     (re.compile(r"\bplatform\.stop\s*=\s*stop\b"), "the stop handed to the file legs (platform.stop = stop)"),
     (re.compile(r"\benv\.stop\s*=\s*stop\b"), "the stop handed to the driver (env.stop = stop)"),
     (re.compile(r"\bplatform\.pace\s*=[^;]*\bgovernor\.pace\s*\("), "the pace hook taken from the governor"),
     (re.compile(r"\bwalk\.view_ok\s*=\s*view_ok\b"), "the thread's view of the disks (walk.view_ok = view_ok)"),
     (re.compile(r"\bwalk\.links_are_gaps\s*=\s*true\b"), "the Windows link gap (walk.links_are_gaps = true)"),
-    (re.compile(r"\benv\.busy_reason\s*=[^;]*\bcw::walk_busy\s*\("), "the busy answer before any plan (busy_reason = walk_busy)"),
+    (re.compile(r"\benv\.busy_reason\s*=[^;]*\bcertificates_governor::admit\s*\(\s*static_cast<bool>\(\s*hold\s*\)\s*,"
+                r"\s*\[&\]\s*\{\s*return\s+load\.precheck\s*\("),
+     "the busy answer before any plan (busy_reason = admit(the slot hold, the load precheck))"),
     (re.compile(r"\benv\.cursor\s*=\s*cw::kWalkCursor\b"), "the walk's own cursor label (env.cursor = kWalkCursor)"),
     (re.compile(r"\benv\.stages\s*=\s*cw::walk_stages\s*\("), "the stages (env.stages = walk_stages)"),
 )
@@ -1915,7 +1918,7 @@ def self_check() -> list[str]:
     # 4c. run_walk and walk_stages spell the lines that join the tested helpers
     run_walk_good = (
         "int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {\n"
-        "  return cw::with_walk_slot(slot, [&](bool in_progress) {\n"
+        "    const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_walk);\n"
         "    const auto stop = [&governor] { return cw::walk_stop(governor, fsr::Clock::now()); };\n"
         "    walk.platform = slice_platform(governor.deadline());\n"
         "    walk.platform.stop = stop;\n"
@@ -1924,28 +1927,22 @@ def self_check() -> list[str]:
         "    walk.links_are_gaps = true;\n"
         "    env.stop = stop;\n"
         "    env.cursor = cw::kWalkCursor;\n"
-        "    env.busy_reason = [&] { return cw::walk_busy(in_progress, [&] { return load.precheck(sleep); }); };\n"
+        "    env.busy_reason = [&] { return yuzu::certificates_governor::admit(static_cast<bool>(hold), [&] { return load.precheck(sleep); }); };\n"
         "    env.stages = cw::walk_stages(walk, a, b, c, d);\n"
-        "  });\n"
         "}\n")
     if wiring_findings(PLUGIN_FILE, run_walk_good):
         errs.append(f"self-check: flagged the good run_walk: {wiring_findings(PLUGIN_FILE, run_walk_good)}")
     for line in (ln for ln in run_walk_good.splitlines() if any(rx.search(ln) for rx, _ in RUN_WALK_PINS)):
-        if "with_walk_slot" in line:
-            removed = run_walk_good.replace(line + "\n", "  return [&](bool in_progress) {\n")
-        else:
-            removed = run_walk_good.replace(line + "\n", "")
+        removed = run_walk_good.replace(line + "\n", "")
         if not wiring_findings(PLUGIN_FILE, removed):
             errs.append(f"self-check: did not flag run_walk without {line.strip()!r}")
         for hidden in (run_walk_good.replace(line, "// " + line.strip()), run_walk_good.replace(line, "/* " + line.strip() + " */"),
                        run_walk_good.replace(line, '  auto note = "' + line.strip().replace('"', "") + '";')):
-            if "with_walk_slot" in line:
-                continue  # the opening line changes the function's shape: covered by the removal above
             if not wiring_findings(PLUGIN_FILE, hidden):
                 errs.append(f"self-check: counted a comment or a string as run_walk's {line.strip()!r}")
     # every pin precedes `env.stages =`: moving the stages line above another pin is named
     stages_line = "    env.stages = cw::walk_stages(walk, a, b, c, d);\n"
-    for line in (ln for ln in run_walk_good.splitlines() if any(rx.search(ln) for rx, _ in RUN_WALK_PINS) and "with_walk_slot" not in ln
+    for line in (ln for ln in run_walk_good.splitlines() if any(rx.search(ln) for rx, _ in RUN_WALK_PINS)
                  and "env.stages" not in ln):
         reordered = run_walk_good.replace(stages_line, "").replace(line + "\n", stages_line + line + "\n")
         if not wiring_findings(PLUGIN_FILE, reordered):

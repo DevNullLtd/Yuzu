@@ -20,6 +20,9 @@
 
 #include "certificates_walk.hpp"
 
+#include "certificates_governor.hpp"
+#include <yuzu/agent/action_slot.hpp>
+
 #include <base64.hpp>
 
 #include "cert_corpus_fixtures.hpp"
@@ -32,16 +35,14 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
-#include <future>
 #include <map>
-#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace cw = yuzu::certificates_walk;
+namespace cg = yuzu::certificates_governor;
 namespace cd = yuzu::certificates_discover;
 namespace scan = yuzu::certificates_scan;
 namespace sc = yuzu::shared::cert;
@@ -1992,56 +1993,53 @@ TEST_CASE("walk cursor: a cursor of another action or another source_kinds is ba
 
 // ---- one walk at a time, and the busy answers ----
 
-TEST_CASE("walk slot: the slot is released when a slice throws, and a held slot answers busy with the cursor it was given",
+TEST_CASE("walk slot: a held walk slot answers call_in_progress with the cursor it was given, building no plan and reading no load",
           "[certificates_walk][slot]") {
-    std::mutex slot;
-    CHECK_THROWS_AS(cw::with_walk_slot(slot, [](bool) -> int { throw std::runtime_error("slice"); }), std::runtime_error);
-    CHECK_FALSE(cw::with_walk_slot(slot, [](bool in_progress) { return in_progress; })); // the next call runs
-
-    std::promise<void> held, release;
-    std::thread holder([&] {
-        std::lock_guard<std::mutex> hold(slot);
-        held.set_value();
-        release.get_future().wait();
-    });
-    held.get_future().wait();
-    int plans = 0;
-    cw::WalkCtx ctx;
-    const auto req = request_of();
-    cd::CursorState good;
-    good.query = req.query_hash;
-    const std::string token = cd::encode_cursor(good, test_key(), cw::kWalkCursor);
-    const auto resume = request_of({{"cursor", token}});
-    const Answer busy = cw::with_walk_slot(slot, [&](bool in_progress) {
+    // the slot is the action slot of the walk family; a hold is released by its destructor, a throw included
+    CHECK_THROWS_AS(([] {
+                        const auto hold = yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_walk);
+                        throw std::runtime_error("slice");
+                    })(),
+                    std::runtime_error);
+    {
+        const auto held = yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_walk);
+        REQUIRE(held); // the next walk runs
+        const auto second = yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_walk);
+        CHECK_FALSE(second);
+        int plans = 0;
+        int readings = 0;
+        cw::WalkCtx ctx;
+        const auto req = request_of();
+        cd::CursorState good;
+        good.query = req.query_hash;
+        const std::string token = cd::encode_cursor(good, test_key(), cw::kWalkCursor);
+        const auto resume = request_of({{"cursor", token}});
         cd::SliceEnv env = walk_env(resume, cw::walk_stages(ctx, [&] { ++plans; return std::vector<cd::Source>{}; }, no_sources(),
                                                             [&] { ++plans; return cw::WalkVolumes{}; },
                                                             [](const cw::WalkUnit&, const std::function<bool()>&) { return cd::FileLeg{}; }));
-        env.busy_reason = [&] { return cw::walk_busy(in_progress, {}); };
-        return run(env, resume);
-    });
-    release.set_value();
-    holder.join();
-    CHECK(busy.trailer().starts_with("discover|busy|walk_in_progress|"));
-    CHECK(busy.cursor() == token); // the cursor it was given, untouched
-    CHECK(plans == 0);             // no plan was built
+        env.busy_reason = [&] {
+            return cg::admit(static_cast<bool>(second), [&] {
+                ++readings;
+                return false;
+            });
+        };
+        const Answer busy = run(env, resume);
+        CHECK(busy.trailer().starts_with("discover|busy|call_in_progress|"));
+        CHECK(busy.cursor() == token); // the cursor it was given, untouched
+        CHECK(plans == 0);             // no plan was built
+        CHECK(readings == 0);          // and no load was read
+    }
     // the slot is free again
-    CHECK_FALSE(cw::with_walk_slot(slot, [](bool in_progress) { return in_progress; }));
+    CHECK(yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_walk));
 }
 
-TEST_CASE("walk busy: a walk in progress takes no load reading, a busy device answers device_busy, and neither builds a plan",
+TEST_CASE("walk busy: a busy device answers device_busy once the slot admits, and neither busy answer builds a plan",
           "[certificates_walk][busy]") {
     int readings = 0;
     const auto device = [&] {
         ++readings;
         return true;
     };
-    CHECK(cw::walk_busy(true, device) == "walk_in_progress");
-    CHECK(readings == 0); // no load reading was taken
-    CHECK(cw::walk_busy(false, device) == "device_busy");
-    CHECK(readings == 1);
-    CHECK(cw::walk_busy(false, [] { return false; }).empty());
-    CHECK(cw::walk_busy(false, {}).empty());
-
     int plans = 0;
     cw::WalkCtx ctx;
     const auto stages = [&] {
@@ -2050,24 +2048,25 @@ TEST_CASE("walk busy: a walk in progress takes no load reading, a busy device an
                                [](const cw::WalkUnit&, const std::function<bool()>&) { return cd::FileLeg{}; });
     };
     const auto req = request_of();
-    for (const bool in_progress : {true, false}) {
+    for (const bool slot_admitted : {false, true}) {
         readings = 0;
         cd::SliceEnv env = walk_env(req, stages());
-        env.busy_reason = [&] { return cw::walk_busy(in_progress, device); };
+        env.busy_reason = [&] { return cg::admit(slot_admitted, device); };
         const Answer a = run(env, req);
-        CHECK(a.trailer().starts_with(in_progress ? "discover|busy|walk_in_progress|" : "discover|busy|device_busy|"));
+        CHECK(a.trailer().starts_with(slot_admitted ? "discover|busy|device_busy|" : "discover|busy|call_in_progress|"));
+        CHECK(readings == (slot_admitted ? 1 : 0));
         CHECK(plans == 0); // the discover plan, the scan plan and read_volumes: none ran
     }
     // a refused cursor answers bad_cursor and takes no load reading
     readings = 0;
     const auto bad = request_of({{"cursor", "cd1.garbage.00000000000000000000000000000000"}});
     cd::SliceEnv env = walk_env(bad, stages());
-    env.busy_reason = [&] { return cw::walk_busy(false, device); };
+    env.busy_reason = [&] { return cg::admit(true, device); };
     CHECK(run(env, bad).trailer().starts_with("discover|invalid|bad_cursor|"));
     CHECK(readings == 0);
     // the control: neither busy, the slice runs
     cd::SliceEnv free_env = walk_env(req, stages());
-    free_env.busy_reason = [&] { return cw::walk_busy(false, [] { return false; }); };
+    free_env.busy_reason = [&] { return cg::admit(true, [] { return false; }); };
     const Answer ran = run(free_env, req);
     CHECK(ran.trailer().starts_with("discover|ok|"));
     CHECK(plans > 0);

@@ -2409,51 +2409,52 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
     namespace fsr = yuzu::shared::file_search;
     const cd::Request req = cd::parse_request([&](std::string_view name) { return std::string(params.get(name)); },
                                               std::span<const std::string_view>(cw::kWalkSourceKinds));
-    static std::mutex slot;
-    return cw::with_walk_slot(slot, [&](bool in_progress) {
+    // The walk slot, held for the whole call: a second walk is answered `busy` ahead of any plan.
+    const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_walk);
 #if defined(__APPLE__)
-        const yuzu::shared::DatalessMaterializationOff dataless;
-        const bool view_ok = dataless.engaged();
+    const yuzu::shared::DatalessMaterializationOff dataless;
+    const bool view_ok = dataless.engaged();
 #elif defined(_WIN32)
-        const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
-        const yuzu::win::ScopedExposedPlaceholderView placeholders;
-        const bool view_ok = true;
+    const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
+    const yuzu::win::ScopedExposedPlaceholderView placeholders;
+    const bool view_ok = true;
 #else
-        const bool view_ok = true;
+    const bool view_ok = true;
 #endif
-        const auto sleep = [](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); };
-        const fsr::GovernorLimits limits = cw::walk_governor_limits();
-        // one reading per call against a baseline kept for the slice: the rates need two
-        fsr::LoadTracker load(limits.load, baselined_load_reader(), 0);
-        fsr::SliceGovernor governor(limits, {[] { return fsr::Clock::now(); }, sleep}, &load);
-        const auto stop = [&governor] { return cw::walk_stop(governor, fsr::Clock::now()); };
+    const auto sleep = [](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); };
+    const fsr::GovernorLimits limits = cw::walk_governor_limits();
+    // one reading per call against a baseline kept for the slice: the rates need two
+    fsr::LoadTracker load(limits.load, baselined_load_reader(), 0);
+    fsr::SliceGovernor governor(limits, {[] { return fsr::Clock::now(); }, sleep}, &load);
+    const auto stop = [&governor] { return cw::walk_stop(governor, fsr::Clock::now()); };
 
-        cw::WalkCtx walk;
-        walk.platform = slice_platform(governor.deadline());
-        walk.platform.stop = stop;
-        walk.platform.pace = [&governor] { governor.pace(); };
-        walk.view_ok = view_ok;
+    cw::WalkCtx walk;
+    walk.platform = slice_platform(governor.deadline());
+    walk.platform.stop = stop;
+    walk.platform.pace = [&governor] { governor.pace(); };
+    walk.view_ok = view_ok;
 #if defined(_WIN32)
-        walk.links_are_gaps = true; // a reparse point can be a cloud file or a volume: it is reported, never read
+    walk.links_are_gaps = true; // a reparse point can be a cloud file or a volume: it is reported, never read
 #endif
-        cd::SliceEnv env;
-        env.request = &req;
-        env.key = discover_key();
-        env.stop = stop;
-        env.decode = yuzu::certificates_ssh_openpgp::decode_object;
-        env.cursor = cw::kWalkCursor;
-        env.busy_reason = [&] { return cw::walk_busy(in_progress, [&] { return load.precheck(sleep); }); };
-        // one read of the disks per slice, shared by the scan stage (which judges the same Windows ProfileList) and the volume stage
-        const cw::VolumesFn volumes = cw::read_once([] { return cw::read_walk_volumes(); });
-        env.stages = cw::walk_stages(
-            walk, [&walk] { return cd::build_platform_plan(walk.platform); },
-            [&walk, volumes] { // the walk names no secret
-                return yuzu::certificates_scan::build_scan_plan(walk.platform, nullptr, [volumes] { return volumes().windows; });
-            },
-            volumes,
-            [](const cw::WalkUnit& unit, const std::function<bool()>& unit_stop) { return cw::make_walk_leg(unit, unit_stop); });
-        return cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
-    });
+    cd::SliceEnv env;
+    env.request = &req;
+    env.key = discover_key();
+    env.stop = stop;
+    env.decode = yuzu::certificates_ssh_openpgp::decode_object;
+    env.cursor = cw::kWalkCursor;
+    env.busy_reason = [&] {
+        return yuzu::certificates_governor::admit(static_cast<bool>(hold), [&] { return load.precheck(sleep); });
+    };
+    // one read of the disks per slice, shared by the scan stage (which judges the same Windows ProfileList) and the volume stage
+    const cw::VolumesFn volumes = cw::read_once([] { return cw::read_walk_volumes(); });
+    env.stages = cw::walk_stages(
+        walk, [&walk] { return cd::build_platform_plan(walk.platform); },
+        [&walk, volumes] { // the walk names no secret
+            return yuzu::certificates_scan::build_scan_plan(walk.platform, nullptr, [volumes] { return volumes().windows; });
+        },
+        volumes,
+        [](const cw::WalkUnit& unit, const std::function<bool()>& unit_stop) { return cw::make_walk_leg(unit, unit_stop); });
+    return cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
 }
 
 /// The protocols action: the sources of this OS, one slice at a time under a sealed cursor (protocols_action.hpp).
