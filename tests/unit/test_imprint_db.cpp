@@ -1150,7 +1150,8 @@ TEST_CASE("imprint db: a slice never takes a volume past the coverage ceiling",
     REQUIRE(*s.db->apply_enumeration(fence, s.volume, {}, notes, position(fence, "c"), 2) ==
             EnumerationStore::stored);
     CHECK(count_of(s, "SELECT count(*) FROM coverage") == "4");
-    CHECK(count_of(s, "SELECT entries FROM coverage WHERE scope_path = '/vol/a/d1'") == "99");
+    // a per-directory count adds up: 1 from the first slice and 99 from the second
+    CHECK(count_of(s, "SELECT entries FROM coverage WHERE scope_path = '/vol/a/d1'") == "100");
 }
 
 TEST_CASE("imprint db: a known incarnation replaces an unknown one, and an unknown sighting never "

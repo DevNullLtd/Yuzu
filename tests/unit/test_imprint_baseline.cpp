@@ -1317,8 +1317,9 @@ TEST_CASE("imprint baseline: an unreadable root leaves a stored volume as it is 
 TEST_CASE("imprint baseline: a stored volume whose root cannot be read says so in its coverage",
           "[imprint][baseline][volumes]") {
     Rig r;
+    r.add_file("/r/a", 1); // the root exists, so only the missing id makes it unreadable
     r.listing_ids["/r"] = 77;
-    REQUIRE(r.sync().outcome == SyncOutcome::synced);
+    REQUIRE(r.sync().units.size() == 1);
     r.listing_ids.erase("/r"); // the root now answers with no file id
     const auto before = *r.db->progress(r.volume_id);
     const auto result = r.sync();
@@ -1330,7 +1331,7 @@ TEST_CASE("imprint baseline: a stored volume whose root cannot be read says so i
         named = named || (row.kind == "failed" && row.reason == "root_unreadable");
     CHECK(named);
     r.listing_ids["/r"] = 77; // the root answers again
-    REQUIRE(r.sync().outcome == SyncOutcome::synced);
+    REQUIRE(r.sync().units.size() == 1);
     CHECK_FALSE(has(r.coverage_of_volume(), "failed root_unreadable /r"));
 }
 
@@ -2059,7 +2060,7 @@ TEST_CASE("imprint baseline: a digest pass is not begun again inside the hour un
     r.add_file("/r/a", 1);
     const auto plain = r.hasher;
     r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d) {
-        HashAnswer a = plain(path, d, b);
+        HashAnswer a = plain(path, d);
         a.kind = HashKind::timeout; // the file stays pending, so a later pass has something to read
         return a;
     };
