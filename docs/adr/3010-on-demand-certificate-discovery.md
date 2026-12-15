@@ -283,8 +283,10 @@ operating system.
   20,000-item page bound plus one result, so no array of a whole keychain is built and a longer list is seen to be
   cut, and each certificate is hashed in place in the buffer Security.framework made. An over-bound object is
   hashed, identified and dropped, never walked as X.509 or delivered. The key-attribute query asks for the page
-  bound plus one result as the certificate queries do, and the label read (`cfstring_utf8`) judges a string's
-  length against the field bound ahead of building a buffer for it. Where a count or byte cap can be enforced before a copy it is (the Windows page
+  bound plus one result as the certificate queries do, and the string read (`cfstring_text`) asks CoreFoundation for a
+  string's UTF-8 length with no buffer and judges it against the field bound ahead of building one: a label over the bound
+  is reported with its length, no value and `prop_over_bound`, and a policy string or OID over it marks its trust
+  constraint cut. Where a count or byte cap can be enforced before a copy it is (the Windows page
   copies no more contexts than its first pass counted, the trust-settings page has a byte budget, and a
   p11-kit value over 64 KiB is measured before it is copied); where it cannot, the peak is a small multiple
   of the read window.
