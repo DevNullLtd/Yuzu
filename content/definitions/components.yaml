@@ -38,8 +38,9 @@
 ## with no pom or manifest, take the file name's word; a qualifier word the parser does not know
 ## reads as a classifier (nested guava 31.1-jre reads 31.1).
 ##
-## BOUNDS: 400,000 directory entries, 45 seconds for the whole scan, 32 directory levels, 50,000
-## entries per directory listing, 3,000 rows per top-level application folder, 20,000 rows in all,
+## BOUNDS, per slice (a read that needs more is carried by the cursor): 2,000,000 directory entries, 43
+## seconds of walking in a 45 second slice, 8 MiB of row text, 32 directory levels, 50,000 names a page of
+## a directory listing, 3,000 rows per top-level application folder, 20,000 rows in all,
 ## a 16 MiB archive directory, 64 KiB per version entry read.
 ##
 ## Output: one `status|java|<level>|<tokens>` row FIRST, then zero or more
@@ -51,8 +52,9 @@
 ## Windows, `package_tree_skipped` (the WindowsApps directories above).
 ## A `constrained` status means a bound was hit, a directory
 ## or an archive could not be read in full, or the mount table was unreadable: the list may be
-## incomplete, and it names its one cause. The rows already read are still returned, but when time
-## runs out archives not yet read give no rows, and a walk that used the whole budget returns none.
+## incomplete, and it names its one cause. The rows already read are still returned. A slice that
+## reaches the time or entry bound ends at its position with a cursor row and `slice_end`, and a candidate still
+## being read at the deadline gives no row and is offered again by the next slice.
 
 ---
 apiVersion: yuzu.io/v1alpha1
@@ -72,15 +74,13 @@ metadata:
     `supported` status means the scan finished and read everything it opened in full, naming in a
     token any link, network mount or package tree it passed over; a `constrained` status means a bound was hit
     or something could not be read in full, so the list may be incomplete, and it names its one
-    cause. When time runs out, archives not yet read give no rows, and a walk that used the whole
-    budget returns none. Use it for software no package manager owns; for packaged applications
+    cause. A read that does not fit one slice ends at its position with a cursor row and
+    slice_end: call again with the cursor. A candidate still being read at the deadline gives no row and is
+    offered again by the next slice. Use it for software no package manager owns; for packaged applications
     use crossplatform.software.inventory and for installed Java runtimes crossplatform.runtimes.jvm.
     `supported` with no component rows means none was found at the roots, not that none is
     installed. The result is a live read made when the instruction runs, not a stored snapshot,
-    at a cost of up to 45 seconds and 400,000 directory entries, and it cannot be cancelled once
-    started. Terminal causes (a repeat gives the same answer): budget_entries, section_rows,
-    anchor_rows, depth, dir_truncated, archive_unenumerated. Retryable causes: budget_time,
-    dir_unreadable, archive_changed, mount_table_unreadable, internal_error. The version comes from
+    at a cost of up to 45 seconds and 2,000,000 directory entries for each slice, and a slice cannot be cancelled once started. Not an end: slice_end (call again with the cursor). Terminal causes (a repeat gives the same answer): section_rows, anchor_rows, depth, dir_truncated, budget_row_bytes, memory_cap, other_device, archive_unenumerated, and a refused root (root_invalid, root_refused, root_link, root_not_found, root_not_directory). Retryable causes: budget_time (a pass given up), dir_unreadable, dir_changed, archive_changed, mount_table_unreadable, root_unreadable, walk_in_progress, device_busy, bad_cursor (start again without the cursor), internal_error. The version comes from
     the file name; the archive corrects it only when the name carries the archive's version.
   tags: [components, java, inventory]
 
@@ -244,8 +244,9 @@ status:
 ## and `unreadable`, and a file named .dll without the MZ and PE signatures, or whose COFF header is
 ## read and does not set IMAGE_FILE_DLL, gives no row.
 ##
-## BOUNDS: 400,000 directory entries, 45 seconds for the whole scan, 32 directory levels, 50,000
-## entries per directory listing, 3,000 rows per top-level application folder, 5,000 rows in all.
+## BOUNDS, per slice (a read that needs more is carried by the cursor): 2,000,000 directory entries, 43
+## seconds of walking in a 45 second slice, 8 MiB of row text, 32 directory levels, 50,000 names a page of
+## a directory listing, 3,000 rows per top-level application folder, 5,000 rows in all.
 ##
 ## Output: one `status|native|<level>|<tokens>` row FIRST, then zero or more
 ## `comp|native|<name>|<version>|<version_source>|<path>|<size>|<mtime>|<anchor_app>` rows.
@@ -280,12 +281,9 @@ metadata:
     and it names its one cause. A library whose header cannot be read inside the fixed bounds still
     gets a row from its file name. `supported` with no rows means none was found at those roots,
     not that none is installed. The result is a live read made when the instruction runs, not a
-    stored snapshot, at a cost of up to 45 seconds and 400,000 directory entries, and it cannot be
-    cancelled once started. For Java archives use crossplatform.components.java, and for packaged
-    applications crossplatform.software.inventory. Terminal causes (a repeat gives the same
-    answer): budget_entries, section_rows, anchor_rows, depth, dir_truncated. Retryable causes:
-    budget_time, dir_unreadable, archive_changed (a library changed or vanished while read),
-    mount_table_unreadable, internal_error.
+    stored snapshot, at a cost of up to 45 seconds and 2,000,000 directory entries for each slice, and a slice cannot be cancelled once started. For Java archives use crossplatform.components.java, and for packaged
+    applications crossplatform.software.inventory. Not an end: slice_end (call again with the cursor). Terminal causes (a repeat gives the same
+    answer): section_rows, anchor_rows, depth, dir_truncated, budget_row_bytes, memory_cap, other_device, and a refused root (root_invalid, root_refused, root_link, root_not_found, root_not_directory). Retryable causes: budget_time (a pass given up), dir_unreadable, dir_changed, archive_changed (a library changed or vanished while read), mount_table_unreadable, root_unreadable, walk_in_progress, device_busy, bad_cursor (start again without the cursor), internal_error.
   tags: [components, native, inventory]
 
 spec:
@@ -428,11 +426,10 @@ metadata:
     version_source `unreadable`; that does not make the scan incomplete. The directories the walk
     skips by design are not named on the status row; their count is logged by the plugin at info level. `supported`
     with no rows means none was found at those roots, not that none is installed. The result is a
-    live read made when the instruction runs, not a stored snapshot, at a cost of up to 45 seconds
-    and 400,000 directory entries, and it cannot be cancelled once started. Terminal causes (a
-    repeat gives the same answer): budget_entries, section_rows, anchor_rows, depth, dir_truncated.
-    Retryable causes: budget_time, dir_unreadable, archive_changed (a file's size or modification
-    time changed while it was read), mount_table_unreadable, internal_error.
+    live read made when the instruction runs, not a stored snapshot, at a cost of up to 45 seconds and 2,000,000 directory entries for each slice, and a slice cannot be cancelled once started. Not an end: slice_end (call again with the cursor). Terminal causes (a
+    repeat gives the same answer): section_rows, anchor_rows, depth, dir_truncated, budget_row_bytes, memory_cap, other_device, and a refused root (root_invalid, root_refused, root_link, root_not_found, root_not_directory).
+    Retryable causes: budget_time (a pass given up), dir_unreadable, dir_changed, archive_changed (a file's size or modification
+    time changed while it was read), mount_table_unreadable, root_unreadable, walk_in_progress, device_busy, bad_cursor (start again without the cursor), internal_error.
   tags: [components, python, inventory]
 
 spec:
@@ -574,11 +571,10 @@ metadata:
     version_source `unreadable`; that does not make the scan incomplete. The directories the walk
     skips by design are not named on the status row; their count is logged by the plugin at info level. `supported`
     with no rows means none was found at those roots, not that none is installed. The result is a
-    live read made when the instruction runs, not a stored snapshot, at a cost of up to 45 seconds
-    and 400,000 directory entries, and it cannot be cancelled once started. Terminal causes (a
-    repeat gives the same answer): budget_entries, section_rows, anchor_rows, depth, dir_truncated.
-    Retryable causes: budget_time, dir_unreadable, archive_changed (a file's size or modification
-    time changed while it was read), mount_table_unreadable, internal_error.
+    live read made when the instruction runs, not a stored snapshot, at a cost of up to 45 seconds and 2,000,000 directory entries for each slice, and a slice cannot be cancelled once started. Not an end: slice_end (call again with the cursor). Terminal causes (a
+    repeat gives the same answer): section_rows, anchor_rows, depth, dir_truncated, budget_row_bytes, memory_cap, other_device, and a refused root (root_invalid, root_refused, root_link, root_not_found, root_not_directory).
+    Retryable causes: budget_time (a pass given up), dir_unreadable, dir_changed, archive_changed (a file's size or modification
+    time changed while it was read), mount_table_unreadable, root_unreadable, walk_in_progress, device_busy, bad_cursor (start again without the cursor), internal_error.
   tags: [components, node, inventory]
 
 spec:
