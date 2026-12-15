@@ -50,6 +50,9 @@
 
 #include "certificates_contained.hpp"
 #include "certificates_discover.hpp"
+#if !defined(_WIN32)
+#include "certificates_file_leg.hpp"
+#endif
 #include "certificates_scan.hpp"
 #include "cert_budget_shims.hpp"
 
@@ -4876,6 +4879,82 @@ TEST_CASE("scan plan: a mount table that cannot be read fails every root and bot
     }
 #endif
 }
+
+#if !defined(_WIN32)
+TEST_CASE("scan passwd: a read that never answers is one users row with its cause, and the file is whole or not at all",
+          "[certificates_scan][roots][unanswered]") {
+    const std::string passwd = "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\n";
+    const auto now = [] { return std::chrono::steady_clock::now(); };
+    const std::vector<std::string> mounts;
+    const auto make_leg = [](std::vector<std::string>) { return cd::FileLeg{}; };
+
+    SECTION("a file that answers is read whole") {
+        FakeTree tree;
+        tree.files["/etc/passwd"] = passwd;
+        const cd::SmallFileRead read = cd::read_small_file("/etc/passwd", 4096, tree.leg().read_chunk, now);
+        REQUIRE(read.text.has_value());
+        CHECK(*read.text == passwd);
+        CHECK(read.cause.empty());
+    }
+
+    SECTION("a file at the cap is whole, one byte more is no text") {
+        FakeTree tree;
+        tree.files["/etc/passwd"] = std::string(64, 'a');
+        CHECK(cd::read_small_file("/etc/passwd", 64, tree.leg().read_chunk, now).text.has_value());
+        tree.files["/etc/passwd"] = std::string(65, 'a');
+        const cd::SmallFileRead over = cd::read_small_file("/etc/passwd", 64, tree.leg().read_chunk, now);
+        CHECK_FALSE(over.text.has_value());
+        CHECK(over.cause.empty());
+    }
+
+    SECTION("a file that is absent or refused is no text and no cause") {
+        FakeTree tree;
+        CHECK_FALSE(cd::read_small_file("/etc/passwd", 4096, tree.leg().read_chunk, now).text.has_value());
+        tree.files["/etc/passwd"] = passwd;
+        tree.deny.insert("/etc/passwd");
+        const cd::SmallFileRead refused = cd::read_small_file("/etc/passwd", 4096, tree.leg().read_chunk, now);
+        CHECK_FALSE(refused.text.has_value());
+        CHECK(refused.cause.empty());
+    }
+
+    SECTION("a reader that never answers: the cause reaches the users row, and the plan reads nothing else of it") {
+        for (const std::string_view cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
+            FakeTree tree;
+            tree.files["/etc/passwd"] = passwd;
+            tree.unanswered["/etc/passwd"] = cause;
+            const cd::SmallFileRead read = cd::read_small_file("/etc/passwd", 4096, tree.leg().read_chunk, now);
+            CHECK_FALSE(read.text.has_value());
+            CHECK(read.cause == cause);
+            CHECK(tree.unanswered_calls == 1);
+
+            scan::ScanInputs in;
+            in.os = scan::fsr::Os::linux_os;
+            in.network_mounts = mounts;
+            in.passwd = read.text;
+            in.passwd_cause = read.cause;
+            in.make_leg = make_leg;
+            const auto plan = scan::scan_plan(in, nullptr);
+            REQUIRE_FALSE(plan.empty());
+            CHECK(plan.back().id == "scan:users");
+            const cd::Chunk row = plan.back().read("", 256, 1u << 20);
+            CHECK_FALSE(row.ok);
+            CHECK(row.failure.state == "inaccessible");
+            CHECK(row.failure.reason == cause);
+        }
+    }
+
+    SECTION("a cause the coverage table does not carry reads as read_failed") {
+        for (const std::string_view cause : {std::string_view{}, std::string_view{"no_such_reason"}}) {
+            const auto plan = scan::linux_scan_plan(mounts, std::nullopt, make_leg, nullptr, cause);
+            REQUIRE_FALSE(plan.empty());
+            CHECK(plan.back().id == "scan:users");
+            const cd::Chunk row = plan.back().read("", 256, 1u << 20);
+            CHECK(row.failure.state == "inaccessible");
+            CHECK(row.failure.reason == "read_failed");
+        }
+    }
+}
+#endif
 
 // ---- the relatives of the certificate: a revocation list, a request, an attribute certificate, an OCSP response, a
 // trust list, a timestamp token and a card verifiable certificate, read from the files that hold them ----

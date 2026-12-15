@@ -1751,6 +1751,8 @@ struct ScanInputs {
     std::function<cd::FileLeg(std::vector<std::string>)> make_leg;
     /// Linux: /etc/passwd as text, `nullopt` for a read that failed.
     std::optional<std::string> passwd;
+    /// Linux: why a passwd read that did not answer did not (a bounded call's cause token); empty for every other failure.
+    std::string passwd_cause;
     /// Linux and macOS: the network mount points the OS reports (on Linux the strict reading), `nullopt` for a table
     /// that could not be had in full or, on Linux, has a row the parser cannot take.
     std::optional<std::vector<std::string>> network_mounts;
@@ -1777,10 +1779,12 @@ inline void push_root_sources(std::vector<cd::Source>& plan, const std::vector<S
 /// D10a). Platform-neutral: the shell owns every OS read and `make_leg` builds the leg from the network mounts. A mount
 /// table that cannot be had in full, or has a row the parser cannot take (`nullopt`), refuses every root and both
 /// container stores (`inaccessible` / `read_failed`) rather than read as "no network mounts"; a passwd that cannot be
-/// read is one failed `scan:users` source.
+/// read is one failed `scan:users` source, `inaccessible` with the cause of a read that did not answer (`passwd_cause`,
+/// when it is a coverage reason) and `read_failed` otherwise.
 [[nodiscard]] inline std::vector<cd::Source>
 linux_scan_plan(const std::optional<std::vector<std::string>>& network_mounts, const std::optional<std::string>& passwd,
-                const std::function<cd::FileLeg(std::vector<std::string>)>& make_leg, const char* operator_password) {
+                const std::function<cd::FileLeg(std::vector<std::string>)>& make_leg, const char* operator_password,
+                std::string_view passwd_cause = {}) {
     std::vector<cd::Source> plan;
 
     const bool table_ok = network_mounts.has_value();
@@ -1794,7 +1798,9 @@ linux_scan_plan(const std::optional<std::vector<std::string>>& network_mounts, c
     const auto accounts = std::make_shared<const Accounts>(linux_accounts(passwd, users.users));
     std::optional<cd::Source> users_gap;
     if (!passwd)
-        users_gap = status_source("scan:users", {"inaccessible", "read_failed"});
+        users_gap = status_source("scan:users", {"inaccessible", passwd_cause.empty() || !cd::known_reason(passwd_cause)
+                                                                     ? std::string("read_failed")
+                                                                     : std::string(passwd_cause)});
     else if (users.truncated || users.dropped != 0 || !accounts->complete)
         users_gap = status_source("scan:users", {"partial", "walk_budget"}, /*finished_gap=*/true);
     push_root_sources(plan, linux_roots(users.users), table_ok ? std::nullopt : std::optional<cd::SourceStatus>(cd::SourceStatus{"inaccessible", "read_failed"}),
@@ -1863,16 +1869,16 @@ windows_scan_plan(const ScanInputs& in, const std::function<cd::FileLeg(std::vec
     case fsr::Os::windows: return windows_scan_plan(in, in.make_leg, operator_password);
     case fsr::Os::linux_os: break;
     }
-    return linux_scan_plan(in.network_mounts, in.passwd, in.make_leg, operator_password);
+    return linux_scan_plan(in.network_mounts, in.passwd, in.make_leg, operator_password, in.passwd_cause);
 }
 
 /// The drives and the ProfileList of this device, read once: the ONE Windows shell function the walk (read_walk_volumes) and the
 /// scan (read_scan_inputs) both call. Copies the facts over whole and filters nothing. Defined by the Windows shell only.
 [[nodiscard]] WindowsFacts read_windows_facts();
 
-/// What the shell compiled for this OS reads for a scan plan: names and listings only, plus the size-capped /etc/passwd
-/// read on Linux and the known-folder lookups and the Windows facts on Windows (neither with a deadline of its own, ADR-3008
-/// D7). Defined by certificates_scan_{linux,macos,win}.cpp. It decides nothing. `facts` is the snapshot of a walk that
+/// What the shell compiled for this OS reads for a scan plan: names and listings only, plus the /etc/passwd read on Linux
+/// (the bounded content read, size-capped) and the known-folder lookups and the Windows facts on Windows (the facts through
+/// the bounded profile read; the lookups have no deadline of their own, ADR-3008 D7). Defined by certificates_scan_{linux,macos,win}.cpp. It decides nothing. `facts` is the snapshot of a walk that
 /// already read the Windows facts (see WindowsFactsFn); only the Windows shell asks it.
 [[nodiscard]] ScanInputs read_scan_inputs(const cd::PlatformCtx& ctx, const WindowsFactsFn& facts);
 

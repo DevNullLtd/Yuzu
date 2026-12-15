@@ -802,6 +802,13 @@ struct FileRoot {
 
 namespace detail {
 
+/// The bytes of a read as plain text, for the public file structure the plugin reads: the headers of a signed image
+/// (RangeReader::read) and the account list (read_small_file). The ONE plain copy out of the wiping type besides the SSH key
+/// blob (tests/test_certificates_no_key_material.py, COPY_OUT_SITES): nothing that is or may be a secret goes through it.
+[[nodiscard]] inline std::string public_text(const yuzu::shared::SecretBytes& bytes) {
+    return std::string(bytes.view());
+}
+
 struct FilePos {
     fsr::Position pos;
     std::size_t skip = 0;
@@ -983,7 +990,7 @@ public:
         yuzu::shared::SecretBytes bytes;
         if (!read_into(offset, len, bytes))
             return std::nullopt;
-        return std::string(bytes.view());
+        return public_text(bytes);
     }
 
     [[nodiscard]] RangeStop stop() const noexcept { return stop_; }
