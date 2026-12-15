@@ -144,7 +144,9 @@ const std::string* variable_text(const Env& env, const std::string& name) {
     return &env.values.find(name)->second; // phase 1 saw a value for every declared variable
 }
 
-/// Phase 3. The auth check; never applies a credential.
+/// Phase 3. The auth check; never applies a credential. An ApiKeyHeader name follows the request
+/// header name rule (is_request_header_name: a token without `_`) and is not reserved, so a
+/// receiver that reads `_` as `-` cannot reach a reserved or a definition header through it.
 Check check_auth(const RequestDefinition& def, const AuthInjection& auth, const KeyUse& key) {
     switch (auth.scheme) {
     case AuthScheme::None:
@@ -152,7 +154,7 @@ Check check_auth(const RequestDefinition& def, const AuthInjection& auth, const 
     case AuthScheme::BearerStatic:
         return auth.header_name.empty() ? std::nullopt : Check{Fault::BadAuthHeader};
     case AuthScheme::ApiKeyHeader: {
-        if (!is_token(auth.header_name) || header_reserved(auth.header_name))
+        if (!is_request_header_name(auth.header_name) || header_reserved(auth.header_name))
             return Fault::BadAuthHeader;
         for (const auto& h : def.headers) {
             if (detail::ascii_iequals(h.name, auth.header_name))

@@ -122,7 +122,7 @@ enum class RenderFault : std::uint8_t {
     BodyTooLarge,        ///< the rendered body is over kMaxRequestBodyBytes
     HeaderValue,         ///< a header value is refused, or is over kMaxHeaderValueBytes
     AuthHeaderClash,     ///< the auth header is also a header of the request
-    BadAuthHeader,       ///< the auth header name is not allowed for the scheme
+    BadAuthHeader,       ///< the auth header name is not allowed: scheme has none, `_`, reserved
     BadDefinition,       ///< the definition cannot be rendered as written (not validated)
     Unimplemented,       ///< an enumerator with no case (the sweep tests catch this)
     kCount,
