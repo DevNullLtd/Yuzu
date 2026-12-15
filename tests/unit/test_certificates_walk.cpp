@@ -177,7 +177,7 @@ struct Rig {
             c.status = cd::rd::ReadStatus::ok;
             const std::size_t at = static_cast<std::size_t>(std::min<std::uint64_t>(offset, it->second.size()));
             const std::size_t n = std::min({max_bytes, chunk_limit, it->second.size() - at});
-            c.bytes = it->second.substr(at, n);
+            c.bytes = yuzu::shared::SecretBytes(std::string_view(it->second.substr(at, n)));
             c.eof = n < max_bytes;
             c.stamp.size = it->second.size();
             c.stamp.mtime_s = 1;
@@ -269,7 +269,7 @@ cd::SliceEnv walk_env(const cd::Request& req, std::vector<cd::Stage> stages, std
                       std::size_t slice_bytes = sc::kSliceBytes, std::size_t tail = sc::kTailReserve) {
     cd::SliceEnv e;
     e.request = &req;
-    e.key = test_key();
+    e.key.value = test_key();
     e.decode = real_decode;
     e.stages = std::move(stages);
     e.cursor = cw::kWalkCursor;
@@ -1838,7 +1838,7 @@ TEST_CASE("walk cursor: a cursor of another action or another source_kinds is ba
     const auto plain_env = [&](const cd::Request& req, const std::string& id, const std::string& kind) {
         cd::SliceEnv e;
         e.request = &req;
-        e.key = test_key();
+        e.key.value = test_key();
         e.decode = real_decode;
         e.make_plan = [&, id, kind] { return std::vector<cd::Source>{cutting(id, kind)}; };
         return e;

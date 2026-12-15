@@ -301,7 +301,7 @@ inline void gap_of_end(cd::ParsedFile& out, keystore::StoreEnd end, bool foreign
         const std::string_view alias = std::string_view(e.alias).substr(0, ::yuzu::shared::cert::kMaxIdentityFieldBytes);
         for (std::size_t i = 0; i < e.certs.size(); ++i) {
             cd::FileObject o;
-            o.der.assign(e.certs[i].der.begin(), e.certs[i].der.end());
+            o.der.assign(e.certs[i].der);
             o.offset = e.certs[i].offset;
             o.index = position++;
             o.alias = alias;
@@ -326,7 +326,7 @@ inline constexpr std::array<shc::Kind, 6> kRelativeKinds = {shc::Kind::crl,     
                                                             shc::Kind::ocsp_response, shc::Kind::ctl, shc::Kind::timestamp_token};
 
 /// The first of `kinds` whose decoder accepts `bytes` (decode_object: `walked_as_certificate` is the acceptance), or none.
-[[nodiscard]] inline std::optional<shc::Kind> first_accepting(const std::string& bytes, std::span<const shc::Kind> kinds) {
+[[nodiscard]] inline std::optional<shc::Kind> first_accepting(std::string_view bytes, std::span<const shc::Kind> kinds) {
     for (const shc::Kind kind : kinds)
         if (ssh::decode_object(kind, as_bytes(bytes), std::nullopt).walked_as_certificate)
             return kind;
@@ -337,20 +337,19 @@ inline constexpr std::array<shc::Kind, 6> kRelativeKinds = {shc::Kind::crl,     
 /// after the certificate blocks of `out`. A block whose body is not base64, or that its decoder does not accept, is a gap
 /// and no object. Every other label is counted by the framing and never decoded. The decoded bodies are wiped on every
 /// exit; each object holds its own copy of its body (object_of), which the driver wipes when it is done with the item.
-inline void add_pem_relatives(const std::string& text, cd::ParsedFile& out) {
-    shc::PemScan scan = shc::scan_pem_relatives(text);
-    const cd::WipePemBodiesOnExit wipe_bodies{scan}; // the decoded bodies: every exit below, a throw included
+inline void add_pem_relatives(std::string_view text, cd::ParsedFile& out) {
+    const shc::PemScan scan = shc::scan_pem_relatives(text); // each decoded body is a SecretBytes: wiped when the scan ends
     for (const shc::PemBlock& block : scan.blocks) {
         if (out.objects.size() >= cd::kMaxCertsPerContainer) {
             cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
             break;
         }
         const shc::Kind kind = *shc::relative_pem_kind(block.label); // scan_pem_relatives frames no other label
-        if (!block.der || !first_accepting(*block.der, std::span<const shc::Kind>(&kind, 1))) {
+        if (!block.der || !first_accepting(block.der->view(), std::span<const shc::Kind>(&kind, 1))) {
             cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
             continue;
         }
-        out.objects.push_back(ssh::detail::object_of(*block.der, kind, block.offset, std::nullopt, "pem", false));
+        out.objects.push_back(ssh::detail::object_of(block.der->view(), kind, block.offset, std::nullopt, "pem", false));
     }
 }
 
@@ -429,8 +428,8 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
         role_of.emplace(bytes_view(rc.der), rc.role);
     std::unordered_set<std::string_view> held;
     for (cd::FileObject& o : out.objects) {
-        held.insert(bytes_view(o.der));
-        if (const auto it = role_of.find(bytes_view(o.der)); it != role_of.end())
+        held.insert(bytes_view(o.der.view()));
+        if (const auto it = role_of.find(bytes_view(o.der.view())); it != role_of.end())
             o.props.push_back(keystore::text_prop(std::string(kSignRoleKey), role_token(it->second)));
     }
     for (const cms::RoledCert& rc : roles.certs) {
@@ -441,7 +440,7 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
             break;
         }
         cd::FileObject o;
-        o.der.assign(rc.der.begin(), rc.der.end());
+        o.der.assign(rc.der);
         o.offset = 0;
         o.props.push_back(keystore::text_prop(std::string(kSignRoleKey), role_token(rc.role)));
         out.objects.push_back(std::move(o));
@@ -462,7 +461,7 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
 }
 
 /// A `.cat` catalogue: a PKCS#7 SignedData, so every certificate it carries with its role, and `container.format` `pkcs7`.
-[[nodiscard]] inline cd::ParsedFile parse_catalogue(const std::string& bytes) {
+[[nodiscard]] inline cd::ParsedFile parse_catalogue(std::string_view bytes) {
     cd::ParsedFile out = signed_data_objects(bytes, "catalogue");
     set_format(out, "pkcs7");
     return out;
@@ -487,7 +486,7 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
 /// file in which an entry or an `x5c` entry did not read (jwk::JwkFile::dropped) is `partial|format_unsupported` with the keys
 /// and certificates that did. The canonical bytes and the certificates are derived from the text, so no object has an
 /// offset in the file.
-[[nodiscard]] inline cd::ParsedFile parse_jwk_text(const std::string& bytes) {
+[[nodiscard]] inline cd::ParsedFile parse_jwk_text(std::string_view bytes) {
     cd::ParsedFile out;
     const jwk::JwkFile file = jwk::parse_jwk_file(bytes);
     if (file.private_seen) {
@@ -511,7 +510,7 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
         if (!room())
             return out;
         cd::FileObject o;
-        o.der.assign(key.canonical.begin(), key.canonical.end());
+        cd::assign_der(o, key.canonical);
         o.kind = shc::Kind::jwk;
         o.offset.reset();
         o.index = index++;
@@ -527,11 +526,11 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
         out.objects.push_back(std::move(o));
     }
     for (const jwk::JwkKey& key : file.keys) {
-        for (const std::string& der : key.x5c) {
+        for (const yuzu::shared::SecretBytes& der : key.x5c) {
             if (!room())
                 return out;
             cd::FileObject o;
-            o.der.assign(der.begin(), der.end());
+            cd::assign_der(o, der.view());
             o.offset.reset();
             o.index = index++;
             out.objects.push_back(std::move(o));
@@ -550,15 +549,6 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     return ext == ".mobileconfig" || ext == ".mobileprovision" || ext == ".provisionprofile";
 }
 
-/// Zeroes the payload buffers of a parsed profile when it goes out of scope, a throw included.
-struct WipeProfileOnExit {
-    profiles::Profile& profile;
-    ~WipeProfileOnExit() {
-        for (profiles::ProfileCert& c : profile.certs)
-            OPENSSL_cleanse(c.bytes.data(), c.bytes.size());
-    }
-};
-
 [[nodiscard]] inline std::string_view payload_token(profiles::Payload p) noexcept {
     switch (p) {
     case profiles::Payload::root: return "root";
@@ -576,12 +566,11 @@ struct WipeProfileOnExit {
 /// the file, never a silent miss, and a binary property list is `unsupported|format_unsupported`. A root, pkcs1, pem or
 /// developer payload is read by the certificate parser. A pkcs12 payload is read with NO delivered password (the profile's
 /// own password is never read, so a locked one is `keystore_locked`). A payload is a certificate to this reader, never a
-/// place: no object has an offset. The unwrapped plist, every payload buffer and `scratch` are wiped on every exit.
-[[nodiscard]] inline cd::ParsedFile parse_profile_file(const std::string& name, std::string& bytes, KdfBudget& budget,
-                                                      std::string& scratch) {
+/// place: no object has an offset. The unwrapped plist, every payload buffer and `scratch` are wiping buffers.
+[[nodiscard]] inline cd::ParsedFile parse_profile_file(const std::string& name, std::string_view bytes, KdfBudget& budget,
+                                                      yuzu::shared::SecretBytes& scratch) {
     cd::ParsedFile out;
-    std::string unwrapped; // the property list of a signed profile
-    const cd::WipeOnExit wipe_unwrapped{unwrapped};
+    yuzu::shared::SecretBytes unwrapped; // the property list of a signed profile
     std::string_view plist = bytes;
     if (!bytes.empty() && static_cast<unsigned char>(bytes[0]) == 0x30) { // a DER SEQUENCE: the SignedData of a signed profile
         const auto signed_data = cms::read_signed_data(as_bytes(bytes));
@@ -589,11 +578,10 @@ struct WipeProfileOnExit {
             cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
             return out;
         }
-        unwrapped.assign(reinterpret_cast<const char*>(signed_data->econtent.data()), signed_data->econtent.size());
-        plist = unwrapped;
+        unwrapped.assign(std::string_view(reinterpret_cast<const char*>(signed_data->econtent.data()), signed_data->econtent.size()));
+        plist = unwrapped.view();
     }
     profiles::Profile profile = profiles::parse_profile(plist);
-    const WipeProfileOnExit wipe_profile{profile};
     if (profile.over_bound) { // a bound reached (ADR-3010 D10b): partial, never unsupported
         cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
         return out;
@@ -606,13 +594,13 @@ struct WipeProfileOnExit {
     for (profiles::ProfileCert& payload : profile.certs) {
         cd::ParsedFile part;
         if (payload.payload == profiles::Payload::pkcs12) {
-            auto p12 = keystore::parse_pkcs12(payload.bytes, budget, scratch, nullptr);
+            auto p12 = keystore::parse_pkcs12(payload.bytes.view(), budget, scratch, nullptr);
             if (p12)
                 part = std::move(*p12);
             else
                 cd::detail::push_unique(part.gaps, {"partial", "format_unsupported"});
         } else {
-            part = cd::parse_cert_file(name, payload.bytes);
+            part = cd::parse_cert_file(name, payload.bytes.view());
             if (part.objects.empty() && part.gaps.empty()) // a payload that is no certificate is no silent miss
                 cd::detail::push_unique(part.gaps, {"partial", "format_unsupported"});
         }
@@ -640,12 +628,12 @@ struct WipeProfileOnExit {
 /// A candidate read in full, by its magic: PEM (certificate blocks, and PKCS#7 blocks), a DER certificate, a DER
 /// PKCS#7 or PKCS#12, a JKS or JCEKS file, or (by name, as it has no magic) a BKS file. Every other format, and a
 /// file that is none of these, is `unsupported|format_unsupported`, never a silent clean answer. One call reads one
-/// file: `budget` is that file's key-derivation budget. `scratch` holds a decrypted PKCS#12 safe and is zero on return.
-/// The caller wipes `bytes` (cd::parse_and_wipe). `operator_password` is the one keystore password the action
+/// file: `budget` is that file's key-derivation budget. `scratch` holds a decrypted PKCS#12 safe, in a wiping buffer.
+/// `operator_password` is the one keystore password the action
 /// delivered (null when none was named, and for a per-user root): a pointer for this call only, handed to the three keystore readers and kept
 /// by nothing.
-[[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string& bytes, KdfBudget& budget,
-                                                    std::string& scratch, const char* operator_password) {
+[[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string_view bytes, KdfBudget& budget,
+                                                    yuzu::shared::SecretBytes& scratch, const char* operator_password) {
     cd::ParsedFile out;
     // A tier 2 file is read only because its first bytes looked like something; when no reader claims it, it says
     // nothing (a binary file that merely starts with a SEQUENCE is not a finding). A tier 1 name is a promise of a
@@ -764,7 +752,7 @@ struct WipeProfileOnExit {
         std::size_t row = 0; // the certificate rows of the database, in the order they were read
         for (const keystore::NssCert& c : nss->certs) {
             cd::FileObject o;
-            o.der.assign(c.der.begin(), c.der.end());
+            cd::assign_der(o, c.der);
             o.offset.reset(); // a row of a database image has no offset in the file
             o.index = row++;
             o.alias = c.nickname;
@@ -809,18 +797,18 @@ struct WipeProfileOnExit {
 
 /// The same, for one file with a fresh budget that asks `stop` before every derivation. `scan_parser` calls it with the
 /// delivered password, or none for a per-user root; a test may leave both defaults.
-[[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string& bytes,
+[[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string_view bytes,
                                                     const std::function<bool()>& stop = {},
                                                     const char* operator_password = nullptr) {
     KdfBudget budget(stop);
-    std::string scratch;
+    yuzu::shared::SecretBytes scratch;
     return parse_scan_file(name, bytes, budget, scratch, operator_password);
 }
 
 /// The FileParser of a scan root: each file is parsed with a budget of its own and the action's stop predicate. The
 /// closure holds `operator_password` for as long as the plan lives, which is the execute call that read it.
 [[nodiscard]] inline cd::FileParser scan_parser(std::function<bool()> stop, const char* operator_password) {
-    return [stop = std::move(stop), operator_password](const std::string& name, std::string& bytes) {
+    return [stop = std::move(stop), operator_password](const std::string& name, std::string_view bytes) {
         return parse_scan_file(name, bytes, stop, operator_password);
     };
 }
@@ -829,7 +817,7 @@ struct WipeProfileOnExit {
 /// Mach-O image, each with its role and `authenticode` or `macho` as the format. A PE blob is read without the zero
 /// padding of its table entry (detail::without_pe_padding); a Mach-O blob is read as it is. Nothing is verified.
 [[nodiscard]] inline cd::SignatureParser signature_parser() {
-    return [](const std::string&, cd::BinaryFormat format, std::string& blob) {
+    return [](const std::string&, cd::BinaryFormat format, std::string_view blob) {
         if (format == cd::BinaryFormat::pe)
             return detail::signed_data_objects(detail::without_pe_padding(blob), "authenticode");
         return detail::signed_data_objects(blob, "macho");
@@ -1416,7 +1404,6 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
                 0, budget, leg.now, stop);
         };
         cd::rd::ReadResult read = read_whole(cap + 1); // one byte past the cap says the file is over it
-        const cd::WipeOnExit wipe{read.bytes};
         switch (read.stop) {
         case cd::rd::ReadStop::complete:
         case cd::rd::ReadStop::budget_bytes: break;
@@ -1429,7 +1416,7 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
         case cd::rd::ReadStop::budget_time: out.state = layers::ReadState::stopped; return out; // cut: the header ends the resolve
         }
         out.state = layers::ReadState::ok;
-        if (read.bytes.size() > cap) { // over: the bytes stay in `read`, which the guard wipes; none is delivered or compared
+        if (read.bytes.size() > cap) { // over: the bytes stay in `read`, whose destructor zeroes the block; none is delivered or compared
             out.over = true;
             return out;
         }
@@ -1440,7 +1427,6 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
             }
             chunk_calls = 0;
             cd::rd::ReadResult again = read_whole(read.bytes.size() + 1); // a byte more than the first is a change
-            const cd::WipeOnExit wipe_again{again.bytes};
             // The second read is classified BEFORE its content is compared: one that failed (a file gone, or not a
             // regular file when read again, is a change) or was cut is that, never a content change.
             switch (again.stop) {

@@ -165,7 +165,7 @@ struct StoreIdentity {
 [[nodiscard]] inline cd::KeyedItem store_item(const wcs::CertStoreItem& it, const StoreIdentity& where) {
     cd::KeyedItem k;
     k.id = it.id;
-    k.der.assign(it.der.begin(), it.der.end());
+    k.der.assign(it.der);
     k.der_len = it.der_len;
     k.over_object_bound = it.over_object_bound;
     k.dup_index = it.dup_index;
