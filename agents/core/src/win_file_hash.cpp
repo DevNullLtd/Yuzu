@@ -282,6 +282,19 @@ HandleHashResult run(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops,
     return out;
 }
 
+/// `run` over the ops `make` builds, on the calling thread: a setup that throws (std::bad_alloc) or builds no
+/// ops answers Rejected with no worker started (ADR-3008 D2: Rejected is a setup that failed). The default
+/// HandleHashResult is that answer.
+template <typename Make>
+HandleHashResult run_setup(SingleFlightSlot& slot, Make&& make, std::uint64_t max_bytes,
+                           std::chrono::milliseconds deadline, std::shared_ptr<const std::atomic<bool>> cancel,
+                           HashIoMode io_mode) {
+    auto ops = detail::contained_setup(make);
+    if (!ops || !*ops)
+        return HandleHashResult{};
+    return run(slot, std::move(*ops), max_bytes, deadline, std::move(cancel), io_mode);
+}
+
 } // namespace
 
 HandleHashResult hash_file_handle_bounded([[maybe_unused]] void* file_handle,
@@ -309,7 +322,8 @@ HandleHashResult hash_file_handle_bounded([[maybe_unused]] void* file_handle,
         out.os_error = duplicate_error;
         return out;
     }
-    return run(g_hash_slot, os_ops(std::move(held)), max_bytes, deadline, std::move(cancel), io_mode);
+    return run_setup(
+        g_hash_slot, [&held] { return os_ops(std::move(held)); }, max_bytes, deadline, std::move(cancel), io_mode);
 #else
     // This build has no handle to hash: answered before any worker starts.
     out.outcome = Outcome::unsupported;
@@ -321,7 +335,15 @@ HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, std::unique_p
                                            std::uint64_t max_bytes,
                                            std::chrono::milliseconds deadline,
                                            std::shared_ptr<const std::atomic<bool>> cancel) {
-    return run(slot, std::move(ops), max_bytes, deadline, std::move(cancel), HashIoMode::normal);
+    return run_setup(
+        slot, [&ops] { return std::move(ops); }, max_bytes, deadline, std::move(cancel), HashIoMode::normal);
+}
+
+HandleHashResult hash_file_handle_setup_for_test(SingleFlightSlot& slot,
+                                                 const std::function<std::unique_ptr<HandleHashOps>()>& setup,
+                                                 std::uint64_t max_bytes, std::chrono::milliseconds deadline,
+                                                 std::shared_ptr<const std::atomic<bool>> cancel) {
+    return run_setup(slot, setup, max_bytes, deadline, std::move(cancel), HashIoMode::normal);
 }
 
 } // namespace yuzu::agent::win

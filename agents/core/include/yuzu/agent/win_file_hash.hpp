@@ -53,7 +53,8 @@
  * worker. A call past its deadline answers `TimedOut`; its worker stops at the next chunk boundary
  * (its own deadline has passed too), or, when it is blocked inside one ReadFile, stays blocked until the
  * OS returns. Callers are answered `Abandoned` until it has returned. A refusal by the outstanding-call
- * ceiling is `Rejected`.
+ * ceiling is `Rejected`, and so is a setup that cannot be made (the ops cannot be allocated): no worker
+ * runs, and the call's own duplicate is closed on the calling thread.
  *
  * WHO CLOSES THE HANDLES. The duplicate is made on the calling thread, the only thread on which the
  * caller's handle is known to be open, and handed to the worker: once a call is admitted the worker is
@@ -190,5 +191,11 @@ YUZU_EXPORT HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, s
                                                       std::uint64_t max_bytes,
                                                       std::chrono::milliseconds deadline,
                                                       std::shared_ptr<const std::atomic<bool>> cancel);
+
+/// Test seam for the setup: the same call as hash_file_handle_for_test, but the ops come from `setup`, run on
+/// the calling thread. A setup that throws, or returns no ops, is `Rejected` and no worker runs.
+YUZU_EXPORT HandleHashResult hash_file_handle_setup_for_test(
+    SingleFlightSlot& slot, const std::function<std::unique_ptr<HandleHashOps>()>& setup, std::uint64_t max_bytes,
+    std::chrono::milliseconds deadline, std::shared_ptr<const std::atomic<bool>> cancel);
 
 } // namespace yuzu::agent::win
