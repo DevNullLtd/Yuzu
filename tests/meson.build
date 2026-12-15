@@ -602,6 +602,7 @@ agent_test_exe = executable(
     'unit/test_certificates_profiles.cpp',     # cert discover: configuration and provisioning profile reader (certificates_profiles.hpp), certificate payloads only, pure
     'unit/test_certificates_container_layers.cpp',  # cert discover: container store layer roots from store metadata (certificates_container_layers.hpp), over an in-memory fake store, no temp tree
     'unit/test_win_cert_store_read.cpp',      # cert discover: the Windows system-store reads (agent-core), the property rule and the two-pass paging over an injected store walk
+    'unit/test_win_profile_list_read.cpp',    # cert discover and scan: the bounded read of the ProfileList and the loaded user hive names (agent-core), over an injected reader on every OS
     'unit/test_certificates_discover.cpp',    # cert discover: the pure driver (request, keyed adapter, slices, paging inside a row group, sealed cursor) over fake sources
     'unit/test_cert_revocation.cpp',  # cert discover: CRL and OCSP response decode (agents/shared/cert_revocation.hpp), pure
     'unit/test_cert_request.cpp',  # cert discover: CSR and attribute-certificate decode (agents/shared/cert_request.hpp), pure

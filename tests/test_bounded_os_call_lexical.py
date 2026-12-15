@@ -42,7 +42,10 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       privilege (no FILE_FLAG_BACKUP_SEMANTICS, AdjustTokenPrivileges, SeBackupPrivilege or its
       relatives), moves no file pointer (no SetFilePointer(Ex): reads are positioned), spells no
       spdlog (a failure is a typed outcome, never a log line per file), and the production signature
-      of hash_file_handle_bounded takes no std::function and no default argument (ADR-3008 D5).
+      of hash_file_handle_bounded takes no std::function and no default argument (ADR-3008 D5);
+  (k) over agent-core's own win_profile_list_read.hpp and win_profile_list_read.cpp (not plugins): the production
+      signature of read_profile_list takes no std::function and no default argument (ADR-3008 D5), and both files
+      exist, so the export cannot be moved out from under the gate.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -182,6 +185,10 @@ HANDLE_HASH_FORBIDDEN = re.compile(
     r"\b(FILE_FLAG_BACKUP_SEMANTICS|AdjustTokenPrivileges|SeBackupPrivilege|SE_BACKUP_NAME|"
     r"LookupPrivilegeValue[AW]?|RtlAdjustPrivilege|SetFilePointer(?:Ex)?|spdlog)\b")
 HANDLE_HASH_SIGNATURE = re.compile(r"\bhash_file_handle_bounded\s*\([^)]*(std::function|=)")
+# (k): agent-core's profile list read, relative to agents/core. read_profile_list_for_test is the seam, which may take a
+# std::function: the pattern ends the name at the open parenthesis, so it matches the production function only.
+PROFILE_LIST_UNIT = ("include/yuzu/agent/win_profile_list_read.hpp", "src/win_profile_list_read.cpp")
+PROFILE_LIST_SIGNATURE = re.compile(r"\bread_profile_list\s*\([^)]*(std::function|=)")
 INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\b", re.M)
 DRIVER = re.compile(r'[ \t]*[<"][^<>"\n]*\bbounded_single_flight\.hpp[>"]')
 TOKEN = re.compile(
@@ -255,26 +262,31 @@ def scan(name, raw, seam):
 
 def core_sources():
     core = ROOT / "agents" / "core"
-    return {rel: (core / rel).read_text(encoding="utf-8") for rel in HANDLE_HASH_UNIT}
+    return {rel: (core / rel).read_text(encoding="utf-8") for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT)}
 
 
 def core_problems(core_srcs):
-    """(j): what the handle hash unit in agent-core must not spell."""
-    found = [f"{rel}: missing: the handle hash unit is gated here (ADR-3008)"
-             for rel in HANDLE_HASH_UNIT if rel not in core_srcs]
+    """(j): what the handle hash unit in agent-core must not spell. (k): the profile list read's signature."""
+    found = [f"{rel}: missing: the unit is gated here (ADR-3008)"
+             for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT) if rel not in core_srcs]
     for rel in sorted(core_srcs):
         code = blank(core_srcs[rel])
-        for m in HANDLE_HASH_FORBIDDEN.finditer(code):
-            found.append(f"{rel}: spells {m[1]}: the handle hash enables no privilege, moves no file pointer "
-                         "and logs nothing per file (ADR-3008)")
-        if rel.endswith("win_file_hash.cpp") and not (HANDLE_HASH_OPS_OWNER.search(code)
-                                                      and HANDLE_HASH_OPS_CALL.search(code)):
-            found.append(f"{rel}: os_ops does not take a move-only handle, empty it into its one owner and get it "
-                         "from a moved argument: a second owner of the handles can close them on the calling "
-                         "thread, after the worker is done (ADR-3008 D3)")
-        for m in HANDLE_HASH_SIGNATURE.finditer(code):
-            found.append(f"{rel}: hash_file_handle_bounded takes {m[1]!r}: an exported production function "
-                         "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in HANDLE_HASH_UNIT:
+            for m in HANDLE_HASH_FORBIDDEN.finditer(code):
+                found.append(f"{rel}: spells {m[1]}: the handle hash enables no privilege, moves no file pointer "
+                             "and logs nothing per file (ADR-3008)")
+            if rel.endswith("win_file_hash.cpp") and not (HANDLE_HASH_OPS_OWNER.search(code)
+                                                          and HANDLE_HASH_OPS_CALL.search(code)):
+                found.append(f"{rel}: os_ops does not take a move-only handle, empty it into its one owner and get it "
+                             "from a moved argument: a second owner of the handles can close them on the calling "
+                             "thread, after the worker is done (ADR-3008 D3)")
+            for m in HANDLE_HASH_SIGNATURE.finditer(code):
+                found.append(f"{rel}: hash_file_handle_bounded takes {m[1]!r}: an exported production function "
+                             "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in PROFILE_LIST_UNIT:
+            for m in PROFILE_LIST_SIGNATURE.finditer(code):
+                found.append(f"{rel}: read_profile_list takes {m[1]!r}: an exported production function "
+                             "takes no std::function and no default argument (ADR-3008 D5)")
     return found
 
 
@@ -470,7 +482,25 @@ class BoundedOsCall(unittest.TestCase):
                 got = core_problems({**self.core, source: weakened})
                 self.assertEqual(len(got), 1, got)
                 self.assertIn("does not take a move-only handle", got[0])
-        self.assertEqual(len(core_problems({header: self.core[header]})), 1)  # a missing file is flagged
+        others = {rel: self.core[rel] for rel in PROFILE_LIST_UNIT}
+        self.assertEqual(len(core_problems({header: self.core[header], **others})), 1)  # a missing file is flagged
+
+    def test_selftest_the_profile_list_read_takes_no_default_or_function(self):
+        header, source = PROFILE_LIST_UNIT
+        for rel, line, needle in (
+            (header, "YUZU_EXPORT ProfileListRead read_profile_list(std::function<int()> f);", "std::function"),
+            (header, "YUZU_EXPORT ProfileListRead read_profile_list(std::chrono::milliseconds d = 5s);", "'='"),
+            (source, "ProfileListRead read_profile_list(std::chrono::milliseconds d, int n = 1) { return {}; }", "'='"),
+        ):
+            with self.subTest(line=line):
+                got = core_problems({**self.core, rel: self.core[rel] + "\n" + line + "\n"})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
+        # the seam may take a std::function: it is not the production function
+        seam = "YUZU_EXPORT ProfileListRead read_profile_list_for_test(int d, const std::function<int()>& r);"
+        self.assertEqual(core_problems({**self.core, header: self.core[header] + "\n" + seam + "\n"}), [])
+        # a missing file is flagged
+        self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
 
     def test_selftest_the_table_only_ratchets_down(self):
         name = "processes/src/processes_plugin.cpp"
