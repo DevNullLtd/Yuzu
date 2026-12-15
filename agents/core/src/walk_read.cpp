@@ -178,13 +178,16 @@ WalkPageRead page_os(const WalkVolume& volume, const std::string& dir, const fsw
     return out;
 }
 
-/// Read from the descriptor of the leaf's own open. Not opened (a link, a FIFO, a device node, gone, refused)
-/// is unreadable; a dataless file (macOS) is a placeholder.
+/// Read from the descriptor of the leaf's own open. Not opened (a link, a FIFO, a device node, gone, refused),
+/// or on a network, FUSE or pseudo filesystem, is unreadable; a dataless file (macOS) is a placeholder.
 WalkStampRead stamp_os(const WalkVolume& volume, const std::string& dir, const std::string& name) {
     const fsw::PosixFs posix{volume.prune};
     std::optional<fsr::FileStamp> stamp;
     bool dataless = false;
     const fsw::MatchFacts facts = posix.match_facts(dir, name, [&](int fd, const struct stat& st) {
+        int fs_err = 0; // a share mounted on the directory since it was listed is judged on the opened file
+        if (yuzu::shared::local_path::posix_fd_refusal(fd, fs_err) != yuzu::shared::local_path::Refusal::none)
+            return;
         stamp = fsw::content_stamp_with(fd, [&st](struct stat& out) {
             out = st;
             return 0;
