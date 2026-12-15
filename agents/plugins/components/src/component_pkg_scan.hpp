@@ -220,7 +220,7 @@ template <class Read>
 /**
  * The dispatch for the two actions: scan what the OS leg offers, or nothing. Same shape and the same
  * unreadable-mount-table guard as answer_scan (nothing is walked, `make_fs` is not even called, the
- * answer is constrained with that cause). `do_scan(roots, fs)` is scan_python or scan_node.
+ * answer is constrained with that cause). `do_scan(roots, local_mounts, fs)` is scan_python or scan_node.
  * `on_pruned(action, count)` is called once per walk with the directories the policy kept the walk
  * out of (pruning is the design of these actions: the plugin logs it at info level), and the count is
  * then cleared so the answer never carries `package_tree_skipped`.
@@ -229,9 +229,9 @@ template <class Targets, class MakeFs, class DoScan, class OnPruned>
 [[nodiscard]] inline Answer answer_pkg(std::string_view action, std::string_view os, const Targets& t,
                                        MakeFs&& make_fs, DoScan&& do_scan, OnPruned&& on_pruned) {
     ScanResult res;
-    if (!t.mount_table_unreadable) {
+    if (!walks_nothing(t)) {
         const FsOps fs = make_fs(t);
-        res = do_scan(std::span<const std::string>{t.roots}, fs);
+        res = do_scan(std::span<const std::string>{t.roots}, local_mounts_of(t), fs);
         on_pruned(action, res.stats.dirs_excluded);
         res.stats.dirs_excluded = 0;
     }
@@ -243,7 +243,11 @@ template <class Targets, class MakeFs, class OnPruned>
                                           OnPruned&& on_pruned, const WalkLimits& limits = python_limits()) {
     return answer_pkg(
         kPythonAction, os, t, make_fs,
-        [&limits](std::span<const std::string> roots, const FsOps& fs) { return scan_python(roots, limits, fs); },
+        [&limits](std::span<const std::string> roots, std::span<const std::string> local_mounts, const FsOps& fs) {
+            WalkLimits l = limits;
+            l.local_mounts = local_mounts;
+            return scan_python(roots, l, fs);
+        },
         on_pruned);
 }
 
@@ -253,7 +257,11 @@ template <class Targets, class MakeFs, class OnPruned>
                                         OnPruned&& on_pruned, const WalkLimits& limits = WalkLimits{}) {
     return answer_pkg(
         kNodeAction, os, t, make_fs,
-        [&limits](std::span<const std::string> roots, const FsOps& fs) { return scan_node(roots, limits, fs); },
+        [&limits](std::span<const std::string> roots, std::span<const std::string> local_mounts, const FsOps& fs) {
+            WalkLimits l = limits;
+            l.local_mounts = local_mounts;
+            return scan_node(roots, l, fs);
+        },
         on_pruned);
 }
 

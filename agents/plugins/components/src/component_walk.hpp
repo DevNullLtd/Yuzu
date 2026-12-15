@@ -107,6 +107,10 @@ struct WalkLimits {
     std::size_t max_depth{32};
     std::size_t max_dir_entries{50000};
     std::size_t max_row_bytes{8u * 1024 * 1024}; // the text of the rows a scan holds
+    // Local mounts the leg refuses by path (Targets::local_mounts_below): the leg answers each as a network
+    // mount without opening it, and a kind that was searching its parent reads it as other_device, not as a
+    // counted network skip. Not owned: the caller keeps the list alive for the walk.
+    std::span<const std::string> local_mounts;
 };
 
 struct WalkStats {
@@ -238,6 +242,7 @@ struct KindWalk {
     std::size_t max_depth{32};
     std::size_t max_rows_per_anchor{3000};
     std::size_t max_rows{20000};
+    std::span<const std::string> local_mounts; // as WalkLimits::local_mounts
 };
 
 struct KindOutcome {
@@ -400,11 +405,22 @@ public:
     /// where it happened. `top` is the root the walk started at.
     void note_gap(std::size_t top, const OrderedGap& g) {
         const GapRule rule = gap_rule(g.cause);
-        if (rule.where == GapRule::Where::count_only)
+        const auto parent_of = [](std::string_view p) {
+            return p.substr(0, p.rfind('/') == std::string_view::npos ? 0 : p.rfind('/'));
+        };
+        if (rule.where == GapRule::Where::count_only) {
+            // A refused mount is counted as a network skip, unless it is a LOCAL mount the leg refused by
+            // path: that directory was not searched, and the kinds searching its parent did not see it.
+            const auto chain = kinds_at(top, parent_of(g.path));
+            each_live(chain.back(), [&](std::size_t k) {
+                if (std::ranges::find(kinds_[k].local_mounts, g.path) != kinds_[k].local_mounts.end())
+                    record(k, Stop::other_device);
+            });
             return;
+        }
         std::string_view where = g.path;
         if (rule.where == GapRule::Where::parent)
-            where = where.substr(0, where.rfind('/') == std::string_view::npos ? 0 : where.rfind('/'));
+            where = parent_of(where);
         const auto chain = kinds_at(top, where);
         each_live(chain.back(), [&](std::size_t k) { record(k, rule.stop); });
     }

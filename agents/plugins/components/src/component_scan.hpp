@@ -47,6 +47,7 @@
  */
 
 #include "component_java_parsers.hpp"
+#include "component_root.hpp"
 #include "component_walk.hpp"
 #include "zip_directory.hpp"
 
@@ -337,7 +338,8 @@ inline void walk_and_read(ScanResult& out, std::span<const std::string> roots, c
         if (readers == Stop::complete)
             readers = s;
     };
-    const KindWalk one{roots, policy, limits.max_depth, limits.max_rows_per_anchor, limits.max_rows};
+    const KindWalk one{roots, policy, limits.max_depth, limits.max_rows_per_anchor, limits.max_rows,
+                       limits.local_mounts};
     const SharedWalkResult walked = walk_kinds(
         {&one, 1}, {}, limits.max_entries, limits.max_dir_entries, fs, deadline,
         [&](std::size_t, Candidate&& c) {
@@ -537,7 +539,8 @@ struct ScanVerdict {
 /**
  * The status row's level, tokens and typed result as a pure function of how the scan ended.
  * `os` is windows, linux or macos. Anything other than a complete scan (a stop cause, or an
- * unreadable mount table, in which case no walk ran) is constrained and names its cause alone. Only
+ * unreadable mount table or an operator root that cannot be walked, in which case no walk ran) is
+ * constrained and names its cause alone. Only
  * a complete scan is supported; the informational tokens ride that row and never change the level.
  * `roots_link_skipped` counts roots dropped for a link, `links_skipped` the links the walk passed
  * over inside the trees (it follows none), and `network_skipped` the network roots dropped plus the
@@ -548,11 +551,16 @@ struct ScanVerdict {
 [[nodiscard]] inline ScanVerdict scan_verdict(std::string_view os, Stop stop, bool mount_table_unreadable,
                                               std::size_t roots_link_skipped, std::size_t links_skipped,
                                               std::size_t network_skipped, std::size_t version_unreadable,
-                                              std::size_t dirs_excluded = 0) {
+                                              std::size_t dirs_excluded = 0,
+                                              std::optional<RootCause> root_cause = std::nullopt) {
     ScanVerdict v;
-    if (mount_table_unreadable || stop != Stop::complete) {
+    if (root_cause || mount_table_unreadable || stop != Stop::complete) {
+        // An operator root that cannot be walked names why (root_not_found, root_link, ...): nothing was
+        // searched, so the answer is never supported with no rows.
         v.level = yuzu::shared::StatusLevel::constrained;
-        v.tokens = component_token(os, mount_table_unreadable ? "mount_table_unreadable" : to_token(stop));
+        v.tokens = component_token(os, root_cause                ? to_token(*root_cause)
+                                       : mount_table_unreadable ? "mount_table_unreadable"
+                                                                : to_token(stop));
         return v;
     }
     v.level = yuzu::shared::StatusLevel::supported;
@@ -598,6 +606,32 @@ struct Answer {
     std::size_t roots_skipped{0};   // the targets' dropped roots (links plus network)
 };
 
+/// Why an operator root is not walked, from the leg's targets (a leg whose targets carry no operator root,
+/// as the unit tests' fakes, has none).
+template <class Targets>
+[[nodiscard]] inline std::optional<RootCause> root_cause_of_targets(const Targets& t) {
+    if constexpr (requires { t.root_cause; })
+        return t.root_cause;
+    else
+        return std::nullopt;
+}
+
+/// Whether the targets name nothing the walk may open: an unreadable mount table, or an operator root
+/// that failed its check. The walk is not run and the leg's factory is not reached.
+template <class Targets>
+[[nodiscard]] inline bool walks_nothing(const Targets& t) {
+    return t.mount_table_unreadable || root_cause_of_targets(t).has_value();
+}
+
+/// The local mounts the leg refuses below the operator root (empty for a leg without them).
+template <class Targets>
+[[nodiscard]] inline std::span<const std::string> local_mounts_of(const Targets& t) {
+    if constexpr (requires { t.local_mounts_below; })
+        return std::span<const std::string>{t.local_mounts_below};
+    else
+        return {};
+}
+
 /// The verdict, the status row for `action` and the comp rows of a finished scan: one builder for
 /// `scan` and `native`.
 template <class Targets>
@@ -609,7 +643,7 @@ template <class Targets>
     a.verdict = scan_verdict(os, a.res.stop, t.mount_table_unreadable, t.roots_link_skipped,
                              a.res.stats.links_skipped,
                              t.roots_network_skipped + a.res.stats.mounts_skipped,
-                             a.res.version_unreadable, a.res.stats.dirs_excluded);
+                             a.res.version_unreadable, a.res.stats.dirs_excluded, root_cause_of_targets(t));
     a.lines.reserve(a.res.rows.size() + 1);
     a.lines.push_back(yuzu::shared::format_status_row(action, a.verdict.level, a.verdict.tokens));
     for (const auto& r : a.res.rows)
@@ -621,7 +655,8 @@ template <class Targets>
  * Scan what the OS leg offers, or nothing. `Targets` is the leg's struct (roots,
  * mount_table_unreadable, roots_link_skipped, roots_network_skipped); `make_fs(t)` builds its FsOps.
  * An unreadable mount table means a network mount cannot be told from a local one: nothing is
- * walked, `make_fs` is not even called, and the answer is constrained with that cause. Pure over
+ * walked, `make_fs` is not even called, and the answer is constrained with that cause. So is an operator
+ * root that failed its check (root_cause): zero rows, never supported. Pure over
  * its arguments, so a test passes a factory that fails if it is ever reached. `policy` is passed
  * to the walk (see scan()); the default excludes nothing.
  */
@@ -629,9 +664,11 @@ template <class Targets, class MakeFs>
 [[nodiscard]] inline Answer answer_scan(std::string_view os, const Targets& t, MakeFs&& make_fs,
                                         const WalkLimits& limits, const WalkPolicy& policy = {}) {
     ScanResult res;
-    if (!t.mount_table_unreadable) {
+    if (!walks_nothing(t)) {
         const FsOps fs = make_fs(t);
-        res = scan(t.roots, limits, fs, policy);
+        WalkLimits walk_limits = limits;
+        walk_limits.local_mounts = local_mounts_of(t);
+        res = scan(t.roots, walk_limits, fs, policy);
     }
     return assemble_answer(kJavaAction, os, t, std::move(res));
 }

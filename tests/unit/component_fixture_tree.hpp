@@ -168,7 +168,8 @@ struct WalkResult {
                                      const FsOps& fs, std::chrono::steady_clock::time_point deadline,
                                      const WalkPolicy& policy = {}) {
     WalkResult out;
-    const KindWalk one{roots, policy, limits.max_depth, limits.max_rows_per_anchor, limits.max_rows};
+    const KindWalk one{roots, policy, limits.max_depth, limits.max_rows_per_anchor, limits.max_rows,
+                       limits.local_mounts};
     // No root order: top-level roots then start in list order, without a search of it per root.
     const SharedWalkResult r = walk_kinds({&one, 1}, {}, limits.max_entries, limits.max_dir_entries, fs,
                                           deadline, [&out](std::size_t, Candidate&& c) {

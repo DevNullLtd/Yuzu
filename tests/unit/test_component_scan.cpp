@@ -41,6 +41,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "component_fixture_tree.hpp"
+#include "component_native_scan.hpp"
+#include "component_pkg_scan.hpp"
 #include "component_scan.hpp"
 
 #include <plugin_heartbeat_tags.hpp>
@@ -51,6 +53,7 @@
 #include <cstdint>
 #include <map>
 #include <new>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -970,6 +973,121 @@ Answer answer_over(MemTree& tree, const FakeTargets& t = {}) {
 }
 
 } // namespace
+
+namespace {
+
+/// An operator-root call's targets as the answers see them (duck-typed, like FakeTargets): a root that was
+/// judged unusable (root_cause) and the local mounts below a usable one.
+struct RootTargets {
+    std::vector<std::string> roots{"/r"};
+    bool mount_table_unreadable{false};
+    std::size_t roots_link_skipped{0};
+    std::size_t roots_network_skipped{0};
+    std::optional<RootCause> root_cause;
+    std::vector<std::string> local_mounts_below;
+};
+
+} // namespace
+
+TEST_CASE("operator root: a root that cannot be walked is a constrained answer with its cause and no rows",
+          "[runtime][component_scan][answer][components][operator_root]") {
+    const std::pair<RootCause, std::string_view> causes[] = {
+        {RootCause::invalid, "root_invalid"},         {RootCause::not_found, "root_not_found"},
+        {RootCause::link, "root_link"},               {RootCause::refused, "root_refused"},
+        {RootCause::not_directory, "root_not_directory"}, {RootCause::unreadable, "root_unreadable"}};
+    for (const auto& [cause, token] : causes) {
+        INFO(token);
+        RootTargets t;
+        t.roots.clear();
+        t.root_cause = cause;
+        int made = 0;
+        const auto make = [&made](const RootTargets&) {
+            ++made;
+            return FsOps{};
+        };
+        const auto on_pruned = [](std::string_view, std::size_t) {};
+        const std::pair<std::string_view, Answer> answers[] = {
+            {"java", answer_scan("linux", t, make, WalkLimits{})},
+            {"native", answer_native("linux", t, make, native_limits(), WalkPolicy{}, describe_linux_file)},
+            {"python", answer_python("linux", t, make, on_pruned)},
+            {"node", answer_node("linux", t, make, on_pruned)}};
+        for (const auto& [action, a] : answers) {
+            INFO(action);
+            // Never `supported` with no rows (C18): the one row is the status, and it names the cause.
+            REQUIRE(a.lines.size() == 1);
+            CHECK(a.lines[0] == "status|" + std::string(action) + "|constrained|linux:components:" + std::string(token));
+            CHECK_FALSE(a.verdict.complete);
+            CHECK(a.res.rows.empty());
+        }
+        CHECK(made == 0); // the leg is never built for a root that was refused
+    }
+}
+
+TEST_CASE("operator root: a local mount below the root is other_device and the answer is never complete",
+          "[runtime][component_scan][answer][components][operator_root]") {
+    MemTree tree;
+    tree.add_file("/r/app/lib/a-1.0.jar", build_zip({stored("a.class", "x")}).bytes);
+    tree.add_file("/r/app/b-2.0.jar", build_zip({stored("a.class", "x")}).bytes);
+    tree.dirs["/r"].push_back({"mnt", DirEntry::Type::network_mount}); // how the leg answers a refused mount
+    tree.dirs["/r"].push_back({"nfs", DirEntry::Type::network_mount});
+    const auto make = [&tree](const RootTargets&) { return tree.ops(); };
+
+    // The same listing with no local mounts named: both are network mounts, counted and informational.
+    RootTargets network;
+    const Answer plain = answer_scan("linux", network, make, WalkLimits{});
+    CHECK(plain.verdict.complete);
+    CHECK(plain.lines[0] == "status|java|supported|linux:components:network_fs_skipped");
+
+    // `mnt` is a local mount the leg refused by path: the kind that was searching `/r` did not search it.
+    RootTargets t;
+    t.local_mounts_below = {"/r/mnt"};
+    const Answer a = answer_scan("linux", t, make, WalkLimits{});
+    CHECK(a.res.stop == Stop::other_device);
+    CHECK_FALSE(a.verdict.complete);
+    CHECK(a.lines[0] == "status|java|constrained|linux:components:other_device");
+    CHECK(a.res.rows.size() == 2); // what was reachable is still listed
+    const Answer native = answer_native("linux", t, make, native_limits(), WalkPolicy{}, describe_linux_file);
+    CHECK(native.lines[0] == "status|native|constrained|linux:components:other_device");
+}
+
+TEST_CASE("operator root: a directory the leg's device pin refused is other_device",
+          "[runtime][component_scan][answer][components][operator_root]") {
+    MemTree tree;
+    tree.add_file("/r/app/a-1.0.jar", build_zip({stored("a.class", "x")}).bytes);
+    tree.add_dir("/r/other");
+    auto ops = tree.ops();
+    const auto list = ops.list;
+    ops.list = [list](const std::string& d, std::size_t cap) { // a leg pinned to one device
+        if (d != "/r/other")
+            return list(d, cap);
+        ListResult r;
+        r.error = true;
+        r.cause = yuzu::shared::fs_walk::ListError::other_device;
+        return r;
+    };
+    ops.list_page = nullptr; // the plain listing is the one the leg pinned
+    RootTargets t;
+    const Answer a = answer_scan("linux", t, [&ops](const RootTargets&) { return ops; }, WalkLimits{});
+    CHECK(a.res.stop == Stop::other_device);
+    CHECK(a.lines[0] == "status|java|constrained|linux:components:other_device");
+    CHECK(a.res.rows.size() == 1);
+}
+
+TEST_CASE("operator root: names below the root reach the wire scrubbed",
+          "[runtime][component_scan][answer][components][operator_root]") {
+    // ESC, TAB and a pipe in a directory name below the root (the root itself cannot carry a control byte:
+    // parse_posix_root refuses it): the comp row and its anchor are scrubbed and escaped like any path.
+    MemTree tree;
+    const std::string dir = std::string("/r/ap") + '\x1b' + "p" + '\t' + "q|r";
+    tree.add_file(dir + "/a-1.0.jar", build_zip({stored("a.class", "x")}).bytes);
+    RootTargets t;
+    const Answer a = answer_scan("linux", t, [&tree](const RootTargets&) { return tree.ops(); }, WalkLimits{});
+    REQUIRE(a.lines.size() == 2);
+    CHECK(yuzu::shared::count_invalid_wire_bytes(a.lines[1]) == 0);
+    for (const char c : a.lines[1])
+        CHECK((static_cast<unsigned char>(c) >= 0x20 && c != '\x7f'));
+    CHECK(a.lines[1].find("\\|") != std::string::npos); // the pipe in the name is escaped, never a field break
+}
 
 TEST_CASE("answer: an unreadable mount table walks nothing and says so", "[runtime][component_scan][answer][components]") {
     int made = 0;

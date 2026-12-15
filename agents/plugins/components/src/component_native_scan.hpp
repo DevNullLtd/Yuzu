@@ -137,9 +137,11 @@ template <class Targets, class MakeFs>
                                           const WalkLimits& limits, const WalkPolicy& policy,
                                           const NativeParse& parse) {
     ScanResult res;
-    if (!t.mount_table_unreadable) {
+    if (!walks_nothing(t)) {
         const FsOps fs = make_fs(t);
-        res = scan_native(t.roots, limits, fs, policy, parse);
+        WalkLimits walk_limits = limits;
+        walk_limits.local_mounts = local_mounts_of(t);
+        res = scan_native(t.roots, walk_limits, fs, policy, parse);
     }
     return assemble_answer(kNativeAction, os, t, std::move(res));
 }
