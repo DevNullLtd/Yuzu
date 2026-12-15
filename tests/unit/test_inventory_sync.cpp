@@ -7212,6 +7212,23 @@ TEST_CASE("component facet: a kind the walk did not finish sends what it reached
     }
 }
 
+TEST_CASE("component facet: a kind stopped by the device or the memory bound is part like any other",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    for (const char* cause : {"other_device", "memory_cap"}) {
+        INFO(cause);
+        Collector c(component_plugins(), must_complete_tuning());
+        baseline(c);
+        g_comp.by_kind["java"].level = yuzu::shared::StatusLevel::constrained;
+        g_comp.by_kind["java"].tokens = std::string("linux:components:") + cause;
+        set_rows("java", {kJar});
+        const auto run = run_cycle(c);
+        REQUIRE(run.comp.has_value());
+        CHECK(run.comp->token == "java=part");
+        CHECK(run.comp->dels == std::vector<std::string>{kJar2.hash()}); // the rows it kept stay
+    }
+}
+
 TEST_CASE("component facet: the shared budget adds lim=1; the token alone moves a section",
           "[sync][collector][component]") {
     fake_all_supported();

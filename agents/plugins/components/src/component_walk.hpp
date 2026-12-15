@@ -16,6 +16,8 @@
  *     dir_unreadable  a directory could not be listed, or an entry's name is one the leg cannot spell
  *                     (DirEntry::gap): never searched, so never read as absent
  *     dir_truncated   a listing was cut at max_dir_entries
+ *     other_device    a directory on a device the walk was pinned away from was not entered
+ *     memory_cap      a listing was too large for the walk's retained-memory bound and was not entered
  *     anchor_rows     an anchor produced more than max_rows_per_anchor candidates
  *   The FIRST cause recorded is the one reported.
  * There are no per-kind depth filters: max_depth is a backstop against pathological nesting, and
@@ -118,6 +120,8 @@ enum class Stop {
     depth,
     dir_unreadable,
     dir_truncated,
+    other_device,
+    memory_cap,
     archive_unenumerated,
     archive_changed,
 };
@@ -132,10 +136,48 @@ enum class Stop {
     case Stop::depth: return "depth";
     case Stop::dir_unreadable: return "dir_unreadable";
     case Stop::dir_truncated: return "dir_truncated";
+    case Stop::other_device: return "other_device";
+    case Stop::memory_cap: return "memory_cap";
     case Stop::archive_unenumerated: return "archive_unenumerated";
     case Stop::archive_changed: return "archive_changed";
     }
     return "complete"; // unreachable for a valid enumerator
+}
+
+/// What a gap the ordered walk reports means for the kinds that were searching where it happened: the
+/// directory it names, or the directory above it (an entry the walk could not place), and the cause
+/// each of those kinds records. `count_only` is a gap that is counted elsewhere (a network mount is a
+/// skipped-mount count) and records no cause.
+struct GapRule {
+    enum class Where { directory, parent, count_only };
+    Where where{Where::directory};
+    Stop stop{Stop::complete};
+};
+
+/// Exhaustive, no default: a GapCause added to the position vocabulary does not compile here until a
+/// rule names it.
+[[nodiscard]] constexpr GapRule gap_rule(yuzu::shared::file_search::GapCause c) noexcept {
+    using Cause = yuzu::shared::file_search::GapCause;
+    using Where = GapRule::Where;
+    switch (c) {
+    case Cause::depth: return {Where::directory, Stop::depth};
+    case Cause::dir_unreadable:
+    case Cause::permission_denied:
+    case Cause::dataless:
+    case Cause::private_namespace: return {Where::directory, Stop::dir_unreadable};
+    case Cause::dir_truncated: return {Where::directory, Stop::dir_truncated};
+    case Cause::other_device: return {Where::directory, Stop::other_device};
+    case Cause::memory_cap: return {Where::directory, Stop::memory_cap};
+    // An entry the leg cannot spell or place is searched by nobody: the directory that holds it is
+    // not fully read.
+    case Cause::name_too_long:
+    case Cause::reparse_unknown: return {Where::parent, Stop::dir_unreadable};
+    case Cause::network_mount: return {Where::count_only, Stop::complete};
+    // The ordered walk never reports these two; if it ever does, the directory is not fully read.
+    case Cause::match_cap:
+    case Cause::version_unreadable: return {Where::directory, Stop::dir_unreadable};
+    }
+    return {Where::directory, Stop::dir_unreadable}; // unreachable for a valid enumerator
 }
 
 // ---- policy ----

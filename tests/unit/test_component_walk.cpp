@@ -476,6 +476,8 @@ TEST_CASE("component walk: to_token covers every Stop value", "[runtime][compone
         {Stop::depth, "depth"},
         {Stop::dir_unreadable, "dir_unreadable"},
         {Stop::dir_truncated, "dir_truncated"},
+        {Stop::other_device, "other_device"},
+        {Stop::memory_cap, "memory_cap"},
         {Stop::archive_unenumerated, "archive_unenumerated"},
         {Stop::archive_changed, "archive_changed"},
     };
@@ -570,9 +572,37 @@ TEST_CASE("component walk: every Stop reports its one fixed token",
         {Stop::depth, "depth"},
         {Stop::dir_unreadable, "dir_unreadable"},
         {Stop::dir_truncated, "dir_truncated"},
+        {Stop::other_device, "other_device"},
+        {Stop::memory_cap, "memory_cap"},
         {Stop::archive_unenumerated, "archive_unenumerated"},
         {Stop::archive_changed, "archive_changed"},
     };
     for (const auto& [stop, token] : table)
         CHECK(to_token(stop) == token);
+}
+
+TEST_CASE("component walk: every gap cause the ordered walk reports has one rule",
+          "[runtime][component_walk][components]") {
+    using Cause = yuzu::shared::file_search::GapCause;
+    using Where = GapRule::Where;
+    const std::array<Cause, 13> all{Cause::depth,         Cause::dir_unreadable,   Cause::dir_truncated,
+                                    Cause::other_device,  Cause::network_mount,    Cause::memory_cap,
+                                    Cause::permission_denied, Cause::dataless,     Cause::private_namespace,
+                                    Cause::name_too_long, Cause::match_cap,        Cause::reparse_unknown,
+                                    Cause::version_unreadable};
+    for (const Cause c : all) {
+        const GapRule r = gap_rule(c);
+        INFO("cause " << static_cast<int>(c));
+        // A gap hides rows: only a count-only rule (the mount, counted on its own) may record nothing.
+        CHECK((r.where == Where::count_only) == (r.stop == Stop::complete));
+        CHECK((c == Cause::network_mount) == (r.where == Where::count_only));
+    }
+    CHECK(gap_rule(Cause::depth).stop == Stop::depth);
+    CHECK(gap_rule(Cause::permission_denied).stop == Stop::dir_unreadable);
+    CHECK(gap_rule(Cause::dir_truncated).stop == Stop::dir_truncated);
+    CHECK(gap_rule(Cause::other_device).stop == Stop::other_device);
+    CHECK(gap_rule(Cause::memory_cap).stop == Stop::memory_cap);
+    // A name the walk could not place is a fault of the directory above it.
+    CHECK(gap_rule(Cause::name_too_long).where == Where::parent);
+    CHECK(gap_rule(Cause::dir_unreadable).where == Where::directory);
 }
