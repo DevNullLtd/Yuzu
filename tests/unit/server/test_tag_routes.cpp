@@ -89,8 +89,9 @@ struct QueryGateStub {
         if (deny_wired)
             deps.deny_service_scoped_fn = [this](const httplib::Request&, httplib::Response& res,
                                                  const std::string& action,
+                                                 const std::string& /*detail*/,
                                                  const std::string& target_type,
-                                                 const std::string&, const std::string&) -> bool {
+                                                 const std::string&) -> bool {
                 ++deny_calls;
                 call_order.push_back("deny");
                 last_deny_action = action;
