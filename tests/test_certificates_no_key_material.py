@@ -951,6 +951,19 @@ GOVERNED_CALLERS = (
 )
 
 
+# The device load is asked only of a call the family slot admitted: the load check is called from nowhere but the
+# busy_reason lambdas that `admit` runs.
+LOAD_CHECK = re.compile(r"\bdevice_refuses_call\s*\(")
+BUSY_REASON_LAMBDA = re.compile(r"\benv\.busy_reason\s*=\s*\[[^\]]*\]\s*(?:\([^)]*\)\s*)?\{")
+
+
+def load_check_findings(name: str, ident: str) -> list[str]:
+    spans = [(m.end() - 1, _matching_brace(ident, m.end() - 1)) for m in BUSY_REASON_LAMBDA.finditer(ident)]
+    return [f"{name}: calls device_refuses_call outside a busy_reason lambda (the load is asked only of an admitted call)"
+            for m in LOAD_CHECK.finditer(ident)
+            if not re.search(r"\bbool\s+$", ident[:m.start()]) and not any(a < m.start() < b for a, b in spans)]
+
+
 def governed_findings(name: str, src: str) -> list[str]:
     if name != PLUGIN_FILE:
         return []
@@ -958,7 +971,7 @@ def governed_findings(name: str, src: str) -> list[str]:
     out = _span_findings(name, ident, GOVERNED_ANSWER, GOVERNED_ANSWER_PINS, "governed_answer")
     for header, what in GOVERNED_CALLERS:
         out.extend(_span_findings(name, ident, header, GOVERNED_CALL, what))
-    return out
+    return out + load_check_findings(name, ident)
 
 
 def findings(name: str, src: str) -> list[str]:
@@ -2024,9 +2037,17 @@ def self_check() -> list[str]:
         "}\n"
         "int run_slice_action(C* c, yuzu::Params params) {\n    governed_answer(action, result);\n}\n"
         "int run_walk(C& c, yuzu::Params params) {\n    governed_answer(\"walk\", result);\n}\n"
-        "int run_protocols(C& c, yuzu::Params params) {\n    governed_answer(\"protocols\", result);\n}\n")
+        "int run_protocols(C& c, yuzu::Params params) {\n    governed_answer(\"protocols\", result);\n}\n"
+        "bool device_refuses_call(std::string_view action) {\n    return false;\n}\n"
+        "void lambdas() {\n    env.busy_reason = [&hold, action] {\n"
+        "        return admit(hold, [action] { return device_refuses_call(action); });\n    };\n}\n")
     if governed_findings(PLUGIN_FILE, governed_good):
         errs.append(f"self-check: flagged the good governed wiring: {governed_findings(PLUGIN_FILE, governed_good)}")
+    stray = "bool busy = device_refuses_call(action);\n"
+    if not governed_findings(PLUGIN_FILE, governed_good + stray):
+        errs.append("self-check: did not flag a load check outside a busy_reason lambda")
+    if governed_findings(PLUGIN_FILE, governed_good + "// " + stray):
+        errs.append("self-check: flagged a load check named in a comment")
     for line in ("    yuzu::certificates_governor::log_answer(action, result.status, result.reason);\n",
                  "    g_heartbeat.count_answer(result.status, result.reason, result.complete);\n",
                  "    governed_answer(action, result);\n", "    governed_answer(\"walk\", result);\n",
