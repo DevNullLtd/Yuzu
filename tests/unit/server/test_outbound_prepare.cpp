@@ -374,7 +374,8 @@ TEST_CASE("T-0.2a an inconsistent outcome and reason fails closed", "[outbound_p
         CHECK(rv.verdict.evaluation.outcome == Out::ReadFailed);
         CHECK(rv.verdict.evaluation.undecidable);
     }
-    // A definition whose effect is outside the enum: Ambiguous and undecidable, whatever the result says.
+    // A definition whose effect is outside the enum: Ambiguous and undecidable, whatever the result
+    // says.
     auto odd = create_item();
     odd.effect = Effect::kCount;
     for (const auto& row : kReasons) {
