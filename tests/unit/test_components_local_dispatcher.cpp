@@ -486,10 +486,11 @@ TEST_CASE("components plugin: on Windows java, native and sweep answer a real st
         CHECK(rows[0].find("windows:planned") == std::string::npos);
         CHECK(rows[0].find("internal_error") == std::string::npos);
         CHECK((result.result_status == YUZU_RESULT_STATUS_OK || result.result_status == YUZU_RESULT_STATUS_CONSTRAINED));
-        // Only the status row first, then component rows of this action's kind.
+        // Only the status row first, then component rows of this action's kind and the gap rows of
+        // places the walk could not read.
         const std::string kind = std::string{"comp|"} + (std::string_view{action} == "java" ? "java" : "native") + "|";
         for (std::size_t i = 1; i < rows.size(); ++i)
-            CHECK(rows[i].starts_with(kind));
+            CHECK((rows[i].starts_with(kind) || rows[i].starts_with("gap|")));
 
         // The checks below need a walk that happened: not a root on a non-fixed drive, not a failed
         // known-folder lookup (both answer with nothing to look at).
@@ -541,7 +542,8 @@ TEST_CASE("components plugin: on Windows java, native and sweep answer a real st
     for (std::size_t i = 0; i < 5; ++i)
         CHECK(rows[i].find("internal_error") == std::string::npos);
     for (std::size_t i = 5; i < rows.size(); ++i)
-        CHECK((rows[i].starts_with("comp|java|") || rows[i].starts_with("comp|native|")));
+        CHECK((rows[i].starts_with("comp|java|") || rows[i].starts_with("comp|native|") ||
+               rows[i].starts_with("gap|")));
     // The live wiring: the sweep reads `native` under that kind's policy with the PE reader, so it
     // writes PE rows under the same conditions as the `native` action above.
     const auto native_has = [&rows](std::string_view token) {
