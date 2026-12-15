@@ -59,7 +59,7 @@ constexpr ContractRow kTwoRows[] = {
 
 TEST_CASE("registry: the version is 4 and every enum is closed at its pinned size",
           "[outbound_registry]") {
-    STATIC_REQUIRE(kOutboundRegistryVersion == 4);
+    CHECK(kOutboundRegistryVersion == 4);
     STATIC_REQUIRE(count_of<Effect>() == 2);
     STATIC_REQUIRE(count_of<HttpMethod>() == 6);
     STATIC_REQUIRE(count_of<AuthScheme>() == 4);
@@ -123,7 +123,7 @@ TEST_CASE("registry: rows_complete accepts a complete table and refuses every de
 
 TEST_CASE("registry: header_reserved covers every reserved name, any case, and Proxy-*",
           "[outbound_registry]") {
-    STATIC_REQUIRE(kReservedHeaders.size() == 25);
+    CHECK(kReservedHeaders.size() == 25);
     std::set<std::string> lowered;
     for (const auto h : kReservedHeaders) {
         std::string lower(h);
