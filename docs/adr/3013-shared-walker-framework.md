@@ -293,7 +293,7 @@ code that does not meet one is listed under Migration debt, and that list only s
 5. The walk never opens a file; a reader cannot be redirected by a link swapped in during the walk.
 6. Links and network mounts are never followed or entered.
 7. Choosing the root of a cross-tree search is an authorised act, gated and audited the same way for every plugin.
-8. No plugin carries a walk of its own. The two that do are Migration debt and gain no caller.
+8. No plugin carries a walk of its own. The one that does (`filesystem`) is Migration debt and gains no caller.
 
 ## Migration debt
 
