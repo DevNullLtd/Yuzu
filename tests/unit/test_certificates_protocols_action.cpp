@@ -36,6 +36,7 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -127,6 +128,7 @@ struct Fake {
     std::vector<std::string> calls;
     bool out_of_time = false;
     bool throw_after_fill = false;
+    std::optional<ReadStatus> fail_after_fill; ///< a refusal answered after the read had filled the block
     const void* buffer_seen = nullptr; ///< where the scratch block was when the read had filled it
     std::size_t buffer_cap = 0;
     std::string at_read; ///< what the scratch buffer held the moment the read had filled it
@@ -152,6 +154,8 @@ struct Fake {
             at_read = std::string(out.view());
             if (throw_after_fill)
                 throw std::runtime_error("a boundary threw");
+            if (fail_after_fill)
+                return *fail_after_fill;
             return ReadStatus::ok;
         };
         b.find_cert = [this](const std::string& store, const std::array<std::uint8_t, 20>& sha1) {
@@ -259,6 +263,61 @@ TEST_CASE("protocols resolver: a boundary that throws after filling the buffer l
     CHECK_THROWS_AS(resolve_binding(c, bd, memo), std::runtime_error);
     REQUIRE(t.buffer_seen != nullptr);
     CHECK(yuzu::test::WipeProbe::wiped_once(t.buffer_seen, t.buffer_cap));
+}
+
+TEST_CASE("protocols resolver: a read that fails after filling the buffer leaves the block wiped",
+          "[protocols][action]") {
+    const std::string key_block = "-----BEGIN PRIVATE KEY-----\n" + std::string(kKeyText) + "\n-----END PRIVATE KEY-----\n";
+    yuzu::test::WipeProbe probe;
+    Fake f;
+    f.files["/etc/ssl/both.pem"] = key_block + pem("CERTIFICATE", kLeaf);
+    f.fail_after_fill = ReadStatus::unreadable;
+    auto bd = f.boundaries();
+    ResolveMemo memo(false, false);
+    auto b = path_binding("/etc/ssl/both.pem");
+    (void)resolve_binding(b, bd, memo);
+    CHECK(b.resolve == Resolve::unreadable);
+    CHECK(b.cert_id == "-");
+    REQUIRE(f.buffer_seen != nullptr);
+    CHECK(f.at_read.find(kKeyText) != std::string::npos); // the control: the failed read had filled the block
+    CHECK(yuzu::test::WipeProbe::wiped_once(f.buffer_seen, f.buffer_cap));
+}
+
+TEST_CASE("protocols resolver: a parse that refuses the file leaves the scratch block and every object block wiped",
+          "[protocols][action]") {
+    // a file with no certificate block: the scratch block is the only block, and the parse refuses it
+    {
+        yuzu::test::WipeProbe probe;
+        Fake n;
+        n.files["/etc/ssl/notes.txt"] = std::string(kKeyText) + " and no certificate\n";
+        auto bd = n.boundaries();
+        ResolveMemo memo(false, false);
+        auto b = path_binding("/etc/ssl/notes.txt");
+        (void)resolve_binding(b, bd, memo);
+        CHECK(b.resolve == Resolve::not_a_certificate);
+        REQUIRE(n.buffer_seen != nullptr);
+        CHECK(yuzu::test::WipeProbe::wiped_once(n.buffer_seen, n.buffer_cap));
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+    }
+    // a key body framed by a certificate label: the parse hands the resolver an object whose DER it rejects, and
+    // that object's block is wiped with the scratch block (the control is the record count: scratch, the decoded
+    // text, and the object)
+    {
+        yuzu::test::WipeProbe probe;
+        const std::string key_der =
+            std::string("\x30\x14\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x08\x04\x06KEYKEY", 22);
+        Fake k;
+        k.files["/etc/ssl/key.pem"] = pem("CERTIFICATE", key_der);
+        auto bd = k.boundaries();
+        ResolveMemo memo(false, false);
+        auto b = path_binding("/etc/ssl/key.pem");
+        (void)resolve_binding(b, bd, memo);
+        CHECK(b.resolve == Resolve::not_a_certificate);
+        REQUIRE(k.buffer_seen != nullptr);
+        CHECK(yuzu::test::WipeProbe::wiped(k.buffer_seen));
+        CHECK(yuzu::test::WipeProbe::count() >= 3);
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+    }
 }
 
 TEST_CASE("protocols wipe: detail::wipe zeroes the whole capacity, so a cleared string and an erased front are wiped too",
