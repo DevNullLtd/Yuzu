@@ -1063,6 +1063,60 @@ TEST_CASE("carried ranged: a signature blob over the cap is partial over_object_
     CHECK(tree.reads_at(img.blob_off) == 0);
 }
 
+TEST_CASE("carried ranged: a second region that cannot be read, and a parser that throws, leave every signature block wiped",
+          "[certificates_carried][ranged][wipe]") {
+    using yuzu::test::WipeProbe;
+    // the blocks the parser sees: the region's own block (a view of it is what the parser gets) and the block of the object it makes
+    std::vector<const void*> blocks;
+    bool throws = false;
+    const cd::SignatureParser parser = [&blocks, &throws](const std::string&, cd::BinaryFormat, std::string_view blob) {
+        blocks.push_back(blob.data());
+        cd::ParsedFile out;
+        cd::FileObject o;
+        cd::assign_der(o, blob);
+        blocks.push_back(o.der.data());
+        out.objects.push_back(std::move(o));
+        if (throws)
+            throw std::runtime_error("signature parser");
+        return out;
+    };
+    const auto walk_with = [&](Tree& tree) {
+        const cd::FileLeg leg = tree.leg();
+        cd::FileRoot root = carried_root("/r", leg);
+        root.parse_signature = parser;
+        return walk_all(cd::file_reader(root, leg));
+    };
+    SECTION("the read of the second region fails after the first region was held") {
+        const Image img = build_pe_blobs({kBlob + "0", kBlob + "1"}, 1024);
+        REQUIRE(img.blob_offs.size() == 2);
+        Tree tree;
+        tree.files["/r/app.exe"] = img.bytes;
+        tree.fail = [&](std::uint64_t offset, std::size_t) -> std::optional<cd::rd::ReadStatus> {
+            return offset == img.blob_offs[1] ? std::optional<cd::rd::ReadStatus>{cd::rd::ReadStatus::io} : std::nullopt;
+        };
+        const WipeProbe probe;
+        const Walked w = walk_with(tree);
+        CHECK(w.items.empty()); // nothing read so far is reported
+        CHECK_FALSE(w.gaps.empty());
+        REQUIRE(blocks.size() == 2); // the control: the first region was parsed, the second never reached the parser
+    }
+    SECTION("the signature parser throws on the first region") {
+        const Image img = build_pe(kBlob, 1024);
+        Tree tree;
+        tree.files["/r/app.exe"] = img.bytes;
+        throws = true;
+        const WipeProbe probe;
+        const Walked w = walk_with(tree);
+        CHECK(w.items.empty());
+        CHECK(has_gap(w, "partial", "unreadable_file")); // the read is that file's gap, not the slice's failure
+        REQUIRE(blocks.size() == 2);
+    }
+    for (const void* b : blocks)
+        CHECK(WipeProbe::wiped(b)); // an address can come round again, so every record of it is the claim
+    CHECK(WipeProbe::count() >= blocks.size());
+    CHECK(WipeProbe::every_record_zero());
+}
+
 // ---- a read the action's stop cut: the file is retried, never a gap (ADR-3010 D10f) ----
 
 TEST_CASE("carried ranged: a stop during the second ranged read retries the file",
