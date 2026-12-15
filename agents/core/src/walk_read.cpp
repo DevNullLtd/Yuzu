@@ -166,7 +166,9 @@ private:
 WalkPageRead page_os(const WalkVolume& volume, const std::string& dir, const fsw::ListFloor& floor,
                      std::size_t cap, const std::atomic<bool>* cancel) {
     WalkPageRead out;
-    const fsw::PosixFs posix{volume.prune};
+    fsw::PosixFsOptions options;
+    options.judge_listed_fs = true; // a network mount attached after the plan is not read
+    const fsw::PosixFs posix{volume.prune, {}, std::move(options)};
     out.list = posix.list_page(dir, floor, cap,
                                [cancel] { return cancel != nullptr && cancel->load(std::memory_order_acquire); });
     // A pruned mount point is typed network_mount from its path alone and is dropped here: the plan's rows

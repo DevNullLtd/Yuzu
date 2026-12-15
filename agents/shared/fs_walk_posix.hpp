@@ -431,6 +431,9 @@ struct PosixFsOptions {
     std::function<std::uint64_t(const std::string& dir)> birth;
     // The byte budget of the names one paged pass keeps for the later pages of that directory (PageSet).
     std::size_t page_set_bytes{kPageSetBytes};
+    // Judge the filesystem of a directory opened for listing (local_path::posix_fd_refusal) and refuse a
+    // network, FUSE or pseudo one before a name is read: a mount that appeared after the caller's mount list.
+    bool judge_listed_fs{false};
 };
 
 /// The creation time of an open descriptor, where the OS reports one: macOS always does; Linux does through statx
@@ -741,6 +744,11 @@ private:
         struct stat st {};
         const std::uint64_t dev = ::fstat(a.fd(), &st) == 0 ? posix_detail::device_of(st) : 0;
         if (dev == 0) { // identity is part of the answer: a listing without a device is not one
+            out.error = true;
+            return a;
+        }
+        int fs_err = 0;
+        if (opts_.judge_listed_fs && local_path::posix_fd_refusal(a.fd(), fs_err) != local_path::Refusal::none) {
             out.error = true;
             return a;
         }

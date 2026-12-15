@@ -145,6 +145,16 @@ TEST_CASE("imprint fs posix: a listing names the entries by type, in name order"
     CHECK(r.file_id != 0); // the directory's own identity, which the volume's continuity is judged from
 }
 
+#if defined(__linux__)
+TEST_CASE("imprint fs posix: a directory of a refused filesystem is not listed whatever the plan said",
+          "[imprint][fs]") {
+    const ImprintUnit proc{"test\x1f/\x1f/proc", "/proc", "ext4", "/proc", {}};
+    const fsw::ListResult page = make_unit_fs(proc, nullptr).ops.list_page("/proc", {}, 100, [] { return false; });
+    CHECK(page.error);
+    CHECK(page.entries.empty());
+}
+#endif
+
 TEST_CASE("imprint fs posix: a pruned mount point is not listed and nothing under it is opened",
           "[imprint][fs]") {
     RealTree t;
