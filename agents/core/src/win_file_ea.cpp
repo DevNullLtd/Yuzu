@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <expected>
 #include <memory>
 #include <optional>
 #include <string>
@@ -67,15 +68,45 @@ constexpr std::uint32_t kErrorLockViolation = 33;    // ERROR_LOCK_VIOLATION
     return out;
 }
 
-/// Everything a read does after the handle is duplicated, on the bounded worker. `stop_at` is the call's own
-/// deadline.
-FileEaResult read_flow(const FileEaOps& ops, Clock::time_point /*stop_at*/) {
+/// What the first stage of a call yields: the facts of a handle that may be used, or the answer to give.
+using Judged = std::expected<HandleHashFacts, FileEaResult>;
+
+/// The held handle's facts, judged on its attributes BEFORE any attribute-right open.
+Judged judge_held(const FileEaOps& ops) {
     const auto held = ops.held_facts();
     if (!held)
-        return answer(outcome_of(held.error(), Outcome::unknown), held.error());
-    // Judged on the held handle's attributes BEFORE any attribute-right open.
+        return std::unexpected(answer(outcome_of(held.error(), Outcome::unknown), held.error()));
     if (const auto why = refusal_of(*held))
-        return answer(*why);
+        return std::unexpected(answer(*why));
+    return *held;
+}
+
+/// The ONE attribute-right open, then the same judgment on the handle the queries will use: a file can gain a
+/// recall attribute between the first judgment and the open. The reopened handle must be the file the caller
+/// holds. `stop_at` is the call's own deadline, checked before the open.
+Judged open_judged(const FileEaOps& ops, const HandleHashFacts& held, Clock::time_point stop_at) {
+    if (Clock::now() >= stop_at)
+        return std::unexpected(answer(Outcome::timeout));
+    if (const auto err = ops.reopen(); err != 0)
+        return std::unexpected(answer(outcome_of(err, Outcome::reopen_failed), err));
+    auto ea = ops.ea_facts();
+    if (!ea)
+        return std::unexpected(answer(outcome_of(ea.error(), Outcome::unknown), ea.error()));
+    if (const auto why = refusal_of(*ea))
+        return std::unexpected(answer(*why));
+    if (ea->stamp.dev != held.stamp.dev || ea->stamp.id != held.stamp.id)
+        return std::unexpected(answer(Outcome::changed));
+    return *ea;
+}
+
+/// Everything a read does after the handle is duplicated, on the bounded worker.
+FileEaResult read_flow(const FileEaOps& ops, Clock::time_point stop_at) {
+    const auto held = judge_held(ops);
+    if (!held)
+        return held.error();
+    const auto ea = open_judged(ops, *held, stop_at);
+    if (!ea)
+        return ea.error();
     return answer(Outcome::unknown);
 }
 

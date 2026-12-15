@@ -66,6 +66,10 @@ struct Calls {
     std::atomic<int> ea_facts{0};
     std::atomic<int> query{0};
     std::atomic<int> set{0};
+    std::atomic<int> tick{0};    ///< a sequence number for the order of the calls
+    std::atomic<int> held_at{0}; ///< the tick of the first held-facts query
+    std::atomic<int> reopen_at{0};
+    std::atomic<int> ea_facts_at{0};
     int attribute_calls() const { return reopen + ea_facts + query + set; }
 };
 
@@ -84,15 +88,18 @@ HandleHashFacts regular_file(std::uint64_t size = 3) {
 std::unique_ptr<FileEaOps> counted_ops(const std::shared_ptr<Calls>& calls, const HandleHashFacts& facts) {
     auto ops = std::make_unique<FileEaOps>();
     ops->held_facts = [calls, facts]() -> std::expected<HandleHashFacts, std::uint32_t> {
-        ++calls->held;
+        if (++calls->held == 1)
+            calls->held_at = ++calls->tick;
         return facts;
     };
     ops->reopen = [calls]() -> std::uint32_t {
-        ++calls->reopen;
+        if (++calls->reopen == 1)
+            calls->reopen_at = ++calls->tick;
         return 0;
     };
     ops->ea_facts = [calls, facts]() -> std::expected<HandleHashFacts, std::uint32_t> {
-        ++calls->ea_facts;
+        if (++calls->ea_facts == 1)
+            calls->ea_facts_at = ++calls->tick;
         return facts;
     };
     ops->query = [calls]() -> EaQueryReply {
@@ -483,4 +490,128 @@ TEST_CASE("read: ops end on the worker before the slot is freed; after the OS re
     REQUIRE(where->done.load());
     CHECK(where->thread != std::this_thread::get_id());
     CHECK(where->slot_held); // destroyed while the worker still held the slot
+}
+
+TEST_CASE("read: one re-open, after the judgment, then the handle is judged again",
+          "[win_file_ea][bounded_os_call][agent]") {
+    auto calls = std::make_shared<Calls>();
+    const auto r = read_tag_ea_for_test(fresh_slot(), setup_of(calls, regular_file()), kNeverHit);
+    CHECK(r.status == BoundedStatus::Completed);
+    CHECK(calls->held == 1);
+    CHECK(calls->reopen == 1);
+    CHECK(calls->ea_facts == 1);
+    CHECK(calls->held_at < calls->reopen_at); // the held handle is judged first
+    CHECK(calls->reopen_at < calls->ea_facts_at);
+}
+
+TEST_CASE("read: a failed attribute-right open keeps its cause and code, and nothing is queried",
+          "[win_file_ea][bounded_os_call][agent]") {
+    struct Failure {
+        std::uint32_t os_error;
+        FileEaOutcome why;
+    };
+    for (const Failure f : {Failure{5, FileEaOutcome::access_denied}, Failure{32, FileEaOutcome::sharing_violation},
+                            Failure{33, FileEaOutcome::sharing_violation}, Failure{1117, FileEaOutcome::reopen_failed}}) {
+        INFO(f.os_error);
+        auto calls = std::make_shared<Calls>();
+        const auto r = read_tag_ea_for_test(
+            fresh_slot(),
+            [calls, f] {
+                auto ops = counted_ops(calls, regular_file());
+                ops->reopen = [calls, f]() -> std::uint32_t {
+                    ++calls->reopen;
+                    return f.os_error;
+                };
+                return ops;
+            },
+            kNeverHit);
+        check_ended(r, f.why);
+        CHECK(r.os_error == f.os_error);
+        CHECK(calls->reopen == 1);
+        CHECK(calls->ea_facts == 0);
+        CHECK(calls->query == 0);
+    }
+}
+
+TEST_CASE("read: a failed facts query on the attribute handle keeps its cause and code",
+          "[win_file_ea][bounded_os_call][agent]") {
+    struct Failure {
+        std::uint32_t os_error;
+        FileEaOutcome why;
+    };
+    for (const Failure f : {Failure{5, FileEaOutcome::access_denied}, Failure{32, FileEaOutcome::sharing_violation},
+                            Failure{1117, FileEaOutcome::unknown}}) {
+        INFO(f.os_error);
+        auto calls = std::make_shared<Calls>();
+        const auto r = read_tag_ea_for_test(
+            fresh_slot(),
+            [calls, f] {
+                auto ops = counted_ops(calls, regular_file());
+                ops->ea_facts = [calls, f]() -> std::expected<HandleHashFacts, std::uint32_t> {
+                    ++calls->ea_facts;
+                    return std::unexpected(f.os_error);
+                };
+                return ops;
+            },
+            kNeverHit);
+        check_ended(r, f.why);
+        CHECK(r.os_error == f.os_error);
+        CHECK(calls->query == 0);
+    }
+}
+
+TEST_CASE("read: the attribute handle is judged again, and a refusal makes no query",
+          "[win_file_ea][bounded_os_call][agent]") {
+    // The held handle was plain; the re-opened one shows what the file became in between.
+    struct Change {
+        const char* name;
+        std::uint32_t attributes;
+        FileEaOutcome why;
+    };
+    for (const Change& c : {Change{"recall on open", kAttrRecallOnOpen, FileEaOutcome::placeholder},
+                            Change{"offline", kAttrOffline, FileEaOutcome::placeholder},
+                            Change{"reparse point", kAttrReparsePoint, FileEaOutcome::link},
+                            Change{"directory", kAttrDirectory, FileEaOutcome::not_regular}}) {
+        INFO(c.name);
+        auto calls = std::make_shared<Calls>();
+        auto changed = regular_file();
+        changed.attributes = c.attributes;
+        const auto r = read_tag_ea_for_test(
+            fresh_slot(),
+            [calls, changed] {
+                auto ops = counted_ops(calls, regular_file());
+                ops->ea_facts = [calls, changed]() -> std::expected<HandleHashFacts, std::uint32_t> {
+                    ++calls->ea_facts;
+                    return changed;
+                };
+                return ops;
+            },
+            kNeverHit);
+        check_ended(r, c.why);
+        CHECK(calls->reopen == 1);
+        CHECK(calls->query == 0);
+        CHECK(calls->set == 0);
+    }
+}
+
+TEST_CASE("read: a handle that is another file than the held one is changed", "[win_file_ea][bounded_os_call][agent]") {
+    for (const bool other_volume : {false, true}) {
+        INFO((other_volume ? "another volume" : "another file id"));
+        auto calls = std::make_shared<Calls>();
+        auto other = regular_file();
+        (other_volume ? other.stamp.dev : other.stamp.id) += 1;
+        const auto r = read_tag_ea_for_test(
+            fresh_slot(),
+            [calls, other] {
+                auto ops = counted_ops(calls, regular_file());
+                ops->ea_facts = [calls, other]() -> std::expected<HandleHashFacts, std::uint32_t> {
+                    ++calls->ea_facts;
+                    return other;
+                };
+                return ops;
+            },
+            kNeverHit);
+        check_ended(r, FileEaOutcome::changed);
+        CHECK(calls->query == 0);
+    }
 }
