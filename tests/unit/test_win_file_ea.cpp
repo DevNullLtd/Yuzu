@@ -36,6 +36,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+
+#include <winternl.h> // NTSTATUS, IO_STATUS_BLOCK (after windows.h)
 #endif
 
 #include <array>
@@ -47,6 +49,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -57,6 +60,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 using namespace std::chrono_literals;
 using yuzu::agent::BoundedStatus;
@@ -1598,6 +1602,119 @@ TEST_CASE("write: when the call returns every handle it opened is closed: a shar
     const TestHandle exclusive{CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
                                            FILE_ATTRIBUTE_NORMAL, nullptr)};
     CHECK(exclusive.ok());
+}
+
+namespace {
+
+using NtSetEaFileFn = NTSTATUS(NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG);
+using NtQueryEaFileFn = NTSTATUS(NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, BOOLEAN, PVOID, ULONG, PULONG,
+                                         BOOLEAN);
+
+template <typename Fn>
+Fn ntdll_export(const char* name) {
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    return ntdll == nullptr ? nullptr : reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(ntdll, name)));
+}
+
+/// `bytes` in memory the OS can read a record from: ULONG-aligned, padded with zeros to whole ULONGs.
+std::vector<ULONG> aligned_copy(std::string_view bytes) {
+    std::vector<ULONG> out((bytes.size() + sizeof(ULONG) - 1) / sizeof(ULONG), 0);
+    std::memcpy(out.data(), bytes.data(), bytes.size());
+    return out;
+}
+
+TestHandle open_with(const std::filesystem::path& path, DWORD rights) {
+    return TestHandle{CreateFileW(path.c_str(), rights | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kAllShares, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+}
+
+/// Sets one attribute by hand, as another writer of the file would: the call under test is not used. Answers
+/// the NTSTATUS of the set.
+std::uint32_t set_ea_by_hand(const std::filesystem::path& path, std::string_view name, std::string_view value) {
+    static const auto nt_set = ntdll_export<NtSetEaFileFn>("NtSetEaFile");
+    REQUIRE(nt_set != nullptr);
+    const auto handle = open_with(path, FILE_READ_EA | FILE_WRITE_EA);
+    REQUIRE(handle.ok());
+    const auto record = yuzu::shared::ntfs_ea::encode_full_ea(name, value);
+    REQUIRE(record.has_value());
+    auto storage = aligned_copy(*record);
+    IO_STATUS_BLOCK iosb{};
+    return static_cast<std::uint32_t>(
+        nt_set(handle.h, &iosb, storage.data(), static_cast<ULONG>(record->size())));
+}
+
+/// What the file holds under `name`, read by hand with a buffer that takes the whole attribute space; nullopt
+/// when the OS answers anything but success.
+std::optional<std::string> get_ea_by_hand(const std::filesystem::path& path, std::string_view name) {
+    static const auto nt_query = ntdll_export<NtQueryEaFileFn>("NtQueryEaFile");
+    REQUIRE(nt_query != nullptr);
+    const auto handle = open_with(path, FILE_READ_EA);
+    REQUIRE(handle.ok());
+    const auto list = yuzu::shared::ntfs_ea::encode_get_ea(name);
+    REQUIRE(list.has_value());
+    auto list_storage = aligned_copy(*list);
+    std::vector<ULONG> out(70000 / sizeof(ULONG), 0);
+    IO_STATUS_BLOCK iosb{};
+    const NTSTATUS status = nt_query(handle.h, &iosb, out.data(), static_cast<ULONG>(out.size() * sizeof(ULONG)),
+                                     TRUE, list_storage.data(), static_cast<ULONG>(list->size()), nullptr, TRUE);
+    if (status != 0)
+        return std::nullopt;
+    const auto bytes = yuzu::shared::ntfs_ea::returned_prefix(std::as_bytes(std::span<const ULONG>(out)),
+                                                              static_cast<std::uint64_t>(iosb.Information));
+    REQUIRE(bytes.has_value());
+    const auto value = yuzu::shared::ntfs_ea::decode_full_ea(*bytes, name);
+    REQUIRE(value.has_value());
+    return std::string(*value);
+}
+
+} // namespace
+
+TEST_CASE("read: a value over the cap or over the buffer is truncated with no bytes, and a write replaces it",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
+    const auto path = make_file(dir, "abc.bin", "abc");
+    const auto file = open_for_read(path);
+    REQUIRE(file.ok());
+    const std::string tag = tag_bytes();
+    // 129 is one past the cap, 400 fits the 512-byte query buffer, 1000 and 30000 do not.
+    for (const std::size_t size : {std::size_t{129}, std::size_t{400}, std::size_t{1000}, std::size_t{30000}}) {
+        INFO(size);
+        REQUIRE(set_ea_by_hand(path, yuzu::agent::win::kFileTagEaName, std::string(size, 'v')) == 0);
+        const auto seen = read_tag_ea_bounded(file.h, 5s);
+        check_ended(seen, FileEaOutcome::truncated);
+        CHECK(seen.stamp.size == 3);
+
+        const auto written = write_tag_ea_bounded(file.h, tag, seen.stamp, 5s);
+        check_ended(written, FileEaOutcome::ok);
+        const auto back = read_tag_ea_bounded(file.h, 5s);
+        CHECK(back.outcome == FileEaOutcome::ok);
+        CHECK(back.value == tag);
+    }
+}
+
+TEST_CASE("write: a write behind a refusal leaves the attribute and the file as they were",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
+    const auto path = make_file(dir, "abc.bin", "abc");
+    const auto file = open_for_read(path);
+    REQUIRE(file.ok());
+    const std::string tag = tag_bytes();
+    const auto first = read_tag_ea_bounded(file.h, 5s);
+    check_ended(first, FileEaOutcome::absent);
+    check_ended(write_tag_ea_bounded(file.h, tag, first.stamp, 5s), FileEaOutcome::ok);
+
+    REQUIRE(SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_OFFLINE));
+    const auto offline = open_for_read(path);
+    REQUIRE(offline.ok());
+    const auto held_back = read_tag_ea_bounded(offline.h, 5s);
+    check_ended(held_back, FileEaOutcome::placeholder);
+    check_ended(write_tag_ea_bounded(offline.h, "other", held_back.stamp, 5s), FileEaOutcome::placeholder);
+
+    REQUIRE(SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL));
+    CHECK(get_ea_by_hand(path, yuzu::agent::win::kFileTagEaName) == tag);
+    std::ifstream again(path, std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(again)), std::istreambuf_iterator<char>());
+    CHECK(bytes == "abc");
 }
 
 #endif // _WIN32
