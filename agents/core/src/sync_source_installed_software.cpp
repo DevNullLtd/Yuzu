@@ -939,9 +939,10 @@ ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
         malformed = malformed || (requested[i] ? unreadable(k.status) || unsupported_with_rows
                                                : k.status.found != 0);
     }
-    // At most one coverage row and one cursor row; a cursor is the slice's own and goes with a pass that goes on.
+    // Exactly one coverage row (an answer without one is not a whole answer) and at most one cursor row; a cursor is
+    // the slice's own and goes with a pass that goes on.
     const bool continues = read.cursor_rows == 1;
-    malformed = malformed || read.coverage_rows > 1 || read.cursor_rows > 1 ||
+    malformed = malformed || read.coverage_rows != 1 || read.cursor_rows > 1 ||
                 (continues && read.coverage_rows == 1 && read.coverage_complete);
     if (malformed)
         return status_only(Status::constrained, "malformed");

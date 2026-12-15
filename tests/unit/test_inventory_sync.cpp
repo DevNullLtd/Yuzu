@@ -1492,6 +1492,7 @@ struct FakeComponent {
     std::function<void()> on_call;
     std::string sweep_tokens;           // non-empty: the sweep row is constrained with it
     std::vector<std::string> stray;     // rows appended whatever was requested
+    bool stray_has_coverage{false};     // the stray rows carry their own coverage row
     std::optional<std::string> raw;     // the answer verbatim (a fixture that is not the grammar)
     int rc{0};
     // The typed result: derived from the rows unless set (`declared` false = never reported).
@@ -1511,6 +1512,7 @@ struct FakeComponent {
             by_kind[k] = {};
         sweep_tokens.clear();
         stray.clear();
+        stray_has_coverage = false;
         raw.reset();
         rc = 0;
         declared = true;
@@ -1574,7 +1576,10 @@ int fake_component_execute(YuzuCommandContext* ctx, const char* action, const Yu
                            g_comp.sweep_tokens.empty() ? StatusLevel::supported
                                                        : StatusLevel::constrained,
                            g_comp.sweep_tokens) +
-                           "\n" + statuses + rows;
+                           "\n" + statuses + rows +
+                           (g_comp.stray_has_coverage
+                                ? std::string{}
+                                : "coverage|complete|slices=1|prior_gaps=0|consistency=single_pass\n");
     for (const auto& r : g_comp.stray)
         out += r + "\n";
     yuzu_ctx_write_output(ctx, out.c_str());
@@ -7709,7 +7714,7 @@ TEST_CASE("component facet: rows over the cap in an earlier kind leave the later
         out += CompFix{"java", "n" + std::to_string(i)}.line() + "\n";
     out += sweep_text({kPyOk, kNodeOk});
     out += kLib.line() + "\n";
-    out += kNativeOk + "\n";
+    out += kNativeOk + "\ncoverage|complete|slices=1|prior_gaps=0|consistency=single_pass\n";
     g_comp.raw = out;
     const auto run = run_cycle(c, true);
     REQUIRE(run.comp.has_value());
@@ -8098,6 +8103,9 @@ TEST_CASE("component sweep: the classification runs in its declared order", "[sy
     const auto call = [](std::string text, int rc, bool truncated, YuzuResultStatus st,
                          YuzuResultCompleteness comp) {
         yuzu::agent::LocalDispatcher::Result r;
+        // every answer that reads as a sweep carries its one coverage row; the cases below are about the rest
+        if (text.starts_with("status|") && text.find("coverage|") == std::string::npos)
+            text += "coverage|complete|slices=1|prior_gaps=0|consistency=single_pass\n";
         r.captured = std::move(text);
         r.rc = rc;
         r.truncated = truncated;
@@ -8135,7 +8143,7 @@ TEST_CASE("component sweep: the classification runs in its declared order", "[sy
             classify_component_sweep(call(one_na + line + "\n", 0, false, kOk, kFull), all).token ==
             "malformed");
     }
-    CHECK(classify_component_sweep(call(one_na + "comp|bogus|b\n", 0, false, kOk, kFull), all)
+    CHECK(classify_component_sweep(call(one_na + "comp|bogus|b\ncoverage|complete|slices=1|prior_gaps=0|consistency=single_pass\n", 0, false, kOk, kFull), all)
               .token == "java=part,python=na,node=part,native=part");
     // (d) outranks (f): an unreadable mount table keeps what the server holds, and counts nothing.
     const auto m = classify_component_sweep(call(mount, 0, false, YUZU_RESULT_STATUS_CONSTRAINED, kUnknown), all);
@@ -8295,6 +8303,18 @@ TEST_CASE("component sweep: a slice end with its cursor is an ok answer that car
               "status|node|supported|-\nstatus|native|supported|-\ncursor|cc1.AAAA.BBBB\n");
 }
 
+TEST_CASE("component sweep: an answer without its coverage row is malformed, never a whole answer",
+          "[sync][component][parse]") {
+    using yuzu::agent::classify_component_sweep;
+    const yuzu::agent::ComponentKindSet all{true, true, true, true};
+    const std::string supported = nl({"status|sweep|supported|-", "status|java|supported|-", "status|python|supported|-",
+                                      "status|node|supported|-", "status|native|supported|-", kJavaRow});
+    const auto none = classify_component_sweep(
+        slice_call(supported, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL), all);
+    CHECK(none.token == "malformed");
+    CHECK(none.rows.empty());
+}
+
 TEST_CASE("component sweep: a place no kind owns, or partial coverage, marks every kind the answer covers",
           "[sync][component][parse]") {
     using yuzu::agent::classify_component_sweep;
@@ -8309,7 +8329,8 @@ TEST_CASE("component sweep: a place no kind owns, or partial coverage, marks eve
     CHECK(whole.cursor.empty());
     for (const std::string& row : {std::string("gap|/opt/x|dir_unreadable"), std::string("gaps_dropped|1"), kCoveragePartial}) {
         INFO(row);
-        const auto a = classify_component_sweep(slice_call(supported + row + "\n", kOk, kFull), all);
+        const std::string cover = row == kCoveragePartial ? std::string{} : kCoverageWhole + "\n";
+        const auto a = classify_component_sweep(slice_call(supported + row + "\n" + cover, kOk, kFull), all);
         CHECK(a.status == AdaptedRows::Status::ok);
         CHECK(a.token == "java=part,python=part,node=part,native=part");
         CHECK(a.rows.size() == 1); // the rows it kept are kept
@@ -8323,7 +8344,8 @@ TEST_CASE("component sweep: a place no kind owns, or partial coverage, marks eve
     CHECK(b.token == "java=part");
     // a kind that has no leg is not part
     const std::string no_python = nl({"status|sweep|supported|-", "status|java|supported|-", "status|python|unsupported|linux:planned",
-                                      "status|node|supported|-", "status|native|supported|-", kJavaRow, "gap|/opt/x|dir_unreadable"});
+                                      "status|node|supported|-", "status|native|supported|-", kJavaRow, "gap|/opt/x|dir_unreadable",
+                                      kCoverageWhole});
     CHECK(classify_component_sweep(slice_call(no_python, kOk, kFull), all).token == "java=part,python=na,node=part,native=part");
 }
 
@@ -8352,7 +8374,8 @@ TEST_CASE("component sweep: a slice refused before anything was walked is its ca
     // the same cause beside every kind's row is that cause read the ordinary way: the walk ran
     const auto walked = classify_component_sweep(
         slice_call(nl({"status|sweep|constrained|linux:components:device_busy", "status|java|constrained|linux:components:device_busy",
-                       "status|python|supported|-", "status|node|supported|-", "status|native|supported|-"}),
+                       "status|python|supported|-", "status|node|supported|-", "status|native|supported|-",
+                       kCoverageWhole}),
                    kConstrained, kPartial),
         all);
     CHECK(walked.token == "device_busy");
