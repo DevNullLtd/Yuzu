@@ -1013,7 +1013,7 @@ TEST_CASE("imprint baseline: a batch hashes pending files smallest first and rec
 TEST_CASE("imprint baseline: a hash that does not pace between its reads gets the unstretched deadline",
           "[imprint][baseline][digest]") {
     Rig r;
-    r.paces_hash = false; // as the Windows shell's hash, which takes no nap inside its deadline
+    r.paces_hash = false; // a shell whose hash takes no nap inside its deadline
     r.limits.duty_percent = 50;
     r.add_file("/r/big", 1, 300);
     r.add_file("/r/small", 2, 5);
