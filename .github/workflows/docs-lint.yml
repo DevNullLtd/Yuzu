@@ -152,6 +152,13 @@ jobs:
           node --version
           YUZU_REQUIRE_NODE=1 python3 tests/test_exec_drawer_behaviour.py
 
+      # #2146: the Actions tab's Run helper refuses a parameter it would otherwise leave out. The
+      # meson entry skips without node, so run it here too and fail rather than skip.
+      - name: Hardware action Run behaviour
+        run: |
+          node --version
+          YUZU_REQUIRE_NODE=1 python3 tests/test_hw_run_action_behaviour.py
+
       # OpenAPI authoring: a dev-side author adding an operation to rest_api_v1.cpp meets the C++
       # completeness tests one kind of mistake per full Linux build (no operationId, then the
       # checksum pin, then an untyped success response outside kUntyped). This lexical twin reports
@@ -490,6 +497,12 @@ jobs:
 
       - name: Forensics tier wiring gate self-test (#4990)
         run: python3 -I tests/test_forensics_tier_wiring_lexical_selftest.py
+
+      # #2146: server.cpp's wiring of the device action list (REST, MCP and the Actions tab), and
+      # the InstructionDefinition:Read rule over its definition-derived parameters. No unit test
+      # exercises that wiring; the gate deletes each pinned statement in memory to prove itself.
+      - name: Device action list wiring gate (#2146)
+        run: python3 -I tests/test_device_actions_wiring_lexical.py
 
       # #9163: DispatchCaller::record_owner is stamped in derive_dispatch_caller and read only at
       # the dispatch-record call in build_classified_command; the gate runs its own self-test.
