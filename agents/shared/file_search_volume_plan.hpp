@@ -99,7 +99,9 @@
  * verify prunes nothing. Without the list (never read, not read in time, or no pair verified) the Data volume stays
  * firmlinks_only. A root of the Data volume's own mount point prunes no firmlink directory: the volume is the containing
  * mount. The Data tree also prunes the Data spelling of a local mount that lies on a verified firmlink (NETWORK
- * SPELLINGS covers every share).
+ * SPELLINGS covers every share). A share's other spelling that the share's own row does not stand for (a Data
+ * spelling on no verified firmlink, or a share listed outside the root) is a refused row too, since it can be a local
+ * directory of its own.
  *
  * ALL VOLUMES. The root `*` (kAllVolumesRoot) names every local volume of the host. It is not a path on any
  * OS, so one spelling serves all three. On Linux and macOS it plans exactly as root `/`, which already
@@ -586,6 +588,11 @@ struct NetworkSpelling {
             root_container = apfs->container;
 
     const std::vector<NetworkSpelling> network = network_spellings(table, os);
+    const auto on_firmlink = [&](std::string_view path) {
+        return table.firmlinks && std::ranges::any_of(*table.firmlinks, [&](const yuzu::shared::Firmlink& link) {
+                   return in(path, link.system);
+               });
+    };
     const auto overlay_root = by_point.find("/");
     const bool root_over_network =
         os == Os::linux_os && overlay_root != by_point.end() && overlay_root->second->fstype == "overlay" &&
@@ -682,11 +689,24 @@ struct NetworkSpelling {
         for (const auto& point : by_point)
             if (strictly_in(point.first, u.walk_root))
                 u.prune.push_back(point.first);
-        for (const NetworkSpelling& n : network)
-            if (strictly_in(n.path, u.walk_root)) {
-                u.prune.push_back(n.path);
-                u.network.push_back(n.path);
-            }
+        for (const NetworkSpelling& n : network) {
+            if (!strictly_in(n.path, u.walk_root))
+                continue;
+            u.prune.push_back(n.path);
+            u.network.push_back(n.path);
+            // The other spelling can be a local directory of its own (a share at /mnt/x and the Data volume's mnt/x),
+            // so the tree that skips it says so, unless the share's own row already stands for both: always for a
+            // root-relative spelling, for a Data one only through a verified firmlink.
+            const std::string listed{yuzu::shared::detail::without_trailing_separators(n.mount->mount_point)};
+            if (!n.alias || (in(listed, "/System/Volumes") && !in(listed, detail::kMacosDataVolume)) ||
+                std::ranges::any_of(by_point, [&](const auto& other) { // another tree or row holds it
+                    return strictly_in(other.first, u.walk_root) && in(n.path, other.first);
+                }) ||
+                (by_point.contains(n.mount->mount_point) &&
+                 (!in(n.path, detail::kMacosDataVolume) || on_firmlink(listed))))
+                continue;
+            refused.push_back({n.path, n.mount->fstype.substr(0, kMaxFstypeBytes), Reason::network_mount});
+        }
         const bool data_unit = os == Os::macos && fold(e->mount_point) == fold(detail::kMacosDataVolume);
         if (data_unit && root == "/" && has_verified_firmlinks) {
             for (const yuzu::shared::Firmlink& link : *table.firmlinks)
@@ -703,8 +723,7 @@ struct NetworkSpelling {
             for (const auto& m : table.entries) {
                 const std::string listed{yuzu::shared::detail::without_trailing_separators(m.mount_point)};
                 if (listed.size() <= 1 || listed.front() != '/' || network_typed(m) || in(listed, "/System/Volumes") ||
-                    std::ranges::none_of(*table.firmlinks,
-                                         [&](const yuzu::shared::Firmlink& link) { return in(listed, link.system); }))
+                    !on_firmlink(listed))
                     continue;
                 std::string alias = std::string{detail::kMacosDataVolume} + listed;
                 const bool planned = by_point.contains(m.mount_point);
@@ -723,6 +742,8 @@ struct NetworkSpelling {
         plan.units.push_back(std::move(u));
     }
     std::ranges::sort(refused, {}, &Refused::mount_point);
+    const auto repeated = std::ranges::unique(refused, {}, &Refused::mount_point); // two shares at one point
+    refused.erase(repeated.begin(), repeated.end());
 
     // The cap: units first, then refused rows; whatever does not fit is counted.
     if (plan.units.size() > kMaxVolumes) {
