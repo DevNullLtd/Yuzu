@@ -28,11 +28,13 @@
  *   S5 an X.509 entry with no certificate octets after its owner GUID;
  * A list is read whole or not at all: a list that fails S2 to S5 gives no entry. Each list is at least 28 octets,
  * so the walk always advances; the work is bounded by the input, a hash list is counted and not walked, and an
- * X.509 list by kMaxCertsPerSource. An empty input is `ok` with nothing in it.
+ * X.509 list by the budget. An empty input is `ok` with nothing in it.
  *
- * THE CAP. A 4,097th certificate (kMaxCertsPerSource) stops the walk: the first 4,096 are kept and `capped` is set.
- * `ok` stays true, because what was read is well formed; `capped` says that the rest of the input was not read, so
- * a caller never takes the answer for the whole variable.
+ * THE BUDGET. Each list is one step and each certificate one admitted object of the caller's Budget (cert_budget.hpp),
+ * so the cap on certificates is the budget's (kMaxCertsPerSource). A refusal (the cap, the action's stop) stops the walk:
+ * the entries before it are kept and `capped` is set. `ok` stays true, because what was read is well formed; `capped`
+ * says that the rest of the input was not read, so a caller never takes the answer for the whole variable, and the
+ * budget's `stopped()` says why.
  *
  * NOT DONE. No signature, owner or hash is verified; nothing here says a certificate is trusted or that a hash
  * revokes anything. A signature list is a list of public objects (certificates and hashes of them): no private
@@ -62,7 +64,7 @@ struct SigLists {
     std::vector<SigEntry> x509;
     std::size_t hashes{};        ///< entries in lists of a hash type
     std::size_t unknown_lists{}; ///< lists of any other type, never read
-    bool capped{};               ///< the walk stopped at kMaxCertsPerSource with input left unread (see THE CAP)
+    bool capped{};               ///< the budget refused with input left unread (see THE BUDGET)
     bool ok{};                   ///< every list read was framed (see TOTALITY); stays true when `capped`
 };
 
@@ -128,11 +130,17 @@ inline constexpr std::array<Guid, 8> kHashTypes = {
 
 /// Frames `data` (the variable's bytes after its attribute octets) into signature lists. Total: any input gives an
 /// answer, never a throw, an out-of-range read or an unbounded walk. The entries' `der` views point into `data`.
-[[nodiscard]] inline SigLists parse_signature_lists(std::span<const unsigned char> data) {
+/// `budget` is the variable's (one container).
+[[nodiscard]] inline SigLists parse_signature_lists(std::span<const unsigned char> data, Budget& budget) {
     using namespace detail;
     SigLists out;
     std::size_t at = 0;
     while (at < data.size()) {
+        if (!budget.step()) { // the budget ended the walk: what was read is well formed, the rest is unread
+            out.capped = true;
+            out.ok = true;
+            return out;
+        }
         const auto rest = data.subspan(at);
         if (rest.size() < kListHeaderBytes) // S1
             return out;
@@ -152,12 +160,12 @@ inline constexpr std::array<Guid, 8> kHashTypes = {
             if (count != 0 && sig_size == kGuidBytes) // S5
                 return out;
             for (std::uint64_t i = 0; i < count; ++i) {
-                if (out.x509.size() == kMaxCertsPerSource) { // the cap
+                const auto entry = entries.subspan(static_cast<std::size_t>(i * sig_size), static_cast<std::size_t>(sig_size));
+                if (!budget.admit_object(entry.size() - kGuidBytes)) { // the cap on certificates, or the stop
                     out.capped = true;
                     out.ok = true;
                     return out;
                 }
-                const auto entry = entries.subspan(static_cast<std::size_t>(i * sig_size), static_cast<std::size_t>(sig_size));
                 out.x509.push_back({guid_text(entry), entry.subspan(kGuidBytes)});
             }
         } else if (std::ranges::any_of(kHashTypes, [&](const Guid& g) { return is_guid(type, g); })) {

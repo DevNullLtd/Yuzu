@@ -292,7 +292,7 @@ TEST_CASE("firmware sources: over-cap variable is partial", "[cert][firmware]") 
         CHECK(c.items.size() == sc::kMaxCertsPerSource); // what framed is kept
         REQUIRE(c.gaps.size() == 1);
         CHECK(c.gaps[0].state == "partial");
-        CHECK(c.gaps[0].reason == "walk_budget");
+        CHECK(c.gaps[0].reason == "resource_exhausted"); // the one per-source cap, named for what it is
     }
 }
 

@@ -9,6 +9,7 @@
 
 #include <cert_budget.hpp>
 #include <cert_cms.hpp>
+#include <cert_efi_siglist.hpp>
 
 #include <cstddef>
 #include <functional>
@@ -44,3 +45,13 @@ namespace yuzu::shared::cert::cms {
 }
 
 } // namespace yuzu::shared::cert::cms
+
+namespace yuzu::shared::cert::efi {
+
+/// The signature lists of one variable under a fresh production budget.
+[[nodiscard]] inline SigLists parse_signature_lists(std::span<const unsigned char> data) {
+    Budget budget = production_budget({}, {});
+    return parse_signature_lists(data, budget);
+}
+
+} // namespace yuzu::shared::cert::efi

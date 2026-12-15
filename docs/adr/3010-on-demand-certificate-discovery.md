@@ -295,7 +295,8 @@ operating system.
   larger one is `too_large`, gives no row and makes its source `partial` with `walk_budget`, and is never a truncated
   read. The signature lists of one variable give at most 4,096 certificates (`kMaxCertsPerSource`, the one cap of a
   container); past it the walk stops, the first 4,096 are kept and the source is `partial` with
-  `walk_budget`.
+  `resource_exhausted`. The variable's budget also carries the action's stop: a stop ends the walk with the lists already
+  read kept and the source `partial` with `deadline_exceeded`.
 - A slice is 8 MiB less a 1 MiB tail reserve (`kSliceBytes`, `kTailReserve`); the largest row is
   192 KiB, and a `static_assert` proves a fresh slice always writes at least one row, so no
   cursor can repeat forever.

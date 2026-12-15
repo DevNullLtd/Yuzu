@@ -423,7 +423,7 @@ Seven kinds of object sit beside a certificate. `scan` and `walk` read them from
 | a variable filesystem the agent cannot read as one: `efivars` is not an `efivarfs`, or `/sys/firmware` is not sysfs (a container runtime that masks it) or cannot be examined | `inaccessible` | `not_readable` |
 | any other failure: an open, a read, a file that is not a regular file, a variable shorter than its attribute prefix | `inaccessible` | `read_failed` |
 | more than 1 MiB of data in the variable | `partial` | `walk_budget`; no row of that variable |
-| more than 4,096 certificates in the variable | `partial` | `walk_budget`; the first 4,096 are kept |
+| more than 4,096 certificates in the variable | `partial` | `resource_exhausted`; the first 4,096 are kept |
 | a signature list that does not frame to its end, or of a type this build does not read | `partial` | `format_unsupported`; the certificates framed are kept |
 | a read this OS does not have | `unsupported` | `not_supported_here` |
 
