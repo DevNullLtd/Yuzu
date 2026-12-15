@@ -885,3 +885,24 @@ TEST_CASE("jwk wipe: the text of a member, its decode and each x5c entry are hel
     }
     CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
 }
+
+TEST_CASE("jwk wipe: a refused member leaves the converted text and the partial decode wiped", "[cert][jwk][wipe]") {
+    const yuzu::test::WipeProbe probe;
+    // a character no base64url text holds, after valid ones: the converted text so far is the one block
+    CHECK_FALSE(jwk::detail::b64url_decode("Zm9v!A").has_value());
+    CHECK(yuzu::test::WipeProbe::count() == 1);
+    // canonical bits that no encoding has: the converted text and the partial decode are two blocks
+    CHECK_FALSE(jwk::detail::b64url_decode("Zm9vZm9").has_value());
+    CHECK(yuzu::test::WipeProbe::count() == 3);
+    CHECK(yuzu::test::WipeProbe::every_record_zero());
+    // the control: a member that decodes leaves its text block wiped and hands the decode to the caller
+    const std::size_t before = yuzu::test::WipeProbe::count();
+    {
+        const auto ok = jwk::detail::b64url_decode("Zm9vYmFy");
+        REQUIRE(ok.has_value());
+        CHECK(*ok == std::string_view("foobar"));
+        CHECK(yuzu::test::WipeProbe::count() == before + 1); // the text; the decode is still live
+    }
+    CHECK(yuzu::test::WipeProbe::count() == before + 2);
+    CHECK(yuzu::test::WipeProbe::every_record_zero());
+}
