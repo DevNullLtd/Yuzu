@@ -566,7 +566,7 @@ add `?action=<action>` for one action). They reach the agents as extra lines of 
   (`switched_off`), nothing is walked, and the stored rows are kept and read `disabled`.
 - **The daily collection alone.** A switch on the `sweep` action does the same for the daily
   collection and leaves the four on-demand actions as they are.
-- **One kind.** A switch on `scan` (Java archives), `python`, `node` or `native` stops that kind
+- **One kind.** A switch on `java` (Java archives), `python`, `node` or `native` stops that kind
   in the daily collection: it is not walked, the token carries `<kind>=off`, and that kind's rows
   leave the device's list at its next report. A native-only opt-out is
   `{"enabled": false}` with `?action=native`. If every kind is off the facet sends `disabled`.
@@ -588,7 +588,7 @@ walking the kind (see [Upgrading](upgrading.md)).
 - **Cost of the last cycle.** The plugin publishes two heartbeat tags,
   `yuzu.plugin.components.cycle_entries` (directory entries examined) and
   `yuzu.plugin.components.cycle_ms` (milliseconds), for the last cycle that answered.
-  `scan` publishes six more of its own; the other actions publish none, and these are all the keys a
+  `java` publishes six more of its own; the other actions publish none, and these are all the keys a
   plugin may publish.
 - **The gauge.** `yuzu_software_facet_devices_at_limit{facet}` counts the devices whose `full` or
   `delta` section of the facet carries `lim=1`: a collection that ended unfinished, at its
