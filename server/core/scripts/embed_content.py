@@ -212,7 +212,7 @@ def main() -> int:
         for path, reason in bad_manifests:
             print(f"  {path}: {reason}", file=sys.stderr)
         return 1
-    # Outbound request packs. Only the bytes are checked here (they become a C++ literal); what a
+    # Outbound request packs. Only the bytes and the file names are checked here (they become a C++ literal); what a
     # pack may say is checked by the server's parser at boot. A byte that cannot sit unchanged in
     # the literal fails the build: non-ASCII (packs write it as \uXXXX), NUL (it would cut the
     # string short before the parser sees it), CR and the raw-string delimiter.

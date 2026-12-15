@@ -30,8 +30,7 @@ the outbound engine disabled. The log line is:
 [Outbound] Refusing to start: shipped outbound pack <file> is invalid: <fault> at <place> (definition <id>, detail <detail>) - fail-closed
 ```
 
-`<fault>` is a `PackFaultCode` name, `<place>` a path built from this format's key names and array
-indexes, `<id>` the definition id when it is a valid identifier (else empty), and `<detail>` the
+`<fault>` is a `PackFaultCode` name, `<place>` a path of key or member names and array indexes, `<id>` the definition id when it is a valid identifier (else empty), and `<detail>` the
 JSON fault or definition fault name when there is one (else `none`). Apart from that id, no value
 and no unknown key from the pack is logged. With no shipped pack the server starts as before and logs that 0 packs
 were validated.

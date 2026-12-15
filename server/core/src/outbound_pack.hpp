@@ -9,9 +9,9 @@
 /// load_packs does this for every shipped pack. Pure: no I/O, no store, no transport, no secret
 /// type, no logging. The format is described in docs/outbound-pack-format.md.
 ///
-/// A fault says where it was found with a place built from this format's own key names and array
-/// indexes; it never holds a value or an unknown key from the pack. It carries the definition's id
-/// only when that is a valid identifier.
+/// A fault says where it was found with a place built from key and member names of this code and
+/// array indexes; it never holds a value or an unknown key from the pack. It carries the
+/// definition's id only when that is a valid identifier.
 
 #include <cstddef>
 #include <cstdint>

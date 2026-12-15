@@ -12,7 +12,7 @@ server.cpp text, not by a build.
     least one case fails. A build failure, a timeout, a crash or a patch whose anchor is not found
     exactly once is an ERROR, never a kill.
 
-Not a meson test: it builds eleven binaries, so it is run by hand, one C++ build at a time:
+Not a meson test: it builds ten binaries, so it is run by hand, one C++ build at a time:
   nice -n 19 python3 <this file> --vcpkg DIR --report FILE
 
 usage: outbound_pack_mutants.py --vcpkg DIR [--cxx CXX] [--only SUBSTR] [--report FILE]
