@@ -246,14 +246,10 @@ auto bounded_call_ex(std::chrono::milliseconds timeout, Fn fn, const std::atomic
     } else {
         constexpr std::chrono::milliseconds kPoll{100};
         auto until = std::chrono::steady_clock::now() + timeout;
-        bool stopping = false;
         for (;;) {
             const auto now = std::chrono::steady_clock::now();
-            if (!stopping && give_up->load(std::memory_order_acquire)) {
-                stopping = true;
-                if (now + kGiveUpGrace < until)
-                    until = now + kGiveUpGrace;
-            }
+            if (give_up->load(std::memory_order_acquire) && now + kGiveUpGrace < until)
+                until = now + kGiveUpGrace; // once set, only the first read of the flag shortens the wait
             finished = state->cv.wait_until(lock, now + kPoll < until ? now + kPoll : until, done);
             if (finished || std::chrono::steady_clock::now() >= until)
                 break;
