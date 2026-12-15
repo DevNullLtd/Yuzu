@@ -953,8 +953,8 @@ metadata:
     Mach-O header is never read whole: its headers and the region that holds its code signature are read,
     each signature region twice and compared (a PE table entry of another type than PKCS#7 makes the file
     partial with format_unsupported; more than 16 PKCS#7 entries, a universal Mach-O image of more than 16
-    architectures and more than 4,096 certificates in one image across its signatures make it partial with
-    walk_budget, and more than 4,096 in one signature make it partial with resource_exhausted), and each
+    architectures make it partial with walk_budget, and more than 4,096 certificates in one image,
+    across its signatures or inside one, make it partial with resource_exhausted), and each
     certificate the signature carries is reported with
     sign.role (signer, chain, timestamp_signer or timestamp_chain) and sign.format (authenticode or macho); a
     cat catalogue is read in full and reported the same way, with the format catalogue. A signature is read
@@ -994,7 +994,7 @@ metadata:
     legacy_cipher_unavailable on every OS, and a keystore no candidate password opens is partial with
     keystore_locked. Key derivation work is bounded for each file, and a file that would exceed the
     bound is partial with kdf_over_bound (one derivation over the per-derivation limit) or resource_exhausted (the file's total or safe count); at most 4096 certificates are read from one file (past
-    that the file is partial with resource_exhausted, or walk_budget for a PKCS#12 file), the nested reads and
+    that the file is partial with resource_exhausted, a PKCS#12 file included), the nested reads and
     delivered octets of one file are bounded by the same read budget (resource_exhausted), and a
     directory over its entry cap is partial with walk_budget. A file whose content changed while it was
     read is partial with store_changed_during_read and nothing from it is reported. Filters run on the

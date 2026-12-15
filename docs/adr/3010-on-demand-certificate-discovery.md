@@ -318,8 +318,9 @@ operating system.
   `resource_exhausted`. What the container delivered before the refusal is reported, and a read that ends at a
   budget never says the container held nothing more: a secret check the budget cut gives no object (D10a). A
   parser the action's stop cut is read again by the next slice while tries remain (D10f); a cap refusal is
-  delivered at once with `resource_exhausted`. A PKCS#12 file keeps a cap of 4,096 certificates in all and
-  reports `walk_budget`, as do the regions of one signed image together (D10b).
+  delivered at once with `resource_exhausted`. A PKCS#12 file (every safe of it, a bag being one nested read and a
+  certificate one delivered object) and the regions of one signed image together spend the same budget and
+  report the same cap as `resource_exhausted` (D10b); no reader keeps a count of its own.
 - A slice is 8 MiB less a 1 MiB tail reserve (`kSliceBytes`, `kTailReserve`); the largest row is
   192 KiB, and a `static_assert` proves a fresh slice always writes at least one row, so no
   cursor can repeat forever.
@@ -604,9 +605,9 @@ parsed (D10f), and goes to the SignedData reader (D9). An unsigned image and an 
 **What a locator leaves out is reported.** A PE certificate-table entry of another type than PKCS#7 SignedData is stepped over
 and the file is `partial` with `format_unsupported`; the first 16 PKCS#7 entries are read and a table with more is `partial`
 with `walk_budget`; a universal Mach-O image with more than 16 architectures, or a code signature that indexes more than 64
-blobs, is `partial` with `walk_budget`. The certificates of one image over all its regions are bounded at 4,096: past that the
-file is `partial` with `walk_budget` and no further region is read (more than 4,096 inside one signature is the
-read budget's own cap, `resource_exhausted`, D7). A PE entry holds 1 to 7 zero bytes after its ContentInfo
+blobs, is `partial` with `walk_budget`. The certificates of one image over all its regions are bounded at 4,096 by the one
+read budget of the image (D7): past that the file is `partial` with `resource_exhausted` and no further region is read, whether
+the 4,097th certificate stands in the first signature or in a later one. A PE entry holds 1 to 7 zero bytes after its ContentInfo
 when the table pads it to its alignment, and is read as the ContentInfo alone; any other trailing byte, and every trailing
 byte of a Mach-O blob, is `partial` with `format_unsupported`.
 A tier 1 certificate or keystore name whose bytes are an image is `unsupported` with `format_unsupported`. A JWK file is read whole and a profile is
