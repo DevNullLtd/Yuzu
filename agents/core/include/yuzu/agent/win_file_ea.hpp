@@ -26,8 +26,9 @@
  * a parameter: a generic writer could set the attributes other writers own. A read is one NtQueryEaFile for
  * that one name into a fixed, zeroed buffer of kEaQueryBufferBytes, never resized; only the bytes the OS says
  * it returned are decoded, and an attribute that does not fit the buffer, or is longer than
- * kFileTagEaMaxValueBytes, is `truncated` with no bytes returned. A write is one NtSetEaFile of one record, so every other
- * attribute of the file is untouched; it removes nothing to make room (a full attribute space is `ea_limit`).
+ * kFileTagEaMaxValueBytes, is `truncated` with no bytes returned. A write is one NtSetEaFile of one record,
+ * so every other attribute of the file is untouched; it removes nothing to make room (a full attribute space
+ * is `ea_limit`).
  *
  * WHAT IT REFUSES, BEFORE ANY ATTRIBUTE-RIGHT OPEN
  * ------------------------------------------------
@@ -56,6 +57,12 @@
  *
  * `unchanged` is a write that found the attribute already holding exactly the bytes asked: no set call is
  * made, and the stamp that comes back is the one read after the comparison.
+ *
+ * AFTER THE SET. The stamp is taken again once the set has answered. The set itself moves the change time, so
+ * `ok` carries that stamp. A volume, file id, size or last-write time that is not the one `expected` named
+ * is `changed`: the attribute was written, but the file is not the one the digest describes, so the tag
+ * cannot verify (it binds size and last-write time) and the caller hashes the file again. A set that fails
+ * answers its own outcome with its NTSTATUS, and a call whose stop point has passed makes no set (`timeout`).
  *
  * AFTER A TimedOut WRITE. A write that answers TimedOut can still land when the OS returns, and the caller
  * records nothing from it. A write that landed moved the file's change time, so a retry with the same
@@ -90,8 +97,9 @@
  *
  * THE RESULT. `status` says whether the call completed (BoundedStatus); every other field is empty unless it
  * is Completed. `outcome` is the typed cause and is never collapsed; `value` is the attribute only when a read
- * is `ok`; `stamp` is the file's stamp at which the answer holds, set for `ok`, `absent`, `truncated` and `unchanged`; an OS error that is not mapped keeps its code in
- * `os_error`, and the status the attribute call answered keeps its NTSTATUS in `nt_status`.
+ * is `ok`; `stamp` is the file's stamp at which the answer holds, set for `ok`, `absent`, `truncated` and
+ * `unchanged`; an OS error that is not mapped keeps its code in `os_error`, and the status the attribute call
+ * answered keeps its NTSTATUS in `nt_status`.
  *
  * NO PRIVILEGE, NO LOGGING. The calls enable no privilege and open without backup intent, so the rights of the
  * account the agent runs as decide every open. They log nothing: the typed result is the report.

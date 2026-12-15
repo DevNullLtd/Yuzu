@@ -166,6 +166,43 @@ struct WriteRequest {
     fr::FileStamp expected;
 };
 
+/// The one set of one record, then the stamp again. The call's own stop point is checked first: a worker that
+/// the driver has already given up on sets nothing. The set moves the change time, so the stamp after it holds
+/// when the file is still the one that was hashed (volume, id, size and last-write time as `expected` had them).
+FileEaResult set_flow(const FileEaOps& ops, std::string_view record, const fr::FileStamp& expected,
+                      Clock::time_point stop_at) {
+    namespace ea = yuzu::shared::ntfs_ea;
+    if (Clock::now() >= stop_at)
+        return answer(Outcome::timeout);
+    const auto status = ops.set(record);
+    switch (ea::classify_ea_status(status)) {
+    case ea::EaStatus::success:
+        break;
+    case ea::EaStatus::space_full:
+        return answer(Outcome::ea_limit, 0, status);
+    case ea::EaStatus::access_denied:
+        return answer(Outcome::access_denied, 0, status);
+    case ea::EaStatus::write_protected:
+        return answer(Outcome::read_only, 0, status);
+    case ea::EaStatus::sharing_violation:
+        return answer(Outcome::sharing_violation, 0, status);
+    case ea::EaStatus::not_supported:
+        return answer(Outcome::unsupported, 0, status);
+    default:
+        return answer(Outcome::set_failed, 0, status);
+    }
+    const auto after = ops.ea_facts();
+    if (!after)
+        return answer(outcome_of(after.error(), Outcome::unknown), after.error());
+    const auto& now = after->stamp;
+    if (now.dev != expected.dev || now.id != expected.id || now.size != expected.size ||
+        now.mtime_s != expected.mtime_s || now.mtime_ns != expected.mtime_ns)
+        return answer(Outcome::changed);
+    FileEaResult out = answer(Outcome::ok);
+    out.stamp = now;
+    return out;
+}
+
 /// A write needs the held and the attribute handle to show `expected`, and the bytes stored to differ from
 /// `value`; the first thing that is not so answers, and nothing has been written.
 FileEaResult write_flow(const FileEaOps& ops, const WriteRequest& request, Clock::time_point stop_at) {
@@ -197,9 +234,7 @@ FileEaResult write_flow(const FileEaOps& ops, const WriteRequest& request, Clock
     const auto record = yuzu::shared::ntfs_ea::encode_full_ea(kFileTagEaName, request.value);
     if (!record)
         return answer(Outcome::invalid_value);
-    if (const auto status = ops.set(*record); status != 0)
-        return answer(Outcome::set_failed, 0, status);
-    return answer(Outcome::ok);
+    return set_flow(ops, *record, request.expected, stop_at);
 }
 
 /// One call, built on the calling thread. The worker owns it: it can outlive the call.

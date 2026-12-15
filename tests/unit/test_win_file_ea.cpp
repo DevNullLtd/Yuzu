@@ -1017,3 +1017,130 @@ TEST_CASE("write: a failed set keeps its status", "[win_file_ea][bounded_os_call
     check_ended(r, FileEaOutcome::set_failed);
     CHECK(r.nt_status == 0xC0000001);
 }
+
+TEST_CASE("write: each status the set answers has its own outcome and keeps its status",
+          "[win_file_ea][bounded_os_call][agent]") {
+    struct Row {
+        std::uint32_t nt_status;
+        FileEaOutcome why;
+    };
+    const Row rows[] = {
+        {0xC0000050, FileEaOutcome::ea_limit},          // STATUS_EA_TOO_LARGE
+        {0xC0000022, FileEaOutcome::access_denied},     // STATUS_ACCESS_DENIED
+        {0xC00000A2, FileEaOutcome::read_only},         // STATUS_MEDIA_WRITE_PROTECTED
+        {0xC0000043, FileEaOutcome::sharing_violation}, // STATUS_SHARING_VIOLATION
+        {0xC000004F, FileEaOutcome::unsupported},       // STATUS_EAS_NOT_SUPPORTED
+        {0xC0000010, FileEaOutcome::unsupported},       // STATUS_INVALID_DEVICE_REQUEST
+        {0xC0000001, FileEaOutcome::set_failed},        // unlisted
+        {0x80000005, FileEaOutcome::set_failed},        // a read status is no write success
+    };
+    for (const auto& row : rows) {
+        INFO(row.nt_status);
+        auto calls = std::make_shared<Calls>();
+        const auto r = write_tag_ea_for_test(
+            fresh_slot(),
+            [calls, row] {
+                auto ops = counted_ops(calls, regular_file());
+                ops->set = [calls, row](std::string_view) -> std::uint32_t {
+                    ++calls->set;
+                    return row.nt_status;
+                };
+                return ops;
+            },
+            "payload", regular_file().stamp, kNeverHit);
+        check_ended(r, row.why);
+        CHECK(r.nt_status == row.nt_status);
+        CHECK(calls->set == 1);
+        CHECK(calls->ea_facts == 2); // no stamp is taken after a set that failed
+    }
+}
+
+TEST_CASE("write: ok carries the stamp taken after the set; the moved change time is the write itself",
+          "[win_file_ea][bounded_os_call][agent]") {
+    auto calls = std::make_shared<Calls>();
+    const auto r = write_tag_ea_for_test(
+        fresh_slot(),
+        [calls] {
+            auto ops = counted_ops(calls, regular_file());
+            ops->ea_facts = [calls]() -> std::expected<HandleHashFacts, std::uint32_t> {
+                auto facts = regular_file();
+                if (++calls->ea_facts == 3) // after the set: the change time moved, nothing else did
+                    facts.stamp.ctime_s += 5;
+                return facts;
+            };
+            return ops;
+        },
+        "payload", regular_file().stamp, kNeverHit);
+    check_ended(r, FileEaOutcome::ok);
+    CHECK(calls->set == 1);
+    CHECK(r.stamp.ctime_s == regular_file().stamp.ctime_s + 5);
+    CHECK(r.stamp.size == regular_file().stamp.size);
+}
+
+TEST_CASE("write: a file that is not the one hashed after the set is changed, or the failure of that stamp",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const auto after_set = [](auto change) {
+        auto calls = std::make_shared<Calls>();
+        const auto r = write_tag_ea_for_test(
+            fresh_slot(),
+            [calls, change] {
+                auto ops = counted_ops(calls, regular_file());
+                ops->ea_facts = [calls, change]() -> std::expected<HandleHashFacts, std::uint32_t> {
+                    auto facts = regular_file();
+                    if (++calls->ea_facts == 3)
+                        return change(facts);
+                    return facts;
+                };
+                return ops;
+            },
+            "payload", regular_file().stamp, kNeverHit);
+        CHECK(calls->set == 1);
+        return r;
+    };
+    using Moved = std::expected<HandleHashFacts, std::uint32_t>;
+    check_ended(after_set([](HandleHashFacts f) -> Moved { f.stamp.id += 1; return f; }), FileEaOutcome::changed);
+    check_ended(after_set([](HandleHashFacts f) -> Moved { f.stamp.dev += 1; return f; }), FileEaOutcome::changed);
+    check_ended(after_set([](HandleHashFacts f) -> Moved { f.stamp.size += 1; return f; }), FileEaOutcome::changed);
+    check_ended(after_set([](HandleHashFacts f) -> Moved { f.stamp.mtime_s += 1; return f; }),
+                FileEaOutcome::changed);
+    check_ended(after_set([](HandleHashFacts f) -> Moved { f.stamp.mtime_ns += 1; return f; }),
+                FileEaOutcome::changed);
+    const auto denied = after_set([](const HandleHashFacts&) -> Moved { return std::unexpected(5); });
+    check_ended(denied, FileEaOutcome::access_denied);
+    CHECK(denied.os_error == 5);
+    const auto failed = after_set([](const HandleHashFacts&) -> Moved { return std::unexpected(1117); });
+    check_ended(failed, FileEaOutcome::unknown);
+    CHECK(failed.os_error == 1117);
+}
+
+TEST_CASE("write: a worker released past its deadline from a stalled query sets nothing",
+          "[win_file_ea][bounded_os_call][agent]") {
+    auto& slot = fresh_slot();
+    auto calls = std::make_shared<Calls>();
+    OpenGate gate;
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_f = entered->get_future();
+    FileEaResult r;
+    yuzu::test::must_return_within(10s, "tag write, never returns", [&] {
+        r = write_tag_ea_for_test(
+            slot,
+            [&] {
+                auto ops = counted_ops(calls, regular_file());
+                ops->query = [calls, opened = gate.opened, entered]() -> EaQueryReply {
+                    if (++calls->query == 1)
+                        entered->set_value();
+                    opened.wait();
+                    return EaQueryReply{0xC0000052, 0, {}};
+                };
+                return ops;
+            },
+            "payload", regular_file().stamp, 200ms);
+    });
+    CHECK(r.status == BoundedStatus::TimedOut);
+    CHECK(r.value.empty());
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+
+    gate.open();
+    REQUIRE(slot_recovered(slot));
+    CHECK(calls->set == 0); // the worker found its own stop point passed
+}
