@@ -696,8 +696,8 @@ windows_mount_table(const yuzu::agent::win::Volumes& listing, const VolumeAsk& a
         const Asked asked = ask(ntfs_volume_name(listed.name), (std::min)(per_volume, left));
         switch (asked.status) {
         case AskStatus::answered:
-            // A listed GUID that no longer resolves answers with no root: it is unreadable, not a drive type the
-            // plan would refuse as not allowed.
+            // A listed GUID that stopped resolving answers with no root: it is an unreadable volume, not a drive
+            // type the plan would refuse as not allowed.
             table.entries.push_back(asked.facts.drive_type == kDriveNoRootDir || asked.facts.drive_type == kDriveUnknown
                                         ? unreadable_entry_of(*label)
                                         : mount_entry_of(*label, asked.facts));
