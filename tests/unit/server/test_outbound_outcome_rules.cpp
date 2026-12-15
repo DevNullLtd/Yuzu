@@ -1,0 +1,912 @@
+/**
+ * test_outbound_outcome_rules.cpp -- PR 1.1c-2 (outbound REST engine): the response evaluator of
+ * outbound_outcome_rules.hpp. evaluate_response() says what one complete response means for the
+ * request that drew it, under the rules of that request's definition: the ordered rules, the
+ * not-processed list, the table for a response no rule matched, a body that cannot be read, the
+ * reference extraction that can turn a success into an assumed effect, and the Retry-After fact.
+ * Each case below is one way a response could be read wrongly (an ambiguous answer read as "it did
+ * not happen", an unreadable body read as a decision), and most have a positive twin.
+ *
+ * Pure: no I/O, no network, no clock. Fixtures are neutral and hand-written; every expected
+ * outcome is written out, never derived from the evaluator or from the validator's predicate.
+ */
+#include "outbound_outcome_rules.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
+#include <limits>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "outbound_request_definition.hpp"
+#include "outbound_sweep_support.hpp"
+
+using namespace yuzu::server::outbound;
+using nlohmann::json;
+using namespace std::string_literals;
+using Out = ContractOutcome;
+using Hdrs = std::vector<std::pair<std::string, std::string>>;
+
+namespace {
+
+PackPointer ptr(std::string_view text) {
+    auto p = parse_pack_pointer(text);
+    REQUIRE(p.has_value());
+    return *p;
+}
+
+OutcomeRule status_rule(std::uint16_t lo, std::uint16_t hi, RuleOutcome o) {
+    return OutcomeRule{lo, hi, std::nullopt, std::nullopt, o};
+}
+OutcomeRule ptr_rule(std::uint16_t lo, std::uint16_t hi, std::string_view p, RuleOutcome o) {
+    return OutcomeRule{lo, hi, ptr(p), std::nullopt, o};
+}
+OutcomeRule lit_rule(std::uint16_t lo, std::uint16_t hi, std::string_view p, RuleLiteral lit,
+                     RuleOutcome o) {
+    return OutcomeRule{lo, hi, ptr(p), std::move(lit), o};
+}
+
+ExtractionSpec json_spec(std::string name, std::string_view p, bool reference = false) {
+    ExtractionSpec e;
+    e.name = std::move(name);
+    e.source = ExtractionSource::JsonPointer;
+    e.pointer = ptr(p);
+    e.is_reference = reference;
+    return e;
+}
+ExtractionSpec header_spec(std::string name, std::string header, bool reference = false) {
+    ExtractionSpec e;
+    e.name = std::move(name);
+    e.source = ExtractionSource::ResponseHeader;
+    e.header = std::move(header);
+    e.is_reference = reference;
+    return e;
+}
+
+/// A valid class D mutation with the given rules. It must pass validation: the evaluator's
+/// precondition.
+RequestDefinition mutation(std::vector<OutcomeRule> rules, std::vector<std::uint16_t> not_processed = {},
+                           std::vector<ExtractionSpec> extraction = {}) {
+    RequestDefinition d;
+    d.id = "create_item";
+    d.effect = Effect::Mutation;
+    d.method = HttpMethod::Post;
+    d.path_segments = {Constant{"items"}};
+    d.rules = std::move(rules);
+    d.not_processed = std::move(not_processed);
+    d.extraction = std::move(extraction);
+    d.guarantee = NoGuaranteeDecl{};
+    const auto fault = validate_definition(d);
+    INFO("fixture fault at " << (fault ? fault->where : ""));
+    REQUIRE_FALSE(fault.has_value());
+    return d;
+}
+
+/// A valid plain read.
+RequestDefinition read(std::vector<OutcomeRule> rules) {
+    RequestDefinition d;
+    d.id = "get_item";
+    d.effect = Effect::Read;
+    d.method = HttpMethod::Get;
+    d.path_segments = {Constant{"items"}};
+    d.rules = std::move(rules);
+    const auto fault = validate_definition(d);
+    INFO("fixture fault at " << (fault ? fault->where : ""));
+    REQUIRE_FALSE(fault.has_value());
+    return d;
+}
+
+struct Resp {
+    int status = 200;
+    std::string body;
+    Hdrs headers;
+    bool not_identity = false;
+};
+
+EvalContext ctx() {
+    const std::chrono::system_clock::time_point now{std::chrono::seconds{1'000'000'000}};
+    return EvalContext{now, now + std::chrono::hours{1}};
+}
+
+ResponseVerdict eval(const RequestDefinition& d, const Resp& r) {
+    return evaluate_response(
+        d, CompleteResponse{r.status, HeaderView{r.headers}, r.body, r.not_identity}, ctx());
+}
+
+/// The outcome of `d` for a response of `status` with `body`, and whether a rule decided it.
+struct Got {
+    Out outcome;
+    bool by_rule;
+    std::optional<std::size_t> rule_index;
+    bool undecidable;
+};
+Got got(const RequestDefinition& d, int status, std::string body = "") {
+    const auto v = eval(d, Resp{status, std::move(body), {}, false});
+    return {v.evaluation.outcome, v.evaluation.by_rule, v.evaluation.rule_index,
+            v.evaluation.undecidable};
+}
+
+/// The same response and a status-only unmatched check: no rule matched.
+void check_unmatched(const Got& g, Out want) {
+    CHECK(g.outcome == want);
+    CHECK_FALSE(g.by_rule);
+    CHECK_FALSE(g.rule_index.has_value());
+    CHECK_FALSE(g.undecidable);
+}
+
+} // namespace
+
+TEST_CASE("T21 rules: first match wins, rule_index, by_rule", "[outbound_outcome]") {
+    const auto d = mutation({status_rule(200, 299, RuleOutcome::Delivered),
+                             ptr_rule(200, 299, "/x", RuleOutcome::Rejected)});
+    const auto g = got(d, 200);
+    CHECK(g.outcome == Out::Delivered);
+    CHECK(g.by_rule);
+    CHECK(g.rule_index == std::optional<std::size_t>{0});
+    CHECK_FALSE(g.undecidable);
+
+    // The first rule's range does not hold the status: the second decides, with its own index.
+    const auto d2 = mutation({status_rule(300, 399, RuleOutcome::EffectAssumed),
+                              status_rule(200, 299, RuleOutcome::Delivered)});
+    const auto g2 = got(d2, 204);
+    CHECK(g2.outcome == Out::Delivered);
+    CHECK(g2.rule_index == std::optional<std::size_t>{1});
+
+    // The range is inclusive at both ends and no rule reaches past it.
+    CHECK(got(d2, 200).by_rule);
+    CHECK(got(d2, 299).by_rule);
+    check_unmatched(got(d2, 199), Out::Ambiguous);
+    check_unmatched(got(mutation({status_rule(201, 202, RuleOutcome::Delivered)}), 203),
+                    Out::EffectAssumed);
+
+    // No rule matched: by_rule is false, there is no rule index.
+    check_unmatched(got(mutation({}), 200), Out::EffectAssumed);
+}
+
+TEST_CASE("T22 pointer rule: absent pointer is no match, present needs not null",
+          "[outbound_outcome]") {
+    const auto d = mutation({ptr_rule(200, 299, "/id", RuleOutcome::Delivered)});
+    for (const char* body : {R"({"id":"a"})", R"({"id":0})", R"({"id":""})", R"({"id":false})",
+                             R"({"id":{}})", R"({"id":[]})", R"({"id":1.5})"}) {
+        INFO(body);
+        const auto g = got(d, 200, body);
+        CHECK(g.outcome == Out::Delivered);
+        CHECK(g.by_rule);
+    }
+    // Absent, or present as null: no match, so the 2xx table decides (a mutation: assumed).
+    for (const char* body : {R"({"other":1})", R"({"id":null})", R"([])", R"(5)", R"("id")"}) {
+        INFO(body);
+        check_unmatched(got(d, 200, body), Out::EffectAssumed);
+    }
+    // The pointer is read at depth, through objects and arrays.
+    const auto deep = mutation({ptr_rule(200, 299, "/a/1/b", RuleOutcome::Delivered)});
+    CHECK(got(deep, 200, R"({"a":[0,{"b":1}]})").by_rule);
+    check_unmatched(got(deep, 200, R"({"a":[0,{"c":1}]})"), Out::EffectAssumed);
+    check_unmatched(got(deep, 200, R"({"a":[0]})"), Out::EffectAssumed);
+    // A status outside the rule's range never reads the body.
+    check_unmatched(got(d, 404, R"({"id":"a"})"), Out::Rejected);
+}
+
+TEST_CASE("T22b literal compare: string, int64, uint64 above INT64_MAX, float never, bool, null",
+          "[outbound_outcome]") {
+    const auto matches = [](RuleLiteral lit, const char* body) {
+        const auto d = mutation({lit_rule(200, 299, "/v", std::move(lit), RuleOutcome::Delivered)});
+        INFO(body);
+        return got(d, 200, body).by_rule;
+    };
+    // string: exact
+    CHECK(matches("ok"s, R"({"v":"ok"})"));
+    CHECK_FALSE(matches("ok"s, R"({"v":"OK"})"));
+    CHECK_FALSE(matches("ok"s, R"({"v":"ok "})"));
+    CHECK_FALSE(matches("ok"s, R"({"v":1})"));
+    CHECK_FALSE(matches("ok"s, R"({"v":null})"));
+    CHECK_FALSE(matches("ok"s, R"({})"));
+    CHECK_FALSE(matches(""s, R"({"v":null})"));
+    CHECK(matches(""s, R"({"v":""})"));
+    // int64: equal integers only
+    CHECK(matches(std::int64_t{5}, R"({"v":5})"));
+    CHECK(matches(std::int64_t{0}, R"({"v":0})"));
+    CHECK(matches(std::int64_t{-7}, R"({"v":-7})"));
+    CHECK_FALSE(matches(std::int64_t{5}, R"({"v":6})"));
+    CHECK_FALSE(matches(std::int64_t{5}, R"({"v":"5"})"));
+    CHECK_FALSE(matches(std::int64_t{5}, R"({"v":true})"));
+    CHECK_FALSE(matches(std::int64_t{5}, R"({"v":null})"));
+    // a float never matches, even one equal in value
+    CHECK_FALSE(matches(std::int64_t{5}, R"({"v":5.0})"));
+    CHECK_FALSE(matches(std::int64_t{0}, R"({"v":0.0})"));
+    CHECK_FALSE(matches(std::int64_t{5}, R"({"v":5e0})"));
+    // the int64 range limits
+    CHECK(matches(std::numeric_limits<std::int64_t>::max(), R"({"v":9223372036854775807})"));
+    CHECK(matches(std::numeric_limits<std::int64_t>::min(), R"({"v":-9223372036854775808})"));
+    // an unsigned value above INT64_MAX never matches any int64 literal (not -1, not min, not max)
+    for (const std::int64_t lit : {std::int64_t{-1}, std::numeric_limits<std::int64_t>::min(),
+                                   std::numeric_limits<std::int64_t>::max(), std::int64_t{0}}) {
+        CHECK_FALSE(matches(lit, R"({"v":18446744073709551615})"));
+        CHECK_FALSE(matches(lit, R"({"v":9223372036854775808})"));
+    }
+    // bool: equal bools only
+    CHECK(matches(true, R"({"v":true})"));
+    CHECK(matches(false, R"({"v":false})"));
+    CHECK_FALSE(matches(true, R"({"v":false})"));
+    CHECK_FALSE(matches(true, R"({"v":1})"));
+    CHECK_FALSE(matches(false, R"({"v":0})"));
+    CHECK_FALSE(matches(true, R"({"v":"true"})"));
+    // the null literal matches a PRESENT null only
+    CHECK(matches(std::monostate{}, R"({"v":null})"));
+    CHECK_FALSE(matches(std::monostate{}, R"({})"));
+    CHECK_FALSE(matches(std::monostate{}, R"({"v":0})"));
+    CHECK_FALSE(matches(std::monostate{}, R"({"v":""})"));
+}
+
+TEST_CASE("T22c pointer reads are const lookups: /-, /01, index, scalar step, document unchanged",
+          "[outbound_outcome]") {
+    const auto at = [](std::string_view p, const char* body) {
+        const auto d = mutation({ptr_rule(200, 299, p, RuleOutcome::Delivered)});
+        INFO(p << " in " << body);
+        return got(d, 200, body).by_rule;
+    };
+    const char* body = R"({"a":[10,20],"s":"text","n":null})";
+    CHECK(at("/a/0", body));
+    CHECK(at("/a/1", body));
+    CHECK_FALSE(at("/a/2", body));  // out of range
+    CHECK_FALSE(at("/a/-", body));  // the "past the end" token reads nothing
+    CHECK_FALSE(at("/a/00", body)); // not a canonical index
+    CHECK_FALSE(at("/a/01", body));
+    CHECK_FALSE(at("/a/+1", body));
+    CHECK_FALSE(at("/s/0", body)); // a step into a scalar
+    CHECK_FALSE(at("/s/x", body));
+    CHECK_FALSE(at("/n/x", body));
+    CHECK_FALSE(at("/a/x", body)); // a key on an array
+    CHECK_FALSE(at("/b", body));
+
+    // The document is not changed by a read of "/-" or "/01": checked on a const document the
+    // test holds, through extract_one (the same const lookup the evaluator uses).
+    const json doc = json::parse(body);
+    const json before = doc;
+    for (const char* p : {"/a/-", "/a/01", "/a/9", "/missing/x", "/s/0"}) {
+        const auto r = extract_one(json_spec("x", p), &doc, {});
+        INFO(p);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == ExtractFault::Absent);
+        CHECK(doc == before);
+    }
+}
+
+TEST_CASE("T23 201 with a body field gives Rejected by rule", "[outbound_outcome]") {
+    const auto d = mutation({lit_rule(200, 299, "/status", "failed"s, RuleOutcome::Rejected)});
+    const auto g = got(d, 201, R"({"status":"failed"})");
+    CHECK(g.outcome == Out::Rejected);
+    CHECK(g.by_rule);
+    CHECK(g.rule_index == std::optional<std::size_t>{0});
+    // The same status without the field is not a rejection: the table says an assumed effect.
+    check_unmatched(got(d, 201, R"({"status":"created"})"), Out::EffectAssumed);
+    check_unmatched(got(d, 201, R"({})"), Out::EffectAssumed);
+}
+
+TEST_CASE("T24 unmatched mutation: every status class", "[outbound_outcome]") {
+    const auto d = mutation({});
+    const std::vector<std::pair<int, Out>> table = {
+        {99, Out::Ambiguous},      {100, Out::Ambiguous},   {199, Out::Ambiguous},
+        {200, Out::EffectAssumed}, {204, Out::EffectAssumed}, {299, Out::EffectAssumed},
+        {300, Out::EffectAssumed}, {302, Out::EffectAssumed}, {399, Out::EffectAssumed},
+        {400, Out::Rejected},      {401, Out::AuthFailed},  {404, Out::Rejected},
+        {407, Out::Ambiguous},     {408, Out::Ambiguous},   {409, Out::Ambiguous},
+        {429, Out::Throttled},     {499, Out::Ambiguous},   {500, Out::Ambiguous},
+        {501, Out::Ambiguous},     {502, Out::Ambiguous},   {503, Out::Ambiguous},
+        {504, Out::Ambiguous},     {505, Out::Ambiguous},   {599, Out::Ambiguous},
+        {600, Out::Ambiguous},
+    };
+    for (const auto& [status, want] : table) {
+        INFO("status " << status);
+        check_unmatched(got(d, status), want);
+    }
+    // Every status from 0 to 700 against a hand-written oracle: the allow-listed 4xx are Rejected,
+    // 401 and 429 have their own rows, 2xx and 3xx are an assumed effect, and nothing else
+    // (every 1xx, every other 4xx, every 5xx, and a status outside 100-599) is anything but
+    // Ambiguous. Never Delivered, never NoEffect.
+    const std::set<int> rejected = {400, 403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 431};
+    for (int s = 0; s <= 700; ++s) {
+        Out want = Out::Ambiguous;
+        if (s >= 200 && s <= 399)
+            want = Out::EffectAssumed;
+        else if (rejected.contains(s))
+            want = Out::Rejected;
+        else if (s == 401)
+            want = Out::AuthFailed;
+        else if (s == 429)
+            want = Out::Throttled;
+        INFO("status " << s);
+        check_unmatched(got(d, s), want);
+    }
+}
+
+TEST_CASE("T24r unmatched read: every status class", "[outbound_outcome]") {
+    const auto d = read({});
+    const std::vector<std::pair<int, Out>> table = {
+        {99, Out::ReadFailed},  {100, Out::ReadFailed}, {199, Out::ReadFailed},
+        {200, Out::Delivered},  {204, Out::Delivered},  {299, Out::Delivered},
+        {300, Out::ReadFailed}, {302, Out::ReadFailed}, {399, Out::ReadFailed},
+        {400, Out::Rejected},   {401, Out::AuthFailed}, {404, Out::Rejected},
+        {407, Out::Rejected},   {408, Out::ReadFailed}, {409, Out::Rejected},
+        {425, Out::Rejected},   {429, Out::Throttled},  {499, Out::Rejected},
+        {500, Out::ReadFailed}, {503, Out::ReadFailed}, {599, Out::ReadFailed},
+        {600, Out::ReadFailed},
+    };
+    for (const auto& [status, want] : table) {
+        INFO("status " << status);
+        check_unmatched(got(d, status), want);
+    }
+    for (int s = 0; s <= 700; ++s) {
+        Out want = Out::ReadFailed;
+        if (s >= 200 && s <= 299)
+            want = Out::Delivered;
+        else if (s == 401)
+            want = Out::AuthFailed;
+        else if (s == 429)
+            want = Out::Throttled;
+        else if (s >= 400 && s <= 499 && s != 408)
+            want = Out::Rejected;
+        INFO("status " << s);
+        check_unmatched(got(d, s), want);
+    }
+}
+
+TEST_CASE("T25 401 and 429: defaults and rule overrides", "[outbound_outcome]") {
+    for (const bool is_mutation : {true, false}) {
+        const auto d = is_mutation ? mutation({}) : read({});
+        INFO(std::string(is_mutation ? "mutation" : "read"));
+        check_unmatched(got(d, 401), Out::AuthFailed);
+        check_unmatched(got(d, 429), Out::Throttled);
+    }
+    // A rule outranks the default, even when it says something else about 401 or 429.
+    const auto d = mutation({status_rule(401, 401, RuleOutcome::Ambiguous),
+                             status_rule(429, 429, RuleOutcome::Rejected)});
+    const auto a = got(d, 401);
+    CHECK(a.outcome == Out::Ambiguous);
+    CHECK(a.by_rule);
+    CHECK(a.rule_index == std::optional<std::size_t>{0});
+    const auto b = got(d, 429);
+    CHECK(b.outcome == Out::Rejected);
+    CHECK(b.by_rule);
+    CHECK(b.rule_index == std::optional<std::size_t>{1});
+    // A rule that says Throttled or AuthFailed is by rule, with the same outcome as the default.
+    const auto d2 = mutation({status_rule(429, 429, RuleOutcome::Throttled),
+                              status_rule(401, 401, RuleOutcome::AuthFailed)});
+    CHECK(got(d2, 429).by_rule);
+    CHECK(got(d2, 401).by_rule);
+}
+
+TEST_CASE("T26 not_processed: NoEffect; a rule outranks it; none on a read", "[outbound_outcome]") {
+    const auto d = mutation({}, {404, 422});
+    check_unmatched(got(d, 404), Out::NoEffect);
+    check_unmatched(got(d, 422), Out::NoEffect);
+    // A status not on the list follows the table.
+    check_unmatched(got(d, 400), Out::Rejected);
+    check_unmatched(got(d, 409), Out::Ambiguous);
+
+    // A rule outranks the list, whatever it says (UP10-10): 404 is in not_processed AND a rule
+    // reads 404 as Ambiguous; the rule wins.
+    const auto both = mutation({status_rule(404, 404, RuleOutcome::Ambiguous)}, {404});
+    const auto g = got(both, 404);
+    CHECK(g.outcome == Out::Ambiguous);
+    CHECK(g.by_rule);
+    CHECK(g.rule_index == std::optional<std::size_t>{0});
+    // A pointer rule that does not match leaves the list to decide.
+    const auto ptr_then_list = mutation({lit_rule(404, 404, "/e", "x"s, RuleOutcome::Ambiguous)}, {404});
+    check_unmatched(got(ptr_then_list, 404, R"({"e":"y"})"), Out::NoEffect);
+    CHECK(got(ptr_then_list, 404, R"({"e":"x"})").by_rule);
+    // A pointer rule that cannot be decided stops before the list is read.
+    const auto stop = got(ptr_then_list, 404, "");
+    CHECK(stop.outcome == Out::Ambiguous);
+    CHECK(stop.undecidable);
+
+    // A read has no not-processed list (the validator refuses one); a hand-built one is ignored.
+    auto r = read({});
+    r.not_processed = {404};
+    check_unmatched(got(r, 404), Out::Rejected);
+}
+
+TEST_CASE("T-3XX redirects: unmatched, Ambiguous rule, EffectAssumed rule, empty body with a "
+          "pointer rule",
+          "[outbound_outcome]") {
+    check_unmatched(got(mutation({}), 302), Out::EffectAssumed);
+    check_unmatched(got(read({}), 302), Out::ReadFailed);
+    const auto amb = mutation({status_rule(300, 399, RuleOutcome::Ambiguous)});
+    const auto a = got(amb, 301);
+    CHECK(a.outcome == Out::Ambiguous);
+    CHECK(a.by_rule);
+    const auto assumed = mutation({status_rule(300, 399, RuleOutcome::EffectAssumed)});
+    const auto b = got(assumed, 307);
+    CHECK(b.outcome == Out::EffectAssumed);
+    CHECK(b.by_rule);
+    // A pointer rule on a redirect with an empty body: the body is unusable, a mutation that is not
+    // 2xx is Ambiguous.
+    const auto with_ptr = mutation({ptr_rule(300, 399, "/location", RuleOutcome::EffectAssumed)});
+    const auto c = got(with_ptr, 302, "");
+    CHECK(c.outcome == Out::Ambiguous);
+    CHECK(c.undecidable);
+    CHECK_FALSE(c.by_rule);
+    // With a usable body it matches.
+    CHECK(got(with_ptr, 302, R"({"location":"/x"})").outcome == Out::EffectAssumed);
+}
+
+TEST_CASE("T-408 408 on a mutation is Ambiguous, by rule too", "[outbound_outcome]") {
+    check_unmatched(got(mutation({}), 408), Out::Ambiguous);
+    const auto d = mutation({status_rule(408, 408, RuleOutcome::Ambiguous)});
+    const auto g = got(d, 408);
+    CHECK(g.outcome == Out::Ambiguous);
+    CHECK(g.by_rule);
+    // On a read, 408 is a failed read.
+    check_unmatched(got(read({}), 408), Out::ReadFailed);
+}
+
+namespace {
+/// A mutation with a pointer rule on 2xx, one on 409 and one on 400, and a read with two.
+RequestDefinition body_rule_mutation() {
+    return mutation({lit_rule(200, 299, "/ok", true, RuleOutcome::Delivered),
+                     lit_rule(400, 400, "/e", "bad"s, RuleOutcome::Rejected),
+                     lit_rule(409, 409, "/error/code", "dup"s, RuleOutcome::Ambiguous)});
+}
+RequestDefinition body_rule_read() {
+    return read({lit_rule(200, 299, "/ok", true, RuleOutcome::Delivered),
+                 lit_rule(404, 404, "/e", "gone"s, RuleOutcome::Rejected)});
+}
+std::string nested(int depth) {
+    return std::string(static_cast<std::size_t>(depth), '[') +
+           std::string(static_cast<std::size_t>(depth), ']');
+}
+} // namespace
+
+TEST_CASE("T-B2 unusable body: duplicate key, non-identity, empty, too deep: mutation 2xx "
+          "EffectAssumed, mutation non-2xx Ambiguous, read ReadFailed, all undecidable",
+          "[outbound_outcome]") {
+    struct Body {
+        const char* what;
+        std::string text;
+        bool not_identity;
+    };
+    const std::vector<Body> bodies = {
+        {"duplicate key", R"({"ok":true,"ok":false})", false},
+        {"not identity", R"({"ok":true})", true},
+        {"empty", "", false},
+        {"too deep", nested(33), false},
+        {"malformed", R"({"ok":)", false},
+        {"over the cap", R"({"ok":true,"pad":")" + std::string(kMaxResponseBodyBytes, 'a') + R"("})", false},
+    };
+    const auto m = body_rule_mutation();
+    const auto r = body_rule_read();
+    for (const auto& b : bodies) {
+        INFO(b.what);
+        const auto resp = [&](int status) { return Resp{status, b.text, {}, b.not_identity}; };
+        for (const int status : {200, 201, 299}) {
+            const auto v = eval(m, resp(status)).evaluation;
+            INFO("mutation " << status);
+            CHECK(v.outcome == Out::EffectAssumed);
+            CHECK(v.undecidable);
+            CHECK_FALSE(v.by_rule);
+            CHECK_FALSE(v.rule_index.has_value());
+        }
+        for (const int status : {400, 409}) {
+            const auto v = eval(m, resp(status)).evaluation;
+            INFO("mutation " << status);
+            CHECK(v.outcome == Out::Ambiguous);
+            CHECK(v.undecidable);
+            CHECK_FALSE(v.by_rule);
+        }
+        for (const int status : {200, 404}) {
+            const auto v = eval(r, resp(status)).evaluation;
+            INFO("read " << status);
+            CHECK(v.outcome == Out::ReadFailed);
+            CHECK(v.undecidable);
+        }
+    }
+    // The positive twins: exactly at the cap, one level less deep, a clean object.
+    const std::string at_cap =
+        R"({"ok":true,"pad":")" + std::string(kMaxResponseBodyBytes - 20, 'a') + R"("})";
+    REQUIRE(at_cap.size() == kMaxResponseBodyBytes);
+    CHECK(got(m, 200, at_cap).by_rule);
+    CHECK(got(mutation({ptr_rule(200, 299, "/0", RuleOutcome::Delivered)}), 200, nested(32)).by_rule);
+    CHECK(got(m, 200, R"({"ok":true})").by_rule);
+}
+
+TEST_CASE("T-B2 a status-only rule before a pointer rule still decides", "[outbound_outcome]") {
+    const auto d = mutation({status_rule(200, 299, RuleOutcome::Delivered),
+                             lit_rule(200, 299, "/x", "y"s, RuleOutcome::Rejected)});
+    const auto g = got(d, 200, "");
+    CHECK(g.outcome == Out::Delivered);
+    CHECK(g.by_rule);
+    CHECK(g.rule_index == std::optional<std::size_t>{0});
+    CHECK_FALSE(g.undecidable);
+    // Reversed, the pointer rule is reached first and the evaluation stops there.
+    const auto rev = mutation({lit_rule(200, 299, "/x", "y"s, RuleOutcome::Rejected),
+                               status_rule(200, 299, RuleOutcome::Delivered)});
+    const auto h = got(rev, 200, "");
+    CHECK(h.outcome == Out::EffectAssumed);
+    CHECK(h.undecidable);
+    CHECK_FALSE(h.by_rule);
+}
+
+TEST_CASE("T-B2 a pointer rule outside the status range does not stop", "[outbound_outcome]") {
+    const auto d = mutation({lit_rule(409, 409, "/e", "x"s, RuleOutcome::Ambiguous),
+                             status_rule(200, 299, RuleOutcome::Delivered)});
+    // 200 with an unusable body: the 409 rule is skipped and the second rule decides.
+    const auto g = got(d, 200, "");
+    CHECK(g.outcome == Out::Delivered);
+    CHECK(g.by_rule);
+    CHECK(g.rule_index == std::optional<std::size_t>{1});
+    CHECK_FALSE(g.undecidable);
+    // No rule matches and none was needed: the table decides and nothing is undecidable.
+    const auto h = got(d, 500, "");
+    CHECK(h.outcome == Out::Ambiguous);
+    CHECK_FALSE(h.undecidable);
+    CHECK_FALSE(h.by_rule);
+}
+
+TEST_CASE("T-B2 retry_after is still filled on an undecidable 429", "[outbound_outcome]") {
+    const auto d = mutation({lit_rule(429, 429, "/e", "slow"s, RuleOutcome::Throttled)});
+    const auto v = eval(d, Resp{429, "", {{"Retry-After", "30"}}, false});
+    CHECK(v.evaluation.outcome == Out::Ambiguous); // R8: no status default is substituted
+    CHECK(v.evaluation.undecidable);
+    REQUIRE(v.evaluation.retry_after.has_value());
+    CHECK(v.evaluation.retry_after->delay == std::chrono::seconds{30});
+    CHECK(v.evaluation.retry_after->horizon == std::chrono::seconds{3600});
+    CHECK_FALSE(v.evaluation.retry_after->beyond_horizon);
+}
+
+TEST_CASE("T30b Retry-After fact on 200, 429, 503 and a 4xx", "[outbound_outcome]") {
+    const auto m = mutation({});
+    for (const int status : {200, 429, 503, 404, 302}) {
+        const auto v = eval(m, Resp{status, "", {{"retry-after", " 120 "}}, false});
+        INFO("status " << status);
+        REQUIRE(v.evaluation.retry_after.has_value());
+        CHECK(v.evaluation.retry_after->delay == std::chrono::seconds{120});
+        CHECK_FALSE(v.evaluation.retry_after->beyond_horizon);
+    }
+    // It never changes the outcome: 429 stays Throttled, 200 stays EffectAssumed.
+    CHECK(eval(m, Resp{429, "", {{"Retry-After", "5"}}, false}).evaluation.outcome == Out::Throttled);
+    CHECK(eval(m, Resp{200, "", {{"Retry-After", "5"}}, false}).evaluation.outcome ==
+          Out::EffectAssumed);
+    // A read carries it too.
+    const auto r = read({});
+    CHECK(eval(r, Resp{503, "", {{"Retry-After", "7200"}}, false}).evaluation.retry_after->beyond_horizon);
+    // The largest of several, an unreadable one ignored, none readable or absent: no fact.
+    const auto several = eval(m, Resp{429, "", {{"Retry-After", "10"}, {"X", "1"}, {"RETRY-AFTER", "90"},
+                                                {"Retry-After", "soon"}}, false});
+    REQUIRE(several.evaluation.retry_after.has_value());
+    CHECK(several.evaluation.retry_after->delay == std::chrono::seconds{90});
+    CHECK_FALSE(eval(m, Resp{429, "", {{"Retry-After", "soon"}}, false}).evaluation.retry_after.has_value());
+    CHECK_FALSE(eval(m, Resp{429, "", {}, false}).evaluation.retry_after.has_value());
+    // A delay longer than the request's life is a fact, not an action: the outcome is unchanged.
+    const auto beyond = eval(m, Resp{429, "", {{"Retry-After", "7200"}}, false});
+    CHECK(beyond.evaluation.outcome == Out::Throttled);
+    REQUIRE(beyond.evaluation.retry_after.has_value());
+    CHECK(beyond.evaluation.retry_after->beyond_horizon);
+}
+
+TEST_CASE("T27 reference extraction failure gives EffectAssumed", "[outbound_outcome]") {
+    const auto d = mutation({status_rule(200, 299, RuleOutcome::Delivered)}, {},
+                            {json_spec("ref", "/id", true), json_spec("count", "/n")});
+    // Both read: Delivered, the reference and the value kept apart.
+    const auto ok = eval(d, Resp{200, R"({"id":"abc","n":7})", {}, false});
+    CHECK(ok.evaluation.outcome == Out::Delivered);
+    CHECK(ok.extracted.reference == std::optional<std::string>{"abc"});
+    REQUIRE(ok.extracted.values.size() == 1);
+    CHECK(ok.extracted.values[0] == std::pair<std::string, std::string>{"count", "7"});
+    CHECK(ok.extracted.faults.empty());
+    // The reference is not a scalar: success status, unusable reference, so an assumed effect; the
+    // rule still decided (by_rule and rule_index are unchanged).
+    const auto bad = eval(d, Resp{200, R"({"id":{"x":1},"n":7})", {}, false});
+    CHECK(bad.evaluation.outcome == Out::EffectAssumed);
+    CHECK(bad.evaluation.by_rule);
+    CHECK(bad.evaluation.rule_index == std::optional<std::size_t>{0});
+    CHECK_FALSE(bad.evaluation.undecidable);
+    CHECK_FALSE(bad.extracted.reference.has_value());
+    REQUIRE(bad.extracted.faults.size() == 1);
+    CHECK(bad.extracted.faults[0] == std::pair<std::string, ExtractFault>{"ref", ExtractFault::NotScalar});
+    CHECK(bad.extracted.values.size() == 1); // the other value is still kept
+    // Absent, null, too long: each fails the reference.
+    CHECK(eval(d, Resp{200, R"({"n":7})", {}, false}).evaluation.outcome == Out::EffectAssumed);
+    CHECK(eval(d, Resp{200, R"({"id":null})", {}, false}).evaluation.outcome == Out::EffectAssumed);
+    CHECK(eval(d, Resp{200, R"({"id":")" + std::string(kMaxExtractedBytes + 1, 'a') + R"("})", {}, false})
+              .evaluation.outcome == Out::EffectAssumed);
+    CHECK(eval(d, Resp{200, R"({"id":")" + std::string(kMaxExtractedBytes, 'a') + R"("})", {}, false})
+              .evaluation.outcome == Out::Delivered);
+    // The 2xx body is unusable: JSON pointer specs are Absent, so the reference fails.
+    const auto none = eval(d, Resp{200, "", {}, false});
+    CHECK(none.evaluation.outcome == Out::EffectAssumed);
+    CHECK_FALSE(none.evaluation.undecidable); // the rule needed no body; only the extraction did
+}
+
+TEST_CASE("T27 header reference with an unusable body (B3): status-only rule 201 to delivered, "
+          "empty body, header reference present gives Delivered with reference set; the same "
+          "response without the header gives EffectAssumed; a JSON pointer reference on the same "
+          "empty body gives EffectAssumed",
+          "[outbound_outcome]") {
+    const auto hdr = mutation({status_rule(201, 201, RuleOutcome::Delivered)}, {},
+                              {header_spec("where", "Location", true)});
+    const auto with = eval(hdr, Resp{201, "", {{"location", "/items/9"}}, false});
+    CHECK(with.evaluation.outcome == Out::Delivered);
+    CHECK(with.evaluation.by_rule);
+    CHECK(with.extracted.reference == std::optional<std::string>{"/items/9"});
+    CHECK(with.extracted.faults.empty());
+    // The same, with a body the parser refuses: the header reference survives it.
+    const auto dup = eval(hdr, Resp{201, R"({"a":1,"a":2})", {{"Location", "/items/9"}}, false});
+    CHECK(dup.evaluation.outcome == Out::Delivered);
+    CHECK(dup.extracted.reference == std::optional<std::string>{"/items/9"});
+    const auto enc = eval(hdr, Resp{201, "{}", {{"Location", "/items/9"}}, true});
+    CHECK(enc.evaluation.outcome == Out::Delivered);
+
+    const auto without = eval(hdr, Resp{201, "", {}, false});
+    CHECK(without.evaluation.outcome == Out::EffectAssumed);
+    CHECK(without.evaluation.by_rule);
+    REQUIRE(without.extracted.faults.size() == 1);
+    CHECK(without.extracted.faults[0] ==
+          std::pair<std::string, ExtractFault>{"where", ExtractFault::Absent});
+
+    const auto json_ref = mutation({status_rule(201, 201, RuleOutcome::Delivered)}, {},
+                                   {json_spec("ref", "/id", true)});
+    const auto jr = eval(json_ref, Resp{201, "", {{"Location", "/items/9"}}, false});
+    CHECK(jr.evaluation.outcome == Out::EffectAssumed);
+    REQUIRE(jr.extracted.faults.size() == 1);
+    CHECK(jr.extracted.faults[0].second == ExtractFault::Absent);
+}
+
+TEST_CASE("T27 other extraction failures are faults, outcome unchanged", "[outbound_outcome]") {
+    const auto d = mutation({status_rule(200, 299, RuleOutcome::Delivered)}, {},
+                            {json_spec("a", "/a"), json_spec("b", "/b"), json_spec("c", "/c"),
+                             json_spec("d", "/d"), header_spec("h", "X-Trace")});
+    const auto v = eval(d, Resp{200,
+                                R"({"a":{},"b":"x\ny","c":")" + std::string(kMaxExtractedBytes + 1, 'z') +
+                                    R"(","d":true})",
+                                {{"X-Trace", "\xC3\x28"}},
+                                false});
+    CHECK(v.evaluation.outcome == Out::Delivered);
+    CHECK(v.evaluation.by_rule);
+    CHECK_FALSE(v.extracted.reference.has_value());
+    REQUIRE(v.extracted.values.size() == 1);
+    CHECK(v.extracted.values[0] == std::pair<std::string, std::string>{"d", "true"});
+    const std::vector<std::pair<std::string, ExtractFault>> faults = {
+        {"a", ExtractFault::NotScalar},
+        {"b", ExtractFault::ControlByte},
+        {"c", ExtractFault::TooLong},
+        {"h", ExtractFault::NotUtf8},
+    };
+    CHECK(v.extracted.faults == faults);
+    // No body at all: every JSON pointer spec is Absent, a header spec still reads its header.
+    const auto empty = eval(d, Resp{200, "", {{"X-Trace", "abc"}}, false});
+    CHECK(empty.evaluation.outcome == Out::Delivered);
+    REQUIRE(empty.extracted.values.size() == 1);
+    CHECK(empty.extracted.values[0] == std::pair<std::string, std::string>{"h", "abc"});
+    CHECK(empty.extracted.faults.size() == 4);
+    for (const auto& f : empty.extracted.faults)
+        CHECK(f.second == ExtractFault::Absent);
+}
+
+TEST_CASE("T28 extraction runs only on a Delivered mutation", "[outbound_outcome]") {
+    const std::vector<ExtractionSpec> spec = {json_spec("id", "/id", true), json_spec("n", "/n")};
+    const std::string body = R"({"id":"abc","n":7})";
+    const auto m = mutation({status_rule(200, 299, RuleOutcome::Delivered),
+                             status_rule(400, 400, RuleOutcome::Rejected)}, {404}, spec);
+    const auto extracted = [&](const RequestDefinition& d, int status) {
+        const auto v = eval(d, Resp{status, body, {}, false});
+        return std::pair{v.evaluation.outcome,
+                         v.extracted.reference.has_value() || !v.extracted.values.empty() ||
+                             !v.extracted.faults.empty()};
+    };
+    CHECK(extracted(m, 200) == std::pair{Out::Delivered, true});
+    // Rejected by rule, NoEffect by list, the table's Rejected and Ambiguous and Throttled,
+    // AuthFailed, a redirect's assumed effect: none extracts.
+    CHECK(extracted(m, 400) == std::pair{Out::Rejected, false});
+    CHECK(extracted(m, 404) == std::pair{Out::NoEffect, false});
+    CHECK(extracted(m, 403) == std::pair{Out::Rejected, false});
+    CHECK(extracted(m, 409) == std::pair{Out::Ambiguous, false});
+    CHECK(extracted(m, 429) == std::pair{Out::Throttled, false});
+    CHECK(extracted(m, 401) == std::pair{Out::AuthFailed, false});
+    CHECK(extracted(m, 302) == std::pair{Out::EffectAssumed, false});
+    CHECK(extracted(m, 500) == std::pair{Out::Ambiguous, false});
+    // An unmatched 2xx is an assumed effect and is not Delivered, so it does not extract either.
+    const auto unmatched = mutation({}, {}, spec);
+    CHECK(extracted(unmatched, 200) == std::pair{Out::EffectAssumed, false});
+    // A read never extracts: not on its Delivered, and not when its extraction was hand-built.
+    auto r = read({});
+    r.extraction = spec;
+    CHECK(extracted(r, 200) == std::pair{Out::Delivered, false});
+    // An undecidable evaluation does not extract.
+    const auto stop = mutation({lit_rule(200, 299, "/ok", true, RuleOutcome::Delivered)}, {}, spec);
+    CHECK(eval(stop, Resp{200, "", {}, false}).extracted.faults.empty());
+}
+
+TEST_CASE("T-A3 409 + /error/code gives Ambiguous by rule; 400 + /0/errorCode too; a class D "
+          "definition never gives NoEffect",
+          "[outbound_outcome]") {
+    const auto d = mutation({lit_rule(409, 409, "/error/code", "dup"s, RuleOutcome::Ambiguous),
+                             ptr_rule(400, 400, "/0/errorCode", RuleOutcome::Ambiguous)},
+                            {404});
+    const auto a = got(d, 409, R"({"error":{"code":"dup"}})");
+    CHECK(a.outcome == Out::Ambiguous);
+    CHECK(a.by_rule);
+    CHECK(a.rule_index == std::optional<std::size_t>{0});
+    const auto b = got(d, 400, R"([{"errorCode":"E1"}])");
+    CHECK(b.outcome == Out::Ambiguous);
+    CHECK(b.by_rule);
+    CHECK(b.rule_index == std::optional<std::size_t>{1});
+    // Without the vendor's code the table decides: 409 is Ambiguous anyway (not by rule), 400 is
+    // Rejected.
+    check_unmatched(got(d, 409, R"({"error":{"code":"other"}})"), Out::Ambiguous);
+    check_unmatched(got(d, 400, R"([{"other":1}])"), Out::Rejected);
+    // Class D with a not-processed list, and a rule that says Ambiguous for the same status: the
+    // rule outranks the list, so never NoEffect.
+    const auto c = mutation({status_rule(404, 404, RuleOutcome::Ambiguous)}, {404, 422});
+    CHECK(guarantee_class(*c.guarantee) == GuaranteeClass::None);
+    CHECK(got(c, 404).outcome == Out::Ambiguous);
+    CHECK(got(c, 404).by_rule);
+    CHECK(got(c, 422).outcome == Out::NoEffect); // the list, where no rule says otherwise
+}
+
+TEST_CASE("T-OUT to_contract: every rule outcome maps; no Conflict", "[outbound_outcome]") {
+    STATIC_REQUIRE(to_contract(RuleOutcome::Delivered) == Out::Delivered);
+    STATIC_REQUIRE(to_contract(RuleOutcome::Rejected) == Out::Rejected);
+    STATIC_REQUIRE(to_contract(RuleOutcome::AuthFailed) == Out::AuthFailed);
+    STATIC_REQUIRE(to_contract(RuleOutcome::Throttled) == Out::Throttled);
+    STATIC_REQUIRE(to_contract(RuleOutcome::Ambiguous) == Out::Ambiguous);
+    STATIC_REQUIRE(to_contract(RuleOutcome::EffectAssumed) == Out::EffectAssumed);
+    STATIC_REQUIRE_FALSE(to_contract(RuleOutcome::kCount).has_value());
+    STATIC_REQUIRE_FALSE(to_contract(static_cast<RuleOutcome>(200)).has_value());
+    // The contract outcomes: eight, and the two a rule cannot name are NoEffect and ReadFailed.
+    // There is no conflict outcome (1.1b has no conflict rule).
+    STATIC_REQUIRE(static_cast<std::size_t>(Out::kCount) == 8);
+    STATIC_REQUIRE(static_cast<std::size_t>(Out::NoEffect) == 6);
+    STATIC_REQUIRE(static_cast<std::size_t>(Out::ReadFailed) == 7);
+    for (std::size_t i = 0; i < static_cast<std::size_t>(RuleOutcome::kCount); ++i) {
+        const auto c = to_contract(static_cast<RuleOutcome>(i));
+        REQUIRE(c.has_value());
+        CHECK(static_cast<std::size_t>(*c) == i); // the first six enumerators line up by position
+    }
+}
+
+TEST_CASE("T-SWEEP rule outcome: every outcome maps and evaluates", "[outbound_outcome]") {
+    struct Case {
+        RuleOutcome rule;
+        std::uint16_t status;
+        Out want;
+    };
+    const Case cases[] = {
+        {RuleOutcome::Delivered, 200, Out::Delivered},   {RuleOutcome::Rejected, 400, Out::Rejected},
+        {RuleOutcome::AuthFailed, 401, Out::AuthFailed}, {RuleOutcome::Throttled, 429, Out::Throttled},
+        {RuleOutcome::Ambiguous, 409, Out::Ambiguous},   {RuleOutcome::EffectAssumed, 302, Out::EffectAssumed},
+    };
+    static_assert(std::size(cases) == static_cast<std::size_t>(RuleOutcome::kCount));
+    // The sweep runs every enumerator through the real dispatch: evaluate_response with a rule that
+    // names it, on a response whose unmatched answer is never the rule's.
+    const auto failed = yuzu::server::outbound::test::sweep_failures<RuleOutcome>([&](RuleOutcome e) {
+        const auto& c = cases[static_cast<std::size_t>(e)];
+        if (c.rule != e)
+            return false;
+        RequestDefinition d;
+        d.id = "sweep";
+        d.effect = Effect::Mutation;
+        d.method = HttpMethod::Post;
+        d.guarantee = NoGuaranteeDecl{};
+        d.rules = {status_rule(c.status, c.status, e)};
+        const auto v = eval(d, Resp{c.status, "", {}, false}).evaluation;
+        return v.by_rule && v.outcome == c.want && v.rule_index == std::optional<std::size_t>{0} &&
+               !v.undecidable;
+    });
+    CHECK(failed.empty());
+}
+
+TEST_CASE("T-OUT rule outcome: refusals and fail closed", "[outbound_outcome]") {
+    // A rule outcome outside the enum (a definition that was never validated): a mutation is
+    // Ambiguous, a read is ReadFailed, both undecidable and neither Delivered nor NoEffect.
+    for (const auto bad : {RuleOutcome::kCount, static_cast<RuleOutcome>(99)}) {
+        RequestDefinition m;
+        m.id = "bad_outcome";
+        m.effect = Effect::Mutation;
+        m.method = HttpMethod::Post;
+        m.guarantee = NoGuaranteeDecl{};
+        m.rules = {status_rule(200, 299, bad)};
+        const auto a = eval(m, Resp{200, "", {}, false}).evaluation;
+        CHECK(a.outcome == Out::Ambiguous);
+        CHECK(a.undecidable);
+        CHECK(a.by_rule);
+        CHECK(a.rule_index == std::optional<std::size_t>{0});
+
+        RequestDefinition r;
+        r.id = "bad_outcome_read";
+        r.effect = Effect::Read;
+        r.method = HttpMethod::Get;
+        r.rules = {status_rule(200, 299, bad)};
+        const auto b = eval(r, Resp{200, "", {}, false}).evaluation;
+        CHECK(b.outcome == Out::ReadFailed);
+        CHECK(b.undecidable);
+    }
+    // A read whose rule says Ambiguous or EffectAssumed (a mutation-only word): fail closed.
+    for (const auto word : {RuleOutcome::Ambiguous, RuleOutcome::EffectAssumed}) {
+        RequestDefinition r;
+        r.id = "read_mutation_word";
+        r.effect = Effect::Read;
+        r.method = HttpMethod::Get;
+        r.rules = {status_rule(404, 404, word)};
+        const auto v = eval(r, Resp{404, "", {}, false}).evaluation;
+        CHECK(v.outcome == Out::ReadFailed);
+        CHECK(v.undecidable);
+        CHECK(v.by_rule);
+    }
+    // A read with an extraction (refused by the validator) evaluates and extracts nothing.
+    auto read_ext = read({status_rule(200, 299, RuleOutcome::Delivered)});
+    read_ext.extraction = {json_spec("id", "/id", true)};
+    const auto v = eval(read_ext, Resp{200, R"({"id":"abc"})", {}, false});
+    CHECK(v.evaluation.outcome == Out::Delivered);
+    CHECK_FALSE(v.extracted.reference.has_value());
+    CHECK(v.extracted.values.empty());
+    CHECK(v.extracted.faults.empty());
+    // An effect outside the enum is neither read nor mutation: Ambiguous, undecidable.
+    RequestDefinition odd;
+    odd.id = "odd_effect";
+    odd.effect = Effect::kCount;
+    odd.rules = {status_rule(200, 299, RuleOutcome::Delivered)};
+    const auto o = eval(odd, Resp{200, "", {{"Retry-After", "3"}}, false}).evaluation;
+    CHECK(o.outcome == Out::Ambiguous);
+    CHECK(o.undecidable);
+    CHECK_FALSE(o.by_rule);
+    CHECK(o.retry_after.has_value());
+}
+
+TEST_CASE("T31e neutral definitions through evaluate_response", "[outbound_outcome]") {
+    // A create that answers 201 with a Location header, a record id in the body and a vendor error
+    // code; and an update with a not-processed list.
+    const auto create = mutation(
+        {lit_rule(200, 299, "/status", "failed"s, RuleOutcome::Rejected),
+         lit_rule(409, 409, "/error/code", "duplicate"s, RuleOutcome::Ambiguous),
+         status_rule(201, 201, RuleOutcome::Delivered),
+         status_rule(200, 200, RuleOutcome::Delivered)},
+        {}, {header_spec("where", "Location", true), json_spec("record", "/record/id")});
+    const auto ok = eval(create, Resp{201, R"({"record":{"id":42}})", {{"Location", "/items/42"}}, false});
+    CHECK(ok.evaluation.outcome == Out::Delivered);
+    CHECK(ok.evaluation.rule_index == std::optional<std::size_t>{2});
+    CHECK(ok.extracted.reference == std::optional<std::string>{"/items/42"});
+    REQUIRE(ok.extracted.values.size() == 1);
+    CHECK(ok.extracted.values[0] == std::pair<std::string, std::string>{"record", "42"});
+    const auto failed = eval(create, Resp{201, R"({"status":"failed"})", {{"Location", "/x"}}, false});
+    CHECK(failed.evaluation.outcome == Out::Rejected);
+    CHECK(failed.evaluation.rule_index == std::optional<std::size_t>{0});
+    CHECK(failed.extracted.reference == std::nullopt);
+    const auto dup = eval(create, Resp{409, R"({"error":{"code":"duplicate"}})", {}, false});
+    CHECK(dup.evaluation.outcome == Out::Ambiguous);
+    CHECK(dup.evaluation.by_rule);
+    // 200 with a rule but no Location: the reference fails, an assumed effect.
+    CHECK(eval(create, Resp{200, "{}", {}, false}).evaluation.outcome == Out::EffectAssumed);
+
+    const auto update = mutation({status_rule(204, 204, RuleOutcome::Delivered)}, {404, 422});
+    CHECK(got(update, 204).outcome == Out::Delivered);
+    CHECK(got(update, 404).outcome == Out::NoEffect);
+    CHECK(got(update, 500).outcome == Out::Ambiguous);
+    CHECK(got(update, 200).outcome == Out::EffectAssumed);
+
+    const auto lookup = read({lit_rule(200, 299, "/found", true, RuleOutcome::Delivered),
+                              status_rule(404, 404, RuleOutcome::Rejected)});
+    CHECK(got(lookup, 200, R"({"found":true})").outcome == Out::Delivered);
+    check_unmatched(got(lookup, 200, R"({"found":false})"), Out::Delivered);
+    CHECK(got(lookup, 404).by_rule);
+}
+
+TEST_CASE("contract rows: outcome tables", "[outbound_outcome]") {
+    STATIC_REQUIRE(rows_complete<RuleOutcome>(kRowsRuleOutcome));
+    STATIC_REQUIRE(rows_complete<ExtractionSource>(kRowsExtractionSource));
+    for (const auto& r : kRowsRuleOutcome) {
+        CHECK(r.positive_test == "T-SWEEP rule outcome: every outcome maps and evaluates");
+        CHECK(r.negative_test == "T-OUT rule outcome: refusals and fail closed");
+    }
+    for (const auto& r : kRowsExtractionSource) {
+        CHECK(r.positive_test == "T-SWEEP extraction source: every source extracts");
+        CHECK(r.negative_test == "T-EXT extraction source: faults per source");
+    }
+}

@@ -1,0 +1,212 @@
+#pragma once
+
+/// @file outbound_outcome_rules.hpp
+/// The response evaluator of the outbound REST engine (PR 1.1c-2): what one complete response
+/// means for the request that drew it, under the rules of that request's definition. It also
+/// reads the values a definition asks to keep (extraction) and, with the Retry-After reader
+/// (outbound_retry_after.hpp), states the vendor's request to slow down as a fact.
+///
+/// Pure: no I/O, no clock (`now` is passed in), no store, no transport and no secret type. The
+/// response is borrowed for one call. The evaluator keeps no state, so it may be called from
+/// several threads at once.
+///
+/// Precondition: the definition passed validate_definition. The functions here are still total on
+/// one that did not, in the sense of the next paragraph.
+///
+/// What evaluate_response does, in this order (the contract doc has the table):
+///   0. Retry-After is read from the headers of every response, whatever its status and outcome,
+///      and never changes the outcome.
+///   1. The rules, in order; the first rule whose status range holds the status and whose body
+///      condition holds decides. A rule with a pointer needs the response body as strict JSON
+///      (parse_strict, at most kMaxResponseBodyBytes), parsed at most once and only when such a
+///      rule is reached. If the body is not usable (empty, not identity-encoded, or refused by the
+///      parser), the rule cannot be decided and the evaluation stops: a mutation with a 2xx status
+///      is `EffectAssumed`, any other status on a mutation is `Ambiguous`, a read is `ReadFailed`,
+///      and `undecidable` is set. A rule whose status range does not hold the status is skipped
+///      and never stops the evaluation, whatever the body.
+///   2. A mutation whose not-processed list holds the status is `NoEffect`.
+///   3. Otherwise a fixed table by status. On a mutation only a rule can say `Delivered`: a 2xx or
+///      3xx status no rule matched is `EffectAssumed`; 401 is `AuthFailed`; 429 is `Throttled`; a
+///      status on the no-effect list of outbound_request_definition.hpp (kNoEffectStatuses) is
+///      `Rejected`; every other status, including every 1xx and 5xx and a status outside 100-599,
+///      is `Ambiguous` (one predicate with the validator: is_ambiguous_only_status). A read is
+///      `Delivered` on 2xx, `AuthFailed` on 401, `Throttled` on 429, `Rejected` on any other 4xx
+///      except 408, and `ReadFailed` otherwise.
+///   4. Extraction runs only when the outcome is `Delivered` and the definition is a mutation. A
+///      reference that cannot be read turns `Delivered` into `EffectAssumed`; any other value that
+///      cannot be read is a fault in `Extracted::faults` and the outcome stays.
+///
+/// A rule that yields `Ambiguous` has `by_rule` set: a vendor-specific ambiguity is a rule's
+/// word, not the table's. What an `Ambiguous` leads to (a wait for an operator, a probe) is the
+/// caller's, not decided here.
+///
+/// Fail closed on a definition that was not validated: a rule outcome outside the enum gives
+/// `Ambiguous` on a mutation and `ReadFailed` on a read, with `undecidable` set; on a read a rule
+/// that says `Ambiguous` or `EffectAssumed` is read the same way; an effect outside the enum gives
+/// `Ambiguous`; a read never extracts. Reads of the body go through `pointer_get` on a const
+/// document, which never throws a JSON error. Only an allocation failure (`std::bad_alloc`) can
+/// escape these functions.
+///
+/// The two enum dispatches of this file, `to_contract` and `extract_one`, are exhaustive switches
+/// with no default: a new enumerator is a compiler warning (-Wswitch) and a failed static_assert
+/// on its kRows table.
+
+#include <nlohmann/json.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "outbound_registry.hpp"
+#include "outbound_request_definition.hpp"
+#include "outbound_retry_after.hpp"
+
+namespace yuzu::server::outbound {
+
+/// What a response means for the request. There is no conflict outcome: 1.1b has no conflict rule.
+///   Delivered: the request took effect and is complete.
+///   Rejected: the vendor refused it; no effect.
+///   AuthFailed: the credential was refused.
+///   Throttled: the vendor asked us to slow down.
+///   Ambiguous: the response does not settle whether the request took effect.
+///   EffectAssumed: assume the effect happened (a redirect, or a success whose reference or body
+///                  could not be read, or a transport result that says the same).
+///   NoEffect: the request did not reach the vendor, or the vendor says it did not process it.
+///   ReadFailed: a read that did not return what it asked for.
+enum class ContractOutcome : std::uint8_t {
+    Delivered,
+    Rejected,
+    AuthFailed,
+    Throttled,
+    Ambiguous,
+    EffectAssumed,
+    NoEffect,
+    ReadFailed,
+    kCount
+};
+
+/// The contract outcome a rule's outcome names. nullopt for kCount and for a value outside the
+/// enum.
+[[nodiscard]] constexpr std::optional<ContractOutcome> to_contract(RuleOutcome outcome) noexcept {
+    switch (outcome) {
+    case RuleOutcome::Delivered:
+        return ContractOutcome::Delivered;
+    case RuleOutcome::Rejected:
+        return ContractOutcome::Rejected;
+    case RuleOutcome::AuthFailed:
+        return ContractOutcome::AuthFailed;
+    case RuleOutcome::Throttled:
+        return ContractOutcome::Throttled;
+    case RuleOutcome::Ambiguous:
+        return ContractOutcome::Ambiguous;
+    case RuleOutcome::EffectAssumed:
+        return ContractOutcome::EffectAssumed;
+    case RuleOutcome::kCount:
+        break;
+    }
+    return std::nullopt;
+}
+
+/// One complete response, borrowed for the call: its status, its headers in the order received,
+/// its body (a body over kMaxResponseBodyBytes is unusable, as strict JSON is) and whether the
+/// body was dropped because its encoding was not identity.
+struct CompleteResponse {
+    int status = 0;
+    HeaderView headers;
+    std::string_view body;
+    bool body_not_identity = false;
+};
+
+/// The verdict on one response.
+struct Evaluation {
+    ContractOutcome outcome = ContractOutcome::Ambiguous;
+    bool by_rule = false;                  ///< true only when a rule matched
+    std::optional<std::size_t> rule_index; ///< set exactly when by_rule is
+    bool undecidable = false; ///< a rule needed the body and it was unusable, or fail closed
+    /// Set whenever a readable Retry-After header exists, whatever the outcome.
+    std::optional<RetryAfter> retry_after;
+};
+
+/// Why one extraction gave no value. `kCount` is the number of codes, not a code.
+enum class ExtractFault : std::uint8_t {
+    Absent,      ///< no value there: a missing pointer, no usable body, a missing header
+    NotScalar,   ///< an object, an array, a float or null
+    TooLong,     ///< more than kMaxExtractedBytes
+    ControlByte, ///< a byte below 0x20 or DEL
+    NotUtf8,     ///< not well-formed UTF-8
+    kCount,
+};
+
+/// What extraction kept. A fault holds the extraction's name and the code, never a value.
+struct Extracted {
+    /// The values that were read, in definition order, without the reference.
+    std::vector<std::pair<std::string, std::string>> values;
+    /// The value of the extraction that is the reference to the vendor's record, when it was read.
+    std::optional<std::string> reference;
+    std::vector<std::pair<std::string, ExtractFault>> faults;
+};
+
+struct ResponseVerdict {
+    Evaluation evaluation;
+    Extracted extracted;
+};
+
+/// THE entry point: the verdict on `response` under `def`, with `ctx` for Retry-After. See the
+/// file comment for the order of the steps.
+[[nodiscard]] ResponseVerdict evaluate_response(const RequestDefinition& def,
+                                                const CompleteResponse& response,
+                                                const EvalContext& ctx);
+
+/// One value from a response, as text. A JsonPointer spec reads `scope` (a null `scope` gives
+/// Absent): a string as it is, an integer as decimal, a bool as `true` or `false`; an object, an
+/// array, a float or null is NotScalar; a missing pointer is Absent. A ResponseHeader spec reads
+/// `headers` only, never `scope`: the first header whose name equals the spec's, ignoring case, as
+/// opaque text (never parsed as a URL or a date); none is Absent. A value is then refused as
+/// TooLong (over kMaxExtractedBytes), ControlByte (a byte below 0x20 or DEL), or NotUtf8, in that
+/// order. A spec whose source is outside the enum gives Absent.
+[[nodiscard]] std::expected<std::string, ExtractFault>
+extract_one(const ExtractionSpec& spec, const nlohmann::json* scope, HeaderView headers);
+
+// --- contract rows ---------------------------------------------------------------------------
+// One table per enum that this file dispatches on. rows_complete proves each enumerator has a row
+// at compile time; the two tests named in each row exercise every enumerator through
+// evaluate_response and extract_one; the seam lexical gate checks each title is a real test case.
+
+inline constexpr ContractRow kRowsRuleOutcome[] = {
+    {static_cast<std::uint8_t>(RuleOutcome::Delivered),
+     "T-SWEEP rule outcome: every outcome maps and evaluates",
+     "T-OUT rule outcome: refusals and fail closed"},
+    {static_cast<std::uint8_t>(RuleOutcome::Rejected),
+     "T-SWEEP rule outcome: every outcome maps and evaluates",
+     "T-OUT rule outcome: refusals and fail closed"},
+    {static_cast<std::uint8_t>(RuleOutcome::AuthFailed),
+     "T-SWEEP rule outcome: every outcome maps and evaluates",
+     "T-OUT rule outcome: refusals and fail closed"},
+    {static_cast<std::uint8_t>(RuleOutcome::Throttled),
+     "T-SWEEP rule outcome: every outcome maps and evaluates",
+     "T-OUT rule outcome: refusals and fail closed"},
+    {static_cast<std::uint8_t>(RuleOutcome::Ambiguous),
+     "T-SWEEP rule outcome: every outcome maps and evaluates",
+     "T-OUT rule outcome: refusals and fail closed"},
+    {static_cast<std::uint8_t>(RuleOutcome::EffectAssumed),
+     "T-SWEEP rule outcome: every outcome maps and evaluates",
+     "T-OUT rule outcome: refusals and fail closed"},
+};
+static_assert(rows_complete<RuleOutcome>(kRowsRuleOutcome));
+
+inline constexpr ContractRow kRowsExtractionSource[] = {
+    {static_cast<std::uint8_t>(ExtractionSource::JsonPointer),
+     "T-SWEEP extraction source: every source extracts",
+     "T-EXT extraction source: faults per source"},
+    {static_cast<std::uint8_t>(ExtractionSource::ResponseHeader),
+     "T-SWEEP extraction source: every source extracts",
+     "T-EXT extraction source: faults per source"},
+};
+static_assert(rows_complete<ExtractionSource>(kRowsExtractionSource));
+
+} // namespace yuzu::server::outbound
