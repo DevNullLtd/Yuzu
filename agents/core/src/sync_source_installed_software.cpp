@@ -928,11 +928,13 @@ ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
     // walked), which keeps what the server holds. A slice end with no cursor row is a pass given up: a budget.
     const bool sweep_constrained = read.sweep.level == Level::constrained;
     bool limited = false;
+    bool busy = false; // a slice the device's load ended, with its rows and cursor
     if (sweep_constrained) {
         const std::string_view cause = cause_of(read.sweep.tokens);
         limited = cause == kComponentBudgetTime || cause == kComponentBudgetEntries ||
                   (cause == kComponentSliceEnd && !continues);
-        if (!limited && !(cause == kComponentSliceEnd && continues))
+        busy = cause == kComponentDeviceBusy && continues;
+        if (!limited && !busy && !(cause == kComponentSliceEnd && continues))
             return status_only(Status::constrained,
                                cause.empty() || cause == "-" ? "constrained" : std::string(cause));
     } else if (continues) {
@@ -974,7 +976,8 @@ ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
             read.kinds[i].part = requested[i] && read.kinds[i].status.level != Level::unsupported;
     std::string cursor = std::move(read.cursor);
     ComponentAnswer a = compose_component_answer(std::move(read), requested, limited);
-    if (continues)
+    a.device_busy = busy;
+    if (continues && !busy)
         a.cursor = std::move(cursor);
     return a;
 }
@@ -1274,9 +1277,9 @@ struct CollectorState {
     // last one handed back, their rows gathered and the last one's token (the pass's verdict so far) the
     // collection's. A cursor is held here between two calls only: never logged, cached or stored. A slice
     // that ended without an answer, or that is not an answer, ends the collection status-only, so the stored
-    // rows are kept. A pass still going at the slice or time bound, or whose next slice is refused (another
-    // walk, a busy device), sends the rows it gathered with every kind that has a leg partial and `lim=1`;
-    // a refusal of the first slice walked nothing and is status-only.
+    // rows are kept. A pass still going at the slice or time bound, whose next slice is refused (another
+    // walk, a busy device) or whose slice the device's load ended, sends the rows it gathered with every kind
+    // that has a leg partial and `lim=1`; a refusal of the first slice walked nothing and is status-only.
     ComponentCollected dispatch_components(const ComponentKindSet& requested) {
         ComponentCollected c;
         std::string kinds;
@@ -1328,6 +1331,11 @@ struct CollectorState {
             }
             std::ranges::move(a.rows, std::back_inserter(rows));
             c.token = std::move(a.token);
+            if (a.device_busy) {
+                spdlog::info("sync: components pass ended unfinished, the device was busy after {} slice(s)", slice);
+                c.token = unfinished_token(c.token, requested);
+                break;
+            }
             cursor = std::move(a.cursor);
             if (cursor.empty())
                 break;

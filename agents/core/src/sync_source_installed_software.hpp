@@ -275,7 +275,8 @@ inline constexpr std::string_view kComponentBudgetEntries = "budget_entries";
 /// against the plugin's to_token(Stop).
 inline constexpr std::string_view kComponentSliceEnd = "slice_end";
 /// The causes of a sweep row that refuses a slice before anything is walked, the row standing alone: another
-/// walk holds the slot, the device is busy, the cursor is not believed. Pinned against the plugin's.
+/// walk holds the slot, the device is busy, the cursor is not believed. device_busy is also the cause of a slice
+/// the device's load ended part-way (kind rows and a cursor row follow). Pinned against the plugin's.
 inline constexpr std::string_view kComponentWalkInProgress = "walk_in_progress";
 inline constexpr std::string_view kComponentDeviceBusy = "device_busy";
 inline constexpr std::string_view kComponentBadCursor = "bad_cursor";
@@ -323,6 +324,10 @@ struct ComponentAnswer {
     /// constrained only: the slice was refused before anything was walked (kComponentWalkInProgress,
     /// kComponentDeviceBusy, kComponentBadCursor); `token` is that cause.
     bool refused{false};
+    /// ok only: the device's load ended this slice part-way (its sweep row says kComponentDeviceBusy beside
+    /// kind rows and a cursor row). The rows are kept and the cursor is not handed on: the collection ends
+    /// unfinished and the next cycle starts the pass again.
+    bool device_busy{false};
     /// The answer declared no completeness: the collector counts it, as it does for a table row.
     bool completeness_unknown{false};
 };
@@ -372,7 +377,9 @@ YUZU_EXPORT ComponentAnswer compose_component_answer(ComponentSweepRead read,
 /// `malformed`; (h) compose_component_answer. Before (c), a sweep row alone (no kind row) that is constrained
 /// with one of the three refusal causes is a refused slice: `constrained`, that cause, `refused`. A kComponentSliceEnd sweep row with a cursor row is a slice of
 /// a pass that goes on: its answer is ok with the rows it holds and the cursor to hand the next call; one
-/// without a cursor row is a pass given up, read as a shared budget (`lim=1`). A gap, or a coverage row that
+/// without a cursor row is a pass given up, read as a shared budget (`lim=1`). A kComponentDeviceBusy sweep
+/// row with kind rows and a cursor row is a slice the device ended: ok with the rows it holds, `device_busy`
+/// set and no cursor to hand on. A gap, or a coverage row that
 /// says partial, beside requested kinds that are all supported marks every one of them part: the answer does
 /// not say which kind it was. A busy, rejected or timed-out call never reaches here.
 YUZU_EXPORT ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,

@@ -8352,6 +8352,21 @@ TEST_CASE("component sweep: a slice refused before anything was walked is its ca
         all);
     CHECK(walked.token == "device_busy");
     CHECK_FALSE(walked.refused);
+
+    // beside the kind rows and a cursor row it is a slice the device ended: its rows are kept, the cursor is not
+    // handed on, and the answer says so
+    const auto ended = classify_component_sweep(
+        slice_call(nl({"status|sweep|constrained|linux:components:device_busy",
+                       "status|java|constrained|linux:components:device_busy", "status|python|supported|-",
+                       "status|node|supported|-", "status|native|supported|-", kJavaRow, kCoveragePartial,
+                       "cursor|cc1.AAAA.BBBB"}),
+                   kConstrained, kPartial),
+        all);
+    CHECK(ended.status == Status::ok);
+    CHECK(ended.device_busy);
+    CHECK(ended.cursor.empty());
+    CHECK(ended.rows.size() == 1);
+    CHECK_FALSE(ended.refused);
 }
 
 namespace {
@@ -8362,6 +8377,14 @@ FakeComponent::Scripted slice_step(const CompFix& row, std::string_view cursor, 
     return {nl({"status|sweep|constrained|linux:components:slice_end", "status|java|constrained|linux:components:slice_end",
                 "status|python|supported|-", "status|node|supported|-", "status|native|supported|-", row.line(),
                 "coverage|partial|slices=" + std::to_string(n) + "|prior_gaps=0|consistency=single_pass",
+                "cursor|" + std::string(cursor)}),
+            true};
+}
+// One slice the device's load ended: the same rows and cursor, the cause is the device's.
+FakeComponent::Scripted busy_step(const CompFix& row, std::string_view cursor, std::size_t n) {
+    return {nl({"status|sweep|constrained|linux:components:device_busy", "status|java|constrained|linux:components:device_busy",
+                "status|python|supported|-", "status|node|supported|-", "status|native|supported|-", row.line(),
+                "coverage|partial|slices=" + std::to_string(n) + "|prior_gaps=0|consistency=not_a_snapshot",
                 "cursor|" + std::string(cursor)}),
             true};
 }
@@ -8419,6 +8442,27 @@ TEST_CASE("component facet: a slice refused after the first ends the pass unfini
         CHECK(run.comp->status == "full");
         CHECK(run.comp->token == kAllPart);
         CHECK(run.comp->comps == std::vector<std::string>{kJar.body()});
+    }
+}
+
+TEST_CASE("component facet: a slice the device ended keeps its rows and ends the collection unfinished, handing on no cursor",
+          "[sync][collector][component]") {
+    for (const bool first : {true, false}) {
+        INFO((first ? "the first slice" : "a later slice"));
+        fake_all_supported();
+        Collector c(component_plugins(), must_complete_tuning());
+        release_hold(c);
+        g_comp.script = first ? std::vector<FakeComponent::Scripted>{busy_step(kJar, "cc1.S1.T", 1)}
+                              : std::vector<FakeComponent::Scripted>{slice_step(kJar, "cc1.S1.T", 1),
+                                                                      busy_step(kPy, "cc1.S2.T", 2)};
+        const auto run = run_cycle(c, true);
+        CHECK(g_comp.calls == (first ? 1 : 2)); // no slice follows the busy one
+        REQUIRE(run.comp.has_value());
+        CHECK(run.comp->status == "full");
+        CHECK(run.comp->token == kAllPart);
+        CHECK(sorted_bodies(run.comp->comps) == (first ? bodies({kJar}) : bodies({kJar, kPy})));
+        for (const auto& [key, value] : c.kv)
+            CHECK(value.find("cc1.") == std::string::npos);
     }
 }
 
