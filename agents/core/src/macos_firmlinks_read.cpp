@@ -6,6 +6,7 @@
 #include <yuzu/agent/bounded_single_flight.hpp>
 
 #if defined(__APPLE__)
+#include <macos_name_fold.hpp>
 #include <posix_secure_read.hpp>
 
 #include <sys/stat.h>
@@ -41,11 +42,7 @@ bool same_directory(const std::string& a, const std::string& b) {
 
 /// The whole OS side, on the worker: nothing unless the list lies on the root mount, then read, parse, filter, verify.
 Verified read_verified_firmlinks(const std::vector<std::string>& mount_points) {
-    std::string_view list_mount;
-    for (const std::string& m : mount_points)
-        if (yuzu::shared::detail::path_on_or_under(kFirmlinksList, m) && m.size() > list_mount.size())
-            list_mount = m;
-    if (list_mount != "/")
+    if (!yuzu::shared::firmlink_list_on_root(mount_points, &yuzu::shared::macos_mount_fold))
         return std::nullopt;
     const yuzu::shared::FileRead file = yuzu::shared::read_file_no_follow(kFirmlinksList, kMaxListBytes);
     if (!file.ok())
@@ -53,7 +50,9 @@ Verified read_verified_firmlinks(const std::vector<std::string>& mount_points) {
     const auto pairs = yuzu::shared::parse_firmlinks(file.data);
     if (!pairs)
         return std::nullopt;
-    return yuzu::shared::verified_firmlinks(yuzu::shared::probeable_firmlinks(*pairs, mount_points), &same_directory);
+    return yuzu::shared::verified_firmlinks(yuzu::shared::probeable_firmlinks(*pairs, mount_points,
+                                                                          &yuzu::shared::macos_mount_fold),
+                                            &same_directory);
 }
 
 #else

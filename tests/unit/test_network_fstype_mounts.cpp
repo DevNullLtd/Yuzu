@@ -2,6 +2,7 @@
 // agents/shared/network_fstype.hpp: fixture text in, entries out, no I/O.
 #include <catch2/catch_test_macros.hpp>
 
+#include <macos_name_fold.hpp>
 #include <network_fstype.hpp>
 
 #include <algorithm>
@@ -581,6 +582,28 @@ TEST_CASE("probeable_firmlinks: a mount listed with a trailing slash or in anoth
     CHECK(macos_mount_spelling("/Volumes/NAS//") == "/volumes/nas");
     CHECK(macos_mount_spelling("/") == "/");
 }
+
+TEST_CASE("firmlink_list_on_root: a list under any other mount is not read, however the mount is spelled",
+          "[network_fstype][firmlinks]") {
+    const auto on_root = [](std::vector<std::string> mounts) {
+        return yuzu::shared::firmlink_list_on_root(mounts, &macos_mount_spelling);
+    };
+    CHECK(on_root({"/", "/System/Volumes/Data", "/usr/local"}));
+    CHECK_FALSE(on_root({"/", "/usr/share"}));
+    CHECK_FALSE(on_root({"/", "/USR/Share/"}));
+    CHECK_FALSE(on_root({"/usr"})); // no root mount listed
+}
+
+#if defined(__APPLE__)
+TEST_CASE("firmlinks: the list guard and the pair filter fold a mount's name as the plan does",
+          "[network_fstype][firmlinks]") {
+    // a system path written precomposed, the mount over it listed decomposed and in another case
+    const auto list = *parse_firmlinks("/Caf\xC3\xA9\tcafe\n");
+    const std::vector<std::string> mounts{"/", "/System/Volumes/Data", "/cafe\xCC\x81"};
+    CHECK(probeable_firmlinks(list, mounts).size() == 1); // the ASCII-only spelling does not equate them
+    CHECK(probeable_firmlinks(list, mounts, &yuzu::shared::macos_mount_fold).empty());
+}
+#endif
 
 TEST_CASE("verified_firmlinks: only a pair whose two sides are one directory is kept, and each side is asked about once",
           "[network_fstype][firmlinks]") {

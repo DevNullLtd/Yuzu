@@ -1698,3 +1698,14 @@ TEST_CASE("file_search volumes: a root above, at or below a share is judged by b
         }
     }
 }
+
+TEST_CASE("file_search volumes: the firmlink read is given both spellings of every share",
+          "[file_search][file_search_volumes][firmlinks]") {
+    // a share over the list's directory, listed only under the Data volume
+    Mounts m = boot_container();
+    m.add("/System/Volumes/Data/usr/share", "nfs4", "9:9", "/", "server:/share");
+    const Strs probe = fsr::firmlink_probe_mounts(m.table());
+    CHECK(std::ranges::find(probe, "/usr/share") != probe.end());
+    CHECK(std::ranges::find(probe, "/System/Volumes/Data/usr/share") != probe.end());
+    CHECK_FALSE(yuzu::shared::firmlink_list_on_root(probe, &yuzu::shared::macos_mount_spelling));
+}

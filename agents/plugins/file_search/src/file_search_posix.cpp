@@ -103,16 +103,12 @@ namespace {
 verified_firmlinks_of(const std::string& root, const yuzu::shared::MountTable& table) {
     if (root != "/" && root != fsr::kAllVolumesRoot)
         return std::nullopt;
-    std::vector<std::string> mount_points;
-    mount_points.reserve(table.entries.size());
-    bool has_data_volume = false;
-    for (const yuzu::shared::MountEntry& e : table.entries) {
-        has_data_volume = has_data_volume || e.mount_point == yuzu::shared::kMacosDataVolume;
-        mount_points.push_back(e.mount_point);
-    }
-    if (!has_data_volume)
+    if (std::ranges::none_of(table.entries, [](const yuzu::shared::MountEntry& e) {
+            return e.mount_point == yuzu::shared::kMacosDataVolume;
+        }))
         return std::nullopt;
-    auto answer = yuzu::agent::read_macos_firmlinks(mount_points, yuzu::agent::kFirmlinksReadDeadline);
+    auto answer = yuzu::agent::read_macos_firmlinks(yuzu::shared::file_search::firmlink_probe_mounts(table),
+                                                    yuzu::agent::kFirmlinksReadDeadline);
     if (answer.status != yuzu::agent::BoundedStatus::Completed)
         return std::nullopt;
     return std::move(answer.verified);

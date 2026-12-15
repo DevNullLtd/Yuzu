@@ -600,8 +600,8 @@ enum class OverlayBacking {
 
 /// A macOS mount path as the plan and the firmlink probe compare it: trailing slashes dropped (`/` stays) and ASCII
 /// letters lower-cased, because the default APFS and HFS+ volumes are case-insensitive (`/Volumes/NAS` is
-/// `/volumes/nas`). The plan adds the NFC-plus-case fold of macos_name_fold.hpp on Apple builds, the rule the checked
-/// file read judges a refused mount by.
+/// `/volumes/nas`). On Apple builds macos_mount_fold (macos_name_fold.hpp) adds the NFC-plus-case fold, the rule the
+/// checked file read judges a refused mount by.
 [[nodiscard]] inline std::string macos_mount_spelling(std::string_view path) {
     while (path.size() > 1 && path.back() == '/')
         path.remove_suffix(1);
@@ -612,28 +612,42 @@ enum class OverlayBacking {
     return out;
 }
 
+/// How a macOS mount path is compared: macos_mount_spelling, or macos_mount_fold (macos_name_fold.hpp) on Apple builds.
+using MountSpell = std::string (*)(std::string_view);
+
+namespace detail {
+
+/// The longest of `mounts` at or above `path`, both in `spell`; empty when none is.
+[[nodiscard]] inline std::string longest_mount_above(std::string_view path, std::span<const std::string> mounts,
+                                                     MountSpell spell) {
+    const std::string spelled = spell(path);
+    std::string best;
+    for (const std::string& listed : mounts)
+        if (std::string m = spell(listed); path_on_or_under(spelled, m) && m.size() > best.size())
+            best = std::move(m);
+    return best;
+}
+
+} // namespace detail
+
+/// True when the system's firmlink list lies on the root mount: a list under any other mount (a share or a disk
+/// mounted over its directory) is never read.
+[[nodiscard]] inline bool firmlink_list_on_root(std::span<const std::string> mount_points, MountSpell spell) {
+    return detail::longest_mount_above("/usr/share/firmlinks", mount_points, spell) == "/";
+}
+
 /// The pairs of `pairs` worth looking up: the longest mount point at or above the system side is `/` and the longest
-/// at or above the data side is the Data volume, on component boundaries and in macos_mount_spelling, so a mount
+/// at or above the data side is the Data volume, on component boundaries and in `spell`, so a mount
 /// listed with a trailing slash or in another case is still the mount. A side that is, or lies under, any other
 /// mount (a network mount, an autofs home) is never looked up, so the verification never opens a directory on one.
 [[nodiscard]] inline std::vector<Firmlink> probeable_firmlinks(const std::vector<Firmlink>& pairs,
-                                                               std::span<const std::string> mount_points) {
-    std::vector<std::string> mounts;
-    mounts.reserve(mount_points.size());
-    for (const std::string& m : mount_points)
-        mounts.push_back(macos_mount_spelling(m));
-    const std::string data_volume = macos_mount_spelling(kMacosDataVolume);
-    const auto longest_above = [&](const std::string& path) {
-        std::string_view best;
-        const std::string spelled = macos_mount_spelling(path);
-        for (const std::string& m : mounts)
-            if (detail::path_on_or_under(spelled, m) && m.size() > best.size())
-                best = m;
-        return std::string{best};
-    };
+                                                               std::span<const std::string> mount_points,
+                                                               MountSpell spell = &macos_mount_spelling) {
+    const std::string data_volume = spell(kMacosDataVolume);
     std::vector<Firmlink> out;
     for (const Firmlink& link : pairs)
-        if (longest_above(link.system) == "/" && longest_above(firmlink_data_path(link)) == data_volume)
+        if (detail::longest_mount_above(link.system, mount_points, spell) == "/" &&
+            detail::longest_mount_above(firmlink_data_path(link), mount_points, spell) == data_volume)
             out.push_back(link);
     return out;
 }

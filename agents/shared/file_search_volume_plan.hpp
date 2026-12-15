@@ -450,17 +450,17 @@ inline constexpr std::string_view kWindowsRemoteDrive = "remote";
 inline constexpr std::string_view kUnreadableVolume = "unreadable";
 
 namespace detail {
-/// The spelling the plan compares mount paths in. macOS: macos_mount_spelling (trailing slashes dropped, ASCII case
-/// folded) and, on Apple builds, the NFC-plus-case fold of macos_name_fold.hpp, the rule the checked file read judges a
-/// refused mount by; every other OS: as given. Comparison only: a unit keeps the mount point as the table lists it.
+/// The spelling the plan compares mount paths in. macOS: macos_mount_fold on Apple builds (trailing slashes dropped,
+/// NFC and case folded, the rule the checked file read judges a refused mount by), macos_mount_spelling (ASCII case
+/// only) elsewhere; every other OS: as given. Comparison only: a unit keeps the mount point as the table lists it.
 [[nodiscard]] inline std::string plan_spelling(Os os, std::string_view path) {
     if (os != Os::macos)
         return std::string{path};
-    std::string spelled = yuzu::shared::macos_mount_spelling(path);
 #if defined(__APPLE__)
-    spelled = yuzu::shared::macos_canonical_name(spelled);
+    return yuzu::shared::macos_mount_fold(path);
+#else
+    return yuzu::shared::macos_mount_spelling(path);
 #endif
-    return spelled;
 }
 } // namespace detail
 
@@ -499,6 +499,17 @@ struct NetworkSpelling {
         for (std::size_t i = 0; i < both.size(); ++i)
             out.push_back({std::move(both[i]), &e, i != 0});
     }
+    return out;
+}
+
+/// The mount paths the macOS firmlink read is given: every listed mount point and both spellings of every share, so
+/// neither its list guard nor its pair filter looks up a directory on a share.
+[[nodiscard]] inline std::vector<std::string> firmlink_probe_mounts(const yuzu::shared::MountTable& table) {
+    std::vector<std::string> out;
+    for (const auto& e : table.entries)
+        out.push_back(e.mount_point);
+    for (NetworkSpelling& n : network_spellings(table, Os::macos))
+        out.push_back(std::move(n.path));
     return out;
 }
 
