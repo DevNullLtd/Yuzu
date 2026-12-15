@@ -44,7 +44,8 @@ Owner: `server/core/src/outbound_encoders.hpp`.
 - Query name (a constant): non-empty, unreserved bytes only.
 - Header value: every control byte including HTAB, every byte of 0x80 or above, and leading or
   trailing space are refused.
-- Header name: `is_token`, an RFC 9110 token (tchar), 1 to 256 bytes.
+- Header name: `is_token`, an RFC 9110 token (tchar), 1 to 256 bytes. A request header name
+  (a definition's header or the wire key header) may not contain `_`.
 - Path join and prefix check: no decode rounds. Refused: empty segment (so a trailing `/`), raw
   or encoded dot segment, raw non-unreserved byte, malformed triplet, encoded `/` or `\`,
   encoded control byte, any `%25HH`, lowercase hex, a needlessly encoded unreserved byte. The
@@ -111,8 +112,9 @@ definition's id, but only when it is a valid identifier, and for a duplicate id 
   after ASCII case folding and after reading `.` and space as `_` (the refusal is
   `DuplicateQueryName`; a receiver may merge such names into one parameter). A space is already
   refused as a bad name, so in practice only `.` and `_` differ.
-- Headers: a token name, at most 256 bytes; not on the reserved list (below); no repeat,
-  ignoring case; no wire key. A header value's worst-case length, counting a String variable at
+- Headers: a token name without `_`, at most 256 bytes (a receiver may read `_` as `-`, so
+  `X_Api_Key` is refused as `BadHeaderName`; the same holds for the wire key carrier header);
+  not on the reserved list (below); no repeat, ignoring case; no wire key. A header value's worst-case length, counting a String variable at
   its `max_len`, an Integer at 20 bytes and a Boolean at 5, is at most 4096 bytes, and a
   constant may not start or end the value with a space. Validation cannot see the connection's
   auth header name; the renderer (a later PR) is required to refuse a definition header that
@@ -121,7 +123,8 @@ definition's id, but only when it is a valid identifier, and for a duplicate id 
   (`kMaxJsonValues`; every value counts once); strings and keys are constants; no non-finite number; at most 256 KiB when serialised. A key beginning
   `$` is allowed only as a placeholder object with exactly that one key.
 - JSON pointer text (a rule's, an extraction's or the wire key's) is at most 256 bytes. A response
-  header name in an extraction spec or a wire key header is a token of 1 to 256 bytes.
+  header name in an extraction spec is a token of 1 to 256 bytes (it may contain `_`); a wire
+  key header is a request header name, so it may not.
 - Bounds: 32 variables, 32 rules, 32 path segments, 32 query parameters, 32 headers, 16
   not-processed statuses, 16 extraction specs; a String variable's own bound is 1 to 4096 bytes.
 - Reserved headers (any letter case, plus every name starting `Proxy-`): Host, Content-Length,

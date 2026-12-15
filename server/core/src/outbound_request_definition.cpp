@@ -68,6 +68,14 @@ constexpr bool meets_ambiguous_only(unsigned lo, unsigned hi) noexcept {
            (lo <= 499 && hi >= 499) || (lo <= 599 && hi >= 500);
 }
 
+/// A request header name a definition may declare: a token without `_`. Some receivers fold `_`
+/// to `-` (CGI-style gateways read X_Api_Key as X-Api-Key), so a name with `_` could reach a
+/// header the reserved list refuses. Response header names that an extraction reads are not
+/// held to this.
+constexpr bool is_request_header_name(std::string_view name) noexcept {
+    return is_token(name) && name.find('_') == std::string_view::npos;
+}
+
 /// The variables of a definition by name.
 using VarTable = std::unordered_map<std::string_view, const VariableSpec*>;
 
@@ -269,7 +277,7 @@ Check check_headers(const Ctx& ctx) {
     for (std::size_t i = 0; i < headers.size(); ++i) {
         const auto& h = headers[i];
         const auto where = std::format("headers[{}]", i);
-        if (!is_token(h.name))
+        if (!is_request_header_name(h.name))
             return fail(Code::BadHeaderName, where + ".name");
         if (header_reserved(h.name))
             return fail(Code::ReservedHeader, where + ".name");
@@ -560,6 +568,8 @@ Check check_carrier(const Ctx& ctx, const ReceiverDedupDecl& a, const BodyFacts&
     case KeyCarrier::Header: {
         if (a.body_pointer.has_value() || !is_token(a.header))
             return fail(Code::CarrierFault, kWhere);
+        if (!is_request_header_name(a.header))
+            return fail(Code::BadHeaderName, kWhere);
         if (header_reserved(a.header))
             return fail(Code::ReservedHeader, kWhere);
         for (const auto& h : ctx.def.headers) {
