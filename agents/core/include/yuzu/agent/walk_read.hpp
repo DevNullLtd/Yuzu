@@ -157,6 +157,8 @@ struct WalkHashRead {
 namespace detail {
 /// Test seam: run on the worker of every walk read before it opens anything (null: nothing).
 YUZU_EXPORT void set_walk_read_hook_for_test(void (*hook)()) noexcept;
+/// Test seam: run on the worker before every read of a file's bytes (Linux and macOS; null: nothing).
+YUZU_EXPORT void set_walk_file_read_hook_for_test(void (*hook)()) noexcept;
 } // namespace detail
 
 } // namespace yuzu::agent

@@ -80,6 +80,7 @@ SingleFlightSlot& g_mounts_slot = win::detail::new_slot();
 #endif
 
 std::atomic<void (*)()> g_test_hook{nullptr};
+std::atomic<void (*)()> g_test_file_read{nullptr};
 
 /// One read on a worker that holds the walk's thread scope. `fn` owns everything it touches.
 template <typename Result, typename Fn>
@@ -258,6 +259,8 @@ WalkHashRead hash_os(const WalkVolume& volume, const std::string& path,
                 stopped = true;
                 return -1;
             }
+            if (void (*hook)() = g_test_file_read.load(); hook != nullptr)
+                hook();
             for (;;) {
                 const ssize_t n = ::read(fd, buf, len);
                 if (n >= 0 || errno != EINTR)
@@ -471,6 +474,7 @@ std::shared_ptr<void> walk_thread_scope() {
 namespace detail {
 
 void set_walk_read_hook_for_test(void (*hook)()) noexcept { g_test_hook.store(hook); }
+void set_walk_file_read_hook_for_test(void (*hook)()) noexcept { g_test_file_read.store(hook); }
 
 } // namespace detail
 

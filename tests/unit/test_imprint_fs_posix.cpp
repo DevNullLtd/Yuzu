@@ -285,11 +285,33 @@ TEST_CASE("imprint fs posix: the cancel flag ends a hash with no digest", "[impr
     CHECK(hex_of(a.sha256) == std::string(64, '0'));
 }
 
+namespace {
+
+std::atomic<int> g_file_reads{0};
+
+/// Counts the reads the hash worker makes of a file's bytes, while it is in scope.
+struct CountedReads {
+    CountedReads() {
+        g_file_reads = 0;
+        yuzu::agent::detail::set_walk_file_read_hook_for_test(+[] { ++g_file_reads; });
+    }
+    ~CountedReads() { yuzu::agent::detail::set_walk_file_read_hook_for_test(nullptr); }
+    CountedReads(const CountedReads&) = delete;
+    CountedReads& operator=(const CountedReads&) = delete;
+};
+
+} // namespace
+
 TEST_CASE("imprint fs posix: a deadline that has passed answers timeout and reads nothing", "[imprint][fs][hash]") {
     RealTree t;
     t.write("abc", "abc");
     const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const CountedReads reads;
+    CHECK(fs.hash(t.walk(t.root / "abc"), 10s).kind == HashKind::ok);
+    CHECK(g_file_reads.load() > 0); // the count sees a read that is made
+    g_file_reads = 0;
     CHECK(fs.hash(t.walk(t.root / "abc"), 0ms).kind == HashKind::timeout);
+    CHECK(g_file_reads.load() == 0);
 }
 
 TEST_CASE("imprint fs posix: a file replaced after the enumeration stamp is a different file",
@@ -321,6 +343,7 @@ TEST_CASE("imprint fs posix: what is not a plain local file is refused with no r
     stdfs::create_directories(t.root / "dir");
     REQUIRE(::mkfifo((t.root / "pipe").c_str(), 0600) == 0);
     const UnitFs fs = make_unit_fs(t.unit({t.walk(t.root / "mnt")}), nullptr);
+    const CountedReads reads;
     yuzu::test::must_return_within(10s, "the refusals", [&] {
         CHECK(fs.hash(t.walk(t.root / "link"), 10s).kind == HashKind::link);
         CHECK(fs.hash(t.walk(t.root / "pipe"), 10s).kind == HashKind::not_regular);
@@ -328,6 +351,7 @@ TEST_CASE("imprint fs posix: what is not a plain local file is refused with no r
         CHECK(fs.hash(t.walk(t.root / "mnt" / "inner"), 10s).kind == HashKind::mount_refused);
         CHECK(fs.hash(t.walk(t.root / "gone"), 10s).kind == HashKind::read_failure);
     });
+    CHECK(g_file_reads.load() == 0);
 
 }
 
