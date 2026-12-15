@@ -40,7 +40,7 @@ TEST_CASE("read_profile_list_for_test returns the injected list and the hive nam
         out.at_cap = true;
         out.truncated = true;
         out.record_failures = 2;
-        out.records.push_back({"S-1-5-21-1-2-3-1001", "C:\\Users\\a", false});
+        out.records.push_back({"S-1-5-21-1-2-3-1001", "C:\\Users\\jsmith", false});
         out.records.push_back({"S-1-5-21-1-2-3-1002", "", true});
         out.hku_names = {"S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1001_Classes"};
         return out;
@@ -53,7 +53,7 @@ TEST_CASE("read_profile_list_for_test returns the injected list and the hive nam
     CHECK(r.record_failures == 2);
     REQUIRE(r.records.size() == 2);
     CHECK(r.records[0].sid == "S-1-5-21-1-2-3-1001");
-    CHECK(r.records[0].profile_image_path == "C:\\Users\\a");
+    CHECK(r.records[0].profile_image_path == "C:\\Users\\jsmith");
     CHECK_FALSE(r.records[0].profile_image_path_unreadable);
     CHECK(r.records[1].profile_image_path.empty());
     CHECK(r.records[1].profile_image_path_unreadable);

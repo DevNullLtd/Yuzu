@@ -93,7 +93,7 @@ TEST_CASE("governor log: one fixed line per event, the action and the token only
 
 TEST_CASE("governor log: a path, a cursor, a row or an exception's text is never logged", "[certificates_governor][log]") {
     for (const char* text : {"/etc/ssl/certs/ca.pem", "cd1.AAAA.00000000000000000000000000000000", "cert|abcd|CN=Example|12",
-                             "C:\\Users\\a\\b.pfx", "an exception what()", ""}) {
+                             "C:\\Users\\jsmith\\b.pfx", "an exception what()", ""}) {
         INFO(text);
         const std::string out = logged_at(spdlog::level::trace, [&] {
             cg::log_event("discover", text);
