@@ -9,7 +9,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       argument, so a call pattern would not see it);
   (b) no include of the agent-core driver bounded_single_flight.hpp, and no use of a *_for_test
       seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp,
-      pkgdb_files_read.hpp, binary_version_read.hpp, efi_variable_read.hpp or agents/core/src/device_load_read.hpp;
+      pkgdb_files_read.hpp, binary_version_read.hpp, efi_variable_read.hpp, walk_read.hpp or
+      agents/core/src/device_load_read.hpp;
   (c) the per-file count of `bounded_call*(` sites equals GRANDFATHERED. A new file or a higher
       count fails; a lower count fails until the table is lowered, so the freeze only ratchets down;
   (d) each WIRED site keeps the text that handles a bounded answer, in shells no unit test reaches:
@@ -222,7 +223,7 @@ def seams():
     return {name
             for p in (*headers.glob("win_*.hpp"), headers / "proc_snapshot_read.hpp",
                       headers / "pkgdb_files_read.hpp", headers / "binary_version_read.hpp", headers / "file_content_read.hpp",
-                      headers / "efi_variable_read.hpp",
+                      headers / "efi_variable_read.hpp", headers / "walk_read.hpp",
                       core / "src" / "device_load_read.hpp")
             for name in re.findall(r"\b(\w+_for_test)\s*\(", blank(p.read_text(encoding="utf-8")))}
 
@@ -351,6 +352,7 @@ class BoundedOsCall(unittest.TestCase):
         self.assertIn("set_efi_os_for_test", self.seams)
         self.assertIn("set_efi_syscalls_for_test", self.seams)
         self.assertIn("hash_file_handle_for_test", self.seams)
+        self.assertIn("set_walk_read_hook_for_test", self.seams)
         self.assertEqual(self.run_gate(), [])
         self.assertEqual(core_problems(self.core), [])
 
