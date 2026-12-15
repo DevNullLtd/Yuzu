@@ -217,6 +217,24 @@ TEST_CASE("cert9: the read budget's stop is the scan's deadline_exceeded, with t
     CHECK(reasons(capped) == std::vector<std::string>{"partial|resource_exhausted"});
 }
 
+TEST_CASE("cert9: the reader's own time limit under a live budget is resource_exhausted, never deadline_exceeded",
+          "[certificates_keystore][cert9][bounds][budget]") {
+    // no time of its own: the read is cut before its first row and the action's budget is still ok
+    auto budget = sc::budget_with_cap(sc::kMaxCertsPerSource);
+    const auto got = ks::read_cert9(cert9(), budget, std::chrono::seconds{0});
+    REQUIRE(got.has_value());
+    CHECK(got->end == ks::NssEnd::stopped);
+    CHECK(got->certs.empty());
+    CHECK(budget.ok());
+    // so the file's gap is a limit's, which the slice driver delivers at once and never retries
+    namespace d = scan::detail;
+    CHECK(std::string_view(d::nss_end_reason(ks::NssEnd::stopped, true)) == "resource_exhausted");
+    CHECK(d::nss_end_reason(ks::NssEnd::stopped, false) == nullptr); // a halted budget names its own reason
+    CHECK(d::nss_end_reason(ks::NssEnd::complete, true) == nullptr);
+    CHECK(std::string_view(d::nss_end_reason(ks::NssEnd::over_cap, true)) == "resource_exhausted");
+    CHECK(std::string_view(d::nss_end_reason(ks::NssEnd::unreadable, true)) == "unreadable_file");
+}
+
 TEST_CASE("cert9: more certificates than the cap is over_cap, and a SQLite file that is not NSS is a gap", "[certificates_keystore][cert9][bounds]") {
     const auto capped = ks::read_cert9(cert9(), 2);
     REQUIRE(capped.has_value());

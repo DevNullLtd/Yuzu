@@ -1408,8 +1408,9 @@ struct Located {
                 ParsedFile parsed = (rule != nullptr && rule->parse ? rule->parse : root.parse)(name, read.bytes.view(), budget);
                 // A parser answers deadline_exceeded when the action's stop cut it, in a key derivation, a framing pass or
                 // any other decoder spending this budget: budget_reason gives that reason to the stop and the deadline and
-                // to nothing else (a cap is resource_exhausted and a derivation over its bound kdf_over_bound, so a file
-                // a limit refused is delivered at once, never read again). With tries left nothing of this parse is kept
+                // to nothing else (a cap, the cert9 reader's own time limit included, is resource_exhausted and a
+                // derivation over its bound kdf_over_bound, so a file a limit refused is delivered at once, never read
+                // again). With tries left nothing of this parse is kept
                 // and a later slice reads the file whole; on the last try what the parser decoded ahead of the stop is
                 // delivered with its gap, and a parser that needs the whole file to answer (a keyring) delivers none.
                 if (tries_remain() &&

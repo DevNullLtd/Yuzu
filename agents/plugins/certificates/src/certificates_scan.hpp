@@ -312,6 +312,19 @@ inline void gap_of_budget(cd::ParsedFile& out, const shc::Budget& budget) {
         cd::detail::push_unique(out.gaps, {"partial", std::string(shc::budget_reason(budget.stopped()))});
 }
 
+/// The coverage reason of how a cert9 read ended, or null when the ending names none. A stop under a budget that is
+/// still ok is the reader's own time limit: a limit, so the file is delivered at once and never read again. A halted
+/// budget names itself (gap_of_budget).
+[[nodiscard]] constexpr const char* nss_end_reason(keystore::NssEnd end, bool budget_ok) noexcept {
+    switch (end) {
+    case keystore::NssEnd::complete: return nullptr;
+    case keystore::NssEnd::unreadable: return "unreadable_file";
+    case keystore::NssEnd::stopped: return budget_ok ? "resource_exhausted" : nullptr;
+    case keystore::NssEnd::over_cap: return "resource_exhausted";
+    }
+    return nullptr;
+}
+
 /// The kinds a DER file is tried as, in order, once it is no certificate, PKCS#7 bundle or PKCS#12 store: the first decoder
 /// that accepts its bytes structurally names the object. The last two are SignedData (a trust list, a timestamp token).
 inline constexpr std::array<shc::Kind, 6> kRelativeKinds = {shc::Kind::crl,           shc::Kind::csr, shc::Kind::attr_cert,
@@ -781,12 +794,8 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         detail::set_format(out, "cert9");
         if (nss->wal_mode) // pages still in the write-ahead log are not in the image
             cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
-        switch (nss->end) {
-        case keystore::NssEnd::complete: break;
-        case keystore::NssEnd::unreadable: cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"}); break;
-        case keystore::NssEnd::stopped: cd::detail::push_unique(out.gaps, {"partial", "deadline_exceeded"}); break;
-        case keystore::NssEnd::over_cap: cd::detail::push_unique(out.gaps, {"partial", "resource_exhausted"}); break;
-        }
+        if (const char* reason = detail::nss_end_reason(nss->end, budget.ok()))
+            cd::detail::push_unique(out.gaps, {"partial", reason});
         detail::gap_of_budget(out, budget);
         return out;
     }

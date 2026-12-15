@@ -159,8 +159,10 @@ struct Cutoff {
 } // namespace nss_detail
 
 /// The certificates of a cert9 database image, or nullopt when `bytes` does not open as a SQLite database at all.
-/// A halt of `budget` ends the read between two rows or inside a statement.
-[[nodiscard]] inline std::optional<NssRead> read_cert9(std::string_view bytes, ::yuzu::shared::cert::Budget& budget) {
+/// A halt of `budget`, or the end of the read's own time budget `own`, ends the read between two rows or inside a
+/// statement: only the halt leaves `budget` not ok.
+[[nodiscard]] inline std::optional<NssRead> read_cert9(std::string_view bytes, ::yuzu::shared::cert::Budget& budget,
+                                                       std::chrono::steady_clock::duration own = kNssReadBudget) {
     if (bytes.size() < 100 || bytes.substr(0, kSqliteMagic.size()) != kSqliteMagic ||
         bytes.size() > static_cast<std::size_t>(INT64_MAX))
         return std::nullopt;
@@ -168,7 +170,7 @@ struct Cutoff {
     out.wal_mode = static_cast<unsigned char>(bytes[18]) == 2 && static_cast<unsigned char>(bytes[19]) == 2;
 
     // declared before the connection so the handler's context outlives it
-    nss_detail::Cutoff cutoff{&budget, std::chrono::steady_clock::now() + kNssReadBudget};
+    nss_detail::Cutoff cutoff{&budget, std::chrono::steady_clock::now() + own};
     sqlite3* raw = nullptr;
     const int open_rc =
         sqlite3_open_v2(":memory:", &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_MEMORY | SQLITE_OPEN_NOMUTEX, nullptr);
