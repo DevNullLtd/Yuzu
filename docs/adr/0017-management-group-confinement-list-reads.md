@@ -292,7 +292,7 @@ gate.
   real 403/503. The fragment suppresses the owner disjunct for service-scoped sessions
   (a service-scoped token's session username is its minter); since #5557 every other execution read
   surface does too, through the ownership key `execution_owner_key(session)`, so a service-scoped
-  token sees an execution only once an agent in its service scope has a status row for it. The fragment pushes the scope into SQL
+  token sees an execution only once an agent in its service scope has a status row for it. The per-target list `GET /api/v1/executions/{id}/targets` also admits it on a target row of an in-scope agent (a device dispatch never reached has a target row and no status row) and serves only the rows of in-scope agents. The fragment pushes the scope into SQL
   before its LIMIT and bounds the agent-status read to the visible agents; MCP's first gate stays a
   plain `Infrastructure:Read`. **NOT covered, disclosed:** `summarize_working_set` `kind=fleet` and
   `kind=result_set` return the whole-registry agent count from `agents_fn()` (#4753, checklist still
