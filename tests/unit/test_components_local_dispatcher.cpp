@@ -7,10 +7,10 @@
  * is how a sibling plugin once shipped a compiled-out Windows leg and stayed green). Only the
  * expectations differ per host.
  *
- * `scan`, `native` and `sweep` are dispatched on Windows ONLY, and there for real: the Windows leg reads
+ * `java`, `native` and `sweep` are dispatched on Windows ONLY, and there for real: the Windows leg reads
  * the Program Files trees of the host, and the roots (from the shell's known-folder lookup) cannot be
  * pointed at a temporary tree, so the case costs three real walks, each ending only at the plugin's own
- * limits (45 s, 2,000,000 directory entries). That is more than any agent shard has room for, so the case
+ * limits (43 s of walking, 2,000,000 directory entries a slice). That is more than any agent shard has room for, so the case
  * is hidden from every shard ([.]) and runs as its own entry, 'components windows host walk'
  * in tests/meson.build, selected by the tag [components_host_walk]; the descriptor,
  * unknown-action and unknown-`kinds` cases stay in the shards on every OS. On Linux and macOS a dispatch would walk this
@@ -146,7 +146,7 @@ std::optional<LoadedPlugin> load_plugin() {
 
 } // namespace
 
-TEST_CASE("components plugin: exactly five actions, `scan`, `native`, `python`, `node` and `sweep`, with "
+TEST_CASE("components plugin: exactly five actions, `java`, `native`, `python`, `node` and `sweep`, with "
           "the declared legs",
           "[runtime][components][descriptors]") {
     auto plugin = load_plugin();
@@ -177,7 +177,7 @@ TEST_CASE("components plugin: exactly five actions, `scan`, `native`, `python`, 
         CHECK(d.macos_leg.support == YUZU_SUPPORT_SUPPORTED);
         CHECK(d.macos_leg.rung == 1);
         if (i < 2) {
-            // scan and native: Windows is SUPPORTED on the measured scope (one elevated host with a
+            // java and native: Windows is SUPPORTED on the measured scope (one elevated host with a
             // refused directory, which answered constrained), and says so.
             CHECK(d.windows_leg.support == YUZU_SUPPORT_SUPPORTED);
             CHECK(d.windows_leg.rung == 1);
@@ -332,11 +332,17 @@ TEST_CASE("components plugin: a root that cannot be read is a constrained answer
     if (!ec)
         cases.push_back({"a link at the root", (t.root / "link").string(), "root_link"});
 #endif
+    // python and node have a leg on Linux and macOS only (their Windows answer is the planned row, below).
+    std::vector<const char*> actions = {"java", "native"};
+#if !defined(_WIN32)
+    actions.push_back("python");
+    actions.push_back("node");
+#endif
     yuzu::agent::LocalDispatcher dispatcher;
     for (const Case& c : cases) {
         INFO(c.what);
         const YuzuParam param{"root", c.root.c_str()};
-        for (const char* action : {"java", "native"}) {
+        for (const char* action : actions) {
             INFO(action);
             const auto result = dispatcher.run(plugin->descriptor, action, {&param, 1});
             CHECK(result.rc == 0); // a degraded read is not a failed command
@@ -456,9 +462,9 @@ namespace {
 
 } // namespace
 
-// HIDDEN ([.]): three real walks of this host's Program Files, up to 45 s each, which no agent shard has
+// HIDDEN ([.]): three real walks of this host's Program Files, up to 43 s of walking each, which no agent shard has
 // room for. It runs as the 'components windows host walk' entry (tests/meson.build).
-TEST_CASE("components plugin: on Windows scan, native and sweep answer a real status row, never unsupported",
+TEST_CASE("components plugin: on Windows java, native and sweep answer a real status row, never unsupported",
           "[.][components_host_walk]") {
     auto plugin = load_plugin();
     if (!plugin) {
@@ -567,6 +573,27 @@ TEST_CASE("components plugin: on Windows python and node answer the planned row 
         CHECK(rows[0] == std::string{"status|"} + action + "|unsupported|windows:planned");
         CHECK(result.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
         CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
+    }
+}
+
+TEST_CASE("components plugin: on Windows python and node answer the planned row to a request that carries a cursor",
+          "[components][actions][cursor]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::LocalDispatcher dispatcher;
+    // A token no process issued: with a leg it would be bad_cursor, and the planned row says there is no leg to refuse it.
+    const std::array<YuzuParam, 2> params{{{"root", "not a root at all"}, {"cursor", "cc1.garbage.00000000000000000000000000000000"}}};
+    for (const char* action : {"python", "node"}) {
+        INFO(action);
+        const auto result = dispatcher.run(plugin->descriptor, action, {params.data(), params.size()});
+        CHECK(result.rc == 0);
+        const auto rows = captured_rows(result.captured);
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0] == std::string{"status|"} + action + "|unsupported|windows:planned");
+        CHECK(result.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
     }
 }
 #endif
