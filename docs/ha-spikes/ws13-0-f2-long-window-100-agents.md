@@ -3,8 +3,11 @@
 Measurement record. **No product code changed. The HA safe-to-scale gate is NOT lifted, and a second server
 replica is NOT a supported deployment.** This advances #7051 (its first item); it does not close it. The rig
 is the single-replica WS-13 13.0 failover spike, one host, and a result here is evidence for this rig only.
+It is **not evidence for or against any production VIP configuration**, it is not evidence for the two-replica
+question (#7082), and **its figures cannot be re-derived from this repository**: the raw run data is on one
+machine and is not archived (see "Raw data").
 
-Statements are tagged **[measured]** (read from the run data), **[code]** (read from the repository, not
+Statements are tagged **[measured]** (read from a run directory that is not in this repository), **[code]** (read from the repository, not
 run) or **[inferred]** (reasoned from the two, not tested). Untagged sentences are method or caveats.
 
 ## The question
@@ -36,7 +39,14 @@ follow-up the answer raises: if some never do, why not.
 | 3 | `run-F2-vip-163410` | gateway-3 | 600 s | yes (fresh login) |
 
 Run 3 also carries a 1 Hz sampler of HAProxy's per-server state (`haproxy-sampler.csv`: current sessions,
-total sessions, backend connect errors, status), which is not part of the script and was run beside it.
+total sessions, backend connect errors, status), which is not part of the script and was run beside it. Its
+method: once a second, `docker exec <gateway-3 container> wget -qO- -T 2 'http://haproxy:8404/stats;csv'`
+(the VIP's stats endpoint), keeping the `gw_agent` rows for `gw1`, `gw2` and `gw3` (fields `scur`, `stot`,
+`econ`, `status`). The CSV has no header row and does not distinguish the agent backend from the management
+backend by name; it keeps only the agent backend's rows.
+
+Run 1 started on a heavily loaded host (1/5/15-minute load average 69.6, 65.2, 37.4 in its `meta`); runs 2 and
+3 started under 1. Run 1's results agree with the other two.
 
 ## Result
 
@@ -52,15 +62,16 @@ total sessions, backend connect errors, status), which is not part of the script
 | Peak registrations per second | 2 | 2 | 3 |
 | `busy` / refusal in any agent or gateway log | 0 | 0 | 0 |
 | Any gateway `/readyz` non-200 | never | never | never |
-| Recovery after undoing the fault: victim `/readyz` 200 | not recorded | 1 s | 1 s |
-| Recovery: all 100 routable | not recorded | 361 s | 264 s |
+| Recovery after undoing the fault: victim `/readyz` 200 (n=2) | not recorded | 1 s | 1 s |
+| Recovery: all 100 routable (n=2, not an SLO) | not recorded | 361 s | 264 s |
 
 The script's own `agents_that_never_reregistered_in_window` reads 76 because it counts the whole fleet, not the
 victims; the 10 here is 34 minus 24.
 
 The 24 that moved all changed gateway node and none reverted to the first node, in every run [measured].
-The same 24 / 10 split in three runs on different victims suggests a repeatable cause, not chance
-[inferred]; the runs do not show which agents are in which group.
+The count was identical (24 / 10) in three runs on different victims. The identity of the agents in each group
+was not captured, and the rig itself (fixed DNS order, all agents started together, a fixed `leastconn`
+tie-break) may determine the count, so **do not read 10 of 34 as a fleet fraction** [inferred].
 
 The window length does not change the result: 10 stay down at 400, 600 and 1000 s [measured]. The
 re-registration figures here agree with the 13.0 record's F2 VIP row (24 of 34, 114.8-116.5 s noticed,
@@ -78,7 +89,8 @@ Read from run 2's agent logs and run 3's HAProxy sampler [measured, one run each
 - Run 3's sampler shows the victim `UP` in HAProxy's own state for the whole fault, its backend connect
   errors rising from 0 to 122 during it, and the two healthy gateways taking 12 agents each (33 to 45).
   The strongest figure is total sessions: over the run HAProxy opened about 510 new sessions to the victim
-  (302 to 812) and 12 each to the healthy gateways (934 to 946, 715 to 727), flat after about 220 s.
+  (302 to 812, still growing at the end of the window) and 12 each to the healthy gateways (934 to 946, 715 to
+  727), flat after about 135 s.
   Current sessions to the victim stayed near 34 to 44 and fell to 10 only after the fault was undone, so
   HAProxy held sessions to the victim that no live agent was using (the fault gives no FIN or RST and the
   timeouts are 1 h). That makes current-session counts a weak basis for the leastconn explanation.
@@ -92,13 +104,14 @@ So the tail was not bounded within the longest window (1000 s): ten agents were 
 removed, and then recovered after it.
 Recovery after removal took 361 s (run 2) and 264 s (run 3). Run 3 is within a 300 s cap plus an attempt of
 about 20 s; run 2 is about 40 s past it, so the cap alone does not explain run 2. Both are consistent with
-agents waiting out a backoff, which was not tested [inferred]. **The reason the ten stay down is a health
-check that cannot see the fault, on this rig.** The agent's reconnect rule shapes how long recovery takes
+agents waiting out a backoff, which was not tested [inferred]. **On this rig the ten stayed down while the
+VIP's check could not see the fault, which is consistent with the leastconn explanation above but was not
+tested against a check that can see it [inferred].** The agent's reconnect rule shapes how long recovery takes
 once the cause is gone: it dials only the VIP, and its delay is the previous delay times up to three, capped
 at 300 s (`agents/core/include/yuzu/agent/reconnect_backoff.hpp` [code]), which that header says can leave an
 agent waiting up to 300 s. This record does not test that rule against a fault the VIP's check does see.
 
-## Dispatch while the fault is on (#7082's trigger, single replica)
+## Dispatch while the fault is on (single replica; not #7082 evidence)
 
 Probes are one `os_info` command to an agent attached to the victim (a route row on the victim with a session id, which can outlive the real
 stream until its lease expires) and to an agent on another node
@@ -110,7 +123,7 @@ stream until its lease expires) and to an agent on another node
 | +10 s, other node | delivered | delivered |
 | +120 s, victim-attached | delivered=0 | delivered=0 |
 | +120 s, other node | delivered | delivered |
-| +300 s, victim-attached | not sent | not sent |
+| +300 s, victim-attached | none sent (reason inferred, below) | none sent (reason inferred, below) |
 | +300 s, other node | delivered | delivered |
 
 An agent still attached to the victim was not dispatchable at +10 s or +120 s in either run [measured].
@@ -136,6 +149,18 @@ single-replica rig, not an answer to #7082's two-replica question, and it does n
 ## Raw data
 
 The run directories and the sampler file are on the machine that ran the rig, are not in this repository,
-and have no stated retention. The sampler file's SHA-256 begins `20e805a05b34a2e6`. **No off-host copy of
+and have no stated retention. Provenance: the rig script and `haproxy.cfg` were run from repository commit
+`5c7b07f0cc` (recorded `script_sha` `fdfa178ce268`), the image tag is `s6-57f31114f8` (the tag name suggests the
+commit it was built from; this was not verified), and the runs started 2026-12-14T20:38:56 (run 1),
+2026-12-15T11:25:51 (run 2) and 2026-12-15T16:34:37 (run 3), all on one host. SHA-256 prefixes:
+
+| Run | `summary.json` | `recovery.txt` |
+|---|---|---|
+| 1 | `f6aee8ca63986dfe` | none |
+| 2 | `fe48d8e78699b894` | `2093de85871e7f9f` |
+| 3 | `9260a3e632e2fc35` | `6f9e4d0838bc1c5a` |
+
+The sampler file's SHA-256 begins `20e805a05b34a2e6`. A 16-character prefix detects an accidental swap and is
+not a tamper-evident chain. **No off-host copy of
 the CSV inputs is kept or promised by this record**, so the figures above cannot be re-derived from the
 repository alone. #7051's archive-with-manifest item stays open.

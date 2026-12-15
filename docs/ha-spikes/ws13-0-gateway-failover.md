@@ -183,7 +183,7 @@ agents that were on the victim re-registered by the end of the window. The table
 <!-- END GENERATED: failover -->
 
 The **bold** "24 of 34" row is **right-censored**: in each of those three runs 10 of the 34 victims had not
-re-registered when the window ended, 150 s after the fault. The **re-registered** median and worst values
+re-registered when the window ended, 150 s after the fault. A later record with longer windows (`ws13-0-f2-long-window-100-agents.md`) found 10 of 34 still down at 400, 600 and 1000 s (the agents were not identified, so whether they are the same ten is not known). The **re-registered** median and worst values
 are over the 24 that had, so they are lower bounds; the true values are higher and were not measured. The
 "noticed" median is over all 34 victims, every one of which had noticed the loss by 130 s. The "single node"
 rows were taken with the management address on one gateway and do not differ from their VIP-managed
