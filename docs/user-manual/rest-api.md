@@ -4449,14 +4449,13 @@ Find the agents that carry a tag key, optionally with an exact value. The REST t
 {
   "data": {
     "agents": ["agent-001", "agent-007"],
-    "count": 2,
-    "devices_omitted": 0
+    "count": 2
   },
   "meta": { "api_version": "v1" }
 }
 ```
 
-`count` is the size of the visible `agents` list. `devices_omitted` is the number of matching agents the caller's scope withheld; it is `0` for an unconfined caller, so a confined caller can tell "no match in my scope" from "no match anywhere" and nothing more: no id or location of a withheld agent is ever returned.
+`count` is the size of the visible `agents` list. A caller whose authority is confined to a management-group scope also gets `"scope_basis": "authority_scoped"` in `data`; it says the list holds the matching agents inside that scope and nothing about how many matches lie outside it. An unconfined caller gets no `scope_basis`. No count of withheld agents is returned: the match predicate is the caller's own `key` and `value`, so such a count would let a confined caller probe which tags exist on agents outside its scope. No id or location of a withheld agent is ever returned.
 
 **Errors:**
 
@@ -15957,7 +15956,7 @@ A `key` over 64 bytes or with a byte below `0x20` is `400` (`Invalid tag key.`) 
 
 #### `POST /api/tags/query`
 
-Query agents that have a specific tag. Request body: `{"key": "...", "value": "..."}`. Returns `{"agents": [...], "count": N}`. The v1 twin is `POST /api/v1/tags/query` (above), which also reports `devices_omitted` and refuses a malformed body strictly; this legacy route keeps its permissive body parsing and its frozen response shape, so it carries no omitted count.
+Query agents that have a specific tag. Request body: `{"key": "...", "value": "..."}`. Returns `{"agents": [...], "count": N}`. The v1 twin is `POST /api/v1/tags/query` (above), which refuses a malformed body strictly and reports `scope_basis` to a confined caller; this legacy route keeps its permissive body parsing and its frozen response shape, so it carries no omitted count.
 
 Requires `Tag:Read`, through the fleet-read check: a caller who holds it globally, or while RBAC enforcement is off, sees every matching agent; a caller who holds it only through a management group is admitted and sees only the matching agents inside that group's subtree, and `count` is the size of that visible list. A service-scoped API token is refused with `403` (audit action `tag.query.access_denied`). A degraded permission lookup, or a management-group store that is not open, is `503`, never `403` or an empty list.
 

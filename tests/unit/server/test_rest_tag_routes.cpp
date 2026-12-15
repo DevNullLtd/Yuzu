@@ -630,7 +630,7 @@ TEST_CASE("REST PUT and DELETE /api/v1/tags: an unsafe tag key is a 400 before t
 // ── POST /api/v1/tags/query: admit-then-filter (the fleet-read gate is the sole gate) ─────────
 
 TEST_CASE("POST /api/v1/tags/query: a scoped caller sees exactly the ids inside its scope, "
-          "devices_omitted counts the rest, and no out-of-scope id appears anywhere",
+          "gets scope_basis and no count of the rest, and no out-of-scope id appears anywhere",
           "[pg][rest][tag][fleetread]") {
     TagRouteHarness h;
     seed_role_tags(h);
@@ -641,7 +641,11 @@ TEST_CASE("POST /api/v1/tags/query: a scoped caller sees exactly the ids inside 
     CHECK(query_ids(res->body) == std::set<std::string>{"agent-1", "agent-3"});
     auto j = nlohmann::json::parse(res->body);
     CHECK(j["data"]["count"].get<int>() == 2);
-    CHECK(j["data"]["devices_omitted"].get<int>() == 2);
+    // No withheld-agent count: the predicate is the caller's own, so a count would be an
+    // existence oracle for tags on agents outside its scope.
+    CHECK(j["data"]["scope_basis"] == "authority_scoped");
+    CHECK_FALSE(j["data"].contains("devices_omitted"));
+    CHECK(res->body.find("devices_omitted") == std::string::npos);
     CHECK(res->body.find("agent-2") == std::string::npos);
     CHECK(res->body.find("agent-4") == std::string::npos);
     CHECK(h.fleet_type == "Tag");
@@ -649,7 +653,7 @@ TEST_CASE("POST /api/v1/tags/query: a scoped caller sees exactly the ids inside 
     CHECK(h.perm_calls == 0);
 }
 
-TEST_CASE("POST /api/v1/tags/query: an unconfined caller sees every matching id and omits none",
+TEST_CASE("POST /api/v1/tags/query: an unconfined caller sees every matching id and gets no scope_basis",
           "[pg][rest][tag][fleetread]") {
     TagRouteHarness h;
     seed_role_tags(h);
@@ -659,7 +663,9 @@ TEST_CASE("POST /api/v1/tags/query: an unconfined caller sees every matching id 
     CHECK(res->status == 200);
     CHECK(query_ids(res->body) ==
           std::set<std::string>{"agent-1", "agent-2", "agent-3", "agent-4"});
-    CHECK(nlohmann::json::parse(res->body)["data"]["devices_omitted"].get<int>() == 0);
+    auto j = nlohmann::json::parse(res->body);
+    CHECK_FALSE(j["data"].contains("scope_basis"));
+    CHECK_FALSE(j["data"].contains("devices_omitted"));
 }
 
 TEST_CASE("POST /api/v1/tags/query: a deny-all scope is a 200 with no ids",
@@ -671,7 +677,9 @@ TEST_CASE("POST /api/v1/tags/query: a deny-all scope is a 200 with no ids",
     REQUIRE(res);
     CHECK(res->status == 200);
     CHECK(query_ids(res->body).empty());
-    CHECK(nlohmann::json::parse(res->body)["data"]["devices_omitted"].get<int>() == 4);
+    auto j = nlohmann::json::parse(res->body);
+    CHECK(j["data"]["scope_basis"] == "authority_scoped");
+    CHECK_FALSE(j["data"].contains("devices_omitted"));
 }
 
 TEST_CASE("POST /api/v1/tags/query: the value filter narrows before the scope filter applies",

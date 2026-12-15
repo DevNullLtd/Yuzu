@@ -255,17 +255,22 @@ agree). The single-agent reads (`GET /api/tags`, `GET /api/v1/tags`, `get_tags`)
 
 | Caller class | Before | After |
 |---|---|---|
-| Global `Tag:Read` holder, RBAC on | 200, every agent | 200, every agent (`devices_omitted` is `0` on the v1 routes) |
+| Global `Tag:Read` holder, RBAC on | 200, every agent | 200, every agent (`devices_omitted` is `0` on `GET /api/v1/tag-compliance`; the queries carry no count) |
 | RBAC enforcement off, non-engine caller | 200, every agent | 200, every agent |
-| Management-group-scoped-only holder (no global grant) | 403 (global-only check) | 200, filtered to the agents in its groups' subtree; the v1 routes report `devices_omitted`, MCP reports `scope_basis` only, the legacy route reports no count |
+| Management-group-scoped-only holder (no global grant) | 403 (global-only check) | 200, filtered to the agents in its groups' subtree; `GET /api/v1/tag-compliance` reports `devices_omitted`; `POST /api/v1/tags/query` and MCP report `scope_basis` only; the legacy route reports no count |
 | Service-scoped token | 403 | 403 (unchanged; audit action `tag.query.access_denied` / `tag.compliance.access_denied` on REST, the MCP `denied` class on MCP) |
 | Engine principal | RBAC-only; a degraded read 403 | RBAC-only at the top; a degraded read 503 |
 | Degraded RBAC read, human caller | 403 | 503 with `retry_after_ms` |
 | Management-group store null/not-open, non-engine caller | answered from the tag store alone (no management-group read on this path) | 503 Degraded: a NEW failure mode, the gate cannot decide scope without the store, and an empty or unfiltered list would be wrong in both directions |
 | Tag store null/degraded | legacy 503 `tag store unavailable`; v1 compliance 503; MCP `kInternalError` with no retry hint | v1 and MCP: 503 / `kInternalError` with `retry_after_ms: 5000`; never an empty list (#3097); the legacy body is unchanged |
 
-The existence signal is bounded and the same shape as `GET /api/v1/devices`: a count of withheld
-agents (REST v1) or a scope status (MCP), never an identifier. Repeated queries can therefore tell
-a confined caller whether a tag exists somewhere outside its scope, but not where; that is the
-precedent the `devices_omitted` ruling above already accepts. Tests pin the exact id set a scoped
-caller sees and fail if the `in_scope` filter is removed.
+The existence signal is split by whether the caller chooses the predicate. `GET /api/v1/tag-compliance`
+reports a count of withheld agents with a gap (`devices_omitted`, top level): its output is derived
+from the server's required-tag set, not from a caller-chosen match, so the count is the same bounded
+signal as `GET /api/v1/devices`. The two tag queries (`POST /api/v1/tags/query` and MCP
+`search_agents_by_tag`) take the caller's own `key` and `value`, so a withheld-agent count would let a
+confined caller probe which tags exist on agents outside its scope. They report `scope_basis:
+"authority_scoped"` only (a status, never a count or an identifier), and the legacy route reports
+nothing. Owner ruling 2026-12-15, after an automated security review flagged the count as a count
+oracle. Tests pin the exact id set a scoped caller sees, assert no `devices_omitted` key on the
+queries, and fail if the `in_scope` filter is removed.

@@ -1298,7 +1298,7 @@ const std::string& openapi_spec() {
       "TagApiCategory": {"type": "object", "required": ["key", "display_name", "allowed_values"], "properties": {"key": {"type": "string"}, "display_name": {"type": "string"}, "allowed_values": {"type": "array", "items": {"type": "string"}, "description": "Empty when the category is free-form."}}},
       "TagApiCategoryListResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/TagApiCategory"}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
       "TagApiComplianceListResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "array", "items": {"type": "object", "required": ["agent_id", "missing_tags"], "properties": {"agent_id": {"type": "string"}, "missing_tags": {"type": "array", "items": {"type": "string"}, "description": "Required tag keys the agent lacks."}}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}, "devices_omitted": {"type": "integer", "minimum": 0, "description": "How many devices the caller's management-group scope withheld from this report. An unrestricted caller always sees 0. A non-zero value means the list is partial for the caller, so an empty list is not proof that every device is compliant."}}},
-      "TagApiQueryResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["agents", "count", "devices_omitted"], "properties": {"agents": {"type": "array", "items": {"type": "string"}, "description": "Ids of the visible agents that carry the key (and the value, when one was sent). Never an id outside the caller's scope."}, "count": {"type": "integer", "description": "The number of ids in agents."}, "devices_omitted": {"type": "integer", "minimum": 0, "description": "How many matching agents the caller's management-group scope withheld. An unrestricted caller always sees 0. A non-zero value means the list is partial for the caller."}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
+      "TagApiQueryResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["agents", "count"], "properties": {"agents": {"type": "array", "items": {"type": "string"}, "description": "Ids of the visible agents that carry the key (and the value, when one was sent). Never an id outside the caller's scope."}, "count": {"type": "integer", "description": "The number of ids in agents."}, "scope_basis": {"type": "string", "enum": ["authority_scoped"], "description": "Present only when the caller's authority is confined to a management-group scope: the list holds the matching agents inside that scope and says nothing about how many matches lie outside it. Absent for an unconfined caller."}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
       "TagApiMapResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Tag key to value for the requested agent; empty object when it has no tags."}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
       "TagApiSetResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["set"], "properties": {"set": {"type": "boolean"}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
       "TagApiDeletedResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["deleted"], "properties": {"deleted": {"type": "boolean"}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
@@ -2337,7 +2337,7 @@ const std::string& openapi_spec() {
     },)json"
         R"json(
     "/tags/query": {
-      "post": {"operationId": "postTagsQuery", "summary": "List the agents that carry a tag", "tags": ["Tags"], "description": "Requires Tag:Read through the fleet-read check. A management-group-confined caller sees only the agents in its scope, and devices_omitted reports how many matching agents were withheld. A service-scoped token is refused with 403. A store failure is a retryable 503, never an empty list.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["key"], "properties": {"key": {"type": "string", "minLength": 1, "maxLength": 64, "description": "The tag key to match, exactly as stored. Must not contain a byte below 0x20."}, "value": {"type": "string", "maxLength": 448, "description": "When present and not empty, only agents whose tag has exactly this value match. Omitted or empty matches every agent holding the key. Must not contain a byte below 0x20."}}}}}}, "responses": {"200": {"description": "The visible agents that match", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TagApiQueryResponse"}}}}, "400": {"description": "The body is not a JSON object, key is missing, empty or not a string, key is over 64 bytes or has a byte below 0x20, or value is not a string, over 448 bytes or has a byte below 0x20 (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "403": {"description": "A service-scoped API token, or a caller without Tag:Read", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "The permission lookup could not be read, or the tag store is degraded: the error envelope carries retry_after_ms. A store that is not available, or a fleet-read check that is not wired, is a 503 without retry_after_ms. A read failure is never answered as an empty list.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
+      "post": {"operationId": "postTagsQuery", "summary": "List the agents that carry a tag", "tags": ["Tags"], "description": "Requires Tag:Read through the fleet-read check. A management-group-confined caller sees only the agents in its scope and the response carries scope_basis authority_scoped; no count of withheld agents is given. A service-scoped token is refused with 403. A store failure is a retryable 503, never an empty list.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["key"], "properties": {"key": {"type": "string", "minLength": 1, "maxLength": 64, "description": "The tag key to match, exactly as stored. Must not contain a byte below 0x20."}, "value": {"type": "string", "maxLength": 448, "description": "When present and not empty, only agents whose tag has exactly this value match. Omitted or empty matches every agent holding the key. Must not contain a byte below 0x20."}}}}}}, "responses": {"200": {"description": "The visible agents that match", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TagApiQueryResponse"}}}}, "400": {"description": "The body is not a JSON object, key is missing, empty or not a string, key is over 64 bytes or has a byte below 0x20, or value is not a string, over 448 bytes or has a byte below 0x20 (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "403": {"description": "A service-scoped API token, or a caller without Tag:Read", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "The permission lookup could not be read, or the tag store is degraded: the error envelope carries retry_after_ms. A store that is not available, or a fleet-read check that is not wired, is a 503 without retry_after_ms. A read failure is never answered as an empty list.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
     },)json"
         R"json(
     "/tags": {
@@ -10934,8 +10934,11 @@ void RestApiV1::register_routes(
     // Same gate shape as POST /api/v1/inventory/query: service-scoped deny FIRST, then the
     // fleet-read gate as the SOLE authorization gate (an unwired closure is a 503, never an
     // unrestricted read), then the store. The store answers fleet-wide and the ids are filtered
-    // through `authz::in_scope`; `devices_omitted` is how many matching agents the caller's scope
-    // withheld (the GET /api/v1/devices existence signal), and `count` is the visible list's size.
+    // through `authz::in_scope`. No dropped-agent count is reported: the predicate is the caller's
+    // own (key, value), so a count of what the scope withheld would let a confined caller probe
+    // which tags exist on agents outside its scope. A confined caller instead gets
+    // `scope_basis: "authority_scoped"` (as the MCP twin does), which says the list is filtered
+    // without saying by how much. `count` is the visible list's size.
     // A degraded store is a retryable 503, never an empty list: this result feeds targeting
     // decisions (#3097). Strict body: an object, `key` a non-empty string, `value` a string when
     // present (an empty value is the same as omitting it: every agent holding the key).
@@ -11010,18 +11013,16 @@ void RestApiV1::register_routes(
             return;
         }
         JArr arr;
-        std::size_t dropped = 0;
         for (const auto& a : *agents) {
-            if (!authz::in_scope(gate.scope, a)) {
-                ++dropped;
+            if (!authz::in_scope(gate.scope, a))
                 continue;
-            }
             arr.add(a);
         }
         JObj data;
         data.raw("agents", arr.str());
         data.add("count", arr.size());
-        data.add("devices_omitted", static_cast<int64_t>(dropped));
+        if (gate.scope.has_value())
+            data.add("scope_basis", "authority_scoped");
         res.set_content(ok_json(data.str()), "application/json");
     });
 
