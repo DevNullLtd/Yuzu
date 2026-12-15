@@ -2173,6 +2173,56 @@ TEST_CASE("file source: a read the content reader did not answer is one row with
     }
 }
 
+TEST_CASE("discover slice: the first content read the reader did not answer ends the file sweep of the call",
+          "[certificates_discover][unanswered]") {
+    for (const std::string_view cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
+        DirRuleTree tree;
+        tree.files = {{"/a/x.pem", "x"}, {"/b/y.pem", "y"}, {"/c/z.pem", "z"}};
+        tree.unanswered["/a/x.pem"] = cause;
+        FakeStore store;
+        store.certs = {"store cert"};
+        const cd::FileLeg leg = tree.leg();
+        std::vector<cd::Source> plan;
+        for (const char* root : {"/a", "/b", "/c"}) {
+            cd::Source s;
+            s.id = std::string("file:") + root;
+            s.kind = "file";
+            s.read = cd::file_reader(one_object_root(root), leg);
+            REQUIRE(s.content_reader());
+            plan.push_back(std::move(s));
+        }
+        plan.push_back(keyed("store:one", "machine", store)); // a store reads through its own call: it is still read
+        REQUIRE_FALSE(plan.back().content_reader());
+        const auto req = request_of();
+        const auto env = env_for(req, &plan);
+        const auto answers = run_all(env);
+        REQUIRE(answers.size() == 1);
+        // one content call in total, however many file sources the plan holds
+        CHECK(tree.read_log == std::vector<std::string>{"/a/x.pem"});
+        std::map<std::string, std::vector<std::string>> rows; // source id -> its coverage row's columns
+        for (const auto& row : answers[0].rows)
+            if (row.starts_with("coverage|"))
+                rows[col(row)[1]] = col(row);
+        REQUIRE(rows.size() == 4);
+        for (const char* id : {"file:/a", "file:/b", "file:/c"}) { // one row each, the cause the first read gave
+            REQUIRE(rows.contains(id));
+            CHECK(rows[id][3] == "inaccessible");
+            CHECK(rows[id][4] == cause);
+        }
+        CHECK(rows["store:one"][3] == "complete");
+        CHECK(rows["store:one"][5] == "objects=1");
+        CHECK(store.page_calls >= 1);
+        CHECK(answers[0].trailer().find("|coverage=partial") != std::string::npos); // never a complete answer
+        // a new call starts clean: with the reader answering, every file source reads
+        tree.unanswered.clear();
+        tree.read_log.clear();
+        const auto next = run_all(env_for(req, &plan));
+        REQUIRE(next.size() == 1);
+        CHECK(tree.read_log == std::vector<std::string>{"/a/x.pem", "/b/y.pem", "/c/z.pem"});
+        CHECK(next[0].trailer().find("|coverage=complete") != std::string::npos);
+    }
+}
+
 TEST_CASE("file source: the reader of an image's ranges keeps the cause of a read that went unanswered",
           "[certificates_discover][unanswered]") {
     for (const std::string_view cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {

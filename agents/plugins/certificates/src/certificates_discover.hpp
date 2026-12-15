@@ -194,14 +194,26 @@ struct Chunk {
     std::vector<SourceStatus> gaps; ///< gaps met while reading: each makes the source partial
     /// The action's stop cut this read: nothing was delivered, and `end_position` is where the next slice starts.
     bool interrupted = false;
+    /// Set only by a file source: the cause (`deadline_exceeded`, `call_in_progress` or `abandoned_call_pending`) of a
+    /// content read the content reader did not answer, which ended the source. Empty: every read of it was answered.
+    std::string unanswered;
 };
 
-using ReadFn = std::function<Chunk(const std::string& position, std::size_t max_items, std::size_t max_bytes)>;
+/// The read of one source. `content_reader` marks one that reads file content through the leg's content reader (what
+/// file_reader returns): once such a read went unanswered, the slice driver asks no other content reader for the rest
+/// of the call. A read built from a callable has no mark; copying and moving carry it, and wrapping one is the
+/// wrapper's to carry (paced_sources does).
+struct ReadFn : std::function<Chunk(const std::string& position, std::size_t max_items, std::size_t max_bytes)> {
+    using Base = std::function<Chunk(const std::string& position, std::size_t max_items, std::size_t max_bytes)>;
+    using Base::Base;
+    bool content_reader = false;
+};
 
 struct Source {
     std::string id;
     std::string kind;
     ReadFn read;
+    [[nodiscard]] bool content_reader() const noexcept { return read.content_reader; }
 };
 
 // ---- the request ----
@@ -1061,7 +1073,7 @@ struct Located {
                 return detail::listing_threw();
             }
         };
-    return [root = std::move(root), leg = std::move(leg)](const std::string& position, std::size_t, std::size_t) {
+    ReadFn reader = [root = std::move(root), leg = std::move(leg)](const std::string& position, std::size_t, std::size_t) {
         Chunk chunk;
         const auto resume = detail::decode_file_pos(position);
         if (!resume) {
@@ -1103,6 +1115,7 @@ struct Located {
         bool stop_seen = false; // the walker's own check of the stop answered true
         bool retry = false; // the action's stop cut the read of the file at this position: the next slice reads it again
         bool ended = false; // a read the content reader did not answer: the file's gap is the source's one row and no later file is read
+        std::string unanswered_cause; // that read's cause, when it is one of the closed reasons
         fsw::WalkLimits limits;
         limits.max_depth = root.depth;
         limits.paged_dirs = root.paged_dirs;
@@ -1126,9 +1139,12 @@ struct Located {
         const auto tries_remain = [&] { return resume->tries + 1 < kMaxReadTries; };
         // A read the content reader did not answer (a bounded call that timed out, was rejected, found the slot busy or
         // abandoned) ends the source: its gap row names the cause, and a call made after it would meet the same answer.
-        const auto note_unanswered = [&](rd::ReadStatus status) {
-            if (status == rd::ReadStatus::unanswered)
-                ended = true;
+        const auto note_unanswered = [&](rd::ReadStatus status, std::string_view cause) {
+            if (status != rd::ReadStatus::unanswered)
+                return;
+            ended = true;
+            if (const auto gap = detail::read_gap(status, cause); gap && gap->state == "inaccessible")
+                unanswered_cause = gap->reason;
         };
         const auto cut = [&](const std::string& path) {
             if (tries_remain()) {
@@ -1156,7 +1172,7 @@ struct Located {
             const auto ended_short = [&]() -> bool {
                 if (ranges.stop() == detail::RangeStop::stopped)
                     return cut(path);
-                note_unanswered(ranges.status());
+                note_unanswered(ranges.status(), ranges.cause());
                 return emit_gap(path, detail::range_gap(ranges));
             };
             const bh::Source src{[&](std::uint64_t off, std::size_t n) { return ranges.read(off, n); }, stamp.size};
@@ -1259,7 +1275,7 @@ struct Located {
                     [&](std::uint64_t off, std::size_t n) { return leg.read_chunk(path, off, n); }, 0,
                     budget_of(kSniffBytes, kSniffBytes), leg.now, leg.stop);
                 if (sniff.stop == rd::ReadStop::failed) { // a file that could not be sniffed is a gap, never a clean miss
-                    note_unanswered(sniff.status);
+                    note_unanswered(sniff.status, sniff.cause);
                     if (const auto gap = detail::read_gap(sniff.status, sniff.cause))
                         return emit_gap(path, *gap);
                     return false;
@@ -1310,7 +1326,7 @@ struct Located {
                 // The second read is classified BEFORE its content is compared: one that failed or was cut is that,
                 // never a content change. In every case nothing from the file is parsed or emitted.
                 if (again.stop == rd::ReadStop::failed && again.status != rd::ReadStatus::changed) {
-                    note_unanswered(again.status);
+                    note_unanswered(again.status, again.cause);
                     if (const auto gap = detail::read_gap(again.status, again.cause))
                         return emit_gap(path, *gap);
                     return emit_gap(path, {"partial", "store_changed_during_read"}); // gone or no longer a file: changed
@@ -1324,7 +1340,7 @@ struct Located {
             }
             f.stamp = read.stamp;
             if (read.stop == rd::ReadStop::failed) {
-                note_unanswered(read.status);
+                note_unanswered(read.status, read.cause);
                 if (const auto gap = detail::read_gap(read.status, read.cause))
                     f.parsed.gaps.push_back(*gap); // what a failed read left is not parsed
             } else {
@@ -1461,6 +1477,7 @@ struct Located {
             return chunk;
         }
         chunk.finished = ended; // the next read finds what follows, or nothing; an unanswered read ends the source
+        chunk.unanswered = std::move(unanswered_cause);
         for (auto& g : found->parsed.gaps)
             detail::push_unique(chunk.gaps, std::move(g));
         std::size_t skip = resume->skip;
@@ -1506,6 +1523,8 @@ struct Located {
         }
         return chunk;
     };
+    reader.content_reader = true;
+    return reader;
 }
 
 /// The certificate files of a trust directory: PEM `CERTIFICATE`, `TRUSTED CERTIFICATE` (its trust record as
@@ -1823,6 +1842,9 @@ struct SourceRun {
     std::vector<detail::SourceRun> runs;
     std::unordered_set<std::string> seen_ids;
     std::uint32_t gaps = cur.prior_gaps;
+    // The cause of the first content read of this call the content reader did not answer, across every source and stage
+    // of the call; empty: none. A later call starts with none, so the reader is asked again.
+    std::string unanswered;
     bool ended = false;
     CursorState next = cur; // the state the cursor row will carry when the slice ends inside the plan
     bool failed = false;
@@ -1893,6 +1915,15 @@ struct SourceRun {
                 detail::SourceRun run;
                 run.id = src.id;
                 run.kind = src.kind;
+                if (src.content_reader() && !unanswered.empty()) {
+                    // the content reader did not answer an earlier read of this call: this file source is a gap with the
+                    // same cause, counted like any failed source, and the reader is not asked again. A store, a keychain
+                    // and a firmware source read through their own calls and are still read.
+                    run.status = {"inaccessible", unanswered};
+                    ++gaps;
+                    runs.push_back(std::move(run));
+                    continue;
+                }
                 const bool resumed = resumed_stage && si == first;
                 std::string position = resumed ? cur.position : std::string{};
                 std::array<unsigned char, 16> pending = resumed ? cur.pending_occ : std::array<unsigned char, 16>{};
@@ -1919,6 +1950,8 @@ struct SourceRun {
                             chunk.gaps.push_back({"partial", "store_changed_during_read"});
                         }
                     }
+                    if (unanswered.empty() && !chunk.unanswered.empty())
+                        unanswered = chunk.unanswered;
                     if (!chunk.ok) {
                         run.status = chunk.failure;
                         if (detail::is_gap(run.status))

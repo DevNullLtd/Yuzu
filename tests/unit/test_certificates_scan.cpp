@@ -1856,6 +1856,49 @@ bool any_row_has(const Slice& s, std::string_view text) {
 
 } // namespace
 
+TEST_CASE("scan unanswered: the real file source gives the cause and the call reads no other root",
+          "[certificates_scan][unanswered]") {
+    const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
+    for (const std::string_view cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
+        // the source alone: it names the cause on its chunk and is marked as a content reader
+        FakeTree one;
+        one.files["/r1/a.pem"] = leaf;
+        one.unanswered["/r1/a.pem"] = cause;
+        const cd::Source first = scan::scan_source({"/r1", 2}, one.leg(), nullptr);
+        CHECK(first.content_reader());
+        const cd::Chunk chunk = first.read("", 256, 1u << 24);
+        CHECK(chunk.unanswered == cause);
+        CHECK(chunk.finished);
+        CHECK(chunk.items.empty());
+        // two roots after it in one call: one content call in total, and a row for each root
+        FakeTree tree;
+        for (const char* path : {"/r1/a.pem", "/r2/b.pem", "/r3/c.pem"})
+            tree.files[path] = leaf;
+        tree.unanswered["/r1/a.pem"] = cause;
+        std::vector<cd::Source> plan;
+        for (const char* root : {"/r1", "/r2", "/r3"})
+            plan.push_back(scan::scan_source({root, 2}, tree.leg(), nullptr));
+        const cd::Request req = request_with({}, cd::kScanSourceKinds);
+        const Slice slice = run_slice_rows(std::move(plan), req);
+        REQUIRE(slice.exit_code == 0);
+        CHECK(tree.unanswered_calls == 1);
+        CHECK(tree.reads.empty()); // no file of the other two roots was read
+        for (const char* root : {"/r1", "/r2", "/r3"})
+            CHECK(any_row_has(slice, std::string("coverage|scan:") + root + "|file|inaccessible|" + std::string(cause) + "|"));
+        CHECK(slice.trailer.ends_with("|coverage=partial"));
+        // the control: the reader answering, every root is read
+        FakeTree answered;
+        for (const char* path : {"/r1/a.pem", "/r2/b.pem", "/r3/c.pem"})
+            answered.files[path] = leaf;
+        std::vector<cd::Source> whole;
+        for (const char* root : {"/r1", "/r2", "/r3"})
+            whole.push_back(scan::scan_source({root, 2}, answered.leg(), nullptr));
+        const Slice read = run_slice_rows(std::move(whole), req);
+        CHECK(answered.reads.size() == 3);
+        CHECK(read.trailer.ends_with("|coverage=complete"));
+    }
+}
+
 TEST_CASE("scan rows: a keystore opened with the default password says how, and never says the password",
           "[certificates_scan][rows]") {
     FakeTree tree;

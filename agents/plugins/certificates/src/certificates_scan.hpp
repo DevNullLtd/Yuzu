@@ -1569,6 +1569,11 @@ inline void add_layer_props(cd::Item& item, const layers::LayerRoot& layer) {
     } else {
         for (cd::SourceStatus& gap : read.gaps)
             chunk.gaps.push_back(std::move(gap));
+        if (!read.unanswered.empty()) { // the content reader did not answer: the store's read ends with that row
+            chunk.unanswered = std::move(read.unanswered);
+            chunk.finished = true;
+            return chunk;
+        }
         chunk.restarted = read.restarted;
         for (cd::Item& item : read.items) {
             add_layer_props(item, layer);
@@ -1600,6 +1605,7 @@ inline void add_layer_props(cd::Item& item, const layers::LayerRoot& layer) {
                                                                         std::size_t max_bytes) {
         return detail::read_layer_store(*run, store, leg, position, max_items, max_bytes);
     };
+    s.read.content_reader = true; // its manifests and layer files are read through the leg's content reader
     return s;
 }
 
