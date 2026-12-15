@@ -87,8 +87,13 @@ TEST_CASE("governor log: one fixed line per event, the action and the token only
     // a reason is joined to its status, and "-" or nothing is no reason
     CHECK(logged_at(spdlog::level::info, [] { cg::log_answer("walk", "busy", "device_busy"); })
               .find("certificates: walk busy|device_busy") != std::string::npos);
-    CHECK(logged_at(spdlog::level::info, [] { cg::log_answer("walk", "busy", "-"); }).find("certificates: walk busy\n") !=
-          std::string::npos);
+    // no reason follows the status: the next character ends the line (a line feed, or a carriage return on Windows)
+    const std::string bare = logged_at(spdlog::level::info, [] { cg::log_answer("walk", "busy", "-"); });
+    const std::string head = "certificates: walk busy";
+    const auto at = bare.find(head);
+    REQUIRE(at != std::string::npos);
+    REQUIRE(at + head.size() < bare.size());
+    CHECK((bare[at + head.size()] == '\n' || bare[at + head.size()] == '\r'));
 }
 
 TEST_CASE("governor log: a path, a cursor, a row or an exception's text is never logged", "[certificates_governor][log]") {
