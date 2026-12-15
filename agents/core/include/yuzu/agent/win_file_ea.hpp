@@ -111,7 +111,9 @@
  * NO PRIVILEGE, NO LOGGING. The calls enable no privilege and open without backup intent, so the rights of the
  * account the agent runs as decide every open. They log nothing: the typed result is the report.
  *
- * NON-WINDOWS builds answer Completed with `unsupported` before any worker starts.
+ * NON-WINDOWS builds have no handle to read or write, and answer before any worker starts, Completed: a write of an
+ * empty value or of more than kFileTagEaMaxValueBytes bytes is `invalid_value` (the value is refused first, on
+ * every OS), and every other call is `unsupported`.
  */
 
 #include <chrono>
@@ -211,7 +213,7 @@ YUZU_EXPORT FileEaResult read_tag_ea_bounded(void* file_handle, std::chrono::mil
 /// Writes `value` (1 to kFileTagEaMaxValueBytes bytes: anything else is `invalid_value` with no OS call) as the
 /// one attribute of the file the caller holds `file_handle` on, if the file still has the stamp `expected`
 /// (what `changed` means, above). No default arguments. A build with no such handle answers Completed with
-/// `unsupported`.
+/// `invalid_value` for an empty or over-cap value and `unsupported` otherwise.
 YUZU_EXPORT FileEaResult write_tag_ea_bounded(void* file_handle, std::string_view value,
                                               const yuzu::shared::fs_read::FileStamp& expected,
                                               std::chrono::milliseconds deadline);

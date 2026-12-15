@@ -248,7 +248,7 @@ What it does not defend against:
 
 ### File tag attribute
 
-The retained file identity index keeps its tag on a file as one NTFS extended attribute (ADR-3019, D10). `read_tag_ea_bounded` and `write_tag_ea_bounded` (`agents/core/include/yuzu/agent/win_file_ea.hpp`, whose header banner is the full contract) read and write it on a file handle the caller already holds. No plugin names either call in this build, and `tests/test_bounded_os_call_lexical.py` pins that. It also refuses the spellings of the rights and privileges listed below, in the calls' two files and in the helper that makes the duplicate; that is a best-effort lexical pin, so a numeric mask or a right reached through a variable is not seen. A build for another operating system answers `unsupported`.
+The retained file identity index keeps its tag on a file as one NTFS extended attribute (ADR-3019, D10). `read_tag_ea_bounded` and `write_tag_ea_bounded` (`agents/core/include/yuzu/agent/win_file_ea.hpp`, whose header banner is the full contract) read and write it on a file handle the caller already holds. No plugin names either call in this build, and `tests/test_bounded_os_call_lexical.py` pins that. It also refuses the spellings of the rights and privileges listed below, in the calls' two files and in the helper that makes the duplicate; that is a best-effort lexical pin, so a numeric mask or a right reached through a variable is not seen. A build for another operating system answers a write of an empty value, or of one over the cap, `invalid_value` and every other call `unsupported`.
 
 What the code guarantees:
 
