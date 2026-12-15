@@ -118,6 +118,10 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
     fsw::OrderedResult walked;
     {
         const ScopeGuard hold = boundary.fs_scope();
+        if (!hold) { // the shell could not make filesystem work safe (macOS: a walk could download a cloud file)
+            spdlog::warn("Imprint: a walk was not started: the filesystem scope could not be set");
+            return SliceOutcome::store_error;
+        }
         walked = fsw::walk_ordered(unit.walk_root, previous.position, limits, ops, governor.deadline(), visit,
                                    fsw::kMaxOrderedRetainedBytes, rows_full);
     }
@@ -275,6 +279,10 @@ BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const ImprintP
         } else if (at->second.unit) {
             {
                 const ScopeGuard hold = boundary.fs_scope();
+                if (!hold) {
+                    spdlog::warn("Imprint: a hash was not started: the filesystem scope could not be set");
+                    return BatchOutcome::yielded;
+                }
                 const unsigned duty = at->second.fs->paces_hash ? paced_limits.duty_percent : 100u;
                 answer = at->second.fs->hash(path, paced_hash_deadline(static_cast<uint64_t>(file.size), duty),
                                              between_reads);
@@ -390,7 +398,10 @@ SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPla
             {
                 const UnitFs fs = boundary.open_unit(unit);
                 const ScopeGuard hold = boundary.fs_scope();
-                root = fs.ops.list(unit.walk_root, 1);
+                if (hold)
+                    root = fs.ops.list(unit.walk_root, 1);
+                else
+                    root.error = true; // read as unreadable: the volume is left as stored
             }
             continuity = volume_continuity(identity, root);
             if (continuity == Continuity::unknown) {

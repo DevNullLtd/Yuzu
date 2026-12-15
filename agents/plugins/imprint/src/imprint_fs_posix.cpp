@@ -207,6 +207,16 @@ public:
     FsScope(const FsScope&) = delete;
     FsScope& operator=(const FsScope&) = delete;
 
+    /// false on macOS when the dataless-materialisation policy could not be switched off: a walk or a hash then
+    /// could download a cloud file inside a read the deadline cannot interrupt, so no work runs.
+    [[nodiscard]] bool safe() const noexcept {
+#if defined(__APPLE__)
+        return dataless_off_.engaged();
+#else
+        return true;
+#endif
+    }
+
 private:
 #if defined(__linux__)
     // IOPRIO_WHO_PROCESS with who 0 is the calling thread; the idle class (3) sits in the class bits.
@@ -229,7 +239,10 @@ ImprintPlan plan_of_host() {
 }
 
 ScopeGuard make_fs_scope() {
-    return std::make_shared<FsScope>();
+    auto scope = std::make_shared<FsScope>();
+    if (!scope->safe())
+        return nullptr; // the caller refuses to walk or hash without it
+    return scope;
 }
 
 UnitFs make_unit_fs(const ImprintUnit& unit, std::shared_ptr<std::atomic<bool>> cancel,

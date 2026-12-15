@@ -417,9 +417,12 @@ struct Rig {
         listing_ids[path] = listing_id;
     }
 
+    bool scope_refused{false}; // the shell could not make filesystem work safe: no guard is handed out
     ScopeGuard scope() {
+        if (scope_refused)
+            return nullptr;
         ++scope_held;
-        return ScopeGuard(nullptr, [this](void*) {
+        return ScopeGuard(this, [this](void*) { // a non-null pointer: a null guard means refused
             --scope_held;
             ++releases;
             if (const auto p = db->progress(volume_id); p && *p)
@@ -551,6 +554,23 @@ TEST_CASE("imprint baseline: a slice stores every name, a hard link as two names
     CHECK(r.calls_outside_scope == 0);
     CHECK(r.releases == 1);
     CHECK(r.scope_held == 0);
+}
+
+TEST_CASE("imprint baseline: no walk or hash starts when the shell cannot make filesystem work safe",
+          "[imprint][baseline]") {
+    Rig r;
+    r.add_file("/r/a", 1, 5);
+    r.scope_refused = true;
+    CHECK(r.slice() == SliceOutcome::store_error);
+    CHECK(*r.db->entry_count() == 0);
+    CHECK(r.progress().phase == BaselinePhase::enumerating);
+    CHECK(r.calls_outside_scope == 0);
+    // with the scope back, the same volume walks and hashes
+    r.scope_refused = false;
+    r.enumerate_all();
+    r.scope_refused = true;
+    CHECK(r.batch() == BatchOutcome::yielded);
+    CHECK(r.hashed_paths.empty());
 }
 
 TEST_CASE("imprint baseline: nothing in the store's own directory is stored, whatever its name",
