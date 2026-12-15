@@ -1488,6 +1488,7 @@ struct FakeComponent {
     };
     std::vector<Scripted> script;
     std::vector<std::string> cursors;
+    std::vector<std::vector<std::string>> param_keys; // the parameter names of every call, in order
     std::function<void()> on_call;
     std::string sweep_tokens;           // non-empty: the sweep row is constrained with it
     std::vector<std::string> stray;     // rows appended whatever was requested
@@ -1504,6 +1505,7 @@ struct FakeComponent {
         by_kind.clear();
         script.clear();
         cursors.clear();
+        param_keys.clear();
         on_call = nullptr;
         for (const char* k : {"java", "python", "node", "native"})
             by_kind[k] = {};
@@ -1537,6 +1539,9 @@ int fake_component_execute(YuzuCommandContext* ctx, const char* action, const Yu
     }
     g_comp.kinds.push_back(kinds);
     g_comp.cursors.push_back(cursor);
+    g_comp.param_keys.emplace_back();
+    for (std::size_t i = 0; i < param_count; ++i)
+        g_comp.param_keys.back().emplace_back(params[i].key);
     if (g_comp.on_call)
         g_comp.on_call();
     if (nth < g_comp.script.size()) {
@@ -8426,6 +8431,33 @@ TEST_CASE("component facet: a pass of three slices is one collection that hands 
     CHECK(got->first.find("cc1.") == std::string::npos);
     for (const auto& [key, value] : c.kv)
         CHECK(value.find("cc1.") == std::string::npos);
+}
+
+TEST_CASE("component facet: a sweep call names only the kinds and the cursor, and a cursor reaches no stored value or "
+          "section",
+          "[sync][collector][component]") {
+    const std::vector<std::vector<FakeComponent::Scripted>> passes = {
+        {slice_step(kJar, "cc1.S1.T", 1), slice_step(kPy, "cc1.S2.T", 2), last_step(kLib, 3)}, // finished
+        {slice_step(kJar, "cc1.S1.T", 1), refused_step("walk_in_progress")},                    // refused after one slice
+        {slice_step(kJar, "cc1.S1.T", 1), busy_step(kPy, "cc1.S2.T", 2)},                       // ended by the device
+    };
+    for (const auto& script : passes) {
+        fake_all_supported();
+        Collector c(component_plugins(), must_complete_tuning());
+        release_hold(c);
+        g_comp.script = script;
+        const auto run = run_cycle(c, true);
+        REQUIRE(run.comp.has_value());
+        REQUIRE(g_comp.calls >= 2);
+        for (const auto& keys : g_comp.param_keys) // no root, no budget, no path: the operator's parameters stay with the operator
+            for (const auto& key : keys)
+                CHECK((key == "kinds" || key == "cursor"));
+        for (const auto& [key, value] : c.kv)
+            CHECK(value.find("cc1.") == std::string::npos);
+        for (const auto& body : run.comp->comps)
+            CHECK(body.find("cc1.") == std::string::npos);
+        CHECK(run.comp->token.find("cc1.") == std::string::npos);
+    }
 }
 
 TEST_CASE("component facet: a slice refused after the first ends the pass unfinished, with the rows so far",
