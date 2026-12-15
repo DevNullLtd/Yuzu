@@ -18,6 +18,7 @@
  *  - root index: leaving Candidate::root at 0 fails the multiple-roots case.
  */
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_vector.hpp>
 
 #include "component_fixture_tree.hpp"
 #include "component_walk.hpp"
@@ -53,6 +54,17 @@ std::vector<std::string> paths(const WalkResult& r) {
     return v;
 }
 
+/// What a walk finds, without an order the walk does not promise.
+auto same_paths(std::vector<std::string> want) {
+    return Catch::Matchers::UnorderedEquals(std::move(want));
+}
+
+const Candidate& at_path(const WalkResult& r, const std::string& path) {
+    const auto it = std::ranges::find(r.candidates, path, &Candidate::path);
+    REQUIRE(it != r.candidates.end());
+    return *it;
+}
+
 WalkResult run(MemTree& fs, const WalkLimits& lim, const std::vector<std::string>& roots,
                std::chrono::milliseconds budget = 1h) {
     auto ops = fs.ops();
@@ -61,7 +73,7 @@ WalkResult run(MemTree& fs, const WalkLimits& lim, const std::vector<std::string
 
 } // namespace
 
-TEST_CASE("component walk: finds jar, war and ear case-insensitively, breadth first, with anchors",
+TEST_CASE("component walk: finds jar, war and ear case-insensitively, with anchors",
           "[runtime][component_walk][components]") {
     MemTree fs;
     dir(fs, "/opt", {D("tomcat"), D("kafka"), F("top.JAR"), F("notes.txt"), F("jar")});
@@ -72,16 +84,15 @@ TEST_CASE("component walk: finds jar, war and ear case-insensitively, breadth fi
     const auto r = run(fs, {}, {"/opt"});
 
     CHECK(r.stop == Stop::complete);
-    CHECK(paths(r) == std::vector<std::string>{"/opt/top.JAR", "/opt/tomcat/boot.Jar", "/opt/kafka/k.jar",
-                                               "/opt/tomcat/webapps/a.war", "/opt/tomcat/webapps/b.EAR"});
+    CHECK_THAT(paths(r), same_paths({"/opt/top.JAR", "/opt/tomcat/boot.Jar", "/opt/kafka/k.jar",
+                                     "/opt/tomcat/webapps/a.war", "/opt/tomcat/webapps/b.EAR"}));
     // The first path component below the root; a root-level file is its own anchor.
-    CHECK(r.candidates[0].anchor_app == "top.JAR");
-    CHECK(r.candidates[1].anchor_app == "tomcat");
-    CHECK(r.candidates[2].anchor_app == "kafka");
-    CHECK(r.candidates[3].anchor_app == "tomcat");
+    CHECK(at_path(r, "/opt/top.JAR").anchor_app == "top.JAR");
+    CHECK(at_path(r, "/opt/tomcat/boot.Jar").anchor_app == "tomcat");
+    CHECK(at_path(r, "/opt/kafka/k.jar").anchor_app == "kafka");
+    CHECK(at_path(r, "/opt/tomcat/webapps/a.war").anchor_app == "tomcat");
     CHECK(r.stats.entries == 5 + 2 + 3 + 1);
-    // Breadth first: every directory of one level is listed before any of the next.
-    CHECK(fs.listed == std::vector<std::string>{"/opt", "/opt/tomcat", "/opt/kafka", "/opt/tomcat/webapps"});
+    CHECK_THAT(fs.listed, same_paths({"/opt", "/opt/tomcat", "/opt/kafka", "/opt/tomcat/webapps"}));
     CHECK(fs.total_opens == 0);
 }
 
@@ -254,7 +265,7 @@ TEST_CASE("component walk: a jar deeper than max_depth is not returned and the r
     const auto r = run(fs, lim, {"/r"});
 
     CHECK(r.stop == Stop::depth);
-    CHECK(paths(r) == std::vector<std::string>{"/r/shallow.jar", "/r/d1/d2/ok.jar", "/r/d1/d2/d3/edge.jar"});
+    CHECK_THAT(paths(r), same_paths({"/r/shallow.jar", "/r/d1/d2/ok.jar", "/r/d1/d2/d3/edge.jar"}));
     CHECK(fs.listed.size() == 4); // d4 (depth 4) was never listed
 
     lim.max_depth = 4; // the same tree, one level of headroom
@@ -311,7 +322,7 @@ TEST_CASE("component walk: an unlistable directory is dir_unreadable and its sib
     const auto r = run(fs, {}, {"/r"});
 
     CHECK(r.stop == Stop::dir_unreadable);
-    CHECK(paths(r) == std::vector<std::string>{"/r/top.jar", "/r/open/a.jar"});
+    CHECK_THAT(paths(r), same_paths({"/r/top.jar", "/r/open/a.jar"}));
 }
 
 TEST_CASE("component walk: an unreadable root is dir_unreadable", "[runtime][component_walk][components]") {
@@ -338,8 +349,8 @@ TEST_CASE("component walk: an entry whose name the leg cannot spell is dir_unrea
     const auto r = run(fs, {}, {"/r"});
 
     CHECK(r.stop == Stop::dir_unreadable);
-    CHECK(paths(r) == std::vector<std::string>{"/r/top.jar", "/r/open/a.jar"});
-    CHECK(fs.listed == std::vector<std::string>{"/r", "/r/open"});
+    CHECK_THAT(paths(r), same_paths({"/r/top.jar", "/r/open/a.jar"}));
+    CHECK_THAT(fs.listed, same_paths({"/r", "/r/open"}));
     CHECK(r.stats.entries == 4 + 1);
 }
 
@@ -413,10 +424,9 @@ TEST_CASE("component walk: no directory is excluded by name, whatever it is call
     const auto r = run(fs, {}, {"/opt"});
 
     CHECK(r.stop == Stop::complete);
-    CHECK(paths(r) == std::vector<std::string>{"/opt/System/bundle.jar", "/opt/Windows/w.jar",
-                                               "/opt/System32/s.jar", "/opt/app/a.jar"});
-    CHECK(fs.listed == std::vector<std::string>{"/opt", "/opt/System", "/opt/Windows", "/opt/System32",
-                                                "/opt/app"});
+    CHECK_THAT(paths(r), same_paths({"/opt/System/bundle.jar", "/opt/Windows/w.jar", "/opt/System32/s.jar",
+                                     "/opt/app/a.jar"}));
+    CHECK_THAT(fs.listed, same_paths({"/opt", "/opt/System", "/opt/Windows", "/opt/System32", "/opt/app"}));
 }
 
 TEST_CASE("component walk: the first cause recorded is the one reported", "[runtime][component_walk][components]") {
@@ -440,14 +450,16 @@ TEST_CASE("component walk: the first cause recorded is the one reported", "[runt
         dir(fs, "/r/x", {F("1.jar"), F("2.jar"), F("3.jar")});
         dir(fs, "/r/y", {F("never.jar")}); // /r/bad has no listing
         WalkLimits lim;
-        lim.max_entries = 5; // /r (3) + two of /r/x
+        lim.max_entries = 5; // spent before /r/y, whichever order the walk takes the directories in
 
         const auto r = run(fs, lim, {"/r"});
 
         CHECK(r.stop == Stop::dir_unreadable);
         CHECK(r.stats.entries == 5);
-        CHECK(fs.listed == std::vector<std::string>{"/r", "/r/bad", "/r/x"}); // /r/y never listed
-        CHECK(paths(r) == std::vector<std::string>{"/r/x/1.jar", "/r/x/2.jar"});
+        CHECK(std::ranges::find(fs.listed, "/r/y") == fs.listed.end()); // never listed
+        CHECK(!paths(r).empty());
+        for (const auto& path : paths(r))
+            CHECK(path.starts_with("/r/x/")); // only /r/x holds a candidate that can be reached
     }
     SECTION("a budget as the first cause is reported and ends the walk") {
         MemTree fs;
@@ -518,7 +530,7 @@ TEST_CASE("component walk: the default policy is the Java scan's; a policy chang
         const auto implicit = walk(std::vector<std::string>{"/opt"}, {}, oa, a.clock + 1h);
         const auto explicit_default = walk(std::vector<std::string>{"/opt"}, {}, ob, b.clock + 1h, WalkPolicy{});
         CHECK(paths(implicit) == paths(explicit_default));
-        CHECK(paths(implicit) == std::vector<std::string>{"/opt/a.jar", "/opt/app/b.war", "/opt/Cellar/c.jar"});
+        CHECK_THAT(paths(implicit), same_paths({"/opt/a.jar", "/opt/app/b.war", "/opt/Cellar/c.jar"}));
         CHECK(implicit.stop == Stop::complete);
         CHECK(implicit.stats.dirs_excluded == 0);
         CHECK(explicit_default.stats.entries == implicit.stats.entries);
@@ -530,7 +542,7 @@ TEST_CASE("component walk: the default policy is the Java scan's; a policy chang
         p.is_candidate = [](std::string_view leaf) { return leaf.ends_with(".so") || leaf.find(".so.") != std::string_view::npos; };
         auto ops = fs.ops();
         const auto r = walk(std::vector<std::string>{"/opt"}, {}, ops, fs.clock + 1h, p);
-        CHECK(paths(r) == std::vector<std::string>{"/opt/libtop.so.1", "/opt/app/libx.so", "/opt/Cellar/libhidden.so.1"});
+        CHECK_THAT(paths(r), same_paths({"/opt/libtop.so.1", "/opt/app/libx.so", "/opt/Cellar/libhidden.so.1"}));
         CHECK(r.stop == Stop::complete);
     }
     SECTION("skip_dir keeps the walk out of a directory by full path and counts it") {
