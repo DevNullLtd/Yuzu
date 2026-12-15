@@ -1317,3 +1317,93 @@ TEST_CASE("hardware overview: goldens", "[hardware][ui][golden]") {
     lin_detail.identity->os = "linux";
     check_golden("record_overview__linux_unavailable", render(lin_detail));
 }
+
+// Run refuses a blank `data-required` field, so every required typed input carries the mark and no
+// optional one does.
+TEST_CASE("hardware actions lens: required typed inputs are marked for Run", "[hardware][ui]") {
+    HwActionRow row;
+    row.plugin = "p";
+    row.action = "a";
+    row.cap = CommandCapability{.plugin = "p", .action = "a"};
+    row.form.schema_usable = true;
+
+    using Kind = ActionFormField::Kind;
+    struct Widget {
+        Kind kind;
+        bool sensitive;
+        const char* type;
+    };
+    for (const Widget w : {Widget{Kind::Text, false, "text"}, Widget{Kind::Integer, false, "number"},
+                           Widget{Kind::Number, false, "number"},
+                           Widget{Kind::Text, true, "password"}}) {
+        for (const bool required : {true, false}) {
+            ActionFormField f;
+            f.name = "v";
+            f.kind = w.kind;
+            f.sensitive = w.sensitive;
+            f.required = required;
+            row.form.fields = {f};
+            const auto html =
+                render_hardware_actions_lens("agent-1", "host", {row}, HwActionsState::Ready);
+            const std::string tag = std::string("<input type=\"") + w.type +
+                                    "\" name=\"p_v\" value=\"\" placeholder=\"\" "
+                                    "autocomplete=\"off\"" +
+                                    (w.kind == Kind::Integer ? " data-integer" : "") +
+                                    (required ? " data-required>" : ">");
+            INFO(tag);
+            CHECK(html.find(tag) != std::string::npos);
+        }
+    }
+}
+
+// A select with no blank choice submits its first value, so a required enum without a usable
+// default starts blank (the Run helper leaves an empty value out of the request).
+TEST_CASE("hardware actions lens: a dropdown never preselects a value nobody declared",
+          "[hardware][ui]") {
+    HwActionRow row;
+    row.plugin = "p";
+    row.action = "a";
+    row.cap = CommandCapability{.plugin = "p", .action = "a"};
+    ActionFormField f;
+    f.name = "mode";
+    f.kind = ActionFormField::Kind::Enum;
+    f.enum_values = {"x", "y"};
+    row.form.schema_usable = true;
+
+    const std::string open = "<select name=\"p_mode\" data-required>";
+    const std::string optional_open = "<select name=\"p_mode\">";
+    const std::string blank = "<option value=\"\"></option>";
+    const auto render = [&](const ActionFormField& field) {
+        row.form.fields = {field};
+        return render_hardware_actions_lens("agent-1", "host", {row}, HwActionsState::Ready);
+    };
+
+    f.required = true;
+    CHECK(render(f).find(open + blank) != std::string::npos);
+    f.default_value = "z"; // not one of the values
+    CHECK(render(f).find(open + blank) != std::string::npos);
+    f.default_value = "y";
+    CHECK(render(f).find(open + "<option value=\"x\">") != std::string::npos);
+    CHECK(render(f).find("<option value=\"y\" selected>") != std::string::npos);
+
+    f.required = false; // an optional dropdown is never refused by Run
+    f.default_value.clear();
+    const std::string optional = render(f);
+    CHECK(optional.find(optional_open + blank) != std::string::npos);
+    CHECK(optional.find("data-required") == std::string::npos);
+
+    f.enum_values = {"x", ""}; // an empty member is the blank choice, not a second one
+    const std::string html = render(f);
+    CHECK(html.find(optional_open + blank + "<option value=\"x\">x</option></select>") !=
+          std::string::npos);
+
+    f.required = true; // "" is one of the values, so a blank choice is a valid answer
+    CHECK(render(f).find(optional_open) != std::string::npos);
+    CHECK(render(f).find("<option value=\"\" selected></option>") != std::string::npos);
+
+    f.kind = ActionFormField::Kind::Boolean;
+    f.enum_values.clear();
+    CHECK(render(f).find(open + blank) != std::string::npos);
+    f.required = false;
+    CHECK(render(f).find(optional_open + blank) != std::string::npos);
+}
