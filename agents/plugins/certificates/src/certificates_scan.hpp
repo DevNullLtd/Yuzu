@@ -1416,7 +1416,7 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
         case cd::rd::ReadStop::budget_time: out.state = layers::ReadState::stopped; return out; // cut: the header ends the resolve
         }
         out.state = layers::ReadState::ok;
-        if (read.bytes.size() > cap) { // over: the bytes stay in `read`, which the guard wipes; none is delivered or compared
+        if (read.bytes.size() > cap) { // over: the bytes stay in `read`, whose destructor zeroes the block; none is delivered or compared
             out.over = true;
             return out;
         }
