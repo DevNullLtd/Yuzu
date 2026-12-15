@@ -1,5 +1,5 @@
 /**
- * component_walk.hpp -- the bounded breadth-first walk of the components plugin.
+ * component_walk.hpp -- the bounded walk of the components plugin.
  *
  * Pure header: no OS header, no filesystem library, no I/O of its own. Every directory listing and
  * every clock read goes through FsOps (the seam in agents/shared/fs_walk.hpp, re-exported below), so
@@ -11,6 +11,7 @@
  * that of walk()'s one kind) is Stop::complete only when no cause below occurred for it.
  *   Budget causes: budget_entries and budget_time are shared by all kinds and end the walk at once, for
  *   every kind that still had work; section_rows closes its kind, and the walk ends when no kind is open.
+ *   The deadline is checked before every directory is listed and at every entry.
  *   The other causes are recorded and the walk goes on, so an operator still sees what was reachable:
  *     depth           a directory deeper than max_depth was not listed
  *     dir_unreadable  a directory could not be listed, or an entry's name is one the leg cannot spell
@@ -24,16 +25,13 @@
  * reaching it is an incomplete walk, never a silent cut (ADR-0028 Decision 4,
  * docs/adr/0028-agent-component-inventory-collection.md).
  *
- * MEMORY. The queue holds directory indices, not paths. Each directory queued gets one node (its
- * parent's index and its own name), and its path is rebuilt from the chain only when it is popped for
- * listing, so the cost of a queued directory is one name plus about 100 bytes (node, and a queue slot
- * holding each kind's state) however deep it sits. The entry budget bounds the nodes: at most
- * max_entries x (one name + about 100 bytes), about 140 MB at the hostile worst (400,000 names of 255
- * bytes), a few MB on a real tree. (A queued full path costs up to max_depth x 256 bytes, about
- * 8 KiB, and the same bounds would allow gigabytes.) The figure covers the queue and its nodes only:
- * the candidates walk() returns, and the scan's rows, are bounded by count (max_rows), not bytes, at
- * up to max_rows full paths of about max_depth x 256 bytes each. The sweep bounds its row text in
- * bytes (component_sweep.hpp).
+ * MEMORY. The walk is the sorted depth-first walk_ordered() of agents/shared/fs_walk.hpp, so what it holds
+ * is the listing of each directory on the path from the root to where it is, charged and capped there
+ * (max_retained, 48 MiB by default; a listing that would pass it is a memory_cap gap), plus one frame
+ * (a path, a name and a few indices) for each of those directories, never more than the walker's depth
+ * of 61. A directory no kind wants is not listed. The candidates walk() returns, and the scan's rows,
+ * are bounded by count (max_rows), not bytes, at up to max_rows full paths of about max_depth x 256
+ * bytes each. The sweep bounds its row text in bytes (component_sweep.hpp).
  *
  * Paths are joined with '/' on every leg; the Windows leg converts at its own seam
  * (fs_walk_win.hpp). By default no directory is excluded by name (an
@@ -42,12 +40,13 @@
  * Links and network mounts are never listed; each is counted in its own stat. Any other entry type is
  * skipped uncounted.
  *
- * SHARED WALK. walk_shared() is the breadth-first walk for up to kMaxWalkKinds kinds at once: one
- * entry budget, one deadline, each directory listed once, and per kind its roots, policy, depth, row
- * quotas and stop. walk() is that walk for one kind. The full rules sit on the declaration.
+ * SHARED WALK. walk_kinds() walks for up to kMaxWalkKinds kinds at once: one entry budget, one
+ * deadline, each directory listed once, and per kind its roots, policy, depth, row quotas and stop.
+ * walk() is that walk for one kind. The full rules sit on the declaration.
  *
  * ORDERED WALK. walk_ordered(), the sorted, depth-first, resumable walk of the on-demand file search,
- * lives in agents/shared/fs_walk.hpp with the seam; its name is re-exported here.
+ * lives in agents/shared/fs_walk.hpp with the seam; walk_kinds() runs it once for each top-level root
+ * and keeps this plugin's per-kind rules outside it. Its candidates arrive in walk_order_before() order.
  */
 #pragma once
 
@@ -61,7 +60,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
+#include <limits>
 #include <functional>
 #include <span>
 #include <string>
@@ -255,14 +254,14 @@ struct SharedWalkResult {
 /// no more rows) or stop_time (the deadline passed while it was being read).
 enum class SinkVerdict { more, kind_full, stop_time };
 
-/// `kind` indexes the span walk_shared was given.
+/// `kind` indexes the span walk_kinds was given.
 using CandidateSink = std::function<SinkVerdict(std::size_t kind, Candidate&&)>;
 
-namespace walk_shared_detail {
+namespace walk_kinds_detail {
 
 inline constexpr std::uint32_t kNone = static_cast<std::uint32_t>(-1);
 
-/// One kind's state in one queued directory.
+/// One kind's state in one directory.
 struct KindAt {
     std::uint32_t root{kNone};   // index into that kind's roots; kNone = the kind is not active here
     std::uint32_t depth{0};      // from that root
@@ -270,13 +269,6 @@ struct KindAt {
 };
 
 using At = std::array<KindAt, kMaxWalkKinds>;
-
-struct Slot {
-    std::uint32_t node{0};
-    At at;
-};
-static_assert(std::is_trivially_copyable_v<Slot> && sizeof(Slot) <= 64,
-              "a queue slot holds indices only; a queued path brings back the per-entry full-path cost");
 
 /// One distinct root path and the kinds that list it.
 struct Root {
@@ -293,24 +285,24 @@ enum class Cut : std::uint8_t { none, depth, excluded };
 struct Descent {
     At at;
     std::array<Cut, kMaxWalkKinds> cut{};
-    bool queued{false}; // some kind is active in the child
+    bool queued{false}; // some kind is active in the child (it is worth listing)
 };
 
 /// The rules a shared walk judges its directories by, and what it has recorded so far.
 class Rules {
 public:
     SharedWalkResult out;
-    std::array<std::size_t, kMaxWalkKinds> work{}; // unstarted roots plus current and queued directories
+    std::array<std::size_t, kMaxWalkKinds> unstarted{}; // roots not started yet, per kind
     std::array<bool, kMaxWalkKinds> open{};
     std::vector<Root> roots; // distinct, in kind order
     std::unordered_map<std::string, std::size_t> root_ids;
     std::vector<std::size_t> start_order; // indices into `roots`: top-level roots first, in the walk's order
 
-    /// `root_order` ranks the top-level roots (see walk_shared); kinds past kMaxWalkKinds are ignored.
+    /// `root_order` ranks the top-level roots (see walk_kinds); kinds past kMaxWalkKinds are ignored.
     Rules(std::span<const KindWalk> kinds, std::span<const std::string> root_order)
         : kinds_(kinds), count_((std::min)(kinds.size(), kMaxWalkKinds)) {
         for (std::size_t k = 0; k < count_; ++k) {
-            open[k] = true;
+            open[k] = !kinds[k].roots.empty();
             anchor_rows_[k].resize(kinds[k].roots.size());
             for (std::size_t j = 0; j < kinds[k].roots.size(); ++j) {
                 const auto [it, added] = root_ids.try_emplace(kinds[k].roots[j], roots.size());
@@ -319,7 +311,7 @@ public:
                 auto& index = roots[it->second].index[k];
                 if (index == kNone) {
                     index = static_cast<std::uint32_t>(j);
-                    ++work[k];
+                    ++unstarted[k];
                 }
             }
         }
@@ -350,50 +342,77 @@ public:
         if (out.kinds[k].stop == Stop::complete)
             out.kinds[k].stop = s;
     }
-    /// A shared budget ends the walk: the cause goes to every kind that still has work.
-    void trip(Stop s) {
+    /// A shared budget ends the walk: the cause goes to every kind that still has work, which is a kind
+    /// with a root not started yet or one searching in a directory of `chain` (the directories from the
+    /// root down to where the walk stopped: what is left of each lies after the stop).
+    void trip(Stop s, std::span<const At> chain) {
         out.shared_stop = s;
         for (std::size_t k = 0; k < count_; ++k)
-            if (work[k] > 0)
+            if (unstarted[k] > 0 || std::ranges::any_of(chain, [k](const At& a) { return a[k].root != kNone; }))
                 record(k, s);
     }
 
-    /// What a listing of a directory records for the kinds active in it: it failed, or it was cut at
-    /// `max_dir_entries`.
-    void note_listing(const At& at, const ListResult& listing, std::size_t max_dir_entries) {
-        if (listing.error)
-            each_live(at, [&](std::size_t k) { record(k, Stop::dir_unreadable); });
-        else if (listing.truncated || listing.entries.size() > max_dir_entries)
-            each_live(at, [&](std::size_t k) { record(k, Stop::dir_truncated); });
+    /// A root starts: its kinds have one root fewer to reach.
+    void start(Root& r) {
+        r.started = true;
+        for (std::size_t k = 0; k < count_; ++k)
+            if (r.index[k] != kNone)
+                --unstarted[k];
     }
 
-    /// What an entry is for the kinds active in its directory, before it is entered or read as a candidate:
-    /// examined; a name the leg cannot spell is a dir_unreadable for each; a link or network mount is counted
-    /// and never entered, any other type passed over. true = nothing more is to be done with the entry.
-    [[nodiscard]] bool note_entry(const At& at, const DirEntry& e) {
-        each_live(at, [&](std::size_t k) { ++out.kinds[k].stats.entries; });
-        if (e.gap) {
-            each_live(at, [&](std::size_t k) { record(k, Stop::dir_unreadable); });
-            return true;
+    [[nodiscard]] bool any_open() const {
+        return std::ranges::any_of(open, [](bool o) { return o; });
+    }
+
+    /// An entry that is examined: it counts for each kind active in its directory, and a link or network
+    /// mount is counted as skipped (it is never entered).
+    void note_entry(const At& at, const DirEntry& e) {
+        each_live(at, [&](std::size_t k) {
+            ++out.kinds[k].stats.entries;
+            if (e.type == DirEntry::Type::link)
+                ++out.kinds[k].stats.links_skipped;
+            else if (e.type == DirEntry::Type::network_mount)
+                ++out.kinds[k].stats.mounts_skipped;
+        });
+    }
+
+    /// The entries of a directory the walk is about to take that it will not hand to the visitor (a link,
+    /// a network mount, any other type): counted here. A name the walk does not count is passed over.
+    void note_unvisited(const At& at, const std::vector<DirEntry>& entries) {
+        for (const DirEntry& e : entries) {
+            if (e.name.empty() || e.name == "." || e.name == ".." || e.gap ||
+                !yuzu::shared::file_search::valid_component(e.name))
+                continue;
+            if (e.type != DirEntry::Type::file && e.type != DirEntry::Type::dir)
+                note_entry(at, e);
         }
-        switch (e.type) {
-        case DirEntry::Type::link:
-            each_live(at, [&](std::size_t k) { ++out.kinds[k].stats.links_skipped; });
-            return true;
-        case DirEntry::Type::network_mount:
-            each_live(at, [&](std::size_t k) { ++out.kinds[k].stats.mounts_skipped; });
-            return true;
-        case DirEntry::Type::other: return true;
-        case DirEntry::Type::dir:
-        case DirEntry::Type::file: return false;
-        }
-        return false;
+    }
+
+    /// A gap the ordered walk recorded: the cause its rule names goes to every kind that was searching
+    /// where it happened. `top` is the root the walk started at.
+    void note_gap(std::size_t top, const OrderedGap& g) {
+        const GapRule rule = gap_rule(g.cause);
+        if (rule.where == GapRule::Where::count_only)
+            return;
+        std::string_view where = g.path;
+        if (rule.where == GapRule::Where::parent)
+            where = where.substr(0, where.rfind('/') == std::string_view::npos ? 0 : where.rfind('/'));
+        const auto chain = kinds_at(top, where);
+        each_live(chain.back(), [&](std::size_t k) { record(k, rule.stop); });
+    }
+
+    /// Gaps past the walk's list of them are counted, not kept: where they were is lost, so every kind
+    /// with a root that has not already stopped is not read as complete.
+    void note_unplaced_gaps() {
+        for (std::size_t k = 0; k < count_; ++k)
+            if (!kinds_[k].roots.empty())
+                record(k, Stop::dir_unreadable);
     }
 
     /// Offers the file `name` of `dir_path` to each kind active there: its is_candidate, then its
     /// (root, anchor) quota, then its max_rows, then `sink`. A kind that reaches max_rows, or is answered
     /// kind_full, is closed with section_rows. `anchor_name(node)` is the name of an anchor directory's
-    /// node. false = the sink said the deadline passed: the cause is tripped and the walk ends.
+    /// node. false = the sink said the deadline passed: the walk ends.
     template <class AnchorName>
     [[nodiscard]] bool offer(const At& at, const std::string& dir_path, const std::string& name,
                              const AnchorName& anchor_name, const CandidateSink& sink) {
@@ -420,7 +439,7 @@ public:
                 record(k, Stop::section_rows);
                 open[k] = false;
                 break;
-            case SinkVerdict::stop_time: trip(Stop::budget_time); return false;
+            case SinkVerdict::stop_time: return false;
             }
         }
         return true;
@@ -538,12 +557,15 @@ private:
     std::array<std::vector<std::unordered_map<std::string, std::size_t>>, kMaxWalkKinds> anchor_rows_;
 };
 
-} // namespace walk_shared_detail
+} // namespace walk_kinds_detail
 
 /**
- * Walk the roots of every kind breadth-first through `fs`, in one pass. `deadline` and the entry budget
- * are shared; the deadline is checked before every directory is listed and the budget entry by entry,
- * so SharedWalkResult::entries never exceeds `max_entries`. Kinds past kMaxWalkKinds are ignored.
+ * Walk the roots of every kind in one pass through `fs`: the sorted, depth-first walk_ordered() of
+ * agents/shared/fs_walk.hpp, once for each top-level root, with this plugin's per-kind rules judging
+ * every directory and entry. `deadline` and the entry budget are shared and never passed (the walker
+ * checks both at every entry), so SharedWalkResult::entries never exceeds `max_entries`. Kinds past
+ * kMaxWalkKinds are ignored. Candidates reach `sink` in the order the walker visits them: by the byte
+ * order of each name, a directory's content at the directory's place (walk_order_before()).
  *
  * ROOTS. A root is depth 0 for the kinds that list it. A directory is listed at most once per call. A
  * root that lies under another one is entered when the walk reaches it, activating its kinds there at
@@ -552,152 +574,136 @@ private:
  * again. Top-level roots are walked in `root_order`; one that list does not name goes first, in kind
  * order.
  *
- * PER KIND. A directory is listed when at least one open kind is active in it. Each kind's depth limit
- * and skip_dir decide whether it descends (recorded or counted for that kind only); links, mounts and
- * listing errors count for the kinds active there. A file is offered to every such kind's
+ * PER KIND. A directory is listed when at least one open kind is active in it (the walker enters every
+ * directory; a listing no kind wants is answered empty without touching the disk). Each kind's depth
+ * limit and skip_dir decide whether it descends (recorded or counted for that kind only); links, mounts
+ * and gaps count for the kinds active where they happen. A file is offered to every such kind's
  * is_candidate, then that kind's per-(root, anchor) quota (anchor_rows), then its max_rows
  * (section_rows), then `sink`. A kind that reaches max_rows, or is answered kind_full, is closed with
- * section_rows: it is offered nothing more and nothing is listed for it.
+ * section_rows: it is offered nothing more and nothing is listed for it. The walk ends when every kind
+ * is closed.
+ *
+ * GAPS. What the ordered walk could not read or place (an unreadable directory, a listing cut at
+ * max_dir_entries or too large for `max_retained`, a name it cannot spell, a directory past its depth)
+ * is a gap; gap_rule() gives the cause each kind that was searching there records. Past
+ * kMaxOrderedGaps the walk keeps a count, not the places, and every kind reads as not complete.
  *
  * SHARED BUDGETS. A passed deadline, a stop_time answer or a spent entry budget ends the walk: the
- * cause goes to shared_stop and to every kind that still has work (a current or queued directory it is
- * active in, or a root not yet started); a kind whose every root was finished stays complete.
+ * cause goes to shared_stop and to every kind that still has work (a root not yet started, or one
+ * searching in a directory from the root down to where the walk stopped); a kind whose every root was
+ * finished stays complete. A directory the ordered walk lists is held in memory until its walk of it
+ * ends, at most `max_retained` bytes over all the directories on the path (see walk_ordered).
  */
-[[nodiscard]] inline SharedWalkResult walk_shared(std::span<const KindWalk> kinds,
-                                                  std::span<const std::string> root_order,
-                                                  std::size_t max_entries, std::size_t max_dir_entries,
-                                                  const FsOps& fs, std::chrono::steady_clock::time_point deadline,
-                                                  const CandidateSink& sink) {
-    using Type = DirEntry::Type;
-    using walk_shared_detail::Descent;
-    using walk_shared_detail::kNone;
-    using walk_shared_detail::Root;
-    using walk_shared_detail::Rules;
-    using walk_shared_detail::Slot;
+[[nodiscard]] inline SharedWalkResult
+walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_order,
+           std::size_t max_entries, std::size_t max_dir_entries, const FsOps& fs,
+           std::chrono::steady_clock::time_point deadline, const CandidateSink& sink,
+           std::size_t max_retained = kMaxOrderedRetainedBytes) {
+    using walk_kinds_detail::At;
+    using walk_kinds_detail::Descent;
+    using walk_kinds_detail::kNone;
+    using walk_kinds_detail::Root;
+    using walk_kinds_detail::Rules;
     Rules rules(kinds, root_order);
     SharedWalkResult& out = rules.out;
-    const std::size_t count = rules.count();
-    auto& roots = rules.roots;
-    auto& root_ids = rules.root_ids;
-    auto& work = rules.work;
 
-    // One per directory queued under the current start: its parent and its own name (the first one's
-    // name is the root path as given). Slots refer to these by index.
-    struct Node {
-        std::uint32_t parent;
+    // The directories from the root down to the one the walker is in: its path, its own name and what it
+    // is for each kind. At most one more than the depth the walker enters.
+    struct Frame {
+        std::string path;
         std::string name;
+        At at;
     };
-    std::vector<Node> nodes;
-    std::deque<Slot> queue;
-    const auto enqueue = [&](const Slot& slot) {
-        for (std::size_t k = 0; k < count; ++k)
-            if (slot.at[k].root != kNone)
-                ++work[k];
-        queue.push_back(slot);
+    std::vector<Frame> stack;
+    // The walker has moved on from a directory when it asks about another: drop what lies below it.
+    const auto frame_of = [&stack](const std::string& dir) -> const Frame& {
+        while (stack.size() > 1 && stack.back().path != dir)
+            stack.pop_back();
+        return stack.back();
     };
-    // The directory's path, root first. Appended in place: one pass over the final length.
-    const auto path_of = [&nodes](std::uint32_t node) {
-        std::vector<std::uint32_t> chain; // leaf first
-        for (; node != kNone; node = nodes[node].parent)
-            chain.push_back(node);
-        std::string path = nodes[chain.back()].name;
-        for (auto it = chain.rbegin() + 1; it != chain.rend(); ++it)
-            walk_detail::append(path, nodes[*it].name);
-        return path;
+    bool timed_out = false; // the sink said the deadline passed while it read a candidate
+
+    yuzu::shared::fs_walk::WalkLimits limits;
+    limits.max_rows = (std::numeric_limits<std::size_t>::max)();
+    limits.max_depth = yuzu::shared::file_search::kMaxPositionDepth;
+    limits.max_dir_entries = max_dir_entries;
+
+    FsOps walking = fs;
+    walking.list = [&](const std::string& dir, std::size_t cap) {
+        const At here = frame_of(dir).at;
+        if (!rules.any_live(here))
+            return ListResult{};
+        ListResult listing = fs.list(dir, cap);
+        // The roots are fixed and a mount inside one is walked: no listing is on another device.
+        listing.dev = 0;
+        if (!listing.error && !listing.truncated && listing.entries.size() <= cap)
+            rules.note_unvisited(here, listing.entries);
+        return listing;
     };
 
-    for (const std::size_t start : rules.start_order) {
-        Root& first = roots[start];
-        if (first.started)
+    const OrderedVisit visit = [&](const std::string& dir, const DirEntry& e, std::uint64_t) {
+        const At here = frame_of(dir).at;
+        rules.note_entry(here, e);
+        if (e.type == DirEntry::Type::dir) {
+            const std::string child = walk_detail::join(dir, e.name);
+            Root* own_root = rules.root_at(child); // `child` is a root not started yet
+            if (own_root != nullptr && own_root->started)
+                own_root = nullptr;
+            const Descent next = rules.descend(here, static_cast<std::uint32_t>(stack.size()), child, own_root);
+            rules.note_cuts(next, own_root);
+            if (own_root != nullptr)
+                rules.start(*own_root);
+            stack.push_back({child, e.name, next.at});
+            return true;
+        }
+        const auto anchor_name = [&stack](std::uint32_t frame) -> const std::string& {
+            return stack[frame].name;
+        };
+        if (!rules.offer(here, dir, e.name, anchor_name, sink))
+            timed_out = true;
+        return true;
+    };
+    const std::function<bool()> done = [&] { return timed_out || !rules.any_open(); };
+
+    for (const std::size_t id : rules.start_order) {
+        Root& top = rules.roots[id];
+        if (top.started)
             continue;
-        first.started = true;
-        Slot top;
-        for (std::size_t k = 0; k < count; ++k)
-            top.at[k].root = first.index[k];
-        nodes.assign(1, {kNone, first.path});
-        queue.push_back(top); // work[k] already counts this root
+        if (!rules.any_open())
+            break;
+        rules.start(top);
+        At root_at;
+        for (std::size_t k = 0; k < rules.count(); ++k)
+            root_at[k].root = top.index[k];
+        stack.assign(1, Frame{top.path, top.path, root_at});
+        limits.max_entries = max_entries - out.entries;
 
-        while (!queue.empty()) {
-            const Slot cur = queue.front();
-            // A directory only closed kinds wanted is dropped unlisted, whatever the clock says.
-            const bool wanted_here = rules.any_live(cur.at);
-            if (wanted_here && fs.now() >= deadline) {
-                rules.trip(Stop::budget_time);
-                return out;
-            }
-            queue.pop_front();
-            if (!wanted_here)
-                continue;
+        const OrderedResult walked =
+            walk_ordered(top.path, {}, limits, walking, deadline, visit, max_retained, done);
+        out.entries += walked.stats.entries;
+        for (const OrderedGap& gap : walked.gaps)
+            rules.note_gap(id, gap);
+        if (walked.gaps_dropped > 0)
+            rules.note_unplaced_gaps();
 
-            const std::string cur_path = path_of(cur.node);
-            const ListResult listing = fs.list(cur_path, max_dir_entries);
-            rules.note_listing(cur.at, listing, max_dir_entries);
-            if (!listing.error) {
-                const std::size_t n = (std::min)(listing.entries.size(), max_dir_entries);
-
-                for (std::size_t i = 0; i < n; ++i) {
-                    const DirEntry& e = listing.entries[i];
-                    if (e.name.empty() || e.name == "." || e.name == "..")
-                        continue;
-                    if (!rules.any_live(cur.at))
-                        break; // every kind active here has closed
-                    if (out.entries >= max_entries) {
-                        rules.trip(Stop::budget_entries);
-                        return out;
-                    }
-                    ++out.entries;
-                    if (rules.note_entry(cur.at, e))
-                        continue;
-
-                    switch (e.type) {
-                    case Type::link:
-                    case Type::network_mount:
-                    case Type::other: continue; // dealt with by note_entry
-                    case Type::dir: {
-                        const std::string child = walk_detail::join(cur_path, e.name);
-                        Root* own_root = nullptr; // `child` is a root not started yet
-                        if (const auto it = root_ids.find(child); it != root_ids.end() && !roots[it->second].started)
-                            own_root = &roots[it->second];
-                        const auto child_node = static_cast<std::uint32_t>(nodes.size());
-                        const Descent next = rules.descend(cur.at, child_node, child, own_root);
-                        rules.note_cuts(next, own_root);
-                        if (own_root != nullptr) {
-                            own_root->started = true;
-                            for (std::size_t k = 0; k < count; ++k)
-                                if (own_root->index[k] != kNone)
-                                    --work[k];
-                        }
-                        if (next.queued) {
-                            nodes.push_back({cur.node, e.name});
-                            enqueue({child_node, next.at});
-                        }
-                        continue;
-                    }
-                    case Type::file: break;
-                    }
-
-                    const auto anchor_name = [&nodes](std::uint32_t node) -> const std::string& {
-                        return nodes[node].name;
-                    };
-                    if (!rules.offer(cur.at, cur_path, e.name, anchor_name, sink))
-                        return out;
-                }
-            }
-            for (std::size_t k = 0; k < count; ++k)
-                if (cur.at[k].root != kNone)
-                    --work[k];
+        using Ended = yuzu::shared::fs_walk::Stop;
+        if (timed_out || walked.stop == Ended::budget_entries || walked.stop == Ended::budget_time) {
+            std::string stopped = top.path; // the directory the walk was in
+            for (const auto& frame : walked.position.dirs)
+                stopped = walk_detail::join(stopped, frame.name);
+            rules.trip(timed_out || walked.stop == Ended::budget_time ? Stop::budget_time : Stop::budget_entries,
+                       rules.kinds_at(id, stopped));
+            return out;
         }
     }
     return out;
 }
 
 /**
- * Walk `roots` breadth-first through `fs`: walk_shared() with one kind, collecting its candidates. A
- * root is depth 0; a root under another one of the list is listed once, as part of the walk above it.
- * `deadline` is computed once by the caller (the scan reuses the same instant for its archive reads);
- * it is checked before every directory is listed, i.e. after the previous one finished, and the entry
- * budget entry by entry, so stats.entries never exceeds limits.max_entries. `policy` defaults to the
- * Java scan's behaviour.
+ * Walk `roots` through `fs`: walk_kinds() with one kind, collecting its candidates. A root is depth 0;
+ * a root under another one of the list is listed once, as part of the walk above it. `deadline` is
+ * computed once by the caller (the scan reuses the same instant for its archive reads). `policy`
+ * defaults to the Java scan's behaviour.
  */
 [[nodiscard]] inline WalkResult walk(std::span<const std::string> roots, const WalkLimits& limits,
                                      const FsOps& fs, std::chrono::steady_clock::time_point deadline,
@@ -705,11 +711,11 @@ private:
     WalkResult out;
     const KindWalk one{roots, policy, limits.max_depth, limits.max_rows_per_anchor, limits.max_rows};
     // No root order: top-level roots then start in list order, without a search of it per root.
-    const SharedWalkResult r = walk_shared({&one, 1}, {}, limits.max_entries, limits.max_dir_entries, fs,
-                                           deadline, [&out](std::size_t, Candidate&& c) {
-                                               out.candidates.push_back(std::move(c));
-                                               return SinkVerdict::more;
-                                           });
+    const SharedWalkResult r = walk_kinds({&one, 1}, {}, limits.max_entries, limits.max_dir_entries, fs,
+                                          deadline, [&out](std::size_t, Candidate&& c) {
+                                              out.candidates.push_back(std::move(c));
+                                              return SinkVerdict::more;
+                                          });
     out.stats = r.kinds[0].stats;
     out.stop = r.kinds[0].stop;
     return out;

@@ -1,5 +1,5 @@
 /**
- * test_component_sweep.cpp -- tests for the components shared walk (walk_shared in
+ * test_component_sweep.cpp -- tests for the components shared walk (walk_kinds in
  * component_walk.hpp) and the `sweep` action built on it (component_sweep.hpp). Everything is
  * driven over an in-memory tree and a fake clock (component_fixture_tree.hpp); nothing here touches
  * the host.
@@ -298,10 +298,10 @@ TEST_CASE("sweep: a kind whose nested root was walked before a budget ran out st
     CHECK(r.kinds[kPython].lines.size() == 1);
 }
 
-TEST_CASE("walk_shared: nothing is listed or timed for a kind that has closed",
+TEST_CASE("walk_kinds: nothing is listed or timed for a kind that has closed",
           "[runtime][component_sweep][components]") {
     MemTree tree;
-    tree.add_dir("/a/sub"); // queued before the file that closes the first kind
+    tree.add_dir("/a/zsub"); // sorts after the file that closes the first kind
     tree.add_file("/a/x.jar", "x");
     tree.add_dir("/b/nested"); // the first kind's root under the second's, which prunes it
     tree.add_dir("/c");        // the first kind's root, not started when it closes
@@ -325,7 +325,7 @@ TEST_CASE("walk_shared: nothing is listed or timed for a kind that has closed",
     const std::vector<std::string> order{"/a", "/b", "/b/nested", "/c"};
     const FsOps fs = tree.ops();
     const auto r =
-        walk_shared(kinds, order, 100, 100, fs, tree.clock + 45s, [&](std::size_t, Candidate&&) {
+        walk_kinds(kinds, order, 100, 100, fs, tree.clock + 45s, [&](std::size_t, Candidate&&) {
             tree.clock += read_step;
             return SinkVerdict::kind_full;
         });

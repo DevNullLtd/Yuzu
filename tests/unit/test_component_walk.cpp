@@ -181,10 +181,10 @@ TEST_CASE("component walk: the fake clock passing the deadline between directori
 
     CHECK(r.stop == Stop::budget_time);
     CHECK(fs.listed == std::vector<std::string>{"/r", "/r/a"});
-    CHECK(paths(r) == std::vector<std::string>{"/r/a/1.jar"}); // what was reachable is kept
+    CHECK(paths(r).empty()); // /r/a was listed after the deadline: none of its entries is read
 }
 
-TEST_CASE("component walk: a deadline that expires on the last directory is not an incomplete walk",
+TEST_CASE("component walk: a deadline that passes as a directory is listed ends the walk before its entries",
           "[runtime][component_walk][components]") {
     MemTree fs;
     fs.list_step = 10ms;
@@ -192,8 +192,9 @@ TEST_CASE("component walk: a deadline that expires on the last directory is not 
 
     const auto r = run(fs, {}, {"/r"}, 5ms); // clock is past the deadline once /r is listed
 
-    CHECK(r.stop == Stop::complete);
-    CHECK(paths(r) == std::vector<std::string>{"/r/1.jar"});
+    CHECK(r.stop == Stop::budget_time); // the deadline is checked at every entry: 1.jar was not examined
+    CHECK(paths(r).empty());
+    CHECK(r.stats.entries == 0);
 }
 
 TEST_CASE("component walk: a deadline already passed lists nothing", "[runtime][component_walk][components]") {
@@ -351,10 +352,10 @@ TEST_CASE("component walk: an entry whose name the leg cannot spell is dir_unrea
     CHECK(r.stop == Stop::dir_unreadable);
     CHECK_THAT(paths(r), same_paths({"/r/top.jar", "/r/open/a.jar"}));
     CHECK_THAT(fs.listed, same_paths({"/r", "/r/open"}));
-    CHECK(r.stats.entries == 4 + 1);
+    CHECK(r.stats.entries == 2 + 1); // an entry the leg cannot spell costs none of the budget
 }
 
-TEST_CASE("component walk: a listing cut at max_dir_entries is dir_truncated with the rest intact",
+TEST_CASE("component walk: a listing over max_dir_entries is dir_truncated and the other roots are intact",
           "[runtime][component_walk][components]") {
     MemTree fs;
     dir(fs, "/r", {F("1.jar"), F("2.jar"), F("3.jar"), F("4.jar"), D("sub")});
@@ -366,8 +367,9 @@ TEST_CASE("component walk: a listing cut at max_dir_entries is dir_truncated wit
     const auto r = run(fs, lim, {"/r", "/s"});
 
     CHECK(r.stop == Stop::dir_truncated);
-    CHECK(paths(r) == std::vector<std::string>{"/r/1.jar", "/r/2.jar", "/r/3.jar", "/s/a.jar", "/s/b.jar"});
-    CHECK(r.stats.entries == 5);
+    // A listing over the cap is not walked at all: a part of a directory cannot be told from the whole.
+    CHECK(paths(r) == std::vector<std::string>{"/s/a.jar", "/s/b.jar"});
+    CHECK(r.stats.entries == 2);
 
     lim.max_dir_entries = 5; // exactly the directory size is not a cut
     CHECK(run(fs, lim, {"/r"}).stop == Stop::complete);
@@ -389,7 +391,7 @@ TEST_CASE("component walk: a leg that over-delivers entries is still cut at max_
     const auto r = walk(roots, lim, ops, fs.clock + 1h);
 
     CHECK(r.stop == Stop::dir_truncated);
-    CHECK(r.candidates.size() == 2);
+    CHECK(r.candidates.empty()); // none of the over-delivered listing is read
 }
 
 TEST_CASE("component walk: links, network mounts and other entries are counted and never listed",
@@ -653,8 +655,8 @@ TEST_CASE("component walk: walk_order_before is the order walk_ordered visits en
 
 TEST_CASE("component walk: kinds_at names the kinds searching a path, from the roots alone",
           "[runtime][component_walk][components]") {
-    using walk_shared_detail::kNone;
-    using walk_shared_detail::Rules;
+    using walk_kinds_detail::kNone;
+    using walk_kinds_detail::Rules;
     const std::vector<std::string> outer{"/r"};
     const std::vector<std::string> nested{"/r/a"};
     WalkPolicy pruned;
@@ -694,4 +696,89 @@ TEST_CASE("component walk: kinds_at names the kinds searching a path, from the r
         CHECK(deep[2][2].root == kNone);
         CHECK(deep[2][0].root == 0);
     }
+}
+
+// ---- the shared walk over the ordered walker: what a gap means for each kind ----
+
+namespace {
+
+SharedWalkResult run_kinds(MemTree& fs, std::span<const KindWalk> kinds,
+                           std::vector<std::string>* found = nullptr,
+                           std::size_t max_retained = kMaxOrderedRetainedBytes) {
+    auto ops = fs.ops();
+    return walk_kinds(
+        kinds, {}, 400000, 50000, ops, fs.clock + 1h,
+        [found](std::size_t, Candidate&& c) {
+            if (found != nullptr)
+                found->push_back(c.path);
+            return SinkVerdict::more;
+        },
+        max_retained);
+}
+
+} // namespace
+
+TEST_CASE("component walk: a gap below a nested root is a cause for the nested kind and the kind above it",
+          "[runtime][component_walk][components]") {
+    const std::vector<std::string> outer{"/r"};
+    const std::vector<std::string> nested{"/r/a"};
+    const std::array<KindWalk, 2> kinds{KindWalk{outer}, KindWalk{nested}};
+    MemTree fs;
+    dir(fs, "/r", {D("a"), D("locked"), F("x.jar")}); // /r/locked has no listing
+    dir(fs, "/r/a", {D("deep"), F("p.jar")});         // nor has /r/a/deep
+
+    SECTION("inside the nested root: both kinds") {
+        const auto r = run_kinds(fs, kinds);
+        CHECK(r.kinds[0].stop == Stop::dir_unreadable);
+        CHECK(r.kinds[1].stop == Stop::dir_unreadable);
+    }
+    SECTION("outside it: only the kind above") {
+        dir(fs, "/r/a/deep", {F("q.jar")});
+        std::vector<std::string> found;
+        const auto r = run_kinds(fs, kinds, &found);
+        CHECK(r.kinds[0].stop == Stop::dir_unreadable);
+        CHECK(r.kinds[1].stop == Stop::complete);
+        CHECK_THAT(found, same_paths({"/r/x.jar", "/r/a/p.jar", "/r/a/p.jar", "/r/a/deep/q.jar", "/r/a/deep/q.jar"}));
+    }
+}
+
+TEST_CASE("component walk: a listing past the memory bound is memory_cap for the kinds there, and the walk goes on",
+          "[runtime][component_walk][components]") {
+    const std::vector<std::string> roots{"/r"};
+    const std::array<KindWalk, 1> kinds{KindWalk{roots}};
+    MemTree fs;
+    std::vector<DirEntry> many;
+    for (int i = 0; i < 20; ++i)
+        many.push_back(F("f" + std::to_string(i) + ".jar"));
+    dir(fs, "/r", {D("big"), D("small")});
+    dir(fs, "/r/big", many);
+    dir(fs, "/r/small", {F("s.jar")});
+    // The root, two names, and room for a few entries more: /r/small fits, /r/big does not.
+    const std::size_t bound = 6 * sizeof(DirEntry) + 100;
+
+    std::vector<std::string> found;
+    const auto r = run_kinds(fs, kinds, &found, bound);
+
+    CHECK(r.kinds[0].stop == Stop::memory_cap);
+    CHECK(r.shared_stop == Stop::complete);
+    CHECK(found == std::vector<std::string>{"/r/small/s.jar"});
+}
+
+TEST_CASE("component walk: gaps past the walker's list leave no kind complete",
+          "[runtime][component_walk][components]") {
+    const std::vector<std::string> unreadable{"/r"};
+    const std::vector<std::string> clean{"/p"};
+    const std::array<KindWalk, 2> kinds{KindWalk{unreadable}, KindWalk{clean}};
+    MemTree fs;
+    std::vector<DirEntry> locked; // none has a listing
+    for (std::size_t i = 0; i <= kMaxOrderedGaps; ++i)
+        locked.push_back(D("d" + std::to_string(i)));
+    dir(fs, "/r", locked);
+    dir(fs, "/p", {F("p.jar")});
+
+    const auto r = run_kinds(fs, kinds);
+
+    CHECK(r.kinds[0].stop == Stop::dir_unreadable);
+    // The places of the gaps past the list are not kept, so the second kind cannot be told clear of them.
+    CHECK(r.kinds[1].stop == Stop::dir_unreadable);
 }

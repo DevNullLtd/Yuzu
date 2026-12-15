@@ -6,14 +6,14 @@
  *
  * Portable: no OS header. It goes through the FsOps seam, so the unit test
  * (tests/unit/test_component_sweep.cpp) drives it over an in-memory tree and a fake clock. The walk
- * is walk_shared() (component_walk.hpp) and the per-file readers are the four on-demand actions'
+ * is walk_kinds() (component_walk.hpp) and the per-file readers are the four on-demand actions'
  * own: there is no second copy of an archive, metadata or header read.
  *
  * ONE SWEEP CALL IS ONE CYCLE (SweepLimits).
  *  - Time: one deadline, taken once after the roots are planned. No directory listing, file open or
  *    file read STARTS after it (the readers get a deadline-bounded copy of the filesystem); a call
  *    already in flight is not interrupted.
- *  - Entries: one counter for all kinds, never past max_entries (walk_shared's rules).
+ *  - Entries: one counter for all kinds, never past max_entries (walk_kinds' rules).
  *  - Rows: each kind keeps its own caps (depth, rows per application folder, rows per kind: 20,000,
  *    native 5,000), and all kinds together hold at most max_rows rows and max_output_bytes bytes of
  *    row text, newlines counted. A sixteenth of each of those two budgets is kept for every walked
@@ -159,7 +159,7 @@ struct SweepResult {
 
 /**
  * One walk over every kind's `roots` (a kind with none is not walked), reading each candidate as it
- * is found. `root_order` is walk_shared's.
+ * is found. `root_order` is walk_kinds'.
  */
 [[nodiscard]] inline SweepResult
 sweep(const std::array<std::span<const std::string>, kKinds>& roots,
@@ -253,7 +253,7 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
     };
 
     const SharedWalkResult walked =
-        walk_shared(kinds, root_order, limits.max_entries, limits.max_dir_entries, bounded,
+        walk_kinds(kinds, root_order, limits.max_entries, limits.max_dir_entries, bounded,
                     deadline, read_candidate);
     for (std::size_t i = 0; i < kKinds; ++i) {
         out.kinds[i].res.stats = walked.kinds[i].stats;
