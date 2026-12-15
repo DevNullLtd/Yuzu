@@ -237,7 +237,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "one bounded read-only walk of the roots of java, python, node and native, each directory "
          "listed once, every file read in-process as that action reads it; no link followed at any path "
          "component; network mounts skipped via /proc/<pid>/mountinfo",
-         "one 45 second and 400,000 directory entry budget for all kinds, at most 20,000 rows and 3 MiB "
+         "one 45 second and 2,000,000 directory entry budget for all kinds, at most 20,000 rows and 3 MiB "
          "of row text; machine roots only; not for operators: the server refuses their dispatch; any "
          "budget, unreadable directory or changed file answers constrained"},
         /* .macos_leg   = */
@@ -245,7 +245,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "one bounded read-only walk of the roots of java, python, node and native, each directory "
          "listed once, every file read in-process as that action reads it; no link followed at any path "
          "component; network mounts skipped via getmntinfo_r_np",
-         "one 45 second and 400,000 directory entry budget for all kinds, at most 20,000 rows and 3 MiB "
+         "one 45 second and 2,000,000 directory entry budget for all kinds, at most 20,000 rows and 3 MiB "
          "of row text; machine roots only; not for operators: the server refuses their dispatch; any "
          "budget, unreadable directory or changed file answers constrained"},
         /* .windows_leg = */
@@ -255,7 +255,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "native read it; no reparse point followed at any path component (NtCreateFile, "
          "OBJ_DONT_REPARSE); WindowsApps under each root excluded and counted",
          "Java archives and native libraries only: python and node answer a planned status row; one 45 "
-         "second and 400,000 directory entry budget for both, at most 20,000 rows and 3 MiB of row "
+         "second and 2,000,000 directory entry budget for both, at most 20,000 rows and 3 MiB of row "
          "text; machine roots only; not for operators: the server refuses their dispatch; any budget, "
          "unreadable directory or changed file answers constrained"},
     },

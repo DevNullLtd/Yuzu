@@ -96,7 +96,7 @@ namespace walk_detail = yuzu::shared::fs_walk::walk_detail;
 // ---- this plugin's own walk vocabulary (the shared walker's types carry only what the ordered walk uses) ----
 
 struct WalkLimits {
-    std::size_t max_entries{400000};
+    std::size_t max_entries{2000000};
     std::chrono::seconds max_wall{45}; // the scan turns this into the deadline it passes to walk_kinds()
     // The instant max_wall counts from. A caller that plans the roots first (the plugin reads the mount
     // table and lists the python parents) sets it before that work, so the planning is inside the budget

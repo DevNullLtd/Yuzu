@@ -509,7 +509,7 @@ TEST_CASE("component walk: to_token covers every Stop value", "[runtime][compone
 
 TEST_CASE("component walk: default limits are the roadmap values", "[runtime][component_walk][components]") {
     const WalkLimits l;
-    CHECK(l.max_entries == 400000);
+    CHECK(l.max_entries == 2000000);
     CHECK(l.max_wall == 45s);
     CHECK(l.max_rows_per_anchor == 3000);
     CHECK(l.max_rows == 20000);

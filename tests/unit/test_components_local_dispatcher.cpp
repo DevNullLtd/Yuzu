@@ -10,7 +10,7 @@
  * `scan`, `native` and `sweep` are dispatched on Windows ONLY, and there for real: the Windows leg reads
  * the Program Files trees of the host, and the roots (from the shell's known-folder lookup) cannot be
  * pointed at a temporary tree, so the case costs three real walks, each ending only at the plugin's own
- * limits (45 s, 400,000 directory entries). That is more than any agent shard has room for, so the case
+ * limits (45 s, 2,000,000 directory entries). That is more than any agent shard has room for, so the case
  * is hidden from every shard ([.]) and runs as its own entry, 'components windows host walk'
  * in tests/meson.build, selected by the tag [components_host_walk]; the descriptor,
  * unknown-action and unknown-`kinds` cases stay in the shards on every OS. On Linux and macOS a dispatch would walk this

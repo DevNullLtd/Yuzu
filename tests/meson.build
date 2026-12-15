@@ -1621,7 +1621,7 @@ endforeach
 
 # The components dispatcher's Windows host walk (SAM-49). The case dispatches the real plugin's
 # `scan`, `native` and `sweep` over this host's own Program Files; each walk ends only at the plugin's own
-# budget (400,000 entries, 45 s), so three walks bound the case at about 135 s, under 50% of this
+# budget (2,000,000 entries, 45 s), so three walks bound the case at about 135 s, under 50% of this
 # entry's 300 s (docs/testing/unit-test-conventions.md "Budget rule"). No shard has that room (A
 # measures 98-102 s on the Windows MSVC debug leg, above), so the case is hidden from every shard by
 # its [.] tag and runs here alone. Windows only: the case does not exist elsewhere. No

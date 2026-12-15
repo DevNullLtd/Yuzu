@@ -102,7 +102,7 @@ static_assert(kKindActions.size() == kKinds);
 struct SweepLimits {
     std::chrono::seconds max_wall{45};
     std::optional<std::chrono::steady_clock::time_point> clock_start; // as WalkLimits::clock_start
-    std::size_t max_entries{400000};
+    std::size_t max_entries{2000000};
     std::size_t max_dir_entries{50000};
     std::size_t max_rows{20000};
     // With the status rows, 3 MiB fits the software sync's 3.5 MiB capture cap; a caller on
