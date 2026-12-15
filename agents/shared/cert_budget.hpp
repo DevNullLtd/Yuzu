@@ -183,8 +183,6 @@ public:
     [[nodiscard]] std::size_t objects() const noexcept { return objects_; }
     [[nodiscard]] std::uint64_t bytes() const noexcept { return bytes_; }
     [[nodiscard]] const BudgetLimits& limits() const noexcept { return limits_; }
-    [[nodiscard]] const Clock& clock() const noexcept { return now_; }
-    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> deadline() const noexcept { return deadline_; }
 
 private:
     bool refuse(BudgetStop why) noexcept {

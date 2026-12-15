@@ -145,17 +145,15 @@ TEST_CASE("cert budget: the production limits are pinned", "[cert][budget]") {
     REQUIRE(l.kdf_safes == 16);
 }
 
-TEST_CASE("cert budget: production_budget carries the production limits, the clock and the stop, and no deadline",
+TEST_CASE("cert budget: production_budget carries the production limits and the stop, and no deadline",
           "[cert][budget]") {
     FakeClock clock;
     bool raised = false;
     cert::Budget b = cert::production_budget(clock.fn(), [&] { return raised; });
-    REQUIRE_FALSE(b.deadline().has_value());
     REQUIRE(b.limits().steps == cert::kMaxDecodeSteps);
     REQUIRE(b.limits().objects == cert::kMaxCertsPerSource);
     REQUIRE(b.limits().bytes == cert::kMaxDecodedBytes);
     REQUIRE(b.limits().kdf_call == cert::kKdfMaxIterations);
-    REQUIRE(b.clock()() == clock.now);
 
     // far-off clock: no deadline, so time alone never stops it
     clock.now += std::chrono::hours(24 * 365);
