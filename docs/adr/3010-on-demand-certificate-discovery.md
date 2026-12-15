@@ -733,15 +733,15 @@ validity, timestamps or checksum. The de-armored bytes of a public key block and
 
 **Key-derivation work is bounded in total (D10d).** The driver checks its deadline between two reads and then
 runs the parser synchronously, so a planted file holding many encrypted safes, each within a per-call limit,
-could hold a command worker far past the action's deadline. One seam, `KdfBudget`, stands in front of every
+could hold a command worker far past the action's deadline. One seam, the read budget (`yuzu::shared::cert::Budget`, `cert_budget.hpp`), stands in front of every
 derivation (a PKCS#12 MAC check, each safe decrypt, the BKS integrity key): one derivation at most 1,000,000
 iterations, a file's derivations together 3,000,000 iteration units, 16 encrypted safes a file, and the action's
 stop predicate asked before every derivation, with the iteration count read from the structure first. A scheme
 whose cost cannot be read that way (scrypt, an unknown PBES2 key function) is never run. A refusal ends the
-file's derivations with `kdf_over_bound` or `deadline_exceeded`; what was already read is reported.
+file's derivations with `kdf_over_bound` (one derivation over the per-call limit), `resource_exhausted` (the total or the safe count passed) or `deadline_exceeded`; what was already read is reported.
 The delivered secret is a fourth candidate on a machine root and its derivations come out of the same per-file budget as
 the other three: with a reference named and a secret that does not match, a default-password PKCS#12 with one
-encrypted safe and 600,001 to 750,000 iterations ends `kdf_over_bound`, where a scan that names no reference opens it
+encrypted safe and 600,001 to 750,000 iterations ends `resource_exhausted`, where a scan that names no reference opens it
 up to 750,000. The total budget is the same. One derivation cannot be interrupted: the action's deadline can be
 overshot by one, and the per-call limit was not measured on a slow host. The lexical gate allows the derivation entry
 points only inside the wrappers that ask the budget first.

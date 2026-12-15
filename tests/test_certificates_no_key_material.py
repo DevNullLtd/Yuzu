@@ -32,7 +32,7 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      and flagged in every other, and nothing else of the families is allowed in it: no PKCS12_parse, no
      PKCS12_decrypt_skey, no PKCS8_decrypt, no EVP_PKCS82PKEY, no d2i_PrivateKey, no EVP_PKEY. The three
      key-derivation entry points (PKCS12_verify_mac, PKCS12_pbe_crypt_ex, PKCS12_key_gen_utf8_ex: DERIVATIONS) are
-     allowed only inside a `budgeted_*` wrapper whose body asks `.admit(` BEFORE the call, and PKCS12_pbe_crypt_ex
+     allowed only inside a `budgeted_*` wrapper whose body asks `.admit_kdf(` BEFORE the call, and PKCS12_pbe_crypt_ex
      only with a library context argument; their context-free forms (PKCS12_pbe_crypt, PKCS12_item_decrypt_d2i*,
      PKCS5_PBKDF2_HMAC, EVP_PBE_*) are never allowed. No provider is ever loaded (no OSSL_PROVIDER_*, no
      ossl_*provider*): the reader works in a private context with what the default provider carries. The default
@@ -171,7 +171,7 @@ PER_FILE_CHECKED = {
     KEYSTORE_FILE: {"ASN1_item_d2i_ex", "ASN1_ITEM_rptr"},
 }
 # The key-derivation entry points: allowed in KEYSTORE_FILE only, and only inside a `budgeted_*` wrapper that asks
-# `.admit(` first. Every context-free form is banned outright (it would run in the process's global context).
+# `.admit_kdf(` first. Every context-free form is banned outright (it would run in the process's global context).
 DERIVATIONS = ("PKCS12_verify_mac", "PKCS12_pbe_crypt_ex", "PKCS12_key_gen_utf8_ex")
 # Never loaded, anywhere: the reader works in a private context on the default provider only (ruling 2026-12-04).
 PROVIDER_LOWER = re.compile(r"\bossl_\w*provider\w*\b")
@@ -358,7 +358,7 @@ def _call_args(code: str, name_at: int) -> list[str]:
 
 
 def derivation_findings(name: str, ident: str) -> list[str]:
-    """Every key-derivation entry point sits in a `budgeted_*` function that asks `.admit(` first, and a
+    """Every key-derivation entry point sits in a `budgeted_*` function that asks `.admit_kdf(` first, and a
     PKCS12_pbe_crypt_ex is given a library context."""
     out = []
     wrappers = []  # (name, body start, body end) of each DEFINITION of a budgeted_* function
@@ -372,12 +372,12 @@ def derivation_findings(name: str, ident: str) -> list[str]:
         inside = [w for w in wrappers if w[1] < call.start() < w[2]]
         if not inside:
             out.append(f"{name}: {call.group(1)} is called outside a budgeted_* wrapper (key-derivation work is "
-                       "bounded in total: KdfBudget::admit first)")
+                       "bounded in total: Budget::admit_kdf first)")
             continue
         _, body_at, _ = inside[0]
-        admit_at = ident.find(".admit(", body_at)
+        admit_at = ident.find(".admit_kdf(", body_at)
         if admit_at == -1 or admit_at > call.start():
-            out.append(f"{name}: {call.group(1)} is called before the wrapper's .admit( (budget first)")
+            out.append(f"{name}: {call.group(1)} is called before the wrapper's .admit_kdf( (budget first)")
         if call.group(1) == "PKCS12_pbe_crypt_ex":
             args = _call_args(ident, call.start())
             if len(args) < 10 or args[-2] in ("nullptr", "NULL", "0"):
@@ -1476,15 +1476,15 @@ def self_check() -> list[str]:
                 errs.append(f"self-check: did not flag {never} inside {file}, where only a PKCS#12 spelling is allowed")
     if not findings("elsewhere.hpp", 'const char* a[] = {"pkcs12"};'):
         errs.append("self-check: did not flag a PKCS#12 spelling outside the files that may use one")
-    # key-derivation work: an entry point only inside a budgeted_* wrapper that asks .admit( first (a positive
+    # key-derivation work: an entry point only inside a budgeted_* wrapper that asks .admit_kdf( first (a positive
     # control first, then every way the exemption could be widened)
     wrapper_good = ("inline int budgeted_verify_mac(Budget& b, PKCS12* p) {\n"
-                    "  const auto v = b.admit(1);\n"
+                    "  const auto v = b.admit_kdf(1);\n"
                     "  if (v != 0) return v;\n"
                     "  return PKCS12_verify_mac(p, nullptr, 0);\n"
                     "}\n")
     crypt_good = ("inline int budgeted_decrypt(Budget& b, Ctx* ctx) {\n"
-                  "  const auto v = b.admit(1);\n"
+                  "  const auto v = b.admit_kdf(1);\n"
                   "  return PKCS12_pbe_crypt_ex(alg, pw, -1, in, n, &out, &len, 0, ctx, nullptr) ? v : 0;\n"
                   "}\n")
     for good in (wrapper_good, crypt_good):
@@ -1492,10 +1492,10 @@ def self_check() -> list[str]:
             errs.append(f"self-check: flagged the good wrapper shape: {findings(KEYSTORE_FILE, good)}")
     derivation_bad = (
         "void f() { PKCS12_verify_mac(p, nullptr, 0); }\n",
-        wrapper_good.replace("  const auto v = b.admit(1);\n  if (v != 0) return v;\n", ""),
+        wrapper_good.replace("  const auto v = b.admit_kdf(1);\n  if (v != 0) return v;\n", ""),
         wrapper_good.replace("budgeted_verify_mac", "verify_mac"),
-        wrapper_good.replace("  const auto v = b.admit(1);\n  if (v != 0) return v;\n  return PKCS12_verify_mac(p, nullptr, 0);",
-                             "  const auto r = PKCS12_verify_mac(p, nullptr, 0);\n  const auto v = b.admit(1);\n  return r;"),
+        wrapper_good.replace("  const auto v = b.admit_kdf(1);\n  if (v != 0) return v;\n  return PKCS12_verify_mac(p, nullptr, 0);",
+                             "  const auto r = PKCS12_verify_mac(p, nullptr, 0);\n  const auto v = b.admit_kdf(1);\n  return r;"),
         crypt_good.replace("0, ctx, nullptr)", "0, nullptr, nullptr)"),
         crypt_good.replace("PKCS12_pbe_crypt_ex(alg, pw, -1, in, n, &out, &len, 0, ctx, nullptr)", "PKCS12_pbe_crypt(alg, pw, -1, in, n, &out, &len, 0)"),
         wrapper_good.replace("PKCS12_verify_mac", "PKCS12_item_decrypt_d2i_ex"),
@@ -1642,8 +1642,8 @@ def self_check() -> list[str]:
                  "  yuzu::shared::SecretArray<EVP_MAX_MD_SIZE> md; // the digest\n"
                  "  return OpenedWith::not_verified;\n"
                  "}\n"
-                 "inline KdfBudget::Verdict budgeted_bks_mac(KdfBudget& budget, const BksStore& store, const char* pw,\n"
-                 "                                           bool& matched) {\n"
+                 "inline bool budgeted_bks_mac(sc::Budget& budget, const BksStore& store, const char* pw,\n"
+                 "                             bool& matched) {\n"
                  "  yuzu::shared::SecretArray<20> key;\n"
                  "  yuzu::shared::SecretArray<EVP_MAX_MD_SIZE> mac;\n"
                  "  return verdict;\n"
@@ -2155,7 +2155,7 @@ def self_check() -> list[str]:
     # a profile's plaintext: the unwrapped property list, each payload, the text gathered for a payload, the Decode alias
     # and the decoder parse_profile passes are all SecretBytes, and no hand-wipe guard is named
     profile_good = {
-        PROFILE_SCAN_FILE: ("inline cd::ParsedFile parse_profile_file(const std::string& name, std::string_view bytes, KdfBudget& budget,\n"
+        PROFILE_SCAN_FILE: ("inline cd::ParsedFile parse_profile_file(const std::string& name, std::string_view bytes, shc::Budget& budget,\n"
                             "                                         yuzu::shared::SecretBytes& scratch) {\n"
                             "  cd::ParsedFile out;\n"
                             "  yuzu::shared::SecretBytes unwrapped;\n"

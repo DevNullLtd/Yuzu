@@ -203,18 +203,17 @@ TEST_CASE("bks budget: an integrity iteration count above the limit is kdf_over_
     bytes[at + 1] = '\x10'; // 0x00100000 = 1,048,576 > 1,000,000
     bytes[at + 2] = '\x00';
     bytes[at + 3] = '\x00';
-    ks::KdfBudget budget;
+    auto budget = sc::production_budget({}, {});
     yuzu::shared::SecretBytes scratch;
     std::string copy = bytes;
     const auto got = scan::parse_scan_file("a.bks", copy, budget, scratch, nullptr);
     CHECK(budget.derivations() == 0);
-    REQUIRE(budget.refused().has_value());
-    CHECK(*budget.refused() == ks::KdfBudget::Verdict::over_bound);
+    CHECK(budget.stopped() == sc::BudgetStop::kdf_call);
     REQUIRE(got.objects.size() == 3);
     CHECK(prop(got.objects[0], "ks.opened_with") == "not_verified");
     CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "kdf_over_bound"; }));
     // the control: the real count (1,814) is admitted, derived and verified
-    ks::KdfBudget real;
+    auto real = sc::production_budget({}, {});
     std::string again = fx::kBks2Changeit;
     const auto ok = scan::parse_scan_file("a.bks", again, real, scratch, nullptr);
     CHECK(real.derivations() == 2); // the empty password, then the default
@@ -222,7 +221,7 @@ TEST_CASE("bks budget: an integrity iteration count above the limit is kdf_over_
 }
 
 TEST_CASE("bks budget: the stop predicate is asked before the derivation", "[certificates_keystore][kdf_budget]") {
-    ks::KdfBudget budget([] { return true; });
+    auto budget = sc::production_budget({}, [] { return true; });
     yuzu::shared::SecretBytes scratch;
     std::string bytes = fx::kBks2Changeit;
     const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, nullptr);
@@ -454,7 +453,7 @@ TEST_CASE("bks budget: the operator attempt asks the budget first; a stop or an 
     const std::string sealed = op::reseal_bks(fx::kBks2Changeit, op::kPassword);
     // exactly one derivation when the delivered password matches, and three when it does not (it, empty, default)
     {
-        ks::KdfBudget budget;
+        auto budget = sc::production_budget({}, {});
         yuzu::shared::SecretBytes scratch;
         std::string bytes = sealed;
         const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kPassword);
@@ -462,7 +461,7 @@ TEST_CASE("bks budget: the operator attempt asks the budget first; a stop or an 
         CHECK(prop(got.objects.at(0), "ks.opened_with") == "operator_password");
     }
     {
-        ks::KdfBudget budget;
+        auto budget = sc::production_budget({}, {});
         yuzu::shared::SecretBytes scratch;
         std::string bytes = fx::kBks2Changeit;
         const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kWrongPassword);
@@ -471,7 +470,7 @@ TEST_CASE("bks budget: the operator attempt asks the budget first; a stop or an 
     }
     // a stop that answers true at its first ask: not verified, deadline_exceeded, zero derivations
     {
-        ks::KdfBudget budget([] { return true; });
+        auto budget = sc::production_budget({}, [] { return true; });
         yuzu::shared::SecretBytes scratch;
         std::string bytes = sealed;
         const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kPassword);
@@ -487,12 +486,11 @@ TEST_CASE("bks budget: the operator attempt asks the budget first; a stop or an 
         bytes[at + 1] = '\x10';
         bytes[at + 2] = '\x00';
         bytes[at + 3] = '\x00';
-        ks::KdfBudget budget;
+        auto budget = sc::production_budget({}, {});
         yuzu::shared::SecretBytes scratch;
         const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kPassword);
         CHECK(budget.derivations() == 0);
-        REQUIRE(budget.refused().has_value());
-        CHECK(*budget.refused() == ks::KdfBudget::Verdict::over_bound);
+        CHECK(budget.stopped() == sc::BudgetStop::kdf_call);
         CHECK(got.objects.size() == 3);
         CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.reason == "kdf_over_bound"; }));
     }

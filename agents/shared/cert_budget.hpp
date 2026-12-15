@@ -19,6 +19,9 @@
  *    container's running total, the encrypted-safe count, then the stop.
  *  - memory has no number: it is a caught allocation failure, recorded with `note_memory()`.
  *
+ * A STOP THAT THROWS propagates out of `step()`, `admit_kdf()` and `halted()` (the three calls that ask it): it is the
+ * action's own callback and the plugin's ABI seam contains it, so a reader's wiping buffers unwind with it.
+ *
  * STICKY. The first refusal is final: every later call answers it again, so a reader that goes on after a refusal
  * still reads and derives nothing, and `stopped()` names the one cause.
  *
@@ -115,7 +118,7 @@ public:
     Budget& operator=(const Budget&) = delete;
 
     /// One nested read. False once the budget has stopped, for any cause.
-    [[nodiscard]] bool step() noexcept {
+    [[nodiscard]] bool step() {
         if (stopped_ != BudgetStop::none)
             return false;
         if (steps_ >= limits_.steps)
@@ -140,7 +143,7 @@ public:
     }
 
     /// One key derivation of `iterations` iteration units, asked BEFORE the derivation runs.
-    [[nodiscard]] bool admit_kdf(std::uint64_t iterations, KdfUse use = KdfUse::check) noexcept {
+    [[nodiscard]] bool admit_kdf(std::uint64_t iterations, KdfUse use = KdfUse::check) {
         if (stopped_ != BudgetStop::none)
             return false;
         if (iterations > limits_.kdf_call)
@@ -164,6 +167,10 @@ public:
             stopped_ = BudgetStop::memory;
     }
 
+    /// True once the budget has stopped for any cause. Asks the stop and the deadline without charging a step, so a read
+    /// that is not a nested decode (a SQLite progress handler) can end between two statements.
+    [[nodiscard]] bool halted() { return stopped_ != BudgetStop::none || !time_left(); }
+
     [[nodiscard]] BudgetStop stopped() const noexcept { return stopped_; }
     [[nodiscard]] bool ok() const noexcept { return stopped_ == BudgetStop::none; }
     /// Derivations admitted: the work actually done, since a reader derives only after an `admit_kdf` true.
@@ -182,7 +189,7 @@ private:
     }
 
     /// The stop callback, then the deadline on the injected clock. False (and recorded) when either fires.
-    bool time_left() noexcept {
+    bool time_left() {
         if (stop_ && stop_())
             return refuse(BudgetStop::stop);
         if (deadline_ && now_ && now_() >= *deadline_)

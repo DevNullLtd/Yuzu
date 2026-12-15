@@ -217,6 +217,18 @@ TEST_CASE("cert budget: a derivation is admitted against the per-call, total and
     }
 }
 
+TEST_CASE("cert budget: halted asks the stop and the deadline without charging a step", "[cert][budget]") {
+    bool raised = false;
+    cert::Budget b(cert::BudgetLimits{}, {}, std::nullopt, [&] { return raised; });
+    REQUIRE_FALSE(b.halted());
+    REQUIRE(b.steps() == 0);
+    raised = true;
+    REQUIRE(b.halted());
+    REQUIRE(b.stopped() == cert::BudgetStop::stop);
+    raised = false;
+    REQUIRE(b.halted()); // sticky
+}
+
 TEST_CASE("cert budget: every stop has a reason and the reasons are the three table tokens", "[cert][budget]") {
     using S = cert::BudgetStop;
     REQUIRE(cert::budget_reason(S::none).empty());

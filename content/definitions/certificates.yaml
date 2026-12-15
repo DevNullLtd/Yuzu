@@ -989,7 +989,7 @@ metadata:
     Windows serialized store (sst). A PKCS#12 safe that needs a legacy cipher is reported partial with
     legacy_cipher_unavailable on every OS, and a keystore no candidate password opens is partial with
     keystore_locked. Key derivation work is bounded for each file, and a file that would exceed the
-    bound is partial with kdf_over_bound; at most 4096 certificates are read from one file and a
+    bound is partial with kdf_over_bound (one derivation over the per-derivation limit) or resource_exhausted (the file's total or safe count); at most 4096 certificates are read from one file and a
     directory over its entry cap is partial with walk_budget. A file whose content changed while it was
     read is partial with store_changed_during_read and nothing from it is reported. Filters run on the
     device (source_kinds, where and sixteen convenience parameters, all of which must hold); a filter
@@ -1371,7 +1371,7 @@ metadata:
     format_unsupported and never parsed: NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and the Windows
     serialized store (sst). A PKCS#12 safe that needs a legacy cipher is reported partial with
     legacy_cipher_unavailable on every OS, a keystore no candidate password opens is partial with
-    keystore_locked, and a file that would exceed the key derivation bound is partial with kdf_over_bound. A
+    keystore_locked, and a file that would exceed the key derivation bound is partial with kdf_over_bound or resource_exhausted. A
     file whose content changed while it was read is partial with store_changed_during_read and nothing from
     it is reported. One walk runs at a time on a device: a second call, or a device that is busy, answers
     busy with the cursor it was given and reads nothing (the call that is the first use of an approval

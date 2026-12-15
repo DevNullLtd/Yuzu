@@ -684,7 +684,7 @@ std::string p12_with_mac_iterations(int mac_iterations) {
 TEST_CASE("scan kdf budget: a MAC over the per-derivation bound reaches the file source as partial|kdf_over_bound",
           "[certificates_scan][kdf_budget]") {
     FakeTree tree;
-    tree.files["/r/over.p12"] = p12_with_mac_iterations(static_cast<int>(scan::kKdfMaxIterations) + 1);
+    tree.files["/r/over.p12"] = p12_with_mac_iterations(static_cast<int>(sc::kKdfMaxIterations) + 1);
     const Walked over = walk_all(scan::scan_source({"/r", 2}, tree.leg(), nullptr).read);
     CHECK(over.items.empty()); // no derivation ran, so nothing was opened
     REQUIRE(over.gaps.size() == 1);
@@ -692,7 +692,7 @@ TEST_CASE("scan kdf budget: a MAC over the per-derivation bound reaches the file
     CHECK(over.gaps[0].reason == "kdf_over_bound");
     // the control: the same file at the bound's edge opens and delivers its certificate with no gap
     FakeTree edge;
-    edge.files["/r/edge.p12"] = p12_with_mac_iterations(static_cast<int>(scan::kKdfMaxIterations));
+    edge.files["/r/edge.p12"] = p12_with_mac_iterations(static_cast<int>(sc::kKdfMaxIterations));
     const Walked ok = walk_all(scan::scan_source({"/r", 2}, edge.leg(), nullptr).read);
     CHECK(ok.items.size() == 1);
     CHECK(ok.gaps.empty());
@@ -1135,59 +1135,6 @@ TEST_CASE("scan parser: a tier 2 file that no reader claims reports nothing, a t
     // the control: a real NSS database is claimed under any name
     const auto nss = report("state", fx::kCert9);
     CHECK(nss.objects.size() == 3);
-}
-
-TEST_CASE("scan kdf budget: the checks, in order, and the first refusal is final", "[certificates_scan][kdf_budget]") {
-    using V = scan::KdfBudget::Verdict;
-    using U = scan::KdfBudget::Use;
-    SECTION("one derivation: the limit itself is admitted, one more is not") {
-        scan::KdfBudget at_limit;
-        CHECK(at_limit.admit(scan::kKdfMaxIterations) == V::ok);
-        scan::KdfBudget over;
-        CHECK(over.admit(scan::kKdfMaxIterations + 1) == V::over_bound);
-        CHECK(over.refused() == V::over_bound);
-    }
-    SECTION("the file's running total: three at the limit fit exactly, the next does not") {
-        scan::KdfBudget b;
-        for (int i = 0; i < 3; ++i)
-            REQUIRE(b.admit(scan::kKdfMaxIterations) == V::ok);
-        CHECK_FALSE(b.refused().has_value());
-        CHECK(b.admit(1) == V::over_bound);
-    }
-    SECTION("a refused request charges nothing, but the refusal is final") {
-        scan::KdfBudget b;
-        CHECK(b.admit(scan::kKdfMaxIterations + 1) == V::over_bound);
-        CHECK(b.admit(1) == V::over_bound); // within every limit, still refused: a reader that goes on derives nothing
-    }
-    SECTION("encrypted safes: sixteen are admitted, the seventeenth is not; a MAC check is not a safe") {
-        scan::KdfBudget b;
-        for (std::size_t i = 0; i < scan::kKdfMaxEncryptedSafes; ++i)
-            REQUIRE(b.admit(1000, U::safe) == V::ok);
-        CHECK(b.admit(1000, U::check) == V::ok); // the safe limit does not bind a check
-        CHECK(b.admit(1000, U::safe) == V::over_bound);
-    }
-    SECTION("the stop predicate is asked before every derivation and ends the file") {
-        int asked = 0;
-        bool stop = false;
-        scan::KdfBudget b([&] {
-            ++asked;
-            return stop;
-        });
-        CHECK(b.admit(10) == V::ok);
-        CHECK(b.admit(10, U::safe) == V::ok);
-        CHECK(asked == 2); // once per derivation admitted
-        stop = true;
-        CHECK(b.admit(10) == V::stopped);
-        stop = false;
-        CHECK(b.admit(10) == V::stopped); // final
-        CHECK(b.refused() == V::stopped);
-    }
-    SECTION("the limits are checked before the stop predicate") {
-        scan::KdfBudget b([] { return true; });
-        CHECK(b.admit(scan::kKdfMaxIterations + 1) == V::over_bound);
-        scan::KdfBudget c([] { return true; });
-        CHECK(c.admit(1) == V::stopped);
-    }
 }
 
 namespace {
@@ -5356,7 +5303,7 @@ TEST_CASE("scan profile: the unwrapped property list of a signed profile is wipe
     for (const std::string plist : {"bplist00" + std::string(64, '\0'), std::string("this is no property list")}) {
         INFO(plist);
         const yuzu::test::WipeProbe probe;
-        scan::KdfBudget budget;
+        auto budget = sc::production_budget({}, {});
         yuzu::shared::SecretBytes scratch;
         const cd::ParsedFile parsed = scan::parse_scan_file("a.mobileprovision", signed_profile(plist), budget, scratch, nullptr);
         CHECK(parsed.objects.empty());

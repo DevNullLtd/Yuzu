@@ -12,7 +12,7 @@
 //              3 and 4: {length (4) | bytes}
 // A key, secret or sealed entry is skipped by its length and never inspected; the public chain before it is read.
 // The integrity value covers everything after the iteration count up to the HMAC; the key is derived from the
-// password with the iteration count the FILE states, which is why the caller asks KdfBudget::admit first.
+// password with the iteration count the FILE states, which is why the caller asks Budget::admit_kdf first.
 //
 // THE FILE'S NUMBERS ARE BOUNDED BEFORE USE: the salt length is judged against the bytes that remain and against
 // kBksMaxSaltBytes, the iteration count is only read (never looped on here), every length is checked before a view

@@ -1,6 +1,6 @@
 // certificates_keystore_pkcs.hpp -- the libcrypto half of the certificates `scan` action's keystore readers
 // (ADR-3010): the PKCS#7 certificates, the PKCS#12 safe walker, the integrity checks of the Java keystores (JKS,
-// JCEKS, BKS), and KdfBudget, the work budget that stands in front of every key derivation among them. The layout of
+// JCEKS, BKS), each key derivation among them asked of the one read budget first (cert_budget.hpp). The layout of
 // JKS, JCEKS and BKS is read by the OpenSSL-free headers certificates_keystore_{java,bks}.hpp; this is the one file
 // that owns libcrypto for keystores, and tests/test_certificates_no_key_material.py names what it may call.
 //
@@ -21,7 +21,7 @@
 // string, a property or a throw (tests/test_certificates_no_key_material.py).
 //
 // KEY-DERIVATION WORK IS BOUNDED IN TOTAL. Every derivation (a PKCS#12 MAC check, each safe decrypt, the BKS
-// integrity key) goes through one wrapper whose first act is KdfBudget::admit with the iteration count READ FROM THE
+// integrity key) goes through one wrapper whose first act is Budget::admit_kdf with the iteration count READ FROM THE
 // STRUCTURE first (budgeted_verify_mac, budgeted_decrypt, budgeted_bks_mac); a scheme whose cost cannot be read that
 // way (scrypt, an unknown PBES2 key function) is never run. The lexical gate allows the derivation entry points
 // inside those wrappers only.
@@ -90,66 +90,6 @@ namespace yuzu::certificates_keystore {
 namespace cd = ::yuzu::certificates_discover;
 namespace sc = ::yuzu::shared::cert;
 namespace der = ::yuzu::shared::cert::der;
-
-// ---- the key-derivation work budget ----
-
-/// One derivation at most this many iterations (every real-tool default is 2,000 to 100,000).
-inline constexpr std::uint64_t kKdfMaxIterations = 1'000'000;
-/// One file's derivations together at most this many iteration units.
-inline constexpr std::uint64_t kKdfMaxTotalIterations = 3'000'000;
-/// One file at most this many encrypted safes.
-inline constexpr std::size_t kKdfMaxEncryptedSafes = 16;
-
-/// Stands in front of EVERY derivation a reader of one file makes (a PKCS#12 MAC check, each decrypt, a BKS
-/// integrity key). The reader reads the iteration count from the structure BEFORE the call and asks `admit`; a
-/// scheme whose cost cannot be read that way is never run. The first refusal is final: every later `admit` of the
-/// same file answers it again, so a reader that goes on after a refusal still derives nothing.
-class KdfBudget {
-public:
-    enum class Verdict { ok, over_bound, stopped };
-    enum class Use { check, safe }; ///< `safe` is a decrypt of one encrypted safe and counts against the safe limit
-
-    explicit KdfBudget(std::function<bool()> stop = {}) : stop_(std::move(stop)) {}
-
-    /// The checks, in this order: one derivation over the per-call limit, the file's running total, the
-    /// encrypted-safe count, then the action's stop predicate. Only `ok` is charged.
-    [[nodiscard]] Verdict admit(std::uint64_t iterations, Use use = Use::check) {
-        if (refused_)
-            return *refused_;
-        if (iterations > kKdfMaxIterations || iterations > kKdfMaxTotalIterations - total_ ||
-            (use == Use::safe && safes_ >= kKdfMaxEncryptedSafes))
-            return refuse(Verdict::over_bound);
-        if (stop_ && stop_())
-            return refuse(Verdict::stopped);
-        total_ += iterations;
-        ++derivations_;
-        if (use == Use::safe)
-            ++safes_;
-        return Verdict::ok;
-    }
-
-    /// The action's stop predicate, for a reader that has no derivation to gate but must end between two rows.
-    [[nodiscard]] const std::function<bool()>& stop() const noexcept { return stop_; }
-
-    /// How many derivations were admitted: the work actually done, since a reader derives only after an `ok`.
-    [[nodiscard]] std::size_t derivations() const noexcept { return derivations_; }
-
-    /// The refusal that ended this file's derivations, if one did.
-    [[nodiscard]] std::optional<Verdict> refused() const noexcept { return refused_; }
-
-private:
-    Verdict refuse(Verdict v) {
-        refused_ = v;
-        return v;
-    }
-
-    std::function<bool()> stop_;
-    std::uint64_t total_ = 0;
-    std::size_t safes_ = 0;
-    std::size_t derivations_ = 0;
-    std::optional<Verdict> refused_;
-};
-
 
 // ---- the passwords a keystore is tried with ----
 
@@ -348,12 +288,12 @@ struct PlainDeleter {
 /// salt and the file's iteration count. The key is 20 bytes in version 2 and 2 bytes in version 1 (the 2011 writer
 /// asked for 20 BITS: read from its files, not from memory). An empty password is an empty byte string here, not
 /// the two-zero-byte string a PKCS#12 MAC uses. THE one BKS derivation: budget first.
-[[nodiscard]] inline KdfBudget::Verdict budgeted_bks_mac(KdfBudget& budget, const BksStore& store, const char* pw,
-                                                         bool& matched) {
+[[nodiscard]] inline bool budgeted_bks_mac(sc::Budget& budget, const BksStore& store, const char* pw, bool& matched) {
     matched = false;
-    const KdfBudget::Verdict verdict = budget.admit(store.iterations);
-    if (verdict != KdfBudget::Verdict::ok || store.mac.size() != kBksMacBytes || store.salt.empty())
-        return verdict;
+    if (!budget.admit_kdf(store.iterations))
+        return false;
+    if (store.mac.size() != kBksMacBytes || store.salt.empty())
+        return true;
     const std::size_t key_len = store.version == 2 ? 20 : 2;
     yuzu::shared::SecretArray<20> key; // the derived key: key_len of its 20 bytes
     yuzu::shared::SecretArray<EVP_MAX_MD_SIZE> mac; // the HMAC under the derived key
@@ -368,13 +308,13 @@ struct PlainDeleter {
                       store.signed_part.size(), mac.value.data(), &mac_len) != nullptr)
         matched = mac_len == kBksMacBytes && CRYPTO_memcmp(mac.value.data(), store.mac.data(), kBksMacBytes) == 0;
     ERR_clear_error();
-    return verdict;
+    return true;
 }
 
 /// Tries the delivered password, then the empty one and the default (a BKS store has no "none"), against a BKS
 /// file's HMAC. A budget refusal (or the action's stop) ends the check: the file is not_verified, its certificates
 /// are still read, and the caller reports the refusal.
-[[nodiscard]] inline OpenedWith verify_bks_integrity(KdfBudget& budget, const BksStore& store,
+[[nodiscard]] inline OpenedWith verify_bks_integrity(sc::Budget& budget, const BksStore& store,
                                                      const char* operator_password) {
     for (const OpenedWith candidate : candidates(operator_password)) {
         if (candidate == OpenedWith::no_password)
@@ -382,7 +322,7 @@ struct PlainDeleter {
         bool matched = false;
         // the empty candidate is an empty byte string here (null), the other candidates are C strings
         const char* pw = candidate == OpenedWith::empty_password ? nullptr : password_of(candidate, operator_password);
-        if (budgeted_bks_mac(budget, store, pw, matched) != KdfBudget::Verdict::ok)
+        if (!budgeted_bks_mac(budget, store, pw, matched))
             return OpenedWith::not_verified;
         if (matched)
             return candidate;
@@ -707,31 +647,29 @@ struct PbeInfo {
 }
 
 /// THE one PKCS#12 MAC derivation: budget first.
-[[nodiscard]] inline KdfBudget::Verdict budgeted_verify_mac(KdfBudget& budget, PKCS12* p12, const char* pw,
-                                                            std::uint64_t iterations, bool& matched) {
+[[nodiscard]] inline bool budgeted_verify_mac(sc::Budget& budget, PKCS12* p12, const char* pw, std::uint64_t iterations,
+                                              bool& matched) {
     matched = false;
-    const KdfBudget::Verdict verdict = budget.admit(iterations);
-    if (verdict != KdfBudget::Verdict::ok)
-        return verdict;
+    if (!budget.admit_kdf(iterations))
+        return false;
     matched = PKCS12_verify_mac(p12, pw, pw ? -1 : 0) == 1;
     ERR_clear_error();
-    return verdict;
+    return true;
 }
 
 /// THE one PKCS#12 safe decrypt: budget first, then the private context's `PKCS12_pbe_crypt_ex`. The plaintext is
 /// copied into `scratch` and OpenSSL's copy is cleansed and freed at once. `decrypted` is false when OpenSSL could
 /// not decrypt (a wrong password, a cipher it lacks).
-[[nodiscard]] inline KdfBudget::Verdict budgeted_decrypt(KdfBudget& budget, OSSL_LIB_CTX* ctx, const PKCS7* safe,
-                                                         std::uint64_t iterations, KdfBudget::Use use, const char* pw,
-                                                         yuzu::shared::SecretBytes& scratch, bool& decrypted) {
+[[nodiscard]] inline bool budgeted_decrypt(sc::Budget& budget, OSSL_LIB_CTX* ctx, const PKCS7* safe,
+                                          std::uint64_t iterations, sc::KdfUse use, const char* pw,
+                                          yuzu::shared::SecretBytes& scratch, bool& decrypted) {
     decrypted = false;
-    const KdfBudget::Verdict verdict = budget.admit(iterations, use);
-    if (verdict != KdfBudget::Verdict::ok)
-        return verdict;
+    if (!budget.admit_kdf(iterations, use))
+        return false;
     const PKCS7_ENC_CONTENT* enc = safe->d.encrypted->enc_data;
     const ASN1_OCTET_STRING* cipher = enc->enc_data;
     if (cipher == nullptr || cipher->length <= 0)
-        return verdict;
+        return true;
     unsigned char* raw = nullptr;
     int plain_len = 0;
     const bool crypted = PKCS12_pbe_crypt_ex(enc->algorithm, pw, pw ? -1 : 0, cipher->data, cipher->length, &raw, &plain_len,
@@ -743,7 +681,7 @@ struct PbeInfo {
         decrypted = true;
     }
     ERR_clear_error();
-    return verdict;
+    return true;
 }
 
 } // namespace detail
@@ -754,11 +692,12 @@ struct PbeInfo {
 ///   keystore_locked          an encrypted safe no candidate password opened (its certificates are not read)
 ///   legacy_cipher_unavailable  a safe that needs the legacy provider, never decrypted
 ///   format_unsupported       a key function whose cost cannot be read, or an unknown cipher
-///   kdf_over_bound           the budget refused a derivation (the file's walk ends there)
+///   kdf_over_bound           one derivation asked for more than the per-call limit (the file's walk ends there)
+///   resource_exhausted       the file's derivations passed their total or their safe count (the walk ends there)
 ///   deadline_exceeded        the action's stop predicate ended the file's walk
 ///   unreadable_file          a structure that does not parse
 ///   walk_budget              more certificates than the cap
-[[nodiscard]] inline std::optional<cd::ParsedFile> parse_pkcs12(std::string_view bytes, KdfBudget& budget,
+[[nodiscard]] inline std::optional<cd::ParsedFile> parse_pkcs12(std::string_view bytes, sc::Budget& budget,
                                                                 yuzu::shared::SecretBytes& scratch, const char* operator_password) {
     if (bytes.empty() || bytes.size() > static_cast<std::size_t>(LONG_MAX))
         return std::nullopt;
@@ -784,9 +723,9 @@ struct PbeInfo {
 
     // the password: the MAC says which candidate opens the file
     bool refused = false;
-    const auto note_refusal = [&](KdfBudget::Verdict v) {
+    const auto note_refusal = [&] {
         refused = true;
-        gap("partial", v == KdfBudget::Verdict::stopped ? "deadline_exceeded" : "kdf_over_bound");
+        gap("partial", sc::budget_reason(budget.stopped()));
     };
     const bool has_mac = PKCS12_mac_present(p12.get()) == 1;
     std::optional<OpenedWith> password; // the candidate that opens the safes, once known
@@ -800,10 +739,9 @@ struct PbeInfo {
             if (mac_unreadable)
                 break;
             bool matched = false;
-            if (const auto v = detail::budgeted_verify_mac(budget, p12.get(), password_of(candidate, operator_password),
-                                                           mac.iterations, matched);
-                v != KdfBudget::Verdict::ok) {
-                note_refusal(v);
+            if (!detail::budgeted_verify_mac(budget, p12.get(), password_of(candidate, operator_password), mac.iterations,
+                                             matched)) {
+                note_refusal();
                 break;
             }
             if (matched) {
@@ -841,11 +779,10 @@ struct PbeInfo {
                                                                : candidates(operator_password);
             for (std::size_t t = 0; t < tries.size() && !opened; ++t) {
                 bool decrypted = false;
-                const auto v = detail::budgeted_decrypt(budget, ctx.get(), safe, info.iterations,
-                                                        t == 0 ? KdfBudget::Use::safe : KdfBudget::Use::check,
-                                                        password_of(tries[t], operator_password), scratch, decrypted);
-                if (v != KdfBudget::Verdict::ok) {
-                    note_refusal(v);
+                if (!detail::budgeted_decrypt(budget, ctx.get(), safe, info.iterations,
+                                              t == 0 ? sc::KdfUse::safe : sc::KdfUse::check,
+                                              password_of(tries[t], operator_password), scratch, decrypted)) {
+                    note_refusal();
                     all_read = false;
                     break;
                 }

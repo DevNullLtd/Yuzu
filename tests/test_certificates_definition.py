@@ -727,9 +727,9 @@ class CertificatesScanDefinition(unittest.TestCase):
         self.assertIn(f"{_product(disc, 'kSniffBytes') // 1024} KiB", scan)
         self.assertIn(f"{_product(SHARED / 'cert_budget.hpp', 'kMaxCertsPerSource')} certificates", scan)
         self.assertIn(f"at most {_int_constant(SCAN, 'kMaxScanUsers')} users", scan)
-        self.assertIn(f"{_product(SCAN.parent / 'certificates_keystore_pkcs.hpp', 'kKdfMaxIterations'):,} iterations", scan)
-        self.assertIn(f"{_product(SCAN.parent / 'certificates_keystore_pkcs.hpp', 'kKdfMaxTotalIterations'):,} iteration units", scan)
-        self.assertIn(f"{_int_constant(SCAN.parent / 'certificates_keystore_pkcs.hpp', 'kKdfMaxEncryptedSafes')} encrypted safes", scan)
+        self.assertIn(f"{_product(SHARED / 'cert_budget.hpp', 'kKdfMaxIterations'):,} iterations", scan)
+        self.assertIn(f"{_product(SHARED / 'cert_budget.hpp', 'kKdfMaxTotalIterations'):,} iteration units", scan)
+        self.assertIn(f"{_int_constant(SHARED / 'cert_budget.hpp', 'kKdfMaxEncryptedSafes')} encrypted safes", scan)
         for ext in _constant_list(SCAN, "kTier1Extensions") + _constant_list(SCAN, "kTier2Extensions"):
             self.assertIn(f"`{ext}`", scan, ext)
         for name in _constant_list(SCAN, "kTier1Names"):

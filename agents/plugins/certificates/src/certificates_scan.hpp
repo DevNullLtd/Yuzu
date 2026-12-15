@@ -41,9 +41,9 @@
 // accepts its bytes structurally. A file with one of those extensions that no decoder accepts is `partial` with
 // `unreadable_file` (`over_object_bound` when it is over the object bound), never a clean answer.
 //
-// KEY-DERIVATION WORK is bounded in total, not only per call (KdfBudget): the driver checks its deadline between two
-// reads and then runs the parser synchronously, so a planted file holding many derivations, each within a per-call
-// limit, could hold a worker far past the action's deadline.
+// KEY-DERIVATION WORK is bounded in total, not only per call (the read budget, cert_budget.hpp): the driver checks its
+// deadline between two reads and then runs the parser synchronously, so a planted file holding many derivations, each
+// within a per-call limit, could hold a worker far past the action's deadline.
 #pragma once
 
 #include "certificates_container_layers.hpp"
@@ -230,15 +230,6 @@ enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh, pe,
     return m != Magic::none && m != Magic::pe && m != Magic::macho;
 }
 
-// ---- the key-derivation work budget ----
-// Defined with the readers that spend it (certificates_keystore_pkcs.hpp); named here because the scan shells and
-// the tests know it as the scan's budget.
-
-using keystore::KdfBudget;
-using keystore::kKdfMaxEncryptedSafes;
-using keystore::kKdfMaxIterations;
-using keystore::kKdfMaxTotalIterations;
-
 // ---- the keystore password a scan names ----
 
 /// The request parameter that names the ONE keystore password of a scan: the KEY of a secret the operator configured
@@ -314,10 +305,10 @@ inline void gap_of_end(cd::ParsedFile& out, keystore::StoreEnd end, bool foreign
     return out;
 }
 
-/// A refusal of the work budget as the coverage gap that ends the file's key derivations.
-inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
-    if (const auto r = budget.refused())
-        cd::detail::push_unique(out.gaps, {"partial", *r == KdfBudget::Verdict::stopped ? "deadline_exceeded" : "kdf_over_bound"});
+/// A refusal of the read budget as the coverage gap that ends the file's key derivations.
+inline void gap_of_refusal(cd::ParsedFile& out, const shc::Budget& budget) {
+    if (!budget.ok())
+        cd::detail::push_unique(out.gaps, {"partial", std::string(shc::budget_reason(budget.stopped()))});
 }
 
 /// The kinds a DER file is tried as, in order, once it is no certificate, PKCS#7 bundle or PKCS#12 store: the first decoder
@@ -567,7 +558,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
 /// developer payload is read by the certificate parser. A pkcs12 payload is read with NO delivered password (the profile's
 /// own password is never read, so a locked one is `keystore_locked`). A payload is a certificate to this reader, never a
 /// place: no object has an offset. The unwrapped plist, every payload buffer and `scratch` are wiping buffers.
-[[nodiscard]] inline cd::ParsedFile parse_profile_file(const std::string& name, std::string_view bytes, KdfBudget& budget,
+[[nodiscard]] inline cd::ParsedFile parse_profile_file(const std::string& name, std::string_view bytes, shc::Budget& budget,
                                                       yuzu::shared::SecretBytes& scratch) {
     cd::ParsedFile out;
     yuzu::shared::SecretBytes unwrapped; // the property list of a signed profile
@@ -628,11 +619,11 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
 /// A candidate read in full, by its magic: PEM (certificate blocks, and PKCS#7 blocks), a DER certificate, a DER
 /// PKCS#7 or PKCS#12, a JKS or JCEKS file, or (by name, as it has no magic) a BKS file. Every other format, and a
 /// file that is none of these, is `unsupported|format_unsupported`, never a silent clean answer. One call reads one
-/// file: `budget` is that file's key-derivation budget. `scratch` holds a decrypted PKCS#12 safe, in a wiping buffer.
+/// file: `budget` is that file's read budget. `scratch` holds a decrypted PKCS#12 safe, in a wiping buffer.
 /// `operator_password` is the one keystore password the action
 /// delivered (null when none was named, and for a per-user root): a pointer for this call only, handed to the three keystore readers and kept
 /// by nothing.
-[[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string_view bytes, KdfBudget& budget,
+[[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string_view bytes, shc::Budget& budget,
                                                     yuzu::shared::SecretBytes& scratch, const char* operator_password) {
     cd::ParsedFile out;
     // A tier 2 file is read only because its first bytes looked like something; when no reader claims it, it says
@@ -742,7 +733,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         return out;
     }
     case Magic::sqlite: {
-        const auto nss = keystore::read_cert9(bytes, shc::kMaxCertsPerSource, budget.stop());
+        const auto nss = keystore::read_cert9(bytes, shc::kMaxCertsPerSource, [&budget] { return budget.halted(); });
         if (!nss) {
             unsupported();
             return out;
@@ -795,17 +786,17 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     return out;
 }
 
-/// The same, for one file with a fresh budget that asks `stop` before every derivation. `scan_parser` calls it with the
-/// delivered password, or none for a per-user root; a test may leave both defaults.
+/// The same, for one file with a fresh production budget that asks `stop` before every derivation. `scan_parser` calls
+/// it with the delivered password, or none for a per-user root; a test may leave both defaults.
 [[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string_view bytes,
                                                     const std::function<bool()>& stop = {},
                                                     const char* operator_password = nullptr) {
-    KdfBudget budget(stop);
+    shc::Budget budget = shc::production_budget({}, stop);
     yuzu::shared::SecretBytes scratch;
     return parse_scan_file(name, bytes, budget, scratch, operator_password);
 }
 
-/// The FileParser of a scan root: each file is parsed with a budget of its own and the action's stop predicate. The
+/// The FileParser of a scan root: each file is parsed with a read budget of its own and the action's stop predicate. The
 /// closure holds `operator_password` for as long as the plan lives, which is the execute call that read it.
 [[nodiscard]] inline cd::FileParser scan_parser(std::function<bool()> stop, const char* operator_password) {
     return [stop = std::move(stop), operator_password](const std::string& name, std::string_view bytes) {
