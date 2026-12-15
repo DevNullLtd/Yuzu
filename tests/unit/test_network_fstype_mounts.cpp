@@ -633,6 +633,14 @@ TEST_CASE("overlay_backing: layers on no network mount are local, on one are net
     CHECK(overlay_backing(late.entries[0], late) == OverlayBacking::network);
 }
 
+TEST_CASE("overlay_backing: a layer on a bare or unlisted fuse mount is network, one on a known-local fuse mount is local",
+          "[network_fstype][overlay]") {
+    const std::string opts = "rw,lowerdir=/mnt/f/lower,upperdir=/u,workdir=/w";
+    CHECK(backing(opts, "30 22 0:25 / /mnt/f rw - fuse userfs rw\n") == OverlayBacking::network);
+    CHECK(backing(opts, "30 22 0:25 / /mnt/f rw - fuse.unlisted userfs rw\n") == OverlayBacking::network);
+    CHECK(backing(opts, "30 22 0:25 / /mnt/f rw - fuse.lxcfs lxcfs rw\n") == OverlayBacking::local);
+}
+
 TEST_CASE("overlay_backing: the upperdir, the workdir and any entry of the lowerdir list count",
           "[network_fstype][overlay]") {
     CHECK(backing("rw,lowerdir=/ro,upperdir=/mnt/nfs/up,workdir=/w", kNfs) == OverlayBacking::network);

@@ -532,9 +532,11 @@ enum class OverlayBacking {
             p = colon + 1;
         }
     }
+    // The strict reading: a bare `fuse` mount and a `fuse.<suffix>` the local list does not name can be network-backed.
     std::vector<std::string> network;
     for (const MountEntry& e : table.entries)
-        if (is_network_mount_fstype(e.fstype))
+        if (is_network_mount_fstype(e.fstype) || e.fstype == "fuse" ||
+            (e.fstype.starts_with("fuse.") && !is_known_local_fuse_suffix(std::string_view{e.fstype}.substr(5))))
             network.push_back(e.mount_point);
     return detail::overlay_layer_on_mount(overlay.super_options, network) ? OverlayBacking::network : OverlayBacking::local;
 }
