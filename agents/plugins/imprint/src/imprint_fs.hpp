@@ -78,10 +78,7 @@ namespace yuzu::imprint {
             note_missed(r.status);
             return answer;
         }
-        if (r.kind == ya::WalkStampKind::placeholder)
-            answer.kind = StampAnswer::Kind::placeholder;
-        else if (r.kind == ya::WalkStampKind::stamped)
-            answer.kind = StampAnswer::Kind::stamped;
+        answer.kind = r.kind;
         answer.stamp = r.stamp;
         return answer;
     };

@@ -179,7 +179,7 @@ inline constexpr uint8_t kContinuityVersion = 1;
 /// regular file read from the object the leg opened, a cloud placeholder (decided from the listing's
 /// attributes or the held handle, with no data read), or an entry that could not be stamped.
 struct StampAnswer {
-    enum class Kind { stamped, placeholder, unreadable };
+    using Kind = yuzu::agent::WalkStampKind;
     Kind kind{Kind::unreadable};
     yuzu::shared::fs_read::FileStamp stamp;
 };
