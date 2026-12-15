@@ -664,8 +664,8 @@ RoomMade make_room_for(ImprintDb& db, const WriteFence& fence, const Boundary& b
 namespace {
 
 TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& state, fsr::LoadTracker& load,
-                           const Settings& settings, const std::function<bool()>& stop, int64_t now) {
-    const WriteFence fence{canonical_text(settings.excluded_dirs)};
+                           const Settings& settings, const WriteFence& fence, const std::function<bool()>& stop,
+                           int64_t now) {
     const FoldFn fold = fold_for(kHostOs);
     const ExclusionPolicy policy{settings.excluded_dirs, boundary.store_dirs, fold};
 
@@ -781,11 +781,12 @@ TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, StepState& st
                           const std::function<bool()>& stop, int64_t now) {
     if (stop())
         return TickOutcome::idle;
-    const auto settings = db.settings();
-    if (!settings) {
-        spdlog::warn("Imprint: the settings could not be read: {}", settings.error());
+    const auto read = db.fenced_settings();
+    if (!read) {
+        spdlog::warn("Imprint: the settings could not be read: {}", read.error());
         return TickOutcome::store_error;
     }
+    const auto* settings = &read->settings;
     if (!settings->enabled)
         return TickOutcome::idle;
     // The device's load is the only pace: a busy device ends the step before anything is listed.
@@ -793,7 +794,7 @@ TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, StepState& st
     fsr::LoadTracker load(limits.load, boundary.load, state.latched);
     TickOutcome outcome = TickOutcome::idle;
     if (!load.precheck(boundary.nap))
-        outcome = step_with_load(db, boundary, state, load, *settings, stop, now);
+        outcome = step_with_load(db, boundary, state, load, *settings, read->fence, stop, now);
     state.latched = load.report().latched;
     return outcome;
 }

@@ -367,6 +367,7 @@ struct Rig {
         SettingsChange on;
         on.enabled = true;
         REQUIRE(db->update_settings(on).has_value());
+        fence = db->fenced_settings()->fence;
         volume_id = *db->upsert_volume(unit.volume_key, unit.mount_path, unit.fs_type, false, now);
         REQUIRE(db->reset_progress(fence, volume_id, "", now).value() == FencedWrite::stored);
         boundary.open_unit = [this](const ImprintUnit&) { return open_unit(); };
@@ -1731,7 +1732,7 @@ TEST_CASE("imprint baseline: under a folding rule an entry in another case purge
     r.enumerate_all();
     REQUIRE(names_in(r) == "x,y,z");
     set_excluded(r, {"/r/SKIP"});
-    const WriteFence fence{canonical_text({"/r/SKIP"})};
+    const WriteFence fence{canonical_text({"/r/SKIP"}), r.db->fenced_settings()->fence.generation};
     const SyncedUnit volume{&r.unit, r.volume_id};
     const BaselineProgress held = r.progress();
 
@@ -1760,7 +1761,7 @@ TEST_CASE("imprint baseline: an entry under a mount nested after its rows were s
         INFO(entry);
         REQUIRE(names_in(r) == "x,y,z");
         set_excluded(r, {entry});
-        const WriteFence fence{canonical_text({entry})};
+        const WriteFence fence{canonical_text({entry}), r.db->fenced_settings()->fence.generation};
         ImprintUnit nested = r.unit; // a plan that holds /r/data as a unit of its own
         nested.prune = {"/r/data"};
         const SyncedUnit volume{&nested, r.volume_id};

@@ -196,12 +196,20 @@ struct DigestCursor {
     bool operator==(const DigestCursor&) const = default;
 };
 
-/// The settings a baseline write was planned under: the canonical excluded_dirs text. Every baseline
-/// write re-reads the stored settings inside its own transaction and stores nothing when the switch
-/// is off or the list differs from `policy`, so work planned before a configure that has answered
-/// never lands after it.
+/// The settings a baseline write was planned under: the canonical excluded_dirs text and the settings
+/// generation, a counter every configure that changes a setting raises. Every baseline write re-reads
+/// the stored settings inside its own transaction and stores nothing when the switch is off, the list
+/// differs from `policy` or the generation differs, so work planned before a configure that has
+/// answered never lands after it, whatever it changed and even when it was changed back.
 struct WriteFence {
     std::string policy;
+    int64_t generation{0};
+};
+
+/// The settings and the fence they were read under, from one read under one lock.
+struct FencedSettings {
+    Settings settings;
+    WriteFence fence;
 };
 
 /// The answer of a fenced write that has one outcome beside `stale`.
@@ -401,6 +409,8 @@ public:
 
     /// The stored settings. A missing or unparseable row is an error, never a default.
     [[nodiscard]] std::expected<Settings, std::string> settings();
+    /// The settings and the write fence that goes with them, read together.
+    [[nodiscard]] std::expected<FencedSettings, std::string> fenced_settings();
     /// Writes the settings `change` names and answers the four settings as they stand after it, all
     /// in ONE transaction under one lock: two concurrent changes each keep their own keys, and the
     /// answer is what was stored, not a stale read. Nothing is written when the stored rows cannot be

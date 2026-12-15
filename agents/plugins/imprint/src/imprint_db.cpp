@@ -629,6 +629,33 @@ std::expected<Settings, std::string> ImprintDb::settings() {
     return settings_locked();
 }
 
+namespace {
+/// The settings generation: 0 until the first configure that changes a setting writes it.
+std::expected<int64_t, std::string> read_generation(sqlite3* db) {
+    auto stmt = prepare(db, "SELECT value FROM config WHERE key = 'settings_generation'");
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    const int rc = sqlite3_step(stmt->get());
+    if (rc == SQLITE_DONE)
+        return int64_t{0};
+    if (rc != SQLITE_ROW)
+        return std::unexpected(std::format("config settings_generation: {}", sqlite3_errmsg(db)));
+    return read_int(db, "settings_generation");
+}
+} // namespace
+
+std::expected<FencedSettings, std::string> ImprintDb::fenced_settings() {
+    std::lock_guard lock(mu_);
+    auto settings = settings_locked();
+    if (!settings)
+        return std::unexpected(std::move(settings.error()));
+    auto generation = read_generation(db_.get());
+    if (!generation)
+        return std::unexpected(std::move(generation.error()));
+    WriteFence fence{canonical_text(settings->excluded_dirs), *generation};
+    return FencedSettings{std::move(*settings), std::move(fence)};
+}
+
 std::expected<Settings, std::string> ImprintDb::settings_locked() {
     Settings s;
     auto enabled = read_flag(db_.get(), "enabled");
@@ -687,6 +714,10 @@ std::expected<Settings, std::string> ImprintDb::update_settings(const SettingsCh
             return std::unexpected(std::format("excluded_dirs: {}", dirs.error()));
         rows.emplace_back("excluded_dirs", canonical_text(*dirs));
     }
+    auto generation = read_generation(db_.get());
+    if (!generation)
+        return std::unexpected(std::move(generation.error()));
+    rows.emplace_back("settings_generation", std::to_string(*generation + 1));
     for (const auto& [key, value] : rows) {
         sqlite3_reset(stmt->get());
         if (!bind_all(stmt->get(), std::string_view{key}, std::string_view{value}) ||
@@ -1259,6 +1290,11 @@ ImprintDb::fenced_settings_locked(const WriteFence& fence) {
     if (!stored)
         return std::unexpected(std::move(stored.error()));
     if (!stored->enabled || canonical_text(stored->excluded_dirs) != fence.policy)
+        return std::optional<Settings>{};
+    auto generation = read_generation(db_.get());
+    if (!generation)
+        return std::unexpected(std::move(generation.error()));
+    if (*generation != fence.generation)
         return std::optional<Settings>{};
     return std::optional<Settings>{std::move(*stored)};
 }

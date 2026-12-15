@@ -195,12 +195,12 @@ TEST_CASE("imprint db: a settings change writes only the keys it names and answe
     const auto answer = (*db)->update_settings(budget_only);
     REQUIRE(answer.has_value());
     CHECK(*answer == Settings{false, false, 256 * kMiB, 7}); // enabled stays off
-    CHECK(raw_text(raw.get(), "SELECT group_concat(key) FROM written") == "budget_bytes");
+    CHECK(raw_text(raw.get(), "SELECT group_concat(key) FROM written") == "budget_bytes,settings_generation");
     CHECK(*(*db)->settings() == *answer);
 
     // A change that names nothing writes nothing and answers the stored settings.
     CHECK(*(*db)->update_settings({}) == *answer);
-    CHECK(raw_text(raw.get(), "SELECT count(*) FROM written") == "1");
+    CHECK(raw_text(raw.get(), "SELECT count(*) FROM written") == "2");
 
     // A stored row that cannot be read keeps the whole change out: nothing is half written.
     raw_exec(raw.get(), "UPDATE config SET value='2' WHERE key='tags_enabled'");
@@ -244,7 +244,7 @@ TEST_CASE("imprint db: the excluded directories are a stored setting that writes
                         "CREATE TRIGGER log_update AFTER UPDATE ON config "
                         "BEGIN INSERT INTO written VALUES (new.key); END");
     CHECK((*db)->update_settings(dirs_only).has_value());
-    CHECK(raw_text(raw.get(), "SELECT group_concat(key) FROM written") == "excluded_dirs");
+    CHECK(raw_text(raw.get(), "SELECT group_concat(key) FROM written") == "excluded_dirs,settings_generation");
 
     // An empty list clears it.
     SettingsChange clear;
@@ -652,7 +652,7 @@ TEST_CASE("imprint db: a volume with no walk reads no progress, and the digest p
 namespace {
 /// The fence for the settings as stored now.
 WriteFence fence_now(ImprintDb& db) {
-    return WriteFence{canonical_text(db.settings()->excluded_dirs)};
+    return db.fenced_settings()->fence;
 }
 } // namespace
 
@@ -1426,8 +1426,26 @@ TEST_CASE("imprint db: the free-disk floor pauses admission and sets no volume s
     CHECK(s.db->volume(s.volume)->state == VolumeState::building);
     settings.budget_bytes = kMinBudgetBytes - 1;
     REQUIRE(s.db->update_settings(change_to(settings)).has_value());
-    CHECK(*s.db->admit(fence, s.volume, 100 * kGiB, 10) == IndexingState::disabled_budget_too_small);
-    CHECK_FALSE(s.db->admit(fence, 12345, 100 * kGiB, 10).has_value()); // no such volume
+    // A step that read the settings before the change is stale; the next step reads them afresh.
+    CHECK_FALSE(s.db->admit(fence, s.volume, 100 * kGiB, 10)->has_value());
+    CHECK(*s.db->admit(fence_now(*s.db), s.volume, 100 * kGiB, 10) ==
+          IndexingState::disabled_budget_too_small);
+    CHECK_FALSE(s.db->admit(fence_now(*s.db), 12345, 100 * kGiB, 10).has_value()); // no such volume
+}
+
+TEST_CASE("imprint db: a setting changed and changed back still stales a fenced write",
+          "[imprint][db][fence]") {
+    Store s{"yuzu_test_imprint_aba_"};
+    Settings settings;
+    settings.budget_bytes = kMinBudgetBytes;
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
+    const auto fence = fence_now(*s.db);
+    settings.budget_bytes = kMinBudgetBytes * 2;
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
+    settings.budget_bytes = kMinBudgetBytes;
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
+    CHECK(*s.db->reset_progress(fence, s.volume, "", 5) == FencedWrite::stale);
+    CHECK(*s.db->reset_progress(fence_now(*s.db), s.volume, "", 5) == FencedWrite::stored);
 }
 
 TEST_CASE("imprint db: admission reads the settings stored now and writes nothing once the fence is stale",
@@ -2412,7 +2430,8 @@ TEST_CASE("imprint db: make_room reads the settings stored now, not the ones its
         SettingsChange lowbudget;
         lowbudget.budget_bytes = kMinBudgetBytes - 1;
         REQUIRE(s.db->update_settings(lowbudget).has_value());
-        CHECK(*s.db->make_room(fence, 100 * kGiB, 200, 2) == MakeRoom::not_capped);
+        CHECK(*s.db->make_room(fence, 100 * kGiB, 200, 2) == MakeRoom::stale);
+        CHECK(*s.db->make_room(fence_now(*s.db), 100 * kGiB, 200, 2) == MakeRoom::not_capped);
     }
     CHECK(count_of(s, "SELECT count(*) FROM paths") == names);
     CHECK(count_of(s, "SELECT count(*) FROM coverage WHERE kind = 'evicted'") == "0");
