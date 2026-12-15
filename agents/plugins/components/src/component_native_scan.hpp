@@ -111,10 +111,13 @@ inline void read_native(const Candidate& c, const FsOps& fs, const NativeParse& 
     const FsOps bounded = deadline_bounded(fs, deadline);
     // One row per candidate at most, and the walk already holds its candidates to the section and
     // per-anchor caps: neither can be exceeded here, so this reader keeps no quota of its own.
+    scan_detail::RowBytes bytes{limits.max_row_bytes};
     scan_detail::walk_and_read(out, roots, limits, fs, deadline, policy, [&](const Candidate& c, auto& record) {
-        native_detail::read_native(c, bounded, parse, record,
-                                   [&out](Row&& row) { scan_detail::keep_row(out, std::move(row)); });
-        return SinkVerdict::more;
+        native_detail::read_native(c, bounded, parse, record, [&](Row&& row) {
+            if (bytes.take(row))
+                scan_detail::keep_row(out, std::move(row));
+        });
+        return bytes.verdict(false);
     });
 
     const auto finished = fs.now();

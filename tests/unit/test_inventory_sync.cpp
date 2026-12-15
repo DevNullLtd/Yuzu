@@ -7212,10 +7212,10 @@ TEST_CASE("component facet: a kind the walk did not finish sends what it reached
     }
 }
 
-TEST_CASE("component facet: a kind stopped by the device or the memory bound is part like any other",
+TEST_CASE("component facet: a kind stopped by the device, the memory or the row-text bound is part like any other",
           "[sync][collector][component]") {
     fake_all_supported();
-    for (const char* cause : {"other_device", "memory_cap"}) {
+    for (const char* cause : {"other_device", "memory_cap", "budget_row_bytes"}) {
         INFO(cause);
         Collector c(component_plugins(), must_complete_tuning());
         baseline(c);

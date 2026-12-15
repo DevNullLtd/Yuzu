@@ -493,6 +493,7 @@ TEST_CASE("component walk: to_token covers every Stop value", "[runtime][compone
         {Stop::dir_truncated, "dir_truncated"},
         {Stop::other_device, "other_device"},
         {Stop::memory_cap, "memory_cap"},
+        {Stop::budget_row_bytes, "budget_row_bytes"},
         {Stop::archive_unenumerated, "archive_unenumerated"},
         {Stop::archive_changed, "archive_changed"},
     };
@@ -514,6 +515,7 @@ TEST_CASE("component walk: default limits are the roadmap values", "[runtime][co
     CHECK(l.max_rows == 20000);
     CHECK(l.max_depth == 32);
     CHECK(l.max_dir_entries == 50000);
+    CHECK(l.max_row_bytes == 8u * 1024 * 1024);
 }
 
 TEST_CASE("component walk: the default policy is the Java scan's; a policy changes what is a candidate and what is entered",
@@ -589,6 +591,7 @@ TEST_CASE("component walk: every Stop reports its one fixed token",
         {Stop::dir_truncated, "dir_truncated"},
         {Stop::other_device, "other_device"},
         {Stop::memory_cap, "memory_cap"},
+        {Stop::budget_row_bytes, "budget_row_bytes"},
         {Stop::archive_unenumerated, "archive_unenumerated"},
         {Stop::archive_changed, "archive_changed"},
     };
@@ -884,4 +887,34 @@ TEST_CASE("component walk: a paged directory on another device under a fixed roo
 
     CHECK(r.stop == Stop::complete);
     CHECK(r.candidates.size() == 5);
+}
+
+TEST_CASE("component walk: what the walk holds is bounded by the path and the listing bound, not by the tree",
+          "[runtime][component_walk][components]") {
+    MemTree fs;
+    // A chain far deeper than the walker enters, and a wide directory at the foot of its first levels.
+    std::string path = "/r";
+    for (int i = 0; i < 80; ++i) {
+        dir(fs, path, {D("d")});
+        path += "/d";
+    }
+    dir(fs, path, {F("deep.jar")});
+    std::vector<DirEntry> wide;
+    for (int i = 0; i < 600; ++i)
+        wide.push_back(F("w" + std::to_string(i) + ".jar"));
+    dir(fs, "/w", wide);
+    const std::vector<std::string> roots{"/r", "/w"};
+    const std::array<KindWalk, 1> kinds{KindWalk{roots}};
+
+    std::vector<std::string> found;
+    const auto r = run_kinds(fs, kinds, &found);
+
+    // The walker enters at most kMaxPositionDepth directories below a root; the kind itself stops at 32.
+    CHECK(r.frames_peak <= yuzu::shared::file_search::kMaxPositionDepth + 1);
+    CHECK(r.kinds[0].stop == Stop::depth);
+    CHECK(found.size() == 600);
+    // The listings held are the wide directory's alone: bounded by what one directory costs, not by the entries seen.
+    CHECK(r.retained_bytes_peak > 0);
+    CHECK(r.retained_bytes_peak <= 600 * (sizeof(DirEntry) + 8) + 4096);
+    CHECK(r.entries == 33 + 600); // 33 directory entries down the chain (the last is cut at depth 32), and the wide one
 }

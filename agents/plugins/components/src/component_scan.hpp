@@ -99,6 +99,8 @@ struct ScanResult {
     std::uint64_t elapsed_ms{0};
 };
 
+[[nodiscard]] inline std::string format_component_row(const Row& r); // defined with the output below
+
 namespace scan_detail {
 
 struct Nested {
@@ -297,6 +299,29 @@ inline void keep_row(ScanResult& out, Row&& r) {
     out.rows.push_back(std::move(r));
 }
 
+/// The bytes of row text one scan holds, against its bound (WalkLimits::max_row_bytes). A row is charged
+/// its wire line and the newline after it, the same as the sweep's row budget; one that does not fit is
+/// not kept and `full` says the kind takes no more.
+struct RowBytes {
+    std::size_t cap{0};
+    std::size_t used{0};
+    bool full{false};
+
+    [[nodiscard]] bool take(const Row& r) {
+        const std::size_t line = format_component_row(r).size() + 1;
+        if (line > cap - used) {
+            full = true;
+            return false;
+        }
+        used += line;
+        return true;
+    }
+    /// What the sink answers for a candidate whose reader asked for no more rows (`stop`) or did not.
+    [[nodiscard]] SinkVerdict verdict(bool stop) const {
+        return full ? SinkVerdict::bytes_full : stop ? SinkVerdict::kind_full : SinkVerdict::more;
+    }
+};
+
 /**
  * Walks `roots` for one kind and reads each candidate as the walk finds it: `read(c, record)` answers
  * SinkVerdict::more, or kind_full when no more rows are wanted (and `record(Stop)` takes a cause of its
@@ -416,6 +441,7 @@ bool read_java(const Candidate& c, const FsOps& fs, Add&& add, Record&& record) 
     const auto deadline = started + limits.max_wall;
 
     scan_detail::AnchorQuota quota{limits.max_rows_per_anchor, {}};
+    scan_detail::RowBytes bytes{limits.max_row_bytes};
     using scan_detail::Added;
     scan_detail::walk_and_read(out, roots, limits, fs, deadline, policy, [&](const Candidate& c, auto& record) {
         // A full anchor takes no more rows, so its archives are not opened (the cause is still recorded).
@@ -433,10 +459,12 @@ bool read_java(const Candidate& c, const FsOps& fs, Add&& add, Record&& record) 
                 record(Stop::anchor_rows);
                 return Added::anchor_full;
             }
+            if (!bytes.take(r))
+                return Added::section_full;
             scan_detail::keep_row(out, std::move(r));
             return Added::ok;
         };
-        return scan_detail::read_java(c, fs, add, record) ? SinkVerdict::kind_full : SinkVerdict::more;
+        return bytes.verdict(scan_detail::read_java(c, fs, add, record));
     });
 
     // The last archive (or the walk's last listing) can itself run past the deadline, and no later

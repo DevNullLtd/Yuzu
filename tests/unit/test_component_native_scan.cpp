@@ -539,3 +539,21 @@ TEST_CASE("native legs: the roots and the excluded trees per OS", "[runtime][com
     }
 }
 #endif
+
+TEST_CASE("native scan: the text of the rows is bounded, and the bound is its own cause",
+          "[runtime][component_native_scan][components]") {
+    MemTree tree;
+    int calls = 0;
+    for (int i = 0; i < 8; ++i)
+        tree.add_file("/opt/app" + std::to_string(i) + "/libx.so.1", "x");
+    const auto all = run(tree, linux_policy(), CountingParse{&calls});
+    REQUIRE(all.rows.size() == 8);
+    const std::size_t line = format_component_row(all.rows[0]).size() + 1;
+
+    WalkLimits limits = native_limits();
+    limits.max_row_bytes = 3 * line + line / 2;
+    const auto r = run(tree, linux_policy(), CountingParse{&calls}, limits);
+
+    CHECK(r.stop == Stop::budget_row_bytes);
+    CHECK(r.rows.size() == 3);
+}

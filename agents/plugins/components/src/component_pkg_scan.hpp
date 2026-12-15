@@ -179,9 +179,13 @@ template <class Read>
     // before the reader judges the path (the walk sees only the leaf name), so same-named files of the
     // wrong shape use the quota and a noisy tree can end `anchor_rows` or `section_rows` with fewer
     // rows than the cap; the answer is still honestly constrained.
+    scan_detail::RowBytes bytes{limits.max_row_bytes};
     scan_detail::walk_and_read(out, roots, limits, fs, deadline, policy, [&](const Candidate& c, auto& record) {
-        read(c, fs, record, [&out](Row&& row) { scan_detail::keep_row(out, std::move(row)); });
-        return SinkVerdict::more;
+        read(c, fs, record, [&](Row&& row) {
+            if (bytes.take(row))
+                scan_detail::keep_row(out, std::move(row));
+        });
+        return bytes.verdict(false);
     });
 
     const auto finished = fs.now();

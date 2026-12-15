@@ -19,6 +19,7 @@
  *     dir_truncated   a listing was cut at max_dir_entries
  *     other_device    a directory on a device the walk was pinned away from was not entered
  *     memory_cap      a listing was too large for the walk's retained-memory bound and was not entered
+ *     budget_row_bytes the text of the rows a kind holds reached its byte bound: the kind takes no more
  *     anchor_rows     an anchor produced more than max_rows_per_anchor candidates
  *   The FIRST cause recorded is the one reported.
  * There are no per-kind depth filters: max_depth is a backstop against pathological nesting, and
@@ -100,6 +101,7 @@ struct WalkLimits {
     std::size_t max_rows{20000};
     std::size_t max_depth{32};
     std::size_t max_dir_entries{50000};
+    std::size_t max_row_bytes{8u * 1024 * 1024}; // the text of the rows a scan holds
 };
 
 struct WalkStats {
@@ -121,6 +123,7 @@ enum class Stop {
     dir_truncated,
     other_device,
     memory_cap,
+    budget_row_bytes,
     archive_unenumerated,
     archive_changed,
 };
@@ -137,6 +140,7 @@ enum class Stop {
     case Stop::dir_truncated: return "dir_truncated";
     case Stop::other_device: return "other_device";
     case Stop::memory_cap: return "memory_cap";
+    case Stop::budget_row_bytes: return "budget_row_bytes";
     case Stop::archive_unenumerated: return "archive_unenumerated";
     case Stop::archive_changed: return "archive_changed";
     }
@@ -242,11 +246,16 @@ struct SharedWalkResult {
     // budget_entries or budget_time whenever a shared budget ended the walk, whatever each kind
     // reports (a kind keeps its first cause, which may be an earlier one).
     Stop shared_stop{Stop::complete};
+    // What the walk held at most, over all its roots: directories on the path (the walker's frames) and
+    // bytes of listings (see `max_retained`).
+    std::size_t frames_peak{0};
+    std::size_t retained_bytes_peak{0};
 };
 
 /// What the sink says about the candidate it was just given: more (go on), kind_full (this kind takes
-/// no more rows) or stop_time (the deadline passed while it was being read).
-enum class SinkVerdict { more, kind_full, stop_time };
+/// no more rows), bytes_full (this kind takes no more rows: the text of the ones it holds is at its byte
+/// bound) or stop_time (the deadline passed while it was being read).
+enum class SinkVerdict { more, kind_full, bytes_full, stop_time };
 
 /// `kind` indexes the span walk_kinds was given.
 using CandidateSink = std::function<SinkVerdict(std::size_t kind, Candidate&&)>;
@@ -431,6 +440,10 @@ public:
             case SinkVerdict::more: break;
             case SinkVerdict::kind_full:
                 record(k, Stop::section_rows);
+                open[k] = false;
+                break;
+            case SinkVerdict::bytes_full:
+                record(k, Stop::budget_row_bytes);
                 open[k] = false;
                 break;
             case SinkVerdict::stop_time: return false;
@@ -667,6 +680,7 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
             if (own_root != nullptr)
                 rules.start(*own_root);
             stack.push_back({child, e.name, next.at});
+            out.frames_peak = (std::max)(out.frames_peak, stack.size());
             return true;
         }
         const auto anchor_name = [&stack](std::uint32_t frame) -> const std::string& {
@@ -694,6 +708,7 @@ walk_kinds(std::span<const KindWalk> kinds, std::span<const std::string> root_or
         const OrderedResult walked =
             walk_ordered(top.path, {}, limits, walking, deadline, visit, max_retained, done);
         out.entries += walked.stats.entries;
+        out.retained_bytes_peak = (std::max)(out.retained_bytes_peak, walked.retained_bytes_peak);
         for (const OrderedGap& gap : walked.gaps)
             rules.note_gap(id, gap);
         if (walked.gaps_dropped > 0)

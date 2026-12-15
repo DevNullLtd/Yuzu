@@ -1296,3 +1296,25 @@ TEST_CASE("scan: through the real POSIX leg over a materialised tree", "[runtime
     CHECK(inner->size == 99);
 }
 #endif
+
+TEST_CASE("scan: the text of the rows is bounded, and the bound is its own cause",
+          "[runtime][component_scan][budget][components]") {
+    MemTree tree;
+    for (int i = 0; i < 20; ++i)
+        tree.add_file("/opt/a/lib" + std::to_string(i % 10) + "-1." + std::to_string(i / 10) + ".jar",
+                      build_zip({stored("x", "y")}).bytes);
+    const auto all = run(tree);
+    REQUIRE(all.rows.size() == 20);
+    const std::size_t line = format_component_row(all.rows[0]).size() + 1;
+
+    WalkLimits limits;
+    limits.max_row_bytes = 5 * line + line / 2; // five rows fit; the sixth does not
+    const auto r = run(tree, {"/opt"}, limits);
+
+    CHECK(r.stop == Stop::budget_row_bytes);
+    CHECK(r.rows.size() == 5);
+    std::size_t bytes = 0;
+    for (const auto& row : r.rows)
+        bytes += format_component_row(row).size() + 1;
+    CHECK(bytes <= limits.max_row_bytes);
+}

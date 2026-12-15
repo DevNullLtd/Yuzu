@@ -656,8 +656,8 @@ TEST_CASE("sweep: row text never passes the byte budget, a part of which is kept
     CHECK(bytes <= limits.max_output_bytes);
     CHECK(r.kinds[kJava].lines.size() == 15 * python_row / java_row);
     CHECK(r.kinds[kPython].lines.size() == 1);
-    CHECK(r.kinds[kJava].res.stop == Stop::section_rows);
-    CHECK(r.kinds[kPython].res.stop == Stop::section_rows);
+    CHECK(r.kinds[kJava].res.stop == Stop::budget_row_bytes);
+    CHECK(r.kinds[kPython].res.stop == Stop::budget_row_bytes);
     CHECK(r.shared_stop == Stop::complete);
 }
 
@@ -673,15 +673,17 @@ TEST_CASE("sweep: one walked kind gets the whole of both row budgets",
         first_32 += all.kinds[kJava].lines[i].size() + 1;
 
     SweepLimits limits;
+    Stop cause = Stop::section_rows;
     SECTION("rows") {
         limits.max_rows = 32;
     }
     SECTION("bytes of row text") {
         limits.max_output_bytes = first_32;
+        cause = Stop::budget_row_bytes;
     }
     const auto r = run(tree, roots, limits);
     CHECK(r.kinds[kJava].lines.size() == 32);
-    CHECK(r.kinds[kJava].res.stop == Stop::section_rows);
+    CHECK(r.kinds[kJava].res.stop == cause);
 }
 
 TEST_CASE("sweep: a walk cause outranks a reader cause recorded earlier",

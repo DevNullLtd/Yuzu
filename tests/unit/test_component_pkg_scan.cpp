@@ -654,3 +654,20 @@ TEST_CASE("python roots: the live lister keeps directories, links and network mo
         CHECK(std::ranges::find(t.roots, m) == t.roots.end());
 }
 #endif
+
+TEST_CASE("pkg scan: the text of the rows is bounded, and the bound is its own cause",
+          "[runtime][component_pkg_scan][components]") {
+    MemTree tree;
+    for (int i = 0; i < 8; ++i)
+        tree.add_file("/r/lib/x" + std::to_string(i) + "-1.0.dist-info/METADATA", kPyMeta);
+    const auto all = py(tree);
+    REQUIRE(all.rows.size() == 8);
+    const std::size_t line = format_component_row(all.rows[0]).size() + 1;
+
+    WalkLimits limits = python_limits();
+    limits.max_row_bytes = 3 * line + line / 2;
+    const auto r = py(tree, limits);
+
+    CHECK(r.stop == Stop::budget_row_bytes);
+    CHECK(r.rows.size() == 3);
+}

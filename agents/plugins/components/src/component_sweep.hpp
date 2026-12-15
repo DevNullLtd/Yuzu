@@ -206,6 +206,7 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
         const std::size_t unreadable_before = k.res.version_unreadable;
         const Stop stop_before = k.res.stop;
         bool full = false;
+        bool bytes_full = false;
         const auto add = [&](Row&& r) {
             using scan_detail::Added;
             if (k.lines.size() >= kinds[i].max_rows || !rows.fits(i, 1)) {
@@ -218,7 +219,7 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
             }
             std::string line = format_component_row(r);
             if (!bytes.fits(i, line.size() + 1)) {
-                full = true;
+                full = bytes_full = true;
                 return Added::section_full;
             }
             bytes.used[i] += line.size() + 1;
@@ -249,7 +250,7 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
             k.res.stop = stop_before;
             return SinkVerdict::stop_time;
         }
-        return full ? SinkVerdict::kind_full : SinkVerdict::more;
+        return bytes_full ? SinkVerdict::bytes_full : full ? SinkVerdict::kind_full : SinkVerdict::more;
     };
 
     const SharedWalkResult walked =
