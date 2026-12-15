@@ -261,8 +261,9 @@ agree). The single-agent reads (`GET /api/tags`, `GET /api/v1/tags`, `get_tags`)
 | Service-scoped token | 403 | 403 (unchanged; audit action `tag.query.access_denied` / `tag.compliance.access_denied` on REST, the MCP `denied` class on MCP) |
 | Engine principal | RBAC-only; a degraded read 403 | RBAC-only at the top; a degraded read 503 |
 | Degraded RBAC read, human caller | 403 | 503 with `retry_after_ms` |
-| Management-group store null/not-open, non-engine caller | answered from the tag store alone (no management-group read on this path) | 503 Degraded: a NEW failure mode, the gate cannot decide scope without the store, and an empty or unfiltered list would be wrong in both directions |
-| Tag store null/degraded | legacy 503 `tag store unavailable`; v1 compliance 503; MCP `kInternalError` with no retry hint | v1 and MCP: 503 / `kInternalError` with `retry_after_ms: 5000`; never an empty list (#3097); the legacy body is unchanged |
+| Management-group store null/not-open, any caller except an engine principal or a JIT-elevated session | answered from the tag store alone (no management-group read on this path) | 503 Degraded: a NEW failure mode, the gate cannot decide scope without the store, and an empty or unfiltered list would be wrong in both directions. A JIT-elevated session returns unrestricted authority at the top of `require_fleet_read` (`authz_gates.cpp`), before the store is consulted, so it is unaffected |
+| Tag store degraded (the read fails) | legacy 503 `tag store unavailable`; v1 compliance 503; MCP `kInternalError` with no retry hint | v1 and MCP: 503 / `kInternalError` with `retry_after_ms: 5000`; never an empty list (#3097); the legacy body is unchanged |
+| Tag store null (not wired) | legacy 503 `tag store not available`; v1 compliance 503; MCP `kInternalError` | unchanged, and it carries NO `retry_after_ms` on REST v1 or MCP (a store that is not wired is not a transient fault); never an empty list |
 
 The existence signal is split by whether the caller chooses the predicate. `GET /api/v1/tag-compliance`
 reports a count of withheld agents with a gap (`devices_omitted`, top level): its output is derived
@@ -274,3 +275,16 @@ confined caller probe which tags exist on agents outside its scope. They report 
 nothing. Owner ruling 2026-12-15, after an automated security review flagged the count as a count
 oracle. Tests pin the exact id set a scoped caller sees, assert no `devices_omitted` key on the
 queries, and fail if the `in_scope` filter is removed.
+
+The dashboard panel behind Settings, Compliance by tag (`/fragments/settings/tag-compliance`,
+`settings_routes.cpp`) is not part of this migration and keeps its global `Tag:Read` check, so a
+group-scoped operator is admitted to `GET /api/v1/tag-compliance` but refused by that panel. It is
+stricter than the REST twin, so it is safe; it is tracked as a follow-up.
+
+Rulings (owner, 2026-12-15): service-scoped tokens stay DENIED on all four reads; the two tag
+queries return no withheld-agent count (`scope_basis` only); `GET /api/v1/tag-compliance` keeps
+`devices_omitted`.
+
+Tag values can carry personal data (an owner, a location). The queries return agent ids only and
+never a tag value, so a response never discloses a stored value; the caller's own `value` filter is
+the only value in play.

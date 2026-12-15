@@ -269,6 +269,8 @@ Recommended order for a fresh install:
 > only DIRECT members of that group, so an operator can see a child-group device's compliance and
 > Guard status here but cannot reach the same device from those dispatch sites.
 >
+> **Also confined (tag reads):** `POST /api/tags/query`, `POST /api/v1/tags/query`, `GET /api/v1/tag-compliance` and the MCP tool `search_agents_by_tag` gate on the fleet-read chokepoint. A management-group-scoped-only `Tag:Read` holder, refused before, is admitted and sees only the agents inside the group subtree of its assignment; the single-agent reads (`GET /api/tags`, `GET /api/v1/tags`, `get_tags`) and the **Compliance by tag** dashboard panel still need a global `Tag:Read`.
+>
 > **Service-scoped tokens and `ITServiceOwner` (the fleet-read authority ceiling; found while working #3526).**
 > Every fleet-read route applies the `ITServiceOwner` authority ceiling to a service-scoped token, the check
 > `require_permission` already made: the token is refused unless that role itself holds the pair, whatever its
@@ -763,7 +765,7 @@ A user-scoped API token follows its owner's role. An MCP token is also limited b
 | Securable type | Description |
 |---|---|
 | `Infrastructure` | Agent endpoints (query, command, patch); also the per-device live reads of services, adapters, Wi-Fi, IP addresses, ARP, the DNS cache, listening ports, active connections and capture sources, and the connections of a process tree (`POST /api/v1/dex/devices/{id}/live`, MCP `get_device_live`), which return personal data (see below); also the global grant of the `echo`/`sql` pair that the per-device DEX reads `POST /api/v1/dex/devices/{id}/perf-live` and `/procperf-live` (MCP `get_dex_device_perf_live` and `get_dex_device_procperf_live`) dispatch as the caller, on top of their two per-device scoped grants (seeded to `Administrator` and `ITServiceOwner`; `Viewer` and `Operator` do not hold it) |
-| `Tag` | Asset tags applied to devices |
+| `Tag` | Asset tags applied to devices. `Tag:Read` held through a management group admits the tag queries (`POST /api/tags/query`, `POST /api/v1/tags/query`, MCP `search_agents_by_tag`) and `GET /api/v1/tag-compliance`, filtered to the group subtree; the single-agent tag reads still need a global grant |
 | `InstructionDefinition` | YAML-defined instruction templates |
 | `InstructionSet` | Grouped collections of instructions |
 | `Execution` | Running or completed instruction instances |

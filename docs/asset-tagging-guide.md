@@ -437,7 +437,7 @@ All endpoints require an authenticated session. Permissions listed are the RBAC 
 | GET | `/api/v1/tags?agent_id=X` | Tag:Read | Get all tags for a device |
 | PUT | `/api/v1/tags` | Tag:Write | Set a tag (body: `agent_id`, `key`, `value`) |
 | DELETE | `/api/v1/tags/:agent_id/:key` | Tag:Delete | Remove a tag |
-| POST | `/api/v1/tags/query` | Tag:Read (global or group-scoped) | Find the devices that carry a tag key (and optionally a value). A group-scoped holder sees only the devices in its management groups; a service-scoped token is refused |
+| POST | `/api/v1/tags/query` | Tag:Read (global or group-scoped) | Find the devices that carry a tag key (and optionally a value). A group-scoped holder sees only the devices in its management groups; a service-scoped token is refused. Returns agent ids only (the complete list, in no defined order), never a tag value; tag values can carry personal data such as an owner or a location |
 
 ### Management Group Role Delegation
 
