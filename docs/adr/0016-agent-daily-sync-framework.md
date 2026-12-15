@@ -2329,9 +2329,9 @@ only call it can resume.
 - **The coverage rows are part of the completeness statement.** The sync reads the slice's `gap`, `gaps_dropped`
   and `coverage` rows. When every kind's own row is complete and a `gap` row, or a `coverage|partial` row, says
   a place was not read, the answer does not say which kind lost it, so every requested kind that has a leg is
-  marked `=part`. A pass the plugin gave up (a slice end with no cursor) is a budget: `lim=1`. More than one
-  `coverage` or `cursor` row, a cursor beside a pass that is over or a `coverage|complete` row beside a cursor
-  is a malformed answer, which is status-only.
+  marked `=part`. A pass the plugin gave up (a slice end with no cursor) is a budget: `lim=1`. No
+  `coverage` row, more than one `coverage` or `cursor` row, a cursor beside a pass that is over or a
+  `coverage|complete` row beside a cursor is a malformed answer, which is status-only.
 - **No operator root.** The sync passes no `root`; the roots are the plugin's machine roots.
 
 ## Routed-concern invariants
