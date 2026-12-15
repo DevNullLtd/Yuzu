@@ -61,9 +61,13 @@ struct WalkPlan {
 
 namespace cursor_detail {
 
-inline void put_num(std::string& buf, std::uint64_t v) {
-    for (int i = 0; i < 8; ++i)
+inline void put_le(std::string& buf, std::uint64_t v, int bytes) {
+    for (int i = 0; i < bytes; ++i)
         buf.push_back(static_cast<char>((v >> (8 * i)) & 0xFFu));
+}
+
+inline void put_num(std::string& buf, std::uint64_t v) {
+    put_le(buf, v, 8);
 }
 
 inline void put_str(std::string& buf, std::string_view s) {
@@ -76,11 +80,6 @@ inline void put_set(std::string& buf, std::vector<std::string> v) {
     put_num(buf, v.size());
     for (const auto& s : v)
         put_str(buf, s);
-}
-
-inline void put_le(std::string& buf, std::uint64_t v, int bytes) {
-    for (int i = 0; i < bytes; ++i)
-        buf.push_back(static_cast<char>((v >> (8 * i)) & 0xFFu));
 }
 
 } // namespace cursor_detail
