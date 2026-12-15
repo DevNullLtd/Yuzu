@@ -228,10 +228,11 @@ it is total on one that was never validated, and a definition it cannot render a
   refused.
 - Body: present exactly when the definition has a body template; `{"$var":"<name>"}` is a JSON
   string, number or boolean by the variable's type, `{"$wire_key":true}` is the wire key as a
-  string, every other part is copied. Keys are sorted and the text is compact, so equal input
-  gives equal bytes. A body that is one placeholder is allowed. The 256 KiB bound is on the
-  RENDERED bytes, escapes counted: the writer keeps a running size and stops with `BodyTooLarge`
-  as soon as it passes the bound. Exactly 256 KiB is accepted.
+  string, every other part is copied, except that a number is written in the canonical form of the
+  JSON library (`1.10` becomes `1.1`, `1e2` becomes `100.0`). Keys are sorted and the text is
+  compact, so equal input gives equal bytes. A body that is one placeholder is allowed. The
+  256 KiB bound is on the RENDERED bytes, escapes counted: the writer keeps a running size and
+  stops with `BodyTooLarge` as soon as it passes the bound. Exactly 256 KiB is accepted.
 - Wire key: used only by a definition with a `receiver_dedup` guarantee, which needs a key of 1
   to 64 bytes of `A-Za-z0-9-_` (`BadWireKey`). Any other definition ignores the key and never
   writes it. With the `header` carrier the renderer adds `<header>: <key>` after the definition's
@@ -262,12 +263,16 @@ Owner: `server/core/src/outbound_retry_after.{hpp,cpp}` (`parse_retry_after`, `r
 - One header value, SP and HTAB trimmed at both ends; empty, or over 128 bytes after the trim, is
   unreadable. Several values ("120, 130") are unreadable. A date holds a comma of its own, so a
   list is told from a date by whether the whole value parses.
-- Delta-seconds: digits only, leading zeros allowed. A value over 366 days, however many digits,
-  is held at 366 days.
+- Delta-seconds: digits only, leading zeros allowed. A value over 366 days is held at 366 days,
+  however many digits it has within the 128-byte limit above (a longer value is unreadable, not
+  held).
 - Dates, case-sensitive, zone the literal `GMT`: IMF-fixdate `Sun, 06 Nov 1994 08:49:37 GMT`,
   RFC 850 `Sunday, 06-Nov-94 08:49:37 GMT` (a two-digit year is the latest year with those two
   digits that is not more than 50 years after `now`, in whichever century that falls; when that
-  year has no 29 Feb, a 29 Feb is unreadable) and asctime
+  year has no 29 Feb, a 29 Feb is unreadable, except that when that year is the year 50 years
+  after `now` and `now` plus 50 years is before 1 March of it, that 29 Feb would be after the
+  limit, so the search moves to the year 100 earlier, and the date is unreadable if that year has
+  no 29 Feb either) and asctime
   `Sun Nov  6 08:49:37 1994`. The weekday must be a valid name but is not matched to the date.
   The date must exist; hour 0 to 23, minute and second 0 to 59 (a second of 60 is unreadable).
 - A date at or before `now` is a delay of 0; a later date is the time to it rounded up to a whole

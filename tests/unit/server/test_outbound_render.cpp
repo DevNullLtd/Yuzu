@@ -3,11 +3,12 @@
  * outbound_render.hpp. render() turns a request definition and the values of its variables into
  * the bytes of one request: the path and query, the headers, the JSON body. Every variable goes
  * through the encoder for the place it lands in, so each refusal below is a value (or a
- * definition) that must not reach the wire, and each has a positive twin that still renders.
+ * definition) that must not reach the wire, and many have a positive twin that still renders.
  * canonical_variable_bytes() is the digest input for the payload binding of a later PR.
  *
  * Pure: no I/O, no network, no clock. Fixtures are neutral and hand-written; every expected
- * request, fault code and byte string is written out, never derived from the code under test.
+ * request, fault code and byte string is written out, except that a few checks compare two
+ * outputs of the code under test with each other.
  */
 #include "outbound_render.hpp"
 
@@ -465,7 +466,8 @@ TEST_CASE("T9r render body: JSON leaves by type", "[outbound_render]") {
     root.variables = {bool_var("b")};
     CHECK(go(root, Vals{{"b", "false"}})->body == "false");
 
-    // A template of constants only, and a number kept as written.
+    // A template of constants only; its numbers are already in the canonical form of the JSON
+    // library, so they come out as written.
     RequestDefinition consts = bare();
     consts.body_template =
         json::parse(R"({"x":[],"y":{},"z":18446744073709551615,"w":-1,"f":3.0})");
@@ -932,12 +934,14 @@ TEST_CASE("T12r render auth: checked, never applied", "[outbound_render]") {
         INFO("name " << bad);
         CHECK(go_auth(AuthScheme::ApiKeyHeader, bad).error() == Fault::BadAuthHeader);
     }
-    // The same name spelled with `-` is judged by the clash rule, and the `_` spelling is
-    // refused before it: BadAuthHeader, not AuthHeaderClash and not accepted.
+    // A name of the request or the carrier header spelled with `-` is judged by the clash rule, and
+    // the `_` spelling is refused before it: BadAuthHeader, not AuthHeaderClash and not accepted.
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "X-Request-Id").error() == Fault::AuthHeaderClash);
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "X_Request_Id").error() == Fault::BadAuthHeader);
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "Idempotency-Key").error() == Fault::AuthHeaderClash);
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "Idempotency_Key").error() == Fault::BadAuthHeader);
+    // X-Api-Key is a reserved name, so both spellings are BadAuthHeader (the clash rule is not
+    // reached).
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "X-Api-Key").error() == Fault::BadAuthHeader);
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "X_Api_Key").error() == Fault::BadAuthHeader);
     // A name that clashes, ignoring case, with a definition header or the carrier header.

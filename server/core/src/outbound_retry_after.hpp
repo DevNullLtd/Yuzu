@@ -15,14 +15,18 @@
 ///   - SP and HTAB are trimmed at both ends. A value that is empty after the trim, or longer than
 ///     128 bytes after the trim, is unreadable.
 ///   - Delta-seconds: one or more ASCII digits and nothing else; leading zeros are allowed. A value
-///     above kMaxRetryAfterSaturation, however many digits, is held as kMaxRetryAfterSaturation.
+///     above kMaxRetryAfterSaturation is held as kMaxRetryAfterSaturation, however many digits it
+///     has within the 128-byte limit above (a longer value is unreadable, not held).
 ///   - Dates: IMF-fixdate "Sun, 06 Nov 1994 08:49:37 GMT", RFC 850 "Sunday, 06-Nov-94 08:49:37
 ///     GMT" and asctime "Sun Nov  6 08:49:37 1994". Names are case-sensitive and the zone is the
 ///     literal GMT. The weekday must be a valid name of its form but is not matched to the date.
 ///     The date must exist, the hour is 0 to 23, the minute and second 0 to 59 (a second of 60 is
 ///     unreadable). The two-digit year of RFC 850 is the latest year with those two digits that is
 ///     not more than 50 years after `now`, whichever century that falls in (RFC 9110 section
-///     5.6.7); when that year has no 29 Feb, a 29 Feb is unreadable.
+///     5.6.7); when that year has no 29 Feb, a 29 Feb is unreadable. One exception: when that
+///     year is the year 50 years after `now` and `now` + 50 years is before 1 March of it, that
+///     29 Feb would be after the limit, so the search moves to the year 100 earlier (and the date
+///     is unreadable if that year has no 29 Feb either).
 ///   - A date at or before `now` is a delay of 0. A later date is the time to it, rounded up to a
 ///     whole second.
 ///   - Anything else, including a list of values ("120, 130"), is unreadable. A date holds a comma

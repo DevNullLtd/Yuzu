@@ -41,10 +41,11 @@
 ///   - body: present exactly when the definition has a body template. A placeholder
 ///     {"$var":"<name>"} becomes a JSON string, number or boolean by the variable's type, and
 ///     {"$wire_key":true} becomes the wire key as a string; every other part of the template is
-///     copied. Keys are sorted and the text is compact, so equal input gives equal bytes. The
-///     bound kMaxRequestBodyBytes is on the RENDERED bytes: the writer counts as it goes and
-///     stops as soon as the count passes it. `content_type` is set exactly when there is a body,
-///     and the headers never hold a Content-Type.
+///     copied, except that a number is written in the canonical form of the JSON library (1.10
+///     becomes 1.1, 1e2 becomes 100.0). Keys are sorted and the text is compact, so equal input
+///     gives equal bytes. The bound kMaxRequestBodyBytes is on the RENDERED bytes: the writer
+///     counts as it goes and stops as soon as the count passes it. `content_type` is set exactly
+///     when there is a body, and the headers never hold a Content-Type.
 ///   - the wire key is used only by a definition with a receiver-dedup guarantee, which needs a
 ///     valid key (is_wire_key); any other definition ignores `wire_key` and never writes it.
 ///   - the auth check never applies a credential: see AuthInjection.
@@ -115,7 +116,7 @@ enum class RenderFault : std::uint8_t {
     UnknownVariable,     ///< a value for a name the definition does not declare
     MissingVariable,     ///< a declared variable has no value
     BadValue,            ///< a value is not valid for its variable's type and bounds
-    Encode,              ///< a value is refused by the encoder for the place it lands in
+    Encode,              ///< a value is refused by the path, query or JSON encoder
     Path,                ///< the path is not a canonical path under the prefix
     PathAndQueryTooLong, ///< more than kMaxPathAndQueryBytes
     BadWireKey,          ///< a keyed definition was given no valid wire key

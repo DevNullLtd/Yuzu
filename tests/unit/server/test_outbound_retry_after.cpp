@@ -173,9 +173,9 @@ TEST_CASE("T30 RFC 850: two-digit year pivot", "[outbound_retry_after]") {
     // 29 Feb in a two-digit year whose chosen year is not a leap year is refused: 2026-12-14
     // reads 95 as 1995 (2095 is more than 50 years out).
     CHECK_FALSE(delay_of("Wednesday, 29-Feb-95 00:00:00 GMT", now).has_value());
-    // A "now" of 2090-06-01 00:00:00 GMT (3799958400): 01-Jan-39 is 2139, 49 years out, so it
-    // is not more than 50 years ahead and is read as 2139 (saturates); 01-Jan-41 would be 2141,
-    // more than 50 years out, so it is 2041 (in the past).
+    // A "now" of 2090-06-01 00:00:00 GMT (3799958400): 01-Jan-39 is 2139, less than 50 years out,
+    // so it is not more than 50 years ahead and is read as 2139 (saturates); 01-Jan-41 would be
+    // 2141, more than 50 years out, so it is 2041 (in the past).
     CHECK(delay_of("Sunday, 01-Jan-39 00:00:00 GMT", 3799958400) == kSaturated);
     CHECK(delay_of("Monday, 01-Jan-41 00:00:00 GMT", 3799958400) == 0);
     // The anchor in 1994 reads as 1994.
@@ -213,7 +213,8 @@ TEST_CASE("T30 RFC 850: a two-digit year late in a century is read in the next c
           kSaturated);                                             // 2130, exactly 50 years
     CHECK(delay_of("Friday, 15-Jun-30 00:00:01 GMT", later) == 0); // 2030
     CHECK(delay_of("Friday, 31-Dec-99 00:00:00 GMT", later) == kSaturated); // 2099, not 2199
-    // now = 2051-01-01 00:00:00 GMT (2556144000): the first year the old reading is wrong.
+    // now = 2051-01-01 00:00:00 GMT (2556144000): the first now at which the old reading (always
+    // the current century) is wrong for 01-Jan-01; for 01-Jan-00 it is wrong from 2050-01-01.
     CHECK(delay_of("Friday, 01-Jan-01 00:00:00 GMT", 2556144000) == kSaturated); // 2101, 50 years
     CHECK(delay_of("Friday, 01-Jan-01 00:00:01 GMT", 2556144000) == 0); // 2101 is over 50 years out
 }
