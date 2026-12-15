@@ -3,8 +3,8 @@
  *
  * Listing, stamping and hashing are agent core's (yuzu/agent/walk_read.hpp): every directory is opened relative
  * to the handle of its parent under the cloud policy of the file search, a file is opened attributes-only and
- * judged on its handle, and the digest comes from the one bounded handle hash at background I/O priority, so
- * the pace is applied between files. STAMPING decides a placeholder from the listing's attributes before any
+ * judged on its handle, and the digest comes from the one bounded handle hash at background I/O priority, its
+ * reads paced by the device's load. STAMPING decides a placeholder from the listing's attributes before any
  * call: such a file is never opened.
  */
 
@@ -71,7 +71,7 @@ ScopeGuard make_fs_scope() {
 }
 
 UnitFs make_unit_fs(const ImprintUnit& unit, std::shared_ptr<std::atomic<bool>> cancel) {
-    UnitFs fs = unit_fs_of({unit.walk_root, unit.prune, unit.fs_type}, std::move(cancel), false);
+    UnitFs fs = unit_fs_of({unit.walk_root, unit.prune, unit.fs_type}, std::move(cancel), true);
     fs.stamp = [stamp = std::move(fs.stamp)](const std::string& dir, const fsw::DirEntry& entry) {
         const auto attributes = static_cast<std::uint32_t>(entry.leg_hint >> 32);
         if (fsw::win_rules::has_recall(attributes)) { // decided from the listing: a placeholder is never opened

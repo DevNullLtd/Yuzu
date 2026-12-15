@@ -208,7 +208,6 @@ struct UnitFs {
     /// `interrupted`.
     std::function<HashAnswer(const std::string& path, std::chrono::milliseconds deadline)> hash;
     /// Whether the hash worker naps inside the hash's own deadline (the caller then stretches the deadline by it).
-    /// The Windows hash does not, so it leaves this false.
     bool paces_hash{false};
     /// What the first listing or stamp of this unit that did not complete was: what the walk saw is then no
     /// statement about the disk. Null: every read answers.

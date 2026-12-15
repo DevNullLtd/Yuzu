@@ -91,7 +91,8 @@
 #include <optional>
 #include <string>
 
-#include <fs_read.hpp> // fs_read::FileStamp (agents/shared)
+#include <file_search_governor.hpp> // GovernorLimits (agents/shared)
+#include <fs_read.hpp>              // fs_read::FileStamp (agents/shared)
 
 #include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/plugin.h> // YUZU_EXPORT
@@ -174,6 +175,13 @@ inline constexpr std::chrono::milliseconds kHandleHashDeadlineCeiling{30 * 60 * 
     void* file_handle, std::uint64_t max_bytes, std::chrono::milliseconds deadline,
     std::shared_ptr<const std::atomic<bool>> cancel, HashIoMode io_mode);
 
+/// The same call, its worker paced by `pace` before each read: a SliceGovernor over the device's load (the duty
+/// nap and the busy pause), inside `deadline`.
+[[nodiscard]] YUZU_EXPORT HandleHashResult hash_file_handle_bounded(
+    void* file_handle, std::uint64_t max_bytes, std::chrono::milliseconds deadline,
+    std::shared_ptr<const std::atomic<bool>> cancel, HashIoMode io_mode,
+    const yuzu::shared::file_search::GovernorLimits& pace);
+
 /// What one handle says about its file: its FILE_ATTRIBUTE_* bits, whether it is a disk file, and its stamp.
 struct HandleHashFacts {
     std::uint32_t attributes = 0;
@@ -200,5 +208,12 @@ YUZU_EXPORT HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, s
                                                       std::uint64_t max_bytes,
                                                       std::chrono::milliseconds deadline,
                                                       std::shared_ptr<const std::atomic<bool>> cancel);
+
+/// The same seam with the worker paced by `pace`. For test binaries only.
+YUZU_EXPORT HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops,
+                                                      std::uint64_t max_bytes,
+                                                      std::chrono::milliseconds deadline,
+                                                      std::shared_ptr<const std::atomic<bool>> cancel,
+                                                      const yuzu::shared::file_search::GovernorLimits& pace);
 
 } // namespace yuzu::agent::win

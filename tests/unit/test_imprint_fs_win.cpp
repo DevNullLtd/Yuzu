@@ -124,10 +124,10 @@ TEST_CASE("imprint fs win: every answer of the bounded handle hash maps to its o
         CHECK(of(kDone, other) == HashKind::read_failure);
 }
 
-TEST_CASE("imprint fs win: the hash reads on its own worker, so the deadline is not stretched for the duty nap",
+TEST_CASE("imprint fs win: the hash naps between its reads, so the deadline is stretched for the duty nap",
           "[imprint][fs]") {
     WinTree t;
-    CHECK_FALSE(make_unit_fs(t.unit(), nullptr).paces_hash);
+    CHECK(make_unit_fs(t.unit(), nullptr).paces_hash);
 }
 
 TEST_CASE("imprint fs win: a file is stamped from its own handle", "[imprint][fs]") {

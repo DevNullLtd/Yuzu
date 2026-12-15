@@ -146,9 +146,9 @@ struct WalkHashRead {
 
 /// The SHA-256 of the file at `path`, read through one held descriptor or handle that is stamped before the
 /// first read and after the last. `deadline` bounds the reads; the open before them has its own
-/// kWalkStampDeadline on top. POSIX: the worker paces its reads by `pace` with a SliceGovernor over the device's
-/// load (the duty nap and the busy pause), inside `deadline`. Windows: `pace` is not read; the hash runs at
-/// background I/O priority.
+/// kWalkStampDeadline on top. The worker paces its reads by `pace` with a SliceGovernor over the device's load
+/// (the duty nap and the busy pause), inside `deadline`; on Windows the reads also run at background I/O
+/// priority.
 [[nodiscard]] YUZU_EXPORT WalkHashRead hash_walk_file(const WalkVolume& volume, const std::string& path,
                                                       const yuzu::shared::file_search::GovernorLimits& pace,
                                                       std::shared_ptr<std::atomic<bool>> cancel,

@@ -41,7 +41,7 @@
 #endif
 #include <windows.h>
 #else
-#include "device_load_read.hpp"
+#include "hash_pacer.hpp"
 
 #include <bounded_file_hash.hpp>
 #include <fs_walk_posix.hpp>
@@ -50,7 +50,6 @@
 #include <cerrno>
 #include <limits>
 #include <optional>
-#include <thread>
 #include <utility>
 
 #include <unistd.h>
@@ -251,26 +250,10 @@ WalkHashRead hash_os(const WalkVolume& volume, const std::string& path,
     }
     bool stopped = false;
     const auto stopping = [cancel] { return cancel != nullptr && cancel->load(std::memory_order_acquire); };
-    namespace fsr = yuzu::shared::file_search;
-    fsr::GovernorLimits limits = pace;
-    limits.slice = deadline; // no nap at or past the hash's own deadline
-    fsr::LoadTracker load{limits.load,
-                          [baseline = DeviceLoadBaseline{}]() mutable {
-                              return keep_load_read(baseline, read_device_load(baseline, kDeviceLoadDeadline));
-                          },
-                          0};
-    fsr::SliceGovernor governor{limits,
-                                {[] { return fsr::Clock::now(); },
-                                 [&stopping](std::chrono::milliseconds nap) {
-                                     const auto until = fsr::Clock::now() + nap;
-                                     while (!stopping() && fsr::Clock::now() < until)
-                                         std::this_thread::sleep_for(std::min<fsr::Clock::duration>(
-                                             until - fsr::Clock::now(), std::chrono::milliseconds{100}));
-                                 }},
-                                &load};
+    detail::HashPacer pacer{pace, deadline, cancel};
     const yuzu::shared::BoundedHash hashed = yuzu::shared::hash_stream_bounded(
         [&](unsigned char* buf, std::size_t len) -> long long {
-            governor.pace();
+            pacer.pace();
             if (stopping()) {
                 stopped = true;
                 return -1;
@@ -424,6 +407,7 @@ namespace {
 
 /// The file at `path`, whose directory is a directory of the volume's drive.
 WalkHashRead hash_os(const WalkVolume& volume, const std::string& path,
+                     const yuzu::shared::file_search::GovernorLimits& pace,
                      const std::shared_ptr<std::atomic<bool>>& cancel, std::chrono::milliseconds deadline) {
     WalkHashRead out; // read_failure until something better is known
     const std::size_t slash = path.rfind('/');
@@ -460,7 +444,7 @@ WalkHashRead hash_os(const WalkVolume& volume, const std::string& path,
         return out;
     }
     const win::HandleHashResult hashed = win::hash_file_handle_bounded(
-        opened.h.get(), (std::numeric_limits<std::uint64_t>::max)(), deadline, cancel, win::HashIoMode::background);
+        opened.h.get(), (std::numeric_limits<std::uint64_t>::max)(), deadline, cancel, win::HashIoMode::background, pace);
     out.kind = walk_hash_kind_of(hashed);
     if (out.kind != WalkHashKind::ok)
         return out;
@@ -529,13 +513,13 @@ WalkStampRead read_walk_stamp(const WalkVolume& volume, const std::string& dir, 
 }
 
 WalkHashRead hash_walk_file(const WalkVolume& volume, const std::string& path,
-                            [[maybe_unused]] const yuzu::shared::file_search::GovernorLimits& pace,
+                            const yuzu::shared::file_search::GovernorLimits& pace,
                             std::shared_ptr<std::atomic<bool>> cancel,
                             std::chrono::milliseconds deadline) {
     return bounded<WalkHashRead>(g_hash_slot, deadline + kWalkStampDeadline, cancel,
                                  [volume = volume, path = path, pace = pace, cancel = cancel, deadline] {
 #if defined(_WIN32)
-                                     return hash_os(volume, path, cancel, deadline);
+                                     return hash_os(volume, path, pace, cancel, deadline);
 #else
                                      return hash_os(volume, path, pace, cancel.get(), deadline);
 #endif

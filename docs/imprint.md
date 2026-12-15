@@ -152,9 +152,8 @@ smallest first, in batches of at most 32 files or ten seconds.
 busy device ends the step; the check repeats during a walk and during a digest pass, and a device that stays
 busy ends the slice or batch. Inside a slice, listing is paced by a duty cycle and by a back-off for slow
 listings. Every listing, stamp and hash runs on an agent-core worker at lowered disk priority. While a
-file is hashed, the Linux and macOS worker reads the device's load between its reads and naps and pauses by it;
-on Windows the hash runs at background I/O priority, and the load reading and the busy pause are applied
-between files. Every pause is the worker's own wait, which a stop request ends, so
+file is hashed, the worker reads the device's load between its reads and naps and pauses by it; on Windows the
+reads also run at background I/O priority. Every pause is the worker's own wait, which a stop request ends, so
 unloading the plugin does not wait out a pause.
 
 **After the switch is turned off.** Every baseline write is checked against the settings it ran under, in
