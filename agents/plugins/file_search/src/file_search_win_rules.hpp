@@ -663,9 +663,9 @@ using Clock = std::chrono::steady_clock;
 /// The mount table of every volume of the host, from the listing and one bounded query per volume, all inside ONE
 /// budget that ends at `until`. nullopt, never a partial table, when: the listing did not complete or was capped;
 /// a volume name is malformed or two volumes would share a label; `stop` is set or no time is left before a
-/// volume is asked about; no worker could be asked; or the budget is spent when a blocked query returns. Each ask
-/// is given min(`per_volume`, the time left), so the bound does not grow with the number of volumes. A volume
-/// whose mount points could not be read, or whose query blocked with time left, is an entry of the unreadable
+/// volume is asked about; or no worker could be asked. Each ask is given min(`per_volume`, the time left), so the
+/// bound does not grow with the number of volumes. A volume whose mount points could not be read, whose query
+/// blocked, or that answered with no root (a listed GUID that stopped resolving) is an entry of the unreadable
 /// token, which the plan reports while the others are searched.
 [[nodiscard]] inline std::optional<yuzu::shared::MountTable>
 windows_mount_table(const yuzu::agent::win::Volumes& listing, const VolumeAsk& ask, std::chrono::milliseconds per_volume,
@@ -696,11 +696,15 @@ windows_mount_table(const yuzu::agent::win::Volumes& listing, const VolumeAsk& a
         const Asked asked = ask(ntfs_volume_name(listed.name), (std::min)(per_volume, left));
         switch (asked.status) {
         case AskStatus::answered:
-            table.entries.push_back(mount_entry_of(*label, asked.facts));
+            // A listed GUID that no longer resolves answers with no root: it is unreadable, not a drive type the
+            // plan would refuse as not allowed.
+            table.entries.push_back(asked.facts.drive_type == kDriveNoRootDir || asked.facts.drive_type == kDriveUnknown
+                                        ? unreadable_entry_of(*label)
+                                        : mount_entry_of(*label, asked.facts));
             break;
         case AskStatus::blocked:
-            if (now() >= until)
-                return std::nullopt;
+            // The volume's timeout is its own outcome even when it ends the budget; a volume still to ask finds no
+            // time left at the top of the loop and drops the table there.
             table.entries.push_back(unreadable_entry_of(*label));
             break;
         case AskStatus::not_asked:

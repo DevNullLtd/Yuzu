@@ -833,6 +833,20 @@ TEST_CASE("windows_mount_table: a blocked volume is reported unreadable and the 
     CHECK(other.asked == std::vector<std::string>{asked_guid(0)});
 }
 
+TEST_CASE("windows_mount_table: a listed volume that answers with no root is unreadable, not a refused drive type",
+          "[file_search][win_rules]") {
+    for (const std::uint32_t drive : {kDriveNoRootDir, kDriveUnknown}) {
+        CAPTURE(drive);
+        FakeVolumes world;
+        world.kinds[asked_guid(1)] = {drive, ""};
+        const auto table = world.table(listing_of({{"C:\\"}, {"D:\\"}}));
+        REQUIRE(table.has_value());
+        REQUIRE(table->entries.size() == 2);
+        CHECK(table->entries[0].fstype == "NTFS");
+        CHECK(table->entries[1].fstype == std::string(fsr::kUnreadableVolume));
+    }
+}
+
 TEST_CASE("windows_mount_table: no worker to ask, a malformed name or a label shared by two volumes is no table",
           "[file_search][win_rules]") {
     FakeVolumes none;
@@ -882,11 +896,17 @@ TEST_CASE("windows_mount_table: a stop after the second ask makes no third ask",
     CHECK(early.asked.empty());
 }
 
-TEST_CASE("windows_mount_table: a budget spent by a blocked query is no table, one with time left is an unreadable volume",
+TEST_CASE("windows_mount_table: a blocked query keeps its own outcome when it ends the budget, a volume left to ask drops the table",
           "[file_search][win_rules]") {
-    FakeVolumes spent; // C: answers in 10 ms, D: takes longer than its allowance of the whole budget
+    FakeVolumes spent; // both volumes take longer than their allowance; the second one's is the whole budget left
     spent.takes = 6s;
-    CHECK_FALSE(spent.table(listing_of({{"C:\\"}, {"D:\\"}}), 8s).has_value());
+    const auto last = spent.table(listing_of({{"C:\\"}, {"D:\\"}}), 8s);
+    REQUIRE(last.has_value());
+    REQUIRE(last->entries.size() == 2);
+    CHECK(last->entries[1].fstype == std::string(fsr::kUnreadableVolume));
+    FakeVolumes more;
+    more.takes = 6s;
+    CHECK_FALSE(more.table(listing_of({{"C:\\"}, {"D:\\"}, {"E:\\"}}), 8s).has_value()); // E: has no time left
 
     FakeVolumes inside;
     inside.takes = 6s;
