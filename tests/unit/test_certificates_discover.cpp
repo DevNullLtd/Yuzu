@@ -25,6 +25,9 @@
  *  - Linux store plan: a plan that reads a source through the leg of a mount table the strict reader refused (a table that
  *    could not be had in full, or has a row the parser cannot take), or that refuses a source of a table it read, fails
  *    [linux_plan].
+ *  - wipe (#9677): an item block the slice stopped before, an over-bound object's DER, the objects a retry drops and the
+ *    items of a slice whose sink throws must each be zeroed when their owner ends; an owner that frees a block unzeroed
+ *    fails [wipe].
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -33,6 +36,8 @@
 #include <certificates_discover.hpp>
 #include <certificates_discover_linux_plan.hpp>
 #include <certificates_firmware.hpp>
+
+#include "secret_wipe_probe.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1335,6 +1340,153 @@ TEST_CASE("discover slices: coverage reasons are the closed table, and a reader 
     const auto a = run(env_for(req, &plan), req);
     CHECK(a.trailer().starts_with("discover|internal_error|slice_failed|"));
     CHECK(a.result.exit_code == 0);
+}
+
+// ---- the wipe of every exit that drops bytes (#9677) ----
+
+namespace {
+
+/// An item of fake bytes in a block of its own; `blocks` takes the address of the block the item owns.
+cd::Item wiped_item(const std::string& text, std::vector<const void*>& blocks) {
+    cd::Item item;
+    item.id = sc::object_id(bytes_of(text));
+    item.bytes.assign(bytes_of(text));
+    item.der_len = item.bytes.size();
+    item.occ.source_kind = "machine";
+    item.occ.source_id = "fake:wipe";
+    item.occ.store_or_path = "fake";
+    item.occ.discriminator = "0";
+    blocks.push_back(item.bytes.data());
+    return item;
+}
+
+/// A source that answers one chunk of `count` items.
+cd::Source wiped_source(std::size_t count, std::vector<const void*>& blocks) {
+    cd::Source src;
+    src.id = "fake:wipe";
+    src.kind = "machine";
+    src.read = [count, &blocks](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk c;
+        for (std::size_t i = 0; i < count; ++i)
+            c.items.push_back(wiped_item("wipe-item-" + std::to_string(i), blocks));
+        return c;
+    };
+    return src;
+}
+
+/// A file leg over one file of `text`: the listing, the read and the clock are injected, nothing touches the OS.
+cd::FileLeg one_file_leg(const std::string& text) {
+    cd::FileLeg leg;
+    leg.fs.list = [](const std::string&, std::size_t) {
+        cd::fsw::ListResult r;
+        cd::fsw::DirEntry e;
+        e.name = "one.pem";
+        e.type = cd::fsw::DirEntry::Type::file;
+        r.entries.push_back(std::move(e));
+        return r;
+    };
+    leg.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
+    leg.read_chunk = [text](const std::string&, std::uint64_t, std::size_t) {
+        cd::rd::Chunk c;
+        c.status = cd::rd::ReadStatus::ok;
+        c.bytes = yuzu::shared::SecretBytes(std::string_view(text));
+        c.eof = true;
+        c.stamp.size = text.size();
+        return c;
+    };
+    leg.now = [] { return std::chrono::steady_clock::now(); };
+    leg.fs.now = leg.now;
+    return leg;
+}
+
+/// A root whose parser hands back one object of `der_size` bytes (and `gap`, when set) and records the address of the block
+/// that object owns in `der_block`.
+cd::FileRoot one_object_root(std::size_t der_size, std::optional<cd::SourceStatus> gap, const void*& der_block) {
+    return cd::FileRoot{"test:/certs", "trust", "/certs", "/certs",
+                        [der_size, gap, &der_block](const std::string&, std::string_view) {
+                            cd::ParsedFile parsed;
+                            cd::FileObject o;
+                            const std::vector<unsigned char> der(der_size, 0x5a);
+                            o.der.assign(der);
+                            der_block = o.der.data();
+                            parsed.objects.push_back(std::move(o));
+                            if (gap)
+                                parsed.gaps.push_back(*gap);
+                            return parsed;
+                        }};
+}
+
+} // namespace
+
+TEST_CASE("discover slices: a stop that ends the slice before the later items leaves every item block wiped",
+          "[certificates_discover][wipe]") {
+    const yuzu::test::WipeProbe probe;
+    std::vector<const void*> blocks;
+    std::vector<cd::Source> plan = {wiped_source(3, blocks)};
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    int asked = 0;
+    env.stop = [&] { return ++asked >= 3; }; // before the read, before item 0: no; before item 1: yes
+    const Answer a = run(env, req);
+    REQUIRE(blocks.size() == 3);
+    CHECK(a.count("cert") == 1); // item 0 was delivered, items 1 and 2 never reached the decoder
+    CHECK_FALSE(a.cursor().empty());
+    CHECK(yuzu::test::WipeProbe::count() >= blocks.size());
+    for (std::size_t i = 0; i < blocks.size(); ++i)
+        CHECK(yuzu::test::WipeProbe::wiped_once(blocks[i], bytes_of("wipe-item-" + std::to_string(i)).size()));
+    CHECK(yuzu::test::WipeProbe::every_record_zero());
+}
+
+TEST_CASE("discover slices: an item whose sink throws mid-slice leaves every item block wiped", "[certificates_discover][wipe]") {
+    const yuzu::test::WipeProbe probe;
+    std::vector<const void*> blocks;
+    std::vector<cd::Source> plan = {wiped_source(3, blocks)};
+    const auto req = request_of();
+    const auto env = env_for(req, &plan);
+    int calls = 0;
+    try {
+        (void)cd::run_slice(env, [&](std::string_view) {
+            if (++calls == 2) // the second row of the slice: inside the first object's group
+                throw std::runtime_error("sink");
+        });
+    } catch (...) { // what the driver does with a sink that throws is not this case's claim: the blocks are
+    }
+    CHECK(calls >= 2);
+    REQUIRE(blocks.size() == 3);
+    CHECK(yuzu::test::WipeProbe::count() >= blocks.size());
+    for (std::size_t i = 0; i < blocks.size(); ++i)
+        CHECK(yuzu::test::WipeProbe::wiped_once(blocks[i], bytes_of("wipe-item-" + std::to_string(i)).size()));
+    CHECK(yuzu::test::WipeProbe::every_record_zero());
+}
+
+TEST_CASE("discover file source: an object over the bound is reported with no bytes and its DER block is wiped",
+          "[certificates_discover][wipe]") {
+    const yuzu::test::WipeProbe probe;
+    const void* der_block = nullptr;
+    const std::size_t over = sc::kMaxObjectBytes + 1;
+    const cd::FileRoot root = one_object_root(over, std::nullopt, der_block);
+    const cd::Chunk chunk = cd::file_reader(root, one_file_leg("not read by the fake parser"))("", 256, 1u << 24);
+    REQUIRE(chunk.items.size() == 1);
+    CHECK(chunk.items[0].over_object_bound);
+    CHECK(chunk.items[0].der_len == over);
+    CHECK(chunk.items[0].bytes.empty()); // an over-bound object's bytes are never handed on
+    REQUIRE(der_block != nullptr);
+    CHECK(yuzu::test::WipeProbe::wiped_once(der_block, over));
+    CHECK(yuzu::test::WipeProbe::every_record_zero());
+}
+
+TEST_CASE("discover file source: a read the stop cut, whose parse answers deadline_exceeded, drops the parsed objects wiped",
+          "[certificates_discover][wipe]") {
+    const yuzu::test::WipeProbe probe;
+    const void* der_block = nullptr;
+    const cd::FileRoot root = one_object_root(64, cd::SourceStatus{"partial", "deadline_exceeded"}, der_block);
+    const cd::Chunk chunk = cd::file_reader(root, one_file_leg("not read by the fake parser"))("", 256, 1u << 24);
+    CHECK(chunk.interrupted); // the retry: nothing from this read is kept
+    CHECK_FALSE(chunk.finished);
+    CHECK(chunk.items.empty());
+    REQUIRE(der_block != nullptr);
+    CHECK(yuzu::test::WipeProbe::wiped_once(der_block, 64));
+    CHECK(yuzu::test::WipeProbe::every_record_zero());
 }
 
 // ---- stages, the cursor shape and the busy hook ----
