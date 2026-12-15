@@ -275,6 +275,27 @@ def main() -> int:
     expect(any_mentions(t.check_internal_sites(sneaky), "sneaky.cpp"),
            "a call after a string containing /* must still be found")
 
+    # CHECK 2c: the policy verdict read.
+    expect(t.check_policy_verdict_sites(server) == [], "real tree must pass CHECK 2c")
+    verdict_call = "auto f = ResponseTierFilter::policy_verdict_read(d_.forensics_plugins);\n"
+    other = dict(server)
+    other["server/core/src/new_surface.cpp"] = verdict_call
+    expect(any_mentions(t.check_policy_verdict_sites(other), "new_surface.cpp"),
+           "a policy_verdict_read() call in another file must fail")
+    commented_call = dict(server)
+    commented_call["server/core/src/new_surface.cpp"] = "// " + verdict_call
+    expect(t.check_policy_verdict_sites(commented_call) == [],
+           "a comment is not a policy_verdict_read() call")
+    for rel, n in t.POLICY_VERDICT_READ_SITES.items():
+        doubled = dict(server)
+        doubled[rel] = server[rel] + "\n" + verdict_call
+        expect(any_mentions(t.check_policy_verdict_sites(doubled), rel),
+               f"a second policy_verdict_read() call in {rel} must fail")
+        gone = dict(server)
+        gone[rel] = server[rel].replace("policy_verdict_read(", "policy_verdict_gone(")
+        expect(any_mentions(t.check_policy_verdict_sites(gone), rel),
+               f"removing the policy_verdict_read() call from {rel} must fail")
+
     # CHECK 3 mutations.
     for marker in t.FORBIDDEN_MARKERS:
         bad = dict(server)

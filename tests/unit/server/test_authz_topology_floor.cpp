@@ -27,6 +27,7 @@
 #include "dashboard_api_routes.hpp"
 #include "engine_principal_store.hpp"
 #include "forensics_visibility.hpp"
+#include "instruction_authority.hpp"
 #include "management_group_store.hpp"
 #include "mcp_server.hpp"
 #include "oidc_provider.hpp"
@@ -34,6 +35,7 @@
 #include "rest_api_v1.hpp"
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg
 #include "test_approval_manager_pg_helper.hpp" // ApprovalManagerPg (read-tier surfaces, #4654)
+#include "test_forensics_tier_fixture.hpp" // forensics_plugin_set (the catalogue-derived set)
 #include "test_mgmt_group_pg_helper.hpp" // ManagementGroupStorePg
 #include "test_rbac_store_pg_helper.hpp" // PG-backed RbacStore (ADR-0041)
 #include "test_route_sink.hpp"
@@ -1484,6 +1486,122 @@ TEST_CASE("forensics visibility: a degraded or unwired input is Unknown, a defin
         CHECK(is_unknown(resolve_forensics_visible(d, req), ForensicsUnknown::RbacUnavailable));
         CHECK(rig.withheld("rbac_unavailable") == 1.0);
     }
+}
+
+// ── #9402: the real resolver composed with the authoring decision for a policy check on a restricted
+// action. The decision takes the resolver's own answer, so these cases pin the production
+// composition: every caller class, and a degraded or unwired input, never read as allowed.
+namespace {
+
+std::optional<InstructionAuthority> restricted_check_refusal(const ForensicsVisibilityDeps& deps,
+                                                            const httplib::Request& req,
+                                                            std::string_view plugin = "certificates") {
+    return restricted_verdict_refusal(&yuzu::server::test::forensics_plugin_set(), plugin, "discover",
+                                      [&] { return resolve_forensics_visible(deps, req); });
+}
+
+void check_forensics_read_required(const std::optional<InstructionAuthority>& r) {
+    REQUIRE(r.has_value());
+    CHECK_FALSE(r->ok);
+    CHECK(r->status == 403);
+    CHECK(r->denial_reason == kForensicsReadRequiredReason);
+}
+
+void check_authorization_unavailable(const std::optional<InstructionAuthority>& r) {
+    REQUIRE(r.has_value());
+    CHECK_FALSE(r->ok);
+    CHECK(r->status == 503);
+    CHECK(r->denial_reason.empty());
+}
+
+} // namespace
+
+TEST_CASE("restricted check authoring: RBAC off - an ordinary user is refused, an administrator is allowed (#9402)",
+          "[pg][auth_routes][authz_topology_floor][forensics]") {
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(false);
+    auto user = rig.cookie_request("author1", auth::Role::user);
+    check_forensics_read_required(restricted_check_refusal(rig.deps(), user));
+    auto admin = rig.cookie_request("author2", auth::Role::admin);
+    CHECK_FALSE(restricted_check_refusal(rig.deps(), admin));
+}
+
+TEST_CASE("restricted check authoring: RBAC on - Viewer and a group-scoped grant are refused, an analyst and "
+          "an administrator are allowed (#9402)",
+          "[pg][auth_routes][authz_topology_floor][forensics]") {
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(true);
+
+    auto viewer = rig.cookie_request("author3", auth::Role::user);
+    REQUIRE(rig.rbac.assign_role({"user", "author3", "Viewer"}).has_value());
+    check_forensics_read_required(restricted_check_refusal(rig.deps(), viewer));
+
+    auto analyst = rig.cookie_request("author4", auth::Role::user);
+    REQUIRE(rig.rbac.assign_role({"user", "author4", "ForensicsAnalyst"}).has_value());
+    CHECK_FALSE(restricted_check_refusal(rig.deps(), analyst));
+
+    auto admin = rig.cookie_request("author5", auth::Role::admin);
+    REQUIRE(rig.rbac.assign_role({"user", "author5", "Administrator"}).has_value());
+    CHECK_FALSE(restricted_check_refusal(rig.deps(), admin));
+
+    // A scoped Forensics grant is not the global one: there is no scoped Forensics read tier.
+    auto scoped = rig.cookie_request("author6", auth::Role::user);
+    REQUIRE(rig.mgmt.assign_role({rig.group_id, "user", "author6", "ForensicsScoped"}).has_value());
+    check_forensics_read_required(restricted_check_refusal(rig.deps(), scoped));
+}
+
+TEST_CASE("restricted check authoring: a service-scoped token minted by an administrator is refused (#9402)",
+          "[pg][auth_routes][authz_topology_floor][forensics][service_scope]") {
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    REQUIRE(rig.auth_mgr.upsert_user("minter2", "password1234", auth::Role::admin));
+    REQUIRE(rig.rbac.assign_role({"user", "minter2", "Administrator"}).has_value());
+    auto svc = rig.api_tokens->create_token("svc", "minter2", forensics_vis_now() + 3600, "billing");
+    REQUIRE(svc.has_value());
+    check_forensics_read_required(restricted_check_refusal(rig.deps(), rig.bearer_request(*svc)));
+    auto plain = rig.api_tokens->create_token("plain", "minter2", forensics_vis_now() + 3600);
+    REQUIRE(plain.has_value());
+    CHECK_FALSE(restricted_check_refusal(rig.deps(), rig.bearer_request(*plain)));
+}
+
+TEST_CASE("restricted check authoring: an unavailable or unwired resolver is refused with 503, never allowed "
+          "(#9402)",
+          "[pg][auth_routes][authz_topology_floor][forensics]") {
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    auto admin = rig.cookie_request("author7", auth::Role::admin);
+    REQUIRE(rig.rbac.assign_role({"user", "author7", "Administrator"}).has_value());
+
+    SECTION("auth routes not wired") {
+        ForensicsVisibilityDeps d = rig.deps();
+        d.auth_routes = nullptr;
+        check_authorization_unavailable(restricted_check_refusal(d, admin));
+    }
+    SECTION("the authorization store is not open") {
+        yuzu::server::pg::PgPool bad_pool{{.conninfo = kUnopenableConninfo, .size = 1}};
+        RbacStore bad_rbac(bad_pool);
+        REQUIRE_FALSE(bad_rbac.is_open());
+        AuthRoutes bad_ar(rig.cfg, rig.auth_mgr, &bad_rbac, rig.api_tokens.get(),
+                          /*audit_store=*/nullptr, &rig.mgmt, /*tag_store=*/nullptr,
+                          /*analytics_store=*/nullptr, rig.oidc_mu, rig.oidc_provider);
+        const ForensicsVisibilityDeps d{.auth_routes = &bad_ar, .metrics = &rig.metrics};
+        check_authorization_unavailable(restricted_check_refusal(d, admin));
+    }
+}
+
+TEST_CASE("restricted check authoring: an ordinary plugin is allowed for an ordinary user and asks nothing "
+          "(#9402)",
+          "[pg][auth_routes][authz_topology_floor][forensics]") {
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(false);
+    auto user = rig.cookie_request("author8", auth::Role::user);
+    int asked = 0;
+    CHECK_FALSE(restricted_verdict_refusal(&yuzu::server::test::forensics_plugin_set(),
+                                           yuzu::server::test::kOrdinaryPlugin, "run", [&] {
+                                               ++asked;
+                                               return resolve_forensics_visible(rig.deps(), user);
+                                           }));
+    CHECK(asked == 0);
 }
 
 // ── Unavailable is not denied (#4990, typed RBAC outcome) ───────────────────────────────

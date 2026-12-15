@@ -30,10 +30,9 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
         // AUTHENTICATED thread-pinning path, not a pre-auth one.
         // The anonymous branch below is unreachable today and kept only as
         // defence-in-depth against a future change to the exempt list — it must not
-        // be read as evidence that this surface is open. The residual defect on this
-        // route is the missing per-connection queue cap (`/api/v1/events` opts into
-        // `kPerConnectionQueueCapDefault`; this one does not), which the lease does
-        // NOT address — see ADR-0034 Decision 1.
+        // be read as evidence that this surface is open. The lease bounds how many
+        // streams are open; each stream's own queue is bounded separately, by the
+        // listener below (`enqueue_bounded`) — see ADR-0034 Decision 1.
         // guardian-confinement-2298 PR3 §3e: this legacy stream has NO
         // in-handler auth at all beyond the pre-routing 401 (see the
         // block comment above) — `event_bus_.subscribe` below fans out
@@ -108,11 +107,11 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
         res.set_header("X-Accel-Buffering", "no");
 
         auto sink_state = std::make_shared<detail::SseSinkState>();
+        // Bounded, drop-oldest. The provider writes with the connection mutex released, so
+        // a client that reads slowly does not hold a publisher; its queue grows, and this
+        // cap bounds it. The provider reports a drop with an `events-dropped` frame.
         sink_state->sub_id = deps.event_bus->subscribe([sink_state](const detail::SseEvent& ev) {
-            {
-                std::lock_guard<std::mutex> lk(sink_state->mu);
-                sink_state->queue.push_back(ev);
-            }
+            detail::enqueue_bounded(sink_state, ev);
             sink_state->cv.notify_one();
         });
 

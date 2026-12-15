@@ -15,8 +15,8 @@
 ///    refusal works only on a ready guard, and the caller must build no client on a guard that is
 ///    not ready), `PreWriteError` (an allow-listed connect-class error while
 ///    the header writer never fired, spike-plan §0 C5) and `DeadlineDuringConnect` (that same
-///    state at the end of the address loop, with the watchdog's cut). A caller may retry a
-///    `NotSent` freely.
+///    state at the end of the address loop, with the watchdog's cut, or an attempt whose header
+///    writer found D reached and wrote nothing). A caller may retry a `NotSent` freely.
 ///  - `Ambiguous`: request bytes may have left; the effect is unknown.
 ///  - `EffectAssumed`: a 2xx status line was read after the whole request body was written, but the
 ///    response did not complete (§0 C6 / Q1), or its body was not identity-encoded.
@@ -60,7 +60,7 @@ enum class OutcomeReason : std::uint8_t {
     DeadlineBeforeConnect,    ///< D reached before any client was constructed
     LocalResourceUnavailable, ///< guard not ready, watchdog thread or adopt failed; no request byte
     PreWriteError,            ///< allow-listed error AND the header writer never fired (C5)
-    DeadlineDuringConnect,    ///< the loop ended on a PreWriteError attempt the watchdog cut
+    DeadlineDuringConnect,    ///< PreWriteError cut by the watchdog; D at the header writer
     // Ambiguous
     FinalBeforeBody,        ///< 2xx before any body byte left (§0 K.1, K.4)
     FinalMidBody,           ///< 2xx before the body was fully written and acknowledged (K.1, K.4)
@@ -177,8 +177,8 @@ inline constexpr std::size_t kOutcomeReasonCount = static_cast<std::size_t>(Outc
 /// Reasons the transport (next PR) will set itself, never `classify` (spec d2.1 A-NN11): the
 /// pre-client reasons, `ExceptionDuringSend` (no facts exist after a throw) and
 /// `DeadlineDuringConnect` (a relabel of the last attempt's `PreWriteError` when the loop ends,
-/// A-NN1). `classify` returns every other reason, `PreWriteError` included; the unit test's
-/// exhaustive walk checks both halves.
+/// A-NN1, or an attempt whose header writer found D reached). `classify` returns every other
+/// reason, `PreWriteError` included; the unit test's exhaustive walk checks both halves.
 [[nodiscard]] constexpr bool set_outside_classify(OutcomeReason r) noexcept {
     using R = OutcomeReason;
     switch (r) {
