@@ -41293,7 +41293,7 @@ TEST_CASE("MCP search_agents_by_tag: the published key and value bounds are enfo
         expect_refused("role", std::string("we\x01" "b"), "value must be at most 448 bytes");
         expect_refused("role", "web\r\n", "value must be at most 448 bytes");
     }
-    SECTION("a refusal runs after the fleet gate, so a denying gate answers first") {
+    SECTION("the fleet gate is consulted once, before the refusal") {
         gate_calls = 0;
         expect_refused("role\r\n", "", "key must be at most 64 bytes");
         CHECK(gate_calls == 1);

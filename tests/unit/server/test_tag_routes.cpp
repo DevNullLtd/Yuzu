@@ -80,6 +80,7 @@ struct QueryGateStub {
     int fleet_calls{0};
     int deny_calls{0};
     std::string last_type, last_op;
+    std::string last_deny_action, last_deny_target_type; // what the deny closure was asked to audit
     std::vector<std::string> call_order; // "deny" / "fleet", in call order
 
     void install(tag::Deps& deps) {
@@ -87,33 +88,36 @@ struct QueryGateStub {
             return;
         if (deny_wired)
             deps.deny_service_scoped_fn = [this](const httplib::Request&, httplib::Response& res,
-                                             const std::string&, const std::string&,
-                                             const std::string&, const std::string&) -> bool {
-            ++deny_calls;
-            call_order.push_back("deny");
-            if (!service_scoped)
-                return false;
-            res.status = 403;
-            res.set_content(R"({"error":{"code":403,"message":"service-scoped denied"}})",
-                            "application/json");
-            return true;
-        };
+                                                 const std::string& action,
+                                                 const std::string& target_type,
+                                                 const std::string&, const std::string&) -> bool {
+                ++deny_calls;
+                call_order.push_back("deny");
+                last_deny_action = action;
+                last_deny_target_type = target_type;
+                if (!service_scoped)
+                    return false;
+                res.status = 403;
+                res.set_content(R"({"error":{"code":403,"message":"service-scoped denied"}})",
+                                "application/json");
+                return true;
+            };
         if (fleet_wired)
             deps.fleet_read_fn = [this](const httplib::Request&, httplib::Response& res,
-                                    const std::string& type,
-                                    const std::string& op) -> authz::FleetReadGate {
-            ++fleet_calls;
-            call_order.push_back("fleet");
-            last_type = type;
-            last_op = op;
-            if (!admitted) {
-                res.status = deny_status;
-                res.set_content(R"({"error":{"code":403,"message":"gate denied"}})",
-                                "application/json");
-                return {};
-            }
-            return {true, scope};
-        };
+                                        const std::string& type,
+                                        const std::string& op) -> authz::FleetReadGate {
+                ++fleet_calls;
+                call_order.push_back("fleet");
+                last_type = type;
+                last_op = op;
+                if (!admitted) {
+                    res.status = deny_status;
+                    res.set_content(R"({"error":{"code":403,"message":"gate denied"}})",
+                                    "application/json");
+                    return {};
+                }
+                return {true, scope};
+            };
     }
 };
 
@@ -257,6 +261,8 @@ TEST_CASE("tag_routes: POST /api/tags/query -- the service-scoped deny runs BEFO
     REQUIRE(r);
     CHECK(r->status == 403);
     CHECK(h.gate.deny_calls == 1);
+    CHECK(h.gate.last_deny_action == "tag.query.access_denied");
+    CHECK(h.gate.last_deny_target_type == "Tag");
     CHECK(h.gate.fleet_calls == 0); // never reached: a service token stays refused
     CHECK(h.perm_calls == 0);
 }
