@@ -24,7 +24,7 @@
 ///              a value that is not already canonical refuses the section `bad_attributes`)
 ///       -    | row_hash                                                      a row-hash deletion
 ///       comp | kind | name | version | version_source | path | size | mtime | anchor_app
-///  - `facet` is a `software_catalog::kSoftwareSources` value or `component_inventory`; `status`
+///  - `facet` is a `software_catalog::kSoftwareSources` value or `components`; `status`
 ///    is full | delta | constrained | timeout | oversize | not_collected | disabled; only full
 ///    and delta sections carry records.
 ///  - `expect` is the section hash the agent holds AFTER applying this section (64 lowercase
@@ -84,7 +84,7 @@ static_assert(yuzu::install_attrs::kMaxAttributesLen == kV3MaxFieldLen,
               "attribute field cap must equal the v3 per-field cap");
 
 inline constexpr std::string_view kV3Header = "\037v3\036";
-inline constexpr std::string_view kComponentInventoryFacet = "component_inventory";
+inline constexpr std::string_view kComponentsFacet = "components";
 
 enum class V3Status {
     kFull,
@@ -143,7 +143,7 @@ enum class V3Refusal {
     kUnknownStatus,
     kRowsInStatusOnly,    ///< a +, - or comp record in a status-only section
     kDeleteInFull,        ///< a - record in a full section
-    kWrongRecordForFacet, ///< + in component_inventory, or comp in any other facet
+    kWrongRecordForFacet, ///< + in components, or comp in any other facet
     kSourceMismatch,      ///< a + row whose source is not the section's facet
     kUnknownRecord,
     kBadRecord,        ///< a record missing a required field
@@ -266,10 +266,10 @@ enum class V3ParseErrorKind {
     return blob.starts_with(kV3Header);
 }
 
-/// A facet the server knows how to name: a collector source or `component_inventory`. Also the
+/// A facet the server knows how to name: a collector source or `components`. Also the
 /// closed set the section metric labels with (anything else is labelled "unknown").
 [[nodiscard]] constexpr bool is_known_v3_facet(std::string_view s) noexcept {
-    if (s == kComponentInventoryFacet)
+    if (s == kComponentsFacet)
         return true;
     for (const auto& src : software_catalog::kSoftwareSources) {
         if (src.value == s)
@@ -448,7 +448,7 @@ parse_v3_blob(std::string_view blob) {
             refuse_sec(sec, V3Refusal::kNulByte);
             continue;
         }
-        const bool is_component_facet = sec.facet == kComponentInventoryFacet;
+        const bool is_component_facet = sec.facet == kComponentsFacet;
         if (f[0] == "+") {
             if (!v3_status_carries_rows(sec.status)) {
                 refuse_sec(sec, V3Refusal::kRowsInStatusOnly);

@@ -29,7 +29,7 @@ namespace yuzu::server {
 class SoftwareInventoryStore;
 
 /// Describe `yuzu_inventory_section_ingest_total{facet,outcome}` and create every closed-set
-/// series at 0 (facets: each collector source, `component_inventory`, `unknown`; outcomes: the six
+/// series at 0 (facets: each collector source, `components`, `unknown`; outcomes: the six
 /// `V3SectionOutcome` names), and the same for `yuzu_software_changes_total{kind}` (its three
 /// `SoftwareChangeKind` names), per docs/observability-conventions.md: a series that first appears
 /// already at 1 contributes no increase, so the first refused section would never alert.
