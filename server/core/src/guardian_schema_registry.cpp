@@ -88,8 +88,7 @@ json registry_value_equals_params() {
         {"expected",
          {{"type", "string"},
           {"description", "Desired value, string-encoded per value_type: DWORD/QWORD plain "
-                          "decimal (no 0x prefix, no sign, no leading zeros); SZ/EXPAND_SZ literal. "
-                          "The numeric range for the value type is checked on create and update."}}},
+                          "decimal (no 0x prefix, no sign, no leading zeros); SZ/EXPAND_SZ literal."}}},
     };
     // Discriminated subschemas keyed on value_type (decision 3). Built explicitly
     // (not via nested brace-init) so the object/array shape is unambiguous.

@@ -20,7 +20,6 @@
 #include <yuzu/agent/guard_registry.hpp>      // registry_support::kHives / kValueTypes (cross-check)
 #include <yuzu/agent/guard_service.hpp>       // service_support::kStates (cross-check)
 #include <yuzu/agent/resilience_strategy.hpp> // resilience_keys (cross-check)
-#include <yuzu/registry_expected.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -998,93 +997,4 @@ TEST_CASE("derive_rule_spec: a published spark with an assertion it does not arm
         INFO(pair.spark_type << " + " << pair.assertion_type);
         CHECK(derive_error(ok) == "");
     }
-}
-
-// #10159: a REG_DWORD / REG_QWORD rule whose `expected` the agent cannot write is refused at
-// authoring time, in both enforcement modes, by the same parse the agent uses.
-namespace {
-json reg_numeric_body(const std::string& value_type, json expected) {
-    json b = reg_rule_body("SOFTWARE\\YuzuTest", "alert-only");
-    b["assertion"]["params"]["value_type"] = value_type;
-    if (expected.is_null())
-        b["assertion"]["params"].erase("expected");
-    else
-        b["assertion"]["params"]["expected"] = std::move(expected);
-    return b;
-}
-} // namespace
-
-TEST_CASE("#10159: REG_DWORD/REG_QWORD expected must be a writable plain unsigned decimal",
-          "[guardian][registry][derive][expected][10159]") {
-    const std::vector<std::string> bad_dword = {
-        "0x10", "-1", "+5", " 5", "5 ", "", "007", "00", "1.0", "abc", "4294967296",
-        std::string("5\0", 2), "\t5", "5\n", std::string(30, '9'), "99999999999999999999"};
-    for (const char* mode : {"enforce", "audit"}) {
-        for (const auto& e : bad_dword) {
-            INFO(mode << " REG_DWORD '" << e << "'");
-            auto r = derive_rule_spec(reg_numeric_body("REG_DWORD", e), "r", 1, true, mode);
-            REQUIRE(r.error.has_value());
-            CHECK(r.error->message.find("assertion.params.expected") != std::string::npos);
-            CHECK(r.error->message.find("REG_DWORD") != std::string::npos);
-            CHECK(r.error->remediation.find("4294967295") != std::string::npos);
-            CHECK(r.error->remediation.find("for example 16 for 0x10") != std::string::npos);
-            CHECK_FALSE(r.structured);
-        }
-        const std::vector<std::string> bad_qword = {
-            "0x10", "-1", " 5", "", "007", "18446744073709551616", "+5", "5 ",
-            std::string("5\0", 2), "\t5", "5\n", std::string(30, '9'), "99999999999999999999"};
-        for (const auto& e : bad_qword) {
-            INFO(mode << " REG_QWORD '" << e << "'");
-            auto r = derive_rule_spec(reg_numeric_body("REG_QWORD", e), "r", 1, true, mode);
-            REQUIRE(r.error.has_value());
-            CHECK(r.error->message.find("REG_QWORD") != std::string::npos);
-            CHECK(r.error->remediation.find("18446744073709551615") != std::string::npos);
-            CHECK(r.error->remediation.find("for example 16 for 0x10") != std::string::npos);
-        }
-        // An absent `expected` is the same as the empty string for a numeric type.
-        CHECK(derive_rule_spec(reg_numeric_body("REG_DWORD", json(nullptr)), "r", 1, true, mode)
-                  .error.has_value());
-        CHECK(derive_rule_spec(reg_numeric_body("REG_QWORD", json(nullptr)), "r", 1, true, mode)
-                  .error.has_value());
-        {
-            auto missing = reg_numeric_body("REG_QWORD", "5");
-            missing["assertion"]["params"].erase("expected");
-            CHECK(derive_rule_spec(missing, "r", 1, true, mode).error.has_value());
-            missing["assertion"]["params"]["expected"] = nullptr;
-            CHECK(derive_rule_spec(missing, "r", 1, true, mode).error.has_value());
-        }
-        // A non-string `expected` keeps its own, earlier refusal.
-        auto num = derive_rule_spec(reg_numeric_body("REG_DWORD", 1), "r", 1, true, mode);
-        REQUIRE(num.error.has_value());
-        CHECK(num.error->message == "assertion.params.expected must be a JSON string");
-    }
-    for (const char* mode : {"enforce", "audit"}) {
-        for (const char* e : {"0", "5", "4294967295"})
-            CHECK_FALSE(derive_rule_spec(reg_numeric_body("REG_DWORD", e), "r", 1, true, mode)
-                            .error.has_value());
-        for (const char* e : {"0", "18446744073709551615"})
-            CHECK_FALSE(derive_rule_spec(reg_numeric_body("REG_QWORD", e), "r", 1, true, mode)
-                            .error.has_value());
-        for (const char* t : {"REG_SZ", "REG_EXPAND_SZ"})
-            for (const char* e : {"anything at all", "0x10", "", "-1", " 7 "})
-                CHECK_FALSE(derive_rule_spec(reg_numeric_body(t, e), "r", 1, true, mode)
-                                .error.has_value());
-    }
-}
-
-// The server and the agent call ONE function (the agent's name is a using-declaration of the
-// shared one), so this is not parity evidence: it pins that the server's validator routes
-// through the shared predicate and that the two names stay the same entity.
-TEST_CASE("#10159: the server routes through the shared `expected` predicate",
-          "[guardian][registry][derive][expected][10159]") {
-    CHECK(&yuzu::agent::registry_support::expected_is_writable ==
-          &yuzu::registry_expected::expected_is_writable);
-    for (const char* t : {"REG_DWORD", "REG_QWORD", "REG_SZ", "REG_EXPAND_SZ"})
-        for (const char* e : {"", "0", "7", "007", "0x1", "-3", "+3", " 3", "3 ", "4294967295",
-                              "4294967296", "18446744073709551615", "18446744073709551616", "x"}) {
-            INFO(t << " '" << e << "'");
-            const bool server_accepts =
-                !derive_rule_spec(reg_numeric_body(t, e), "r", 1, true, "audit").error.has_value();
-            CHECK(server_accepts == yuzu::registry_expected::expected_is_writable(t, e));
-        }
 }

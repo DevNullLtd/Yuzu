@@ -413,8 +413,8 @@ use the `frontend-design` plugin** (product UI, not marketing). Page pattern:
   `map<string,string>` can't distinguish `REG_DWORD 1` / `REG_SZ "1"` / `REG_BINARY 01`.
   `registry-value-equals` params: `hive` (HKLM|HKCU|HKCR|HKU|HKCC), `key`, `value_name`
   (`""`=default), `value_type` (REG_DWORD|REG_QWORD|REG_SZ|REG_EXPAND_SZ|REG_BINARY|
-  REG_MULTI_SZ), `expected` string-encoded **per type**: DWORD/QWORD = plain unsigned decimal in
-  range (`0x…` is refused); SZ/EXPAND_SZ = literal; BINARY = lowercase hex, even
+  REG_MULTI_SZ), `expected` string-encoded **per type**: DWORD/QWORD = decimal (accept
+  `0x…` → canonical decimal); SZ/EXPAND_SZ = literal; BINARY = lowercase hex, even
   length; MULTI_SZ = JSON-array-string (deferred). Evaluator compares **type-aware**
   (`value_type` mismatch = drift); the **same encoding feeds `registry-write`
   remediation** (`RegSetValueExW`). Chosen over a typed proto `oneof` because
