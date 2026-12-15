@@ -684,6 +684,8 @@ struct FakeVolumes {
     Clock::time_point start{t};
     std::chrono::milliseconds takes{10ms};
     std::set<std::string> blocked;
+    /// A volume named here answers, but its information cannot be read.
+    std::set<std::string> unhealthy;
     /// A volume named here answers this drive type and filesystem instead of a fixed NTFS volume.
     std::map<std::string, std::pair<unsigned, std::string>> kinds;
     bool not_asked{false};
@@ -714,7 +716,7 @@ struct FakeVolumes {
                     a.facts.drive_type = k->second.first;
                     a.facts.fs_name = k->second.second;
                 }
-                a.facts.info_ok = true;
+                a.facts.info_ok = !unhealthy.contains(volume);
                 a.facts.serial = 7;
             }
             if (after_ask)
@@ -831,6 +833,18 @@ TEST_CASE("windows_mount_table: a blocked volume is reported unreadable and the 
     CHECK(partial->entries[1].mount_point == "/" + label_guid(1));
     CHECK(partial->entries[1].fstype == std::string(fsr::kUnreadableVolume));
     CHECK(other.asked == std::vector<std::string>{asked_guid(0)});
+}
+
+TEST_CASE("windows_mount_table: a volume whose information cannot be read is unreadable and the healthy ones are kept",
+          "[file_search][win_rules]") {
+    FakeVolumes world;
+    world.unhealthy = {asked_guid(1)};
+    const auto table = world.table(listing_of({{"C:\\"}, {"D:\\"}, {"E:\\"}}));
+    REQUIRE(table.has_value());
+    REQUIRE(table->entries.size() == 3);
+    CHECK(table->entries[0].fstype == "NTFS");
+    CHECK(table->entries[1].fstype == std::string(fsr::kUnreadableVolume));
+    CHECK(table->entries[2].fstype == "NTFS");
 }
 
 TEST_CASE("windows_mount_table: a listed volume that answers with no root is unreadable, not a refused drive type",
