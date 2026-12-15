@@ -149,8 +149,11 @@ struct Pkcs7Deleter {
 } // namespace detail
 
 /// The certificates of one DER or BER PKCS#7, or nullopt when `bytes` is not a SignedData OpenSSL reads.
-/// `offset` is where the PKCS#7 starts in its file (0, or a PEM block's offset).
-[[nodiscard]] inline std::optional<cd::ParsedFile> parse_pkcs7_der(std::string_view bytes, std::uint64_t offset = 0) {
+/// `offset` is where the PKCS#7 starts in its file (0, or a PEM block's offset). Each certificate is one object of
+/// `budget`, charged with its octets: a refusal ends the set with `partial` and the budget's reason, the certificates
+/// before it kept.
+[[nodiscard]] inline std::optional<cd::ParsedFile> parse_pkcs7_der(std::string_view bytes, std::uint64_t offset,
+                                                                   sc::Budget& budget) {
     if (bytes.empty() || bytes.size() > static_cast<std::size_t>(LONG_MAX))
         return std::nullopt;
     const unsigned char* p = reinterpret_cast<const unsigned char*>(bytes.data());
@@ -162,13 +165,13 @@ struct Pkcs7Deleter {
     STACK_OF(X509)* certs = p7->d.sign->cert;
     const int n = certs ? sk_X509_num(certs) : 0;
     for (int i = 0; i < n; ++i) {
-        if (out.objects.size() >= sc::kMaxCertsPerSource) {
-            cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
-            break;
-        }
         // sized first and encoded into the object's own buffer: no OpenSSL allocation is ever left to free by hand
         const X509* x = sk_X509_value(certs, i);
         const int len = i2d_X509(x, nullptr);
+        if (!budget.admit_object(len > 0 ? static_cast<std::uint64_t>(len) : 0)) {
+            cd::detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))});
+            break;
+        }
         cd::FileObject o;
         if (len > 0)
             o.der.resize(static_cast<std::size_t>(len));
@@ -185,12 +188,17 @@ struct Pkcs7Deleter {
 }
 
 /// The certificates of every `PKCS7` PEM block of `text` (the label `scan_pem` leaves alone). A block that is not
-/// base64 or not a SignedData is a gap, never a silent skip.
-[[nodiscard]] inline cd::ParsedFile parse_pkcs7_pem(std::string_view text) {
+/// base64 or not a SignedData is a gap, never a silent skip. Each block is one step and each certificate one object
+/// of `budget`, so the blocks of a file share the one cap: a refusal ends the read with the budget's reason.
+[[nodiscard]] inline cd::ParsedFile parse_pkcs7_pem(std::string_view text, sc::Budget& budget) {
     constexpr std::string_view kBegin = "-----BEGIN PKCS7-----";
     constexpr std::string_view kEnd = "-----END PKCS7-----";
     cd::ParsedFile out;
     for (std::size_t at = text.find(kBegin); at != std::string_view::npos; at = text.find(kBegin, at + kBegin.size())) {
+        if (!budget.step()) {
+            cd::detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))});
+            break;
+        }
         const std::size_t body = at + kBegin.size();
         const std::size_t end = text.find(kEnd, body);
         if (end == std::string_view::npos) {
@@ -203,20 +211,17 @@ struct Pkcs7Deleter {
             if (const char c = text[i]; c != ' ' && c != '\t' && c != '\r' && c != '\n')
                 stripped.push_back(c);
         const auto der = ::yuzu::shared::base64_decode<yuzu::shared::SecretBytes>(stripped.view());
-        auto parsed = der && !der->empty() ? parse_pkcs7_der(der->view(), at) : std::nullopt;
+        auto parsed = der && !der->empty() ? parse_pkcs7_der(der->view(), at, budget) : std::nullopt;
         if (!parsed) {
             cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
             continue;
         }
-        for (cd::FileObject& o : parsed->objects) {
-            if (out.objects.size() >= sc::kMaxCertsPerSource) {
-                cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
-                break;
-            }
+        for (cd::FileObject& o : parsed->objects)
             out.objects.push_back(std::move(o));
-        }
         for (cd::SourceStatus& g : parsed->gaps)
             cd::detail::push_unique(out.gaps, std::move(g));
+        if (!budget.ok()) // a refusal inside the block ends the file's read
+            break;
     }
     return out;
 }

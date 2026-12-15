@@ -1271,14 +1271,14 @@ TEST_CASE("scan occurrences: equal bytes held twice in a container are two occur
     CHECK(*pem.items[0].occ.offset == 10); // the block's offset after the preface line
 }
 
-TEST_CASE("scan parser: more certificates than the cap is partial with walk_budget, never an over-read",
+TEST_CASE("scan parser: more certificates than the cap is partial with resource_exhausted, never an over-read",
           "[certificates_scan][parser]") {
     std::string big = pkcs7_of(sc::kMaxCertsPerSource + 1);
     const auto got = scan::parse_scan_file("big.p7b", big);
     CHECK(got.objects.size() == sc::kMaxCertsPerSource);
     REQUIRE(got.gaps.size() == 1);
     CHECK(got.gaps[0].state == "partial");
-    CHECK(got.gaps[0].reason == "walk_budget");
+    CHECK(got.gaps[0].reason == "resource_exhausted");
     // the control: exactly the cap is complete
     std::string exact = pkcs7_of(sc::kMaxCertsPerSource);
     const auto full = scan::parse_scan_file("exact.p7b", exact);

@@ -406,7 +406,10 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
 /// read and never verified.
 [[nodiscard]] inline cd::ParsedFile signed_data_objects(std::string_view blob, std::string_view format, shc::Budget& budget) {
     cd::ParsedFile out;
-    std::optional<cd::ParsedFile> outer = keystore::parse_pkcs7_der(blob);
+    // the outer set is read for its order and the walker below returns the same certificates and charges them: this read
+    // is not admitted a second time
+    shc::Budget outer_budget = shc::production_budget({}, {});
+    std::optional<cd::ParsedFile> outer = keystore::parse_pkcs7_der(blob, 0, outer_budget);
     const cms::Roles roles = cms::signer_roles(as_bytes(blob), budget);
     if (!outer && roles.certs.empty() && roles.stop == cms::Stop::malformed) {
         cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
@@ -428,8 +431,8 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
     for (const cms::RoledCert& rc : roles.certs) {
         if (held.contains(bytes_view(rc.der)))
             continue;
-        if (out.objects.size() >= shc::kMaxCertsPerSource) {
-            cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
+        if (out.objects.size() >= shc::kMaxCertsPerSource) { // the two readings together pass the one cap
+            cd::detail::push_unique(out.gaps, {"partial", std::string(shc::budget_reason(shc::BudgetStop::objects))});
             break;
         }
         cd::FileObject o;
@@ -681,7 +684,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     case Magic::pem: {
         out = cd::parse_cert_file(name, bytes, budget);
         detail::set_format(out, "pem");
-        cd::ParsedFile p7 = keystore::parse_pkcs7_pem(bytes);
+        cd::ParsedFile p7 = keystore::parse_pkcs7_pem(bytes, budget);
         detail::set_format(p7, "pkcs7");
         for (cd::FileObject& o : p7.objects)
             out.objects.push_back(std::move(o));
@@ -714,7 +717,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
             detail::set_format(out, "der");
             return out;
         }
-        if (auto p7 = keystore::parse_pkcs7_der(bytes)) {
+        if (auto p7 = keystore::parse_pkcs7_der(bytes, 0, budget)) {
             detail::set_format(*p7, "pkcs7");
             // a SignedData that carries a trust list or a timestamp token is that object too, first; its certificates are the
             // ones the PKCS#7 reader just returned

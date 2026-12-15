@@ -190,3 +190,19 @@ namespace yuzu::certificates_p11kit {
 }
 
 } // namespace yuzu::certificates_p11kit
+
+namespace yuzu::certificates_keystore {
+
+/// A PKCS#7 under a fresh production budget.
+[[nodiscard]] inline std::optional<certificates_discover::ParsedFile> parse_pkcs7_der(std::string_view bytes,
+                                                                                      std::uint64_t offset = 0) {
+    auto budget = ::yuzu::shared::cert::production_budget({}, {});
+    return parse_pkcs7_der(bytes, offset, budget);
+}
+
+[[nodiscard]] inline certificates_discover::ParsedFile parse_pkcs7_pem(std::string_view text) {
+    auto budget = ::yuzu::shared::cert::production_budget({}, {});
+    return parse_pkcs7_pem(text, budget);
+}
+
+} // namespace yuzu::certificates_keystore
