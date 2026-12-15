@@ -225,12 +225,16 @@ std::shared_ptr<Destroyed> own_a_sentinel(FileEaOps& ops, SingleFlightSlot& slot
     return where;
 }
 
-/// Opens a gate on scope exit, and waits for the slot to admit a call again: a failing REQUIRE must not leave a
-/// worker wedged.
+/// A gate a stalled call waits on. It opens when the test opens it and, if the test never does (a failing
+/// REQUIRE), when it goes out of scope, so no worker is left waiting on it.
 struct OpenGate {
     std::promise<void> promise;
     std::shared_future<void> opened = promise.get_future().share();
     bool is_open = false;
+    OpenGate() = default;
+    OpenGate(const OpenGate&) = delete;
+    OpenGate& operator=(const OpenGate&) = delete;
+    ~OpenGate() { open(); }
     void open() {
         if (!is_open) {
             is_open = true;
