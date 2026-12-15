@@ -513,8 +513,7 @@ TEST_CASE("pkcs12 resume: a resume inside a file parses it again with a fresh bu
         c.stamp.mtime_s = 1;
         return c;
     };
-    leg.now = [] { return std::chrono::steady_clock::now(); };
-    leg.fs.now = leg.now;
+    leg.fs.now = [] { return std::chrono::steady_clock::now(); };
     std::size_t parses = 0, derivations = 0;
     cd::FileRoot root;
     root.id = "scan:/r";

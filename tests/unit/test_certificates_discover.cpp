@@ -1395,8 +1395,7 @@ cd::FileLeg one_file_leg(const std::string& text) {
         c.stamp.size = text.size();
         return c;
     };
-    leg.now = [] { return std::chrono::steady_clock::now(); };
-    leg.fs.now = leg.now;
+    leg.fs.now = [] { return std::chrono::steady_clock::now(); };
     return leg;
 }
 
@@ -2074,8 +2073,7 @@ struct DirRuleTree {
                 c.stamp.links = k->second;
             return c;
         };
-        l.now = [] { return std::chrono::steady_clock::now(); };
-        l.fs.now = l.now;
+        l.fs.now = [] { return std::chrono::steady_clock::now(); };
         return l;
     }
 };
@@ -2228,7 +2226,7 @@ TEST_CASE("file source: the reader of an image's ranges keeps the cause of a rea
     for (const std::string_view cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
         std::size_t calls = 0;
         cd::FileLeg leg;
-        leg.now = [] { return std::chrono::steady_clock::now(); };
+        leg.fs.now = [] { return std::chrono::steady_clock::now(); };
         leg.read_chunk = [&](const std::string&, std::uint64_t, std::size_t) {
             ++calls;
             cd::rd::Chunk c;
@@ -2239,7 +2237,7 @@ TEST_CASE("file source: the reader of an image's ranges keeps the cause of a rea
         const std::string path = "/r/image.exe";
         cd::rd::FileStamp stamp;
         stamp.size = 4096;
-        cd::detail::RangeReader ranges(leg, path, stamp, leg.now() + std::chrono::seconds(60));
+        cd::detail::RangeReader ranges(leg, path, stamp, leg.fs.now() + std::chrono::seconds(60));
         CHECK_FALSE(ranges.read(0, 16).has_value());
         CHECK(ranges.stop() == cd::detail::RangeStop::failed);
         CHECK(ranges.status() == cd::rd::ReadStatus::unanswered);

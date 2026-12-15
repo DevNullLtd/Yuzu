@@ -213,8 +213,7 @@ struct FakeTree {
                 c.stamp.links = lk->second;
             return c;
         };
-        l.now = [] { return std::chrono::steady_clock::now(); };
-        l.fs.now = l.now;
+        l.fs.now = [] { return std::chrono::steady_clock::now(); };
         return l;
     }
 };
@@ -804,7 +803,7 @@ TEST_CASE("scan stop: a read cut by the file's own deadline is consumed at once,
     tree.files["/r/big.pem"] = padded_pem(1536 * 1024); // two chunk calls
     auto clock = std::chrono::steady_clock::now();
     cd::FileLeg leg = tree.leg();
-    leg.now = [&] { return clock; };
+    leg.fs.now = [&] { return clock; };
     const auto inner = leg.read_chunk;
     leg.read_chunk = [&, inner](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
         auto c = inner(path, offset, max_bytes);
@@ -816,6 +815,24 @@ TEST_CASE("scan stop: a read cut by the file's own deadline is consumed at once,
     CHECK_FALSE(c.interrupted); // the positive control of the retry: the file's own deadline is not the action's stop
     REQUIRE_FALSE(c.gaps.empty());
     CHECK(c.gaps[0].reason == "deadline_exceeded");
+}
+
+TEST_CASE("scan clock: a leg whose clock is far from the system clock still lists and reads inside its budget",
+          "[certificates_scan][deadline]") {
+    // ADR-3008, #9708: the listing deadline, the file's read deadline and the parse budget are set from the leg's one clock
+    // and checked against it. A deadline set from another clock is spent at once (a leg an hour ahead) or never.
+    for (const std::chrono::hours skew : {std::chrono::hours(1), std::chrono::hours(-1), std::chrono::hours(24 * 365)}) {
+        INFO("skew " << skew.count() << " h");
+        FakeTree tree;
+        tree.files["/r/a.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+        cd::FileLeg leg = tree.leg();
+        leg.fs.now = [skew] { return std::chrono::steady_clock::now() + skew; };
+        const cd::Chunk c = cd::file_reader(scan_root("/r"), leg)("", 256, 1u << 24);
+        REQUIRE(c.ok);
+        CHECK(c.items.size() == 1);
+        CHECK(c.gaps.empty()); // no deadline_exceeded, no partial walk
+        CHECK_FALSE(c.interrupted);
+    }
 }
 
 TEST_CASE("scan stop: a parse the stop cut is parsed whole by the next slice, and the third cut keeps what parsed",
@@ -2218,7 +2235,6 @@ struct BigDir {
                 return r;
             };
         }
-        l.now = [this] { return mem.clock; }; // one clock: the walker's deadline is set and checked on the tree's own
         return l;
     }
 };
@@ -2301,7 +2317,6 @@ struct StallRig {
             r.file_id = fresh_ids ? ++ids : 2;
             return r;
         };
-        l.now = [this] { return mem.clock; };
         return l;
     }
 };

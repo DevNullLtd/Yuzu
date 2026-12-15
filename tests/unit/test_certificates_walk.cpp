@@ -183,7 +183,6 @@ struct Rig {
             c.stamp.mtime_s = 1;
             return c;
         };
-        l.now = [this] { return mem.clock; }; // one clock: the walker's deadline is set and checked on the tree's own
         return l;
     }
 };
@@ -1243,7 +1242,7 @@ std::vector<Answer> run_on_fake_clock(Rig& rig, std::chrono::seconds cost, std::
                                       },
                                       [&](const cw::WalkUnit&, const std::function<bool()>& unit_stop) {
                                           cd::FileLeg l = rig.leg();
-                                          l.now = [&] { return now; };
+                                          l.fs.now = [&] { return now; };
                                           l.stop = unit_stop;
                                           return l;
                                       });
@@ -1364,7 +1363,7 @@ Governed governed_slice(Rig& rig, FakeDevice& device, std::chrono::seconds slice
                                   },
                                   [&](const cw::WalkUnit&, const std::function<bool()>& unit_stop) {
                                       cd::FileLeg l = rig.leg();
-                                      l.now = [&] { return device.now; };
+                                      l.fs.now = [&] { return device.now; };
                                       l.stop = unit_stop;
                                       return l;
                                   });
@@ -2594,8 +2593,7 @@ TEST_CASE("walk profile list: the drive plan and the scan plan judge every Profi
                 return r;
             };
             leg.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
-            leg.now = [] { return std::chrono::steady_clock::now(); };
-            leg.fs.now = leg.now;
+            leg.fs.now = [] { return std::chrono::steady_clock::now(); };
             return leg;
         };
         std::optional<cd::SourceStatus> scanned;

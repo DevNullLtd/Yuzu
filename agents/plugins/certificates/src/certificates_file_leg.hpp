@@ -79,7 +79,6 @@ struct SmallFileRead {
     leg.fs.now = [] { return std::chrono::steady_clock::now(); };
     leg.root_state = [posix](const std::string& path) { return posix->root_state(path); };
     leg.read_chunk = bounded_chunk_reader(std::move(mounts));
-    leg.now = [] { return std::chrono::steady_clock::now(); };
     leg.stop = std::move(stop);
     return leg;
 }

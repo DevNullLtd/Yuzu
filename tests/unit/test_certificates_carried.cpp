@@ -387,8 +387,7 @@ struct Tree {
             reads.push_back({offset, c.bytes.size()});
             return c;
         };
-        l.now = [this] { return std::chrono::steady_clock::now() + skew; };
-        l.fs.now = l.now;
+        l.fs.now = [this] { return std::chrono::steady_clock::now() + skew; };
         return l;
     }
 };
@@ -942,7 +941,7 @@ TEST_CASE("carried ranged: one image's reads share a running budget of 16 MiB an
         c.bytes = yuzu::shared::SecretBytes(n, 'x');
         return c;
     };
-    leg.now = [] { return std::chrono::steady_clock::time_point{}; };
+    leg.fs.now = [] { return std::chrono::steady_clock::time_point{}; };
     const std::string path = "/r/app.exe";
     const cd::rd::FileStamp stamp{};
     const auto deadline = std::chrono::steady_clock::time_point::max();
@@ -1031,7 +1030,7 @@ TEST_CASE("carried ranged: every exit of a ranged read wipes the blocks it held"
             blocks.push_back(c.bytes.data());
             return c;
         };
-        leg.now = [] { return std::chrono::steady_clock::time_point{} + std::chrono::seconds(1); };
+        leg.fs.now = [] { return std::chrono::steady_clock::time_point{} + std::chrono::seconds(1); };
         e.shape(leg);
         const std::string path = "/r/app.exe";
         {

@@ -94,7 +94,6 @@ FileLeg make_win_file_leg(std::function<bool()> stop) {
         return yuzu::agent::chunk_of(
             yuzu::agent::read_file_content_chunk(path, {}, offset, max_bytes, yuzu::agent::kFileContentDeadline));
     };
-    leg.now = [] { return std::chrono::steady_clock::now(); };
     leg.stop = std::move(stop);
     return leg;
 }

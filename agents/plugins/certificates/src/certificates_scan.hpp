@@ -1382,7 +1382,7 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
             cd::rd::ReadBudget budget;
             budget.max_bytes = max_bytes;
             budget.chunk_bytes = cd::kFileChunkBytes;
-            budget.deadline = leg.now() + cd::kFileReadDeadline;
+            budget.deadline = leg.fs.now() + cd::kFileReadDeadline;
             return cd::rd::read_bounded(
                 [&](std::uint64_t offset, std::size_t n) {
                     cd::rd::Chunk c = leg.read_chunk(file, offset, n);
@@ -1398,7 +1398,7 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
                     out.read_bytes += may_have_read ? (std::max)(n, c.bytes.size()) : c.bytes.size();
                     return c;
                 },
-                0, budget, leg.now, stop);
+                0, budget, leg.fs.now, stop);
         };
         cd::rd::ReadResult read = read_whole(cap + 1); // one byte past the cap says the file is over it
         switch (read.stop) {
@@ -1515,14 +1515,14 @@ inline void add_layer_props(cd::Item& item, const layers::LayerRoot& layer) {
     cd::Chunk chunk;
     if (!run.answer) {
         // the resolve's stop: the action's own, or the resolve's time budget on the leg's clock; `stopped` says which
-        const auto cut_at = leg.now() + kLayerResolveBudget;
+        const auto cut_at = leg.fs.now() + kLayerResolveBudget;
         const auto stopped = std::make_shared<bool>(false);
         layers::Layers resolved = layers::resolve_layers(
             layer_store_fs(leg,
                            [leg, cut_at, stopped] {
                                if (leg.stop && leg.stop())
                                    *stopped = true;
-                               return *stopped || leg.now() >= cut_at;
+                               return *stopped || leg.fs.now() >= cut_at;
                            }),
             store.root, store.kind);
         if (resolved.interrupted || *stopped) { // a cut resolve is never used in part: the next read resolves again

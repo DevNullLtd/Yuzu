@@ -126,7 +126,6 @@ cd::FileLeg real_leg() {
         return yuzu::agent::chunk_of(yuzu::agent::read_file_content_chunk(path, {}, offset, max_bytes,
                                                                           yuzu::agent::kFileContentDeadline));
     };
-    leg.now = [] { return std::chrono::steady_clock::now(); };
     return leg;
 }
 
@@ -670,8 +669,7 @@ TEST_CASE("discover file leg: file.birth comes from the creation time the read s
             c.stamp.birth_s = reported;
             return c;
         };
-        leg.now = [] { return std::chrono::steady_clock::now(); };
-        leg.fs.now = leg.now;
+        leg.fs.now = [] { return std::chrono::steady_clock::now(); };
         const cd::FileRoot root{"test:/certs", "trust", "/certs", "/certs",
                                 [](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) { return cd::parse_cert_file(name, bytes); }};
         const cd::Chunk chunk = cd::file_reader(root, leg)("", 256, 1u << 24);
@@ -717,8 +715,7 @@ TEST_CASE("discover file leg: a directory over the listing cap is skipped whole 
         ++reads;
         return cd::rd::Chunk{};
     };
-    leg.now = [] { return std::chrono::steady_clock::now(); };
-    leg.fs.now = leg.now;
+    leg.fs.now = [] { return std::chrono::steady_clock::now(); };
     const cd::FileRoot root{"test:/certs", "trust", "/certs", "/certs",
                             [](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) { return cd::parse_cert_file(name, bytes); }};
     const cd::Chunk chunk = cd::file_reader(root, leg)("", 256, 1u << 24);

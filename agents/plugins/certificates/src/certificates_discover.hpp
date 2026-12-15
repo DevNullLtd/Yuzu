@@ -648,11 +648,13 @@ inline void assign_der(FileObject& o, const Range& r) {
 /// budget, built by the slice driver for this one file on the action's stop, and spent by every decoder the parser calls.
 using FileParser = std::function<ParsedFile(const std::string& name, std::string_view bytes, sc::Budget& budget)>;
 
+/// What a source reads through. `fs.now` is the ONE clock of the leg: the listing deadline, every read deadline and every
+/// budget are set from it and checked against it, so a leg whose clock is not the system's still lists and reads inside its
+/// budget.
 struct FileLeg {
     fsw::FsOps fs;
     std::function<fsw::RootState(const std::string&)> root_state;
     std::function<rd::Chunk(const std::string& path, std::uint64_t offset, std::size_t max_bytes)> read_chunk;
-    std::function<std::chrono::steady_clock::time_point()> now;
     std::function<bool()> stop; ///< empty: never
 };
 
@@ -968,7 +970,7 @@ public:
         b.chunk_bytes = kFileChunkBytes;
         b.deadline = deadline_;
         rd::ReadResult r = rd::read_bounded(
-            [&](std::uint64_t off, std::size_t n) { return leg_.read_chunk(path_, off, n); }, offset, b, leg_.now, leg_.stop,
+            [&](std::uint64_t off, std::size_t n) { return leg_.read_chunk(path_, off, n); }, offset, b, leg_.fs.now, leg_.stop,
             stamp_);
         switch (r.stop) {
         case rd::ReadStop::complete: // the file ended inside the range: the locator reads a short answer as truncated
@@ -1140,7 +1142,7 @@ struct Located {
             rd::ReadBudget b;
             b.max_bytes = max_bytes;
             b.chunk_bytes = chunk_bytes;
-            b.deadline = leg.now() + kFileReadDeadline;
+            b.deadline = leg.fs.now() + kFileReadDeadline;
             return b;
         };
         // a file that yields a coverage gap and nothing else: the walk stops on it, the cursor passes it
@@ -1185,7 +1187,7 @@ struct Located {
         // stops at this file.
         const auto read_signatures = [&](const std::string& name, const std::string& path, BinaryFormat format,
                                          const rd::FileStamp& stamp) -> bool {
-            detail::RangeReader ranges(leg, path, stamp, leg.now() + kFileReadDeadline);
+            detail::RangeReader ranges(leg, path, stamp, leg.fs.now() + kFileReadDeadline);
             const auto ended_short = [&]() -> bool {
                 if (ranges.stop() == detail::RangeStop::stopped)
                     return cut(path);
@@ -1206,7 +1208,7 @@ struct Located {
             Found f;
             f.path = path;
             f.stamp = stamp;
-            sc::Budget budget = sc::production_budget(leg.now, leg.stop); // one for the image's regions together
+            sc::Budget budget = sc::production_budget(leg.fs.now, leg.stop); // one for the image's regions together
             // what the locator left out is a gap before any blob is read: the file is partial whatever the blobs hold
             if (located->other_type) // a certificate-table entry that is no PKCS#7 SignedData is not read
                 detail::push_unique(f.parsed.gaps, {"partial", "format_unsupported"});
@@ -1290,7 +1292,7 @@ struct Located {
             if (admit == Admit::sniff) {
                 rd::ReadResult sniff = rd::read_bounded(
                     [&](std::uint64_t off, std::size_t n) { return leg.read_chunk(path, off, n); }, 0,
-                    budget_of(kSniffBytes, kSniffBytes), leg.now, leg.stop);
+                    budget_of(kSniffBytes, kSniffBytes), leg.fs.now, leg.stop);
                 if (sniff.stop == rd::ReadStop::failed) { // a file that could not be sniffed is a gap, never a clean miss
                     note_unanswered(sniff.status, sniff.cause);
                     if (const auto gap = detail::read_gap(sniff.status, sniff.cause))
@@ -1327,7 +1329,7 @@ struct Located {
                             ++chunk_calls;
                         return c;
                     },
-                    0, budget_of(kFileWindowBytes, kFileChunkBytes), leg.now, leg.stop);
+                    0, budget_of(kFileWindowBytes, kFileChunkBytes), leg.fs.now, leg.stop);
             };
             rd::ReadResult read = read_whole();
             Found f;
@@ -1365,7 +1367,7 @@ struct Located {
                     return emit_gap(path, {"partial", "owner_or_link_refused"});
                 if (read.stop != rd::ReadStop::complete) // a file over the window, or out of time: what was read is parsed
                     f.parsed.gaps.push_back({"partial", read.stop == rd::ReadStop::budget_bytes ? "walk_budget" : "deadline_exceeded"});
-                sc::Budget budget = sc::production_budget(leg.now, leg.stop); // a fresh budget for each file
+                sc::Budget budget = sc::production_budget(leg.fs.now, leg.stop); // a fresh budget for each file
                 ParsedFile parsed = (rule != nullptr && rule->parse ? rule->parse : root.parse)(name, read.bytes.view(), budget);
                 // A parser answers deadline_exceeded when the action's stop cut it, in a key derivation, a framing pass or
                 // any other decoder spending this budget: budget_reason gives that reason to the stop and the deadline and
@@ -1432,7 +1434,7 @@ struct Located {
         };
         fsw::OrderedResult res;
         try {
-            res = fsw::walk_ordered(root.root, resume->pos, limits, leg.fs, leg.now() + kListDeadline, visit,
+            res = fsw::walk_ordered(root.root, resume->pos, limits, leg.fs, leg.fs.now() + kListDeadline, visit,
                                     fsw::kMaxOrderedRetainedBytes, [&] {
                                         if (found.has_value() || retry)
                                             return true;
