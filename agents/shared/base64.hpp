@@ -7,6 +7,10 @@
  * Any deviation answers nullopt, never a partial decode: the caller parses attacker-writable
  * files and must tell "malformed" from "empty". base64_encode(bytes, false) is the unpadded
  * form `ssh-keygen -l` prints after `SHA256:`.
+ *
+ * base64_decode is templated on its output (default std::string): a caller that decodes a secret asks for
+ * SecretBytes (secret_bytes.hpp), so the decoded bytes, and the partial output of a refused decode, are held in the
+ * wiping type from the first byte.
  */
 #pragma once
 
@@ -71,14 +75,15 @@ inline int b64_value(char c) noexcept {
     return out;
 }
 
-[[nodiscard]] inline std::optional<std::string> base64_decode(std::string_view in) {
+template <class Out = std::string>
+[[nodiscard]] inline std::optional<Out> base64_decode(std::string_view in) {
     if (in.size() % 4 != 0)
         return std::nullopt;
     std::size_t pad = 0;
     if (!in.empty() && in.back() == '=')
         pad = (in.size() >= 2 && in[in.size() - 2] == '=') ? 2 : 1;
     const std::size_t body = in.size() - pad;
-    std::string out;
+    Out out;
     out.reserve(in.size() / 4 * 3);
     for (std::size_t i = 0; i < in.size(); i += 4) {
         int v[4];
@@ -99,11 +104,11 @@ inline int b64_value(char c) noexcept {
             return std::nullopt;
         const unsigned w = (static_cast<unsigned>(v[0]) << 18) | (static_cast<unsigned>(v[1]) << 12) |
                            (static_cast<unsigned>(v[2]) << 6) | static_cast<unsigned>(v[3]);
-        out += static_cast<char>((w >> 16) & 0xFF);
+        out.push_back(static_cast<char>((w >> 16) & 0xFF));
         if (real > 2)
-            out += static_cast<char>((w >> 8) & 0xFF);
+            out.push_back(static_cast<char>((w >> 8) & 0xFF));
         if (real > 3)
-            out += static_cast<char>(w & 0xFF);
+            out.push_back(static_cast<char>(w & 0xFF));
     }
     return out;
 }

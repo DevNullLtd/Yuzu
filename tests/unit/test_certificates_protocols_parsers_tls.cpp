@@ -10,6 +10,7 @@
 #include "certificates_discover.hpp"
 #include "protocols_model.hpp"
 #include "protocols_parsers_tls.hpp"
+#include "secret_wipe_probe.hpp"
 
 #include <cert_rows.hpp>
 
@@ -197,71 +198,55 @@ TEST_CASE("protocols model: a sink that answers false stops the emitter at once"
     CHECK(out.rows() == 0);
 }
 
-TEST_CASE("protocols model: wipe empties a buffer, also when the scope that held it ends by an exception",
-          "[protocols][model]") {
+TEST_CASE("protocols model: wipe empties a text buffer", "[protocols][model]") {
     std::string s(64, 'k');
     detail::wipe(s);
     CHECK(s.empty());
-
-    std::string t = "secret";
-    try {
-        const detail::WipeOnExit guard{t};
-        throw std::runtime_error("a parser threw");
-    } catch (const std::runtime_error&) {
-    }
-    CHECK(t.empty());
 }
 
-TEST_CASE("protocols model: the objects guard empties every object's DER on a normal exit and on a throw",
-          "[protocols][model]") {
-    // the production type: parse_cert_file's FileObject, whose DER is a byte vector
+TEST_CASE("protocols model: a parsed object's DER is a wiping block, wiped when the object goes, a throw included",
+          "[protocols][model][wipe]") {
     using Obj = yuzu::certificates_discover::FileObject;
-    std::vector<Obj> objects(3);
-    objects[0].der.assign(48, 'k');
-    objects[1].der.assign({'s', 'h', 'o', 'r', 't'});
+    const yuzu::test::WipeProbe probe;
+    const void* normal = nullptr;
+    std::size_t normal_cap = 0;
     {
-        const detail::WipeObjectsOnExit guard{objects};
-        CHECK(objects[0].der.size() == 48); // wiped at the end of the scope, not at its start
+        std::vector<Obj> objects(2);
+        yuzu::certificates_discover::assign_der(objects[0], std::string(48, 'k'));
+        CHECK(objects[0].der.size() == 48); // wiped when the objects go, not before
+        normal = objects[0].der.data();
+        normal_cap = objects[0].der.capacity();
+        CHECK(yuzu::test::WipeProbe::records_of(normal).empty());
     }
-    for (const auto& o : objects)
-        CHECK(o.der.empty());
-
-    std::vector<Obj> again(2);
-    again[0].der.assign(6, 's');
-    again[1].der.assign(4, 'm');
+    CHECK(yuzu::test::WipeProbe::wiped_once(normal, normal_cap));
+    const void* thrown = nullptr;
+    std::size_t thrown_cap = 0;
     try {
-        const detail::WipeObjectsOnExit guard{again};
+        std::vector<Obj> again(1);
+        yuzu::certificates_discover::assign_der(again[0], std::string(32, 's'));
+        thrown = again[0].der.data();
+        thrown_cap = again[0].der.capacity();
         throw std::runtime_error("a decoder threw mid-loop");
     } catch (const std::runtime_error&) {
     }
-    for (const auto& o : again)
-        CHECK(o.der.empty());
+    CHECK(yuzu::test::WipeProbe::wiped_once(thrown, thrown_cap));
 }
 
-TEST_CASE("protocols model: the byte-buffer wipe zeroes the whole capacity, spare bytes included", "[protocols][model]") {
-    std::vector<unsigned char> v(64, 'k');
-    v.resize(5); // the other 59 bytes stay in the allocation, still holding 'k'
-    const unsigned char* const kept = v.data();
-    const auto capacity = v.capacity();
-    REQUIRE(capacity >= 64);
-    detail::wipe(v);
-    CHECK(v.empty());
-    CHECK(v.data() == kept); // the allocation is the same one: the bytes below are the ones that held the key
-    for (std::size_t i = 0; i < capacity; ++i)
-        CHECK(kept[i] == 0);
-}
-
-TEST_CASE("protocols model: the objects guard zeroes the DER bytes themselves, not only its length", "[protocols][model]") {
-    using Obj = yuzu::certificates_discover::FileObject;
-    std::vector<Obj> objects(1);
-    objects[0].der.assign(32, 'k');
-    const unsigned char* const kept = objects[0].der.data();
+TEST_CASE("protocols model: a retained byte buffer wipes the whole capacity, spare bytes included",
+          "[protocols][model][wipe]") {
+    const yuzu::test::WipeProbe probe;
+    unsigned char* block = nullptr;
+    std::size_t capacity = 0;
     {
-        const detail::WipeObjectsOnExit guard{objects};
+        yuzu::shared::SecretOctets v;
+        v.reserve(64);
+        const std::array<unsigned char, 5> key{'k', 'k', 'k', 'k', 'k'};
+        v.append(std::span<const unsigned char>(key)); // the other bytes of the block stay in the allocation
+        block = v.data();
+        capacity = v.capacity();
+        REQUIRE(capacity >= 64);
     }
-    REQUIRE(objects[0].der.data() == kept);
-    for (std::size_t i = 0; i < 32; ++i)
-        CHECK(kept[i] == 0);
+    CHECK(yuzu::test::WipeProbe::wiped_once(block, capacity));
 }
 
 TEST_CASE("protocols model: an allow-list matches keys case-insensitively and nothing else", "[protocols][model]") {

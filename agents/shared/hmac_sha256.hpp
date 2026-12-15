@@ -12,6 +12,7 @@
  */
 #pragma once
 
+#include "secret_bytes.hpp"
 #include "sha256.hpp"
 
 #include <array>
@@ -27,33 +28,35 @@ inline constexpr std::size_t kSha256BlockBytes = 64;
 /// hashed first, a shorter one zero-padded (RFC 2104 section 2). Either may be empty.
 [[nodiscard]] inline std::array<unsigned char, 32> hmac_sha256_raw(std::string_view key,
                                                                     std::string_view msg) {
-    std::array<unsigned char, kSha256BlockBytes> k{};
+    // the key, its padded forms and every hash context that absorbed key bytes are held in the wiping type
+    SecretArray<kSha256BlockBytes> k{};
     if (key.size() > kSha256BlockBytes) {
-        Sha256 kh;
-        kh.update(key.data(), key.size());
-        const auto d = kh.raw_digest();
-        for (std::size_t i = 0; i < d.size(); ++i)
-            k[i] = d[i];
+        SecretValue<Sha256> kh;
+        kh.value.update(key.data(), key.size());
+        const SecretArray<32> d{kh.value.raw_digest()};
+        for (std::size_t i = 0; i < d.value.size(); ++i)
+            k.value[i] = d.value[i];
     } else {
         for (std::size_t i = 0; i < key.size(); ++i)
-            k[i] = static_cast<unsigned char>(key[i]);
+            k.value[i] = static_cast<unsigned char>(key[i]);
     }
 
-    std::array<unsigned char, kSha256BlockBytes> ipad{}, opad{};
+    SecretArray<kSha256BlockBytes> ipad{};
+    SecretArray<kSha256BlockBytes> opad{};
     for (std::size_t i = 0; i < kSha256BlockBytes; ++i) {
-        ipad[i] = static_cast<unsigned char>(k[i] ^ 0x36u);
-        opad[i] = static_cast<unsigned char>(k[i] ^ 0x5Cu);
+        ipad.value[i] = static_cast<unsigned char>(k.value[i] ^ 0x36u);
+        opad.value[i] = static_cast<unsigned char>(k.value[i] ^ 0x5Cu);
     }
 
-    Sha256 inner;
-    inner.update(ipad.data(), ipad.size());
-    inner.update(msg.data(), msg.size());
-    const auto inner_digest = inner.raw_digest();
+    SecretValue<Sha256> inner;
+    inner.value.update(ipad.value.data(), ipad.value.size());
+    inner.value.update(msg.data(), msg.size());
+    const SecretArray<32> inner_digest{inner.value.raw_digest()};
 
-    Sha256 outer;
-    outer.update(opad.data(), opad.size());
-    outer.update(inner_digest.data(), inner_digest.size());
-    return outer.raw_digest();
+    SecretValue<Sha256> outer;
+    outer.value.update(opad.value.data(), opad.value.size());
+    outer.value.update(inner_digest.value.data(), inner_digest.value.size());
+    return outer.value.raw_digest();
 }
 
 /// Lowercase 64-character hex of hmac_sha256_raw.
