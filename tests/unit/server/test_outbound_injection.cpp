@@ -282,16 +282,18 @@ TEST_CASE("T20 no fault carries a credential byte (EC 9 sentinel scan starts her
               static_cast<std::size_t>(InjectFault::kCount));
         CHECK_FALSE(holds_sentinel(r));
     }
-    // A success holds the secret in the one header it added, and nowhere else.
+    // A success holds the secret in the one header it added, and nowhere else in the request.
+    // (This looks at the request only: it says nothing about the moved-from temporary.)
     auto ok = request();
     REQUIRE(inject(ok, AuthScheme::BearerStatic, "", sentinel).has_value());
     CHECK(ok.headers.back().second == "Bearer " + sentinel);
     ok.headers.pop_back();
     CHECK_FALSE(holds_sentinel(ok));
 
-    // The guard that wipes a temporary: the bytes it held are zero afterwards. (The string is
-    // longer than its small-string buffer, so the bytes sit in the heap block it owns, which stays
-    // allocated while the string lives.)
+    // The guard zeroes the bytes a string still holds when it goes out of scope. (This string was
+    // not moved from, and is longer than its small-string buffer, so the bytes sit in the heap
+    // block it owns, which stays allocated while the string lives. A moved-from string is not
+    // covered: see the known limit in docs/outbound-delivery-contract.md.)
     std::string secret(64, 'k');
     const char* block = secret.data();
     { const detail::ZeroOnExit wipe{secret}; }

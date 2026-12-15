@@ -19,14 +19,21 @@
 /// For the last two the secret must be non-empty and every byte in 0x21 to 0x7E.
 ///
 /// All or nothing: on a fault the request is unchanged. No fault carries a credential byte: the
-/// fault is a one-byte code. The credential is read from caller-owned spans; nothing here keeps a
-/// copy of it beyond the header it adds. The temporaries this function builds from it (the
-/// `user:secret` text, and the header value until it is moved into the request) are sized before
-/// they are filled, so no earlier copy of the bytes is left behind by a reallocation, and are
-/// zeroed with yuzu::secure_zero when the function ends, including when it ends by an exception.
-/// After success the request holds the secret by value in its new header: the caller is to wipe
-/// that header after the send returns, and copies that httplib makes of it are not reachable from
-/// here.
+/// fault is a one-byte code. The credential is read from caller-owned spans. This function builds
+/// two temporaries from it: the `user:secret` text (Basic only) and the header value. Both are
+/// sized before they are filled, so a reallocation leaves no earlier copy of the bytes. The
+/// `user:secret` text is zeroed with yuzu::secure_zero when it goes out of scope. The header value
+/// is zeroed the same way when the function ends by a fault or an exception, because nothing has
+/// been moved from it then. On success it is moved into the request's new header, and the guard
+/// then zeroes only what the moved-from string still holds. When the final value is short enough
+/// for the string's small-string buffer (15 characters in libstdc++), the move copies the bytes
+/// and leaves them in the moved-from string's inline buffer (libstdc++ resets only its length and
+/// first character), and secure_zero, which wipes the string's current length, wipes nothing.
+/// That is a known limit of this function, alongside the copies httplib makes. A longer value
+/// moves by taking over its heap block: the block is then owned by the header, so no copy of it
+/// remains in the moved-from string. After success the request holds the secret by value in its
+/// new header: the caller is to wipe that header after the send returns, and copies that httplib
+/// makes of it are not reachable from here.
 ///
 /// This function changes its argument in place (docs/cpp-conventions.md forbids output parameters
 /// in new code). The reason: it adds one header to a request the caller owns, without copying a
@@ -76,7 +83,10 @@ struct CredentialView {
 
 namespace detail {
 
-/// Zeroes the string it holds when it goes out of scope, by every route.
+/// Zeroes the bytes the string holds (its current length) when the guard goes out of scope, by
+/// every route. A string that has been moved from has length 0, so the guard reaches none of its
+/// bytes: a heap block it gave up is no longer its own, and an inline (small-string) buffer it
+/// kept still holds them.
 class ZeroOnExit {
 public:
     explicit ZeroOnExit(std::string& s) noexcept : s_(s) {}
@@ -136,8 +146,9 @@ inline void append_base64(std::string& out, std::string_view bytes) {
     return false;
 }
 
-/// The value of the credential header for `scheme`, or the fault. `value` holds credential bytes
-/// and is zeroed by the caller's guard.
+/// The value of the credential header for `scheme`, or the fault. `value` holds credential bytes.
+/// The caller's guard zeroes it on a fault or an exception; after the caller moves it into the
+/// request, the guard zeroes only what the moved-from string still holds (see the file comment).
 [[nodiscard]] inline std::expected<void, InjectFault>
 build_value(AuthScheme scheme, const CredentialView& credential, std::string& value) {
     switch (scheme) {
@@ -207,6 +218,8 @@ inject_credential(PreparedRequest& request, const AuthInjection& auth,
     if (detail::has_header(request.headers, name))
         return std::unexpected(InjectFault::HeaderPresent);
 
+    // The guard zeroes `value` in full on a fault or an exception. After the move below it zeroes
+    // only what the moved-from string holds: a short value (small-string buffer) stays there.
     std::string value;
     const detail::ZeroOnExit wipe_value{value};
     if (auto built = detail::build_value(auth.scheme, credential, value); !built.has_value())

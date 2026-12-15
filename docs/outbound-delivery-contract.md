@@ -412,16 +412,24 @@ secret; this is the one place a credential is put into a request.
   For the last two the secret must be non-empty with every byte in 0x21 to 0x7E
   (`BadCredentialBytes`).
 - All or nothing: a fault leaves the request unchanged. A fault is a one-byte code and carries no
-  credential byte. The temporaries made from the credential are sized before they are filled (no
-  reallocation leaves an earlier copy) and zeroed with `yuzu::secure_zero` when the function ends,
-  including by an exception. After success the request holds the secret
-  in its header; the caller wipes it after the send returns, and the copies the HTTP library makes
-  are not reachable from here.
+  credential byte. The two temporaries made from the credential (the `user:secret` text for
+  `basic`, and the header value) are sized before they are filled, so no reallocation leaves an
+  earlier copy. The `user:secret` text is zeroed with `yuzu::secure_zero` when it goes out of
+  scope. The header value is zeroed when the function ends by a fault or an exception; on success
+  it is moved into the request, and the guard zeroes only what the moved-from string still holds
+  (see "Known limits"). After success the request holds the secret in its header; the caller wipes
+  it after the send returns, and the copies the HTTP library makes are not reachable from here.
 - The function does not look at the URL: a credential is attached to an `http` request as readily
   as to an `https` one.
 
 ## Known limits
 
+- Credential injection leaves the header value's bytes in the moved-from string when the value is
+  short enough for the library's small-string buffer (15 characters in libstdc++: a `bearer_static`
+  secret of 8 bytes or fewer, an `api_key_header` secret of 15 bytes or fewer, or a `basic` user,
+  `:` and secret of 6 bytes or fewer together). `yuzu::secure_zero` wipes the string's current
+  length, and a moved-from string's length is 0. A longer value moves by taking over its heap
+  block, which the header then owns. The copies the HTTP library makes are also not wiped.
 - Validation does not cap the number of parts in a header template (only the value's worst-case
   length), does not refuse a repeated status in the not-processed list, and does not refuse a
   variable that is declared and never used. The evaluator reads the parsed half of a rule's or
