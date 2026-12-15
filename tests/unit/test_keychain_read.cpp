@@ -32,6 +32,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -508,6 +510,34 @@ TEST_CASE("keychain page plan: identical certificates are one run, never split, 
     auto after = plan_page(c, "a", 3, 1u << 20);
     CHECK(after.selected.size() == 2); // b, c
     CHECK_FALSE(after.more);
+}
+
+TEST_CASE("keychain field bound: a text is judged by its length, and one over the bound is refused before it is built",
+          "[keychain][agent][cert_store]") {
+    using yuzu::agent::kMaxTrustConstraintBytes;
+    using yuzu::agent::detail::fits_field_bound;
+    CHECK(fits_field_bound(0));
+    CHECK(fits_field_bound(kMaxTrustConstraintBytes));
+    CHECK_FALSE(fits_field_bound(kMaxTrustConstraintBytes + 1));
+    CHECK_FALSE(fits_field_bound(std::numeric_limits<std::uint64_t>::max())); // a length no buffer could hold
+}
+
+TEST_CASE("keychain key association: a hash the key list holds is present; one it lacks is none only on a whole list",
+          "[keychain][agent][cert_store]") {
+    using yuzu::agent::KeychainKeyAssociation;
+    using yuzu::agent::detail::key_association_of;
+    using yuzu::agent::detail::KeyListAnswer;
+    for (const KeyListAnswer list : {KeyListAnswer::failed, KeyListAnswer::cut, KeyListAnswer::whole}) {
+        INFO("list " << static_cast<int>(list));
+        // a hash found in the keys read is present, whatever else the list did
+        CHECK(key_association_of(list, true, true) == KeychainKeyAssociation::present);
+        // a certificate with no public key hash cannot be matched against any list
+        CHECK(key_association_of(list, false, false) == KeychainKeyAssociation::unknown);
+    }
+    CHECK(key_association_of(KeyListAnswer::whole, true, false) == KeychainKeyAssociation::none);
+    // a cut list or one that could not be read says nothing about the keys it did not reach: never none
+    CHECK(key_association_of(KeyListAnswer::cut, true, false) == KeychainKeyAssociation::unknown);
+    CHECK(key_association_of(KeyListAnswer::failed, true, false) == KeychainKeyAssociation::unknown);
 }
 
 TEST_CASE("the discover reads return the injected answer", "[keychain][agent][cert_store]") {

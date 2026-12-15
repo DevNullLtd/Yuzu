@@ -28,6 +28,17 @@ namespace yuzu::agent {
 
 static_assert(kKeychainReadPermBit == kSecReadPermStatus);
 
+/// kSecMatchLimit as a number, `cap + 1`: a list longer than `cap` is seen to be cut, and the OS never builds an array
+/// of a whole keychain. False: the number could not be made.
+static bool set_match_limit(CFMutableDictionaryRef query, std::size_t cap) {
+    const long long limit = static_cast<long long>(cap) + 1;
+    ScopedCFRef<CFNumberRef> number(CFNumberCreate(nullptr, kCFNumberLongLongType, &limit));
+    if (!number)
+        return false;
+    CFDictionarySetValue(query, kSecMatchLimit, number.get()); // the dictionary holds its own reference
+    return true;
+}
+
 /**
  * test_keychain_read.cpp's injected-read seam cannot exercise this function
  * directly (it needs a real keychain), so the mechanism's equivalence to the
@@ -110,7 +121,10 @@ KeychainReadResult secitem_keychain_read(const std::string& keychain_path) {
     }
     CFDictionarySetValue(query.get(), kSecClass, kSecClassCertificate);
     CFDictionarySetValue(query.get(), kSecMatchSearchList, search_list.get());
-    CFDictionarySetValue(query.get(), kSecMatchLimit, kSecMatchLimitAll);
+    if (!set_match_limit(query.get(), kMaxKeychainReadCerts)) {
+        out.detail = "CFNumberCreate failed";
+        return out;
+    }
     CFDictionarySetValue(query.get(), kSecReturnRef, kCFBooleanTrue);
 
     CFTypeRef raw_result = nullptr;
@@ -128,7 +142,7 @@ KeychainReadResult secitem_keychain_read(const std::string& keychain_path) {
     }
     ScopedCFRef<CFTypeRef> result(raw_result);
 
-    // kSecMatchLimitAll documents a CFArrayRef result; defensively also
+    // A numeric kSecMatchLimit above one documents a CFArrayRef result; defensively also
     // accept a bare (non-array) single-item result, in case a future SDK's
     // behaviour for a one-item match ever differs from what this header was
     // verified against.
@@ -235,11 +249,16 @@ SingleFlightSlot& g_trust_settings_slot = win::detail::new_slot();
     if (value == nullptr || CFGetTypeID(value) != CFStringGetTypeID())
         return {};
     const auto str = static_cast<CFStringRef>(value);
-    const CFIndex max = CFStringGetMaximumSizeForEncoding(CFStringGetLength(str), kCFStringEncodingUTF8) + 1;
+    const CFIndex length = CFStringGetLength(str);
+    if (length < 0 || !detail::fits_field_bound(static_cast<std::uint64_t>(length)))
+        return {}; // refused ahead of any buffer: the size a hostile string asks for is never built
+    const CFIndex max = CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8) + 1;
     std::string out(static_cast<std::size_t>(max), '\0');
     if (!CFStringGetCString(str, out.data(), max, kCFStringEncodingUTF8))
         return {};
     out.resize(std::char_traits<char>::length(out.c_str()));
+    if (!detail::fits_field_bound(out.size()))
+        return {}; // a text over the bound is refused whole, never cut inside a character
     return out;
 }
 
@@ -308,35 +327,49 @@ SingleFlightSlot& g_trust_settings_slot = win::detail::new_slot();
     return {p, p + data_size(data)};
 }
 
-/// The public key hashes of the private keys in `keychain`, from attributes only: kSecReturnAttributes on
-/// kSecClassKey, never a reference or data, so no key is read. nullopt when the query failed other than by
-/// finding nothing.
-[[nodiscard]] std::optional<std::set<std::string>> private_key_hashes(SecKeychainRef keychain) {
+/// The public key hashes of the private keys in `keychain`, and how the list answered: read whole, cut at the page bound
+/// (the first kMaxKeychainPageCerts are kept), or not read. Attributes only: kSecReturnAttributes on kSecClassKey,
+/// never a reference or data, so no key is read.
+struct KeyHashes {
+    std::set<std::string> hashes;
+    detail::KeyListAnswer answer = detail::KeyListAnswer::failed;
+};
+
+[[nodiscard]] KeyHashes private_key_hashes(SecKeychainRef keychain) {
+    KeyHashes out;
     const void* values[] = {keychain};
     ScopedCFRef<CFArrayRef> list(CFArrayCreate(nullptr, values, 1, &kCFTypeArrayCallBacks));
     ScopedCFRef<CFMutableDictionaryRef> query(CFDictionaryCreateMutable(
         nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
     if (!list || !query)
-        return std::nullopt;
+        return out;
     CFDictionarySetValue(query.get(), kSecClass, kSecClassKey);
     CFDictionarySetValue(query.get(), kSecAttrKeyClass, kSecAttrKeyClassPrivate);
     CFDictionarySetValue(query.get(), kSecMatchSearchList, list.get());
-    CFDictionarySetValue(query.get(), kSecMatchLimit, kSecMatchLimitAll);
+    if (!set_match_limit(query.get(), kMaxKeychainPageCerts))
+        return out;
     CFDictionarySetValue(query.get(), kSecReturnAttributes, kCFBooleanTrue);
     CFTypeRef raw = nullptr;
     const OSStatus rc = SecItemCopyMatching(query.get(), &raw);
-    if (rc == errSecItemNotFound)
-        return std::set<std::string>{};
+    if (rc == errSecItemNotFound) {
+        out.answer = detail::KeyListAnswer::whole;
+        return out;
+    }
     if (rc != errSecSuccess || raw == nullptr)
-        return std::nullopt;
+        return out;
     ScopedCFRef<CFTypeRef> result(raw);
-    std::set<std::string> hashes;
-    for (CFTypeRef item : result_items(result.get()))
+    std::vector<CFTypeRef> items = result_items(result.get());
+    out.answer = detail::KeyListAnswer::whole;
+    if (items.size() > kMaxKeychainPageCerts) {
+        out.answer = detail::KeyListAnswer::cut;
+        items.resize(kMaxKeychainPageCerts);
+    }
+    for (CFTypeRef item : items)
         if (CFGetTypeID(item) == CFDictionaryGetTypeID())
             if (auto h = cfdata_hex(CFDictionaryGetValue(static_cast<CFDictionaryRef>(item), kSecAttrApplicationLabel));
                 !h.empty())
-                hashes.insert(std::move(h));
-    return hashes;
+                out.hashes.insert(std::move(h));
+    return out;
 }
 
 #pragma clang diagnostic push
@@ -374,7 +407,10 @@ KeychainPage keychain_page_raw(const std::string& keychain_path, const std::stri
     }
     CFDictionarySetValue(query.get(), kSecClass, kSecClassCertificate);
     CFDictionarySetValue(query.get(), kSecMatchSearchList, search_list.get());
-    CFDictionarySetValue(query.get(), kSecMatchLimit, kSecMatchLimitAll);
+    if (!set_match_limit(query.get(), kMaxKeychainPageCerts)) {
+        page.detail = "CoreFoundation allocation failed";
+        return page;
+    }
     CFDictionarySetValue(query.get(), kSecReturnRef, kCFBooleanTrue);
     CFDictionarySetValue(query.get(), kSecReturnAttributes, kCFBooleanTrue);
     CFTypeRef raw_result = nullptr;
@@ -416,7 +452,7 @@ KeychainPage keychain_page_raw(const std::string& keychain_path, const std::stri
     if (plan.selected.empty())
         return page;
 
-    std::optional<std::set<std::string>> key_hashes = private_key_hashes(keychain.get());
+    const KeyHashes key_hashes = private_key_hashes(keychain.get());
     for (std::size_t n = 0; n < plan.selected.size(); ++n) {
         const CFTypeRef item = items[plan.selected[n]];
         const CFTypeRef cert = cert_of(item);
@@ -438,12 +474,9 @@ KeychainPage keychain_page_raw(const std::string& keychain_path, const std::stri
             out.label = cfstring_utf8(CFDictionaryGetValue(dict, kSecAttrLabel));
             out.created = cfdate_epoch(CFDictionaryGetValue(dict, kSecAttrCreationDate));
             out.modified = cfdate_epoch(CFDictionaryGetValue(dict, kSecAttrModificationDate));
-            if (!key_hashes)
-                out.key_association = KeychainKeyAssociation::unknown;
-            else
-                out.key_association = key_hashes->contains(cfdata_hex(CFDictionaryGetValue(dict, kSecAttrPublicKeyHash)))
-                                          ? KeychainKeyAssociation::present
-                                          : KeychainKeyAssociation::none;
+            const std::string public_hash = cfdata_hex(CFDictionaryGetValue(dict, kSecAttrPublicKeyHash));
+            out.key_association = detail::key_association_of(key_hashes.answer, !public_hash.empty(),
+                                                             key_hashes.hashes.contains(public_hash));
         }
         page.items.push_back(std::move(out));
     }

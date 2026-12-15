@@ -231,7 +231,8 @@ inline constexpr std::chrono::milliseconds kTrustSettingsDeadline{15000};
 
 /// The most certificates one page read looks at in a keychain or a trust domain; past it the read says so.
 inline constexpr std::size_t kMaxKeychainPageCerts = 20000;
-/// The most bytes one trust-constraint text is kept at (kMaxPropBytes of the row layer).
+/// The most bytes one text read from a keychain is kept at (kMaxPropBytes of the row layer): a trust-constraint text is
+/// cut at it, and a label or policy text over it is refused whole.
 inline constexpr std::size_t kMaxTrustConstraintBytes = 64u * 1024;
 /// The most keychains the search-list read names.
 inline constexpr std::size_t kMaxKeychainListPaths = 64;
@@ -393,6 +394,29 @@ struct PagePlan {
             out += c;
     }
     return out;
+}
+
+/// Whether a text of `count` code units or bytes fits the field bound. A UTF-16 unit is at least one UTF-8 byte, so a
+/// string longer than the bound in units is over it in bytes: the length is judged before any buffer is built. Pure.
+[[nodiscard]] constexpr bool fits_field_bound(std::uint64_t count) noexcept {
+    return count <= kMaxTrustConstraintBytes;
+}
+
+/// What the list of private keys answered: it could not be read, it was read and cut at the page bound, or it was read
+/// whole.
+enum class KeyListAnswer { failed, cut, whole };
+
+/// The association of a certificate with a private key, from what the key list answered. A public key hash the list
+/// holds is `present`. One it does not hold is `none` only when the list was read whole: a failed or a cut list says
+/// nothing about the keys it did not reach, so the answer is `unknown`, never `none`. A certificate with no public key
+/// hash cannot be matched and is `unknown`. Pure.
+[[nodiscard]] constexpr KeychainKeyAssociation key_association_of(KeyListAnswer list, bool hash_known,
+                                                                  bool hash_held) noexcept {
+    if (!hash_known)
+        return KeychainKeyAssociation::unknown;
+    if (hash_held)
+        return KeychainKeyAssociation::present;
+    return list == KeyListAnswer::whole ? KeychainKeyAssociation::none : KeychainKeyAssociation::unknown;
 }
 
 /// One constraint dictionary as canonical text: its keys in alphabetical order, `key=value` joined by `;`,
