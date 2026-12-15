@@ -144,14 +144,18 @@ this); the validator does not detect a rule that an earlier rule shadows.
 | `ambiguous` | on a read, or the range meets 200-299 |
 | `effect_assumed` | on a read, or (mutation) the range is not wholly inside 300-399 |
 | any outcome but `ambiguous` or `effect_assumed` | (mutation) the range meets 300-399 |
-| any outcome but `ambiguous` | (mutation) the range meets 100-199, 408, 425, 499 or 500-599 |
+| any outcome but `ambiguous` | (mutation) the range holds a status in 100-199 or 400-599 that is not one of 400, 401, 403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429 and 431 |
 
-So a mutation that gets an interim (1xx) status, a request timeout (408), 425, 499 (a status an
-intermediary may emit after the vendor has acted), a redirect or any server error (5xx) is never
-read as "it did not happen" by a pack rule. `400-499 -> rejected` is refused on a mutation
-because it meets 408, 425 and 499; write `400-407`, `409-424` and `426-498`. A "not processed"
-list (statuses that mean the vendor did not act) is for mutations only, each status 400-499 and
-not 408, 425 or 499, at most 16.
+On a mutation, the only statuses in 100-199 and 400-599 that a rule may map to an outcome other
+than `ambiguous`, and the only ones the "not processed" list may hold, are 400, 401, 403, 404,
+405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429 and 431. Every other status in those ranges
+is ambiguous-only: an interim (1xx) status, a request timeout (408), a conflict (409), 425, 499 (a
+status an intermediary may emit after the vendor has acted), any unlisted 4xx and any server error
+(5xx). A redirect (3xx) is read as ambiguous or an assumed effect only. So `400-499 -> rejected`
+is refused on a mutation, because the range holds 402, 407, 408, 409 and others; list the allowed
+codes one by one (adjacent ones may share a range, such as `400-401` or `410-415`). A "not
+processed" list (statuses that mean the vendor did not act) is for mutations only, holds only the
+allow-listed statuses, and has at most 16 entries.
 
 ### Wire key placement
 
