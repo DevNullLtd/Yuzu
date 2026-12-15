@@ -250,6 +250,28 @@ struct KindOutcome {
     Stop stop{Stop::complete};
 };
 
+/// One kind's part of the state a pass keeps between slices: its first cause so far, whether it is still
+/// open (a kind closed by its row cap stays closed), the rows it has been offered, and the rows of the
+/// anchor application the position lies inside (the quota of one anchor continues across a cut).
+struct KindCarry {
+    Stop stop{Stop::complete};
+    bool open{true};
+    std::uint64_t rows{0};
+    std::uint32_t anchor_rows{0};
+    bool operator==(const KindCarry&) const = default;
+};
+
+/// What a pass keeps between slices besides the walker's own Position (which is one top-level root's):
+/// the top-level root in progress (its place in the start order), which of the plan's distinct roots
+/// have begun (a nested root begun in an earlier slice is never walked twice) and each kind's carry.
+struct WalkCarry {
+    std::uint32_t order_pos{0};
+    std::vector<bool> started;
+    std::array<KindCarry, kMaxWalkKinds> kinds{};
+    std::uint8_t kind_count{0};
+    bool operator==(const WalkCarry&) const = default;
+};
+
 struct SharedWalkResult {
     std::array<KindOutcome, kMaxWalkKinds> kinds;
     std::size_t entries{0}; // every entry examined, counted once whichever kinds wanted it
