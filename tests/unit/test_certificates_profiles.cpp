@@ -638,3 +638,15 @@ TEST_CASE("profiles: a data element with a child that is no text, and one past t
         CHECK(yuzu::test::WipeProbe::every_record_zero());
     }
 }
+
+TEST_CASE("profiles: a refused decode leaves the gathered text and the partial decode wiped", "[certificates][profiles][wipe]") {
+    const yuzu::test::WipeProbe probe;
+    Profile out;
+    // three good characters before the one the decoder refuses: the decode has produced bytes when it gives up
+    const auto w = take_every_data_element(configuration(payload("com.apple.security.root", "<data>QUJD!REVG</data>\n")), out,
+                                           &yuzu::shared::base64_decode<yuzu::shared::SecretBytes>);
+    CHECK_FALSE(w.complete);
+    CHECK(out.certs.empty());
+    CHECK(yuzu::test::WipeProbe::count() >= 2); // the control: the text block and the decode's block were both held
+    CHECK(yuzu::test::WipeProbe::every_record_zero());
+}
