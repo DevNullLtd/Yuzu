@@ -77,8 +77,8 @@ namespace detail {
 /// Zeroes the string it holds when it goes out of scope, by every route.
 class ZeroOnExit {
   public:
-    explicit ZeroOnExit(std::string& s) noexcept;
-    ~ZeroOnExit();
+    explicit ZeroOnExit(std::string& s) noexcept : s_(s) {}
+    ~ZeroOnExit() { ::yuzu::secure_zero(s_); }
     ZeroOnExit(const ZeroOnExit&) = delete;
     ZeroOnExit& operator=(const ZeroOnExit&) = delete;
     ZeroOnExit(ZeroOnExit&&) = delete;
@@ -89,15 +89,123 @@ class ZeroOnExit {
 };
 
 /// Appends the RFC 4648 section 4 base64 text of `bytes` (with `=` padding) to `out`.
-void append_base64(std::string& out, std::string_view bytes);
+inline void append_base64(std::string& out, std::string_view bytes) {
+    constexpr std::string_view kAlphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const auto at = [&](std::size_t i) { return std::uint32_t{static_cast<unsigned char>(bytes[i])}; };
+    std::size_t i = 0;
+    for (; i + 3 <= bytes.size(); i += 3) {
+        const std::uint32_t n = (at(i) << 16) | (at(i + 1) << 8) | at(i + 2);
+        out.push_back(kAlphabet[(n >> 18) & 0x3F]);
+        out.push_back(kAlphabet[(n >> 12) & 0x3F]);
+        out.push_back(kAlphabet[(n >> 6) & 0x3F]);
+        out.push_back(kAlphabet[n & 0x3F]);
+    }
+    const std::size_t rest = bytes.size() - i;
+    if (rest == 0)
+        return;
+    std::uint32_t n = at(i) << 16;
+    if (rest == 2)
+        n |= at(i + 1) << 8;
+    out.push_back(kAlphabet[(n >> 18) & 0x3F]);
+    out.push_back(kAlphabet[(n >> 12) & 0x3F]);
+    out.push_back(rest == 2 ? kAlphabet[(n >> 6) & 0x3F] : '=');
+    out.push_back('=');
+}
+
+/// A non-empty secret whose every byte is 0x21 to 0x7E (visible ASCII, no space).
+[[nodiscard]] inline bool visible_ascii_secret(std::span<const std::uint8_t> secret) noexcept {
+    if (secret.empty())
+        return false;
+    for (const auto b : secret) {
+        if (b < 0x21 || b > 0x7E)
+            return false;
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool has_header(const Headers& headers, std::string_view name) noexcept {
+    for (const auto& h : headers) {
+        if (ascii_iequals(h.first, name))
+            return true;
+    }
+    return false;
+}
+
+/// The value of the credential header for `scheme`, or the fault. `value` holds credential bytes
+/// and is zeroed by the caller's guard.
+[[nodiscard]] inline std::expected<void, InjectFault>
+build_value(AuthScheme scheme, const CredentialView& credential, std::string& value) {
+    switch (scheme) {
+    case AuthScheme::Basic: {
+        for (const auto b : credential.user) {
+            if (b == static_cast<std::uint8_t>(':'))
+                return std::unexpected(InjectFault::BasicUserColon);
+        }
+        if (credential.secret.empty())
+            return std::unexpected(InjectFault::BadCredentialBytes);
+        std::string joined;
+        const ZeroOnExit wipe_joined{joined};
+        joined.assign(credential.user.begin(), credential.user.end());
+        joined.push_back(':');
+        joined.append(credential.secret.begin(), credential.secret.end());
+        value = "Basic ";
+        append_base64(value, joined);
+        return {};
+    }
+    case AuthScheme::BearerStatic:
+        if (!visible_ascii_secret(credential.secret))
+            return std::unexpected(InjectFault::BadCredentialBytes);
+        value = "Bearer ";
+        value.append(credential.secret.begin(), credential.secret.end());
+        return {};
+    case AuthScheme::ApiKeyHeader:
+        if (!visible_ascii_secret(credential.secret))
+            return std::unexpected(InjectFault::BadCredentialBytes);
+        value.assign(credential.secret.begin(), credential.secret.end());
+        return {};
+    case AuthScheme::None:
+    case AuthScheme::kCount:
+        break;
+    }
+    return std::unexpected(InjectFault::Unimplemented);
+}
 
 } // namespace detail
 
 /// Adds the credential header to `request` as the file comment says. `auth` is what render()
 /// returned in RenderedRequest::auth (carried by PreparedSend). All or nothing.
-[[nodiscard]] std::expected<void, InjectFault>
+[[nodiscard]] inline std::expected<void, InjectFault>
 inject_credential(PreparedRequest& request, const AuthInjection& auth,
-                  const CredentialView& credential);
+                  const CredentialView& credential) {
+    std::string_view name;
+    switch (auth.scheme) {
+    case AuthScheme::None:
+        return {};
+    case AuthScheme::Basic:
+    case AuthScheme::BearerStatic:
+        name = "Authorization";
+        break;
+    case AuthScheme::ApiKeyHeader:
+        if (!is_request_header_name(auth.header_name) || header_reserved(auth.header_name))
+            return std::unexpected(InjectFault::BadHeaderName);
+        name = auth.header_name;
+        break;
+    case AuthScheme::kCount:
+        break;
+    }
+    if (name.empty())
+        return std::unexpected(InjectFault::Unimplemented);
+    if (detail::has_header(request.headers, name))
+        return std::unexpected(InjectFault::HeaderPresent);
+
+    std::string value;
+    const detail::ZeroOnExit wipe_value{value};
+    if (auto built = detail::build_value(auth.scheme, credential, value); !built.has_value())
+        return built;
+    request.headers.emplace_back(std::string{name}, std::move(value));
+    return {};
+}
 
 // --- contract rows ---------------------------------------------------------------------------
 // One table per enum that inject_credential dispatches on. rows_complete proves each enumerator
