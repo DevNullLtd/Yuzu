@@ -178,6 +178,19 @@ TEST_CASE("native scan: the section cap, the anchor cap and the deadline end the
     }
 }
 
+TEST_CASE("native scan: the budget counts from clock_start", "[runtime][component_native_scan][budget][components]") {
+    MemTree tree;
+    tree.add_file("/opt/acme/lib/libwidget.so.1.2", "x");
+    tree.list_step = 2s;
+    WalkLimits limits = native_limits();
+    limits.max_wall = 10s;
+    limits.clock_start = tree.clock - 9s;
+    int calls = 0;
+    const auto r = run(tree, linux_policy(), CountingParse{&calls}, limits);
+    CHECK(r.stop == Stop::budget_time);
+    CHECK(r.elapsed_ms >= 11000);
+}
+
 TEST_CASE("native scan: an excluded directory is not listed, is counted, and is reported on a complete scan",
           "[runtime][component_native_scan][components]") {
     MemTree tree;

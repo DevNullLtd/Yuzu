@@ -37,6 +37,7 @@
 using namespace yuzu::components;
 using namespace yuzu::components::fixture;
 using namespace std::chrono_literals;
+using yuzu::shared::fs_walk::ListFloor;
 
 namespace {
 
@@ -611,14 +612,15 @@ TEST_CASE("python roots: a parent listing cut at the entry cap is offered as a r
     // MUTATION: ignoring ListResult::truncated in make_child_lister keeps python3.12 as a root and drops
     // the parent, so a partial set of names would read as the whole one.
     std::size_t cap_seen = 0;
-    const auto list = [&cap_seen](const std::string&, std::size_t cap) {
+    const auto list = [&cap_seen](const std::string&, const ListFloor&, std::size_t cap,
+                                  const std::function<bool()>&) {
         cap_seen = cap;
         ListResult r;
         r.entries = {{"python3.12", DirEntry::Type::dir}}; // what the cut listing happened to hold
         r.truncated = true;
         return r;
     };
-    const auto lister = make_child_lister(list);
+    const auto lister = make_child_lister(list, [] { return false; });
     CHECK_FALSE(lister("/usr/local/lib").has_value());
     CHECK(cap_seen == 50000); // the walk's own per-directory cap, as a literal
 
@@ -634,12 +636,20 @@ TEST_CASE("python roots: the live lister keeps directories, links and network mo
     ListResult whole;
     whole.entries = {{"python3.10", Type::dir},   {"python3.11", Type::link},       {"python3.12", Type::network_mount},
                      {"python3.13", Type::file},  {"python3.14", Type::other}};
-    const auto lister = make_child_lister([&](const std::string&, std::size_t) { return whole; });
+    const auto never = [] { return false; };
+    const auto lister = make_child_lister(
+        [&](const std::string&, const ListFloor&, std::size_t, const std::function<bool()>&) { return whole; },
+        never);
     CHECK(lister("/x") == std::optional<std::vector<std::string>>{{"python3.10", "python3.11", "python3.12"}});
 
     ListResult failed;
     failed.error = true;
-    CHECK_FALSE(make_child_lister([&](const std::string&, std::size_t) { return failed; })("/x").has_value());
+    CHECK_FALSE(make_child_lister(
+                    [&](const std::string&, const ListFloor&, std::size_t, const std::function<bool()>&) {
+                        return failed;
+                    },
+                    never)("/x")
+                    .has_value());
 
     // A python3.N that is itself a network mount is never opened here, but it must be counted as skipped.
     const auto roots = python_candidate_roots(lister);
@@ -653,7 +663,61 @@ TEST_CASE("python roots: the live lister keeps directories, links and network mo
     for (const auto& m : mounts)
         CHECK(std::ranges::find(t.roots, m) == t.roots.end());
 }
+
+TEST_CASE("python roots: the lister hands its stop to the listing, and a listing the stop cut yields no names",
+          "[runtime][component_pkg_scan][posix][components]") {
+    // MUTATION: passing an empty stop to list_page (or ignoring ListError::interrupted) keeps the names the
+    // cut page held, so a partial root set would read as the whole one.
+    bool stop_now = false;
+    int asked = 0;
+    const auto list = [&](const std::string&, const ListFloor&, std::size_t, const std::function<bool()>& stop) {
+        ++asked;
+        ListResult r;
+        r.entries = {{"python3.12", DirEntry::Type::dir}};
+        if (stop && stop()) {
+            r.error = true;
+            r.cause = ListError::interrupted;
+        }
+        return r;
+    };
+    const auto lister = make_child_lister(list, [&] { return stop_now; });
+    CHECK(lister("/usr/local/lib").has_value());
+    stop_now = true;
+    CHECK_FALSE(lister("/usr/local/lib").has_value());
+    CHECK(asked == 2);
+
+    // A cut that the leg reports without the error flag is still no set of names.
+    const auto quiet = make_child_lister(
+        [](const std::string&, const ListFloor&, std::size_t, const std::function<bool()>&) {
+            ListResult r;
+            r.entries = {{"python3.12", DirEntry::Type::dir}};
+            r.cause = ListError::interrupted;
+            return r;
+        },
+        [] { return false; });
+    CHECK_FALSE(quiet("/usr/local/lib").has_value());
+
+    // The parent is then offered as a root, as for any listing that failed.
+    const auto roots = python_candidate_roots(lister);
+    for (const auto& root : roots)
+        CHECK_FALSE(root.ends_with("/python3.12"));
+}
 #endif
+
+TEST_CASE("pkg scan: the budget counts from clock_start for python and node alike",
+          "[runtime][component_pkg_scan][budget][components]") {
+    for (const bool python : {true, false}) {
+        MemTree tree;
+        tree.add_file("/r/lib/python3.12/site-packages/requests-2.31.0.dist-info/METADATA", kPyMeta);
+        tree.list_step = 2s;
+        WalkLimits limits = python ? python_limits() : WalkLimits{};
+        limits.max_wall = 10s;
+        limits.clock_start = tree.clock - 9s;
+        const auto r = python ? py(tree, limits) : nd(tree, limits);
+        CHECK(r.stop == Stop::budget_time);
+        CHECK(r.elapsed_ms >= 11000);
+    }
+}
 
 TEST_CASE("pkg scan: the text of the rows is bounded, and the bound is its own cause",
           "[runtime][component_pkg_scan][components]") {

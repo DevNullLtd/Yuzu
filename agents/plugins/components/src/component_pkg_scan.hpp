@@ -171,7 +171,7 @@ template <class Read>
 [[nodiscard]] inline ScanResult scan_pkg(std::span<const std::string> roots, const WalkLimits& limits,
                                          const FsOps& fs, const WalkPolicy& policy, const Read& read) {
     ScanResult out;
-    const auto started = fs.now();
+    const auto started = limits.clock_start.value_or(fs.now());
     const auto deadline = started + limits.max_wall;
 
     // At most one row per candidate, and the walk already holds its candidates to the section and

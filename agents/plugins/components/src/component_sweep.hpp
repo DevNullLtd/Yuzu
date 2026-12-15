@@ -101,6 +101,7 @@ static_assert(kKindActions.size() == kKinds);
 /// The bounds of one cycle. Each kind's depth and row caps are its action's.
 struct SweepLimits {
     std::chrono::seconds max_wall{45};
+    std::optional<std::chrono::steady_clock::time_point> clock_start; // as WalkLimits::clock_start
     std::size_t max_entries{400000};
     std::size_t max_dir_entries{50000};
     std::size_t max_rows{20000};
@@ -166,7 +167,7 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
       std::span<const std::string> root_order, const SweepReaders& readers, const FsOps& fs,
       const SweepLimits& limits = {}) {
     SweepResult out;
-    const auto started = fs.now();
+    const auto started = limits.clock_start.value_or(fs.now());
     const auto deadline = started + limits.max_wall;
     const FsOps bounded = deadline_bounded(fs, deadline);
 

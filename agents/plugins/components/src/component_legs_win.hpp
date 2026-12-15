@@ -257,7 +257,9 @@ using yuzu::shared::fs_walk::live_drive_class;
 [[nodiscard]] FsOps make_fs_ops(const Targets& targets, const DriveClassTest& drive_class);
 
 /// The live sweep targets: plan_windows_sweep_targets over scan_targets (SweepTargets' slot order).
-[[nodiscard]] SweepTargets sweep_targets(const std::array<bool, 4>& requested);
+/// The Windows leg lists no python parent, so `deadline` bounds nothing here.
+[[nodiscard]] SweepTargets sweep_targets(const std::array<bool, 4>& requested,
+                                         std::chrono::steady_clock::time_point deadline);
 
 } // namespace yuzu::components
 

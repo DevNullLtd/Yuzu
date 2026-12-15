@@ -105,9 +105,11 @@ using yuzu::shared::fs_walk::read_mount_entries_stream;
 /// mount; a test passes a fake, so python_candidate_roots stays unit-testable without touching the host.
 using ChildLister = std::function<std::optional<std::vector<std::string>>(const std::string& dir)>;
 
-/// The ChildLister over a directory-listing function (the live one is PosixFs::list; a test passes a
-/// fake): nullopt for a listing that failed or was cut at the per-directory cap.
-[[nodiscard]] ChildLister make_child_lister(const decltype(FsOps::list)& list);
+/// The ChildLister over a page-listing function (the live one is PosixFs::list_page; a test passes a
+/// fake), reading the first page of at most the walk's per-directory cap with `stop` asked while it is
+/// read: nullopt for a listing that failed, was cut at the cap, or was stopped (`stop` true abandons the
+/// page). The live `stop` is the walk's deadline, so a parent on a slow volume cannot outlast the budget.
+[[nodiscard]] ChildLister make_child_lister(const decltype(FsOps::list_page)& list_page, std::function<bool()> stop);
 
 /// The machine roots the `python` action walks, in walk order. A Python install is a directory
 /// `python3` or `python3.<digits>` beside the libraries, and the scan wants the distributions inside it,
@@ -174,8 +176,10 @@ using MountTableReader = std::function<std::optional<std::vector<std::string>>()
 /// python_candidate_roots needs goes through the leg with that table's mounts, so a parent on or under a
 /// network mount is never opened; an unreadable table lists nothing and yields no roots, as for scan.
 /// A parent that fails to list is offered to the root checks as a candidate, so the roots then take the
-/// same link refusal and network-mount skip, counted, as every other action.
-[[nodiscard]] Targets scan_python_targets();
+/// same link refusal and network-mount skip, counted, as every other action. `deadline` is the walk's
+/// (the clock starts before this planning): a parent listing still running at it is abandoned, which
+/// reads as a parent that failed to list.
+[[nodiscard]] Targets scan_python_targets(std::chrono::steady_clock::time_point deadline);
 
 /// scan_targets for the `node` action: node_candidate_roots() against the live mount table.
 [[nodiscard]] Targets scan_node_targets();
@@ -190,8 +194,9 @@ sweep_targets(const std::array<std::optional<std::vector<std::string>>, 4>& cand
 
 /// The live sweep targets: one read of the mount table, then the candidate roots of each requested kind
 /// (SweepTargets' slot order) planned against it. The python parent listing goes through the leg with
-/// that table's mounts, as in scan_python_targets; an unreadable table lists nothing.
-[[nodiscard]] SweepTargets sweep_targets(const std::array<bool, 4>& requested);
+/// that table's mounts and under `deadline`, as in scan_python_targets; an unreadable table lists nothing.
+[[nodiscard]] SweepTargets sweep_targets(const std::array<bool, 4>& requested,
+                                         std::chrono::steady_clock::time_point deadline);
 
 /// The order the sweep walks the top-level roots of all kinds in, cheapest first:
 /// Linux /usr/lib/jvm, /usr/share/java, /usr/share/maven, /usr/lib/node_modules, /usr/local/lib,

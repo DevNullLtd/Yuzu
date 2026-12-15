@@ -54,7 +54,7 @@ Targets scan_native_targets() {
     return scan_targets();
 }
 
-SweepTargets sweep_targets(const std::array<bool, 4>& requested) {
+SweepTargets sweep_targets(const std::array<bool, 4>& requested, std::chrono::steady_clock::time_point /*deadline*/) {
     return plan_windows_sweep_targets(requested, [] { return scan_targets(); });
 }
 

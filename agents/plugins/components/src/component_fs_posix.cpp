@@ -47,6 +47,17 @@ namespace {
     return normalise_mounts(*whole);
 }
 
+// The leg's first-page listing, as the python parent lister reads it.
+[[nodiscard]] decltype(FsOps::list_page) page_lister(const PosixFs& fs) {
+    return [&fs](const std::string& dir, const yuzu::shared::fs_walk::ListFloor& floor, std::size_t cap,
+                 const std::function<bool()>& stop) { return fs.list_page(dir, floor, cap, stop); };
+}
+
+// The stop hook of a listing made before the walk: true once the one walk clock has reached `deadline`.
+[[nodiscard]] std::function<bool()> past(std::chrono::steady_clock::time_point deadline) {
+    return [deadline] { return std::chrono::steady_clock::now() >= deadline; };
+}
+
 } // namespace
 
 std::vector<std::string> candidate_roots() {
@@ -193,13 +204,14 @@ Targets scan_native_targets() {
     return scan_targets(native_candidate_roots(), read_network_mounts);
 }
 
-ChildLister make_child_lister(const decltype(FsOps::list)& list) {
-    return [list](const std::string& dir) -> std::optional<std::vector<std::string>> {
-        const ListResult lr = list(dir, WalkLimits{}.max_dir_entries);
+ChildLister make_child_lister(const decltype(FsOps::list_page)& list_page, std::function<bool()> stop) {
+    return [list_page, stop = std::move(stop)](const std::string& dir) -> std::optional<std::vector<std::string>> {
+        const ListResult lr = list_page(dir, yuzu::shared::fs_walk::ListFloor{}, WalkLimits{}.max_dir_entries, stop);
         // A listing cut at the walk's per-directory cap holds only some of the python3.N names, and the
-        // walk reports the same cut as dir_truncated. Offering the parent as a root in their place makes
-        // the answer say so; a partial root set must never read as the whole one.
-        if (lr.error || lr.truncated)
+        // walk reports the same cut as dir_truncated; one the deadline stopped holds only the names read
+        // before it. Offering the parent as a root in their place makes the answer say so; a partial root
+        // set must never read as the whole one.
+        if (lr.error || lr.truncated || lr.cause == ListError::interrupted)
             return std::nullopt;
         std::vector<std::string> names;
         for (const auto& e : lr.entries)
@@ -212,13 +224,12 @@ ChildLister make_child_lister(const decltype(FsOps::list)& list) {
     };
 }
 
-Targets scan_python_targets() {
+Targets scan_python_targets(std::chrono::steady_clock::time_point deadline) {
     const auto mounts = read_network_mounts();
     if (!mounts)
         return scan_targets({}, [] { return std::nullopt; }); // no table, no listing: reported as unreadable
     const PosixFs fs{*mounts};
-    const ChildLister children = make_child_lister(
-        [&fs](const std::string& dir, std::size_t cap) { return fs.list(dir, cap); });
+    const ChildLister children = make_child_lister(page_lister(fs), past(deadline));
     return scan_targets(python_candidate_roots(children), [&mounts] { return mounts; });
 }
 
@@ -252,7 +263,7 @@ SweepTargets sweep_targets(const std::array<std::optional<std::vector<std::strin
     return out;
 }
 
-SweepTargets sweep_targets(const std::array<bool, 4>& requested) {
+SweepTargets sweep_targets(const std::array<bool, 4>& requested, std::chrono::steady_clock::time_point deadline) {
     const auto mounts = read_network_mounts();
     std::array<std::optional<std::vector<std::string>>, 4> candidates;
     if (requested[0])
@@ -261,8 +272,7 @@ SweepTargets sweep_targets(const std::array<bool, 4>& requested) {
         candidates[1].emplace(); // no table, no listing: reported as unreadable
         if (mounts) {
             const PosixFs fs{*mounts};
-            candidates[1] = python_candidate_roots(make_child_lister(
-                [&fs](const std::string& dir, std::size_t cap) { return fs.list(dir, cap); }));
+            candidates[1] = python_candidate_roots(make_child_lister(page_lister(fs), past(deadline)));
         }
     }
     if (requested[2])

@@ -681,6 +681,27 @@ TEST_CASE("scan: one deadline covers the archive phase, and no archive is opened
     }
 }
 
+TEST_CASE("scan: the budget counts from clock_start, so the time spent planning the roots is inside it",
+          "[runtime][component_scan][budget][components]") {
+    // MUTATION: starting the clock at the walk (ignoring clock_start) leaves the whole budget to the walk,
+    // so this scan is complete and reports 2000 ms.
+    MemTree tree;
+    tree.add_file("/opt/a/lib-1.0.jar", build_zip({stored("x", "y")}).bytes);
+    tree.list_step = 2s;
+    WalkLimits limits;
+    limits.max_wall = 10s;
+    limits.clock_start = tree.clock - 9s; // nine seconds of planning came first
+    const auto r = run(tree, {"/opt"}, limits);
+    CHECK(r.stop == Stop::budget_time);
+    CHECK(r.elapsed_ms >= 11000); // the planning is in the reported time too
+
+    MemTree fresh;
+    fresh.add_file("/opt/a/lib-1.0.jar", build_zip({stored("x", "y")}).bytes);
+    fresh.list_step = 2s;
+    limits.clock_start.reset();
+    CHECK(run(fresh, {"/opt"}, limits).stop == Stop::complete);
+}
+
 TEST_CASE("scan: every archive is opened once and read only through that view", "[runtime][component_scan][components]") {
     MemTree tree;
     tree.add_file("/opt/a/one.jar",

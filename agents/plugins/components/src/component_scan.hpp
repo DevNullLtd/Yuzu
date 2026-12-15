@@ -9,8 +9,8 @@
  * in-memory tree and a fake clock. The one non-std dependency is zlib, for raw inflate of at most
  * two small entries per archive.
  *
- * ONE DEADLINE. scan() computes fs.now() + limits.max_wall once, hands it to walk(), and checks the
- * same instant before every archive, so the budget covers the walk, the archive reads, the inflate
+ * ONE DEADLINE. scan() computes (limits.clock_start, else fs.now()) + limits.max_wall once, hands it to
+ * the walk, and checks the same instant before every archive, so the budget covers the walk, the archive reads, the inflate
  * and the parsing together. Expiry in either phase is Stop::budget_time. The check sits between
  * archives and once more on the final clock read, so the last archive running past the deadline is
  * seen too: one archive's reads are not interrupted (they are bounded by the 16 MiB directory cap and
@@ -437,7 +437,7 @@ bool read_java(const Candidate& c, const FsOps& fs, Add&& add, Record&& record) 
 [[nodiscard]] inline ScanResult scan(std::span<const std::string> roots, const WalkLimits& limits,
                                      const FsOps& fs, const WalkPolicy& policy = {}) {
     ScanResult out;
-    const auto started = fs.now();
+    const auto started = limits.clock_start.value_or(fs.now());
     const auto deadline = started + limits.max_wall;
 
     scan_detail::AnchorQuota quota{limits.max_rows_per_anchor, {}};

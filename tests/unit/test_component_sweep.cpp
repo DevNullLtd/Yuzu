@@ -356,6 +356,19 @@ TEST_CASE("sweep: one deadline; the rows read before it are kept",
     CHECK(r.elapsed_ms == 60000);
 }
 
+TEST_CASE("sweep: the budget counts from clock_start, so the time spent planning the roots is inside it",
+          "[runtime][component_sweep][components]") {
+    MemTree tree;
+    tree.add_file("/r/a/a-1.0.jar", jar());
+    tree.list_step = 2s;
+    SweepLimits limits;
+    limits.max_wall = 10s;
+    limits.clock_start = tree.clock - 9s;
+    const auto r = run(tree, {{{"/r"}, {}, {}, {}}}, limits);
+    CHECK(r.shared_stop == Stop::budget_time);
+    CHECK(r.elapsed_ms >= 11000);
+}
+
 TEST_CASE("sweep: a deadline already passed lists nothing and every kind answers budget_time",
           "[runtime][component_sweep][components]") {
     MemTree tree;

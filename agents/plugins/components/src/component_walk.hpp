@@ -63,6 +63,7 @@
 #include <cstdint>
 #include <limits>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -97,6 +98,10 @@ namespace walk_detail = yuzu::shared::fs_walk::walk_detail;
 struct WalkLimits {
     std::size_t max_entries{400000};
     std::chrono::seconds max_wall{45}; // the scan turns this into the deadline it passes to walk_kinds()
+    // The instant max_wall counts from. A caller that plans the roots first (the plugin reads the mount
+    // table and lists the python parents) sets it before that work, so the planning is inside the budget
+    // and in elapsed_ms; unset, the budget starts when the walk does.
+    std::optional<std::chrono::steady_clock::time_point> clock_start;
     std::size_t max_rows_per_anchor{3000};
     std::size_t max_rows{20000};
     std::size_t max_depth{32};

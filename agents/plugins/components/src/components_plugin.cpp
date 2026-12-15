@@ -73,6 +73,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <optional>
 #include <string>
@@ -340,6 +341,9 @@ public:
                 ctx.write_output(std::string{"unknown action: "} + yuzu::util::safe_output_field(action));
                 return 1;
             }
+            // The one walk clock starts here, before the mount table is read and the roots are planned
+            // (the python parents are listed), so that work is inside the budget and the reported time.
+            const auto began = std::chrono::steady_clock::now();
             const auto make_fs = [](const ci::Targets& x) { return ci::make_fs_ops(x); };
             // Pruning package source trees is the design of python and node, not a gap: the count is
             // logged once per dispatch and never reaches the status row.
@@ -356,7 +360,9 @@ public:
                     ctx.write_output(std::string{"unknown kind: "} + yuzu::util::safe_output_field(*value));
                     return 1;
                 }
-                const ci::SweepTargets st = ci::sweep_targets(*requested);
+                ci::SweepLimits limits;
+                limits.clock_start = began;
+                const ci::SweepTargets st = ci::sweep_targets(*requested, began + limits.max_wall);
 #if defined(_WIN32)
                 const std::vector<std::string> order; // the two Program Files trees, in kind order
 #else
@@ -364,7 +370,7 @@ public:
 #endif
                 const ci::SweepReaders readers{scan_policy(st.all), native_policy(st.all), kNativeParse};
                 const ci::SweepAnswer a =
-                    ci::answer_sweep(kOs, *requested, st, order, make_fs, readers, log_pruned);
+                    ci::answer_sweep(kOs, *requested, st, order, make_fs, readers, log_pruned, limits);
                 yuzu::PluginContext pctx{plugin_ctx_};
                 ci::emit_sweep(ctx, plugin_ctx_ != nullptr ? &pctx : nullptr, a, wrote);
                 return 0; // a degraded read is never a failed command
@@ -377,8 +383,12 @@ public:
             if (action == ci::kPythonAction || action == ci::kNodeAction) {
                 // No heartbeat keys, as for native.
                 const bool py = action == ci::kPythonAction;
-                const ci::Answer a = py ? ci::answer_python(kOs, ci::scan_python_targets(), make_fs, log_pruned)
-                                        : ci::answer_node(kOs, ci::scan_node_targets(), make_fs, log_pruned);
+                ci::WalkLimits limits = py ? ci::python_limits() : ci::WalkLimits{};
+                limits.clock_start = began;
+                const ci::Answer a =
+                    py ? ci::answer_python(kOs, ci::scan_python_targets(began + limits.max_wall), make_fs,
+                                           log_pruned, limits)
+                       : ci::answer_node(kOs, ci::scan_node_targets(), make_fs, log_pruned, limits);
                 ci::emit_answer(ctx, static_cast<yuzu::PluginContext*>(nullptr), a, wrote);
                 return 0;
             }
@@ -386,13 +396,16 @@ public:
             if (action == ci::kNativeAction) {
                 // No heartbeat keys: java and sweep use all 8 keys a plugin may publish.
                 const ci::Targets nt = ci::scan_native_targets();
-                const ci::Answer a = ci::answer_native(kOs, nt, make_fs, ci::native_limits(), native_policy(nt),
-                                                       kNativeParse);
+                ci::WalkLimits limits = ci::native_limits();
+                limits.clock_start = began;
+                const ci::Answer a = ci::answer_native(kOs, nt, make_fs, limits, native_policy(nt), kNativeParse);
                 ci::emit_answer(ctx, static_cast<yuzu::PluginContext*>(nullptr), a, wrote);
                 return 0;
             }
             const ci::Targets t = ci::scan_targets();
-            const ci::Answer a = ci::answer_scan(kOs, t, make_fs, ci::WalkLimits{}, scan_policy(t));
+            ci::WalkLimits limits;
+            limits.clock_start = began;
+            const ci::Answer a = ci::answer_scan(kOs, t, make_fs, limits, scan_policy(t));
             // The cost of this scan, published by the agent as yuzu.plugin.components.* tags.
             yuzu::PluginContext pctx{plugin_ctx_};
             ci::emit_answer(ctx, plugin_ctx_ != nullptr ? &pctx : nullptr, a, wrote);

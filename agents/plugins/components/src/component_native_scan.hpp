@@ -103,7 +103,7 @@ inline void read_native(const Candidate& c, const FsOps& fs, const NativeParse& 
 [[nodiscard]] inline ScanResult scan_native(std::span<const std::string> roots, const WalkLimits& limits,
                                             const FsOps& fs, const WalkPolicy& policy, const NativeParse& parse) {
     ScanResult out;
-    const auto started = fs.now();
+    const auto started = limits.clock_start.value_or(fs.now());
     const auto deadline = started + limits.max_wall;
 
     // The deadline holds inside a parse: a read after it answers nullopt, which the shared readers
