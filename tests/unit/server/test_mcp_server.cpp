@@ -22734,6 +22734,11 @@ struct McpTargetsRig {
     }
 };
 
+yuzu::server::authz::VisibleSet mcp_visible(std::initializer_list<const char*> ids) {
+    return yuzu::server::authz::VisibleSet{
+        std::unordered_set<std::string>(ids.begin(), ids.end())};
+}
+
 std::vector<std::string> mcp_target_ids(const nlohmann::json& page) {
     std::vector<std::string> ids;
     for (const auto& t : page.at("targets"))
@@ -22788,6 +22793,108 @@ TEST_CASE("MCP get_execution_targets: a lost audit row serves no rows",
     CHECK(envelope.at("error").at("data").at("retry_after_ms") == 5000);
     CHECK_FALSE(envelope.at("error").at("data").contains("audit_persisted"));
     CHECK(envelope.dump().find("agent-secret") == std::string::npos);
+}
+
+TEST_CASE("MCP get_execution_targets: a confined caller sees exactly its visible agents, never-"
+          "reached ones included",
+          "[pg][mcp][integration][execution][targets][scope]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    rig.scope = mcp_visible({"a1", "a2"});
+    // a1 was contacted and answered; a2 was recorded offline (no status row, ever); z1 is
+    // outside the caller's scope. Someone else dispatched the run.
+    const auto id = rig.make_run("carol", {{"a1", TargetDisposition::Contacted},
+                                           {"a2", TargetDisposition::Offline},
+                                           {"z1", TargetDisposition::Offline}});
+    yuzu::server::AgentExecStatus status;
+    status.agent_id = "a1";
+    status.status = "success";
+    status.completed_at = 1;
+    REQUIRE(rig.tracker.update_agent_status(id, status));
+
+    const auto page = rig.page({{"execution_id", id}});
+    CHECK(mcp_target_ids(page) == std::vector<std::string>{"a1", "a2"});
+    CHECK(page.at("population").is_null()); // describes the whole run, not the caller's part
+    CHECK(page.dump().find("z1") == std::string::npos);
+
+    // The only visible device was never reached: its target row is what admits the caller.
+    rig.scope = mcp_visible({"a2"});
+    const auto offline_only = rig.make_run("carol", {{"a2", TargetDisposition::Offline},
+                                                     {"z1", TargetDisposition::Contacted}});
+    CHECK(mcp_target_ids(rig.page({{"execution_id", offline_only}})) ==
+          std::vector<std::string>{"a2"});
+}
+
+TEST_CASE("MCP get_execution_targets: scope and filters apply before the page limit",
+          "[pg][mcp][integration][execution][targets][scope]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    rig.scope = mcp_visible({"m1", "m2"});
+    const auto id = rig.make_run("carol", {{"a0", TargetDisposition::Offline},
+                                           {"m1", TargetDisposition::Contacted},
+                                           {"m2", TargetDisposition::Offline},
+                                           {"z1", TargetDisposition::Offline},
+                                           {"z2", TargetDisposition::Offline}});
+
+    // Out-of-scope rows before the first and after the last visible row occupy no slot and do
+    // not make the page "more".
+    const auto page = rig.page({{"execution_id", id}, {"limit", 2}});
+    CHECK(mcp_target_ids(page) == std::vector<std::string>{"m1", "m2"});
+    CHECK(page.at("has_more") == false);
+    CHECK(page.at("next_cursor") == "");
+
+    const auto offline =
+        rig.page({{"execution_id", id}, {"disposition", {"offline"}}, {"limit", 1}});
+    CHECK(mcp_target_ids(offline) == std::vector<std::string>{"m2"});
+    CHECK(offline.at("has_more") == false);
+}
+
+TEST_CASE("MCP get_execution_targets: a confined dispatcher who can see none of the targets gets "
+          "an empty page",
+          "[pg][mcp][integration][execution][targets][scope]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    rig.scope = mcp_visible({"a1"});
+    const auto id = rig.make_run("bob", {{"z1", TargetDisposition::Offline},
+                                         {"z2", TargetDisposition::Withheld}});
+
+    const auto page = rig.page({{"execution_id", id}});
+    CHECK(page.at("targets").empty());
+    CHECK(page.at("has_more") == false);
+    CHECK(page.at("population").is_null());
+    CHECK(page.at("targets_state") == "recorded");
+    CHECK(page.dump().find("z1") == std::string::npos);
+    CHECK(page.dump().find("z2") == std::string::npos);
+}
+
+TEST_CASE("MCP get_execution_targets: a service-scoped token is admitted by an in-scope target "
+          "row and never by its minting account",
+          "[pg][mcp][integration][execution][targets][scope]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "mina"; // the MINTING account
+    rig.ts.mock_token_scope_service = "A";
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    rig.scope = mcp_visible({"a1"});
+    const auto minters_run = rig.make_run("mina", {{"z1", TargetDisposition::Offline}});
+    const auto refused = rig.call({{"execution_id", minters_run}});
+    REQUIRE(refused.contains("error"));
+    CHECK(refused.at("error").at("message") == "Execution not found: " + minters_run);
+
+    const auto mixed = rig.make_run("carol", {{"a1", TargetDisposition::Offline},
+                                              {"z1", TargetDisposition::Offline}});
+    CHECK(mcp_target_ids(rig.page({{"execution_id", mixed}})) ==
+          std::vector<std::string>{"a1"});
+
+    // A service scope with no tagged agent is admitted with an empty scope: it sees nothing.
+    rig.scope = yuzu::server::authz::deny_all();
+    CHECK(rig.call({{"execution_id", mixed}}).contains("error"));
 }
 
 // #4030 Gate 8 fix: get_workflow_execution had ZERO prior MCP-level test
