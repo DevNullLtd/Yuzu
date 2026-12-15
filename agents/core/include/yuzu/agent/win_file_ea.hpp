@@ -136,8 +136,9 @@ inline constexpr std::size_t kFileTagEaMaxValueBytes = 128;
 /// The one size of the buffer an attribute query answers into: a record for a value of the cap and the
 /// longest name the file keeps fit with room to spare. It is never resized.
 inline constexpr std::size_t kEaQueryBufferBytes = 512;
-/// The deadline every call is clamped to. The calls take milliseconds on a healthy volume; the figure is
-/// recorded in ADR-3008 D6 with the volume, identity and load it was measured under.
+/// The deadline every call is clamped to. On one local NTFS volume the slowest of 200 reads took 0.65 ms and the
+/// slowest of 200 writes 0.31 ms; ADR-3008 D6 records that run and says what it did not measure (no pass under
+/// load, no ReFS, no network share, no standard-user token).
 inline constexpr std::chrono::milliseconds kFileEaDeadline{5000};
 
 /// Why a Completed call ended. Never collapsed: each cause keeps its own value.
