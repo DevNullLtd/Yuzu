@@ -201,6 +201,7 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
     // The page ceiling: nothing of the slice was kept and the position stands. A full store is not a walk that
     // cannot move, so it is no stall: the volume stays `enumerating` and the slice is tried again once room is
     // made, or at the next tick.
+    spdlog::warn("Imprint: the store is full; the slice was not stored");
     return SliceOutcome::no_space;
 }
 
