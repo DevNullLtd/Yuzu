@@ -548,7 +548,7 @@ struct NetworkSpelling {
         return fold(path) != fold(prefix) && under(fold(path), fold(prefix));
     };
 
-    // In scope: at or under the root, or containing it. One entry per mount point, the last one wins.
+    // In scope: at or under the root, or containing it.
     // One entry per listed spelling (trailing slashes dropped), the last one wins unless the earlier one is a
     // network mount, which a local entry never displaces. Spellings that differ by more are two mounts, each with
     // its own unit or row (a case-sensitive volume holds both; the network spellings still fold).
