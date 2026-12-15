@@ -59,8 +59,8 @@ questions, and **the F2 and F3 records must not be used to rank health-check des
 
 - The breaker cycled: open, then half-open about 10 s to 30 s later, then open again within 2 to 5 s, repeating
   about every 30 s until the fault was undone at about +400 s. One more half-open followed at +423 s, after the
-  undo, and the close was not observed [measured]. The code's defaults are a failure threshold of 5 and a reset timeout of 10 s that
-  backs off to a 30 s maximum (`yuzu_gw_upstream.erl:532-544`, `gateway/config/sys.config:32-34` [code]),
+  undo, and no close was observed in the samples [measured]. The code's defaults are a failure threshold of 5
+  and a reset timeout of 10 s that backs off to a 30 s maximum (`yuzu_gw_upstream.erl:532-544`, `gateway/config/sys.config:32-34` [code]),
   which agrees with the observed 10 s, 20 s and then 30 s spacing [inferred].
 - `/readyz` answers 200 while the breaker is half-open and 503 while it is open, for the rig's single upstream
   endpoint (`yuzu_gw_health.erl:268-282` [code]). The 23 samples where `/readyz` answered 200 fell during
