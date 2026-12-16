@@ -52,6 +52,7 @@
 namespace yuzu::file_search {
 
 inline constexpr std::string_view kSearchAction = "search";
+inline constexpr std::string_view kFindByHashAction = "find_by_hash";
 
 /// The name rule of the OS the plugin runs on. A function, not a value: building it allocates, so it is
 /// called inside the seam's try block.
@@ -86,22 +87,26 @@ inline void report_status(yuzu::CommandContext& ctx, const SliceResult& r) {
 /// `normalise` is the OS's root normaliser (the POSIX rule by default). `version` and `product` are the filter
 /// parameters ("" is none) and `product_supported` says whether this OS can answer a product filter.
 /// `approval_binding` is the server's reserved parameter of a first step it dispatched under an approval ("" is
-/// none); it is set on the parsed request for run_search_call.
+/// none); it is set on the parsed request for run_search_call. `sha256` is read for find_by_hash alone, which
+/// does not run without one.
 inline int execute_search(yuzu::CommandContext& ctx, std::string_view action, std::string_view root,
                           std::string_view pattern, std::string_view kinds, std::string_view cursor,
                           const SemanticsFn& semantics, const SliceFn& run, const AfterSliceFn& after,
                           std::string_view provenance_on_throw, RootNormaliser normalise = &normalise_root,
                           std::string_view version = {}, std::string_view product = {},
-                          bool product_supported = false, std::string_view approval_binding = {}) {
+                          bool product_supported = false, std::string_view approval_binding = {},
+                          std::string_view sha256 = {}) {
     try {
-        if (action != kSearchAction) {
+        const bool by_hash = action == kFindByHashAction;
+        if (action != kSearchAction && !by_hash) {
             std::string a{action};
             yuzu::shared::scrub_wire_bytes(a);
             ctx.write_output("unknown action: " + yuzu::util::safe_output_field(a));
             return 1;
         }
         auto req = parse_request(root, pattern, kinds, cursor, semantics(), normalise, version, product,
-                                 product_supported);
+                                 product_supported,
+                                 by_hash ? std::optional<std::string_view>{sha256} : std::nullopt);
         if (!req) {
             const std::string reason = to_token(req.error());
             ctx.write_output(format_search_row({.status = Status::invalid, .reason = reason}));

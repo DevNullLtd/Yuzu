@@ -1171,12 +1171,6 @@ constexpr YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1, "wintrust", nullptr},
     },
     {
-        "find_by_hash",
-        {YUZU_SUPPORT_SUPPORTED, 1, "std::filesystem+sha256_nofollow_fd", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "std::filesystem+sha256_nofollow_fd", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "std::filesystem+bcrypt", nullptr},
-    },
-    {
         "search_dir",
         {YUZU_SUPPORT_SUPPORTED, 1, "std::filesystem+std::regex", nullptr},
         {YUZU_SUPPORT_SUPPORTED, 1, "std::filesystem+std::regex", nullptr},

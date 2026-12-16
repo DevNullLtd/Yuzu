@@ -488,6 +488,31 @@ TEST_CASE("file_search request: every refusal is a closed token and costs no sys
     CHECK(std::string(to_token(RequestError::root_not_a_directory)) == "root_not_a_directory");
 }
 
+TEST_CASE("file_search request: a digest request needs 64 hex digits and takes no pattern",
+          "[file_search][file_search_driver][request]") {
+    const auto parse = [](std::string_view pattern, std::string_view kinds, std::string_view sha) {
+        return parse_request("/r", pattern, kinds, "", fsr::byte_exact(), &normalise_root, {}, {}, false, sha);
+    };
+    const std::string digest(64, 'a');
+    const auto upper = parse("", "", std::string(64, 'A'));
+    const auto lower = parse("", "", digest);
+    REQUIRE(upper.has_value());
+    REQUIRE(lower.has_value());
+    CHECK(upper->query.sha256 == digest); // held in lower case
+    CHECK(fsr::query_hash(upper->query) == fsr::query_hash(lower->query));
+    CHECK(fsr::query_hash(upper->query) != fsr::query_hash(parse("", "", std::string(64, 'b'))->query));
+    CHECK(fsr::evaluate(upper->query.pattern, "x") == fsr::Match::yes); // no pattern: every name
+    CHECK(parse("abc*", "", digest).has_value());
+    for (const std::string& bad : {std::string{}, std::string(63, 'a'), std::string(65, 'a'), std::string(63, 'a') + "g"}) {
+        const auto r = parse("abc*", "", bad);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(std::string_view{to_token(r.error())} == "bad_sha256");
+    }
+    CHECK(parse("", "directories", digest).error() == RequestError::filter_kinds);
+    // A request with no digest still needs its pattern.
+    CHECK(parse_request("/r", "", "", "", fsr::byte_exact()).error() == RequestError::missing_pattern);
+}
+
 TEST_CASE("file_search request: a good request is normalised", "[file_search][file_search_driver][request]") {
     const auto ok = [](std::string root, std::string kinds = "") {
         const auto r = parse_request(root, "abc*", kinds, "", fsr::byte_exact());

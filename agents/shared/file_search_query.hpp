@@ -120,6 +120,16 @@ public:
         return p;
     }
 
+    /// Every name, for a search that filters on content and was given no name pattern. compile() refuses
+    /// "*" from a caller.
+    [[nodiscard]] static Pattern any(const NameSemantics& sem) {
+        Pattern p;
+        p.canon_fn_ = sem.canon;
+        p.sem_id_ = sem.id;
+        p.canonical_ = "*";
+        return p;
+    }
+
     /// A plain yes or no; false ALSO when the name could not be evaluated (see evaluate). A caller
     /// that reports what it did not search uses evaluate().
     [[nodiscard]] bool matches(std::string_view raw_name) const {

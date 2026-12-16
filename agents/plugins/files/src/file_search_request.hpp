@@ -12,8 +12,8 @@
  *            parse_request: it answers the same canonical '/'-joined label shape. A root that is a link,
  *            missing or not a directory is the driver's to answer, from the leg, because that needs the
  *            filesystem.
- *   pattern  mandatory. The leaf-name glob of file_search_query.hpp ('*' and '?', no regex), compiled with
- *            the leg's name rule.
+ *   pattern  mandatory, except beside a digest, where an absent one matches every name. The leaf-name glob
+ *            of file_search_query.hpp ('*' and '?', no regex), compiled with the leg's name rule.
  *   kinds    files (default), directories or both.
  *   cursor   the token of the previous slice; empty for the first. Its length is bounded here, its
  *            content is decoded (and refused if forged) by the driver, which holds the query hash.
@@ -23,6 +23,8 @@
  *            compared ASCII-case-insensitively with the product name a file's header declares. Only where
  *            the OS shell can answer it (`product_supported`; Windows only).
  *            A filter is only for kinds=files.
+ *   sha256   the digest of a find_by_hash request, and then mandatory: 64 hex digits in either case, held in
+ *            lower case. Every other action passes none.
  *
  * ERROR TOKENS are a closed set: they are what the `search` trailer says on an invalid call, including
  * the three root tokens the driver emits from the leg's answer.
@@ -35,6 +37,7 @@
 
 #include <cstddef>
 #include <expected>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -58,6 +61,7 @@ enum class RequestError {
     bad_version,
     bad_product,
     product_unsupported, // the OS this agent runs on cannot answer a product filter
+    bad_sha256,          // a digest request without 64 hex digits
     filter_kinds,        // a version or product filter with kinds other than files
     // emitted by the driver from the leg's root_state, never by parse_request
     root_is_link,
@@ -99,6 +103,8 @@ enum class RequestError {
         return "bad_product";
     case RequestError::product_unsupported:
         return "product_unsupported";
+    case RequestError::bad_sha256:
+        return "bad_sha256";
     case RequestError::filter_kinds:
         return "filter_kinds";
     case RequestError::root_is_link:
@@ -157,15 +163,19 @@ using RootNormaliser = std::expected<std::string, RequestError> (*)(std::string_
 
 /// `version` and `product` are the raw filter parameters ("" is none). A filter this call refuses costs no
 /// system call, and one valid filter with kinds other than files is refused too (a directory has no header).
+/// `digest` is set by a request that filters on content: it then needs 64 hex digits and the pattern is optional.
 [[nodiscard]] inline std::expected<Request, RequestError>
 parse_request(std::string_view root, std::string_view pattern, std::string_view kinds, std::string_view cursor,
               const fsr::NameSemantics& semantics, RootNormaliser normalise = &normalise_root,
-              std::string_view version = {}, std::string_view product = {}, bool product_supported = false) {
+              std::string_view version = {}, std::string_view product = {}, bool product_supported = false,
+              std::optional<std::string_view> digest = std::nullopt) {
     auto r = root == fsr::kAllVolumesRoot ? std::expected<std::string, RequestError>(std::string(root)) : normalise(root);
     if (!r)
         return std::unexpected(r.error());
 
-    auto p = fsr::Pattern::compile(pattern, semantics);
+    auto p = digest && pattern.empty()
+                 ? std::expected<fsr::Pattern, fsr::PatternError>(fsr::Pattern::any(semantics))
+                 : fsr::Pattern::compile(pattern, semantics);
     if (!p) {
         switch (p.error()) {
         case fsr::PatternError::empty:
@@ -208,7 +218,12 @@ parse_request(std::string_view root, std::string_view pattern, std::string_view 
             return std::unexpected(RequestError::product_unsupported);
         query.product = fsr::fold_ascii(product);
     }
-    if (query.has_filter() && k != fsr::Kinds::files)
+    if (digest) {
+        query.sha256 = fsr::fold_ascii(*digest);
+        if (query.sha256.size() != 64 || query.sha256.find_first_not_of("0123456789abcdef") != std::string::npos)
+            return std::unexpected(RequestError::bad_sha256);
+    }
+    if ((query.has_filter() || !query.sha256.empty()) && k != fsr::Kinds::files)
         return std::unexpected(RequestError::filter_kinds);
 
     return Request{std::move(query), std::string(cursor), {}};

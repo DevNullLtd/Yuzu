@@ -7,11 +7,13 @@
  *               or both), cursor (the token of the previous slice; empty for the first), and the optional
  *               filters version and product. One call is one slice of the search: the caller loops on the
  *               cursor until a slice answers with none.
+ *   "find_by_hash" -- the same search with a digest filter: root, sha256 (mandatory, 64 hex digits), an
+ *               optional pattern, and cursor. Only a file with that SHA-256 is a match.
  *   "package_files" -- package (mandatory, one name per call), offset and list (to continue a cut answer).
  *               The files the dpkg and rpm databases list for the package, each with its size, time and
  *               extents. Linux only: macOS and Windows answer unsupported. No cursor.
  *   "exists", "list_dir", "file_hash", "create_temp", "create_temp_dir", "read", "get_acl",
- *   "get_signature", "find_by_hash", "search_dir", "get_version_info", "search_content", "replace",
+ *   "get_signature", "search_dir", "get_version_info", "search_content", "replace",
  *   "write_content", "append", "delete_lines" -- execute_file_action (files_actions.hpp), one call
  *               per command. init captures the agent's reserved paths before any of them can run.
  *
@@ -19,14 +21,15 @@
  * cursor rows, then exactly one `search` trailer last; package_files adds package and files rows and has no
  * cursor row (file_search_package.hpp). Names, types, sizes, times and extents: a matched file is opened for
  * its facts and read only when a version or product filter is present, and then only its executable header,
- * through one bounded agent-core function; no file content is returned or hashed.
+ * through one bounded agent-core function; no file content is returned, and only find_by_hash hashes it (through
+ * agent core's bounded chunk read).
  *
  * SHIPPED LEGS. search: Linux, macOS and Windows. package_files: Linux; its macOS and Windows legs are
  * declared planned. Every descriptor leg is declared unconditionally so the capability-matrix generator sees
  * a complete, stable shape. The plugin is ON by default on every OS (the
  * per-plugin kill switch still turns it off).
  *
- * THIS TU holds the two search descriptors (the path actions declare theirs in files_actions.cpp), init (the module pin and the context the heartbeat keys are written
+ * THIS TU holds the three search descriptors (the path actions declare theirs in files_actions.cpp), init (the module pin and the context the heartbeat keys are written
  * through), shutdown (stop and a bounded quiesce) and the two hooks a finished slice triggers: the heartbeat
  * counters and the log line. The execute body and its one try/catch are in file_search_execute.hpp
  * (package_files: both in file_search_package.hpp), the search's state machine in file_search_driver.hpp,
@@ -178,12 +181,37 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "planned: the action touches nothing and answers a partial coverage row and "
          "search|failed|unsupported"},
     },
+    {
+        /* .action      = */ "find_by_hash",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "the walk, mount rules and slices of search; each name-matched regular file is read through agent "
+         "core's bounded chunk reads and hashed with SHA-256",
+         "constrained: what search does not walk is not hashed; a file over 4 GiB or not hashed within 120 "
+         "seconds, one that changed or could not be read, and the agent's own secrets are gaps and the verdict "
+         "reads partial; the capability that reads other accounts' files is raised around each chunk read"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "the walk, mount rules and slices of search; each name-matched regular file is read through agent "
+         "core's bounded chunk reads and hashed with SHA-256",
+         "constrained: what search does not walk is not hashed; a file over 4 GiB or not hashed within 120 "
+         "seconds, a dataless file, one that changed or could not be read, and the agent's own secrets are gaps "
+         "and the verdict reads partial"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "the walk or NTFS records, volume rules and slices of search; each name-matched file is read through "
+         "agent core's bounded chunk reads and hashed with SHA-256",
+         "constrained: what search does not walk is not hashed; files on a volume with no drive letter are not "
+         "read; a file over 4 GiB or not hashed within 120 seconds, a link, a placeholder or offline file, one "
+         "that changed or could not be read, and the agent's own secrets are gaps and the verdict reads partial"},
+    },
 };
 
-/// The two search rows above, then the actions on one path, declared beside their code.
-std::array<YuzuActionDescriptor, 2 + yuzu::filesystem::kFileActionCount>
-all_descriptors() noexcept {
-    std::array<YuzuActionDescriptor, 2 + yuzu::filesystem::kFileActionCount> all{};
+/// The rows above, then the actions on one path, declared beside their code.
+constexpr std::size_t kActionCount = std::size(kActionDescriptors) + yuzu::filesystem::kFileActionCount;
+
+std::array<YuzuActionDescriptor, kActionCount> all_descriptors() noexcept {
+    std::array<YuzuActionDescriptor, kActionCount> all{};
     const auto rest = yuzu::filesystem::file_action_descriptors();
     std::copy(rest.begin(), rest.end(),
               std::copy(std::begin(kActionDescriptors), std::end(kActionDescriptors), all.begin()));
@@ -253,11 +281,6 @@ void log_slice(std::string_view action, const fs_plugin::SliceResult& r) {
     return fs_plugin::run_live_slice(req, &yuzu::filesystem::make_reserved_check);
 }
 
-void after_slice(const fs_plugin::SliceResult& r) {
-    publish_heartbeat(r.counters);
-    log_slice(fs_plugin::kSearchAction, r);
-}
-
 void after_package_slice(const fs_plugin::SliceResult& r) {
     publish_heartbeat(r.counters);
     log_slice(fs_plugin::kPackageFilesAction, r);
@@ -308,6 +331,7 @@ public:
     const char* const* actions() const noexcept override {
         static const char* acts[] = {"search",
                                      "package_files",
+                                     "find_by_hash",
                                      "exists",
                                      "list_dir",
                                      "file_hash",
@@ -316,7 +340,6 @@ public:
                                      "read",
                                      "get_acl",
                                      "get_signature",
-                                     "find_by_hash",
                                      "search_dir",
                                      "get_version_info",
                                      "search_content",
@@ -333,7 +356,7 @@ public:
         return all.data();
     }
     size_t action_descriptor_count() const noexcept override {
-        return 2 + yuzu::filesystem::kFileActionCount;
+        return kActionCount;
     }
 
     yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
@@ -375,13 +398,23 @@ public:
             return fs_plugin::execute_package_files(ctx, params.get("package"), params.get("offset"),
                                                     params.get("list"), &fs_plugin::run_live_package_slice,
                                                     &after_package_slice, fs_plugin::kExceptionProvenance);
-        if (action == fs_plugin::kSearchAction)
+        const bool by_hash = action == fs_plugin::kFindByHashAction;
+        if (action == fs_plugin::kSearchAction || by_hash) {
+            const auto after = [action](const fs_plugin::SliceResult& r) {
+                publish_heartbeat(r.counters);
+                log_slice(action, r);
+            };
+            // find_by_hash reads root, sha256, pattern and cursor: it has no kinds or header filter.
+            const auto search_only = [&](const char* key) {
+                return by_hash ? std::string_view{} : params.get(key);
+            };
             return fs_plugin::execute_search(
-                ctx, action, params.get("root"), params.get("pattern"), params.get("kinds"),
-                params.get("cursor"), &fs_plugin::os_name_semantics, &run_slice_of,
-                &after_slice, fs_plugin::kExceptionProvenance, &fs_plugin::os_normalise_root,
-                params.get("version"), params.get("product"),
-                fs_plugin::os_product_filter_supported(), params.get("approval_binding"));
+                ctx, action, params.get("root"), params.get("pattern"), search_only("kinds"),
+                params.get("cursor"), &fs_plugin::os_name_semantics, &run_slice_of, after,
+                fs_plugin::kExceptionProvenance, &fs_plugin::os_normalise_root, search_only("version"),
+                search_only("product"), fs_plugin::os_product_filter_supported(),
+                params.get("approval_binding"), params.get("sha256"));
+        }
         try {
             return yuzu::filesystem::execute_file_action(ctx, action, params);
         } catch (...) { // no exception crosses the plugin ABI

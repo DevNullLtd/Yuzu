@@ -46,9 +46,9 @@
 /// approval covers every slice of one search (`approval_continuation.hpp`): the first slice
 /// spends the approval as for any other action, and later slices that carry a cursor, from the
 /// same principal with the same arguments, ride it for a bounded window. The agent answers
-/// `bad_cursor`, before any read, for a cursor it did not issue for the same arguments. That is
-/// `search` only: `package_files` declares NO continuation (its `offset` is not an
-/// agent-authenticated token), so each of its calls is approved on its own.
+/// `bad_cursor`, before any read, for a cursor it did not issue for the same arguments. The walker
+/// actions `search` and `find_by_hash` declare it: `package_files` declares NO continuation (its `offset`
+/// is not an agent-authenticated token), so each of its calls is approved on its own.
 namespace yuzu::server::capdecls {
 
 namespace detail {
@@ -187,6 +187,7 @@ inline constexpr std::array<CommandCapability, 18> kPluginActionCatalogueFiles{{
         .risk_tier = authz::RiskTier::Low,
         .system_reserved = false,
         .execute_gate = ExecuteGate::AdminOrApproval,
+        .continuation_param = "cursor",
     },
     {
         .plugin = "files",

@@ -8,6 +8,7 @@
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/plugin.h>
 
+#include "file_search_test_support.hpp"
 #include "files_dispatcher_test_support.hpp"
 #include "filesystem_reserved_paths.hpp"
 #include "filesystem_stdio_identity.hpp"
@@ -1261,17 +1262,18 @@ TEST_CASE("files plugin: search_dir refuses a hard link to a key in an UNREADABL
     handle->descriptor()->shutdown(ctx.get());
 }
 
-// Review of #10083: find_by_hash is the second walk site, pinned until now only by a regex. A hard
-// link to a reserved key must never yield a digest hit, and an ordinary file with the same digest
-// still does.
+// find_by_hash asks the reserved check before it reads: a hard link to a reserved key never yields a
+// digest hit and reads as a `reserved` gap, and an ordinary file with the same digest still matches.
 TEST_CASE("files plugin: find_by_hash does not report a hard link to a reserved key (#8731)",
           "[agent][filesystem_plugin][reserved][hardlink]") {
     auto handle = load_fs_plugin();
     REQUIRE(handle);
-    yuzu::test::TempDir root{"yuzu_test_fs_reserved_fbh_"};
+    // Under the build root: the walk refuses a root reached through a link (macOS $TMPDIR is one).
+    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_fbh_"};
+    const yuzu::file_search_test::QuietDeviceLoad quiet;
     std::error_code ec;
-    const auto data_dir = root.path / "data";
-    const auto open_dir = root.path / "open";
+    const auto data_dir = root.root / "data";
+    const auto open_dir = root.root / "open";
     fs::create_directories(data_dir, ec);
     fs::create_directories(open_dir, ec);
     const std::string secret = "SECRET-SENTINEL";
@@ -1286,9 +1288,12 @@ TEST_CASE("files plugin: find_by_hash does not report a hard link to a reserved 
     yuzu::agent::StandalonePluginContext ctx{"files", {{"agent.data_dir", data_dir.string()}}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     auto run = make_runner(*handle);
-    auto r = run("find_by_hash", {{"directory", open_dir.string()}, {"sha256", yuzu::shared::sha256_hex(secret)}});
-    CHECK(r.captured.find("alias.txt") == std::string::npos);
-    CHECK(r.captured.find("twin.txt") != std::string::npos);
+    auto r = run("find_by_hash", {{"root", open_dir.string()}, {"sha256", yuzu::shared::sha256_hex(secret)}});
+    INFO(r.captured);
+    const std::string base = open_dir.string() + "/";
+    CHECK(r.captured.find("match|" + base + "alias.txt|") == std::string::npos);
+    CHECK(r.captured.find("gap|" + base + "alias.txt|reserved") != std::string::npos);
+    CHECK(r.captured.find("match|" + base + "twin.txt|") != std::string::npos);
     handle->descriptor()->shutdown(ctx.get());
 }
 

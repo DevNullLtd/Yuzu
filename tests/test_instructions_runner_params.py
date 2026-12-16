@@ -254,7 +254,7 @@ class SeededDirectory(unittest.TestCase):
                  if d.id == "crossplatform.files.find_by_hash")
         with ir.seeded_directory(self.base) as path:
             params = ir.synthesise_params(d.parameters)
-            self.assertEqual(params["directory"], path)
+            self.assertEqual(params["root"], path)
             self.assertEqual(params["sha256"], ir._SEED["sha256"])
             self.assertEqual(
                 hashlib.sha256((Path(path) / "a.txt").read_bytes()).hexdigest(), params["sha256"])

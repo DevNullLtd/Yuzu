@@ -970,8 +970,8 @@ TEST_CASE("capability catalogue: the interaction rows pin their exact classifica
 /// AlwaysApproval row would be dead text that reads as a promise), and every declared parameter
 /// must be one the server never retains (`kUnretainedInstructionParamKeys`), so a request copy
 /// never holds a resume token.
-TEST_CASE("capability catalogue: only files.search and certificates.walk declare a continuation parameter, "
-          "and every declaring row is one the cover honours and the server never retains",
+TEST_CASE("capability catalogue: only the files walker actions and certificates.walk declare a continuation "
+          "parameter, and every declaring row is one the cover honours and the server never retains",
           "[server][dispatch][capability]") {
     std::size_t declaring = 0;
     for (const auto& source : all_labeled_sources()) {
@@ -981,7 +981,7 @@ TEST_CASE("capability catalogue: only files.search and certificates.walk declare
             ++declaring;
             INFO("source=" << source.label << " plugin=" << row.plugin << " action=" << row.action
                            << " continuation_param=" << row.continuation_param);
-            CHECK(((row.plugin == "files" && row.action == "search") ||
+            CHECK(((row.plugin == "files" && (row.action == "search" || row.action == "find_by_hash")) ||
                    (row.plugin == "certificates" && row.action == "walk")));
             CHECK(approval_continuation::covered_param(row) == row.continuation_param);
             CHECK(is_unretained_instruction_param_key(row.continuation_param));
@@ -989,7 +989,7 @@ TEST_CASE("capability catalogue: only files.search and certificates.walk declare
             CHECK_FALSE(is_redacted_instruction_param_key(row.continuation_param));
         }
     }
-    CHECK(declaring == 2);
+    CHECK(declaring == 3);
 }
 
 /// ADR-3011: a row that takes a delivered secret declares `secret_param`, and every such row must

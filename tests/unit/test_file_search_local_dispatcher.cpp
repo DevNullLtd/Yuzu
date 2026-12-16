@@ -69,6 +69,7 @@
 
 #include <file_search_names.hpp>
 #include <network_fstype.hpp>
+#include <sha256.hpp>
 
 #include <algorithm>
 #include <cstdlib>
@@ -192,6 +193,7 @@ std::optional<LoadedPlugin> load_plugin() {
 struct Call {
     std::string root, pattern, kinds, cursor;
     std::string version{}, product{};
+    std::string action{"search"}, sha256{};
     [[nodiscard]] yuzu::agent::LocalDispatcher::Result run(const YuzuPluginDescriptor* d) const {
         std::vector<YuzuParam> params;
         params.push_back({"root", root.c_str()});
@@ -204,8 +206,10 @@ struct Call {
             params.push_back({"version", version.c_str()});
         if (!product.empty())
             params.push_back({"product", product.c_str()});
+        if (!sha256.empty())
+            params.push_back({"sha256", sha256.c_str()});
         yuzu::agent::LocalDispatcher dispatcher;
-        return dispatcher.run(d, "search", params);
+        return dispatcher.run(d, action, params);
     }
 };
 
@@ -376,7 +380,7 @@ std::string label_of(const fs::path& p) {
 
 } // namespace
 
-TEST_CASE("files plugin: one plugin carries the search actions and the sixteen actions on a path",
+TEST_CASE("files plugin: one plugin carries the walker actions and the actions on a path",
           "[file_search][file_search_dispatcher][descriptors]") {
     auto plugin = load_plugin();
     if (!plugin) {
@@ -389,10 +393,10 @@ TEST_CASE("files plugin: one plugin carries the search actions and the sixteen a
     std::vector<std::string> actions;
     for (const char* const* a = plugin->descriptor->actions; a && *a; ++a)
         actions.emplace_back(*a);
-    const std::vector<std::string> expected{"search",           "package_files",  "exists",
-                                            "list_dir",         "file_hash",      "create_temp",
-                                            "create_temp_dir",  "read",           "get_acl",
-                                            "get_signature",    "find_by_hash",   "search_dir",
+    const std::vector<std::string> expected{"search",           "package_files",  "find_by_hash",
+                                            "exists",           "list_dir",       "file_hash",
+                                            "create_temp",      "create_temp_dir", "read",
+                                            "get_acl",          "get_signature",  "search_dir",
                                             "get_version_info", "search_content", "replace",
                                             "write_content",    "append",         "delete_lines"};
     CHECK(actions == expected);
@@ -838,6 +842,9 @@ TEST_CASE("file_search plugin: a missing or malformed parameter answers one type
     // Linux and macOS cannot answer a product filter: a clear refusal, never a silent no-match (it is judged
     // before the kinds, so a product filter with kinds=both answers product_unsupported here, not filter_kinds).
     check({"/", "yuzu-fs-control-*.bin", "", "", "", "Windows"}, "product_unsupported", "-|seq=0|q=-|");
+    // find_by_hash needs no pattern but does need its digest: without one nothing is walked.
+    check({"/", "", "", "", "", "", "find_by_hash"}, "bad_sha256", "-|seq=0|q=-|");
+    check({"/", "", "", "", "", "", "find_by_hash", std::string(63, 'a')}, "bad_sha256", "-|seq=0|q=-|");
     // A forged cursor is refused by the driver, before the mount table is read: the root need not exist.
     check({"/does/not/exist", "yuzu-fs-control-*.bin", "", "fsv1.0.0000000000000000.0000000000000000.forged"},
           "bad_cursor", std::string{kSemantics} + "|seq=0|q=");
@@ -930,6 +937,42 @@ TEST_CASE("file_search plugin: one real search over a fixture finds the controls
         CHECK(std::ranges::none_of(s.rows, [](const std::string& r) { return starts(r, "match|"); }));
         CHECK(std::ranges::any_of(s.rows, [](const std::string& r) { return starts(r, "volume|") && r.find("|not_searched|") != std::string::npos; }));
         CHECK(std::ranges::any_of(s.rows, [](const std::string& r) { return starts(r, "coverage|partial|"); }));
+    }
+}
+
+TEST_CASE("file_search plugin: find_by_hash reports the files with the digest and no other",
+          "[file_search][file_search_dispatcher][file_search_real]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const QuietDeviceLoad quiet_load;
+    yuzu::agent::StandalonePluginContext pctx("files", {});
+    REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
+    yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
+
+    Fixture fx{"yuzu_test_fs_hash_"};
+    write_file(fx.root / "one.bin", "control");
+    write_file(fx.root / "sub" / "two.dat", "control");
+    write_file(fx.root / "sub" / "other.bin", "contrOl"); // same size, another digest
+
+    // No pattern, and an upper-case digest: every name is judged, by content alone.
+    std::string digest = yuzu::shared::sha256_hex("control");
+    std::ranges::transform(digest, digest.begin(), [](char c) { return static_cast<char>(std::toupper(c)); });
+    const Search s = search_all(plugin->descriptor, {fx.root.string(), "", "", "", "", "", "find_by_hash", digest});
+    REQUIRE_FALSE(s.slices.empty());
+    CHECK(s.last().rc == 0);
+    const bool searched = fixture_was_searched(s);
+    require_searched_when_searchable(fx.root, s, searched);
+    if (searched) {
+        std::vector<std::string> expected{(fx.root / "one.bin").string(), (fx.root / "sub" / "two.dat").string()};
+        std::ranges::sort(expected);
+        CHECK(found_paths(s) == expected);
+        CHECK(std::ranges::none_of(s.rows, [](const std::string& r) { return starts(r, "gap|"); }));
+        CHECK(std::ranges::any_of(s.rows, [](const std::string& r) { return starts(r, "coverage|complete|"); }));
+    } else {
+        CHECK(std::ranges::none_of(s.rows, [](const std::string& r) { return starts(r, "match|"); }));
     }
 }
 

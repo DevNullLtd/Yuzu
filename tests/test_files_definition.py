@@ -307,37 +307,52 @@ class PackageFilesDefinition(unittest.TestCase):
 
 
 class FindByHashDefinition(unittest.TestCase):
+    ROW_KINDS = ["match", "extents", "volume", "gap", "gaps_dropped", "volumes_dropped", "coverage",
+                 "cursor", "search"]
+
     def test_runs_the_files_plugins_find_by_hash_action(self):
         execution = _find_by_hash()["spec"]["execution"]
         self.assertEqual(execution["plugin"], "files")
         self.assertEqual(execution["action"], "find_by_hash")
 
-    def test_version_is_0_4_0(self):
-        # 0.3.0 -> 0.4.0 changed the declared columns (matches_found is a row kind, not a column).
-        self.assertEqual(_find_by_hash()["metadata"]["version"], "0.4.0")
+    def test_parameters_and_their_bounds_are_the_agent_s(self):
+        params = _find_by_hash()["spec"]["parameters"]
+        self.assertEqual(params["required"], ["root", "sha256"])
+        props = params["properties"]
+        self.assertEqual(sorted(props), ["cursor", "pattern", "root", "sha256"])
+        search = _definition()["spec"]["parameters"]["properties"]
+        for name in ("root", "pattern", "cursor"):
+            with self.subTest(parameter=name):
+                self.assertEqual(props[name]["validation"], search[name]["validation"])
+        self.assertEqual(props["sha256"]["validation"], {"minLength": 64, "maxLength": 64})
+        header = (PLUGIN_SRC / "file_search_request.hpp").read_text(encoding="utf-8")
+        self.assertIn("query.sha256.size() != 64", header)
+        self.assertIn('return "bad_sha256";', header)
 
-    def test_three_columns_in_wire_order(self):
-        # A column matcher takes a row as a data row only when its field count equals this width,
-        # so the match row (`match|path|size`) is the one three-field row kind; size is the byte
-        # count, as in file_hash.
+    def test_the_columns_are_the_search_rows_and_row_kind_is_the_discriminator(self):
         columns = _find_by_hash()["spec"]["result"]["columns"]
-        self.assertEqual([c["name"] for c in columns], ["row_kind", "path", "size"])
-        self.assertEqual([c["type"] for c in columns], ["string", "string", "int64"])
-
-    def test_row_kind_opts_in_to_the_every_pipe_split(self):
-        # `discriminator: true` on the first column is what makes the server's result-set matcher
-        # split these rows on every pipe (bind_declared_columns stores `row_discriminator`).
-        # Without it a key/value plugin's rows are key + remainder and never match a wider
-        # declaration, so dropping the key silently turns every column matcher on this
-        # instruction into a never-match; it is on the first column only.
-        columns = _find_by_hash()["spec"]["result"]["columns"]
+        self.assertEqual([c["name"] for c in columns], EXPECTED_COLUMNS)
+        self.assertEqual(columns[0]["values"], self.ROW_KINDS)
+        # `discriminator: true` makes the server's result-set matcher split the rows on every pipe
+        # (bind_declared_columns stores `row_discriminator`); it is on the first column only.
         self.assertIs(columns[0]["discriminator"], True)
         self.assertEqual([c["name"] for c in columns if "discriminator" in c], ["row_kind"])
 
-    def test_row_kind_values_are_the_wire_row_kinds(self):
-        row_kind = _find_by_hash()["spec"]["result"]["columns"][0]
-        self.assertEqual(row_kind["values"],
-                         ["match", "truncated", "matches_found", "network_mount_guard"])
+    def test_the_limits_and_gap_causes_stated_are_the_agent_s(self):
+        doc = _find_by_hash()
+        text = " ".join(doc["metadata"]["description"].split())
+        legs = (PLUGIN_SRC / "file_search_legs.hpp").read_text(encoding="utf-8")
+        cap = re.search(r"kSearchDigestMaxBytes\s*=\s*std::uint64_t\{(\d+)\}\s*<<\s*30", legs)
+        limit = re.search(r"kSearchDigestLimit\{(\d+)\}", legs)
+        self.assertTrue(cap and limit, "digest limits not found in file_search_legs.hpp")
+        self.assertIn(f"over {cap.group(1)} GiB", text)
+        self.assertIn(f"within {limit.group(1)} seconds", text)
+        causes = doc["spec"]["result"]["columns"][2]["description"]
+        tokens = (SHARED / "file_search_position.hpp").read_text(encoding="utf-8")
+        for token in ("hash_unreadable", "hash_too_large", "hash_timed_out", "hash_busy", "reserved"):
+            with self.subTest(token=token):
+                self.assertIn(f'return "{token}";', tokens)
+                self.assertIn(token, causes)
 
     def test_does_not_opt_in_to_partial_when_constrained(self):
         # find_by_hash stays disclosure only (recorded owner ruling): a partly searched device

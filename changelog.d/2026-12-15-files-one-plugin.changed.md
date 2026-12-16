@@ -10,3 +10,6 @@
   job's results stay with its creator or an administrator. Execute gates are unchanged: `search`,
   `package_files` and the actions that write or sweep a tree need an administrator or an approval.
   `certificates`, `interaction` and the Forensics plugins keep their restricted tier.
+  `find_by_hash` takes `root`, `sha256`, an optional `pattern` and a `cursor`: it walks, slices,
+  paces and is approved as `search` is, reports only files with that SHA-256 (4 GiB and 120 seconds
+  a file), and names each file it could not judge as a gap.
