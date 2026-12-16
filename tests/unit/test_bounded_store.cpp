@@ -42,6 +42,7 @@ using yuzu::agent::StoreLimits;
 using yuzu::agent::StoreOpened;
 using yuzu::agent::StoreOpenOptions;
 using yuzu::agent::StoreResult;
+using yuzu::agent::StoreStop;
 using yuzu::agent::StoreValue;
 using Seam = yuzu::agent::detail::BoundedStoreSeam;
 using yuzu::agent::detail::StoreHooks;
@@ -55,6 +56,13 @@ using yuzu::test::must_return_within;
 namespace {
 
 constexpr StoreOpenOptions kCreate{.create = true};
+
+/// An open nothing stops.
+StoreOpened open_store(const std::string& path, StoreOpenOptions options,
+                       std::chrono::milliseconds deadline) {
+    StoreStop unused;
+    return BoundedStore::open(path, options, deadline, unused);
+}
 
 struct CloseRaw {
     void operator()(sqlite3* db) const noexcept { sqlite3_close(db); }
@@ -97,7 +105,7 @@ struct Scratch {
         return {u8.begin(), u8.end()};
     }
     [[nodiscard]] BoundedStore opened(const std::string& file, StoreOpenOptions options = kCreate) {
-        StoreOpened out = BoundedStore::open(file, options, 30s);
+        StoreOpened out = open_store(file, options, 30s);
         INFO(out.error);
         REQUIRE(out.status == BoundedStatus::Completed);
         REQUIRE(out.sqlite_rc == SQLITE_OK);
@@ -117,6 +125,7 @@ struct StallingVfs {
     const sqlite3_io_methods* real_io = nullptr;
     std::shared_ptr<Gate> gate = std::make_shared<Gate>();
     std::atomic<bool> armed{false};
+    std::atomic<bool> stall_open{false}; ///< the database open waits on the gate
     std::atomic<int> writes{0};
     static inline StallingVfs* current = nullptr;
 
@@ -126,6 +135,8 @@ struct StallingVfs {
         return current->real_io->xWrite(file, data, size, at);
     }
     static int open(sqlite3_vfs*, const char* name, sqlite3_file* file, int flags, int* out) {
+        if (current->stall_open && (flags & SQLITE_OPEN_MAIN_DB))
+            current->gate->block();
         const int rc = current->real->xOpen(current->real, name, file, flags, out);
         if (rc == SQLITE_OK && (flags & SQLITE_OPEN_MAIN_DB)) {
             current->real_io = file->pMethods;
@@ -135,22 +146,28 @@ struct StallingVfs {
         }
         return rc;
     }
+    /// The default VFS of agent-core's SQLite for as long as this lives.
+    struct Installed {
+        StallingVfs& self;
+        explicit Installed(StallingVfs& stalling) : self{stalling} {
+            current = &self;
+            self.real = Seam::default_vfs_for_test();
+            self.vfs = *self.real;
+            self.vfs.pNext = nullptr;
+            self.vfs.zName = "yuzu_test_stall";
+            self.vfs.xOpen = &open;
+            Seam::register_default_vfs_for_test(self.vfs);
+        }
+        ~Installed() {
+            Seam::register_default_vfs_for_test(*self.real);
+            Seam::unregister_vfs_for_test(self.vfs);
+        }
+        Installed(const Installed&) = delete;
+        Installed& operator=(const Installed&) = delete;
+    };
     /// A store on `path` whose database file is this VFS's.
     BoundedStore opened(Scratch& scratch, const std::string& path) {
-        current = this;
-        real = Seam::default_vfs_for_test();
-        vfs = *real;
-        vfs.pNext = nullptr;
-        vfs.zName = "yuzu_test_stall";
-        vfs.xOpen = &open;
-        Seam::register_default_vfs_for_test(vfs);
-        struct Restore {
-            StallingVfs& self;
-            ~Restore() {
-                Seam::register_default_vfs_for_test(*self.real);
-                Seam::unregister_vfs_for_test(self.vfs);
-            }
-        } const restore{*this};
+        const Installed installed{*this};
         return scratch.opened(path);
     }
 };
@@ -195,7 +212,7 @@ TEST_CASE("bounded store: a path that cannot be opened answers its rc and leaves
     for (const auto& [path, create] :
          {std::pair{scratch.path("missing/a.db"), true}, std::pair{scratch.path("a.db"), false},
           std::pair{std::string{}, true}, std::pair{scratch.path("a.db") + '\0', true}}) {
-        const StoreOpened out = BoundedStore::open(path, {.create = create}, 30s);
+        const StoreOpened out = open_store(path, {.create = create}, 30s);
         CHECK(out.status == BoundedStatus::Completed);
         CHECK(out.sqlite_rc == SQLITE_CANTOPEN);
         CHECK(!out.error.empty());
@@ -211,7 +228,7 @@ TEST_CASE("bounded store: no_follow refuses a linked path", "[bounded_store][age
     std::filesystem::create_directory(scratch.root / "real");
     std::filesystem::create_directory_symlink(scratch.root / "real", scratch.root / "link");
     const std::string through = scratch.path("link/a.db");
-    const StoreOpened refused = BoundedStore::open(through, kCreate, 30s);
+    const StoreOpened refused = open_store(through, kCreate, 30s);
     CHECK(refused.sqlite_rc == SQLITE_CANTOPEN);
     CHECK(!refused.store);
     BoundedStore followed = scratch.opened(through, {.create = true, .no_follow = false});
@@ -599,7 +616,7 @@ TEST_CASE("bounded store: a close that times out is Abandoned afterwards and lea
 
 TEST_CASE("bounded store: open and close keep their deadlines", "[bounded_store][agent]") {
     Scratch scratch;
-    const StoreOpened late = BoundedStore::open(scratch.path("late.db"), kCreate, 0ms);
+    const StoreOpened late = open_store(scratch.path("late.db"), kCreate, 0ms);
     CHECK(late.status == BoundedStatus::TimedOut);
     CHECK(!late.store);
     BoundedStore store = scratch.opened(scratch.path("a.db"));
@@ -644,7 +661,7 @@ TEST_CASE("bounded store: at the abandoned cap open answers Abandoned", "[bounde
             });
         }
         CHECK(Seam::abandoned_workers_for_test() == 4);
-        const StoreOpened refused = BoundedStore::open(scratch.path("a.db"), {}, 30s);
+        const StoreOpened refused = open_store(scratch.path("a.db"), {}, 30s);
         CHECK(refused.status == BoundedStatus::Abandoned);
         CHECK(!refused.store);
     }
@@ -716,4 +733,37 @@ TEST_CASE("bounded store: a close given up on during its checkpoint cuts it",
     CHECK(std::filesystem::file_size(scratch.root / "a.db-wal") > 0);
     BoundedStore again = scratch.opened(path);
     CHECK(count(again, "SELECT length(v) FROM t") == 40000);
+}
+
+TEST_CASE("bounded store: a stop ends a wait in open and refuses a later one",
+          "[bounded_store][agent]") {
+    StallingVfs stalling;
+    Scratch scratch;
+    const std::string path = scratch.path("a.db");
+    StoreStop stop;
+    StoreOpened waiting;
+    {
+        const StallingVfs::Installed installed{stalling};
+        stalling.stall_open = true;
+        const GateOpener opener{stalling.gate};
+        {
+            // An hour: only the stop can end this wait while the open is stalled.
+            Joined caller{[&] {
+                must_return_within(kHung, "open ended by its stop",
+                                   [&] { waiting = BoundedStore::open(path, kCreate, 1h, stop); });
+            }};
+            CHECK(stalling.gate->wait_entered()); // the worker is inside the open
+            stop.request();
+        }
+        CHECK(waiting.status == BoundedStatus::TimedOut);
+        CHECK(!waiting.store);
+    }
+    const StoreOpened later = BoundedStore::open(path, kCreate, 30s, stop);
+    CHECK(later.status == BoundedStatus::Rejected);
+    CHECK(!later.store);
+    // Neither store has an exit waiter; the threads have only to finish.
+    const auto until = std::chrono::steady_clock::now() + 30s;
+    while (Seam::live_workers_for_test() != 0 && std::chrono::steady_clock::now() < until)
+        std::this_thread::yield();
+    CHECK(Seam::live_workers_for_test() == 0);
 }

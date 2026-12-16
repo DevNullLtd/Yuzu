@@ -354,13 +354,38 @@ struct BoundedStore::Impl {
     }
 };
 
+struct StoreStop::Watching {
+    StoreStop& stop;
+    Watching(StoreStop& watched, Worker& worker) : stop{watched} {
+        const std::lock_guard lock{stop.mtx_};
+        stop.cancel_ = [&worker] {
+            worker.request_stop();
+        };
+        if (stop.requested_)
+            stop.cancel_();
+    }
+    ~Watching() {
+        const std::lock_guard lock{stop.mtx_};
+        stop.cancel_ = nullptr;
+    }
+    Watching(const Watching&) = delete;
+    Watching& operator=(const Watching&) = delete;
+};
+
+void StoreStop::request() noexcept {
+    const std::lock_guard lock{mtx_};
+    requested_ = true;
+    if (cancel_)
+        cancel_();
+}
+
 BoundedStore::BoundedStore(std::unique_ptr<Impl> impl) noexcept : impl_{std::move(impl)} {}
 BoundedStore::BoundedStore(BoundedStore&&) noexcept = default;
 BoundedStore& BoundedStore::operator=(BoundedStore&&) noexcept = default;
 BoundedStore::~BoundedStore() = default;
 
 StoreOpened BoundedStore::open(std::string path_utf8, StoreOpenOptions options,
-                               std::chrono::milliseconds deadline) {
+                               std::chrono::milliseconds deadline, StoreStop& stop) {
     StoreOpened out;
     try {
         const auto until = from_now(deadline);
@@ -368,6 +393,7 @@ StoreOpened BoundedStore::open(std::string path_utf8, StoreOpenOptions options,
         out.status = Worker::start(impl->worker, detail::kDetachedThread);
         if (out.status != BoundedStatus::Completed)
             return out;
+        const StoreStop::Watching watching{stop, *impl->worker}; // gone before impl is
         auto answer = std::make_shared<OpenAnswer>();
         out.status = impl->worker->run(
             until, [answer, path = std::move(path_utf8), options, close_rc = impl->close_rc](

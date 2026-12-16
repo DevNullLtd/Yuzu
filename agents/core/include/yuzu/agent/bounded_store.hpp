@@ -39,7 +39,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -105,6 +107,23 @@ struct StoreSize {
 class BoundedStore;
 struct StoreOpened;
 
+/// The stop of BoundedStore::open, which has no store to call request_stop() on yet. The caller
+/// holds it. One open at a time per object; a request stays.
+class YUZU_EXPORT StoreStop {
+public:
+    /// Any thread; never waits for the open. An open() waiting now answers TimedOut and a later one
+    /// Rejected. A request that arrives as open() answers may leave the store it returns stopped.
+    void request() noexcept;
+
+private:
+    friend class BoundedStore;
+    struct Watching; ///< ties the request to one open's worker
+
+    std::mutex mtx_;
+    bool requested_ = false;
+    std::function<void()> cancel_; ///< set while an open waits
+};
+
 class YUZU_EXPORT BoundedStore {
 public:
     BoundedStore(BoundedStore&&) noexcept;
@@ -115,7 +134,7 @@ public:
     /// Starts the worker and opens `path_utf8` on it. `store` is set only when status is
     /// Completed and sqlite_rc is 0.
     [[nodiscard]] static StoreOpened open(std::string path_utf8, StoreOpenOptions options,
-                                          std::chrono::milliseconds deadline);
+                                          std::chrono::milliseconds deadline, StoreStop& stop);
 
     /// Runs exactly one statement. SQL holding a second one is refused and neither statement is
     /// stepped; SQLite applies some PRAGMAs while preparing, so the refusal does not undo one.
