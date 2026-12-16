@@ -8149,22 +8149,36 @@ A step refused at send time by the targeting gate is recorded failed at once, wi
 retry sleep. A step refused at send time by four-eyes (`second_person_required`, or
 `four_eyes_state_unknown` once its retries are spent) stops the run whatever its `onFailure` says:
 the later steps are not sent and are recorded `skipped` with the reason token, the route writes one
-`workflow.execute` `denied` row (`reason=<token> (execution_id=<id>)`) instead of `success`, and it
-does not answer `202`. The answer depends on whether the run had already sent anything:
+`workflow.execute` `denied` row (`reason=<token> step=<instruction id> action=<plugin>.<action>
+(execution_id=<id>)`, with `run_outcome=partial` before the `(execution_id=` part when something had been
+sent first, and a `(run stopped: deadline_exceeded)` or `(run stopped: server_shutdown)` note at the end when
+the run's bound or a shutdown also stopped it) instead of `success`, and it does not answer the started-run `202`.
+The answer depends on whether the run had already sent anything. **A client branches on the body, not
+the HTTP code:** the `202` of a stopped run and the `202` of a started one differ only in `status`
+(`aborted` or `running`).
 
-- **Nothing sent before the refusal** (the refused step is the first to send): `403` for
-  `second_person_required` (`retry_after_ms` `null`) or `500` for `four_eyes_state_unknown`
-  (`retry_after_ms` `5000`), as an A4 error with `error.reason`, `error.execution_id`,
-  `error.remediation`, `error.correlation_id` and an error toast.
-- **An earlier step, or an earlier foreach item, was already sent:** `200` with
-  `{"execution_id": "<id>", "status": "incomplete", "reason": "<token>", "message": "<text>"}`, a warning
-  toast and no `retry_after_ms`. The earlier steps stay applied, and running the workflow again repeats
-  them, so this answer is not retryable; the `message` says so. The dashboard shows the message and reloads
-  its run list.
+- **Nothing sent before the refusal** (the refused step is the first to send, nothing had been sent):
+  `403` for `second_person_required` (`retry_after_ms` `null`) or `500` for
+  `four_eyes_state_unknown` (`retry_after_ms` `5000`), as an A4 error with `error.reason`,
+  `error.execution_id`, `error.remediation`, `error.correlation_id` and an error toast.
+- **An earlier step, or an earlier foreach item, was already sent:** `202` with
+  `{"execution_id": "<id>", "status": "aborted", "reason": "<token>", "retryable": false, "message":
+  "<text>", "remediation": "<text>"}`, a warning toast and no `retry_after_ms`: the same word and status
+  the v1 twin and MCP `execute_workflow` use for a run that sent something and then stopped. The earlier
+  steps stay applied, the later ones were skipped, and running the workflow again repeats the sent ones,
+  so this answer is not retryable; the `message` says so. The dashboard shows the message and the
+  remediation and reloads its run list.
 
 In both cases `execution_id` names a run you can read with `GET /api/workflow-executions/{id}` (the
 refused step `failed`, the later steps `skipped` with the token). A refusal that a retry of the same step
-got past, or that a later attempt replaced with a different failure, is not answered as a refusal. If a step throws, the engine closes the execution `failed`, marks its remaining steps
+got past is not answered as a refusal. If a retry of the refused step did not get past it, because the
+run's 60 second bound (or a server shutdown) stopped the run before the retry was made, the refusal
+still stands: the route answers it as above and the denied row carries the `(run stopped: ...)` note.
+A refusal that a later attempt replaced with a different failure (the retry reached the dispatch and
+failed for another cause) is not answered as a refusal: the route answers the ordinary `202` and you
+read the run.
+
+If a step throws, the engine closes the execution `failed`, marks its remaining steps
 `skipped`, and the request fails with the server's generic `500` (an empty body). The close is one
 write, tried once more with a longer lease when the first fails; if both fail the row stays
 `running` (counted on `yuzu_server_workflow_finalize_failed_total`; see "A workflow run left
@@ -8368,7 +8382,7 @@ two outcomes cannot disagree: the same rule classifies both.
 | `completed` | The run succeeded: the engine recorded it completed, no step was refused at send time, and every step's final attempt reached an agent. The ONLY status that means success. | none |
 | `partial` | Something was sent but the run did not succeed: some step's final attempt reached nobody (an `onFailure: continue` step), or the engine did not complete after a send. Final. | `retryable: false`, `remediation` |
 | `failed` | No step is recorded as sent, or the run threw. A step the store did not record may still have been sent (the write that stores a step's command id can be dropped, and a thrown dispatch can follow a partial send), so read the run before deciding. Final: the key stays bound; a deliberate re-run needs a NEW key. | `retryable: false`, `remediation` |
-| `aborted` | A step was refused at send time (its definition changed after approval or the preflight, or its approval mode was raised), or the run was stopped by its 60 second deadline or by the credential check. A step after a refused `onFailure: continue` step may still have run; after a deadline or credential stop the rest did not. The replay does not say which of the stop causes (`data.reason` is absent). Final. | `retryable: false`, `remediation` |
+| `aborted` | A step was refused at send time (its definition changed after approval or the preflight, its approval mode was raised, or the four-eyes check refused it), or the run was stopped by its 60 second deadline or by the credential check. A step after a refused `onFailure: continue` step may still have run; after a four-eyes, deadline or credential stop the rest did not. The replay does not say which of the stop causes (`data.reason` is absent). Final. | `retryable: false`, `remediation` |
 | `interrupted` | The stopping server ended the run. Final. | `retryable: false`, `remediation` |
 | `running` | The run is still in progress. **Poll `GET /api/v1/workflow-executions/{id}`; never re-send.** | `retry_after_ms: 2000`, `Retry-After: 2` |
 | `indeterminate` | The run has been `running` for over 180 seconds (the process died after the claim, or the final status write was dropped), OR the engine recorded it `completed` but its stored step rows cannot prove an outcome (a step still `pending` or `running`, a skip a completed run cannot hold, no rows, or rows that cannot be read back). Never `completed`. Not retryable. Read the run: a step recorded `pending` or `skipped` may still have been sent; check the audit and response stores by plugin and time before re-running. A run read on a replica whose clock is far ahead can still be live: if it may be, wait for it before re-running. Treat a `running` answer older than 180 seconds the same way. | `retryable: false`, `remediation` |
@@ -8502,9 +8516,12 @@ at send time and every step's FINAL send attempt reached at least one agent (com
 devices have not necessarily finished). A run that sent something and did not meet all three is still a `202` (a
 `5xx` would invite a blind re-send of steps already sent) but is NOT a success: `data.status` is
 `partial` (some step's final attempt reached nobody, or the engine did not complete after a send), `aborted` (a
-step was refused at send time because its definition changed, the run reached its 60 second
-deadline, or the credential check stopped it: `data.reason` `deadline_exceeded`,
-`credential_revoked` or `credential_indeterminate`; after a deadline or credential stop the rest did not run, but a step after a refused `onFailure: continue` step may still have run) or `interrupted` (the server began stopping: `data.reason`
+step was refused at send time because its definition changed, the four-eyes check refused a step
+(`data.reason` `second_person_required`, or `four_eyes_state_unknown` once the step's retries are spent:
+the run stops at that step whatever its `onFailure` says, the later steps are `skipped` with that token
+and not sent, the earlier steps stay applied and running again repeats them), the run reached its 60
+second deadline, or the credential check stopped it: `data.reason` `deadline_exceeded`,
+`credential_revoked` or `credential_indeterminate`; after a deadline or credential stop the rest did not run, but after a definition change a step after a refused `onFailure: continue` step may still have run) or `interrupted` (the server began stopping: `data.reason`
 `server_shutdown`), with
 `data.run_status` (the engine's own status), `data.message` and `data.retryable: false`. Read the run
 with `GET /api/v1/workflow-executions/{id}` and each step's `reason`; never re-send. A step is judged
@@ -16797,7 +16814,7 @@ one `policy.create` audit row (`denied` or `error`, detail `reason=<token>` and,
   - `duplicate item id in bundle: '<item_id>' (compensated N/M item(s))` — two documents in the bundle were assigned the same item id (by their `install_fn` delegate). Detected before any database interaction; this condition is deterministic, so a retry with the same bundle always fails the same way — never retry, fix the bundle instead. The `(compensated N/M item(s))` suffix (#3481, gov Gate 6) is appended whenever a compensation attempt actually ran (the real REST route always supplies `compensate_fn`, so in practice this always appears here) — `N == M` means every already-installed item was cleaned up; `N < M` means a residual orphan needs manual/operator cleanup (see the compensation metric below).
   - `idempotency key already used with a different request body` (#3481) — the `Idempotency-Key` header matches a prior install whose `yaml_bundle` differs from this request's. Use a fresh key for a genuinely new install.
   - `Idempotency-Key header too long (max 200 characters)` (#3481) — rejected before the store is touched; not audited (see below).
-- `403 Forbidden` — no document installed and at least one `PolicyFragment` was refused because the installer may not run an instruction it names (and none was unavailable). The message starts `no items installed:` and lists every document's reason. `error.reason` is the dispatch refusal's token for the first fragment refused (`second_person_required` while four-eyes is enforcing, `forbidden`, ...), and is absent when none named one.
+- `403 Forbidden` — no document installed and at least one `PolicyFragment` was refused because the installer may not run an instruction it names (and none was unavailable). The message starts `no items installed:` and lists every document's reason. `error.reason` is the dispatch refusal's token for the first refused `PolicyFragment` document or refused `Policy` document's fragment (`second_person_required` while four-eyes is enforcing, `forbidden`, `forensics_read_required`, ...), and is absent when none named one.
 - `503 Service Unavailable` — no document installed and the installer's authority over a `PolicyFragment`'s instruction could not be checked: `retry_after_ms` 5000 when the instruction store, or the RBAC or plugin-configuration store behind a refusal, could not be read, with `error.reason` `authorization_unavailable`; `retry_after_ms` `null` and no `error.reason` when no authoriser is wired or it answered with no plugin and action (a server defect a retry cannot clear, which wins when both occur in one bundle). Or the product pack store is unreachable (down/unmigrated) or a database error occurred persisting the pack. The response body carries only a generic `"service unavailable"` message; the specific database error is logged server-side, never echoed to the caller (migrated store — ADR-0054, mirrors `sw_deploy_client_message`/`device_token_client_message`'s established rationale for not leaking `PQerrorMessage()` fragments). Sibling-store items already installed before this failure are compensated (rolled back) on a best-effort basis; see `yuzu_server_product_pack_install_compensation_total` in the metrics reference.
 - Both the `400` and `503` bodies use the standard **A4 error envelope** (`{"error": {"code", "message", "correlation_id", ...}, "meta": {"api_version": "v1"}}`, see [JSON Envelope](#json-envelope) above). **Breaking change (ADR-0054):** pre-migration, a rejected install returned a bare `{"error": "<message>"}` body — a client parsing that flat shape (rather than treating the body as opaque diagnostic text) must switch to reading `error.message`.
 

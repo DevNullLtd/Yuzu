@@ -64,11 +64,15 @@ first refused step that stays refused, whatever that step's `onFailure` says, an
 stay applied; the steps after it are not sent and are recorded `skipped` with the refusal's reason
 token. A step refused `four_eyes_state_unknown` is retried first, as its retry count allows, and stops
 the run only if it is still refused: a refusal that a retry gets past does not stop the run. The
-dashboard route `POST /api/workflows/{id}/execute` answers a run stopped this way with the refusal and
-an error toast, not the started-run answer: `403` or `500` (with `error.reason` and
-`error.execution_id`) when nothing had been sent, and `200` with `status: "incomplete"`, the `reason`
-and a message when an earlier step had been sent. The second answer carries no retry hint: the earlier
-steps stay applied, and running the workflow again repeats them.
+dashboard route `POST /api/workflows/{id}/execute` answers a run stopped this way with the refusal, not
+the started-run answer. When nothing had been sent it answers `403` or `500` (with `error.reason` and
+`error.execution_id`) and an error toast. When an earlier step had been sent it answers `202` with
+`status: "aborted"`, the `reason`, `retryable: false`, a message and a remediation, and a warning toast:
+the same word and status the REST v1 route and MCP `execute_workflow` use for a run that sent something
+and then stopped (their top-level `reason` is the refusal token too, and their message says the later
+steps were skipped). That answer carries no retry hint: the earlier steps stay applied, and running the
+workflow again repeats them. A client branches on the body `status`, not on the HTTP code, because the
+`202` of a started run and the `202` of a stopped one differ only in the body.
 
 ### Device quarantine
 

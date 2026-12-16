@@ -42,6 +42,13 @@ says nothing (see [When a server build finds its database ahead of
 it](#when-a-server-build-finds-its-database-ahead-of-it-every-postgres-store)). The recovery steps are in
 [four-eyes.md](four-eyes.md#recovery).
 
+With the flag on, a workflow step that is refused ends its run at that step whatever its `onFailure` says.
+The dashboard route `POST /api/workflows/{id}/execute` then answers the refusal: `403` or `500` with
+`error.reason` when nothing had been sent, and `202` with `status: "aborted"` when an earlier step had been
+sent (read the body `status`, not only the HTTP code). The REST v1 route and MCP `execute_workflow` report
+the same stop as `aborted` with the refusal token as `reason`. The policy-fragment and product-pack
+authoring routes carry the refusal's token (for example `second_person_required`) in `error.reason`.
+
 ## ⚠️ Breaking: `version_gte` / `version_lte` compare exact digit strings, and a version with a suffix matches neither (#10161)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version fleet.
