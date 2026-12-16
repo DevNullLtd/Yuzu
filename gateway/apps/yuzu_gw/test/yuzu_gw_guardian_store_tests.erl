@@ -1035,10 +1035,11 @@ concurrent_churn_leaves_the_count_exact_test() ->
                     rand:seed(exsss, {I, I * 7, I * 13}),
                     [begin
                          A = rand:uniform(20),
-                         case rand:uniform(3) of
+                         case rand:uniform(4) of
                              1 -> yuzu_gw_guardian_store:mark_owed(A, rand:uniform(100000));
                              2 -> yuzu_gw_guardian_store:set_replayed(A, rand:uniform(100000));
-                             3 -> yuzu_gw_guardian_store:clear_owed(A)
+                             3 -> yuzu_gw_guardian_store:unreplay(A, rand:uniform(100000));
+                             4 -> yuzu_gw_guardian_store:clear_owed(A)
                          end
                      end || _ <- lists:seq(1, 2000)],
                     Parent ! {done, self()}
@@ -1053,6 +1054,10 @@ owed_calls_without_a_table_are_harmless_test() ->
     ?assertEqual(ok, yuzu_gw_guardian_store:mark_owed(a, 1)),
     ?assertEqual(gone, yuzu_gw_guardian_store:set_replayed(a, 1)),
     ?assertEqual(ok, yuzu_gw_guardian_store:clear_owed(a)),
+    ?assertEqual(gone, yuzu_gw_guardian_store:unreplay(a, 1)),
+    ?assertEqual([], yuzu_gw_guardian_store:owed_to_hold(5)),
+    ?assertEqual([], yuzu_gw_guardian_store:replayed_rows()),
+    ?assertEqual(0, yuzu_gw_guardian_store:last_seq()),
     ?assertEqual(ok, yuzu_gw_guardian_store:note_delivered(a, 1)),
     ?assertEqual(gone, yuzu_gw_guardian_store:note_send(a)),
     ?assertEqual(none, yuzu_gw_guardian_store:owed(a)),
@@ -1060,3 +1065,51 @@ owed_calls_without_a_table_are_harmless_test() ->
     ?assertEqual(undefined, yuzu_gw_guardian_store:owed_oldest_ms()),
     ?assertEqual([], yuzu_gw_guardian_store:owed_ready(1, 10)),
     ?assertEqual(0, yuzu_gw_guardian_store:sweep_owed(1)).
+
+%% Silence is not a failed round: an agent that did not answer its replay goes back to
+%% `owed' with its Rounds and NotBeforeMs as they were, its Sends counted afresh and the
+%% gauge counting it again; a row that is already owed, or none, changes nothing.
+unreplay_puts_a_silent_agent_back_without_a_backoff_test() ->
+    with_store([], fun() ->
+        ?assertEqual(gone, yuzu_gw_guardian_store:unreplay(a, 0)),
+        ok = yuzu_gw_guardian_store:mark_owed(a, 0),
+        ?assertEqual(ok, yuzu_gw_guardian_store:unreplay(a, 5)),
+        ?assertMatch(#{state := owed, touched_ms := 0}, yuzu_gw_guardian_store:owed(a)),
+        ?assertEqual(1, yuzu_gw_guardian_store:note_send(a)),
+        ok = yuzu_gw_guardian_store:set_replayed(a, 100),
+        ?assertEqual(0, yuzu_gw_guardian_store:owed_count()),
+        ?assertEqual(ok, yuzu_gw_guardian_store:unreplay(a, 35100)),
+        ?assertEqual(#{state => owed, since_ms => 0, rounds => 0, not_before_ms => 0,
+                       sends => 0, last_replay_ms => 100, touched_ms => 35100},
+                     yuzu_gw_guardian_store:owed(a)),
+        ?assertEqual(1, yuzu_gw_guardian_store:owed_count()),
+        ?assertEqual(owed_rows_counted(), yuzu_gw_guardian_store:owed_count()),
+        %% a row with rounds keeps them
+        ok = yuzu_gw_guardian_store:mark_owed(b, 0),
+        ok = yuzu_gw_guardian_store:set_replayed(b, 10),
+        ok = yuzu_gw_guardian_store:mark_owed(b, 20),
+        ?assertMatch(#{rounds := 1, not_before_ms := 60020}, yuzu_gw_guardian_store:owed(b)),
+        ok = yuzu_gw_guardian_store:set_replayed(b, 30000),
+        ok = yuzu_gw_guardian_store:unreplay(b, 70000),
+        ?assertMatch(#{state := owed, rounds := 1, not_before_ms := 60020},
+                     yuzu_gw_guardian_store:owed(b)),
+        ?assertEqual(owed_rows_counted(), yuzu_gw_guardian_store:owed_count())
+    end).
+
+%% The reads the signal tick uses: the owed agents sent fewer than N signals, the replayed
+%% rows with their replay stamps, and the latest sequence number.
+signal_tick_reads_test() ->
+    with_store([], fun() ->
+        ?assertEqual([], yuzu_gw_guardian_store:owed_to_hold(5)),
+        [ok = yuzu_gw_guardian_store:mark_owed(A, 0) || A <- [a, b, c, d]],
+        ?assertEqual(1, yuzu_gw_guardian_store:note_send(a)),
+        ?assertEqual(5, lists:last([yuzu_gw_guardian_store:note_send(b) || _ <- lists:seq(1, 5)])),
+        ok = yuzu_gw_guardian_store:set_replayed(c, 777),
+        ?assertEqual([{a, 1}, {d, 0}], lists:sort(yuzu_gw_guardian_store:owed_to_hold(5))),
+        ?assertEqual([{a, 1}, {b, 5}, {d, 0}], lists:sort(yuzu_gw_guardian_store:owed_to_hold(6))),
+        ?assertEqual([{c, 777}], yuzu_gw_guardian_store:replayed_rows()),
+        Before = yuzu_gw_guardian_store:last_seq(),
+        {ok, Seq} = yuzu_gw_guardian_store:admit(a, #{payload => <<1>>}, 0),
+        ?assertEqual(Seq, yuzu_gw_guardian_store:last_seq()),
+        ?assert(Seq > Before)
+    end).

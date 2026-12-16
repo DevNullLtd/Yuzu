@@ -78,7 +78,11 @@
 %%% replay is in the same episode, so its Rounds go up by one and NotBeforeMs is now plus
 %%% 30 s * 2^Rounds (at most 30 minutes); a report delivered from the agent resets
 %%% Rounds to 0 (`note_delivered/2'); a `replayed' row nothing has touched for 30 minutes
-%%% is deleted by `sweep_owed/1'. All times are the caller's monotonic milliseconds, so a
+%%% is deleted by `sweep_owed/1'. An agent that does not answer a replay is put back to
+%%% `owed' by `unreplay/2' with its Rounds and NotBeforeMs as they were (silence is not a
+%%% failed round); `note_send/1' counts the signals sent since the row last went to
+%%% `owed', and `owed_to_hold/1', `replayed_rows/0' and `last_seq/0' are the reads the
+%%% signal tick (yuzu_gw_guardian_signal) needs. All times are the caller's monotonic milliseconds, so a
 %%% wall clock step cannot move a row.
 %%%
 %%% Bounds are optional application environment keys with in-code defaults,
@@ -105,8 +109,9 @@
 -module(yuzu_gw_guardian_store).
 
 -export([ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, take/1, release/2, delete/1,
-         mark_owed/2, set_replayed/2, clear_owed/1, note_delivered/2, note_send/1, owed/1,
-         owed_count/0, owed_oldest_ms/0, owed_ready/2, sweep_owed/1, backoff_ms/1,
+         mark_owed/2, set_replayed/2, unreplay/2, clear_owed/1, note_delivered/2, note_send/1, owed/1,
+         owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_to_hold/1, replayed_rows/0,
+         last_seq/0, sweep_owed/1, backoff_ms/1,
          scan/0, oldest/0, oldest_idle/0, counts/0, agent_count/1, agent_bytes/1, agent_bytes_limit/1, default_max_bytes/1, max_payload_bytes/0, max_frame_bytes/0, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
 
 -export_type([entry/0, refusal/0, limits/0, owed_state/0, owed_row/0]).
@@ -427,6 +432,29 @@ set_replayed(AgentId, NowMs) when is_integer(NowMs) ->
         error:badarg -> gone
     end.
 
+%% @doc The agent did not answer the replay it was sent: `replayed' goes back to `owed',
+%% with its Rounds and NotBeforeMs as they were (silence is not a failed round, and the
+%% backoff is for an agent whose reports went out and were given up again), its Sends
+%% counted afresh and the row touched as of NowMs. `gone' when there is no row, `ok' for
+%% a row already `owed' (nothing changes).
+-spec unreplay(term(), integer()) -> ok | gone.
+unreplay(AgentId, NowMs) when is_integer(NowMs) ->
+    Key = {owed, AgentId},
+    try ets:lookup(?TABLE, Key) of
+        [] ->
+            gone;
+        [{Key, owed, _, _, _, _, _, _}] ->
+            ok;
+        [{Key, replayed, Since, Rounds, NotBefore, _Sends, Last, _Touched} = Old] ->
+            New = {Key, owed, Since, Rounds, NotBefore, 0, Last, NowMs},
+            case cas_owed(Old, New) of
+                true  -> owed_counter(1);
+                false -> unreplay(AgentId, NowMs)
+            end
+    catch
+        error:badarg -> gone
+    end.
+
 %% @doc Delete AgentId's owed row (the agent's session ended, or the gateway gave up
 %% asking). Idempotent.
 -spec clear_owed(term()) -> ok.
@@ -502,6 +530,36 @@ owed_ready(NowMs, Limit) when is_integer(NowMs), is_integer(Limit), Limit >= 0 -
         Ready -> [A || {_, A} <- lists:sublist(lists:sort(Ready), Limit)]
     catch
         error:badarg -> []
+    end.
+
+%% @doc The agents in state `owed' that have been sent fewer than MaxSends signals since
+%% the row last went to `owed', with the Sends of each. Reads only the owed rows.
+-spec owed_to_hold(pos_integer()) -> [{term(), non_neg_integer()}].
+owed_to_hold(MaxSends) when is_integer(MaxSends), MaxSends > 0 ->
+    try ets:select(?TABLE, [{{{owed, '$1'}, owed, '_', '_', '_', '$2', '_', '_'},
+                             [{'<', '$2', MaxSends}], [{{'$1', '$2'}}]}])
+    catch
+        error:badarg -> []
+    end.
+
+%% @doc The agents in state `replayed', each with the monotonic ms of its last replay
+%% (the row's own stamp). For an upstream process that restarted and lost what it knew
+%% of the replays it had sent.
+-spec replayed_rows() -> [{term(), integer()}].
+replayed_rows() ->
+    try ets:select(?TABLE, [{{{owed, '$1'}, replayed, '_', '_', '_', '_', '$2', '_'},
+                             [{is_integer, '$2'}], [{{'$1', '$2'}}]}])
+    catch
+        error:badarg -> []
+    end.
+
+%% @doc The sequence number the latest admitted entry got (0 when none, or without a
+%% table). A frame admitted after a reading of it has a larger one.
+-spec last_seq() -> non_neg_integer().
+last_seq() ->
+    case owed_atomics() of
+        undefined -> 0;
+        A         -> atomics:get(A, ?I_SEQ)
     end.
 
 %% @doc Delete the `replayed' rows nothing has touched for 30 minutes as of NowMs and
