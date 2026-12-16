@@ -167,3 +167,53 @@ TEST_CASE("TestRouteSink: an unmatched route returns nullptr", "[server][routesi
     CHECK(p.sink.dispatch("GET", "/probe", "") == nullptr); // right path, wrong method
     CHECK(p.calls == 0);
 }
+
+TEST_CASE("drive_chunked_provider_once reports the provider's return value and whether it called done",
+          "[route_sink][chunked][7815]") {
+    using yuzu::server::test::drive_chunked_provider_once;
+    const auto make = [](bool call_done, bool ret) {
+        httplib::Response res;
+        res.set_chunked_content_provider("text/event-stream",
+                                         [call_done, ret](size_t, httplib::DataSink& sink) {
+                                             sink.write("event: x\n\n", 10);
+                                             if (call_done)
+                                                 sink.done();
+                                             return ret;
+                                         });
+        return res;
+    };
+
+    {   // a clean end: done(), then true
+        auto res = make(true, true);
+        const auto run = drive_chunked_provider_once(res);
+        CHECK(run.body == "event: x\n\n");
+        CHECK(run.returned);
+        CHECK(run.done_called);
+    }
+    {   // a truncated end: false, no done()
+        auto res = make(false, false);
+        const auto run = drive_chunked_provider_once(res);
+        CHECK(run.body == "event: x\n\n");
+        CHECK_FALSE(run.returned);
+        CHECK_FALSE(run.done_called);
+    }
+    {   // an open body: true, no done()
+        auto res = make(false, true);
+        const auto run = drive_chunked_provider_once(res);
+        CHECK(run.returned);
+        CHECK_FALSE(run.done_called);
+    }
+    {   // done() then false still reports both facts
+        auto res = make(true, false);
+        const auto run = drive_chunked_provider_once(res);
+        CHECK_FALSE(run.returned);
+        CHECK(run.done_called);
+    }
+    {   // no provider at all
+        httplib::Response res;
+        const auto run = drive_chunked_provider_once(res);
+        CHECK(run.body.empty());
+        CHECK_FALSE(run.returned);
+        CHECK_FALSE(run.done_called);
+    }
+}

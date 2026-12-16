@@ -4,11 +4,16 @@
 /// SSE event pub/sub bus for server-side events.
 /// Header-only — small enough that a separate TU adds no value.
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <condition_variable>
 #include <deque>
+#include <format>
 #include <functional>
+#include <iterator>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -85,9 +90,9 @@ private:
 /// clients per server, an unbounded queue is the primary memory growth risk
 /// on this path. 500 events is roughly half of
 /// `ExecutionEventBus::kBufferCap` — large enough to absorb a normal
-/// burst. The count alone does not bound memory (see
-/// `kPerConnectionQueueBytesDefault`). Every SSE route except the MCP stream uses it, and every provider
-/// reports a drop with an `events-dropped` frame. governance round unhappy-R3 / sre-OBS-MED.
+/// burst. The count alone does not bound memory (see `kPerConnectionQueueBytesDefault`).
+/// Every SSE route except the MCP stream uses it, and every provider reports a drop with an
+/// `events-dropped` frame. governance round unhappy-R3 / sre-OBS-MED.
 inline constexpr std::size_t kPerConnectionQueueCapDefault = 500;
 
 /// Default per-connection queue BYTE budget, applied together with the count cap by every
@@ -105,10 +110,13 @@ struct SseSinkState {
     std::mutex mu;
     std::condition_variable cv;
     std::deque<SseEvent> queue;
-    /// Bytes held in `queue` (event type + data), under `mu`. Maintained only by
-    /// `enqueue_capped` calls that pass a byte budget, and cleared by `take_queued_events`.
-    /// A sink that uses a byte budget must add and remove events only through those two:
-    /// a queue swapped out directly, or fed by a count-only call, leaves the count too high.
+    /// Bytes held in `queue` (event type + data), under `mu`. Kept only by `enqueue_capped`
+    /// calls that pass a byte budget, `requeue_unwritten` (given the same budget), and
+    /// `take_queued_events`, which clears it. A sink that uses a byte budget must add and remove
+    /// events only through those three: a queue swapped out directly leaves the count too high
+    /// (the stream then drops events for a queue that is empty), and one fed by a count-only call
+    /// leaves it too low (the budget no longer bounds the queue). A count-only sink (the MCP
+    /// stream) never touches it.
     std::size_t queued_bytes = 0;
     std::atomic<bool> closed = false;
     /// The streamed-POST wake signal (2f PR 3b). The POST pump takes its frames
@@ -132,7 +140,9 @@ struct SseSinkState {
     std::atomic<std::uint64_t> dropped_total{0};
     /// Sticky pre-emit slot for a synthetic envelope that MUST reach the
     /// client even under per-connection-queue overflow. Routes set this
-    /// during handler setup; the content provider drains it on first
+    /// during handler setup; the content provider of the route that sets it
+    /// (today `GET /api/v1/events` only; the shared `sse_content_provider` of the legacy
+    /// `/events` never reads it) drains it on first
     /// invocation BEFORE the bounded `queue` drain so the synthetic is
     /// never subject to `enqueue_capped`'s drop-oldest eviction. Set
     /// once per connection (or never); `take_pre_emit()` empties the
@@ -149,9 +159,13 @@ struct SseSinkState {
     /// returned event directly to the sink before the queue drain.
     std::optional<SseEvent> take_pre_emit() {
         std::lock_guard<std::mutex> lk(mu);
-        if (!pre_emit.has_value())
-            return std::nullopt;
-        SseEvent ev = std::move(*pre_emit);
+        return take_pre_emit_locked();
+    }
+
+    /// `take_pre_emit` for a caller that already holds `mu` (a provider that takes the slot and
+    /// swaps the queue in one critical section).
+    std::optional<SseEvent> take_pre_emit_locked() {
+        std::optional<SseEvent> ev = std::move(pre_emit);
         pre_emit.reset();
         return ev;
     }
@@ -196,12 +210,23 @@ inline void enqueue_bounded(const std::shared_ptr<SseSinkState>& state, SseEvent
                    kPerConnectionQueueBytesDefault);
 }
 
-/// The frame that tells a client `n` events were dropped from its queue. Fixed text only
-/// (no caller-supplied field), so nothing in it needs escaping.
-inline std::string events_dropped_frame(std::uint64_t n) {
-    return "event: events-dropped\ndata: {\"type\":\"events-dropped\",\"dropped_count\":" +
-           std::to_string(n) + ",\"reason\":\"per-connection queue cap exceeded\"}\n\n";
+/// The gap marker: `dropped` frames meant for THIS connection are not coming on it. An
+/// `execution_id` is added where the stream names one (ids are `[A-Za-z0-9_-]`, never escaped).
+inline std::string
+format_dropped_marker(std::uint64_t dropped, std::string_view execution_id = {},
+                      std::string_view reason = "per-connection queue cap exceeded") {
+    std::string out = "event: events-dropped\ndata: {";
+    if (!execution_id.empty())
+        out.append("\"execution_id\":\"").append(execution_id).append("\",");
+    std::format_to(std::back_inserter(out), "\"type\":\"events-dropped\",\"dropped_count\":{}",
+                   dropped);
+    out.append(",\"reason\":\"").append(reason).append("\"}\n\n");
+    return out;
 }
+
+/// The frame that tells a client `n` events were dropped from its queue, with no stream name.
+/// ONE builder: this is `format_dropped_marker` without an execution id.
+inline std::string events_dropped_frame(std::uint64_t n) { return format_dropped_marker(n); }
 
 /// Take everything queued for a connection, and release its mutex before the caller writes.
 ///
@@ -265,7 +290,143 @@ inline std::string format_sse(const SseEvent& ev) {
     return out;
 }
 
+// -- Batch writing, shared by the three rechecked providers (#7815) ----------
+
+/// A queued event of the two execution routes, whose `data` is `<id>\n<payload>`, as its wire
+/// frame (the `id:` line is what a browser resumes from).
+inline std::string format_id_prefixed_sse(const SseEvent& ev) {
+    std::string_view data{ev.data};
+    std::string_view id;
+    if (const auto nl = data.find('\n'); nl != std::string_view::npos) {
+        id = data.substr(0, nl);
+        data.remove_prefix(nl + 1);
+    }
+    std::string out = "id: ";
+    out.append(id).append("\nevent: ").append(ev.event_type).append("\ndata: ").append(data);
+    out += "\n\n";
+    return out;
+}
+
+/// Write `frame` in <= 8 KiB slices (typical TCP send buffers). False: the client left.
+inline bool write_sse_slices(httplib::DataSink& sink, std::string_view frame) {
+    constexpr std::size_t kMaxSlice = 8192;
+    while (!frame.empty()) {
+        const auto n = std::min(frame.size(), kMaxSlice);
+        if (!sink.write(frame.data(), n))
+            return false;
+        frame.remove_prefix(n);
+    }
+    return true;
+}
+
+struct SseBatchWrite {
+    bool ok = true;       ///< false: a write failed, the client left
+    std::size_t next = 0; ///< how many frames of the batch were written
+};
+
+/// Write `batch` in order. `stop` (empty = never) is asked before every frame but the FIRST, so a
+/// pass always makes progress however often the check is due.
+template <class Format>
+SseBatchWrite write_sse_batch(httplib::DataSink& sink, const std::deque<SseEvent>& batch,
+                              Format format, const std::function<bool()>& stop) {
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+        if (i > 0 && stop && stop())
+            return {true, i};
+        if (!write_sse_slices(sink, format(batch[i])))
+            return {false, i};
+    }
+    return {true, batch.size()};
+}
+
+/// Put the frames a pass did not write back at the FRONT of the queue (they are older than anything
+/// published since), under the same bounds as `enqueue_capped`: the oldest are discarded and counted.
+/// `max_bytes` is the sink's byte budget (0 = none) and has NO default, as `sse_content_provider`'s
+/// `watch` has none: a sink with a budget has `queued_bytes` kept right here (`take_queued_events`
+/// cleared it when the batch was taken), and a count-only sink must pass 0 so that nothing is added
+/// that no one subtracts. A route uses `requeue_bounded`.
+inline void requeue_unwritten(const std::shared_ptr<SseSinkState>& state,
+                              std::deque<SseEvent>& batch, std::size_t from, std::size_t cap,
+                              std::size_t max_bytes) {
+    const auto frame_bytes = [](const SseEvent& ev) {
+        return ev.event_type.size() + ev.data.size();
+    };
+    const auto first = batch.begin() + static_cast<std::ptrdiff_t>(from);
+    std::size_t added = 0;
+    if (max_bytes != 0) {
+        for (auto it = first; it != batch.end(); ++it)
+            added += frame_bytes(*it);
+    }
+    std::lock_guard<std::mutex> lk(state->mu);
+    state->queue.insert(state->queue.begin(), std::make_move_iterator(first),
+                        std::make_move_iterator(batch.end()));
+    // After the insert, so a throwing insert leaves the count where it was.
+    state->queued_bytes += added;
+    while (!state->queue.empty() &&
+           (state->queue.size() > cap || (max_bytes != 0 && state->queued_bytes > max_bytes))) {
+        if (max_bytes != 0)
+            state->queued_bytes -= frame_bytes(state->queue.front());
+        state->queue.pop_front();
+        state->dropped_total.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+/// `requeue_unwritten` under the bounds every SSE route except the MCP stream uses: the twin of
+/// `enqueue_bounded`, so a route names neither number.
+inline void requeue_bounded(const std::shared_ptr<SseSinkState>& state,
+                            std::deque<SseEvent>& batch, std::size_t from) {
+    requeue_unwritten(state, batch, from, kPerConnectionQueueCapDefault,
+                      kPerConnectionQueueBytesDefault);
+}
+
+/// Runs `fn` on scope exit unless `dismiss()`ed: what a route holds between a bus subscription and
+/// the installation of the releaser that undoes it (that installation allocates, and a throw there
+/// would otherwise leave the listener on the bus for the life of the process). `fn` must not throw.
+template <class Fn> class UnwindGuard {
+public:
+    explicit UnwindGuard(Fn fn) : fn_(std::move(fn)) {}
+    UnwindGuard(const UnwindGuard&) = delete;
+    UnwindGuard& operator=(const UnwindGuard&) = delete;
+    ~UnwindGuard() {
+        if (armed_)
+            fn_();
+    }
+    void dismiss() noexcept { armed_ = false; }
+
+private:
+    Fn fn_;
+    bool armed_ = true;
+};
+
 // -- SSE content provider callback --------------------------------------------
+
+/// The per-pass authority hooks of `sse_content_provider` (#7815). All three are optional; an
+/// empty hook is skipped. They are `std::function`s so this header needs nothing from the stream
+/// authority seam: the one caller (`GET /events`, legacy_events_routes.cpp) builds them from its
+/// `StreamAuthorityWatch`.
+struct SseProviderWatch {
+    /// The longest the provider may wait this pass, given the provider's own cap. Called with
+    /// the sink mutex HELD, so it must only read state the provider thread owns.
+    std::function<std::chrono::milliseconds(std::chrono::milliseconds cap)> wait_cap;
+    /// Writes what this pass swapped out (the gap marker first, if anything was dropped), asking
+    /// `stop` before every frame but the first.
+    using Flush = std::function<SseBatchWrite(const std::function<bool()>& stop)>;
+    /// Called once per pass with NO mutex held, after the queue was swapped out and before any
+    /// frame is written. `std::nullopt` continues. A value ends the stream: the hook has already
+    /// written the closing frame and ended the body, and the value is what the provider returns.
+    /// The frames swapped out for this pass are written only if the hook calls `flush`.
+    std::function<std::optional<bool>(httplib::DataSink&, const Flush& flush,
+                                      std::size_t batch_size)>
+        end_if_due;
+    /// Asked between frames: true stops this pass's writing, and the unwritten frames go back to
+    /// the queue for the next one.
+    std::function<bool()> frames_due;
+    /// Called with the number of frames the queue cap discarded since the last pass, when it is
+    /// not zero, with no mutex held.
+    std::function<void(std::uint64_t dropped)> on_dropped;
+    /// A sink write failed: the client left. Called once, with no mutex held, just before the
+    /// provider returns false. NOT called on a close the hook itself ended.
+    std::function<void()> on_client_gone;
+};
 
 // `budget` is nullable (matches the existing metrics_-pointer convention in
 // this file) — a null budget means "no shutdown close-signal available",
@@ -273,54 +434,77 @@ inline std::string format_sse(const SseEvent& ev) {
 // in the SAME predicate the provider already re-evaluates at least every 3s
 // (the keep-alive tick) closes an idle stream within one tick on server
 // shutdown, with no new cv-plumbing.
+//
+// `watch` is nullable too (#7815), and has no default: a new caller has to say it passes none. With
+// it, the wait is shortened to the time to the watch's next check, and every pass offers the watch
+// the chance to end the stream BEFORE anything is written. The queue is swapped out under the mutex
+// and written with it released, so a slow socket never holds a publisher (which calls the listener
+// under the bus mutex, then takes this mutex) and the watch's recheck never runs under either
+// mutex.
 inline bool sse_content_provider(const std::shared_ptr<SseSinkState>& state, size_t /*offset*/,
-                                 httplib::DataSink& sink, const StreamBudget* budget = nullptr) {
-    std::unique_lock<std::mutex> lk(state->mu);
-    // Keep the interval well under httplib's Keep-Alive timeout (5s)
-    // to prevent the browser from closing the SSE connection due to
-    // inactivity.
-    state->cv.wait_for(lk, std::chrono::seconds(3), [&state, budget] {
-        // A drop with nothing left to send (an event over the byte budget) still wakes the
-        // provider, so the gap frame is not held back to the next 3 s tick.
-        return !state->queue.empty() || state->dropped_total.load() > 0 ||
-               state->closed.load() || (budget && budget->closing());
-    });
+                                 httplib::DataSink& sink, const StreamBudget* budget,
+                                 const SseProviderWatch* watch) {
+    std::deque<SseEvent> batch;
+    std::uint64_t dropped = 0;
+    {
+        std::unique_lock<std::mutex> lk(state->mu);
+        // Keep the interval well under httplib's Keep-Alive timeout (5s)
+        // to prevent the browser from closing the SSE connection due to
+        // inactivity.
+        constexpr std::chrono::milliseconds kPassWait{3000};
+        auto wait = kPassWait;
+        if (watch && watch->wait_cap)
+            wait = std::min(kPassWait, watch->wait_cap(kPassWait));
+        state->cv.wait_for(lk, wait, [&state, budget] {
+            // A drop with nothing left to send (an event over the byte budget) still wakes the
+            // provider, so the gap frame is not held back to the next 3 s tick.
+            return !state->queue.empty() || state->dropped_total.load() > 0 ||
+                   state->closed.load() || (budget && budget->closing());
+        });
 
-    if (state->closed.load() || (budget && budget->closing())) {
-        return false;
-    }
-
-    // Writes happen with the connection mutex released (see take_queued_events). The drop
-    // count is taken with the batch so a gap is reported ahead of the events that follow it.
-    const auto dropped = state->dropped_total.exchange(0);
-    auto batch = take_queued_events(lk, *state);
-    if (dropped > 0) {
-        const std::string frame = events_dropped_frame(dropped);
-        if (!sink.write(frame.data(), frame.size()))
+        if (state->closed.load() || (budget && budget->closing())) {
             return false;
-    }
-    for (const auto& ev : batch) {
-        std::string sse = format_sse(ev);
-        // httplib's chunked provider assembles each sink.write() into a
-        // single HTTP chunk frame (hex-size + CRLF + data + CRLF) and
-        // flushes it in one send() call — the browser processes each chunk
-        // eagerly.  Write in <=8 KB slices to stay within typical TCP send
-        // buffer limits and avoid partial-write failures.
-        const char* p = sse.data();
-        size_t rem = sse.size();
-        constexpr size_t kMaxSlice = 8192;
-        while (rem > 0) {
-            auto n = std::min(rem, kMaxSlice);
-            if (!sink.write(p, n))
-                return false;
-            p += n;
-            rem -= n;
         }
+        // Writes happen with the connection mutex released (see take_queued_events). The drop
+        // count is taken with the batch so a gap is reported ahead of the events that follow it.
+        dropped = state->dropped_total.exchange(0);
+        batch = take_queued_events(lk, *state);
+    }
+    if (dropped > 0 && watch && watch->on_dropped)
+        watch->on_dropped(dropped);
+
+    // httplib's chunked provider assembles each sink.write() into a single HTTP chunk frame
+    // (hex-size + CRLF + data + CRLF) and flushes it in one send() call, so the browser
+    // processes each chunk eagerly.
+    const SseProviderWatch::Flush flush = [&](const std::function<bool()>& stop) -> SseBatchWrite {
+        if (dropped > 0 && !write_sse_slices(sink, format_dropped_marker(dropped)))
+            return {false, 0};
+        return write_sse_batch(sink, batch, format_sse, stop);
+    };
+
+    if (watch && watch->end_if_due) {
+        if (const auto ended = watch->end_if_due(sink, flush, batch.size()))
+            return *ended;
+    }
+
+    const auto client_gone = [watch] {
+        if (watch && watch->on_client_gone)
+            watch->on_client_gone();
+        return false;
+    };
+
+    const auto done = flush(watch ? watch->frames_due : std::function<bool()>{});
+    if (!done.ok)
+        return client_gone();
+    if (done.next < batch.size()) {
+        // The watch is due: go straight back to it, ahead of the rest of the batch.
+        requeue_bounded(state, batch, done.next);
+        return true;
     }
 
     const char* keepalive = "event: heartbeat\ndata: \n\n";
     if (!sink.write(keepalive, std::strlen(keepalive))) {
-        return false;
+        return client_gone();
     }
     return true;
 }

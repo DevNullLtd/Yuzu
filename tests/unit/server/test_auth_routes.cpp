@@ -18,6 +18,7 @@
 #include "audit_store.hpp"
 #include "dashboard_api_routes.hpp"
 #include "test_route_sink.hpp"
+#include "request_credential_pin.hpp"
 #include "test_analytics_pg_helper.hpp" // AnalyticsEventStorePg — ADR-0049 PG port
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg — PR 4.1 PG port
 #include "test_tag_store_pg_helper.hpp" // TagStorePg — ADR-0050 PG port
@@ -383,6 +384,31 @@ TEST_CASE("AuthRoutes::emit_event — analytics event records principal from "
             break;
         }
     }
+    CHECK(found);
+}
+
+TEST_CASE("AuthRoutes::emit_event names the request's first actor once its credential stops "
+          "resolving",
+          "[pg][auth_routes][analytics][7815]") {
+    AuthRoutesFixture fix;
+    auto cookie = fix.auth_mgr.authenticate("test_user", "test_password");
+    REQUIRE(cookie.has_value());
+    auto req = request_with_header("Cookie", "yuzu_session=" + *cookie);
+
+    const yuzu::server::request_pin::RequestScope scope;
+    REQUIRE(fix.ar->resolve_session(req).has_value());
+    REQUIRE(fix.auth_mgr.invalidate_session(*cookie));
+    REQUIRE_FALSE(fix.ar->resolve_session(req).has_value());
+    fix.ar->emit_event("test.gone.event", req);
+
+    auto events = fix.analytics->query_recent(10);
+    REQUIRE(events.has_value());
+    bool found = false;
+    for (const auto& e : *events)
+        if (e.event_type == "test.gone.event") {
+            CHECK(e.principal == "test_user");
+            found = true;
+        }
     CHECK(found);
 }
 

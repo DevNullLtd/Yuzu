@@ -7,7 +7,8 @@
  * every OS. Self-gated to Windows (empty elsewhere, where file_search_posix.cpp binds the same names).
  *
  * ONE VOLUME, TWO SOURCES. A Windows search never crosses a volume (to the walk a mount point is a reparse entry
- * and is skipped; the file records are one volume's), so the plan holds ONE unit, the volume of the root. It is
+ * and is skipped; the file records are one volume's), so a named root's plan holds ONE unit, the volume of the
+ * root; the all-volumes root `*` plans one unit per volume the host lists, each searched on its own. A unit is
  * walked unless the one rule (enum_source_token) picks the NTFS file records for it. This TU spells agent
  * core's three NTFS reads once each (the volume's facts, inside the volume query; a page of records and the
  * names of a batch of ids, on the slice's worker), each by the volume GUID name, and decides nothing about
@@ -65,8 +66,9 @@
  *
  * NOTHING BEFORE THE WORKER. os_make_leg is allocation only; its handles and the cluster size are opened
  * lazily on first use. The driver builds the leg, and reads the profile roots, on the slice's worker. The
- * bounded volume query below is the only filesystem or registry call made before the worker: it runs on the
- * pool thread after the cursor is authenticated and the slot is taken.
+ * bounded volume queries below, and for the all-volumes root the one bounded listing of the host's volumes,
+ * are the only filesystem or registry calls made before the worker: they run on the pool thread after the
+ * cursor is authenticated and the slot is taken, the all-volumes root under one budget (kVolumeDiscoveryDeadline).
  */
 #include "file_search_execute.hpp"
 
@@ -84,6 +86,7 @@
 
 #include <yuzu/agent/confined_fs.hpp>
 #include <yuzu/agent/win_ntfs_enum.hpp>
+#include <yuzu/agent/win_volumes.hpp>
 
 #include <winioctl.h> // after <windows.h>: the control codes and the retrieval-pointer structures
 
@@ -193,22 +196,21 @@ fsr::NameSemantics os_name_semantics() {
 
 namespace {
 
-/// What one bounded query learns about the volume of the root. Strings only: the closure that fills it owns
-/// copies and outlives its caller when the bound passes.
-struct VolumeFacts {
-    bool has_guid{false};
-    std::string guid_path; // `\\?\Volume{guid}\`
-    UINT drive_type{DRIVE_UNKNOWN};
-    std::string fs_name;
-    bool info_ok{false};
-    DWORD serial{0};
-    std::string_view source; // enum_source_token: empty is the walk
-};
+/// What one bounded query learns about a volume: the shared record, strings and numbers only, because the closure
+/// that fills it owns copies and outlives its caller when the bound passes.
+using VolumeFacts = wr::VolumeFacts;
 
 /// The bound of the whole volume query, and of the NTFS volume facts asked inside it.
 constexpr std::chrono::milliseconds kVolumeQueryDeadline{5'000};
 constexpr std::chrono::milliseconds kNtfsFactsDeadline{4'000};
 static_assert(kNtfsFactsDeadline < kVolumeQueryDeadline, "the facts read must end inside the query that asks it");
+
+/// The one budget of an all-volumes discovery: the listing of the volumes and every query about them. It is above
+/// one query's bound so that a volume that blocks leaves time to say so.
+constexpr std::chrono::milliseconds kVolumeDiscoveryDeadline{10'000};
+static_assert(kVolumeDiscoveryDeadline > kVolumeQueryDeadline, "a blocked query must end inside the discovery budget");
+static_assert(yuzu::agent::win::kVolumeNamesDeadline < kVolumeDiscoveryDeadline,
+              "the listing must end inside the discovery budget");
 
 /// Asks the OS about `volume` (`C:` or `Volume{guid}`). Never the process-wide error mode: a thread-scoped
 /// guard holds for the whole closure.
@@ -242,7 +244,7 @@ static_assert(kNtfsFactsDeadline < kVolumeQueryDeadline, "the facts read must en
     }
     if (wr::ntfs_source_candidate(v.drive_type, v.fs_name, root_is_volume_root)) {
         const auto facts = yuzu::agent::win::read_ntfs_volume(wr::ntfs_volume_name(v.guid_path), kNtfsFactsDeadline);
-        v.source = wr::enum_source_token(v.drive_type, v.fs_name, root_is_volume_root, facts);
+        v.source = std::string(wr::enum_source_token(v.drive_type, v.fs_name, root_is_volume_root, facts));
     }
     return v;
 }
@@ -272,32 +274,44 @@ BlockedQueries g_blocked_queries;
     return out;
 }
 
+/// One volume's facts under `allowance`, in a bounded call. A query that timed out is not asked again until it
+/// returns: each retry would leave one more thread, and one more of the module's bounded-call slots, behind.
+/// Another volume is unaffected. The rule is driver_detail::bounded_blockable_query, pinned by a portable test.
+/// `blocked` tells a query that is stuck in the system from one that could not be asked at all (no worker).
+[[nodiscard]] wr::Asked ask_volume(const std::string& volume, std::chrono::milliseconds allowance, bool whole) {
+    auto ran = driver_detail::bounded_blockable_query<VolumeFacts>(
+        g_blocked_queries, volume, allowance, &run_bounded_volume_query,
+        [volume, whole] { return query_volume(volume, whole); });
+    if (ran)
+        return {wr::AskStatus::answered, std::move(*ran)};
+    return {ran.error() == driver_detail::QueryFailure::blocked ? wr::AskStatus::blocked : wr::AskStatus::not_asked, {}};
+}
+
 } // namespace
 
-/// The ONE mount entry of a Windows search: the volume that holds the root. The query runs inside a bounded
-/// call (a dead network or optical drive must not hold the pool thread); a timeout or a refused worker reads
-/// as an unreadable table. A query that timed out is not asked again until it returns: each retry would
-/// leave one more thread, and one more of the module's bounded-call slots, behind. Another volume is
-/// unaffected. The rule is driver_detail::bounded_blockable_query, pinned by a portable test.
-std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) {
+/// The mount table of a Windows search. A named root: the ONE entry of the volume that holds it; a timeout or a
+/// refused worker reads as an unreadable table. The all-volumes root: an entry per volume of the host, from one
+/// bounded listing and one bounded query per volume, all inside kVolumeDiscoveryDeadline (win_rules).
+std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root, const std::function<bool()>& stop) {
+    if (root == fsr::kAllVolumesRoot) {
+        const auto until = wr::Clock::now() + kVolumeDiscoveryDeadline;
+        // The ONE read of the volume names; the lexical gate allows this file to call it and no other.
+        const auto listing = yuzu::agent::win::read_volume_names(yuzu::agent::win::kVolumeNamesDeadline);
+        return wr::windows_mount_table(
+            listing,
+            [](const std::string& volume, std::chrono::milliseconds allowance) {
+                return ask_volume(volume, allowance, true); // every unit is walked from its own mount point
+            },
+            kVolumeQueryDeadline, &wr::Clock::now, until, stop);
+    }
     const auto label = wr::split_label(root);
     if (!label)
         return std::nullopt;
-    const auto ran = driver_detail::bounded_blockable_query<VolumeFacts>(
-        g_blocked_queries, label->volume, kVolumeQueryDeadline, &run_bounded_volume_query,
-        [volume = label->volume, whole = label->components.empty()] { return query_volume(volume, whole); });
-    if (!ran)
+    const wr::Asked asked = ask_volume(label->volume, kVolumeQueryDeadline, label->components.empty());
+    if (asked.status != wr::AskStatus::answered)
         return std::nullopt;
-    const VolumeFacts& v = *ran;
-    yuzu::shared::MountEntry e;
-    e.mount_point = "/" + label->volume;
-    e.root = v.has_guid ? v.guid_path : "-";
-    e.fstype = wr::fstype_token(v.drive_type, v.fs_name, v.has_guid, v.info_ok);
-    e.source = v.source.empty() ? e.root : std::string(v.source); // the plan reads kNtfsEnumSource, nothing else
-    e.dev_major = 0;
-    e.dev_minor = v.serial;
     yuzu::shared::MountTable table;
-    table.entries.push_back(std::move(e));
+    table.entries.push_back(wr::mount_entry_of(label->volume, asked.facts));
     return table;
 }
 

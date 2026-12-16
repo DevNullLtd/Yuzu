@@ -35,6 +35,8 @@
 #include <string>
 #include <vector>
 
+using yuzu::server::auth::SessionTouch;
+
 using yuzu::server::LocalMfaProof;
 using yuzu::server::MfaDisableOutcome;
 using yuzu::server::MfaDisableOwner;
@@ -179,8 +181,8 @@ TEST_CASE("MfaDisableOwner: success clears the factor, the codes and the session
         CHECK_FALSE(f.enrolled("alice"));
         CHECK(f.codes_of("alice") == 0);
         CHECK(f.sessions_of("alice") == 0);
-        CHECK_FALSE(f.mgr.validate_session(t1).has_value());
-        CHECK_FALSE(f.mgr.validate_session(t2).has_value());
+        CHECK_FALSE(f.mgr.validate_session(t1, SessionTouch::kSlide).has_value());
+        CHECK_FALSE(f.mgr.validate_session(t2, SessionTouch::kSlide).has_value());
         // The trigger redrew the generation: a proof made under the cleared factor no longer binds.
         const auto gen_after = f.factor_gen("alice");
         CHECK(gen_after > 0);
@@ -192,7 +194,7 @@ TEST_CASE("MfaDisableOwner: success clears the factor, the codes and the session
         CHECK(f.audit_detail("mfa.disabled", "alice") == "sessions_ended=2");
         // Another account is untouched.
         CHECK(f.sessions_of("bob") == 1);
-        CHECK(f.mgr.validate_session(bob_token).has_value());
+        CHECK(f.mgr.validate_session(bob_token, SessionTouch::kSlide).has_value());
     }
     SECTION("a non-empty template detail is kept and the count appended after a space") {
         const auto r = f.owner.commit(mkreq("alice", gen_before, "MFA cleared via test"));
@@ -274,7 +276,7 @@ TEST_CASE("MfaDisableOwner: a stale expected generation is kFactorChanged and wr
     CHECK(f.factor_gen("frank") == gen);
     CHECK(f.codes_of("frank") == codes_before);
     CHECK(f.sessions_of("frank") == 1);
-    CHECK(f.mgr.validate_session(token).has_value());
+    CHECK(f.mgr.validate_session(token, SessionTouch::kSlide).has_value());
     CHECK(f.audit_total() == 0);
     CHECK(f.write_generation() == write_gen_before);
 }
@@ -321,7 +323,7 @@ TEST_CASE("MfaDisableOwner: a REAL audit statement fault rolls the whole clear b
     CHECK(f.factor_gen("hugo") == gen);
     CHECK(f.codes_of("hugo") == codes_before);
     CHECK(f.sessions_of("hugo") == 1);
-    CHECK(f.mgr.validate_session(token).has_value());
+    CHECK(f.mgr.validate_session(token, SessionTouch::kSlide).has_value());
     CHECK(f.audit.emit_failed_count() >= 1);
     CHECK(f.audit_total() == 0);
 }
@@ -374,7 +376,7 @@ TEST_CASE("MfaDisableOwner: a faulted session_meta bump rolls the whole clear ba
     CHECK(f.factor_gen("olga") == gen);
     CHECK(f.codes_of("olga") == codes_before);
     CHECK(f.sessions_of("olga") == 1);
-    CHECK(f.mgr.validate_session(token).has_value());
+    CHECK(f.mgr.validate_session(token, SessionTouch::kSlide).has_value());
     CHECK(f.audit_total() == 0);
     CHECK(f.write_generation() == wg);
 }
@@ -406,7 +408,7 @@ TEST_CASE("MfaDisableOwner: the same session_meta fault does not touch the un-en
     CHECK_FALSE(r.was_enrolled);
     CHECK(r.sessions_ended == 0);
     CHECK(f.sessions_of("pete") == 1);
-    CHECK(f.mgr.validate_session(token).has_value());
+    CHECK(f.mgr.validate_session(token, SessionTouch::kSlide).has_value());
     CHECK(f.audit_rows("mfa.disabled", "pete") == 1);
     CHECK(f.write_generation() == wg);
 }
@@ -500,7 +502,7 @@ TEST_CASE("MfaDisableOwner: un-enrolled with end_sessions_if_not_enrolled=false 
     CHECK_FALSE(r.was_enrolled);
     CHECK(r.sessions_ended == 0);
     CHECK(f.sessions_of("liam") == 1);
-    CHECK(f.mgr.validate_session(token).has_value());
+    CHECK(f.mgr.validate_session(token, SessionTouch::kSlide).has_value());
     CHECK(f.write_generation() == write_gen_before); // no fleet-wide generation bump
     CHECK(f.audit_total() == 1);
     CHECK(f.audit_rows("mfa.disabled", "liam") == 1);
@@ -605,8 +607,8 @@ TEST_CASE("MfaDisableOwner: a proof stamp racing the clear never leaves a usable
     // The stamp lost: the session it targeted was deleted by the committed clear.
     CHECK_FALSE(stamped.load());
     CHECK(f.sessions_of("pia") == 0);
-    CHECK_FALSE(f.mgr.validate_session(t_stamp).has_value());
-    CHECK_FALSE(f.mgr.validate_session(t_clear).has_value());
+    CHECK_FALSE(f.mgr.validate_session(t_stamp, SessionTouch::kSlide).has_value());
+    CHECK_FALSE(f.mgr.validate_session(t_clear, SessionTouch::kSlide).has_value());
     CHECK_FALSE(f.enrolled("pia"));
     CHECK(f.audit_rows("mfa.disabled", "pia") == 1);
 }
@@ -687,7 +689,7 @@ TEST_CASE("MfaDisableOwner: a stalled account row lock answers kStoreUnavailable
     CHECK(f.factor_gen("rosa") == gen);
     CHECK(f.codes_of("rosa") == codes_before);
     CHECK(f.sessions_of("rosa") == 1);
-    CHECK(f.mgr.validate_session(token).has_value());
+    CHECK(f.mgr.validate_session(token, SessionTouch::kSlide).has_value());
     CHECK(f.audit_total() == 0);
     CHECK(f.write_generation() == wg);
 }
@@ -719,11 +721,11 @@ TEST_CASE("MfaDisableOwner: a sign-in minting a session while the clear commits 
     // The clear counted only the session that existed when it ran.
     CHECK(r.sessions_ended == 1);
     CHECK_FALSE(f.enrolled("tess"));
-    CHECK_FALSE(f.mgr.validate_session(old_token).has_value());
+    CHECK_FALSE(f.mgr.validate_session(old_token, SessionTouch::kSlide).has_value());
     // The sign-in completed after the commit (no deadlock, no lock_timeout failure), and its
     // session is the only one the account has: whole before, whole after.
     REQUIRE_FALSE(minted.empty());
-    CHECK(f.mgr.validate_session(minted).has_value());
+    CHECK(f.mgr.validate_session(minted, SessionTouch::kSlide).has_value());
     CHECK(f.sessions_of("tess") == 1);
     CHECK(f.audit_rows("mfa.disabled", "tess") == 1);
 }
