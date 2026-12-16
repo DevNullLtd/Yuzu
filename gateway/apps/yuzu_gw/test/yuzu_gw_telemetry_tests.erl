@@ -223,7 +223,7 @@ guardian_hold_series_test_() ->
                      <<"stream_limit">>, <<"crashed">>]],
            [?assertNotEqual(undefined,
                             prometheus_counter:value(yuzu_gw_guardian_forward_lost_total, [R]))
-            || R <- [<<"queue_full">>, <<"bytes_full">>, <<"agent_full">>, <<"unavailable">>,
+            || R <- [<<"queue_full">>, <<"bytes_full">>, <<"agent_full">>, <<"too_large">>, <<"unavailable">>,
                      <<"ttl">>, <<"attempts">>, <<"rejected">>, <<"crashed">>]],
            [?assertNotEqual(undefined,
                             prometheus_counter:value(yuzu_gw_guardian_forward_dropped_total, [R]))

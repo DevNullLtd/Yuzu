@@ -358,7 +358,7 @@ handle_event([yuzu, gw, upstream, notify_coalesced], #{count := N}, _Meta, _Conf
 %% counts a forward admitted to the hold table; every admitted forward ends as
 %% `forward_delivered` or `forward_lost` (reason ttl, attempts, rejected, crashed) or
 %% is still held, so accepted = delivered + those losses + held. A refusal at
-%% admission (queue_full, bytes_full, agent_full, unavailable) is `forward_lost` too
+%% admission (queue_full, bytes_full, agent_full, too_large, unavailable) is `forward_lost` too
 %% but was never accepted. `forward_retried` counts sends that failed and were held
 %% again. `forward_recovered` counts held forwards indexed again after a restart of
 %% the upstream process. `forward_held` carries the hold's four gauges. The label
@@ -778,10 +778,10 @@ notify_events()       -> [connected, disconnected].
 notify_lost_reasons() -> [at_capacity, evicted, rejected, crashed, shutdown, unacknowledged].
 
 %% The closed label sets of the Guardian hold's counters. A retry's reason says why
-%% the send failed; a loss's reason says why the forward was given up (the first four
+%% the send failed; a loss's reason says why the forward was given up (the first five
 %% are refusals at admission: lost but never accepted).
 guardian_retry_reasons() -> [transport, timeout, status, unacknowledged, stream_limit, crashed].
-guardian_lost_reasons() -> [queue_full, bytes_full, agent_full, unavailable,
+guardian_lost_reasons() -> [queue_full, bytes_full, agent_full, too_large, unavailable,
                             ttl, attempts, rejected, crashed].
 
 %% NOTIFY-ACK workstream (#5695): how a notice awaiting a resend ended.
@@ -1032,7 +1032,7 @@ metric_specs() ->
             {name, yuzu_gw_guardian_forward_lost_total},
             {labels, [reason]},
             {help, "Guardian forwards the gateway gave up on, by reason: queue_full, "
-                   "bytes_full, agent_full (one agent's entries or its share of the bytes) and unavailable (refused at admission, never "
+                   "bytes_full, agent_full (one agent's entries or its share of the bytes), too_large (a payload over 128 KiB) and unavailable (refused at admission, never "
                    "accepted), ttl (held too long), attempts (8 counted failures: an "
                    "answered error, a timeout or an unacknowledged answer, counted while some "
                    "upstream call was succeeding and either another agent's forward was "

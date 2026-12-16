@@ -109,6 +109,8 @@ guardian_forward_test_() ->
        {timeout, 60, fun upstream_kill_leaves_no_worker/0}},
       {"a worker past the gateway deadline is killed and held again, and the sweep goes past it",
        {timeout, 60, fun hung_worker_is_killed_and_the_sweep_goes_on/0}},
+      {"a payload over 128 KiB is refused at admission as too_large, never accepted; one at 128 KiB is delivered",
+       {timeout, 30, fun payload_over_the_cap_is_refused_as_too_large/0}},
       {"a worker that dies without a result is held once, then lost as crashed",
        {timeout, 30, fun worker_death_then_crashed/0}},
       {"an entry older than the TTL ends as ttl at dequeue",
@@ -1452,7 +1454,7 @@ refusals_are_lost_not_accepted() ->
     ?assertEqual(1, c(forward_lost, bytes_full)).
 
 %% CH-5 (sec-1 fairness): with the breaker open nothing drains, so the hold fills. One
-%% agent of 1 MiB frames takes only its own byte share (1/16 of the budget, never below
+%% agent of 100 KiB frames takes only its own byte share (1/16 of the budget, never below
 %% 5 MiB); ten agents of small frames are all accepted; every refusal is agent_full and
 %% the counters balance.
 byte_hog_is_refused_others_accepted() ->
@@ -1462,7 +1464,7 @@ byte_hog_is_refused_others_accepted() ->
     trip_open(),
     Hog = <<"agent-hog">>,
     Big = #{plugin => <<"__guard__">>, action => <<"event">>,
-            payload => binary:copy(<<0>>, 1048576)},
+            payload => binary:copy(<<0>>, 102400)},
     Share = yuzu_gw_guardian_store:agent_bytes_limit(100 * 1048576),
     Fit = Share div yuzu_gw_guardian_store:frame_bytes(Big),
     ?assert(Fit >= 5),
@@ -1498,20 +1500,41 @@ encode_request_size_bound() ->
                  yuzu_gw_upstream:encode_request(Req(N0 + 1), Type)),
     ?assert(byte_size(yuzu_gw_upstream:encode_request(Req(N0 - 100), Type)) < Max).
 
-%% qe-2: an oversized frame is admitted (it is under the agent's byte share), runs the
+%% The payload cap (128 KiB, measured on the payload field): a frame one byte over is
+%% refused at admission, counted lost{too_large}, never accepted and never sent or held; a
+%% frame at the cap is accepted, sent and delivered. Both run through the real admission.
+payload_over_the_cap_is_refused_as_too_large() ->
+    Frame = fun(N) -> #{plugin => <<"__guard__">>, action => <<"event">>,
+                        payload => binary:copy(<<0>>, N)} end,
+    Cap = yuzu_gw_guardian_store:max_payload_bytes(),
+    ok = yuzu_gw_upstream:forward_guardian_message(agent(1), Frame(Cap + 1)),
+    ?assertEqual(1, c(forward_lost, too_large)),
+    ?assertEqual(0, c(forward_accepted)),
+    ?assertEqual(0, held()),
+    ?assertEqual(0, yuzu_gw_guardian_store:agent_count(agent(1))),
+    ok = yuzu_gw_upstream:forward_guardian_message(agent(2), Frame(Cap)),
+    await(fun() -> c(forward_delivered) =:= 1 end),
+    ?assertEqual(1, c(forward_accepted)),
+    ?assertEqual(1, c(forward_lost)),
+    ?assertEqual(1, calls()),
+    assert_balanced().
+
+%% qe-2: an oversized frame (its bulk in `output': a payload over 128 KiB is refused at
+%% admission, so only a field the cap does not measure can reach the encoder) is admitted
+%% (it is under the agent's byte share), runs the
 %% real encoder in the worker, and ends as lost{rejected} after ONE attempt; one just
 %% under the bound reaches the client and is delivered.
 oversized_frame_is_rejected_through_the_real_encoder() ->
     persistent_term:put({?MODULE, encode}, true),
     Over = #{plugin => <<"__guard__">>, action => <<"event">>,
-             payload => binary:copy(<<0>>, 4194304 + 1)},
+             payload => <<1>>, output => binary:copy(<<0>>, 4194304 + 1)},
     ok = yuzu_gw_upstream:forward_guardian_message(agent(1), Over),
     await(fun() -> c(forward_lost, rejected) =:= 1 end),
     ?assertEqual(1, calls()),
     ?assertEqual(0, c(forward_retried)),
     ?assertEqual(0, held()),
     Under = #{plugin => <<"__guard__">>, action => <<"event">>,
-              payload => binary:copy(<<0>>, 4194304 - 1024)},
+              payload => <<1>>, output => binary:copy(<<0>>, 4194304 - 1024)},
     ok = yuzu_gw_upstream:forward_guardian_message(agent(2), Under),
     await(fun() -> c(forward_delivered) =:= 1 end),
     ?assertEqual(2, calls()),

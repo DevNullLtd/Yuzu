@@ -40,7 +40,17 @@ frame(N) -> #{plugin => <<"__guard__">>, action => <<"event">>, command_id => <<
 frame_of_size(Bytes) when Bytes >= 0 ->
     Overhead = erlang:external_size(#{plugin => <<"__guard__">>, payload => <<>>}),
     true = Bytes >= Overhead,
-    #{plugin => <<"__guard__">>, payload => binary:copy(<<0>>, Bytes - Overhead)}.
+    case Bytes - Overhead =< 65536 of
+        true ->
+            #{plugin => <<"__guard__">>, payload => binary:copy(<<0>>, Bytes - Overhead)};
+        false ->
+            %% a payload over 128 KiB is refused as too_large, so a large frame keeps a
+            %% 64 KiB payload and carries the rest in `output', which the store counts too
+            Overhead2 = erlang:external_size(#{plugin => <<"__guard__">>, payload => <<>>,
+                                               output => <<>>}),
+            #{plugin => <<"__guard__">>, payload => binary:copy(<<0>>, 65536),
+              output => binary:copy(<<0>>, Bytes - Overhead2 - 65536)}
+    end.
 
 min_frame_size() ->
     erlang:external_size(#{plugin => <<"__guard__">>, payload => <<>>}).
@@ -639,4 +649,43 @@ an_invalid_byte_budget_falls_back_to_the_clamped_default_test() ->
     MiB = 1048576,
     with_store([{guardian_hold_max_bytes, 12}], fun() -> 1024 * MiB end, fun() ->
         ?assertEqual(trunc(1024 * MiB * 0.15), maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
+    end).
+
+%%--------------------------------------------------------------------
+%% The 128 KiB payload cap (too_large)
+%%--------------------------------------------------------------------
+
+%% A frame with a payload of exactly 128 KiB is admitted; one byte more is refused as
+%% too_large, before anything is reserved: no counter, no agent row, no entry.
+payload_cap_is_exactly_128_kib_test() ->
+    ?assertEqual(131072, yuzu_gw_guardian_store:max_payload_bytes()),
+    with_store([], fun() ->
+        Under = #{plugin => <<"__guard__">>, action => <<"event">>,
+                  payload => binary:copy(<<0>>, 131072)},
+        Over = Under#{payload := binary:copy(<<0>>, 131073)},
+        admit_ok(a, Under),
+        Before = yuzu_gw_guardian_store:counts(),
+        ?assertEqual({error, too_large}, yuzu_gw_guardian_store:admit(b, Over, 0)),
+        ?assertEqual(Before, yuzu_gw_guardian_store:counts()),
+        ?assertEqual([], ets:lookup(yuzu_gw_guardian_hold, {agent, b})),
+        ?assertEqual(1, length(yuzu_gw_guardian_store:scan())),
+        %% the binary-key spelling of a decoded frame is measured the same way
+        ?assertEqual({error, too_large},
+                     yuzu_gw_guardian_store:admit(b, #{<<"payload">> => binary:copy(<<0>>, 131073)}, 0)),
+        {ok, _} = yuzu_gw_guardian_store:admit(b, #{<<"payload">> => binary:copy(<<0>>, 131072)}, 0)
+    end).
+
+%% The cap is measured on the payload alone (the owner's ruling): a frame with no binary
+%% payload, or a small one, is not too_large whatever its other fields hold; those still
+%% count against the byte bounds.
+payload_cap_measures_the_payload_only_test() ->
+    with_store([], fun() ->
+        admit_ok(a, #{plugin => <<"__guard__">>, payload => not_binary,
+                      output => binary:copy(<<0>>, 200000)}),
+        admit_ok(b, #{plugin => <<"__guard__">>, payload => <<1>>,
+                      output => binary:copy(<<0>>, 200000)}),
+        ?assertEqual({error, unavailable}, begin
+            yuzu_gw_guardian_store:delete_table(),
+            yuzu_gw_guardian_store:admit(c, #{payload => binary:copy(<<0>>, 999999)}, 0)
+        end)
     end).

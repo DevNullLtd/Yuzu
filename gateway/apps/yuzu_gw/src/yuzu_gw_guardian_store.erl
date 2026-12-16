@@ -15,7 +15,13 @@
 %%%   entry's id. The entries of one agent are in admission order when one
 %%%   process admits for that agent at a time, which is how the gateway calls it
 %%%   (the agent's own process).
-%%% - Four bounds, checked in this order: per agent entry count and per agent
+%%% - One size rule, then four bounds, in this order. The size rule: a frame whose
+%%%   `payload' is longer than 128 KiB (`max_payload_bytes/0') is refused as
+%%%   `too_large', before anything is reserved; it is measured on the payload field
+%%%   alone (the serialized event the agent sends; a legitimate frame is a few hundred
+%%%   bytes to a few KiB, the largest one the agent can build from bounded fields is
+%%%   about 66.5 KB, and the registry value and detail fields it does not bound take
+%%%   up the rest). The bounds: per agent entry count and per agent
 %%%   frame bytes (both refuse as `agent_full'), node-wide entry count
 %%%   (`queue_full') and node-wide frame bytes (`bytes_full'). The per agent byte
 %%%   bound is derived, not an operator key: max(5 MiB, guardian_hold_max_bytes
@@ -70,7 +76,7 @@
 -module(yuzu_gw_guardian_store).
 
 -export([ensure_table/0, ensure_table/1, delete_table/0, admit/2, admit/3, take/1, release/2, delete/1,
-         scan/0, oldest/0, oldest_idle/0, counts/0, agent_count/1, agent_bytes/1, agent_bytes_limit/1, default_max_bytes/1, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
+         scan/0, oldest/0, oldest_idle/0, counts/0, agent_count/1, agent_bytes/1, agent_bytes_limit/1, default_max_bytes/1, max_payload_bytes/0, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
 
 -export_type([entry/0, refusal/0, limits/0]).
 
@@ -80,6 +86,9 @@
 -define(DEFAULT_MAX_BYTES, 268435456).          %% 256 MiB
 -define(DEFAULT_MAX_PER_AGENT, 512).
 -define(MIN_MAX_BYTES, 1048576).
+%% The largest payload a frame may carry (128 KiB), the same bound and unit as the
+%% agent's resend tail. Above it a frame is refused as `too_large'.
+-define(MAX_PAYLOAD_BYTES, 131072).
 %% One agent's share of the byte budget is 1/16 of it, never below 5 MiB: the largest
 %% request the server accepts is 4 MiB (yuzu_gw_upstream), so a frame the forward could
 %% deliver always fits, with 1 MiB of headroom for the frame's own framing.
@@ -99,7 +108,7 @@
                    attempts := non_neg_integer(), in_flight := boolean()}.
 %% `unavailable' is returned when the table does not exist (the supervisor has not
 %% created it); the caller counts it as lost like any other refusal.
--type refusal() :: queue_full | bytes_full | agent_full | unavailable.
+-type refusal() :: queue_full | bytes_full | agent_full | too_large | unavailable.
 -type limits() :: #{max := pos_integer(), max_bytes := pos_integer(),
                     max_per_agent := pos_integer(), ttl_ms := pos_integer()}.
 
@@ -190,7 +199,10 @@ admit(AgentId, Frame) ->
 admit(AgentId, Frame, NowMs) when is_integer(NowMs) ->
     try ets:lookup(?TABLE, meta) of
         [{meta, A, Max, MaxBytes, PerAgent, _Ttl}] ->
-            do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame, NowMs);
+            case payload_bytes(Frame) > ?MAX_PAYLOAD_BYTES of
+                true  -> {error, too_large};
+                false -> do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame, NowMs)
+            end;
         [] ->
             {error, unavailable}
     catch
@@ -336,6 +348,10 @@ agent_bytes(AgentId) ->
         [] -> 0
     end.
 
+%% @doc The largest payload, in bytes, a frame may carry (128 KiB).
+-spec max_payload_bytes() -> pos_integer().
+max_payload_bytes() -> ?MAX_PAYLOAD_BYTES.
+
 %% @doc One agent's byte bound for a node-wide byte budget of MaxBytes.
 -spec agent_bytes_limit(pos_integer()) -> pos_integer().
 agent_bytes_limit(MaxBytes) ->
@@ -374,6 +390,12 @@ frame_bytes(Frame) -> erlang:external_size(Frame).
 %%%===================================================================
 %%% Internal
 %%%===================================================================
+
+%% The byte length of the frame's `payload' field (atom or binary key), 0 when the frame
+%% has none or it is not a binary (the whole frame is still counted by frame_bytes/1).
+payload_bytes(#{payload := P}) when is_binary(P) -> byte_size(P);
+payload_bytes(#{<<"payload">> := P}) when is_binary(P) -> byte_size(P);
+payload_bytes(_Frame) -> 0.
 
 default_limits() ->
     #{max => ?DEFAULT_MAX, max_bytes => ?DEFAULT_MAX_BYTES,

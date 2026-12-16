@@ -1190,7 +1190,7 @@ reregister_session(RegisterReq, SessionId, Opts) when is_binary(SessionId), Sess
 %% the supervisor, in the CALLING process) and the upstream is woken with a cast
 %% that carries the sequence number, never the frame. An admitted frame is counted
 %% accepted and stays held until it is delivered or counted lost (see "Guardian
-%% forwards: the hold"); a refusal (queue_full, bytes_full, agent_full, or
+%% forwards: the hold"); a refusal (too_large, queue_full, bytes_full, agent_full, or
 %% unavailable when the table does not exist) is counted lost at once and never
 %% evicts a held entry. AgentId is gateway-asserted by the caller (the agent's
 %% bound stream identity) and is NEVER taken from the forwarded frame.
@@ -1202,12 +1202,23 @@ forward_guardian_message(AgentId, ResponseFrame) ->
             telemetry:execute([yuzu, gw, guardian, forward_accepted], #{count => 1}, #{}),
             gen_server:cast(?SERVER, {guardian_wake, Seq, AgentId});
         {error, Reason} ->
-            logger:debug("Refused to hold a guardian message for ~s (~p)",
-                         [yuzu_gw_env:log_text(AgentId), Reason]),
+            log_guardian_refusal(AgentId, Reason),
             telemetry:execute([yuzu, gw, guardian, forward_lost], #{count => 1},
                               #{reason => Reason}),
             ok
     end.
+
+%% A frame over the payload cap is a fault of that agent's build or a hostile peer, so
+%% it warns (at most once a second, with a count of the lines held back); every other
+%% refusal is a full hold, which the counters and the gauges already show.
+log_guardian_refusal(AgentId, too_large) ->
+    yuzu_gw_safe_call:warn_limited(guardian_forward_too_large,
+                                   "Refused a guardian message for ~s: its payload is over ~b bytes",
+                                   [yuzu_gw_env:log_text(AgentId),
+                                    yuzu_gw_guardian_store:max_payload_bytes()]);
+log_guardian_refusal(AgentId, Reason) ->
+    logger:debug("Refused to hold a guardian message for ~s (~p)",
+                 [yuzu_gw_env:log_text(AgentId), Reason]).
 
 %% @doc Replay the registrations of the sessions the server reported as
 %% unknown in a BatchHeartbeat response (#1197).
