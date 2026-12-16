@@ -61,6 +61,22 @@ bool definition_sends_header(const RequestDefinition& def, std::string_view name
     return false;
 }
 
+/// The length of the header value the credential injector builds
+/// (outbound_credential_injection.hpp) for a user and a secret of these sizes.
+std::size_t header_value_bytes(AuthScheme scheme, std::size_t user, std::size_t secret) noexcept {
+    switch (scheme) {
+    case AuthScheme::Basic: // "Basic " and the base64 of user ':' secret
+        return 6 + (user + 1 + secret + 2) / 3 * 4;
+    case AuthScheme::BearerStatic: // "Bearer " and the secret
+        return 7 + secret;
+    case AuthScheme::None:
+    case AuthScheme::ApiKeyHeader:
+    case AuthScheme::kCount:
+        break;
+    }
+    return secret;
+}
+
 } // namespace
 
 std::string Connection::host_port() const {
@@ -118,7 +134,8 @@ validate_credential(AuthScheme scheme, const std::optional<CredentialInput>& cre
     const auto user = credential->user;
     const auto secret = credential->secret;
     if (secret.empty() || secret.size() > kMaxCredentialSecretBytes ||
-        user.size() > kMaxCredentialUserBytes)
+        user.size() > kMaxCredentialUserBytes ||
+        header_value_bytes(scheme, user.size(), secret.size()) > kMaxHeaderValueBytes)
         return Error::BadCredential;
     if (scheme == AuthScheme::Basic) {
         if (std::ranges::find(user, static_cast<std::uint8_t>(':')) != user.end())

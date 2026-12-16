@@ -9510,6 +9510,22 @@ public:
                         startup_failed_ = true;
                     } else {
                         outbound_connection_store_->set_metrics(&metrics_);
+                        // A credential sealed for another destination than the row's is the
+                        // sign of an edited row. The row carries the connection id only.
+                        outbound_connection_store_->set_binding_mismatch_sink(
+                            [this](std::int64_t id) {
+                                if (!audit_store_ || !audit_store_->is_open())
+                                    return;
+                                (void)audit_store_->log(
+                                    {.timestamp = std::time(nullptr),
+                                     .principal = "system:outbound-connection",
+                                     .principal_role = "system",
+                                     .action = "outbound_connection.credential.binding_mismatch",
+                                     .target_type = "outbound_connection",
+                                     .target_id = std::to_string(id),
+                                     .detail = "credential not sealed for the stored destination",
+                                     .result = "denied"});
+                            });
                         // ADR-0010 §Decision 3: audit every decrypt failure, as the offload
                         // hook above. The lambda reads `audit_store_` at call time; stop()
                         // clears the hook before destroying the codec.

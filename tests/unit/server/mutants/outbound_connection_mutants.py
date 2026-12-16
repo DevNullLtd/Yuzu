@@ -6,7 +6,7 @@ directory. The sources under test and the connection, store, destination guard, 
 renderer and injection test files are compiled with the compile commands of an existing build
 directory, the runner's own main, and linked against that build's libraries; only those objects
 come from the copy. The real files are only ever read: their SHA-256 is checked before and after.
-The one wiring mutant is judged by the seam gate's check 14 on the patched server.cpp text, not by
+The wiring mutants are judged by the seam gate's check 14 on the patched server.cpp text, not by
 a build.
 
   * The unmodified copy (baseline) must pass, run at least one case and skip none.
@@ -82,9 +82,20 @@ MUTANTS = [
     ("10-secret-byte-rule-removed", "outbound_connection.cpp", [
         ("} else if (!user.empty() || !visible_ascii_secret(secret)) {",
          "} else if (!user.empty()) {")]),
+    ("12-mismatch-report-removed", "outbound_connection_store.cpp", [
+        ("on_binding_mismatch_(snapshot.id);", "static_cast<void>(snapshot.id);")]),
+    ("13-header-value-cap-removed", "outbound_connection.cpp", [
+        ("header_value_bytes(scheme, user.size(), secret.size()) > kMaxHeaderValueBytes)",
+         "(static_cast<void>(&header_value_bytes), false))")]),
+    ("14-injector-value-cap-removed", "outbound_credential_injection.hpp", [
+        ("if (value.size() > kMaxHeaderValueBytes)",
+         "if (false && value.size() > kMaxHeaderValueBytes)")]),
 ]
-WIRING_MUTANT = ("11-codec-enrolment-removed",
-                 "out.push_back(outbound_secret_codec_.get());", "")
+WIRING_MUTANTS = [
+    ("11-codec-enrolment-removed", "out.push_back(outbound_secret_codec_.get());", ""),
+    ("15-mismatch-sink-unwired", "outbound_connection_store_->set_binding_mismatch_sink(",
+     "static_cast<void>("),
+]
 
 
 def hashes():
@@ -199,13 +210,12 @@ def build_and_run(build, args, work, name, target, patches, cache):
     raise RuntimeError(f"{name}: no usable test summary (rc {run.returncode}):\n{out[-2000:]}")
 
 
-def wiring_mutant():
+def wiring_mutant(name, old, new):
     """True when check 14 passes on the real server.cpp and fails on the patched one."""
     spec = importlib.util.spec_from_file_location("gate", REPO / "tests/test_outbound_seam_lexical.py")
     gate = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gate)
     text = (REPO / SRC / "server.cpp").read_text(encoding="utf-8")
-    name, old, new = WIRING_MUTANT
     return not gate.check14(text) and bool(gate.check14(patch(text, [(old, new)], name)))
 
 
@@ -221,7 +231,7 @@ def main():
         return 2
     before = hashes()
     selected = [m for m in MUTANTS if args.only in m[0]]
-    wiring = args.only in WIRING_MUTANT[0]
+    wiring = [m for m in WIRING_MUTANTS if args.only in m[0]]
     if not selected and not wiring:
         print("no mutant matches --only")
         return 2
@@ -254,10 +264,10 @@ def main():
                 ok = ok and verdict.startswith("KILLED")
                 note(f"{name}: {verdict}")
                 shutil.rmtree(work / name, ignore_errors=True)
-            if wiring:
-                killed = wiring_mutant()
+            for name, old, new in wiring:
+                killed = wiring_mutant(name, old, new)
                 ok = ok and killed
-                note(f"{WIRING_MUTANT[0]}: {'KILLED (seam gate check 14)' if killed else 'SURVIVED'}")
+                note(f"{name}: {'KILLED (seam gate check 14)' if killed else 'SURVIVED'}")
     if hashes() != before:
         note("ERROR: a real source file changed during the run")
         ok = False

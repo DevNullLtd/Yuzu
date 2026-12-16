@@ -618,8 +618,18 @@ OutboundConnectionStore::open_credential(const Connection& snapshot) const {
     if (!plain)
         return unavailable("could not be opened");
     auto opened = unseal(std::move(*plain), stored.connection.spec);
-    if (!opened)
+    if (!opened) {
+        // The codec accepted the blob, so it audited nothing: this is the tamper signal.
+        if (on_binding_mismatch_) {
+            try {
+                on_binding_mismatch_(snapshot.id);
+            } catch (...) {
+                spdlog::error("outbound_connection_store: connection {}: the audit sink threw",
+                              snapshot.id);
+            }
+        }
         return unavailable("not sealed for this destination");
+    }
     return std::move(*opened);
 }
 

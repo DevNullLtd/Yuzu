@@ -15,7 +15,8 @@
 ///                  may hold any byte except `:`; `secret` must not be empty.
 ///   BearerStatic:  value `Bearer ` + secret.
 ///   ApiKeyHeader:  value = secret.
-/// For the last two the secret must be non-empty and every byte in 0x21 to 0x7E.
+/// For the last two the secret must be non-empty and every byte in 0x21 to 0x7E. A header value
+/// over kMaxHeaderValueBytes is refused as BadCredentialBytes.
 ///
 /// All or nothing: on a fault the request is unchanged. No fault carries a credential byte: the
 /// fault is a one-byte code. The credential is read from caller-owned spans. This function builds
@@ -73,7 +74,7 @@ enum class InjectFault : std::uint8_t {
     BasicUserColon,     ///< a Basic user name holds `:` (RFC 7617)
     HeaderPresent,      ///< the request already has a header of that name
     BadHeaderName,      ///< the ApiKeyHeader name fails connection_header_allowed
-    BadCredentialBytes, ///< an empty secret, or a byte outside what the scheme allows
+    BadCredentialBytes, ///< empty secret, a byte the scheme does not allow, or too long a value
     Unimplemented,      ///< a scheme with no case (the sweep tests catch this)
     kCount,
 };
@@ -226,6 +227,8 @@ inject_credential(PreparedRequest& request, const AuthInjection& auth,
     const detail::ZeroOnExit wipe_value{value};
     if (auto built = detail::build_value(auth.scheme, credential, value); !built.has_value())
         return built;
+    if (value.size() > kMaxHeaderValueBytes)
+        return std::unexpected(InjectFault::BadCredentialBytes);
     request.headers.emplace_back(std::string{name}, std::move(value));
     return {};
 }

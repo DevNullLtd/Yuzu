@@ -35,7 +35,7 @@ administrator, so it must not let the server be pointed at internal addresses.
    length-prefixed host, port, path prefix, scheme name, key header name, user and secret. Opening
    compares the first five with the row. ADR-0010's authenticated data already stops a blob moving
    between rows; this stops a write to the row from redirecting the credential. So a change of
-   destination needs the credential again.
+   destination needs the credential again. A mismatch is audited.
 5. **Destinations are public `https` only.** A new address tier, `DestinationPolicy::public_only`,
    allows only the public class. There is no scheme column, no cleartext switch, no private-network
    approval and no proxy.

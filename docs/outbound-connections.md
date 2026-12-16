@@ -57,6 +57,10 @@ is stored, under the server's key-encryption key, and key rotation and re-wrap c
 | `basic` | may be empty, no `:`, at most 256 bytes | not empty, at most 4096 bytes |
 | `bearer_static`, `api_key_header` | must be empty | visible ASCII (`0x21` to `0x7E`), not empty, at most 4096 bytes |
 
+The header value a credential becomes is at most 4096 bytes (`kMaxHeaderValueBytes`), which limits
+a `bearer_static` secret to 4089 bytes, an `api_key_header` secret to 4096, and a `basic` user, `:`
+and secret to 3066 bytes together.
+
 The sealed value also carries the destination it was stored for: host, port, path prefix,
 authentication and key header. The server refuses to open it when the row no longer matches, so a
 change made directly in the database does not send the credential somewhere else. It follows that
@@ -64,8 +68,9 @@ change made directly in the database does not send the credential somewhere else
 credential). A change to the allowed list alone keeps the stored one.
 
 A stored definition that a later server build no longer ships stays in the connection's list. The
-catalogue does not find it, so a sender must refuse it. It does not stop the server from
-starting.
+catalogue does not find it, so a sender must refuse it, and an update of the connection is refused
+until the entry is dropped from the list (pause and remove still work). It does not stop the server
+from starting.
 
 ## Start-up and observability
 
@@ -75,4 +80,6 @@ initialise the secret codec. `/healthz` and `/readyz` report the store as
 `yuzu_server_outbound_connection_read_degrade_total{reason}`, and a credential that fails to
 decrypt is audited and counted like any other secret
 (`yuzu_server_secret_decrypt_failures_total{store="outbound_connection_store"}`). A credential that
-decrypts but was sealed for another destination is logged as a warning with the connection id.
+decrypts but was sealed for another destination is logged as a warning with the connection id and
+audited as `outbound_connection.credential.binding_mismatch`
+([audit log](user-manual/audit-log.md)).

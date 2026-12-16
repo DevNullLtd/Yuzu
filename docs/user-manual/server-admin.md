@@ -5551,8 +5551,9 @@ overclaim what actually happened, and this is **not necessarily transient**
 — don't just retry blind. Check, in roughly this order: `statement_timeout`
 (is it configured too low for current load?), current database load,
 whether an administrator issued a cancel, and the size of the
-registered-column rewrap scan (`SecretCodec::registered_columns()` — today
-just `auth.users.mfa_totp_secret`; a second registered secret column makes
+registered-column rewrap scan (`SecretCodec::registered_columns()` — each
+secret-bearing store has its own codec with one column, the outbound
+connection credentials among them; a second column on one codec makes
 the unbatched full-column scan a real scale risk, deliberately deferred and
 out of scope for this hardening pass — see the trip-wire test named in
 `tests/unit/server/test_secret_column_registration_tripwire.cpp`). **If a

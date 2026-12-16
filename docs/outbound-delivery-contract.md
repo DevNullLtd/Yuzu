@@ -447,7 +447,8 @@ secret; this is the one place a credential is put into a request.
   empty and may hold any byte but `:` (`BasicUserColon`); the secret must not be empty
   (`BadCredentialBytes`). `bearer_static`: `Bearer ` and the secret. `api_key_header`: the secret.
   For the last two the secret must be non-empty with every byte in 0x21 to 0x7E
-  (`BadCredentialBytes`).
+  (`BadCredentialBytes`). A header value over 4096 bytes (`kMaxHeaderValueBytes`) is
+  `BadCredentialBytes` too; the connection rules refuse such a credential when it is written.
 - All or nothing: a fault leaves the request unchanged. A fault is a one-byte code and carries no
   credential byte. The two strings made from the credential (the `user:secret` text for `basic`,
   and the header value) are each reserved to their final size and filled by pointer and size
@@ -459,8 +460,9 @@ secret; this is the one place a credential is put into a request.
   (see "Known limits"). After success the request holds the secret in its header; the caller wipes
   it after the send returns, and the copies the HTTP library makes are not reachable from here.
 - The function does not look at the URL: a credential is attached to an `http` request as readily
-  as to an `https` one. Cleartext is ruled out by the connection, which has no scheme field and is
-  always `https` (`docs/outbound-connections.md`).
+  as to an `https` one. A connection has no scheme field and is `https` by rule
+  (`docs/outbound-connections.md`); a sender must build its URL that way, and nothing enforces
+  that yet, since there is no sender.
 
 ## Known limits
 

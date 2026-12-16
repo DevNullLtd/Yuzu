@@ -40,7 +40,8 @@ inline constexpr std::size_t kMaxAllowedDefinitions = 256;
 inline constexpr std::size_t kMaxConnections = 1000;
 /// Longest Basic user name, in bytes.
 inline constexpr std::size_t kMaxCredentialUserBytes = 256;
-/// Longest secret, in bytes.
+/// Longest secret, in bytes. The header value the secret becomes is also held to
+/// kMaxHeaderValueBytes (validate_credential), which is tighter for Basic and BearerStatic.
 inline constexpr std::size_t kMaxCredentialSecretBytes = 4096;
 
 /// One request definition, by the name of its pack and its id.
@@ -168,7 +169,7 @@ enum class ConnectionError : std::uint8_t {
 validate_connection(const ConnectionSpec& spec, const DefinitionCatalogue& catalogue);
 
 /// The fault of `credential` for `scheme`, or nullopt. `None` takes no credential and every other
-/// scheme needs one.
+/// scheme needs one. A credential whose header value would be over kMaxHeaderValueBytes is refused.
 [[nodiscard]] std::optional<ConnectionError>
 validate_credential(AuthScheme scheme, const std::optional<CredentialInput>& credential);
 
