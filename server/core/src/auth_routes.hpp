@@ -433,7 +433,9 @@ public:
     ///
     /// Credential precedence mirrors `resolve_session` (cookie → Bearer →
     /// X-Yuzu-Token) but deliberately skips its lazy elevation-reap side effect —
-    /// re-validation is a read, not a request.
+    /// re-validation is a read, not a request. Inside a request scope pinned to one
+    /// credential, only that credential answers (the MCP stream pumps,
+    /// `mcp::revalidate_attached`).
     ///
     /// NOTE (accepted, documented for security review): a cookie-authenticated
     /// stream slides the session's INACTIVITY window on every tick, so a live

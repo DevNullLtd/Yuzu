@@ -1623,7 +1623,7 @@ auto-reverts — so a compromised everyday session is not a standing admin sessi
   not recalled; a `POST /api/v1/elevate` that already passed its eligibility check
   can wait on the unassign's session-row lock and complete just after the unassign
   commits (an accepted, documented residual in the same family as re-elevation); an
-  open MCP stream revalidates identity only, not elevation
+  open MCP stream revalidates its attach credential only, not elevation
   (`AuthRoutes::revalidate_stream`), whereas the three execution event streams close when an
   elevation change alters their fleet-read answer (`docs/executions-history-ladder.md`); a throw from the post-commit local drop is
   caught in `RbacStore` (logged and counted in `RbacStore::local_session_drop_failures`,

@@ -1,0 +1,1 @@
+- **MCP streams: the periodic revalidation follows the credential the stream was opened with.**

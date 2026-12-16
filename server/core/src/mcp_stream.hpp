@@ -228,6 +228,16 @@ using StreamRevalidate = auth::CredentialCheck;
 using StreamRevalidateFn = std::function<StreamRevalidate(const httplib::Request& original_req,
                                                           const std::string& expected_principal)>;
 
+/// One recheck of a held-open stream, bound to the credential the stream was opened with.
+/// `admitted` is the session the attach request was authenticated as. `revalidate` runs inside a
+/// request-credential scope pinned to it, so only that credential answers
+/// (`request_credential_pin.hpp`). Call it only outside a request scope (a content provider): the
+/// scope it opens would end an enclosing one.
+[[nodiscard]] StreamRevalidate revalidate_attached(const StreamRevalidateFn& revalidate,
+                                                   const auth::Session& admitted,
+                                                   const httplib::Request& original_req,
+                                                   const std::string& expected_principal);
+
 /// Audit sink, shape-identical to `McpServer::AuditFn` (declared here so this
 /// module does not depend on mcp_server.hpp — the dependency runs the other way).
 using StreamAuditFn = std::function<bool(const httplib::Request&, const std::string& action,
@@ -942,9 +952,10 @@ private:
 /// flag and its env var parsed, validated, logged and documented as a working control
 /// while having no effect at all.
 void handle_get_tail(const httplib::Request& req, httplib::Response& res,
-                     const McpSessionBinding& binding, McpSessionRegistry& sessions,
-                     sse_bus::StreamBudget* budget, const StreamRevalidateFn& revalidate,
-                     yuzu::MetricsRegistry* metrics, const StreamAuditFn& audit_fn,
+                     const McpSessionBinding& binding, const auth::Session& admitted,
+                     McpSessionRegistry& sessions, sse_bus::StreamBudget* budget,
+                     const StreamRevalidateFn& revalidate, yuzu::MetricsRegistry* metrics,
+                     const StreamAuditFn& audit_fn,
                      std::size_t per_principal_cap = kMcpStreamsPerPrincipalDefault,
                      StreamAuditPrincipal audit_principal = {},
                      const StreamPrincipalAuditFn& principal_audit_fn = {});

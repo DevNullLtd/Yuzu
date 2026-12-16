@@ -12,6 +12,7 @@
  */
 
 #include "auth_routes.hpp"
+#include "mcp_stream.hpp"
 
 #include "analytics_event_store.hpp"
 #include "api_token_store.hpp"
@@ -35,6 +36,7 @@
 #include <yuzu/server/server.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <httplib.h>
 #include <libpq-fe.h>
 #include <nlohmann/json.hpp>
@@ -2294,6 +2296,78 @@ TEST_CASE("revalidate_stream: a dead cookie FALLS THROUGH to a live token",
     req.set_header("Cookie", "yuzu_session=dead-and-gone");
     req.set_header("Authorization", "Bearer " + token);
     CHECK(f.ar->revalidate_stream(req, "test_user", auth::CredentialReadMode::kCached) == auth::CredentialCheck::kValid);
+}
+
+TEST_CASE("revalidate_attached: a stream's recheck answers for the credential it was opened with",
+          "[pg][auth][stream]") {
+    namespace mcp = yuzu::server::mcp;
+    AuthRoutesFixture f;
+    const auto tier = GENERATE(std::string{}, std::string{"readonly"});
+    const auto scope = GENERATE(std::string{}, std::string{"web"});
+    INFO("tier=" << tier << " scope=" << scope);
+    const auto expiry = service_scope_flip_now_epoch() + 3600;
+    auto token = f.api_tokens->create_token("unit-test", "test_user", expiry, scope, tier);
+    REQUIRE(token.has_value());
+    auto cookie = f.auth_mgr.authenticate("test_user", "test_password");
+    REQUIRE(cookie.has_value());
+    const mcp::StreamRevalidateFn recheck = [&f](const httplib::Request& r,
+                                                 const std::string& principal) {
+        return f.ar->revalidate_stream(r, principal, auth::CredentialReadMode::kCached);
+    };
+    httplib::Request req;
+    req.set_header("Cookie", "yuzu_session=" + *cookie);
+    req.set_header("Authorization", "Bearer " + *token);
+    request_pin::end_request(); // a content provider runs outside any request scope
+
+    const auto by_cookie = f.ar->resolve_session(req);
+    REQUIRE(by_cookie.has_value());
+    REQUIRE(by_cookie->api_token_id.empty());
+    const auto by_token =
+        f.ar->resolve_session(request_with_header("Authorization", "Bearer " + *token));
+    REQUIRE(by_token.has_value());
+    REQUIRE_FALSE(by_token->api_token_id.empty());
+
+    CHECK(mcp::revalidate_attached(recheck, *by_cookie, req, "test_user") ==
+          auth::CredentialCheck::kValid);
+    CHECK(mcp::revalidate_attached(recheck, *by_token, req, "test_user") ==
+          auth::CredentialCheck::kValid);
+    REQUIRE(f.auth_mgr.invalidate_session(*cookie));
+    CHECK(mcp::revalidate_attached(recheck, *by_cookie, req, "test_user") ==
+          auth::CredentialCheck::kRevoked);
+    // A token-opened stream is unaffected by a dead cookie on its attach request.
+    CHECK(mcp::revalidate_attached(recheck, *by_token, req, "test_user") ==
+          auth::CredentialCheck::kValid);
+    CHECK(request_pin::first_actor() == nullptr); // the recheck leaves no pin behind
+}
+
+TEST_CASE("revalidate_attached: the recheck follows the attach token",
+          "[pg][auth][stream]") {
+    namespace mcp = yuzu::server::mcp;
+    AuthRoutesFixture f;
+    // Only an MCP-tier token can open an MCP stream (mcp_admission.hpp).
+    const auto tier = GENERATE(std::string{}, std::string{"readonly"});
+    const auto scope = GENERATE(std::string{}, std::string{"web"});
+    INFO("tier=" << tier << " scope=" << scope);
+    const auto expiry = service_scope_flip_now_epoch() + 3600;
+    auto first = f.api_tokens->create_token("unit-test", "test_user", expiry, {}, "readonly");
+    REQUIRE(first.has_value());
+    auto second = f.api_tokens->create_token("unit-test", "test_user", expiry, scope, tier);
+    REQUIRE(second.has_value());
+    const mcp::StreamRevalidateFn recheck = [&f](const httplib::Request& r,
+                                                 const std::string& principal) {
+        return f.ar->revalidate_stream(r, principal, auth::CredentialReadMode::kAuthoritative);
+    };
+    httplib::Request req;
+    req.set_header("Authorization", "Bearer " + *first);
+    req.set_header("X-Yuzu-Token", *second);
+    request_pin::end_request();
+    const auto admitted = f.ar->resolve_session(req);
+    REQUIRE(admitted.has_value());
+    CHECK(mcp::revalidate_attached(recheck, *admitted, req, "test_user") ==
+          auth::CredentialCheck::kValid);
+    REQUIRE(f.api_tokens->revoke_token(admitted->api_token_id));
+    CHECK(mcp::revalidate_attached(recheck, *admitted, req, "test_user") ==
+          auth::CredentialCheck::kRevoked);
 }
 
 TEST_CASE("revalidate_stream: X-Yuzu-Token is honoured alongside a dead Bearer",
