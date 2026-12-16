@@ -1,0 +1,307 @@
+%%%-------------------------------------------------------------------
+%%% @doc Per-agent retry index for held Guardian forwards.
+%%%
+%%% A pure, process-free data structure: the upstream gen_server keeps one in
+%%% its state. It indexes WHICH held frames are waiting to be sent and in what
+%%% order; the frames themselves live in yuzu_gw_guardian_store, so this module
+%%% holds only an opaque entry id and an attempts counter per entry. It is
+%%% modelled on yuzu_gw_notify_queue but differs in the one way that matters:
+%%% there is NO coalescing. Every Guardian event is a distinct fact, so two
+%%% entries for one agent are two entries, never one replacing the other.
+%%%
+%%% Contract:
+%%%
+%%% - Per-agent first in first out. Entries of one agent leave in the order
+%%%   they were put; entries of different agents have no mutual order.
+%%% - One send in flight per agent. `next/2' takes the head entry of an agent
+%%%   and marks it in flight; until `done/3' or `retry/3' reports its result
+%%%   the agent is in neither the ready ring nor the waiting set, so `next/2'
+%%%   cannot return a second entry for it. `put/5' on an agent with a send in
+%%%   flight only appends.
+%%% - Round robin. Agents that are ready (a non-empty FIFO, nothing in flight,
+%%%   backoff elapsed) sit in a ring; `next/2' pops the front agent and an agent
+%%%   that still has entries after a result goes to the BACK of the ring, so one
+%%%   agent with a deep backlog cannot starve the others.
+%%% - A retried entry goes back to the HEAD of its agent's FIFO with its attempts
+%%%   counter raised by one, so a failed head is the next thing that agent sends
+%%%   and per-agent order is never broken. The consequence is deliberate: an entry
+%%%   that keeps failing blocks the entries behind it for that agent until the
+%%%   caller retires it (the caller owns the give-up rules; this module only
+%%%   counts).
+%%% - Backoff is per agent, not per entry. Each `retry/3' raises the agent's
+%%%   consecutive-failure count and sets its due time to
+%%%   `Now + min(15000, 500 * 2^(Fails - 1))' milliseconds multiplied by a
+%%%   factor between 0.5 and 1.0 (`0.5 + 0.5 * R' for R in [0.0, 1.0]), so the
+%%%   first delay is 250 to 500 ms and the delay never exceeds 15000 ms. An agent
+%%%   whose due time is in the future waits in a set ordered by due time and is
+%%%   moved to the ring by `next/2' when `Now' reaches it. A delivered result
+%%%   resets the count and the due time. A retired result (a give-up) keeps the
+%%%   count, so an agent that keeps producing poison entries is not retried
+%%%   faster for it; the count is forgotten only when the agent has no entries
+%%%   left.
+%%% - The random source is injectable (`new/1', key `rand') so tests are
+%%%   deterministic. It is a fun of arity 0 returning a float in [0.0, 1.0];
+%%%   the default is `rand:uniform/0'. A value outside that range is clamped.
+%%% - Time is always passed in (milliseconds, any monotonic origin); the module
+%%%   never reads a clock.
+%%% - Ids are unique across the index. `put/5' of an id that is already held
+%%%   (queued or in flight) is reported `duplicate' and changes nothing, so a
+%%%   recovery scan and a late wake-up that name the same entry cannot queue it
+%%%   twice.
+%%%
+%%% Internally a map AgentId => agent record (a `queue' of {Id, Attempts}, the
+%%% in-flight entry, the failure count, the due time and where the agent sits),
+%%% a `queue' of ready agents, a `gb_sets' of {Due, AgentId} for agents in
+%%% backoff, and a map Id => AgentId for the duplicate check. An agent with
+%%% nothing queued, nothing in flight and no failure count to keep is removed
+%%% from the map. Every operation is O(1) amortized except the movement of agents
+%%% out of the waiting set, which is O(log n) each.
+%%% @end
+%%%-------------------------------------------------------------------
+-module(yuzu_gw_guardian_queue).
+
+-export([new/0, new/1, put/5, next/2, retry/3, done/3, next_due/1, backoff_ms/2,
+         size/1, queued/1, in_flight/1, agent_entries/2, agent_in_flight/2, fails/2,
+         contains/2]).
+
+-export_type([t/0, agent/0, id/0]).
+
+-define(BASE_BACKOFF_MS, 500).
+-define(MAX_BACKOFF_MS, 15000).
+
+-type agent() :: term().
+-type id() :: term().
+-type entry() :: {id(), non_neg_integer()}.
+
+-record(ag, {
+    fifo     :: queue:queue(entry()),
+    inflight = none :: none | entry(),
+    fails    = 0 :: non_neg_integer(),
+    due      = 0 :: integer(),
+    loc      = none :: none | ring | waiting
+}).
+
+-record(gq, {
+    agents  = #{} :: #{agent() => #ag{}},
+    ring    :: queue:queue(agent()),
+    waiting :: gb_sets:set({integer(), agent()}),
+    ids     = #{} :: #{id() => agent()},
+    inflight_n = 0 :: non_neg_integer(),
+    rand    :: fun(() -> float())
+}).
+
+-opaque t() :: #gq{}.
+
+%% @doc An empty index with the default random source.
+-spec new() -> t().
+new() ->
+    new(#{}).
+
+%% @doc An empty index. Option `rand': a fun of arity 0 returning a float in
+%% [0.0, 1.0] (the jitter source).
+-spec new(#{rand => fun(() -> float())}) -> t().
+new(Opts) when is_map(Opts) ->
+    Rand = maps:get(rand, Opts, fun rand:uniform/0),
+    #gq{ring = queue:new(), waiting = gb_sets:new(), rand = Rand}.
+
+%% @doc Append an entry for AgentId at the tail of its FIFO with the given
+%% attempts counter (0 for a fresh entry; a recovered entry carries its stored
+%% count). `Now' decides whether an idle agent is ready or still in backoff.
+%% `duplicate' means the id is already held and nothing changed.
+-spec put(agent(), id(), non_neg_integer(), integer(), t()) -> {queued | duplicate, t()}.
+put(AgentId, Id, Attempts, Now, #gq{agents = Agents, ids = Ids} = Q)
+  when is_integer(Attempts), Attempts >= 0, is_integer(Now) ->
+    case maps:is_key(Id, Ids) of
+        true ->
+            {duplicate, Q};
+        false ->
+            Ag0 = maps:get(AgentId, Agents, #ag{fifo = queue:new()}),
+            Ag1 = Ag0#ag{fifo = queue:in({Id, Attempts}, Ag0#ag.fifo)},
+            Q1 = Q#gq{ids = Ids#{Id => AgentId}},
+            {queued, place(AgentId, Ag1, Now, Q1)}
+    end.
+
+%% @doc Take the next entry to send: the head entry of the agent at the front
+%% of the ring, now marked in flight. `{wait, Due}' means nothing is ready but
+%% an agent is in backoff until Due; `empty' means nothing is queued (entries
+%% in flight do not count). The returned attempts counter is the number of
+%% failed attempts so far (0 on the first send).
+-spec next(integer(), t()) ->
+          {ok, agent(), id(), non_neg_integer(), t()} | {wait, integer()} | empty.
+next(Now, Q0) when is_integer(Now) ->
+    #gq{ring = Ring, waiting = Waiting, agents = Agents} = Q = promote(Now, Q0),
+    case queue:out(Ring) of
+        {{value, AgentId}, Ring1} ->
+            #ag{fifo = Fifo} = Ag = maps:get(AgentId, Agents),
+            {{value, {Id, Attempts} = Entry}, Fifo1} = queue:out(Fifo),
+            Ag1 = Ag#ag{fifo = Fifo1, inflight = Entry, loc = none},
+            {ok, AgentId, Id, Attempts,
+             Q#gq{ring = Ring1, agents = Agents#{AgentId := Ag1},
+                  inflight_n = Q#gq.inflight_n + 1}};
+        {empty, _} ->
+            case gb_sets:is_empty(Waiting) of
+                true ->
+                    empty;
+                false ->
+                    {Due, _} = gb_sets:smallest(Waiting),
+                    {wait, Due}
+            end
+    end.
+
+%% @doc The send for AgentId's in-flight entry failed and is to be retried:
+%% the entry returns to the head of the agent's FIFO with its attempts raised by
+%% one, the agent's failure count rises and its due time is set by the backoff.
+%% Returns the entry's new attempts counter and the due time.
+-spec retry(agent(), integer(), t()) ->
+          {ok, non_neg_integer(), integer(), t()} | {error, not_in_flight}.
+retry(AgentId, Now, #gq{agents = Agents, rand = Rand} = Q) when is_integer(Now) ->
+    case Agents of
+        #{AgentId := #ag{inflight = {Id, Attempts}, fails = Fails0, fifo = Fifo} = Ag} ->
+            Fails = Fails0 + 1,
+            Due = Now + backoff_ms(Fails, Rand()),
+            Attempts1 = Attempts + 1,
+            Ag1 = Ag#ag{fifo = queue:in_r({Id, Attempts1}, Fifo), inflight = none,
+                        fails = Fails, due = Due},
+            Q1 = Q#gq{inflight_n = Q#gq.inflight_n - 1},
+            {ok, Attempts1, Due, place(AgentId, Ag1, Now, Q1)};
+        _ ->
+            {error, not_in_flight}
+    end.
+
+%% @doc The send for AgentId's in-flight entry is finished and the entry leaves
+%% the index: `delivered' (the server took it) resets the agent's backoff;
+%% `retired' (a give-up) keeps it. An agent that still has entries goes to the
+%% back of the ring.
+-spec done(agent(), delivered | retired, t()) -> {ok, t()} | {error, not_in_flight}.
+done(AgentId, Outcome, #gq{agents = Agents, ids = Ids} = Q)
+  when Outcome =:= delivered; Outcome =:= retired ->
+    case Agents of
+        #{AgentId := #ag{inflight = {Id, _}} = Ag0} ->
+            Ag1 = case Outcome of
+                      delivered -> Ag0#ag{inflight = none, fails = 0, due = 0};
+                      retired   -> Ag0#ag{inflight = none}
+                  end,
+            Q1 = Q#gq{ids = maps:remove(Id, Ids), inflight_n = Q#gq.inflight_n - 1},
+            {ok, settle_agent(AgentId, Ag1, Q1)};
+        _ ->
+            {error, not_in_flight}
+    end.
+
+%% @doc The earliest due time among agents in backoff, or `none'. For arming a
+%% timer after an operation other than `next/2' (which reports it as `{wait, Due}').
+-spec next_due(t()) -> integer() | none.
+next_due(#gq{waiting = Waiting}) ->
+    case gb_sets:is_empty(Waiting) of
+        true  -> none;
+        false -> {Due, _} = gb_sets:smallest(Waiting), Due
+    end.
+
+%% @doc The backoff delay in milliseconds after `Fails' (1 or more) consecutive
+%% failures for a random draw R in [0.0, 1.0]: 500 ms doubling to 15000 ms, times
+%% `0.5 + 0.5 * R'. Pure; exported so the rule can be tested directly.
+-spec backoff_ms(pos_integer(), float()) -> pos_integer().
+backoff_ms(Fails, R) when is_integer(Fails), Fails >= 1 ->
+    Base = min(?MAX_BACKOFF_MS, ?BASE_BACKOFF_MS bsl min(Fails - 1, 16)),
+    Factor = 0.5 + 0.5 * clamp01(R),
+    max(1, trunc(Base * Factor)).
+
+%% @doc Entries held: queued plus in flight.
+-spec size(t()) -> non_neg_integer().
+size(#gq{ids = Ids}) ->
+    map_size(Ids).
+
+%% @doc Entries queued (not in flight).
+-spec queued(t()) -> non_neg_integer().
+queued(#gq{ids = Ids, inflight_n = N}) ->
+    map_size(Ids) - N.
+
+%% @doc Agents with a send in flight, which is also the number of sends in flight.
+-spec in_flight(t()) -> non_neg_integer().
+in_flight(#gq{inflight_n = N}) ->
+    N.
+
+%% @doc The entries queued for AgentId, head first (in flight excluded). O(n)
+%% in the agent's queue: for tests and diagnostics only.
+-spec agent_entries(agent(), t()) -> [entry()].
+agent_entries(AgentId, #gq{agents = Agents}) ->
+    case Agents of
+        #{AgentId := #ag{fifo = Fifo}} -> queue:to_list(Fifo);
+        _ -> []
+    end.
+
+%% @doc The entry AgentId has in flight, or `none'.
+-spec agent_in_flight(agent(), t()) -> none | entry().
+agent_in_flight(AgentId, #gq{agents = Agents}) ->
+    case Agents of
+        #{AgentId := #ag{inflight = E}} -> E;
+        _ -> none
+    end.
+
+%% @doc The agent's consecutive-failure count (0 when unknown).
+-spec fails(agent(), t()) -> non_neg_integer().
+fails(AgentId, #gq{agents = Agents}) ->
+    case Agents of
+        #{AgentId := #ag{fails = F}} -> F;
+        _ -> 0
+    end.
+
+%% @doc Whether the id is held (queued or in flight). O(1).
+-spec contains(id(), t()) -> boolean().
+contains(Id, #gq{ids = Ids}) ->
+    maps:is_key(Id, Ids).
+
+%%%===================================================================
+%%% Internal
+%%%===================================================================
+
+clamp01(R) when R < 0.0 -> 0.0;
+clamp01(R) when R > 1.0 -> 1.0;
+clamp01(R) -> R.
+
+%% Store the agent and, when it is idle (nothing in flight, not already placed)
+%% and has entries, put it in the ring or the waiting set by its due time.
+place(AgentId, #ag{inflight = none, loc = none, fifo = Fifo, due = Due} = Ag, Now,
+      #gq{agents = Agents} = Q) ->
+    case queue:is_empty(Fifo) of
+        true ->
+            Q#gq{agents = Agents#{AgentId => Ag}};
+        false when Due =< Now ->
+            Q#gq{agents = Agents#{AgentId => Ag#ag{loc = ring}},
+                 ring = queue:in(AgentId, Q#gq.ring)};
+        false ->
+            Q#gq{agents = Agents#{AgentId => Ag#ag{loc = waiting}},
+                 waiting = gb_sets:add({Due, AgentId}, Q#gq.waiting)}
+    end;
+place(AgentId, Ag, _Now, #gq{agents = Agents} = Q) ->
+    Q#gq{agents = Agents#{AgentId => Ag}}.
+
+%% After a result: an agent with entries left goes to the back of the ring (its
+%% due time was already reached when it was taken); one with none is forgotten.
+settle_agent(AgentId, #ag{fifo = Fifo} = Ag, #gq{agents = Agents} = Q) ->
+    case queue:is_empty(Fifo) of
+        true ->
+            Q#gq{agents = maps:remove(AgentId, Agents)};
+        false ->
+            Q#gq{agents = Agents#{AgentId := Ag#ag{loc = ring}},
+                 ring = queue:in(AgentId, Q#gq.ring)}
+    end.
+
+%% Move every agent whose due time has been reached from the waiting set to the
+%% ring, earliest due time first.
+promote(Now, #gq{waiting = Waiting} = Q) ->
+    case gb_sets:is_empty(Waiting) of
+        true ->
+            Q;
+        false ->
+            {Due, AgentId} = gb_sets:smallest(Waiting),
+            case Due =< Now of
+                true ->
+                    #gq{agents = Agents, ring = Ring} = Q,
+                    Ag = maps:get(AgentId, Agents),
+                    promote(Now, Q#gq{waiting = gb_sets:delete({Due, AgentId}, Waiting),
+                                      ring = queue:in(AgentId, Ring),
+                                      agents = Agents#{AgentId := Ag#ag{loc = ring}}});
+                false ->
+                    Q
+            end
+    end.
