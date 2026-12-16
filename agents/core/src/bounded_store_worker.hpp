@@ -1,0 +1,150 @@
+#pragma once
+
+/**
+ * bounded_store_worker.hpp -- the worker behind BoundedStore (ADR-3008): one detached agent-core
+ * thread that owns a context and runs one job at a time.
+ *
+ * AGENT-CORE TUs AND TEST IMAGES ONLY: a detached thread in plugin text can outlive the plugin.
+ *
+ * The context is a local of the thread: constructed there, used there and destroyed there. A job
+ * owns everything it touches, because it can outlive the caller's frame. A job that returns false
+ * is the last one: the thread destroys the context, then answers. The mutex guards flags only and
+ * is never held while a job or the context's destructor runs.
+ */
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <utility>
+
+#include <yuzu/agent/bounded_status.hpp>
+
+namespace yuzu::agent::detail {
+
+/// Workers whose context is not destroyed yet, process-wide.
+inline std::atomic<int> g_live_store_workers{0};
+
+/// The launcher production uses.
+inline constexpr auto kDetachedThread = [](auto body) { std::thread{std::move(body)}.detach(); };
+
+template <typename Context> class StoreWorker {
+public:
+    /// Returns false when no further job follows.
+    using Job = std::function<bool(Context&)>;
+
+    /// Starts the thread through `launch`, which runs the body it is given on a new thread. A
+    /// setup that throws (allocation, thread start) is Rejected and leaves nothing behind.
+    template <typename Launch>
+    [[nodiscard]] static BoundedStatus start(std::shared_ptr<StoreWorker>& out,
+                                             Launch launch) noexcept {
+        try {
+            auto self = std::make_shared<StoreWorker>();
+            launch([self, live = std::make_unique<Live>()]() mutable noexcept {
+                self->serve(std::move(live));
+            });
+            out = std::move(self);
+            return BoundedStatus::Completed;
+        } catch (...) {
+            return BoundedStatus::Rejected;
+        }
+    }
+
+    /// Runs `job` on the worker, after any job already there. Busy: the turn was not obtained by
+    /// `until` and nothing ran. Rejected: the worker takes no more jobs, and the job did not run.
+    /// TimedOut: the job threw.
+    [[nodiscard]] BoundedStatus run(std::chrono::steady_clock::time_point until, Job job) {
+        std::unique_lock lock{mtx_};
+        cv_.wait_until(lock, until, [this] { return stop_ || !busy_; });
+        if (stop_)
+            return BoundedStatus::Rejected;
+        if (busy_)
+            return BoundedStatus::Busy;
+        job_ = std::move(job);
+        busy_ = true;
+        done_ = false;
+        threw_ = false;
+        cv_.notify_all();
+        cv_.wait(lock, [this] { return done_ || exited_; });
+        if (!done_)
+            return BoundedStatus::Rejected;
+        busy_ = false;
+        cv_.notify_all();
+        return threw_ ? BoundedStatus::TimedOut : BoundedStatus::Completed;
+    }
+
+    /// Tells the worker to destroy its context and exit. Never waits.
+    void request_stop() noexcept {
+        const std::lock_guard lock{mtx_};
+        stop_ = true;
+        cv_.notify_all();
+    }
+
+    /// For tests: waits until the context is destroyed and the thread has answered for the last time.
+    [[nodiscard]] bool wait_exited(std::chrono::milliseconds limit) {
+        std::unique_lock lock{mtx_};
+        return cv_.wait_for(lock, limit, [this] { return exited_; });
+    }
+
+private:
+    struct Live {
+        Live() noexcept { ++g_live_store_workers; }
+        ~Live() { --g_live_store_workers; }
+        Live(const Live&) = delete;
+        Live& operator=(const Live&) = delete;
+    };
+
+    Job next_job() {
+        std::unique_lock lock{mtx_};
+        cv_.wait(lock, [this] { return job_ || stop_; });
+        if (stop_)
+            return nullptr;
+        return std::exchange(job_, nullptr);
+    }
+
+    void serve(std::unique_ptr<Live> live) noexcept {
+        bool last = false; // a job ended the worker: it is answered after the context is gone
+        {
+            const auto held = std::move(live); // destroyed after the context
+            Context context{};
+            while (Job job = next_job()) {
+                bool keep = false;
+                bool threw = false;
+                try {
+                    keep = job(context);
+                } catch (...) {
+                    threw = true;
+                }
+                const std::lock_guard lock{mtx_};
+                threw_ = threw;
+                if (!keep) {
+                    last = true;
+                    break;
+                }
+                done_ = true;
+                cv_.notify_all();
+            }
+        }
+        const std::lock_guard lock{mtx_};
+        if (last) {
+            stop_ = true;
+            done_ = true;
+        }
+        exited_ = true;
+        cv_.notify_all();
+    }
+
+    std::mutex mtx_;
+    std::condition_variable cv_;
+    Job job_;
+    bool busy_ = false;
+    bool done_ = false;
+    bool threw_ = false;
+    bool stop_ = false;
+    bool exited_ = false;
+};
+
+} // namespace yuzu::agent::detail
