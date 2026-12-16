@@ -26,6 +26,7 @@
 
 #include "legacy_events_routes.hpp"
 #include "test_route_sink.hpp"
+#include "test_stream_authority_api_helpers.hpp" // #7815: inert stream authority seam
 
 #include "event_bus.hpp"
 #include "stream_budget.hpp"
@@ -69,10 +70,19 @@ struct Harness {
     bool deny_service_scoped{false};
     std::vector<DenyCall> deny_calls;
 
-    std::optional<auth::Session> session_to_return;
+    // Resolvable by default: an unresolvable session is refused (#7815).
+    std::optional<auth::Session> session_to_return = [] {
+        auth::Session s;
+        s.username = "operator";
+        return std::optional<auth::Session>{s};
+    }();
+
+    /// What the fake gate reports it admitted; unset = `session_to_return`.
+    std::optional<auth::Session> gate_session;
 
     // WP06 F11: fake `require_fleet_read`. Default = admitted with TOP scope.
     bool fleet_wired{true};
+    bool stream_authority_wired{true}; // #7815: false = the unwired-seam 503 case
     bool fleet_admit{true};
     int fleet_deny_status{403};
     yuzu::server::authz::VisibleSet fleet_scope{std::nullopt};
@@ -87,6 +97,8 @@ struct Harness {
         legacy_events::Deps deps;
         deps.event_bus = bus;
         deps.stream_budget = budget;
+        if (stream_authority_wired)
+            deps.stream_authority_api = yuzu::test::inert_stream_authority_api(); // #7815
         deps.deny_service_scoped_fn =
             [this](const httplib::Request&, httplib::Response& res, const std::string& action,
                    const std::string& message, const std::string& target_type,
@@ -110,7 +122,10 @@ struct Harness {
                     res.set_content(R"({"error":{"code":403}})", "application/json");
                     return authz::FleetReadGate{};
                 }
-                return authz::FleetReadGate{.admitted = true, .scope = fleet_scope};
+                return authz::FleetReadGate{.admitted = true,
+                                            .scope = fleet_scope,
+                                            .session =
+                                                gate_session ? gate_session : session_to_return};
             };
         deps.audit_fn = [this](const httplib::Request&, const std::string& action,
                                const std::string& result, const std::string&, const std::string&,
@@ -273,18 +288,24 @@ TEST_CASE("legacy_events_routes: an admitted request sets Cache-Control/X-Accel-
     CHECK(bus.listener_count() == 0);
 }
 
-TEST_CASE("legacy_events_routes: resolve_session_fn is best-effort -- an unresolvable "
-          "session still gets admitted (anonymous bucket), never a 401",
+TEST_CASE("legacy_events_routes: a session that no longer resolves after admission is a 503 "
+          "that takes no lease and subscribes nothing (#7815)",
           "[server][routes][legacy_events_routes]") {
     EventBus bus;
     Harness h{&bus};
-    h.session_to_return = std::nullopt; // "who is this" lookup fails
+    StreamBudget budget{StreamBudget::Config{}};
+    h.budget = &budget;
+    h.gate_session = h.session_to_return; // the gates admit
+    h.session_to_return = std::nullopt;   // "who is this" lookup fails
     h.wire();
 
     auto res = h.sink.Get("/events");
     REQUIRE(res);
-    CHECK(res->status == 200);
-    CHECK(bus.listener_count() == 1);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Retry-After") == "5");
+    CHECK_FALSE(res->content_provider_);
+    CHECK(bus.listener_count() == 0);
+    CHECK(budget.active() == 0);
 }
 
 // ── Admission control (ADR-0034) ────────────────────────────────────────
