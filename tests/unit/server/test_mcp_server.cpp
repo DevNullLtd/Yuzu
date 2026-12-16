@@ -22867,6 +22867,12 @@ TEST_CASE("MCP get_execution_targets: a confined caller sees exactly its visible
                                                      {"z1", TargetDisposition::Contacted}});
     CHECK(mcp_target_ids(rig.page({{"execution_id", offline_only}})) ==
           std::vector<std::string>{"a2"});
+
+    // An in-scope status row alone admits too: no target row is visible, so the page is empty.
+    const auto status_only = rig.make_run("carol", {{"z1", TargetDisposition::Contacted}});
+    status.agent_id = "a2";
+    REQUIRE(rig.tracker.update_agent_status(status_only, status));
+    CHECK(mcp_target_ids(rig.page({{"execution_id", status_only}})).empty());
 }
 
 TEST_CASE("MCP get_execution_targets: scope and filters apply before the page limit",
@@ -23019,12 +23025,7 @@ TEST_CASE("MCP get_execution_targets: a degraded read is a retryable error, alik
     const auto hidden = rig.make_run("carol", {{"z1", TargetDisposition::Offline}});
     const auto visible = rig.make_run("carol", {{"a1", TargetDisposition::Offline}});
 
-    // Break ONLY the target read: the run row and the gate stay healthy.
-    yuzu::test::SqlFault fault(
-        rig.bundle.pool(), "ALTER TABLE execution_tracker.execution_target RENAME TO target_hidden",
-        "ALTER TABLE execution_tracker.target_hidden RENAME TO execution_target");
-    fault.arm();
-    for (const bool confined : {false, true}) {
+    const auto expect_degraded = [&](bool confined) {
         INFO("confined=" << confined);
         rig.scope = confined ? mcp_visible({"a1"}) : yuzu::server::authz::VisibleSet{std::nullopt};
         const auto broken = rig.call({{"execution_id", visible}});
@@ -23036,9 +23037,37 @@ TEST_CASE("MCP get_execution_targets: a degraded read is a retryable error, alik
               stable_error(rig.call({{"execution_id", hidden}}), hidden));
         CHECK(stable_error(broken, visible) ==
               stable_error(rig.call({{"execution_id", "no-such-run"}}), "no-such-run"));
+    };
+
+    // Each of the handler's three reads broken on its own, the gate healthy throughout.
+    {
+        yuzu::test::SqlFault targets(
+            rig.bundle.pool(),
+            "ALTER TABLE execution_tracker.execution_target RENAME TO target_hidden",
+            "ALTER TABLE execution_tracker.target_hidden RENAME TO execution_target");
+        targets.arm();
+        expect_degraded(false);
+        expect_degraded(true);
+    }
+    {
+        yuzu::test::SqlFault runs(
+            rig.bundle.pool(),
+            "ALTER TABLE execution_tracker.executions RENAME TO executions_hidden",
+            "ALTER TABLE execution_tracker.executions_hidden RENAME TO executions");
+        runs.arm();
+        expect_degraded(false);
+        expect_degraded(true);
+    }
+    {
+        // Only a confined call reads the agent status table.
+        yuzu::test::SqlFault statuses(
+            rig.bundle.pool(),
+            "ALTER TABLE execution_tracker.agent_exec_status RENAME TO status_hidden",
+            "ALTER TABLE execution_tracker.status_hidden RENAME TO agent_exec_status");
+        statuses.arm();
+        expect_degraded(true);
     }
     CHECK(rig.ts.audit_log.empty());
-    fault.repair();
 }
 
 TEST_CASE("MCP get_execution_targets: an unresolved identity under a confined scope fails closed",
