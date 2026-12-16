@@ -116,6 +116,18 @@ bool all_three_are(const ProcessDetail& row, FieldCause expected) {
            cause(row.arch) == expected;
 }
 
+/// The binary layout: revision, count, the authority big-endian, then little-endian sub-authorities.
+std::vector<unsigned char> sid_bytes(std::uint64_t authority,
+                                     const std::vector<std::uint32_t>& subs) {
+    std::vector<unsigned char> out{1, static_cast<unsigned char>(subs.size())};
+    for (int shift = 40; shift >= 0; shift -= 8)
+        out.push_back(static_cast<unsigned char>(authority >> shift));
+    for (const std::uint32_t sub : subs)
+        for (int shift = 0; shift < 32; shift += 8)
+            out.push_back(static_cast<unsigned char>(sub >> shift));
+    return out;
+}
+
 } // namespace
 
 TEST_CASE("walk: a two-entry buffer yields every field and ends at the last entry",
@@ -399,4 +411,45 @@ TEST_CASE("settle: state, terminal and uids are unsupported on a Windows row",
     CHECK(cause(s.row.controlling_tty) == FieldCause::unsupported);
     CHECK(cause(s.row.real_uid) == FieldCause::unsupported);
     CHECK(cause(s.row.effective_uid) == FieldCause::unsupported);
+}
+
+TEST_CASE("format_sid: the exact string of a SID", "[process_detail][agent]") {
+    using yuzu::shared::format_sid;
+    CHECK(format_sid(sid_bytes(5, {18})) == "S-1-5-18");
+    CHECK(format_sid(sid_bytes(5, {21, 1004336348, 1177238915, 682003330, 1001})) ==
+          "S-1-5-21-1004336348-1177238915-682003330-1001");
+    CHECK(format_sid(sid_bytes(16, {12288})) == "S-1-16-12288");
+    CHECK(format_sid(sid_bytes(5, {4294967295u})) == "S-1-5-4294967295");
+    CHECK(format_sid(sid_bytes(5, {})) == "S-1-5");
+}
+
+TEST_CASE("format_sid: an authority of 2^32 or more is written in hex", "[process_detail][agent]") {
+    using yuzu::shared::format_sid;
+    CHECK(format_sid(sid_bytes(std::uint64_t{1} << 32, {1})) == "S-1-0x000100000000-1");
+    const auto longest = sid_bytes(0xFFFF'FFFF'FFFF,
+                                   std::vector<std::uint32_t>(15, 4294967295u));
+    CHECK(longest.size() == yuzu::shared::kMaxSidBytes);
+    const auto text = format_sid(longest);
+    REQUIRE(text.has_value());
+    CHECK(text->size() == 183);
+}
+
+TEST_CASE("format_sid: bytes that are not exactly one SID are refused", "[process_detail][agent]") {
+    using yuzu::shared::format_sid;
+    const auto good = sid_bytes(5, {21, 1});
+    CHECK_FALSE(format_sid({}).has_value());
+    CHECK_FALSE(format_sid(std::span{good}.first(7)).has_value());
+    for (const unsigned char revision : {0, 2}) {
+        auto bad = good;
+        bad[0] = revision;
+        CHECK_FALSE(format_sid(bad).has_value());
+    }
+    CHECK_FALSE(format_sid(sid_bytes(5, std::vector<std::uint32_t>(16, 1))).has_value());
+    CHECK_FALSE(format_sid(std::span{good}.first(good.size() - 1)).has_value());
+    auto over = good;
+    over.push_back(0);
+    CHECK_FALSE(format_sid(over).has_value());
+    auto miscounted = sid_bytes(5, {1, 2, 3});
+    miscounted[1] = 2;
+    CHECK_FALSE(format_sid(miscounted).has_value());
 }

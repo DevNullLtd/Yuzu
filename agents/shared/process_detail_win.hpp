@@ -155,6 +155,40 @@ inline SysProcWalk parse_system_process_buffer(std::span<const unsigned char> bu
     return out;
 }
 
+// ── the token user's SID ────────────────────────────────────────────────────
+
+/// The largest binary SID: an 8-byte head and 15 sub-authorities.
+inline constexpr std::size_t kMaxSidBytes = 68;
+
+/// A binary SID as its `S-1-...` text; nothing when the bytes are not exactly one SID. The bytes
+/// follow the binary layout of MS-DTYP 2.4.2.2, where the sub-authority count is 0 to 15. The text
+/// follows the string form of 2.4.2.1, except that a count of 0 is written `S-1-<authority>`
+/// although that grammar asks for at least one sub-authority: a SID the OS accepts as valid is
+/// formatted, not refused.
+inline std::optional<std::string> format_sid(std::span<const unsigned char> sid) {
+    if (sid.size() < 8 || sid[0] != 1 || sid[1] > 15 || sid.size() != 8u + 4u * sid[1])
+        return std::nullopt;
+    std::uint64_t authority = 0; // big-endian
+    for (std::size_t i = 2; i < 8; ++i)
+        authority = (authority << 8) | sid[i];
+    std::string out = "S-1-";
+    if (authority < (std::uint64_t{1} << 32)) {
+        out += std::to_string(authority);
+    } else {
+        out += "0x";
+        for (int shift = 44; shift >= 0; shift -= 4)
+            out += "0123456789abcdef"[(authority >> shift) & 0xF];
+    }
+    for (std::size_t off = 8; off < sid.size(); off += 4) {
+        std::uint32_t sub = 0; // little-endian
+        for (std::size_t i = 4; i-- > 0;)
+            sub = (sub << 8) | sid[off + i];
+        out += '-';
+        out += std::to_string(sub);
+    }
+    return out;
+}
+
 // ── handle facts and the list ───────────────────────────────────────────────
 
 /// What the handle reads of one pid answered. Every *_err is that call's own GetLastError
