@@ -124,6 +124,9 @@ do_init_per_suite(Config) ->
     ok = ensure_started(telemetry),
     ok = ensure_started(inets),
     ok = ensure_started(ssl),
+    %% The Guardian hold counters are read back through prometheus_counter:value/2, so
+    %% the registry must be up before yuzu_gw_telemetry:setup/0 declares them.
+    ok = ensure_started(prometheus),
 
     %% Point the client channel at the real server BEFORE the upstream
     %% process starts. A channel left over from a prior suite in the same CT
@@ -141,10 +144,10 @@ do_init_per_suite(Config) ->
     %% Set up telemetry (ignore errors if already set up).
     catch yuzu_gw_telemetry:setup(),
 
-    %% The Guardian hold table, which yuzu_gw_sup owns in production; this suite
-    %% starts the modules one by one, so the suite process owns it here.
-    yuzu_gw_guardian_store:delete_table(),
-    ok = yuzu_gw_guardian_store:ensure_table(),
+    %% The Guardian hold table, which yuzu_gw_sup owns in production. Common Test runs
+    %% init_per_suite in a process that exits when it returns, and an ETS table dies
+    %% with its owner, so a holder process outlives it and owns the table here.
+    ok = start_hold_table_owner(),
 
     %% Start gateway modules — NO mocking.
     start_module(yuzu_gw_registry),
@@ -169,8 +172,31 @@ end_per_suite(_Config) ->
     catch _:_ -> ok
     end,
     stop_upstream_channel(),
-    yuzu_gw_guardian_store:delete_table(),
+    stop_hold_table_owner(),
     ok.
+
+%% Owns the Guardian hold table for the whole suite (see do_init_per_suite/1).
+start_hold_table_owner() ->
+    stop_hold_table_owner(),
+    Parent = self(),
+    Pid = spawn(fun() ->
+        yuzu_gw_guardian_store:delete_table(),
+        ok = yuzu_gw_guardian_store:ensure_table(),
+        Parent ! {hold_table_ready, self()},
+        receive stop -> yuzu_gw_guardian_store:delete_table() end
+    end),
+    receive {hold_table_ready, Pid} -> true = register(yuzu_gw_real_upstream_hold_owner, Pid), ok
+    after 5000 -> ct:fail(hold_table_owner_did_not_start)
+    end.
+
+stop_hold_table_owner() ->
+    case whereis(yuzu_gw_real_upstream_hold_owner) of
+        undefined -> ok;
+        Pid ->
+            Mon = erlang:monitor(process, Pid),
+            Pid ! stop,
+            receive {'DOWN', Mon, process, Pid, _} -> ok after 5000 -> ok end
+    end.
 
 init_per_testcase(_TC, Config) ->
     %% A case that stopped or restarted a module (the breaker case) leaves the
