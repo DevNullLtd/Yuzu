@@ -218,3 +218,31 @@ TEST_CASE("store worker: at the abandoned cap no worker starts", "[bounded_store
     again->request_stop();
     CHECK(again->wait_exited(30s));
 }
+
+TEST_CASE("store worker: stop ends an in-flight wait and refuses later calls",
+          "[bounded_store][agent]") {
+    const auto worker = started();
+    const auto gate = std::make_shared<Gate>();
+    const auto ran = std::make_shared<std::atomic<int>>(0);
+    BoundedStatus first = BoundedStatus::Rejected;
+    {
+        const GateOpener opener{gate};
+        {
+            // An hour: only the stop can end this wait while the gate is shut.
+            Joined caller{[&] {
+                first = worker->run(std::chrono::steady_clock::now() + 1h, blocked_on(gate));
+            }};
+            CHECK(gate->wait_entered()); // not REQUIRE: the stop below frees the caller
+            worker->request_stop();
+        } // joined with the job still blocked
+        CHECK(first == BoundedStatus::TimedOut);
+        CHECK(worker->run(soon(), [ran](Context&, const std::atomic<bool>&) {
+            ++*ran;
+            return true;
+        }) == BoundedStatus::Rejected);
+        CHECK(g_abandoned_store_workers == 1);
+    }
+    REQUIRE(worker->wait_exited(30s));
+    CHECK(*ran == 0);
+    CHECK(g_abandoned_store_workers == 0);
+}

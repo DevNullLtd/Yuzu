@@ -13,7 +13,8 @@
  *
  * A caller never waits past its deadline. One that gives up on a running job, or a job that throws,
  * ends the worker for good: later calls answer Abandoned, and the thread destroys the context when
- * the job returns. Completed or TimedOut is decided once, under the mutex.
+ * the job returns. Completed or TimedOut is decided once, under the mutex. request_stop() gives a
+ * waiting caller its thread back at once and refuses later calls.
  */
 
 #include <atomic>
@@ -67,7 +68,7 @@ public:
     /// Runs `job` on the worker, after any job already there; `until` bounds the wait for the turn
     /// and the job together. Busy: the turn was not obtained in time and nothing ran. Rejected: the
     /// worker takes no more jobs, and the job did not run. TimedOut: no answer (the deadline
-    /// passed, or the job threw). Abandoned: an earlier call was TimedOut, so the job did not run.
+    /// passed, request_stop() was called, or the job threw). Abandoned: an earlier call was TimedOut, so the job did not run.
     [[nodiscard]] BoundedStatus run(std::chrono::steady_clock::time_point until, Job job) {
         std::unique_lock lock{mtx_};
         cv_.wait_until(lock, until, [this] { return stop_ || abandoned_ || !busy_; });
@@ -82,7 +83,7 @@ public:
         busy_ = true;
         done_ = false;
         cv_.notify_all();
-        cv_.wait_until(lock, until, [this] { return done_; });
+        cv_.wait_until(lock, until, [this] { return done_ || stop_; });
         if (!done_) {
             give_up_locked();
             return BoundedStatus::TimedOut;
@@ -93,7 +94,8 @@ public:
         return abandoned_ ? BoundedStatus::TimedOut : BoundedStatus::Completed;
     }
 
-    /// Tells the worker to destroy its context and exit. Never waits.
+    /// Ends a waiting caller's wait, refuses later calls, and tells the worker to destroy its
+    /// context and exit once any running job returns. Never waits.
     void request_stop() noexcept {
         const std::lock_guard lock{mtx_};
         stop_ = true;
