@@ -410,3 +410,19 @@ TEST_CASE("eval_registry: persistent drift with no compliant read between still 
     REQUIRE(eval_registry(a, bad, s, 0, at_ms(60000)).status == EvalStatus::Silent); // #3388 guard
     REQUIRE(eval_registry(a, bad, s, 0, at_ms(72000)).status == EvalStatus::Emit);
 }
+
+TEST_CASE("eval_service: stopped, running, stopped inside the window reports the second drift",
+          "[spark][eval][fix]") {
+    // Linux Service runs with emit_compliant_edge=true (#4044): the compliant edge must clear
+    // the window here too.
+    auto a = service(AssertionKind::ServiceRunning);
+    a.debounce_ms = 72000;
+    RuleEvalState s;
+    REQUIRE(eval_service(a, read_known(ServiceRunState::Stopped), s, at_ms(0)).status ==
+            EvalStatus::Emit);
+    REQUIRE(eval_service(a, read_known(ServiceRunState::Running), s, at_ms(10000)).status ==
+            EvalStatus::Emit); // compliant edge
+    const auto out = eval_service(a, read_known(ServiceRunState::Stopped), s, at_ms(20000));
+    REQUIRE(out.status == EvalStatus::Emit);
+    CHECK_FALSE(out.drift.compliant);
+}

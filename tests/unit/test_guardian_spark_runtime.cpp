@@ -17538,3 +17538,16 @@ TEST_CASE("persistent drift with no compliant read between still folds inside th
     REQUIRE(later.size() == 1);
     CHECK_FALSE(later[0].drift.compliant);
 }
+
+TEST_CASE("drifts folded before a compliant edge are carried into the next reported drift (audit rule)",
+          "[spark][runtime][9907]") {
+    DriftAfterCompliantRig rig;
+    rig.arm(/*enforce=*/false);
+    REQUIRE(rig.pass("bad", 1000).size() == 1);
+    CHECK(rig.pass("bad", 10000).empty()); // folded: suppressed = 1
+    REQUIRE(rig.pass("good", 10000).size() == 1);
+    const auto d2 = rig.pass("bad", 10000); // inside the window of the first drift
+    REQUIRE(d2.size() == 1);
+    CHECK_FALSE(d2[0].drift.compliant);
+    CHECK(d2[0].drift.collapsed_count == 1);
+}

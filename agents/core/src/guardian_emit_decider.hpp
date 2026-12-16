@@ -26,7 +26,9 @@
  * emits one event per terminal edge, and File/Registry re-read on each change with
  * the debounce window folding rapid repeats - so a plain compliant-bool suffices.
  * The window folds repeated drifts only: a drift after a REPORTED compliant edge is
- * never folded (the edge clears the window anchor).
+ * never folded (the edge clears the window anchor). That is a deliberate divergence from
+ * the legacy guards and systemd_decide_emit, none of which clear their window on a
+ * compliant edge.
  */
 
 #include <chrono>
@@ -66,12 +68,13 @@ struct EmitDeciderState {
 ///   `suppressed` and stay Silent; otherwise emit Drift carrying the folded count.
 ///   The first drift (no prior emit) always emits.
 ///
-/// Commit rule (mirrors systemd_decide_emit, load-bearing): `last_compliant`
-/// commits on every evaluation; `last_emit`/`suppressed` move ONLY on an actual
-/// Drift emit - never on a suppressed drift - so a unit that flaps back into the
-/// same drift resurfaces (with its collapsed_count) instead of being lost.
-/// One exception, Ruling 108: returning CompliantEdge clears `last_emit` (never
-/// `suppressed`), so the first drift after a reported compliant edge always emits.
+/// Commit rule (from systemd_decide_emit, load-bearing): `last_compliant` commits on
+/// every evaluation; `last_emit` moves only on an actual Drift emit, never on a suppressed
+/// drift, so the window is measured from the emit and a unit that flaps back into the same
+/// drift resurfaces (with its collapsed_count) instead of being lost. `suppressed` counts
+/// folded drifts and zeroes on a Drift emit. Where Spark differs from systemd_decide_emit
+/// (Ruling 108): returning CompliantEdge clears `last_emit` (never `suppressed`), so the
+/// first drift after a reported compliant edge always emits.
 [[nodiscard]] inline EmitResult decide_emit(bool compliant, EmitDeciderState& state,
                                             std::uint64_t debounce_ms,
                                             std::chrono::steady_clock::time_point now,
