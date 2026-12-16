@@ -5635,6 +5635,13 @@ test('four-eyes chokepoint wiring lexical gate (#6498)',
   timeout: 90,
 )
 
+test('four-eyes CODEOWNERS coverage (#6498)',
+  _python3_test,
+  args: [files('test_codeowners_four_eyes_coverage.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
 test('dispatch caller stamping sites lexical gate (#9193)',
   _python3_test,
   args: [files('test_dispatch_caller_stamping_sites_lexical.py')],

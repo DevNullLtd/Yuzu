@@ -197,7 +197,7 @@ Rendered render_outcome(const Outcome& o, const std::string& cid) {
         if (z->cause == ZeroReachCause::Denied && z->denial) {
             const auto d = zero_reach_denial(z->denial->reason);
             retry = d.retryable;
-            if (d.cls != DispatchDenialClass::kPermissionDenied) {
+            if (!is_grant_verdict(z->denial->reason)) {
                 reason = std::string(d.token);
                 if (!z->remediation.empty())
                     message += ". " + z->remediation;

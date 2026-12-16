@@ -2939,6 +2939,9 @@ TEST_CASE("execute: a build-time denial is worded by its class on the core, the 
         {DispatchDenialReason::SecretNotConfigured, 400, "secret_not_configured", false, true},
         {DispatchDenialReason::SecretUnavailable, 500, "secret_unavailable", true, true},
         {DispatchDenialReason::SecretNotUtf8, 400, "secret_not_utf8", false, true},
+        // Four-eyes (#6498): no grant lifts it, so it is never worded as a permission verdict.
+        {DispatchDenialReason::SecondPersonRequired, 403, "second_person_required", false, true},
+        {DispatchDenialReason::FourEyesStateUnknown, 500, "four_eyes_state_unknown", true, true},
         // The permission class keeps today's answer.
         {DispatchDenialReason::Forbidden, 403, "dispatch_denied", false, false},
     };

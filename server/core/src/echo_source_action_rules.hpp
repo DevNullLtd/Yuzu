@@ -66,7 +66,8 @@ inline void describe_and_seed(yuzu::MetricsRegistry& m) {
                "infra_unavailable, audit_unavailable, store_unavailable, or the chokepoint's "
                "refusal reason when the dispatch itself was refused (unclassified, ambiguous, "
                "anonymous_operator, forbidden, approval_required, kill_switched, "
-               "secret_not_configured, secret_unavailable, secret_not_utf8).",
+               "secret_not_configured, secret_unavailable, secret_not_utf8, "
+               "second_person_required, four_eyes_state_unknown).",
                "counter");
     m.describe("yuzu_echo_source_purge_total",
                "Operator-triggered Echo retention-paused source purge (destructive) attempts, by "
@@ -75,7 +76,8 @@ inline void describe_and_seed(yuzu::MetricsRegistry& m) {
                "infra_unavailable, audit_unavailable, store_unavailable, or the chokepoint's "
                "refusal reason when the dispatch itself was refused (unclassified, ambiguous, "
                "anonymous_operator, forbidden, approval_required, kill_switched, "
-               "secret_not_configured, secret_unavailable, secret_not_utf8). rate_limited "
+               "secret_not_configured, secret_unavailable, secret_not_utf8, "
+               "second_person_required, four_eyes_state_unknown). rate_limited "
                "is written by the dashboard only. Counts DISPATCH outcomes; the agent's "
                "rows_deleted / source_not_paused outcome is in the command response record.",
                "counter");

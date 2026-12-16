@@ -1507,6 +1507,8 @@ TEST_CASE("POST /api/v1/commands: a secret denial at build time is worded by its
         {detail::DispatchDenialReason::SecretNotConfigured, 400, "secret_not_configured", false},
         {detail::DispatchDenialReason::SecretUnavailable, 500, "secret_unavailable", true},
         {detail::DispatchDenialReason::SecretNotUtf8, 400, "secret_not_utf8", false},
+        {detail::DispatchDenialReason::SecondPersonRequired, 403, "second_person_required", false},
+        {detail::DispatchDenialReason::FourEyesStateUnknown, 500, "four_eyes_state_unknown", true},
     };
     for (const auto& row : rows) {
         INFO(row.token);

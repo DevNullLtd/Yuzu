@@ -727,7 +727,7 @@ ZeroReachReply zero_reach_reply(ZeroReachCause cause, std::string_view scope_err
         // keeps the 403 `dispatch_denied`, never "unreachable".
         if (denial != nullptr) {
             const auto z = zero_reach_denial(denial->reason);
-            if (z.cls != DispatchDenialClass::kPermissionDenied) {
+            if (!is_grant_verdict(denial->reason)) {
                 const auto text = describe_dispatch_denial(denial->reason, plugin, action, *denial,
                                                            DenialSurface::kRest);
                 r.status = z.status;

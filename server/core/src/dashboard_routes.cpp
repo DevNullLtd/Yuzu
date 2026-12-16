@@ -235,7 +235,7 @@ static std::string not_permitted_result_span(const std::string& token) {
 static std::string denial_result_span(const detail::DispatchDenial& denial,
                                       const std::string& plugin, const std::string& action) {
     const std::string token(detail::to_string(denial.reason));
-    if (zero_reach_denial(denial.reason).cls == DispatchDenialClass::kPermissionDenied)
+    if (is_grant_verdict(denial.reason))
         return not_permitted_result_span(token);
     const auto text =
         describe_dispatch_denial(denial.reason, plugin, action, denial, DenialSurface::kRest);
@@ -471,7 +471,8 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
             "rate_limited / no_visible_agents / no_connected_agents / denied, or the "
             "chokepoint's refusal reason when the dispatch itself was refused: unclassified / "
             "ambiguous / anonymous_operator / forbidden / approval_required / kill_switched / "
-            "secret_not_configured / secret_unavailable / secret_not_utf8).",
+            "secret_not_configured / secret_unavailable / secret_not_utf8 / "
+            "second_person_required / four_eyes_state_unknown).",
             "counter");
         // yuzu_echo_source_reenable_total / yuzu_echo_source_purge_total: described and every
         // {result, surface} series created at 0 by the shared Echo action rules. This one call

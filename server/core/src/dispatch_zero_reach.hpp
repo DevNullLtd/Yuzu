@@ -243,4 +243,13 @@ zero_reach_denial(detail::DispatchDenialReason reason) noexcept {
                 : detail::to_string(reason)};
 }
 
+/// True when a chokepoint denial is a GRANT verdict: worded as "refused for you, check your
+/// permission" under the `dispatch_denied` token. Every other denial (a caller mistake, a failed
+/// read, and `second_person_required`, which no grant lifts) takes the shared wording and its own
+/// token. The one test of "is this a permission verdict" for every surface that words a denial:
+/// testing the class alone would word `second_person_required` as a missing grant.
+[[nodiscard]] constexpr bool is_grant_verdict(detail::DispatchDenialReason reason) noexcept {
+    return zero_reach_denial(reason).token == zero_reach_token(ZeroReachCause::Denied);
+}
+
 } // namespace yuzu::server

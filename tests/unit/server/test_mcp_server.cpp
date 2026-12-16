@@ -26231,7 +26231,9 @@ TEST_CASE("MCP execute_instruction: a build-time denial reports status=dispatch_
           "reason and the shared text, not no_agents_reached",
           "[mcp][integration][execute][dispatch_secrets]") {
     for (const auto reason : {yuzu::server::detail::DispatchDenialReason::SecretNotConfigured,
-                              yuzu::server::detail::DispatchDenialReason::SecretUnavailable}) {
+                              yuzu::server::detail::DispatchDenialReason::SecretUnavailable,
+                              yuzu::server::detail::DispatchDenialReason::SecondPersonRequired,
+                              yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown}) {
         McpTestServer ts; // a fresh server per reason: start_with_dispatch is once per server
         auto dispatch = [reason](const std::string&, const std::string&,
                                  const std::vector<std::string>&, const std::string&,
@@ -26258,7 +26260,8 @@ TEST_CASE("MCP execute_instruction: a build-time denial reports status=dispatch_
         const auto message = sc["message"].get<std::string>();
         CHECK(message.find("example.secret_check") != std::string::npos);
         CHECK(message.find("no agents") == std::string::npos);
-        if (reason == yuzu::server::detail::DispatchDenialReason::SecretUnavailable)
+        if (reason == yuzu::server::detail::DispatchDenialReason::SecretUnavailable ||
+            reason == yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown)
             CHECK(sc["retry_after_ms"] == 5000);
         else
             CHECK(sc["retry_after_ms"].is_null());

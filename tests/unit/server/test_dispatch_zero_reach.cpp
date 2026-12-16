@@ -317,7 +317,7 @@ TEST_CASE("zero_reach_denial: all nine reasons answer by their class, token and 
         bool retryable;
         std::string_view token;
     };
-    constexpr std::array<Row, 9> table{{
+    constexpr std::array<Row, 11> table{{
         {R::Unclassified, DispatchDenialClass::kInvalidParams, 400, false, "unclassified"},
         {R::Ambiguous, DispatchDenialClass::kInvalidParams, 400, false, "ambiguous"},
         {R::AnonymousOperator, DispatchDenialClass::kPermissionDenied, 403, false, "dispatch_denied"},
@@ -328,6 +328,12 @@ TEST_CASE("zero_reach_denial: all nine reasons answer by their class, token and 
          "secret_not_configured"},
         {R::SecretUnavailable, DispatchDenialClass::kInternal, 500, true, "secret_unavailable"},
         {R::SecretNotUtf8, DispatchDenialClass::kInvalidParams, 400, false, "secret_not_utf8"},
+        // Four-eyes (#6498): permission class but its own token (no grant lifts it); an unread
+        // state is a retryable server fault.
+        {R::SecondPersonRequired, DispatchDenialClass::kPermissionDenied, 403, false,
+         "second_person_required"},
+        {R::FourEyesStateUnknown, DispatchDenialClass::kInternal, 500, true,
+         "four_eyes_state_unknown"},
     }};
     for (const auto reason : yuzu::server::detail::kAllDispatchDenialReasons) {
         const auto it = std::find_if(table.begin(), table.end(),

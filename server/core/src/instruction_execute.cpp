@@ -935,7 +935,7 @@ Outcome dispatch_stage(Ctx& c, Plan plan) {
         // mistake or a failed read (ADR-3011) takes the shared message and remediation.
         if (o.denied) {
             z.denial = o.denied;
-            if (zero_reach_denial(o.denied->reason).cls != DispatchDenialClass::kPermissionDenied) {
+            if (!is_grant_verdict(o.denied->reason)) {
                 const auto text = describe_dispatch_denial(o.denied->reason, def.plugin, def.action,
                                                            *o.denied, DenialSurface::kRest);
                 z.message = text.message;

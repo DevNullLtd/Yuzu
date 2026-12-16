@@ -3877,19 +3877,21 @@ TEST_CASE("workflow execute: the zero-reach status list is closed, matches what 
     for (const char* own : {"late_denied", "definition_changed", "deadline_exceeded", "run_failed"})
         CHECK(std::count(kWorkflowZeroReachStatuses.begin(), kWorkflowZeroReachStatuses.end(),
                          std::string_view(own)) == 1);
-    // The five chokepoint denials that are not permission refusals carry their own token.
+    // The seven chokepoint denials that are not permission refusals carry their own token.
     for (const auto reason : {detail::DispatchDenialReason::Unclassified,
                               detail::DispatchDenialReason::Ambiguous,
                               detail::DispatchDenialReason::SecretNotConfigured,
                               detail::DispatchDenialReason::SecretUnavailable,
-                              detail::DispatchDenialReason::SecretNotUtf8}) {
+                              detail::DispatchDenialReason::SecretNotUtf8,
+                              detail::DispatchDenialReason::SecondPersonRequired,
+                              detail::DispatchDenialReason::FourEyesStateUnknown}) {
         const auto token = detail::to_string(reason);
         INFO(token);
         CHECK(std::count(kWorkflowZeroReachStatuses.begin(), kWorkflowZeroReachStatuses.end(),
                          token) == 1);
         CHECK(zero_reach_denial(reason).token == token);
     }
-    CHECK(kWorkflowZeroReachStatuses.size() == 19);
+    CHECK(kWorkflowZeroReachStatuses.size() == 21);
 
     // The three remediation texts that used to say a step with no command_id was never sent.
     CHECK(std::string(kStepNotProvenUnsentText).find("may still have been sent") !=
@@ -3943,7 +3945,7 @@ TEST_CASE("run outcome counter: the closed (outcome, reason) set is reachable-on
                          WorkflowRunOutcome::kAborted})
         tokens.emplace(std::string(workflow_run_outcome_token(o)));
     CHECK(outcomes == tokens);
-    CHECK(series.size() == 41);
+    CHECK(series.size() == 45);
     // Each zero-reach cause the dispatch can note is a `failed` AND an `aborted` reason; `invalid_scope`
     // is not (a workflow names its agents).
     for (const auto cause : {ZeroReachCause::Denied, ZeroReachCause::ContainmentUnreadable,
@@ -3957,7 +3959,7 @@ TEST_CASE("run outcome counter: the closed (outcome, reason) set is reachable-on
         CHECK(seen.count({"aborted", std::string(t)}) == 1);
     }
     for (const char* t : {"unclassified", "ambiguous", "secret_not_configured", "secret_unavailable",
-                          "secret_not_utf8"}) {
+                          "secret_not_utf8", "second_person_required", "four_eyes_state_unknown"}) {
         INFO(t);
         CHECK(seen.count({"failed", t}) == 1);
         CHECK(seen.count({"aborted", t}) == 1);

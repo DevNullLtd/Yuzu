@@ -17,9 +17,10 @@
 
 namespace yuzu::server {
 
-inline constexpr std::string_view kFourEyesMandatoryFlag{"--four-eyes-mandatory"};
+inline constexpr std::string_view kFourEyesMandatoryFlag = "--four-eyes-mandatory";
 inline constexpr std::string_view kFourEyesMandatoryEnv{"YUZU_FOUR_EYES_MANDATORY"};
-inline constexpr std::string_view kFourEyesAcknowledgeDisableFlag{"--four-eyes-acknowledge-disable"};
+inline constexpr std::string_view kFourEyesAcknowledgeDisableFlag =
+    "--four-eyes-acknowledge-disable";
 inline constexpr std::string_view kFourEyesAcknowledgeDisableEnv{
     "YUZU_FOUR_EYES_ACKNOWLEDGE_DISABLE"};
 

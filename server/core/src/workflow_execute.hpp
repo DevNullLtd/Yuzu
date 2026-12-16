@@ -326,19 +326,22 @@ inline constexpr std::string_view kReasonCredentialIndeterminate = "credential_i
 /// the next three its permanent ones (`invalid_scope` is not here: a workflow names its agents,
 /// so the dispatch never parses a scope); `late_denied` and `definition_changed` are a step
 /// refused at send time; `deadline_exceeded` is the run budget ending the run first; `run_failed`
-/// is the engine closing the run without a single dispatch attempt. The last five are the other
-/// chokepoint denials, which carry their OWN reason token (`zero_reach_denial`): a step whose
+/// is the engine closing the run without a single dispatch attempt. The last seven are the other
+/// chokepoint denials, which carry their OWN reason token (`zero_reach_denial`): the two four-eyes
+/// refusals (`second_person_required`, permanent; `four_eyes_state_unknown`, retried by the
+/// step's retry policy), and a step whose
 /// action takes a secret (ADR-3011) can name one that is not configured (`secret_not_configured`,
 /// permanent), whose store could not be read (`secret_unavailable`, retried by the step's retry
 /// policy) or whose value is not valid UTF-8 (`secret_not_utf8`, permanent), and `unclassified` /
 /// `ambiguous` are a catalogue race.
-inline constexpr std::array<std::string_view, 19> kWorkflowZeroReachStatuses{
+inline constexpr std::array<std::string_view, 21> kWorkflowZeroReachStatuses{
     "dispatch_denied",        "containment_unreadable", "route_unreadable", "os_gate_unreadable",
     "no_agents_reached",      "quarantined",            "plugin_not_found", "kill_switched_os",
     "no_targets",             "target_resolution_failed",
     "late_denied",            "definition_changed",     "deadline_exceeded", "run_failed",
     "unclassified",           "ambiguous",              "secret_not_configured",
-    "secret_unavailable",     "secret_not_utf8"};
+    "secret_unavailable",     "secret_not_utf8",        "second_person_required",
+    "four_eyes_state_unknown"};
 
 /// What a step's absence of a `command_id` does NOT prove. The command id is stored only in the
 /// step result written after the dispatch returns, and that write can be dropped (a lease timeout,

@@ -168,7 +168,7 @@ struct DispatchCaller {
     ///      judges its creator's administrator role.
     ///   5. The quarantine containment reconciler's dispatch closure
     ///      (`ServerImpl`, server.cpp, the `QuarantineContainmentReconciler::Deps::dispatch_fn` it
-    ///      wires) — `StoredContainmentReplay`, on a `.system = true` caller, for every dispatch the
+    ///      wires): `StoredContainmentReplay`, on a `.system = true` caller, for every dispatch the
     ///      reconciler makes. Every such dispatch is a firewall containment pair built from the
     ///      stored record (`redispatch_stored_containment`, the owed release, the status reads).
     ///      While four-eyes is enforcing it is the only provenance that admits an in-scope row, and
