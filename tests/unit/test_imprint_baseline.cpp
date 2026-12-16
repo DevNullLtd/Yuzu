@@ -1999,7 +1999,7 @@ TEST_CASE("imprint baseline: a unit the list holds whole is recorded from the pl
     REQUIRE(*r.db->entry_count() == 1);
     r.tree.listed.clear();
     r.opened_units = 0;
-    r.boundary.open_unit = [&r](const ImprintUnit&) -> UnitFs {
+    r.boundary.open_unit = [](const ImprintUnit&) -> UnitFs {
         FAIL("a unit the operator's list holds whole was opened");
         return {};
     };
@@ -2126,7 +2126,7 @@ TEST_CASE("imprint baseline: a digest pass is not begun again inside the hour un
     r.listing_ids["/r"] = 77;
     r.add_file("/r/a", 1);
     const auto plain = r.hasher;
-    r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d) {
+    r.hasher = [plain](const std::string& path, std::chrono::milliseconds d) {
         HashAnswer a = plain(path, d);
         a.kind = HashKind::timeout; // the file stays pending, so a later pass has something to read
         return a;
