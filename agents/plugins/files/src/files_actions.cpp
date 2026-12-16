@@ -843,10 +843,10 @@ yuzu::filesystem::find_by_hash::MountList action_refused_mounts(const std::strin
         return std::nullopt;
     }
 #ifdef _WIN32
-    if (judged->size() > 2 && (*judged)[2] == ':')
-        judged->erase(0, 1);
+    if (judged->path.size() > 2 && judged->path[2] == ':')
+        judged->path.erase(0, 1);
 #endif
-    return std::move(*judged);
+    return std::move(judged->path);
 }
 
 // The most file_hash reads, and how long it may take.

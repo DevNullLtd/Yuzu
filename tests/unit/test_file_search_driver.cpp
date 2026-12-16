@@ -540,7 +540,7 @@ TEST_CASE("file_search request: the path front door holds a direct action to its
     const auto judge = [&](std::string_view path, std::string_view base) {
         seen.clear();
         const auto r = judge_action_path(path, base, recording);
-        return r ? *r : std::string("!") + std::string(r.error());
+        return r ? r->path : std::string("!") + std::string(r.error());
     };
 
     CHECK(judge("/var/log/a", "/var/log") == "/var/log/a");
@@ -570,10 +570,10 @@ TEST_CASE("file_search request: the path front door holds a direct action to its
 
     // Windows: the labels of the two spellings are compared, the long-path prefix before a drive letter dropped.
     const RootNormaliser windows = &win_rules::normalise_windows_root;
-    CHECK(judge_action_path(R"(C:\Logs\a.txt)", "C:/Logs", windows) == "/C:/Logs/a.txt");
-    CHECK(judge_action_path(R"(\\?\C:\Logs\a.txt)", R"(c:\Logs\)", windows) == "/C:/Logs/a.txt");
-    CHECK(judge_action_path(R"(C:\Logs\a.txt)", R"(\\?\C:\Logs)", windows) == "/C:/Logs/a.txt");
-    CHECK(judge_action_path(R"(C:\Logs\a.txt)", "C:\\", windows) == "/C:/Logs/a.txt");
+    CHECK(judge_action_path(R"(C:\Logs\a.txt)", "C:/Logs", windows)->path == "/C:/Logs/a.txt");
+    CHECK(judge_action_path(R"(\\?\C:\Logs\a.txt)", R"(c:\Logs\)", windows)->path == "/C:/Logs/a.txt");
+    CHECK(judge_action_path(R"(C:\Logs\a.txt)", R"(\\?\C:\Logs)", windows)->base_dir == "/C:/Logs");
+    CHECK(judge_action_path(R"(C:\Logs\a.txt)", "C:\\", windows)->path == "/C:/Logs/a.txt");
     CHECK(judge_action_path(R"(C:\Logs2\a.txt)", "C:/Logs", windows).error() == "base_dir_outside");
     CHECK(judge_action_path(R"(C:\logs\a.txt)", "C:/Logs", windows).error() == "base_dir_outside");
     CHECK(judge_action_path(R"(D:\Logs\a.txt)", "C:/Logs", windows).error() == "base_dir_outside");
@@ -582,6 +582,57 @@ TEST_CASE("file_search request: the path front door holds a direct action to its
         INFO(bad);
         CHECK(judge_action_path(bad, "", windows).error() == "bad_path");
     }
+}
+
+TEST_CASE("file_search request: regex, max_depth and base_dir are parsed and bounded",
+          "[file_search][file_search_driver][request]") {
+    const auto parse = [](std::string_view root, std::string_view pattern, WalkOptions options) {
+        return parse_request(root, pattern, "", "", fsr::byte_exact(), &normalise_root, {}, {}, false, std::nullopt,
+                             options);
+    };
+    const auto token = [&](std::string_view root, std::string_view pattern, WalkOptions options) {
+        const auto r = parse(root, pattern, options);
+        return r ? std::string("ok") : std::string(to_token(r.error()));
+    };
+
+    const auto full = parse("/var/log/app/", "a.*z", {.regex = "true", .max_depth = "61", .base_dir = "/var/log/"});
+    REQUIRE(full.has_value());
+    CHECK(std::holds_alternative<fsr::Regex>(full->query.pattern));
+    CHECK(full->query.max_depth == 61);
+    CHECK(full->query.base_dir == "/var/log");
+    CHECK(full->query.root == "/var/log/app");
+    const auto plain = parse("/var/log", "abc*", {.regex = "false"});
+    REQUIRE(plain.has_value());
+    CHECK(std::holds_alternative<fsr::Pattern>(plain->query.pattern));
+    CHECK(plain->query.max_depth == 0); // no bound of its own
+
+    CHECK(token("/a", "(", {.regex = "true"}) == "bad_regex");
+    CHECK(token("/a", "abc", {.regex = "yes"}) == "bad_regex");
+    CHECK(token("/a", "", {.regex = "true"}) == "missing_pattern");
+    CHECK(token("/a", std::string(129, 'a'), {.regex = "true"}) == "regex_too_large");
+    CHECK(token("/a", "(a{255}){255}", {.regex = "true"}) == "regex_too_large");
+    for (const char* bad : {"0", "62", "-1", "+1", " 1", "1 ", "1.5", "x", "99999999999999999999"}) {
+        INFO(bad);
+        CHECK(token("/a", "abc*", {.max_depth = bad}) == "bad_max_depth");
+    }
+    CHECK(token("/a", "abc*", {.max_depth = "1"}) == "ok");
+
+    CHECK(token("/var/log", "abc*", {.base_dir = "/var/log"}) == "ok");
+    CHECK(token("/var/log/app", "abc*", {.base_dir = "/"}) == "ok");
+    for (const char* base : {"/var/log", "/var/LOG", "/var/logbackup", "/System/Volumes/Data/var"}) {
+        INFO(base);
+        CHECK(token("/var", "abc*", {.base_dir = base}) == "base_dir_outside");
+    }
+    CHECK(token("/var/logbackup", "abc*", {.base_dir = "/var/log"}) == "base_dir_outside");
+    CHECK(token("/System/Volumes/Data/Users/a", "abc*", {.base_dir = "/Users"}) == "base_dir_outside");
+    CHECK(token("/caf\xC3\xA9", "abc*", {.base_dir = "/cafe\xCC\x81"}) == "base_dir_outside");
+    CHECK(token("*", "abc*", {.base_dir = "/"}) == "base_dir_outside");
+    for (const char* bad : {"var", "/var/..", "/var/./log", "/var//log"}) {
+        INFO(bad);
+        CHECK(token("/var/log", "abc*", {.base_dir = bad}) == "bad_base_dir");
+    }
+    // the root keeps its own tokens, whatever base_dir says
+    CHECK(token("/var/../etc", "abc*", {.base_dir = "/var"}) == "root_bad_component");
 }
 
 TEST_CASE("file_search request: the all-volumes root is accepted alike by both normalisers, near misses are refused",

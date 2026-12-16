@@ -25,6 +25,10 @@
  *            A filter is only for kinds=files.
  *   sha256   the digest of a find_by_hash request, and then mandatory: 64 hex digits in either case, held in
  *            lower case. Every other action passes none.
+ *   regex    "true" reads `pattern` as the bounded name regex of file_search_regex.hpp, matched against the whole
+ *            name; "false" or empty reads it as the glob.
+ *   max_depth  optional, 1 to kMaxPositionDepth: entries deeper than this below the root are not searched.
+ *   base_dir   optional: the root must be it or lie under it (judge_action_path).
  *
  * ERROR TOKENS are a closed set: they are what the `search` trailer says on an invalid call, including
  * the three root tokens the driver emits from the leg's answer.
@@ -36,6 +40,7 @@
 
 #include "file_search_rows.hpp"
 
+#include <charconv>
 #include <cstddef>
 #include <expected>
 #include <optional>
@@ -63,6 +68,11 @@ enum class RequestError {
     bad_product,
     product_unsupported, // the OS this agent runs on cannot answer a product filter
     bad_sha256,          // a digest request without 64 hex digits
+    bad_regex,           // a pattern the name regex does not accept, or `regex` neither true nor false
+    regex_too_large,     // over the pattern or program cap
+    bad_max_depth,       // not a whole number from 1 to kMaxPositionDepth
+    bad_base_dir,        // a base_dir the root normaliser refuses
+    base_dir_outside,    // the root is neither base_dir nor under it
     filter_kinds,        // a version or product filter with kinds other than files
     // emitted by the driver from the leg's root_state, never by parse_request
     root_is_link,
@@ -106,6 +116,16 @@ enum class RequestError {
         return "product_unsupported";
     case RequestError::bad_sha256:
         return "bad_sha256";
+    case RequestError::bad_regex:
+        return "bad_regex";
+    case RequestError::regex_too_large:
+        return "regex_too_large";
+    case RequestError::bad_max_depth:
+        return "bad_max_depth";
+    case RequestError::bad_base_dir:
+        return "bad_base_dir";
+    case RequestError::base_dir_outside:
+        return "base_dir_outside";
     case RequestError::filter_kinds:
         return "filter_kinds";
     case RequestError::root_is_link:
@@ -166,8 +186,13 @@ using RootNormaliser = std::expected<std::string, RequestError> (*)(std::string_
 /// OS's root normaliser (so a relative or empty text, a NUL, a doubled separator and a `.` or `..` component are
 /// refused, and one trailing separator is dropped), and a `base_dir` must hold the path on a component boundary,
 /// compared byte for byte (a case or normalisation variant of the base is outside it). Answers the normalised
-/// path, or the refusal token.
-[[nodiscard]] inline std::expected<std::string, std::string_view>
+/// spellings, or the refusal token.
+struct JudgedPath {
+    std::string path;
+    std::string base_dir{}; ///< empty: none was given
+};
+
+[[nodiscard]] inline std::expected<JudgedPath, std::string_view>
 judge_action_path(std::string_view path, std::string_view base_dir, RootNormaliser normalise) {
     // `\\?\C:\...`, the Windows long-path spelling of a drive path, names that drive path.
     const auto plain = [](std::string_view p) {
@@ -178,14 +203,59 @@ judge_action_path(std::string_view path, std::string_view base_dir, RootNormalis
     auto target = normalise(plain(path));
     if (!target)
         return std::unexpected("bad_path");
+    JudgedPath judged{std::move(*target)};
     if (!base_dir.empty()) {
-        const auto base = normalise(plain(base_dir));
+        auto base = normalise(plain(base_dir));
         if (!base)
             return std::unexpected("bad_base_dir");
-        if (!yuzu::shared::local_path::posix_under_mount(*target, {*base}))
+        if (!yuzu::shared::local_path::posix_under_mount(judged.path, {*base}))
             return std::unexpected("base_dir_outside");
+        judged.base_dir = std::move(*base);
     }
-    return std::move(*target);
+    return judged;
+}
+
+/// The three parameters `search` and `search_dir` take beyond the four, raw ("" is none).
+struct WalkOptions {
+    std::string_view regex{};
+    std::string_view max_depth{};
+    std::string_view base_dir{};
+};
+
+/// The name matcher of a request: the glob, or the regex when `regex` is "true". A digest request may name no
+/// pattern, and then every name matches.
+[[nodiscard]] inline std::expected<fsr::NameMatcher, RequestError>
+compile_matcher(std::string_view pattern, std::string_view regex, bool any_name, const fsr::NameSemantics& semantics) {
+    if (!regex.empty() && regex != "true" && regex != "false")
+        return std::unexpected(RequestError::bad_regex);
+    if (pattern.empty()) {
+        if (any_name)
+            return fsr::Pattern::any(semantics);
+        return std::unexpected(RequestError::missing_pattern);
+    }
+    if (regex == "true") {
+        auto r = fsr::Regex::compile(pattern, semantics);
+        if (!r)
+            return std::unexpected(r.error() == fsr::RegexError::bad_regex ? RequestError::bad_regex
+                                                                           : RequestError::regex_too_large);
+        return std::move(*r);
+    }
+    auto p = fsr::Pattern::compile(pattern, semantics);
+    if (p)
+        return std::move(*p);
+    switch (p.error()) {
+    case fsr::PatternError::empty:
+        return std::unexpected(RequestError::missing_pattern);
+    case fsr::PatternError::too_long:
+        return std::unexpected(RequestError::pattern_too_long);
+    case fsr::PatternError::too_many_stars:
+        return std::unexpected(RequestError::pattern_too_many_stars);
+    case fsr::PatternError::too_few_literals:
+        return std::unexpected(RequestError::pattern_too_few_literals);
+    case fsr::PatternError::forbidden_byte:
+        return std::unexpected(RequestError::pattern_forbidden_byte);
+    }
+    return std::unexpected(RequestError::pattern_forbidden_byte);
 }
 
 /// `version` and `product` are the raw filter parameters ("" is none). A filter this call refuses costs no
@@ -195,28 +265,32 @@ judge_action_path(std::string_view path, std::string_view base_dir, RootNormalis
 parse_request(std::string_view root, std::string_view pattern, std::string_view kinds, std::string_view cursor,
               const fsr::NameSemantics& semantics, RootNormaliser normalise = &normalise_root,
               std::string_view version = {}, std::string_view product = {}, bool product_supported = false,
-              std::optional<std::string_view> digest = std::nullopt) {
+              std::optional<std::string_view> digest = std::nullopt, const WalkOptions& options = {}) {
     auto r = root == fsr::kAllVolumesRoot ? std::expected<std::string, RequestError>(std::string(root)) : normalise(root);
     if (!r)
         return std::unexpected(r.error());
 
-    auto p = digest && pattern.empty()
-                 ? std::expected<fsr::Pattern, fsr::PatternError>(fsr::Pattern::any(semantics))
-                 : fsr::Pattern::compile(pattern, semantics);
-    if (!p) {
-        switch (p.error()) {
-        case fsr::PatternError::empty:
-            return std::unexpected(RequestError::missing_pattern);
-        case fsr::PatternError::too_long:
-            return std::unexpected(RequestError::pattern_too_long);
-        case fsr::PatternError::too_many_stars:
-            return std::unexpected(RequestError::pattern_too_many_stars);
-        case fsr::PatternError::too_few_literals:
-            return std::unexpected(RequestError::pattern_too_few_literals);
-        case fsr::PatternError::forbidden_byte:
-            return std::unexpected(RequestError::pattern_forbidden_byte);
-        }
-        return std::unexpected(RequestError::pattern_forbidden_byte);
+    std::string base_dir;
+    if (!options.base_dir.empty()) {
+        // The all-volumes root lies under no directory.
+        auto held = *r == fsr::kAllVolumesRoot ? std::unexpected(std::string_view{"base_dir_outside"})
+                                               : judge_action_path(*r, options.base_dir, normalise);
+        if (!held)
+            return std::unexpected(held.error() == "base_dir_outside" ? RequestError::base_dir_outside
+                                                                      : RequestError::bad_base_dir);
+        base_dir = std::move(held->base_dir);
+    }
+
+    auto matcher = compile_matcher(pattern, options.regex, digest.has_value(), semantics);
+    if (!matcher)
+        return std::unexpected(matcher.error());
+
+    std::size_t max_depth = 0;
+    if (!options.max_depth.empty()) {
+        const char* end = options.max_depth.data() + options.max_depth.size();
+        const auto [at, ec] = std::from_chars(options.max_depth.data(), end, max_depth);
+        if (ec != std::errc{} || at != end || max_depth < 1 || max_depth > fsr::kMaxPositionDepth)
+            return std::unexpected(RequestError::bad_max_depth);
     }
 
     fsr::Kinds k = fsr::Kinds::files;
@@ -232,7 +306,9 @@ parse_request(std::string_view root, std::string_view pattern, std::string_view 
     if (cursor.size() > kMaxRequestCursorBytes)
         return std::unexpected(RequestError::bad_cursor);
 
-    fsr::Query query{std::move(*p), k, std::move(*r)};
+    fsr::Query query{std::move(*matcher), k, std::move(*r)};
+    query.max_depth = max_depth;
+    query.base_dir = std::move(base_dir);
     if (!version.empty()) {
         query.version = fsr::VersionFilter::parse(version);
         if (!query.version)
