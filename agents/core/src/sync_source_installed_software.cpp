@@ -720,16 +720,23 @@ namespace {
 
 // The component facet's one dispatch and its kind table (the `kinds` words, and the status-row
 // action and switch suffix of each).
-constexpr std::string_view kComponentPlugin = "component_inventory";
+constexpr std::string_view kComponentPlugin = "components";
+// The plugin-wide collection switch and the prefix of the per-kind switches (`<prefix><action>`).
+constexpr std::string_view kComponentSwitch = "components";
+constexpr std::string_view kComponentSwitchPrefix = "components_";
 constexpr std::string_view kComponentSweep = "sweep";
 // The hard stop of the sync thread for a sweep whose own budget is 45 s (ADR-0028).
 constexpr std::chrono::seconds kComponentLimit{60};
+// One collection is the slices of one pass, at most this many and this long, so a device's walk never
+// holds the sync thread past them. A pass still going at either bound ends unfinished.
+constexpr std::size_t kComponentMaxSlices = 8;
+constexpr std::chrono::minutes kComponentPassWall{6};
 struct ComponentKind {
     std::string_view kind;
     std::string_view action;
 };
 constexpr ComponentKind kComponentKinds[] = {
-    {"java", "scan"}, {"python", "python"}, {"node", "node"}, {"native", "native"}};
+    {"java", "java"}, {"python", "python"}, {"node", "node"}, {"native", "native"}};
 static_assert(std::size(kComponentKinds) == kComponentKindCount);
 
 // A size or mtime: digits only, else 0 (`-` and a negative number included).
@@ -741,11 +748,11 @@ std::int64_t component_count(std::string_view t) {
 
 } // namespace
 
-std::tuple<std::string_view, std::string_view, std::chrono::seconds> component_inventory_dispatch() {
+std::tuple<std::string_view, std::string_view, std::chrono::seconds> components_dispatch() {
     return {kComponentPlugin, kComponentSweep, kComponentLimit};
 }
 
-std::vector<std::pair<std::string_view, std::string_view>> component_inventory_kinds() {
+std::vector<std::pair<std::string_view, std::string_view>> components_kinds() {
     std::vector<std::pair<std::string_view, std::string_view>> out;
     for (const auto& k : kComponentKinds)
         out.emplace_back(k.kind, k.action);
@@ -779,6 +786,25 @@ ComponentSweepRead parse_component_sweep_output(const std::string& captured,
         }
         if (yuzu::shared::is_status_line(tok))
             return true; // another action's status row: never offered as a data row
+        // The pass rows of a slice (component_cursor.hpp). One of another shape is an unattributed line.
+        if (tok[0] == "gap" && tok.size() == 3) {
+            ++read.gaps;
+            return true;
+        }
+        if (tok[0] == "gaps_dropped" && tok.size() == 2) {
+            read.gaps += static_cast<std::size_t>(component_count(tok[1]));
+            return true;
+        }
+        if (tok[0] == "coverage" && tok.size() == 5 && (tok[1] == "complete" || tok[1] == "partial")) {
+            if (read.coverage_rows++ == 0)
+                read.coverage_complete = tok[1] == "complete";
+            return true;
+        }
+        if (tok[0] == "cursor" && tok.size() == 2 && !tok[1].empty()) {
+            if (read.cursor_rows++ == 0)
+                read.cursor = std::string(tok[1]);
+            return true;
+        }
         // Only a comp row names a kind; any other line here is dropped as one that names none.
         std::optional<std::size_t> kind;
         for (std::size_t i = 0; tok[0] == "comp" && tok.size() > 1 && i < kComponentKindCount; ++i)
@@ -839,7 +865,8 @@ ComponentAnswer compose_component_answer(ComponentSweepRead read, const Componen
             mark(kind, "=na");
         } else {
             std::ranges::move(k.rows, std::back_inserter(a.rows));
-            if (k.status.level != yuzu::shared::StatusLevel::supported || k.dropped != 0)
+            a.lost[i] = k.dropped != 0;
+            if (k.status.level != yuzu::shared::StatusLevel::supported || k.dropped != 0 || k.part)
                 mark(kind, "=part");
         }
     }
@@ -849,6 +876,28 @@ ComponentAnswer compose_component_answer(ComponentSweepRead read, const Componen
         a.token += "lim=1";
     }
     return a;
+}
+
+std::string merge_component_loss(std::string_view token, const ComponentKindSet& lost) {
+    const std::string marks = ',' + std::string(token) + ',';
+    std::string out;
+    const auto add = [&out](std::string_view text) {
+        if (!out.empty())
+            out += ',';
+        out += text;
+    };
+    for (std::size_t i = 0; i < kComponentKindCount; ++i) {
+        const std::string kind(kComponentKinds[i].kind);
+        std::string_view mark = lost[i] ? "=part" : "";
+        for (const std::string_view kept : {"=part", "=off", "=na"})
+            if (marks.find(',' + kind + std::string(kept) + ',') != std::string::npos)
+                mark = kept;
+        if (!mark.empty())
+            add(kind + std::string(mark));
+    }
+    if (marks.find(",lim=1,") != std::string::npos)
+        add("lim=1");
+    return out;
 }
 
 ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
@@ -867,6 +916,18 @@ ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
         return status_only(Status::constrained, "truncated");
 
     ComponentSweepRead read = parse_component_sweep_output(call.captured, requested);
+    // The text after the last colon of a sweep row's token (npos + 1 == 0).
+    const auto cause_of = [](std::string_view tokens) { return tokens.substr(tokens.rfind(':') + 1); };
+    // A refused slice is the sweep row alone: nothing was walked, so no kind answered.
+    if (read.sweep.found == 1 && read.sweep.level == Level::constrained &&
+        std::ranges::all_of(read.kinds, [](const ComponentKindRead& k) { return k.status.found == 0; })) {
+        const std::string_view cause = cause_of(read.sweep.tokens);
+        if (cause == kComponentWalkInProgress || cause == kComponentDeviceBusy || cause == kComponentBadCursor) {
+            ComponentAnswer a = status_only(Status::constrained, std::string(cause));
+            a.refused = true;
+            return a;
+        }
+    }
     const auto unreadable = [](const ComponentStatusRead& s) { return s.found != 1 || !s.level; };
     bool malformed = unreadable(read.sweep) || read.sweep.level == Level::unsupported;
     for (std::size_t i = 0; i < kComponentKindCount; ++i) {
@@ -878,20 +939,30 @@ ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
         malformed = malformed || (requested[i] ? unreadable(k.status) || unsupported_with_rows
                                                : k.status.found != 0);
     }
+    // Exactly one coverage row (an answer without one is not a whole answer) and at most one cursor row; a cursor is
+    // the slice's own and goes with a pass that goes on.
+    const bool continues = read.cursor_rows == 1;
+    malformed = malformed || read.coverage_rows != 1 || read.cursor_rows > 1 ||
+                (continues && read.coverage_rows == 1 && read.coverage_complete);
     if (malformed)
         return status_only(Status::constrained, "malformed");
 
-    // The sweep row is constrained for a shared budget (rows kept, `lim=1`) or for another cause
-    // (the unreadable mount table: nothing was walked), which keeps what the server holds.
+    // The sweep row is constrained for a shared budget (rows kept, `lim=1`), for the end of a slice of a pass that
+    // goes on (rows kept, the cursor handed back) or for another cause (the unreadable mount table: nothing was
+    // walked), which keeps what the server holds. A slice end with no cursor row is a pass given up: a budget.
     const bool sweep_constrained = read.sweep.level == Level::constrained;
     bool limited = false;
+    bool busy = false; // a slice the device's load ended, with its rows and cursor
     if (sweep_constrained) {
-        const std::string_view tokens = read.sweep.tokens;
-        const std::string_view cause = tokens.substr(tokens.rfind(':') + 1); // npos + 1 == 0
-        limited = cause == kComponentBudgetTime || cause == kComponentBudgetEntries;
-        if (!limited)
+        const std::string_view cause = cause_of(read.sweep.tokens);
+        limited = cause == kComponentBudgetTime || cause == kComponentBudgetEntries ||
+                  (cause == kComponentSliceEnd && !continues);
+        busy = cause == kComponentDeviceBusy && continues;
+        if (!limited && !busy && !(cause == kComponentSliceEnd && continues))
             return status_only(Status::constrained,
                                cause.empty() || cause == "-" ? "constrained" : std::string(cause));
+    } else if (continues) {
+        return status_only(Status::constrained, "malformed"); // a cursor beside a pass that is over
     }
 
     bool any_leg = false;
@@ -902,8 +973,9 @@ ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
         any_leg = any_leg || read.kinds[i].status.level != Level::unsupported;
         kind_constrained = kind_constrained || read.kinds[i].status.level == Level::constrained;
     }
-    // A shared budget ends the walk only while a kind still has work, and that kind is constrained.
-    if (limited && !kind_constrained)
+    // A shared budget, or the end of a slice, ends the walk only while a kind still has work, and that kind is
+    // constrained.
+    if ((limited || continues) && !kind_constrained)
         return status_only(Status::constrained, "malformed");
     if (!any_leg) // the typed result (UNAVAILABLE, UNKNOWN) is not a failure and is not read
         return status_only(Status::unsupported, "unsupported");
@@ -921,7 +993,17 @@ ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
                                call.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL;
     if (!(kind_constrained ? typed_partial : typed_full)) // the rows and the typed result disagree
         return status_only(Status::constrained, "malformed");
-    return compose_component_answer(std::move(read), requested, limited);
+    // A place the pass could not read, which no kind's status row owns: the answer does not say which kind lost
+    // it, so none of the kinds it covers is whole.
+    if (!kind_constrained && (read.gaps != 0 || (read.coverage_rows == 1 && !read.coverage_complete)))
+        for (std::size_t i = 0; i < kComponentKindCount; ++i)
+            read.kinds[i].part = requested[i] && read.kinds[i].status.level != Level::unsupported;
+    std::string cursor = std::move(read.cursor);
+    ComponentAnswer a = compose_component_answer(std::move(read), requested, limited);
+    a.device_busy = busy;
+    if (continues && !busy)
+        a.cursor = std::move(cursor);
+    return a;
 }
 
 void vendor_or_origin(SwEntry& e) {
@@ -1019,6 +1101,23 @@ template <class Answer> bool ended_without_answer(const RawCall& call, Answer& a
         break;
     }
     return false;
+}
+
+// The token of a collection that ended with work left: every kind with a leg is partial, since the part of
+// the walk that did not run is not said to hold none of them, the others as the last slice marked them
+// (`=off`, `=na`), then `lim=1`.
+std::string unfinished_token(std::string_view last, const ComponentKindSet& requested) {
+    const std::string marks = ',' + std::string(last) + ',';
+    std::string out;
+    for (std::size_t i = 0; i < kComponentKindCount; ++i) {
+        const std::string_view kind = kComponentKinds[i].kind;
+        const bool na = marks.find(',' + std::string(kind) + "=na,") != std::string::npos;
+        if (!out.empty())
+            out += ',';
+        out += kind;
+        out += !requested[i] ? "=off" : na ? "=na" : "=part";
+    }
+    return out + ",lim=1";
 }
 
 struct CollectorState {
@@ -1198,7 +1297,13 @@ struct CollectorState {
                !has_acked(component.f);
     }
 
-    // One dispatch of `sweep` for the requested kinds, classified.
+    // One collection of `sweep` for the requested kinds: the slices of a pass, each resumed with the cursor the
+    // last one handed back, their rows gathered and the last one's token (the pass's verdict so far) the
+    // collection's. A cursor is held here between two calls only: never logged, cached or stored. A slice
+    // that ended without an answer, or that is not an answer, ends the collection status-only, so the stored
+    // rows are kept. A pass still going at the slice or time bound, whose next slice is refused (another
+    // walk, a busy device) or whose slice the device's load ended, sends the rows it gathered with every kind
+    // that has a leg partial and `lim=1`; a refusal of the first slice walked nothing and is status-only.
     ComponentCollected dispatch_components(const ComponentKindSet& requested) {
         ComponentCollected c;
         std::string kinds;
@@ -1209,36 +1314,69 @@ struct CollectorState {
                 kinds += ',';
             kinds += kComponentKinds[i].kind;
         }
-        std::vector<std::pair<std::string, std::string>> params;
-        params.emplace_back("kinds", std::move(kinds));
-        const RawCall call = call_plugin(kComponentPlugin, kComponentSweep, std::move(params),
-                                         kComponentLimit);
-        c.duration_ms = call.duration_ms;
-        if (ended_without_answer(call, c))
-            return c;
-        c.bytes_read = static_cast<std::int64_t>(call.result.captured.size());
-        ComponentAnswer a = classify_component_sweep(call.result, requested);
-        c.token = std::move(a.token);
-        switch (a.status) {
-        case AdaptedRows::Status::ok:
-            c.status = V3Status::full;
-            c.rows = std::move(a.rows);
-            break;
-        case AdaptedRows::Status::unsupported:
-            spdlog::debug("sync: component_inventory unsupported on this OS — reported not_collected");
-            break;
-        default:
-            spdlog::warn("sync: component_inventory.sweep reported constrained ({}) — its stored "
-                         "rows are kept and read as unconfirmed",
-                         c.token);
-            c.status = V3Status::constrained;
-            break;
+        const auto began = clock();
+        std::vector<SwComponent> rows;
+        ComponentKindSet lost{}; // the kinds a row was dropped against in any slice: the last slice's token cannot say
+        std::string cursor;
+        for (std::size_t slice = 1;; ++slice) {
+            std::vector<std::pair<std::string, std::string>> params;
+            params.emplace_back("kinds", kinds);
+            if (!cursor.empty())
+                params.emplace_back("cursor", std::exchange(cursor, std::string{}));
+            const RawCall call = call_plugin(kComponentPlugin, kComponentSweep, std::move(params),
+                                             kComponentLimit);
+            c.duration_ms += call.duration_ms;
+            if (ended_without_answer(call, c))
+                return c;
+            c.bytes_read += static_cast<std::int64_t>(call.result.captured.size());
+            ComponentAnswer a = classify_component_sweep(call.result, requested);
+            if (a.completeness_unknown) {
+                kv_set(unknown_total_key, std::to_string(++unknown_total));
+                spdlog::warn("sync: components.sweep declared no result completeness — never "
+                             "read as full");
+            }
+            const bool pass_refused = a.refused && slice > 1;
+            if (a.status != AdaptedRows::Status::ok && !pass_refused) {
+                c.token = std::move(a.token);
+                if (a.status == AdaptedRows::Status::unsupported) {
+                    spdlog::debug("sync: components unsupported on this OS — reported not_collected");
+                } else {
+                    spdlog::warn("sync: components.sweep reported constrained ({}) — its stored "
+                                 "rows are kept and read as unconfirmed",
+                                 c.token);
+                    c.status = V3Status::constrained;
+                }
+                return c;
+            }
+            if (pass_refused) {
+                spdlog::info("sync: components pass ended unfinished after {} slice(s): {}", slice - 1,
+                             a.token);
+                c.token = unfinished_token(c.token, requested);
+                break;
+            }
+            std::ranges::move(a.rows, std::back_inserter(rows));
+            for (std::size_t i = 0; i < kComponentKindCount; ++i)
+                lost[i] = lost[i] || a.lost[i];
+            c.token = std::move(a.token);
+            if (a.device_busy) {
+                spdlog::info("sync: components pass ended unfinished, the device was busy after {} slice(s)", slice);
+                c.token = unfinished_token(c.token, requested);
+                break;
+            }
+            cursor = std::move(a.cursor);
+            if (cursor.empty())
+                break;
+            if (slice >= kComponentMaxSlices || clock() - began >= kComponentPassWall) {
+                spdlog::info("sync: components pass ended unfinished at its slice or time bound "
+                             "({} slice(s))",
+                             slice);
+                c.token = unfinished_token(c.token, requested);
+                break;
+            }
         }
-        if (a.completeness_unknown) {
-            kv_set(unknown_total_key, std::to_string(++unknown_total));
-            spdlog::warn("sync: component_inventory.sweep declared no result completeness — never "
-                         "read as full");
-        }
+        c.token = merge_component_loss(c.token, lost);
+        c.status = V3Status::full;
+        c.rows = std::move(rows);
         return c;
     }
 
@@ -1254,8 +1392,8 @@ struct CollectorState {
         ComponentKindSet requested{};
         for (std::size_t i = 0; i < kComponentKindCount; ++i)
             requested[i] = CollectorEnabledSet::is_on(
-                sw, "component_inventory_" + std::string(kComponentKinds[i].action));
-        if (!CollectorEnabledSet::is_on(sw, kComponentPlugin) ||
+                sw, std::string(kComponentSwitchPrefix) + std::string(kComponentKinds[i].action));
+        if (!CollectorEnabledSet::is_on(sw, kComponentSwitch) ||
             std::ranges::none_of(requested, std::identity{})) {
             // Nothing is dispatched or cached: a switch back on collects afresh.
             k.cache.reset();
@@ -1270,12 +1408,12 @@ struct CollectorState {
         ComponentCollected c;
         if (awaiting_acknowledgement()) {
             if (!std::exchange(k.held, true))
-                spdlog::info("sync: component_inventory is held until an installed-software section "
+                spdlog::info("sync: components is held until an installed-software section "
                              "is acknowledged — reported not_collected:awaiting_settings");
             c.token = "awaiting_settings";
         } else {
             if (std::exchange(k.held, false))
-                spdlog::info("sync: component_inventory hold released — an installed-software "
+                spdlog::info("sync: components hold released — an installed-software "
                              "section was acknowledged");
             c = dispatch_components(requested);
         }
@@ -1305,11 +1443,11 @@ struct CollectorState {
             ComponentPlan cp = plan_component_section(c.rows, f.acked, f.need_full, c.token,
                                                       component.token_known);
             if (cp.path_refused != 0)
-                spdlog::info("sync: component_inventory dropped {} row(s) whose path is outside a "
+                spdlog::info("sync: components dropped {} row(s) whose path is outside a "
                              "machine root",
                              cp.path_refused);
             if (cp.duplicate_path != 0)
-                spdlog::warn("sync: component_inventory: {} row(s) shared a kind and path with "
+                spdlog::warn("sync: components: {} row(s) shared a kind and path with "
                              "another row; the kind is marked partial",
                              cp.duplicate_path);
             plan = std::move(cp.plan);
@@ -1403,7 +1541,7 @@ SyncSource make_installed_software_source(SyncPluginMap plugins, SyncScheduler::
     };
     for (const auto& row : kInventoryActions)
         st->facets.push_back(make_facet(std::string(row.plugin) + '.' + std::string(row.action)));
-    st->component.f = make_facet(std::string(kComponentPlugin));
+    st->component.f = make_facet(std::string(kComponentFacet));
     st->component.token_key = SyncScheduler::kv_key(
         "installed_software", (st->component.f.source + ".token").c_str());
 

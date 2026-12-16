@@ -83,3 +83,50 @@ TEST_CASE("decide_emit: zero debounce emits every drift", "[spark][decider]") {
     REQUIRE(decide_emit(false, s, 0, at_ms(0)).kind == EmitKind::Drift); // same instant, still emits
     REQUIRE(decide_emit(false, s, 0, at_ms(1)).collapsed_count == 0);
 }
+
+// Ruling 108 / #9907 item 1 (Spark half): a drift that follows a REPORTED compliant
+// edge is news to the server (its last word was "compliant"), so it must not be
+// folded by a window opened by an earlier drift. A drift with no compliant read
+// between stays folded (the #3388 per-sweep flood guard).
+TEST_CASE("decide_emit: a drift after a reported compliant edge inside the window emits",
+          "[spark][decider]") {
+    EmitDeciderState s;
+    REQUIRE(decide_emit(false, s, 1000, at_ms(0)).kind == EmitKind::Drift);
+    REQUIRE(decide_emit(true, s, 1000, at_ms(100)).kind == EmitKind::CompliantEdge);
+    const auto r = decide_emit(false, s, 1000, at_ms(200)); // 200 < 0 + 1000: was folded
+    REQUIRE(r.kind == EmitKind::Drift);
+    REQUIRE(r.collapsed_count == 0);
+}
+
+TEST_CASE("decide_emit: folded drifts before a compliant edge are carried into the next report",
+          "[spark][decider]") {
+    EmitDeciderState s;
+    REQUIRE(decide_emit(false, s, 1000, at_ms(0)).kind == EmitKind::Drift);
+    REQUIRE(decide_emit(false, s, 1000, at_ms(50)).kind == EmitKind::Silent); // suppressed = 1
+    const auto edge = decide_emit(true, s, 1000, at_ms(100));
+    REQUIRE(edge.kind == EmitKind::CompliantEdge);
+    REQUIRE(edge.collapsed_count == 0); // the edge never carries the count: the next drift does
+    const auto r = decide_emit(false, s, 1000, at_ms(200));
+    REQUIRE(r.kind == EmitKind::Drift);
+    REQUIRE(r.collapsed_count == 1); // no count lost across the edge (folded_edge parity)
+}
+
+TEST_CASE("decide_emit: after the edge-reset drift, further drifts fold again", "[spark][decider]") {
+    EmitDeciderState s;
+    REQUIRE(decide_emit(false, s, 1000, at_ms(0)).kind == EmitKind::Drift);
+    REQUIRE(decide_emit(true, s, 1000, at_ms(100)).kind == EmitKind::CompliantEdge);
+    REQUIRE(decide_emit(false, s, 1000, at_ms(200)).kind == EmitKind::Drift); // anchor moves to 200
+    REQUIRE(decide_emit(false, s, 1000, at_ms(300)).kind == EmitKind::Silent); // steady fold intact
+    REQUIRE(decide_emit(false, s, 1000, at_ms(1100)).kind == EmitKind::Silent); // 900 < 1000 from 200
+    REQUIRE(decide_emit(false, s, 1000, at_ms(1300)).kind == EmitKind::Drift);
+}
+
+TEST_CASE("decide_emit: emit_compliant_edge=false parity mode still folds across a silent recovery",
+          "[spark][decider]") {
+    // No compliant edge was REPORTED, so the server was never told "compliant":
+    // the reset must be tied to the returned CompliantEdge, not to every compliant read.
+    EmitDeciderState s;
+    REQUIRE(decide_emit(false, s, 1000, at_ms(0), false).kind == EmitKind::Drift);
+    REQUIRE(decide_emit(true, s, 1000, at_ms(100), false).kind == EmitKind::Silent);
+    REQUIRE(decide_emit(false, s, 1000, at_ms(200), false).kind == EmitKind::Silent);
+}
