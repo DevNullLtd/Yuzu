@@ -29,6 +29,7 @@
 #include "guardian_boot_epoch.hpp"    // claim_guardian_boot_epoch, kGuardianBootEpochKey (UP-14)
 #include "guardian_legacy_sink_executor.hpp" // LegacySendOutcome (EventSink's return type, #4783)
 
+#include "fake_journal_store.hpp"
 #include "test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -37,9 +38,11 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <expected>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <system_error>
@@ -439,6 +442,105 @@ TEST_CASE("persist writes normally over a malformed existing record (self-heals)
     auto seeded = yuzu::agent::guardian_seed_baseline_for_test(*f.kv, "r1", fp);
     REQUIRE(seeded.has_value());
     CHECK(*seeded == hash);
+}
+
+// ── failed re-check read (#9077) ────────────────────────────────────────────
+//
+// When the persist-side re-read of the record FAILS (a KV read error, not absence), the write is
+// refused: the seed read and the re-check both failing is exactly the case the overwrite guard
+// exists for. The outcome must be "failed" (the Spark persister keeps a Failed capture staged and
+// retries; a "refused" would be erased). FakeJournalStore fails ONE key's read while set() keeps
+// working, which no KvStore seam can do.
+
+namespace {
+void fail_baseline_reads(yuzu::test::FakeJournalStore& store, bool& armed) {
+    store.on_get_entry = [&armed](std::string_view, std::string_view key)
+        -> std::optional<yuzu::test::FakeJournalStore::ReadResult> {
+        if (armed && key == "baseline:r1")
+            return std::unexpected(yuzu::agent::KvStoreError{"injected read failure"});
+        return std::nullopt;
+    };
+}
+
+std::string good_record(const std::string& fp, const std::string& hash) {
+    nlohmann::json j;
+    j["schema"] = 1;
+    j["fingerprint"] = fp;
+    j["hash"] = hash;
+    return j.dump();
+}
+} // namespace
+
+TEST_CASE("persist keeps a good record when its re-check read fails (#9077)",
+          "[guardian][engine][baseline][persist]") {
+    yuzu::test::FakeJournalStore store;
+    const std::string fp = "file-hash-equals|/tmp/x";
+    const std::string good(64, 'a');
+    const std::string drifted(64, 'b');
+    REQUIRE(store.set(GuardianEngine::kv_namespace(), "baseline:r1", good_record(fp, good)));
+    bool fault = true;
+    fail_baseline_reads(store, fault);
+
+    CHECK(yuzu::agent::guardian_persist_baseline_outcome_for_test(store, "r1", fp, drifted) ==
+          "failed");
+
+    fault = false;
+    auto seeded = yuzu::agent::guardian_seed_baseline_for_test(store, "r1", fp);
+    REQUIRE(seeded.has_value());
+    CHECK(*seeded == good); // NOT overwritten with the drifted capture
+}
+
+TEST_CASE("persist defers, not drops, an absent record's capture on a failed re-check read (#9077)",
+          "[guardian][engine][baseline][persist]") {
+    yuzu::test::FakeJournalStore store;
+    const std::string fp = "file-hash-equals|/tmp/x";
+    const std::string hash(64, 'c');
+    bool fault = true;
+    fail_baseline_reads(store, fault);
+
+    CHECK(yuzu::agent::guardian_persist_baseline_outcome_for_test(store, "r1", fp, hash) ==
+          "failed");
+    fault = false;
+    CHECK_FALSE(yuzu::agent::guardian_seed_baseline_for_test(store, "r1", fp).has_value());
+
+    // Once the store reads again the same capture is written: deferred, never lost.
+    CHECK(yuzu::agent::guardian_persist_baseline_outcome_for_test(store, "r1", fp, hash) ==
+          "written");
+    auto seeded = yuzu::agent::guardian_seed_baseline_for_test(store, "r1", fp);
+    REQUIRE(seeded.has_value());
+    CHECK(*seeded == hash);
+}
+
+TEST_CASE("a failed seed read and a failed re-check read leave the good baseline intact (#9077)",
+          "[guardian][engine][baseline][persist]") {
+    yuzu::test::FakeJournalStore store;
+    const std::string fp = "file-hash-equals|/tmp/x";
+    const std::string good(64, 'a');
+    const std::string drifted(64, 'b');
+    REQUIRE(store.set(GuardianEngine::kv_namespace(), "baseline:r1", good_record(fp, good)));
+    bool fault = true;
+    fail_baseline_reads(store, fault);
+
+    // The issue's correlated case: arm-time seed fails (arms fresh), then the persist re-check fails.
+    CHECK_FALSE(yuzu::agent::guardian_seed_baseline_for_test(store, "r1", fp).has_value());
+    CHECK(yuzu::agent::guardian_persist_baseline_outcome_for_test(store, "r1", fp, drifted) ==
+          "failed");
+
+    fault = false; // a later re-arm seeds from the intact record, so the drift still reports
+    auto seeded = yuzu::agent::guardian_seed_baseline_for_test(store, "r1", fp);
+    REQUIRE(seeded.has_value());
+    CHECK(*seeded == good);
+}
+
+TEST_CASE("persist outcome names: written, refused (#9077)", "[guardian][engine][baseline][persist]") {
+    yuzu::test::FakeJournalStore store;
+    const std::string fp = "file-hash-equals|/tmp/x";
+    CHECK(yuzu::agent::guardian_persist_baseline_outcome_for_test(store, "r1", fp,
+                                                                  std::string(64, 'a')) ==
+          "written");
+    CHECK(yuzu::agent::guardian_persist_baseline_outcome_for_test(store, "r1", fp,
+                                                                  std::string(64, 'b')) ==
+          "refused");
 }
 
 // ── schema-version mismatch (Gate 3 quality-engineer follow-up) ────────────
