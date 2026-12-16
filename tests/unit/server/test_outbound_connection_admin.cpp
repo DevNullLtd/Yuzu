@@ -109,8 +109,8 @@ TEST_CASE("connection body: replace requires every destination field and the rev
 
 TEST_CASE("connection body: unknown keys, wrong types and bad JSON are refused without echo",
           "[outbound_connection_admin]") {
-    std::vector<std::string> bodies{
-        "", "[]", "not json", R"j({"slug":"a","slug":"b","host":"h","auth_scheme":"none"})j"};
+    std::vector<std::string> bodies{"", "[]", "not json",
+                                    R"j({"slug":"a","slug":"b","host":"h","auth_scheme":"none"})j"};
     const auto with = [&](const char* key, nlohmann::json value) {
         auto b = full_body();
         b[key] = std::move(value);
@@ -290,8 +290,7 @@ TEST_CASE("audit detail: origin fingerprint and definition changes, never the pa
     auto after = before;
     after.path_prefix = "/secret-prefix-marker";
     after.allowed = {{"example_api", "get_record"}, {"other_api", "ping"}};
-    const auto detail =
-        connection_audit_detail("cid-1", after, CredentialChange::Set, &before);
+    const auto detail = connection_audit_detail("cid-1", after, CredentialChange::Set, &before);
     INFO(detail);
     CHECK(detail.find("cid=cid-1") != std::string::npos);
     CHECK(detail.find("slug=records") != std::string::npos);
@@ -303,10 +302,10 @@ TEST_CASE("audit detail: origin fingerprint and definition changes, never the pa
     CHECK(detail.find("added=other_api:ping") != std::string::npos);
     CHECK(detail.find("removed=example_api:create_record") != std::string::npos);
     CHECK(detail.find("secret-prefix-marker") == std::string::npos);
-    CHECK(connection_audit_detail("c", after, CredentialChange::Kept)
-              .find("credential=kept") != std::string::npos);
-    CHECK(connection_audit_detail("c", after, CredentialChange::None)
-              .find("credential=none") != std::string::npos);
+    CHECK(connection_audit_detail("c", after, CredentialChange::Kept).find("credential=kept") !=
+          std::string::npos);
+    CHECK(connection_audit_detail("c", after, CredentialChange::None).find("credential=none") !=
+          std::string::npos);
 }
 
 TEST_CASE("audit detail: a long definition change is bounded", "[outbound_connection_admin]") {
@@ -314,8 +313,7 @@ TEST_CASE("audit detail: a long definition change is bounded", "[outbound_connec
     before.allowed.clear();
     auto after = before;
     after.allowed = yuzu::test::bulk_refs(256);
-    const auto detail =
-        connection_audit_detail("c", after, CredentialChange::None, &before);
+    const auto detail = connection_audit_detail("c", after, CredentialChange::None, &before);
     CHECK(detail.size() < 1024);
     CHECK(detail.find("definitions=256") != std::string::npos);
     CHECK(detail.find("more") != std::string::npos);
@@ -323,8 +321,8 @@ TEST_CASE("audit detail: a long definition change is bounded", "[outbound_connec
 
 TEST_CASE("audit detail: a refusal keeps a hostile slug on one bounded token",
           "[outbound_connection_admin]") {
-    const auto detail = refusal_audit_detail("c", "bad_slug",
-                                             "x y\nresult=success " + std::string(500, 'z'));
+    const auto detail =
+        refusal_audit_detail("c", "bad_slug", "x y\nresult=success " + std::string(500, 'z'));
     CHECK(detail.find('\n') == std::string::npos);
     CHECK(detail.find("result=success ") == std::string::npos);
     CHECK(detail.size() < 200);

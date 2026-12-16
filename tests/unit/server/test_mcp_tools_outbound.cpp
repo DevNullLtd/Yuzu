@@ -87,12 +87,14 @@ struct Harness {
             audit_log.push_back(action + "|" + result);
             return audit_succeeds;
         };
-        auto agents_fn = []() -> json { return json::array(); };
+        auto agents_fn = []() -> json {
+            return json::array();
+        };
 
         ToolDeps deps;
         if (wire_list)
-            deps.outbound_list_fn = [this]()
-                -> std::expected<std::vector<ob::Connection>, ob::ConnectionError> {
+            deps.outbound_list_fn =
+                [this]() -> std::expected<std::vector<ob::Connection>, ob::ConnectionError> {
                 if (store_error)
                     return std::unexpected(*store_error);
                 if (store)
@@ -151,7 +153,7 @@ struct Harness {
         return json{};
     }
 
-    [[nodiscard]] std::vector<std::string> rows_of(const char* tool) const {
+    [[nodiscard]] std::vector<std::string> audit_rows_of(const char* tool) const {
         std::vector<std::string> out;
         const std::string prefix = std::string{"mcp."} + tool + "|";
         for (const auto& a : audit_log)
@@ -209,18 +211,20 @@ TEST_CASE("outbound tools: every tier reads the projection, matching the served 
         INFO("tier: " << tier);
         Harness h;
         h.tier = tier;
-        const auto list = h.call(kList, json::object());
+        const auto list = h.call("list_outbound_connections", json::object());
         const auto listed = structured_of(*list);
         CHECK(listed["total"] == 2);
         CHECK(listed["connections"][0] == ob::connection_projection(h.connections[0]));
-        CHECK(yuzu::test::schema_violation(h.served_tool(kList)["outputSchema"], listed) == "");
-        CHECK(h.rows_of(kList) == std::vector<std::string>{"success"});
+        CHECK(yuzu::test::schema_violation(
+                  h.served_tool("list_outbound_connections")["outputSchema"], listed) == "");
+        CHECK(h.audit_rows_of("list_outbound_connections") == std::vector<std::string>{"success"});
 
-        const auto one = h.call(kGet, {{"id", 2}});
+        const auto one = h.call("get_outbound_connection", {{"id", 2}});
         const auto got = structured_of(*one);
         CHECK(got == ob::connection_projection(h.connections[1]));
-        CHECK(yuzu::test::schema_violation(h.served_tool(kGet)["outputSchema"], got) == "");
-        CHECK(h.rows_of(kGet) == std::vector<std::string>{"success"});
+        CHECK(yuzu::test::schema_violation(h.served_tool("get_outbound_connection")["outputSchema"],
+                                           got) == "");
+        CHECK(h.audit_rows_of("get_outbound_connection") == std::vector<std::string>{"success"});
         CHECK_FALSE(got.contains("audit_persisted"));
         CHECK(h.perm_calls ==
               std::vector<std::string>{"OutboundConnection:Read", "OutboundConnection:Read"});
@@ -242,11 +246,11 @@ TEST_CASE("outbound tools: arguments are strict", "[mcp][outbound_connection]") 
     Harness h;
     CHECK(error_of(*h.call(kList, {{"limit", 1}}))["code"] == kInvalidParams);
     for (const json& args : {json::object(), json{{"id", "1"}}, json{{"id", 0}}, json{{"id", -1}},
-                            json{{"id", 1.5}}, json{{"id", 1}, {"extra", 1}}}) {
+                             json{{"id", 1.5}}, json{{"id", 1}, {"extra", 1}}}) {
         INFO(args.dump());
         CHECK(error_of(*h.call(kGet, args))["code"] == kInvalidParams);
     }
-    CHECK(h.rows_of(kList) == std::vector<std::string>{"denied"});
+    CHECK(h.audit_rows_of(kList) == std::vector<std::string>{"denied"});
 }
 
 TEST_CASE("outbound tools: not found is a caller fault, a store fault carries a retry hint",
@@ -255,12 +259,10 @@ TEST_CASE("outbound tools: not found is a caller fault, a store fault carries a 
     const auto missing = error_of(*h.call(kGet, {{"id", 99}}));
     CHECK(missing["code"] == kInvalidParams);
     CHECK(missing["data"]["retry_after_ms"].is_null());
-    for (const auto error :
-         {ob::ConnectionError::StoreUnavailable, ob::ConnectionError::DbError}) {
+    for (const auto error : {ob::ConnectionError::StoreUnavailable, ob::ConnectionError::DbError}) {
         h.store_error = error;
         for (const char* tool : {kList, kGet}) {
-            const auto e =
-                error_of(*h.call(tool, tool == kGet ? json{{"id", 1}} : json::object()));
+            const auto e = error_of(*h.call(tool, tool == kGet ? json{{"id", 1}} : json::object()));
             CHECK(e["code"] == kInternalError);
             CHECK(e["data"]["retry_after_ms"] == 5000);
         }
@@ -284,7 +286,7 @@ TEST_CASE("outbound tools: unwired closures answer an internal error, never an e
     for (const char* tool : {kList, kGet}) {
         const auto e = error_of(*h.call(tool, tool == kGet ? json{{"id", 1}} : json::object()));
         CHECK(e["code"] == kInternalError);
-        CHECK(h.rows_of(tool) == std::vector<std::string>{"failure"});
+        CHECK(h.audit_rows_of(tool) == std::vector<std::string>{"failure"});
     }
 }
 
@@ -294,10 +296,10 @@ TEST_CASE("outbound tools[pg]: T-LEAK the projection holds no credential, path o
     const std::string user = "leak-user-name";
     const std::string secret = "Leak+S3cret/value==&?";
     std::vector<std::int64_t> ids;
-    for (const auto scheme : {ob::AuthScheme::Basic, ob::AuthScheme::BearerStatic,
-                              ob::AuthScheme::ApiKeyHeader}) {
-        auto spec = yuzu::test::spec_for(
-            scheme, "leak_" + std::to_string(static_cast<int>(scheme)));
+    for (const auto scheme :
+         {ob::AuthScheme::Basic, ob::AuthScheme::BearerStatic, ob::AuthScheme::ApiKeyHeader}) {
+        auto spec =
+            yuzu::test::spec_for(scheme, "leak_" + std::to_string(static_cast<int>(scheme)));
         spec.path_prefix = "/prefix-marker";
         const std::string u = scheme == ob::AuthScheme::Basic ? user : std::string{};
         const auto id = pg.store->create(

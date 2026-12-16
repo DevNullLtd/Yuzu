@@ -70,8 +70,8 @@ struct AdminStoreFixture {
         codec = std::make_unique<::yuzu::server::pg::SecretCodec>(*provider);
         pool.emplace(::yuzu::server::pg::PgPool::Options{.conninfo = db->dsn(), .size = 4});
         REQUIRE(pool->valid());
-        store = std::make_unique<outbound::OutboundConnectionStore>(*pool, *codec,
-                                                                    admin_catalogue());
+        store =
+            std::make_unique<outbound::OutboundConnectionStore>(*pool, *codec, admin_catalogue());
         REQUIRE(store->is_open());
         ::yuzu::server::pg::PgConn conn{PQconnectdb(db->dsn().c_str())};
         REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);

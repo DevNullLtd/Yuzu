@@ -2967,6 +2967,16 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        `REST target list cid=<id> rows=<n>`.
      - Recorded by the change author; ADR-owner acceptance pending.
 
+   - **2026-12-16 (outbound connection writes, REST only, #9381).** `POST /api/v1/outbound/connections`,
+     `PUT` and `DELETE /api/v1/outbound/connections/{id}` and `POST .../{id}/pause` and `.../resume`
+     have no MCP twin, by the owner's ruling of 2026-12-16: MCP never creates, changes, pauses or
+     deletes an outbound connection and never handles its credential. MCP has the two reads,
+     `list_outbound_connections` and `get_outbound_connection`. Ledgered as five v1-keyed
+     `exception:#9381 revisit:2027-03-31` rows in `scripts/ci/api-parity/other.json`. The same
+     connections surface has no definitions catalogue on REST or MCP yet: an operator names
+     definitions by pack and id (tracked in #10490). Recorded by the change author; ADR-owner
+     acceptance pending.
+
 ## Interim rules (until the named follow-ups ship)
 
 - **No engine principal class exists** until the auth-architecture follow-up lands. Until then, integrations authenticate as themselves via existing API tokens, and the server accepts **no** on-behalf-of assertion on any surface — any such header/field is rejected, not ignored.

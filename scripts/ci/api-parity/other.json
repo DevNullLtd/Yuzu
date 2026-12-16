@@ -750,5 +750,45 @@
     },
     "mcp_twin": "unpin_result_set",
     "status": "twinned"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/outbound/connections",
+    "capability_id": "post.api-v1-outbound-connections",
+    "rest_v1_twin": null,
+    "mcp_twin": null,
+    "status": "exception:#9381 revisit:2027-03-31 REST only by owner ruling: MCP never creates, changes, pauses or deletes an outbound connection or handles its credential (ADR-1005 2026-12-16 entry); MCP has list_outbound_connections and get_outbound_connection"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/outbound/connections/{param}",
+    "capability_id": "put.api-v1-outbound-connections-param",
+    "rest_v1_twin": null,
+    "mcp_twin": null,
+    "status": "exception:#9381 revisit:2027-03-31 REST only by owner ruling: MCP never creates, changes, pauses or deletes an outbound connection or handles its credential (ADR-1005 2026-12-16 entry); MCP has list_outbound_connections and get_outbound_connection"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/outbound/connections/{param}",
+    "capability_id": "delete.api-v1-outbound-connections-param",
+    "rest_v1_twin": null,
+    "mcp_twin": null,
+    "status": "exception:#9381 revisit:2027-03-31 REST only by owner ruling: MCP never creates, changes, pauses or deletes an outbound connection or handles its credential (ADR-1005 2026-12-16 entry); MCP has list_outbound_connections and get_outbound_connection"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/outbound/connections/{param}/pause",
+    "capability_id": "post.api-v1-outbound-connections-param-pause",
+    "rest_v1_twin": null,
+    "mcp_twin": null,
+    "status": "exception:#9381 revisit:2027-03-31 REST only by owner ruling: MCP never creates, changes, pauses or deletes an outbound connection or handles its credential (ADR-1005 2026-12-16 entry); MCP has list_outbound_connections and get_outbound_connection"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/outbound/connections/{param}/resume",
+    "capability_id": "post.api-v1-outbound-connections-param-resume",
+    "rest_v1_twin": null,
+    "mcp_twin": null,
+    "status": "exception:#9381 revisit:2027-03-31 REST only by owner ruling: MCP never creates, changes, pauses or deletes an outbound connection or handles its credential (ADR-1005 2026-12-16 entry); MCP has list_outbound_connections and get_outbound_connection"
   }
 ]

@@ -60,8 +60,8 @@ struct BodyFault {
 
 /// Read `body` strictly (no duplicate keys, no unknown keys, no wrong types). It checks shape
 /// only; validate_connection and validate_credential judge the values.
-[[nodiscard]] std::expected<ConnectionRequest, BodyFault> parse_connection_body(
-    std::string_view body, BodyMode mode);
+[[nodiscard]] std::expected<ConnectionRequest, BodyFault>
+parse_connection_body(std::string_view body, BodyMode mode);
 
 /// What a store or validation error answers.
 struct Refusal {

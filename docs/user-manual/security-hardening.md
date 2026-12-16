@@ -359,6 +359,10 @@ export YUZU_OIDC_CLIENT_SECRET=$(vault kv get -field=secret secret/yuzu/oidc)
 exec /usr/local/bin/yuzu-server "$@"
 ```
 
+## Outbound connections
+
+[Outbound connections](outbound-connections.md) name the public HTTPS destinations the server may send to and hold their sealed credentials. Only `Administrator` manages them by default. Note that API tokens are not asked for MFA on any step-up route, these included: an administrator's API token can write a connection and its credential with no second factor, so scope and expire such tokens accordingly. The host check made when a connection is written is advisory; it is not a send-time egress control.
+
 ## Random-number failure during MFA enrolment
 
 If the host's random source fails while the server is generating an MFA TOTP secret, a recovery code or a recovery code's salt, the server refuses the request and issues nothing: no TOTP secret, no recovery codes and no partial enrolment. An enrolment being confirmed at that moment is rolled back and the existing recovery codes stay valid. The operator sees a retryable "Authentication store is temporarily unavailable" message (HTTP `503` at sign-in) and can retry once the host recovers. Stored enrolments and recovery codes are untouched.

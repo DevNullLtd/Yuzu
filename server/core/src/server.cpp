@@ -363,6 +363,7 @@
 #include "delivery_pool_metrics.hpp"
 #include "webhook_store.hpp"
 #include "offload_target_store.hpp"
+#include "outbound_connection_routes.hpp" // /api/v1/outbound/connections (PR 1.4)
 #include "outbound_connection_store.hpp"
 #include "workflow_engine.hpp"
 #include "directory_sync.hpp"
@@ -23846,6 +23847,22 @@ private:
                 .step_up_fn = step_up_fn,
                 .service = revocation_source_service_.get()});
 
+        // OutboundConnectionRoutes - /api/v1/outbound/connections (PR 1.4). perm_fn gates the
+        // OutboundConnection securable (seeded to Administrator only, Read floored under RBAC
+        // off); there is no second administrator gate. The MCP reads are wired to the SAME store
+        // below (ToolDeps::outbound_list_fn / outbound_get_fn).
+        outbound_connection_routes_ = std::make_unique<OutboundConnectionRoutes>();
+        outbound_connection_routes_->register_routes(
+            *web_server_,
+            OutboundConnectionRoutes::Deps{
+                .auth_fn = auth_fn,
+                .audit_fn = audit_fn,
+                .perm_fn = perm_fn,
+                .write_gate = WriteGate{resolve_session_fn, cfg_.csrf_trusted_origins},
+                .step_up_fn = step_up_fn,
+                .store = outbound_connection_store_.get(),
+                .catalogue = outbound_catalogue_.get()});
+
         // HardwareRoutes — /hardware (ServiceNow-style CI list + record).
         // Software lives at /software; /inventory redirects here.
         // `fleet_read_fn` is the SOLE gate on the list + REST twin (admit-then-filter,
@@ -27219,6 +27236,16 @@ private:
                     return std::nullopt;
                 return quarantine_store_->list_release_owed_in(ids, limit);
             };
+            // The two outbound connection reads (mcp_tools_outbound.cpp), over the store the
+            // REST routes use.
+            if (outbound_connection_store_) {
+                tool_deps.outbound_list_fn = [this] {
+                    return outbound_connection_store_->list();
+                };
+                tool_deps.outbound_get_fn = [this](std::int64_t id) {
+                    return outbound_connection_store_->get(id);
+                };
+            }
             // /crypto widgets: list_crypto_widgets' availability, get_crypto_ca_stats' R2
             // withhold and list_issued_certs' filtered form use the SAME callback as the REST
             // routes and the dashboard. One instance feeds both consumers below: the seven
@@ -28918,6 +28945,7 @@ private:
     std::unique_ptr<RevocationSourceStore> revocation_source_store_;
     std::unique_ptr<revocation_source::RevocationSourceService> revocation_source_service_;
     std::unique_ptr<RevocationSourceRoutes> revocation_source_routes_;
+    std::unique_ptr<OutboundConnectionRoutes> outbound_connection_routes_;
     // Typed per-device app-perf daily projection — born-on-Postgres (DEX
     // app-perf-over-time B1). Declared after pg_pool_ so it destructs before the pool.
     std::unique_ptr<AppPerfDailyStore> app_perf_daily_store_;

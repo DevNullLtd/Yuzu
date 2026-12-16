@@ -1,18 +1,423 @@
+/// @file outbound_connection_routes.cpp
+/// `/api/v1/outbound/connections` route registration - see outbound_connection_routes.hpp for the
+/// gate and audit contract.
+
 #include "outbound_connection_routes.hpp"
 
+#include "body_cap_policy.hpp" // the pre-routing twin of kConnectionBodyMaxBytes
+#include "outbound_connection_store.hpp"
+#include "outbound_pack.hpp"
+#include "rest_a4_envelope_http.hpp"
+#include "rest_admin_session_denials.hpp"
+#include "rest_audit.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <charconv>
+#include <cstdint>
+#include <string>
+#include <string_view>
 #include <utility>
 
-// Declarations only for now: no route is registered.
-
 namespace yuzu::server {
+
+namespace {
+
+namespace ob = outbound;
+using json = nlohmann::json;
+
+static_assert(resolve_body_cap("POST", "/api/v1/outbound/connections").max_body_bytes ==
+                  ob::kConnectionBodyMaxBytes,
+              "body_cap_policy.hpp's /api/v1/outbound/connections row must mirror "
+              "outbound::kConnectionBodyMaxBytes");
+static_assert(resolve_body_cap("PUT", "/api/v1/outbound/connections/1").max_body_bytes ==
+                  ob::kConnectionBodyMaxBytes,
+              "the PUT must resolve to the same row");
+
+constexpr std::int64_t kRetryAfterMs = 5000;
+const std::string kTargetType{ob::kConnectionTargetType};
+
+/// One mutating route: its audit verb, RBAC operation and step-up label.
+struct Action {
+    const char* verb;
+    const char* operation;
+    const char* label;
+};
+constexpr Action kCreate{"outbound.connection.create", "Write",
+                         "POST /api/v1/outbound/connections"};
+constexpr Action kUpdate{"outbound.connection.update", "Write",
+                         "PUT /api/v1/outbound/connections/{id}"};
+constexpr Action kDelete{"outbound.connection.delete", "Delete",
+                         "DELETE /api/v1/outbound/connections/{id}"};
+constexpr Action kPause{"outbound.connection.pause", "Write",
+                        "POST /api/v1/outbound/connections/{id}/pause"};
+constexpr Action kResume{"outbound.connection.resume", "Write",
+                         "POST /api/v1/outbound/connections/{id}/resume"};
+
+std::string ok_json(json data) {
+    json out;
+    out["data"] = std::move(data);
+    out["meta"] = json{{"api_version", "v1"}};
+    return out.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
+// Per-caller, never cached by a shared cache, keyed by any private one on every credential.
+std::string prepare(httplib::Response& res) {
+    res.set_header("Cache-Control", "no-store, private");
+    res.set_header("Vary", "Authorization, Cookie, X-Yuzu-Token");
+    return detail::ensure_correlation_id(res);
+}
+
+void rest_error(httplib::Response& res, int status, std::string_view message,
+                bool retryable = false, std::string_view remediation = {}) {
+    res.status = status;
+    detail::A4ErrorOpts opts;
+    if (retryable)
+        opts.retry_after_ms = kRetryAfterMs;
+    opts.remediation = std::string{remediation};
+    res.set_content(detail::a4_error(res, message, opts), "application/json");
+}
+
+void store_error(httplib::Response& res, ob::ConnectionError error) {
+    const auto r = ob::refusal_of(error);
+    rest_error(res, r.status, r.message, r.retryable, r.remediation);
+}
+
+std::optional<std::int64_t> parse_id(std::string_view digits) {
+    std::int64_t id = 0;
+    const auto [end, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), id);
+    if (ec != std::errc{} || end != digits.data() + digits.size())
+        return std::nullopt;
+    return id;
+}
+
+ob::CredentialChange snapshot_credential(const ob::ConnectionSpec& spec) {
+    return spec.auth == ob::AuthScheme::None ? ob::CredentialChange::None
+                                             : ob::CredentialChange::Kept;
+}
+
+} // namespace
 
 void OutboundConnectionRoutes::register_routes(httplib::Server& svr, Deps deps) {
     HttplibRouteSink sink(svr);
     register_routes(sink, std::move(deps));
 }
 
-void OutboundConnectionRoutes::register_routes(HttpRouteSink&, Deps deps) {
+void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     deps_ = std::move(deps);
+    if (!deps_.resolver_pool)
+        deps_.resolver_pool = std::make_shared<net::ResolverPool>(ob::kHostLookupPoolSize);
+
+    const auto unwired = [this](httplib::Response& res) {
+        if (deps_.auth_fn && deps_.perm_fn)
+            return false;
+        rest_error(res, 503, "service unavailable"); // a wiring fault lasts until a restart
+        return true;
+    };
+
+    const auto store_ready = [this](httplib::Response& res) {
+        if (deps_.store != nullptr && deps_.store->is_open() && deps_.catalogue != nullptr)
+            return true;
+        store_error(res, ob::ConnectionError::StoreUnavailable);
+        return false;
+    };
+
+    const auto read_gate = [this, unwired, store_ready](const httplib::Request& req,
+                                                        httplib::Response& res) {
+        (void)prepare(res);
+        if (unwired(res))
+            return false;
+        if (!deps_.auth_fn(req, res))
+            return false;
+        if (!deps_.perm_fn(req, res, kTargetType, "Read"))
+            return false;
+        return store_ready(res);
+    };
+
+    // Every gate of a mutation, in the order of the file banner of the header.
+    const auto write_gate = [this, unwired,
+                             store_ready](const httplib::Request& req, httplib::Response& res,
+                                          const Action& action, const std::string& target) {
+        (void)prepare(res);
+        if (unwired(res))
+            return false;
+        const auto session = deps_.auth_fn(req, res);
+        if (!session)
+            return false;
+        if (detail::deny_mcp_token_session(
+                *session, req, res, deps_.audit_fn, action.verb, kTargetType.c_str(), "",
+                target.c_str(),
+                "MCP tokens cannot change outbound connections; MCP can only read them"))
+            return false;
+        if (!deps_.perm_fn(req, res, kTargetType, action.operation))
+            return false; // the gate wrote 401/403/503 and its own denial row
+        if (deps_.write_gate.refuse_cross_site(deps_.audit_fn, req, res, action.verb))
+            return false;
+        if (deps_.step_up_fn && !deps_.step_up_fn(req, res, *session, action.label))
+            return false;
+        return store_ready(res);
+    };
+
+    // A refusal before or after the attempted row: one row, then the A4 error.
+    const auto refuse = [this](const httplib::Request& req, httplib::Response& res,
+                               const Action& action, const std::string& target,
+                               std::string_view reason, std::string_view slug, int status,
+                               std::string_view message, bool caller_fault, bool retryable,
+                               std::string_view remediation) {
+        (void)detail::emit_behavioral_audit(
+            deps_.audit_fn, req, res, action.verb, caller_fault ? "denied" : "failure", kTargetType,
+            target, ob::refusal_audit_detail(detail::ensure_correlation_id(res), reason, slug));
+        rest_error(res, status, message, retryable, remediation);
+    };
+    const auto refuse_error = [refuse](const httplib::Request& req, httplib::Response& res,
+                                       const Action& action, const std::string& target,
+                                       ob::ConnectionError error, std::string_view slug = {}) {
+        const auto r = ob::refusal_of(error);
+        refuse(req, res, action, target, ob::connection_error_name(error), slug, r.status,
+               r.message, r.caller_fault, r.retryable, r.remediation);
+    };
+
+    // The body of a create or replace, read and judged; nullopt when it was answered.
+    const auto read_body =
+        [this, refuse, refuse_error](const httplib::Request& req, httplib::Response& res,
+                                     const Action& action, const std::string& target,
+                                     ob::BodyMode mode) -> std::optional<ob::ConnectionRequest> {
+        if (req.body.size() > ob::kConnectionBodyMaxBytes) {
+            rest_error(res, 413, "request body too large");
+            return std::nullopt;
+        }
+        auto parsed = ob::parse_connection_body(req.body, mode);
+        if (!parsed) {
+            refuse(req, res, action, target, "bad_body", {}, 400, parsed.error().message, true,
+                   false, {});
+            return std::nullopt;
+        }
+        if (const auto fault = ob::validate_connection(parsed->spec, *deps_.catalogue)) {
+            refuse_error(req, res, action, target, *fault, parsed->spec.slug);
+            return std::nullopt;
+        }
+        // A replace may omit the credential; the store then demands it if the destination moved.
+        if (mode == ob::BodyMode::Create || parsed->credential) {
+            std::optional<ob::CredentialInput> credential;
+            if (parsed->credential)
+                credential = parsed->credential->input();
+            if (const auto fault = ob::validate_credential(parsed->spec.auth, credential)) {
+                refuse_error(req, res, action, target, *fault, parsed->spec.slug);
+                return std::nullopt;
+            }
+        }
+        return std::optional<ob::ConnectionRequest>{std::move(*parsed)};
+    };
+
+    // The destination check of a new or changed host.
+    const auto host_admitted = [this, refuse,
+                                refuse_error](const httplib::Request& req, httplib::Response& res,
+                                              const Action& action, const std::string& target,
+                                              const ob::ConnectionSpec& spec) {
+        switch (ob::judge_host(spec, deps_.lookup, deps_.resolver_pool)) {
+        case ob::HostVerdict::Allowed:
+            return true;
+        case ob::HostVerdict::Refused:
+            refuse_error(req, res, action, target, ob::ConnectionError::DestinationRefused,
+                         spec.slug);
+            return false;
+        case ob::HostVerdict::Unresolved:
+            refuse(req, res, action, target, "host_unresolved", spec.slug, 400,
+                   "the host did not resolve to a public address", true, false, {});
+            return false;
+        case ob::HostVerdict::Busy:
+            break;
+        }
+        refuse(req, res, action, target, "resolver_busy", spec.slug, 503,
+               "too many host names are being looked up", false, true, {});
+        return false;
+    };
+
+    // The success row and the reply: the status stands even when the row is lost.
+    const auto succeed = [this](const httplib::Request& req, httplib::Response& res,
+                                const Action& action, const std::string& target,
+                                const std::string& detail_text, int status, json data) {
+        if (!detail::emit_behavioral_audit(deps_.audit_fn, req, res, action.verb, "success",
+                                           kTargetType, target, detail_text))
+            data["audit_persisted"] = false;
+        res.status = status;
+        res.set_content(ok_json(std::move(data)), "application/json");
+    };
+
+    // The view after a committed write; only the id when it cannot be read back.
+    const auto reread = [this](std::int64_t id) {
+        const auto now = deps_.store->get(id);
+        return now ? ob::connection_view(*now, *deps_.catalogue) : json{{"id", id}};
+    };
+
+    // The connection a mutation names, or nullopt when it was answered.
+    const auto target_of = [this,
+                            refuse_error](const httplib::Request& req, httplib::Response& res,
+                                          const Action& action,
+                                          const std::string& raw) -> std::optional<ob::Connection> {
+        const auto id = parse_id(raw);
+        if (!id) {
+            refuse_error(req, res, action, "invalid-id", ob::ConnectionError::NotFound);
+            return std::nullopt;
+        }
+        auto current = deps_.store->get(*id);
+        if (!current) {
+            refuse_error(req, res, action, raw, current.error());
+            return std::nullopt;
+        }
+        return std::move(*current);
+    };
+
+    sink.Get("/api/v1/outbound/connections", [this, read_gate](const httplib::Request& req,
+                                                               httplib::Response& res) {
+        if (!read_gate(req, res))
+            return;
+        const auto list = deps_.store->list();
+        if (!list) {
+            store_error(res, list.error());
+            return;
+        }
+        json connections = json::array();
+        for (const auto& c : *list)
+            connections.push_back(ob::connection_view(c, *deps_.catalogue));
+        res.set_content(
+            ok_json(json{{"connections", std::move(connections)}, {"total", list->size()}}),
+            "application/json");
+    });
+
+    sink.Get(R"(/api/v1/outbound/connections/([0-9]+))",
+             [this, read_gate](const httplib::Request& req, httplib::Response& res) {
+                 if (!read_gate(req, res))
+                     return;
+                 const auto id = parse_id(req.matches[1].str());
+                 if (!id) {
+                     store_error(res, ob::ConnectionError::NotFound);
+                     return;
+                 }
+                 const auto found = deps_.store->get(*id);
+                 if (!found) {
+                     store_error(res, found.error());
+                     return;
+                 }
+                 res.set_content(ok_json(ob::connection_view(*found, *deps_.catalogue)),
+                                 "application/json");
+             });
+
+    sink.Post("/api/v1/outbound/connections",
+              [this, write_gate, read_body, host_admitted, refuse_error, succeed,
+               reread](const httplib::Request& req, httplib::Response& res) {
+                  if (!write_gate(req, res, kCreate, "new"))
+                      return;
+                  const auto body = read_body(req, res, kCreate, "new", ob::BodyMode::Create);
+                  if (!body || !host_admitted(req, res, kCreate, "new", body->spec))
+                      return;
+                  std::optional<ob::CredentialInput> credential;
+                  if (body->credential)
+                      credential = body->credential->input();
+                  const auto detail_text = ob::connection_audit_detail(
+                      detail::ensure_correlation_id(res), body->spec,
+                      credential ? ob::CredentialChange::Set : ob::CredentialChange::None);
+                  if (!detail::audit_attempted(deps_.audit_fn, req, res, kCreate.verb, kTargetType,
+                                               "new", detail_text))
+                      return;
+                  const auto made = deps_.store->create(body->spec, credential);
+                  if (!made) {
+                      refuse_error(req, res, kCreate, "new", made.error(), body->spec.slug);
+                      return;
+                  }
+                  const auto id = std::to_string(*made);
+                  res.set_header("Location", "/api/v1/outbound/connections/" + id);
+                  succeed(req, res, kCreate, id, detail_text, 201, reread(*made));
+              });
+
+    sink.Put(R"(/api/v1/outbound/connections/([0-9]+))",
+             [this, write_gate, read_body, target_of, host_admitted, refuse_error, succeed,
+              reread](const httplib::Request& req, httplib::Response& res) {
+                 const std::string raw = req.matches[1].str();
+                 if (!write_gate(req, res, kUpdate, raw))
+                     return;
+                 const auto body = read_body(req, res, kUpdate, raw, ob::BodyMode::Replace);
+                 if (!body)
+                     return;
+                 const auto current = target_of(req, res, kUpdate, raw);
+                 if (!current)
+                     return;
+                 // An unchanged host is not looked up again, so a name service outage blocks no
+                 // replace that keeps it.
+                 if (body->spec.host != current->spec.host &&
+                     !host_admitted(req, res, kUpdate, raw, body->spec))
+                     return;
+                 std::optional<ob::CredentialInput> credential;
+                 if (body->credential)
+                     credential = body->credential->input();
+                 const auto change =
+                     credential ? ob::CredentialChange::Set : snapshot_credential(body->spec);
+                 const auto detail_text = ob::connection_audit_detail(
+                     detail::ensure_correlation_id(res), body->spec, change, &current->spec);
+                 if (!detail::audit_attempted(deps_.audit_fn, req, res, kUpdate.verb, kTargetType,
+                                              raw, detail_text))
+                     return;
+                 const auto done =
+                     deps_.store->update(current->id, body->revision, body->spec, credential);
+                 if (!done) {
+                     refuse_error(req, res, kUpdate, raw, done.error(), body->spec.slug);
+                     return;
+                 }
+                 succeed(req, res, kUpdate, raw, detail_text, 200, reread(current->id));
+             });
+
+    sink.Delete(R"(/api/v1/outbound/connections/([0-9]+))",
+                [this, write_gate, target_of, refuse_error, succeed](const httplib::Request& req,
+                                                                     httplib::Response& res) {
+                    const std::string raw = req.matches[1].str();
+                    if (!write_gate(req, res, kDelete, raw))
+                        return;
+                    const auto current = target_of(req, res, kDelete, raw);
+                    if (!current)
+                        return;
+                    const auto detail_text = ob::connection_audit_detail(
+                        detail::ensure_correlation_id(res), current->spec,
+                        snapshot_credential(current->spec));
+                    if (!detail::audit_attempted(deps_.audit_fn, req, res, kDelete.verb,
+                                                 kTargetType, raw, detail_text))
+                        return;
+                    const auto done = deps_.store->remove(current->id);
+                    if (!done) {
+                        refuse_error(req, res, kDelete, raw, done.error(), current->spec.slug);
+                        return;
+                    }
+                    succeed(req, res, kDelete, raw, detail_text, 200,
+                            json{{"id", current->id}, {"removed", true}});
+                });
+
+    // Pause and resume differ only in the flag. Neither looks a name up: the stop switch must
+    // work during a name service outage.
+    const auto pause_route = [this, write_gate, target_of, refuse_error, succeed,
+                              reread](const Action& action, bool paused) {
+        return [this, write_gate, target_of, refuse_error, succeed, reread, action,
+                paused](const httplib::Request& req, httplib::Response& res) {
+            const std::string raw = req.matches[1].str();
+            if (!write_gate(req, res, action, raw))
+                return;
+            const auto current = target_of(req, res, action, raw);
+            if (!current)
+                return;
+            const auto detail_text =
+                ob::connection_audit_detail(detail::ensure_correlation_id(res), current->spec,
+                                            snapshot_credential(current->spec));
+            if (!detail::audit_attempted(deps_.audit_fn, req, res, action.verb, kTargetType, raw,
+                                         detail_text))
+                return;
+            const auto done = deps_.store->set_paused(current->id, paused);
+            if (!done) {
+                refuse_error(req, res, action, raw, done.error(), current->spec.slug);
+                return;
+            }
+            succeed(req, res, action, raw, detail_text, 200, reread(current->id));
+        };
+    };
+    sink.Post(R"(/api/v1/outbound/connections/([0-9]+)/pause)", pause_route(kPause, true));
+    sink.Post(R"(/api/v1/outbound/connections/([0-9]+)/resume)", pause_route(kResume, false));
 }
 
 } // namespace yuzu::server

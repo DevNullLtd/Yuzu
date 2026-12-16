@@ -47,9 +47,9 @@ public:
                                        const std::string& result, const std::string& target_type,
                                        const std::string& target_id, const std::string& detail)>;
     /// The auditing permission gate (`require_permission`): writes 401/403/503 and returns false.
-    using PermFn = std::function<bool(const httplib::Request&, httplib::Response&,
-                                      const std::string& securable_type,
-                                      const std::string& operation)>;
+    using PermFn =
+        std::function<bool(const httplib::Request&, httplib::Response&,
+                           const std::string& securable_type, const std::string& operation)>;
     /// The MFA step-up gate: writes 401 and returns false when an enrolled caller's proof is
     /// stale. Empty = pass-through (a test seam; server.cpp always wires the shared closure).
     using StepUpFn = std::function<bool(const httplib::Request&, httplib::Response&,

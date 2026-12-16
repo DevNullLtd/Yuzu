@@ -230,8 +230,9 @@ struct ToolDeps {
     // wired.
     using OutboundListFn = std::function<
         std::expected<std::vector<outbound::Connection>, outbound::ConnectionError>()>;
-    using OutboundGetFn = std::function<std::expected<outbound::Connection,
-                                                      outbound::ConnectionError>(std::int64_t id)>;
+    using OutboundGetFn =
+        std::function<std::expected<outbound::Connection, outbound::ConnectionError>(
+            std::int64_t id)>;
     OutboundListFn outbound_list_fn;
     OutboundGetFn outbound_get_fn;
 };

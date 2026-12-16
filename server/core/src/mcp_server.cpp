@@ -7358,7 +7358,9 @@ constexpr std::string_view kRbacSecurables[] = {
     "Decommission",
     // ADR-0070 R1: registered CRL sources; mirrors rbac_store.cpp's types[] addition. Seeded to
     // Administrator only and ALSO behind the administrator predicate.
-    "RevocationSource"};
+    "RevocationSource",
+    // Outbound connections (PR 1.4): mirrors rbac_store.cpp's types[] addition.
+    "OutboundConnection"};
 
 // Borrowed (name, input_schema_json) row for the registration validator's
 // 4th sequence (#2405). Views are valid only for the duration of the call.
@@ -8200,7 +8202,7 @@ std::span<const ToolRecord> registered_tool_records() {
         std::vector<ToolRecord> all;
         for (const auto span : {discovery_tool_records(), hardware_tool_records(),
                                 containment_tool_records(), crypto_tool_records(),
-                                dex_tool_records()})
+                                dex_tool_records(), outbound_tool_records()})
             all.insert(all.end(), span.begin(), span.end());
         return all;
     }();

@@ -209,10 +209,8 @@ struct Mutation {
 };
 
 constexpr Mutation kMutations[] = {
-    {"POST", nullptr, "Write", "outbound.connection.create",
-     "POST /api/v1/outbound/connections"},
-    {"PUT", "", "Write", "outbound.connection.update",
-     "PUT /api/v1/outbound/connections/{id}"},
+    {"POST", nullptr, "Write", "outbound.connection.create", "POST /api/v1/outbound/connections"},
+    {"PUT", "", "Write", "outbound.connection.update", "PUT /api/v1/outbound/connections/{id}"},
     {"DELETE", "", "Delete", "outbound.connection.delete",
      "DELETE /api/v1/outbound/connections/{id}"},
     {"POST", "/pause", "Write", "outbound.connection.pause",
@@ -397,8 +395,8 @@ TEST_CASE("outbound connection routes[pg]: permission, step-up and operation per
     h.denied_op = "Read";
     CHECK(h.get()->status == 403);
     CHECK(h.get("/" + std::to_string(id))->status == 403);
-    CHECK(h.perm_calls == std::vector<std::string>{"OutboundConnection:Read",
-                                                   "OutboundConnection:Read"});
+    CHECK(h.perm_calls ==
+          std::vector<std::string>{"OutboundConnection:Read", "OutboundConnection:Read"});
     h.denied_op.reset();
     h.authenticated = false;
     CHECK(h.get()->status == 401);
@@ -413,9 +411,9 @@ TEST_CASE("outbound connection routes[pg]: a cross-site cookie write changes not
     for (const auto& m : kMutations) {
         INFO(m.label);
         const auto [path, body] = request_for(h, m, id);
-        const auto res = h.sink.dispatch(m.method, path, body, "application/json",
-                                         {{"Host", "yuzu.example.com"},
-                                          {"Origin", "https://evil.example.com"}});
+        const auto res =
+            h.sink.dispatch(m.method, path, body, "application/json",
+                            {{"Host", "yuzu.example.com"}, {"Origin", "https://evil.example.com"}});
         REQUIRE(res);
         CHECK(res->status == 403);
         check_unchanged(h, id);
@@ -460,7 +458,8 @@ TEST_CASE("outbound connection routes[pg]: unwired gates, a missing or closed st
         CHECK(h.get("/1")->status == 503);
         for (const auto& m : kMutations) {
             INFO(m.label);
-            const std::string path = m.suffix == nullptr ? std::string{kBase} : path_of(1, m.suffix);
+            const std::string path =
+                m.suffix == nullptr ? std::string{kBase} : path_of(1, m.suffix);
             CHECK(h.call(m.method, path, create_body().dump())->status == 503);
         }
         CHECK(h.lookups->load() == 0);
@@ -526,8 +525,7 @@ TEST_CASE("outbound connection routes[pg]: unknown ids, taken slug and stale rev
         h.audit.clear();
         CHECK(h.call("DELETE", std::string{kBase} + "/" + bad)->status == 404);
         CHECK(h.call("POST", std::string{kBase} + "/" + bad + "/pause")->status == 404);
-        CHECK(h.call("PUT", std::string{kBase} + "/" + bad,
-                     replace_body(h.stored(id)).dump())
+        CHECK(h.call("PUT", std::string{kBase} + "/" + bad, replace_body(h.stored(id)).dump())
                   ->status == 404);
         REQUIRE(h.audit.size() == 3);
         for (const auto& row : h.audit)
