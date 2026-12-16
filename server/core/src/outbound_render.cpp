@@ -149,8 +149,9 @@ const std::string* variable_text(const Env& env, const std::string& name) {
 }
 
 /// Phase 3. The auth check; never applies a credential. An ApiKeyHeader name follows the request
-/// header name rule (is_request_header_name: a token without `_`) and is not reserved, so a
-/// receiver that reads `_` as `-` cannot reach a reserved or a definition header through it.
+/// header name rule (is_request_header_name: a token of ASCII letters, digits and `-` only) and
+/// is not reserved, so a receiver that folds another byte to `-` cannot reach a reserved or a
+/// definition header through it.
 Check check_auth(const RequestDefinition& def, const AuthInjection& auth, const KeyUse& key) {
     switch (auth.scheme) {
     case AuthScheme::None:
