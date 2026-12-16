@@ -62,10 +62,12 @@ this socket's is not known) and `not_in_tables` when it has none, and a process 
 (D4); it is not proof that the socket is not an IP socket. `unavailable` means the answer could not
 be read.
 
-The name is the OS's text for the target, byte for byte: nothing is trimmed, decoded or escaped. An
-empty name is a value (a pipe on macOS has none). A name the OS did not give is a cause (`oversized`,
-`unreadable`), not an empty string. Two descriptors of one socket, in one process or in two, point at
-one endpoint.
+The name is the OS's text for the target, byte for byte: nothing is trimmed, decoded or escaped. On
+Windows that text is UTF-16, so the name is the same text as UTF-8, an unpaired surrogate replaced. An
+empty name is a value (a pipe on macOS has none, and neither has an anonymous pipe on Windows). A name
+the OS did not give is a cause (`oversized`, `unreadable`, on Windows also `permission_denied`), not an
+empty string. On Linux and macOS two descriptors of one socket, in one process or in two, point at one
+endpoint; Windows gives no socket identity.
 
 ### D3. The identity invariant
 
