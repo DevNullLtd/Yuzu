@@ -557,9 +557,12 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # 189 -> 188 (hardware actions read twins): get.fragments-hardware-ci-actions is twinned
 # (GET /api/v1/hardware/{id}/actions, list_device_actions). It was the generic placeholder, so
 # BASELINE_GENERIC_PLANNED moves by the same one.
-# 188 -> 187 (tags query on the fleet-read gate): post.api-tags-query is twinned (POST /api/v1/tags/query,
+# 188 -> 189 (execution target list route, ADR-1005 2026-12-13 entry): GET /api/v1/executions/{param}/targets
+# is one more v1-keyed `exception:#5963 revisit:2027-01-31` row. #5963 is the standing tracker for REST routes
+# that have no MCP tool; the row is retired, and this baseline lowered, when the tool lands.
+# 189 -> 188 (tags query on the fleet-read gate): post.api-tags-query is twinned (POST /api/v1/tags/query,
 # search_agents_by_tag). It was the generic placeholder, so BASELINE_GENERIC_PLANNED moves by the same one.
-BASELINE_UNTWINNED = 187
+BASELINE_UNTWINNED = 188
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only
 # SHRINK (a row flipped to a specific issue, a twin, or an exception); a new row names a specific
@@ -682,6 +685,8 @@ STRICT_EXCEPTION_PINS = {
     "get.api-v1-inventory-software-export": (7955, "2027-05-31"),
     # #4334: policy fragment re-approve is a legacy route only; its twins follow the policy-family twin work (ADR-1005 2026-12-02 entry).
     "post.api-policy-fragments-param-reapprove": (4334, "2027-03-31"),
+    # #5963: the standing tracker for REST routes with no MCP tool; the execution target list route has no MCP twin yet; ADR-1005 2026-12-13 entry.
+    "get.api-v1-executions-param-targets": (5963, "2027-01-31"),
 }
 
 # `exception:` rows must read `exception:#<issue> revisit:<YYYY-MM-DD> <reason>`. The rows named

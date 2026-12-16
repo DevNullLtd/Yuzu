@@ -57,7 +57,7 @@ related: >-
   evolution path; note the long-lived-launch scope split in Non-goals). docs/echo-implementer.md
   (capture sources — already built at rung 1: Endpoint Security, ETW).
   docs/agent-spawn-sink-manifest.md (the sink manifest — stub ships with this ADR).
-  docs/adr/0028-agent-component-inventory-collection.md (component_inventory — the first
+  docs/adr/0028-agent-component-inventory-collection.md (components — the first
   plugin designed to be born on the ladder rather than migrated to it).
 ---
 
@@ -631,7 +631,7 @@ schedule; ordering is owned by the roadmap:
   Echo ES/ETW capture sources, `/proc`//`sys` reads) are untouched — they are
   already the target state. Plugins designed after the runner lands are
   **born on the ladder** — no migration applies to them; ADR-0028's
-  `component_inventory` (not yet built) is the first such plugin, and its
+  `components` (not yet built) is the first such plugin, and its
   design already converges on this discipline independently.
 - **Long-lived / ownership-transferring process launch is a separate
   governed contract, out of scope for the bounded runner.** Decision 3's

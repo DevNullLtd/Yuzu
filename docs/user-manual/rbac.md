@@ -331,7 +331,7 @@ Recommended order for a fresh install:
 > every other execution read surface: a service-scoped token sees an execution only
 > once an agent in its service scope has a status row for it, whoever dispatched it;
 > the rows it sees name the dispatching operator (`dispatched_by`), which can be an
-> account other than the one that minted the token.
+> account other than the one that minted the token. The per-target list `GET /api/v1/executions/{id}/targets` is the one read that also admits the token on a target row for a device in its service scope, including a device that never answered, and serves only the rows of in-scope devices.
 > **Exception to
 > the degraded-store sentence above:** a degrade on the Executions panel is NOT a
 > `503` the operator sees. The fragment's own failure notes (tracker or status

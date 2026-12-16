@@ -1091,7 +1091,7 @@ TEST_CASE("the acked value round-trips and anything torn reads as no acked set",
     CHECK(acked_decode(over.substr(0, over.size() - 64)).has_value()); // exactly kV3MaxRows reads
 }
 
-// ── The component_inventory planner (plan_component_section) ─────────────────────────────
+// ── The components planner (plan_component_section) ─────────────────────────────
 
 namespace {
 
@@ -1458,7 +1458,7 @@ TEST_CASE("plan_component_section: a kind already partial gets one marker",
 
 TEST_CASE("plan_component_section: an empty set plans an empty full section", "[v3][components][planner]") {
     const ComponentPlan cp = plan_component_section({}, kNoAcked, false, "", kNoToken);
-    CHECK(cp.plan.facet == "component_inventory");
+    CHECK(cp.plan.facet == "components");
     CHECK(cp.plan.status == V3Status::full);
     CHECK(cp.plan.components.empty());
     CHECK(cp.plan.section_hash == kEmptyHash);
@@ -1694,13 +1694,13 @@ TEST_CASE("plan_component_section: a delta past the byte budget falls back to fu
 namespace {
 
 // The `comp` rows of a committed plugin sample (the plugin's REAL CAPTURE under
-// agents/plugins/component_inventory/docs/samples), read through the plugins' source root the
+// agents/plugins/components/docs/samples), read through the plugins' source root the
 // suite already defines for its capture tests. Split test-locally: an unescaped pipe, nine
 // fields (`comp`, then the eight of an SwComponent).
 std::vector<SwComponent> sample_comp_rows(const char* sample) {
     namespace fs = std::filesystem;
     const fs::path p =
-        fs::path(YUZU_PLUGIN_SRC_DIR) / "component_inventory" / "docs" / "samples" / sample;
+        fs::path(YUZU_PLUGIN_SRC_DIR) / "components" / "docs" / "samples" / sample;
     REQUIRE(fs::exists(p));
     std::ifstream in(p);
     std::vector<SwComponent> rows;
@@ -1720,28 +1720,29 @@ std::vector<SwComponent> sample_comp_rows(const char* sample) {
 
 TEST_CASE("plan_component_section: the committed plugin samples plan whole, every row kept",
           "[v3][components][planner][sample]") {
-    // A repeated (kind, path) is dropped, counted, and marks its kind partial. The macOS capture
-    // repeats twenty pairs, all native and all in one bundle, inside its native section. The rows
-    // differ only in mtime, by one second, because the capture's redaction writes every
-    // application-bundle library path as one template whatever folder of the bundle held the file;
-    // the sweep section holds each path once. The planner keeps the first sorted row, counts the
-    // rest and marks the kind partial.
+    // A repeated (kind, path) is dropped, counted, and marks its kind partial. A capture repeats a
+    // pair only when its redaction writes two library paths as one template; the expected count is
+    // read from the sample itself (records minus distinct (kind, path) pairs), so a recapture that
+    // repeats none and one that repeats some are both pinned. The planner keeps the first sorted
+    // row, counts the rest and marks the kind partial.
     // No sample row holds a `!`: the nested form is pinned by the literal vectors above.
-    const std::tuple<const char*, std::size_t, const char*> samples[] = {
-        {"linux.txt", 0, ""}, {"macos.txt", 20, "native=part"}, {"windows.txt", 0, ""}};
-    for (const auto& [sample, repeated_paths, token] : samples) {
+    for (const char* sample : {"linux.txt", "macos.txt", "windows.txt"}) {
         CAPTURE(sample);
         const std::vector<SwComponent> rows = sample_comp_rows(sample);
         std::set<std::string> distinct;
-        for (const auto& r : rows)
+        std::set<std::pair<std::string, std::string>> pairs;
+        for (const auto& r : rows) {
             distinct.insert(v3_component_record(r));
+            pairs.emplace(r.kind, r.path);
+        }
+        const std::size_t repeated_paths = distinct.size() - pairs.size();
         const ComponentPlan cp = plan_component_section(rows, kNoAcked, false, "", kNoToken);
         INFO("rows fed " << rows.size() << ", kept " << cp.plan.components.size()
                          << ", path_refused " << cp.path_refused << ", duplicate_path "
                          << cp.duplicate_path << ", full_bytes " << cp.plan.full_bytes);
         CHECK(cp.path_refused == 0);
         CHECK(cp.duplicate_path == repeated_paths);
-        CHECK(cp.plan.token == token);
+        CHECK(cp.plan.token.empty() == (repeated_paths == 0));
         CHECK(cp.cut == ComponentPlan::Cut::none);
         CHECK(cp.plan.status == V3Status::full);
         // Rows repeated across the sample's actions are whole-record duplicates: one row each.

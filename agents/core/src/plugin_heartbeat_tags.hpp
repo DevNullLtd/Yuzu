@@ -20,7 +20,7 @@
  * unbounded value summed into a double silently annihilates every honest
  * agent's contribution via IEEE-754. A plugin publishing more than
  * kPluginHeartbeatMaxKeys keys has the excess silently dropped (sorted,
- * truncated) with no warning to the plugin author. file_search and component_inventory publish exactly
+ * truncated) with no warning to the plugin author. file_search and components publish exactly
  * the cap, so a ninth key in either would be dropped; every other consumer publishes fewer.
  */
 
