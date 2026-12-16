@@ -22,8 +22,8 @@
  *                       a trailing backslash); the formatter's file suffix.
  *   names            -- path_utf8 converting a Windows name with a call that throws on an unpaired
  *                       surrogate (path::u8string()) or outside the code page (path::string()).
- *   closing rows     -- search_dir's count row carrying fbh::format_outcome_rows' default label
- *                       (matches_found) instead of its own (total_matches); the guard row, trailer
+ *   closing rows     -- search_dir's count row carrying a label other than its own (total_matches);
+ *                       the guard row, trailer
  *                       and count ORDER is pinned in test_files_find_by_hash.cpp.
  *   dataless policy  -- walk_bounded not switching the thread's dataless-materialization policy off
  *                       before its first touch of the root (the first probe call and the name
@@ -269,7 +269,7 @@ TEST_CASE("search_dir: an injected clock past the deadline stops the walk and co
     CHECK(w.out.c.visited == 1);
     CHECK(w.out.matches == 1);
     CHECK(w.out.constrained());
-    CHECK(fbh::format_outcome_rows(w.out).front().rfind("truncated|deadline|visited=1|", 0) == 0);
+    CHECK(fbh::format_outcome_rows(w.out, sd::kCountLabel).front().rfind("truncated|deadline|visited=1|", 0) == 0);
 }
 
 TEST_CASE("search_dir: the entry cap trips as file_cap with exact counters; a tree at the cap is clean",
@@ -453,7 +453,7 @@ TEST_CASE("search_dir: mounts are refused before any hook runs",
         CHECK(w.out.matches == 2);
         CHECK(w.out.mount_table_incomplete);
         CHECK(w.out.constrained());
-        CHECK(fbh::format_outcome_rows(w.out).front() == "network_mount_guard|unavailable");
+        CHECK(fbh::format_outcome_rows(w.out, sd::kCountLabel).front() == "network_mount_guard|unavailable");
     }
 }
 

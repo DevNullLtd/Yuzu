@@ -153,10 +153,14 @@ def check_walk_cache_wiring(code: str, flat: str, problems: list) -> None:
     sites = re.findall(r"yuzu::filesystem::reserved::WalkCache reserved_walk; fbh::WalkEnv env; env\.is_refused = "
                        r"\[&reserved_walk\]\(const fs::path& p\) \{ return path_is_reserved\(p, &reserved_walk\); \};",
                        re.sub(r"//[^\n]*", "", flat_code))
-    if len(sites) != 2:
-        problems.append(f"expected exactly 2 walk sites that declare a WalkCache before env and wire it into is_refused, found {len(sites)}")
-    if flat_code.count("env.is_refused =") != 2:
-        problems.append("a walk wires env.is_refused somewhere other than the two pinned sites")
+    if len(sites) != 1:
+        problems.append(f"expected exactly 1 walk site that declares a WalkCache before env and wires it into is_refused, found {len(sites)}")
+    if flat_code.count("env.is_refused =") != 1:
+        problems.append("a walk wires env.is_refused somewhere other than the pinned site")
+    made = re.sub(r"\s+", " ", body(code, "yuzu::filesystem::make_reserved_check("))
+    if ("[walk = std::make_shared<yuzu::filesystem::reserved::WalkCache>()]" not in made
+            or "path_is_reserved(candidate, walk.get())" not in made):
+        problems.append("make_reserved_check (the search walk's check) does not share one WalkCache per slice")
     if "bool path_is_reserved(const fs::path& p, yuzu::filesystem::reserved::WalkCache* wc = nullptr) { try { return path_is_reserved_unguarded(p, wc); } catch (...) { return true; } }" not in flat_code:
         problems.append("path_is_reserved is not exactly the try/catch(...)-refuses wrapper that forwards the cache")
     if "wc.link_index(*r, rsv::list_reserved_dir)" not in flat_code:

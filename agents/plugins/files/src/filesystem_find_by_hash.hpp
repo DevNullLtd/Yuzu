@@ -1,45 +1,27 @@
 #pragma once
 
-// filesystem_find_by_hash.hpp -- the bounded, symlink-safe walk behind the files plugin's
-// find_by_hash action (#5624). The header holds THE bounded walker of the plugin (walk_bounded):
-// search_dir (#6478) rides it too, with a name-only visitor. It keeps its find_by_hash name; the
-// numbers listed below are find_by_hash's limits, and search_dir passes its own
-// (filesystem_search_dir.hpp).
+// filesystem_find_by_hash.hpp -- the bounded, symlink-safe walk behind the files plugin's search_dir
+// action (walk_bounded), and the path helpers the path actions share (path_utf8, the network mount list).
 //
 // The walk reads directories and entry types itself; WalkEnv injects the rest: a clock, a cancel
-// predicate, a per-entry hasher, a directory-readability probe and the network mount list. The
-// unit suites drive it with fakes -- no sleep, no real process, no network -- and the production
-// hashers (hash_entry_posix / hash_entry_win, at the bottom) are the thin OS shells. The one
-// process-state change the core makes itself is on macOS: walk_bounded switches the thread's
-// dataless-file materialization policy off for the walk (DatalessMaterializationOff), so no action
-// riding the walker can omit it.
+// predicate, a directory-readability probe, the refusal predicate and the network mount list. The unit
+// suites drive it with fakes -- no sleep, no real process, no network. The one process-state change the
+// core makes itself is on macOS: walk_bounded switches the thread's dataless-file materialization
+// policy off for the walk (DatalessMaterializationOff).
 //
-// What is bounded, and why the numbers are what they are (find_by_hash's limits):
-//   * wall clock    kWalkDeadline 20 s -- the Instructions gate polls at 30 s and the result still
-//                   has to travel agent -> server -> store -> poll; this leaves a 10 s margin.
-//   * entries       kMaxFilesVisited 50,000 -- about 20 s of stat/open at ~2,500 entries/s on a
-//                   cold spinning disk.
-//   * bytes hashed  kMaxBytesHashed 4 GiB -- about 20 s of pure-C++ SHA-256 (~200 MB/s) on the one
-//                   shared command worker; it also bounds page-cache churn.
-//   * matches       kMaxResults 100.
-// The three bounds are coupled, not independent: whichever trips first ends the walk. The deadline
-// is polled between system calls, so a search ordinarily ends within 20 seconds; a single blocked
-// read or directory listing is not interrupted (#4875). A file larger than the remaining byte
-// budget is skipped and counted (skipped_oversize), so one big file cannot end the walk; the run
-// then reports byte_cap, because that file went unexamined.
+// Whichever of the wall clock, the entry count and the match count trips first ends the walk; search_dir
+// passes its own numbers (filesystem_search_dir.hpp). The deadline is polled between system calls, so a
+// single blocked directory listing is not interrupted (#4875).
 //
-// An entry below the search root is NEVER followed through a symlink (whole path on macOS and
-// Linux >= 5.6, leaf only on older Linux kernels and on Windows), a non-regular file is never
-// opened, and the network-mount check runs on a path BEFORE any call that touches it. On Linux a
-// directory on a pseudo-filesystem (/proc, /sys, ...) is never entered. Anything the walk could not
-// examine, or stopped short of, is counted and reported by ONE trailing `truncated|...` row; a run
-// that skipped nothing writes exactly the rows it always wrote.
+// An entry below the search root is NEVER followed through a symlink, and the network-mount check runs
+// on a path BEFORE any call that touches it. On Linux a directory on a pseudo-filesystem (/proc, /sys,
+// ...) is never entered. Anything the walk could not examine, or stopped short of, is counted and
+// reported by ONE trailing `truncated|...` row.
 
 #include "filesystem_acl_parsers.hpp" // yuzu::filesystem::acl::row_field (row-field escaping)
 
 #include <macos_dataless_off.hpp> // yuzu::shared::DatalessMaterializationOff (self-gated to __APPLE__)
 #include <network_fstype.hpp>    // yuzu::shared::under_network_mount (the one path-on-a-mount matcher)
-#include <sha256.hpp>             // yuzu::shared::Sha256
 
 #include <atomic>
 #include <chrono>
@@ -62,13 +44,8 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-// clang-format off
-#include <windows.h>  // must precede bcrypt.h (defines NTSTATUS)
-// clang-format on
-#include <bcrypt.h>
+#include <windows.h>
 #include <win_str.hpp>                // yuzu::win::from_wide (path_utf8)
-#include <yuzu/agent/confined_fs.hpp> // confined_fs::WinHandle, the shared HANDLE owner
-#pragma comment(lib, "bcrypt.lib")
 #else
 #include <spdlog/spdlog.h>
 
@@ -99,26 +76,18 @@ namespace fs = std::filesystem;
 
 inline constexpr std::chrono::milliseconds kWalkDeadline{20'000};
 inline constexpr std::size_t kMaxFilesVisited = 50'000;
-inline constexpr std::uint64_t kMaxBytesHashed = 4ULL * 1024 * 1024 * 1024;
 inline constexpr int kMaxResults = 100;
 /// Largest single file the plugin hashes (10 GB); file_hash shares it.
 inline constexpr std::uintmax_t kMaxHashFileSize = 10ULL * 1024 * 1024 * 1024;
-/// Read size of the streaming hasher; the deadline / cancel / byte cap are re-checked per chunk.
-inline constexpr std::size_t kHashChunk = 64 * 1024;
-
 struct WalkLimits {
     std::chrono::milliseconds deadline{kWalkDeadline};
     std::size_t max_files_visited{kMaxFilesVisited};
-    std::uint64_t max_bytes_hashed{kMaxBytesHashed};
     int max_results{kMaxResults};
-    std::uintmax_t max_file_bytes{kMaxHashFileSize};
 };
 
 // -- Outcome ------------------------------------------------------------------------------------
 
-/// byte_cap is also the outcome of a walk that ran to its end after skipping a file larger than the
-/// remaining byte budget (HashKind::over_budget): the bound kept that file from being examined.
-enum class StopReason { none, deadline, file_cap, byte_cap, cancelled, max_results };
+enum class StopReason { none, deadline, file_cap, cancelled, max_results };
 
 [[nodiscard]] constexpr std::string_view stop_reason_token(StopReason r) noexcept {
     switch (r) {
@@ -128,8 +97,6 @@ enum class StopReason { none, deadline, file_cap, byte_cap, cancelled, max_resul
         return "deadline";
     case StopReason::file_cap:
         return "file_cap";
-    case StopReason::byte_cap:
-        return "byte_cap";
     case StopReason::cancelled:
         return "cancelled";
     case StopReason::max_results:
@@ -157,7 +124,7 @@ struct WalkOutcome {
     bool mount_table_incomplete{false};
 
     /// True when anything was skipped or the walk stopped early: the one case that writes the
-    /// trailing `truncated|...` row. By-design exclusions (a symlink, a FIFO, a file over 10 GB)
+    /// trailing `truncated|...` row. By-design exclusions (a symlink, a FIFO)
     /// are counted here, so the row is the operator's evidence that they were not examined.
     [[nodiscard]] bool trailer_needed() const noexcept {
         return stop != StopReason::none || c.skipped_unreadable > 0 || c.skipped_symlink > 0 ||
@@ -165,8 +132,8 @@ struct WalkOutcome {
     }
     /// True when something the operator would expect to be examined was not: a tripped bound, an
     /// entry that could not be read, a network mount that was refused, or a walk that ran without
-    /// its mount guard. Drives CONSTRAINED/PARTIAL; a by-design exclusion alone (symlink, FIFO,
-    /// file over 10 GB) does not.
+    /// its mount guard. Drives CONSTRAINED/PARTIAL; a by-design exclusion alone (symlink, FIFO)
+    /// does not.
     [[nodiscard]] bool constrained() const noexcept {
         return stop != StopReason::none || mount_table_incomplete || c.skipped_unreadable > 0 ||
                c.skipped_network_mount > 0;
@@ -200,15 +167,10 @@ struct WalkOutcome {
 /// not visible on REST, MCP or CSV, so this row is the operator-visible signal.
 inline constexpr std::string_view kMountGuardUnavailableRow = "network_mount_guard|unavailable";
 
-/// The label of find_by_hash's closing count row. search_dir shares this formatter and passes its
-/// own label (search_dir::kCountLabel).
-inline constexpr std::string_view kCountLabel = "matches_found";
-
 /// The rows that close a walk, in order: the guard-off row when the mount table was unreadable,
-/// the `truncated|...` trailer when anything was skipped or stopped short, then `<count_label>|N`
-/// (`matches_found|N` unless the caller names another label).
+/// the `truncated|...` trailer when anything was skipped or stopped short, then `<count_label>|N`.
 [[nodiscard]] inline std::vector<std::string>
-format_outcome_rows(const WalkOutcome& o, std::string_view count_label = kCountLabel) {
+format_outcome_rows(const WalkOutcome& o, std::string_view count_label) {
     std::vector<std::string> rows;
     if (o.mount_table_incomplete)
         rows.emplace_back(kMountGuardUnavailableRow);
@@ -218,15 +180,7 @@ format_outcome_rows(const WalkOutcome& o, std::string_view count_label = kCountL
     return rows;
 }
 
-/// `match|<path>|<size>`. The path takes the plugin's shared row-field escaping: CR/LF fold to a
-/// space, '|' is escaped, an interior backslash is preserved (a Windows path is byte-identical to
-/// what it always was) and ONLY a trailing backslash folds to '/', the one shape that would glue
-/// onto the field separator as `\|`.
-[[nodiscard]] inline std::string format_match_row(std::string_view path, std::uintmax_t size) {
-    return std::format("match|{}|{}", acl::row_field(path), size);
-}
-
-/// The path as UTF-8 bytes, for a match row and for search_dir's name predicate. On Windows
+/// The path as UTF-8 bytes, for a row and for search_dir's name predicate. On Windows
 /// path::string() is the ANSI code page and throws for a name it cannot hold, and u8string() throws
 /// for a name with an unpaired UTF-16 surrogate, which Windows allows. from_wide, the shared
 /// converter, does neither: such a unit becomes U+FFFD and every other name gets the bytes
@@ -265,14 +219,12 @@ format_outcome_rows(const WalkOutcome& o, std::string_view count_label = kCountL
 
 using Clock = std::chrono::steady_clock;
 
-/// The shared wall-clock / cancel / byte-cap gate. The first bound to trip is remembered in
-/// stop() and every later call answers false, so a hasher and the walk agree on the reason.
+/// The wall-clock / cancel gate of one walk. The first bound to trip is remembered in stop() and every
+/// later call answers false.
 class HashBudget {
 public:
-    HashBudget(const WalkLimits& limits, std::function<Clock::time_point()> now,
-               std::function<bool()> cancelled, WalkCounters& counters)
-        : limits_(limits), now_(std::move(now)), cancelled_(std::move(cancelled)),
-          counters_(counters), deadline_at_(now_() + limits.deadline) {}
+    HashBudget(const WalkLimits& limits, std::function<Clock::time_point()> now, std::function<bool()> cancelled)
+        : now_(std::move(now)), cancelled_(std::move(cancelled)), deadline_at_(now_() + limits.deadline) {}
 
     /// Cancel first, then the deadline. False once any bound has tripped.
     [[nodiscard]] bool check() {
@@ -289,47 +241,16 @@ public:
         return true;
     }
 
-    /// Account `n` bytes about to be hashed: check() first, then the byte cap. Counts only bytes
-    /// that were admitted, so `hashed=` in the trailer is what actually went through SHA-256.
-    [[nodiscard]] bool consume(std::size_t n) {
-        if (!check())
-            return false;
-        if (n > limits_.max_bytes_hashed - counters_.hashed_bytes) {
-            stop_ = StopReason::byte_cap;
-            return false;
-        }
-        counters_.hashed_bytes += n;
-        return true;
-    }
-
-    /// Bytes still admissible under the cap: a hasher skips a file larger than this instead of
-    /// letting it end the whole walk part-way through.
-    [[nodiscard]] std::uint64_t remaining() const noexcept {
-        return limits_.max_bytes_hashed - counters_.hashed_bytes;
-    }
-
     [[nodiscard]] StopReason stop() const noexcept { return stop_; }
 
 private:
-    WalkLimits limits_;
     std::function<Clock::time_point()> now_;
     std::function<bool()> cancelled_;
-    WalkCounters& counters_;
     Clock::time_point deadline_at_;
     StopReason stop_{StopReason::none};
 };
 
 // -- Walk ---------------------------------------------------------------------------------------
-
-/// oversize: over the 10 GB per-file ceiling (by design). over_budget: within the ceiling but
-/// larger than the byte budget that is left, so the bound kept it from being examined.
-enum class HashKind { hashed, symlink, not_regular, oversize, over_budget, unreadable, stopped };
-
-struct HashOutcome {
-    HashKind kind{HashKind::unreadable};
-    std::string hex;        ///< lowercase SHA-256, set when kind == hashed
-    std::uintmax_t size{0}; ///< size of the file as opened, set when kind == hashed
-};
 
 /// The network mount points of this host and whether the table was read in full. `complete` is
 /// false when it could not be (the list is then empty): the walk still runs, reported as
@@ -355,10 +276,6 @@ struct WalkEnv {
     std::function<bool()> cancelled = [] {
         return false;
     };
-    /// Hash one regular-file candidate. MUST open no-follow and decide regular-file-ness on the
-    /// descriptor/handle it opened (the walk's own check is only a pre-filter).
-    std::function<HashOutcome(const fs::directory_entry&, HashBudget&, const WalkLimits&)>
-        hash_entry;
     /// Can the directory be listed? (access(R_OK|X_OK) / a directory_iterator probe.) Asked before
     /// the iterator opens a directory, so an unreadable one is counted, not silently skipped.
     std::function<bool(const fs::path&)> can_enter = [](const fs::path&) {
@@ -367,7 +284,7 @@ struct WalkEnv {
     /// WP06 F55: true = the entry is refused (a reserved agent path). It canonicalises, so it is
     /// asked only AFTER the mount check and the symlink_status classification: for a directory (before
     /// can_enter; a refused one is not descended into and not visited) and for a regular file (before
-    /// the visitor, so the walk cannot be used as a content-hash oracle on one). Never asked for a
+    /// the visitor). Never asked for a
     /// symlink, a junction, a FIFO, a device, a socket or an entry under a mount. A refused entry is
     /// counted as unreadable.
     std::function<bool(const fs::path&)> is_refused = [](const fs::path&) {
@@ -406,8 +323,7 @@ using yuzu::shared::DatalessMaterializationOff;
 /// neither under a mount nor a link. `visit(entry, kind, budget, counters)` is called for a
 /// directory AFTER its depth and can_enter decisions were applied (so it may be asked about one
 /// that is never opened), and for a regular file; a symlink, junction, FIFO, device, socket or
-/// refused entry is counted and never reaches it. find_by_hash and search_dir are both thin
-/// visitors over this.
+/// refused entry is counted and never reaches it. search_dir is a thin visitor over this.
 template <class VisitFn>
 WalkOutcome walk_bounded(const std::string& root, int max_depth, const WalkLimits& limits,
                          const WalkEnv& env, VisitFn visit) {
@@ -417,7 +333,7 @@ WalkOutcome walk_bounded(const std::string& root, int max_depth, const WalkLimit
     WalkOutcome out;
     out.mount_table_incomplete = !env.mount_table_complete;
     WalkCounters& c = out.c;
-    HashBudget budget{limits, env.now, env.cancelled, c};
+    HashBudget budget{limits, env.now, env.cancelled};
 
     // The root first: a root under a network mount is refused before any syscall names it, and an
     // unreadable root is counted -- skip_permission_denied would otherwise turn it into a clean,
@@ -492,7 +408,7 @@ WalkOutcome walk_bounded(const std::string& root, int max_depth, const WalkLimit
             // FIFO, device, socket: never opened (an open of a FIFO can block).
             ++c.skipped_not_regular;
         } else if (env.is_refused(path)) {
-            // A refused file is counted as unreadable and never hashed or matched.
+            // A refused file is counted as unreadable and never matched.
             ++c.skipped_unreadable;
         } else {
             verdict = visit(entry, EntryKind::regular, budget, c);
@@ -522,56 +438,7 @@ WalkOutcome walk_bounded(const std::string& root, int max_depth, const WalkLimit
     return out;
 }
 
-/// Walk `root` to `max_depth` (root's children are depth 1), emitting one `match|...` row per
-/// regular file whose SHA-256 equals `target_lower`: a hashing visitor over walk_bounded.
-template <class Emit>
-WalkOutcome walk_find_by_hash(const std::string& root, std::string_view target_lower, int max_depth,
-                              const WalkLimits& limits, const WalkEnv& env, Emit emit) {
-    bool over_budget = false; // a file was skipped for want of byte budget
-    WalkOutcome out = walk_bounded(
-        root, max_depth, limits, env,
-        [&](const fs::directory_entry& entry, EntryKind kind, HashBudget& budget,
-            WalkCounters& c) {
-            if (kind != EntryKind::regular)
-                return Visit::none;
-            const HashOutcome h = env.hash_entry(entry, budget, limits);
-            if (h.kind == HashKind::stopped)
-                return Visit::stop;
-            switch (h.kind) {
-            case HashKind::symlink:
-                ++c.skipped_symlink;
-                break;
-            case HashKind::not_regular:
-                ++c.skipped_not_regular;
-                break;
-            case HashKind::oversize:
-                ++c.skipped_oversize;
-                break;
-            case HashKind::over_budget:
-                ++c.skipped_oversize;
-                over_budget = true;
-                break;
-            case HashKind::unreadable:
-                ++c.skipped_unreadable;
-                break;
-            case HashKind::hashed:
-            case HashKind::stopped:
-                break;
-            }
-            if (h.kind == HashKind::hashed && h.hex == target_lower) {
-                emit(format_match_row(path_utf8(entry.path()), h.size));
-                return Visit::match;
-            }
-            return Visit::none;
-        });
-    // The walk went on past a file the byte cap kept it from examining: that is a tripped bound,
-    // unless an earlier one already ended the walk and named itself.
-    if (over_budget && out.stop == StopReason::none)
-        out.stop = StopReason::byte_cap;
-    return out;
-}
-
-// -- POSIX hasher -------------------------------------------------------------------------------
+// -- POSIX directory probe -----------------------------------------------------------------------
 
 #ifndef _WIN32
 
@@ -590,7 +457,7 @@ inline void latch_openat2_unavailable() noexcept {
     // noexcept: the caller may hold a bare descriptor, and a logging failure must not leak it.
     try {
         if (!openat2_unavailable().exchange(true, std::memory_order_relaxed))
-            spdlog::debug("files find_by_hash: openat2 is unavailable; the no-follow open is "
+            spdlog::debug("files search_dir: openat2 is unavailable; the no-follow open is "
                           "leaf-only from here on");
     } catch (...) {
     }
@@ -647,34 +514,6 @@ inline int open_no_follow_any(const char* path, int flags) {
 
 } // namespace detail
 
-/// Stream `read_chunk(buf, len) -> n` (0 = EOF, < 0 = error with errno set) through SHA-256 under
-/// `budget`. Every interrupted read re-checks cancel / deadline before it is retried, so a signal
-/// storm cannot keep a cancelled or overdue hash alive. Returns hashed (hex set), unreadable or
-/// stopped; `size` is only copied into the outcome.
-template <class ReadChunk>
-[[nodiscard]] HashOutcome hash_stream(ReadChunk&& read_chunk, HashBudget& budget,
-                                      std::uintmax_t size) {
-    yuzu::shared::Sha256 sha;
-    unsigned char buf[kHashChunk];
-    for (;;) {
-        const long long n = read_chunk(buf, sizeof(buf));
-        if (n < 0) {
-            if (errno == EINTR) {
-                if (!budget.check())
-                    return {HashKind::stopped, {}, 0};
-                continue;
-            }
-            return {HashKind::unreadable, {}, 0};
-        }
-        if (n == 0)
-            break;
-        if (!budget.consume(static_cast<std::size_t>(n)))
-            return {HashKind::stopped, {}, 0};
-        sha.update(buf, static_cast<std::size_t>(n));
-    }
-    return {HashKind::hashed, sha.hex_digest(), size};
-}
-
 /// statfs f_type of a Linux pseudo-filesystem whose "files" are not data: reading one has side
 /// effects (/proc/kmsg drains the kernel log), is endless (/proc/<pid>/pagemap) or is a control
 /// surface (sysfs, debugfs, cgroups, ...). The values are linux/magic.h's ABI-stable constants as
@@ -729,34 +568,6 @@ template <class ReadChunk>
     return true;
 }
 
-/// Hash one directory entry on POSIX: a whole-path no-follow open, fstat on THAT descriptor (the
-/// authoritative regular-file and size check -- the walk's lstat is only a pre-filter), then a
-/// bounded streaming SHA-256. O_NONBLOCK keeps an open of a FIFO that replaced the file after the
-/// pre-filter from blocking.
-[[nodiscard]] inline HashOutcome hash_entry_posix(const fs::directory_entry& entry,
-                                                  HashBudget& budget, const WalkLimits& limits) {
-    const std::string path = entry.path().string();
-    yuzu::agent::ScopedFd fd{
-        detail::open_no_follow_any(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC)};
-    if (!fd)
-        return {errno == ELOOP ? HashKind::symlink : HashKind::unreadable, {}, 0};
-    struct stat st{};
-    if (::fstat(fd.get(), &st) != 0)
-        return {HashKind::unreadable, {}, 0};
-    if (!S_ISREG(st.st_mode))
-        return {HashKind::not_regular, {}, 0};
-    const auto size = static_cast<std::uintmax_t>(st.st_size);
-    if (size > limits.max_file_bytes)
-        return {HashKind::oversize, {}, 0};
-    if (size > budget.remaining())
-        return {HashKind::over_budget, {}, 0};
-    return hash_stream(
-        [&](unsigned char* buf, std::size_t len) -> long long {
-            return static_cast<long long>(::read(fd.get(), buf, len));
-        },
-        budget, size);
-}
-
 #else // _WIN32
 
 /// A drive root this walk refuses before touching it: anything but a fixed disk. UNKNOWN fails
@@ -766,133 +577,6 @@ template <class ReadChunk>
 /// network-mount skip that never happened.
 [[nodiscard]] inline bool win_root_drive_refused(UINT drive_type) noexcept {
     return drive_type != DRIVE_FIXED && drive_type != DRIVE_NO_ROOT_DIR;
-}
-
-namespace detail {
-
-/// IO_REPARSE_TAG_WOF (CompactOS / Windows Overlay Filter) and IO_REPARSE_TAG_DEDUP: reparse points
-/// whose filter serves the file's real data, so the file is hashed (through a reopened handle).
-inline constexpr DWORD kReparseTagWof = 0x80000017;
-inline constexpr DWORD kReparseTagDedup = 0x80000013;
-
-/// BCrypt SHA-256 context with scope-exit cleanup on every path. Kept beside the hasher rather than
-/// folded onto a shared helper: compute_hash_win (file_hash) drives BCrypt by hand and is outside
-/// this change, so unifying the two is a file_hash refactor of its own.
-struct BcryptSha256 {
-    BCRYPT_ALG_HANDLE alg{nullptr};
-    BCRYPT_HASH_HANDLE hash{nullptr};
-    std::vector<UCHAR> object;
-    bool ok{false};
-
-    BcryptSha256() {
-        if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0)
-            return;
-        DWORD object_length = 0;
-        DWORD got = 0;
-        // BCryptGetProperty writes a DWORD through a PUCHAR; sizeof(object_length) bounds it.
-        if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&object_length),
-                              sizeof(object_length), &got, 0) != 0)
-            return;
-        try {
-            object.resize(object_length);
-        } catch (...) {
-            return; // ok stays false and the destructor closes `alg` (a throwing ctor would not)
-        }
-        ok = BCryptCreateHash(alg, &hash, object.data(), object_length, nullptr, 0, 0) == 0;
-    }
-    BcryptSha256(const BcryptSha256&) = delete;
-    BcryptSha256& operator=(const BcryptSha256&) = delete;
-    ~BcryptSha256() {
-        if (hash)
-            BCryptDestroyHash(hash);
-        if (alg)
-            BCryptCloseAlgorithmProvider(alg, 0);
-    }
-    bool update(const unsigned char* data, std::size_t len) {
-        // BCryptHashData takes a non-const PUCHAR for its C signature but never writes the input.
-        return BCryptHashData(hash, const_cast<PUCHAR>(data), static_cast<ULONG>(len), 0) == 0;
-    }
-    bool finish(std::string& hex) {
-        UCHAR digest[32]{};
-        if (BCryptFinishHash(hash, digest, sizeof(digest), 0) != 0)
-            return false;
-        static constexpr char hexc[] = "0123456789abcdef";
-        hex.clear();
-        for (const UCHAR b : digest) {
-            hex += hexc[b >> 4];
-            hex += hexc[b & 0xF];
-        }
-        return true;
-    }
-};
-
-} // namespace detail
-
-/// Hash one directory entry on Windows: open the entry itself (FILE_FLAG_OPEN_REPARSE_POINT -- a
-/// reparse point is opened as itself, never its target) and classify on that handle BEFORE any
-/// read: a cloud placeholder or offline file is counted unreadable (a read would recall it over
-/// the network, which the deadline cannot interrupt); a name-surrogate reparse point (symlink,
-/// junction) is a link; a WOF or Dedup file is hashed through a handle reopened WITHOUT the reparse
-/// flag, so the filter serves real data; any other tag is counted unreadable. Nothing is ever read
-/// through the reparse-point handle itself. The no-follow is LEAF-ONLY: an ancestor directory
-/// swapped for a junction after enumeration is a disclosed residual.
-[[nodiscard]] inline HashOutcome hash_entry_win(const fs::directory_entry& entry,
-                                                HashBudget& budget, const WalkLimits& limits) {
-    constexpr DWORD kShare = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-    yuzu::agent::confined_fs::WinHandle file{
-        CreateFileW(entry.path().c_str(), GENERIC_READ, kShare, nullptr, OPEN_EXISTING,
-                    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
-    if (!file.valid())
-        return {HashKind::unreadable, {}, 0};
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(file.get(), &info))
-        return {HashKind::unreadable, {}, 0};
-    if (info.dwFileAttributes & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS |
-                                 FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE))
-        return {HashKind::unreadable, {}, 0};
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
-        FILE_ATTRIBUTE_TAG_INFO tag{};
-        if (!GetFileInformationByHandleEx(file.get(), FileAttributeTagInfo, &tag, sizeof(tag)))
-            return {HashKind::unreadable, {}, 0};
-        if (IsReparseTagNameSurrogate(tag.ReparseTag))
-            return {HashKind::symlink, {}, 0};
-        if (tag.ReparseTag != detail::kReparseTagWof && tag.ReparseTag != detail::kReparseTagDedup)
-            return {HashKind::unreadable, {}, 0};
-        yuzu::agent::confined_fs::WinHandle data{
-            ReOpenFile(file.get(), GENERIC_READ, kShare, FILE_FLAG_SEQUENTIAL_SCAN)};
-        if (!data.valid() || !GetFileInformationByHandle(data.get(), &info))
-            return {HashKind::unreadable, {}, 0};
-        file = std::move(data);
-    }
-    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
-        GetFileType(file.get()) != FILE_TYPE_DISK)
-        return {HashKind::not_regular, {}, 0};
-    const std::uintmax_t size =
-        (static_cast<std::uintmax_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
-    if (size > limits.max_file_bytes)
-        return {HashKind::oversize, {}, 0};
-    if (size > budget.remaining())
-        return {HashKind::over_budget, {}, 0};
-
-    detail::BcryptSha256 sha;
-    if (!sha.ok)
-        return {HashKind::unreadable, {}, 0};
-    std::vector<unsigned char> buf(kHashChunk);
-    for (;;) {
-        DWORD n = 0;
-        if (!ReadFile(file.get(), buf.data(), static_cast<DWORD>(buf.size()), &n, nullptr))
-            return {HashKind::unreadable, {}, 0};
-        if (n == 0)
-            break;
-        if (!budget.consume(n))
-            return {HashKind::stopped, {}, 0};
-        if (!sha.update(buf.data(), n))
-            return {HashKind::unreadable, {}, 0};
-    }
-    std::string hex;
-    if (!sha.finish(hex))
-        return {HashKind::unreadable, {}, 0};
-    return {HashKind::hashed, std::move(hex), size};
 }
 
 #endif // _WIN32

@@ -130,7 +130,7 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// Maximum file size for hashing (10 GB); shared with the find_by_hash walk core.
+// Maximum file size for hashing (10 GB).
 using yuzu::filesystem::find_by_hash::kMaxHashFileSize;
 
 // ── Path validation ─────────────────────────────────────────────────────
@@ -564,12 +564,12 @@ void add_reserved(yuzu::filesystem::reserved::Set& set, std::string_view raw, bo
 // Windows network/device refusal. The agent runs as LocalSystem, so a `\\host\share\f` path would
 // make the machine account authenticate to that host and read from it, outside the caller's
 // per-device dispatch visibility. The shared predicate (agents/shared/local_path_policy.hpp;
-// find_by_hash applies the same drive-type rule to its root) judges the LEXICAL spelling BEFORE any
+// find_by_hash_network_mounts applies the same drive-type rule to a walk root) judges the LEXICAL spelling BEFORE any
 // filesystem call, and again on the canonical result. RESIDUAL: the Windows decision is lexical, so
 // a junction or directory symlink to a share is followed by the canonicalising call itself before
 // the re-check can refuse it (follow-up: #8208); this plugin does not open handle-relative. POSIX: no mount-table
 // check here -- validate_path runs several times per action and operators legitimately read NFS
-// paths; find_by_hash keeps its own mount guard.
+// paths; search_dir keeps its own mount guard.
 [[nodiscard]] yuzu::shared::local_path::Refusal path_refusal([[maybe_unused]] std::string_view p) {
 #ifdef _WIN32
     return yuzu::shared::local_path::local_path_refusal(p);
@@ -817,8 +817,7 @@ std::string compute_hash_unix(const std::string& path, std::string_view algorith
     // that SIGKILLs+reaps a wedged child (FIFO, stalled network mount, huge
     // adversarial file), and polls the process-wide shutdown-cancel latch --
     // none of which the old blocking `while(read>0)` drain + `waitpid(.,0)`
-    // could do. This is called only by file_hash (find_by_hash hashes
-    // in-process: filesystem_find_by_hash.hpp), so a single stalled hash must
+    // could do. This is called only by file_hash, so a single stalled hash must
     // never wedge agent shutdown.
 
     // Resolve the hash tool's ABSOLUTE path. macOS ships shasum at a fixed
@@ -881,7 +880,7 @@ std::string compute_hash_unix(const std::string& path, std::string_view algorith
 
 #endif
 
-// ── network-mount list of the bounded walk: find_by_hash (#5624) and search_dir (#6478) ──
+// ── network-mount list of the bounded walk: search_dir (#5624, #6478) ──
 
 // The mount points the bounded walk must not touch, acquired ONCE per dispatch BEFORE any call that
 // names the caller's path: an open/stat/getdents on a dead hard-mounted server pins one of the
@@ -967,8 +966,7 @@ yuzu::filesystem::find_by_hash::MountList find_by_hash_network_mounts(const std:
 #endif
 
 #ifdef _WIN32
-// Can the directory be listed? The walker's can_enter probe on Windows, shared by find_by_hash and
-// search_dir: a directory_iterator open, which is what the walk would do next.
+// Can the directory be listed? The walker's can_enter probe on Windows: a directory_iterator open, which is what the walk would do next.
 bool can_enter_win(const fs::path& dir) {
     std::error_code probe_ec;
     fs::directory_iterator probe{dir, probe_ec};
@@ -976,7 +974,7 @@ bool can_enter_win(const fs::path& dir) {
 }
 #endif
 
-// The one report of a finished (or refused) bounded walk, shared by find_by_hash and search_dir:
+// The one report of a finished (or refused) bounded walk:
 // the closing rows (the guard-off row, the trailer when anything was skipped or stopped short, then
 // the count under `count_label`), then the typed CONSTRAINED/PARTIAL status when part of the tree
 // was not examined.
@@ -1102,10 +1100,6 @@ bool atomic_write_file(const fs::path& target, std::string_view content) {
 //     compute_hash_win); on POSIX routed through
 //     yuzu::agent::run_bounded_subprocess exec'ing an ABSOLUTE-path
 //     shasum/sha256sum/sha1sum — argv, no shell (rung 2, compute_hash_unix).
-//   - find_by_hash: hashes in-process on every OS (rung 1) through a no-follow
-//     descriptor/handle — open(O_NOFOLLOW_ANY) on macOS, openat2
-//     (RESOLVE_NO_SYMLINKS) on Linux, CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT)
-//     + BCrypt on Windows (filesystem_find_by_hash.hpp, #5624).
 //   - get_acl: Windows uses GetNamedSecurityInfo/DACL enumeration (native,
 //     rung 1). Linux reads the system.posix_acl_access/_default xattrs via
 //     getxattr (no libacl); macOS reads ACL_TYPE_EXTENDED via acl_get_file —
@@ -2143,7 +2137,7 @@ struct FileActions {
 
     //
     // A thin shell over the bounded walk (filesystem_search_dir.hpp, #6478). The ORDER is part of the
-    // safety property, as in do_find_by_hash: validate the parameters without touching the
+    // safety property: validate the parameters without touching the
     // filesystem, read the mount list and refuse the RAW root (and base_dir) lexically under a
     // network mount, and only then validate_path, whose exists/canonical would block on a dead hard
     // mount.
@@ -2933,78 +2927,6 @@ struct FileActions {
         return 0;
     }
 
-    // ── find_by_hash: Search for a file by SHA256 hash ───────────────────
-    //
-    // A thin shell over the bounded walk in filesystem_find_by_hash.hpp (#5624). The ORDER here
-    // is part of the safety property: the mount list is acquired and the raw root refused
-    // BEFORE validate_path, whose exists/canonical would block on a dead hard mount.
-
-    int do_find_by_hash(yuzu::CommandContext& ctx, yuzu::Params params) {
-        namespace fbh = yuzu::filesystem::find_by_hash;
-
-        auto directory = params.get("directory");
-        auto target_hash = params.get("sha256");
-        auto max_depth_str = params.get("max_depth", "3");
-
-        if (directory.empty() || target_hash.empty()) {
-            ctx.write_output("error|missing required parameters: directory, sha256");
-            return 1;
-        }
-
-        auto mounts = find_by_hash_network_mounts(std::string{directory});
-        if (fbh::root_lexically_under_mount(directory, mounts.mounts)) {
-            fbh::WalkOutcome refused;
-            refused.c.skipped_network_mount = 1;
-            return emit_walk_outcome(ctx, refused, fbh::kCountLabel);
-        }
-
-        auto validated = validate_path(directory, {});
-        if (validated.empty()) {
-            ctx.write_output("error|directory is not accessible");
-            return 1;
-        }
-
-        std::error_code ec;
-        if (!fs::is_directory(validated, ec)) {
-            ctx.write_output("error|path is not a directory");
-            return 1;
-        }
-
-        int max_depth = 3;
-        try { max_depth = std::stoi(std::string{max_depth_str}); }
-        catch (...) { max_depth = 3; }
-        if (max_depth < 1) max_depth = 1;
-        if (max_depth > 10) max_depth = 10;
-
-        // Normalize target hash to lowercase
-        std::string target(target_hash);
-        std::transform(target.begin(), target.end(), target.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-
-        yuzu::filesystem::reserved::WalkCache reserved_walk; // #8731: one per walk
-        fbh::WalkEnv env;
-        env.is_refused = [&reserved_walk](const fs::path& p) { return path_is_reserved(p, &reserved_walk); }; // WP06 F55, #8731
-        env.cancelled = [] {
-            return yuzu::agent::subprocess_cancel_requested();
-        };
-#ifdef _WIN32
-        env.hash_entry = fbh::hash_entry_win;
-        env.can_enter = can_enter_win;
-        // The refusal was decided on the RAW root above; a canonical, real-cased path would not
-        // string-match it, so the walk core is handed no mount list here.
-#else
-        env.hash_entry = fbh::hash_entry_posix;
-        env.can_enter = fbh::can_enter_posix;
-        // the core re-checks the canonical root and every entry against this list
-        env.set_mounts(std::move(mounts));
-#endif
-
-        const auto outcome =
-            fbh::walk_find_by_hash(validated, target, max_depth, fbh::WalkLimits{}, env,
-                                   [&](const std::string& row) { ctx.write_output(row); });
-
-        return emit_walk_outcome(ctx, outcome, fbh::kCountLabel);
-    }
 };
 
 } // namespace
@@ -3063,9 +2985,6 @@ int yuzu::filesystem::execute_file_action(yuzu::CommandContext& ctx, std::string
     }
     if (action == "get_signature") {
         return actions.do_get_signature(ctx, params);
-    }
-    if (action == "find_by_hash") {
-        return actions.do_find_by_hash(ctx, params);
     }
     if (action == "search_dir") {
         return actions.do_search_dir(ctx, params);

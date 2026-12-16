@@ -3155,7 +3155,7 @@
     },
     {
       "completeness": "`PARTIAL`",
-      "provenance": "`files:deadline`, `files:file_cap`, `files:byte_cap`, `files:cancelled`, `files:max_results`, `files:mount_table_unreadable`, `files:skipped_unreadable` or `files:skipped_network_mount` (the first that applies, in that order)",
+      "provenance": "`files:deadline`, `files:file_cap`, `files:cancelled`, `files:max_results`, `files:mount_table_unreadable`, `files:skipped_unreadable` or `files:skipped_network_mount` (the first that applies, in that order)",
       "status": "`CONSTRAINED`",
       "when": "`search_dir`, return code 0: a bound tripped, the mount table could not be read in full or, on Linux, has a row that does not parse, so the network-mount guard was off, an entry or directory could not be read, or a network mount was refused"
     }

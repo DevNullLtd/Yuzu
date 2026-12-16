@@ -5,10 +5,10 @@ field_1..field_6 columns and the row_kind enum (each of the ten kinds a slice em
 `"<kind>|"` row prefix in the headers that format it; the planned-leg `status` row is gone with the
 last planned leg), the root (the POSIX and the Windows forms), pattern, kinds, cursor, version and product grammar with
 its bounds read from the headers that enforce them, the approval mode against the catalogue fragment's
-gate, and the never-disclosed wording. The find_by_hash and search_dir definitions: the row contract
-the plugin writes (`match|<path>|<size>` and `result|<path>|<directory|file>`, an optional
-`network_mount_guard|unavailable` row, an optional `truncated|<reason>|visited=N|...` row, then
-`matches_found|<count>` or `total_matches|<count>`), so a reordered, renamed or reverted result column
+gate, and the never-disclosed wording. The find_by_hash definition: its parameters, the search row
+columns and its limits. The search_dir definition: the row contract the plugin writes
+(`result|<path>|<directory|file>`, an optional `network_mount_guard|unavailable` row, an optional
+`truncated|<reason>|visited=N|...` row, then `total_matches|<count>`), so a reordered, renamed or reverted result column
 fails here rather than only in a dashboard.
 
 tests/unit/server/test_result_set_matcher.cpp keeps its own copy of those two schemas (the server test

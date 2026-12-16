@@ -341,7 +341,7 @@ agent_test_exe = executable(
     'unit/test_files_actions.cpp',
     'unit/test_plugin_row_neutralisation.cpp',  # WP11: pipe/CR/LF in endpoint-derived fields cannot forge rows (filesystem, installed_apps, processes, procfetch, wmi, network_config proxy redaction)
     'unit/test_files_local_dispatcher.cpp', # #4728: real files plugin via LocalDispatcher -- `replace` through the shared atomic write
-    'unit/test_files_find_by_hash.cpp',  # #5624: pure find_by_hash walk core (limits, injected clock/cancel/hasher) + real no-follow fd hasher over TempDir
+    'unit/test_files_find_by_hash.cpp',  # #5624: the bounded walk core behind search_dir (refusals, mounts) and the network mount list
     'unit/test_files_search_dir.cpp',  # #6478: pure search_dir core over the shared bounded walk (limits, injected clock/cancel/probe/mounts) + row escaping
     'unit/test_files_search_dir_dispatcher.cpp',  # #6478: real files plugin via LocalDispatcher -- search_dir rows, error rows, trailer + CONSTRAINED/PARTIAL
     'unit/test_confined_fs_rules.cpp',
