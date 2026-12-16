@@ -249,7 +249,7 @@ TEST_CASE("a disk file whose name says NamedPipe or Afd stays a file",
 TEST_CASE("name: the cap, a buffer that overflowed and an unpaired surrogate",
           "[open_descriptors][agent]") {
     const auto at_cap = settle(facts_of(kWinDevDisk, 0, std::u16string(kDescriptorNameCap, u'a')));
-    CHECK((at_cap.row.name == std::string(kDescriptorNameCap, 'a')));
+    CHECK((at_cap.row.name.value() == std::string(kDescriptorNameCap, 'a')));
     CHECK_FALSE(at_cap.name_cap);
     const auto past =
         settle(facts_of(kWinDevDisk, 0, std::u16string(kDescriptorNameCap + 1, u'a')));
@@ -263,7 +263,7 @@ TEST_CASE("name: the cap, a buffer that overflowed and an unpaired surrogate",
         CHECK(settle(f).name_cap);
     }
     const std::u16string lone{u'a', char16_t{0xD800}, u'b'};
-    CHECK((settle(facts_of(kWinDevDisk, 0, lone)).row.name == std::string{"a\xEF\xBF\xBD"
+    CHECK((settle(facts_of(kWinDevDisk, 0, lone)).row.name.value() == std::string{"a\xEF\xBF\xBD"
                                                                           "b"}));
 }
 
@@ -271,7 +271,7 @@ TEST_CASE("name: a pipe whose name query finds no path reads empty, any other fa
           "[open_descriptors][agent]") {
     auto f = facts_of(kWinDevNamedPipe, 0, u"");
     f.name_status = kNtObjectPathInvalid;
-    CHECK((settle(f).row.name == std::string{}));
+    CHECK((settle(f).row.name.value() == std::string{}));
     f.device_type = kWinDevDisk;
     CHECK(settle(f).row.name.error() == FieldCause::unreadable);
     f.name_status = 0xC0000022;
@@ -660,7 +660,7 @@ TEST_CASE("race W5, W6 and W7: a closed or reused value", "[open_descriptors][ag
     const auto p = fx.run();
     check_read(p, ProcessOutcome::complete, 2, 2);
     CHECK(p.rows[0].number == 12);
-    CHECK((p.rows[0].name == std::string{"\\Device\\HarddiskVolume3\\other"}));
+    CHECK((p.rows[0].name.value() == std::string{"\\Device\\HarddiskVolume3\\other"}));
     CHECK(p.rows[1].kind == DescriptorKind::other);
     CHECK(p.error == 6);
 }
