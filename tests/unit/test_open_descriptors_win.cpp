@@ -778,3 +778,69 @@ TEST_CASE("the process's endpoints hang off the process, one index each",
     CHECK(refused.run().pid_endpoints.empty());
     CHECK(refused.join.endpoints.empty());
 }
+
+// ── the list ────────────────────────────────────────────────────────────────
+
+namespace {
+
+constexpr std::uint32_t kSecond = kPid + 1, kThird = kPid + 2;
+
+/// A listing of three processes, three disk files each, over one handle snapshot. Every identity
+/// sample answers the same live process.
+struct Listing {
+    Fixture fx;
+    PidEnumeration pids{{kPid, kSecond, kThird}, 0, false};
+    std::unordered_map<std::uint32_t, std::uint64_t> created{
+        {kPid, kCreated}, {kSecond, kCreated}, {kThird, kCreated}};
+    WinFileHandles files;
+
+    Listing() {
+        fx.lives.assign(6, {0, kCreated, 0});
+        std::vector<Handle> handles{{.pid = kOwnPid, .value = kNulHandle}};
+        for (const std::uint32_t pid : pids.pids)
+            for (const std::uint64_t value : {4, 8, 12})
+                handles.push_back({.pid = pid, .value = value});
+        files = collect_file_handles(handle_snapshot(handles), kOwnPid, kNulHandle);
+    }
+    OpenDescriptorList run(DescriptorBudget budget = {}) {
+        return assemble_windows_descriptor_list(pids, created, files, fx.tables, fx.source(),
+                                                std::move(budget));
+    }
+};
+
+} // namespace
+
+TEST_CASE("list: every process of the enumeration, its own handles and the tables' verdict",
+          "[open_descriptors][agent]") {
+    Listing l;
+    l.created.erase(kThird);
+    l.fx.tables.complete = false;
+    const auto got = l.run();
+    CHECK(got.outcome == ListOutcome::listed);
+    CHECK_FALSE(got.endpoint_tables_complete);
+    REQUIRE(got.processes.size() == 3);
+    CHECK(got.processes[0].rows.size() == 3);
+    CHECK(got.processes[1].rows.size() == 3);
+    CHECK(got.processes[2].outcome == ProcessOutcome::exited); // not in the process snapshot
+}
+
+TEST_CASE("list: a failed or empty enumeration or handle snapshot is failed, with no process",
+          "[open_descriptors][agent]") {
+    for (const PidEnumeration& pids : {PidEnumeration{{}, 0, false}, PidEnumeration{{kPid}, 5}}) {
+        Listing l;
+        l.pids = pids;
+        const auto got = l.run();
+        CHECK(got.outcome == ListOutcome::failed);
+        CHECK(got.list_error != 0);
+        CHECK(got.processes.empty());
+    }
+    for (const auto& snapshot : {std::vector<unsigned char>{}, handle_snapshot({})}) {
+        Listing l;
+        l.files = collect_file_handles(snapshot, kOwnPid, kNulHandle);
+        const auto got = l.run();
+        CHECK(got.outcome == ListOutcome::failed);
+        CHECK(got.list_error == kWinInvalidData);
+        CHECK(got.processes.empty());
+        CHECK(l.fx.opens == 0);
+    }
+}

@@ -22,6 +22,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -507,6 +508,32 @@ assemble_windows_descriptors(std::uint32_t pid, std::optional<std::uint64_t> lis
     if (last.created != first.created || last.exited != 0)
         return finish(changed_during_read);
     return finish(cut != complete ? cut : account.name_cap ? partial_name_cap : complete);
+}
+
+// ── the list ────────────────────────────────────────────────────────────────
+
+/// The whole listing. `created` is the process snapshot's creation stamps by pid. A handle snapshot
+/// that was not a listing answers `failed` with no process, never processes with nothing open.
+inline OpenDescriptorList
+assemble_windows_descriptor_list(const PidEnumeration& pids,
+                                 const std::unordered_map<std::uint32_t, std::uint64_t>& created,
+                                 const WinFileHandles& files, const WinEndpointTables& tables,
+                                 const WinHandleSource& source, DescriptorBudget budget) {
+    if (!files.listed) {
+        OpenDescriptorList out;
+        out.list_error = kWinInvalidData;
+        return out;
+    }
+    EndpointJoin join;
+    join.tables_complete = tables.complete;
+    return assemble_descriptor_list(
+        pids, std::move(join), std::move(budget),
+        [&](std::uint32_t pid, DescriptorBudget& left, EndpointJoin& into) {
+            const auto it = created.find(pid);
+            return assemble_windows_descriptors(
+                pid, it != created.end() ? std::optional{it->second} : std::nullopt,
+                handles_of(files, pid, left.per_process), tables, source, left, into);
+        });
 }
 
 } // namespace yuzu::shared
