@@ -68,7 +68,9 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
   (n) no spelling of `read_macos_firmlinks` (agents/core/include/yuzu/agent/macos_firmlinks_read.hpp) in a plugin
       except files/src/file_search_posix.cpp, the one caller: the verified macOS firmlink list that lets the
       search of the root or of every volume search the Data volume once, which a plugin reaches only through the
-      bounded agent-core function.
+      bounded agent-core function;
+  (o) no spelling of `write_file_content` (agents/core/include/yuzu/agent/file_content_write.hpp) in a plugin except
+      files/src/files_actions.cpp, the one caller: the bounded write behind the six write actions of the files plugin.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -77,7 +79,8 @@ include, not a transitive one; (e) does not see `->detach(`; (f) sees the two pu
 not the `detail::` readers beneath them (read_dpkg, read_rpm_host); (g), (h) and (i) see the one public name each;
 (j) and (l) see the named files' text, so a spelling behind a macro or in another file is not seen; (l) refuses
 the access-right spellings it lists, so a numeric mask or a right reached through a variable is not seen;
-(k) sees the two public names only.
+(k) sees the two public names only;
+(o) sees the one public name.
 Lexical only; the
 self-test plants each violation in memory and requires it flagged.
 """
@@ -117,7 +120,9 @@ ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            ("files/src/file_search_posix.cpp", "read_file_content_chunk"),
            ("files/src/file_search_win.cpp", "read_file_content_chunk"),
            # the digest file_hash takes of the caller's file
-           ("files/src/files_actions.cpp", "read_file_content_chunk")}
+           ("files/src/files_actions.cpp", "read_file_content_chunk"),
+           # the one consumer of the bounded file write: the six write actions of the files plugin
+           ("files/src/files_actions.cpp", "write_file_content")}
 
 # Frozen plugin-local sites, relative to agents/plugins: definitions of bounded_call* wrappers
 # count too. Lower a number when a site moves to agent-core; never raise one (ADR-3008 D7 repeats
@@ -204,6 +209,7 @@ BANNED_CODE = re.compile(r"\b(" + "|".join(BANNED_CODES) + r")\b")
 DETACH = re.compile(r"\.\s*detach\s*\(")
 UNBOUNDED_PKGDB = re.compile(r"\b(read_package_files|read_host_packages)\b")
 CONTENT_READ = re.compile(r"\b(read_file_content_chunk)\b")
+CONTENT_WRITE = re.compile(r"\b(write_file_content)\b")
 ONE_CALLER_READ = re.compile(r"\b(read_efi_variable|read_volume_names|read_macos_firmlinks)\b")
 HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded)\b")
 # (j): agent-core's handle hash unit, relative to agents/core.
@@ -279,6 +285,7 @@ def seams():
     return {name
             for p in (*headers.glob("win_*.hpp"), headers / "proc_snapshot_read.hpp",
                       headers / "pkgdb_files_read.hpp", headers / "binary_version_read.hpp", headers / "file_content_read.hpp",
+                      headers / "file_content_write.hpp",
                       headers / "efi_variable_read.hpp", headers / "macos_firmlinks_read.hpp",
                       core / "src" / "device_load_read.hpp")
             for name in re.findall(r"\b(\w+_for_test)\s*\(", blank(p.read_text(encoding="utf-8")))}
@@ -309,6 +316,10 @@ def scan(name, raw, seam):
             found.append(f"{name}: names {m[1]}, the bounded file content read: only the files in ALLOWED "
                          "here may (today the certificates file legs of `discover` and `scan`, and the protocols report); a new "
                          "consumer adds its file to ALLOWED here, on purpose (ADR-3008)")
+    for m in CONTENT_WRITE.finditer(code):
+        if (name, m[1]) not in ALLOWED:
+            found.append(f"{name}: names {m[1]}, the bounded file write: its one plugin caller is "
+                         "files/src/files_actions.cpp (ADR-3008)")
     for m in ONE_CALLER_READ.finditer(code):
         if (name, m[1]) not in ALLOWED:
             found.append(f"{name}: names {m[1]}, a bounded agent-core read with one allowed plugin caller: only the "
@@ -445,6 +456,8 @@ class BoundedOsCall(unittest.TestCase):
         self.assertIn("read_package_files_bounded_for_test", self.seams)
         self.assertIn("set_file_content_for_test", self.seams)
         self.assertIn("set_dataless_guard_failure_for_test", self.seams)
+        self.assertIn("set_file_write_for_test", self.seams)
+        self.assertIn("set_file_write_setup_for_test", self.seams)
         self.assertIn("set_efi_os_for_test", self.seams)
         self.assertIn("set_efi_syscalls_for_test", self.seams)
         self.assertIn("read_macos_firmlinks_for_test", self.seams)
@@ -488,6 +501,9 @@ class BoundedOsCall(unittest.TestCase):
              "names read_host_packages"),
             (new, "auto r = yuzu::agent::read_file_content_chunk(p, {}, 0, 4096, d);",
              "names read_file_content_chunk"),
+            (new, "auto r = yuzu::agent::write_file_content(std::move(q), d);",
+             "names write_file_content"),
+            (new, "yuzu::agent::detail::set_file_write_for_test(f, true);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_efi_os_for_test(f, true);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_efi_syscalls_for_test(&t, true);", "seam for test binaries"),
             (new, "auto r = yuzu::agent::win::hash_file_handle_for_test(s, o, 1, d, c);",
