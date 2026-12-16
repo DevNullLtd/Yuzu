@@ -1,128 +1,886 @@
 %%%-------------------------------------------------------------------
-%%% @doc EUnit tests for the Guardian drift-event forward DROP path in
-%%% yuzu_gw_upstream (M3, PR #1220 review).
+%%% @doc EUnit tests for the Guardian forward HOLD in yuzu_gw_upstream: a
+%%% Guardian drift event is held in the supervisor-owned table
+%%% (yuzu_gw_guardian_store), sent one per agent in order under a drain window,
+%%% retried by the rules of its result, and counted by reason when it is given up.
 %%%
-%%% forward_guardian_message/2 is best-effort: it drops the message — and emits
-%%% drop telemetry — when the circuit is open (upstream known-down) or the
-%%% dedicated in-flight budget (MAX_GUARDIAN_INFLIGHT) is full. A dropped push
-%%% silently leaves an endpoint's guard un-updated, so the drop counters are the
-%%% only signal an operator has; they must actually move. The existing gateway
-%%% tests cover classification + wire round-trip but not these branches.
+%%% The client (yuzu_grpc_client:unary/5) is mocked with a behaviour fun the test
+%%% sets, so a result sequence is a list of answers, not a wall-clock event. The
+%%% store table is owned by a helper process the test starts (as yuzu_gw_sup owns
+%%% it in production), so killing the upstream process leaves the table as it was.
+%%% Counters are read from the real telemetry events through a handler that counts
+%%% them in an ETS table. Waits are polls for a condition, never a fixed sleep for
+%%% an effect; the backoff of a retry (0.25 s at least) is real time, and a test
+%%% that needs several retries puts the held entries back in the index at once
+%%% (expedite/0) instead of waiting out the doubling.
 %%%
-%%% Asserts the accepted/dropped telemetry deltas via meck history:
-%%%   - circuit open  -> forward_dropped{reason=circuit_open}, no forward_accepted
-%%%   - circuit closed -> forward_accepted, no forward_dropped
-%%%   - in-flight full -> forward_dropped{reason=at_capacity}
+%%% The wake-up cast carries the sequence number and the agent id, never the frame
+%%% (held_frames_are_never_in_the_mailbox_or_the_state).
 %%% @end
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian_forward_tests).
 -include_lib("eunit/include/eunit.hrl").
 
-%% Mirror of the source's dedicated cap (yuzu_gw_upstream.erl ?MAX_GUARDIAN_INFLIGHT).
--define(MAX_GUARDIAN_INFLIGHT, 50).
+-export([mock_unary/5, handle_telemetry/4]).
+
+-define(CALLS, yuzu_gw_gf_calls).     %% {CallNo, AgentId, Frame}, one per forward RPC
+-define(CNT, yuzu_gw_gf_counters).    %% {Key, N}; Key = {Name} | {Name, Reason}
+-define(KEYS, [circuit_breaker_failure_threshold, circuit_breaker_reset_timeout_ms,
+               circuit_breaker_max_reset_timeout_ms, guardian_forward_max_inflight,
+               guardian_hold_max, guardian_hold_max_bytes, guardian_hold_max_per_agent,
+               guardian_hold_ttl_ms, upstream_idle_probe]).
+-define(EVENTS, [forward_accepted, forward_delivered, forward_retried, forward_lost,
+                 forward_recovered, forward_held, forward_dropped]).
+%% Mirror of yuzu_gw_upstream's ?GUARDIAN_ANSWERED_LIMIT and ?MAX_GUARDIAN_INFLIGHT.
+-define(ANSWERED_LIMIT, 8).
+-define(MAX_INFLIGHT, 50).
 
 guardian_forward_test_() ->
     {foreach,
      fun setup/0,
      fun cleanup/1,
      [
-      {"circuit open drops with reason=circuit_open", fun drop_circuit_open/0},
-      {"closed circuit accepts and counts", fun accept_when_closed/0},
-      {"full in-flight budget drops with reason=at_capacity", fun drop_at_capacity/0}
+      {"a forward is accepted, sent once with its agent and frame, and delivered",
+       fun delivered_once/0},
+      {"an OK with no acknowledged field is delivered (an old server)", fun ok_without_a_field/0},
+      {"held at the in-flight limit, then every held forward is delivered",
+       {timeout, 30, fun held_at_the_limit_then_delivered/0}},
+      {"nothing is sent while the breaker is open; a half_open single endpoint drains",
+       {timeout, 30, fun open_holds_half_open_single_endpoint_drains/0}},
+      {"a half_open breaker with several endpoints holds; one endpoint again drains",
+       {timeout, 30, fun multi_endpoint_half_open_holds/0}},
+      {"a closed breaker drains what an open one held",
+       {timeout, 30, fun closing_drains/0}},
+      {"a failed send is held again and delivered on the next attempt",
+       {timeout, 30, fun retried_after_a_failure/0}},
+      {"an acknowledged=false answer is held again with no attempt limit",
+       {timeout, 60, fun unacknowledged_is_retried_without_a_limit/0}},
+      {"a request fault is retired as rejected after one send",
+       {timeout, 30, fun request_fault_is_rejected/0}},
+      {"a local encode error is retired as rejected",
+       {timeout, 30, fun local_error_is_rejected/0}},
+      {"unanswered failures are held with no attempt limit",
+       {timeout, 60, fun unanswered_failures_have_no_attempt_limit/0}},
+      {"answered errors end as attempts after 8, counted only while other forwards deliver",
+       {timeout, 60, fun answered_errors_hit_the_attempt_limit_only_when_healthy/0}},
+      {"answered errors with nothing delivering never reach the attempt limit",
+       {timeout, 60, fun answered_errors_in_an_outage_have_no_limit/0}},
+      {"a worker that dies without a result is held once, then lost as crashed",
+       {timeout, 30, fun worker_death_then_crashed/0}},
+      {"an entry older than the TTL ends as ttl at dequeue",
+       {timeout, 30, fun ttl_at_dequeue/0}},
+      {"an expired entry is counted lost by the sweep while the gate is shut",
+       {timeout, 30, fun ttl_sweep_while_open/0}},
+      {"the drain window halves on an unacknowledged answer and a timeout and regrows by one per delivery",
+       {timeout, 30, fun drain_window_halves_and_regrows/0}},
+      {"one send in flight per agent, in order, and a failed head is resent before the rest",
+       {timeout, 30, fun per_agent_order_with_a_retry/0}},
+      {"agents are served in turn", {timeout, 30, fun agents_are_served_in_turn/0}},
+      {"a refusal is lost at the caller with its reason, never evicts, and is never accepted",
+       {timeout, 30, fun refusals_are_lost_not_accepted/0}},
+      {"a refusal without a table is lost as unavailable", fun unavailable_without_a_table/0},
+      {"the counters balance: accepted = delivered + post-admission losses + held",
+       {timeout, 60, fun counters_balance_through_a_mixed_run/0}},
+      {"a Guardian result never moves the breaker and a held Guardian entry is never the probe",
+       {timeout, 30, fun guardian_results_never_move_the_breaker/0}},
+      {"the wake-up carries no frame and the held frames are not in the state",
+       fun held_frames_are_never_in_the_mailbox_or_the_state/0},
+      {"killing the upstream process with entries held and in flight loses none",
+       {timeout, 60, fun upstream_kill_and_restart_loses_none/0}},
+      {"an entry in flight at two restarts is given up as crashed",
+       {timeout, 30, fun recovered_in_flight_twice_is_crashed/0}},
+      {"a wake-up for an entry the recovery already indexed changes nothing",
+       {timeout, 30, fun wake_after_recovery_is_a_duplicate/0}},
+      {"terminate does not count the held entries lost and the table keeps them",
+       {timeout, 30, fun terminate_keeps_the_table/0}},
+      {"guardian_forward_max_inflight can only lower the limit",
+       {timeout, 30, fun max_inflight_only_lowers/0}},
+      {"reserved_streams stays 61", fun reserved_streams_is_61/0},
+      {"the classification of every result shape", fun classification/0}
      ]}.
 
+%%%===================================================================
+%%% Fixture
+%%%===================================================================
+
 setup() ->
+    {ok, _} = application:ensure_all_started(telemetry),
     catch meck:unload(yuzu_grpc_client),
-    catch meck:unload(telemetry),
-    meck:new(yuzu_grpc_client, [non_strict, no_link]),
-    meck:expect(yuzu_grpc_client, unary, fun(_, _, _, _, _) -> {ok, #{}, #{}} end),
-    %% passthrough + a recording stub so meck:history captures every execute/3.
-    meck:new(telemetry, [passthrough, no_link]),
-    meck:expect(telemetry, execute, fun(_, _, _) -> ok end),
+    [application:unset_env(yuzu_gw, K) || K <- ?KEYS],
     application:set_env(yuzu_gw, circuit_breaker_failure_threshold, 3),
-    application:set_env(yuzu_gw, circuit_breaker_reset_timeout_ms, 200),
-    application:set_env(yuzu_gw, circuit_breaker_max_reset_timeout_ms, 1000),
+    %% No idle probe: a half_open breaker is moved only by what a test sends.
+    application:set_env(yuzu_gw, upstream_idle_probe, false),
+    %% A timer never moves the breaker in these tests: a test sends circuit_half_open.
+    application:set_env(yuzu_gw, circuit_breaker_reset_timeout_ms, 600000),
+    application:set_env(yuzu_gw, circuit_breaker_max_reset_timeout_ms, 600000),
+    new_tables(),
+    ok = persistent_term:put({?MODULE, behavior}, fun(_N, _A, _F) -> acked() end),
+    ok = persistent_term:put({?MODULE, other}, fun() -> {ok, #{}, #{}} end),
+    meck:new(yuzu_grpc_client, [non_strict, no_link]),
+    meck:expect(yuzu_grpc_client, unary, fun ?MODULE:mock_unary/5),
+    Owner = start_owner(),
+    Id = {?MODULE, erlang:unique_integer([positive])},
+    ok = telemetry:attach_many(Id, [[yuzu, gw, guardian, E] || E <- ?EVENTS],
+                               fun ?MODULE:handle_telemetry/4, undefined),
+    Pid = start_upstream(),
+    #{owner => Owner, handler => Id, upstream => Pid}.
+
+cleanup(#{owner := Owner, handler := Id}) ->
+    telemetry:detach(Id),
+    release_blocked(),
+    stop_upstream(),
+    catch meck:unload(yuzu_grpc_client),
+    Owner ! stop,
+    ok = wait_until(fun() -> not is_process_alive(Owner) end),
+    yuzu_gw_guardian_store:delete_table(),
+    [application:unset_env(yuzu_gw, K) || K <- ?KEYS],
+    catch ets:delete(?CALLS),
+    catch ets:delete(?CNT),
+    persistent_term:erase({?MODULE, behavior}),
+    persistent_term:erase({?MODULE, other}),
+    ok.
+
+new_tables() ->
+    catch ets:delete(?CALLS),
+    catch ets:delete(?CNT),
+    ?CALLS = ets:new(?CALLS, [named_table, public, ordered_set]),
+    ?CNT = ets:new(?CNT, [named_table, public, set]),
+    ets:insert(?CNT, {calls, 0}),
+    ok.
+
+%% The process that owns the hold table, as the supervisor does: it outlives the
+%% upstream process.
+start_owner() ->
+    Test = self(),
+    Owner = spawn(fun() ->
+        yuzu_gw_guardian_store:delete_table(),
+        ok = yuzu_gw_guardian_store:ensure_table(),
+        Test ! {owner_ready, self()},
+        receive stop -> ok end
+    end),
+    receive {owner_ready, Owner} -> Owner after 5000 -> erlang:error(owner_not_ready) end.
+
+start_upstream() ->
     case whereis(yuzu_gw_upstream) of
         undefined -> ok;
         Old -> catch unlink(Old), catch gen_server:stop(Old, shutdown, 1000)
     end,
     {ok, Pid} = yuzu_gw_upstream:start_link(),
+    unlink(Pid),
     Pid.
 
-cleanup(Pid) ->
-    catch unlink(Pid),
-    catch gen_server:stop(Pid, shutdown, 5000),
-    meck:unload([yuzu_grpc_client, telemetry]),
+stop_upstream() ->
+    case whereis(yuzu_gw_upstream) of
+        undefined -> ok;
+        Pid -> catch gen_server:stop(Pid, shutdown, 5000)
+    end.
+
+restart_upstream(Env) ->
+    stop_upstream(),
+    [application:set_env(yuzu_gw, K, V) || {K, V} <- Env],
+    start_upstream().
+
+%% The mocked client. A Guardian forward goes to the test's behaviour fun (called in
+%% the worker); every other RPC (a proxied registration) to the "other" fun.
+mock_unary(_Metadata, Path, Request, _Def, _Opts) ->
+    case binary:match(Path, <<"ForwardGuardianMessage">>) of
+        nomatch ->
+            (persistent_term:get({?MODULE, other}))();
+        _ ->
+            #{agent_id := Agent, response := Frame} = Request,
+            N = ets:update_counter(?CNT, calls, 1),
+            true = ets:insert(?CALLS, {N, Agent, Frame}),
+            (persistent_term:get({?MODULE, behavior}))(N, Agent, Frame)
+    end.
+
+handle_telemetry([yuzu, gw, guardian, forward_held], M, _Meta, _) ->
+    ets:insert(?CNT, {held_gauges, M});
+handle_telemetry([yuzu, gw, guardian, Name], #{count := N}, Meta, _) ->
+    Key = case maps:find(reason, Meta) of
+              {ok, R} -> {Name, R};
+              error   -> {Name}
+          end,
+    _ = ets:update_counter(?CNT, Key, N, {Key, 0}),
     ok.
 
 %%%===================================================================
 %%% Helpers
 %%%===================================================================
 
-%% Count guardian forward telemetry calls of a given event suffix and (optional)
-%% reason from meck history. `Reason = any` ignores the reason metadata.
-count_forward(EventSuffix, Reason) ->
-    Event = [yuzu, gw, guardian, EventSuffix],
-    length([1 || {_Pid, {telemetry, execute, [E, _Meas, Meta]}, _Ret}
-                     <- meck:history(telemetry),
-                 E =:= Event,
-                 Reason =:= any orelse maps:get(reason, Meta, undefined) =:= Reason]).
+acked() -> {ok, #{acknowledged => true}, #{}}.
 
-%% A barrier: a synchronous call flushes the gen_server's mailbox, so any cast
-%% issued before it has been fully handled (and its synchronous telemetry emitted)
-%% by the time the call returns.
-barrier() -> _ = yuzu_gw_upstream:circuit_state().
+behave(Fun) -> persistent_term:put({?MODULE, behavior}, Fun).
+other(Fun) -> persistent_term:put({?MODULE, other}, Fun).
 
-trip_circuit_open() ->
-    meck:expect(yuzu_grpc_client, unary, fun(_, _, _, _, _) -> {error, connection_refused} end),
-    _ = yuzu_gw_upstream:proxy_register(#{info => #{}}),
-    _ = yuzu_gw_upstream:proxy_register(#{info => #{}}),
-    _ = yuzu_gw_upstream:proxy_register(#{info => #{}}),
+%% Counters: c(Name) is the sum over every reason; c(Name, Reason) one reason.
+c(Name) ->
+    lists:sum([N || {{Nm}, N} <- ets:tab2list(?CNT), Nm =:= Name]) +
+        lists:sum([N || {{Nm, _R}, N} <- ets:tab2list(?CNT), Nm =:= Name]).
+c(Name, Reason) ->
+    case ets:lookup(?CNT, {Name, Reason}) of [{_, N}] -> N; [] -> 0 end.
+
+calls() -> ets:lookup_element(?CNT, calls, 2).
+calls_of(Agent) -> [F || {_, A, F} <- ets:tab2list(?CALLS), A =:= Agent].
+call_log() -> [{A, F} || {_, A, F} <- ets:tab2list(?CALLS)].
+
+held() -> maps:get(count, yuzu_gw_guardian_store:counts()).
+
+frame(N) -> #{plugin => <<"__guard__">>, action => <<"event">>, payload => <<N:32>>}.
+agent(N) -> <<"agent-", (integer_to_binary(N))/binary>>.
+
+fwd(Agent, N) -> ok = yuzu_gw_upstream:forward_guardian_message(Agent, frame(N)).
+
+%% A synchronous call flushes the upstream's mailbox: every cast sent before it, and
+%% every result already in the mailbox, has been handled when it returns.
+barrier() -> _ = yuzu_gw_upstream:circuit_state(), ok.
+
+wait_until(Pred) -> wait_until(Pred, 10000).
+wait_until(Pred, Left) when Left =< 0 -> case Pred() of true -> ok; false -> {error, timeout} end;
+wait_until(Pred, Left) ->
+    case Pred() of
+        true  -> ok;
+        false -> timer:sleep(5), wait_until(Pred, Left - 5)
+    end.
+
+await(Pred) -> ?assertEqual(ok, wait_until(Pred)).
+
+%% accepted = delivered + lost for a reason that follows admission + held. Read with
+%% the upstream process suspended, so no handler is half done.
+balance() ->
+    ok = sys:suspend(yuzu_gw_upstream),
+    try
+        Lost = lists:sum([c(forward_lost, R) || R <- [ttl, attempts, rejected, crashed]]),
+        {c(forward_accepted), c(forward_delivered) + Lost + held()}
+    after
+        ok = sys:resume(yuzu_gw_upstream)
+    end.
+
+assert_balanced() ->
+    {Accepted, Accounted} = balance(),
+    ?assertEqual(Accepted, Accounted).
+
+%% Trip the single-endpoint breaker open with failing registrations.
+trip_open() ->
+    other(fun() -> {error, connection_refused} end),
+    [_ = yuzu_gw_upstream:proxy_register(#{info => #{}}) || _ <- lists:seq(1, 3)],
     ?assertEqual(open, yuzu_gw_upstream:circuit_state()).
+
+half_open() ->
+    yuzu_gw_upstream ! circuit_half_open,
+    ?assertEqual(half_open, yuzu_gw_upstream:circuit_state()).
+
+%% Workers that block until released: each reports itself to the test.
+block_workers() ->
+    Test = self(),
+    behave(fun(_N, A, _F) ->
+               Test ! {entered, self(), A},
+               receive {go, Result} -> Result end
+           end).
+
+entered() -> receive {entered, W, A} -> {W, A} after 5000 -> erlang:error(no_worker_entered) end.
+release(W, Result) -> W ! {go, Result}.
+
+release_blocked() ->
+    receive {entered, W, _} -> W ! {go, acked()}, release_blocked() after 0 -> ok end.
+
+up_get(Field) ->
+    element(up_index(Field), sys:get_state(yuzu_gw_upstream)).
+
+up_set(Field, Value) ->
+    _ = sys:replace_state(yuzu_gw_upstream, fun(St) -> setelement(up_index(Field), St, Value) end),
+    ok.
+
+up_index(Field) ->
+    Fields = up_fields(),
+    case [I || {I, F} <- lists:zip(lists:seq(2, length(Fields) + 1), Fields), F =:= Field] of
+        [I] -> I;
+        []  -> erlang:error({no_such_state_field, Field, Fields})
+    end.
+
+up_fields() ->
+    case persistent_term:get({?MODULE, up_fields}, undefined) of
+        undefined ->
+            Src = filename:join([code:lib_dir(yuzu_gw), "src", "yuzu_gw_upstream.erl"]),
+            {ok, Forms} = epp:parse_file(Src, []),
+            [Fs] = [Fs0 || {attribute, _, record, {state, Fs0}} <- Forms],
+            Names = [field_name(F) || F <- Fs],
+            persistent_term:put({?MODULE, up_fields}, Names),
+            Names;
+        Names ->
+            Names
+    end.
+
+field_name({typed_record_field, F, _Type}) -> field_name(F);
+field_name({record_field, _, {atom, _, Name}}) -> Name;
+field_name({record_field, _, {atom, _, Name}, _Default}) -> Name.
+
+%% Skip the backoff: index every held entry that is not in flight afresh (as a
+%% recovery does) so it is ready at once, then settle. The answered-error counts and
+%% every counter are untouched.
+expedite() ->
+    await(fun() -> map_size(up_get(guardian_pids)) =:= 0 end),
+    Now = erlang:monotonic_time(millisecond),
+    Entries = [E || E = #{in_flight := false} <- yuzu_gw_guardian_store:scan()],
+    InFlight = [S || #{seq := S, in_flight := true} <- yuzu_gw_guardian_store:scan()],
+    Q = lists:foldl(fun(#{seq := Seq, agent := A}, Acc) ->
+                        case lists:member(Seq, InFlight) of
+                            true  -> Acc;
+                            false -> element(2, yuzu_gw_guardian_queue:put(A, Seq, 0, Now, Acc))
+                        end
+                    end, yuzu_gw_guardian_queue:new(), Entries),
+    up_set(gq, Q),
+    case Entries of
+        [#{seq := S0, agent := A0} | _] -> gen_server:cast(yuzu_gw_upstream, {guardian_wake, S0, A0});
+        [] -> ok
+    end,
+    barrier().
 
 %%%===================================================================
 %%% Tests
 %%%===================================================================
 
-drop_circuit_open() ->
-    trip_circuit_open(),
-    meck:reset(telemetry), % discard the circuit-breaker telemetry from tripping
-    yuzu_gw_upstream:forward_guardian_message(<<"agent-1">>, #{}),
-    barrier(),
-    ?assertEqual(1, count_forward(forward_dropped, <<"circuit_open">>)),
-    ?assertEqual(0, count_forward(forward_accepted, any)).
+delivered_once() ->
+    fwd(<<"agent-1">>, 1),
+    await(fun() -> c(forward_delivered) =:= 1 end),
+    ?assertEqual(1, c(forward_accepted)),
+    ?assertEqual([{<<"agent-1">>, frame(1)}], call_log()),
+    await(fun() -> held() =:= 0 end),
+    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(0, c(forward_dropped)),
+    assert_balanced().
 
-accept_when_closed() ->
-    ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
-    meck:reset(telemetry),
-    yuzu_gw_upstream:forward_guardian_message(<<"agent-1">>, #{}),
-    barrier(),
-    ?assertEqual(1, count_forward(forward_accepted, any)),
-    ?assertEqual(0, count_forward(forward_dropped, any)),
-    %% Let the spawned forward complete before cleanup unloads the mocks (avoids
-    %% the #336 cross-module mock-pollution class).
-    timer:sleep(50).
+ok_without_a_field() ->
+    behave(fun(_, _, _) -> {ok, #{}, #{}} end),
+    fwd(agent(1), 1),
+    await(fun() -> c(forward_delivered) =:= 1 end).
 
-drop_at_capacity() ->
+held_at_the_limit_then_delivered() ->
+    block_workers(),
+    Agents = [agent(I) || I <- lists:seq(1, ?MAX_INFLIGHT + 1)],
+    [fwd(A, I) || {I, A} <- lists:zip(lists:seq(1, ?MAX_INFLIGHT + 1), Agents)],
+    Workers = [entered() || _ <- lists:seq(1, ?MAX_INFLIGHT)],
+    barrier(),
+    %% the 51st is held: nothing is dropped, the in-flight count is the limit
+    ?assertEqual(?MAX_INFLIGHT + 1, c(forward_accepted)),
+    ?assertEqual(?MAX_INFLIGHT, calls()),
+    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(0, c(forward_dropped)),
+    ?assertEqual(?MAX_INFLIGHT + 1, held()),
+    ?assertEqual(?MAX_INFLIGHT, map_size(up_get(guardian_pids))),
+    %% finish one worker: the held one goes out
+    {W1, _} = hd(Workers),
+    release(W1, acked()),
+    {W51, A51} = entered(),
+    ?assert(lists:member(A51, Agents)),
+    [release(W, acked()) || {W, _} <- tl(Workers)],
+    release(W51, acked()),
+    await(fun() -> c(forward_delivered) =:= ?MAX_INFLIGHT + 1 end),
+    await(fun() -> held() =:= 0 end),
+    assert_balanced().
+
+open_holds_half_open_single_endpoint_drains() ->
+    trip_open(),
+    [fwd(agent(I), I) || I <- lists:seq(1, 5)],
+    barrier(),
+    ?assertEqual(5, c(forward_accepted)),
+    ?assertEqual(0, calls()),
+    ?assertEqual(5, held()),
+    ?assertEqual(0, c(forward_lost)),
+    %% half_open with one endpoint: every call passes, so the hold drains, and the
+    %% breaker is exactly where it was.
+    half_open(),
+    await(fun() -> c(forward_delivered) =:= 5 end),
+    ?assertEqual(half_open, yuzu_gw_upstream:circuit_state()),
+    assert_balanced().
+
+multi_endpoint_half_open_holds() ->
+    trip_open(),
+    [fwd(agent(I), I) || I <- lists:seq(1, 3)],
+    half_open(),
+    await(fun() -> c(forward_delivered) =:= 3 end),
+    %% now a second endpoint, aggregate still half_open: nothing may be sent
+    Eps = up_get(eps),
+    up_set(eps, Eps#{2 => maps:get(1, Eps)}),
+    [fwd(agent(I), I) || I <- lists:seq(10, 12)],
+    barrier(),
+    ?assertEqual(3, calls()),
+    ?assertEqual(3, held()),
+    %% one endpoint again: it drains
+    up_set(eps, Eps),
+    [#{seq := S0, agent := A0} | _] = yuzu_gw_guardian_store:scan(),
+    gen_server:cast(yuzu_gw_upstream, {guardian_wake, S0, A0}),
+    await(fun() -> c(forward_delivered) =:= 6 end),
+    ?assertEqual(half_open, yuzu_gw_upstream:circuit_state()).
+
+closing_drains() ->
+    trip_open(),
+    [fwd(agent(I), I) || I <- lists:seq(1, 4)],
+    barrier(),
+    ?assertEqual(0, calls()),
+    %% the breaker closes by a successful live call after half_open; with a single
+    %% endpoint the hold has been draining since half_open, and stays correct
+    other(fun() -> {ok, #{}, #{}} end),
+    half_open(),
+    _ = yuzu_gw_upstream:proxy_register(#{info => #{}}),
     ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
-    %% Make every accepted forward's RPC linger briefly so its monitored process
-    %% stays in guardian_pids — fills the in-flight budget without tripping the
-    %% circuit. The sleep is short enough that all MAX+1 casts are issued while the
-    %% earlier ones are still in flight.
-    meck:expect(yuzu_grpc_client, unary, fun(_, _, _, _, _) ->
-        timer:sleep(300),
-        {ok, #{}, #{}}
-    end),
-    meck:reset(telemetry),
-    [yuzu_gw_upstream:forward_guardian_message(<<"agent">>, #{})
-     || _ <- lists:seq(1, ?MAX_GUARDIAN_INFLIGHT)],
+    await(fun() -> c(forward_delivered) =:= 4 end),
+    assert_balanced().
+
+retried_after_a_failure() ->
+    Seq = sequence([{error, connection_refused}, acked()]),
+    behave(Seq),
+    fwd(agent(1), 1),
+    await(fun() -> c(forward_retried, transport) =:= 1 end),
+    ?assertEqual(1, held()),
+    ?assertEqual(0, c(forward_delivered)),
+    await(fun() -> c(forward_delivered) =:= 1 end),
+    ?assertEqual(2, calls()),
+    ?assertEqual([frame(1), frame(1)], calls_of(agent(1))),
+    ?assertEqual(0, c(forward_lost)),
+    await(fun() -> held() =:= 0 end),
+    assert_balanced().
+
+%% A behaviour that answers from a list, then keeps answering with the last element.
+sequence(Results) ->
+    Ref = atomics:new(1, []),
+    fun(_N, _A, _F) ->
+        I = atomics:add_get(Ref, 1, 1),
+        Raw = lists:nth(min(I, length(Results)), Results),
+        raw(Raw)
+    end.
+
+%% A short form for what the mock returns: an error reason or a full unary result.
+raw({error, Reason}) when is_atom(Reason) -> {error, Reason};
+raw(Other) -> Other.
+
+unacknowledged_is_retried_without_a_limit() ->
+    Ack = {ok, #{acknowledged => false}, #{}},
+    behave(fun(_, _, _) -> Ack end),
+    fwd(agent(1), 1),
+    [begin
+         await(fun() -> c(forward_retried, unacknowledged) >= I end),
+         expedite()
+     end || I <- lists:seq(1, ?ANSWERED_LIMIT + 4)],
+    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(1, held()),
+    behave(fun(_, _, _) -> acked() end),
+    expedite(),
+    await(fun() -> c(forward_delivered) =:= 1 end),
+    assert_balanced().
+
+request_fault_is_rejected() ->
+    behave(fun(_, _, _) -> {error, {<<"3">>, <<"bad request">>}, #{}} end),
+    fwd(agent(1), 1),
+    await(fun() -> c(forward_lost, rejected) =:= 1 end),
+    await(fun() -> held() =:= 0 end),
     barrier(),
-    %% All MAX should have been accepted; none dropped yet.
-    ?assertEqual(?MAX_GUARDIAN_INFLIGHT, count_forward(forward_accepted, any)),
-    ?assertEqual(0, count_forward(forward_dropped, any)),
-    %% One more while the budget is full -> dropped with reason=at_capacity.
-    yuzu_gw_upstream:forward_guardian_message(<<"agent-over">>, #{}),
+    ?assertEqual(1, calls()),
+    ?assertEqual(0, c(forward_retried)),
+    assert_balanced().
+
+local_error_is_rejected() ->
+    %% the encoder raised inside the client call: the request never left the process
+    behave(fun(_, _, _) -> erlang:error({yuzu_gw_local_encode_failed, error, request_too_large}) end),
+    fwd(agent(1), 1),
+    await(fun() -> c(forward_lost, rejected) =:= 1 end),
+    ?assertEqual(1, calls()),
+    ?assertEqual(0, c(forward_retried)),
+    assert_balanced().
+
+unanswered_failures_have_no_attempt_limit() ->
+    Shapes = [{error, connection_refused},
+              {error, too_many_streams},
+              {error, {<<"14">>, <<"unavailable">>}, #{}},
+              {error, {<<"4">>, <<"deadline">>}, #{}},
+              {error, {<<"8">>, <<"exhausted">>}, #{}},
+              {error, timeout}],
+    behave(fun(N, _, _) -> lists:nth(((N - 1) rem length(Shapes)) + 1, Shapes) end),
+    fwd(agent(1), 1),
+    [begin
+         await(fun() -> c(forward_retried) >= I end),
+         expedite()
+     end || I <- lists:seq(1, ?ANSWERED_LIMIT * 2)],
+    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(1, held()),
+    [?assert(c(forward_retried, R) >= 1) || R <- [transport, stream_limit, timeout]].
+
+answered_errors_hit_the_attempt_limit_only_when_healthy() ->
+    %% one forward is delivered first, so the node is healthy
+    fwd(agent(0), 0),
+    await(fun() -> c(forward_delivered) =:= 1 end),
+    behave(fun(_N, A, _F) ->
+               case A of
+                   <<"agent-poison">> -> {error, {<<"13">>, <<"internal">>}, #{}};
+                   _ -> acked()
+               end
+           end),
+    fwd(<<"agent-poison">>, 99),
+    [begin
+         await(fun() -> c(forward_retried, status) >= I end),
+         expedite()
+     end || I <- lists:seq(1, ?ANSWERED_LIMIT - 1)],
+    ?assertEqual(0, c(forward_lost, attempts)),
+    ?assertEqual(1, held()),
+    await(fun() -> c(forward_lost, attempts) =:= 1 end),
+    ?assertEqual(?ANSWERED_LIMIT, length(calls_of(<<"agent-poison">>))),
+    await(fun() -> held() =:= 0 end),
+    assert_balanced().
+
+answered_errors_in_an_outage_have_no_limit() ->
+    %% nothing was delivered: an outage, not a poison entry, so only the TTL applies
+    behave(fun(_, _, _) -> {error, {<<"13">>, <<"internal">>}, #{}} end),
+    fwd(agent(1), 1),
+    [begin
+         await(fun() -> c(forward_retried, status) >= I end),
+         expedite()
+     end || I <- lists:seq(1, ?ANSWERED_LIMIT + 3)],
+    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(1, held()).
+
+worker_death_then_crashed() ->
+    behave(fun(_, _, _) -> exit(self(), kill), acked() end),
+    fwd(agent(1), 1),
+    await(fun() -> c(forward_retried, crashed) =:= 1 end),
+    ?assertEqual(1, held()),
+    ?assertEqual(0, c(forward_lost)),
+    expedite(),
+    await(fun() -> c(forward_lost, crashed) =:= 1 end),
+    await(fun() -> held() =:= 0 end),
+    ?assertEqual(2, calls()),
+    assert_balanced().
+
+ttl_at_dequeue() ->
+    Ttl = yuzu_gw_guardian_store:ttl_ms(),
+    Old = erlang:monotonic_time(millisecond) - Ttl - 1000,
+    {ok, Seq} = yuzu_gw_guardian_store:admit(agent(1), frame(1), Old),
+    telemetry:execute([yuzu, gw, guardian, forward_accepted], #{count => 1}, #{}),
+    gen_server:cast(yuzu_gw_upstream, {guardian_wake, Seq, agent(1)}),
+    await(fun() -> c(forward_lost, ttl) =:= 1 end),
     barrier(),
-    ?assertEqual(1, count_forward(forward_dropped, <<"at_capacity">>)),
-    %% Drain the lingering forwards before cleanup unloads the mocks.
-    timer:sleep(400).
+    ?assertEqual(0, calls()),
+    ?assertEqual(0, held()),
+    assert_balanced().
+
+ttl_sweep_while_open() ->
+    trip_open(),
+    Ttl = yuzu_gw_guardian_store:ttl_ms(),
+    Old = erlang:monotonic_time(millisecond) - Ttl - 1000,
+    Seqs = [begin
+                {ok, S} = yuzu_gw_guardian_store:admit(agent(I), frame(I), Old),
+                telemetry:execute([yuzu, gw, guardian, forward_accepted], #{count => 1}, #{}),
+                gen_server:cast(yuzu_gw_upstream, {guardian_wake, S, agent(I)}),
+                S
+            end || I <- lists:seq(1, 3)],
+    %% a fresh one behind them
+    fwd(agent(9), 9),
+    barrier(),
+    ?assertEqual(4, held()),
+    yuzu_gw_upstream ! guardian_tick,
+    await(fun() -> c(forward_lost, ttl) =:= 3 end),
+    barrier(),
+    ?assertEqual(1, held()),
+    ?assertEqual(0, calls()),
+    ?assertEqual([], [S || S <- Seqs, yuzu_gw_guardian_store:take(S) =/= gone]),
+    assert_balanced().
+
+drain_window_halves_and_regrows() ->
+    ?assertEqual(?MAX_INFLIGHT, up_get(gwin)),
+    %% two unacknowledged answers: 50 -> 25 -> 12
+    behave(sequence([{ok, #{acknowledged => false}, #{}}, {ok, #{acknowledged => false}, #{}},
+                     acked()])),
+    fwd(agent(1), 1),
+    await(fun() -> c(forward_retried, unacknowledged) =:= 1 end),
+    ?assertEqual(25, up_get(gwin)),
+    expedite(),
+    await(fun() -> c(forward_retried, unacknowledged) =:= 2 end),
+    ?assertEqual(12, up_get(gwin)),
+    expedite(),
+    await(fun() -> c(forward_delivered) =:= 1 end),
+    %% one delivery regrows it by one
+    ?assertEqual(13, up_get(gwin)),
+    %% a timeout halves it too
+    behave(sequence([{error, {<<"4">>, <<"deadline">>}, #{}}, acked()])),
+    fwd(agent(2), 2),
+    await(fun() -> c(forward_retried, timeout) =:= 1 end),
+    ?assertEqual(6, up_get(gwin)),
+    expedite(),
+    await(fun() -> c(forward_delivered) =:= 2 end),
+    ?assertEqual(7, up_get(gwin)),
+    %% the window never falls below one
+    up_set(gwin, 1),
+    behave(sequence([{ok, #{acknowledged => false}, #{}}, acked()])),
+    fwd(agent(3), 3),
+    await(fun() -> c(forward_retried, unacknowledged) =:= 3 end),
+    ?assertEqual(1, up_get(gwin)),
+    %% the window bounds the workers in flight
+    block_workers(),
+    expedite(),
+    {W, _} = entered(),
+    fwd(agent(4), 4),
+    barrier(),
+    ?assertEqual(1, map_size(up_get(guardian_pids))),
+    release(W, acked()),
+    {W2, _} = entered(),
+    release(W2, acked()),
+    await(fun() -> held() =:= 0 end).
+
+per_agent_order_with_a_retry() ->
+    %% the second frame of agent 1 fails once; agent 1's third is never sent before it
+    behave(fun(N, A, F) ->
+               case {A, F} of
+                   {<<"agent-1">>, #{payload := <<2:32>>}} when N < 4 ->
+                       case ets:lookup(?CNT, failed_two) of
+                           [] -> ets:insert(?CNT, {failed_two, true}),
+                                 {error, connection_refused};
+                           _ -> acked()
+                       end;
+                   _ -> acked()
+               end
+           end),
+    [fwd(<<"agent-1">>, N) || N <- [1, 2, 3, 4]],
+    await(fun() -> c(forward_delivered) =:= 4 end),
+    ?assertEqual([frame(1), frame(2), frame(2), frame(3), frame(4)], calls_of(<<"agent-1">>)),
+    assert_balanced().
+
+agents_are_served_in_turn() ->
+    %% window 1: strictly one send at a time; two agents each with three frames
+    up_set(gwin, 1),
+    up_set(gwin_max, 1),
+    block_workers(),
+    [fwd(<<"agent-a">>, N) || N <- [1, 2, 3]],
+    [fwd(<<"agent-b">>, N) || N <- [1, 2, 3]],
+    Order = [begin
+                 {W, A} = entered(),
+                 release(W, acked()),
+                 A
+             end || _ <- lists:seq(1, 6)],
+    await(fun() -> c(forward_delivered) =:= 6 end),
+    %% the agent with the deep backlog does not starve the other
+    ?assertNotEqual([<<"agent-a">>, <<"agent-a">>, <<"agent-a">>, <<"agent-b">>, <<"agent-b">>,
+                     <<"agent-b">>], Order),
+    ?assertEqual(3, length([A || A <- Order, A =:= <<"agent-a">>])).
+
+refusals_are_lost_not_accepted() ->
+    block_workers(),
+    Agent = <<"agent-full">>,
+    %% the per-agent bound is 512 by default: lower it with a restart
+    restart_upstream([]),
+    ok = persistent_term:put({?MODULE, noop}, ok),
+    yuzu_gw_guardian_store:delete_table(),
+    application:set_env(yuzu_gw, guardian_hold_max_per_agent, 16),
+    ok = yuzu_gw_guardian_store:ensure_table(),
+    [fwd(Agent, N) || N <- lists:seq(1, 16)],
+    Before = yuzu_gw_guardian_store:scan(),
+    [fwd(Agent, N) || N <- lists:seq(17, 22)],
+    ?assertEqual(16, c(forward_accepted)),
+    ?assertEqual(6, c(forward_lost, agent_full)),
+    ?assertEqual(0, c(forward_dropped)),
+    %% no held entry was touched
+    Seqs = fun(Es) -> [{maps:get(seq, E), maps:get(frame, E)} || E <- Es] end,
+    ?assertEqual(Seqs(Before), Seqs(yuzu_gw_guardian_store:scan())),
+    persistent_term:erase({?MODULE, noop}),
+    %% another agent is not affected by this agent's bound
+    fwd(<<"agent-other">>, 1),
+    ?assertEqual(17, c(forward_accepted)),
+    %% the byte bound and the count bound name their own reasons
+    yuzu_gw_guardian_store:delete_table(),
+    application:set_env(yuzu_gw, guardian_hold_max_bytes, 1048576),
+    ok = yuzu_gw_guardian_store:ensure_table(),
+    Big = #{plugin => <<"__guard__">>, payload => <<1>>, output => binary:copy(<<0>>, 900000)},
+    ok = yuzu_gw_upstream:forward_guardian_message(<<"b1">>, Big),
+    ok = yuzu_gw_upstream:forward_guardian_message(<<"b2">>, Big),
+    ?assertEqual(1, c(forward_lost, bytes_full)).
+
+unavailable_without_a_table() ->
+    yuzu_gw_guardian_store:delete_table(),
+    ok = yuzu_gw_upstream:forward_guardian_message(agent(1), frame(1)),
+    ?assertEqual(1, c(forward_lost, unavailable)),
+    ?assertEqual(0, c(forward_accepted)),
+    ?assertEqual(0, calls()).
+
+counters_balance_through_a_mixed_run() ->
+    %% results of every kind over many agents; the balance holds at every sample
+    behave(fun(N, _A, _F) ->
+               case N rem 5 of
+                   0 -> {error, connection_refused};
+                   1 -> {ok, #{acknowledged => false}, #{}};
+                   2 -> {error, {<<"3">>, <<"bad">>}, #{}};
+                   _ -> acked()
+               end
+           end),
+    Samples = lists:map(fun(Round) ->
+                  [fwd(agent(Round * 100 + I), I) || I <- lists:seq(1, 20)],
+                  barrier(),
+                  S = balance(),
+                  expedite(),
+                  S
+              end, lists:seq(1, 8)),
+    [?assertEqual(A, B) || {A, B} <- Samples],
+    await(fun() -> held() =:= 0 orelse (expedite() =:= ok andalso false) end),
+    assert_balanced(),
+    ?assertEqual(160, c(forward_accepted)),
+    ?assert(c(forward_lost, rejected) > 0),
+    ?assert(c(forward_retried) > 0).
+
+guardian_results_never_move_the_breaker() ->
+    %% closed: five failures, more than the threshold of three, change nothing
+    behave(fun(_, _, _) -> {error, connection_refused} end),
+    [fwd(agent(I), I) || I <- lists:seq(1, 5)],
+    await(fun() -> c(forward_retried) >= 5 end),
+    ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
+    ?assertEqual(0, up_get(cb_failures)),
+    %% a success does not reset real failures either: fail a registration twice,
+    %% then deliver a forward; the two failures are still counted
+    other(fun() -> {error, connection_refused} end),
+    _ = yuzu_gw_upstream:proxy_register(#{info => #{}}),
+    _ = yuzu_gw_upstream:proxy_register(#{info => #{}}),
+    ?assertEqual(2, up_get(cb_failures)),
+    behave(fun(_, _, _) -> acked() end),
+    expedite(),
+    await(fun() -> c(forward_delivered) =:= 5 end),
+    ?assertEqual(2, up_get(cb_failures)),
+    ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
+    %% half_open with one endpoint: a delivered forward does not close the breaker, a
+    %% failed one does not reopen it, and none is the probe
+    _ = yuzu_gw_upstream:proxy_register(#{info => #{}}),
+    ?assertEqual(open, yuzu_gw_upstream:circuit_state()),
+    half_open(),
+    fwd(agent(20), 20),
+    await(fun() -> c(forward_delivered) =:= 6 end),
+    ?assertEqual(half_open, yuzu_gw_upstream:circuit_state()),
+    behave(fun(_, _, _) -> {error, connection_refused} end),
+    fwd(agent(21), 21),
+    await(fun() -> c(forward_retried) >= 6 end),
+    ?assertEqual(half_open, yuzu_gw_upstream:circuit_state()).
+
+held_frames_are_never_in_the_mailbox_or_the_state() ->
+    Pid = whereis(yuzu_gw_upstream),
+    ok = sys:suspend(Pid),
+    try
+        Secret = #{plugin => <<"__guard__">>, payload => <<"secret-payload">>,
+                   output => <<"secret-output">>},
+        ok = yuzu_gw_upstream:forward_guardian_message(agent(1), Secret),
+        {messages, Msgs} = process_info(Pid, messages),
+        ?assertMatch([{'$gen_cast', {guardian_wake, _, <<"agent-1">>}}], Msgs),
+        ?assertEqual(nomatch, string:find(lists:flatten(io_lib:format("~p", [Msgs])), "secret"))
+    after
+        ok = sys:resume(Pid)
+    end,
+    await(fun() -> c(forward_delivered) =:= 1 end),
+    %% the state and its status carry no frame, held or in flight
+    block_workers(),
+    fwd(agent(2), 2),
+    {W, _} = entered(),
+    State = sys:get_state(yuzu_gw_upstream),
+    Status = lists:flatten(io_lib:format("~p", [yuzu_gw_upstream:format_status(
+                                                  #{state => State})])),
+    ?assertEqual(nomatch, string:find(Status, "secret")),
+    ?assertEqual(nomatch, string:find(lists:flatten(io_lib:format("~p", [State])), "secret")),
+    release(W, acked()).
+
+upstream_kill_and_restart_loses_none() ->
+    restart_upstream([{guardian_forward_max_inflight, 4}]),
+    block_workers(),
+    Agents = [agent(I) || I <- lists:seq(1, 10)],
+    [fwd(A, I) || {I, A} <- lists:zip(lists:seq(1, 10), Agents)],
+    Old = [entered() || _ <- lists:seq(1, 4)],
+    barrier(),
+    ?assertEqual(10, held()),
+    Pid = whereis(yuzu_gw_upstream),
+    exit(Pid, kill),
+    await(fun() -> whereis(yuzu_gw_upstream) =:= undefined end),
+    %% everything is still in the table; four were in flight
+    ?assertEqual(10, held()),
+    ?assertEqual(4, length([E || E = #{in_flight := true} <- yuzu_gw_guardian_store:scan()])),
+    %% the restarted process answers at once
+    behave(fun(_, _, _) -> acked() end),
+    start_upstream(),
+    await(fun() -> c(forward_delivered) =:= 10 end),
+    ?assertEqual(10, c(forward_recovered)),
+    ?assertEqual(0, c(forward_lost)),
+    await(fun() -> held() =:= 0 end),
+    %% the old workers finish into nothing
+    [release(W, acked()) || {W, _} <- Old],
+    ?assertEqual(10, c(forward_accepted)),
+    assert_balanced().
+
+recovered_in_flight_twice_is_crashed() ->
+    restart_upstream([{guardian_forward_max_inflight, 4}]),
+    block_workers(),
+    fwd(agent(1), 1),
+    _ = entered(),
+    exit(whereis(yuzu_gw_upstream), kill),
+    await(fun() -> whereis(yuzu_gw_upstream) =:= undefined end),
+    %% restart once: the entry comes back with its attempts raised, and is sent again
+    start_upstream(),
+    _ = entered(),
+    ?assertEqual(1, c(forward_recovered)),
+    exit(whereis(yuzu_gw_upstream), kill),
+    await(fun() -> whereis(yuzu_gw_upstream) =:= undefined end),
+    %% restart twice: the entry that kept killing its sender is given up
+    start_upstream(),
+    await(fun() -> c(forward_lost, crashed) =:= 1 end),
+    ?assertEqual(0, held()),
+    release_blocked().
+
+wake_after_recovery_is_a_duplicate() ->
+    trip_open(),
+    fwd(agent(1), 1),
+    barrier(),
+    [#{seq := Seq}] = yuzu_gw_guardian_store:scan(),
+    %% a second process instance indexes it from the table; a wake for the same Seq
+    %% (as the stale cast of the first instance would be) must not queue it twice
+    exit(whereis(yuzu_gw_upstream), kill),
+    await(fun() -> whereis(yuzu_gw_upstream) =:= undefined end),
+    start_upstream(),
+    gen_server:cast(yuzu_gw_upstream, {guardian_wake, Seq, agent(1)}),
+    gen_server:cast(yuzu_gw_upstream, {guardian_wake, Seq, agent(1)}),
+    barrier(),
+    ?assertEqual(1, yuzu_gw_guardian_queue:size(up_get(gq))),
+    ?assertEqual(1, c(forward_recovered)).
+
+terminate_keeps_the_table() ->
+    trip_open(),
+    [fwd(agent(I), I) || I <- lists:seq(1, 3)],
+    barrier(),
+    stop_upstream(),
+    ?assertEqual(3, held()),
+    ?assertEqual(0, c(forward_lost)),
+    start_upstream(),
+    ?assertEqual(3, c(forward_recovered)).
+
+max_inflight_only_lowers() ->
+    restart_upstream([{guardian_forward_max_inflight, 7}]),
+    ?assertEqual(7, up_get(gwin)),
+    ?assertEqual(7, up_get(gwin_max)),
+    %% above the compile-time cap the key is invalid, so the cap stays
+    restart_upstream([{guardian_forward_max_inflight, 51}]),
+    ?assertEqual(?MAX_INFLIGHT, up_get(gwin)),
+    restart_upstream([{guardian_forward_max_inflight, 0}]),
+    ?assertEqual(?MAX_INFLIGHT, up_get(gwin)).
+
+reserved_streams_is_61() ->
+    ?assertEqual(61, yuzu_gw_upstream:reserved_streams()),
+    restart_upstream([{guardian_forward_max_inflight, 3}]),
+    ?assertEqual(61, yuzu_gw_upstream:reserved_streams()).
+
+classification() ->
+    C = fun yuzu_gw_upstream:classify_guardian_result/1,
+    ?assertEqual(delivered, C({ok, #{acknowledged => true}})),
+    ?assertEqual(delivered, C({ok, #{}})),
+    ?assertEqual(delivered, C({ok, not_a_map})),
+    ?assertEqual({retry, unacknowledged, unanswered}, C({ok, #{acknowledged => false}})),
+    ?assertEqual({retire, rejected}, C({local_error, {error, request_too_large}})),
+    [?assertEqual({retire, rejected}, C({error, {S, <<"m">>}})) ||
+        S <- [<<"3">>, <<"5">>, <<"6">>, <<"9">>, <<"11">>]],
+    ?assertEqual({retry, timeout, unanswered}, C({error, {<<"4">>, <<"m">>}})),
+    ?assertEqual({retry, transport, unanswered}, C({error, {<<"14">>, <<"m">>}})),
+    ?assertEqual({retry, stream_limit, unanswered}, C({error, {<<"8">>, <<"m">>}})),
+    ?assertEqual({retry, stream_limit, unanswered}, C({error, too_many_streams})),
+    ?assertEqual({retry, transport, unanswered}, C({error, {connection_lost, self()}})),
+    ?assertEqual({retry, transport, unanswered}, C({error, circuit_open})),
+    ?assertEqual({retry, transport, unanswered}, C({error, {internal, <<"connection_refused">>}})),
+    ?assertEqual({retry, timeout, unanswered}, C({error, {internal, <<"timeout">>}})),
+    [?assertEqual({retry, status, answered}, C({error, {S, <<"m">>}})) ||
+        S <- [<<"2">>, <<"13">>, <<"12">>, <<"7">>, <<"15">>, <<"16">>, <<"10">>]],
+    ?assertEqual({retry, transport, unanswered}, C({error, some_unknown_shape})).

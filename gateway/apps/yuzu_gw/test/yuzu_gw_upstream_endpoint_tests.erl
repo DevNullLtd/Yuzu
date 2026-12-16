@@ -80,10 +80,10 @@ real_channel_test_() ->
      {"the last gasp avoids nothing when no endpoint is closed and connected",
       {timeout, 60, fun last_gasp_plan_avoids_nothing_without_a_closed_endpoint/0}},
      {"a guardian forward is dropped, counted, while no endpoint is closed",
-      {timeout, 60, fun guardian_forward_dropped_with_no_closed_endpoint/0}},
+      {timeout, 60, fun guardian_forward_held_with_no_closed_endpoint/0}},
      {"the heartbeat flush avoids an endpoint whose breaker is open and takes no probe",
       {timeout, 60, fun heartbeat_flush_avoids_open_endpoint/0}},
-     {"a Guardian forward and a heartbeat flush that reach a hung endpoint are attempted once, never retried",
+     {"a Guardian send and a heartbeat flush that reach a hung endpoint are attempted once per call, never failed over",
       {timeout, 90, fun best_effort_calls_are_never_retried/0}},
      {"the gauges and counters of an endpoint move with its breaker and connection",
       {timeout, 60, fun metrics_follow_the_endpoint/0}}].
@@ -314,24 +314,31 @@ last_gasp_plan_avoids_nothing_without_a_closed_endpoint() ->
         ?assertMatch(#{avoid := [], targets := [1, 2]}, yuzu_gw_upstream:last_gasp_plan(#{1 => 0, 2 => 0}))
     end).
 
-guardian_forward_dropped_with_no_closed_endpoint() ->
+guardian_forward_held_with_no_closed_endpoint() ->
     with_world(#{threshold => 1, reset => 600, max_reset => 600}, fun() ->
         set_mode(a, hang), set_mode(b, hang),
         ok = drive_until(fun() -> lists:all(fun(S) -> S =/= closed end, states()) end, fun reg/0),
         ok = wait_until(fun() -> lists:member(half_open, states()) end),
         Test = self(),
-        Handler = {?MODULE, guardian_drop, erlang:unique_integer([positive])},
-        ok = telemetry:attach(Handler, [yuzu, gw, guardian, forward_dropped],
-                              fun(_E, _M, Meta, _C) -> Test ! {forward_dropped, Meta} end, undefined),
+        Handler = {?MODULE, guardian_hold, erlang:unique_integer([positive])},
+        ok = telemetry:attach_many(Handler,
+                                   [[yuzu, gw, guardian, forward_accepted],
+                                    [yuzu, gw, guardian, forward_lost],
+                                    [yuzu, gw, guardian, forward_dropped]],
+                                   fun(E, _M, Meta, _C) -> Test ! {guardian_event, lists:last(E), Meta} end,
+                                   undefined),
         try
             Before = counter({a, guardian}) + counter({b, guardian}),
-            %% The aggregate is half_open with no endpoint closed: the forward is dropped and
-            %% COUNTED at the gate. (Without the gate it would be counted accepted and then refused
-            %% locally with circuit_open; no listener sees either, so the counter is the evidence.)
-            yuzu_gw_upstream:forward_guardian_message(<<"agent-9">>, #{plugin => <<"__guard__">>}),
-            Meta = receive {forward_dropped, M} -> M after 5000 -> timeout end,
-            ?assertMatch(#{reason := <<"circuit_open">>}, Meta),
-            ?assertEqual(Before, counter({a, guardian}) + counter({b, guardian}))
+            %% The aggregate is half_open with two endpoints and none closed: the forward is
+            %% admitted to the hold and counted accepted, and it waits there. It is neither sent
+            %% (no call reaches an endpoint) nor lost.
+            ok = yuzu_gw_upstream:forward_guardian_message(<<"agent-9">>, #{plugin => <<"__guard__">>}),
+            ?assertEqual(forward_accepted, receive {guardian_event, N, _} -> N after 5000 -> timeout end),
+            _ = yuzu_gw_upstream:circuit_state(),
+            ?assertEqual(1, maps:get(count, yuzu_gw_guardian_store:counts())),
+            ?assertEqual(Before, counter({a, guardian}) + counter({b, guardian})),
+            receive {guardian_event, Other, _} -> erlang:error({unexpected_guardian_event, Other})
+            after 100 -> ok end
         after
             telemetry:detach(Handler)
         end
@@ -361,19 +368,26 @@ heartbeat_flush_avoids_open_endpoint() ->
         end
     end).
 
-%% A Guardian forward and a BatchHeartbeat flush are best effort and are never
-%% retried on another endpoint: each call that reaches the hung endpoint is one
-%% attempt, and the healthy endpoint sees only the calls that landed on it.
+%% A Guardian send and a BatchHeartbeat flush are never failed over to another
+%% endpoint inside one call: each call that reaches the hung endpoint is one
+%% attempt, and the healthy endpoint sees only the calls that landed on it. (The
+%% hold may send a failed forward again later, as a new call.)
 best_effort_calls_are_never_retried() ->
     with_world(#{threshold => 1000}, fun() ->
         set_mode(b, hang),
-        [yuzu_gw_upstream:forward_guardian_message(<<"agent-1">>, #{plugin => <<"__guard__">>})
-         || _ <- lists:seq(1, 6)],
+        %% One agent each: a held agent has one send in flight at a time.
+        [yuzu_gw_upstream:forward_guardian_message(<<"agent-", (integer_to_binary(I))/binary>>,
+                                                   #{plugin => <<"__guard__">>})
+         || I <- lists:seq(1, 6)],
         ok = wait_until(fun() -> calls(a) + calls(b) =:= 6 end),
         %% 6 forwards, 6 attempts, split by the round-robin: none was repeated.
         ?assertEqual(3, rpc_calls(a, guardian)),
         ?assertEqual(3, rpc_calls(b, guardian)),
-        %% Hold the window for a retry that would have shown up as a seventh call.
+        %% The hold re-sends a forward that failed (after its own backoff, on the next
+        %% endpoint in turn, never inside one call): take the held entries out so that
+        %% only this window's six sends are counted, then wait for the hung ones to end.
+        [yuzu_gw_guardian_store:delete(S) || #{seq := S} <- yuzu_gw_guardian_store:scan()],
+        ok = wait_until(fun() -> map_size(up_get(guardian_pids)) =:= 0 end),
         receive after 800 -> ok end,
         ?assertEqual(6, rpc_calls(a, guardian) + rpc_calls(b, guardian)),
         {ok, Buffer} = yuzu_gw_heartbeat_buffer:start_link(),
@@ -600,16 +614,27 @@ code_change_appends_the_endpoint_breakers() ->
     [{error, _} = reg() || _ <- [1, 2, 3]],
     ?assertEqual(open, yuzu_gw_upstream:circuit_state()),
     Live = sys:get_state(yuzu_gw_upstream),
-    Old = list_to_tuple(lists:droplast(tuple_to_list(Live))),
+    %% A state from before the endpoint breakers: the tuple cut before the eps field.
+    EpsIdx = up_index(eps),
+    Old = list_to_tuple(lists:sublist(tuple_to_list(Live), EpsIdx - 1)),
     {ok, New} = yuzu_gw_upstream:code_change(old, Old, []),
     ?assertEqual(tuple_size(Live), tuple_size(New)),
-    [Eps] = [element(I, New) || I <- [tuple_size(New)]],
+    Eps = element(EpsIdx, New),
     ?assertEqual([1], maps:keys(Eps)),
     %% The endpoint inherits the aggregate it was built from.
     {ep, <<"s1.example:50051">>, open, Failures, Gen, Cur, _Timer} = maps:get(1, Eps),
     ?assertEqual({up_get(cb_failures), up_get(cb_gen), up_get(cb_cur_timeout)},
                  {Failures, Gen, Cur}),
-    ?assertEqual([open], [S || #{state := S} <- yuzu_gw_upstream:endpoint_states()]).
+    ?assertEqual([open], [S || #{state := S} <- yuzu_gw_upstream:endpoint_states()]),
+    %% A state from before the Guardian hold (it has the endpoint breakers, and nothing after
+    %% them) gets an empty index and the full drain window.
+    Older = list_to_tuple(lists:sublist(tuple_to_list(Live), EpsIdx)),
+    {ok, Newer} = yuzu_gw_upstream:code_change(old, Older, []),
+    ?assertEqual(tuple_size(Live), tuple_size(Newer)),
+    ?assertEqual(maps:get(1, Eps), maps:get(1, element(EpsIdx, Newer))),
+    ?assertEqual(50, element(up_index(gwin), Newer)),
+    ?assertEqual(50, element(up_index(gwin_max), Newer)),
+    ?assertEqual(0, yuzu_gw_guardian_queue:size(element(up_index(gq), Newer))).
 
 %% The central guard. Crafted results are cast to the upstream with chosen endpoint
 %% and generation snapshots (what a caller would send), and the endpoint record is
@@ -938,6 +963,9 @@ with_world(Opts, Fun) ->
     stop_named(yuzu_gw_health),
     stop_named(yuzu_gw_heartbeat_buffer),
     yuzu_gw_test_upstream:stop_upstream(),
+    %% The Guardian hold table the supervisor owns in production.
+    yuzu_gw_guardian_store:delete_table(),
+    ok = yuzu_gw_guardian_store:ensure_table(),
     ok = yuzu_gw_test_listener:stop_channel(default_channel),
     {ok, _} = application:ensure_all_started(gun),
     {ok, _} = application:ensure_all_started(cowboy),
@@ -987,6 +1015,7 @@ with_world(Opts, Fun) ->
         stop_named(yuzu_gw_health),
         stop_named(yuzu_gw_heartbeat_buffer),
         yuzu_gw_test_upstream:stop_upstream(),
+        yuzu_gw_guardian_store:delete_table(),
         yuzu_gw_test_listener:stop_channel(default_channel),
         [catch yuzu_grpc_listener:stop(L) || L <- Listeners],
         catch ets:delete(?STUB),

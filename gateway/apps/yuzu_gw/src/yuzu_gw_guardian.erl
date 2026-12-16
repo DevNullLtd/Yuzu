@@ -11,9 +11,13 @@
 %%% upstream via GatewayUpstream.ForwardGuardianMessage instead.
 %%%
 %%% Kept deliberately thin and separate from yuzu_gw_agent (small-module
-%%% preference): classification + delegation only. The bounded, circuit-aware
-%%% RPC send lives in yuzu_gw_upstream where the breaker and channel already
-%%% live, so this module adds no new failure-handling surface.
+%%% preference): classification + delegation only. The frame is admitted, in the
+%%% calling process, to the hold table (yuzu_gw_guardian_store, owned by the
+%%% supervisor) by yuzu_gw_upstream:forward_guardian_message/2, which then wakes
+%%% the upstream process with the sequence number of the entry. The bounded,
+%%% circuit-aware RPC send, its retries and the counters of every outcome live in
+%%% yuzu_gw_upstream where the breaker and channel already live, so this module
+%%% adds no new failure-handling surface.
 %%%
 %%% SECURITY: AgentId is the gateway-asserted identity passed in by the caller
 %%% (the agent's bound gen_statem state), NEVER read from the frame — a
@@ -30,11 +34,13 @@
 %% reserved-name handling in agent.cpp).
 -define(GUARD_PLUGIN, <<"__guard__">>).
 
-%% @doc If ResponseFrame is a Guardian side-channel message, forward it
+%% @doc If ResponseFrame is a Guardian side-channel message, hold it for the
 %% upstream and return `forwarded`; otherwise return `passthrough` so the
-%% caller runs its normal command-correlation handling. Forwarding is
-%% fire-and-forget (a cast into yuzu_gw_upstream) so this never blocks the
-%% caller's gen_statem.
+%% caller runs its normal command-correlation handling. `forwarded` means the
+%% frame was taken over, not that it is stored: it is held until delivered or
+%% counted lost (a full hold counts it lost at once, with a reason). It never
+%% blocks the caller's gen_statem: the admission is an ETS write and the wake-up
+%% of the upstream process is a cast that carries no frame.
 -spec intercept(binary(), map()) -> forwarded | passthrough.
 intercept(AgentId, ResponseFrame) ->
     case is_guardian_frame(ResponseFrame) of

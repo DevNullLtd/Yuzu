@@ -1693,7 +1693,9 @@ format_status_shows_counts_not_requests() ->
                     {proxy_register, secret_req(2)},
                     {proxy_inventory, secret_req(3)},
                     {replay_sessions, [<<"fs-sess-4">>]},
-                    {'$gen_cast', {forward_guardian_message, <<"guardian-agent">>, secret_req(5)}}]],
+                    {'$gen_cast', {forward_guardian_message, <<"guardian-agent">>, secret_req(5)}},
+                    {guardian_result, self(), {ok, secret_req(6)}},
+                    {'$gen_cast', {guardian_wake, 7, <<"guardian-agent">>}}]],
     %% A message without a payload, and a state that is not the record, pass
     %% through safely.
     ?assertEqual(circuit_state,
