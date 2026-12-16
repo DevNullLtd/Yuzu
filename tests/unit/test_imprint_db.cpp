@@ -453,6 +453,23 @@ TEST_CASE("imprint db: a statement past the call deadline is interrupted and the
     CHECK((*again)->coverage(1).value().size() >= 600);
 }
 
+TEST_CASE("imprint db: the integrity check's deadline grows with the file", "[imprint][db][deadline]") {
+    static_assert(store_open_deadline(0) == kStoreOpenDeadline);
+    CHECK(store_open_deadline(1ull << 30) - kStoreOpenDeadline >= kStoreOpenDeadlinePerGiB);
+    CHECK(store_open_deadline(4ull << 30) - kStoreOpenDeadline >= 4 * kStoreOpenDeadlinePerGiB);
+    ScratchDir dir{"yuzu_test_imprint_open_scaled_"};
+    const auto path = dir.path / "imprint.db";
+    { REQUIRE(ImprintDb::open(path).has_value()); }
+    const auto size = std::filesystem::file_size(path);
+    std::vector<std::chrono::milliseconds> used;
+    OpenSeams seams;
+    seams.on_open_deadline = [&used](std::chrono::milliseconds allowed) { used.push_back(allowed); };
+    REQUIRE(ImprintDb::open(path, seams).has_value());
+    REQUIRE(used.size() == 1);
+    CHECK(used[0] == store_open_deadline(size)); // the size of the file being checked
+    CHECK(used[0] > kStoreOpenDeadline);
+}
+
 TEST_CASE("imprint db: an integrity check past its deadline fails the open and moves nothing",
           "[imprint][db][deadline]") {
     ScratchDir dir{"yuzu_test_imprint_open_deadline_"};

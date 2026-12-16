@@ -453,7 +453,12 @@ ImprintDb::open(const std::filesystem::path& configured, const OpenSeams& seams)
         seams.before_integrity_check();
 
     const auto checked_within = [&](sqlite3* handle) {
-        const auto until = std::chrono::steady_clock::now() + seams.open_deadline.value_or(kStoreOpenDeadline);
+        std::error_code size_ec;
+        const auto size = fs::file_size(path, size_ec);
+        const auto allowed = seams.open_deadline.value_or(store_open_deadline(size_ec ? 0 : size));
+        if (seams.on_open_deadline)
+            seams.on_open_deadline(allowed);
+        const auto until = std::chrono::steady_clock::now() + allowed;
         const yuzu::shared::ScopedProgressHandler limit{
             handle, [until] { return std::chrono::steady_clock::now() >= until; }};
         return check_integrity(handle);

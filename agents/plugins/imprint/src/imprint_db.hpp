@@ -82,14 +82,22 @@ struct SettingsChange {
     }
 };
 
-/// Fault points and clocks for the open path. Every member defaults to the production behaviour;
-/// production never sets one.
 /// How long one store call may wait for the store and run its statements, and how long the integrity check of
-/// an open may run. Past it the statement is interrupted and the call answers an error. A system call that
-/// itself blocks inside SQLite or the file system is not ended by either.
+/// an open may run (store_open_deadline). Past it the statement is interrupted and the call answers an error. A
+/// system call that itself blocks inside SQLite or the file system is not ended by either.
 inline constexpr std::chrono::milliseconds kStoreCallDeadline{30'000};
 inline constexpr std::chrono::milliseconds kStoreOpenDeadline{120'000};
+inline constexpr std::chrono::milliseconds kStoreOpenDeadlinePerGiB{120'000};
 
+/// The integrity check reads the whole file, so its deadline grows with the file: a healthy large store on a slow
+/// disk is not refused at every start. The base, plus kStoreOpenDeadlinePerGiB for each GiB and part of one.
+[[nodiscard]] constexpr std::chrono::milliseconds store_open_deadline(std::uint64_t file_bytes) noexcept {
+    constexpr std::uint64_t per_ms = (1ull << 30) / static_cast<std::uint64_t>(kStoreOpenDeadlinePerGiB.count());
+    return kStoreOpenDeadline + std::chrono::milliseconds{static_cast<std::int64_t>(file_bytes / per_ms)};
+}
+
+/// Fault points and clocks for the open path. Every member defaults to the production behaviour;
+/// production never sets one.
 struct OpenSeams {
     /// Called right before every sqlite3_open_v2 on the database name (a link swapped in after the
     /// last name check, which SQLITE_OPEN_NOFOLLOW closes).
@@ -114,8 +122,10 @@ struct OpenSeams {
     std::function<std::error_code(const std::filesystem::path&)> set_owner_only;
     /// Replaces kStoreCallDeadline.
     std::optional<std::chrono::milliseconds> call_deadline;
-    /// Replaces kStoreOpenDeadline.
+    /// Replaces the integrity check's deadline.
     std::optional<std::chrono::milliseconds> open_deadline;
+    /// Told the deadline each integrity check runs under.
+    std::function<void(std::chrono::milliseconds)> on_open_deadline;
     /// Called each time a statement of an opened store finds another connection holding the file, before the
     /// wait.
     std::function<void()> on_busy_wait;
