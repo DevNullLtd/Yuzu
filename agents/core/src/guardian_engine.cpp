@@ -375,11 +375,12 @@ std::optional<std::string> guardian_seed_baseline(IJournalStore& kv, const std::
 /// read REFUSES the write and returns Failed (#9077, owner ruling 2026-12-15, reversing the
 /// earlier "write anyway" decision of #8019): the seed read and this re-check both failing is
 /// exactly the case the guard exists for, and the write that would follow is the
-/// one that can permanently replace a good record with drifted content. Nothing
-/// is lost by refusing: the Spark persister keeps a Failed capture staged and
+/// one that can permanently replace a good record with drifted content. On Spark
+/// nothing is lost by refusing: the persister keeps a Failed capture staged and
 /// retries it once the store reads again (an intact record then Refuses it, an
-/// absent one is written), and on the legacy path it heals at the next arm, which
-/// seeds from the intact record. The live rule keeps judging against its fresh
+/// absent one is written). On the legacy path the capture itself is dropped (the
+/// FileGuard fires on_baseline once and discards the outcome): the next arm seeds
+/// from the intact record if one is readable, else captures the file afresh. The live rule keeps judging against its fresh
 /// capture until that re-arm (the refused window).
 BaselinePersistOutcome guardian_persist_baseline(IJournalStore* kv, const std::string& rule_id,
                                                  const std::string& fingerprint,
