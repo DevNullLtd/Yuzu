@@ -25,6 +25,7 @@
 #include "sweep_audit_queue.hpp"
 #include "response_export_metrics.hpp"
 #include <yuzu/secure_zero.hpp>
+#include <yuzu/version.hpp> // four-eyes P1: the build recorded in four_eyes_state
 #include <yuzu/tls_policy.hpp> // #4722: shared TLS 1.2 cipher allow-list
 #include "bundled_content.hpp"
 #include "cert_reloader.hpp"
@@ -370,6 +371,7 @@
 
 #include "event_bus.hpp"
 #include "agent_registry.hpp"
+#include "four_eyes_state.hpp"
 #include "agent_service_impl.hpp"
 #include "agent_reregistration_apply.hpp"
 #include "agent_witnessed_leaf.hpp"
@@ -8254,6 +8256,21 @@ public:
                               "created/opened)");
                 startup_failed_ = true;
             } else {
+                // Four-eyes P1 (ADR-1009 ruling (c)): the durable state lives in this store's
+                // schema (migration v5), so it boots here, before any dispatching thread
+                // starts. A refusal (row unreadable, row on without the flag, a failed
+                // acknowledged disable) stops the server non-zero. four_eyes_state.hpp.
+                four_eyes_state_ = std::make_unique<FourEyesState>(
+                    *pg_pool_, audit_store_.get(), &metrics_,
+                    FourEyesState::Options{
+                        .flag_on = cfg_.four_eyes_mandatory,
+                        .acknowledge_disable = cfg_.four_eyes_acknowledge_disable,
+                        .build = std::string(yuzu::kFullVersionString),
+                    });
+                if (four_eyes_state_->boot())
+                    startup_failed_ = true;
+                else
+                    four_eyes_state_->start();
                 legacy_sqlite_probe::warn_if_legacy_rows(cfg_.db_dir() / "instructions.db",
                                                          "ApprovalManager", {"approvals"});
                 // #6062: a precondition denial is counted and audited at the store, for
@@ -12922,6 +12939,11 @@ public:
         spdlog::info("Shutting down server: joining policy-eval/pre-flight/"
                      "quarantine/schedule background threads...");
 
+        // Four-eyes P1: stop the state refresh thread (it uses pg_pool_ and audit_store_).
+        // mode() stays readable after this and only ever moves toward enforcing.
+        if (four_eyes_state_)
+            four_eyes_state_->stop();
+
         // Join the policy evaluation thread (uses policy_evaluator_ +
         // stores + the dispatch path — stop before teardown).
         if (policy_eval_thread_.joinable()) {
@@ -16018,6 +16040,12 @@ private:
         return admitted;
     }
 
+    /// Four-eyes P1: the enforcing decision every production chokepoint call passes. A missing
+    /// state object (the store never opened) reads as `StateUnknown`, which enforces: never off.
+    [[nodiscard]] yuzu::server::FourEyesMode four_eyes_mode() const noexcept {
+        return four_eyes_state_ ? four_eyes_state_->mode() : yuzu::server::FourEyesMode::StateUnknown;
+    }
+
     std::expected<detail::ClassifiedCommand, detail::DispatchDenial> build_classified_command(
         const yuzu::server::DispatchCaller& caller, const std::string& plugin,
         const std::string& action, const std::string& command_id,
@@ -16031,7 +16059,8 @@ private:
                             yuzu::server::authz::Operation op) {
                 return dispatch_has_permission(principal, securable, op, caller.service_scoped);
             },
-            &parameters); // sg10: the send path always passes the parameters (param-escalated securable)
+            &parameters, // sg10: the send path always passes the parameters (param-escalated securable)
+            four_eyes_mode()); // four-eyes P1: every production call passes the live mode
 
         if (!decision) {
             const auto& denial = decision.error();
@@ -20380,6 +20409,28 @@ private:
                                      /*broadcast_on_none=*/false);
         };
 
+        // Four-eyes P1 (ADR-1009): the quarantine reconciler's OWN dispatch closure, the fifth
+        // approval-provenance stamping site (dispatch_caller.hpp). Same seam as
+        // command_dispatch_fn; the only difference is `StoredContainmentReplay`, which lets the
+        // chokepoint send a firewall containment pair while four-eyes is enforcing, so a stored
+        // quarantine keeps being re-applied and an owed release keeps being sent. Every other
+        // pair from this caller is refused while enforcing (four_eyes_gate.hpp). Not enforcing,
+        // it is byte-for-byte command_dispatch_fn. The whitelist it sends is the STORED one
+        // (quarantine_reapply.hpp), never a caller value.
+        auto quarantine_replay_dispatch_fn =
+            [this](const std::string& plugin, const std::string& action,
+                   const std::vector<std::string>& agent_ids, const std::string& scope_expr,
+                   const std::unordered_map<std::string, std::string>& parameters,
+                   const std::string& execution_id) -> yuzu::server::ConfinedDispatchOutcome {
+            return dispatch_confined(
+                plugin, action, agent_ids, scope_expr, parameters, execution_id,
+                yuzu::server::DispatchCaller{
+                    .system = true,
+                    .approval_provenance =
+                        yuzu::server::ApprovalProvenance::StoredContainmentReplay},
+                /*broadcast_on_none=*/false);
+        };
+
         // #1788 / CDX-R7-02 / K-R7-02: the operator-facing confined entry.
         // Identical to command_dispatch_fn but carries the caller (identity +
         // Execution:Execute visible set) so every operator dispatch surface —
@@ -21141,7 +21192,7 @@ private:
                 .registry = &registry_,
                 .metrics = &metrics_,
                 .audit_store = audit_store_.get(),
-                .dispatch_fn = command_dispatch_fn,
+                .dispatch_fn = quarantine_replay_dispatch_fn,
                 .now_fn = {},
                 // governance Gate 5 (chaos-injector, Finding 4b): lets a
                 // shutdown request stop tick()'s reconcile loop from
@@ -24910,7 +24961,8 @@ private:
                     [this, &caller](std::string_view principal, std::string_view securable,
                                     yuzu::server::authz::Operation op) {
                         return dispatch_has_permission(principal, securable, op, caller.service_scoped);
-                    });
+                    },
+                    /*parameters=*/nullptr, four_eyes_mode()); // four-eyes P1: the live mode
                 if (!decision)
                     return decision;
                 const yuzu::server::detail::KillSwitchFn action_allowed =
@@ -28071,6 +28123,13 @@ private:
     /// plus the same closures). The initialiser is `kInitialCollationGate` (Unproven), never
     /// Trusted. tests/test_pg_collation_check_wiring_lexical.py pins the order and the initialiser.
     std::atomic<pg::CollationGate> collation_gate_{pg::kInitialCollationGate};
+    /// Four-eyes P1 (ADR-1009): the durable four-eyes state and the enforcing decision every
+    /// dispatch reads through `four_eyes_mode()`. Declared after pg_pool_ (which it borrows) and
+    /// before every dispatching borrower. Its refresh thread also uses audit_store_ (declared
+    /// later), so stop() stops it before any store is torn down. Built and booted right after the
+    /// approval store opens (its table is that store's migration v5); null until then, and null
+    /// reads as `StateUnknown` (enforce), never as off.
+    std::unique_ptr<FourEyesState> four_eyes_state_;
     /// The bulk device-CI read's concurrency cap (#7949/#7951, bulk_read_slots.hpp): ONE instance
     /// shared by `hardware_routes_` (`Deps::ci_read_slots`) and `mcp_server_`
     /// (`ToolDeps::ci_read_slots`), so REST and MCP draw on the same slots. It holds no store

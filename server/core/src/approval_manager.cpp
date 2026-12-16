@@ -617,6 +617,18 @@ const std::vector<pg::PgMigration>& migrations() {
          "UPDATE approvals SET definition_id = replace(definition_id, "
          "'crossplatform.tar.', 'crossplatform.echo.') WHERE definition_id LIKE 'crossplatform.tar.%';"
          "UPDATE approvals SET target_plugin = 'echo' WHERE target_plugin = 'tar';"},
+        // v5 (four-eyes P1, ADR-1009 ruling (c)): the durable four-eyes state. ONE row (id 1),
+        // read and written only by FourEyesState (four_eyes_state.cpp), every write inside one
+        // transaction with its critical audit row. No row reads as off. Additive; nothing in this
+        // file reads or writes the table.
+        {5,
+         "CREATE TABLE IF NOT EXISTS four_eyes_state ("
+         "  id          SMALLINT PRIMARY KEY CHECK (id = 1),"
+         "  enforcing   BOOLEAN  NOT NULL,"
+         "  since_ms    BIGINT   NOT NULL,"
+         "  build       TEXT     NOT NULL DEFAULT '',"
+         "  changed_by  TEXT     NOT NULL DEFAULT ''"
+         ");"},
     };
     return kMigrations;
 }

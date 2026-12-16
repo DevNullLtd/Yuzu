@@ -50,7 +50,7 @@
 // (ADR-3011: a secret reference that is not configured, a secret that could not be read)
 // arrive ONLY here. `zero_reach_denial(reason)` maps the refusal's ONE class
 // (`dispatch_denial_class`) to the answer: a permission-class refusal is 403 with the token
-// `dispatch_denied` and is permanent; a caller-mistake refusal is 400 with the denial's own
+// `dispatch_denied` (four-eyes `second_person_required` keeps its own token) and is permanent; a caller-mistake refusal is 400 with the denial's own
 // reason token and is permanent; a server-fault refusal is 500 with its own token and is
 // retryable. Every `Denied` arm reads it, and for the two non-permission classes takes its
 // message and remediation from `describe_dispatch_denial` (`dispatch_denial_text.hpp`).
@@ -221,20 +221,24 @@ enum class ZeroReachCause {
 }
 
 /// How a `ZeroReachCause::Denied` answers, decided by the refusal's ONE class
-/// (`dispatch_denial_class`). Pure and total: a new `DispatchDenialReason` is a build failure in
+/// (`dispatch_denial_class`), except that `second_person_required` keeps its own token. Pure and total: a new `DispatchDenialReason` is a build failure in
 /// that function, never a silent 403 here.
 struct ZeroReachDenial {
     DispatchDenialClass cls;
     int status;               ///< 403 permission, 400 invalid params, 500 internal
     bool retryable;           ///< true only for the internal class (a failed read can succeed later)
-    std::string_view token;   ///< `dispatch_denied` for the permission class, else the denial's own token
+    std::string_view token;   ///< `dispatch_denied` for the permission class (except `second_person_required`), else the denial's own token
 };
 
 [[nodiscard]] constexpr ZeroReachDenial
 zero_reach_denial(detail::DispatchDenialReason reason) noexcept {
     const DispatchDenialClass cls = dispatch_denial_class(reason);
+    // Four-eyes P1: `second_person_required` is in the permission class (403, permanent) but is
+    // not a grant verdict, so it keeps its own token: a caller told `dispatch_denied` would look
+    // for a missing grant.
     return {cls, denial_http_status(cls), cls == DispatchDenialClass::kInternal,
-            cls == DispatchDenialClass::kPermissionDenied
+            cls == DispatchDenialClass::kPermissionDenied &&
+                    reason != detail::DispatchDenialReason::SecondPersonRequired
                 ? zero_reach_token(ZeroReachCause::Denied)
                 : detail::to_string(reason)};
 }

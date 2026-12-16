@@ -26,7 +26,7 @@ namespace yuzu::server {
 
 /// #1398: whether a dispatch is provably covered by an existing approval
 /// decision — see `DispatchCaller::approval_provenance`'s doc comment below
-/// for the full contract (the three closed stamping sites). A free enum,
+/// for the full contract (the closed list of stamping sites). A free enum,
 /// not nested in `DispatchCaller`, so `ApprovalProvenance::Ticket` reads the
 /// same way `ExecuteGate::AdminOrApproval` (`command_capability.hpp`) does
 /// at every comparison site.
@@ -34,6 +34,13 @@ enum class ApprovalProvenance : uint8_t {
     None,
     Ticket,
     GovernedPipeline,
+    /// Four-eyes P1: the quarantine containment reconciler replaying a STORED quarantine record
+    /// (re-apply, owed release, exception convergence). Stamping site 5 below. It is NOT an
+    /// approval of anything: it admits only a system caller, only a containment pair
+    /// (`yuzu::protective::is_firewall_control_plugin`), and only at the four-eyes check of the
+    /// dispatch chokepoint (`four_eyes_gate.hpp`). The `ExecuteGate` arms do not count it as
+    /// approval provenance.
+    StoredContainmentReplay,
 };
 
 /// The caller behind a confined dispatch. `principal`/`principal_role` are
@@ -93,7 +100,7 @@ struct DispatchCaller {
     /// Decision 5) — deliberately a DISTINCT value from `Ticket` so neither
     /// an audit reader nor a future maintainer can mistake one for the
     /// other. Trust-by-construction, exactly like `system` above: set ONLY
-    /// at these four production sites, closed list —
+    /// at these five production sites, closed list —
     ///   1. `CommandOutboxDelivery::deliver` (`command_outbox_delivery.cpp`,
     ///      WS-3 3.3) — `Ticket` when the outbox occurrence carries a non-empty
     ///      `approval_id`, `None` otherwise. This SUPERSEDES the former
@@ -159,8 +166,17 @@ struct DispatchCaller {
     ///      turn). The stamp is set after the claim and before the dispatch, and nothing is
     ///      consumed on this path. A job with no approval id is never stamped: the chokepoint
     ///      judges its creator's administrator role.
+    ///   5. The quarantine containment reconciler's dispatch closure
+    ///      (`ServerImpl`, server.cpp, the `QuarantineContainmentReconciler::Deps::dispatch_fn` it
+    ///      wires) — `StoredContainmentReplay`, on a `.system = true` caller, for every dispatch the
+    ///      reconciler makes. Every such dispatch is a firewall containment pair built from the
+    ///      stored record (`redispatch_stored_containment`, the owed release, the status reads).
+    ///      While four-eyes is enforcing it is the only provenance that admits an in-scope row, and
+    ///      only a containment pair under a system caller; it is not an exemption from RBAC or
+    ///      classification. `BoundRedemption` and `EmergencyContainment` are later four-eyes
+    ///      values and are NOT in this enum yet: each arrives with its own stamping site.
     /// `BundleOrchestrator::dispatch()` (`bundle_orchestrator.cpp`) is NOT a
-    /// fifth stamping site — it is a pass-through conduit. MCP `execute_bundle`
+    /// stamping site — it is a pass-through conduit. MCP `execute_bundle`
     /// derives provenance at site 2 above (via `approval_ticket_just_consumed`)
     /// and threads it in as a parameter, same as `principal`/`exec_visible`.
     /// REST `execute_bundle` (`rest_api_v1.cpp`) stamps NOTHING: it threads only
