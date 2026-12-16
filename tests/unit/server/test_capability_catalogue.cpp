@@ -785,7 +785,7 @@ TEST_CASE("capability catalogue: process_introspect.inspect pins its exact class
     check_row(*classified);
 }
 
-/// Exact-row pin for `files.search` and `.package_files`: dispatched under the existing
+/// Exact-row pin for the `files` rows. `search` and `package_files`: dispatched under the existing
 /// `FileRetrieval` securable with AdminOrApproval (NOT the single-target Forensics securable, so a
 /// search stays launchable at a group or the fleet), High risk, and ordinary stored rows. The
 /// generic invariants accept ANY seeded securable and ANY stored-row tier, so without this pin a
@@ -793,10 +793,10 @@ TEST_CASE("capability catalogue: process_introspect.inspect pins its exact class
 /// parameter only: `package_files` declares none, so each of its calls is approved on its own.
 /// Checked on the fragment AND as the composed registry classifies it. One row covers each action
 /// at the top tier; contents or a hash would be a new action.
-TEST_CASE("capability catalogue: files.search and .package_files pin their exact classification",
+TEST_CASE("capability catalogue: the files rows pin their exact classification",
           "[server][dispatch][capability]") {
     const auto rows = capdecls::plugin_action_catalogue_files();
-    REQUIRE(rows.size() == 2);
+    REQUIRE(rows.size() == 18);
     const auto check_row = [](const CommandCapability& r, std::string_view action,
                               std::string_view continuation) {
         CHECK(r.plugin == "files");
@@ -824,6 +824,21 @@ TEST_CASE("capability catalogue: files.search and .package_files pin their exact
         const auto classified = registry.classify("files", action);
         REQUIRE(classified.has_value());
         check_row(*classified, action, continuation);
+    }
+    // The actions on one path: the same securable and tier; the ones that create, change or hash a
+    // set of files wait for an administrator or an approval.
+    const std::array<std::string_view, 7> gated{"create_temp", "create_temp_dir", "find_by_hash",
+                                                "replace",     "write_content",   "append",
+                                                "delete_lines"};
+    for (std::size_t i = expected.size(); i < rows.size(); ++i) {
+        const auto& r = rows[i];
+        INFO("action=" << r.action);
+        CHECK(r.plugin == "files");
+        CHECK(r.securable == "FileRetrieval");
+        CHECK(r.stored_rows == StoredRowTier::Ordinary);
+        CHECK(r.continuation_param.empty());
+        CHECK((r.execute_gate == ExecuteGate::AdminOrApproval) ==
+              (std::ranges::find(gated, r.action) != gated.end()));
     }
 }
 

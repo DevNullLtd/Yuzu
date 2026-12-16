@@ -1,5 +1,5 @@
 /**
- * test_files_actions.cpp -- Unit tests for filesystem plugin new actions
+ * test_files_actions.cpp -- Unit tests for files plugin new actions
  *
  * Tests the helper functions (glob_match, has_nested_quantifiers,
  * atomic_write_file) and core file operation logic (search, replace,
@@ -177,7 +177,7 @@ bool has_nested_quantifiers(std::string_view pattern) {
 }
 
 // atomic_write_file: thin adapter over the production shared primitive (same
-// owner_only_mode=false policy the filesystem plugin uses).
+// owner_only_mode=false policy the files plugin uses).
 bool atomic_write_file(const fs::path& target, std::string_view content) {
     return yuzu::shared::write_file_atomic(target, content, {.owner_only_mode = false}).has_value();
 }

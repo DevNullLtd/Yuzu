@@ -16,11 +16,11 @@ compile-time check that every row carries the flag, and for the two rows the own
 read) and survey_cancel (Infrastructure Write, no approval).
 
 Pinned over server/core/src (comments stripped): the enum and its ordinary default, the one derivation, the
-two catalogue defect rules and the three properties of EACH files row (the fragment holds exactly
-FILE_SEARCH_ROWS rows, and each states each property once), its all-Ordinary assert, the row count and the
+two catalogue defect rules and the properties of each files row (the fragment holds exactly
+FILES_ROWS rows, each states its plugin and securable once, and each search row its gate), its all-Ordinary assert, the row count and the
 two new rows of the interaction fragment; the tier flag named only in the enum, the derivation and the three
 fragments; the plugin named by a string literal only in its fragment, the
-enablement table and the action descriptions (a name-keyed special case, or a seed for the plugin in
+enablement table, the action descriptions and the result-column table (a name-keyed special case, or a seed for the plugin in
 server.cpp, is a second path around the set); no second-tier or new-audit-verb spelling. The four
 `unrestricted_internal_consumer()` sites stay pinned, per site, by tests/test_response_store_read_tripwire.py.
 
@@ -62,6 +62,7 @@ RUNNER_CPP = os.path.join(SRC, "file_search_job_runner.cpp")
 ROUTES_CPP = os.path.join(SRC, "file_search_job_routes.cpp")
 MCP_CPP = os.path.join(SRC, "mcp_file_search_job.cpp")
 DESCRIPTIONS = os.path.join(SRC, "agent_registry.cpp")
+COLUMNS = "server/core/src/result_parsing.hpp"
 HINT = (" (this gate pins which stored rows are in the Forensics read tier; if the rule was legitimately "
         "changed, update docs/authz-model.md section 4 and the routed-concerns Forensics-tier row first, "
         "then tests/test_stored_row_tier_tripwire.py)")
@@ -165,13 +166,21 @@ IN_FUNCTION: list[tuple[str, str, str, str, str, int, str]] = [
 # A "row-" statement is required once in EACH catalogue row, not once in the fragment. A row is an
 # innermost brace block naming `.plugin` or `.action`; their number is pinned, so an added or lost row
 # is acknowledged here.
-FILE_SEARCH_ROWS = 2
+FILES_ROWS = 18
+# The gate statement is the two search rows' rule; the actions on one path are gated row by row
+# (pinned exactly by tests/unit/server/test_capability_catalogue.cpp).
+SEARCH_ROW = re.compile(r'\.action="(?:search|package_files)",')
 ROW_BLOCK = re.compile(r"\{[^{}]*\}")
 ROW_MARK = re.compile(r"\.(?:plugin|action)=")
 
 
 def catalogue_rows(text: str) -> list[re.Match[str]]:
     return [m for m in ROW_BLOCK.finditer(text) if ROW_MARK.search(m.group())]
+
+
+def rule_rows(rid: str, text: str) -> list[re.Match[str]]:
+    """The rows a "row-" statement must appear in."""
+    return [m for m in catalogue_rows(text) if rid != "row-gate" or SEARCH_ROW.search(m.group())]
 
 
 # Spellings that must NOT occur anywhere under server/core/src (a second tier, a new audit verb).
@@ -186,7 +195,8 @@ FORBIDDEN: list[tuple[str, str, str]] = [
 
 # The files that may name the tier flag, and the files that may name the plugin by a string literal.
 TIER_FLAG_FILES = frozenset({CAP_HPP, SET_HPP, FRAGMENT, INTERACTION_FRAGMENT, CERT_FRAGMENT})
-PLUGIN_NAME_FILES = frozenset({FRAGMENT, ENABLEMENT, DESCRIPTIONS})
+# The result-column table names it too: how rows are drawn, never who may read them.
+PLUGIN_NAME_FILES = frozenset({FRAGMENT, ENABLEMENT, DESCRIPTIONS, COLUMNS})
 TIER_FLAG = re.compile(r"\bStoredRowTier\b|\bstored_rows\b")
 # A quote, or the raw-string opener `"(`, then the name closed again or followed by an action, in any case: a
 # SQL literal ('files' inside a string), a case variant, R"(files)" and "files.search" are all names; a
@@ -270,13 +280,13 @@ def problems(texts: dict[str, str]) -> list[tuple[str, str]]:
         if text is None:
             found.append((rid, f"{path} is missing: {why}{HINT}"))
         elif rid.startswith("row-"):
-            if any(m.group().count(needle) != 1 for m in catalogue_rows(text)) or needle not in text:
+            if any(m.group().count(needle) != 1 for m in rule_rows(rid, text)) or needle not in text:
                 found.append((rid, f"{path}: not every row holds `{snippet}` exactly once: {why}{HINT}"))
         elif needle not in text:
             found.append((rid, f"{path} no longer holds `{snippet}`: {why}{HINT}"))
     rows = len(catalogue_rows(texts.get(FRAGMENT, "")))
-    if rows != FILE_SEARCH_ROWS:
-        found.append(("row-count", f"{FRAGMENT} holds {rows} catalogue rows, expected {FILE_SEARCH_ROWS}{HINT}"))
+    if rows != FILES_ROWS:
+        found.append(("row-count", f"{FRAGMENT} holds {rows} catalogue rows, expected {FILES_ROWS}{HINT}"))
     for rid, pattern, why in FORBIDDEN:
         for path, text in sorted(texts.items()):
             if re.search(pattern, text):
@@ -314,7 +324,7 @@ def selftest() -> int:
             expect(False, f"{rid}: the statement does not match the real source (stale snippet)")
             continue
         if rid.startswith("row-"):
-            for i, row in enumerate(catalogue_rows(text)):
+            for i, row in enumerate(rule_rows(rid, text)):
                 cut = row.group().replace(needle, "", 1)
                 deleted = dict(base, **{path: text[:row.start()] + cut + text[row.end():]})
                 expect(cut != row.group() and rid in ids(deleted),
@@ -329,11 +339,11 @@ def selftest() -> int:
     # A lost row, and an added row that states none of the properties.
     fragment = base.get(FRAGMENT, "")
     rows = catalogue_rows(fragment)
-    expect(len(rows) == FILE_SEARCH_ROWS, "the row finder must see every files row")
+    expect(len(rows) == FILES_ROWS, "the row finder must see every files row")
     for i, row in enumerate(rows):
         lost = dict(base, **{FRAGMENT: fragment[:row.start()] + fragment[row.end():]})
         expect("row-count" in ids(lost), f"row-count: losing row {i} was NOT detected")
-    bare = ids(dict(base, **{FRAGMENT: fragment + canonical('{.action = "x",}')}))
+    bare = ids(dict(base, **{FRAGMENT: fragment + canonical('{.action = "search",}')}))
     expect({"row-count", "row-plugin", "row-dispatch-securable", "row-gate"} <= bare,
            "row-*: an added row without the statements was NOT detected")
 

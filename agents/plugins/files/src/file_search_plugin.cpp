@@ -1,6 +1,6 @@
 /**
- * file_search_plugin.cpp -- on-demand, resumable search of the local disks by leaf name, and where one
- * package's files are.
+ * file_search_plugin.cpp -- the files plugin: on-demand, resumable search of the local disks by
+ * leaf name, where one package's files are, and the actions on one path (files_actions.cpp).
  *
  * Actions:
  *   "search" -- root (mandatory: an absolute path, or * for every local volume), pattern (mandatory, leaf-name glob), kinds (files, directories
@@ -10,6 +10,10 @@
  *   "package_files" -- package (mandatory, one name per call), offset and list (to continue a cut answer).
  *               The files the dpkg and rpm databases list for the package, each with its size, time and
  *               extents. Linux only: macOS and Windows answer unsupported. No cursor.
+ *   "exists", "list_dir", "file_hash", "create_temp", "create_temp_dir", "read", "get_acl",
+ *   "get_signature", "find_by_hash", "search_dir", "get_version_info", "search_content", "replace",
+ *   "write_content", "append", "delete_lines" -- execute_file_action (files_actions.hpp), one call
+ *               per command. init captures the agent's reserved paths before any of them can run.
  *
  * Wire rows (file_search_rows.hpp): match, extents, version (only with a filter), volume, gap, coverage and
  * cursor rows, then exactly one `search` trailer last; package_files adds package and files rows and has no
@@ -22,12 +26,13 @@
  * a complete, stable shape. The plugin is ON by default on every OS (the
  * per-plugin kill switch still turns it off).
  *
- * THIS TU holds the descriptors, init (the module pin and the context the heartbeat keys are written
+ * THIS TU holds the two search descriptors (the path actions declare theirs in files_actions.cpp), init (the module pin and the context the heartbeat keys are written
  * through), shutdown (stop and a bounded quiesce) and the two hooks a finished slice triggers: the heartbeat
  * counters and the log line. The execute body and its one try/catch are in file_search_execute.hpp
  * (package_files: both in file_search_package.hpp), the search's state machine in file_search_driver.hpp,
  * the process-wide slot and the worker runner in file_search_shell.cpp and the operating system in
- * file_search_posix.cpp and file_search_win.cpp.
+ * file_search_posix.cpp and file_search_win.cpp. The actions on one path are in files_actions.cpp; an
+ * exception from one of them is contained here.
  *
  * THE MODULE PIN. A slice that times out leaves its worker thread running, and that worker runs this
  * plugin's own code (the walk is compiled into it). Unloading the module under it would unmap code that is
@@ -47,7 +52,9 @@
 
 #include "file_search_execute.hpp"
 #include "file_search_package.hpp"
+#include "files_actions.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -173,6 +180,16 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     },
 };
 
+/// The two search rows above, then the actions on one path, declared beside their code.
+std::array<YuzuActionDescriptor, 2 + yuzu::filesystem::kFileActionCount>
+all_descriptors() noexcept {
+    std::array<YuzuActionDescriptor, 2 + yuzu::filesystem::kFileActionCount> all{};
+    const auto rest = yuzu::filesystem::file_action_descriptors();
+    std::copy(rest.begin(), rest.end(),
+              std::copy(std::begin(kActionDescriptors), std::end(kActionDescriptors), all.begin()));
+    return all;
+}
+
 // ---- in-flight calls and the shutdown quiesce ----
 
 std::atomic<int> g_in_flight{0};
@@ -273,24 +290,45 @@ void pin_anchor() noexcept {} // an address inside this module
 
 } // namespace
 
-class FileSearchPlugin final : public yuzu::Plugin {
+class FilesPlugin final : public yuzu::Plugin {
 public:
     std::string_view name() const noexcept override { return "files"; }
     std::string_view version() const noexcept override { return "1.0.0"; }
     std::string_view description() const noexcept override {
-        return "On-demand, resumable search of the local disks by file or directory name, and on Linux where "
-               "the files of a package are; names, types, sizes, times and extents, and with a filter the version "
-               "and product a file's header declares";
+        return "Files on the local disks: a resumable search by name, the files of a Linux "
+               "package, and reading, "
+               "hashing and editing files by path";
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"search", "package_files", nullptr};
+        static const char* acts[] = {"search",
+                                     "package_files",
+                                     "exists",
+                                     "list_dir",
+                                     "file_hash",
+                                     "create_temp",
+                                     "create_temp_dir",
+                                     "read",
+                                     "get_acl",
+                                     "get_signature",
+                                     "find_by_hash",
+                                     "search_dir",
+                                     "get_version_info",
+                                     "search_content",
+                                     "replace",
+                                     "write_content",
+                                     "append",
+                                     "delete_lines",
+                                     nullptr};
         return acts;
     }
 
-    const YuzuActionDescriptor* action_descriptors() const noexcept override { return kActionDescriptors; }
+    const YuzuActionDescriptor* action_descriptors() const noexcept override {
+        static const auto all = all_descriptors();
+        return all.data();
+    }
     size_t action_descriptor_count() const noexcept override {
-        return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
+        return 2 + yuzu::filesystem::kFileActionCount;
     }
 
     yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
@@ -299,6 +337,8 @@ public:
         if (!fs_plugin::init_cursor_key())
             return std::unexpected(yuzu::PluginError{1, "files: the cursor key could not be drawn"});
         fs_plugin::clear_stop();
+        // Before any dispatch: the file actions refuse the agent's own data, log and key paths.
+        yuzu::filesystem::init_reserved_set(ctx);
         const std::lock_guard<std::mutex> lock(g_heartbeat_mutex);
         g_plugin_ctx = ctx.raw();
         // "Since the agent started": the KV is a file that outlives the process and the totals restart at
@@ -312,6 +352,7 @@ public:
         return {};
     }
 
+    // The reserved set is deliberately not cleared here: a call racing shutdown must still refuse.
     void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {
         {
             const std::lock_guard<std::mutex> lock(g_heartbeat_mutex);
@@ -329,12 +370,22 @@ public:
             return fs_plugin::execute_package_files(ctx, params.get("package"), params.get("offset"),
                                                     params.get("list"), &fs_plugin::run_live_package_slice,
                                                     &after_package_slice, fs_plugin::kExceptionProvenance);
-        return fs_plugin::execute_search(ctx, action, params.get("root"), params.get("pattern"),
-                                         params.get("kinds"), params.get("cursor"), &fs_plugin::os_name_semantics,
-                                         &fs_plugin::run_live_slice, &after_slice, fs_plugin::kExceptionProvenance,
-                                         &fs_plugin::os_normalise_root, params.get("version"), params.get("product"),
-                                         fs_plugin::os_product_filter_supported(), params.get("approval_binding"));
+        if (action == fs_plugin::kSearchAction)
+            return fs_plugin::execute_search(
+                ctx, action, params.get("root"), params.get("pattern"), params.get("kinds"),
+                params.get("cursor"), &fs_plugin::os_name_semantics, &fs_plugin::run_live_slice,
+                &after_slice, fs_plugin::kExceptionProvenance, &fs_plugin::os_normalise_root,
+                params.get("version"), params.get("product"),
+                fs_plugin::os_product_filter_supported(), params.get("approval_binding"));
+        try {
+            return yuzu::filesystem::execute_file_action(ctx, action, params);
+        } catch (...) { // no exception crosses the plugin ABI
+            try {
+                ctx.write_output("error|internal_error");
+            } catch (...) {}
+            return 1;
+        }
     }
 };
 
-YUZU_PLUGIN_EXPORT(FileSearchPlugin)
+YUZU_PLUGIN_EXPORT(FilesPlugin)

@@ -62070,7 +62070,7 @@ std::int64_t wf_epoch_now() {
 // refuse the gated pair from a given call index on.
 struct WfMcpFx {
     std::string ro_id;    // os_info.os_version, approval_mode auto
-    std::string gated_id; // filesystem.create_temp (ExecuteGate::AdminOrApproval), approval_mode auto
+    std::string gated_id; // files.create_temp (ExecuteGate::AdminOrApproval), approval_mode auto
     std::vector<std::string> step_ids;
     int run_calls{0};
     int dispatches{0};
@@ -62123,7 +62123,7 @@ struct WfMcpFx {
             return *id;
         };
         ro_id = make("wf-ro", "os_info", "os_version");
-        gated_id = make("wf-gated", "filesystem", "create_temp");
+        gated_id = make("wf-gated", "files", "create_temp");
         step_ids = {ro_id, gated_id};
         api = std::make_shared<yuzu::server::test::FnWorkflowApi>(
             yuzu::server::test::FnWorkflowApi::ListFn{},
@@ -62245,7 +62245,7 @@ struct WfMcpFx {
             const int n = authorize_calls++;
             if (on_authorize)
                 on_authorize(n);
-            if (deny_gated_from && n >= *deny_gated_from && plugin == "filesystem")
+            if (deny_gated_from && n >= *deny_gated_from && plugin == "files")
                 return std::unexpected(yuzu::server::detail::DispatchDenial{
                     yuzu::server::detail::DispatchDenialReason::ApprovalRequired, "FileRetrieval",
                     yuzu::server::authz::Operation::Write});
@@ -62467,7 +62467,7 @@ TEST_CASE("MCP execute_workflow: the ticket binds the ordered step effects; a st
     const auto minted = appr.get(approval_id);
     REQUIRE(minted.has_value());
     CHECK(minted->scope_expression.starts_with(
-        R"(effect=["workflow",2,["os_info.os_version","filesystem.create_temp"],")"));
+        R"(effect=["workflow",2,["os_info.os_version","files.create_temp"],")"));
     CHECK(minted->scope_expression.find("\n{") != std::string::npos);
 
     // An editor repoints step 1 at another pair (same plugin, so the caller may run either).
@@ -62579,7 +62579,7 @@ TEST_CASE("MCP execute_workflow: a step repointed after the ticket check but bef
     REQUIRE(fx.authorize_calls == 2);
     fx.on_authorize = [&](int n) {
         if (n == 4)
-            WfMcpFx::repoint(store, fx.gated_id, "filesystem", "list");
+            WfMcpFx::repoint(store, fx.gated_id, "files", "list");
     };
     auto recall = ts.call(wf_exec_call(wf_recall_args(approval_id), 2));
     REQUIRE(recall);
@@ -62614,7 +62614,7 @@ TEST_CASE("MCP execute_workflow: a step repointed mid-run is not sent, is audite
         -> std::expected<std::string, std::string> {
         ++fx.run_calls;
         (void)fn(fx.step_ids[0], "[]", "{}");
-        WfMcpFx::repoint(store, fx.gated_id, "filesystem", "list");
+        WfMcpFx::repoint(store, fx.gated_id, "files", "list");
         const auto late = fn(fx.step_ids[1], "[]", "{}");
         // The refusal is PERMANENT: the engine must not retry it with sleeps.
         REQUIRE_FALSE(late.has_value());
@@ -64040,7 +64040,7 @@ TEST_CASE("MCP execute_workflow: publishes the legacy workflow.executed once for
             -> std::expected<std::string, std::string> {
             ++fx.run_calls;
             (void)fn(fx.step_ids[0], "[]", "{}");
-            WfMcpFx::repoint(store, fx.gated_id, "filesystem", "list");
+            WfMcpFx::repoint(store, fx.gated_id, "files", "list");
             (void)fn(fx.step_ids[1], "[]", "{}");
             return std::string{"exec-1"};
         };

@@ -180,7 +180,7 @@ namespace {
 // and the plugin_action_catalogue_* fragments' own tests do that).
 inline constexpr std::array<CommandCapability, 4> kOperatorFixture{{
     {
-        .plugin = "filesystem",
+        .plugin = "files",
         .action = "read",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
@@ -252,7 +252,7 @@ TEST_CASE("classify_and_authorize_dispatch: an ambiguous plugin.action is reject
     // detected regardless of whether the two rows happen to agree.
     static constexpr std::array<CommandCapability, 1> kDuplicateFragment{{
         {
-            .plugin = "filesystem",
+            .plugin = "files",
             .action = "read",
             .dispatch_class = DispatchClass::Mutating,
             .mutability = Mutability::Reversible,
@@ -267,8 +267,7 @@ TEST_CASE("classify_and_authorize_dispatch: an ambiguous plugin.action is reject
                                        std::span<const CommandCapability>(kDuplicateFragment)};
     DispatchCaller caller{.principal = "alice"};
 
-    auto result =
-        classify_and_authorize_dispatch(registry, caller, "filesystem", "read", always_allow);
+    auto result = classify_and_authorize_dispatch(registry, caller, "files", "read", always_allow);
     REQUIRE_FALSE(result.has_value());
     CHECK(result.error().reason == DispatchDenialReason::Ambiguous);
     CHECK(result.error().securable.empty());
@@ -292,7 +291,7 @@ TEST_CASE("classify_and_authorize_dispatch: a DispatchCaller with system == fals
     // RbacStore might otherwise admit an empty username by accident
     // (RbacStore::check_permission has no notion of "no such caller").
     auto result =
-        classify_and_authorize_dispatch(registry, anonymous, "filesystem", "read", always_allow);
+        classify_and_authorize_dispatch(registry, anonymous, "files", "read", always_allow);
     REQUIRE_FALSE(result.has_value());
     CHECK(result.error().reason == DispatchDenialReason::AnonymousOperator);
 }
@@ -323,7 +322,7 @@ TEST_CASE("caller_for_stored_username: an unresolvable creator denies at the cho
         CHECK(caller.exec_visible->empty());
 
         auto result =
-            classify_and_authorize_dispatch(registry, caller, "filesystem", "read", always_allow);
+            classify_and_authorize_dispatch(registry, caller, "files", "read", always_allow);
         REQUIRE_FALSE(result.has_value());
         CHECK(result.error().reason == DispatchDenialReason::AnonymousOperator);
     }
@@ -341,7 +340,7 @@ TEST_CASE("caller_for_stored_username: an unresolvable creator denies at the cho
         CHECK_FALSE(caller.principal_is_admin);
 
         auto result =
-            classify_and_authorize_dispatch(registry, caller, "filesystem", "read", always_allow);
+            classify_and_authorize_dispatch(registry, caller, "files", "read", always_allow);
         REQUIRE(result.has_value());
     }
     // #1398 (quality-engineer, Gate 3): the pure half of
@@ -365,7 +364,7 @@ TEST_CASE("caller_for_stored_username: an unresolvable creator denies at the cho
         CHECK(caller.principal_is_admin);
 
         auto result =
-            classify_and_authorize_dispatch(registry, caller, "filesystem", "read", always_allow);
+            classify_and_authorize_dispatch(registry, caller, "files", "read", always_allow);
         REQUIRE(result.has_value());
     }
 }
@@ -377,8 +376,8 @@ TEST_CASE("classify_and_authorize_dispatch: a non-authorized operator principal 
 
     SECTION("/api/command-shaped: an interactive operator dispatching filesystem.read") {
         DispatchCaller caller{.principal = "alice", .principal_role = "operator"};
-        auto result = classify_and_authorize_dispatch(registry, caller, "filesystem", "read",
-                                                       always_deny);
+        auto result =
+            classify_and_authorize_dispatch(registry, caller, "files", "read", always_deny);
         REQUIRE_FALSE(result.has_value());
         CHECK(result.error().reason == DispatchDenialReason::Forbidden);
         CHECK(result.error().securable == "FileRetrieval");

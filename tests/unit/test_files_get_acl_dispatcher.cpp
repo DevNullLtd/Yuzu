@@ -1,5 +1,5 @@
 /**
- * test_files_get_acl_dispatcher.cpp -- loads the ACTUAL built filesystem plugin via
+ * test_files_get_acl_dispatcher.cpp -- loads the ACTUAL built files plugin via
  * PluginHandle::load and drives `get_acl` through yuzu::agent::LocalDispatcher, so the real
  * per-OS acquisition leg (Linux getxattr, macOS acl_get_file, Windows GetNamedSecurityInfo)
  * runs on the build host. test_files_acl_parsers.cpp covers the decoders; this TU covers

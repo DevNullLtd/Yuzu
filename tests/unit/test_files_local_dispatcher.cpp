@@ -1,6 +1,6 @@
 /**
  * test_files_local_dispatcher.cpp -- loads the ACTUAL built filesystem
- * plugin (filesystem.dylib/.so/.dll) via PluginHandle::load and drives
+ * plugin (files.dylib/.so/.dll) via PluginHandle::load and drives
  * `replace` through yuzu::agent::LocalDispatcher (pattern:
  * test_filesystem_posture_local_dispatcher.cpp). #4728: `replace` is one of the
  * three production call sites of the plugin's atomic_write_file adapter over
@@ -55,15 +55,15 @@ constexpr const char* kPluginExt = ".so";
 // build is genuinely broken and must NOT report "All tests passed".
 void require_plugin_or_skip() {
     if (std::getenv("MESON_BUILD_ROOT") != nullptr) {
-        FAIL("filesystem plugin library not found under meson test -- the plugin did not build, "
+        FAIL("files plugin library not found under meson test -- the plugin did not build, "
              "or link_depends is not forcing it to build before this test runs");
     }
-    WARN("filesystem plugin library not found -- skipping LocalDispatcher round-trip test (run "
+    WARN("files plugin library not found -- skipping LocalDispatcher round-trip test (run "
          "from the build root, or via `meson test`, to exercise it)");
 }
 
 fs::path find_filesystem_plugin() {
-    const std::string lib_name = std::string{"filesystem"} + kPluginExt;
+    const std::string lib_name = std::string{"files"} + kPluginExt;
 
     std::vector<fs::path> candidates;
     if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
@@ -94,7 +94,7 @@ std::string read_all(const fs::path& p) {
 
 } // namespace
 
-TEST_CASE("filesystem plugin: replace persists through the shared atomic write",
+TEST_CASE("files plugin: replace persists through the shared atomic write",
           "[agent][filesystem_plugin]") {
     auto handle = [&]() -> std::optional<yuzu::agent::PluginHandle> {
         auto path = find_filesystem_plugin();
@@ -180,7 +180,7 @@ TEST_CASE("filesystem plugin: replace persists through the shared atomic write",
 // F9 (CWE-674): operator-pattern regex runs only on bounded subjects. An over-cap line is a typed
 // `skipped|` row and a regex replace over an over-cap file is refused, never handed to the
 // recursive libstdc++ executor (a long subject overflows the worker stack, uncatchable).
-TEST_CASE("filesystem plugin: regex search and replace refuse an over-cap subject",
+TEST_CASE("files plugin: regex content search and replace refuse an over-cap subject",
           "[agent][filesystem_plugin][regex_bound]") {
     auto path = find_filesystem_plugin();
     if (path.empty()) {
@@ -203,7 +203,7 @@ TEST_CASE("filesystem plugin: regex search and replace refuse an over-cap subjec
     {
         const std::array<YuzuParam, 3> params{
             {{"path", path_str.c_str()}, {"pattern", "a.*a"}, {"regex", "true"}}};
-        auto r = dispatcher.run(handle->descriptor(), "search", params);
+        auto r = dispatcher.run(handle->descriptor(), "search_content", params);
         CHECK(r.rc == 0);
         CHECK(r.captured.find("skipped|2|") != std::string::npos);
         CHECK(r.captured.find("match|1|xay aax") != std::string::npos);

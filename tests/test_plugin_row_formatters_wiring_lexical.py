@@ -84,7 +84,7 @@ def check(files: dict) -> list:
         errs.append("wmi_plugin.cpp: expected one format_row_line and one format_property_line")
     if re.search(r'(?:std|fmt)::format\(\s*"(row\{\}|property)\|', wm):
         errs.append("wmi_plugin.cpp: raw row/property format")
-    fsx, sdh = files["filesystem"], files["filesystem_search_dir"]
+    fsx, sdh = files["files_actions"], files["filesystem_search_dir"]
     for needle in ("row_field(entry_name)", "row_field(val)"):
         if fsx.count("yuzu::filesystem::acl::" + needle) != 1:
             errs.append(f"files_actions.cpp: expected yuzu::filesystem::acl::{needle} once")
@@ -114,7 +114,7 @@ def load() -> dict:
         "installed_apps": strip_comments((p / "installed_apps/src/installed_apps_plugin.cpp").read_text(encoding="utf-8")),
         "procfetch": strip_comments((p / "procfetch/src/procfetch_plugin.cpp").read_text(encoding="utf-8")),
         "wmi": strip_comments((p / "wmi/src/wmi_plugin.cpp").read_text(encoding="utf-8")),
-        "filesystem": strip_comments((p / "files/src/files_actions.cpp").read_text(encoding="utf-8")),
+        "files_actions": strip_comments((p / "files/src/files_actions.cpp").read_text(encoding="utf-8")),
         "filesystem_search_dir": strip_comments((p / "files/src/filesystem_search_dir.hpp").read_text(encoding="utf-8")),
         "vuln_scan": strip_comments((p / "vuln_scan/src/vuln_scan_plugin.cpp").read_text(encoding="utf-8")),
     }
@@ -146,16 +146,16 @@ def main() -> int:
     bad["wmi"] = files["wmi"].replace("yuzu::wmi::format_property_line(", "std::format(\"property|{}|{}\", ", 1)
     assert check(bad), "self-check: reverted wmi site not caught"
     bad = dict(files)
-    bad["filesystem"] = files["filesystem"].replace("yuzu::filesystem::acl::row_field(entry_name)", "entry_name", 1)
+    bad["files_actions"] = files["files_actions"].replace("yuzu::filesystem::acl::row_field(entry_name)", "entry_name", 1)
     assert check(bad), "self-check: reverted filesystem site not caught"
     bad = dict(files)
     bad["filesystem_search_dir"] = files["filesystem_search_dir"].replace("acl::row_field(path_utf8)", "std::string(path_utf8)", 1)
     assert check(bad), "self-check: unescaped search_dir row not caught"
     bad = dict(files)
-    bad["filesystem"] = files["filesystem"] + 'ctx.write_output(std::format("result|{}|{}", entry_path, type_str));'
+    bad["files_actions"] = files["files_actions"] + 'ctx.write_output(std::format("result|{}|{}", entry_path, type_str));'
     assert check(bad), "self-check: raw search_dir row in the plugin not caught"
     bad = dict(files)
-    bad["filesystem"] = files["filesystem"].replace("sd::walk_search_dir(", "walk_by_hand(", 1)
+    bad["files_actions"] = files["files_actions"].replace("sd::walk_search_dir(", "walk_by_hand(", 1)
     assert check(bad), "self-check: search_dir bypassing the walk not caught"
     bad = dict(files)
     bad["vuln_scan"] = files["vuln_scan"].replace("yuzu::vuln::finding_row(", "std::format(\"{}|{}\", ", 1)

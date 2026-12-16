@@ -149,10 +149,10 @@ class ContractShapedParameters(unittest.TestCase):
     def test_list_dir_gets_the_seeded_directory_and_read_the_seeded_text_file(self):
         with tempfile.TemporaryDirectory(prefix="yuzu_test_seedcase_") as base, \
                 ir.seeded_directory(base) as seed:
-            list_dir = ir.synthesise_params(self.real("device.filesystem.list_dir").parameters,
-                                            def_id="device.filesystem.list_dir")["path"]
-            read = ir.synthesise_params(self.real("device.filesystem.read").parameters,
-                                        def_id="device.filesystem.read")["path"]
+            list_dir = ir.synthesise_params(self.real("crossplatform.files.list_dir").parameters,
+                                            def_id="crossplatform.files.list_dir")["path"]
+            read = ir.synthesise_params(self.real("crossplatform.files.read").parameters,
+                                        def_id="crossplatform.files.read")["path"]
             self.assertEqual(list_dir, seed)
             self.assertTrue(os.path.isdir(list_dir))
             self.assertEqual(read, os.path.join(seed, "a.txt"))
@@ -162,9 +162,9 @@ class ContractShapedParameters(unittest.TestCase):
     def test_the_seed_rules_are_per_definition_and_fall_back_without_a_seed(self):
         # Other definitions keep the name-based path default, and with nothing seeded so do these.
         with tempfile.TemporaryDirectory(prefix="yuzu_test_seedcase_") as base, ir.seeded_directory(base):
-            self.assertEqual(ir._synth_string("path", {}, "device.filesystem.exists"),
+            self.assertEqual(ir._synth_string("path", {}, "crossplatform.files.exists"),
                              ir._HOST_PATHS[ir.HOST]["file"])
-        self.assertEqual(ir._synth_string("path", {}, "device.filesystem.list_dir"),
+        self.assertEqual(ir._synth_string("path", {}, "crossplatform.files.list_dir"),
                          ir._HOST_PATHS[ir.HOST]["file"])
 
     def test_an_override_still_wins_over_every_rule(self):
@@ -251,7 +251,7 @@ class SeededDirectory(unittest.TestCase):
 
     def test_find_by_hash_real_schema_yields_the_seeded_directory_and_digest(self):
         d = next(d for d in ir.load_definitions(ROOT / "content" / "definitions", {})
-                 if d.id == "device.filesystem.find_by_hash")
+                 if d.id == "crossplatform.files.find_by_hash")
         with ir.seeded_directory(self.base) as path:
             params = ir.synthesise_params(d.parameters)
             self.assertEqual(params["directory"], path)

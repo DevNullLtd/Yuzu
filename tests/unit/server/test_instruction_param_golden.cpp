@@ -100,7 +100,7 @@ std::vector<Row> golden_rows() {
     rej("device.wol.check", {{"host", "10.0.0.1"}, {"timeout_ms", 5001}}, "timeout_ms above maximum");
     acc("workflow.config_search_and_replace",
         {{"path", "/etc/a.ini"}, {"search", "a"}, {"replacement", "b"}, {"dry_run", "true"}},
-        "dry_run, read by filesystem.replace");
+        "dry_run, read by files.replace");
     acc("workflow.config_search_and_replace",
         {{"path", "/etc/a.ini"}, {"search", "a"}, {"replacement", "b"},
          {"case_sensitive", "false"}, {"max_replacements", 3}},
@@ -116,9 +116,10 @@ std::vector<Row> golden_rows() {
         "the old name the plugin never read");
 
     // Enums the plugin never enforced.
-    acc("device.filesystem.search_dir", {{"root", "/tmp"}, {"pattern", "*"}, {"match_type", "both"}},
-        "a declared match_type");
-    rej("device.filesystem.search_dir", {{"root", "/tmp"}, {"pattern", "*"}, {"match_type", "all"}},
+    acc("crossplatform.files.search_dir",
+        {{"root", "/tmp"}, {"pattern", "*"}, {"match_type", "both"}}, "a declared match_type");
+    rej("crossplatform.files.search_dir",
+        {{"root", "/tmp"}, {"pattern", "*"}, {"match_type", "all"}},
         "the plugin matched every entry for an unknown match_type");
     acc("device.asset_tags.sync", {{"environment", "Production"}}, "a member of the enum");
     rej("device.asset_tags.sync", {{"environment", "staging"}}, "not a member");

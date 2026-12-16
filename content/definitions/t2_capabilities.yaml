@@ -6,7 +6,7 @@
 apiVersion: yuzu.io/v1alpha1
 kind: InstructionDefinition
 metadata:
-  id: device.filesystem.search_dir
+  id: crossplatform.files.search_dir
   displayName: Search Directories by Name Pattern
   version: 0.5.0
   description: >
@@ -69,8 +69,8 @@ metadata:
     space, a pipe is escaped, a name byte that is not valid UTF-8 is shown as
     '?' and a last character that is a backslash is shown as a forward slash,
     so two names that differ only in such characters can read alike. To find a
-    file by content hash use device.filesystem.find_by_hash; to search inside
-    one file use device.filesystem.search. An agent older than this release
+    file by content hash use crossplatform.files.find_by_hash; to search inside
+    one file use crossplatform.files.search_content. An agent older than this release
     still runs the earlier walk: unbounded, and it reported a link to a
     matching file or directory by its target's type.
   tags: [filesystem, search, diagnostics, inventory]
@@ -80,7 +80,7 @@ spec:
   platforms: [windows, linux, darwin]
 
   execution:
-    plugin: filesystem
+    plugin: files
     action: search_dir
     concurrency: per-device
 
@@ -191,7 +191,7 @@ spec:
 
   compatibility:
     minAgentVersion: 0.4.0
-    requiredPlugins: [filesystem]
+    requiredPlugins: [files]
 
 status:
   phase: active
@@ -200,7 +200,7 @@ status:
 apiVersion: yuzu.io/v1alpha1
 kind: InstructionDefinition
 metadata:
-  id: device.filesystem.search
+  id: crossplatform.files.search_content
   displayName: Search File Contents
   version: 0.4.0
   description: >
@@ -218,8 +218,8 @@ spec:
   platforms: [windows, linux, darwin]
 
   execution:
-    plugin: filesystem
-    action: search
+    plugin: files
+    action: search_content
     concurrency: per-device
 
   parameters:
@@ -309,7 +309,7 @@ spec:
 
   compatibility:
     minAgentVersion: 0.4.0
-    requiredPlugins: [filesystem]
+    requiredPlugins: [files]
 
 status:
   phase: active
@@ -318,7 +318,7 @@ status:
 apiVersion: yuzu.io/v1alpha1
 kind: InstructionDefinition
 metadata:
-  id: device.filesystem.replace
+  id: crossplatform.files.replace
   displayName: Find and Replace in File
   version: 0.4.0
   description: >
@@ -336,7 +336,7 @@ spec:
   platforms: [windows, linux, darwin]
 
   execution:
-    plugin: filesystem
+    plugin: files
     action: replace
     concurrency: per-device
 
@@ -441,7 +441,7 @@ spec:
 
   compatibility:
     minAgentVersion: 0.4.0
-    requiredPlugins: [filesystem]
+    requiredPlugins: [files]
 
 status:
   phase: active
@@ -450,7 +450,7 @@ status:
 apiVersion: yuzu.io/v1alpha1
 kind: InstructionDefinition
 metadata:
-  id: device.filesystem.write_content
+  id: crossplatform.files.write_content
   displayName: Write File Contents
   version: 0.4.0
   description: >
@@ -466,7 +466,7 @@ spec:
   platforms: [windows, linux, darwin]
 
   execution:
-    plugin: filesystem
+    plugin: files
     action: write_content
     concurrency: per-device
 
@@ -543,7 +543,7 @@ spec:
 
   compatibility:
     minAgentVersion: 0.4.0
-    requiredPlugins: [filesystem]
+    requiredPlugins: [files]
 
 status:
   phase: active
@@ -552,7 +552,7 @@ status:
 apiVersion: yuzu.io/v1alpha1
 kind: InstructionDefinition
 metadata:
-  id: device.filesystem.append
+  id: crossplatform.files.append
   displayName: Append to File
   version: 0.4.0
   description: >
@@ -567,7 +567,7 @@ spec:
   platforms: [windows, linux, darwin]
 
   execution:
-    plugin: filesystem
+    plugin: files
     action: append
     concurrency: per-device
 
@@ -636,7 +636,7 @@ spec:
 
   compatibility:
     minAgentVersion: 0.4.0
-    requiredPlugins: [filesystem]
+    requiredPlugins: [files]
 
 status:
   phase: active
@@ -645,7 +645,7 @@ status:
 apiVersion: yuzu.io/v1alpha1
 kind: InstructionDefinition
 metadata:
-  id: device.filesystem.delete_lines
+  id: crossplatform.files.delete_lines
   displayName: Delete Line Range from File
   version: 0.4.0
   description: >
@@ -660,7 +660,7 @@ spec:
   platforms: [windows, linux, darwin]
 
   execution:
-    plugin: filesystem
+    plugin: files
     action: delete_lines
     concurrency: per-device
 
@@ -706,12 +706,12 @@ spec:
         platforms: [windows, linux, darwin]
       - name: lines_before
         type: int32
-        description: "Declared here as lines_before, but the plugin's actual wire field is total_lines_before (filesystem_plugin.cpp:1998) — the file's total line count before the deletion. The emitted key does not match this column's declared name; see the filesystem plugin README Caveats. Values: integer."
+        description: "Declared here as lines_before, but the plugin's actual wire field is total_lines_before (files_actions.cpp) — the file's total line count before the deletion. The emitted key does not match this column's declared name; see the files plugin README Caveats. Values: integer."
         example: 2
         platforms: [windows, linux, darwin]
       - name: lines_after
         type: int32
-        description: "Declared here as lines_after, but the plugin's actual wire field is total_lines_after (filesystem_plugin.cpp:1999) — the file's total line count after the deletion. Same name mismatch as lines_before. Values: integer."
+        description: "Declared here as lines_after, but the plugin's actual wire field is total_lines_after (files_actions.cpp) — the file's total line count after the deletion. Same name mismatch as lines_before. Values: integer."
         example: 1
         platforms: [windows, linux, darwin]
 
@@ -729,7 +729,7 @@ spec:
 
   compatibility:
     minAgentVersion: 0.4.0
-    requiredPlugins: [filesystem]
+    requiredPlugins: [files]
 
 status:
   phase: active

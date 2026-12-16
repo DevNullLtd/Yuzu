@@ -1,5 +1,5 @@
 /**
- * test_files_find_by_hash_dispatcher.cpp -- loads the ACTUAL built filesystem plugin via
+ * test_files_find_by_hash_dispatcher.cpp -- loads the ACTUAL built files plugin via
  * PluginHandle::load and drives `find_by_hash` through yuzu::agent::LocalDispatcher (#5624), so
  * the real shell around the walk core runs on the build host: the parameter and root checks, the
  * real per-OS hasher and readability probe, the row order, the trailer and the typed result

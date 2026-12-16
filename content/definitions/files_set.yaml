@@ -1,11 +1,11 @@
 apiVersion: yuzu.io/v1alpha1
 kind: InstructionSet
 metadata:
-  id: core.crossplatform.filesystem
-  displayName: Filesystem Operations
+  id: core.crossplatform.files
+  displayName: File Operations
   version: 0.3.0
   description: >
-    Secure filesystem operations including path existence checks, directory
+    Secure file operations including path existence checks, directory
     listing, file hashing, file reading, and temporary file/directory
     creation. All paths are canonicalized to prevent traversal attacks.
     Read-only operations are available to operators; write operations
@@ -19,12 +19,12 @@ metadata:
 
   contents:
     instructionDefinitions:
-      - device.filesystem.exists
-      - device.filesystem.list_dir
-      - device.filesystem.file_hash
-      - device.filesystem.read
-      - device.filesystem.create_temp
-      - device.filesystem.create_temp_dir
+      - crossplatform.files.exists
+      - crossplatform.files.list_dir
+      - crossplatform.files.file_hash
+      - crossplatform.files.read
+      - crossplatform.files.create_temp
+      - crossplatform.files.create_temp_dir
 
   defaults:
     approvalMode: auto

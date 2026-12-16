@@ -758,7 +758,7 @@ TEST_CASE("workflow execute: a Destructive step whose named agents are ALL outsi
           "[workflow][twin][security][targeting]") {
     {
         Fx f;
-        f.defs["i-ro"] = def("i-ro", "filesystem", "delete_lines");
+        f.defs["i-ro"] = def("i-ro", "files", "delete_lines");
         auto req = f.request({"a1", "a2"});
         req.caller.principal_is_admin = true;
         req.caller.exec_visible = authz::VisibleSet{std::unordered_set<std::string>{"zzz"}};
@@ -771,7 +771,7 @@ TEST_CASE("workflow execute: a Destructive step whose named agents are ALL outsi
     }
     { // One visible agent is enough to admit; the chokepoint then narrows to it.
         Fx f;
-        f.defs["i-ro"] = def("i-ro", "filesystem", "delete_lines");
+        f.defs["i-ro"] = def("i-ro", "files", "delete_lines");
         auto req = f.request({"a1", "a2"});
         req.caller.principal_is_admin = true;
         req.caller.exec_visible = authz::VisibleSet{std::unordered_set<std::string>{"a2"}};
@@ -779,7 +779,7 @@ TEST_CASE("workflow execute: a Destructive step whose named agents are ALL outsi
     }
     { // A present-EMPTY visible set (deny-all) is "none visible", never "unfiltered".
         Fx f;
-        f.defs["i-ro"] = def("i-ro", "filesystem", "delete_lines");
+        f.defs["i-ro"] = def("i-ro", "files", "delete_lines");
         auto req = f.request({"a1"});
         req.caller.principal_is_admin = true;
         req.caller.exec_visible = authz::deny_all();
@@ -835,7 +835,7 @@ TEST_CASE("workflow execute: a refusal at send time is a PERMANENT step failure,
     }
     SECTION("a step turned Destructive and out of view after the preflight") {
         Fx f;
-        f.late_defs["i-ro"] = def("i-ro", "filesystem", "delete_lines");
+        f.late_defs["i-ro"] = def("i-ro", "files", "delete_lines");
         auto req = f.request({"a1"});
         req.caller.exec_visible = authz::VisibleSet{std::unordered_set<std::string>{"other"}};
         (void)f.run(req);
@@ -989,7 +989,7 @@ TEST_CASE("workflow execute: a step edited after the preflight is refused AT SEN
 TEST_CASE("workflow execute: a step turned Destructive after the preflight is refused at send time",
           "[workflow][twin][security][late][targeting]") {
     Fx f;
-    f.late_defs["i-ro"] = def("i-ro", "filesystem", "delete_lines");
+    f.late_defs["i-ro"] = def("i-ro", "files", "delete_lines");
     auto req = f.request({"a1"});
     req.caller.exec_visible = authz::VisibleSet{std::unordered_set<std::string>{"other"}};
     // Preflight (os_info.version) passes; at send time the pair is Destructive and none of the
@@ -1443,7 +1443,7 @@ namespace {
 
 // A pair whose catalogue row carries ExecuteGate::AdminOrApproval (a non-admin with no approval
 // provenance is refused by the chokepoint), and a read-only pair with ExecuteGate::None.
-constexpr const char* kGatedPlugin = "filesystem";
+constexpr const char* kGatedPlugin = "files";
 constexpr const char* kGatedAction = "create_temp";
 
 Fx two_step_with_later_gated_pair() {
@@ -1464,7 +1464,7 @@ TEST_CASE("workflow execute: a caller-level denial of a LATER step's pair refuse
     CHECK(o.reason == "dispatch_denied");
     CHECK_FALSE(o.retryable); // the chokepoint would say the same on every retry
     CHECK(o.message.find("step-i-gated") != std::string::npos);
-    CHECK(o.message.find("filesystem.create_temp") != std::string::npos);
+    CHECK(o.message.find("files.create_temp") != std::string::npos);
     CHECK_FALSE(o.remediation.empty());
     // Step 1 was NOT sent (it used to be, and the run then reported a retryable
     // "no_agents_reached" for step 2).
@@ -1477,7 +1477,7 @@ TEST_CASE("workflow execute: a caller-level denial of a LATER step's pair refuse
     CHECK(f.audit_details[0].find("reason=dispatch_denied") != std::string::npos);
     CHECK(f.audit_details[0].find("denial=approval_required") != std::string::npos);
     CHECK(f.audit_details[0].find("step=i-gated") != std::string::npos);
-    CHECK(f.audit_details[0].find("action=filesystem.create_temp") != std::string::npos);
+    CHECK(f.audit_details[0].find("action=files.create_temp") != std::string::npos);
     CHECK(f.counted_denials == std::vector<std::string>{"approval_required"});
 }
 
@@ -1522,8 +1522,7 @@ TEST_CASE("workflow execute: the chokepoint is asked once per DISTINCT step pair
     auto req = f.request();
     req.caller.principal_is_admin = true; // so the gated pair is admitted and every pair is asked
     REQUIRE(f.run(req).status == WorkflowExecuteStatus::kOk);
-    CHECK(f.authorize_calls ==
-          std::vector<std::string>{"os_info.os_version", "filesystem.create_temp"});
+    CHECK(f.authorize_calls == std::vector<std::string>{"os_info.os_version", "files.create_temp"});
 
     // The caller passed in is the one judged: provenance and admin flag are not re-derived.
     Fx g = two_step_with_later_gated_pair();

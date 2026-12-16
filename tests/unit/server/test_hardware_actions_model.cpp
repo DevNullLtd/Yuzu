@@ -426,7 +426,7 @@ TEST_CASE("hw actions model: bundled nested enums are published as choices",
           "[hardware][actions]") {
     const auto [id, name, values] =
         GENERATE(table<std::string, std::string, std::vector<std::string>>(
-            {{"device.filesystem.file_hash", "algorithm", {"sha256", "sha1"}},
+            {{"crossplatform.files.file_hash", "algorithm", {"sha256", "sha1"}},
              {"security.firewall.quarantine_allow", "op", {"add", "remove"}},
              {"windows.rdp.set_state", "state", {"enable", "disable"}}}));
     INFO(id);
@@ -484,8 +484,8 @@ TEST_CASE("hw actions model: the bundled actions whose definitions disagree have
           "[hardware][actions]") {
     const auto [plugin, action] =
         GENERATE(table<std::string, std::string>({{"echo", "sql"},
-                                                  {"filesystem", "get_version_info"},
-                                                  {"filesystem", "replace"},
+                                                  {"files", "get_version_info"},
+                                                  {"files", "replace"},
                                                   {"windows_updates", "patch_connectivity"}}));
     INFO(plugin << "." << action);
     std::vector<HwDefinitionSchema> definitions;
@@ -614,9 +614,9 @@ TEST_CASE("hw actions model: the bundled echo manifest gives sql no default",
     CHECK(form.inputs[0].default_value.empty());
 }
 
-TEST_CASE("hw actions model: the bundled filesystem.replace fallback keeps its dropdowns",
+TEST_CASE("hw actions model: the bundled files.replace fallback keeps its dropdowns",
           "[hardware][actions]") {
-    const auto form = bundled_manifest_form("filesystem", "replace");
+    const auto form = bundled_manifest_form("files", "replace");
     for (const auto& [name, fallback] : std::vector<std::pair<std::string, std::string>>{
              {"regex", "false"}, {"case_sensitive", "true"}, {"dry_run", "false"}}) {
         INFO(name);

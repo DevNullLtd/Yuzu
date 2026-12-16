@@ -1,5 +1,5 @@
 /**
- * test_files_search_dir_dispatcher.cpp -- loads the ACTUAL built filesystem plugin via
+ * test_files_search_dir_dispatcher.cpp -- loads the ACTUAL built files plugin via
  * PluginHandle::load and drives `search_dir` through yuzu::agent::LocalDispatcher (#6478), so the
  * real shell around the walk core runs on the build host: the parameter and root checks, the
  * mount refusal that precedes validate_path, the real per-OS readability probe, the regex bound,

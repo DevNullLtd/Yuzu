@@ -338,7 +338,7 @@ _HOST_GROUPS = {
 
 # ── seeded directory for directory-shaped parameters ───────────────────────
 #
-# device.filesystem.find_by_hash walks the directory it is given and hashes what it finds, so a
+# crossplatform.files.find_by_hash walks the directory it is given and hashes what it finds, so a
 # shared, busy "/tmp" is a poor default: the walk is bounded now, but the gate row would still
 # answer "truncated" on a loaded host instead of the match it exists to prove (#5624). main()
 # provisions a small private directory per run -- three tiny files and the real SHA-256 of one --
@@ -393,7 +393,7 @@ def seeded_directory(base: str | None = None):
         break
     if path is None:
         say(f"instructions_runner: seed directory unavailable ({last_error}); "
-            "find_by_hash will use the host default and device.filesystem.list_dir/read "
+            "find_by_hash will use the host default and crossplatform.files.list_dir/read "
             "will be sent the host default file, which they refuse", file=sys.stderr)
     try:
         yield path
@@ -408,8 +408,8 @@ def seeded_directory(base: str | None = None):
 # nothing is seeded the ordinary name-based default applies. Without these, `path` resolves to
 # /bin/ls (a binary file), which list_dir refuses ("not a directory") and read refuses ("binary").
 _DEFINITION_PARAM_SEEDS: dict[tuple[str, str], str] = {
-    ("device.filesystem.list_dir", "path"): "dir",
-    ("device.filesystem.read", "path"): "text_file",
+    ("crossplatform.files.list_dir", "path"): "dir",
+    ("crossplatform.files.read", "path"): "text_file",
 }
 
 # Parameters whose accepted shape is fixed by their documented contract, matched by exact name.
@@ -2191,9 +2191,9 @@ with "_" are ignored; an empty {} is valid only for a definition with no require
   {
     "_comment": "ignored",
     "device.tags.clear": {},
-    "device.filesystem.append": {"path": "/tmp/yuzu_uat_scratch.txt", "content": "x"}
+    "crossplatform.files.append": {"path": "/tmp/yuzu_uat_scratch.txt", "content": "x"}
   }
-  (device.filesystem.append: the path must already exist on the target. The path above is for a
+  (crossplatform.files.append: the path must already exist on the target. The path above is for a
   Unix target; on a Windows target use a path such as C:\\Windows\\Temp\\yuzu_uat_scratch.txt.)
 
 Side effects (NOT exhaustive: every destructive/forensic row in the risk table applies; the runner
@@ -2211,7 +2211,7 @@ undoes none of them):
   agent.http_client.download     writes a downloaded file to the target
   device.wol.wake                sends a Wake-on-LAN packet
   workflow.config_search_and_replace   rewrites a config file on the target
-  device.filesystem.*            change files at the paths in your override
+  crossplatform.files.*            change files at the paths in your override
   windows.registry.*             change or delete registry values/keys named in your override
   crossplatform.power.set_power_plan   changes the active power plan
   testing.chargen.start          streams until stopped, so a targeted run skips it (even with an

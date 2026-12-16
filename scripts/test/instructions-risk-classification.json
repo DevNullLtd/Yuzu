@@ -75,10 +75,10 @@
 
     "security.certificates.delete":           "destructive",
 
-    "device.filesystem.replace":              "destructive",
-    "device.filesystem.write_content":        "destructive",
-    "device.filesystem.append":               "destructive",
-    "device.filesystem.delete_lines":         "destructive",
+    "crossplatform.files.replace":              "destructive",
+    "crossplatform.files.write_content":        "destructive",
+    "crossplatform.files.append":               "destructive",
+    "crossplatform.files.delete_lines":         "destructive",
     "workflow.config_search_and_replace":     "destructive",
 
     "agent.http_client.download":             "destructive",

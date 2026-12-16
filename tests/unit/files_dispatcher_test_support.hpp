@@ -1,5 +1,5 @@
 /**
- * files_dispatcher_test_support.hpp -- helpers shared by the filesystem plugin's unit TUs
+ * files_dispatcher_test_support.hpp -- helpers shared by the files plugin's unit TUs
  * that load the ACTUAL built plugin through yuzu::agent::LocalDispatcher (get_acl, find_by_hash)
  * and by the find_by_hash walk-core TU. Header-only, inline: a plugin locator / loader, a
  * captured-output splitter, and the canonical-root TempDir fixture. The per-action dispatch
@@ -68,7 +68,7 @@ inline std::vector<std::string> captured_rows(const std::string& captured) {
 }
 
 inline fs::path find_plugin() {
-    const std::string lib_name = std::string{"filesystem"} + kPluginExt;
+    const std::string lib_name = std::string{"files"} + kPluginExt;
     std::vector<fs::path> candidates;
 #if defined(_MSC_VER)
 #pragma warning(push)
@@ -115,9 +115,9 @@ inline std::optional<LoadedPlugin> load_or_fail() {
 #pragma warning(pop)
 #endif
     if (under_meson)
-        FAIL("filesystem plugin library not found under meson test -- it did not build, or "
+        FAIL("files plugin library not found under meson test -- it did not build, or "
              "link_depends is not forcing it to build before this test runs");
-    WARN("filesystem plugin library not found -- skipping the LocalDispatcher round-trip");
+    WARN("files plugin library not found -- skipping the LocalDispatcher round-trip");
     return std::nullopt;
 }
 

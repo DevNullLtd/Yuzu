@@ -497,7 +497,7 @@ bool matches(const char* schema, const std::string& column, const std::string& o
     nlohmann::json m{{"column", column}, {"op", op}};
     if (!value.empty())
         m["value"] = value;
-    bind_declared_columns(m, schema, "filesystem");
+    bind_declared_columns(m, schema, "files");
     return response_matches(m.dump(), kOk, output);
 }
 
@@ -541,7 +541,7 @@ TEST_CASE("matcher: the trailer and the matches_found summary are not data rows 
 TEST_CASE("matcher: the discriminator is stored only from the definition and only when true",
           "[result_set][matcher]") {
     nlohmann::json opted{{"column", "path"}, {"op", "exists"}};
-    bind_declared_columns(opted, kFindByHashSchema, "filesystem");
+    bind_declared_columns(opted, kFindByHashSchema, "files");
     CHECK(opted["row_discriminator"] == true);
 
     // The array form of result_schema binds the same way.
@@ -549,7 +549,7 @@ TEST_CASE("matcher: the discriminator is stored only from the definition and onl
     bind_declared_columns(array_form,
                           R"([{"name":"row_kind","type":"string","discriminator":true},)"
                           R"({"name":"path","type":"string"},{"name":"size","type":"int64"}])",
-                          "filesystem");
+                          "files");
     CHECK(array_form["row_discriminator"] == true);
 
     // Absent, false, non-boolean, or on a later column: not opted in.
@@ -561,7 +561,7 @@ TEST_CASE("matcher: the discriminator is stored only from the definition and onl
           R"({"name":"line_number","type":"int32","discriminator":true}]})"}) {
         CAPTURE(schema);
         nlohmann::json m{{"column", "line_number"}, {"op", "exists"}};
-        bind_declared_columns(m, schema, "filesystem");
+        bind_declared_columns(m, schema, "files");
         REQUIRE(m.contains("declared_columns"));
         CHECK_FALSE(m.contains("row_discriminator"));
     }
@@ -626,7 +626,7 @@ TEST_CASE("matcher: partialWhenConstrained is bound from the definition only and
           "CONSTRAINED answer unresolved (#6478)",
           "[result_set][matcher]") {
     nlohmann::json m{{"column", "path"}, {"op", "eq"}, {"value", "/tmp/absent"}};
-    bind_declared_columns(m, kSearchDir050Schema, "filesystem");
+    bind_declared_columns(m, kSearchDir050Schema, "files");
     CHECK(m["partial_when_constrained"] == true);
     // Who matches is unchanged; only a CONSTRAINED (4) answer is unresolved. 0 is a row with no
     // typed status (an agent older than the bounded walk, a legacy row), 1 OK, 2 and 3 the others.
@@ -648,7 +648,7 @@ TEST_CASE("matcher: partialWhenConstrained is bound from the definition only and
           R"([{"name":"path","type":"string","partialWhenConstrained":true}])"}) {
         CAPTURE(schema);
         nlohmann::json other{{"column", "path"}, {"op", "exists"}};
-        bind_declared_columns(other, schema, "filesystem");
+        bind_declared_columns(other, schema, "files");
         REQUIRE(other.contains("declared_columns"));
         CHECK_FALSE(other.contains("partial_when_constrained"));
         CHECK_FALSE(constrained_answer_is_unresolved(other.dump(), 4));
@@ -748,7 +748,7 @@ TEST_CASE("matcher: admission refuses a column, op or value over its byte bound 
 TEST_CASE("matcher: one parsed matcher answers every row as the one-shot predicates do (#6478)",
           "[result_set][matcher]") {
     nlohmann::json bound{{"column", "path"}, {"op", "eq"}, {"value", "/tmp/foo"}};
-    bind_declared_columns(bound, kSearchDir050Schema, "filesystem"); // the four stored keys
+    bind_declared_columns(bound, kSearchDir050Schema, "files"); // the four stored keys
     const std::vector<std::string> matchers{
         "", "{}", "{", "[]", R"({"kind":"any_response"})", R"({"kind":"echo_rows_ge","n":2})",
         R"({"kind":"echo_rows_ge","n":"2"})", R"({"kind":5})", R"({"column":"pid"})",
@@ -835,7 +835,7 @@ TEST_CASE("matcher: list_dir's four-field wire row is not a row of its three dec
                           R"([{"name":"entry_name","type":"string"},)"
                           R"({"name":"entry_type","type":"string"},)"
                           R"({"name":"entry_size","type":"int64"}])",
-                          "filesystem");
+                          "files");
     CHECK_FALSE(response_matches(m.dump(), kOk, "entry|foo.txt|file|12"));
 }
 
@@ -843,7 +843,7 @@ TEST_CASE("matcher: a two-column definition over a key/value plugin is unchanged
           "[result_set][matcher]") {
     nlohmann::json m{{"column", "value"}, {"op", "eq"}, {"value", "ok"}};
     bind_declared_columns(m, R"([{"name":"key","type":"string"},{"name":"value","type":"string"}])",
-                          "filesystem");
+                          "files");
     CHECK(response_matches(m.dump(), kOk, "status|ok"));
     CHECK_FALSE(response_matches(m.dump(), kOk, "status|no"));
 }

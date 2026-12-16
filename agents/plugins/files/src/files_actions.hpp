@@ -4,9 +4,17 @@
 
 #include <yuzu/plugin.hpp>
 
+#include <cstddef>
+#include <span>
 #include <string_view>
 
 namespace yuzu::filesystem {
+
+/// The number of actions on one path that this file declares and runs.
+inline constexpr std::size_t kFileActionCount = 16;
+/// Their capability declarations, in the order of the plugin's action list.
+[[nodiscard]] std::span<const YuzuActionDescriptor, kFileActionCount>
+file_action_descriptors() noexcept;
 
 /// Build the reserved-path set (the agent's own data dir, log and key paths) from the plugin
 /// config. Call once, before any action runs: an action called first refuses nothing extra.

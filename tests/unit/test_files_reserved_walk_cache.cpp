@@ -1,4 +1,4 @@
-// #8731: the per-walk cache the filesystem plugin's reserved-path decision uses. These cases pin the
+// #8731: the per-walk cache the files plugin's reserved-path decision uses. These cases pin the
 // COST (how often the reserved set is resolved and the reserved trees scanned across many decisions)
 // and the FRESHNESS (a reserved entry created, or a symlink planted, after the walk began is seen).
 // POSIX only: on Windows the cache answers "not usable" and the plugin runs the full decision.

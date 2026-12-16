@@ -1,5 +1,5 @@
 /**
- * test_files_read.cpp — Unit tests for filesystem plugin read action
+ * test_files_read.cpp — Unit tests for files plugin read action
  *
  * Tests the path validation and read parameter logic.
  * Actual plugin read is tested via integration; these unit tests

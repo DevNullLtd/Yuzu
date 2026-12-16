@@ -1330,13 +1330,12 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "Enable or disable Remote Desktop (registry + firewall group + TermService)"},
         {"rdp_control.status",
          "Remote Desktop posture: registry, firewall group, service, derived rdp on/off"},
-        // filesystem
-        {"filesystem.exists", "Check if a path exists, report type and size"},
-        {"filesystem.list_dir", "List directory contents (max 1000 entries)"},
-        {"filesystem.file_hash", "Compute SHA-256 (or SHA-1) hash of a file"},
-        {"filesystem.create_temp", "Create a secure temporary file (owner-only permissions)"},
-        {"filesystem.create_temp_dir",
-         "Create a secure temporary directory (owner-only permissions)"},
+        // files (the actions on one path)
+        {"files.exists", "Check if a path exists, report type and size"},
+        {"files.list_dir", "List directory contents (max 1000 entries)"},
+        {"files.file_hash", "Compute SHA-256 (or SHA-1) hash of a file"},
+        {"files.create_temp", "Create a secure temporary file (owner-only permissions)"},
+        {"files.create_temp_dir", "Create a secure temporary directory (owner-only permissions)"},
         // content_dist
         {"content_dist.stage", "Download a file to staging directory with hash verification"},
         {"content_dist.execute_staged", "Execute a previously staged file"},

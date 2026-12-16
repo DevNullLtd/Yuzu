@@ -1,4 +1,4 @@
-// WP06 F55: the filesystem plugin refuses the agent's own data dir, log file and TLS key paths
+// WP06 F55: the files plugin refuses the agent's own data dir, log file and TLS key paths
 // (FileRetrieval:Read must not reach bytes the catalogue reserves for PluginSecret), and the agent
 // no longer logs the raw session id. Pure decision tests + the real plugin through
 // LocalDispatcher with the agent config keys injected.
@@ -286,15 +286,15 @@ TEST_CASE("is_proc_secret_spelling: the caller's spelling is judged before any r
     CHECK_FALSE(rsv::is_proc_secret_spelling("", cwd, 4242));
 }
 
-TEST_CASE("filesystem plugin: read/search/file_hash/get_acl refuse the agent's own paths",
+TEST_CASE("files plugin: read/search/file_hash/get_acl refuse the agent's own paths",
           "[agent][filesystem_plugin][reserved]") {
     const auto plugin_path = sup::find_plugin();
     if (plugin_path.empty()) {
-        SKIP("filesystem plugin library not found");
+        SKIP("files plugin library not found");
     }
     auto handle = yuzu::agent::PluginHandle::load(plugin_path);
     if (!handle.has_value() || !handle->descriptor()) {
-        SKIP("filesystem plugin did not load");
+        SKIP("files plugin did not load");
     }
 
     yuzu::test::TempDir root{"yuzu_test_fs_reserved_"};
@@ -320,7 +320,7 @@ TEST_CASE("filesystem plugin: read/search/file_hash/get_acl refuse the agent's o
     fs::create_symlink(key, link, lec);
 
     yuzu::agent::StandalonePluginContext ctx{
-        "filesystem",
+        "files",
         {{"agent.data_dir", data_dir.string()},
          {"agent.log_file", log.string()},
          {"agent.tls_client_key", (root.path / "elsewhere.key").string()},
@@ -335,7 +335,7 @@ TEST_CASE("filesystem plugin: read/search/file_hash/get_acl refuse the agent's o
         return d.run(handle->descriptor(), action, params);
     };
 
-    for (const char* action : {"read", "search", "file_hash", "get_acl"}) {
+    for (const char* action : {"read", "search_content", "file_hash", "get_acl"}) {
         INFO(action);
         auto r1 = dispatch(action, key);
         CHECK(r1.rc != 0);
@@ -373,15 +373,15 @@ TEST_CASE("filesystem plugin: read/search/file_hash/get_acl refuse the agent's o
 }
 
 #ifndef _WIN32
-TEST_CASE("filesystem plugin: identity, /proc, exists, walkers and shutdown (WP06 F55 review)",
+TEST_CASE("files plugin: identity, /proc, exists, walkers and shutdown (WP06 F55 review)",
           "[agent][filesystem_plugin][reserved]") {
     const auto plugin_path = sup::find_plugin();
     if (plugin_path.empty()) {
-        SKIP("filesystem plugin library not found");
+        SKIP("files plugin library not found");
     }
     auto handle = yuzu::agent::PluginHandle::load(plugin_path);
     if (!handle.has_value() || !handle->descriptor()) {
-        SKIP("filesystem plugin did not load");
+        SKIP("files plugin did not load");
     }
     yuzu::test::TempDir root{"yuzu_test_fs_reserved2_"};
     std::error_code ec;
@@ -397,7 +397,7 @@ TEST_CASE("filesystem plugin: identity, /proc, exists, walkers and shutdown (WP0
     std::error_code hec;
     fs::create_hard_link(key, hard, hec);
 
-    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.data_dir", data_dir.string()}}};
+    yuzu::agent::StandalonePluginContext ctx{"files", {{"agent.data_dir", data_dir.string()}}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     auto run = [&](const char* action, std::initializer_list<std::pair<const char*, std::string>> kv) {
         std::vector<std::pair<std::string, std::string>> own(kv.begin(), kv.end());
@@ -414,7 +414,8 @@ TEST_CASE("filesystem plugin: identity, /proc, exists, walkers and shutdown (WP0
         CHECK(r.captured.find("SECRET-SENTINEL") == std::string::npos);
     }
     // The agent's own /proc entries: the environment held the enrolment token.
-    auto env = run("search", {{"path", "/proc/self/environ"}, {"pattern", "."}, {"regex", "true"}});
+    auto env = run("search_content",
+                   {{"path", "/proc/self/environ"}, {"pattern", "."}, {"regex", "true"}});
     CHECK(env.rc != 0);
     CHECK(env.captured.find("match|") == std::string::npos);
     auto env2 = run("read", {{"path", "/proc/" + std::to_string(::getpid()) + "/environ"}});
@@ -440,11 +441,11 @@ namespace {
 std::optional<yuzu::agent::PluginHandle> load_fs_plugin() {
     const auto plugin_path = sup::find_plugin();
     if (plugin_path.empty()) {
-        SKIP("filesystem plugin library not found");
+        SKIP("files plugin library not found");
     }
     auto handle = yuzu::agent::PluginHandle::load(plugin_path);
     if (!handle.has_value() || !handle->descriptor()) {
-        SKIP("filesystem plugin did not load");
+        SKIP("files plugin did not load");
     }
     return std::move(*handle);
 }
@@ -461,7 +462,7 @@ auto make_runner(yuzu::agent::PluginHandle& handle) {
 }
 } // namespace
 
-TEST_CASE("filesystem plugin: a hard link to a file in an UNREADABLE reserved subdirectory is refused",
+TEST_CASE("files plugin: a hard link to a file in an UNREADABLE reserved subdirectory is refused",
           "[agent][filesystem_plugin][reserved][hardlink]") {
     if (::geteuid() == 0) {
         SKIP("running as root: chmod does not hide a directory from root");
@@ -485,7 +486,7 @@ TEST_CASE("filesystem plugin: a hard link to a file in an UNREADABLE reserved su
     fs::permissions(locked, fs::perms::none, ec);
     REQUIRE_FALSE(ec);
 
-    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.data_dir", data_dir.string()}}};
+    yuzu::agent::StandalonePluginContext ctx{"files", {{"agent.data_dir", data_dir.string()}}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     auto run = make_runner(*handle);
     auto r = run("read", {{"path", hard.string()}});
@@ -536,7 +537,7 @@ void run_hardlink_shape(const char* label, bool key_in_subdir, fs::perms data_di
     fs::create_hard_link(key, hard, hec);
     REQUIRE_FALSE(hec);
 
-    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.data_dir", data_dir.string()}}};
+    yuzu::agent::StandalonePluginContext ctx{"files", {{"agent.data_dir", data_dir.string()}}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     PermGuard guard{{parent, data_dir, sub}};
     if (key_in_subdir)
@@ -560,19 +561,22 @@ void run_hardlink_shape(const char* label, bool key_in_subdir, fs::perms data_di
 }
 } // namespace
 
-TEST_CASE("filesystem plugin: a hard link into a reserved dir that is readable but not searchable (0444) is refused",
+TEST_CASE("files plugin: a hard link into a reserved dir that is readable but not searchable "
+          "(0444) is refused",
           "[agent][filesystem_plugin][reserved][hardlink]") {
     run_hardlink_shape("data dir 0444, no subdir", false,
                        fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read, fs::perms::all,
                        false);
 }
 
-TEST_CASE("filesystem plugin: a hard link into a reserved dir that is readable but not searchable (0400) is refused",
+TEST_CASE("files plugin: a hard link into a reserved dir that is readable but not searchable "
+          "(0400) is refused",
           "[agent][filesystem_plugin][reserved][hardlink]") {
     run_hardlink_shape("data dir 0400, no subdir", false, fs::perms::owner_read, fs::perms::all, false);
 }
 
-TEST_CASE("filesystem plugin: a hard link into a listable but unenterable reserved subdirectory (0644) is refused",
+TEST_CASE("files plugin: a hard link into a listable but unenterable reserved subdirectory (0644) "
+          "is refused",
           "[agent][filesystem_plugin][reserved][hardlink]") {
     run_hardlink_shape("subdir 0644", true, fs::perms::owner_all,
                        fs::perms::owner_read | fs::perms::owner_write | fs::perms::group_read |
@@ -580,19 +584,20 @@ TEST_CASE("filesystem plugin: a hard link into a listable but unenterable reserv
                        false);
 }
 
-TEST_CASE("filesystem plugin: a hard link into a reserved dir whose PARENT cannot be searched is refused",
-          "[agent][filesystem_plugin][reserved][hardlink]") {
+TEST_CASE(
+    "files plugin: a hard link into a reserved dir whose PARENT cannot be searched is refused",
+    "[agent][filesystem_plugin][reserved][hardlink]") {
     run_hardlink_shape("parent 0000", false, fs::perms::owner_all, fs::perms::all, true);
 }
 
 // NOTE: on Linux these refuse through the /proc rule (the aliases are symlinks into /proc/self), so
 // this runtime case does not discriminate the /dev/fd rule itself: that is pinned by the pure
 // is_dev_fd_path cases above. It exercises the macOS spelling end to end where a macOS run is owed.
-TEST_CASE("filesystem plugin: /dev/fd and /dev/stdin and friends are refused on POSIX",
+TEST_CASE("files plugin: /dev/fd and /dev/stdin and friends are refused on POSIX",
           "[agent][filesystem_plugin][reserved]") {
     auto handle = load_fs_plugin();
     REQUIRE(handle);
-    yuzu::agent::StandalonePluginContext ctx{"filesystem", {}};
+    yuzu::agent::StandalonePluginContext ctx{"files", {}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     auto run = make_runner(*handle);
     for (const char* p : {"/dev/fd/0", "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/fd/1"}) {
@@ -606,7 +611,7 @@ TEST_CASE("filesystem plugin: /dev/fd and /dev/stdin and friends are refused on 
 // A kernel link under /proc answers as its target once resolved, so the plugin judges the caller's
 // spelling first and refuses a route that crosses a magic link. Nothing here starts a process: the
 // target is the test's own parent, an account the agent already reads. Only procfs has the link.
-TEST_CASE("filesystem plugin: another process's /proc exe, cwd, root and fd links are refused, "
+TEST_CASE("files plugin: another process's /proc exe, cwd, root and fd links are refused, "
           "spelled or reached through a symlink",
           "[agent][filesystem_plugin][reserved][proc]") {
     const std::string pid = std::to_string(::getppid());
@@ -621,7 +626,8 @@ TEST_CASE("filesystem plugin: another process's /proc exe, cwd, root and fd link
     fs::create_directories(root.path / "data", ec);
     fs::create_directories(root.path / "ok", ec);
     { std::ofstream(root.path / "ok" / "a.txt") << "x"; }
-    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.data_dir", (root.path / "data").string()}}};
+    yuzu::agent::StandalonePluginContext ctx{"files",
+                                             {{"agent.data_dir", (root.path / "data").string()}}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     auto run = make_runner(*handle);
 
@@ -662,8 +668,9 @@ TEST_CASE("filesystem plugin: another process's /proc exe, cwd, root and fd link
     handle->descriptor()->shutdown(ctx.get());
 }
 
-TEST_CASE("filesystem plugin: a file that is the agent's own stderr is refused, an ordinary sibling is read",
-          "[agent][filesystem_plugin][reserved][stdio]") {
+TEST_CASE(
+    "files plugin: a file that is the agent's own stderr is refused, an ordinary sibling is read",
+    "[agent][filesystem_plugin][reserved][stdio]") {
     auto handle = load_fs_plugin();
     REQUIRE(handle);
     yuzu::test::TempDir root{"yuzu_test_fs_stderr_"};
@@ -676,7 +683,7 @@ TEST_CASE("filesystem plugin: a file that is the agent's own stderr is refused, 
         std::ofstream o(p);
         o << "LOGLINE\n";
     }
-    yuzu::agent::StandalonePluginContext ctx{"filesystem", {}};
+    yuzu::agent::StandalonePluginContext ctx{"files", {}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     auto run = make_runner(*handle);
     const int saved = ::dup(2);
@@ -696,8 +703,9 @@ TEST_CASE("filesystem plugin: a file that is the agent's own stderr is refused, 
     handle->descriptor()->shutdown(ctx.get());
 }
 
-TEST_CASE("filesystem plugin: write_content refuses a dangling symlink leaf; list_dir skips reserved entries",
-          "[agent][filesystem_plugin][reserved][symlink]") {
+TEST_CASE(
+    "files plugin: write_content refuses a dangling symlink leaf; list_dir skips reserved entries",
+    "[agent][filesystem_plugin][reserved][symlink]") {
     auto handle = load_fs_plugin();
     REQUIRE(handle);
     yuzu::test::TempDir root{"yuzu_test_fs_reserved_dl_"};
@@ -727,7 +735,7 @@ TEST_CASE("filesystem plugin: write_content refuses a dangling symlink leaf; lis
     const auto symkey = other / "symkey";
     fs::create_symlink(key, symkey, lec);
 
-    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.data_dir", data_dir.string()}}};
+    yuzu::agent::StandalonePluginContext ctx{"files", {{"agent.data_dir", data_dir.string()}}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     auto run = make_runner(*handle);
 
@@ -746,7 +754,7 @@ TEST_CASE("filesystem plugin: write_content refuses a dangling symlink leaf; lis
     handle->descriptor()->shutdown(ctx.get());
 }
 
-TEST_CASE("filesystem plugin: create_temp and create_temp_dir refuse a prefix or suffix that is not one "
+TEST_CASE("files plugin: create_temp and create_temp_dir refuse a prefix or suffix that is not one "
           "filename component (review M2)",
           "[agent][filesystem_plugin][reserved]") {
     auto handle = load_fs_plugin();
@@ -758,7 +766,7 @@ TEST_CASE("filesystem plugin: create_temp and create_temp_dir refuse a prefix or
     fs::create_directories(data_dir, ec);
     fs::create_directories(other, ec);
 
-    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.data_dir", data_dir.string()}}};
+    yuzu::agent::StandalonePluginContext ctx{"files", {{"agent.data_dir", data_dir.string()}}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     auto run = make_runner(*handle);
     const auto count_entries = [](const fs::path& d) {
@@ -784,7 +792,7 @@ TEST_CASE("filesystem plugin: create_temp and create_temp_dir refuse a prefix or
     handle->descriptor()->shutdown(ctx.get());
 }
 
-TEST_CASE("filesystem plugin: a reserved path that did not exist at init is followed through a symlink "
+TEST_CASE("files plugin: a reserved path that did not exist at init is followed through a symlink "
           "planted afterwards (WP06 F55)",
           "[agent][filesystem_plugin][reserved][symlink]") {
     auto handle = load_fs_plugin();
@@ -795,8 +803,8 @@ TEST_CASE("filesystem plugin: a reserved path that did not exist at init is foll
     fs::create_directories(other, ec);
     const auto target = other / "planted.pem"; // does not exist: the reserved name will dangle to it
     const auto reserved_name = root.path / "elsewhere.key"; // does not exist at init
-    yuzu::agent::StandalonePluginContext ctx{
-        "filesystem", {{"agent.tls_client_key", reserved_name.string()}}};
+    yuzu::agent::StandalonePluginContext ctx{"files",
+                                             {{"agent.tls_client_key", reserved_name.string()}}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     std::error_code lec;
     fs::create_symlink(target, reserved_name, lec); // planted AFTER the reserved set was built
@@ -810,7 +818,7 @@ TEST_CASE("filesystem plugin: a reserved path that did not exist at init is foll
     handle->descriptor()->shutdown(ctx.get());
 }
 
-TEST_CASE("filesystem plugin: a reserved path the agent cannot stat does not deny unrelated paths "
+TEST_CASE("files plugin: a reserved path the agent cannot stat does not deny unrelated paths "
           "(WP06 F55)",
           "[agent][filesystem_plugin][reserved][hardlink]") {
     if (::geteuid() == 0)
@@ -831,7 +839,7 @@ TEST_CASE("filesystem plugin: a reserved path the agent cannot stat does not den
         std::ofstream o(ok);
         o << "fine\n";
     }
-    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.data_dir", data_dir.string()}}};
+    yuzu::agent::StandalonePluginContext ctx{"files", {{"agent.data_dir", data_dir.string()}}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     PermGuard guard{{parent}};
     fs::permissions(parent, fs::perms::none, ec);
@@ -844,7 +852,7 @@ TEST_CASE("filesystem plugin: a reserved path the agent cannot stat does not den
     handle->descriptor()->shutdown(ctx.get());
 }
 
-TEST_CASE("filesystem plugin: a reserved name behind a link chain longer than the hop cap refuses; a "
+TEST_CASE("files plugin: a reserved name behind a link chain longer than the hop cap refuses; a "
           "shorter chain resolves (WP06 F55)",
           "[agent][filesystem_plugin][reserved][symlink]") {
     auto handle = load_fs_plugin();
@@ -868,7 +876,7 @@ TEST_CASE("filesystem plugin: a reserved name behind a link chain longer than th
         }
         const auto reserved_name = real_root / "chain-0";
         yuzu::agent::StandalonePluginContext ctx{
-            "filesystem", {{"agent.tls_client_key", reserved_name.string()}}};
+            "files", {{"agent.tls_client_key", reserved_name.string()}}};
         REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
         // chain-0 -> chain-1 -> ... -> chain-<hops> -> nothing (dangling), planted after init
         for (int i = 0; i < hops; ++i) {
@@ -894,14 +902,14 @@ TEST_CASE("filesystem plugin: a reserved name behind a link chain longer than th
 #ifdef _WIN32
 // WP06 F55 (Windows only; run on a Windows host): MSVC reports a dangling NTFS junction as
 // file_type::junction, so the dangling-symlink guard alone would let ofstream follow it.
-TEST_CASE("filesystem plugin: write_content refuses a dangling NTFS junction leaf",
+TEST_CASE("files plugin: write_content refuses a dangling NTFS junction leaf",
           "[agent][filesystem_plugin][reserved][junction]") {
     const auto plugin_path = sup::find_plugin();
     if (plugin_path.empty())
-        SKIP("filesystem plugin library not found");
+        SKIP("files plugin library not found");
     auto handle = yuzu::agent::PluginHandle::load(plugin_path);
     if (!handle.has_value() || !handle->descriptor())
-        SKIP("filesystem plugin did not load");
+        SKIP("files plugin did not load");
     yuzu::test::TempDir root{"yuzu_test_fs_reserved_jn_"};
     std::error_code ec;
     const auto data_dir = root.path / "data";
@@ -913,7 +921,7 @@ TEST_CASE("filesystem plugin: write_content refuses a dangling NTFS junction lea
     const std::string cmd = "cmd /c mklink /J \"" + junction.string() + "\" \"" + target.string() + "\" >nul";
     REQUIRE(std::system(cmd.c_str()) == 0);
     fs::remove(target, ec); // the junction now dangles
-    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.data_dir", data_dir.string()}}};
+    yuzu::agent::StandalonePluginContext ctx{"files", {{"agent.data_dir", data_dir.string()}}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     const std::string jp = junction.string();
     const std::array<YuzuParam, 3> params{{{"path", jp.c_str()}, {"content", "EVIL"}, {"create", "true"}}};
@@ -926,20 +934,21 @@ TEST_CASE("filesystem plugin: write_content refuses a dangling NTFS junction lea
 
 // WP06 F55 (Windows only; run on a Windows host): a write_content create=true to an ABSENT reserved file
 // through an alias spelling must be refused and must not create it.
-TEST_CASE("filesystem plugin: write_content refuses every alias spelling of an absent reserved file",
+TEST_CASE("files plugin: write_content refuses every alias spelling of an absent reserved file",
           "[agent][filesystem_plugin][reserved][winalias]") {
     const auto plugin_path = sup::find_plugin();
     if (plugin_path.empty())
-        SKIP("filesystem plugin library not found");
+        SKIP("files plugin library not found");
     auto handle = yuzu::agent::PluginHandle::load(plugin_path);
     if (!handle.has_value() || !handle->descriptor())
-        SKIP("filesystem plugin did not load");
+        SKIP("files plugin did not load");
     yuzu::test::TempDir root{"yuzu_test_fs_reserved_alias_"};
     std::error_code ec;
     const auto keys = root.path / "keys";
     fs::create_directories(keys, ec);
     const auto reserved = keys / "agent.key"; // absent
-    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.tls_client_key", reserved.string()}}};
+    yuzu::agent::StandalonePluginContext ctx{"files",
+                                             {{"agent.tls_client_key", reserved.string()}}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     const std::string base = reserved.string();
     for (const std::string& spelling :
@@ -956,14 +965,14 @@ TEST_CASE("filesystem plugin: write_content refuses every alias spelling of an a
 
 // WP06 F55 (Windows only): a directory entry whose name the active code page cannot hold is listed (it is
 // not refused as reserved and path::string() is not called on it).
-TEST_CASE("filesystem plugin: list_dir lists a file whose name the code page cannot hold",
+TEST_CASE("files plugin: list_dir lists a file whose name the code page cannot hold",
           "[agent][filesystem_plugin][reserved][winnonacp]") {
     const auto plugin_path = sup::find_plugin();
     if (plugin_path.empty())
-        SKIP("filesystem plugin library not found");
+        SKIP("files plugin library not found");
     auto handle = yuzu::agent::PluginHandle::load(plugin_path);
     if (!handle.has_value() || !handle->descriptor())
-        SKIP("filesystem plugin did not load");
+        SKIP("files plugin did not load");
     yuzu::test::TempDir root{"yuzu_test_fs_nonacp_"};
     std::error_code mkec;
     fs::create_directories(root.path, mkec); // TempDir names the directory, it does not create it
@@ -972,7 +981,7 @@ TEST_CASE("filesystem plugin: list_dir lists a file whose name the code page can
         std::ofstream o(root.path / L"\u96ea.txt");
         o << "snow";
     }
-    yuzu::agent::StandalonePluginContext ctx{"filesystem", {}};
+    yuzu::agent::StandalonePluginContext ctx{"files", {}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     const std::string rp = root.path.string();
     const std::array<YuzuParam, 1> params{{{"path", rp.c_str()}}};
@@ -986,14 +995,14 @@ TEST_CASE("filesystem plugin: list_dir lists a file whose name the code page can
 // WP06 F55 (Windows only): a link chain past the reparse limit (weakly_canonical answers
 // ERROR_CANT_RESOLVE_FILENAME, no errc mapping) planted at a reserved name refuses; it must neither
 // leak the target nor skip the reserved entry.
-TEST_CASE("filesystem plugin: a 70-link chain at a reserved name refuses every read",
+TEST_CASE("files plugin: a 70-link chain at a reserved name refuses every read",
           "[agent][filesystem_plugin][reserved][winchain]") {
     const auto plugin_path = sup::find_plugin();
     if (plugin_path.empty())
-        SKIP("filesystem plugin library not found");
+        SKIP("files plugin library not found");
     auto handle = yuzu::agent::PluginHandle::load(plugin_path);
     if (!handle.has_value() || !handle->descriptor())
-        SKIP("filesystem plugin did not load");
+        SKIP("files plugin did not load");
     yuzu::test::TempDir root{"yuzu_test_fs_reserved_chain70_"};
     std::error_code ec;
     fs::create_directories(root.path, ec);
@@ -1003,7 +1012,8 @@ TEST_CASE("filesystem plugin: a 70-link chain at a reserved name refuses every r
         o << "fine\n";
     }
     const auto reserved = root.path / "chain-0";
-    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.tls_client_key", reserved.string()}}};
+    yuzu::agent::StandalonePluginContext ctx{"files",
+                                             {{"agent.tls_client_key", reserved.string()}}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     for (int i = 0; i < 70; ++i) {
         std::error_code lec;
@@ -1029,7 +1039,8 @@ TEST_CASE("filesystem plugin: a 70-link chain at a reserved name refuses every r
 // #8731: a walk reuses its reserved-set resolution and hard-link scan across entries. The cache must
 // not change WHAT is refused: many ordinary multi-link files are still reported, and the one hard
 // link to a reserved file is still left out, whatever order the walk meets them in.
-TEST_CASE("filesystem plugin: search_dir with many multi-link files still refuses the reserved hard link (#8731)",
+TEST_CASE("files plugin: search_dir with many multi-link files still refuses the reserved hard "
+          "link (#8731)",
           "[agent][filesystem_plugin][reserved][hardlink]") {
     auto handle = load_fs_plugin();
     REQUIRE(handle);
@@ -1057,7 +1068,7 @@ TEST_CASE("filesystem plugin: search_dir with many multi-link files still refuse
         REQUIRE_FALSE(lec);
     }
 
-    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.data_dir", data_dir.string()}}};
+    yuzu::agent::StandalonePluginContext ctx{"files", {{"agent.data_dir", data_dir.string()}}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     auto run = make_runner(*handle);
     auto sd = run("search_dir", {{"root", root.path.string()}, {"pattern", "*"}, {"match_type", "files"}, {"max_results", "1000"}});
@@ -1071,8 +1082,9 @@ TEST_CASE("filesystem plugin: search_dir with many multi-link files still refuse
 // #8731, differential: the cached decision a walk uses and the full decision `read` uses must agree on
 // every candidate class, before and after the reserved tree changes. A candidate the walk REPORTS must
 // be one `read` serves; a candidate `read` refuses must never be reported by the walk.
-TEST_CASE("filesystem plugin: a walk's reserved verdict equals read's, before and after a change (#8731)",
-          "[agent][filesystem_plugin][reserved][hardlink]") {
+TEST_CASE(
+    "files plugin: a walk's reserved verdict equals read's, before and after a change (#8731)",
+    "[agent][filesystem_plugin][reserved][hardlink]") {
     auto handle = load_fs_plugin();
     REQUIRE(handle);
     yuzu::test::TempDir root{"yuzu_test_fs_reserved_diff_"};
@@ -1092,7 +1104,7 @@ TEST_CASE("filesystem plugin: a walk's reserved verdict equals read's, before an
     fs::create_hard_link(open_dir / "multi.txt", open_dir / "multi.lnk", hec);
     REQUIRE_FALSE(hec);
 
-    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.data_dir", data_dir.string()}}};
+    yuzu::agent::StandalonePluginContext ctx{"files", {{"agent.data_dir", data_dir.string()}}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     auto run = make_runner(*handle);
 
@@ -1164,8 +1176,9 @@ struct Totals {
 // (including the host's real ~/.local/share/yuzu) are baked once per process and HomeGuard cannot
 // isolate them, so those counts are host-dependent; the unit cases in
 // test_files_reserved_walk_cache.cpp bound them (once per walk, rescan on change).
-TEST_CASE("filesystem plugin: a walk resolves and scans the reserved set a bounded number of times (#8731)",
-          "[agent][filesystem_plugin][reserved][hardlink][walk_cache]") {
+TEST_CASE(
+    "files plugin: a walk resolves and scans the reserved set a bounded number of times (#8731)",
+    "[agent][filesystem_plugin][reserved][hardlink][walk_cache]") {
     auto handle = load_fs_plugin();
     REQUIRE(handle);
     yuzu::test::TempDir root{"yuzu_test_fs_reserved_cost_"};
@@ -1189,7 +1202,7 @@ TEST_CASE("filesystem plugin: a walk resolves and scans the reserved set a bound
             SKIP("hard links unavailable here");
     }
     HomeGuard home{root.path / "home"};
-    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.data_dir", data_dir.string()}}};
+    yuzu::agent::StandalonePluginContext ctx{"files", {{"agent.data_dir", data_dir.string()}}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     auto run = make_runner(*handle);
     const auto before = Totals::now();
@@ -1208,7 +1221,8 @@ TEST_CASE("filesystem plugin: a walk resolves and scans the reserved set a bound
 
 // Review of #10083: the cached scan's fail-closed branches, through a WALK, not just `read`. A hard
 // link to a key in an unreadable reserved subdirectory must not be reported by search_dir.
-TEST_CASE("filesystem plugin: search_dir refuses a hard link to a key in an UNREADABLE reserved subdirectory (#8731)",
+TEST_CASE("files plugin: search_dir refuses a hard link to a key in an UNREADABLE reserved "
+          "subdirectory (#8731)",
           "[agent][filesystem_plugin][reserved][hardlink]") {
     if (::geteuid() == 0)
         SKIP("running as root: chmod does not hide a directory from root");
@@ -1231,7 +1245,7 @@ TEST_CASE("filesystem plugin: search_dir refuses a hard link to a key in an UNRE
     fs::create_hard_link(open_dir / "multi.txt", open_dir / "multi.lnk", hec);
     REQUIRE_FALSE(hec);
 
-    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.data_dir", data_dir.string()}}};
+    yuzu::agent::StandalonePluginContext ctx{"files", {{"agent.data_dir", data_dir.string()}}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     auto run = make_runner(*handle);
     PermGuard guard{{locked}};
@@ -1250,7 +1264,7 @@ TEST_CASE("filesystem plugin: search_dir refuses a hard link to a key in an UNRE
 // Review of #10083: find_by_hash is the second walk site, pinned until now only by a regex. A hard
 // link to a reserved key must never yield a digest hit, and an ordinary file with the same digest
 // still does.
-TEST_CASE("filesystem plugin: find_by_hash does not report a hard link to a reserved key (#8731)",
+TEST_CASE("files plugin: find_by_hash does not report a hard link to a reserved key (#8731)",
           "[agent][filesystem_plugin][reserved][hardlink]") {
     auto handle = load_fs_plugin();
     REQUIRE(handle);
@@ -1269,7 +1283,7 @@ TEST_CASE("filesystem plugin: find_by_hash does not report a hard link to a rese
         SKIP("hard links unavailable here");
     { std::ofstream(open_dir / "twin.txt") << secret; } // same digest, a different object
 
-    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.data_dir", data_dir.string()}}};
+    yuzu::agent::StandalonePluginContext ctx{"files", {{"agent.data_dir", data_dir.string()}}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     auto run = make_runner(*handle);
     auto r = run("find_by_hash", {{"directory", open_dir.string()}, {"sha256", yuzu::shared::sha256_hex(secret)}});

@@ -340,11 +340,11 @@ agent_test_exe = executable(
     'unit/test_files_read.cpp',
     'unit/test_files_actions.cpp',
     'unit/test_plugin_row_neutralisation.cpp',  # WP11: pipe/CR/LF in endpoint-derived fields cannot forge rows (filesystem, installed_apps, processes, procfetch, wmi, network_config proxy redaction)
-    'unit/test_files_local_dispatcher.cpp', # #4728: real filesystem plugin via LocalDispatcher -- `replace` through the shared atomic write
+    'unit/test_files_local_dispatcher.cpp', # #4728: real files plugin via LocalDispatcher -- `replace` through the shared atomic write
     'unit/test_files_find_by_hash.cpp',  # #5624: pure find_by_hash walk core (limits, injected clock/cancel/hasher) + real no-follow fd hasher over TempDir
-    'unit/test_files_find_by_hash_dispatcher.cpp',  # #5624: real filesystem plugin via LocalDispatcher -- byte-identical clean output, trailer + CONSTRAINED/PARTIAL
+    'unit/test_files_find_by_hash_dispatcher.cpp',  # #5624: real files plugin via LocalDispatcher -- byte-identical clean output, trailer + CONSTRAINED/PARTIAL
     'unit/test_files_search_dir.cpp',  # #6478: pure search_dir core over the shared bounded walk (limits, injected clock/cancel/probe/mounts) + row escaping
-    'unit/test_files_search_dir_dispatcher.cpp',  # #6478: real filesystem plugin via LocalDispatcher -- search_dir rows, error rows, trailer + CONSTRAINED/PARTIAL
+    'unit/test_files_search_dir_dispatcher.cpp',  # #6478: real files plugin via LocalDispatcher -- search_dir rows, error rows, trailer + CONSTRAINED/PARTIAL
     'unit/test_confined_fs_rules.cpp',
     'unit/test_confined_fs_walk.cpp',
     'unit/test_confined_fs_posix.cpp',
@@ -1144,7 +1144,6 @@ agent_test_exe = executable(
                 disk_space_plugin_lib,  # WP10: test_local_path_policy.cpp loads the real disk_space plugin by path
                 echo_argv_fixture,
                 event_logs_plugin_lib,
-                filesystem_plugin_lib,  # #4728 test_files_local_dispatcher.cpp and the get_acl dispatcher test load the real filesystem plugin by path
                 filesystem_posture_plugin_lib,
                 hardware_plugin_lib,
                 http_client_plugin_lib,  # WP10: test_local_path_policy.cpp loads the real http_client plugin by path
@@ -1202,7 +1201,7 @@ agent_test_exe = executable(
                 pkg_inventory_plugin_lib,  # Wave 10 PR10.1-c
                 middleware_plugin_lib,  # SAM.2: test_middleware_local_dispatcher.cpp loads the real plugin by path
                 components_plugin_lib,  # SAM-16: test_components_local_dispatcher.cpp loads the real plugin by path
-                files_plugin_lib,  # test_file_search_local_dispatcher.cpp loads the real plugin by path
+                files_plugin_lib,  # the files and file_search dispatcher tests load the real plugin by path
                 ],
 )
 # TWO agent tests are [tsan-heavy]: the #3848 concurrency soak against a BLOCKING Spark
@@ -4799,12 +4798,14 @@ test('middleware definition columns',
   timeout: 30,
 )
 
-# filesystem.find_by_hash's definition (content/definitions/filesystem.yaml): version 0.4.0, the
-# three declared columns and the row_kind values the declared-column result matcher binds to
-# (#5624); the C++ matcher test keeps a copy of the schema, this pins it to the shipped definition.
-test('filesystem definition columns',
+# The files definitions (content/definitions/files.yaml and search_dir in t2_capabilities.yaml):
+# the search and package_files columns pinned to the wire rows the plugin and the shared coverage
+# header emit (ten row kinds), the parameter grammar and its bounds, the approval modes against the
+# catalogue gates, the never-disclosed wording, and the three declared columns of find_by_hash and
+# search_dir that the declared-column result matcher binds to (the C++ matcher test keeps a copy).
+test('files definition columns',
   _python3_test,
-  args: [files('test_filesystem_definition.py')],
+  args: [files('test_files_definition.py')],
   suite: 'docs',
   timeout: 30,
 )
@@ -4957,17 +4958,6 @@ test('process_introspect definition columns',
 test('process_introspect no-task-port lexical gate',
   _python3_test,
   args: [files('test_process_introspect_no_task_port_lexical.py')],
-  suite: 'docs',
-  timeout: 30,
-)
-
-# file_search's definition contract (content/definitions/file_search.yaml): the row_kind-first
-# field_1..field_6 columns pinned to the wire rows the plugin and the shared coverage header emit
-# (ten row kinds), the root/pattern/kinds/cursor/version/product parameter grammar
-# and its bounds, the approval mode against the catalogue gate and the never-disclosed wording.
-test('file_search definition columns',
-  _python3_test,
-  args: [files('test_file_search_definition.py')],
   suite: 'docs',
   timeout: 30,
 )

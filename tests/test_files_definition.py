@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
-"""test_file_search_definition.py -- pins the definition YAML to the plugin: the row_kind-first
+"""test_files_definition.py -- pins content/definitions/files.yaml (and the search_dir definition in
+t2_capabilities.yaml) to the plugin. The `search` and `package_files` definitions: the row_kind-first
 field_1..field_6 columns and the row_kind enum (each of the ten kinds a slice emits must also be a
 `"<kind>|"` row prefix in the headers that format it; the planned-leg `status` row is gone with the
 last planned leg), the root (the POSIX and the Windows forms), pattern, kinds, cursor, version and product grammar with
 its bounds read from the headers that enforce them, the approval mode against the catalogue fragment's
-gate, and the never-disclosed wording.
+gate, and the never-disclosed wording. The find_by_hash and search_dir definitions: the row contract
+the plugin writes (`match|<path>|<size>` and `result|<path>|<directory|file>`, an optional
+`network_mount_guard|unavailable` row, an optional `truncated|<reason>|visited=N|...` row, then
+`matches_found|<count>` or `total_matches|<count>`), so a reordered, renamed or reverted result column
+fails here rather than only in a dashboard.
 
-Runnable standalone: `python3 tests/test_file_search_definition.py` (how meson runs it; a bare
+tests/unit/server/test_result_set_matcher.cpp keeps its own copy of those two schemas (the server test
+binary has no YAML loader); the same column names, types, row_kind values and `discriminator` are
+pinned in both places.
+
+Runnable standalone: `python3 tests/test_files_definition.py` (how meson runs it; a bare
 pytest-style file with no runner would execute zero assertions and always exit 0).
 """
 import re
@@ -45,11 +54,35 @@ def _int_constant(path: Path, name: str) -> int:
     return value
 
 
+# The files.yaml definitions in order: the two search actions, then the actions on one path.
+FILE_ACTIONS = ["search", "package_files", "exists", "list_dir", "file_hash", "read", "create_temp",
+                "create_temp_dir", "get_acl", "get_signature", "find_by_hash", "get_version_info"]
+SEARCH_DIR_DEFINITION = REPO_ROOT / "content" / "definitions" / "t2_capabilities.yaml"
+
+
+def _docs(path: Path = DEFINITION) -> list:
+    return [d for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if d]
+
+
 def _definition(index: int = 0) -> dict:
-    docs = [d for d in yaml.safe_load_all(DEFINITION.read_text(encoding="utf-8")) if d]
-    assert [d["spec"]["execution"]["action"] for d in docs] == ["search", "package_files"], \
-        "files.yaml defines exactly two actions, search then package_files"
+    docs = _docs()
+    assert [d["spec"]["execution"]["action"] for d in docs] == FILE_ACTIONS, \
+        "files.yaml defines these actions, search then package_files first"
     return docs[index]
+
+
+def _by_id(definition_id: str, path: Path = DEFINITION) -> dict:
+    matches = [d for d in _docs(path) if d["metadata"]["id"] == definition_id]
+    assert len(matches) == 1, f"expected exactly one {definition_id}, found {len(matches)}"
+    return matches[0]
+
+
+def _find_by_hash() -> dict:
+    return _by_id("crossplatform.files.find_by_hash")
+
+
+def _search_dir() -> dict:
+    return _by_id("crossplatform.files.search_dir", SEARCH_DIR_DEFINITION)
 
 
 class FileSearchDefinitionColumns(unittest.TestCase):
@@ -193,11 +226,13 @@ class FileSearchDefinitionContract(unittest.TestCase):
 
     def test_approval_mode_matches_the_catalogue_gate(self):
         fragment = FRAGMENT.read_text(encoding="utf-8")
-        gates = re.findall(r"\.execute_gate\s*=\s*ExecuteGate::(\w+)\s*,", fragment)
+        gates = dict(re.findall(
+            r'\.action\s*=\s*"(\w+)",[^}]*?\.execute_gate\s*=\s*ExecuteGate::(\w+)\s*,', fragment))
+        self.assertEqual((gates["search"], gates["package_files"]), ("AdminOrApproval", "AdminOrApproval"))
         # role-gated <-> ExecuteGate::AdminOrApproval (test_capability_gate_consistency.py maps it)
-        self.assertEqual(gates, ["AdminOrApproval", "AdminOrApproval"])
-        for index in (0, 1):
-            self.assertEqual(_definition(index)["spec"]["approval"]["mode"], "role-gated")
+        for index, action in enumerate(FILE_ACTIONS):
+            mode = "role-gated" if gates[action] == "AdminOrApproval" else "auto"
+            self.assertEqual(_definition(index)["spec"]["approval"]["mode"], mode, action)
 
     def test_description_states_the_never_disclosed_wording(self):
         text = " ".join(_definition()["metadata"]["description"].lower().split())
@@ -269,6 +304,84 @@ class PackageFilesDefinition(unittest.TestCase):
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
+
+
+class FindByHashDefinition(unittest.TestCase):
+    def test_runs_the_files_plugins_find_by_hash_action(self):
+        execution = _find_by_hash()["spec"]["execution"]
+        self.assertEqual(execution["plugin"], "files")
+        self.assertEqual(execution["action"], "find_by_hash")
+
+    def test_version_is_0_4_0(self):
+        # 0.3.0 -> 0.4.0 changed the declared columns (matches_found is a row kind, not a column).
+        self.assertEqual(_find_by_hash()["metadata"]["version"], "0.4.0")
+
+    def test_three_columns_in_wire_order(self):
+        # A column matcher takes a row as a data row only when its field count equals this width,
+        # so the match row (`match|path|size`) is the one three-field row kind; size is the byte
+        # count, as in file_hash.
+        columns = _find_by_hash()["spec"]["result"]["columns"]
+        self.assertEqual([c["name"] for c in columns], ["row_kind", "path", "size"])
+        self.assertEqual([c["type"] for c in columns], ["string", "string", "int64"])
+
+    def test_row_kind_opts_in_to_the_every_pipe_split(self):
+        # `discriminator: true` on the first column is what makes the server's result-set matcher
+        # split these rows on every pipe (bind_declared_columns stores `row_discriminator`).
+        # Without it a key/value plugin's rows are key + remainder and never match a wider
+        # declaration, so dropping the key silently turns every column matcher on this
+        # instruction into a never-match; it is on the first column only.
+        columns = _find_by_hash()["spec"]["result"]["columns"]
+        self.assertIs(columns[0]["discriminator"], True)
+        self.assertEqual([c["name"] for c in columns if "discriminator" in c], ["row_kind"])
+
+    def test_row_kind_values_are_the_wire_row_kinds(self):
+        row_kind = _find_by_hash()["spec"]["result"]["columns"][0]
+        self.assertEqual(row_kind["values"],
+                         ["match", "truncated", "matches_found", "network_mount_guard"])
+
+    def test_does_not_opt_in_to_partial_when_constrained(self):
+        # find_by_hash stays disclosure only (recorded owner ruling): a partly searched device
+        # with no match is a plain non-member of a result set. Opting it in is a decision.
+        self.assertNotIn("partialWhenConstrained", _find_by_hash()["spec"]["result"])
+
+
+class SearchDirDefinition(unittest.TestCase):
+    """search_dir adopts the find_by_hash column shape (#6478): `result|<path>|<entry_type>` is the
+    one three-field row kind; the trailer, total_matches and the guard row never match."""
+
+    def test_runs_the_files_plugins_search_dir_action(self):
+        execution = _search_dir()["spec"]["execution"]
+        self.assertEqual(execution["plugin"], "files")
+        self.assertEqual(execution["action"], "search_dir")
+
+    def test_version_is_0_5_0(self):
+        # 0.4.0 -> 0.5.0 changed the declared columns (row_kind added, total_matches is a row kind).
+        self.assertEqual(_search_dir()["metadata"]["version"], "0.5.0")
+
+    def test_three_columns_in_wire_order(self):
+        columns = _search_dir()["spec"]["result"]["columns"]
+        self.assertEqual([c["name"] for c in columns], ["row_kind", "path", "entry_type"])
+        self.assertEqual([c["type"] for c in columns], ["string", "string", "string"])
+
+    def test_row_kind_is_the_discriminator_on_the_first_column_only(self):
+        columns = _search_dir()["spec"]["result"]["columns"]
+        self.assertIs(columns[0]["discriminator"], True)
+        self.assertEqual([c["name"] for c in columns if "discriminator" in c], ["row_kind"])
+
+    def test_row_kind_values_are_the_wire_row_kinds(self):
+        row_kind = _search_dir()["spec"]["result"]["columns"][0]
+        self.assertEqual(row_kind["values"],
+                         ["result", "truncated", "total_matches", "network_mount_guard"])
+
+    def test_a_constrained_answer_is_counted_in_agents_failed(self):
+        # The server reads only a boolean true here (result_set_matcher.cpp, bind_declared_columns):
+        # a device whose CONSTRAINED answer satisfies no column matcher is then counted in the
+        # set's agents_failed instead of being a clean non-member (#6478). A typo fails here.
+        self.assertIs(_search_dir()["spec"]["result"]["partialWhenConstrained"], True)
+
+    def test_entry_type_values(self):
+        entry_type = _search_dir()["spec"]["result"]["columns"][2]
+        self.assertEqual(entry_type["values"], ["file", "directory"])
 
 
 if __name__ == "__main__":

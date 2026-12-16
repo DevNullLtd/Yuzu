@@ -376,7 +376,7 @@ std::string label_of(const fs::path& p) {
 
 } // namespace
 
-TEST_CASE("file_search plugin: exactly two actions, `search` and `package_files`, with the declared legs",
+TEST_CASE("files plugin: one plugin carries the search actions and the sixteen actions on a path",
           "[file_search][file_search_dispatcher][descriptors]") {
     auto plugin = load_plugin();
     if (!plugin) {
@@ -389,12 +389,18 @@ TEST_CASE("file_search plugin: exactly two actions, `search` and `package_files`
     std::vector<std::string> actions;
     for (const char* const* a = plugin->descriptor->actions; a && *a; ++a)
         actions.emplace_back(*a);
-    REQUIRE(actions.size() == 2);
-    CHECK(actions[0] == "search");
-    CHECK(actions[1] == "package_files");
+    const std::vector<std::string> expected{"search",           "package_files",  "exists",
+                                            "list_dir",         "file_hash",      "create_temp",
+                                            "create_temp_dir",  "read",           "get_acl",
+                                            "get_signature",    "find_by_hash",   "search_dir",
+                                            "get_version_info", "search_content", "replace",
+                                            "write_content",    "append",         "delete_lines"};
+    CHECK(actions == expected);
 
     REQUIRE(plugin->descriptor->action_descriptors != nullptr);
-    REQUIRE(plugin->descriptor->action_descriptor_count == 2);
+    REQUIRE(plugin->descriptor->action_descriptor_count == expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        CHECK(plugin->descriptor->action_descriptors[i].action == std::string_view{expected[i]});
     const auto& d = plugin->descriptor->action_descriptors[0];
     CHECK(std::string_view{d.action} == "search");
     CHECK(d.linux_leg.support == YUZU_SUPPORT_CONSTRAINED);

@@ -14,7 +14,7 @@
  *   "get_version_info" — Extract version info: PE version resource on
  *                        Windows, Info.plist (CFBundleShortVersionString /
  *                        CFBundleVersion) via plutil on macOS.
- *   "search"          — Search file contents for a pattern.
+ *   "search_content"  — Search file contents for a pattern.
  *   "replace"         — Find/replace text in a file (atomic write).
  *   "write_content"   — Write or overwrite file contents.
  *   "append"          — Append content to a file.
@@ -51,12 +51,15 @@
 #include "files_actions.hpp"
 #include <atomic_file_write.hpp> // yuzu::shared::write_file_atomic
 #include <local_path_policy.hpp> // yuzu::shared::local_path: UNC / device / non-fixed-drive refusal
+#include <wire_utf8.hpp>         // yuzu::shared::scrub_wire_bytes
 #include <network_fstype.hpp>
 
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <array>
+#include <iterator>
+#include <span>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -1087,9 +1090,9 @@ bool atomic_write_file(const fs::path& target, std::string_view content) {
 
 // ── ABI4 capability declarations (#2204) ─────────────────────────────────
 //
-// One row per entry in actions() above, same names/order. Legs reflect what
-// this TU does TODAY, read directly off the #ifdef structure above:
-//   - exists/list_dir/create_temp/create_temp_dir/read/search_dir/search/
+// One row per file action, in the order of the plugin's actions() list. Legs reflect what
+// this TU does TODAY, read directly off the #ifdef structure below:
+//   - exists/list_dir/create_temp/create_temp_dir/read/search_dir/search_content/
 //     replace/write_content/append/delete_lines are pure std::filesystem /
 //     std::ifstream / std::ofstream / yuzu_create_temp_{file,dir} calls —
 //     native, in-process, every OS (rung 1).
@@ -1116,7 +1119,7 @@ bool atomic_write_file(const fs::path& target, std::string_view content) {
 //     (final #else) — UNSUPPORTED.
 namespace {
 
-const YuzuActionDescriptor kActionDescriptors[] = {
+constexpr YuzuActionDescriptor kActionDescriptors[] = {
     {
         "exists",
         {YUZU_SUPPORT_SUPPORTED, 1, "std::filesystem", nullptr},
@@ -1184,7 +1187,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1, "win32_version_info", nullptr},
     },
     {
-        "search",
+        "search_content",
         {YUZU_SUPPORT_SUPPORTED, 1, "std::ifstream+std::regex", nullptr},
         {YUZU_SUPPORT_SUPPORTED, 1, "std::ifstream+std::regex", nullptr},
         {YUZU_SUPPORT_SUPPORTED, 1, "std::ifstream+std::regex", nullptr},
@@ -1214,6 +1217,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1, "atomic_write_file", nullptr},
     },
 };
+static_assert(std::size(kActionDescriptors) == yuzu::filesystem::kFileActionCount);
 
 } // namespace
 
@@ -2476,7 +2480,7 @@ struct FileActions {
 
     // ── search: Search file contents for a pattern ──────────────────────
 
-    int do_search(yuzu::CommandContext& ctx, yuzu::Params params) {
+    int do_search_content(yuzu::CommandContext& ctx, yuzu::Params params) {
         auto path = params.get("path");
         auto pattern = params.get("pattern");
         if (path.empty() || pattern.empty()) {
@@ -3009,6 +3013,11 @@ struct FileActions {
 
 } // namespace
 
+std::span<const YuzuActionDescriptor, yuzu::filesystem::kFileActionCount>
+yuzu::filesystem::file_action_descriptors() noexcept {
+    return kActionDescriptors;
+}
+
 void yuzu::filesystem::init_reserved_set(yuzu::PluginContext& ctx) {
     // WP06 F55: capture the agent's own paths once; an absent key simply reserves nothing.
     yuzu::filesystem::reserved::Set set = baseline_reserved(); // init only ADDS to the baseline
@@ -3057,8 +3066,8 @@ int yuzu::filesystem::execute_file_action(yuzu::CommandContext& ctx, std::string
     if (action == "get_version_info") {
         return actions.do_get_version_info(ctx, params);
     }
-    if (action == "search") {
-        return actions.do_search(ctx, params);
+    if (action == "search_content") {
+        return actions.do_search_content(ctx, params);
     }
     if (action == "replace") {
         return actions.do_replace(ctx, params);
@@ -3073,61 +3082,11 @@ int yuzu::filesystem::execute_file_action(yuzu::CommandContext& ctx, std::string
         return actions.do_delete_lines(ctx, params);
     }
 
-    ctx.write_output(std::format("unknown action: {}", action));
+    std::string unknown{action};
+    yuzu::shared::scrub_wire_bytes(unknown);
+    ctx.write_output("unknown action: " + yuzu::util::safe_output_field(unknown));
     return 1;
 }
-
-class FilesystemPlugin final : public yuzu::Plugin {
-public:
-    std::string_view name() const noexcept override { return "filesystem"; }
-    std::string_view version() const noexcept override { return "0.4.0"; }
-    std::string_view description() const noexcept override {
-        return "Filesystem operations — exists, list_dir, file_hash, search_dir, text ops "
-               "(admin-only)";
-    }
-
-    const char* const* actions() const noexcept override {
-        static const char* acts[] = {"exists",
-                                     "list_dir",
-                                     "file_hash",
-                                     "create_temp",
-                                     "create_temp_dir",
-                                     "read",
-                                     "get_acl",
-                                     "get_signature",
-                                     "find_by_hash",
-                                     "search_dir",
-                                     "get_version_info",
-                                     "search",
-                                     "replace",
-                                     "write_content",
-                                     "append",
-                                     "delete_lines",
-                                     nullptr};
-        return acts;
-    }
-
-    [[nodiscard]] const YuzuActionDescriptor* action_descriptors() const noexcept override {
-        return kActionDescriptors;
-    }
-
-    [[nodiscard]] size_t action_descriptor_count() const noexcept override {
-        return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
-    }
-
-    yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
-        yuzu::filesystem::init_reserved_set(ctx);
-        return {};
-    }
-
-    // The reserved set is deliberately NOT cleared here: nothing is safer for it to be empty, and a
-    // call racing shutdown must still refuse (fail closed).
-    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {}
-
-    int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
-        return yuzu::filesystem::execute_file_action(ctx, action, params);
-    }
-};
 
 #ifndef _WIN32
 // Read-only diagnostic for the #8731 walk-cost tests (which: 0 resolves, 1 scans, 2 cached decisions,
@@ -3143,5 +3102,3 @@ extern "C" __attribute__((visibility("default"))) unsigned long long yuzu_filesy
     }
 }
 #endif
-
-YUZU_PLUGIN_EXPORT(FilesystemPlugin)
