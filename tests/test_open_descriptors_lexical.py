@@ -37,6 +37,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import cpp_lex_helper as lexh  # noqa: E402
 
 TU = "agents/core/src/open_descriptor_read.cpp"
+WIN_TU = "agents/core/src/open_descriptor_read_win.cpp"
 PUBLIC = "agents/core/include/yuzu/agent/open_descriptor_read.hpp"
 SHARED = ("agents/shared/open_descriptors.hpp", "agents/shared/proc_net_sockets.hpp",
           "agents/shared/proc_visibility.hpp")
@@ -121,6 +122,146 @@ SEAM = re.compile(r"\b(?:read_open_descriptors_for_test|open_descriptor_read_sea
 # reads another process's descriptors, which is a new action with its own review (ADR-3012 D8).
 READER = re.compile(r"\bread_open_descriptors\b|\bopen_descriptor_read\.hpp\b")
 READER_ALLOWED: set[str] = set()
+
+
+# ── the Windows leg's own TU ────────────────────────────────────────────────
+# The one place that duplicates another process's handle, so its calls are pinned by shape.
+WIN_BANS = re.compile(
+    r"\b(ReadFile\w*|WriteFile\w*|DeviceIoControl|ReadProcessMemory|WriteProcessMemory|"
+    r"OpenThread\w*|OpenProcessToken|AdjustToken\w+|LookupPrivilege\w+|SetThreadToken|"
+    r"Impersonate\w+|TerminateThread|SuspendThread|TerminateProcess|CreateRemoteThread\w*|"
+    r"CreateThread\w*|_beginthread\w*|Sleep\w*|WaitFor\w+|SwitchToThread|GetTickCount\w*|"
+    r"QueryPerformance\w+|thread|jthread|this_thread|async|DUPLICATE_\w+|CloseHandle)\b")
+# A hand-written release, and an Nt call that does not go through the resolved entry points.
+WIN_RELEASE = re.compile(r"(?:\.|->)\s*reset\s*\(|\bclose_handle_\s*\(")
+WIN_DIRECT_NT = re.compile(r"\b(?:Nt|Zw|Rtl)[A-Z]\w*\s*\(")
+WIN_OPEN = re.compile(r"::\s*OpenProcess\s*\(\s*PROCESS_DUP_HANDLE\s*\|\s*"
+                      r"PROCESS_QUERY_LIMITED_INFORMATION\s*,\s*FALSE\s*,")
+# No access, not inheritable, no options, and owned from the next statement.
+WIN_DUPLICATE = re.compile(
+    r"::\s*DuplicateHandle\s*\(\s*process\s*,[^;]*?,\s*::\s*GetCurrentProcess\s*\(\s*\)\s*,"
+    r"\s*&raw\s*,\s*0\s*,\s*FALSE\s*,\s*0\s*\)\s*;\s*"
+    r"KernelHandle\s+duplicate\s*\{\s*copied\s*\?\s*raw\s*:\s*nullptr\s*\}\s*;")
+WIN_JOB_OWNS = re.compile(r"\bWinProbeJob\s+job\s*\{\s*std\s*::\s*move\s*\(\s*duplicate\s*\)\s*,")
+WIN_STUCK_FIRST = re.compile(r"\blane\s*\.\s*stuck\s*\(\s*key\s*\).*?\bDuplicateHandle\b", re.S)
+# The retired flag is read between the queries.
+WIN_QUERY_ORDER = re.compile(
+    r"nt\.volume\s*\(.*?if\s*\(\s*retired\s*\)\s*return\s+out\s*;"
+    r".*?nt\.file\s*\(.*?if\s*\(\s*retired\s*\)\s*return\s+out\s*;.*?nt\.object\s*\(", re.S)
+WIN_SNAPSHOT = re.compile(r"\bkSystemExtendedHandleInformation\s*=\s*64\s*;")
+WIN_SNAPSHOT_CALL = re.compile(r"\bnt\.system\s*\(\s*kSystemExtendedHandleInformation\s*,")
+# One describe can wait out a whole stall, so the budget counts it first.
+WIN_BUDGET = re.compile(r"\btime_budget_spent\s*\(\s*started\s*,\s*deadline\s*,\s*"
+                        r"std::chrono::steady_clock::now\s*\(\s*\)\s*\+\s*kDescriptorProbeStall\s*\)")
+WIN_REGISTRY = re.compile(r"\bg_probe_registry\s*=\s*\*\s*new\s+std::shared_ptr\s*<\s*ProbeRegistry\s*>")
+WIN_NUL = re.compile(r'\bCreateFileW\s*\(\s*L"NUL"\s*,\s*0\s*,')
+WIN_LITERALS = {"ntdll.dll", "NUL", "NtQuerySystemInformation", "NtQueryVolumeInformationFile",
+                "NtQueryInformationFile", "NtQueryObject", "RtlNtStatusToDosError"}
+
+
+def win_findings(win: str) -> list[str]:
+    """The Windows TU's call shapes. The argument is its source text."""
+    out = []
+    code = lexh.lex(win)
+    ident = lexh.lex(win, keep_strings=False)
+
+    def once(pattern, what: str, text: str = ident):
+        if len(re.findall(pattern, text)) != 1:
+            out.append(f"{WIN_TU}: {what}, written once")
+
+    for pattern in (WIN_BANS, WIN_RELEASE, WIN_DIRECT_NT):
+        for m in pattern.finditer(ident):
+            out.append(f"{WIN_TU}: names {m.group(0)}")
+    once(r"\bOpenProcess\w*", "one OpenProcess")
+    once(WIN_OPEN, "the process is opened with its two rights, not inheritable")
+    if re.findall(r"\bPROCESS_\w+", ident) != ["PROCESS_DUP_HANDLE", "PROCESS_QUERY_LIMITED_INFORMATION"]:
+        out.append(f"{WIN_TU}: names a process right beyond its two rights")
+    once(r"\bDuplicateHandle\w*", "one DuplicateHandle")
+    once(WIN_DUPLICATE, "the duplicate has no access, is not inheritable and is owned at once")
+    once(WIN_JOB_OWNS, "the probe job takes the duplicate")
+    if not WIN_STUCK_FIRST.search(ident):
+        out.append(f"{WIN_TU}: a stuck object is skipped before it is duplicated")
+    for member in ("system", "volume", "file", "object"):
+        once(rf"(?:\.|->)\s*{member}\s*\(", f"one {member} query")
+    if not WIN_QUERY_ORDER.search(ident):
+        out.append(f"{WIN_TU}: the retired flag is read before the second and the third query")
+    once(WIN_SNAPSHOT, "the handle snapshot class is 64")
+    once(WIN_SNAPSHOT_CALL, "the snapshot call names that class")
+    once(r"\btime_budget_spent\b", "one time budget check")
+    once(WIN_BUDGET, "the time budget adds the stall to now")
+    once(WIN_REGISTRY, "the probe registry is never destroyed (bound through *new)")
+    once(r"\bCreateFile\w*", "one file open")
+    once(WIN_NUL, "the one file open is NUL with no access", code)
+    body = re.sub(r"\bstatic_assert\s*\([^;]*;", "", code)
+    body = "\n".join(l for l in body.splitlines() if not l.lstrip().startswith("#include"))
+    for m in re.finditer(r'"([^"\n]*)"', body):
+        if m.group(1) not in WIN_LITERALS:
+            out.append(f'{WIN_TU}: the literal "{m.group(1)}" is not on the allow-list')
+    return out
+
+
+def win_self_check(win: str) -> list[str]:
+    """Every planted mutant of the Windows TU must be flagged."""
+    def add(text: str):
+        return lambda src: src + "\n" + text + "\n"
+
+    def swap(old: str, new: str, last: bool = False):
+        def apply(src: str) -> str:
+            at = src.rfind(old) if last else src.find(old)
+            if at < 0:
+                raise AssertionError(f"self-check anchor {old!r} not found")
+            return src[:at] + new + src[at + len(old):]
+        return apply
+
+    dup = "&raw, 0, FALSE, 0)"
+    errs = []
+    for name, mutate, expected in (
+            ("a second OpenProcess", add("::OpenProcess(0, FALSE, 1);"), "one OpenProcess"),
+            ("an extra right", swap("PROCESS_DUP_HANDLE | ", "PROCESS_VM_READ | PROCESS_DUP_HANDLE | "),
+             "beyond its two rights"),
+            ("an inheritable process handle", swap("LIMITED_INFORMATION, FALSE", "LIMITED_INFORMATION, TRUE"),
+             "not inheritable"),
+            ("a second DuplicateHandle", add("::DuplicateHandle(a, b, c, &d, 0, FALSE, 0);"),
+             "one DuplicateHandle"),
+            ("the source's access", swap(dup, "&raw, 0, FALSE, DUPLICATE_SAME_ACCESS)"),
+             "DUPLICATE_SAME_ACCESS"),
+            ("some access", swap(dup, "&raw, GENERIC_READ, FALSE, 0)"), "has no access"),
+            ("an inheritable duplicate", swap(dup, "&raw, 0, TRUE, 0)"), "has no access"),
+            ("a use before the owner", swap("KernelHandle duplicate{", "use(raw); KernelHandle duplicate{"),
+             "owned at once"),
+            ("a job without the duplicate", swap("job{std::move(duplicate),", "job{KernelHandle{},"),
+             "takes the duplicate"),
+            ("no stuck check", swap("lane.stuck(key)", "false"), "stuck object"),
+            ("a close of the duplicate", add("::CloseHandle(raw);"), "names CloseHandle"),
+            ("a reset of an owner", add("duplicate.reset();"), "names .reset("),
+            ("no retired read before the second query", swap("if (retired)", "if (false)"),
+             "retired flag"),
+            ("no retired read before the third query", swap("if (retired)", "if (false)", last=True),
+             "retired flag"),
+            ("a second name query", add("nt.object(h, 1, b, n, &x);"), "one object query"),
+            ("another snapshot class", swap("HandleInformation = 64", "HandleInformation = 51"),
+             "class is 64"),
+            ("a second system query", add("nt.system(5, b, n, &x);"), "one system query"),
+            ("a budget without the stall", swap(" + kDescriptorProbeStall", ""), "adds the stall"),
+            ("a second budget check", add("bool b = time_budget_spent(started, deadline, now);"),
+             "one time budget check"),
+            ("a destroyed registry", swap("*new std::shared_ptr<ProbeRegistry>", "std::shared_ptr<ProbeRegistry>"),
+             "never destroyed"),
+            ("another entry point", add('x = "NtReadVirtualMemory";'), "allow-list"),
+            ("NUL opened for reading", swap('L"NUL", 0,', 'L"NUL", GENERIC_READ,'), "NUL with no access"),
+            ("another file open", add("CreateFileW(p, 0, 0, 0, 0, 0, 0);"), "one file open"),
+            ("a file read", add("ReadFile(h, b, n, &r, 0);"), "names ReadFile"),
+            ("a memory read", add("ReadProcessMemory(h, a, b, n, &r);"), "names ReadProcessMemory"),
+            ("a thread kill", add("TerminateThread(t, 0);"), "names TerminateThread"),
+            ("a privilege change", add("AdjustTokenPrivileges(t, 0, &p, 0, 0, 0);"),
+             "names AdjustTokenPrivileges"),
+            ("a thread of its own", add("std::thread t(f);"), "names thread"),
+            ("a sleep", add("::Sleep(10);"), "names Sleep"),
+            ("a wait", add("::WaitForSingleObject(h, 1);"), "names WaitForSingleObject"),
+            ("a direct Nt call", add("NtClose(h);"), "names NtClose(")):
+        if not any(expected in f for f in win_findings(mutate(win))):
+            errs.append(f"self-check: did not flag the Windows mutant: {name}")
+    return errs
 
 
 def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, str]) -> list[str]:
@@ -424,7 +565,7 @@ def plugin_texts() -> dict[str, str]:
 
 
 def main() -> int:
-    missing = [p for p in (TU, PUBLIC, *SHARED) if not (ROOT / p).is_file()]
+    missing = [p for p in (TU, WIN_TU, PUBLIC, *SHARED) if not (ROOT / p).is_file()]
     if missing:
         print(f"FAIL: not found, the gate would pass vacuously: {missing}")
         return 1
@@ -434,7 +575,9 @@ def main() -> int:
 
     tu, public = read(TU), read(PUBLIC)
     shared = {p: read(p) for p in SHARED}
-    errs = findings(tu, public, shared, plugin_texts()) or self_check(tu, public, shared)
+    win = read(WIN_TU)
+    errs = (findings(tu, public, shared, plugin_texts()) + win_findings(win)
+            or self_check(tu, public, shared) + win_self_check(win))
     for e in errs:
         print("FAIL:", e)
     return 1 if errs else 0
