@@ -190,11 +190,15 @@ between.
 - **Windows: the parked cap is shared.** Once 32 probes are parked, every further handle of every
   process reads `stalled`, in that listing and later ones, until one ends; any local process can keep
   it there. The list still reads `listed`.
-- **Windows: what a held duplicate changes for its owner** (measured). On a synchronous pipe or socket
-  with a read pending, the owner's close call returns at once where it would otherwise wait; the peer
-  learns of the close no later. On an overlapped socket the owner's close does not abort a pending
-  operation, reset the peer or free a listening port until the duplicate is closed, which is after its
-  queries answer.
+- **Windows: what a held duplicate changes for its owner** (measured on one Windows 11 x64 host,
+  with child processes the probe owned, the peer watched for 1 to 2 s). While the agent holds its
+  duplicate of another program's pipe or socket handle, that program's own close can behave
+  differently. With a pipe read or a synchronous socket receive pending, the owner's close call
+  returns at once where it would otherwise wait; the peer is disconnected when it would be
+  otherwise. With an overlapped socket, the owner's close does not cancel a pending receive or
+  accept, sends no reset for the receive and leaves a listening port open until the duplicate is
+  released. The duplicate is released after its queries answer. A parked duplicate is held, with
+  these effects, until the other program's operation ends.
 - **Windows: endpoints are per process.** The four owner-pid tables are read once, after the process
   snapshot. They name a pid, not a handle. An AF_UNIX socket is a socket row and is in none of them.
 
