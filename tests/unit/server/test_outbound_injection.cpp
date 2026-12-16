@@ -400,3 +400,24 @@ TEST_CASE("T-AUTH X-Api-Key is a key header a connection may use", "[outbound_in
         CHECK(r.headers[0].second == secret);
     }
 }
+
+TEST_CASE("T-AUTH a credential whose header value is over kMaxHeaderValueBytes is refused",
+          "[outbound_injection]") {
+    static_assert(kMaxHeaderValueBytes == 4096);
+    const auto a = [](std::size_t n) {
+        return std::string(n, 'a');
+    };
+    const auto accepted = [](AuthScheme scheme, const std::string& user, const std::string& secret,
+                             const std::string& header, std::size_t value_bytes) {
+        auto r = request();
+        REQUIRE(inject(r, scheme, user, secret, header).has_value());
+        CHECK(r.headers.back().second.size() == value_bytes);
+    };
+    accepted(AuthScheme::BearerStatic, "", a(4089), "", 4096);
+    check_refused(AuthScheme::BearerStatic, "", a(4090), "", Fault::BadCredentialBytes);
+    accepted(AuthScheme::ApiKeyHeader, "", a(4096), "X-Service-Key", 4096);
+    check_refused(AuthScheme::ApiKeyHeader, "", a(4097), "X-Service-Key",
+                  Fault::BadCredentialBytes);
+    accepted(AuthScheme::Basic, "", a(3065), "", 4094);
+    check_refused(AuthScheme::Basic, "", a(3066), "", Fault::BadCredentialBytes);
+}

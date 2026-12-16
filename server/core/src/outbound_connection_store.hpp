@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <optional>
 #include <span>
 #include <utility>
@@ -96,6 +97,12 @@ public:
     /// Wire the read-degrade counter. Call before any read.
     void set_metrics(yuzu::MetricsRegistry* metrics);
 
+    /// Called by open_credential, with the connection id and nothing else, when a credential
+    /// decrypts but is not sealed for the connection's destination (server.cpp writes the audit
+    /// row). An exception from it is caught and logged. Call before any open_credential.
+    using BindingMismatchFn = std::function<void(std::int64_t connection_id)>;
+    void set_binding_mismatch_sink(BindingMismatchFn fn) { on_binding_mismatch_ = std::move(fn); }
+
     /// A new connection, unpaused. Returns its id.
     [[nodiscard]] Result<std::int64_t> create(const ConnectionSpec& spec,
                                               const std::optional<CredentialInput>& credential);
@@ -120,6 +127,7 @@ private:
     pg::SecretCodec& codec_;
     const DefinitionCatalogue& catalogue_;
     yuzu::MetricsRegistry* metrics_{nullptr};
+    BindingMismatchFn on_binding_mismatch_;
     bool open_{false};
 };
 

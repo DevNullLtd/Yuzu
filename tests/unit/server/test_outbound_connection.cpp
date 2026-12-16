@@ -249,7 +249,6 @@ TEST_CASE("connection: the credential rules of each scheme", "[outbound_connecti
         CHECK(cred(auth, "", "") == Err::BadCredential);
         CHECK(cred(auth, "", std::string(kMaxCredentialSecretBytes + 1, 'a')) ==
               Err::BadCredential);
-        CHECK_FALSE(cred(auth, "", std::string(kMaxCredentialSecretBytes, 'a')).has_value());
     }
     CHECK_FALSE(cred(AuthScheme::Basic, "", "s").has_value());
     CHECK_FALSE(cred(AuthScheme::Basic, "u", "p w:\x01").has_value());
@@ -267,6 +266,26 @@ TEST_CASE("connection: the credential rules of each scheme", "[outbound_connecti
         }
     }
     CHECK(validate_credential(static_cast<AuthScheme>(9), std::nullopt) == Err::BadCredential);
+}
+
+TEST_CASE("connection: no credential may make a header value longer than kMaxHeaderValueBytes",
+          "[outbound_connection][security]") {
+    static_assert(kMaxHeaderValueBytes == 4096);
+    const auto a = [](std::size_t n) {
+        return std::string(n, 'a');
+    };
+    // Bearer: "Bearer " and the secret. 4096 bytes, then 4097.
+    CHECK_FALSE(cred(AuthScheme::BearerStatic, "", a(4089)).has_value());
+    CHECK(cred(AuthScheme::BearerStatic, "", a(4090)) == Err::BadCredential);
+    // API key: the secret itself.
+    CHECK_FALSE(cred(AuthScheme::ApiKeyHeader, "", a(4096)).has_value());
+    CHECK(cred(AuthScheme::ApiKeyHeader, "", a(4097)) == Err::BadCredential);
+    // Basic: "Basic " and the base64 of user ':' secret, so the length steps in fours: 3066 bytes
+    // of user:secret make 4094, 3067 make 4098.
+    CHECK_FALSE(cred(AuthScheme::Basic, "", a(3065)).has_value());
+    CHECK(cred(AuthScheme::Basic, "", a(3066)) == Err::BadCredential);
+    CHECK_FALSE(cred(AuthScheme::Basic, a(100), a(2965)).has_value());
+    CHECK(cred(AuthScheme::Basic, a(100), a(2966)) == Err::BadCredential);
 }
 
 TEST_CASE("connection: host_port, destination policy and the allowed list",

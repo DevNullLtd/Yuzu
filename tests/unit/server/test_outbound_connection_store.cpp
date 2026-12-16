@@ -610,6 +610,38 @@ TEST_CASE("connection store[pg]: a credential does not follow an edited row",
     }
 }
 
+TEST_CASE("connection store[pg]: a credential sealed for another destination is reported once, "
+          "with the connection id",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    std::vector<std::int64_t> reported;
+    f.store->set_binding_mismatch_sink([&](std::int64_t id) { reported.push_back(id); });
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "bound-token");
+    const std::string where = " WHERE id = " + std::to_string(id);
+    const std::string table = "UPDATE outbound_connection_store.connection SET ";
+
+    // Not reported: success, a stale snapshot, a blob that does not decrypt, no connection.
+    const auto before = f.get(id);
+    REQUIRE(f.store->open_credential(before).has_value());
+    REQUIRE(f.store->set_paused(id, true).has_value());
+    CHECK(error_of(f.store->open_credential(before)) == Err::Changed);
+    const auto other = f.create(spec_for(AuthScheme::BearerStatic, "other"), "", "t");
+    f.sql(table +
+          "credential = set_byte(credential, length(credential) - 1, "
+          "get_byte(credential, length(credential) - 1) # 1) WHERE id = " +
+          std::to_string(other));
+    CHECK(f.open_error(other) == Err::CredentialUnavailable);
+    CHECK(reported.empty());
+
+    f.sql(table + "host = 'other.example.com'" + where);
+    CHECK(f.open_error(id) == Err::CredentialUnavailable);
+    CHECK(reported == std::vector<std::int64_t>{id});
+
+    // A sink that throws does not change the answer.
+    f.store->set_binding_mismatch_sink([](std::int64_t) { throw std::runtime_error("sink"); });
+    CHECK(f.open_error(id) == Err::CredentialUnavailable);
+}
+
 TEST_CASE("connection store[pg]: a sealed plaintext of the wrong shape is unavailable",
           "[pg][outbound_connection][security]") {
     Fixture f;
