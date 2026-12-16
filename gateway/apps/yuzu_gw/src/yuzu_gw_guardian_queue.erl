@@ -44,6 +44,10 @@
 %%%   the default is `rand:uniform/0'. A value outside that range is clamped.
 %%% - Time is always passed in (milliseconds, any monotonic origin); the module
 %%%   never reads a clock.
+%%% - `remove/2' takes a queued entry out of the index without sending it (the
+%%%   caller expired it). An entry in flight cannot be removed: its result is
+%%%   still to come. An agent left with nothing queued stays where it is until
+%%%   `next/2' reaches it and forgets it.
 %%% - Ids are unique across the index. `put/5' of an id that is already held
 %%%   (queued or in flight) is reported `duplicate' and changes nothing, so a
 %%%   recovery scan and a late wake-up that name the same entry cannot queue it
@@ -60,7 +64,7 @@
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian_queue).
 
--export([new/0, new/1, put/5, next/2, retry/3, done/3, next_due/1, backoff_ms/2,
+-export([new/0, new/1, put/5, next/2, retry/3, done/3, remove/2, next_due/1, backoff_ms/2,
          size/1, queued/1, in_flight/1, agent_entries/2, agent_in_flight/2, fails/2,
          contains/2]).
 
@@ -133,11 +137,16 @@ next(Now, Q0) when is_integer(Now) ->
     case queue:out(Ring) of
         {{value, AgentId}, Ring1} ->
             #ag{fifo = Fifo} = Ag = maps:get(AgentId, Agents),
-            {{value, {Id, Attempts} = Entry}, Fifo1} = queue:out(Fifo),
-            Ag1 = Ag#ag{fifo = Fifo1, inflight = Entry, loc = none},
-            {ok, AgentId, Id, Attempts,
-             Q#gq{ring = Ring1, agents = Agents#{AgentId := Ag1},
-                  inflight_n = Q#gq.inflight_n + 1}};
+            case queue:out(Fifo) of
+                {empty, _} ->
+                    %% Emptied by remove/2 while it waited: forget the agent.
+                    next(Now, Q#gq{ring = Ring1, agents = maps:remove(AgentId, Agents)});
+                {{value, {Id, Attempts} = Entry}, Fifo1} ->
+                    Ag1 = Ag#ag{fifo = Fifo1, inflight = Entry, loc = none},
+                    {ok, AgentId, Id, Attempts,
+                     Q#gq{ring = Ring1, agents = Agents#{AgentId := Ag1},
+                          inflight_n = Q#gq.inflight_n + 1}}
+            end;
         {empty, _} ->
             case gb_sets:is_empty(Waiting) of
                 true ->
@@ -185,6 +194,26 @@ done(AgentId, Outcome, #gq{agents = Agents, ids = Ids} = Q)
             {ok, settle_agent(AgentId, Ag1, Q1)};
         _ ->
             {error, not_in_flight}
+    end.
+
+%% @doc Take a queued entry out of the index. `{error, in_flight}' when its send
+%% is in flight (nothing changed), `{error, unknown}' when the id is not held.
+-spec remove(id(), t()) -> {ok, agent(), t()} | {error, in_flight | unknown}.
+remove(Id, #gq{ids = Ids, agents = Agents} = Q) ->
+    case Ids of
+        #{Id := AgentId} ->
+            #ag{fifo = Fifo, inflight = InFlight} = Ag = maps:get(AgentId, Agents),
+            case InFlight of
+                {Id, _} ->
+                    {error, in_flight};
+                _ ->
+                    Fifo1 = queue:filter(fun({I, _}) -> I =/= Id end, Fifo),
+                    {ok, AgentId,
+                     Q#gq{ids = maps:remove(Id, Ids),
+                          agents = Agents#{AgentId := Ag#ag{fifo = Fifo1}}}}
+            end;
+        _ ->
+            {error, unknown}
     end.
 
 %% @doc The earliest due time among agents in backoff, or `none'. For arming a

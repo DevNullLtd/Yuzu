@@ -295,3 +295,41 @@ run(Q, Now, Acc) ->
             0 = yuzu_gw_guardian_queue:size(Q),
             lists:reverse(Acc)
     end.
+
+%%--------------------------------------------------------------------
+%% remove/2
+%%--------------------------------------------------------------------
+
+remove_takes_a_queued_entry_out_and_keeps_the_order_of_the_rest_test() ->
+    Q0 = lists:foldl(fun(N, Acc) -> {queued, A} = yuzu_gw_guardian_queue:put(a, N, 0, 0, Acc), A end,
+                     q(), [1, 2, 3]),
+    {ok, a, Q1} = yuzu_gw_guardian_queue:remove(2, Q0),
+    ?assertEqual(2, yuzu_gw_guardian_queue:size(Q1)),
+    ?assertNot(yuzu_gw_guardian_queue:contains(2, Q1)),
+    ?assertEqual([{1, 0}, {3, 0}], yuzu_gw_guardian_queue:agent_entries(a, Q1)),
+    %% a removed id can be put again
+    ?assertMatch({queued, _}, yuzu_gw_guardian_queue:put(a, 2, 0, 0, Q1)).
+
+remove_refuses_an_entry_in_flight_and_an_unknown_one_test() ->
+    {queued, Q0} = yuzu_gw_guardian_queue:put(a, 1, 0, 0, q()),
+    {ok, a, 1, 0, Q1} = yuzu_gw_guardian_queue:next(0, Q0),
+    ?assertEqual({error, in_flight}, yuzu_gw_guardian_queue:remove(1, Q1)),
+    ?assertEqual(1, yuzu_gw_guardian_queue:size(Q1)),
+    ?assertEqual({error, unknown}, yuzu_gw_guardian_queue:remove(99, Q1)).
+
+an_agent_emptied_by_remove_is_forgotten_by_next_test() ->
+    {queued, Q0} = yuzu_gw_guardian_queue:put(a, 1, 0, 0, q()),
+    {queued, Q1} = yuzu_gw_guardian_queue:put(b, 2, 0, 0, Q0),
+    {ok, a, Q2} = yuzu_gw_guardian_queue:remove(1, Q1),
+    %% a is still in the ring but has nothing: next/2 skips it and serves b
+    ?assertMatch({ok, b, 2, 0, _}, yuzu_gw_guardian_queue:next(0, Q2)),
+    {ok, b, Q3} = yuzu_gw_guardian_queue:remove(2, Q2),
+    ?assertEqual(empty, yuzu_gw_guardian_queue:next(0, Q3)),
+    ?assertEqual(0, yuzu_gw_guardian_queue:size(Q3)).
+
+an_agent_in_backoff_emptied_by_remove_is_forgotten_when_due_test() ->
+    {queued, Q0} = yuzu_gw_guardian_queue:put(a, 1, 0, 0, q()),
+    {ok, a, 1, 0, Q1} = yuzu_gw_guardian_queue:next(0, Q0),
+    {ok, _, Due, Q2} = yuzu_gw_guardian_queue:retry(a, 0, Q1),
+    {ok, a, Q3} = yuzu_gw_guardian_queue:remove(1, Q2),
+    ?assertEqual(empty, yuzu_gw_guardian_queue:next(Due, Q3)).

@@ -51,8 +51,9 @@
 %%%   guardian_hold_max_per_agent  entries per agent         512      (16 .. 10000)
 %%%   guardian_hold_ttl_ms         hold time to live         600000   (10000 .. 600000)
 %%%
-%%% Table layout (a `set'): `{Seq, AgentId, Frame, Bytes, AdmittedMs, Attempts,
-%%% InFlight}' per entry, `{{agent, AgentId}, Count}' per agent that holds
+%%% Table layout (an `ordered_set', so the lowest sequence number, the oldest held
+%%% entry, is `ets:first/1' and `oldest/0' reads it without copying a frame):
+%%% `{Seq, AgentId, Frame, Bytes, AdmittedMs, Attempts, InFlight}' per entry, `{{agent, AgentId}, Count}' per agent that holds
 %%% entries, and one `{meta, Atomics, Max, MaxBytes, MaxPerAgent, TtlMs}' row.
 %%% The atomics hold the node-wide entry count, the byte total and the sequence.
 %%% @end
@@ -60,7 +61,7 @@
 -module(yuzu_gw_guardian_store).
 
 -export([ensure_table/0, delete_table/0, admit/2, admit/3, take/1, release/2, delete/1,
-         scan/0, counts/0, agent_count/1, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
+         scan/0, oldest/0, counts/0, agent_count/1, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
 
 -export_type([entry/0, refusal/0, limits/0]).
 
@@ -95,7 +96,7 @@
 ensure_table() ->
     case ets:whereis(?TABLE) of
         undefined ->
-            ?TABLE = ets:new(?TABLE, [named_table, public, set, {read_concurrency, true},
+            ?TABLE = ets:new(?TABLE, [named_table, public, ordered_set, {read_concurrency, true},
                                       {write_concurrency, true}]),
             Atomics = atomics:new(3, [{signed, true}]),
             Max = yuzu_gw_env:env_int(guardian_hold_max, ?DEFAULT_MAX, 1000, 1000000),
@@ -215,6 +216,25 @@ scan() ->
     Rows = ets:select(?TABLE, [{{'$1', '_', '_', '_', '_', '_', '_'},
                                 [{is_integer, '$1'}], ['$_']}]),
     [row_entry(R) || R <- lists:keysort(1, Rows)].
+
+%% @doc The oldest held entry (the lowest sequence number) without its frame:
+%% `{Seq, AgentId, AdmittedMs, InFlight}', or `none' when nothing is held. For the
+%% age gauge and the TTL sweep.
+-spec oldest() -> none | {pos_integer(), term(), integer(), boolean()}.
+oldest() ->
+    try ets:first(?TABLE) of
+        Seq when is_integer(Seq) ->
+            case ets:lookup(?TABLE, Seq) of
+                [{Seq, AgentId, _Frame, _Bytes, AdmittedMs, _Attempts, InFlight}] ->
+                    {Seq, AgentId, AdmittedMs, InFlight};
+                [] ->
+                    none
+            end;
+        _ ->
+            none
+    catch
+        error:badarg -> none
+    end.
 
 %% @doc The node-wide entry count and frame byte total.
 -spec counts() -> #{count := non_neg_integer(), bytes := non_neg_integer()}.
