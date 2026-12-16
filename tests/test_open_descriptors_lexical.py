@@ -167,6 +167,15 @@ WIN_BUDGET = re.compile(r"\btime_budget_spent\s*\(\s*started\s*,\s*deadline\s*,\
                         r"std::chrono::steady_clock::now\s*\(\s*\)\s*\+\s*kDescriptorProbeStall\s*\)")
 WIN_REGISTRY = re.compile(r"\bg_probe_registry\s*=\s*\*\s*new\s+std::shared_ptr\s*<\s*ProbeRegistry\s*>")
 WIN_NUL = re.compile(r'\bCreateFileW\s*\(\s*L"NUL"\s*,\s*0\s*,')
+# The parked cap of the ADR, on the one lane of a listing.
+WIN_CAP = re.compile(r"\bProbeLane\s*<\s*WinProbeJob\s*>\s*lane\s*\{\s*g_probe_registry\s*,\s*"
+                     r"kMaxParkedDescriptorProbes\s*\}")
+WIN_CAP_VALUE = re.compile(r"\bkMaxParkedDescriptorProbes\s*=\s*32\s*;")
+# A running process leaves its exit time unwritten.
+WIN_ZEROED = re.compile(r"\bFILETIME\s+created\s*\{\s*\}\s*,\s*exited\s*\{\s*\}")
+# Both are read after the process snapshot, before any process is opened.
+WIN_ORDER = re.compile(r"\bfetch_system_process_snapshot\s*\(\s*\).*?\bread_endpoint_tables\s*\(\s*\)"
+                       r".*?\bfetch_system_handle_snapshot\s*\(\s*\*\s*nt\s*\)", re.S)
 WIN_LITERALS = {"ntdll.dll", "NUL", "NtQuerySystemInformation", "NtQueryVolumeInformationFile",
                 "NtQueryInformationFile", "NtQueryObject", "RtlNtStatusToDosError"}
 
@@ -202,6 +211,11 @@ def win_findings(win: str) -> list[str]:
     once(r"\btime_budget_spent\b", "one time budget check")
     once(WIN_BUDGET, "the time budget adds the stall to now")
     once(WIN_REGISTRY, "the probe registry is never destroyed (bound through *new)")
+    once(WIN_CAP, "the listing's one lane takes the parked cap")
+    once(WIN_CAP_VALUE, "the parked cap is 32")
+    once(WIN_ZEROED, "the exit time is zeroed before an identity sample")
+    if not WIN_ORDER.search(ident):
+        out.append(f"{WIN_TU}: the endpoint tables and the handle snapshot follow the process snapshot")
     once(r"\bCreateFile\w*", "one file open")
     once(WIN_NUL, "the one file open is NUL with no access", code)
     body = re.sub(r"\bstatic_assert\s*\([^;]*;", "", code)
@@ -257,6 +271,12 @@ def win_self_check(win: str) -> list[str]:
             ("a budget without the stall", swap(" + kDescriptorProbeStall", ""), "adds the stall"),
             ("a second budget check", add("bool b = time_budget_spent(started, deadline, now);"),
              "one time budget check"),
+            ("a lane without the cap", swap("g_probe_registry, kMaxParkedDescriptorProbes", "g_probe_registry, 4096"),
+             "takes the parked cap"),
+            ("another cap", swap("DescriptorProbes = 32", "DescriptorProbes = 4096"), "cap is 32"),
+            ("an unzeroed exit time", swap("exited{},", "exited,"), "is zeroed"),
+            ("no endpoint tables after the processes", swap("tables = read_endpoint_tables()", "tables = no_tables"),
+             "follow the process snapshot"),
             ("a destroyed registry", swap("*new std::shared_ptr<ProbeRegistry>", "std::shared_ptr<ProbeRegistry>"),
              "never destroyed"),
             ("another entry point", add('x = "NtReadVirtualMemory";'), "allow-list"),
