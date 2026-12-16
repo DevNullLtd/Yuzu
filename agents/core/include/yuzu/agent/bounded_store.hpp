@@ -18,6 +18,10 @@
  * The store serialises calls, not transactions: a caller that spans calls with BEGIN ... COMMIT
  * keeps its own lock around them. Closing or ending a store rolls an open transaction back.
  *
+ * Only close() checkpoints a WAL database. Destroying a store, request_stop() or giving up on a
+ * call closes the connection without a checkpoint and leaves the -wal file for the next open. A
+ * checkpoint already running when close() gives up is not cut.
+ *
  * Threads: exec, wal_bytes, close and request_stop may be called from any thread. Moving or
  * destroying the object while another thread is inside one of them is not allowed.
  *
@@ -101,7 +105,7 @@ class YUZU_EXPORT BoundedStore {
 public:
     BoundedStore(BoundedStore&&) noexcept;
     BoundedStore& operator=(BoundedStore&&) noexcept;
-    /// Tells the worker to close the connection and returns; never waits.
+    /// Tells the worker to close the connection, without a checkpoint, and returns; never waits.
     ~BoundedStore();
 
     /// Starts the worker and opens `path_utf8` on it. `store` is set only when status is

@@ -502,3 +502,48 @@ TEST_CASE("bounded store: a write given up on during a lock wait never lands",
     BoundedStore again = scratch.opened(path);
     CHECK(count(again, "SELECT count(*) FROM t") == 0);
 }
+
+TEST_CASE("bounded store: only close() checkpoints; a stop or destruction leaves the WAL",
+          "[bounded_store][agent]") {
+    Scratch scratch;
+    for (const bool stopped : {true, false}) {
+        const char* name = stopped ? "stopped.db" : "destroyed.db";
+        INFO(name);
+        std::function<bool(std::chrono::milliseconds)> exited;
+        {
+            BoundedStore store = scratch.opened(scratch.path(name));
+            ok(store, "PRAGMA journal_mode=WAL");
+            ok(store, "CREATE TABLE t(v)");
+            exited = Seam::exit_waiter_for_test(store);
+            if (stopped)
+                store.request_stop(); // idle: no call is running
+        }
+        REQUIRE(exited(30s));
+        CHECK(std::filesystem::exists(scratch.root / (std::string{name} + "-wal")));
+    }
+}
+
+TEST_CASE("bounded store: a close that times out is Abandoned afterwards and leaves the WAL",
+          "[bounded_store][agent]") {
+    Scratch scratch;
+    const std::string path = scratch.path("a.db");
+    {
+        BoundedStore store = scratch.opened(path);
+        ok(store, "PRAGMA journal_mode=WAL");
+        ok(store, "CREATE TABLE t(v)");
+        const auto exited = Seam::exit_waiter_for_test(store);
+        const auto gate = std::make_shared<Gate>();
+        {
+            const GateOpener opener{gate};
+            Seam::set_hooks_for_test(store, StoreHooks{.before = [gate] { gate->block(); }});
+            yuzu::agent::StoreClosed closed;
+            must_return_within(kHung, "close past its deadline",
+                               [&] { closed = store.close(kMissed); });
+            CHECK(gate->wait_entered());
+            CHECK(closed.status == BoundedStatus::TimedOut);
+            CHECK(store.close(30s).status == BoundedStatus::Abandoned);
+        }
+        REQUIRE(exited(30s));
+    }
+    CHECK(std::filesystem::exists(scratch.root / "a.db-wal"));
+}

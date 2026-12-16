@@ -31,7 +31,8 @@ struct CloseDb {
     const std::atomic<bool>* abandoned;
     std::shared_ptr<std::atomic<int>> close_rc;
     void operator()(sqlite3* db) const noexcept {
-        // A worker nobody waits for leaves the log as it is. Closing rolls a transaction back.
+        // Only close() lets SQLite checkpoint here (NO_CKPT_ON_CLOSE is set from the open), and not
+        // for a caller that has given up on it. Closing rolls a transaction back.
         if (abandoned->load())
             sqlite3_db_config(db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
         close_rc->store(sqlite3_close_v2(db));
@@ -124,6 +125,7 @@ int open_on_worker(Connection& connection, const std::atomic<bool>& abandoned,
     connection.db = {raw, CloseDb{&abandoned, std::move(close_rc)}};
     if (rc != SQLITE_OK)
         return rc;
+    sqlite3_db_config(raw, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
     // Every 1000 virtual machine steps; no call from another thread touches the connection.
     sqlite3_progress_handler(raw, 1000, &stop_if_abandoned, &connection);
     return SQLITE_OK;
@@ -382,7 +384,14 @@ StoreClosed BoundedStore::close(std::chrono::milliseconds deadline) {
         if (!impl_)
             return out;
         out.status = impl_->worker->run(
-            from_now(deadline), [](Connection&, const std::atomic<bool>&) { return false; });
+            from_now(deadline),
+            [hooks = impl_->hooks](Connection& connection, const std::atomic<bool>&) {
+                if (hooks && hooks->before)
+                    hooks->before();
+                sqlite3_db_config(connection.db.get(), SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 0,
+                                  nullptr);
+                return false;
+            });
         if (out.status == BoundedStatus::Completed)
             out.sqlite_rc = impl_->close_rc->load();
     } catch (...) {

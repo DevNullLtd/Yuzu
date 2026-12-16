@@ -12,7 +12,7 @@
 
 namespace yuzu::agent::detail {
 
-/// Run on the worker around each exec and wal_bytes of one store.
+/// Run on the worker around each exec and wal_bytes of one store, and `before` for close() too.
 struct StoreHooks {
     /// Before the call's work. A call the caller gave up on during it does nothing.
     std::function<void()> before;
