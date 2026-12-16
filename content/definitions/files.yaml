@@ -136,10 +136,10 @@ spec:
         type: string
         displayName: Name Pattern
         description: >
-          A leaf-name glob matched against each entry name, never the whole path: * matches
-          any run of characters and ? any one character; there is no regex. A pattern with too
-          few literal characters, too many * or a forbidden byte is refused with its own token,
-          so it cannot be made to match everything. Names compare by the rule of the agent's
+          A leaf-name glob (or, with regex "true", a regular expression) matched against each entry
+          name, never the whole path. In a glob * matches any run of characters and ? any one
+          character, and a glob with too few literal characters, too many * or a forbidden byte is
+          refused with its own token, so it cannot be made to match everything. Names compare by the rule of the agent's
           OS: byte for byte on Linux; on macOS normalised to NFC and case-folded whatever the
           volume's own rule; on Windows upper-cased by the system's Unicode case mapping. On the
           NTFS file records the pattern is matched against the one name a file record carries: when it
@@ -158,13 +158,47 @@ spec:
         default: "files"
         validation:
           enum: ["files", "directories", "both"]
+      regex:
+        type: string
+        displayName: Use Regex
+        description: >
+          "true" reads pattern as a bounded regular expression matched against the whole entry name;
+          "false" (the default) reads it as a glob. Supported: literals, ., ASCII classes, \d \w \s
+          \D \W \S, escaped punctuation, ^ first and $ last, |, ( ) and (?: ), and the repeats * + ?
+          {m} {m,} {m,n} (n at most 255). Anything else is refused with bad_regex, and an expression
+          over 128 bytes or whose compiled program is over 1024 instructions with regex_too_large.
+          Names compare by the same rule as for a glob.
+        default: "false"
+        validation:
+          enum: ["true", "false"]
+      max_depth:
+        type: int32
+        displayName: Maximum Depth
+        description: >
+          Optional. How many levels of folders below the root are entered. A folder one level past it
+          is still matched by name but not entered: it is a depth gap, so the verdict reads partial.
+          With none the search has no bound of its own (61 levels, the deepest a cursor can hold). A
+          depth-limited search of a Windows NTFS volume walks it instead of reading its file records.
+        validation:
+          minimum: 1
+          maximum: 61
+      base_dir:
+        type: string
+        displayName: Base Directory
+        description: >
+          Optional. The root must be this directory or lie under it, judged on the two paths as
+          spelled, on a component boundary and byte for byte: no link is resolved. Otherwise the
+          request is refused with base_dir_outside (bad_base_dir when base_dir is not an absolute
+          path of plain components). A root of * lies under no directory.
+        validation:
+          maxLength: 4096
       cursor:
         type: string
         displayName: Resume Cursor
         description: >
           The token of the cursor row of the previous slice of this same search; leave empty
           for the first slice. A cursor is valid only in the agent process that issued it, for
-          this root, pattern, kinds and filters: a token the agent did not issue, and any token
+          this root, pattern, kinds, regex, max_depth, base_dir and filters: a token the agent did not issue, and any token
           from before an agent restart, is refused with bad_cursor before anything is read, and
           the search starts again without one.
         validation:

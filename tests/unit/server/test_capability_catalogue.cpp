@@ -827,16 +827,17 @@ TEST_CASE("capability catalogue: the files rows pin their exact classification",
     }
     // The actions on one path: the same securable and tier; the ones that create, change or hash a
     // set of files wait for an administrator or an approval.
-    const std::array<std::string_view, 7> gated{"create_temp", "create_temp_dir", "find_by_hash",
-                                                "replace",     "write_content",   "append",
-                                                "delete_lines"};
+    const std::array<std::string_view, 8> gated{"create_temp", "create_temp_dir", "find_by_hash",
+                                                "search_dir",  "replace",         "write_content",
+                                                "append",      "delete_lines"};
     for (std::size_t i = expected.size(); i < rows.size(); ++i) {
         const auto& r = rows[i];
         INFO("action=" << r.action);
         CHECK(r.plugin == "files");
         CHECK(r.securable == "FileRetrieval");
         CHECK(r.stored_rows == StoredRowTier::Ordinary);
-        CHECK(r.continuation_param == (r.action == "find_by_hash" ? "cursor" : ""));
+        const bool walks = r.action == "find_by_hash" || r.action == "search_dir";
+        CHECK(r.continuation_param == (walks ? "cursor" : ""));
         CHECK((r.execute_gate == ExecuteGate::AdminOrApproval) ==
               (std::ranges::find(gated, r.action) != gated.end()));
     }
@@ -981,15 +982,16 @@ TEST_CASE("capability catalogue: only the files walker actions and certificates.
             ++declaring;
             INFO("source=" << source.label << " plugin=" << row.plugin << " action=" << row.action
                            << " continuation_param=" << row.continuation_param);
-            CHECK(((row.plugin == "files" && (row.action == "search" || row.action == "find_by_hash")) ||
-                   (row.plugin == "certificates" && row.action == "walk")));
+            const bool files_walk = row.plugin == "files" && (row.action == "search" ||
+                                    row.action == "find_by_hash" || row.action == "search_dir");
+            CHECK((files_walk || (row.plugin == "certificates" && row.action == "walk")));
             CHECK(approval_continuation::covered_param(row) == row.continuation_param);
             CHECK(is_unretained_instruction_param_key(row.continuation_param));
             // Never a secret key: a resume token must not make a form mask its field.
             CHECK_FALSE(is_redacted_instruction_param_key(row.continuation_param));
         }
     }
-    CHECK(declaring == 3);
+    CHECK(declaring == 4);
 }
 
 /// ADR-3011: a row that takes a delivered secret declares `secret_param`, and every such row must

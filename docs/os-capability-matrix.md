@@ -448,6 +448,9 @@ implementation is.
 | files | find_by_hash | linux | constrained | 1 | the walk, mount rules and slices of search; each name-matched regular file is read through agent core's bounded chunk reads and hashed with SHA-256 | constrained: what search does not walk is not hashed; a file over 4 GiB or not hashed within 120 seconds, one that changed or could not be read, and the agent's own secrets are gaps and the verdict reads partial; the capability that reads other accounts' files is raised around each chunk read |
 | files | find_by_hash | macos | constrained | 1 | the walk, mount rules and slices of search; each name-matched regular file is read through agent core's bounded chunk reads and hashed with SHA-256 | constrained: what search does not walk is not hashed; a file over 4 GiB or not hashed within 120 seconds, a dataless file, one that changed or could not be read, and the agent's own secrets are gaps and the verdict reads partial |
 | files | find_by_hash | windows | constrained | 1 | the walk or NTFS records, volume rules and slices of search; each name-matched file is read through agent core's bounded chunk reads and hashed with SHA-256 | constrained: what search does not walk is not hashed; files on a volume with no drive letter are not read; a file over 4 GiB or not hashed within 120 seconds, a link, a placeholder or offline file, one that changed or could not be read, and the agent's own secrets are gaps and the verdict reads partial |
+| files | search_dir | linux | constrained | 1 | the walk, mount rules and slices of search, with kinds defaulting to directories | constrained: as search; a slice that did not search everything answers a constrained status |
+| files | search_dir | macos | constrained | 1 | the walk, mount rules and slices of search, with kinds defaulting to directories | constrained: as search; a slice that did not search everything answers a constrained status |
+| files | search_dir | windows | constrained | 1 | the walk or NTFS records, volume rules and slices of search, with kinds defaulting to directories | constrained: as search; a slice that did not search everything answers a constrained status |
 | files | exists | linux | supported | 1 | std::filesystem | - |
 | files | exists | macos | supported | 1 | std::filesystem | - |
 | files | exists | windows | supported | 1 | std::filesystem | - |
@@ -472,9 +475,6 @@ implementation is.
 | files | get_signature | linux | unsupported | - | - | - |
 | files | get_signature | macos | supported | 2 | subprocess_runner:codesign | - |
 | files | get_signature | windows | supported | 1 | wintrust | - |
-| files | search_dir | linux | supported | 1 | std::filesystem+std::regex | - |
-| files | search_dir | macos | supported | 1 | std::filesystem+std::regex | - |
-| files | search_dir | windows | supported | 1 | std::filesystem+std::regex | - |
 | files | get_version_info | linux | unsupported | - | - | - |
 | files | get_version_info | macos | supported | 2 | subprocess_runner:plutil | - |
 | files | get_version_info | windows | supported | 1 | win32_version_info | - |

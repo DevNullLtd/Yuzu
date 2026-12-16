@@ -466,9 +466,8 @@ const char* kSearchSchema =
 const char* kSearchDirSchema =
     R"({"columns":[{"name":"path","type":"string"},{"name":"entry_type","type":"string"},)"
     R"({"name":"total_matches","type":"int32"}]})";
-// search_dir 0.5.0 (#6478): the find_by_hash column shape. A literal copy; the shipped definition is
-// pinned to the same names, types, row_kind values, `discriminator` and `partialWhenConstrained` by
-// tests/test_files_definition.py.
+// A schema with a row discriminator and `partialWhenConstrained` over `result|<path>|<entry_type>`
+// rows (#6478): a fixture of the matcher, not a shipped definition.
 const char* kSearchDir050Schema =
     R"({"partialWhenConstrained":true,)"
     R"("columns":[{"name":"row_kind","type":"string","discriminator":true},)"

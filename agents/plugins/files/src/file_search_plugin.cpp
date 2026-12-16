@@ -9,11 +9,13 @@
  *               cursor until a slice answers with none.
  *   "find_by_hash" -- the same search with a digest filter: root, sha256 (mandatory, 64 hex digits), an
  *               optional pattern, and cursor. Only a file with that SHA-256 is a match.
+ *   "search_dir" -- the same search by name with kinds defaulting to directories: root, pattern, kinds, cursor.
+ *               search and search_dir also take regex, max_depth and base_dir.
  *   "package_files" -- package (mandatory, one name per call), offset and list (to continue a cut answer).
  *               The files the dpkg and rpm databases list for the package, each with its size, time and
  *               extents. Linux only: macOS and Windows answer unsupported. No cursor.
  *   "exists", "list_dir", "file_hash", "create_temp", "create_temp_dir", "read", "get_acl",
- *   "get_signature", "search_dir", "get_version_info", "search_content", "replace",
+ *   "get_signature", "get_version_info", "search_content", "replace",
  *   "write_content", "append", "delete_lines" -- execute_file_action (files_actions.hpp), one call
  *               per command. init captures the agent's reserved paths before any of them can run.
  *
@@ -29,7 +31,7 @@
  * a complete, stable shape. The plugin is ON by default on every OS (the
  * per-plugin kill switch still turns it off).
  *
- * THIS TU holds the three search descriptors (the path actions declare theirs in files_actions.cpp), init (the module pin and the context the heartbeat keys are written
+ * THIS TU holds the four search descriptors (the path actions declare theirs in files_actions.cpp), init (the module pin and the context the heartbeat keys are written
  * through), shutdown (stop and a bounded quiesce) and the two hooks a finished slice triggers: the heartbeat
  * counters and the log line. The execute body and its one try/catch are in file_search_execute.hpp
  * (package_files: both in file_search_package.hpp), the search's state machine in file_search_driver.hpp,
@@ -205,6 +207,21 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "read; a file over 4 GiB or not hashed within 120 seconds, a link, a placeholder or offline file, one "
          "that changed or could not be read, and the agent's own secrets are gaps and the verdict reads partial"},
     },
+    {
+        /* .action      = */ "search_dir",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "the walk, mount rules and slices of search, with kinds defaulting to directories",
+         "constrained: as search; a slice that did not search everything answers a constrained status"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "the walk, mount rules and slices of search, with kinds defaulting to directories",
+         "constrained: as search; a slice that did not search everything answers a constrained status"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "the walk or NTFS records, volume rules and slices of search, with kinds defaulting to directories",
+         "constrained: as search; a slice that did not search everything answers a constrained status"},
+    },
 };
 
 /// The rows above, then the actions on one path, declared beside their code.
@@ -332,6 +349,7 @@ public:
         static const char* acts[] = {"search",
                                      "package_files",
                                      "find_by_hash",
+                                     "search_dir",
                                      "exists",
                                      "list_dir",
                                      "file_hash",
@@ -340,7 +358,6 @@ public:
                                      "read",
                                      "get_acl",
                                      "get_signature",
-                                     "search_dir",
                                      "get_version_info",
                                      "search_content",
                                      "replace",
@@ -399,21 +416,26 @@ public:
                                                     params.get("list"), &fs_plugin::run_live_package_slice,
                                                     &after_package_slice, fs_plugin::kExceptionProvenance);
         const bool by_hash = action == fs_plugin::kFindByHashAction;
-        if (action == fs_plugin::kSearchAction || by_hash) {
+        const bool by_dir = action == fs_plugin::kSearchDirAction;
+        if (action == fs_plugin::kSearchAction || by_hash || by_dir) {
             const auto after = [action](const fs_plugin::SliceResult& r) {
                 publish_heartbeat(r.counters);
                 log_slice(action, r);
             };
-            // find_by_hash reads root, sha256, pattern and cursor: it has no kinds or header filter.
-            const auto search_only = [&](const char* key) {
-                return by_hash ? std::string_view{} : params.get(key);
+            // find_by_hash reads root, sha256, pattern and cursor alone; only search reads the header filters.
+            const auto read_if = [&](bool reads, const char* key) {
+                return reads ? params.get(key) : std::string_view{};
             };
+            const bool filters = !by_hash && !by_dir;
+            const fs_plugin::WalkOptions walk{.regex = read_if(!by_hash, "regex"),
+                                              .max_depth = read_if(!by_hash, "max_depth"),
+                                              .base_dir = read_if(!by_hash, "base_dir")};
             return fs_plugin::execute_search(
-                ctx, action, params.get("root"), params.get("pattern"), search_only("kinds"),
+                ctx, action, params.get("root"), params.get("pattern"), read_if(!by_hash, "kinds"),
                 params.get("cursor"), &fs_plugin::os_name_semantics, &run_slice_of, after,
-                fs_plugin::kExceptionProvenance, &fs_plugin::os_normalise_root, search_only("version"),
-                search_only("product"), fs_plugin::os_product_filter_supported(),
-                params.get("approval_binding"), params.get("sha256"));
+                fs_plugin::kExceptionProvenance, &fs_plugin::os_normalise_root, read_if(filters, "version"),
+                read_if(filters, "product"), fs_plugin::os_product_filter_supported(),
+                params.get("approval_binding"), params.get("sha256"), walk);
         }
         try {
             return yuzu::filesystem::execute_file_action(ctx, action, params);

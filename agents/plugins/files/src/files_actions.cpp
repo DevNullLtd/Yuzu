@@ -5,10 +5,9 @@
  * Actions:
  *   "exists"          — Check if a path exists, report type and size.
  *   "list_dir"        — List directory contents (max 1000 entries).
- *   "file_hash"       — Compute SHA-256 (or SHA-1) hash of a file.
+ *   "file_hash"       — Compute the SHA-256 of a file.
  *   "create_temp"     — Create a secure temporary file (mode 0600 / owner-only DACL).
  *   "create_temp_dir" — Create a secure temporary directory (mode 0700 / owner-only DACL).
- *   "search_dir"      — Find directories/files by name pattern (glob/regex).
  *   "get_signature"   — Verify a code signature: Authenticode on Windows
  *                        (WinVerifyTrust), codesign on macOS.
  *   "get_version_info" — Extract version info: PE version resource on
@@ -1068,12 +1067,6 @@ constexpr YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, nullptr},
         {YUZU_SUPPORT_SUPPORTED, 2, "subprocess_runner:codesign", nullptr},
         {YUZU_SUPPORT_SUPPORTED, 1, "wintrust", nullptr},
-    },
-    {
-        "search_dir",
-        {YUZU_SUPPORT_SUPPORTED, 1, "std::filesystem+std::regex", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "std::filesystem+std::regex", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "std::filesystem+std::regex", nullptr},
     },
     {
         "get_version_info",
@@ -2892,9 +2885,6 @@ int yuzu::filesystem::execute_file_action(yuzu::CommandContext& ctx, std::string
     }
     if (action == "get_signature") {
         return actions.do_get_signature(ctx, params);
-    }
-    if (action == "search_dir") {
-        return actions.do_search_dir(ctx, params);
     }
     if (action == "get_version_info") {
         return actions.do_get_version_info(ctx, params);

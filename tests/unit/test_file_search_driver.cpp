@@ -2271,6 +2271,17 @@ TEST_CASE("file_search driver: a request's regex and max_depth steer the walk; n
     CHECK(rig.digest_calls == Strs{"/r/a/yuzu-fs-control-1.bin"});
 }
 
+TEST_CASE("file_search driver: a folder whose name is not valid UTF-8 is matched and carried percent-encoded",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.fs.add_dir("/r/yuzu-fs-control-\xff");
+    const Run run = search(rig, "yuzu-fs-control-*", "/r", "directories");
+    const Strs matches = rows_of_kind(run, "match|");
+    REQUIRE(matches.size() == 1);
+    CHECK(starts(matches[0], "match|/r/yuzu-fs-control-%FF|directory|"));
+    CHECK(complete(run));
+}
+
 TEST_CASE("file_search driver: an entry at the depth limit is visited and one depth gap names it, a walk or a records read alike",
           "[file_search][file_search_driver][depth]") {
     Rig rig;

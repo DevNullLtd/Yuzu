@@ -194,6 +194,7 @@ struct Call {
     std::string root, pattern, kinds, cursor;
     std::string version{}, product{};
     std::string action{"search"}, sha256{};
+    std::string regex{}, max_depth{}, base_dir{};
     [[nodiscard]] yuzu::agent::LocalDispatcher::Result run(const YuzuPluginDescriptor* d) const {
         std::vector<YuzuParam> params;
         params.push_back({"root", root.c_str()});
@@ -208,6 +209,12 @@ struct Call {
             params.push_back({"product", product.c_str()});
         if (!sha256.empty())
             params.push_back({"sha256", sha256.c_str()});
+        if (!regex.empty())
+            params.push_back({"regex", regex.c_str()});
+        if (!max_depth.empty())
+            params.push_back({"max_depth", max_depth.c_str()});
+        if (!base_dir.empty())
+            params.push_back({"base_dir", base_dir.c_str()});
         yuzu::agent::LocalDispatcher dispatcher;
         return dispatcher.run(d, action, params);
     }
@@ -394,9 +401,9 @@ TEST_CASE("files plugin: one plugin carries the walker actions and the actions o
     for (const char* const* a = plugin->descriptor->actions; a && *a; ++a)
         actions.emplace_back(*a);
     const std::vector<std::string> expected{"search",           "package_files",  "find_by_hash",
-                                            "exists",           "list_dir",       "file_hash",
-                                            "create_temp",      "create_temp_dir", "read",
-                                            "get_acl",          "get_signature",  "search_dir",
+                                            "search_dir",       "exists",         "list_dir",
+                                            "file_hash",        "create_temp",    "create_temp_dir",
+                                            "read",             "get_acl",        "get_signature",
                                             "get_version_info", "search_content", "replace",
                                             "write_content",    "append",         "delete_lines"};
     CHECK(actions == expected);
@@ -974,6 +981,61 @@ TEST_CASE("file_search plugin: find_by_hash reports the files with the digest an
     } else {
         CHECK(std::ranges::none_of(s.rows, [](const std::string& r) { return starts(r, "match|"); }));
     }
+}
+
+TEST_CASE("file_search plugin: search_dir finds folders by default, takes regex, max_depth and base_dir, "
+          "and answers constrained when part was not searched",
+          "[file_search][file_search_dispatcher][file_search_real]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const QuietDeviceLoad quiet_load;
+    yuzu::agent::StandalonePluginContext pctx("files", {});
+    REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
+    yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
+
+    Fixture fx{"yuzu_test_fs_dir_"};
+    const std::string stem = "yuzu-fs-dir-" + fx.root.filename().string() + "-";
+    fs::create_directories(fx.root / (stem + "a"));
+    fs::create_directories(fx.root / "sub" / "deeper" / (stem + "b"));
+    write_file(fx.root / (stem + "c"), "a file, not a folder");
+
+    const auto call = [&](const std::string& pattern, const std::string& regex, const std::string& depth,
+                          const std::string& base) {
+        Call c{fx.root.string(), pattern, "", ""};
+        c.action = "search_dir";
+        c.regex = regex;
+        c.max_depth = depth;
+        c.base_dir = base;
+        return search_all(plugin->descriptor, c);
+    };
+    const std::string a = (fx.root / (stem + "a")).string();
+    const std::string b = (fx.root / "sub" / "deeper" / (stem + "b")).string();
+
+    const Search all = call(stem + "*", "", "", fx.root.string());
+    REQUIRE_FALSE(all.slices.empty());
+    CHECK(all.last().rc == 0);
+    const bool searched = fixture_was_searched(all);
+    require_searched_when_searchable(fx.root, all, searched);
+    if (!searched)
+        return;
+    CHECK(found_paths(all) == std::vector<std::string>{b, a}); // sorted: sub/ is before the stem
+    CHECK(all.last().result_status == YUZU_RESULT_STATUS_OK);
+    CHECK(all.last().result_completeness == YUZU_RESULT_COMPLETENESS_FULL);
+
+    CHECK(found_paths(call(stem + "[ac]", "true", "", "")) == std::vector<std::string>{a});
+
+    const Search shallow = call(stem + "*", "", "1", "");
+    CHECK(found_paths(shallow) == std::vector<std::string>{a});
+    CHECK(shallow.last().result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(shallow.last().result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+
+    const Search outside = call(stem + "*", "", "", (fx.root / "sub").string());
+    CHECK(outside.last().rc == 1);
+    REQUIRE(outside.rows.size() == 1);
+    CHECK(starts(outside.rows[0], "search|invalid|base_dir_outside|"));
 }
 
 TEST_CASE("file_search plugin: a version filter over a fixture reports the headers that declare it, and only those",

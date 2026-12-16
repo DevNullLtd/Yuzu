@@ -7,9 +7,12 @@
   any of them: update saved definitions, workflows, schedules and kill-switch rows that name a plugin
   or action. **Stored `files` results are ordinary rows**: a caller with `Response:Read` over the
   device reads them, `Forensics:Read` is not asked to launch a search or a fleet search job, and a
-  job's results stay with its creator or an administrator. Execute gates are unchanged: `search`,
+  job's results stay with its creator or an administrator. `search`, `search_dir`, `find_by_hash`,
   `package_files` and the actions that write or sweep a tree need an administrator or an approval.
   `certificates`, `interaction` and the Forensics plugins keep their restricted tier.
+  `search_dir` is `search` with `kinds` defaulting to `directories`: the same roots, limits, cursor
+  and rows. Both take `regex` (the pattern as a bounded regular expression), `max_depth` (1 to 61)
+  and `base_dir`; a `search_dir` slice that did not search everything answers `CONSTRAINED`.
   `find_by_hash` takes `root`, `sha256`, an optional `pattern` and a `cursor`: it walks, slices,
   paces and is approved as `search` is, reports only files with that SHA-256 (4 GiB and 120 seconds
   a file), and names each file it could not judge as a gap.

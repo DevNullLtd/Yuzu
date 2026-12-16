@@ -117,10 +117,9 @@ std::vector<Row> golden_rows() {
 
     // Enums the plugin never enforced.
     acc("crossplatform.files.search_dir",
-        {{"root", "/tmp"}, {"pattern", "*"}, {"match_type", "both"}}, "a declared match_type");
+        {{"root", "/tmp"}, {"pattern", "*"}, {"kinds", "both"}}, "a declared kinds value");
     rej("crossplatform.files.search_dir",
-        {{"root", "/tmp"}, {"pattern", "*"}, {"match_type", "all"}},
-        "the plugin matched every entry for an unknown match_type");
+        {{"root", "/tmp"}, {"pattern", "*"}, {"kinds", "all"}}, "not one of the declared kinds");
     acc("device.asset_tags.sync", {{"environment", "Production"}}, "a member of the enum");
     rej("device.asset_tags.sync", {{"environment", "staging"}}, "not a member");
     acc("windows.features.list", {{"state", "pending"}}, "a declared state");

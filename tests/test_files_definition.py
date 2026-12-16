@@ -6,14 +6,9 @@ field_1..field_6 columns and the row_kind enum (each of the ten kinds a slice em
 last planned leg), the root (the POSIX and the Windows forms), pattern, kinds, cursor, version and product grammar with
 its bounds read from the headers that enforce them, the approval mode against the catalogue fragment's
 gate, and the never-disclosed wording. The find_by_hash definition: its parameters, the search row
-columns and its limits. The search_dir definition: the row contract the plugin writes
-(`result|<path>|<directory|file>`, an optional `network_mount_guard|unavailable` row, an optional
-`truncated|<reason>|visited=N|...` row, then `total_matches|<count>`), so a reordered, renamed or reverted result column
-fails here rather than only in a dashboard.
-
-tests/unit/server/test_result_set_matcher.cpp keeps its own copy of those two schemas (the server test
-binary has no YAML loader); the same column names, types, row_kind values and `discriminator` are
-pinned in both places.
+columns and its limits. The search_dir definition: the same walk with kinds defaulting to directories,
+so its columns, parameters and bounds are compared with the search definition's, and it alone sets
+partialWhenConstrained.
 
 Runnable standalone: `python3 tests/test_files_definition.py` (how meson runs it; a bare
 pytest-style file with no runner would execute zero assertions and always exit 0).
@@ -118,7 +113,8 @@ class FileSearchDefinitionParameters(unittest.TestCase):
     def test_root_and_pattern_are_required_and_the_rest_are_optional(self):
         self.assertEqual(self._params()["required"], ["root", "pattern"])
         self.assertEqual(sorted(self._params()["properties"]),
-                         ["cursor", "kinds", "pattern", "product", "root", "version"])
+                         ["base_dir", "cursor", "kinds", "max_depth", "pattern", "product", "regex", "root",
+                          "version"])
 
     def test_kinds_enum_and_default(self):
         kinds = self._params()["properties"]["kinds"]
@@ -131,6 +127,13 @@ class FileSearchDefinitionParameters(unittest.TestCase):
                          _int_constant(PLUGIN_SRC / "file_search_rows.hpp", "kMaxRootBytes"))
         self.assertEqual(props["pattern"]["validation"]["maxLength"],
                          _int_constant(SHARED / "file_search_regex.hpp", "kMaxPatternBytes"))
+        self.assertEqual(props["regex"]["validation"]["enum"], ["true", "false"])
+        self.assertEqual(props["regex"]["default"], "false")
+        self.assertEqual(props["max_depth"]["validation"]["minimum"], 1)
+        self.assertEqual(props["max_depth"]["validation"]["maximum"],
+                         _int_constant(SHARED / "file_search_position.hpp", "kMaxPositionDepth"))
+        self.assertEqual(props["base_dir"]["validation"]["maxLength"],
+                         _int_constant(PLUGIN_SRC / "file_search_rows.hpp", "kMaxRootBytes"))
         # The filters' bounds are the grammar's own, in the query header.
         self.assertEqual(props["version"]["validation"]["maxLength"],
                          _int_constant(SHARED / "file_search_query.hpp", "kMaxVersionFilterBytes"))
@@ -361,42 +364,44 @@ class FindByHashDefinition(unittest.TestCase):
 
 
 class SearchDirDefinition(unittest.TestCase):
-    """search_dir adopts the find_by_hash column shape (#6478): `result|<path>|<entry_type>` is the
-    one three-field row kind; the trailer, total_matches and the guard row never match."""
+    """search_dir is the search walk with kinds defaulting to directories."""
 
-    def test_runs_the_files_plugins_search_dir_action(self):
-        execution = _search_dir()["spec"]["execution"]
-        self.assertEqual(execution["plugin"], "files")
-        self.assertEqual(execution["action"], "search_dir")
+    def test_identity_and_approval_are_pinned(self):
+        doc = _search_dir()
+        self.assertEqual(doc["spec"]["execution"]["plugin"], "files")
+        self.assertEqual(doc["spec"]["execution"]["action"], "search_dir")
+        self.assertEqual(doc["metadata"]["version"], "1.0.0")
+        self.assertEqual(doc["spec"]["platforms"], ["windows", "linux", "darwin"])
+        self.assertEqual(doc["spec"]["approval"]["mode"], "role-gated")
+        gates = dict(re.findall(r'\.action\s*=\s*"(\w+)",[^}]*?\.execute_gate\s*=\s*ExecuteGate::(\w+)\s*,',
+                                FRAGMENT.read_text(encoding="utf-8")))
+        self.assertEqual(gates["search_dir"], "AdminOrApproval")
 
-    def test_version_is_0_5_0(self):
-        # 0.4.0 -> 0.5.0 changed the declared columns (row_kind added, total_matches is a row kind).
-        self.assertEqual(_search_dir()["metadata"]["version"], "0.5.0")
+    def test_parameters_are_the_search_s_with_no_header_filter(self):
+        params = _search_dir()["spec"]["parameters"]
+        search = _definition()["spec"]["parameters"]["properties"]
+        self.assertEqual(params["required"], ["root", "pattern"])
+        props = params["properties"]
+        self.assertEqual(sorted(props),
+                         ["base_dir", "cursor", "kinds", "max_depth", "pattern", "regex", "root"])
+        for name, prop in props.items():
+            with self.subTest(parameter=name):
+                self.assertEqual(prop["validation"], search[name]["validation"])
+        self.assertEqual(props["kinds"]["default"], "directories")
 
-    def test_three_columns_in_wire_order(self):
+    def test_the_columns_are_the_search_rows_without_the_version_row(self):
         columns = _search_dir()["spec"]["result"]["columns"]
-        self.assertEqual([c["name"] for c in columns], ["row_kind", "path", "entry_type"])
-        self.assertEqual([c["type"] for c in columns], ["string", "string", "string"])
-
-    def test_row_kind_is_the_discriminator_on_the_first_column_only(self):
-        columns = _search_dir()["spec"]["result"]["columns"]
+        self.assertEqual([c["name"] for c in columns], EXPECTED_COLUMNS)
+        self.assertEqual(columns[0]["values"], [k for k in ROW_KINDS if k != "version"])
         self.assertIs(columns[0]["discriminator"], True)
         self.assertEqual([c["name"] for c in columns if "discriminator" in c], ["row_kind"])
-
-    def test_row_kind_values_are_the_wire_row_kinds(self):
-        row_kind = _search_dir()["spec"]["result"]["columns"][0]
-        self.assertEqual(row_kind["values"],
-                         ["result", "truncated", "total_matches", "network_mount_guard"])
 
     def test_a_constrained_answer_is_counted_in_agents_failed(self):
         # The server reads only a boolean true here (result_set_matcher.cpp, bind_declared_columns):
         # a device whose CONSTRAINED answer satisfies no column matcher is then counted in the
-        # set's agents_failed instead of being a clean non-member (#6478). A typo fails here.
+        # set's agents_failed instead of being a clean non-member. The agent answers CONSTRAINED for a
+        # slice that did not search everything (file_search_execute.hpp, report_status).
         self.assertIs(_search_dir()["spec"]["result"]["partialWhenConstrained"], True)
-
-    def test_entry_type_values(self):
-        entry_type = _search_dir()["spec"]["result"]["columns"][2]
-        self.assertEqual(entry_type["values"], ["file", "directory"])
 
 
 if __name__ == "__main__":

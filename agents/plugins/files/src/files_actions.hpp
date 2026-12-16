@@ -13,7 +13,7 @@
 namespace yuzu::filesystem {
 
 /// The number of actions on one path that this file declares and runs.
-inline constexpr std::size_t kFileActionCount = 15;
+inline constexpr std::size_t kFileActionCount = 14;
 /// Their capability declarations, in the order of the plugin's action list.
 [[nodiscard]] std::span<const YuzuActionDescriptor, kFileActionCount>
 file_action_descriptors() noexcept;
