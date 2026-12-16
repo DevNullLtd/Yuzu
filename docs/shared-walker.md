@@ -51,11 +51,13 @@ answers with, are in the plugin's
   each searched mount is one unit.
 - A search never follows a link, never enters a network mount or a pseudo-filesystem, and never opens a
   cloud placeholder it would have to recall. What it skips is named in the answer (section 5).
-- Roots on Windows are a drive path or a volume GUID path; section 9 shows how the paths in the rows map
-  back to them.
-
-**Proposed (ADR-3013 D6, not built):** a search may also cover every eligible local volume of the device
-instead of one root.
+- Roots on Windows are a drive path, a volume GUID path or the label spelling the rows carry (`/C:/dir`,
+  `/Volume{guid}/dir`); section 9 shows how the paths in the rows map back to them.
+- The root `*` alone is every eligible local volume of the device, at most 64 per search. It is not a path on any OS: on Linux and
+  macOS it plans exactly as `/`, and on Windows every volume the system lists is its own unit, discovered
+  inside one 10 second budget. A container's overlay root, the volumes of one macOS container, the
+  macOS data volume and a snapshot follow the volume plan's rules in the
+  [file_search README](../agents/plugins/file_search/README.md#what-is-searched-and-what-is-not).
 
 ## 3. Version and product filters
 
@@ -66,8 +68,11 @@ every row ends `signature=not_checked`: a declared value is what the file says a
 fact.
 
 - `version` takes an operator and one to five dot-separated numbers; `=` compares the components given.
-- `product` is Windows only and is exact equality after ASCII case folding. It is not a substring or a
-  glob, so a partial name matches nothing and the search still answers `ok` (#10280).
+- `product` is Windows only. A value with no wildcard is exact equality after ASCII case folding. With a
+  wildcard it is a glob over the declared product name, folded the same way: `*` is any run of characters
+  and `?` any one character, with at most four `*`, at most 128 bytes and no control byte. A name that
+  matches nothing still answers `ok` (#10280). A declared product name over 256 bytes cannot be judged
+  and is a `version_unreadable` gap, never a miss.
 - A file whose header could not be judged is never silently dropped: it is a `version_unreadable` gap and the
   answer is partial.
 
@@ -86,6 +91,7 @@ row; repeat the same call with that token as `cursor` until a slice answers with
   repeat the same call later.
 - A slice that fails without a cursor is retried with the previous cursor, a bounded number of times by the
   caller. After an agent restart no earlier cursor works.
+- A plan of more than 64 volumes reports the rest in `volumes_dropped` and reads `partial`; the cursor carries only the volumes the plan kept, so a resumed search never reaches a dropped volume, and every later slice reads `partial`.
 - The search is not a snapshot. An entry created behind the resume point between two slices can be missed
   without a gap (section 5, `consistency`).
 
@@ -155,6 +161,7 @@ device's outcome.
 
 - **Trial.** A job of up to five devices starts running; a larger one first runs on five devices as a trial.
 - **Confirmation.** A job over 100 distinct devices needs `confirm: true` on the create request, once.
+- **Root.** A job's root is a search's root: an absolute path, or `*` for the eligible local volumes of each device, at most 64 of them: a volume past the cap, or one that cannot be placed in the plan, is counted and makes the verdict partial, without a row of its own.
 - **Approval.** An administrator's job starts at once. Anyone else makes two requests: the first returns an
   `approval_id`, a different person approves it, and the second spends it. One approval covers the job's
   slices for the cover window stated in the REST reference.
@@ -169,9 +176,9 @@ Every field, reason token, limit and audit row is in the REST reference under
 [File Search Jobs](user-manual/rest-api.md#file-search-jobs), and each MCP tool's gates are in
 [mcp.md](user-manual/mcp.md).
 
-**Proposed (ADR-3013 D6 and D10, not built):** a job's target set may come from a scope, a group or all
-devices, with a search of every volume as the root. A device's search continues past the retained page and
-the answer reports coverage and the completeness of the retained matches as two separate facts.
+**Proposed (ADR-3013 D10, not built):** a job's target set may come from a scope, a group or all
+devices. A device's search continues past the retained page and the answer reports coverage and the
+completeness of the retained matches as two separate facts.
 
 ## 8. From YAML
 
@@ -305,7 +312,6 @@ The same facts as the ADR's Migration debt table, read by decision.
 | D3 Every answer states what it covered | `file_search` states coverage and names gaps up to a bound, counting the rest. `certificates` gives a reason on the source for a directory it could not list, and names no path. `filesystem` reports with words of its own. `components` states `gap`, `gaps_dropped` and `coverage` rows. | Every plugin uses the framework's coverage statement. |
 | D4 A call is one slice | `file_search` and `certificates` slice with a sealed, authenticated cursor. `components` slices with a sealed `cc1` cursor over the framework's position. `filesystem` has no resumable position. | Every walk is resumable. |
 | D5 The walk protects the device | Load checks run in `file_search` and in `certificates` `walk`; `certificates` `scan` takes one load reading before its first stage, and `filesystem` takes none; `components` reads the load before each slice and paces on the shared governor. `file_search`, `certificates` `walk` and `components` each keep a per-device slot of their own; `filesystem` has none. | One bound on walk slices at once on a device, shared across plugins. |
-| D6 Root or every volume | One root per search. A filesystem of type `overlay` is `not_searched`. On macOS each retained mount is its own unit, and the data volume under a root of `/` reads `firmlinks_only`. | A search of every eligible volume, a macOS disk container as one unit, and the overlay root of a container searched as the device's root. |
 | D7 Choosing where to look | `search`, `package_files`, `find_by_hash`, `scan` and `walk` need an administrator or an approval. `search_dir` has no gate and its stored rows are in the ordinary tier. | One gate and the restricted tier for every cross-tree search action. |
 | D8 The walk lists; reading is separate | The header read of `file_search` re-opens each name match by its path from the root, one open per directory level. `find_by_hash` opens by path. | A held-directory model where the walk can offer one, under ADR-3008 and ADR-3010 in their own change. |
 | D9 One vocabulary | `file_search` compares names by the per-OS rule and states it in its `search` row. The other plugins compare in their own way. | Every consumer reports the same kinds of fact in the same way. |

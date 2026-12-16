@@ -7,6 +7,7 @@
 #include "http_route_sink.hpp"
 #include "instruction_execute.hpp"   // kSubmitterPendingCap and the approval-refused tokens
 #include "model_param_helpers.hpp"    // to_params
+#include "request_credential_pin.hpp" // request_pin::refused_principal
 #include "rest_a4_envelope_http.hpp" // detail::a4_denial / ensure_correlation_id
 #include "rest_admin_session_denials.hpp"
 #include "rest_audit.hpp" // detail::emit_behavioral_audit
@@ -127,24 +128,37 @@ void send_unconfigured(httplib::Response& res) {
     if (detail::deny_engine_session(*first, req, res, audit_first, verb, kTargetType,
                                     target_id.c_str()))
         return std::nullopt;
-    if (!d.perm_fn(req, res, "Execution", "Execute"))
+    const auto refuse_changed = [&](const std::string& other) {
+        (void)detail::emit_behavioral_audit(audit_first, req, res, verb, "denied", kTargetType,
+                                            target_id,
+                                            "reason=principal_changed now=" + audit_token(other));
+        res.status = 401;
+        res.set_content(
+            detail::a4_denial(res, 401, "the authenticated principal changed during the request",
+                              {.remediation = "retry the request", .reason = "principal_changed"}),
+            "application/json");
+    };
+    // The request pin answers 401 to another account's credential before the comparison below can
+    // see it (`request_credential_pin.hpp`), so both exits give the answer it would have given.
+    const auto refuse_pinned_out = [&]() {
+        const std::string& other = request_pin::refused_principal();
+        if (res.status == 401 && !other.empty())
+            refuse_changed(other);
+    };
+    if (!d.perm_fn(req, res, "Execution", "Execute")) {
+        refuse_pinned_out();
         return std::nullopt;
+    }
     // The second resolution must name the SAME principal as the first: a request whose credentials
     // resolve to two principals was gated as one and would be attributed to the other. The row
     // names the first, the principal the request was gated as.
     const auto second = d.auth_fn(req, res);
-    if (!second)
+    if (!second) {
+        refuse_pinned_out();
         return std::nullopt;
+    }
     if (second->username != first->username) {
-        (void)detail::emit_behavioral_audit(
-            audit_first, req, res, verb, "denied", kTargetType, target_id,
-            "reason=principal_changed now=" + audit_token(second->username));
-        res.status = 401;
-        res.set_content(detail::a4_denial(res, 401,
-                                          "the authenticated principal changed during the request",
-                                          {.remediation = "retry the request",
-                                           .reason = "principal_changed"}),
-                        "application/json");
+        refuse_changed(second->username);
         return std::nullopt;
     }
     // The same-site refusal is labelled by the route's own verb.

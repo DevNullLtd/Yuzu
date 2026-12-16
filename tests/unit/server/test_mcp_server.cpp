@@ -88,6 +88,7 @@
 #include "software_normalization_pack.hpp"   // SAM-29: kSoftwareNormalizationSeed
 #include "software_read_routes.hpp"                  // SAM-35: REST parity for the read tools
 #include "test_forensics_tier_fixture.hpp" // #4990: the Forensics tier fixture
+#include "request_credential_pin.hpp"
 #include "test_route_sink.hpp"  // M.9 PR-2b: in-process sink for that REST half
 #include "test_instruction_execute_rig.hpp" // #2146: Ports rig (no Postgres) for execute_instruction_definition
 #include "test_partial_send_dispatch.hpp" // dispatch_throwing_on_nth_send
@@ -1640,6 +1641,8 @@ struct McpTestServer {
     /// the bundle collate IDOR path (dispatch as owner, collate as a stranger).
     /// Defaults preserve the historical "admin test-user" behavior.
     std::string mock_username{"test-user"};
+    /// The mock auth_fn holds the request to one credential, as `resolve_session` does.
+    bool mock_pinned{false};
     yuzu::server::auth::Role mock_role{yuzu::server::auth::Role::admin};
 
     /// Engine-principal deny-belt (PR 4.3 §9): defaults MATCH
@@ -1739,6 +1742,11 @@ private:
             s.auth_source = mock_auth_source;
             s.api_token_id = mock_api_token_id;
             s.token_scope_service = mock_token_scope_service;
+            if (mock_pinned && !yuzu::server::request_pin::admits(s)) {
+                res.status = 401;
+                res.set_content(R"({"error":"unauthorized"})", "application/json");
+                return std::nullopt;
+            }
             return s;
         };
 
@@ -16440,9 +16448,14 @@ TEST_CASE("MCP get_device_live: a credential that resolves to a different princi
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     const std::vector<std::pair<std::string, std::string>> seconds = {
         {"mallory", "mallory"}, {"evil\nx=y z", "evil_x_y_z"}};
+    // Pinned: the second account is refused by the request pin instead of resolving.
+    const bool pinned = GENERATE(false, true);
+    INFO("request pin: " << pinned);
     for (const auto& [second, token] : seconds) {
         INFO("second principal: " << token);
+        const yuzu::server::request_pin::RequestScope pin_scope;
         LiveMcpFixture f{db.dsn()};
+        f.ts.mock_pinned = pinned;
         f.put_row("live-cmd-1", "WS-1", 1, "uptime_display|1d");
         wire_mg_session_writer(f.ts);
         f.ts.audit_succeeds_for_action_ = [&](const std::string& action) {
@@ -22673,6 +22686,604 @@ TEST_CASE("MCP get_execution_children: invisible parent collapses to the same no
     CHECK(invisible_json["error"]["code"] == missing_json["error"]["code"]);
     CHECK(invisible_json["error"]["message"].get<std::string>().starts_with("Execution not found:"));
     CHECK(missing_json["error"]["message"].get<std::string>().starts_with("Execution not found:"));
+}
+
+// get_execution_targets -- the MCP twin of GET /api/v1/executions/{id}/targets.
+
+namespace {
+
+/// get_execution_targets over a real tracker, behind a fake fleet-read gate that records what it
+/// was asked. Set `scope` / `ts` before `start()`.
+struct McpTargetsRig {
+    yuzu::test::ExecutionTrackerPg bundle;
+    yuzu::server::ExecutionTracker& tracker{*bundle};
+    McpTestServer ts;
+    yuzu::server::authz::VisibleSet scope{std::nullopt}; // nullopt = unrestricted
+    std::vector<std::pair<std::string, std::string>> gate_calls;
+
+    McpTargetsRig() {
+        ts.execution_tracker_for_test = &tracker;
+        ts.fleet_read_fn_for_test = [this](const httplib::Request&, httplib::Response&,
+                                           const std::string& securable,
+                                           const std::string& operation)
+            -> yuzu::server::authz::FleetReadGate {
+            gate_calls.emplace_back(securable, operation);
+            return {true, scope};
+        };
+    }
+
+    std::string make_run(const std::string& dispatched_by,
+                         const std::vector<yuzu::server::DispatchTarget>& targets) {
+        yuzu::server::Execution e;
+        e.definition_id = "def-mcp-targets";
+        e.scope_expression = "SECRET-SCOPE-EXPRESSION";
+        e.parameter_values = R"({"k":"SECRET-PARAMETER-VALUE"})";
+        e.dispatched_by = dispatched_by;
+        e.status = "running";
+        auto id = tracker.create_execution(e);
+        REQUIRE(id.has_value());
+        REQUIRE(tracker.record_dispatch_targets(*id, targets, /*connected_only=*/false));
+        return *id;
+    }
+
+    /// The whole JSON-RPC envelope of one tools/call.
+    nlohmann::json call(const nlohmann::json& arguments) {
+        const nlohmann::json request{
+            {"jsonrpc", "2.0"},
+            {"method", "tools/call"},
+            {"id", 770},
+            {"params", {{"name", "get_execution_targets"}, {"arguments", arguments}}}};
+        auto res = ts.call(request.dump());
+        REQUIRE(res);
+        return nlohmann::json::parse(res->body);
+    }
+
+    /// The structured body of a call that must succeed.
+    nlohmann::json page(const nlohmann::json& arguments) {
+        const auto envelope = call(arguments);
+        INFO(envelope.dump());
+        REQUIRE(envelope.contains("result"));
+        return envelope.at("result").at("structuredContent");
+    }
+};
+
+yuzu::server::authz::VisibleSet mcp_visible(std::initializer_list<const char*> ids) {
+    return yuzu::server::authz::VisibleSet{
+        std::unordered_set<std::string>(ids.begin(), ids.end())};
+}
+
+/// An error answer with what differs between two calls taken out: the correlation id, and the
+/// execution id the caller itself sent.
+std::string stable_error(const nlohmann::json& envelope, const std::string& execution_id) {
+    REQUIRE(envelope.contains("error"));
+    auto error = envelope.at("error");
+    if (error.contains("data"))
+        error["data"].erase("correlation_id");
+    auto message = error.at("message").get<std::string>();
+    if (const auto at = message.find(execution_id); at != std::string::npos)
+        message.replace(at, execution_id.size(), "<id>");
+    error["message"] = message;
+    return error.dump();
+}
+
+std::vector<std::string> mcp_target_ids(const nlohmann::json& page) {
+    std::vector<std::string> ids;
+    for (const auto& t : page.at("targets"))
+        ids.push_back(t.at("agent_id").get<std::string>());
+    return ids;
+}
+
+} // namespace
+
+TEST_CASE("MCP get_execution_targets: an unrestricted caller sees never-reached devices, behind "
+          "one Execution:Read gate and both audit rows",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    const auto id = rig.make_run("carol", {{"a-offline", TargetDisposition::Offline},
+                                           {"b-contacted", TargetDisposition::Contacted},
+                                           {"c-withheld", TargetDisposition::Withheld}});
+
+    const auto page = rig.page({{"execution_id", id}});
+    CHECK(rig.gate_calls ==
+          std::vector<std::pair<std::string, std::string>>{{"Execution", "Read"}});
+    REQUIRE(mcp_target_ids(page) ==
+            std::vector<std::string>{"a-offline", "b-contacted", "c-withheld"});
+    CHECK(page.at("targets")[0].at("disposition") == "offline");
+    CHECK(page.at("targets")[2].at("disposition") == "withheld");
+    CHECK(page.at("population") == "listed");
+    CHECK(page.at("targets_state") == "recorded");
+    REQUIRE(rig.ts.audit_log ==
+            std::vector<std::string>{"execution.targets.fetch|success",
+                                     "mcp.get_execution_targets|success"});
+    CHECK(rig.ts.audit_target_ids.front() == id);
+    CHECK(rig.ts.audit_details.front() == "surface=mcp rows=3");
+}
+
+TEST_CASE("MCP get_execution_targets: a lost audit row serves no rows",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    const std::string lost =
+        GENERATE(std::string("execution.targets.fetch"), std::string("mcp.get_execution_targets"));
+    rig.ts.audit_succeeds_for_action_ = [lost](const std::string& action) {
+        return action != lost;
+    };
+    rig.ts.start("operator");
+    const auto id = rig.make_run(
+        "carol", {{"agent-secret", yuzu::server::TargetDisposition::Offline}});
+
+    const auto envelope = rig.call({{"execution_id", id}});
+    INFO(lost);
+    REQUIRE(envelope.contains("error"));
+    CHECK(envelope.at("error").at("code") == kInternalError);
+    CHECK(envelope.at("error").at("data").at("retry_after_ms") == 5000);
+    CHECK_FALSE(envelope.at("error").at("data").contains("audit_persisted"));
+    CHECK(envelope.dump().find("agent-secret") == std::string::npos);
+}
+
+TEST_CASE("MCP get_execution_targets: a confined caller sees exactly its visible agents, never-"
+          "reached ones included",
+          "[pg][mcp][integration][execution][targets][scope]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    rig.scope = mcp_visible({"a1", "a2"});
+    // a1 was contacted and answered; a2 was recorded offline (no status row, ever); z1 is
+    // outside the caller's scope. Someone else dispatched the run.
+    const auto id = rig.make_run("carol", {{"a1", TargetDisposition::Contacted},
+                                           {"a2", TargetDisposition::Offline},
+                                           {"z1", TargetDisposition::Offline}});
+    yuzu::server::AgentExecStatus status;
+    status.agent_id = "a1";
+    status.status = "success";
+    status.completed_at = 1;
+    REQUIRE(rig.tracker.update_agent_status(id, status));
+
+    const auto page = rig.page({{"execution_id", id}});
+    CHECK(mcp_target_ids(page) == std::vector<std::string>{"a1", "a2"});
+    CHECK(page.at("population").is_null()); // describes the whole run, not the caller's part
+    CHECK(page.dump().find("z1") == std::string::npos);
+
+    // The only visible device was never reached: its target row is what admits the caller.
+    rig.scope = mcp_visible({"a2"});
+    const auto offline_only = rig.make_run("carol", {{"a2", TargetDisposition::Offline},
+                                                     {"z1", TargetDisposition::Contacted}});
+    CHECK(mcp_target_ids(rig.page({{"execution_id", offline_only}})) ==
+          std::vector<std::string>{"a2"});
+
+    // An in-scope status row alone admits too: no target row is visible, so the page is empty.
+    const auto status_only = rig.make_run("carol", {{"z1", TargetDisposition::Contacted}});
+    status.agent_id = "a2";
+    REQUIRE(rig.tracker.update_agent_status(status_only, status));
+    CHECK(mcp_target_ids(rig.page({{"execution_id", status_only}})).empty());
+}
+
+TEST_CASE("MCP get_execution_targets: scope and filters apply before the page limit",
+          "[pg][mcp][integration][execution][targets][scope]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    rig.scope = mcp_visible({"m1", "m2"});
+    const auto id = rig.make_run("carol", {{"a0", TargetDisposition::Offline},
+                                           {"m1", TargetDisposition::Contacted},
+                                           {"m2", TargetDisposition::Offline},
+                                           {"z1", TargetDisposition::Offline},
+                                           {"z2", TargetDisposition::Offline}});
+
+    // Out-of-scope rows before the first and after the last visible row occupy no slot and do
+    // not make the page "more".
+    const auto page = rig.page({{"execution_id", id}, {"limit", 2}});
+    CHECK(mcp_target_ids(page) == std::vector<std::string>{"m1", "m2"});
+    CHECK(page.at("has_more") == false);
+    CHECK(page.at("next_cursor") == "");
+
+    const auto offline =
+        rig.page({{"execution_id", id}, {"disposition", {"offline"}}, {"limit", 1}});
+    CHECK(mcp_target_ids(offline) == std::vector<std::string>{"m2"});
+    CHECK(offline.at("has_more") == false);
+}
+
+TEST_CASE("MCP get_execution_targets: a confined dispatcher who can see none of the targets gets "
+          "an empty page",
+          "[pg][mcp][integration][execution][targets][scope]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    rig.scope = mcp_visible({"a1"});
+    const auto id = rig.make_run("bob", {{"z1", TargetDisposition::Offline},
+                                         {"z2", TargetDisposition::Withheld}});
+
+    const auto page = rig.page({{"execution_id", id}});
+    CHECK(page.at("targets").empty());
+    CHECK(page.at("has_more") == false);
+    CHECK(page.at("population").is_null());
+    CHECK(page.at("targets_state") == "recorded");
+    CHECK(page.dump().find("z1") == std::string::npos);
+    CHECK(page.dump().find("z2") == std::string::npos);
+}
+
+TEST_CASE("MCP get_execution_targets: a service-scoped token is admitted by an in-scope target "
+          "row and never by its minting account",
+          "[pg][mcp][integration][execution][targets][scope]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "mina"; // the MINTING account
+    rig.ts.mock_token_scope_service = "A";
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    rig.scope = mcp_visible({"a1"});
+    const auto minters_run = rig.make_run("mina", {{"z1", TargetDisposition::Offline}});
+    const auto refused = rig.call({{"execution_id", minters_run}});
+    REQUIRE(refused.contains("error"));
+    CHECK(refused.at("error").at("message") == "Execution not found: " + minters_run);
+
+    const auto mixed = rig.make_run("carol", {{"a1", TargetDisposition::Offline},
+                                              {"z1", TargetDisposition::Offline}});
+    CHECK(mcp_target_ids(rig.page({{"execution_id", mixed}})) ==
+          std::vector<std::string>{"a1"});
+
+    // A service scope with no tagged agent is admitted with an empty scope: it sees nothing.
+    rig.scope = yuzu::server::authz::deny_all();
+    CHECK(rig.call({{"execution_id", mixed}}).contains("error"));
+}
+
+TEST_CASE("MCP get_execution_targets: a hidden run and an unknown id answer alike, and only a "
+          "confined caller leaves a denied row",
+          "[pg][mcp][integration][execution][targets][scope][notfound]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    const auto hidden =
+        rig.make_run("carol", {{"z1", yuzu::server::TargetDisposition::Offline}});
+    const std::string unknown = "no-such-run";
+    rig.scope = mcp_visible({"a1"});
+
+    const auto hidden_answer = rig.call({{"execution_id", hidden}});
+    REQUIRE(rig.ts.audit_log ==
+            std::vector<std::string>{"execution.targets.fetch|denied"});
+    CHECK(rig.ts.audit_target_ids.back() == hidden);
+    // The row carries the correlation id of the answer it records.
+    CHECK(rig.ts.audit_details.back().ends_with(
+        "correlation_id=" +
+        hidden_answer.at("error").at("data").at("correlation_id").get<std::string>()));
+    const auto unknown_answer = rig.call({{"execution_id", unknown}});
+    CHECK(stable_error(hidden_answer, hidden) == stable_error(unknown_answer, unknown));
+    CHECK(hidden_answer.at("error").at("code") == kInvalidParams);
+    CHECK(hidden_answer.at("error").at("message") == "Execution not found: " + hidden);
+    CHECK_FALSE(hidden_answer.at("error").at("data").contains("audit_persisted"));
+    CHECK(hidden_answer.dump().find("z1") == std::string::npos);
+
+    // An unrestricted caller's unknown id is an ordinary not-found with no audit row.
+    rig.ts.audit_log.clear();
+    rig.scope = std::nullopt;
+    CHECK(rig.call({{"execution_id", unknown}}).contains("error"));
+    CHECK(rig.ts.audit_log.empty());
+}
+
+TEST_CASE("MCP get_execution_targets: a lost denied row is reported and the answer stays not found",
+          "[pg][mcp][integration][execution][targets][scope][notfound]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.audit_succeeds_ = false;
+    rig.ts.start("operator");
+    rig.scope = mcp_visible({"a1"});
+
+    const auto answer = rig.call({{"execution_id", "no-such-run"}});
+    REQUIRE(answer.contains("error"));
+    CHECK(answer.at("error").at("message") == "Execution not found: no-such-run");
+    CHECK(answer.at("error").at("data").at("audit_persisted") == false);
+}
+
+TEST_CASE("MCP get_execution_targets: a bad argument answers alike for a hidden and an unknown "
+          "run",
+          "[pg][mcp][integration][execution][targets][scope][notfound]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    const auto hidden =
+        rig.make_run("carol", {{"z1", yuzu::server::TargetDisposition::Offline}});
+    rig.scope = mcp_visible({"a1"});
+
+    for (const auto& bad : {nlohmann::json{{"limit", 0}}, nlohmann::json{{"outcomes", {"none"}}}}) {
+        INFO(bad.dump());
+        auto for_hidden = bad;
+        for_hidden["execution_id"] = hidden;
+        auto for_unknown = bad;
+        for_unknown["execution_id"] = "no-such-run";
+        const auto a = rig.call(for_hidden);
+        CHECK(a.at("error").at("code") == kInvalidParams);
+        CHECK(stable_error(a, hidden) == stable_error(rig.call(for_unknown), "no-such-run"));
+    }
+    CHECK(rig.ts.audit_log.empty());
+}
+
+TEST_CASE("MCP get_execution_targets: a degraded read is a retryable error, alike for every id, "
+          "never an empty page",
+          "[pg][mcp][integration][execution][targets][scope]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    const auto hidden = rig.make_run("carol", {{"z1", TargetDisposition::Offline}});
+    const auto visible = rig.make_run("carol", {{"a1", TargetDisposition::Offline}});
+
+    const auto expect_degraded = [&](bool confined) {
+        INFO("confined=" << confined);
+        rig.scope = confined ? mcp_visible({"a1"}) : yuzu::server::authz::VisibleSet{std::nullopt};
+        const auto broken = rig.call({{"execution_id", visible}});
+        REQUIRE(broken.contains("error"));
+        CHECK_FALSE(broken.contains("result"));
+        CHECK(broken.at("error").at("code") == kInternalError);
+        CHECK(broken.at("error").at("data").at("retry_after_ms") == 5000);
+        CHECK(stable_error(broken, visible) ==
+              stable_error(rig.call({{"execution_id", hidden}}), hidden));
+        CHECK(stable_error(broken, visible) ==
+              stable_error(rig.call({{"execution_id", "no-such-run"}}), "no-such-run"));
+    };
+
+    // Each of the handler's three reads broken on its own, the gate healthy throughout.
+    {
+        yuzu::test::SqlFault targets(
+            rig.bundle.pool(),
+            "ALTER TABLE execution_tracker.execution_target RENAME TO target_hidden",
+            "ALTER TABLE execution_tracker.target_hidden RENAME TO execution_target");
+        targets.arm();
+        expect_degraded(false);
+        expect_degraded(true);
+    }
+    {
+        yuzu::test::SqlFault runs(
+            rig.bundle.pool(),
+            "ALTER TABLE execution_tracker.executions RENAME TO executions_hidden",
+            "ALTER TABLE execution_tracker.executions_hidden RENAME TO executions");
+        runs.arm();
+        expect_degraded(false);
+        expect_degraded(true);
+    }
+    {
+        // Only a confined call reads the agent status table.
+        yuzu::test::SqlFault statuses(
+            rig.bundle.pool(),
+            "ALTER TABLE execution_tracker.agent_exec_status RENAME TO status_hidden",
+            "ALTER TABLE execution_tracker.status_hidden RENAME TO agent_exec_status");
+        statuses.arm();
+        expect_degraded(true);
+    }
+    CHECK(rig.ts.audit_log.empty());
+}
+
+TEST_CASE("MCP get_execution_targets: an unresolved identity under a confined scope fails closed",
+          "[pg][mcp][integration][execution][targets][scope]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "";
+    rig.ts.start("operator");
+    const auto id = rig.make_run("bob", {{"a1", yuzu::server::TargetDisposition::Offline}});
+    rig.scope = mcp_visible({"a1"});
+
+    const auto answer = rig.call({{"execution_id", id}});
+    REQUIRE(answer.contains("error"));
+    CHECK(answer.at("error").at("code") == kInternalError);
+    CHECK(answer.at("error").at("data").at("retry_after_ms") == 5000);
+    CHECK(rig.ts.audit_log.empty());
+}
+
+TEST_CASE("MCP get_execution_targets: outcome none selects the undecided rows",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    const auto id = rig.make_run("carol", {{"a", TargetDisposition::Contacted},
+                                           {"b", TargetDisposition::Contacted},
+                                           {"c", TargetDisposition::Offline},
+                                           {"d", TargetDisposition::NotSent}});
+    for (const auto& [agent, result] :
+         {std::pair{"a", "success"}, std::pair{"b", "failure"}}) {
+        yuzu::server::AgentExecStatus status;
+        status.agent_id = agent;
+        status.status = result;
+        status.completed_at = 1;
+        REQUIRE(rig.tracker.update_agent_status(id, status));
+    }
+
+    const auto undecided = rig.page({{"execution_id", id}, {"outcome", {"none"}}});
+    CHECK(mcp_target_ids(undecided) == std::vector<std::string>{"c", "d"});
+    for (const auto& row : undecided.at("targets"))
+        CHECK(row.at("outcome") == "");
+    // The filter applies before the limit: the first undecided row, not an empty first page.
+    const auto first = rig.page({{"execution_id", id}, {"outcome", {"none"}}, {"limit", 1}});
+    CHECK(mcp_target_ids(first) == std::vector<std::string>{"c"});
+    CHECK(first.at("has_more") == true);
+    CHECK(mcp_target_ids(rig.page({{"execution_id", id}, {"outcome", {"none", "failure"}}})) ==
+          std::vector<std::string>{"b", "c", "d"});
+    CHECK(rig.call({{"execution_id", id}, {"disposition", {"none"}}}).contains("error"));
+}
+
+TEST_CASE("MCP get_execution_targets: a malformed argument is refused with no page, no audit row "
+          "and no retry hint",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.start("operator");
+    const auto id = rig.make_run("carol", {{"a", yuzu::server::TargetDisposition::Offline}});
+
+    const std::vector<nlohmann::json> bad{
+        {{"execution_id", "a b"}},
+        {{"limit", 0}},
+        {{"limit", 1001}},
+        {{"limit", "5"}},
+        {{"limit", 1.5}},
+        {{"cursor", std::string(yuzu::server::kMaxTargetIdBytes + 1, 'x')}},
+        {{"cursor", std::string("a\0b", 3)}},
+        {{"disposition", {"gone"}}},
+        {{"outcome", nlohmann::json::array()}},
+        {{"outcomes", {"none"}}}, // a misspelled filter must never serve an unfiltered page
+        {{"offset", 1}}};
+    for (const auto& extra : bad) {
+        nlohmann::json arguments{{"execution_id", id}};
+        arguments.update(extra);
+        INFO(arguments.dump());
+        const auto answer = rig.call(arguments);
+        CHECK_FALSE(answer.contains("result"));
+        REQUIRE(answer.contains("error"));
+        CHECK(answer.at("error").at("code") == kInvalidParams);
+        CHECK(answer.at("error").at("data").at("retry_after_ms").is_null());
+    }
+
+    // Bytes that are not UTF-8 never reach the tool: the transport refuses the request.
+    auto res = rig.ts.call(std::string(R"({"jsonrpc":"2.0","method":"tools/call","id":771,)"
+                                       R"("params":{"name":"get_execution_targets",)"
+                                       R"("arguments":{"execution_id":"e","cursor":")") +
+                           "\xff" + R"("}}})");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    CHECK(body.contains("error"));
+    CHECK_FALSE(body.contains("result"));
+    CHECK(rig.ts.audit_log.empty());
+}
+
+TEST_CASE("MCP get_execution_targets: a non-object arguments is the dispatcher's refusal, and the "
+          "tool never runs",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.start("operator");
+    for (const auto& bad : {nlohmann::json::array(), nlohmann::json(5)}) {
+        INFO(bad.dump());
+        rig.ts.audit_log.clear();
+        const auto answer = rig.call(bad);
+        CHECK(answer.at("error").at("code") == kInvalidParams);
+        CHECK(answer.at("error").at("message") == "arguments must be a JSON object");
+        CHECK(rig.ts.audit_log ==
+              std::vector<std::string>{"mcp.get_execution_targets|denied"});
+    }
+    CHECK(rig.gate_calls.empty());
+}
+
+TEST_CASE("MCP get_execution_targets: a walk at limit 1 reaches every stored id once, an empty "
+          "one included",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    const auto id = rig.make_run("carol", {{"", TargetDisposition::Offline},
+                                           {"a\x01z", TargetDisposition::Offline},
+                                           {"b", TargetDisposition::Offline}});
+
+    std::vector<std::string> walked;
+    nlohmann::json arguments{{"execution_id", id}, {"limit", 1}};
+    for (int pages = 0;; ++pages) {
+        REQUIRE(pages < 10);
+        const auto page = rig.page(arguments);
+        CHECK(page.at("page_size") == 1);
+        for (const auto& agent : mcp_target_ids(page))
+            walked.push_back(agent);
+        if (!page.at("has_more").get<bool>())
+            break;
+        arguments["cursor"] = page.at("next_cursor");
+    }
+    CHECK(walked == std::vector<std::string>{"", "a\x01z", "b"});
+}
+
+TEST_CASE("MCP get_execution_targets: an unwired gate or tracker fails closed",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    const bool no_gate = GENERATE(true, false);
+    INFO("no_gate=" << no_gate);
+    if (no_gate)
+        rig.ts.fleet_read_fn_for_test = {};
+    else
+        rig.ts.execution_tracker_for_test = nullptr;
+    rig.ts.start("operator");
+    const auto id = rig.make_run(
+        "carol", {{"agent-secret", yuzu::server::TargetDisposition::Offline}});
+
+    const auto answer = rig.call({{"execution_id", id}});
+    REQUIRE(answer.contains("error"));
+    CHECK(answer.at("error").at("code") == kInternalError);
+    const auto& data = answer.at("error").at("data");
+    CHECK_FALSE(data.at("correlation_id").get<std::string>().empty());
+    // An unwired gate cannot succeed on a retry; a missing tracker answers as a store fault does.
+    CHECK(data.at("retry_after_ms") == (no_gate ? nlohmann::json() : nlohmann::json(5000)));
+    CHECK(answer.dump().find("agent-secret") == std::string::npos);
+    CHECK(rig.ts.audit_log.empty());
+}
+
+TEST_CASE("MCP get_execution_targets: the read tier and read-only mode serve it, and tools/list "
+          "marks it a read",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.read_only_mode_ = GENERATE(false, true);
+    rig.ts.start("readonly");
+    const auto id = rig.make_run("carol", {{"a", yuzu::server::TargetDisposition::Offline}});
+    CHECK(mcp_target_ids(rig.page({{"execution_id", id}})) == std::vector<std::string>{"a"});
+
+    auto res = rig.ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":772})");
+    REQUIRE(res);
+    const auto tools = nlohmann::json::parse(res->body).at("result").at("tools");
+    const auto tool = std::find_if(tools.begin(), tools.end(), [](const nlohmann::json& t) {
+        return t.at("name") == "get_execution_targets";
+    });
+    REQUIRE(tool != tools.end());
+    CHECK(tool->at("annotations").at("readOnlyHint") == true);
+    CHECK(tool->at("annotations").at("idempotentHint") == true);
+
+    // The description names the sibling, the source of the id, the freshness, what an empty or
+    // partial list means and the retryable errors.
+    const auto text = tool->at("description").get<std::string>();
+    CHECK(text.size() < 4096);
+    for (const char* clause :
+         {"get_execution_status", "execute_instruction", "list_executions", "query_responses",
+          "read when it is called", "targets_incomplete", "never reads a device's absence",
+          "retry_after_ms"}) {
+        INFO(clause);
+        CHECK(text.find(clause) != std::string::npos);
+    }
+
+    // The schema bounds the id and serves the tracker's own token lists.
+    const auto& in = tool->at("inputSchema").at("properties");
+    CHECK(in.at("execution_id").at("maxLength") == 128);
+    std::vector<std::string> dispositions(yuzu::server::kTargetDispositionTokens.begin(),
+                                          yuzu::server::kTargetDispositionTokens.end());
+    std::vector<std::string> outcomes(yuzu::server::kTargetOutcomeTokens.begin(),
+                                      yuzu::server::kTargetOutcomeTokens.end());
+    outcomes.push_back("none");
+    CHECK(in.at("disposition").at("items").at("enum") == nlohmann::json(dispositions));
+    CHECK(in.at("outcome").at("items").at("enum") == nlohmann::json(outcomes));
+    const auto& row =
+        tool->at("outputSchema").at("properties").at("targets").at("items").at("properties");
+    outcomes.pop_back();
+    outcomes.insert(outcomes.begin(), ""); // undecided
+    CHECK(row.at("disposition").at("enum") == nlohmann::json(dispositions));
+    CHECK(row.at("outcome").at("enum") == nlohmann::json(outcomes));
+}
+
+TEST_CASE("MCP get_execution_targets: the body conforms to the advertised output schema and never "
+          "carries the scope expression or parameter values",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.start("operator");
+    const auto id = rig.make_run("carol", {{"a", yuzu::server::TargetDisposition::Offline}});
+
+    auto listed = rig.ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":773})");
+    REQUIRE(listed);
+    const auto tools = nlohmann::json::parse(listed->body).at("result").at("tools");
+    const auto tool = std::find_if(tools.begin(), tools.end(), [](const nlohmann::json& t) {
+        return t.at("name") == "get_execution_targets";
+    });
+    REQUIRE(tool != tools.end());
+
+    for (const bool confined : {false, true}) {
+        INFO("confined=" << confined);
+        rig.scope = confined ? mcp_visible({"a"}) : yuzu::server::authz::VisibleSet{std::nullopt};
+        const auto envelope = rig.call({{"execution_id", id}});
+        const auto& body = envelope.at("result").at("structuredContent");
+        CHECK(body.at("targets").at(0).at("outcome") == "");
+        CHECK(yuzu::test::schema_violation(tool->at("outputSchema"), body) == "");
+        CHECK(envelope.dump().find("scope_expression") == std::string::npos);
+        CHECK(envelope.dump().find("parameter_values") == std::string::npos);
+        CHECK(envelope.dump().find("SECRET-") == std::string::npos);
+    }
 }
 
 // #4030 Gate 8 fix: get_workflow_execution had ZERO prior MCP-level test
@@ -72035,7 +72646,11 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live (#7110): a permission or
         }
         SECTION(std::string(t.read) + ": a credential that resolves to a different principal is "
                                       "caller_unresolved and is named as one token") {
+            const bool pinned = GENERATE(false, true);
+            INFO("request pin: " << pinned);
+            const yuzu::server::request_pin::RequestScope pin_scope;
             LiveMcpFixture f{db.dsn()};
+            f.ts.mock_pinned = pinned;
             f.put_row("live-cmd-1", "WS-1", 1, t.good);
             wire_mg_session_writer(f.ts);
             f.ts.audit_succeeds_for_action_ = [&](const std::string& action) {
