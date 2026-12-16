@@ -134,7 +134,7 @@ edge being intact, and it is not the agent probed later.
 - When the breaker closed after the fault was undone, and whether the breaker's timers are the values the
   run used (the code defaults above are cited; the rig's configuration was not read back from the running
   gateway).
-- The two-replica run (#7082), the H7 control and lost-command repeat, the early-harness runs on the corrected
+- The two-replica run (#7082), the lost-command repeat (the H7 control was done once since, `ws13-0-h7-control.md`), the early-harness runs on the corrected
   clock, and the off-host archive of the CSV inputs: all **not** covered here and still open on #7051. The refusal
   positive control was done once since (`ws13-0-refusal-positive-control.md`; one run, not a capacity result).
 

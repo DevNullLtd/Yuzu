@@ -132,6 +132,7 @@ TEST_CASE("macos: four good records give every macOS field", "[process_detail][a
     CHECK(cause(a.row.session_id) == FieldCause::unsupported);
     CHECK(cause(a.row.integrity_rid) == FieldCause::unsupported);
     CHECK(cause(a.row.elevated) == FieldCause::unsupported);
+    CHECK(cause(a.row.owner_sid) == FieldCause::unsupported);
     CHECK(a.tally.refused == 0);
 }
 
@@ -207,6 +208,7 @@ TEST_CASE("macos: a failed first rusage settles the row and reads nothing else",
     const auto a = assemble(refused);
     REQUIRE(a.outcome == RowOutcome::row);
     CHECK(every_field_is(a.row, FieldCause::permission_denied));
+    CHECK(cause(a.row.owner_sid) == FieldCause::permission_denied);
     CHECK(a.tally.refused == 1);
 
     FakeMac missing;
