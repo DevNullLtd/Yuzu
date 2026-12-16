@@ -111,11 +111,11 @@ sh::WinHandleFacts read_handle_facts(std::uint32_t pid) {
         else
             facts.elevated = elevation.TokenIsElevated != 0;
         // The largest answer a TOKEN_USER can have: the struct, then the SID it points into.
-        alignas(TOKEN_USER) unsigned char user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
-        if (!::GetTokenInformation(token.get(), TokenUser, user, sizeof user, &size)) {
+        alignas(TOKEN_USER) unsigned char token_user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+        if (!::GetTokenInformation(token.get(), TokenUser, token_user, sizeof token_user, &size)) {
             facts.owner_err = ::GetLastError();
         } else {
-            const PSID sid = reinterpret_cast<const TOKEN_USER*>(user)->User.Sid;
+            const PSID sid = reinterpret_cast<const TOKEN_USER*>(token_user)->User.Sid;
             const DWORD length = ::IsValidSid(sid) ? ::GetLengthSid(sid) : 0;
             if (length == 0 || length > facts.owner_sid.size()) {
                 facts.owner_err = ERROR_INVALID_SID;
