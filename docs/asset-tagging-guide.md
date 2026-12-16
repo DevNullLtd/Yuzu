@@ -257,11 +257,12 @@ Response (devices with gaps only):
       "missing_tags": ["role", "environment", "location", "service"]
     }
   ],
-  "meta": { "api_version": "v1" }
+  "meta": { "api_version": "v1" },
+  "devices_omitted": 0
 }
 ```
 
-A fully compliant fleet returns an empty array: `{"data": []}`.
+`devices_omitted` is always present. It counts the devices with a gap that the caller's management-group scope withheld (`0` for an unconfined caller). The report evaluates only devices that hold at least one tag row, so a device that is absent from `data` is compliant, holds no tag row at all, or is outside the caller's scope; do not read an absent device as any one of them. A fully compliant fleet returns an empty array: `{"data": [], "devices_omitted": 0}`.
 
 ### Compliance in the Dashboard
 

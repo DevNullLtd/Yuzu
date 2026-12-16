@@ -1147,13 +1147,14 @@ static const ToolDef kTools[] = {
      "the object; REST POST /api/v1/tags/query names the field agents). scope_basis is a "
      "status, set whether or not anything was hidden; the number of hidden agents is never "
      "reported, so a confined caller's empty list is NOT proof that the tag is absent "
-     "fleet-wide. Errors: a key over 64 bytes, a value over 448 bytes, or any byte below 0x20 "
-     "in either, a missing or non-string key, or a value that is present but not a string, is "
+     "fleet-wide. Errors: a key over 64 bytes or with a byte below 0x20, a value over 448 "
+     "bytes or holding a NUL byte, a missing, empty or non-string key, or a value that is "
+     "present but not a string, is "
      "refused with kInvalidParams (the maxLength bounds are in BYTES and are enforced; fix "
      "the argument, do not retry); a service-scoped token, or a tier or grant "
      "that does not allow Tag:Read, is refused and is terminal; a degraded tag store, RBAC "
      "lookup or management-group store is a retryable error, never an empty list.",
-     R"j({"type":"object","properties":{"key":{"type":"string","maxLength":64,"description":"Tag key (at most 64 bytes, no byte below 0x20)"},"value":{"type":"string","maxLength":448,"description":"Optional exact tag value filter (at most 448 bytes, no byte below 0x20); omit or empty matches any value"}},"required":["key"]})j",
+     R"j({"type":"object","properties":{"key":{"type":"string","minLength":1,"maxLength":64,"description":"Tag key (non-empty, at most 64 bytes, no byte below 0x20)"},"value":{"type":"string","maxLength":448,"description":"Optional exact tag value filter (at most 448 bytes, no NUL byte); omit or empty matches any value"}},"required":["key"]})j",
      R"j({"type":"object","properties":{"agent_ids":{"type":"array","items":{"type":"string"}},"scope_basis":{"type":"string","enum":["authority_scoped"],"description":"Present only when the caller is confined to a management-group scope: agent_ids lists only the matching agents inside it, and agents outside it are not counted or named"}},"required":["agent_ids"]})j"},
 
     {"list_policies", "List compliance policies.",
@@ -10698,18 +10699,22 @@ McpServer::HandlerFn McpServer::build_handler(
 
             // The tag-VALUE twin, for the one tool that takes a value filter
             // (`search_agents_by_tag`): the 448-byte bound `TagStore::validate_value` enforces
-            // on a write and the schema publishes, with no byte below 0x20. A filter is never
-            // stored, but it reaches the store read and the success audit row's target. Same
-            // contract as `refuse_unsafe_tag_key`: fixed text, no request data, no audit row.
+            // on a write and the schema publishes. A filter is never stored and never audited
+            // (the success and failure rows carry the key alone); it reaches only the store
+            // read, where it is a text bind parameter. A NUL ends that bind early, so a filter
+            // holding one would match the prefix before it: refused. Every other byte,
+            // newline and tab included, is a value `set_tag` stores, so it must be findable.
+            // Same contract as `refuse_unsafe_tag_key`: fixed text, no request data, no audit
+            // row.
             const auto refuse_unsafe_tag_value = [&](const std::string& value) -> bool {
                 constexpr std::size_t kMaxTagValueBytes = 448;
                 if (value.size() <= kMaxTagValueBytes &&
                     std::none_of(value.begin(), value.end(),
-                                 [](unsigned char c) { return c < 0x20; }))
+                                 [](unsigned char c) { return c == 0; }))
                     return false;
                 // retry-hint-exempt: caller-input rejection
                 res.set_content(a4_error(kInvalidParams,
-                                         "value must be at most 448 bytes with no byte below 0x20",
+                                         "value must be at most 448 bytes with no NUL byte",
                                          "fix the argument and re-call"),
                                 "application/json");
                 return true;
@@ -16312,13 +16317,14 @@ McpServer::HandlerFn McpServer::build_handler(
                 // and a string; `value` may be absent but, when present, must be a string.
                 // After the gate (a denied caller sees the gate's answer first), before any
                 // store read or audit row. Fixed text, no request data.
-                const bool key_ok = args.contains("key") && args["key"].is_string();
+                const bool key_ok = args.contains("key") && args["key"].is_string() &&
+                                    !args["key"].get_ref<const std::string&>().empty();
                 const bool value_ok = !args.contains("value") || args["value"].is_string();
                 if (!key_ok || !value_ok) {
                     // retry-hint-exempt: caller-input rejection
                     res.set_content(a4_error(kInvalidParams,
-                                             "key is required and value, when given, must be "
-                                             "strings",
+                                             "key is required (a non-empty string) and value, "
+                                             "when given, must be a string",
                                              "fix the argument and re-call"),
                                     "application/json");
                     return;

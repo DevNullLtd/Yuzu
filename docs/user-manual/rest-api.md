@@ -4426,7 +4426,7 @@ Identify agents missing required structured tag categories.
 }
 ```
 
-`devices_omitted` is a top-level sibling of `data` (the data is an array): the number of agents with a gap that the caller's scope withheld. It is `0` for an unconfined caller. Read a missing agent as "out of my scope", never as "compliant".
+`devices_omitted` is a top-level sibling of `data` (the data is an array) and is always present: the number of agents with a gap that the caller's scope withheld. It is `0` for an unconfined caller. The report evaluates only devices that hold at least one tag row, and lists only those missing at least one category. A device that is absent from `data` is therefore one of three things: compliant, holding no tag row at all (never evaluated), or outside the caller's scope. `devices_omitted` counts only the withheld devices with a gap; it does not say which absent device is which, so never read an absent device as compliant, and never as out of scope.
 
 ---
 
@@ -4452,7 +4452,7 @@ curl -sS -X POST https://yuzu.example.com/api/v1/tags/query \
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `key` | string | Yes | The tag key. Non-empty, at most 64 bytes, no byte below `0x20` |
-| `value` | string | No | An exact value, at most 448 bytes, no byte below `0x20`. Omit it (or send `""`) to match every agent that holds the key, whatever its value |
+| `value` | string | No | An exact value, at most 448 bytes, no NUL byte (every other byte a tag write stores can be searched for). Omit it (or send `""`) to match every agent that holds the key, whatever its value |
 
 **Response:**
 
@@ -4474,7 +4474,7 @@ curl -sS -X POST https://yuzu.example.com/api/v1/tags/query \
 
 | Status | Reason |
 |---|---|
-| 400 | A body that is not a JSON object, a `key` that is missing, not a string, empty, over 64 bytes or holding a byte below `0x20`, or a `value` that is not a string, is over 448 bytes or holds a byte below `0x20`. Checked after the permission check, so a caller with no grant sees `403` first |
+| 400 | A body that is not a JSON object, a `key` that is missing, not a string, empty, over 64 bytes or holding a byte below `0x20`, or a `value` that is not a string, is over 448 bytes or holds a NUL byte. Checked after the permission check, so a caller with no grant sees `403` first |
 | 403 | A service-scoped API token, or the caller holds `Tag:Read` neither globally nor through any management group |
 | 503 | The tag store could not be read (`retry_after_ms: 5000`; never an empty list, because the answer feeds targeting decisions), the permission lookup is degraded (`retry_after_ms` is set), the management-group store is not open (for every caller except an engine principal or a JIT-elevated session), or the tag store or the fleet-read check is not wired (no retry advice) |
 

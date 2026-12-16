@@ -808,7 +808,7 @@ TEST_CASE("POST /api/v1/tags/query: a malformed body is a 400 and never reaches 
              std::string(R"({"key":"role","value":null})"),
              std::string(R"({"key":"role","value":["web"]})"),
              std::string(R"({"key":"a\u0001b"})"),
-             std::string(R"({"key":"role","value":"a\u0001b"})"),
+             std::string(R"({"key":"role","value":"a\u0000b"})"),
              std::string(R"({"key":")") + long_key + R"("})",
              std::string(R"({"key":"role","value":")") + long_value + R"("})",
          }) {
@@ -823,6 +823,21 @@ TEST_CASE("POST /api/v1/tags/query: a malformed body is a 400 and never reaches 
                         ok_value + R"("})");
     REQUIRE(edge);
     CHECK(edge->status == 200);
+}
+
+TEST_CASE("POST /api/v1/tags/query: a stored value holding a newline or a control byte is findable",
+          "[pg][rest][tag][fleetread]") {
+    TagRouteHarness h;
+    REQUIRE(h.tag_bundle->set_tag("agent-1", "owner_note", "line1\nline2", "test").has_value());
+    REQUIRE(h.tag_bundle->set_tag("agent-2", "owner_note", "tab\there", "test").has_value());
+    auto nl = h.query(R"({"key":"owner_note","value":"line1\nline2"})");
+    REQUIRE(nl);
+    CHECK(nl->status == 200);
+    CHECK(query_ids(nl->body) == std::set<std::string>{"agent-1"});
+    auto tab = h.query(R"({"key":"owner_note","value":"tab\there"})");
+    REQUIRE(tab);
+    CHECK(tab->status == 200);
+    CHECK(query_ids(tab->body) == std::set<std::string>{"agent-2"});
 }
 
 TEST_CASE("POST /api/v1/tags/query: an empty value is the same as omitting it (key-only)",

@@ -41289,9 +41289,22 @@ TEST_CASE("MCP search_agents_by_tag: the published key and value bounds are enfo
         expect_refused("role", std::string(449, 'v'), "value must be at most 448 bytes");
         expect_accepted("probe", std::string(448, 'v'));
     }
-    SECTION("a value with a byte below 0x20 is refused") {
-        expect_refused("role", std::string("we\x01" "b"), "value must be at most 448 bytes");
-        expect_refused("role", "web\r\n", "value must be at most 448 bytes");
+    SECTION("a value holding a NUL byte is refused (a text bind would stop at it)") {
+        expect_refused("role", std::string("we\0b", 4), "value must be at most 448 bytes");
+        expect_refused("role", std::string(1, '\0'), "value must be at most 448 bytes");
+    }
+    SECTION("any other control byte in a value is accepted: the writer stores it, so it must be findable") {
+        expect_accepted("probe", std::string("we\x01" "b"));
+        expect_accepted("probe", "web\r\n");
+        expect_accepted("probe", "tab\there");
+    }
+    SECTION("a stored value holding a newline round-trips through the filter") {
+        REQUIRE(ts.tag_store_for_test->set_tag("agent-1", "owner_note", "line1\nline2", "test").has_value());
+        ts.audit_log.clear();
+        auto res = ts.call(search_tag_call_json("owner_note", "line1\nline2"));
+        REQUIRE(res);
+        CHECK(search_tag_ids(res) == std::set<std::string>{"agent-1"});
+        CHECK(ts.audit_log.back() == "mcp.search_agents_by_tag|success");
     }
     SECTION("the fleet gate is consulted once, before the refusal") {
         gate_calls = 0;
@@ -41351,6 +41364,10 @@ TEST_CASE("MCP search_agents_by_tag: a non-string key or value is refused, never
         expect_refused({{"value", "web"}});
         expect_refused({{"key", 5}});
         expect_refused({{"key", nullptr}});
+    }
+    SECTION("an empty key is refused, as it is on both REST twins") {
+        expect_refused({{"key", ""}});
+        expect_refused({{"key", ""}, {"value", "web"}});
     }
     SECTION("an omitted value and a string value are still served") {
         auto res = call_args({{"key", "role"}});
