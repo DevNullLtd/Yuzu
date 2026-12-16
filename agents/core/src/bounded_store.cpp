@@ -1,6 +1,7 @@
 /**
  * bounded_store.cpp -- BoundedStore (yuzu/agent/bounded_store.hpp): the SQLite calls behind it.
- * Every sqlite3_* call here runs inside a job on the store's worker thread.
+ * Every sqlite3_* call here runs inside a job on the store's worker thread, except the
+ * sqlite3_interrupt a close() sends when it gives up.
  */
 
 #include <yuzu/agent/bounded_store.hpp>
@@ -159,7 +160,11 @@ void checkpoint(sqlite3* db, const std::atomic<bool>& abandoned, Checkpoint& sha
         sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr); // cutover-ok: a SQL transaction
     // A connection that has read nothing does not know the database is in WAL mode, and its
     // checkpoint would do nothing.
-    sqlite3_exec(db, "PRAGMA schema_version", nullptr, nullptr, nullptr);
+    if (const int rc = sqlite3_exec(db, "PRAGMA schema_version", nullptr, nullptr, nullptr);
+        rc != SQLITE_OK) {
+        shared.rc = rc;
+        return;
+    }
     if (const Interruptible running{shared, db, abandoned})
         shared.rc =
             sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
