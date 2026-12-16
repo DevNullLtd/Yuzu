@@ -8309,7 +8309,8 @@ groups:
             left-open). No per-device view of the underlying tag exists: this gauge is a fleet
             sum and the alert cannot name the affected endpoints. If you ship agent logs to a
             central store, search them for "failed to persist captured baseline", the warning
-            "could not re-check rule" (a failed re-check read) and the ERROR lines logged at stop; otherwise check the logs on the affected hosts. Fix the
+            "could not re-check rule" (a failed re-check read) and the ERROR lines logged at
+            stop; otherwise check the logs on the affected hosts. Fix the
             store first (a full or read-only data directory, permissions, a locked
             kv_store.db). A graceful restart while the store is still failing loses the staged
             capture, because the stop-time flush uses the same store. After the store is
