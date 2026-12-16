@@ -25333,7 +25333,7 @@ struct KeyOpenCounter {
 // ── #7877 item 31 (R1): the Registry watch's NAME verdicts ───────────────────────────────────
 //
 // A verification now also reads the canonical NT name of the HELD key (NtQueryKey on a
-// duplicate of its handle) and of the fresh key the probe armed, and faults the watch when the
+// duplicate of its handle) and of the fresh key the probe opened, and faults the watch when the
 // held key has moved (primary compare: held name vs the name recorded at commit) or the path
 // names a different key (secondary compare: fresh vs held). The helpers below drive that
 // through RegistryMechanismTestControls::name_hook, which runs on the detached probe worker
@@ -25461,7 +25461,8 @@ template <typename Fn>
         fn(reinterpret_cast<HANDLE>(h), 3 /*KeyNameInformation*/, buf, sizeof(buf), &len));
 }
 
-/// Parks the next name query of one side (after the open and the notify arm, before the
+/// Parks the next name query of one side (after the open, and the notify arm of a job that
+/// arms, before the
 /// NtQueryKey), so a test can land a rename between the fresh open and the fresh-name query
 /// (`park_next(false)`) or between the two queries (`park_next(true)`). Passes every other
 /// call straight through to the real query. The worker is released by release() and by the
@@ -30450,7 +30451,7 @@ TEST_CASE("Registry spark (real mechanism): a key re-created above a moved shelt
 // fault arrive. The windows are generous on purpose (the CI runners share one box): the age
 // exceeds the grace by 300 ms, and the window ends 900 ms before the grace does.
 // Mutation pinned (m7b): `w.accepted_at = w.next_retry_at;` removed from
-// retry_ancestor_appeared_locked -> a fault inside the unfaulted window, in both sections.
+// stage_ancestor_rearm_locked -> a fault inside the unfaulted window, in both sections.
 TEST_CASE("Registry spark (real mechanism): the re-arm staged for an appeared target starts its "
           "own grace obligation, so a hung or never-confirmed retry faults at the grace "
           "(#7877 item 33, A3)",

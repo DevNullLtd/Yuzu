@@ -254,6 +254,14 @@ history:
     without systemd, or a build without libsystemd), so it stays firing where such agents report. A
     flapping worker or bus restarts the hold on each healthy sample and may never fire (no
     hysteresis, #9508); a worker that wedges in its idle wait is still not detected.
+  - 2026-12-16 - #9604 (status note; Windows only; the Registry mechanism is not enabled in
+    production) - a Registry path verification never arms: it opens, reads the name and closes, and
+    registers no change notification on the key or ancestor handle it opens (ancestor chain nodes
+    are still registered). A verdict that moves a watch's shelter stages an ordinary re-arm instead
+    of committing the verification's result, and a verification that a fire converted into the
+    re-arm is retried, never committed. The periodic check arms the ancestor chain only for a
+    partial chain. The audit cost of a check is derived from a per-operation measurement, not
+    measured on this change.
 
 ---
 

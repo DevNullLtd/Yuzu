@@ -148,20 +148,24 @@ struct Config {
     // the Registry mechanism runs no verification, because each check re-opens the key by
     // path, duplicates the held handle and reads canonical names (a watch whose target key
     // does not exist yet holds its nearest existing ancestor and re-walks the path instead,
-    // one open per level; the Security-log cost of that walk is not measured), and on a key
-    // with an auditing SACL that writes Security-log events (measured once on one key,
-    // per check: 1 with Registry auditing alone, 6 with Handle Manipulation also
-    // on) and can evict older ones. With the check ON, three
-    // checks in a row that cannot decide fault the watch ("registry watch unverifiable"),
+    // one open per level; the Security-log cost of that walk is not measured). A check
+    // registers no change notification on the key it opens (#9604), so on a key with an
+    // auditing SACL a check that does not move a watch with a complete ancestor chain
+    // is DERIVED to write 0 events under Registry auditing alone (from a per-operation
+    // measurement, not measured on this code); with Handle Manipulation also on it still
+    // writes events (total not measured). A partial chain, a chain signal, a moved shelter
+    // or an appeared target still write events, which can evict older ones. With the check
+    // ON, three checks in a row that cannot decide fault the watch ("registry watch unverifiable"),
     // and each establishment, re-arm and retry of a non-root Target
     // watch whose first name read succeeds also opens the key a second time to confirm its
-    // name (derived: one more event, four with Handle Manipulation on). With it OFF there
+    // name (derived: no event with Registry auditing alone, about four with Handle
+    // Manipulation on). With it OFF there
     // is no second open: only one name read per establishment, on the handle already held.
     // A positive value ALSO arms the ancestor event chain (#7877 R3 PR-A; not for HKCR watches or
     // root keys): a name-only change notification on each ancestor of the path that can be
     // opened and registered (up to K-1 opens for a path of K components) at every establishment,
     // re-arm, retry, event verification and fire of the watched key, and at the periodic check of
-    // an Ancestor-mode or partial-chain watch, up to one event verification per watch per 5 s
+    // a partial-chain watch, up to one event verification per watch per 5 s
     // whatever the interval. A rename away and back CAN be noticed through those ancestors; a
     // partial chain and a spent wait are not covered (docs/user-manual/guaranteed-state.md). The
     // Security-log cost of those opens on audited keys is not measured, and the chain has no

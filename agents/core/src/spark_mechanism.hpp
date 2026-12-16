@@ -554,9 +554,14 @@ make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
                     std::chrono::milliseconds path_verify = kFilePathVerifyDefault);
 
 /// The Registry mechanism's periodic path verification (#5719 item 5, #7836) is OFF
-/// by default: each verification opens the watched key by path, which on a key
-/// carrying an auditing SACL writes a Security-log event (an open per key per
-/// interval can evict older events: irreversible, not measured). The operator opts
+/// by default: each verification opens the watched key by path. It registers no
+/// change notification on that handle (#9604), so on a key carrying an auditing
+/// SACL a check that does not move a watch with a complete ancestor chain is
+/// DERIVED to write no event under Registry auditing alone (from a per-operation
+/// measurement, not measured on this code); with Handle Manipulation also on it
+/// still writes events (total not measured), and a partial chain, a chain signal,
+/// a moved shelter or an appeared target write events under either. Those events
+/// can evict older ones (irreversible). The operator opts
 /// in at boot with --spark-registry-path-verify-interval SECONDS; the value reaches
 /// the factory below through this pure helper. Zero is off. A non-zero value below
 /// the floor is raised to it (a 1 s setting would be five times the audit volume of
@@ -1261,8 +1266,9 @@ struct RegistryMechanismTestControls {
     /// the world, then shorten it.
     std::chrono::milliseconds path_verify_interval{0};
     /// Name-capture seam (#7877 item 31, R1). Runs on the detached probe worker
-    /// IMMEDIATELY BEFORE each NtQueryKey name query, after the open and the notify arm:
-    /// `held == false` is the fresh key the probe just armed, `held == true` is the
+    /// IMMEDIATELY BEFORE each NtQueryKey name query, after the open (and after the notify
+    /// arm, for a job that arms; a verification registers none, #9604):
+    /// `held == false` is the fresh key the probe just opened, `held == true` is the
     /// duplicate of the watch's held handle (verification probes only). Parking here lets
     /// a test land a rename between the fresh open and the fresh-name query, or between the
     /// two queries. Return `nullopt` to run the real query; return a value to SKIP the query
@@ -1370,8 +1376,9 @@ struct RegistryMechanismDebugCounters {
     std::uint64_t established_failed{0}; ///< established() threw when invoked
     /// Periodic path verification probes actually launched on the verification lane. It also
     /// counts a verification that a fire converts into the re-arm AFTER it launched (a fire
-    /// while its job is Pending or running: the job is still a verification job and its
-    /// result is committed as the re-arm). A verification a fire converts while it is still
+    /// while its job is Pending or running: the job is still a verification job, and its
+    /// result is never committed (it holds no notification, #9604): the watch is then
+    /// retried as an ordinary re-arm). A verification a fire converts while it is still
     /// DEFERRED is not counted: it relaunches as an ordinary re-arm on the probe lane. A
     /// test asserting an exact number of opens per key must not run a fire concurrently. An EVENT
     /// verification (staged for owed chain debt) is counted in `chain_verify_launched`, never here.
@@ -1416,9 +1423,11 @@ struct RegistryMechanismDebugCounters {
     /// Commits not accepted and retried (#7877 item 31, R1). It counts BOTH of two different
     /// causes: an UNCONFIRMED deferral (a probe result whose confirming second by-path name
     /// read did not agree with the first, or could not be made; retried on the admission
-    /// schedule), and a FIRE-CONVERTED verification retry (a verification result that a
+    /// schedule), and a FIRE-CONVERTED verification retry (an ok verification result that a
     /// concurrent fire converted into the re-arm; it ran no confirming read and is retried
-    /// at once as an ordinary re-arm). This counter alone cannot tell a flapping path from a
+    /// at once as an ordinary re-arm; only a confirmable one counts: the check is on and a
+    /// commit would have had to confirm its name). This counter alone cannot tell a flapping
+    /// path from a
     /// benign fire collision, and only one direction is decisive: a NONZERO
     /// `warns_claimed_commit_unconfirmed` proves the unconfirmed cause occurred (only that
     /// cause warns), but a ZERO does NOT prove the fire-converted cause (a deferral made

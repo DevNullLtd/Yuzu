@@ -27,7 +27,7 @@
  * path does not exist and which holds its nearest existing ancestor, the "shelter") as a pure
  * function of the held side, the fresh class of the walk, the relation between the fresh and the
  * held name, and the two per-handle flags the table reads. It returns WHAT to do; the mechanism
- * does it (a re-commit, a staged re-arm, a fault, a discard, a strike) under its lock.
+ * does it (a staged re-arm, a fault, a discard, a strike) under its lock.
  *
  * The status values below are the NTSTATUS codes the Registry mechanism reads; spark_registry.cpp
  * keeps its own LONG constants and static_asserts that they equal these.
@@ -304,7 +304,7 @@ struct AncestorInputs {
     if (in.fresh == F::FT)
         return A::Appeared;
     if (in.held.loss != HeldLoss::None) {
-        // A proven loss: a clean readable walk is a better shelter to re-commit; anything else has
+        // A proven loss: a clean readable walk is a better shelter to re-arm on; anything else has
         // nothing safe to commit (a refused walk must never replace a shelter on a proven loss, a
         // root outcome has no key) and is a visible fault, never a strike.
         return in.fresh == F::FA ? A::Recommit : A::FaultHeldLost;

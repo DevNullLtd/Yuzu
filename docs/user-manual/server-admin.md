@@ -7196,13 +7196,15 @@ the boot-time opt-in for the Windows Registry spark mechanism's rename check. A 
 including where the setting is ignored, and `--spark-disable` does not bypass that validation. Enabling it re-opens every watched
 registry key every interval, duplicates the held handle and reads canonical names (a watch whose target key does not exist yet
 holds its nearest existing ancestor and re-walks the path instead, one open per level; the Security-log cost of that walk is not
-measured). A check registers no change notification on the key it opens, so on a key with an auditing SACL a check of a watch
-whose ancestor chain is complete is derived (from a per-operation measurement, not measured on this code) to write no event
-under Registry auditing alone; with Handle Manipulation also on it still writes events, and a partial chain or a chain signal
-still writes them under either (leave it at `0` where SACLs audit object access). With it on, three checks in a row that cannot decide fault the watch
+measured). A check registers no change notification on the key it opens, so on a key with an auditing SACL a check that leaves
+the watch where it is, for a watch whose ancestor chain is complete, is derived (from a per-operation measurement, not measured
+on this code) to write no event under Registry auditing alone; a check that finds a moved shelter or an appeared target
+re-establishes the watch, which opens and registers (and writes events). With Handle Manipulation also on a check still writes
+events, and a partial chain or a chain signal writes them under either (leave it at `0` where SACLs audit object access). With it on, three checks in a row that cannot decide fault the watch
 (reason `registry watch unverifiable`), and every establishment, re-arm and retry of a non-root Target
 watch whose first name read succeeds also opens the key a second time to confirm its name (derived from the
-by-path open measurement, not measured for this open: one more event, four with Handle Manipulation on); with it off
+per-operation measurement of an open, name read and close, not measured for this open: no event with Registry auditing alone,
+about four with Handle Manipulation on); with it off
 there is no second open, only one name read per establishment on the handle already held: read
 [the Registry paragraph](guaranteed-state.md#sparkengine--the-next-generation-detection-engine-observe-only) first. The mechanism is not
 enabled in production. Rollback is to unset the variable (or set it to `0`) and restart the agent: nothing is persisted.
