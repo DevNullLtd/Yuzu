@@ -12,11 +12,14 @@
 #include <open_descriptors.hpp>
 #include <process_detail_win.hpp> // detail::load_at, snapshot_capacity_for, win_cause
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <span>
+#include <utility>
+#include <vector>
 
 namespace yuzu::shared {
 
@@ -79,6 +82,53 @@ inline std::optional<std::uint16_t> file_type_index(std::span<const unsigned cha
             found = entry.type;
     });
     return end == HandleWalkEnd::complete ? found : std::nullopt;
+}
+
+// ── the File handles of each pid ────────────────────────────────────────────
+
+/// A handle value as a handle table holds it: non-zero and a multiple of four, which the
+/// current-process and current-thread pseudo-handles are not. No other value is duplicated.
+constexpr bool handle_value_is_plain(std::uint64_t value) {
+    return value != 0 && value % 4 == 0;
+}
+
+/// The File handles of one snapshot, sorted by pid and then value. `listed` false: the snapshot is
+/// not a listing, or lacks the probe handle that names the File type; there are no entries then.
+struct WinFileHandles {
+    bool listed{false};
+    std::vector<WinHandleEntry> entries;
+};
+static_assert(kMaxSystemHandleSnapshotBytes / syshandle::kEntrySize * sizeof(WinHandleEntry) <=
+                  kMaxSystemHandleSnapshotBytes,
+              "the collected handles stay under the snapshot ceiling");
+
+inline WinFileHandles collect_file_handles(std::span<const unsigned char> buf,
+                                           std::uint32_t own_pid, std::uint64_t own_handle) {
+    WinFileHandles out;
+    const std::optional<std::uint16_t> type = file_type_index(buf, own_pid, own_handle);
+    if (!type)
+        return out;
+    walk_handle_snapshot(buf, [&](const WinHandleEntry& entry) {
+        if (entry.type == *type && handle_value_is_plain(entry.value))
+            out.entries.push_back(entry);
+    });
+    std::ranges::sort(out.entries, {},
+                      [](const WinHandleEntry& e) { return std::pair{e.pid, e.value}; });
+    out.listed = true;
+    return out;
+}
+
+/// One process's File handles: at most the cap asked for, and whether more exist.
+struct WinPidHandles {
+    std::span<const WinHandleEntry> handles;
+    bool more{false};
+};
+
+inline WinPidHandles handles_of(const WinFileHandles& all, std::uint32_t pid,
+                                std::size_t per_process_cap) {
+    const auto range = std::ranges::equal_range(all.entries, pid, {}, &WinHandleEntry::pid);
+    const std::size_t count = range.size();
+    return {{range.begin(), std::min(count, per_process_cap)}, count > per_process_cap};
 }
 
 } // namespace yuzu::shared

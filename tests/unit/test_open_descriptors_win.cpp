@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::shared;
@@ -99,4 +100,67 @@ TEST_CASE("file type index: the type of this process's probe handle, or nothing"
     // A snapshot that is not a listing names no type, even with the handle in it.
     CHECK(file_type_index(handle_snapshot(handles, 4), kOwnPid, kNulHandle) == std::nullopt);
     CHECK(file_type_index(handle_snapshot({}), kOwnPid, kNulHandle) == std::nullopt);
+}
+
+// ── the File handles of each pid ────────────────────────────────────────────
+
+TEST_CASE("collection keeps only the File type, sorted by pid then value",
+          "[open_descriptors][agent]") {
+    const auto files =
+        collect_file_handles(handle_snapshot({{.pid = 9, .value = 8},
+                                              {.pid = kOwnPid, .value = kNulHandle},
+                                              {.pid = 9, .value = 4},
+                                              {.pid = 7, .value = 16},
+                                              {.pid = 9, .value = 12, .type = kEventType}}),
+                             kOwnPid, kNulHandle);
+    REQUIRE(files.listed);
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> got;
+    for (const auto& e : files.entries)
+        got.emplace_back(e.pid, e.value);
+    CHECK(got == std::vector<std::pair<std::uint32_t, std::uint64_t>>{
+                     {7, 16}, {9, 4}, {9, 8}, {kOwnPid, kNulHandle}});
+}
+
+TEST_CASE("collection refuses values no handle table holds", "[open_descriptors][agent]") {
+    static_assert(!handle_value_is_plain(0));
+    static_assert(!handle_value_is_plain(5));
+    static_assert(!handle_value_is_plain(6));
+    static_assert(!handle_value_is_plain(~std::uint64_t{0}));     // the current-process handle
+    static_assert(!handle_value_is_plain(~std::uint64_t{0} - 1)); // the current-thread handle
+    static_assert(handle_value_is_plain(4));
+    const auto files = collect_file_handles(handle_snapshot({{.pid = kOwnPid, .value = kNulHandle},
+                                                             {.value = 0},
+                                                             {.value = 6},
+                                                             {.value = ~std::uint64_t{0}},
+                                                             {.value = 8}}),
+                                            kOwnPid, kNulHandle);
+    REQUIRE(files.listed);
+    const auto mine = handles_of(files, kPid, 10);
+    REQUIRE(mine.handles.size() == 1);
+    CHECK(mine.handles[0].value == 8);
+}
+
+TEST_CASE("collection without the probe handle is not a listing", "[open_descriptors][agent]") {
+    const auto files = collect_file_handles(handle_snapshot({{}}), kOwnPid, kNulHandle);
+    CHECK_FALSE(files.listed);
+    CHECK(files.entries.empty());
+    CHECK_FALSE(collect_file_handles({}, kOwnPid, kNulHandle).listed);
+}
+
+TEST_CASE("the per-process cap: at the cap nothing is missing, one past it says more",
+          "[open_descriptors][agent]") {
+    const auto files = collect_file_handles(
+        handle_snapshot(
+            {{.pid = kOwnPid, .value = kNulHandle}, {.value = 4}, {.value = 8}, {.value = 12}}),
+        kOwnPid, kNulHandle);
+    const auto at_cap = handles_of(files, kPid, 3);
+    CHECK(at_cap.handles.size() == 3);
+    CHECK_FALSE(at_cap.more);
+    const auto past_cap = handles_of(files, kPid, 2);
+    REQUIRE(past_cap.handles.size() == 2);
+    CHECK(past_cap.handles[1].value == 8);
+    CHECK(past_cap.more);
+    const auto none = handles_of(files, 1, 2); // a pid with no File handle
+    CHECK(none.handles.empty());
+    CHECK_FALSE(none.more);
 }
