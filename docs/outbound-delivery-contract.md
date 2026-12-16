@@ -167,6 +167,8 @@ fault is reported.
   Cookie, Content-Type, TE, Upgrade, Keep-Alive, Trailer, X-HTTP-Method-Override,
   Content-Encoding, Via, Forwarded, X-Api-Key, X-HTTP-Method, X-Method-Override,
   X-Original-URL, X-Rewrite-URL, X-Original-Host, X-Real-IP, Proxy.
+  One exception, for a connection only: its API-key header may be `X-Api-Key`
+  (`connection_header_allowed`). A definition's headers and key carrier header may not.
 
 ### Outcome rules
 
@@ -260,8 +262,8 @@ it is total on one that was never validated, and a definition it cannot render a
   header-carrier definition, a header or query value, `$wire_key` outside a body carrier) gives
   `BadDefinition`.
 - Auth check: `None`, `Basic` and `BearerStatic` take no header name here (`BadAuthHeader` if one
-  is given). `ApiKeyHeader` takes a name of letters, digits and `-` that is not reserved (`BadAuthHeader`: the
-  header name rule of definition headers, `is_request_header_name` and `header_reserved`) and is
+  is given). `ApiKeyHeader` takes a name of letters, digits and `-` that is not reserved, or
+  `X-Api-Key` (`connection_header_allowed`; otherwise `BadAuthHeader`) and is
   not a header of the request or the carrier header, ignoring case (`AuthHeaderClash`). The
   check never applies a credential: `RenderedRequest` holds the scheme and the header name and
   no secret.
@@ -438,8 +440,8 @@ Owner: `server/core/src/outbound_credential_injection.hpp` (header only). The re
 secret; this is the one place a credential is put into a request.
 
 - The header is `Authorization` for `basic` and `bearer_static`, and the connection's header name
-  for `api_key_header`, which must be a request header name (letters, digits and `-`) that is not
-  reserved (`BadHeaderName`). `none` adds nothing. A header of that name already on the request,
+  for `api_key_header`, which must pass `connection_header_allowed`: a request header name
+  (letters, digits and `-`) that is not reserved, or `X-Api-Key` (`BadHeaderName`). `none` adds nothing. A header of that name already on the request,
   in any letter case, is `HeaderPresent`; an existing header is never edited.
 - `basic`: `Basic ` and the base64 of the user, `:` and the secret (RFC 7617). The user may be
   empty and may hold any byte but `:` (`BasicUserColon`); the secret must not be empty
@@ -457,7 +459,8 @@ secret; this is the one place a credential is put into a request.
   (see "Known limits"). After success the request holds the secret in its header; the caller wipes
   it after the send returns, and the copies the HTTP library makes are not reachable from here.
 - The function does not look at the URL: a credential is attached to an `http` request as readily
-  as to an `https` one.
+  as to an `https` one. The connection store is what refuses cleartext: a connection has no scheme
+  field, so every send built from one is `https` (`docs/outbound-connections.md`).
 
 ## Known limits
 

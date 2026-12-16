@@ -16,6 +16,8 @@
 
 namespace yuzu::test {
 
+namespace outbound = ::yuzu::server::outbound;
+
 /// A pack with a read that declares the header X-Tenant, a keyed mutation whose carrier header is
 /// Idempotency-Key, and a read with no header.
 inline std::string connection_pack_json(std::string_view name) {

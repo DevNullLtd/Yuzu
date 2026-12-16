@@ -1,0 +1,55 @@
+# ADR-0077: Outbound connection store on PostgreSQL, with the credential bound to its destination
+
+- **Status:** Accepted (by merge of the PR that adds it, per `docs/agents/domain.md`, ADR Acceptance
+  Convention; no further acceptance gate).
+- **Date:** 2026-12-16
+- **Authors:** jcass931 (platform block `0xxx`; see `docs/adr/README.md`)
+- **Deciders:** the owner. The decisions below were ruled on 2026-12-16.
+- **Related:** ADR-0006/0007/0008 (substrate), ADR-0009 (fresh start by default), ADR-0010 (secrets
+  envelope), ADR-0012 (store contract), ADR-0036 (errors are never an empty answer);
+  `docs/outbound-connections.md`, `docs/outbound-delivery-contract.md`,
+  `docs/postgres-store-playbook.md`; issue #9381.
+
+## Context
+
+The outbound REST engine needs a stored destination for its requests: where to send, how to
+authenticate, and which request definitions may use it. The credential must be recoverable as
+plaintext at send time, so it is an ADR-0010 secret column. The destination is chosen by an
+administrator, so it must not let the server be pointed at internal addresses.
+
+## Decision
+
+1. **A new store, born on Postgres.** `OutboundConnectionStore`, schema
+   `outbound_connection_store` (the schema is named after the store class, as the playbook asks).
+   Two tables: `connection` and `connection_definition` (foreign key, `ON DELETE CASCADE`). No
+   backfill: there is no earlier store.
+2. **Posture: authoritative and fail-closed.** A migration, registration or codec initialisation
+   failure refuses the server start. A read that fails is an error, never "not found" or an empty
+   list. Reads use a 2 s bounded acquire and writes 4 s.
+3. **Secrets.** Its own `SecretCodec` over the shared key provider; the column
+   `connection.credential` is registered before `init()`, the id is allocated before sealing, a
+   failed seal writes nothing, and the codec is enrolled in KEK rotate, re-wrap, status and the
+   decrypt-failure metric. `auth_scheme` is the flag independent of the column (a CHECK ties
+   them).
+4. **The credential is bound to its destination.** The sealed plaintext is a version byte then
+   length-prefixed host, port, path prefix, scheme name, key header name, user and secret. Opening
+   compares the first five with the row. ADR-0010's authenticated data already stops a blob moving
+   between rows; this stops a write to the row from redirecting the credential. So a change of
+   destination needs the credential again.
+5. **Destinations are public `https` only.** A new address tier, `DestinationPolicy::public_only`,
+   allows only the public class. There is no scheme column, no cleartext switch, no private-network
+   approval and no proxy.
+6. **The API-key header may be `X-Api-Key`.** A definition still cannot set any reserved header,
+   this one included.
+7. **A definition no longer shipped stays in the row** and is refused when a request would use it;
+   it does not fail the boot.
+8. **One destination per connection** and a pause flag; no roles, no separate enabled flag.
+
+## Consequences
+
+- An operator changing a host must have the credential at hand.
+- A private or on-premises receiver cannot be a connection destination. A later decision would add
+  an explicit approval, not loosen this tier.
+- A network-specific NAT64 prefix inside `2000::/3` is not seen by the guard (accepted for now).
+- The sender, when it arrives, must join before the store is destroyed, vet every resolved address
+  under the connection's tier and open the credential only after that.

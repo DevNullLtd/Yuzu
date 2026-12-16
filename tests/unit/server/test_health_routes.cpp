@@ -1142,6 +1142,7 @@ TEST_CASE("health_routes: a null or not-open outbound_connection_store fails /re
         REQUIRE(health);
         const auto body = json::parse(health->body);
         CHECK(body["status"] == "degraded");
+        REQUIRE(body["stores"].contains("outbound_connection_store"));
         CHECK(body["stores"]["outbound_connection_store"] == "error");
     }
 }

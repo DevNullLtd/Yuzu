@@ -3,7 +3,8 @@
 /// @file outbound_connection_store.hpp
 /// The Postgres store of outbound connections (PR 1.3): schema `outbound_connection_store`, tables
 /// `connection` and `connection_definition`. It follows the server store contract (ADR-0012) and
-/// the secrets rules of ADR-0010; its own decisions are in docs/adr/0077-outbound-connection-store.md.
+/// the secrets rules of ADR-0010; its own decisions are in
+/// docs/adr/0077-outbound-connection-store.md.
 ///
 /// Posture: authoritative. The constructor fails closed (is_open() false) and every read reports a
 /// database error as an error, never as "not found" or an empty list (ADR-0036).

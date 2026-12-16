@@ -98,8 +98,8 @@ TEST_CASE("connection: a host is a lower-case DNS name or an IP literal",
           "[outbound_connection][security]") {
     for (const std::string& bad : std::vector<std::string>{
              "", "Records.example.com", "records.example.com.", ".example.com", "a..b",
-             "user@example.com", "example.com:443", "exa%6dple.com", "[2001:4860::1]", "a b",
-             "a/b", "a?b", "a#b", "a\\b", std::string("a\0b", 3), "caf\xC3\xA9.example",
+             "user@example.com", "example.com:443", "exa%6dple.com", "[2001:4860::1]", "a b", "a/b",
+             "a?b", "a#b", "a\\b", std::string("a\0b", 3), "caf\xC3\xA9.example",
              "2001:4860::1%eth0", "2001:4860:4860::ABCD", std::string(254, 'a')}) {
         INFO(bad);
         CHECK(with_host(bad) == Err::BadHost);
@@ -110,16 +110,34 @@ TEST_CASE("connection: a host is a lower-case DNS name or an IP literal",
 
 TEST_CASE("connection: a literal host that is not a public address is refused",
           "[outbound_connection][security]") {
-    for (const char* bad :
-         {"127.0.0.1", "10.0.0.5", "172.16.0.1", "192.168.1.1", "100.64.0.1", "169.254.169.254",
-          "169.254.0.1", "168.63.129.16", "0.0.0.0", "224.0.0.1", "240.0.0.1", "192.0.2.1", "::1",
-          "::", "fd00::1", "fe80::1", "ff02::1", "::ffff:10.0.0.5", "::ffff:169.254.169.254",
-          "64:ff9b::a00:5", "64:ff9b:1::a00:5", "2002:a00:5::", "2001:db8::1"}) {
+    for (const char* bad : {"127.0.0.1",
+                            "10.0.0.5",
+                            "172.16.0.1",
+                            "192.168.1.1",
+                            "100.64.0.1",
+                            "169.254.169.254",
+                            "169.254.0.1",
+                            "168.63.129.16",
+                            "0.0.0.0",
+                            "224.0.0.1",
+                            "240.0.0.1",
+                            "192.0.2.1",
+                            "::1",
+                            "::",
+                            "fd00::1",
+                            "fe80::1",
+                            "ff02::1",
+                            "::ffff:10.0.0.5",
+                            "::ffff:169.254.169.254",
+                            "64:ff9b::a00:5",
+                            "64:ff9b:1::a00:5",
+                            "2002:a00:5::",
+                            "2001:db8::1"}) {
         INFO(bad);
         CHECK(with_host(bad) == Err::DestinationRefused);
     }
-    for (const char* good : {"93.184.216.34", "8.8.8.8", "2606:4700::1111",
-                             "::ffff:93.184.216.34"}) {
+    for (const char* good :
+         {"93.184.216.34", "8.8.8.8", "2606:4700::1111", "::ffff:93.184.216.34"}) {
         INFO(good);
         CHECK_FALSE(with_host(good).has_value());
     }
@@ -236,14 +254,15 @@ TEST_CASE("connection: the credential rules of each scheme", "[outbound_connecti
     CHECK_FALSE(cred(AuthScheme::Basic, "", "s").has_value());
     CHECK_FALSE(cred(AuthScheme::Basic, "u", "p w:\x01").has_value());
     CHECK(cred(AuthScheme::Basic, "u:x", "s") == Err::BadCredential);
-    CHECK_FALSE(cred(AuthScheme::Basic, std::string(kMaxCredentialUserBytes, 'u'), "s").has_value());
+    CHECK_FALSE(
+        cred(AuthScheme::Basic, std::string(kMaxCredentialUserBytes, 'u'), "s").has_value());
     CHECK(cred(AuthScheme::Basic, std::string(kMaxCredentialUserBytes + 1, 'u'), "s") ==
           Err::BadCredential);
     for (const auto auth : {AuthScheme::BearerStatic, AuthScheme::ApiKeyHeader}) {
         CHECK_FALSE(cred(auth, "", "tok-EN.123~").has_value());
         CHECK(cred(auth, "u", "tok") == Err::BadCredential);
-        for (const std::string& bad :
-             std::vector<std::string>{" ", "a b", "a\r\n", std::string("a\0", 2), "a\x7F", "\x80"}) {
+        for (const std::string& bad : std::vector<std::string>{
+                 " ", "a b", "a\r\n", std::string("a\0", 2), "a\x7F", "\x80"}) {
             CHECK(cred(auth, "", bad) == Err::BadCredential);
         }
     }
@@ -271,8 +290,8 @@ TEST_CASE("connection: host_port, destination policy and the allowed list",
         c.spec.host = host;
         RenderedRequest rendered;
         rendered.path_and_query = "/a";
-        const auto sent =
-            to_prepared_request(std::move(rendered), "https", c.host_port(), c.destination_policy());
+        const auto sent = to_prepared_request(std::move(rendered), "https", c.host_port(),
+                                              c.destination_policy());
         REQUIRE(sent.has_value());
         CHECK(sent->request.url == "https://" + c.host_port() + "/a");
     }

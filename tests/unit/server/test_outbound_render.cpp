@@ -955,9 +955,8 @@ TEST_CASE("T12r render auth: checked, never applied", "[outbound_render]") {
     CHECK(ok->auth.header_name == "X-Vendor-Key");
     CHECK(ok->headers == HeaderList{{"X-Request-Id", "req-hello"}, {"Idempotency-Key", "kk"}});
     // A name that is not a token or is reserved.
-    for (const char* bad :
-         {"", "Bad Name", "x\r\ny", "a:b", "Authorization", "authorization", "Cookie", "Host",
-          "Proxy-Foo", "Content-Type", "Via"}) {
+    for (const char* bad : {"", "Bad Name", "x\r\ny", "a:b", "Authorization", "authorization",
+                            "Cookie", "Host", "Proxy-Foo", "Content-Type", "Via"}) {
         INFO("name " << bad);
         CHECK(go_auth(AuthScheme::ApiKeyHeader, bad).error() == Fault::BadAuthHeader);
     }

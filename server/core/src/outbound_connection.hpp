@@ -52,10 +52,10 @@ struct DefinitionRef {
 
 /// What an administrator states. Holds no secret.
 struct ConnectionSpec {
-    std::string slug;          ///< `[a-z][a-z0-9_]{0,63}` (is_identifier); cannot be changed
-    std::string host;          ///< lower-case DNS name or IP literal, no brackets
+    std::string slug; ///< `[a-z][a-z0-9_]{0,63}` (is_identifier); cannot be changed
+    std::string host; ///< lower-case DNS name or IP literal, no brackets
     std::uint16_t port = 443;
-    std::string path_prefix;   ///< "" or a canonical path such as "/a/b"
+    std::string path_prefix; ///< "" or a canonical path such as "/a/b"
     AuthScheme auth = AuthScheme::None;
     std::string api_key_header; ///< ApiKeyHeader only, otherwise empty
     std::vector<DefinitionRef> allowed;
@@ -164,8 +164,8 @@ enum class ConnectionError : std::uint8_t {
 
 /// The first fault of `spec`, or nullopt. Every allowed definition must be in `catalogue`. Does
 /// not look anything up in DNS.
-[[nodiscard]] std::optional<ConnectionError> validate_connection(const ConnectionSpec& spec,
-                                                                 const DefinitionCatalogue& catalogue);
+[[nodiscard]] std::optional<ConnectionError>
+validate_connection(const ConnectionSpec& spec, const DefinitionCatalogue& catalogue);
 
 /// The fault of `credential` for `scheme`, or nullopt. `None` takes no credential and every other
 /// scheme needs one.

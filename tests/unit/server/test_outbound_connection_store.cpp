@@ -269,9 +269,9 @@ TEST_CASE("connection store[pg]: a fresh database is migrated", "[pg][outbound_c
     PgPool pool{{.conninfo = db.dsn(), .size = 2}};
     OutboundConnectionStore store{pool, codec, catalogue()};
     REQUIRE(store.is_open());
-    CHECK(query(db.dsn(), "SELECT table_name FROM information_schema.tables WHERE table_schema = "
-                          "'outbound_connection_store' ORDER BY 1") ==
-          "connection\nconnection_definition");
+    CHECK(query(db.dsn(),
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = "
+                "'outbound_connection_store' ORDER BY 1") == "connection\nconnection_definition");
     const auto columns = codec.registered_columns();
     REQUIRE(columns.size() == 1);
     CHECK(columns[0].store == "outbound_connection_store");
@@ -571,8 +571,9 @@ TEST_CASE("connection store[pg]: a credential does not follow an edited row",
         CHECK(f.open_error(id) == Err::CredentialUnavailable);
     }
     SECTION("a tampered blob") {
-        f.sql(table + "credential = set_byte(credential, length(credential) - 1, "
-                      "get_byte(credential, length(credential) - 1) # 1)" +
+        f.sql(table +
+              "credential = set_byte(credential, length(credential) - 1, "
+              "get_byte(credential, length(credential) - 1) # 1)" +
               where);
         CHECK(f.open_error(id) == Err::CredentialUnavailable);
     }
@@ -614,10 +615,10 @@ TEST_CASE("connection store[pg]: a sealed plaintext of the wrong shape is unavai
     const std::string body = field("records.example.com") + field("443") + field("/a/b") +
                              field("bearer_static") + field("") + field("") + field("tok");
     const auto seal = [&](const std::string& plain) {
-        const auto blob = f.codec->encrypt(
-            SecretCodec::SecretId{"outbound_connection_store", "connection", "credential",
-                                  SecretCodec::encode_bigint_pk(id)},
-            as_bytes(plain));
+        const auto blob =
+            f.codec->encrypt(SecretCodec::SecretId{"outbound_connection_store", "connection",
+                                                   "credential", SecretCodec::encode_bigint_pk(id)},
+                             as_bytes(plain));
         REQUIRE(blob.has_value());
         f.sql("UPDATE outbound_connection_store.connection SET credential = decode('" +
               hex(std::string_view{reinterpret_cast<const char*>(blob->data()), blob->size()}) +
@@ -657,9 +658,8 @@ TEST_CASE("connection store[pg]: a KEK rotation rewraps the credential",
           "[pg][outbound_connection]") {
     Fixture f;
     const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "rotate-me");
-    const std::string version =
-        "SELECT encode(substring(credential from 2 for 4), 'hex') FROM "
-        "outbound_connection_store.connection";
+    const std::string version = "SELECT encode(substring(credential from 2 for 4), 'hex') FROM "
+                                "outbound_connection_store.connection";
     CHECK(f.value(version) == "00000001");
     PgConn conn{PQconnectdb(f.dsn().c_str())};
     REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
@@ -709,7 +709,9 @@ TEST_CASE("connection store[pg]: an unreachable database is never an empty answe
     Fixture f;
     const auto id = f.create(spec_for(AuthScheme::None));
     f.db->drop_now();
-    const auto gone = [](Err e) { return e == Err::DbError || e == Err::StoreUnavailable; };
+    const auto gone = [](Err e) {
+        return e == Err::DbError || e == Err::StoreUnavailable;
+    };
     const auto got = f.store->get(id);
     REQUIRE_FALSE(got.has_value());
     CHECK(gone(got.error()));
@@ -735,8 +737,8 @@ TEST_CASE("connection store[pg]: T-LEAK no credential byte in a row, a log line 
     const std::string bearer_secret = "Bearer+S3cret/value==&?";
     const std::string key_secret = "Key+S3cret/value==&?";
     const auto basic = f.create(spec_for(AuthScheme::Basic, "leak_basic"), user, basic_secret);
-    const auto bearer = f.create(spec_for(AuthScheme::BearerStatic, "leak_bearer"), "",
-                                 bearer_secret);
+    const auto bearer =
+        f.create(spec_for(AuthScheme::BearerStatic, "leak_bearer"), "", bearer_secret);
     const auto key = f.create(spec_for(AuthScheme::ApiKeyHeader, "leak_key"), "", key_secret);
     for (const auto id : {basic, bearer, key}) {
         REQUIRE(f.store->open_credential(f.get(id)).has_value());
@@ -750,8 +752,9 @@ TEST_CASE("connection store[pg]: T-LEAK no credential byte in a row, a log line 
           "length(credential) - 1, get_byte(credential, length(credential) - 1) # 1) WHERE id = " +
           std::to_string(bearer));
     CHECK(f.open_error(bearer) == Err::CredentialUnavailable);
-    CHECK(f.store->create(spec_for(AuthScheme::Basic, "leak_basic"),
-                          CredentialInput{as_bytes(user), as_bytes(basic_secret)})
+    CHECK(f.store
+              ->create(spec_for(AuthScheme::Basic, "leak_basic"),
+                       CredentialInput{as_bytes(user), as_bytes(basic_secret)})
               .error() == Err::SlugTaken);
 
     const std::string rows =

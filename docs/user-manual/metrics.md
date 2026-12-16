@@ -1138,6 +1138,7 @@ Two more, added with the ADR-0059 Postgres migration (also pre-seeded to `0` at 
 | Metric | Type | Meaning |
 |---|---|---|
 | `yuzu_server_offload_delivery_credential_unavailable_total` | counter | Offload-target deliveries skipped because the target's credential (ADR-0010) failed to decrypt — the delivery is never fired unsigned. A nonzero rate points at KEK/keys-directory health, not the target's own configuration; cross-check against `yuzu_server_secret_decrypt_failures_total{store="offload_target_store"}` for the specific failure class. |
+| `yuzu_server_outbound_connection_read_degrade_total{reason}` | counter | A read of the outbound connection store that could not be answered and returned an error, never an empty result. `reason` is `store_not_open`, `pool_acquire_timeout` (no database connection within 2 s) or `query_error`; all three are pre-seeded at 0. No label names a connection. Decrypt failures of a connection credential are counted in `yuzu_server_secret_decrypt_failures_total{store="outbound_connection_store"}`. |
 | `yuzu_server_offload_fire_event_degraded_total` | counter | `fire_event`'s enabled-target scan could not acquire a database connection within its 300ms bound, or the query itself failed — that tick's events were not delivered to any target. A rising rate under normal load indicates pool exhaustion on the hot dispatch path. |
 
 ## Outbound transport metrics

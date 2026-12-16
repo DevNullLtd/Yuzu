@@ -73,9 +73,8 @@ DestinationPolicy Connection::destination_policy() const {
 }
 
 bool Connection::allows(std::string_view pack, std::string_view id) const {
-    return std::ranges::any_of(spec.allowed, [&](const DefinitionRef& ref) {
-        return ref.pack == pack && ref.id == id;
-    });
+    return std::ranges::any_of(
+        spec.allowed, [&](const DefinitionRef& ref) { return ref.pack == pack && ref.id == id; });
 }
 
 std::optional<ConnectionError> validate_connection(const ConnectionSpec& spec,

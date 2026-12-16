@@ -427,16 +427,23 @@ TEST_CASE("destination policy: public_only per class, literal and resolved paths
         const char* addr;
         const char* label;
     };
-    const Row refused[] = {
-        {"127.0.0.1", "loopback"},          {"::1", "loopback"},
-        {"10.0.0.5", "private"},            {"172.16.0.1", "private"},
-        {"192.168.0.1", "private"},         {"100.64.0.1", "carrier-grade-nat"},
-        {"fd00::1", "unique-local"},        {"192.0.2.1", "non-global"},
-        {"64:ff9b:1::a00:5", "non-global"}, {"::ffff:10.0.0.5", "private"},
-        {"64:ff9b::a00:5", "private"},      {"2002:a00:5::", "private"},
-        {"169.254.169.254", "link-local"},  {"168.63.129.16", "cloud-metadata"},
-        {"0.0.0.0", "unspecified"},         {"224.0.0.1", "multicast"},
-        {"240.0.0.1", "reserved"}};
+    const Row refused[] = {{"127.0.0.1", "loopback"},
+                           {"::1", "loopback"},
+                           {"10.0.0.5", "private"},
+                           {"172.16.0.1", "private"},
+                           {"192.168.0.1", "private"},
+                           {"100.64.0.1", "carrier-grade-nat"},
+                           {"fd00::1", "unique-local"},
+                           {"192.0.2.1", "non-global"},
+                           {"64:ff9b:1::a00:5", "non-global"},
+                           {"::ffff:10.0.0.5", "private"},
+                           {"64:ff9b::a00:5", "private"},
+                           {"2002:a00:5::", "private"},
+                           {"169.254.169.254", "link-local"},
+                           {"168.63.129.16", "cloud-metadata"},
+                           {"0.0.0.0", "unspecified"},
+                           {"224.0.0.1", "multicast"},
+                           {"240.0.0.1", "reserved"}};
     for (const auto& r : refused) {
         const auto cls = yuzu::server::oidc::egress::classify_literal(r.addr);
         REQUIRE(cls.has_value());
@@ -450,7 +457,9 @@ TEST_CASE("destination policy: public_only refuses a name with any private answe
           "[outbound_destination_guard][security]") {
     const auto policy = DestinationPolicy::public_only();
     const auto verdict = [&](std::vector<std::string> addrs) {
-        auto lookup = [addrs](const std::string&) { return answer(addrs); };
+        auto lookup = [addrs](const std::string&) {
+            return answer(addrs);
+        };
         return vet_delivery_destination("https://m.example/x", policy, std::chrono::seconds(1),
                                         lookup)
             .verdict;

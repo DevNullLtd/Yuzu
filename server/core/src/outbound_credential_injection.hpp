@@ -8,8 +8,8 @@
 ///
 /// The header is `Authorization` for `Basic` and `BearerStatic`, and `auth.header_name` for
 /// `ApiKeyHeader` (which must pass connection_header_allowed: a request header name that is not
-/// reserved, or X-Api-Key). `None` adds nothing and succeeds. A header of that name already on the request, in any letter case, is refused: this
-/// never edits or replaces a header.
+/// reserved, or X-Api-Key). `None` adds nothing and succeeds. A header of that name already on the
+/// request, in any letter case, is refused: this never edits or replaces a header.
 ///
 ///   Basic:         value `Basic ` + base64(user `:` secret), RFC 7617. `user` may be empty and
 ///                  may hold any byte except `:`; `secret` must not be empty.

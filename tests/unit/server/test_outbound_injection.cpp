@@ -384,13 +384,17 @@ TEST_CASE("contract rows: auth scheme table", "[outbound_injection]") {
 TEST_CASE("T-AUTH X-Api-Key is a key header a connection may use", "[outbound_injection]") {
     for (const char* key : {"X-Api-Key", "x-api-key"}) {
         INFO(key);
-        PreparedRequest r{"https://h.example/a", "GET", {}, {}, {},
+        PreparedRequest r{"https://h.example/a",
+                          "GET",
+                          {},
+                          {},
+                          {},
                           yuzu::server::DestinationPolicy::public_only()};
         const std::string secret = "tok-1";
         const CredentialView view{
             {}, {reinterpret_cast<const std::uint8_t*>(secret.data()), secret.size()}};
-        REQUIRE(inject_credential(r, AuthInjection{AuthScheme::ApiKeyHeader, key}, view)
-                    .has_value());
+        REQUIRE(
+            inject_credential(r, AuthInjection{AuthScheme::ApiKeyHeader, key}, view).has_value());
         REQUIRE(r.headers.size() == 1);
         CHECK(r.headers[0].first == key);
         CHECK(r.headers[0].second == secret);
