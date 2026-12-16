@@ -820,10 +820,11 @@ private:
         guarded([&] {
             walked = shared::walk_dir_capped(stream, cap, [&](const struct dirent* e) {
                 if (wanted(std::string_view{e->d_name})) {
-                    const auto type = !folded_.empty() && refused_hop(walk_detail::join(dir, e->d_name))
-                                          ? std::optional{DirEntry::Type::network_mount} // never stat'ed
-                                          : classify_dirent(fd, dir, *e, mounts_, log_);
-                    if (type) {
+                    if (folded_only(dir, e->d_name)) { // never stat'ed or entered, and said to be so
+                        DirEntry de{e->d_name, DirEntry::Type::other};
+                        de.gap = yuzu::shared::file_search::GapCause::network_mount;
+                        take(std::move(de));
+                    } else if (const auto type = classify_dirent(fd, dir, *e, mounts_, log_)) {
                         DirEntry de{e->d_name, *type};
                         de.file_id = static_cast<std::uint64_t>(e->d_ino);
                         take(std::move(de));
@@ -863,6 +864,15 @@ private:
     /// The mount test of the walk: `path` is a mount the leg was told never to open.
     [[nodiscard]] bool refused_hop(const std::string& path) const {
         return mounts_.contains(path) || (!folded_.empty() && folded_.contains(posix_detail::judged_spelling(path)));
+    }
+
+    /// An entry that is a mount spelling only in the judged spelling (another case or normalisation). On a
+    /// case-sensitive volume it can be a directory of its own, so it is not left out silently as the mount is.
+    [[nodiscard]] bool folded_only(const std::string& dir, const char* name) const {
+        if (folded_.empty())
+            return false;
+        const std::string full = walk_detail::join(dir, name);
+        return !mounts_.contains(full) && folded_.contains(posix_detail::judged_spelling(full));
     }
 
     void guarded(const std::function<void()>& body) const {

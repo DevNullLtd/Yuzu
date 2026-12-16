@@ -691,14 +691,15 @@ TEST_CASE("file_search walk: no hop looks up a share the plan pruned, however th
     fs::create_directories(fx.root / "keep");
     const std::string data = "/System/Volumes/Data";
 #if defined(__APPLE__)
-    const std::string share = "/NAS"; // the table's case is not the directory's: one directory on this volume
+    const std::vector<std::string> shares{"/nas", "/NAS"}; // the second in another case than the directory
     const std::vector<std::string> forms{"", data};
 #else
-    const std::string share = "/nas";
+    const std::vector<std::string> shares{"/nas"};
     const std::vector<std::string> forms{""}; // no Data volume to walk
 #endif
-    for (const std::string& listed : {top + share, data + top + share}) {
+    for (const std::string& share : shares) {
         for (const std::string& form : forms) {
+          for (const std::string& listed : {top + share, data + top + share}) {
             CAPTURE(listed, form);
             yuzu::file_search_test::Mounts m;
             m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1").add(data, "apfs", "1:5", "/", "/dev/disk3s5");
@@ -712,13 +713,17 @@ TEST_CASE("file_search walk: no hop looks up a share the plan pruned, however th
                 unit.prune, [&log](const std::string& path) { log.push_back(path); }, {}, {}, unit.network);
             const auto top_listing = leg.ops.list(unit.walk_root, 100);
             REQUIRE_FALSE(top_listing.error);
-            REQUIRE(top_listing.entries.size() == 1);
+            // the directory spelled as the share is pruned silently; spelled otherwise it is a gap, never entered
+            REQUIRE(top_listing.entries.size() == (share == "/nas" ? 1u : 2u));
             CHECK(top_listing.entries[0].name == "keep");
+            if (share != "/nas")
+                CHECK(top_listing.entries[1].gap == fsr::GapCause::network_mount);
             CHECK(leg.ops.list(hop, 100).error);
             CHECK(leg.ops.list(hop + "/inner", 100).error);
             CHECK(leg.root_state(hop) != fsw::RootState::ok);
             CHECK(std::ranges::none_of(log, [&](const std::string& s) { return s.starts_with(hop); }));
             CHECK(os_make_leg(unit).ops.list(hop, 100).error); // the shell's own leg is given the same set
+          }
         }
     }
 }
