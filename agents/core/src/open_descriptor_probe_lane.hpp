@@ -12,9 +12,10 @@
  * so the caller never holds what a job owns. The thread is detached and never joined, holds its own
  * state, logs nothing and touches no object with static storage.
  *
- * A probe with no answer inside its stall wait retires its thread: the thread is counted as parked,
- * ends by itself when its query returns and posts nothing; the next ask starts another. The parked
- * count is capped, so a lane never gathers stuck threads without limit.
+ * A probe with no answer inside its stall wait retires its thread: its probe is listed as stuck until
+ * its query returns, and the thread is counted as parked until its job is destroyed. It ends by
+ * itself and posts nothing; the next ask starts another. The parked count is capped, so a lane never
+ * gathers stuck threads without limit.
  */
 
 #include <algorithm>
@@ -66,20 +67,21 @@ inline void start_detached_probe_thread(std::function<void()> body) {
     std::thread(std::move(body)).detach();
 }
 
-/// The parked threads of every lane given it, and how many lane threads exist. Each lane and each
-/// lane thread holds a reference, so it outlives a parked thread.
+/// The parked threads of every lane given it, their stuck probes, and how many lane threads exist.
+/// Each lane and each lane thread holds a reference, so it outlives a parked thread.
 class ProbeRegistry {
 public:
+    /// The retired threads whose job is not destroyed yet: what the cap counts.
     [[nodiscard]] std::size_t parked() const {
         const std::lock_guard lock{mutex_};
-        return parked_.size();
+        return parked_;
     }
-    /// Whether a parked thread's probe is of the object `key` names. An entry lives exactly as long
-    /// as its thread.
+    /// Whether a listed probe is of the object `key` names. A probe is unlisted before its job
+    /// releases what it holds.
     [[nodiscard]] bool stuck(const ProbeKey& key) const {
         const std::lock_guard lock{mutex_};
         return std::ranges::any_of(
-            parked_, [&key](const ProbeKey& parked) { return same_stuck_object(parked, key); });
+            listed_, [&key](const ProbeKey& entry) { return same_stuck_object(entry, key); });
     }
     /// Waits until no lane thread exists or `until` passes; returns how many still do.
     [[nodiscard]] std::size_t wait_idle(std::chrono::steady_clock::time_point until) const {
@@ -96,22 +98,29 @@ public:
         --threads_;
         changed_.notify_all();
     }
-    /// Moves `node`'s one entry in. The node exists beforehand, so parking never allocates.
+    /// Counts one parked thread and lists `node`'s one entry. The node exists beforehand, so parking
+    /// never allocates.
     std::list<ProbeKey>::iterator park(std::list<ProbeKey>& node) noexcept {
         const std::lock_guard lock{mutex_};
-        parked_.splice(parked_.end(), node);
-        return std::prev(parked_.end());
+        ++parked_;
+        listed_.splice(listed_.end(), node);
+        return std::prev(listed_.end());
     }
-    void unpark(std::list<ProbeKey>::iterator entry) noexcept {
+    void unlist(std::list<ProbeKey>::iterator entry) noexcept {
         const std::lock_guard lock{mutex_};
-        parked_.erase(entry);
-        changed_.notify_all();
+        listed_.erase(entry);
+    }
+    /// Takes one parked thread out of the count.
+    void unpark() noexcept {
+        const std::lock_guard lock{mutex_};
+        --parked_;
     }
 
 private:
     mutable std::mutex mutex_;
     mutable std::condition_variable changed_;
-    std::list<ProbeKey> parked_;
+    std::list<ProbeKey> listed_;
+    std::size_t parked_{0};
     std::size_t threads_{0};
 };
 
@@ -190,22 +199,48 @@ private:
         std::atomic<bool> retired{false};
         bool stop{false};
         std::list<ProbeKey> node = std::list<ProbeKey>(1); ///< moved to the registry at a retire
-        std::list<ProbeKey>::iterator parked_at{};
+        std::optional<std::list<ProbeKey>::iterator> listed; ///< its probe, while it is listed
     };
 
     /// The whole stall policy, under the lane's mutex: the thread is left to end by itself.
     void retire(State& state, const ProbeKey& key) noexcept {
         state.retired = true;
         state.node.front() = key;
-        state.parked_at = registry_->park(state.node);
+        state.listed = registry_->park(state.node);
         state_ = nullptr;
     }
 
+    static void unlist(State& state, ProbeRegistry& registry) noexcept {
+        const std::lock_guard lock{state.mutex};
+        if (state.listed)
+            registry.unlist(*std::exchange(state.listed, std::nullopt));
+    }
+    /// Declared after a job, so it runs before the job releases what it holds.
+    struct UnlistFirst {
+        State& state;
+        ProbeRegistry& registry;
+        ~UnlistFirst() { unlist(state, registry); }
+    };
+    /// Declared before every job, so it runs after the last one is destroyed: a retired thread stays
+    /// counted until then. A retire may land while a job is being destroyed, so it unlists too.
+    struct UnparkLast {
+        State& state;
+        ProbeRegistry& registry;
+        ~UnparkLast() {
+            if (!state.retired)
+                return;
+            unlist(state, registry);
+            registry.unpark();
+        }
+    };
+
     static void serve(State& state, ProbeRegistry& registry) {
+        const UnparkLast unpark_last{state, registry};
         for (;;) {
             std::optional<Answer> answer;
             { // the job ends with this block, on this thread, before its answer is posted
                 std::optional<Job> job;
+                const UnlistFirst unlist_first{state, registry};
                 {
                     std::unique_lock lock{state.mutex};
                     state.wake.wait(lock, [&state] { return state.stop || state.job; });
@@ -215,17 +250,10 @@ private:
                     state.job = std::nullopt;
                 }
                 answer.emplace(job->run(state.retired));
-                const std::lock_guard lock{state.mutex};
-                if (state.retired) { // the entry goes before the job releases what it holds
-                    registry.unpark(state.parked_at);
-                    return;
-                }
             }
             const std::lock_guard lock{state.mutex};
-            if (state.retired) { // the retire landed while the job was being released
-                registry.unpark(state.parked_at);
+            if (state.retired)
                 return;
-            }
             state.answer = std::move(answer);
             state.wake.notify_all();
         }

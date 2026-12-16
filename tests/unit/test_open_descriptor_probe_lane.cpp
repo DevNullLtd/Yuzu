@@ -55,19 +55,32 @@ struct Trace {
     }
 };
 
+/// A destructor the case holds: it sets `entered` and returns once `release` is set.
+struct Hold {
+    std::promise<void> entered;
+    std::promise<void> release;
+    std::shared_future<void> released = release.get_future().share();
+};
+
 /// Three queries on what it owns, and the release of it. A moved-from job owns nothing.
 struct FakeJob {
     std::shared_ptr<Trace> trace;
     std::shared_future<void> gate; ///< waited on inside query `block_at`
     int block_at{0};
     std::string answer{"answer"};
+    std::shared_ptr<Hold> hold{}; ///< keeps the destructor from returning
 
     explicit FakeJob(std::shared_ptr<Trace> t, std::shared_future<void> g = {}, int at = 0)
         : trace(std::move(t)), gate(std::move(g)), block_at(at) {}
     FakeJob(FakeJob&&) noexcept = default;
     ~FakeJob() {
-        if (trace)
-            trace->add("close");
+        if (!trace)
+            return;
+        if (hold) {
+            hold->entered.set_value();
+            hold->released.wait();
+        }
+        trace->add("close");
     }
 
     std::string run(const std::atomic<bool>& retired) noexcept {
@@ -86,11 +99,13 @@ const std::vector<std::string> kOneProbe{"use1", "use2", "use3", "close"};
 
 /// The factory `ProbeLane::ask` takes: makes one job when the lane asks, counted in `made`.
 auto make_job(std::shared_ptr<Trace> trace, std::shared_future<void> gate = {}, int block_at = 0,
-              int* made = nullptr) {
+              int* made = nullptr, std::shared_ptr<Hold> hold = {}) {
     return [=]() noexcept -> std::optional<FakeJob> {
         if (made)
             ++*made;
-        return FakeJob{trace, gate, block_at};
+        FakeJob job{trace, gate, block_at};
+        job.hold = hold;
+        return job;
     };
 }
 
@@ -252,6 +267,61 @@ TEST_CASE("probe lane: at the parked cap no thread starts and no job is made",
         CHECK(lane.ask({}, kLong, make_job(trace))); // room again
     }
     CHECK(registry->wait_idle(soon()) == 0);
+}
+
+TEST_CASE("probe lane: a retired thread counts against the cap until its job is destroyed",
+          "[open_descriptors][bounded_os_call][agent]") {
+    auto registry = std::make_shared<ProbeRegistry>();
+    auto trace = std::make_shared<Trace>();
+    auto hold = std::make_shared<Hold>();
+    std::promise<void> release;
+    const ProbeKey key{.object = 0, .pid = 10, .created = 100, .value = 4};
+    {
+        ProbeLane<FakeJob> lane{registry, 1};
+        REQUIRE_FALSE(lane.ask(
+            key, kStall, make_job(trace, release.get_future().share(), 1, nullptr, hold)));
+        CHECK(lane.stuck(key));
+        release.set_value();
+        REQUIRE(hold->entered.get_future().wait_for(kLong) == std::future_status::ready);
+        // Inside the destructor: the probe is unlisted, and the thread is still counted.
+        CHECK_FALSE(lane.stuck(key));
+        CHECK(registry->parked() == 1);
+        int made = 0;
+        const auto got = lane.ask(key, kLong, make_job(trace, {}, 0, &made));
+        REQUIRE_FALSE(got);
+        CHECK(got.error() == ProbeMiss::no_lane);
+        CHECK(made == 0);
+        hold->release.set_value();
+    }
+    REQUIRE(registry->wait_idle(soon()) == 0);
+    CHECK(registry->parked() == 0);
+}
+
+TEST_CASE("probe lane: a retire while a job is being destroyed posts no answer",
+          "[open_descriptors][bounded_os_call][agent]") {
+    // The job answers at once and then holds its destructor, so the stall retires the thread there.
+    // A thread slow to start can be retired earlier; the stall then grows until it is not.
+    const ProbeKey key{.object = 0, .pid = 10, .created = 100, .value = 4};
+    bool in_destructor = false;
+    for (auto stall = kStall; !in_destructor && stall <= kStall * 1000; stall *= 10) {
+        auto registry = std::make_shared<ProbeRegistry>();
+        auto hold = std::make_shared<Hold>();
+        {
+            ProbeLane<FakeJob> lane{registry, 1};
+            const auto got = lane.ask(
+                key, stall, make_job(std::make_shared<Trace>(), {}, 0, nullptr, hold));
+            REQUIRE_FALSE(got); // never the answer of a job still being destroyed
+            CHECK(got.error() == ProbeMiss::stalled);
+            REQUIRE(hold->entered.get_future().wait_for(kLong) == std::future_status::ready);
+            in_destructor = lane.stuck(key); // listed still: the retire found it in the destructor
+            CHECK(registry->parked() == 1);
+            hold->release.set_value();
+        }
+        REQUIRE(registry->wait_idle(soon()) == 0);
+        CHECK(registry->parked() == 0);
+        CHECK_FALSE(registry->stuck(key));
+    }
+    CHECK(in_destructor);
 }
 
 TEST_CASE("probe lane: a parked thread outlives its lane and the caller's registry reference",
