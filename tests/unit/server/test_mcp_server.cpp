@@ -22753,34 +22753,6 @@ std::string stable_error(const nlohmann::json& envelope, const std::string& exec
     return error.dump();
 }
 
-/// `value` against the keywords the tool's output schema uses: type (a name or a list), enum,
-/// required, properties (a key the schema does not declare fails) and items.
-void check_conforms(const nlohmann::json& schema, const nlohmann::json& value) {
-    INFO(schema.dump() << " <- " << value.dump());
-    const auto is_type = [&](const nlohmann::json& t) {
-        return (t == "object" && value.is_object()) || (t == "array" && value.is_array()) ||
-               (t == "string" && value.is_string()) ||
-               (t == "integer" && value.is_number_integer()) ||
-               (t == "boolean" && value.is_boolean()) || (t == "null" && value.is_null());
-    };
-    const auto& type = schema.at("type");
-    CHECK((type.is_array() ? std::any_of(type.begin(), type.end(), is_type) : is_type(type)));
-    if (schema.contains("enum"))
-        CHECK(std::find(schema.at("enum").begin(), schema.at("enum").end(), value) !=
-              schema.at("enum").end());
-    if (value.is_object()) {
-        for (const auto& key : schema.at("required"))
-            CHECK(value.contains(key.get<std::string>()));
-        for (const auto& [key, member] : value.items()) {
-            REQUIRE(schema.at("properties").contains(key));
-            check_conforms(schema.at("properties").at(key), member);
-        }
-    }
-    if (value.is_array())
-        for (const auto& item : value)
-            check_conforms(schema.at("items"), item);
-}
-
 std::vector<std::string> mcp_target_ids(const nlohmann::json& page) {
     std::vector<std::string> ids;
     for (const auto& t : page.at("targets"))
@@ -23290,7 +23262,7 @@ TEST_CASE("MCP get_execution_targets: the body conforms to the advertised output
         const auto envelope = rig.call({{"execution_id", id}});
         const auto& body = envelope.at("result").at("structuredContent");
         CHECK(body.at("targets").at(0).at("outcome") == "");
-        check_conforms(tool->at("outputSchema"), body);
+        CHECK(yuzu::test::schema_violation(tool->at("outputSchema"), body) == "");
         CHECK(envelope.dump().find("scope_expression") == std::string::npos);
         CHECK(envelope.dump().find("parameter_values") == std::string::npos);
         CHECK(envelope.dump().find("SECRET-") == std::string::npos);
