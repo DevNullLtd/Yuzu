@@ -396,18 +396,26 @@ struct WinHandleSource {
 // entry of a pid whose identity holds is that process's.
 
 /// One process. `listed_created` is its creation stamp in the process snapshot, empty when the
-/// snapshot does not hold the pid. No handle is asked for before the identity holds.
-inline ProcessDescriptors assemble_windows_descriptors(std::uint32_t pid,
-                                                       std::optional<std::uint64_t> listed_created,
-                                                       const WinHandleSource& source) {
+/// snapshot does not hold the pid. No handle is asked for before the identity holds. The time
+/// budget is asked before every handle: one describe can wait out a whole stall.
+inline ProcessDescriptors
+assemble_windows_descriptors(std::uint32_t pid, std::optional<std::uint64_t> listed_created,
+                             const WinPidHandles& handles, const WinEndpointTables& tables,
+                             const WinHandleSource& source, DescriptorBudget& budget) {
     using enum ProcessOutcome;
     ProcessDescriptors out;
     out.pid = pid;
     WinErrorLog errors;
+    detail::RowAccount account{budget};
     const auto finish = [&](ProcessOutcome outcome) {
         out.outcome = outcome;
         out.error = static_cast<int>(errors.first);
         out.refused = errors.refused;
+        if (!outcome_has_rows(outcome)) {
+            account.give_back();
+            out.rows.clear();
+            out.stalled = 0;
+        }
         return std::move(out);
     };
     const auto after_failure = [&](std::uint32_t err) {
@@ -427,7 +435,66 @@ inline ProcessDescriptors assemble_windows_descriptors(std::uint32_t pid,
         return after_failure(first.err);
     if (first.created != *listed_created || first.exited != 0)
         return finish(exited);
-    return finish(complete);
+
+    ProcessOutcome cut = complete;
+    const auto note_cut = [&cut, &budget](ProcessOutcome outcome) {
+        if (cut == complete)
+            cut = outcome;
+        detail::note_list_stop(budget, outcome);
+    };
+    if (handles.more)
+        note_cut(partial_descriptor_cap);
+    const std::size_t own_endpoints = tables.endpoints_of(pid).size();
+
+    for (const WinHandleEntry& handle : handles.handles) {
+        if (time_spent(budget)) {
+            note_cut(partial_time_budget);
+            break;
+        }
+        if (budget.rows_left == 0) {
+            note_cut(partial_list_cap);
+            break;
+        }
+        const WinDescribe got = source.describe(handle, first.created);
+        if (got.duplicate_err == kWinInvalidHandle) { // closed since the snapshot
+            ++out.vanished;
+            continue;
+        }
+        if (got.duplicate_err != 0) {
+            errors.note(got.duplicate_err);
+            note_cut(partial_enumeration_error);
+            continue;
+        }
+        OpenDescriptor row;
+        row.number = handle.value;
+        if (got.stalled) {
+            note_cut(partial_enumeration_error);
+        } else if (got.facts.device_status == kNtObjectTypeMismatch) { // the value was reused
+            ++out.vanished;
+            continue;
+        } else {
+            row = settle_windows_row(handle.value, got.facts, account);
+            if (got.facts.device_status != 0) {
+                errors.note(got.facts.device_win32);
+            } else {
+                // The standard query fails by design on sockets and devices: only a refusal counts.
+                if (got.facts.standard_win32 == kWinAccessDenied)
+                    errors.note(got.facts.standard_win32);
+                if (!row.name && row.name.error() != FieldCause::oversized)
+                    errors.note(got.facts.name_win32);
+            }
+            if (row.kind == DescriptorKind::socket)
+                row.endpoint_state = win_socket_endpoint_state(tables.complete, own_endpoints);
+        }
+        if (!account.take(row)) {
+            note_cut(partial_list_cap);
+            break;
+        }
+        out.stalled += got.stalled ? 1 : 0;
+        out.rows.push_back(std::move(row));
+    }
+
+    return finish(cut != complete ? cut : account.name_cap ? partial_name_cap : complete);
 }
 
 } // namespace yuzu::shared

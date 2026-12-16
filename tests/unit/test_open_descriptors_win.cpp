@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -497,13 +498,27 @@ namespace {
 
 constexpr std::uint64_t kCreated = 0x01DB'0000'0000'1234;
 
-/// A source that answers from fields and records what it was asked for.
+/// Handle values 4, 8, ... of kPid.
+std::vector<WinHandleEntry> handle_entries(std::size_t count) {
+    std::vector<WinHandleEntry> out;
+    for (std::size_t i = 1; i <= count; ++i)
+        out.push_back({kObjectAddress + i, 4 * i, kPid, kFileType});
+    return out;
+}
+
+/// A source that answers from fields and records what it was asked for. A handle with no answer of
+/// its own describes a disk file.
 struct Fixture {
     std::uint32_t open_err{0};
     std::vector<WinLife> lives{{0, kCreated, 0}, {0, kCreated, 0}}; ///< consumed in order
     std::size_t lives_read{0};
     std::size_t opens{0};
-    std::vector<std::uint64_t> described; ///< handle values asked for
+    std::map<std::uint64_t, WinDescribe> answers; ///< by handle value
+    std::vector<std::uint64_t> described;         ///< handle values asked for
+    std::vector<WinHandleEntry> entries = handle_entries(2);
+    bool more{false};
+    WinEndpointTables tables;
+    DescriptorBudget budget;
 
     WinHandleSource source() {
         return {[this](std::uint32_t) {
@@ -513,8 +528,14 @@ struct Fixture {
                 [this] { return lives.at(lives_read++); },
                 [this](const WinHandleEntry& entry, std::uint64_t) {
                     described.push_back(entry.value);
-                    return WinDescribe{};
+                    const auto it = answers.find(entry.value);
+                    return it != answers.end() ? it->second
+                                               : WinDescribe{0, false, facts_of(kWinDevDisk)};
                 }};
+    }
+    ProcessDescriptors run(std::optional<std::uint64_t> listed = kCreated) {
+        return assemble_windows_descriptors(kPid, listed, {entries, more}, tables, source(),
+                                            budget);
     }
 };
 
@@ -531,19 +552,29 @@ void check_ended(const ProcessDescriptors& p, const Fixture& fx, ProcessOutcome 
     CHECK(fx.described.empty());
 }
 
+/// Rows, the three counts and the outcome of a process that was read.
+void check_read(const ProcessDescriptors& p, ProcessOutcome outcome, std::size_t rows,
+                std::size_t vanished = 0, std::size_t refused = 0, std::size_t stalled = 0) {
+    CHECK(p.outcome == outcome);
+    CHECK(p.rows.size() == rows);
+    CHECK(p.vanished == vanished);
+    CHECK(p.refused == refused);
+    CHECK(p.stalled == stalled);
+}
+
 } // namespace
 
 TEST_CASE("race W12 and W1: a pid that is not listed, or gone at the open, is exited",
           "[open_descriptors][agent]") {
     Fixture unlisted;
-    const auto a = assemble_windows_descriptors(kPid, std::nullopt, unlisted.source());
+    const auto a = unlisted.run(std::nullopt);
     check_ended(a, unlisted, ProcessOutcome::exited);
     CHECK(unlisted.opens == 0);
     CHECK(a.error == 0);
 
     Fixture gone;
     gone.open_err = kWinInvalidParameter;
-    const auto b = assemble_windows_descriptors(kPid, kCreated, gone.source());
+    const auto b = gone.run();
     check_ended(b, gone, ProcessOutcome::exited);
     CHECK(b.error == 87);
     CHECK(gone.lives_read == 0);
@@ -553,40 +584,151 @@ TEST_CASE("race W2 and W3: another process under the pid, or an exited one, is n
           "[open_descriptors][agent]") {
     Fixture reused;
     reused.lives = {{0, kCreated + 1, 0}};
-    const auto a = assemble_windows_descriptors(kPid, kCreated, reused.source());
+    const auto a = reused.run();
     check_ended(a, reused, ProcessOutcome::exited);
     CHECK(a.start_token == kCreated);
 
     Fixture ended;
     ended.lives = {{0, kCreated, kCreated + 5}};
-    check_ended(assemble_windows_descriptors(kPid, kCreated, ended.source()), ended,
-                ProcessOutcome::exited);
+    check_ended(ended.run(), ended, ProcessOutcome::exited);
 }
 
 TEST_CASE("race W4: a refused open is refused and reaches the list's count",
           "[open_descriptors][agent]") {
     Fixture fx;
     fx.open_err = 5;
-    const auto p = assemble_windows_descriptors(kPid, kCreated, fx.source());
+    const auto p = fx.run();
     check_ended(p, fx, ProcessOutcome::refused, 1);
     CHECK(p.error == 5);
 
     const auto list = assemble_descriptor_list(
         PidEnumeration{{kPid}, 0, false}, EndpointJoin{}, DescriptorBudget{},
-        [&fx](std::uint32_t pid, DescriptorBudget&, EndpointJoin&) {
-            return assemble_windows_descriptors(pid, kCreated, fx.source());
-        });
+        [&fx](std::uint32_t, DescriptorBudget&, EndpointJoin&) { return fx.run(); });
     CHECK(list.refused == 1);
 }
 
 TEST_CASE("a failed identity sample ends the process by its cause", "[open_descriptors][agent]") {
     Fixture denied;
     denied.lives = {{5, 0, 0}};
-    check_ended(assemble_windows_descriptors(kPid, kCreated, denied.source()), denied,
-                ProcessOutcome::refused, 1);
+    check_ended(denied.run(), denied, ProcessOutcome::refused, 1);
     Fixture broken;
     broken.lives = {{kWinGenFailure, 0, 0}};
-    const auto p = assemble_windows_descriptors(kPid, kCreated, broken.source());
+    const auto p = broken.run();
     check_ended(p, broken, ProcessOutcome::unreadable);
     CHECK(p.error == 31);
+}
+
+TEST_CASE("race W5, W6 and W7: a closed or reused value", "[open_descriptors][agent]") {
+    Fixture fx;
+    fx.entries = handle_entries(4);
+    fx.answers[4] = {kWinInvalidHandle, false, {}};
+    WinFileFacts reused; // the type query says the value names no File
+    reused.device_status = kNtObjectTypeMismatch;
+    reused.device_win32 = 6;
+    fx.answers[8] = {0, false, reused};
+    fx.answers[12] = {0, false, facts_of(kWinDevDisk, 0, u"\\Device\\HarddiskVolume3\\other")};
+    reused.device_status = kNtInvalidHandle; // the same Win32 code, another raw status
+    fx.answers[16] = {0, false, reused};
+    const auto p = fx.run();
+    check_read(p, ProcessOutcome::complete, 2, 2);
+    CHECK(p.rows[0].number == 12);
+    CHECK((p.rows[0].name == std::string{"\\Device\\HarddiskVolume3\\other"}));
+    CHECK(p.rows[1].kind == DescriptorKind::other);
+    CHECK(p.error == 6);
+}
+
+TEST_CASE("race W8: a refused duplicate gives no row, is counted and reaches the list",
+          "[open_descriptors][agent]") {
+    Fixture fx;
+    fx.answers[4] = {5, false, {}};
+    const auto list = assemble_descriptor_list(
+        PidEnumeration{{kPid}, 0, false}, EndpointJoin{}, DescriptorBudget{},
+        [&fx](std::uint32_t, DescriptorBudget&, EndpointJoin&) { return fx.run(); });
+    REQUIRE(list.processes.size() == 1);
+    check_read(list.processes[0], ProcessOutcome::partial_enumeration_error, 1, 0, 1);
+    CHECK(list.processes[0].error == 5);
+    CHECK(list.refused == 1);
+}
+
+TEST_CASE("race W9: a stalled handle keeps a row and the next one is still described",
+          "[open_descriptors][agent]") {
+    Fixture fx;
+    fx.answers[4] = {0, true, {}};
+    const auto p = fx.run();
+    check_read(p, ProcessOutcome::partial_enumeration_error, 2, 0, 0, 1);
+    CHECK(p.rows[0].number == 4);
+    CHECK(p.rows[0].kind == DescriptorKind::other);
+    CHECK(p.rows[0].name.error() == FieldCause::unreadable);
+    CHECK(p.rows[1].kind == DescriptorKind::file);
+    CHECK(p.error == 0);
+}
+
+TEST_CASE("a query refused on a duplicate keeps the row and counts one refusal",
+          "[open_descriptors][agent]") {
+    Fixture fx;
+    fx.entries = handle_entries(3);
+    auto name = facts_of(kWinDevDisk);
+    name.name_status = kNtAccessDenied;
+    name.name_win32 = kWinAccessDenied;
+    fx.answers[4] = {0, false, name};
+    auto standard = facts_of(kWinDevDisk, kNtAccessDenied);
+    standard.standard_win32 = kWinAccessDenied;
+    fx.answers[8] = {0, false, standard};
+    WinFileFacts type;
+    type.device_status = kNtAccessDenied;
+    type.device_win32 = kWinAccessDenied;
+    fx.answers[12] = {0, false, type};
+    const auto p = fx.run();
+    check_read(p, ProcessOutcome::complete, 3, 0, 3);
+    CHECK(p.rows[0].name.error() == FieldCause::permission_denied);
+    CHECK(p.rows[2].name.error() == FieldCause::permission_denied);
+}
+
+TEST_CASE("caps: the process's, the list's rows and name bytes, and a long name",
+          "[open_descriptors][agent]") {
+    Fixture cut;
+    cut.more = true;
+    check_read(cut.run(), ProcessOutcome::partial_descriptor_cap, 2);
+    CHECK(cut.budget.stopped == ListOutcome::listed);
+
+    Fixture rows;
+    rows.budget.rows_left = 1;
+    check_read(rows.run(), ProcessOutcome::partial_list_cap, 1);
+    CHECK(rows.described.size() == 1); // no duplicate for a row that cannot be kept
+    CHECK(rows.budget.stopped == ListOutcome::cut_list_cap);
+
+    Fixture bytes;
+    bytes.budget.name_bytes_left = 40;
+    check_read(bytes.run(), ProcessOutcome::partial_list_cap, 1);
+
+    Fixture long_name;
+    long_name.answers[4] = {0, false,
+                            facts_of(kWinDevDisk, 0, std::u16string(kDescriptorNameCap + 1, u'a'))};
+    check_read(long_name.run(), ProcessOutcome::partial_name_cap, 2);
+}
+
+TEST_CASE("the time budget is asked before every handle", "[open_descriptors][agent]") {
+    for (const std::size_t k : {std::size_t{0}, std::size_t{1}, std::size_t{3}}) {
+        Fixture fx;
+        fx.entries = handle_entries(5);
+        fx.budget.out_of_time = [&fx, k] {
+            return fx.described.size() >= k;
+        };
+        check_read(fx.run(), ProcessOutcome::partial_time_budget, k);
+        CHECK(fx.described.size() == k);
+        CHECK(fx.budget.stopped == ListOutcome::cut_time_budget);
+    }
+}
+
+TEST_CASE("a socket row takes the state of its process's endpoints", "[open_descriptors][agent]") {
+    Fixture fx;
+    fx.answers[4] = {0, false, facts_of(kWinDevNamedPipe, kNtNotImplemented)};
+    fx.tables.rows = {{kPid, {}}};
+    const auto p = fx.run();
+    CHECK(p.rows[0].endpoint_state == EndpointState::pid_only);
+    CHECK(p.rows[1].endpoint_state == EndpointState::none); // the file beside it
+
+    Fixture none;
+    none.answers = fx.answers;
+    CHECK(none.run().rows[0].endpoint_state == EndpointState::not_in_tables);
 }
