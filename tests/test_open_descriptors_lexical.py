@@ -162,6 +162,13 @@ WIN_FACTORY = re.compile(r"\blane\s*\.\s*ask\s*\(\s*key\s*,\s*kDescriptorProbeSt
                          r"DuplicateHandle\b")
 WIN_JOB_OWNS = re.compile(r"\breturn\s+WinProbeJob\s*\{\s*std\s*::\s*move\s*\(\s*duplicate\s*\)\s*,")
 WIN_STUCK_FIRST = re.compile(r"\blane\s*\.\s*stuck\s*\(\s*key\s*\).*?\bDuplicateHandle\b", re.S)
+# A handle that was not asked about, or did not answer, reads stalled: never as a described one.
+WIN_STUCK_ANSWER = re.compile(r"\bif\s*\(\s*lane\s*\.\s*stuck\s*\(\s*key\s*\)\s*\)\s*return\s*\{\s*\.stalled"
+                              r"\s*=\s*true\s*\}\s*;")
+WIN_LANE_ANSWER = re.compile(
+    r"\bif\s*\(\s*answered\s*\)\s*return\s*\{\s*\.facts\s*=\s*std\s*::\s*move\s*\(\s*\*\s*answered\s*\)\s*\}"
+    r"\s*;\s*if\s*\(\s*answered\s*\.\s*error\s*\(\s*\)\s*==\s*ProbeMiss\s*::\s*no_job\s*\)\s*return\s*\{\s*"
+    r"\.duplicate_err\s*=\s*refused\s*\}\s*;\s*return\s*\{\s*\.stalled\s*=\s*true\s*\}\s*;")
 # The retired flag is read between the queries.
 WIN_QUERY_ORDER = re.compile(
     r"nt\.volume\s*\(.*?if\s*\(\s*retired\s*\)\s*return\s+out\s*;"
@@ -209,6 +216,8 @@ def win_findings(win: str) -> list[str]:
     once(WIN_JOB_OWNS, "the probe job takes the duplicate")
     if not WIN_STUCK_FIRST.search(ident):
         out.append(f"{WIN_TU}: a stuck object is skipped before it is duplicated")
+    once(WIN_STUCK_ANSWER, "a stuck handle reads stalled")
+    once(WIN_LANE_ANSWER, "a handle the lane did not take or did not answer reads stalled")
     for member in ("system", "volume", "file", "object"):
         once(rf"(?:\.|->)\s*{member}\s*\(", f"one {member} query")
     if not WIN_QUERY_ORDER.search(ident):
@@ -268,6 +277,13 @@ def win_self_check(win: str) -> list[str]:
              swap("std::optional<WinProbeJob> {", "std::optional<WinProbeJob> { return {}; }, [&] {"),
              "made by the factory"),
             ("no stuck check", swap("lane.stuck(key)", "false"), "stuck object"),
+            ("a stuck handle read as described", swap("return {.stalled = true};", "return {};"),
+             "stuck handle reads stalled"),
+            ("an unanswered handle read as described",
+             swap("return {.stalled = true};", "return {};", last=True), "did not answer reads stalled"),
+            ("a failed duplication read as stalled",
+             swap("return {.duplicate_err = refused};", "return {.stalled = true};"),
+             "did not answer reads stalled"),
             ("a close of the duplicate", add("::CloseHandle(raw);"), "names CloseHandle"),
             ("a reset of an owner", add("duplicate.reset();"), "names .reset("),
             ("no retired read before the second query", swap("if (retired)", "if (false)"),
