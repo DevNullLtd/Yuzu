@@ -197,7 +197,8 @@ filesystem mounted at the same place) has its entries removed by row and is walk
   the call to come back between attempts. A listing, stamp or hash that never returns keeps its volume's read of
   that kind held: its volume is not walked further, its pending files stay pending, no row is written for a read
   that never started, and every other volume is walked and hashed. It lasts until the call returns or the agent
-  restarts. The mount table read (the volume list on Windows), the free-space probe and the device load reading
+  restarts. On Windows the handle hash itself has one call in flight for the whole device: a file read that
+  never returns leaves every volume's files pending until it does. The mount table read (the volume list on Windows), the free-space probe and the device load reading
   have one call in flight for the whole device: while a mount table read or volume list does not return, nothing
   is walked, and while the free-space probe does not return, admission pauses. A shutdown ends
   the wait for a stalled listing, stamp, hash, mount table read or free-space probe within two seconds. The
