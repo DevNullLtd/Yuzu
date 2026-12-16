@@ -44,31 +44,41 @@
 %%%   send in flight per agent, round robin, backoff). settle/1 drains it: while
 %%%   fewer workers are in flight than the drain window, the gate allows it and the
 %%%   next entry is not expired, it takes the entry from the table and starts a
-%%%   worker. The gate allows a send when the aggregate breaker is closed, or
-%%%   half_open with exactly ONE endpoint (every call passes there); it holds while
-%%%   the breaker is open, and while it is half_open with several endpoints, where a
-%%%   forward could only be refused (it never takes a probe).
-%%%   A Guardian forward still never feeds a breaker and is never the probe: the
-%%%   worker calls do_rpc with probe false and failover none, and its result goes
-%%%   to this process as {guardian_result, Pid, Result}, which is classified here
-%%%   and never given to record_result/3. The result decides the entry's fate:
+%%%   worker. The gate allows a send when the aggregate breaker is closed or
+%%%   half_open, never while it is open (guardian_gate/1).
+%%%   A send is planned like every upstream call (do_rpc/6), with probe false and
+%%%   failover none: it goes to an endpoint whose breaker is closed and is never
+%%%   retried on another (the hold retries). Its result comes back as
+%%%   {guardian_result, Pid, Result, Info} and is first charged to the breaker of the
+%%%   endpoint it went to (charge_info/4, the machinery every other call uses; never
+%%%   a second breaker), so a dead endpoint opens its own breaker after the
+%%%   threshold and no later send goes there. An acknowledged=false answer, a stream
+%%%   limit refusal and a request fault leave the breaker as it is. Half_open, the
+%%%   window is ONE (guardian_window/1): with one endpoint the send passes as every
+%%%   call does and decides nothing (the fence needs the endpoint closed); with
+%%%   several endpoints and none closed, the send is the probe of one half_open
+%%%   endpoint (guardian_ticket/1: its token is taken before the index is touched and
+%%%   kept in the worker's record), charged under the half_open fence, so the hold
+%%%   drains even with upstream_idle_probe false. The result then decides the entry's
+%%%   fate:
 %%%     OK with acknowledged=true                           delivered, deleted
-%%%     OK with acknowledged=false, or the field absent     held again; TTL only
+%%%     OK with acknowledged=false, or the field absent     held again; counted
 %%%       (the decoder reads an absent field as false, so only a test double can
 %%%       reach the classifier with no field; every server success path must set it)
 %%%     a request fault (is_request_fault/1) or a local
 %%%       encode error                                      lost, reason rejected
-%%%     unanswered (refused, lost connection, timeout,
-%%%       stream limit, DEADLINE_EXCEEDED, UNAVAILABLE,
-%%%       RESOURCE_EXHAUSTED)                               held again; TTL only
-%%%     answered with another error (INTERNAL, UNKNOWN...)  held again; after 8 such
-%%%       answers lost (attempts), counted only while some other forward was
+%%%     transport failure (refused, lost connection,
+%%%       stream limit, UNAVAILABLE, RESOURCE_EXHAUSTED)    held again; TTL only
+%%%     a timeout (DEADLINE_EXCEEDED), or an answered
+%%%       error (INTERNAL, UNKNOWN...), or acknowledged=false  held again; after 8 such
+%%%       tries lost (attempts), counted only while some other forward was
 %%%       delivered in the last 30 s, else TTL only
 %%%     worker died without a result                        held again once, then
 %%%       lost (crashed); a restart of this process counts an entry that was in
 %%%       flight as the same kind of end
 %%%     worker past its deadline (upstream_rpc_timeout_ms   killed, held again as a
-%%%       plus a 2 s margin, kept by a timer here)            timeout
+%%%       plus a 2 s margin, kept by a timer here)            timeout (no breaker is
+%%%                                                           charged: no endpoint known)
 %%%   Every worker is linked to this process, so none outlives it: a kill of this
 %%%   process takes them down, and a restart then recovers their entries.
 %%%   An entry older than guardian_hold_ttl_ms ends as lost (ttl), at dequeue and by
@@ -77,10 +87,13 @@
 %%%   starts the sweep; it works in time slices (about 5 ms each) and, while expired
 %%%   entries remain, sends itself a continue message between slices, so a burst of
 %%%   expired entries clears at once and not at a fixed rate, and the notify,
-%%%   heartbeat and other messages queued behind the slice are handled between slices. The drain window starts at guardian_forward_max_inflight (50, never
+%%%   heartbeat and other messages queued behind the slice are handled between slices.
+%%%   The drain window starts at guardian_forward_max_inflight (50, never
 %%%   above the compile-time cap), is halved when the server answers
 %%%   acknowledged=false or a send times out, and grows by one per delivered result,
-%%%   so a retry burst does not hold the server's connection pool saturated.
+%%%   so a retry burst does not hold the server's connection pool saturated. A
+%%%   timeout that is one endpoint's (several endpoints, another one closed with no
+%%%   failure on it) does not halve it: that endpoint's breaker owns it.
 %%%   Counters: accepted (admitted) = delivered + lost with reason ttl, attempts,
 %%%   rejected or crashed + held. A refused admission is lost but was never accepted.
 %%%   init/1 rebuilds the index from the table (recovery): an entry that was in
@@ -540,7 +553,7 @@
 %% breaker result (the heartbeat flush) should avoid, and the endpoint labels.
 -export([endpoint_states/0, avoid_set/0, endpoint_labels/0]).
 -export([do_rpc/6, take_probe_token/2, last_gasp_plan/1, notify_call_mode/2]).  %% for testing (the failover and avoid rules of one call; the probe token)
--export([classify_guardian_result/1]).  %% for testing (how a Guardian forward's result decides its entry)
+-export([classify_guardian_result/1, guardian_limit/0]).  %% for testing (how a Guardian forward's result decides its entry)
 -export([encode_request/2]).  %% for testing (the request size bound, on the real encoder)
 -export([classify_tls_error/1]).  %% for testing (R-3 TLS-error classifier)
 -export([call_timeout/0]).        %% for testing (upstream_call_timeout_ms validation)
@@ -843,6 +856,9 @@
 %% acknowledged=false told apart as `unacknowledged' (ack_result/1): the
 %% server answered but did not record the notice.
 -type notify_result() :: rpc_result() | unacknowledged.
+%% The probe a Guardian send is: the half_open endpoint and the token it holds, or
+%% `none' for a send that is not one.
+-type guardian_ticket() :: none | {pos_integer(), integer()}.
 
 %% A notice the server answered acknowledged=false, held for a resend (NOTIFY-ACK).
 %%   status  {waiting, TimerRef}  the backoff runs ({timeout, TimerRef,
@@ -985,11 +1001,14 @@
     session_guard_ms :: non_neg_integer(),
     replay_queue_max :: pos_integer(),
     %% Guardian forward workers in flight (at most the drain window, itself at most
-    %% MAX_GUARDIAN_INFLIGHT): pid => {AgentId, Seq, StoredAttempts, Reported}.
-    %% Reported is true once the worker's result was handled; a DOWN of a worker that
-    %% never reported is a crash. Never a frame: those stay in the hold table.
+    %% MAX_GUARDIAN_INFLIGHT): pid => {AgentId, Seq, StoredAttempts, Reported,
+    %% DeadlineTimer, Ticket}. Reported is true once the worker's result was handled;
+    %% a DOWN of a worker that never reported is a crash. Ticket is {Endpoint, Token}
+    %% when the send is the probe of a half_open endpoint (several endpoints, none
+    %% closed), else `none'; the token is given back when the worker ends without a
+    %% result. Never a frame: those stay in the hold table.
     guardian_pids   :: #{pid() => {binary(), pos_integer(), non_neg_integer(), boolean(),
-                                   reference()}},
+                                   reference(), guardian_ticket()}},
     %% HA WS-4 4.1 — the trust-zone/region cluster id this gateway belongs to
     %% (agents are pinned to one cluster, ADR-2002 §7). Stamped onto every
     %% StreamStatusNotification so the server's routing directory can record
@@ -1317,6 +1336,13 @@ ep_endpoint_label(#{host := Host, port := Port}) ->
 
 ep_label(E, Labels) when E >= 1, E =< length(Labels) -> lists:nth(E, Labels);
 ep_label(E, _Labels) -> integer_to_binary(E).
+
+%% The most Guardian forwards in flight (the window the drain starts at and regrows to):
+%% guardian_forward_max_inflight, which can only lower the compile-time cap.
+-spec guardian_limit() -> pos_integer().
+guardian_limit() ->
+    yuzu_gw_env:env_int(guardian_forward_max_inflight, ?MAX_GUARDIAN_INFLIGHT,
+                        1, ?MAX_GUARDIAN_INFLIGHT).
 
 %% @doc What the pressure sampler needs, read without a call into this process:
 %% how many live Register and inventory callers wait for a permit (the
@@ -1732,8 +1758,7 @@ init_state(ClusterId) ->
     ok = warn_retired_slow_after(),
     %% The most Guardian forwards in flight: it can only LOWER the compile-time cap,
     %% which reserved_streams/0 is derived from.
-    GuardianLimit = yuzu_gw_env:env_int(guardian_forward_max_inflight, ?MAX_GUARDIAN_INFLIGHT,
-                                        1, ?MAX_GUARDIAN_INFLIGHT),
+    GuardianLimit = guardian_limit(),
 
     logger:info("Upstream client started (circuit breaker: threshold=~b, base_timeout=~bms, "
                 "replay_start_jitter=~bms, replay_session_guard=~bms, replay_queue_max=~b, "
@@ -2130,11 +2155,12 @@ handle_info(last_gasp_deadline, State) ->
 handle_info({'EXIT', Pid, _Reason}, #state{guardian_pids = GPids} = State)
   when is_map_key(Pid, GPids) ->
     Before = notify_counts(State),
-    {{AgentId, Seq, Attempts, Reported, TRef}, GPids1} = maps:take(Pid, GPids),
+    {{AgentId, Seq, Attempts, Reported, TRef, Ticket}, GPids1} = maps:take(Pid, GPids),
     _ = erlang:cancel_timer(TRef),
     State0 = State#state{guardian_pids = GPids1},
     State1 = case Reported of
-                 false -> guardian_worker_died(AgentId, Seq, Attempts, State0);
+                 false -> guardian_release(Ticket),
+                          guardian_worker_died(AgentId, Seq, Attempts, State0);
                  true  -> State0
              end,
     {noreply, report_notify_counts(Before, settle(State1))};
@@ -2301,13 +2327,17 @@ handle_info({'DOWN', _MonRef, process, Pid, Reason},
     State1 = State#state{replay_pids = RPids1,
                          recent_replays = maps:remove(SessionId, State#state.recent_replays)},
     {noreply, report_notify_counts(Before, settle(State1))};
-handle_info({guardian_result, Pid, Result}, #state{guardian_pids = GPids} = State) ->
+handle_info({guardian_result, Pid, Result}, State) ->
+    %% A result that names no endpoint: it decides the entry and feeds no breaker.
+    handle_info({guardian_result, Pid, Result, undefined}, State);
+handle_info({guardian_result, Pid, Result, Info}, #state{guardian_pids = GPids} = State) ->
     %% A Guardian forward worker's answer, sent before it exits (so ahead of its
-    %% DOWN). It decides the entry's fate and moves no breaker.
+    %% DOWN). It decides the entry's fate and is charged to the breaker of the
+    %% endpoint it went to (guardian_answered/5).
     case maps:find(Pid, GPids) of
-        {ok, {_AgentId, _Seq, _Attempts, false, TRef}} = Found ->
+        {ok, {_AgentId, _Seq, _Attempts, false, TRef, _Ticket}} = Found ->
             _ = erlang:cancel_timer(TRef),
-            {noreply, guardian_answered(Pid, Found, Result, State)};
+            {noreply, guardian_answered(Pid, Found, Result, Info, State)};
         _ ->
             {noreply, State}
     end;
@@ -2319,16 +2349,20 @@ handle_info({guardian_result, Pid, Result}, #state{guardian_pids = GPids} = Stat
 %% timeout: the send finished, and a timeout would count it as failed.
 handle_info({timeout, TRef, {guardian_deadline, Pid}}, #state{guardian_pids = GPids} = State) ->
     case maps:find(Pid, GPids) of
-        {ok, {AgentId, _Seq, _Attempts, false, TRef}} = Found ->
+        {ok, {AgentId, _Seq, _Attempts, false, TRef, _Ticket}} = Found ->
             exit(Pid, kill),
             receive
+                {guardian_result, Pid, Late, LateInfo} ->
+                    {noreply, guardian_answered(Pid, Found, Late, LateInfo, State)};
                 {guardian_result, Pid, Late} ->
-                    {noreply, guardian_answered(Pid, Found, Late, State)}
+                    {noreply, guardian_answered(Pid, Found, Late, undefined, State)}
             after 0 ->
                 logger:warning("Guardian forward worker for ~s passed its deadline and was killed",
                                [yuzu_gw_env:log_text(AgentId)]),
+                %% No endpoint is known (the worker never answered): the entry counts as
+                %% a timeout and no breaker is charged.
                 Result = {error, {?GRPC_STATUS_BIN_DEADLINE_EXCEEDED, <<"gateway deadline">>}},
-                {noreply, guardian_answered(Pid, Found, Result, State)}
+                {noreply, guardian_answered(Pid, Found, Result, undefined, State)}
             end;
         _ ->
             {noreply, State}
@@ -2884,6 +2918,8 @@ redact_message({guardian_wake, Seq, AgentId}) ->
     {guardian_wake, Seq, AgentId};
 redact_message({guardian_result, Pid, _Result}) ->
     {guardian_result, Pid, '$redacted'};
+redact_message({guardian_result, Pid, _Result, _Info}) ->
+    {guardian_result, Pid, '$redacted', '$redacted'};
 redact_message({notify_settled, _Key, _Ack})      -> {notify_settled, '$redacted', '$redacted'};
 redact_message({notify_stream_status, AgentId, _SessionId, Event, _PeerAddr, _Home}) ->
     {notify_stream_status, AgentId, '$redacted', Event, '$redacted', '$redacted'};
@@ -4190,15 +4226,42 @@ settle(State) ->
 %%% Guardian forwards: the hold (see the module doc)
 %%%===================================================================
 
-%% Whether a held forward may be sent now: the aggregate breaker is closed, or
-%% half_open with ONE endpoint (every call passes there, as a forward passed before
-%% the hold). Never while open, and not while half_open with several endpoints: no
-%% endpoint is closed, a forward never takes a probe, so it would only be refused.
+%% Whether a held forward may be sent now: the aggregate breaker is closed (the send
+%% goes to a closed endpoint and feeds that endpoint's breaker), or half_open (one send
+%% at a time, see guardian_window/1: with ONE endpoint every call passes, as a forward
+%% passed before the hold, and the send decides nothing; with several, no endpoint is
+%% closed, so the send is the probe of one half_open endpoint, see guardian_ticket/1).
+%% Never while open.
 -spec guardian_gate(#state{}) -> boolean().
 guardian_gate(#state{mode = flushed}) -> false;
 guardian_gate(#state{cb_state = closed}) -> true;
-guardian_gate(#state{cb_state = half_open, eps = Eps}) -> map_size(Eps) =< 1;
+guardian_gate(#state{cb_state = half_open}) -> true;
 guardian_gate(_State) -> false.
+
+%% The most Guardian sends in flight now: the live drain window, and ONE while the
+%% breaker is half_open (a send beside the probe could make the probe time out, which
+%% reopens the breaker with a longer backoff).
+-spec guardian_window(#state{}) -> pos_integer().
+guardian_window(#state{cb_state = half_open}) -> 1;
+guardian_window(#state{gwin = Win}) -> Win.
+
+%% The probe a send is, when the breaker is half_open with several endpoints: the token
+%% of the first half_open endpoint whose token is free, held past the worker's own
+%% deadline (so the token cannot lapse under a live send). `none' when no token is free
+%% (the probe is out already: nothing is sent). A send that is no probe takes no token.
+-spec guardian_ticket(#state{}) -> none | {ok, guardian_ticket()}.
+guardian_ticket(#state{cb_state = half_open, eps = Eps}) when map_size(Eps) > 1 ->
+    Candidates = [E || {E, #ep{cb_state = half_open}} <- lists:sort(maps:to_list(Eps))],
+    Hold = rpc_timeout() + ?GUARDIAN_DEADLINE_MARGIN_MS + ?PROBE_TOKEN_SLACK_MS,
+    case first_token(Candidates, Hold) of
+        {ok, PE, Token} -> {ok, {PE, Token}};
+        none            -> none
+    end;
+guardian_ticket(_State) ->
+    {ok, none}.
+
+guardian_release(none)              -> ok;
+guardian_release({Endpoint, Token}) -> release_probe(Endpoint, Token).
 
 %% Start workers for the entries that are ready while the drain window has room.
 %% Called by settle/1, so after every result, every breaker move and every tick.
@@ -4214,30 +4277,44 @@ guardian_drain_loop(Now, State) ->
 %% Budget: undefined until the first expired entry, then the monotonic microsecond at
 %% which this call stops clearing expired entries and sends itself a continue message
 %% (a backlog of expired entries must not hold this process for its whole length).
-%% Spawns need no budget: the window bounds them.
-guardian_drain_loop(_Now, _Budget, #state{guardian_pids = GPids, gwin = Win} = State)
-  when map_size(GPids) >= Win ->
-    State;
-guardian_drain_loop(Now, Budget, #state{gq = Q} = State) ->
+%% Spawns need no budget: the window bounds them. A probe's token is taken before the
+%% index is touched and given back when nothing is sent with it.
+guardian_drain_loop(Now, Budget, #state{guardian_pids = GPids} = State) ->
+    case map_size(GPids) >= guardian_window(State) of
+        true ->
+            State;
+        false ->
+            case guardian_ticket(State) of
+                none           -> State;
+                {ok, Ticket}   -> guardian_drain_pop(Now, Budget, Ticket, State)
+            end
+    end.
+
+guardian_drain_pop(Now, Budget, Ticket, #state{gq = Q} = State) ->
     case yuzu_gw_guardian_queue:next(Now, Q) of
         empty ->
+            guardian_release(Ticket),
             State;
         {wait, Due} ->
+            guardian_release(Ticket),
             guardian_arm_timer(Due, Now, State);
         {ok, AgentId, Seq, _IndexAttempts, Q1} ->
             State1 = State#state{gq = Q1},
             case yuzu_gw_guardian_store:take(Seq) of
                 gone ->
                     %% Already ended (a late wake-up of a delivered or expired entry).
+                    guardian_release(Ticket),
                     guardian_drain_next(Now, Budget, guardian_leave(AgentId, Seq, retired, State1));
                 {ok, #{frame := Frame, admitted_ms := Admitted, attempts := Attempts}} ->
                     case yuzu_gw_guardian_store:expired(Admitted, Now) of
                         true ->
+                            guardian_release(Ticket),
                             guardian_drain_next(Now, Budget,
                                                 guardian_lost(AgentId, Seq, ttl, State1));
                         false ->
                             guardian_drain_loop(Now, Budget,
-                                                spawn_guardian(AgentId, Seq, Attempts, Frame, State1))
+                                                spawn_guardian(AgentId, Seq, Attempts, Frame,
+                                                               Ticket, State1))
                     end
             end
     end.
@@ -4280,81 +4357,121 @@ guardian_arm_timer(Due, Now, #state{gtimer = Timer} = State) ->
     end.
 
 %% Settle a worker's entry with Result and mark the worker answered (its exit, which
-%% frees its slot, follows).
-guardian_answered(Pid, {ok, {AgentId, Seq, Attempts, false, TRef}}, Result, State) ->
+%% frees its slot, follows). The result is first charged to the breaker of the endpoint
+%% it went to (Info names it; `undefined' for a worker killed at its deadline, whose
+%% endpoint nobody knows), so a dead endpoint opens its own breaker and later sends
+%% avoid it.
+guardian_answered(Pid, {ok, {AgentId, Seq, Attempts, false, TRef, Ticket}}, Result, Info, State) ->
     Before = notify_counts(State),
-    State1 = guardian_outcome(AgentId, Seq, Attempts, Result, State),
-    Marked = (State1#state.guardian_pids)#{Pid := {AgentId, Seq, Attempts, true, TRef}},
+    guardian_release(Ticket),
+    State0 = guardian_charge(Result, Info, Ticket, State),
+    State1 = guardian_outcome(AgentId, Seq, Attempts, Result, Info, State0),
+    Marked = (State1#state.guardian_pids)#{Pid := {AgentId, Seq, Attempts, true, TRef, Ticket}},
     report_notify_counts(Before, settle(State1#state{guardian_pids = Marked})).
 
-%% One send on its own monitored worker. The call shape is the one a forward always
-%% had: never a probe, never failed over, so it feeds no breaker. The worker reports
-%% its result to this process (sent before it exits, so ahead of its DOWN); the
-%% message carries the result only, never the frame.
-spawn_guardian(AgentId, Seq, Attempts, Frame, #state{guardian_pids = GPids} = State) ->
+%% Charge a send's result to its endpoint's breaker (charge_info/4): the same
+%% machinery every other call uses, never a second breaker. A send that is no probe
+%% counts only while its endpoint is closed and in the generation the send started
+%% under; a probe, only while its endpoint is half_open under that generation (its
+%% success closes the endpoint, its failure reopens it). A result that is no verdict on
+%% the server (a local refusal or encode fault) leaves the breaker as it is, and so does
+%% an acknowledged=false answer: the server answered, so it is not failing, but it
+%% stored nothing, so it proves no recovery either.
+guardian_charge(_Result, undefined, _Ticket, State) ->
+    State;
+guardian_charge(Result, Info, Ticket, State) ->
+    Require = case Ticket of
+                  none -> closed;
+                  _    -> half_open
+              end,
+    charge_info(guardian_breaker_result(Result), Info, Require, State).
+
+guardian_breaker_result({ok, #{acknowledged := false}}) -> unacknowledged;
+guardian_breaker_result({error, too_many_streams})      -> {local_error, too_many_streams};
+guardian_breaker_result(Result)                         -> Result.
+
+%% One send on its own monitored worker, planned like every upstream call
+%% (do_rpc/6): it goes to an endpoint whose breaker is closed and never fails over (a
+%% retry is the hold's job), so a dead endpoint's sends time out until its breaker
+%% opens and none after. A probe (Ticket) goes to its half_open endpoint alone. The
+%% worker reports its result and what it knows of its endpoints to this process (sent
+%% before it exits, so ahead of its DOWN); the message never carries the frame.
+spawn_guardian(AgentId, Seq, Attempts, Frame, Ticket, #state{guardian_pids = GPids,
+                                                             eps = Eps} = State) ->
     Server = self(),
     Timeout = rpc_timeout(),
+    Snap = snap_of(State),
+    Mode = case Ticket of
+               none ->
+                   #{probe => false, failover => none, snap => Snap};
+               {PE, Token} ->
+                   #{plan => #{avoid => [E || E <- maps:keys(Eps), E =/= PE], targets => [PE],
+                               snap => Snap, probe => PE, token => Token},
+                     failover => none}
+           end,
     %% Linked, so the worker dies with this process (a kill included, which no
     %% terminate/2 sees): none outlives it to send again beside the recovery. Exits
     %% are trapped, so its own death arrives as an 'EXIT' message. The gateway also
     %% bounds it: the deadline timer kills a worker that overruns the RPC timeout.
     Pid = spawn_link(fun() ->
         Request = #{agent_id => AgentId, response => Frame},
-        {Result, _Info} = do_rpc('ForwardGuardianMessage', Request, guardian,
-                                 #{}, Timeout,
-                                 #{probe => false, failover => none}),
-        Server ! {guardian_result, self(), Result}
+        {Result, Info} = do_rpc('ForwardGuardianMessage', Request, guardian,
+                                #{}, Timeout, Mode),
+        Server ! {guardian_result, self(), Result, Info}
     end),
     TRef = erlang:start_timer(Timeout + ?GUARDIAN_DEADLINE_MARGIN_MS, Server,
                               {guardian_deadline, Pid}),
-    State#state{guardian_pids = GPids#{Pid => {AgentId, Seq, Attempts, false, TRef}}}.
+    State#state{guardian_pids = GPids#{Pid => {AgentId, Seq, Attempts, false, TRef, Ticket}}}.
 
 %% How a Guardian forward's result decides its entry (the module doc's table):
 %%   delivered              the server took it
 %%   {retire, rejected}     it will never be accepted: the server says the request is
 %%                          wrong, or it cannot be encoded
 %%   {retry, Reason, Kind}  held again; Reason labels yuzu_gw_guardian_forward_retried_total,
-%%                          Kind is unanswered (says nothing about the entry) or
-%%                          answered (the server answered with an error that is not a
-%%                          request fault, which counts toward the attempt limit)
+%%                          Kind says whether the try counts toward the attempt limit:
+%%                          `counted' (the server answered an error that is not a request
+%%                          fault, said acknowledged=false, or did not answer in time: a
+%%                          frame it never takes) or `uncounted' (a transport failure or
+%%                          a local refusal, which says nothing about the entry)
 -spec classify_guardian_result(rpc_result()) ->
           delivered | {retire, rejected} |
           {retry, unacknowledged | transport | timeout | status | stream_limit,
-           unanswered | answered}.
+           counted | uncounted}.
 classify_guardian_result({ok, #{acknowledged := false}}) ->
-    {retry, unacknowledged, unanswered};
+    {retry, unacknowledged, counted};
 classify_guardian_result({ok, _}) ->
     delivered;
 classify_guardian_result({local_error, _}) ->
     {retire, rejected};
 classify_guardian_result({error, too_many_streams}) ->
-    {retry, stream_limit, unanswered};
+    {retry, stream_limit, uncounted};
 classify_guardian_result({error, {connection_lost, _}}) ->
-    {retry, transport, unanswered};
+    {retry, transport, uncounted};
 classify_guardian_result({error, {Status, _Message}}) when ?IS_REQUEST_FAULT(Status) ->
     {retire, rejected};
 classify_guardian_result({error, {?GRPC_STATUS_BIN_DEADLINE_EXCEEDED, _}}) ->
-    {retry, timeout, unanswered};
+    {retry, timeout, counted};
 classify_guardian_result({error, {?GRPC_STATUS_BIN_UNAVAILABLE, _}}) ->
-    {retry, transport, unanswered};
+    {retry, transport, uncounted};
 classify_guardian_result({error, {?GRPC_STATUS_BIN_RESOURCE_EXHAUSTED, _}}) ->
-    {retry, stream_limit, unanswered};
+    {retry, stream_limit, uncounted};
 classify_guardian_result({error, {internal, Message}}) when is_binary(Message) ->
     %% The shape classify_rpc/4 gives a transport failure or an exception of the
     %% client: nothing answered.
     case binary:match(Message, <<"timeout">>) of
-        nomatch -> {retry, transport, unanswered};
-        _       -> {retry, timeout, unanswered}
+        nomatch -> {retry, transport, uncounted};
+        _       -> {retry, timeout, counted}
     end;
 classify_guardian_result({error, {Status, _Message}}) when is_binary(Status) ->
-    {retry, status, answered};
+    {retry, status, counted};
 classify_guardian_result(_Other) ->
     %% circuit_open, or a shape this clause list does not know: nothing proves the
     %% server looked at the entry.
-    {retry, transport, unanswered}.
+    {retry, transport, uncounted}.
 
 %% A worker's result, applied to the index, the table and the counters.
-guardian_outcome(AgentId, Seq, Attempts, Result, #state{gwin = Win, gwin_max = WinMax} = State) ->
+guardian_outcome(AgentId, Seq, Attempts, Result, Info,
+                 #state{gwin = Win, gwin_max = WinMax} = State) ->
     Now = erlang:monotonic_time(millisecond),
     case classify_guardian_result(Result) of
         delivered ->
@@ -4366,29 +4483,46 @@ guardian_outcome(AgentId, Seq, Attempts, Result, #state{gwin = Win, gwin_max = W
             guardian_lost(AgentId, Seq, rejected, State);
         {retry, Reason, Kind} ->
             log_guardian_failure(AgentId, Result),
-            guardian_retry(AgentId, Seq, Attempts, Reason, Kind, Now, State)
+            guardian_retry(AgentId, Seq, Attempts, Reason, Kind, Now,
+                           guardian_endpoint_local(Reason, Info, State), State)
     end.
 
-guardian_retry(AgentId, Seq, Attempts, Reason, Kind, Now,
+%% Whether a failed send is the fault of ONE endpoint, not of the server as a whole:
+%% a timeout that went to a known endpoint while another endpoint's breaker is closed
+%% with no failure on it. That endpoint's own breaker owns it (guardian_charge/4 has
+%% charged it, and it opens after the threshold, after which no send goes there); the
+%% shared drain window is not cut for it, or one dead endpoint of several would pin the
+%% window of the whole node near one while the healthy ones idle.
+guardian_endpoint_local(timeout, #{ep := Ep}, #state{eps = Eps}) when is_integer(Ep),
+                                                                    map_size(Eps) > 1 ->
+    lists:any(fun({E, #ep{cb_state = closed, cb_failures = 0}}) -> E =/= Ep;
+                 (_) -> false
+              end, maps:to_list(Eps));
+guardian_endpoint_local(_Reason, _Info, _State) ->
+    false.
+
+guardian_retry(AgentId, Seq, Attempts, Reason, Kind, Now, EndpointLocal,
                #state{gfails = Fails, gdelivered_ms = Last, gwin = Win} = State) ->
-    %% The window halves on an unacknowledged answer or a timeout.
-    Win1 = case Reason of
-               unacknowledged -> max(1, Win div 2);
-               timeout        -> max(1, Win div 2);
-               _              -> Win
+    %% The window halves on an unacknowledged answer or a timeout, except a timeout
+    %% that is one endpoint's (see guardian_endpoint_local/3).
+    Win1 = case {Reason, EndpointLocal} of
+               {unacknowledged, _} -> max(1, Win div 2);
+               {timeout, false}    -> max(1, Win div 2);
+               _                   -> Win
            end,
-    %% An answered error counts toward the attempt limit only while the node
-    %% delivered some other forward lately: with nothing succeeding it is an outage,
-    %% not a poison entry, and only the TTL applies.
-    Answered = case {Kind, guardian_healthy(Last, Now)} of
-                   {answered, true} -> maps:get(Seq, Fails, 0) + 1;
-                   _                -> maps:get(Seq, Fails, 0)
-               end,
-    case Kind =:= answered andalso Answered >= ?GUARDIAN_ANSWERED_LIMIT of
+    %% A counted try (an answered error, an unacknowledged answer, a timeout) counts
+    %% toward the attempt limit only while the node delivered some other forward
+    %% lately: with nothing succeeding it is an outage, not a poison entry, and only
+    %% the TTL applies.
+    Counted = case {Kind, guardian_healthy(Last, Now)} of
+                  {counted, true} -> maps:get(Seq, Fails, 0) + 1;
+                  _               -> maps:get(Seq, Fails, 0)
+              end,
+    case Kind =:= counted andalso Counted >= ?GUARDIAN_ANSWERED_LIMIT of
         true ->
             guardian_lost(AgentId, Seq, attempts, State#state{gwin = Win1});
         false ->
-            Fails1 = case Answered of 0 -> Fails; _ -> Fails#{Seq => Answered} end,
+            Fails1 = case Counted of 0 -> Fails; _ -> Fails#{Seq => Counted} end,
             guardian_requeue(AgentId, Seq, Attempts, Reason, Now,
                              State#state{gfails = Fails1, gwin = Win1})
     end.

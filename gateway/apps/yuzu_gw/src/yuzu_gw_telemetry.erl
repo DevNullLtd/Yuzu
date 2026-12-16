@@ -1857,7 +1857,7 @@ seed_metrics() ->
     [prometheus_gauge:set(G, [], 0)
      || G <- [yuzu_gw_guardian_forward_held, yuzu_gw_guardian_forward_held_bytes,
               yuzu_gw_guardian_forward_oldest_age_seconds]],
-    prometheus_gauge:set(yuzu_gw_guardian_forward_window, [], 50),
+    prometheus_gauge:set(yuzu_gw_guardian_forward_window, [], yuzu_gw_upstream:guardian_limit()),
 
     %% METRICS workstream (#5695).
     [begin

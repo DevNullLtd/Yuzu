@@ -2033,7 +2033,7 @@ never below the base, see the max row):
 
 | Key | Environment override | Default | Meaning |
 |---|---|---|---|
-| `circuit_breaker_failure_threshold` | `YUZU_GW_CB_FAILURE_THRESHOLD` | 5 (valid range 1 to 1000) | Consecutive failed upstream calls that open an endpoint's breaker. This and the two timeouts below apply to EACH endpoint's breaker independently (with several upstream endpoints each has its own failure count and backoff; see [Per-endpoint circuit breakers](#per-endpoint-circuit-breakers)). A value that is not an integer in 1 to 1000 logs `Invalid circuit_breaker_failure_threshold value <V> (expected an integer in 1..1000); using 5` and takes the default; before this check a threshold of 0 opened the breaker on the first failure. An environment override that is not an integer is ignored with the `ENV override` line, as for the timeouts (INFERRED from the code and unit tests, not run on a rig). A failed stream-status notification (CONNECTED or DISCONNECTED) sent while the breaker is closed counts by the same rule as a failed `ProxyRegister` or `ProxyInventory` (see "What counts as a failure" above), and so does a success after failures: it clears the failure count (since #5695 it starts no registration replay; before #5695 it replayed the registrations). A Guardian forward and a heartbeat batch do not count. While the breaker is not closed the notifications are held, not sent (the head held one is the half-open probe), and an answer to a notification sent before the breaker last opened does not count against the breaker, although its notification is still retried or retired as usual (INFERRED from the code and unit tests, not run on a rig) |
+| `circuit_breaker_failure_threshold` | `YUZU_GW_CB_FAILURE_THRESHOLD` | 5 (valid range 1 to 1000) | Consecutive failed upstream calls that open an endpoint's breaker. This and the two timeouts below apply to EACH endpoint's breaker independently (with several upstream endpoints each has its own failure count and backoff; see [Per-endpoint circuit breakers](#per-endpoint-circuit-breakers)). A value that is not an integer in 1 to 1000 logs `Invalid circuit_breaker_failure_threshold value <V> (expected an integer in 1..1000); using 5` and takes the default; before this check a threshold of 0 opened the breaker on the first failure. An environment override that is not an integer is ignored with the `ENV override` line, as for the timeouts (INFERRED from the code and unit tests, not run on a rig). A failed stream-status notification (CONNECTED or DISCONNECTED) sent while the breaker is closed counts by the same rule as a failed `ProxyRegister` or `ProxyInventory` (see "What counts as a failure" above), and so does a success after failures: it clears the failure count (since #5695 it starts no registration replay; before #5695 it replayed the registrations). A Guardian forward counts too, against the breaker of the endpoint it went to and by the same rule (an `acknowledged=false` answer, a stream-limit refusal and a request fault do not; see [Guardian forward hold](#guardian-forward-hold)); a heartbeat batch does not. While the breaker is not closed the notifications are held, not sent (the head held one is the half-open probe), and an answer to a notification sent before the breaker last opened does not count against the breaker, although its notification is still retried or retired as usual (INFERRED from the code and unit tests, not run on a rig) |
 | `circuit_breaker_reset_timeout_ms` | `YUZU_GW_CB_RESET_TIMEOUT_MS` | 10000 (valid range 100 to 3600000) | How long an endpoint's breaker stays open the first time before it goes half open and allows one probe: a call-path RPC or, when stream-status notifications are held, the head held notification. A successful probe closes the breaker. Since #5695 that starts no registration replay; before #5695 it started the registration replay of every agent the node holds (OBSERVED on a rig). A value that is not an integer in 100 to 3600000 (0, a negative number, a float, a string, more than an hour) logs a WARN that names the key (`Invalid circuit_breaker_reset_timeout_ms value <V> (expected an integer in 100..3600000); using 10000`) and takes the default. The floor is 100 because the probe is timer driven: 0 would stay 0 and make the half open probe a hot loop forever, and a base or cap of 1 ms would still give a probe loop of about 1000 attempts a second. An environment override that is not an integer never reaches that check: `yuzu_gw_app` logs `ENV override: <VAR> has invalid value '<value>', ignoring` and the `sys.config` value (or the default) applies. An environment override that is an integer is stored and checked against the same range when the upstream client starts, so only an out-of-range integer produces the WARN above. A value above 3600000 does not clamp to one hour: it takes the default 10000, with the WARN (INFERRED from the code and unit tests, not run on a rig) |
 | `circuit_breaker_max_reset_timeout_ms` | `YUZU_GW_CB_MAX_RESET_TIMEOUT_MS` | 30000 (valid range 100 to 3600000; 300000 before #5695) | Cap on the open duration of each endpoint's breaker, which doubles each time a trip or a failed probe reopens the breaker (10 s, 20 s, then 30 s with the defaults) and returns to the first value when a probe succeeds. 30 s means a server that comes back is used again within about 30 s, while a server that stays down gets one probe (a held notification or a proxied call) twice a minute; the `YuzuGatewayUpstreamCircuitOpened` alert relies on reopens at least every few minutes (its 5-minute window), so an operator who raises the cap above about 4 minutes must widen that rule with it. An invalid value takes the default 30000 with a WARN that names the key (`Invalid circuit_breaker_max_reset_timeout_ms value <V> (expected an integer in 100..3600000); using 30000`), and an environment override that is not an integer is ignored with the `ENV override` line, both as for the reset timeout; a value above 3600000 takes the default, not the limit. When the base is above the cap the effective cap is the base and one WARN is logged, with a different text for each case. An operator-set valid cap below the base logs `circuit_breaker_max_reset_timeout_ms (<Max>) is below circuit_breaker_reset_timeout_ms (<Base>); using <Base> for both`. A cap that is not set, or was rejected as invalid (the default applies), logs `circuit_breaker_reset_timeout_ms (<Base>) is above the default circuit_breaker_max_reset_timeout_ms (<Max>, not set or rejected); the maximum backoff is raised to <Base>. Set circuit_breaker_max_reset_timeout_ms to choose it.` |
 
@@ -2485,8 +2485,11 @@ held stream-status notices) avoids the same endpoints the heartbeat flush does, 
 sent to a hung server while a healthy one can carry it, and avoids none when no closed endpoint with
 a connection exists: it is the only chance to send them, so it sends even when no endpoint is closed. A `ForwardGuardianMessage` is not part of this failover. The gateway holds
 it and sends it again later, as described under [Guardian forward hold](#guardian-forward-hold): it is
-not dropped for an open breaker, and a Guardian result never counts against a breaker and is never
-the half-open probe. A queued
+not dropped for an open breaker. A Guardian send goes to an endpoint whose breaker is closed and
+its result is charged to that endpoint's breaker, so a dead or hung endpoint opens its own breaker
+after the failure threshold and no Guardian send goes there after that (the sends already out when it
+opened time out and are held again). A send is the probe of a half-open endpoint only when no endpoint
+is closed (see [Guardian forward hold](#guardian-forward-hold)). A queued
 registration replay that finds no endpoint it may use waits and asks again, within the replay
 deadline, while any endpoint is not open (it is not consumed as failed); with every endpoint open
 it fails at once. The heartbeat flush passes the same avoid list, but only while a closed endpoint
@@ -2635,10 +2638,20 @@ a retry, and counts every event it gives up on, by reason.
 
 - **Held, not dropped.** A forward waits while the Guardian lane has no free slot, while the
   breaker does not allow it, and while its own agent has a forward in flight. The gate allows a send
-  when the breaker is closed, or half open with exactly one upstream endpoint. It never sends while
-  the breaker is open, and it holds while the breaker of a gateway with several endpoints is
-  half open in aggregate. A Guardian result is never counted against a breaker and a held Guardian
-  forward is never the half-open probe (unchanged).
+  when the breaker is closed or half open, and never while it is open. With several upstream
+  endpoints a send goes to an endpoint whose breaker is closed, never to one that is open or half
+  open, and its result counts against that endpoint's breaker like any call (a timeout, a connection
+  failure or an error status from the server counts; an `acknowledged=false` answer, a stream-limit
+  refusal and a request fault do not), so one dead endpoint of several opens its own breaker and the
+  sends then go to the others.
+- **Half open.** While the breaker is half open, one Guardian send is in flight at a time (a send
+  beside the probe could make it time out and reopen the breaker with a longer wait). With ONE
+  endpoint the send passes as every call does and decides nothing: a delivered forward does not close
+  the breaker and a failed one does not reopen it (a notification or a proxied call is the probe). With
+  SEVERAL endpoints, none of them closed, the send IS the probe of one half-open endpoint (one probe
+  per endpoint at a time, by the endpoint's probe token): a send that is answered closes that
+  endpoint and one that fails reopens it, so the hold drains on a quiet fleet even when
+  `upstream_idle_probe` is `false`. Once an endpoint is closed the window is whole again.
 - **Order.** The events of one agent are sent first in, first out, one at a time, and are never
   merged or rewritten. Agents with something ready are served in turn, so one busy agent does not
   starve the others.
@@ -2649,10 +2662,12 @@ a retry, and counts every event it gives up on, by reason.
   `lost{reason="rejected"}`. An answer that omits `acknowledged` reads as `false` and is retried; a
   server that stores a forward must answer `acknowledged=true`.
 - **Limits on retrying.** Only the 10 minute TTL limits a retry after a failure that says nothing
-  about the event (a refused or lost connection, a timeout, a stream limit, an unacknowledged
-  answer). After 8 answered errors that are not request faults (for example `INTERNAL`), counted only
-  while the node delivered some other forward in the last 30 seconds, the event ends as
-  `lost{reason="attempts"}`. A send worker that dies without a result is retried once, then the event
+  about the event (a refused or lost connection, a stream limit). After 8 tries that ended in a
+  timeout, an `acknowledged=false` answer, or an error status that is not a request fault (for example
+  `INTERNAL`), counted only while the node delivered some other forward in the last 30 seconds, the
+  event ends as `lost{reason="attempts"}`: a frame the server never takes ends in a minute or two at the default timeout
+  instead of holding its agent's queue until the TTL. With nothing delivering (an outage, or a server
+  that answers everything the same way) the limit does not apply and only the TTL does. A send worker that dies without a result is retried once, then the event
   ends as `lost{reason="crashed"}`; an upstream restart with the send in flight counts toward the
   same limit of two. A send gets the `upstream_rpc_timeout_ms` the other calls get; a worker still
   out two seconds after that is killed by the gateway and the event is held again as a timeout. A
@@ -2661,7 +2676,11 @@ a retry, and counts every event it gives up on, by reason.
 - **Drain window.** The number of forwards in flight starts at `guardian_forward_max_inflight`
   (50), is halved when the server answers a forward as unacknowledged or a forward times out, and grows by
   one for each delivered result, up to that limit. This keeps a retry burst from holding the
-  server's connection pool saturated when several gateways drain at once.
+  server's connection pool saturated when several gateways drain at once. One exception: a timeout
+  of a send to ONE endpoint, while another endpoint's breaker is closed and has no failure, does not
+  halve it. That endpoint's own breaker deals with it, and cutting the window of the whole node for
+  one dead endpoint would leave the healthy ones nearly idle. The window starts at the configured
+  limit (the `yuzu_gw_guardian_forward_window` gauge is that value from the first scrape).
 - **A restart of the upstream process loses nothing.** The held events live in a table owned by the
   gateway's supervisor, not in the upstream process. When that process is restarted it rebuilds its
   queues from the table, indexes every held event again (those that were in flight get their attempt
@@ -2706,8 +2725,9 @@ The counters balance on a node whose gateway process has not restarted: `accepte
 + the events lost with reason `ttl`, `attempts`, `rejected` or `crashed` + `held`. The reasons
 `queue_full`, `bytes_full`, `agent_full` and `unavailable` are refusals at admission: counted
 lost, never accepted, so leave them out of that sum. The `held` gauges are sampled once a second.
-The Guardian lane counts as saturated in the backpressure series only at the full limit of 50
-forwards in flight, not at a drain window the gateway has lowered.
+The Guardian lane counts as saturated in the backpressure series only at the compile-time limit of 50
+forwards in flight, not at a drain window the gateway has lowered (nor at a lower
+`guardian_forward_max_inflight`).
 
 Read the counters in [Metrics](metrics.md) (`yuzu_gw_guardian_forward_*`). Any increase of
 `yuzu_gw_guardian_forward_lost_total` means at least one Guardian event did not reach the server.

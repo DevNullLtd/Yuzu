@@ -233,6 +233,19 @@ guardian_hold_series_test_() ->
                      yuzu_gw_guardian_forward_oldest_age_seconds,
                      yuzu_gw_guardian_forward_window]]
        end},
+      {"con-5: the window gauge is seeded from guardian_forward_max_inflight, not a literal",
+       fun() ->
+           try
+               application:set_env(yuzu_gw, guardian_forward_max_inflight, 7),
+               ok = yuzu_gw_telemetry:setup(),
+               ?assertEqual(7, prometheus_gauge:value(yuzu_gw_guardian_forward_window, [])),
+               application:unset_env(yuzu_gw, guardian_forward_max_inflight),
+               ok = yuzu_gw_telemetry:setup(),
+               ?assertEqual(50, prometheus_gauge:value(yuzu_gw_guardian_forward_window, []))
+           after
+               application:unset_env(yuzu_gw, guardian_forward_max_inflight)
+           end
+       end},
       {"each event moves its own counter, by reason where it has one",
        fun() ->
            Ev = fun(Name, Meta) ->

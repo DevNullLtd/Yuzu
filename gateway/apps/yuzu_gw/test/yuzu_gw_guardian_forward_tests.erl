@@ -16,6 +16,11 @@
 %%%
 %%% The wake-up cast carries the sequence number and the agent id, never the frame
 %%% (held_frames_are_never_in_the_mailbox_or_the_state).
+%%%
+%%% A test of several endpoints restarts the upstream process with a two-endpoint
+%%% `upstream_client' (two_endpoints/0) and sets an endpoint-aware behaviour
+%%% (ep_behave/1): the mock then picks an endpoint the way the client does (round robin
+%%% over the ones the call does not avoid) and answers {endpoint, E, Result}.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian_forward_tests).
@@ -28,7 +33,8 @@
 -define(KEYS, [circuit_breaker_failure_threshold, circuit_breaker_reset_timeout_ms,
                circuit_breaker_max_reset_timeout_ms, guardian_forward_max_inflight,
                guardian_hold_max, guardian_hold_max_bytes, guardian_hold_max_per_agent,
-               guardian_hold_ttl_ms, upstream_idle_probe, upstream_rpc_timeout_ms]).
+               guardian_hold_ttl_ms, upstream_idle_probe, upstream_rpc_timeout_ms,
+               upstream_client]).
 -define(EVENTS, [forward_accepted, forward_delivered, forward_retried, forward_lost,
                  forward_recovered, forward_held, forward_dropped]).
 %% Mirror of yuzu_gw_upstream's ?GUARDIAN_ANSWERED_LIMIT and ?MAX_GUARDIAN_INFLIGHT.
@@ -47,20 +53,32 @@ guardian_forward_test_() ->
        {timeout, 30, fun held_at_the_limit_then_delivered/0}},
       {"nothing is sent while the breaker is open; a half_open single endpoint drains",
        {timeout, 30, fun open_holds_half_open_single_endpoint_drains/0}},
-      {"a half_open breaker with several endpoints holds; one endpoint again drains",
-       {timeout, 30, fun multi_endpoint_half_open_holds/0}},
+      {"CH-7 (UP-11): all endpoints half_open: one send at a time is the probe, and its answer moves that endpoint",
+       {timeout, 60, fun multi_endpoint_half_open_sends_one_probe/0}},
+      {"UP-9: while half_open one send is in flight, with one endpoint too; the window is whole again once closed",
+       {timeout, 60, fun half_open_has_one_in_flight/0}},
+      {"CH-1 (UP-1): one dead endpoint of two opens its own breaker, the healthy one keeps delivering, the window holds",
+       {timeout, 60, fun dead_endpoint_does_not_starve_the_drain/0}},
+      {"UP-1: with no healthy endpoint left, a timeout still halves the window",
+       {timeout, 60, fun timeout_with_no_healthy_sibling_halves/0}},
       {"a closed breaker drains what an open one held",
        {timeout, 30, fun closing_drains/0}},
       {"a failed send is held again and delivered on the next attempt",
        {timeout, 30, fun retried_after_a_failure/0}},
-      {"an acknowledged=false answer is held again with no attempt limit",
+      {"an acknowledged=false answer is held again, with no attempt limit while nothing is delivering",
        {timeout, 60, fun unacknowledged_is_retried_without_a_limit/0}},
+      {"UP-3: an acknowledged=false answer that never changes ends as attempts while others deliver",
+       {timeout, 60, fun unacknowledged_poison_ends_as_attempts/0}},
       {"a request fault is retired as rejected after one send",
        {timeout, 30, fun request_fault_is_rejected/0}},
       {"a local encode error is retired as rejected",
        {timeout, 30, fun local_error_is_rejected/0}},
-      {"unanswered failures are held with no attempt limit",
-       {timeout, 60, fun unanswered_failures_have_no_attempt_limit/0}},
+      {"transport failures are held with no attempt limit, even while others deliver",
+       {timeout, 60, fun transport_failures_have_no_attempt_limit/0}},
+      {"CH-2a (UP-3): a frame that always times out ends as attempts while others deliver, and the window recovers",
+       {timeout, 60, fun timeout_poison_ends_as_attempts/0}},
+      {"UP-3: timeouts and unacknowledged answers with nothing delivering never reach the attempt limit",
+       {timeout, 60, fun counted_failures_in_an_outage_have_no_limit/0}},
       {"answered errors end as attempts after 8, counted only while other forwards deliver",
        {timeout, 60, fun answered_errors_hit_the_attempt_limit_only_when_healthy/0}},
       {"answered errors with nothing delivering never reach the attempt limit",
@@ -95,8 +113,8 @@ guardian_forward_test_() ->
       {"a refusal without a table is lost as unavailable", fun unavailable_without_a_table/0},
       {"the counters balance: accepted = delivered + post-admission losses + held",
        {timeout, 60, fun counters_balance_through_a_mixed_run/0}},
-      {"a Guardian result never moves the breaker and a held Guardian entry is never the probe",
-       {timeout, 30, fun guardian_results_never_move_the_breaker/0}},
+      {"a Guardian result feeds its endpoint's breaker; an unacknowledged answer does not; a single half_open endpoint is not decided by one",
+       {timeout, 30, fun guardian_results_feed_the_breaker/0}},
       {"the wake-up carries no frame and the held frames are not in the state",
        fun held_frames_are_never_in_the_mailbox_or_the_state/0},
       {"killing the upstream process with entries held and in flight loses none",
@@ -161,6 +179,7 @@ cleanup(#{owner := Owner, handler := Id}) ->
     persistent_term:erase({?MODULE, behavior}),
     persistent_term:erase({?MODULE, other}),
     persistent_term:erase({?MODULE, encode}),
+    persistent_term:erase({?MODULE, ep_behavior}),
     ok.
 
 new_tables() ->
@@ -220,7 +239,23 @@ mock_unary(_Metadata, Path, Request, Def, Opts) ->
                 true  -> _ = (maps:get(marshal, Def))(Request), ok;
                 false -> ok
             end,
-            (persistent_term:get({?MODULE, behavior}))(N, Agent, Frame)
+            case persistent_term:get({?MODULE, ep_behavior}, undefined) of
+                undefined ->
+                    (persistent_term:get({?MODULE, behavior}))(N, Agent, Frame);
+                EpFun ->
+                    E = pick_endpoint(Opts),
+                    {endpoint, E, EpFun(E, N, Agent, Frame)}
+            end
+    end.
+
+%% What the client does: one of the two endpoints the call does not avoid, in turn.
+pick_endpoint(Opts) ->
+    Avoid = maps:get(avoid, Opts, []),
+    case [E || E <- [1, 2], not lists:member(E, Avoid)] of
+        []         -> 1;
+        Candidates ->
+            I = ets:update_counter(?CNT, rr, 1, {rr, 0}),
+            lists:nth((I rem length(Candidates)) + 1, Candidates)
     end.
 
 handle_telemetry([yuzu, gw, guardian, forward_held], M, _Meta, _) ->
@@ -240,6 +275,45 @@ handle_telemetry([yuzu, gw, guardian, Name], #{count := N}, Meta, _) ->
 acked() -> {ok, #{acknowledged => true}, #{}}.
 
 behave(Fun) -> persistent_term:put({?MODULE, behavior}, Fun).
+%% fun(Endpoint, CallNo, AgentId, Frame) -> raw result; the mock adds the endpoint.
+ep_behave(Fun) -> persistent_term:put({?MODULE, ep_behavior}, Fun).
+
+%% Every proxied and Guardian call from here on is made on a channel of two endpoints.
+two_endpoints() ->
+    application:set_env(yuzu_gw, upstream_client,
+                        #{channels => [{default_channel, [{http, "s1.example", 50051, []},
+                                                          {http, "s2.example", 50051, []}],
+                                        #{pool_size => 1}}]}),
+    _ = restart_upstream([]),
+    ok.
+
+%% The breakers are never opened by the failures a test makes on purpose.
+high_threshold() ->
+    _ = restart_upstream([{circuit_breaker_failure_threshold, 1000}]),
+    ok.
+
+%% The published breaker of endpoint E (the cell the call paths read).
+ep_state(E) ->
+    Cell = persistent_term:get({yuzu_gw_upstream, ep_cell}),
+    case atomics:get(Cell, 2 + (E - 1) * 3) of
+        0 -> closed;
+        1 -> open;
+        2 -> half_open
+    end.
+
+ep_snap() ->
+    Cell = persistent_term:get({yuzu_gw_upstream, ep_cell}),
+    maps:from_list([{E, atomics:get(Cell, 3 + (E - 1) * 3)} || E <- [1, 2]]).
+
+%% N failed calls charged to endpoint E, as a worker's result is.
+fail_endpoint(E, N) ->
+    Info = #{ep => E, targets => [E], snap => ep_snap(), probe => undefined},
+    [gen_server:cast(yuzu_gw_upstream,
+                     {rpc_result, 0, {error, {internal, <<"timeout">>}}, Info})
+     || _ <- lists:seq(1, N)],
+    barrier().
+
+timeout_answer() -> {error, {<<"4">>, <<"deadline">>}, #{}}.
 other(Fun) -> persistent_term:put({?MODULE, other}, Fun).
 
 %% Counters: c(Name) is the sum over every reason; c(Name, Reason) one reason.
@@ -423,24 +497,140 @@ open_holds_half_open_single_endpoint_drains() ->
     ?assertEqual(half_open, yuzu_gw_upstream:circuit_state()),
     assert_balanced().
 
-multi_endpoint_half_open_holds() ->
-    trip_open(),
-    [fwd(agent(I), I) || I <- lists:seq(1, 3)],
-    half_open(),
-    await(fun() -> c(forward_delivered) =:= 3 end),
-    %% now a second endpoint, aggregate still half_open: nothing may be sent
-    Eps = up_get(eps),
-    up_set(eps, Eps#{2 => maps:get(1, Eps)}),
-    [fwd(agent(I), I) || I <- lists:seq(10, 12)],
+%% CH-7 (UP-11): two endpoints, both half_open, upstream_idle_probe=false (the fixture):
+%% nothing else probes, so the hold must. ONE entry is sent, to the first half_open
+%% endpoint, holding that endpoint's token; the others stay held. A probe that fails
+%% reopens ITS endpoint (the aggregate stays half_open and the next probe goes to the
+%% other endpoint); one that succeeds closes its endpoint and the hold drains.
+multi_endpoint_half_open_sends_one_probe() ->
+    two_endpoints(),
+    Test = self(),
+    ep_behave(fun(E, _N, A, _F) ->
+                  Test ! {entered, self(), E, A},
+                  receive {go, Result} -> Result end
+              end),
+    fail_endpoint(1, 3),
+    fail_endpoint(2, 3),
+    ?assertEqual([open, open], [ep_state(1), ep_state(2)]),
+    ?assertEqual(open, yuzu_gw_upstream:circuit_state()),
+    [fwd(agent(I), I) || I <- lists:seq(1, 4)],
     barrier(),
-    ?assertEqual(3, calls()),
-    ?assertEqual(3, held()),
-    %% one endpoint again: it drains
-    up_set(eps, Eps),
-    [#{seq := S0, agent := A0} | _] = yuzu_gw_guardian_store:scan(),
-    gen_server:cast(yuzu_gw_upstream, {guardian_wake, S0, A0}),
-    await(fun() -> c(forward_delivered) =:= 6 end),
-    ?assertEqual(half_open, yuzu_gw_upstream:circuit_state()).
+    ?assertEqual(0, calls()),
+    yuzu_gw_upstream ! {circuit_half_open, 1},
+    yuzu_gw_upstream ! {circuit_half_open, 2},
+    ?assertEqual(half_open, yuzu_gw_upstream:circuit_state()),
+    ?assertEqual([half_open, half_open], [ep_state(1), ep_state(2)]),
+    %% exactly one send, to endpoint 1, and no second one beside it
+    {W1, 1, _} = entered_ep(),
+    barrier(),
+    [fwd(agent(I), I) || I <- [5, 6]],
+    barrier(),
+    ?assertEqual(1, calls()),
+    ?assertEqual(1, map_size(up_get(guardian_pids))),
+    %% it fails: endpoint 1 reopens, endpoint 2 is probed next (once the entry is due)
+    W1 ! {go, timeout_answer()},
+    await(fun() -> ep_state(1) =:= open end),
+    ?assertEqual(half_open, yuzu_gw_upstream:circuit_state()),
+    {W2, 2, _} = entered_ep(),
+    barrier(),
+    ?assertEqual(2, calls()),
+    ?assertEqual(1, map_size(up_get(guardian_pids))),
+    %% it succeeds: endpoint 2 closes, the aggregate with it, and the hold drains
+    W2 ! {go, acked()},
+    await(fun() -> ep_state(2) =:= closed end),
+    ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
+    ep_behave(fun(_E, _N, _A, _F) -> acked() end),
+    release_blocked_ep(),
+    await(fun() -> expedite(), held() =:= 0 end),
+    ?assertEqual(0, c(forward_lost)),
+    assert_balanced().
+
+entered_ep() ->
+    receive {entered, W, E, A} -> {W, E, A} after 5000 -> erlang:error(no_worker_entered) end.
+
+release_blocked_ep() ->
+    receive {entered, W, _, _} -> W ! {go, acked()}, release_blocked_ep() after 0 -> ok end.
+
+%% UP-9: half_open caps the Guardian sends in flight at one, with one endpoint (where
+%% every call passes and the send decides nothing) as with several. Closed again, the
+%% window is whole.
+half_open_has_one_in_flight() ->
+    trip_open(),
+    [fwd(agent(I), I) || I <- lists:seq(1, 6)],
+    barrier(),
+    block_workers(),
+    half_open(),
+    [begin
+         {W, _} = entered(),
+         barrier(),
+         ?assertEqual(1, map_size(up_get(guardian_pids))),
+         release(W, acked())
+     end || _ <- lists:seq(1, 4)],
+    ?assertEqual(half_open, yuzu_gw_upstream:circuit_state()),
+    %% closed by a live call: the window is whole again, so the rest go out together
+    other(fun() -> {ok, #{}, #{}} end),
+    _ = yuzu_gw_upstream:proxy_register(#{info => #{}}),
+    ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
+    {Wa, _} = entered(),
+    {Wb, _} = entered(),
+    barrier(),
+    ?assertEqual(2, map_size(up_get(guardian_pids))),
+    release(Wa, acked()),
+    release(Wb, acked()),
+    await(fun() -> held() =:= 0 end),
+    assert_balanced().
+
+%% CH-1 (UP-1): two endpoints, B (2) never answers in time, A (1) acknowledges. A
+%% Guardian send is charged to the endpoint it went to, so B's breaker opens after the
+%% threshold and no send goes there after that; A keeps delivering while B's timeouts
+%% are still out, and the drain window, which B's timeouts must not cut while A is
+%% healthy, is never below its limit.
+dead_endpoint_does_not_starve_the_drain() ->
+    two_endpoints(),
+    ep_behave(fun(2, _N, _A, _F) ->
+                  ets:update_counter(?CNT, b_calls, 1, {b_calls, 0}),
+                  timer:sleep(300),
+                  ets:insert(?CNT, {{b_saw, erlang:unique_integer()}, c(forward_delivered)}),
+                  timeout_answer();
+                 (1, N, _A, _F) ->
+                  N rem 7 =:= 0 andalso
+                      ets:insert(?CNT, {{win_seen, N}, up_get(gwin)}),
+                  acked()
+              end),
+    Total = 200,
+    [fwd(agent(I), I) || I <- lists:seq(1, Total)],
+    ?assertEqual(ok, wait_until(fun() -> c(forward_delivered) =:= Total end, 30000)),
+    await(fun() -> held() =:= 0 end),
+    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual([closed, open], [ep_state(1), ep_state(2)]),
+    ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
+    %% no send went to B once it had opened: only the sends of the first window
+    [{b_calls, BCalls}] = ets:lookup(?CNT, b_calls),
+    ?assertEqual(ok, case BCalls =< ?MAX_INFLIGHT + 6 of
+                         true  -> ok;
+                         false -> {too_many_sends_to_the_dead_endpoint, BCalls}
+                     end),
+    %% A delivered while B's timeouts were still out
+    Saw = [D || {{b_saw, _}, D} <- ets:tab2list(?CNT)],
+    ?assert(lists:any(fun(D) -> D >= 1 end, Saw)),
+    %% the window was never cut
+    Wins = [W || {{win_seen, _}, W} <- ets:tab2list(?CNT)],
+    ?assertNotEqual([], Wins),
+    ?assertEqual([?MAX_INFLIGHT], lists:usort(Wins)),
+    ?assertEqual(?MAX_INFLIGHT, up_get(gwin)),
+    assert_balanced().
+
+%% The window is cut for a timeout only when it says something about the server as a
+%% whole: with the sibling endpoint not closed (here open) a timeout halves it.
+timeout_with_no_healthy_sibling_halves() ->
+    two_endpoints(),
+    fail_endpoint(1, 3),
+    ?assertEqual([open, closed], [ep_state(1), ep_state(2)]),
+    ep_behave(fun(_E, _N, _A, _F) -> timeout_answer() end),
+    %% endpoint 2 is the only one the send may use, and it is the only closed one
+    fwd(agent(1), 1),
+    await(fun() -> c(forward_retried, timeout) >= 1 end),
+    ?assertEqual(25, up_get(gwin)).
 
 closing_drains() ->
     trip_open(),
@@ -498,6 +688,28 @@ unacknowledged_is_retried_without_a_limit() ->
     await(fun() -> c(forward_delivered) =:= 1 end),
     assert_balanced().
 
+%% UP-3: an acknowledged=false answer that never changes counts toward the attempt limit
+%% while others deliver, so it ends instead of holding its agent's queue to the TTL.
+unacknowledged_poison_ends_as_attempts() ->
+    fwd(agent(0), 0),
+    await(fun() -> c(forward_delivered) =:= 1 end),
+    behave(fun(_N, A, _F) ->
+               case A of
+                   <<"agent-poison">> -> {ok, #{acknowledged => false}, #{}};
+                   _ -> acked()
+               end
+           end),
+    fwd(<<"agent-poison">>, 99),
+    [begin
+         await(fun() -> c(forward_retried, unacknowledged) >= I end),
+         expedite()
+     end || I <- lists:seq(1, ?ANSWERED_LIMIT - 1)],
+    ?assertEqual(0, c(forward_lost, attempts)),
+    await(fun() -> c(forward_lost, attempts) =:= 1 end),
+    ?assertEqual(?ANSWERED_LIMIT, length(calls_of(<<"agent-poison">>))),
+    await(fun() -> held() =:= 0 end),
+    assert_balanced().
+
 request_fault_is_rejected() ->
     behave(fun(_, _, _) -> {error, {<<"3">>, <<"bad request">>}, #{}} end),
     fwd(agent(1), 1),
@@ -517,12 +729,68 @@ local_error_is_rejected() ->
     ?assertEqual(0, c(forward_retried)),
     assert_balanced().
 
-unanswered_failures_have_no_attempt_limit() ->
+transport_failures_have_no_attempt_limit() ->
+    high_threshold(),
+    %% one forward is delivered first, so the node is healthy
+    fwd(agent(0), 0),
+    await(fun() -> c(forward_delivered) =:= 1 end),
     Shapes = [{error, connection_refused},
               {error, too_many_streams},
               {error, {<<"14">>, <<"unavailable">>}, #{}},
-              {error, {<<"4">>, <<"deadline">>}, #{}},
-              {error, {<<"8">>, <<"exhausted">>}, #{}},
+              {error, {<<"8">>, <<"exhausted">>}, #{}}],
+    behave(fun(N, A, _) ->
+               case A of
+                   <<"agent-1">> -> lists:nth(((N - 1) rem length(Shapes)) + 1, Shapes);
+                   _             -> acked()
+               end
+           end),
+    fwd(agent(1), 1),
+    [begin
+         await(fun() -> c(forward_retried) >= I end),
+         expedite()
+     end || I <- lists:seq(1, ?ANSWERED_LIMIT * 2)],
+    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(1, held()),
+    [?assert(c(forward_retried, R) >= 1) || R <- [transport, stream_limit]].
+
+%% CH-2a (UP-3): one agent's frame always times out while the others deliver. It ends
+%% as attempts after the limit, well before the TTL, and the window it cut regrows.
+%% The delivered forwards between its tries are the node's health (and keep its
+%% failures from being consecutive, so the breaker stays closed).
+timeout_poison_ends_as_attempts() ->
+    fwd(agent(0), 0),
+    await(fun() -> c(forward_delivered) =:= 1 end),
+    behave(fun(_N, A, _F) ->
+               case A of
+                   <<"agent-poison">> -> timeout_answer();
+                   _ -> acked()
+               end
+           end),
+    fwd(<<"agent-poison">>, 99),
+    [begin
+         await(fun() -> c(forward_retried, timeout) >= I end),
+         fwd(agent(100 + I), I),
+         await(fun() -> c(forward_delivered) =:= 1 + I end),
+         ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
+         expedite()
+     end || I <- lists:seq(1, ?ANSWERED_LIMIT - 1)],
+    ?assertEqual(0, c(forward_lost, attempts)),
+    await(fun() -> c(forward_lost, attempts) =:= 1 end),
+    ?assertEqual(?ANSWERED_LIMIT, length(calls_of(<<"agent-poison">>))),
+    await(fun() -> held() =:= 0 end),
+    %% eight halvings left the window at one; deliveries regrow it
+    [fwd(agent(200 + I), I) || I <- lists:seq(1, 20)],
+    await(fun() -> held() =:= 0 end),
+    ?assert(up_get(gwin) >= 20),
+    assert_balanced().
+
+%% With nothing delivering, a timeout, an unacknowledged answer or an answered error
+%% is an outage, not a poison frame: only the TTL ends it.
+counted_failures_in_an_outage_have_no_limit() ->
+    high_threshold(),
+    Shapes = [timeout_answer(),
+              {ok, #{acknowledged => false}, #{}},
+              {error, {<<"13">>, <<"internal">>}, #{}},
               {error, timeout}],
     behave(fun(N, _, _) -> lists:nth(((N - 1) rem length(Shapes)) + 1, Shapes) end),
     fwd(agent(1), 1),
@@ -532,9 +800,10 @@ unanswered_failures_have_no_attempt_limit() ->
      end || I <- lists:seq(1, ?ANSWERED_LIMIT * 2)],
     ?assertEqual(0, c(forward_lost)),
     ?assertEqual(1, held()),
-    [?assert(c(forward_retried, R) >= 1) || R <- [transport, stream_limit, timeout]].
+    [?assert(c(forward_retried, R) >= 1) || R <- [timeout, unacknowledged, status]].
 
 answered_errors_hit_the_attempt_limit_only_when_healthy() ->
+    high_threshold(),
     %% one forward is delivered first, so the node is healthy
     fwd(agent(0), 0),
     await(fun() -> c(forward_delivered) =:= 1 end),
@@ -557,6 +826,7 @@ answered_errors_hit_the_attempt_limit_only_when_healthy() ->
     assert_balanced().
 
 answered_errors_in_an_outage_have_no_limit() ->
+    high_threshold(),
     %% nothing was delivered: an outage, not a poison entry, so only the TTL applies
     behave(fun(_, _, _) -> {error, {<<"13">>, <<"internal">>}, #{}} end),
     fwd(agent(1), 1),
@@ -1037,7 +1307,7 @@ late_result_beats_the_deadline() ->
         await(fun() -> mailbox_has(Up, fun({timeout, _, {guardian_deadline, _}}) -> true;
                                           (_) -> false end) end),
         release(W, acked()),
-        await(fun() -> mailbox_has(Up, fun({guardian_result, _, _}) -> true;
+        await(fun() -> mailbox_has(Up, fun({guardian_result, _, _, _}) -> true;
                                           (_) -> false end) end)
     after
         ok = sys:resume(Up)
@@ -1084,36 +1354,47 @@ counters_balance_through_a_mixed_run() ->
     ?assert(c(forward_lost, rejected) > 0),
     ?assert(c(forward_retried) > 0).
 
-guardian_results_never_move_the_breaker() ->
-    %% closed: five failures, more than the threshold of three, change nothing
-    behave(fun(_, _, _) -> {error, connection_refused} end),
-    [fwd(agent(I), I) || I <- lists:seq(1, 5)],
-    await(fun() -> c(forward_retried) >= 5 end),
+guardian_results_feed_the_breaker() ->
+    %% closed (threshold 3): failures that are not consecutive never open it, a
+    %% delivery between them resets the count
+    Fail = {error, connection_refused},
+    behave(sequence([Fail, Fail, acked(), Fail, Fail, acked()])),
+    fwd(agent(1), 1),
+    deliver_until(1),
+    fwd(agent(2), 2),
+    deliver_until(2),
     ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
-    ?assertEqual(0, up_get(cb_failures)),
-    %% a success does not reset real failures either: fail a registration twice,
-    %% then deliver a forward; the two failures are still counted
-    other(fun() -> {error, connection_refused} end),
-    _ = yuzu_gw_upstream:proxy_register(#{info => #{}}),
-    _ = yuzu_gw_upstream:proxy_register(#{info => #{}}),
-    ?assertEqual(2, up_get(cb_failures)),
-    behave(fun(_, _, _) -> acked() end),
+    %% an acknowledged=false answer is no failure and no recovery: four in a row
+    %% change nothing
+    behave(fun(_, _, _) -> {ok, #{acknowledged => false}, #{}} end),
+    fwd(agent(3), 3),
+    [begin
+         await(fun() -> c(forward_retried, unacknowledged) >= I end),
+         expedite()
+     end || I <- lists:seq(1, 4)],
+    ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
+    %% three consecutive failures open it, and the hold then waits
+    behave(fun(_, _, _) -> Fail end),
     expedite(),
-    await(fun() -> c(forward_delivered) =:= 5 end),
-    ?assertEqual(2, up_get(cb_failures)),
-    ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
+    await(fun() -> expedite(), yuzu_gw_upstream:circuit_state() =:= open end),
+    Calls = calls(),
+    fwd(agent(4), 4),
+    barrier(),
+    ?assertEqual(Calls, calls()),
     %% half_open with one endpoint: a delivered forward does not close the breaker, a
     %% failed one does not reopen it, and none is the probe
-    _ = yuzu_gw_upstream:proxy_register(#{info => #{}}),
-    ?assertEqual(open, yuzu_gw_upstream:circuit_state()),
+    behave(fun(_, _, _) -> acked() end),
     half_open(),
-    fwd(agent(20), 20),
-    await(fun() -> c(forward_delivered) =:= 6 end),
+    await(fun() -> held() =:= 0 end),
     ?assertEqual(half_open, yuzu_gw_upstream:circuit_state()),
-    behave(fun(_, _, _) -> {error, connection_refused} end),
+    behave(fun(_, _, _) -> Fail end),
     fwd(agent(21), 21),
-    await(fun() -> c(forward_retried) >= 6 end),
+    await(fun() -> calls() > Calls + 2 end),
     ?assertEqual(half_open, yuzu_gw_upstream:circuit_state()).
+
+%% Put the held entries back in the index until Count forwards were delivered.
+deliver_until(Count) ->
+    await(fun() -> expedite(), c(forward_delivered) >= Count end).
 
 held_frames_are_never_in_the_mailbox_or_the_state() ->
     Pid = whereis(yuzu_gw_upstream),
@@ -1231,18 +1512,18 @@ classification() ->
     ?assertEqual(delivered, C({ok, #{acknowledged => true}})),
     ?assertEqual(delivered, C({ok, #{}})),
     ?assertEqual(delivered, C({ok, not_a_map})),
-    ?assertEqual({retry, unacknowledged, unanswered}, C({ok, #{acknowledged => false}})),
+    ?assertEqual({retry, unacknowledged, counted}, C({ok, #{acknowledged => false}})),
     ?assertEqual({retire, rejected}, C({local_error, {error, request_too_large}})),
     [?assertEqual({retire, rejected}, C({error, {S, <<"m">>}})) ||
         S <- [<<"3">>, <<"5">>, <<"6">>, <<"9">>, <<"11">>]],
-    ?assertEqual({retry, timeout, unanswered}, C({error, {<<"4">>, <<"m">>}})),
-    ?assertEqual({retry, transport, unanswered}, C({error, {<<"14">>, <<"m">>}})),
-    ?assertEqual({retry, stream_limit, unanswered}, C({error, {<<"8">>, <<"m">>}})),
-    ?assertEqual({retry, stream_limit, unanswered}, C({error, too_many_streams})),
-    ?assertEqual({retry, transport, unanswered}, C({error, {connection_lost, self()}})),
-    ?assertEqual({retry, transport, unanswered}, C({error, circuit_open})),
-    ?assertEqual({retry, transport, unanswered}, C({error, {internal, <<"connection_refused">>}})),
-    ?assertEqual({retry, timeout, unanswered}, C({error, {internal, <<"timeout">>}})),
-    [?assertEqual({retry, status, answered}, C({error, {S, <<"m">>}})) ||
+    ?assertEqual({retry, timeout, counted}, C({error, {<<"4">>, <<"m">>}})),
+    ?assertEqual({retry, transport, uncounted}, C({error, {<<"14">>, <<"m">>}})),
+    ?assertEqual({retry, stream_limit, uncounted}, C({error, {<<"8">>, <<"m">>}})),
+    ?assertEqual({retry, stream_limit, uncounted}, C({error, too_many_streams})),
+    ?assertEqual({retry, transport, uncounted}, C({error, {connection_lost, self()}})),
+    ?assertEqual({retry, transport, uncounted}, C({error, circuit_open})),
+    ?assertEqual({retry, transport, uncounted}, C({error, {internal, <<"connection_refused">>}})),
+    ?assertEqual({retry, timeout, counted}, C({error, {internal, <<"timeout">>}})),
+    [?assertEqual({retry, status, counted}, C({error, {S, <<"m">>}})) ||
         S <- [<<"2">>, <<"13">>, <<"12">>, <<"7">>, <<"15">>, <<"16">>, <<"10">>]],
-    ?assertEqual({retry, transport, unanswered}, C({error, some_unknown_shape})).
+    ?assertEqual({retry, transport, uncounted}, C({error, some_unknown_shape})).
