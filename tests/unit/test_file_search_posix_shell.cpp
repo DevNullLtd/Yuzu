@@ -728,6 +728,40 @@ TEST_CASE("file_search walk: no hop looks up a share the plan pruned, however th
     }
 }
 
+TEST_CASE("file_search posix: a directory skipped only through the typed root's spelling is a gap",
+          "[file_search][file_search_shell]") {
+    // The table lists the mount under NAS and the search names nas: on a case-sensitive volume nas/disk is a
+    // directory of its own, so leaving it out has to be said.
+    yuzu::test::TempDir tmp;
+    fs::create_directories(tmp.path);
+    const std::string top = fs::canonical(tmp.path).string();
+    fs::create_directories(top + "/nas/disk/inner");
+    fs::create_directories(top + "/nas/keep");
+    for (const std::string fstype : {"exfat", "nfs4"}) {
+        CAPTURE(fstype);
+        yuzu::file_search_test::Mounts m;
+        m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1").add(top + "/NAS/disk", fstype, "9:9", "/", "/dev/disk9s1");
+        const VolumePlan plan = build_plan(m.table(), top + "/nas", Os::macos);
+        REQUIRE(plan.units.size() >= 1);
+        const Unit& unit = plan.units[0];
+        REQUIRE(unit.walk_root == top + "/nas");
+        REQUIRE(unit.respelled == std::vector<std::string>{top + "/nas/disk"});
+        auto leg = fsw::make_search_leg(unit.prune, {}, {}, {}, unit.network, unit.respelled);
+        const auto listing = leg.ops.list(unit.walk_root, 100);
+        REQUIRE_FALSE(listing.error);
+        REQUIRE(listing.entries.size() == 2);
+#if defined(__APPLE__)
+        const auto cause = fstype == "nfs4" ? fsr::GapCause::network_mount : fsr::GapCause::other_device;
+#else
+        const auto cause = fsr::GapCause::other_device; // only Apple builds fold the walk's mount spellings
+#endif
+        for (const auto& e : listing.entries)
+            CHECK(e.gap == (e.name == "disk" ? std::optional{cause} : std::nullopt));
+        CHECK(leg.ops.list(top + "/nas/disk", 100).error); // still never entered
+        CHECK(os_make_leg(unit).ops.list(top + "/nas/disk", 100).error);
+    }
+}
+
 #if defined(__APPLE__)
 TEST_CASE("file_search names: macOS folds ASCII inline and normalises and folds everything else",
           "[file_search][file_search_shell][file_search_names]") {

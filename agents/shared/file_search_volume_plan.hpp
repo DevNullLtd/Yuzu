@@ -264,6 +264,9 @@ struct Unit {
     /// The network_spellings strictly below walk_root (also in `prune`). A walk compares these in the plan's folded
     /// spelling at every hop; every other prune entry it compares byte for byte.
     std::vector<std::string> network;
+    /// The `prune` entries that exist only in walk_root's spelling: the table spells the mount otherwise. On a
+    /// case-sensitive volume such a path can be a local directory of its own, so a walk reports it as a gap.
+    std::vector<std::string> respelled;
     /// Paths of this tree the walk leaves to another tree because a verified firmlink reaches them there (macOS
     /// data volume); empty for every other tree. Covered by the units hash, so a cursor ends when it changes.
     std::vector<std::string> firmlink_prune;
@@ -766,9 +769,13 @@ struct NetworkSpelling {
                     refused.push_back({listed, m.fstype.substr(0, kMaxFstypeBytes), Reason::fstype_not_allowed});
             }
         // The walk compares these byte for byte with the paths it builds below walk_root.
-        for (std::string& pruned : u.prune)
-            pruned = detail::respelled_below(pruned, u.walk_root);
-        for (auto* list : {&u.prune, &u.network}) {
+        for (std::string& pruned : u.prune) {
+            std::string walked = detail::respelled_below(pruned, u.walk_root);
+            if (walked != pruned)
+                u.respelled.push_back(walked);
+            pruned = std::move(walked);
+        }
+        for (auto* list : {&u.prune, &u.network, &u.respelled}) {
             std::ranges::sort(*list);
             const auto twice = std::ranges::unique(*list);
             list->erase(twice.begin(), twice.end());

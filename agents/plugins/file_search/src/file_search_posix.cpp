@@ -154,7 +154,7 @@ UnitLeg os_make_leg(const Unit& unit) {
     fsw::SearchHooks hooks;
     hooks.around_lookup = around_lookup_hook();
     hooks.read_extents = [cell](int fd, const struct stat& st) { *cell = read_file_extents(fd, st); };
-    fsw::SearchLeg leg = fsw::make_search_leg(unit.prune, {}, std::move(hooks), {}, unit.network);
+    fsw::SearchLeg leg = fsw::make_search_leg(unit.prune, {}, std::move(hooks), {}, unit.network, unit.respelled);
 
     UnitLeg out;
     out.ops = std::move(leg.ops);

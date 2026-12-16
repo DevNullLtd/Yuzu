@@ -1826,4 +1826,5 @@ TEST_CASE("file_search volumes: a mount below a root typed in another case is pr
     const Unit& named = unit_at(p, "/");
     CHECK(named.walk_root == "/users/shared");
     CHECK(named.prune == Strs{"/users/shared/disk", "/users/shared/usb"});
+    CHECK(named.respelled == named.prune);
 }
