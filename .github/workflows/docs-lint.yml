@@ -151,6 +151,8 @@ jobs:
         run: |
           node --version
           YUZU_REQUIRE_NODE=1 python3 tests/test_exec_drawer_behaviour.py
+          YUZU_REQUIRE_NODE=1 python3 tests/test_operate_live_retry_behaviour.py
+          YUZU_REQUIRE_NODE=1 python3 tests/test_dashboard_gap_reread_behaviour.py
 
       # #2146: the Actions tab's Run helper refuses a parameter it would otherwise leave out. The
       # meson entry skips without node, so run it here too and fail rather than skip.
