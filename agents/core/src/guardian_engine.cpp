@@ -974,7 +974,8 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
     // skipped meets them again. The overwrite guard Refuses one only if it can read a valid
     // record with the same fingerprint (it is erased then); with the record absent or malformed
     // the capture is written again; after a read error nothing is written and it stays staged
-    // (Failed, #9077).
+    // (Failed, #9077): a persistent per-key read fault keeps it staged, retried under the
+    // worker back-off and counted in persist_failures_.
     rt.erase_staged_baselines_if_unchanged(std::span<const GuardianSparkRuntime::CapturedBaseline>{
         snap.data(), persisted});
     return out;
@@ -3711,8 +3712,8 @@ bool GuardianEngine::start_guard_for_rule_locked(const gpb::GuaranteedStateRule&
             // see guardian_persist_baseline's doc for why that's safe from a guard
             // worker thread.
             // The outcome is DELIBERATELY discarded on this LEGACY path: a failed write, or a
-            // refused write after a failed re-check read (#9077), is
-            // logged by guardian_persist_baseline and nothing retries or counts it (the Spark
+            // refused write after a failed re-check read (#9077), is logged by
+            // guardian_persist_baseline and nothing retries or counts it (the Spark
             // path, by contrast, retries and counts; see the "Scope" note above
             // kBaselineSchemaVersion and the #4045 row in docs/spark-legacy-delta-registry.md).
             fcfg.on_baseline = [kv = kv_, rule_id = rule.rule_id(),
