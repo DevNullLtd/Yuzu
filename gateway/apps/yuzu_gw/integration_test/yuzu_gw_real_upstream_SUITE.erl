@@ -497,7 +497,7 @@ rpc_forward_guardian_message(_Config) ->
 %% moved by them), then the upstream process is stopped and started again against
 %% the real server, which indexes the held frames again and delivers them. The
 %% server's own insert counter proves each was marshalled and stored; the
-%% gateway's counters balance: accepted = delivered + lost + held.
+%% gateway's counters balance: accepted = delivered + returned + lost + held.
 rpc_forward_guardian_message_held_then_delivered(_Config) ->
     Agents = [rpc_agent_id(<<"held-guardian-agent">>, I) || I <- lists:seq(1, 5)],
     [{ok, _} = yuzu_gw_upstream:proxy_register(make_register_req(A)) || A <- Agents],
@@ -506,11 +506,18 @@ rpc_forward_guardian_message_held_then_delivered(_Config) ->
     Count = fun(Metric, L) ->
                 case prometheus_counter:value(Metric, L) of undefined -> 0; V -> V end
             end,
-    Total = fun(Metric, Reasons) -> lists:sum([Count(Metric, [R]) || R <- Reasons]) end,
-    Lost = [<<"ttl">>, <<"attempts">>, <<"rejected">>, <<"crashed">>],
+    %% The reasons that end an accepted forward, with the counter each is on.
+    GivenUp = fun() ->
+                  lists:sum([Count(yuzu_gw_guardian_forward_returned_total, [atom_to_binary(R)])
+                             || R <- yuzu_gw_guardian:after_acceptance_reasons(),
+                                lists:member(R, yuzu_gw_guardian:returned_reasons())]) +
+                      lists:sum([Count(yuzu_gw_guardian_forward_lost_total, [atom_to_binary(R)])
+                                 || R <- yuzu_gw_guardian:after_acceptance_reasons(),
+                                    lists:member(R, yuzu_gw_guardian:lost_reasons())])
+              end,
     Accepted0 = Count(yuzu_gw_guardian_forward_accepted_total, []),
     Delivered0 = Count(yuzu_gw_guardian_forward_delivered_total, []),
-    Lost0 = Total(yuzu_gw_guardian_forward_lost_total, Lost),
+    Lost0 = GivenUp(),
     Before = server_metric(Name, Labels),
     %% No route to the server: the upstream process runs against a dead port.
     catch gen_server:stop(yuzu_gw_upstream),
@@ -535,7 +542,7 @@ rpc_forward_guardian_message_held_then_delivered(_Config) ->
                                || R <- [<<"transport">>, <<"timeout">>, <<"status">>]]) > 0
     end, 20000),
     ?assertEqual(5, maps:get(count, yuzu_gw_guardian_store:counts())),
-    ?assertEqual(0, Total(yuzu_gw_guardian_forward_lost_total, Lost) - Lost0),
+    ?assertEqual(0, GivenUp() - Lost0),
     ?assertEqual(0, metric_delta(Before, server_metric(Name, Labels))),
     %% The upstream process goes and comes back against the real server: the table kept
     %% the frames, and the new process indexes them again.
@@ -549,7 +556,7 @@ rpc_forward_guardian_message_held_then_delivered(_Config) ->
     end, 30000),
     ok = wait_until(fun() -> maps:get(count, yuzu_gw_guardian_store:counts()) =:= 0 end, 10000),
     ?assertEqual(5, Count(yuzu_gw_guardian_forward_delivered_total, []) - Delivered0),
-    ?assertEqual(0, Total(yuzu_gw_guardian_forward_lost_total, Lost) - Lost0),
+    ?assertEqual(0, GivenUp() - Lost0),
     ?assertEqual(5, Count(yuzu_gw_guardian_forward_accepted_total, []) - Accepted0).
 
 %% @doc A method the server does not implement: the real server answers HTTP 200

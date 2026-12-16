@@ -28,6 +28,7 @@
 -module(yuzu_gw_guardian).
 
 -export([intercept/2, is_guardian_frame/1]).
+-export([give_up/2, give_up/3]).
 -export([disposition/1, reasons/0, returned_reasons/0, lost_reasons/0,
          after_acceptance_reasons/0, owed_reasons/0]).
 
@@ -75,7 +76,7 @@
 %% upstream and return `forwarded`; otherwise return `passthrough` so the
 %% caller runs its normal command-correlation handling. `forwarded` means the
 %% frame was taken over, not that it is stored: it is held until delivered or
-%% counted lost (a full hold counts it lost at once, with a reason). It never
+%% given up (a full hold gives it up at once, with a reason, see give_up/2). It never
 %% blocks the caller's gen_statem: the admission is an ETS write and the wake-up
 %% of the upstream process is a cast that carries no frame.
 -spec intercept(binary(), map()) -> forwarded | passthrough.
@@ -145,3 +146,21 @@ after_acceptance_reasons() -> [R || {R, _, _, true} <- ?GIVE_UPS].
 %% @doc The reasons that mark the agent owed.
 -spec owed_reasons() -> [reason()].
 owed_reasons() -> [R || {R, _, true, _} <- ?GIVE_UPS].
+
+%% @doc Count a give-up: one forward of AgentId that the gateway ended for Reason,
+%% on the counter the table assigns it (`forward_returned' or `forward_lost', whose
+%% `reason' label is Reason). Every end of a forward except delivery goes through
+%% here, so no site chooses a counter.
+-spec give_up(term(), reason()) -> ok.
+give_up(AgentId, Reason) ->
+    give_up(AgentId, Reason, 1).
+
+%% @doc give_up/2 for Count forwards of one agent that ended for the same reason.
+-spec give_up(term(), reason(), pos_integer()) -> ok.
+give_up(_AgentId, Reason, Count) when is_integer(Count), Count > 0 ->
+    #{counter := Counter} = disposition(Reason),
+    telemetry:execute([yuzu, gw, guardian, event_name(Counter)], #{count => Count},
+                      #{reason => Reason}).
+
+event_name(returned) -> forward_returned;
+event_name(lost)     -> forward_lost.

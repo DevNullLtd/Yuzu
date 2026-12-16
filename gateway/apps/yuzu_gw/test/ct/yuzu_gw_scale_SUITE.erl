@@ -734,13 +734,14 @@ guardian_burst(Config) ->
     erase(guardian_samples),
     Final = probe_call(Config, guardian_sample, []),
     Skew = fun(S) ->
-                   Lost = lists:sum([maps:get(K, maps:get(lost, S))
-                                     || K <- [ttl, attempts, rejected, crashed]]),
+                   %% every give-up after acceptance, on either counter (the give-up table)
+                   GivenUp = lists:sum([maps:get(K, maps:get(given_up, S))
+                                        || K <- yuzu_gw_guardian:after_acceptance_reasons()]),
                    maps:get(accepted, S)
-                       - (maps:get(delivered, S) + Lost + maps:get(held, S))
+                       - (maps:get(delivered, S) + GivenUp + maps:get(held, S))
            end,
     MaxSkew = lists:max([abs(Skew(S)) || S <- Samples]),
-    Lost = maps:get(lost, Final),
+    GivenUp = maps:get(given_up, Final),
     Settle = settle(Config),
     Up = up_call(Config, stats, []),
     Fleet = load_call(Config, counters, []),
@@ -760,8 +761,8 @@ guardian_burst(Config) ->
                         delivered => maps:get(delivered, Final),
                         retried => maps:get(retried, Final),
                         held => maps:get(held, Final),
-                        lost => Lost,
-                        lost_total => lists:sum(maps:values(Lost)),
+                        given_up => GivenUp,
+                        given_up_total => lists:sum(maps:values(GivenUp)),
                         peak_held => lists:max([maps:get(held, S) || S <- Samples]),
                         peak_held_bytes => lists:max([maps:get(held_bytes, S) || S <- Samples]),
                         min_window => lists:min([maps:get(window, S) || S <- Samples]),
@@ -1561,13 +1562,13 @@ invariants(guardian_burst, R) ->
      inv(outage_held_frames, maps:get(server_refused, G) > 0 andalso maps:get(peak_held, G) > 0,
          "the server refused at least one forward and the gateway held frames meanwhile"),
      inv(accounting_at_every_sample, maps:get(max_sample_skew, G) =< maps:get(sample_slack, G),
-         "at every sample, accepted = delivered + lost (ttl, attempts, rejected, crashed) + "
-         "held, within the number of agents that can be between a table insert and its count"),
+         "at every sample, accepted = delivered + returned (ttl, attempts, crashed) + lost "
+         "(rejected, poison) + held, within the number of agents that can be between a table insert and its count"),
      inv(accounting_exact_at_rest, maps:get(final_skew, G) =:= 0,
-         "after the run, accepted = delivered + lost (ttl, attempts, rejected, crashed) + held "
-         "exactly"),
-     inv(nothing_lost, maps:get(lost_total, G) =:= 0,
-         "no Guardian frame was lost for any reason (the burst is inside every bound)"),
+         "after the run, accepted = delivered + returned (ttl, attempts, crashed) + lost "
+         "(rejected, poison) + held exactly"),
+     inv(nothing_given_up, maps:get(given_up_total, G) =:= 0,
+         "no Guardian frame was given up, returned or lost, for any reason (the burst is inside every bound)"),
      inv(hold_drained, maps:get(drained, G) andalso maps:get(held, G) =:= 0,
          "every accepted frame was delivered and the hold was empty within the budget after "
          "the outage"),

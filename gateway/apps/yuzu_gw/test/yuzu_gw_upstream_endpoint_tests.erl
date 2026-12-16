@@ -323,6 +323,7 @@ guardian_forward_held_with_no_closed_endpoint() ->
         Handler = {?MODULE, guardian_hold, erlang:unique_integer([positive])},
         ok = telemetry:attach_many(Handler,
                                    [[yuzu, gw, guardian, forward_accepted],
+                                    [yuzu, gw, guardian, forward_returned],
                                     [yuzu, gw, guardian, forward_lost],
                                     [yuzu, gw, guardian, forward_dropped]],
                                    fun(E, _M, Meta, _C) -> Test ! {guardian_event, lists:last(E), Meta} end,

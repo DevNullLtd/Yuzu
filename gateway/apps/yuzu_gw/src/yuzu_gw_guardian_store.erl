@@ -124,7 +124,7 @@
                    bytes := non_neg_integer(), admitted_ms := integer(),
                    attempts := non_neg_integer(), in_flight := boolean()}.
 %% `unavailable' is returned when the table does not exist (the supervisor has not
-%% created it); the caller counts it as lost like any other refusal.
+%% created it); the caller gives it up like any other refusal (counted lost).
 -type refusal() :: queue_full | bytes_full | agent_full | too_large | unavailable.
 -type limits() :: #{max := pos_integer(), max_bytes := pos_integer(),
                     max_per_agent := pos_integer(), ttl_ms := pos_integer()}.

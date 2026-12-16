@@ -90,9 +90,11 @@ guardian_sample() ->
                     V -> V
                 end
             end,
-        Lost = maps:from_list([{R, C(yuzu_gw_guardian_forward_lost_total, [atom_to_binary(R)])}
-                               || R <- [queue_full, bytes_full, agent_full, unavailable,
-                                        ttl, attempts, rejected, crashed]]),
+        %% Every give-up, by reason, from the counter the give-up table puts it on.
+        Lost = maps:from_list([{R, C(yuzu_gw_guardian_forward_returned_total, [atom_to_binary(R)])}
+                               || R <- yuzu_gw_guardian:returned_reasons()] ++
+                              [{R, C(yuzu_gw_guardian_forward_lost_total, [atom_to_binary(R)])}
+                               || R <- yuzu_gw_guardian:lost_reasons()]),
         Retried = lists:sum([C(yuzu_gw_guardian_forward_retried_total, [atom_to_binary(R)])
                              || R <- [transport, timeout, status, unacknowledged,
                                       stream_limit, crashed]]),
@@ -105,7 +107,7 @@ guardian_sample() ->
         #{accepted => C(yuzu_gw_guardian_forward_accepted_total, []),
           delivered => C(yuzu_gw_guardian_forward_delivered_total, []),
           retried => Retried,
-          lost => Lost,
+          given_up => Lost,
           held => maps:get(count, Counts),
           held_bytes => maps:get(bytes, Counts),
           window => Window}

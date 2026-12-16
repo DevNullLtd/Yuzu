@@ -77,19 +77,19 @@
 %%%       stream limit, UNAVAILABLE, RESOURCE_EXHAUSTED)    held again; TTL only
 %%%     a timeout (DEADLINE_EXCEEDED), or an answered
 %%%       error (INTERNAL, UNKNOWN...), or acknowledged=false  held again; after 8 such
-%%%       tries lost (attempts); a try counts only while some upstream call (a heartbeat,
+%%%       tries returned (attempts); a try counts only while some upstream call (a heartbeat,
 %%%       a notify, a registration or a forward) succeeded in the last 30 s AND either
 %%%       another agent's forward was delivered after this entry's first failed try or
 %%%       no other agent has a failing head; otherwise TTL only
 %%%     worker died without a result                        held again once, then
-%%%       lost (crashed); a restart of this process counts an entry that was in
+%%%       returned (crashed); a restart of this process counts an entry that was in
 %%%       flight as the same kind of end
 %%%     worker past its deadline (upstream_rpc_timeout_ms   killed, held again as a
 %%%       plus a 2 s margin, kept by a timer here)            timeout (no breaker is
 %%%                                                           charged: no endpoint known)
 %%%   Every worker is linked to this process, so none outlives it: a kill of this
 %%%   process takes them down, and a restart then recovers their entries.
-%%%   An entry older than guardian_hold_ttl_ms ends as lost (ttl), at dequeue and by
+%%%   An entry older than guardian_hold_ttl_ms ends as returned (ttl), at dequeue and by
 %%%   a sweep (which skips an entry still in flight, and goes on past it), so an
 %%%   outage does not keep the table full of expired events. The once a second tick
 %%%   starts the sweep; it works in time slices (about 5 ms each) and, while expired
@@ -102,8 +102,13 @@
 %%%   so a retry burst does not hold the server's connection pool saturated. A
 %%%   timeout that is one endpoint's (several endpoints, another one closed with no
 %%%   failure on it) does not halve it: that endpoint's breaker owns it.
-%%%   Counters: accepted (admitted) = delivered + lost with reason ttl, attempts,
-%%%   rejected or crashed + held. A refused admission is lost but was never accepted.
+%%%   Counters: every end other than delivery is a give-up, counted by
+%%%   yuzu_gw_guardian:give_up/2 on the counter its reason has in the give-up table
+%%%   (yuzu_gw_guardian): `returned' (ttl, attempts, crashed, and the refusals queue_full,
+%%%   bytes_full, agent_full: the agent keeps its own copy and sends it again) or
+%%%   `lost' (rejected, poison, too_large, unavailable). accepted (admitted) =
+%%%   delivered + held + the give-ups after acceptance (ttl, attempts, crashed returned;
+%%%   rejected, poison lost). A refused admission is counted too but was never accepted.
 %%%   init/1 rebuilds the index from the table (recovery): an entry that was in
 %%%   flight comes back with its stored attempts raised by one. The table dies with
 %%%   the node, which also breaks every agent stream.
@@ -1189,10 +1194,10 @@ reregister_session(RegisterReq, SessionId, Opts) when is_binary(SessionId), Sess
 %% it: the frame is admitted to the hold table (yuzu_gw_guardian_store, owned by
 %% the supervisor, in the CALLING process) and the upstream is woken with a cast
 %% that carries the sequence number, never the frame. An admitted frame is counted
-%% accepted and stays held until it is delivered or counted lost (see "Guardian
+%% accepted and stays held until it is delivered or given up (see "Guardian
 %% forwards: the hold"); a refusal (too_large, queue_full, bytes_full, agent_full, or
-%% unavailable when the table does not exist) is counted lost at once and never
-%% evicts a held entry. AgentId is gateway-asserted by the caller (the agent's
+%% unavailable when the table does not exist) is counted at once, on the counter its
+%% reason has in the give-up table (yuzu_gw_guardian), and never evicts a held entry. AgentId is gateway-asserted by the caller (the agent's
 %% bound stream identity) and is NEVER taken from the forwarded frame.
 -spec forward_guardian_message(binary(), map()) -> ok.
 forward_guardian_message(AgentId, ResponseFrame) ->
@@ -1203,9 +1208,7 @@ forward_guardian_message(AgentId, ResponseFrame) ->
             gen_server:cast(?SERVER, {guardian_wake, Seq, AgentId});
         {error, Reason} ->
             log_guardian_refusal(AgentId, Reason),
-            telemetry:execute([yuzu, gw, guardian, forward_lost], #{count => 1},
-                              #{reason => Reason}),
-            ok
+            yuzu_gw_guardian:give_up(AgentId, Reason)
     end.
 
 %% A frame over the size cap is a fault of that agent's build or a hostile peer, so
@@ -4686,7 +4689,7 @@ guardian_leave(AgentId, Seq, Outcome, #state{gq = Q, gfails = Fails, gfirst = Fi
 
 %% The same, counted lost with Reason.
 guardian_lost(AgentId, Seq, Reason, State) ->
-    telemetry:execute([yuzu, gw, guardian, forward_lost], #{count => 1}, #{reason => Reason}),
+    ok = yuzu_gw_guardian:give_up(AgentId, Reason),
     guardian_leave(AgentId, Seq, retired, State).
 
 %%%-------------------------------------------------------------------
@@ -4706,7 +4709,7 @@ guardian_lost(AgentId, Seq, Reason, State) ->
 %%%     applicable, nothing is persisted. A restart of this process keeps the table
 %%%     and the stamps; a restart of the node loses both together.
 %%%  4. Alarm on a refused pass: not applicable, because no pass is refused. What
-%%%     expires is counted per entry (forward_lost, reason ttl) and the age of the
+%%%     expires is counted per entry (forward_returned, reason ttl) and the age of the
 %%%     oldest held entry is a gauge, so a sweep that falls behind is visible.
 %%%  5. Batching. A pass runs in time slices (GUARDIAN_SLICE_US of work, at most
 %%%     GUARDIAN_SLICE_MAX entries as a safety bound) and goes on in a self-sent
@@ -4756,7 +4759,7 @@ guardian_sweep(Now, Deadline, Left, #state{gq = Q, gfails = Fails, gfirst = Firs
     case yuzu_gw_guardian_store:oldest_idle() of
         none ->
             {done, State};
-        {Seq, _AgentId, Admitted, _InFlight} ->
+        {Seq, AgentId, Admitted, _InFlight} ->
             case yuzu_gw_guardian_store:expired(Admitted, Now) of
                 false ->
                     {done, State};
@@ -4771,8 +4774,7 @@ guardian_sweep(Now, Deadline, Left, #state{gq = Q, gfails = Fails, gfirst = Firs
                             {done, State};
                         {ok, Q2} ->
                             ok = yuzu_gw_guardian_store:delete(Seq),
-                            telemetry:execute([yuzu, gw, guardian, forward_lost],
-                                              #{count => 1}, #{reason => ttl}),
+                            ok = yuzu_gw_guardian:give_up(AgentId, ttl),
                             State1 = State#state{gq = Q2, gfails = maps:remove(Seq, Fails),
                                                  gfirst = maps:remove(Seq, First)},
                             case erlang:monotonic_time(microsecond) >= Deadline of
@@ -4801,6 +4803,7 @@ recover_guardian(#state{gq = Q0} = State) ->
                   case InFlight andalso Attempts >= ?GUARDIAN_CRASH_LIMIT of
                       true ->
                           ok = yuzu_gw_guardian_store:delete(Seq),
+                          ok = yuzu_gw_guardian:give_up(AgentId, crashed),
                           {QAcc, R, L + 1};
                       false ->
                           _ = yuzu_gw_guardian_store:release(Seq, Attempts),
@@ -4811,11 +4814,6 @@ recover_guardian(#state{gq = Q0} = State) ->
     case Recovered of
         0 -> ok;
         _ -> telemetry:execute([yuzu, gw, guardian, forward_recovered], #{count => Recovered}, #{})
-    end,
-    case Lost of
-        0 -> ok;
-        _ -> telemetry:execute([yuzu, gw, guardian, forward_lost], #{count => Lost},
-                               #{reason => crashed})
     end,
     case Recovered + Lost of
         0 -> ok;

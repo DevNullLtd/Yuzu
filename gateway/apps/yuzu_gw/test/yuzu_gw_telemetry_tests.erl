@@ -222,9 +222,20 @@ guardian_hold_series_test_() ->
             || R <- [<<"transport">>, <<"timeout">>, <<"status">>, <<"unacknowledged">>,
                      <<"stream_limit">>, <<"crashed">>]],
            [?assertNotEqual(undefined,
+                            prometheus_counter:value(yuzu_gw_guardian_forward_returned_total, [R]))
+            || R <- [<<"ttl">>, <<"attempts">>, <<"crashed">>, <<"queue_full">>,
+                     <<"bytes_full">>, <<"agent_full">>]],
+           [?assertNotEqual(undefined,
                             prometheus_counter:value(yuzu_gw_guardian_forward_lost_total, [R]))
-            || R <- [<<"queue_full">>, <<"bytes_full">>, <<"agent_full">>, <<"too_large">>, <<"unavailable">>,
-                     <<"ttl">>, <<"attempts">>, <<"rejected">>, <<"crashed">>]],
+            || R <- [<<"poison">>, <<"rejected">>, <<"too_large">>, <<"unavailable">>]],
+           %% a reason is on one counter only: the other has no series for it
+           [?assertEqual(undefined,
+                         prometheus_counter:value(yuzu_gw_guardian_forward_lost_total, [R]))
+            || R <- [<<"ttl">>, <<"attempts">>, <<"crashed">>, <<"queue_full">>,
+                     <<"bytes_full">>, <<"agent_full">>]],
+           [?assertEqual(undefined,
+                         prometheus_counter:value(yuzu_gw_guardian_forward_returned_total, [R]))
+            || R <- [<<"poison">>, <<"rejected">>, <<"too_large">>, <<"unavailable">>]],
            [?assertNotEqual(undefined,
                             prometheus_counter:value(yuzu_gw_guardian_forward_dropped_total, [R]))
             || R <- [<<"circuit_open">>, <<"at_capacity">>]],
@@ -254,17 +265,20 @@ guardian_hold_series_test_() ->
            B1 = C(yuzu_gw_guardian_forward_accepted_total, []),
            B2 = C(yuzu_gw_guardian_forward_delivered_total, []),
            B3 = C(yuzu_gw_guardian_forward_retried_total, [<<"timeout">>]),
-           B4 = C(yuzu_gw_guardian_forward_lost_total, [<<"ttl">>]),
+           B4 = C(yuzu_gw_guardian_forward_returned_total, [<<"ttl">>]),
+           B4b = C(yuzu_gw_guardian_forward_lost_total, [<<"rejected">>]),
            B5 = C(yuzu_gw_guardian_forward_recovered_total, []),
            Ev(forward_accepted, #{}),
            Ev(forward_delivered, #{}),
            Ev(forward_retried, #{reason => timeout}),
-           Ev(forward_lost, #{reason => ttl}),
+           Ev(forward_returned, #{reason => ttl}),
+           Ev(forward_lost, #{reason => rejected}),
            Ev(forward_recovered, #{}),
            ?assertEqual(B1 + 1, C(yuzu_gw_guardian_forward_accepted_total, [])),
            ?assertEqual(B2 + 1, C(yuzu_gw_guardian_forward_delivered_total, [])),
            ?assertEqual(B3 + 1, C(yuzu_gw_guardian_forward_retried_total, [<<"timeout">>])),
-           ?assertEqual(B4 + 1, C(yuzu_gw_guardian_forward_lost_total, [<<"ttl">>])),
+           ?assertEqual(B4 + 1, C(yuzu_gw_guardian_forward_returned_total, [<<"ttl">>])),
+           ?assertEqual(B4b + 1, C(yuzu_gw_guardian_forward_lost_total, [<<"rejected">>])),
            ?assertEqual(B5 + 1, C(yuzu_gw_guardian_forward_recovered_total, []))
        end},
       {"a reason outside the closed set folds into unknown and makes no series of its own",
@@ -272,7 +286,14 @@ guardian_hold_series_test_() ->
            assert_folds_into_unknown([yuzu, gw, guardian, forward_lost],
                                      yuzu_gw_guardian_forward_lost_total,
                                      [#{reason => <<"shutdown">>}, #{reason => <<"encode">>},
-                                      #{}, #{reason => {not_a, label}}]),
+                                      #{}, #{reason => {not_a, label}},
+                                      %% a reason of the other counter is not one of this one
+                                      #{reason => ttl}]),
+           assert_folds_into_unknown([yuzu, gw, guardian, forward_returned],
+                                     yuzu_gw_guardian_forward_returned_total,
+                                     [#{reason => <<"shutdown">>}, #{reason => <<"encode">>},
+                                      #{}, #{reason => {not_a, label}},
+                                      #{reason => rejected}]),
            assert_folds_into_unknown([yuzu, gw, guardian, forward_retried],
                                      yuzu_gw_guardian_forward_retried_total,
                                      [#{reason => <<"other">>}, #{}])

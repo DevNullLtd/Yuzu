@@ -55,6 +55,7 @@
     [yuzu, gw, guardian, forward_accepted],
     [yuzu, gw, guardian, forward_delivered],
     [yuzu, gw, guardian, forward_retried],
+    [yuzu, gw, guardian, forward_returned],
     [yuzu, gw, guardian, forward_lost],
     [yuzu, gw, guardian, forward_recovered],
     [yuzu, gw, guardian, forward_held],
@@ -356,10 +357,13 @@ handle_event([yuzu, gw, upstream, notify_coalesced], #{count := N}, _Meta, _Conf
 
 %% Guardian side-channel forwarding (the hold, yuzu_gw_upstream). `forward_accepted`
 %% counts a forward admitted to the hold table; every admitted forward ends as
-%% `forward_delivered` or `forward_lost` (reason ttl, attempts, rejected, crashed) or
-%% is still held, so accepted = delivered + those losses + held. A refusal at
-%% admission (queue_full, bytes_full, agent_full, too_large, unavailable) is `forward_lost` too
-%% but was never accepted. `forward_retried` counts sends that failed and were held
+%% `forward_delivered`, `forward_returned` (reason ttl, attempts, crashed: the agent
+%% will send it again) or `forward_lost` (reason rejected, poison: gone) or is still
+%% held, so accepted = delivered + returned + lost (those reasons) + held. A refusal at
+%% admission is counted too, but was never accepted: queue_full, bytes_full and
+%% agent_full as `forward_returned`, too_large and unavailable as `forward_lost`. Which
+%% reason is on which counter is the give-up table in yuzu_gw_guardian, the one source
+%% of both label sets below. `forward_retried` counts sends that failed and were held
 %% again. `forward_recovered` counts held forwards indexed again after a restart of
 %% the upstream process. `forward_held` carries the hold's four gauges. The label
 %% values are closed sets: anything else folds to "unknown".
@@ -372,6 +376,10 @@ handle_event([yuzu, gw, guardian, forward_delivered], #{count := N}, _Meta, _Con
 handle_event([yuzu, gw, guardian, forward_retried], #{count := N}, Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_forward_retried_total,
                            [closed(maps:get(reason, Meta, unknown), guardian_retry_reasons())], N);
+
+handle_event([yuzu, gw, guardian, forward_returned], #{count := N}, Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_forward_returned_total,
+                           [closed(maps:get(reason, Meta, unknown), guardian_returned_reasons())], N);
 
 handle_event([yuzu, gw, guardian, forward_lost], #{count := N}, Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_forward_lost_total,
@@ -388,7 +396,7 @@ handle_event([yuzu, gw, guardian, forward_held],
     prometheus_gauge:set(yuzu_gw_guardian_forward_oldest_age_seconds, [], Oldest),
     prometheus_gauge:set(yuzu_gw_guardian_forward_window, [], Window);
 
-%% Superseded by forward_lost: nothing emits it any more, the handler stays so a
+%% Superseded by forward_returned and forward_lost: nothing emits it any more, the handler stays so a
 %% test or an older producer's event is still counted.
 
 handle_event([yuzu, gw, guardian, forward_dropped], #{count := N}, Meta, _Config) ->
@@ -778,11 +786,12 @@ notify_events()       -> [connected, disconnected].
 notify_lost_reasons() -> [at_capacity, evicted, rejected, crashed, shutdown, unacknowledged].
 
 %% The closed label sets of the Guardian hold's counters. A retry's reason says why
-%% the send failed; a loss's reason says why the forward was given up (the first five
-%% are refusals at admission: lost but never accepted).
+%% the send failed; a give-up's reason says why the forward was given up. The two
+%% give-up sets are the give-up table of yuzu_gw_guardian, which says which counter a
+%% reason is on (and which are refusals at admission, never accepted).
 guardian_retry_reasons() -> [transport, timeout, status, unacknowledged, stream_limit, crashed].
-guardian_lost_reasons() -> [queue_full, bytes_full, agent_full, too_large, unavailable,
-                            ttl, attempts, rejected, crashed].
+guardian_returned_reasons() -> yuzu_gw_guardian:returned_reasons().
+guardian_lost_reasons() -> yuzu_gw_guardian:lost_reasons().
 
 %% NOTIFY-ACK workstream (#5695): how a notice awaiting a resend ended.
 notify_unacked_outcomes() -> [acknowledged, superseded, session_gone, lost].
@@ -1015,9 +1024,10 @@ metric_specs() ->
             {name, yuzu_gw_guardian_forward_accepted_total},
             {labels, []},
             {help, "Guardian drift-event forwards admitted to the gateway's hold. "
-                   "Each ends as delivered or lost (ttl, attempts, rejected, crashed) "
-                   "or is still held: accepted = delivered + those losses + held. A "
-                   "refusal at admission is lost but never accepted"}]},
+                   "Each ends as delivered, returned (ttl, attempts, crashed), lost "
+                   "(rejected, poison) or is still held: accepted = delivered + held + "
+                   "returned + lost over those reasons. A refusal at admission is "
+                   "counted too, but was never accepted"}]},
         {counter, [
             {name, yuzu_gw_guardian_forward_delivered_total},
             {labels, []},
@@ -1029,18 +1039,29 @@ metric_specs() ->
             {help, "Guardian forward sends that failed and were held again, by reason "
                    "(transport, timeout, status, unacknowledged, stream_limit, crashed)"}]},
         {counter, [
+            {name, yuzu_gw_guardian_forward_returned_total},
+            {labels, [reason]},
+            {help, "Guardian forwards the gateway gave up on that the agent will send "
+                   "again, by reason: ttl (held too long), attempts (8 counted failures: "
+                   "an answered error, a timeout or an unacknowledged answer, counted "
+                   "while some upstream call was succeeding and either another agent's "
+                   "forward was delivered after the entry's first failed try or no other "
+                   "agent has a failing head) and crashed (the send's worker died, or "
+                   "this process restarted with the send in flight, twice over), which "
+                   "ended an accepted forward; and queue_full, bytes_full and agent_full "
+                   "(one agent's entries or its share of the bytes), refusals at "
+                   "admission that were never accepted. Only an agent that keeps its own "
+                   "copy sends the report again. Not a loss by itself"}]},
+        {counter, [
             {name, yuzu_gw_guardian_forward_lost_total},
             {labels, [reason]},
-            {help, "Guardian forwards the gateway gave up on, by reason: queue_full, "
-                   "bytes_full, agent_full (one agent's entries or its share of the bytes), too_large (a report over 128 KiB: its payload, or the whole frame past 128 KiB plus 4 KiB) and unavailable (refused at admission, never "
-                   "accepted), ttl (held too long), attempts (8 counted failures: an "
-                   "answered error, a timeout or an unacknowledged answer, counted while some "
-                   "upstream call was succeeding and either another agent's forward was "
-                   "delivered after the entry's first failed try or no other agent has a "
-                   "failing head), rejected (the server says the request is wrong), "
-                   "crashed (the send's worker died, or this process restarted with the send in "
-                   "flight, twice over). Any increase means a "
-                   "Guardian event did not reach the server"}]},
+            {help, "Guardian forwards the gateway gave up on for good, by reason: "
+                   "rejected (the server says the request is wrong), poison (other "
+                   "agents' deliveries show the report itself is the problem) and "
+                   "unavailable and too_large (a report over 128 KiB: its payload, or the "
+                   "whole frame past 128 KiB plus 4 KiB), refusals at admission that were "
+                   "never accepted. Any increase means a Guardian event did not reach the "
+                   "server"}]},
         {counter, [
             {name, yuzu_gw_guardian_forward_recovered_total},
             {labels, []},
@@ -1050,7 +1071,8 @@ metric_specs() ->
         {counter, [
             {name, yuzu_gw_guardian_forward_dropped_total},
             {labels, [reason]},
-            {help, "Superseded by yuzu_gw_guardian_forward_lost_total: kept so an "
+            {help, "Superseded by yuzu_gw_guardian_forward_returned_total and "
+                   "yuzu_gw_guardian_forward_lost_total: kept so an "
                    "existing dashboard does not break, created at 0 and no longer "
                    "incremented (reason: circuit_open | at_capacity)"}]},
         {gauge, [
@@ -1855,6 +1877,8 @@ seed_metrics() ->
               yuzu_gw_guardian_forward_recovered_total]],
     [prometheus_counter:inc(yuzu_gw_guardian_forward_retried_total, [atom_to_binary(R, utf8)], 0)
      || R <- guardian_retry_reasons()],
+    [prometheus_counter:inc(yuzu_gw_guardian_forward_returned_total, [atom_to_binary(R, utf8)], 0)
+     || R <- guardian_returned_reasons()],
     [prometheus_counter:inc(yuzu_gw_guardian_forward_lost_total, [atom_to_binary(R, utf8)], 0)
      || R <- guardian_lost_reasons()],
     [prometheus_gauge:set(G, [], 0)

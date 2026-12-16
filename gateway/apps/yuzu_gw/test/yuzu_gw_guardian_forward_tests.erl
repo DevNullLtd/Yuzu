@@ -35,8 +35,8 @@
                guardian_hold_max, guardian_hold_max_bytes, guardian_hold_max_per_agent,
                guardian_hold_ttl_ms, upstream_idle_probe, upstream_rpc_timeout_ms,
                upstream_client]).
--define(EVENTS, [forward_accepted, forward_delivered, forward_retried, forward_lost,
-                 forward_recovered, forward_held, forward_dropped]).
+-define(EVENTS, [forward_accepted, forward_delivered, forward_retried, forward_returned,
+                 forward_lost, forward_recovered, forward_held, forward_dropped]).
 %% Mirror of yuzu_gw_upstream's ?GUARDIAN_ANSWERED_LIMIT and ?MAX_GUARDIAN_INFLIGHT.
 -define(ANSWERED_LIMIT, 8).
 -define(MAX_INFLIGHT, 50).
@@ -130,11 +130,13 @@ guardian_forward_test_() ->
       {"one send in flight per agent, in order, and a failed head is resent before the rest",
        {timeout, 30, fun per_agent_order_with_a_retry/0}},
       {"agents are served in turn", {timeout, 30, fun agents_are_served_in_turn/0}},
-      {"a refusal is lost at the caller with its reason, never evicts, and is never accepted",
+      {"a refusal is counted at the caller on its reason's counter (returned or lost), never evicts, and is never accepted",
        {timeout, 30, fun refusals_are_lost_not_accepted/0}},
-      {"a refusal without a table is lost as unavailable", fun unavailable_without_a_table/0},
-      {"the counters balance: accepted = delivered + post-admission losses + held",
+      {"a refusal without a table is counted lost as unavailable", fun unavailable_without_a_table/0},
+      {"the counters balance: accepted = delivered + held + returned + lost over the post-admission reasons",
        {timeout, 60, fun counters_balance_through_a_mixed_run/0}},
+      {"the split counters balance through a mixed run: delivered, returned (ttl), lost (rejected) and a refusal (too_large)",
+       {timeout, 60, fun split_counters_balance_through_a_mixed_run/0}},
       {"a Guardian result feeds its endpoint's breaker; an unacknowledged answer does not; a single half_open endpoint is not decided by one",
        {timeout, 30, fun guardian_results_feed_the_breaker/0}},
       {"the wake-up carries no frame and the held frames are not in the state",
@@ -345,6 +347,9 @@ c(Name) ->
 c(Name, Reason) ->
     case ets:lookup(?CNT, {Name, Reason}) of [{_, N}] -> N; [] -> 0 end.
 
+%% Every give-up so far, on either counter and for every reason.
+given_up() -> c(forward_returned) + c(forward_lost).
+
 calls() -> ets:lookup_element(?CNT, calls, 2).
 calls_of(Agent) -> [F || {_, A, F} <- ets:tab2list(?CALLS), A =:= Agent].
 call_log() -> [{A, F} || {_, A, F} <- ets:tab2list(?CALLS)].
@@ -370,13 +375,15 @@ wait_until(Pred, Left) ->
 
 await(Pred) -> ?assertEqual(ok, wait_until(Pred)).
 
-%% accepted = delivered + lost for a reason that follows admission + held. Read with
-%% the upstream process suspended, so no handler is half done.
+%% accepted = delivered + held + every give-up whose reason follows admission, on either
+%% counter (the give-up table says which reasons those are). Read with the upstream
+%% process suspended, so no handler is half done.
 balance() ->
     ok = sys:suspend(yuzu_gw_upstream),
     try
-        Lost = lists:sum([c(forward_lost, R) || R <- [ttl, attempts, rejected, crashed]]),
-        {c(forward_accepted), c(forward_delivered) + Lost + held()}
+        GivenUp = lists:sum([c(forward_returned, R) + c(forward_lost, R)
+                             || R <- yuzu_gw_guardian:after_acceptance_reasons()]),
+        {c(forward_accepted), c(forward_delivered) + GivenUp + held()}
     after
         ok = sys:resume(yuzu_gw_upstream)
     end.
@@ -474,7 +481,7 @@ delivered_once() ->
     ?assertEqual(1, c(forward_accepted)),
     ?assertEqual([{<<"agent-1">>, frame(1)}], call_log()),
     await(fun() -> held() =:= 0 end),
-    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(0, given_up()),
     ?assertEqual(0, c(forward_dropped)),
     assert_balanced().
 
@@ -492,7 +499,7 @@ held_at_the_limit_then_delivered() ->
     %% the 51st is held: nothing is dropped, the in-flight count is the limit
     ?assertEqual(?MAX_INFLIGHT + 1, c(forward_accepted)),
     ?assertEqual(?MAX_INFLIGHT, calls()),
-    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(0, given_up()),
     ?assertEqual(0, c(forward_dropped)),
     ?assertEqual(?MAX_INFLIGHT + 1, held()),
     ?assertEqual(?MAX_INFLIGHT, map_size(up_get(guardian_pids))),
@@ -514,7 +521,7 @@ open_holds_half_open_single_endpoint_drains() ->
     ?assertEqual(5, c(forward_accepted)),
     ?assertEqual(0, calls()),
     ?assertEqual(5, held()),
-    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(0, given_up()),
     %% half_open with one endpoint: every call passes, so the hold drains, and the
     %% breaker is exactly where it was.
     half_open(),
@@ -567,7 +574,7 @@ multi_endpoint_half_open_sends_one_probe() ->
     ep_behave(fun(_E, _N, _A, _F) -> acked() end),
     release_blocked_ep(),
     await(fun() -> expedite(), held() =:= 0 end),
-    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(0, given_up()),
     assert_balanced().
 
 %% CH-7b (sec8-1): as CH-7, but every held entry was sent before (Tried 1, as the
@@ -604,7 +611,7 @@ retried_entries_do_not_starve_the_second_endpoint_probe() ->
     await(fun() -> expedite(), held() =:= 0 end),
     ?assertEqual(ok, wait_until(fun() -> c(forward_delivered) =:= 4 end, 10000)),
     [{e1_calls, 1}] = ets:lookup(?CNT, e1_calls),
-    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(0, given_up()),
     assert_balanced().
 
 entered_ep() ->
@@ -663,7 +670,7 @@ dead_endpoint_does_not_starve_the_drain() ->
     [fwd(agent(I), I) || I <- lists:seq(1, Total)],
     ?assertEqual(ok, wait_until(fun() -> c(forward_delivered) =:= Total end, 30000)),
     await(fun() -> held() =:= 0 end),
-    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(0, given_up()),
     ?assertEqual([closed, open], [ep_state(1), ep_state(2)]),
     ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
     %% no send went to B once it had opened: only the sends of the first window
@@ -761,7 +768,7 @@ retried_after_a_failure() ->
     await(fun() -> c(forward_delivered) =:= 1 end),
     ?assertEqual(2, calls()),
     ?assertEqual([frame(1), frame(1)], calls_of(agent(1))),
-    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(0, given_up()),
     await(fun() -> held() =:= 0 end),
     assert_balanced().
 
@@ -786,7 +793,7 @@ unacknowledged_is_retried_without_a_limit() ->
          await(fun() -> c(forward_retried, unacknowledged) >= I end),
          expedite()
      end || I <- lists:seq(1, ?ANSWERED_LIMIT + 4)],
-    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(0, given_up()),
     ?assertEqual(1, held()),
     behave(fun(_, _, _) -> acked() end),
     expedite(),
@@ -809,8 +816,8 @@ unacknowledged_poison_ends_as_attempts() ->
          await(fun() -> c(forward_retried, unacknowledged) >= I end),
          expedite()
      end || I <- lists:seq(1, ?ANSWERED_LIMIT - 1)],
-    ?assertEqual(0, c(forward_lost, attempts)),
-    await(fun() -> c(forward_lost, attempts) =:= 1 end),
+    ?assertEqual(0, c(forward_returned, attempts)),
+    await(fun() -> c(forward_returned, attempts) =:= 1 end),
     ?assertEqual(?ANSWERED_LIMIT, length(calls_of(<<"agent-poison">>))),
     await(fun() -> held() =:= 0 end),
     assert_balanced().
@@ -854,7 +861,7 @@ transport_failures_have_no_attempt_limit() ->
          await(fun() -> c(forward_retried) >= I end),
          expedite()
      end || I <- lists:seq(1, ?ANSWERED_LIMIT * 2)],
-    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(0, given_up()),
     ?assertEqual(1, held()),
     [?assert(c(forward_retried, R) >= 1) || R <- [transport, stream_limit]].
 
@@ -879,8 +886,8 @@ timeout_poison_ends_as_attempts() ->
          ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
          expedite()
      end || I <- lists:seq(1, ?ANSWERED_LIMIT - 1)],
-    ?assertEqual(0, c(forward_lost, attempts)),
-    await(fun() -> c(forward_lost, attempts) =:= 1 end),
+    ?assertEqual(0, c(forward_returned, attempts)),
+    await(fun() -> c(forward_returned, attempts) =:= 1 end),
     ?assertEqual(?ANSWERED_LIMIT, length(calls_of(<<"agent-poison">>))),
     await(fun() -> held() =:= 0 end),
     %% eight halvings left the window at one; deliveries regrow it
@@ -903,7 +910,7 @@ counted_failures_in_an_outage_have_no_limit() ->
          await(fun() -> c(forward_retried) >= I end),
          expedite()
      end || I <- lists:seq(1, ?ANSWERED_LIMIT * 2)],
-    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(0, given_up()),
     ?assertEqual(1, held()),
     [?assert(c(forward_retried, R) >= 1) || R <- [timeout, unacknowledged, status]].
 
@@ -923,9 +930,9 @@ poison_with_a_success_by(SuccessFun) ->
          await(fun() -> c(forward_retried, timeout) >= I end),
          expedite()
      end || I <- lists:seq(1, ?ANSWERED_LIMIT - 1)],
-    ?assertEqual(0, c(forward_lost, attempts)),
+    ?assertEqual(0, c(forward_returned, attempts)),
     ?assertEqual(1, held()),
-    await(fun() -> c(forward_lost, attempts) =:= 1 end),
+    await(fun() -> c(forward_returned, attempts) =:= 1 end),
     ?assertEqual(?ANSWERED_LIMIT, length(calls_of(<<"agent-poison">>))),
     ?assertEqual(0, c(forward_delivered)),
     await(fun() -> held() =:= 0 end),
@@ -962,7 +969,7 @@ a_stale_success_is_an_outage() ->
          await(fun() -> c(forward_retried, timeout) >= I end),
          expedite()
      end || I <- lists:seq(1, ?ANSWERED_LIMIT + 3)],
-    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(0, given_up()),
     ?assertEqual(1, held()).
 
 answered_errors_hit_the_attempt_limit_only_when_healthy() ->
@@ -981,9 +988,9 @@ answered_errors_hit_the_attempt_limit_only_when_healthy() ->
          await(fun() -> c(forward_retried, status) >= I end),
          expedite()
      end || I <- lists:seq(1, ?ANSWERED_LIMIT - 1)],
-    ?assertEqual(0, c(forward_lost, attempts)),
+    ?assertEqual(0, c(forward_returned, attempts)),
     ?assertEqual(1, held()),
-    await(fun() -> c(forward_lost, attempts) =:= 1 end),
+    await(fun() -> c(forward_returned, attempts) =:= 1 end),
     ?assertEqual(?ANSWERED_LIMIT, length(calls_of(<<"agent-poison">>))),
     await(fun() -> held() =:= 0 end),
     assert_balanced().
@@ -1011,7 +1018,7 @@ shared_failure_is_not_a_poison_frame() ->
          await(fun() -> map_size(up_get(guardian_pids)) =:= 0 end),
          expedite()
      end || I <- lists:seq(1, ?ANSWERED_LIMIT + 3)],
-    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(0, given_up()),
     ?assertEqual(3, held()),
     %% a first failure may be charged before the others have failed, never more than a few
     ?assert(lists:all(fun(N) -> N < ?ANSWERED_LIMIT end, maps:values(up_get(gfails)))),
@@ -1035,10 +1042,10 @@ poison_among_delivering_agents_ends_as_attempts() ->
            end),
     fwd(<<"agent-poison-1">>, 91),
     fwd(<<"agent-poison-2">>, 92),
-    Events = fun() -> c(forward_retried, timeout) + c(forward_lost, attempts) end,
+    Events = fun() -> c(forward_retried, timeout) + c(forward_returned, attempts) end,
     Round = fun Loop(I) when I > 40 -> ok;
                 Loop(I) ->
-                    case c(forward_lost, attempts) of
+                    case c(forward_returned, attempts) of
                         2 -> ok;
                         _ ->
                             Before = Events(),
@@ -1050,7 +1057,7 @@ poison_among_delivering_agents_ends_as_attempts() ->
                     end
             end,
     Round(1),
-    ?assertEqual(2, c(forward_lost, attempts)),
+    ?assertEqual(2, c(forward_returned, attempts)),
     await(fun() -> held() =:= 0 end),
     ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
     assert_balanced().
@@ -1064,7 +1071,7 @@ answered_errors_in_an_outage_have_no_limit() ->
          await(fun() -> c(forward_retried, status) >= I end),
          expedite()
      end || I <- lists:seq(1, ?ANSWERED_LIMIT + 3)],
-    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(0, given_up()),
     ?assertEqual(1, held()).
 
 worker_death_then_crashed() ->
@@ -1072,9 +1079,9 @@ worker_death_then_crashed() ->
     fwd(agent(1), 1),
     await(fun() -> c(forward_retried, crashed) =:= 1 end),
     ?assertEqual(1, held()),
-    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(0, given_up()),
     expedite(),
-    await(fun() -> c(forward_lost, crashed) =:= 1 end),
+    await(fun() -> c(forward_returned, crashed) =:= 1 end),
     await(fun() -> held() =:= 0 end),
     ?assertEqual(2, calls()),
     assert_balanced().
@@ -1113,8 +1120,8 @@ upstream_kill_leaves_no_worker() ->
     behave(fun(_, _, _) -> acked() end),
     start_upstream(),
     await(fun() -> held() =:= 0 end),
-    ?assertEqual(10, c(forward_delivered) + c(forward_lost, crashed)),
-    ?assert(c(forward_lost, crashed) >= 1),
+    ?assertEqual(10, c(forward_delivered) + c(forward_returned, crashed)),
+    ?assert(c(forward_returned, crashed) >= 1),
     assert_balanced().
 
 kill_upstream() ->
@@ -1143,7 +1150,7 @@ hung_worker_is_killed_and_the_sweep_goes_on() ->
      end || I <- [2, 3]],
     barrier(),
     yuzu_gw_upstream ! guardian_tick,
-    await(fun() -> c(forward_lost, ttl) =:= 2 end),
+    await(fun() -> c(forward_returned, ttl) =:= 2 end),
     ?assert(is_process_alive(W)),
     ?assertEqual(1, held()),
     %% the deadline: the worker is killed, the send counts as a timeout
@@ -1151,7 +1158,7 @@ hung_worker_is_killed_and_the_sweep_goes_on() ->
     await(fun() -> c(forward_retried, timeout) =:= 1 end),
     await(fun() -> map_size(up_get(guardian_pids)) =:= 0 end),
     yuzu_gw_upstream ! guardian_tick,
-    await(fun() -> c(forward_lost, ttl) =:= 3 end),
+    await(fun() -> c(forward_returned, ttl) =:= 3 end),
     await(fun() -> held() =:= 0 end),
     assert_balanced().
 
@@ -1161,7 +1168,7 @@ ttl_at_dequeue() ->
     {ok, Seq} = yuzu_gw_guardian_store:admit(agent(1), frame(1), Old),
     telemetry:execute([yuzu, gw, guardian, forward_accepted], #{count => 1}, #{}),
     gen_server:cast(yuzu_gw_upstream, {guardian_wake, Seq, agent(1)}),
-    await(fun() -> c(forward_lost, ttl) =:= 1 end),
+    await(fun() -> c(forward_returned, ttl) =:= 1 end),
     barrier(),
     ?assertEqual(0, calls()),
     ?assertEqual(0, held()),
@@ -1182,7 +1189,7 @@ ttl_sweep_while_open() ->
     barrier(),
     ?assertEqual(4, held()),
     yuzu_gw_upstream ! guardian_tick,
-    await(fun() -> c(forward_lost, ttl) =:= 3 end),
+    await(fun() -> c(forward_returned, ttl) =:= 3 end),
     barrier(),
     ?assertEqual(1, held()),
     ?assertEqual(0, calls()),
@@ -1200,15 +1207,15 @@ ttl_sweep_burst_clears_in_slices() ->
     fwd(agent(Total + 1), Total + 1),
     barrier(),
     yuzu_gw_upstream ! guardian_tick,
-    await(fun() -> c(forward_lost, ttl) =:= Total end),
+    await(fun() -> c(forward_returned, ttl) =:= Total end),
     await(fun() -> up_get(gsweep) =:= false end),
     %% the fresh one is held, nothing was sent, the caps are free again
     ?assertEqual(1, held()),
     ?assertEqual(0, calls()),
-    ?assertEqual(Total, c(forward_lost, ttl)),
+    ?assertEqual(Total, c(forward_returned, ttl)),
     fwd(agent(Total + 2), Total + 2),
     ?assertEqual(Total + 2, c(forward_accepted)),
-    ?assertEqual(0, c(forward_lost, queue_full)),
+    ?assertEqual(0, c(forward_returned, queue_full)),
     barrier(),
     ?assertEqual(2, held()),
     assert_balanced().
@@ -1234,7 +1241,7 @@ sweep_chain_is_never_duplicated() ->
         ?assert(Slices =< Total + 1),
         ?assertEqual(false, element(up_index(gsweep), SEnd)),
         ?assertEqual(0, queued(guardian_sweep_continue)),
-        ?assertEqual(Total, c(forward_lost, ttl)),
+        ?assertEqual(Total, c(forward_returned, ttl)),
         ?assertEqual(0, held())
     after
         ok = sys:resume(yuzu_gw_upstream)
@@ -1285,7 +1292,7 @@ dequeue_expiry_is_sliced() ->
         ?assert(Slices >= 2),
         ?assert(Slices =< Total + 1),
         ?assertEqual(false, element(up_index(gdrain_cont), SEnd)),
-        ?assertEqual(Total, c(forward_lost, ttl)),
+        ?assertEqual(Total, c(forward_returned, ttl)),
         ?assertEqual(0, held()),
         ?assertEqual(0, calls()),
         ?assertEqual(#{}, element(up_index(guardian_pids), SEnd))
@@ -1431,7 +1438,9 @@ refusals_are_lost_not_accepted() ->
     Before = yuzu_gw_guardian_store:scan(),
     [fwd(Agent, N) || N <- lists:seq(17, 22)],
     ?assertEqual(16, c(forward_accepted)),
-    ?assertEqual(6, c(forward_lost, agent_full)),
+    ?assertEqual(6, c(forward_returned, agent_full)),
+    %% a refusal that the agent can be asked to send again is returned, never lost
+    ?assertEqual(0, c(forward_lost)),
     ?assertEqual(0, c(forward_dropped)),
     %% no held entry was touched
     Seqs = fun(Es) -> [{maps:get(seq, E), maps:get(frame, E)} || E <- Es] end,
@@ -1453,7 +1462,7 @@ refusals_are_lost_not_accepted() ->
     Big = #{plugin => <<"__guard__">>, payload => <<1>>, output => binary:copy(<<0>>, 900000)},
     ok = yuzu_gw_upstream:forward_guardian_message(<<"b1">>, Big),
     ok = yuzu_gw_upstream:forward_guardian_message(<<"b2">>, Big),
-    ?assertEqual(1, c(forward_lost, bytes_full)).
+    ?assertEqual(1, c(forward_returned, bytes_full)).
 
 %% CH-5 (sec-1 fairness): with the breaker open nothing drains, so the hold fills. One
 %% agent of 100 KiB frames takes only its own byte share (1/16 of the budget, never below
@@ -1476,9 +1485,9 @@ byte_hog_is_refused_others_accepted() ->
     [fwd(A, 1) || A <- Others],
     barrier(),
     ?assertEqual(Fit + 10, c(forward_accepted)),
-    ?assertEqual(4, c(forward_lost, agent_full)),
-    ?assertEqual(0, c(forward_lost, bytes_full)),
-    ?assertEqual(0, c(forward_lost, queue_full)),
+    ?assertEqual(4, c(forward_returned, agent_full)),
+    ?assertEqual(0, c(forward_returned, bytes_full)),
+    ?assertEqual(0, c(forward_returned, queue_full)),
     ?assertEqual(Fit, yuzu_gw_guardian_store:agent_count(Hog)),
     ?assert(yuzu_gw_guardian_store:agent_bytes(Hog) =< Share),
     ?assertEqual([1 || _ <- Others], [yuzu_gw_guardian_store:agent_count(A) || A <- Others]),
@@ -1524,7 +1533,7 @@ payload_over_the_cap_is_refused_as_too_large() ->
     ok = yuzu_gw_upstream:forward_guardian_message(agent(2), Frame(Cap)),
     await(fun() -> c(forward_delivered) =:= 1 end),
     ?assertEqual(1, c(forward_accepted)),
-    ?assertEqual(3, c(forward_lost)),
+    ?assertEqual(3, given_up()),
     ?assertEqual(1, calls()),
     assert_balanced().
 
@@ -1618,6 +1627,44 @@ counters_balance_through_a_mixed_run() ->
     ?assert(c(forward_lost, rejected) > 0),
     ?assert(c(forward_retried) > 0).
 
+%% One run that ends forwards every way the split distinguishes: delivered; returned
+%% (ttl: entries admitted past the TTL); lost after acceptance (rejected: the server calls
+%% the request wrong); and a refusal at admission (too_large), which is lost but never
+%% accepted. The invariant accepted = delivered + held + returned + lost holds over the
+%% reasons that follow acceptance, the refusal is outside it, and no reason is counted on
+%% the other counter.
+split_counters_balance_through_a_mixed_run() ->
+    behave(fun(N, _A, _F) ->
+               case N rem 3 of
+                   0 -> {error, {<<"3">>, <<"bad">>}, #{}};
+                   _ -> acked()
+               end
+           end),
+    Old = erlang:monotonic_time(millisecond) - yuzu_gw_guardian_store:ttl_ms() - 1000,
+    [begin
+         {ok, S} = yuzu_gw_guardian_store:admit(agent(I), frame(I), Old),
+         telemetry:execute([yuzu, gw, guardian, forward_accepted], #{count => 1}, #{}),
+         gen_server:cast(yuzu_gw_upstream, {guardian_wake, S, agent(I)})
+     end || I <- lists:seq(1, 4)],
+    [fwd(agent(10 + (I rem 10)), I) || I <- lists:seq(1, 30)],
+    Cap = yuzu_gw_guardian_store:max_payload_bytes(),
+    Big = #{plugin => <<"__guard__">>, action => <<"event">>, payload => binary:copy(<<0>>, Cap + 1)},
+    [ok = yuzu_gw_upstream:forward_guardian_message(agent(50), Big) || _ <- [1, 2]],
+    await(fun() -> held() =:= 0 end),
+    barrier(),
+    assert_balanced(),
+    Rejected = c(forward_lost, rejected),
+    ?assert(Rejected > 0),
+    ?assertEqual(34, c(forward_accepted)),
+    ?assertEqual(34, c(forward_delivered) + c(forward_returned, ttl) + Rejected),
+    ?assertEqual(4, c(forward_returned, ttl)),
+    ?assertEqual(2, c(forward_lost, too_large)),
+    %% each counter holds only its own reasons
+    ?assertEqual(4, c(forward_returned)),
+    ?assertEqual(Rejected + 2, c(forward_lost)),
+    ?assertEqual(0, c(forward_lost, ttl)),
+    ?assertEqual(0, c(forward_returned, rejected)).
+
 guardian_results_feed_the_breaker() ->
     %% closed (threshold 3): failures that are not consecutive never open it, a
     %% delivery between them resets the count
@@ -1704,7 +1751,7 @@ upstream_kill_and_restart_loses_none() ->
     start_upstream(),
     await(fun() -> c(forward_delivered) =:= 10 end),
     ?assertEqual(10, c(forward_recovered)),
-    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(0, given_up()),
     await(fun() -> held() =:= 0 end),
     %% the old workers finish into nothing
     [release(W, acked()) || {W, _} <- Old],
@@ -1726,7 +1773,7 @@ recovered_in_flight_twice_is_crashed() ->
     await(fun() -> whereis(yuzu_gw_upstream) =:= undefined end),
     %% restart twice: the entry that kept killing its sender is given up
     start_upstream(),
-    await(fun() -> c(forward_lost, crashed) =:= 1 end),
+    await(fun() -> c(forward_returned, crashed) =:= 1 end),
     ?assertEqual(0, held()),
     release_blocked().
 
@@ -1752,7 +1799,7 @@ terminate_keeps_the_table() ->
     barrier(),
     stop_upstream(),
     ?assertEqual(3, held()),
-    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(0, given_up()),
     start_upstream(),
     ?assertEqual(3, c(forward_recovered)).
 
