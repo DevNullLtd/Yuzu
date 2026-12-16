@@ -875,7 +875,7 @@ and the walk's depth, 45 levels, is the deepest position of 765-byte names that 
 `discover`'s seven kinds, `file` and `disk`; `discover` and `scan` refuse `disk`.
 
 **Gate.** `walk` is `ReadOnly` at `Security:Read`, risk `High`, `ExecuteGate::AdminOrApproval`, and declares
-`continuation_param = "cursor"`, the second row to do so after `file_search.search`: over raw MCP one approval covers the slices
+`continuation_param = "cursor"`, the second row to do so after `files.search`: over raw MCP one approval covers the slices
 of one walk on one device for 24 hours from its first use (`approval_continuation.hpp`). The server never retains `cursor`, so no
 approval record holds a token. A cursor is one device's: a call that continues a walk carries that device's cursor and names the
 same targets (every other target answers `bad_cursor`), and a call narrowed to one device of a larger target set is another approval

@@ -2896,7 +2896,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
    - **2026-12-13 - the file search start-token retry (#8890) is answered only
      for a first step that MCP `execute_instruction` dispatched under an
      approval; it has no REST twin, and the REST route to an approved search is
-     the file search job.** A first step of `file_search.search` that is `busy`
+     the file search job.** A first step of `files.search` that is `busy`
      or `failed` answers one start token, which the approved caller sends back
      with the same `approval_id` and arguments to run the search again under
      the spent approval. The routed invariant is "REST and MCP, or a recorded
