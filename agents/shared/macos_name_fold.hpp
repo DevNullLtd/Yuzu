@@ -9,6 +9,7 @@
 
 #if defined(__APPLE__)
 
+#include <network_fstype.hpp> // macos_mount_spelling
 #include <yuzu/agent/scoped_cfref.hpp>
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -48,6 +49,11 @@ namespace yuzu::shared {
         return std::string(name);
     out.resize(std::char_traits<char>::length(out.c_str()));
     return out;
+}
+
+/// THE one spelling a macOS mount path is compared in: trailing slashes dropped, then the name rule above.
+[[nodiscard]] inline std::string macos_mount_fold(std::string_view path) {
+    return macos_canonical_name(macos_mount_spelling(path));
 }
 
 } // namespace yuzu::shared

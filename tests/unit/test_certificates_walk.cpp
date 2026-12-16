@@ -339,6 +339,108 @@ std::size_t rows_of_kind(const std::vector<Answer>& answers, std::string_view ki
 
 } // namespace
 
+TEST_CASE("walk held leg: slices that share one leg finish a directory whose pass outlasts a slice, a leg rebuilt per "
+          "slice gives it up",
+          "[certificates_walk][kept]") {
+    // /r/big is a pass of 25 names; the action's stop is true once a slice has read ten, as the governor's deadline is.
+    // The directory leg keeps a cut pass for the next slice only when the same leg serves the next slice (the plugin's
+    // held leg); a leg built per slice starts the pass over, so each slice is a stall and the third gives the directory up.
+    const auto walk = [](bool held) {
+        Rig rig;
+        for (int i = 0; i < 25; ++i) {
+            char name[16];
+            std::snprintf(name, sizeof name, "/r/big/f%02d.pem", i);
+            rig.add(name, leaf_pem());
+        }
+        std::size_t read_in_slice = 0;
+        bool listing = false; // the stop is true only while the directory is being read, not while its files are
+        const auto stop = [&read_in_slice, &listing] { return listing && read_in_slice >= 10; };
+        fsw::KeptPassSlot<std::size_t> kept; // lives across the slices of this walk: the held leg's slot
+        std::optional<fsw::HeldPages> kept_pages; // and the set a finished pass leaves for the pages after the first
+        std::vector<Answer> answers;
+        std::string cursor;
+        for (int slice = 0; slice < 8; ++slice) {
+            read_in_slice = 0;
+            fsw::KeptPassSlot<std::size_t> own; // the slot of a leg built for this slice alone
+            std::optional<fsw::HeldPages> own_pages;
+            fsw::KeptPassSlot<std::size_t>& slot = held ? kept : own;
+            std::optional<fsw::HeldPages>& pages = held ? kept_pages : own_pages;
+            const cd::Request req = request_of(cursor.empty() ? std::map<std::string, std::string>{}
+                                                              : std::map<std::string, std::string>{{"cursor", cursor}});
+            cw::WalkCtx ctx;
+            ctx.platform.stop = stop;
+            const cw::VolumesFn volumes = [] {
+                cw::WalkVolumes v;
+                v.units.push_back({"/r", "/r", {}});
+                return v;
+            };
+            auto stages = cw::walk_stages(
+                ctx, no_sources(), no_sources(), volumes,
+                [&](const cw::WalkUnit&, const std::function<bool()>& s) {
+                    cd::FileLeg leg = rig.leg();
+                    const auto inner = leg.fs.list_page;
+                    leg.fs.list_page = [&, inner](const std::string& dir, const fsw::ListFloor& floor, std::size_t cap,
+                                                  const std::function<bool()>& page_stop) {
+                        if (dir != "/r/big")
+                            return inner(dir, floor, cap, page_stop);
+                        fsw::ListResult opened;
+                        opened.dev = 1;
+                        opened.file_id = 2;
+                        if (pages && pages->serves(dir, opened, floor, cap)) { // a later page of a finished pass
+                            fsw::ListResult served = pages->set.page(floor, cap);
+                            served.dev = 1;
+                            served.file_id = 2;
+                            return served;
+                        }
+                        auto pass = slot.take(dir, opened, floor);
+                        if (!pass)
+                            pass.emplace(fsw::KeptPass<std::size_t>{dir, 1, 2, 0, floor, fsw::PageSet(floor), 0});
+                        const auto& names = rig.mem.dirs.at(dir);
+                        listing = true;
+                        for (; pass->state < names.size(); ++pass->state) {
+                            ++read_in_slice;
+                            pass->set.add(names[pass->state]);
+                            if (page_stop && page_stop()) {
+                                ++pass->state;
+                                listing = false;
+                                slot.keep(std::move(*pass));
+                                return fsw::interrupted_page();
+                            }
+                        }
+                        listing = false;
+                        pass->set.seal();
+                        fsw::ListResult page = pass->set.page(floor, cap);
+                        page.dev = 1;
+                        page.file_id = 2;
+                        pages.emplace(fsw::HeldPages{dir, 1, 2, 0, std::move(pass->set)});
+                        return page;
+                    };
+                    leg.stop = s;
+                    return leg;
+                });
+            answers.push_back(run(walk_env(req, std::move(stages), stop), req));
+            cursor = answers.back().cursor();
+            if (cursor.empty())
+                break;
+        }
+        return answers;
+    };
+    const auto walk_state = [](const std::vector<Answer>& answers) {
+        for (const auto& row : answers.back().rows)
+            if (row.starts_with("coverage|walk:/r|"))
+                return columns(row)[3] + "/" + columns(row)[4];
+        return std::string{"no coverage row"};
+    };
+
+    const auto held = walk(true);
+    CHECK(held.size() == 3); // cut after ten, cut after twenty, finished with the last five
+    CHECK(walk_state(held) == "complete/-");
+    CHECK(rows_of_kind(held, "cert") >= 1);
+
+    const auto rebuilt = walk(false);
+    CHECK(walk_state(rebuilt) == "partial/no_progress"); // every slice began again: the third gave the directory up
+}
+
 // ---- vocabulary ----
 
 TEST_CASE("walk kinds: the walk's vocabulary is discover's seven, file and disk; the other actions refuse disk",
@@ -397,6 +499,35 @@ TEST_CASE("walk plan: every reason a plan refuses a mount is one note, its token
         CHECK(cd::known_reason(token));
 }
 
+TEST_CASE("walk plan: the overlay root of a container is walked, one over a network mount or one that cannot be judged is a note",
+          "[certificates_walk][plan][overlay]") {
+    const auto overlay_root = [](const std::string& options) {
+        auto root = mount("/", "overlay", 9);
+        root.super_options = options;
+        return root;
+    };
+    const auto local = volumes_over({overlay_root("rw,lowerdir=/var/lib/c/l/A:/var/lib/c/l/B,upperdir=/var/lib/c/u,workdir=/var/lib/c/w"),
+                                     mount("/proc", "proc", 4)},
+                                    fsr::Os::linux_os);
+    CHECK(unit_paths(local) == std::vector<std::string>{"/"});
+    CHECK(local.units[0].prune == std::vector<std::string>{"/proc"});
+    REQUIRE(note_named(local, "walk:/proc") != nullptr);
+
+    const auto over_nfs = volumes_over({overlay_root("rw,lowerdir=/mnt/nfs/l,upperdir=/u,workdir=/w"), mount("/mnt/nfs", "nfs4", 5)},
+                                       fsr::Os::linux_os);
+    CHECK(unit_paths(over_nfs).empty());
+    const auto* net = note_named(over_nfs, "walk:/");
+    REQUIRE(net != nullptr);
+    CHECK(net->status.state == "not_attempted");
+    CHECK(net->status.reason == "network_mount");
+
+    const auto unjudged = volumes_over({overlay_root("rw")}, fsr::Os::linux_os);
+    CHECK(unit_paths(unjudged).empty());
+    const auto* why = note_named(unjudged, "walk:/");
+    REQUIRE(why != nullptr);
+    CHECK(why->status.reason == "fstype_not_allowed");
+}
+
 TEST_CASE("walk plan: a Linux /home is its own unit and is not pruned from itself; its mount point is pruned from /",
           "[certificates_walk][plan]") {
     const auto v = volumes_over({mount("/", "ext4", 1), mount("/home", "ext4", 2)}, fsr::Os::linux_os);
@@ -423,6 +554,29 @@ TEST_CASE("walk plan: on macOS the data volume is pruned from /, user directorie
     CHECK(cw::user_dir_pruned("/private/var", "root", v));
     CHECK_FALSE(cw::user_dir_pruned("/Users", "Shared", v));
     CHECK_FALSE(cw::user_dir_pruned("/Applications", "Safari.app", v));
+}
+
+TEST_CASE("walk plan: every tree of a macOS disk container is a disk source of its own, in the plan's order",
+          "[certificates_walk][plan]") {
+    // the system snapshot and a sibling volume of one container, an external disk, and a snapshot elsewhere
+    auto disk = [](std::string point, std::uint32_t minor, std::string source) {
+        auto e = mount(std::move(point), "apfs", minor);
+        e.source = std::move(source);
+        return e;
+    };
+    const auto v = volumes_over({disk("/", 1, "/dev/disk3s1s1"), disk("/System/Volumes/VM", 2, "/dev/disk3s6"),
+                                 disk("/Volumes/Ext", 3, "/dev/disk4s2"),
+                                 disk("/Volumes/snap", 4, "snap@/dev/disk4s2")},
+                                fsr::Os::macos);
+    CHECK(unit_paths(v) == std::vector<std::string>{"/", "/System/Volumes/VM", "/Volumes/Ext"});
+    CHECK(v.units[0].prune ==
+          std::vector<std::string>{"/System/Volumes/VM", "/Volumes/Ext", "/Volumes/snap"}); // every mount below is pruned
+    const auto* snap = note_named(v, "walk:/Volumes/snap"); // a snapshot is a not-attempted note, never a source
+    REQUIRE(snap != nullptr);
+    CHECK(snap->status.state == "not_attempted");
+    CHECK(snap->status.reason == "snapshot");
+    CHECK(cd::known_reason(snap->status.reason));
+    CHECK(cd::known_reason("snapshot"));
 }
 
 TEST_CASE("walk plan: D10a holds for a unit root the plan schedules on its own (a volume mounted in a user directory)",

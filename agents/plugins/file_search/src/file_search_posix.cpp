@@ -59,6 +59,7 @@
 #include <unistd.h>
 
 #if defined(__APPLE__)
+#include <yuzu/agent/macos_firmlinks_read.hpp>
 #include <yuzu/agent/scoped_cfref.hpp>
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -86,17 +87,49 @@ const std::string_view kExceptionProvenance = "linux:file_search:exception";
 
 namespace {
 
-/// The mounts one search reads: those at or under the root and those that contain it.
+/// The mounts one search reads (fsr::kept_for_plan): those in scope of the root, every mount for the all-volumes
+/// root, every network-type mount and, on macOS, those the Data tree reaches under their Data spelling.
 [[nodiscard]] fsw::MountKeep keep_for(const std::string& root) {
-    return [&root](const yuzu::shared::MountEntry& e) { return under(e.mount_point, root) || under(root, e.mount_point); };
+    return [&root](const yuzu::shared::MountEntry& e) { return fsr::kept_for_plan(e, root, kOs); };
 }
+
+#if defined(__APPLE__)
+/// The verified firmlinks of the host, in ONE bounded agent-core call (yuzu::agent::read_macos_firmlinks), asked for
+/// only when a search of `/`, of every volume or of a root on the Data volume sees that volume in its table
+/// (fsr::plan_reads_firmlinks): a search of any other root never walks the Data tree. Only a Completed answer
+/// with a parsed list gives one; a timeout, a busy or abandoned slot, an unreadable list and a rejected admission all
+/// leave it absent, and the plan then reads the Data volume as firmlinks_only.
+[[nodiscard]] std::optional<std::vector<yuzu::shared::Firmlink>>
+verified_firmlinks_of(const std::string& root, const yuzu::shared::MountTable& table) {
+    if (!yuzu::shared::file_search::plan_reads_firmlinks(root))
+        return std::nullopt;
+    const std::string data_volume = yuzu::shared::macos_mount_fold(yuzu::shared::kMacosDataVolume);
+    if (std::ranges::none_of(table.entries, [&](const yuzu::shared::MountEntry& e) {
+            return yuzu::shared::macos_mount_fold(e.mount_point) == data_volume;
+        }))
+        return std::nullopt;
+    auto answer = yuzu::agent::read_macos_firmlinks(yuzu::shared::file_search::firmlink_probe_mounts(table),
+                                                    yuzu::agent::kFirmlinksReadDeadline);
+    if (answer.status != yuzu::agent::BoundedStatus::Completed)
+        return std::nullopt;
+    return std::move(answer.verified);
+}
+#endif
 
 } // namespace
 
 /// The host's mount table (fsw::read_mount_table: /proc/<pid>/mountinfo on Linux, getmntinfo_r_np on macOS), streamed
-/// through the keep rule: the table is never held whole. nullopt when it cannot be had in full.
-std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) {
-    return fsw::read_mount_table(keep_for(root));
+/// through the keep rule: the table is never held whole. nullopt when it cannot be had in full. On macOS, a table
+/// for `/`, for every volume or for a root on the Data volume also carries the verified firmlinks when the bounded read
+/// answered them.
+std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root,
+                                                       const std::function<bool()>& /*stop*/) {
+    auto table = fsw::read_mount_table(keep_for(root));
+#if defined(__APPLE__)
+    if (table)
+        table->firmlinks = verified_firmlinks_of(root, *table);
+#endif
+    return table;
 }
 
 // ---- the leg of one unit ----
@@ -121,7 +154,7 @@ UnitLeg os_make_leg(const Unit& unit) {
     fsw::SearchHooks hooks;
     hooks.around_lookup = around_lookup_hook();
     hooks.read_extents = [cell](int fd, const struct stat& st) { *cell = read_file_extents(fd, st); };
-    fsw::SearchLeg leg = fsw::make_search_leg(unit.prune, {}, std::move(hooks));
+    fsw::SearchLeg leg = fsw::make_search_leg(unit.prune, {}, std::move(hooks), {}, unit.network, unit.respelled);
 
     UnitLeg out;
     out.ops = std::move(leg.ops);

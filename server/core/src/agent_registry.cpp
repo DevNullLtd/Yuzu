@@ -1218,7 +1218,19 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "filter is present; no file content is returned or hashed. One call is one slice: "
          "repeat with the cursor row until a slice answers without one, and read the coverage row "
          "(an empty result is never confusable with a partial or failed one); a busy answer has "
-         "neither and does not end the search. Linux, macOS and "
+         "neither and does not end the search. The root is an absolute path, or on Windows a volume label "
+         "such as /C:, or * alone for every local volume of the device, at most 64 (on Linux and macOS it plans as /, and a "
+         "container's overlay root is searched when every layer it names is a local directory; "
+         "a mount that is not searched has its own row, and snapshot (an APFS snapshot mounted away "
+         "from the root, a past state of a volume the search already covers: to search it, name its mount "
+         "point as the root) and volume_unreadable (a Windows volume that could not be queried: retry "
+         "once it answers; a volume still blocked from an earlier attempt is skipped until it returns) are "
+         "such rows; on Windows the listing "
+         "and query of the volumes share one 10 second budget, and an overrun ends the slice with "
+         "mount_table_unreadable: search a volume by naming it as the root). The product filter is a name pattern "
+         "(* at most four times, and ?, ASCII case ignored) matched against the product name the file "
+         "declares; a declared name over 256 bytes is a version_unreadable gap. "
+         "Linux, macOS and "
          "Windows (fixed volumes only; the product filter is Windows only; folders are walked, except that a whole-volume search by an elevated agent of an "
          "NTFS volume, on a device with no seek penalty on a reported bus other than USB, FireWire, SD or MMC, reads "
          "the volume's NTFS file records: matches then come in record order, not path order, names are listed "
@@ -1480,34 +1492,34 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"sccm.site", "Get SCCM site assignment info"},
         // firmware_posture
         {"firmware_posture.firmware", "Report BIOS/firmware vendor, version, release date and update-pending posture"},
-        // component_inventory
-        {"component_inventory.scan",
+        // components
+        {"components.java",
          "List Java archives (.jar/.war/.ear) and the libraries nested one level inside them "
-         "under the machine-wide application roots, with name, version, version source, path, "
-         "size and anchor application (Linux, macOS and Windows; read-only, no "
-         "subprocess, machine roots only)"},
-        {"component_inventory.native",
+         "under the machine-wide application roots, or under the one directory the optional root "
+         "parameter names, with name, version, version source, path, size and anchor application "
+         "(Linux, macOS and Windows; read-only, no subprocess)"},
+        {"components.native",
          "List versioned shared libraries (ELF .so on Linux, Mach-O .dylib on macOS, PE .dll "
-         "on Windows) shipped inside applications under the machine-wide application roots, "
-         "with name, version, version source, path, size and anchor application, at most "
+         "on Windows) shipped inside applications under the machine-wide application roots or the "
+         "optional root parameter's directory, with name, version, version source, path, size and anchor application, at most "
          "5,000 rows (Linux, macOS and Windows; read-only, no subprocess; package-owned trees "
          "are not read; on by default; the kill switch with action=native switches it off)"},
-        {"component_inventory.python",
+        {"components.python",
          "List installed Python distributions (the METADATA, PKG-INFO or .egg-info file of each) "
-         "under the machine-wide Python roots, with name, version, version source, path, size "
+         "under the machine-wide Python roots or the optional root parameter's directory, with name, version, version source, path, size "
          "and anchor application, at most 20,000 rows (Linux and macOS; Windows planned; "
-         "read-only, no subprocess, nothing is run; per-user installs are not read; enabled "
-         "by default)"},
-        {"component_inventory.node",
+         "read-only, no subprocess, nothing is run; per-user installs are read only through the "
+         "root parameter; enabled by default)"},
+        {"components.node",
          "List installed Node packages (the package.json of each package under a node_modules "
-         "directory) under the machine-wide Node roots, with name, version, version source, "
+         "directory) under the machine-wide Node roots or the optional root parameter's directory, with name, version, version source, "
          "path, size and anchor application, at most 20,000 rows (Linux and macOS; Windows "
-         "planned; read-only, no subprocess, nothing is run; per-user installs are not read; "
-         "enabled by default)"},
-        {"component_inventory.sweep",
+         "planned; read-only, no subprocess, nothing is run; per-user installs are read only "
+         "through the root parameter; enabled by default)"},
+        {"components.sweep",
          "One bounded walk for all component kinds (Java archives, Python distributions, Node "
          "packages, native libraries), for the agent's daily software sync; the server refuses "
-         "an operator dispatch (read-only, no subprocess, machine roots only)"},
+         "an operator dispatch (read-only, no subprocess, machine roots only, no root parameter)"},
         // runtimes
         {"runtimes.dotnet",
          "List installed .NET (Core/5+) shared frameworks and SDKs by flavour, version and "

@@ -11,6 +11,7 @@
 #include "engine_store_error_class.hpp" // shared REST/MCP store-error classifier
 #include "mcp_agentic_catalog.hpp" // agentic demo catalog: incident playbooks
 #include "mcp_approval_error.hpp" // shared approval-store failure body (#2786)
+#include "mcp_execution_targets.hpp" // get_execution_targets argument parser
 #include "mcp_input_schema.hpp" // input-schema subset compiler (#2405 C8 pre-approval gate)
 #include "mcp_instruction_execute.hpp" // execute_instruction_definition: bounds + rendering over instruction_execute (#2146)
 #include "mcp_instruction_authoring.hpp" // the nine instruction-definition / instruction-set authoring twins (#2146 batch C)
@@ -20,6 +21,7 @@
 #include "me_response.hpp" // shared get_me body builder (REST /api/v1/me + legacy /api/me twin)
 #include "rbac_enforcement_read.hpp" // shared builder behind get_rbac_enforcement (REST twin: GET /api/v1/rbac/enforcement, #6033)
 #include "mcp_policy.hpp"
+#include "request_credential_pin.hpp" // request_pin::refused_principal
 #include "hardware_routes.hpp"   // HardwareRoutes::*Fn: the static_asserts pinning ToolDeps
 #include "mcp_tool_registry.hpp" // ToolRecord/ToolCallContext: the registry seam (merged by catalogue())
 #include "mcp_stream_bridge.hpp" // progress bridge core (2f PR 3a)
@@ -778,7 +780,7 @@ static_assert(kMaxFacetValueBytes == 2048,
 // nine result-set outputSchemas inside kTools[], so the nine copies cannot drift. They sit above the
 // array because scripts/ci/check-api-parity.py refuses a preprocessor line inside it; both are
 // #undef'd right after it.
-#define YUZU_MCP_RESULT_SET_ROW_PROPS R"j("id":{"type":"string"},"name":{"type":"string"},"owner_principal":{"type":"string"},"created_at":{"type":"integer"},"ttl_at":{"type":"integer"},"last_used_at":{"type":"integer"},"pinned":{"type":"boolean"},"parent_id":{"type":"string"},"source_kind":{"type":"string"},"status":{"type":"string","description":"pending, materialized or failed. failed: the fill was abandoned because the execution stored more than 100000 response rows; the set then reads device_count 0, agents_failed 0 and partial false, and the reason is in the server log only"},"source_execution_id":{"type":"string"},"device_count":{"type":"integer"},"agents_failed":{"type":"integer","description":"Agents that answered with a failure (or without the matcher's column, or with a constrained, partly completed answer when the definition sets partialWhenConstrained and the matcher's column is one it declares) and never matched; they are absent from the membership. Agents that never answered are counted in agents_unanswered. 0 for a failed set"},"agents_unanswered":{"type":"integer","description":"Targeted agents absent from the membership because they never answered before the set was filled, or because their answer was not fully stored; a set made from an inventory query also counts the devices left out of that read for the per-device limit (with a parent_id, only members of the parent, or all of them when more than 100 were left out). 1 can mean not known complete rather than an exact count. 0 for a failed set"},"partial":{"type":"boolean","description":"True when agents_failed or agents_unanswered is above zero: the set may be missing devices. A set created from a parent's members carries the parent's counters, summed along a lineage, so partial is the reliable signal. False for a failed set"})j"
+#define YUZU_MCP_RESULT_SET_ROW_PROPS R"j("id":{"type":"string"},"name":{"type":"string"},"owner_principal":{"type":"string"},"created_at":{"type":"integer"},"ttl_at":{"type":"integer"},"last_used_at":{"type":"integer"},"pinned":{"type":"boolean"},"parent_id":{"type":"string"},"source_kind":{"type":"string"},"status":{"type":"string","description":"pending, materialized or failed. failed: the fill was abandoned because the execution stored more than 100000 response rows; the set then reads device_count 0, agents_failed 0 and partial false, and the reason is in the server log only"},"source_execution_id":{"type":"string"},"device_count":{"type":"integer"},"agents_failed":{"type":"integer","description":"Agents that answered with a failure (or without the matcher's column, or with a constrained, partly completed answer when the definition sets partialWhenConstrained and the matcher's column is one it declares) and never matched; they are absent from the membership. Agents that never answered are counted in agents_unanswered. 0 for a failed set"},"agents_unanswered":{"type":"integer","description":"Targeted agents absent from the membership because they never answered before the set was filled, or because their answer was not fully stored; a set made from an inventory query also counts the devices left out of that read for the per-device limit (with a parent_id, only members of the parent, or all of them when more than 100 were left out), and each device whose version_gte or version_lte value could not be compared and that no condition matched. 1 can mean not known complete rather than an exact count. 0 for a failed set"},"partial":{"type":"boolean","description":"True when agents_failed or agents_unanswered is above zero: the set may be missing devices. A set created from a parent's members carries the parent's counters, summed along a lineage, so partial is the reliable signal. False for a failed set"})j"
 #define YUZU_MCP_RESULT_SET_ROW_REQUIRED R"j("id","name","owner_principal","created_at","ttl_at","last_used_at","pinned","parent_id","source_kind","status","source_execution_id","device_count","agents_failed","agents_unanswered","partial")j"
 static const ToolDef kTools[] = {
     {"list_agents",
@@ -1384,8 +1386,8 @@ static const ToolDef kTools[] = {
      "counts are not known (never zero); population connected_only means only connected agents "
      "were considered; a silent device is timed_out after the response window (at least 660 s) "
      "and a later answer counts as late without changing the result. The agents array and kpi "
-     "include devices the server gave up on, as timed_out or unknown; no tool lists devices "
-     "that were never reached.",
+     "include devices the server gave up on, as timed_out or unknown; get_execution_targets "
+     "lists the targets, devices that were never reached included.",
      R"({"type":"object","properties":{"execution_id":{"type":"string","description":"Execution ID"},"include":{"type":"array","items":{"type":"string","enum":["agents"]},"description":"Optional; \"agents\" adds a confined per-agent array + kpi summary"}},"required":["execution_id"]})",
      R"j({"type":"object","properties":{"id":{"type":"string"},"definition_id":{"type":"string"},"status":{"type":"string"},"scope_expression":{"type":"string"},"parameter_values":{"type":"string","description":"Redacted to \"(redacted - confined view)\" for a confined caller"},"dispatched_by":{"type":"string"},"dispatched_at":{"type":"integer"},"agents_targeted":{"type":"integer"},"agents_responded":{"type":"integer"},"agents_success":{"type":"integer"},"agents_failure":{"type":"integer"},"progress_pct":{"type":"integer"},"completed_at":{"type":"integer"},"parent_id":{"type":"string"},"rerun_of":{"type":"string"},"retry_after_ms":{"type":"integer","description":"Present only while status is non-terminal — minimum ms before polling again"},"agents":{"type":"array","description":"Present only when include contains \"agents\"","items":{"type":"object","properties":{"agent_id":{"type":"string"},"status":{"type":"string"},"dispatched_at":{"type":"integer"},"first_response_at":{"type":"integer"},"completed_at":{"type":"integer"},"exit_code":{"type":"integer"},"error_detail":{"type":"string"}}}},"kpi":{"type":"object","description":"Present only when include contains \"agents\"","properties":{"total":{"type":"integer"},"succeeded":{"type":"integer"},"failed":{"type":"integer"},"p50_ms":{"type":["number","null"]},"p95_ms":{"type":["number","null"]}}},"coverage":{"type":"object","description":"Per-target counts over the visible agents; every count is null while state is unrecorded","properties":{"state":{"type":"string","enum":["recorded","unrecorded"]},"population":{"type":["string","null"],"description":"listed, or connected_only when a scope or broadcast chose the targets (only connected agents are considered); null for a confined caller"},"intended":{"type":["integer","null"],"description":"Targets the run was meant to reach."},"contacted":{"type":["integer","null"],"description":"Targets whose send was accepted (queued, for a gateway-routed agent)."},"responded":{"type":["integer","null"],"description":"Targets that answered successfully."},"failed":{"type":["integer","null"],"description":"Targets that answered with a failure, timeout or rejection."},"timed_out":{"type":["integer","null"],"description":"Targets for which the server recorded no result before the response deadline."},"offline":{"type":["integer","null"],"description":"Targets with no session or route."},"not_sent":{"type":["integer","null"],"description":"Targets whose send was not accepted."},"withheld":{"type":["integer","null"],"description":"Targets withheld by quarantine, plugin absence, a per-OS switch, a concurrency claim, a containment gate, or (software sync) an agent too old to run it."},"pending":{"type":["integer","null"],"description":"Contacted targets still being waited for."},"late":{"type":["integer","null"],"description":"Targets the server gave up on that answered afterwards; a subset of timed_out plus unknown."},"not_delivered":{"type":["integer","null"],"description":"Targets the server or gateway reported it could not deliver to."},"unknown":{"type":["integer","null"],"description":"Targets whose delivery or answer is not known: the server could not have recorded it, or the gateway could not say whether the command arrived."},"deadline_at":{"type":["integer","null"],"description":"Epoch seconds of the response deadline; null for a confined caller."}},"required":["state","population","intended","contacted","responded","failed","timed_out","offline","not_sent","withheld","pending","late","not_delivered","unknown","deadline_at"]},"audit_persisted":{"type":"boolean","description":"Present and false only when the per-agent expansion's audit row failed to persist"}},"required":["id","definition_id","status","scope_expression","parameter_values","dispatched_by","dispatched_at","agents_targeted","agents_responded","agents_success","agents_failure","progress_pct","completed_at","parent_id","rerun_of","coverage"]})j"},
 
@@ -1410,6 +1412,37 @@ static const ToolDef kTools[] = {
      "this caller can see was returned.",
      R"({"type":"object","properties":{"execution_id":{"type":"string","minLength":1,"description":"Parent execution ID"}},"required":["execution_id"]})",
      R"j({"type":"object","properties":{"children":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"status":{"type":"string"},"dispatched_at":{"type":"integer"}},"required":["id","status","dispatched_at"]}},"result_truncated_by_cap":{"type":"boolean","description":"Present (true) only when the 100-row cap dropped rows; absent otherwise."}},"required":["children"]})j"},
+
+    {"get_execution_targets",
+     "List the per-device target list of ONE execution, including devices the dispatch never "
+     "reached (disposition offline, not_sent, withheld, quarantined and the other non-contacted "
+     "values). For run status, counts and the exit codes and errors of devices that answered, "
+     "use get_execution_status (include:[\"agents\"] for the per-device rows) instead. "
+     "execution_id comes from execute_instruction (its execution_id) or a list_executions row "
+     "(its id); for the response text, call query_responses with the same execution_id. "
+     "Each row has agent_id, disposition (what dispatch did; only contacted means the "
+     "command was accepted for sending), outcome (what is known of the answer; empty means "
+     "undecided), resolved_at and last_signal_at. Filter with the disposition and outcome arrays; "
+     "none in outcome selects devices with no outcome decided, which a row shows as an empty "
+     "outcome. Rows are ordered by agent_id: while has_more is true, pass next_cursor back as "
+     "cursor (follow has_more, not the cursor: a stored id can be empty). Each page is read when "
+     "it is called, so a later page can differ while the run is still being recorded. The list "
+     "can be partial: targets_incomplete true means devices may be missing or a send's list is "
+     "not saved yet; targets_state is empty when no list was recorded, expected while it is being "
+     "saved and recorded once saved; population connected_only means only connected agents were "
+     "considered, and population is null for a confined caller. A confined caller treats the "
+     "list as possibly connected_only and never reads a device's absence from it as not "
+     "targeted. An empty targets with targets_state recorded means no row the caller can see "
+     "matched the filters; an empty targets with an empty targets_state means no list was "
+     "recorded. A confined caller sees only its "
+     "visible devices; a run it cannot see and a run that does not exist give the same not-found "
+     "error. Input is strict: an unknown argument, a token outside the vocabulary or a limit "
+     "outside 1-1000 is an error, never ignored. Each served page is audited and is refused if "
+     "the audit row cannot be saved; the denied row for a confined caller's not-found is best "
+     "effort. A read that cannot be served is a retryable error with retry_after_ms, never an "
+     "empty page. Twin of GET /api/v1/executions/{id}/targets.",
+     R"j({"type":"object","properties":{"execution_id":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,128}$","maxLength":128,"description":"Execution ID"},"disposition":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","enum":["contacted","offline","not_sent","quarantined","plugin_absent","os_kill_switched","concurrency_skipped","withheld"]},"description":"Keep only rows with one of these dispositions"},"outcome":{"type":"array","minItems":1,"maxItems":9,"items":{"type":"string","enum":["success","failure","timeout","rejected","timed_out","unknown","not_delivered","undetermined","none"]},"description":"Keep only rows with one of these outcomes; none selects rows with no outcome decided"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100,"description":"Rows per page"},"cursor":{"type":"string","maxLength":512,"description":"next_cursor of the previous page (at most 512 bytes); omit for the first page"}},"required":["execution_id"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"execution_id":{"type":"string"},"population":{"type":["string","null"],"enum":["listed","connected_only",null],"description":"listed, or connected_only when a scope or broadcast chose the targets; null for a confined caller and for a run with no saved list"},"targets_state":{"type":"string","enum":["","expected","recorded"],"description":"Empty when the list was not recorded, expected while it is being saved, recorded once saved"},"targets_incomplete":{"type":"boolean","description":"True when the list may be partial or a send's list is not saved yet"},"targets":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"disposition":{"type":"string","enum":["contacted","offline","not_sent","quarantined","plugin_absent","os_kill_switched","concurrency_skipped","withheld"]},"outcome":{"type":"string","enum":["","success","failure","timeout","rejected","timed_out","unknown","not_delivered","undetermined"],"description":"Empty while undecided"},"resolved_at":{"type":"integer","description":"Epoch seconds the outcome was decided; 0 while undecided"},"last_signal_at":{"type":"integer","description":"Epoch seconds of the last signal from the device for this run; 0 if none"}},"required":["agent_id","disposition","outcome","resolved_at","last_signal_at"]}},"page_size":{"type":"integer","description":"The limit used"},"has_more":{"type":"boolean"},"next_cursor":{"type":"string"}},"required":["execution_id","population","targets_state","targets_incomplete","targets","page_size","has_more","next_cursor"]})j"},
 
     // Cancel/rerun twins (#2146 batch B). Both run execution_mutation.hpp's
     // apply_execution_mutation, the same sequence POST /api/v1/executions/{id}/cancel and
@@ -1803,9 +1836,12 @@ static const ToolDef kTools[] = {
      "`excluded_agent_count` in the result are those of the read, made before `conditions` and "
      "`parent_id` apply, so they can include a device outside the parent set. A parent_id that is "
      "pending or failed is refused -32602 RESULT_SET_NOT_READY; the new set inherits the "
-     "parent's agents_failed and agents_unanswered. REST v1 twin: "
+     "parent's agents_failed and agents_unanswered. A device whose version_gte or version_lte "
+     "value cannot be compared, and that no condition matched, is not judged a non-match: it "
+     "also counts in agents_unanswered (with a `parent_id`, only members of the parent), so the "
+     "set is partial and a NOT scope over it is refused. REST v1 twin: "
      "POST /api/v1/result-sets/from-inventory-query.",
-     R"j({"type":"object","properties":{"name":{"type":"string","maxLength":256},"combine":{"type":"string","enum":["all","any"],"default":"all"},"conditions":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string","maxLength":64},"field":{"type":"string","maxLength":128},"op":{"type":"string","maxLength":32},"value":{"type":"string","maxLength":512,"description":"Declared as a string because the in-house schema compiler (mcp_input_schema.cpp) supports a single type per node. The handler also accepts a JSON number for ==, !=, >, >=, <, <= (== and != then compare numerically) and a boolean for == and != only. Under > >= < <= a string that is a plain decimal number (e.g. \"4\", \"2e-7\") is compared exactly against a stored number or fully numeric string; a stored string that merely starts with a number (a dotted version, \"5 GB\") keeps the legacy leading-number read (use version_gte or version_lte for dotted versions) and any other stored value never matches, whereas a JSON number operand never matches a non-numeric stored string; == and != with a string stay an exact text compare. JSON integers are exact; every JSON float (a decimal point or exponent: 5.0, 1e3, 5.5) is -32602: send an integer, or send the decimal as a string under > >= < <= (at most 15 significant digits, a magnitude below 2^53, not subnormal, within the range of a double), where == and != stay a text compare; write a whole number as an integer up to 18446744073709551615, or as digits or an exponent form such as 1e16 (read exactly). Null, an array, an object, or a number/boolean under another op is -32602. maxLength bounds the string form."}}}},"parent_id":{"type":"string","maxLength":64,"description":"An owned result set whose CURRENT members narrow the candidate set"}},"required":["conditions"]})j",
+     R"j({"type":"object","properties":{"name":{"type":"string","maxLength":256},"combine":{"type":"string","enum":["all","any"],"default":"all"},"conditions":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string","maxLength":64},"field":{"type":"string","maxLength":128},"op":{"type":"string","maxLength":32,"description":"version_gte and version_lte compare dotted all-digit versions; a value with any other segment matches under neither operator."},"value":{"type":"string","maxLength":512,"description":"Declared as a string because the in-house schema compiler (mcp_input_schema.cpp) supports a single type per node. The handler also accepts a JSON number for ==, !=, >, >=, <, <= (== and != then compare numerically) and a boolean for == and != only. Under > >= < <= a string that is a plain decimal number (e.g. \"4\", \"2e-7\") is compared exactly against a stored number or fully numeric string; a stored string that merely starts with a number (a dotted version, \"5 GB\") keeps the legacy leading-number read (use version_gte or version_lte for dotted versions) and any other stored value never matches, whereas a JSON number operand never matches a non-numeric stored string; == and != with a string stay an exact text compare. JSON integers are exact; every JSON float (a decimal point or exponent: 5.0, 1e3, 5.5) is -32602: send an integer, or send the decimal as a string under > >= < <= (at most 15 significant digits, a magnitude below 2^53, not subnormal, within the range of a double), where == and != stay a text compare; write a whole number as an integer up to 18446744073709551615, or as digits or an exponent form such as 1e16 (read exactly). Null, an array, an object, or a number/boolean under another op is -32602. maxLength bounds the string form."}}}},"parent_id":{"type":"string","maxLength":64,"description":"An owned result set whose CURRENT members narrow the candidate set"}},"required":["conditions"]})j",
      R"j({"type":"object","properties":{)j" YUZU_MCP_RESULT_SET_ROW_PROPS
      R"j(,"excluded_agents":{"type":"array","maxItems":100,"items":{"type":"string"},"description":"Devices left out of the inventory read for being over the per-device record or byte limit, in byte order, only devices the caller may read"},"excluded_agent_count":{"type":"integer","minimum":0,"description":"Exact number of devices left out for that reason"}},"required":[)j" YUZU_MCP_RESULT_SET_ROW_REQUIRED
      R"j(,"excluded_agents","excluded_agent_count"]})j"},
@@ -6135,7 +6171,7 @@ static const ToolDef kTools[] = {
      "zone and collectors resolved from the device's management groups (the nearest group wins, "
      "then priority, then age), the group the settings came from (source_group_id), the 64-hex "
      "version, and kill_switched, the collectors an operator has switched off fleet-wide (it and "
-     "the effective plugins may also carry component_inventory keys, present only while switched "
+     "the effective plugins may also carry components keys, present only while switched "
      "off). agent_id "
      "is required and needs Inventory:Read on that device: a management-group-confined caller may "
      "read an in-scope device only. A store or kill-switch read that fails is a retryable error, "
@@ -6364,7 +6400,7 @@ static const ToolDef kTools[] = {
      "administrator is asked for an approval too; otherwise an administrator's job starts at once. "
      "Read it with get_file_search_job and get_file_search_job_results. Mirrors POST "
      "/api/v1/file-search/jobs. Audited as file_search_job.create.",
-     R"j({"type":"object","properties":{"root":{"type":"string","minLength":1,"maxLength":4096,"description":"The directory the search starts in on each device; plain text with no control character"},"pattern":{"type":"string","minLength":1,"maxLength":128,"description":"The name pattern; plain text with no control character"},"kinds":{"type":"string","enum":["files","directories","both"],"description":"What to match; files when omitted"},"agent_ids":{"type":"array","maxItems":10000,"items":{"type":"string","minLength":1,"maxLength":256},"description":"The device ids to search, used as given"},"confirm":{"type":"boolean","description":"Must be true for more than 100 distinct devices"},"approval_id":{"type":"string","minLength":1,"maxLength":128,"description":"The approval_id an earlier call of this account was answered with; spent by this call"}},"required":["root","pattern","agent_ids"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"root":{"type":"string","minLength":1,"maxLength":4096,"description":"The directory the search starts in on each device, or * for every local volume of each device (at most 64 per device); plain text with no control character"},"pattern":{"type":"string","minLength":1,"maxLength":128,"description":"The name pattern; plain text with no control character"},"kinds":{"type":"string","enum":["files","directories","both"],"description":"What to match; files when omitted"},"agent_ids":{"type":"array","maxItems":10000,"items":{"type":"string","minLength":1,"maxLength":256},"description":"The device ids to search, used as given"},"confirm":{"type":"boolean","description":"Must be true for more than 100 distinct devices"},"approval_id":{"type":"string","minLength":1,"maxLength":128,"description":"The approval_id an earlier call of this account was answered with; spent by this call"}},"required":["root","pattern","agent_ids"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"status":{"type":"string","enum":["started","joined","pending_approval"]},"job_id":{"type":"string"},"approval_id":{"type":"string"},"audit_persisted":{"type":"boolean","description":"Present (false) only when an audit row of this call failed to persist"}},"required":["status"]})j"},
     {"get_file_search_job",
      "Read a file search job's state and device counts; it returns no match row. You read your own "
@@ -6711,6 +6747,9 @@ static const ToolSecurityEntry kToolSecurityRows[] = {
     // #2146 A2-R1 - same fleet_read_fn_-gated confinement mechanism as
     // get_execution_status/list_executions above.
     {"get_execution_children", {"Execution", "Read", ServiceScopeClass::confined}},
+    // fleet_read_fn_ is the sole gate; a service-scoped token is admitted on a target row of
+    // an in-scope agent (execution_targets_visible).
+    {"get_execution_targets", {"Execution", "Read", ServiceScopeClass::confined}},
     // Cancel/rerun twins (#2146 batch B). ServiceScopeClass is the `denied` default for BOTH:
     // the REST twins' perm_fn(Execution:Execute) refuses a service-scoped token (the pair is not
     // on kServiceScopeGlobalSafe, which is empty), and the only confinement these handlers have
@@ -7697,6 +7736,7 @@ static const std::unordered_map<std::string, ToolAnnotation> kToolAnnotation = {
      {ToolEffect::ReadOnly, true, "Get RBAC enforcement state and my administrator hint"}},
     {"get_execution_status", {ToolEffect::ReadOnly, true, "Get execution status"}},
     {"get_execution_children", {ToolEffect::ReadOnly, true, "List execution children"}},
+    {"get_execution_targets", {ToolEffect::ReadOnly, true, "List execution targets"}},
     {"list_executions", {ToolEffect::ReadOnly, true, "List executions"}},
     {"list_schedules", {ToolEffect::ReadOnly, true, "List schedules"}},
     {"list_workflows", {ToolEffect::ReadOnly, true, "List workflows"}},
@@ -18222,6 +18262,131 @@ McpServer::HandlerFn McpServer::build_handler(
                 return;
             }
 
+            // ── get_execution_targets ─────────────────────────────────────
+            // MCP twin of GET /api/v1/executions/{id}/targets (rest_api_v1.cpp): the same order
+            // of operations, the same admission predicate (execution_targets_visible), audit
+            // verb and body builder (docs/api-twin-recipe.md Rule 1).
+            if (tool_name == "get_execution_targets") {
+                if (!fleet_read_fn_) {
+                    spdlog::error("get_execution_targets: fleet_read_fn_ unwired; failing closed");
+                    // No retry hint: the gate is wired once at construction.
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
+                                    "application/json");
+                    return;
+                }
+                auto gate = fleet_read_fn_(req, res, "Execution", "Read");
+                if (!gate.admitted)
+                    return; // gate already wrote the response.
+                if (!execution_tracker) {
+                    res.set_content(
+                        a4_error(kInternalError, "Execution tracker unavailable", {},
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                        "application/json");
+                    return;
+                }
+                const ExecutionOwnerKey owner = execution_owner_key(*session);
+                // An empty username under an engaged scope is a failed session resolution:
+                // fail closed rather than fall through to agent-only visibility.
+                if (gate.scope && session->username.empty()) {
+                    spdlog::error("get_execution_targets: confined session has empty username; "
+                                  "failing closed");
+                    res.set_content(
+                        a4_error(kInternalError,
+                                 "unable to resolve caller identity for a confined read", {},
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                        "application/json");
+                    return;
+                }
+                const auto scope_arg = confined_list_scope(owner, gate.scope);
+
+                // Parsed before any tracker read, so a hidden and an unknown run get the same
+                // validation answer.
+                const auto parsed = mcp::parse_execution_targets_args(args);
+                if (!parsed) {
+                    res.set_content(a4_error(kInvalidParams, parsed.error()), // retry-hint-exempt: caller-input rejection
+                                    "application/json");
+                    return;
+                }
+                const std::string& exec_id = parsed->execution_id;
+                const auto degraded = [&] {
+                    res.set_content(a4_error(kInternalError, "execution tracker degraded", {},
+                                             /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                    "application/json");
+                };
+
+                auto exec_r = execution_tracker->get_execution_checked(exec_id);
+                if (!exec_r) {
+                    degraded();
+                    return;
+                }
+                const auto& exec_opt = *exec_r;
+
+                std::vector<AgentExecStatus> statuses;
+                if (gate.scope) {
+                    auto statuses_opt = execution_tracker->get_agent_statuses_checked(
+                        exec_id, std::optional(scope_arg->visible_agents));
+                    if (!statuses_opt) {
+                        degraded();
+                        return;
+                    }
+                    statuses = std::move(*statuses_opt);
+                }
+
+                // Read for an unknown id too: an unreadable target table must answer the same
+                // for a run that does not exist and one the caller cannot see.
+                auto page =
+                    execution_tracker->get_targets_checked(exec_id, parsed->query, scope_arg);
+                if (!page) {
+                    degraded();
+                    return;
+                }
+
+                if (!exec_opt || !execution_targets_visible(*exec_opt, statuses, page->visible_any,
+                                                            gate.scope, owner)) {
+                    // Audited only under an engaged scope, best effort: nothing is served, so
+                    // the not-found answer stands and a lost row reads audit_persisted:false.
+                    const std::string cid = yuzu::server::detail::make_correlation_id();
+                    bool audit_ok = true;
+                    if (gate.scope) {
+                        audit_ok = yuzu::server::detail::try_persist_audit(
+                            audit_fn, req, "execution.targets.fetch", "denied", "Execution",
+                            exec_id,
+                            "surface=mcp not found or outside caller's fleet-read scope "
+                            "correlation_id=" + cid);
+                    }
+                    res.set_content(a4_error(kInvalidParams, "Execution not found: " + exec_id, {}, -1, cid, audit_ok), // retry-hint-exempt: not found
+                                    "application/json");
+                    return;
+                }
+
+                // The page names devices, so both rows are durable before it is built; either
+                // one lost withholds the data (the error carries no audit_persisted field).
+                const bool domain_audit_ok = yuzu::server::detail::try_persist_audit(
+                    audit_fn, req, "execution.targets.fetch", "success", "Execution", exec_id,
+                    "surface=mcp rows=" + std::to_string(page->rows.size()));
+                const bool tool_audit_ok = mcp_audit("success", exec_id);
+                if (!domain_audit_ok || !tool_audit_ok) {
+                    res.set_content(
+                        a4_error(kInternalError,
+                                 "audit subsystem unavailable; refusing to serve target data "
+                                 "without durable evidence",
+                                 "retry the request",
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                        "application/json");
+                    return;
+                }
+
+                const auto data = execution_targets_page_json(exec_id, *page, parsed->query.limit,
+                                                              gate.scope.has_value());
+                res.set_content(
+                    success_response(
+                        id, tool_result(data.dump(-1, ' ', false,
+                                                  nlohmann::json::error_handler_t::replace),
+                                        kObjectOutputSchema)),
+                    "application/json");
+                return;
+            }
+
             // ── list_executions ───────────────────────────────────────────
             // #1634 (adversarial-review K3/D3 follow-up) — migrated onto
             // fleet_read_fn_. Execution rows carry no single agent_id (they
@@ -20159,8 +20324,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 // which makes the identical choice).
                 std::size_t excluded_by_poison = 0;
                 std::size_t excluded_by_parse_error = 0;
+                std::vector<std::string> unjudged_by_version;
                 auto results = yuzu::server::evaluate_inventory(
-                    eval_req, records, &excluded_by_poison, &excluded_by_parse_error);
+                    eval_req, records, &excluded_by_poison, &excluded_by_parse_error,
+                    &unjudged_by_version);
                 if (excluded_by_poison > 0) {
                     if (metrics) {
                         metrics
@@ -20221,6 +20388,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 // inherit_completeness, which assigns the parent's counts.
                 cr.agents_unanswered += inventory_read::unjudged_count(
                     read_info, parent_members ? &*parent_members : nullptr);
+                // A device whose version could not be compared is not a definitive non-member:
+                // count it so the set reads partial and a NOT over it is refused (#10161 review).
+                cr.agents_unanswered += yuzu::server::unjudged_by_version_count(
+                    unjudged_by_version, results, parent_members ? &*parent_members : nullptr);
                 auto created = result_set_store_->create_materialized(cr, members);
                 if (!created) {
                     if (created.error() == ResultSetError::DbError) {
@@ -24808,11 +24979,12 @@ McpServer::HandlerFn McpServer::build_handler(
                     // A credential that now resolves to a DIFFERENT principal names that second
                     // principal in the row detail (through `audit_token`: caller-influenced text);
                     // the row itself stays attributed to the session the call began as.
-                    const bool principal_changed = fresh && fresh->username != session->username;
+                    const std::string second = fresh && fresh->username != session->username
+                                                   ? fresh->username
+                                                   : request_pin::refused_principal();
                     const bool row_ok = domain_row(
-                        "failure", principal_changed
-                                       ? withdrawn + " now=" + audit_token(fresh->username)
-                                       : withdrawn);
+                        "failure",
+                        second.empty() ? withdrawn : withdrawn + " now=" + audit_token(second));
                     res.status = 200;
                     if (*outcome == live::LiveOutcome::kGateUnreadable) {
                         res.set_content(
@@ -25699,11 +25871,12 @@ McpServer::HandlerFn McpServer::build_handler(
                     // A credential that now resolves to a DIFFERENT principal names that second
                     // principal in the row detail (through `audit_token`: caller-influenced text);
                     // the row itself stays attributed to the session the call began as.
-                    const bool principal_changed = fresh && fresh->username != session->username;
+                    const std::string second = fresh && fresh->username != session->username
+                                                   ? fresh->username
+                                                   : request_pin::refused_principal();
                     const bool row_ok = domain_row(
-                        "failure", principal_changed
-                                       ? withdrawn + " now=" + audit_token(fresh->username)
-                                       : withdrawn);
+                        "failure",
+                        second.empty() ? withdrawn : withdrawn + " now=" + audit_token(second));
                     res.status = 200;
                     if (*outcome == live::LiveOutcome::kGateUnreadable) {
                         res.set_content(

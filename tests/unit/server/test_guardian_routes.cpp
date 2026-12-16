@@ -32,6 +32,7 @@
 #include "guardian_api_local.hpp" // make_local_guardian_api (#7553)
 #include "guardian_model.hpp"
 #include "guardian_routes.hpp"
+#include "guardian_rule_body_shape.hpp"
 #include "guaranteed_state_store.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
@@ -159,6 +160,10 @@ struct Harness {
     std::unique_ptr<BaselineStore> baselines;
 
     std::string session_user{"alice"};
+    // When >= 0, only the first `auth_live_calls` look-ups counted in `auth_calls` resolve: a
+    // credential that stops resolving part-way through a request.
+    int auth_live_calls{-1};
+    int auth_calls{0};
     auth::Role session_role{auth::Role::admin};
     // Non-empty simulates a service-scoped API token session (SEC-2: the
     // fleet-wide/identity-bearing Guardian fragments blanket-deny these —
@@ -229,7 +234,8 @@ struct Harness {
 
         auto auth_fn = [this](const httplib::Request&,
                               httplib::Response&) -> std::optional<auth::Session> {
-            if (session_user.empty())
+            ++auth_calls;
+            if (session_user.empty() || (auth_live_calls >= 0 && auth_calls > auth_live_calls))
                 return std::nullopt;
             auth::Session s;
             s.username = session_user;
@@ -2835,6 +2841,42 @@ TEST_CASE("baseline page banner and status card: the pending signal follows the 
     }
 }
 
+// #7815: each form write resolves the caller again for the creator or updater it stamps. When
+// that look-up yields nothing, nothing is written.
+TEST_CASE("Guardian form writes do nothing when the caller no longer resolves",
+          "[pg][guardian_routes][7815]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    h.auth_live_calls = 1; // the mutation guard resolves; the handler's own look-up does not
+
+    const auto post = [&](const std::string& path) {
+        INFO(path);
+        h.auth_calls = 0;
+        REQUIRE(h.sink.dispatch("POST", path, "", "application/x-www-form-urlencoded") != nullptr);
+        CHECK(h.auth_calls == 2);
+    };
+
+    // A file-exists trigger needs only its two params, so the form is otherwise complete.
+    post("/fragments/guardian/guards?name=NewGuard&trigger_type=file-exists"
+         "&file-exists__path=/etc/x&file-exists__expected=present");
+    auto rules = h.store->list_rules();
+    REQUIRE(rules.has_value());
+    CHECK(rules->size() == 1);
+
+    post(std::string(kBaselinesPath) + "?name=BL2");
+    CHECK(h.baselines->list_baselines().size() == 1);
+
+    post("/fragments/guardian/baseline/bl1?name=Renamed");
+    CHECK(h.baseline_named("BL1").has_value());
+
+    post("/fragments/guardian/baseline/bl1/deploy");
+    auto bl = h.baselines->get_baseline("bl1");
+    REQUIRE(bl.has_value());
+    CHECK(bl->lifecycle != kBaselineDeployed);
+    CHECK(h.pushes.empty());
+}
+
 // #7553: REST and MCP `errored_rules` come from GuardianApi::status; the dashboard folds an
 // offline agent to unknown. Given the same online set, as here, the two give the same number.
 // In production the sets can differ: the dashboard sees only its own replica's sessions.
@@ -2873,4 +2915,70 @@ TEST_CASE("dashboard and GuardianApi::status agree on errored rules when an agen
     CHECK(has(all_online->body, "<div class=\"stat-num bad\">2</div><div class=\"stat-label\">"
                                 "Unhealthy Guards</div>"));
     CHECK_FALSE(has(all_online->body, "offline agents only"));
+}
+
+// #10326: a refused dashboard create writes the `denied` row the REST and MCP twins write; an
+// accepted create writes none. The text is the refusal banner, minus control bytes.
+TEST_CASE("dashboard guard create writes one denied audit row per refusal and none on success",
+          "[pg][guardian_routes][guard][create][audit][10326]") {
+    Harness h;
+    const std::string reg =
+        "&registry-value-equals__hive=HKLM&registry-value-equals__key=SOFTWARE%5CYuzuTest"
+        "&registry-value-equals__value_name=Flag&registry-value-equals__value_type=";
+    const auto post = [&](const std::string& query) {
+        return h.sink.dispatch("POST", "/fragments/guardian/guards?" + query, "",
+                               "application/x-www-form-urlencoded");
+    };
+    const std::string verb = "guaranteed_state.rule.create";
+
+    SECTION("a refusal from the spec validator: one denied row with the REST fields") {
+        auto res = post("name=g10326&trigger_type=registry-value-equals" + reg +
+                        "REG_BOGUS&registry-value-equals__expected=1");
+        REQUIRE(res != nullptr);
+        REQUIRE(h.audit_log.size() == 1);
+        const auto& row = h.audit_log.front();
+        CHECK(row.action == verb);
+        CHECK(row.result == "denied");
+        CHECK(row.target_id.empty());
+        CHECK_FALSE(row.detail.empty());
+        CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+    }
+    SECTION("another refusal: missing name") {
+        auto res = post("name=&trigger_type=registry-value-equals");
+        REQUIRE(res != nullptr);
+        CHECK(h.audit_count(verb, "denied") == 1);
+        CHECK(h.audit_log.size() == 1);
+        CHECK(h.audit_log.front().detail == "Name is required.");
+    }
+    SECTION("another refusal: a name over the byte cap") {
+        auto res = post("name=" + std::string(guardian::kRuleNameMaxBytes + 1, 'a') +
+                        "&trigger_type=registry-value-equals");
+        REQUIRE(res != nullptr);
+        CHECK(h.audit_count(verb, "denied") == 1);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log.front().detail.find(std::string(guardian::kRuleNameText)) !=
+              std::string::npos);
+    }
+    SECTION("an unknown trigger type: the echoed value is neutralised in the detail") {
+        auto res = post("name=g10326&trigger_type=bad%0Aresult%3Dsuccess");
+        REQUIRE(res != nullptr);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log.front().result == "denied");
+        CHECK(h.audit_log.front().detail.find('\n') == std::string::npos);
+    }
+    SECTION("a lost denied row marks the response and still renders the banner") {
+        h.audit_ok = false;
+        auto res = post("name=&trigger_type=registry-value-equals");
+        REQUIRE(res != nullptr);
+        CHECK(res->status == 200);
+        CHECK(res->body.find("Name is required.") != std::string::npos);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+    SECTION("an accepted create writes no denied row") {
+        auto res = post("name=g10326&trigger_type=registry-value-equals" + reg +
+                        "REG_DWORD&registry-value-equals__expected=16");
+        REQUIRE(res != nullptr);
+        CHECK(h.audit_count(verb, "denied") == 0);
+        CHECK(h.audit_count(verb, "success") == 1);
+    }
 }

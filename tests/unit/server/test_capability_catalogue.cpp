@@ -39,7 +39,7 @@
 #include "capability_decls/plugin_action_catalogue_app_control.hpp"
 #include "capability_decls/plugin_action_catalogue_firmware_posture.hpp"
 #include "capability_decls/plugin_action_catalogue_middleware.hpp"
-#include "capability_decls/plugin_action_catalogue_component_inventory.hpp"
+#include "capability_decls/plugin_action_catalogue_components.hpp"
 #include "capability_decls/plugin_action_catalogue_runtimes.hpp"
 #include "capability_decls/plugin_action_catalogue_platform_security.hpp"
 #include "capability_decls/plugin_action_catalogue_browser_inventory.hpp"
@@ -175,7 +175,7 @@ struct LabeledSpan {
         {"update_source_trust", capdecls::plugin_action_catalogue_update_source_trust(), false},
         {"app_control", capdecls::plugin_action_catalogue_app_control(), false},
         {"firmware_posture", capdecls::plugin_action_catalogue_firmware_posture(), false},
-        {"component_inventory", capdecls::plugin_action_catalogue_component_inventory(), false},
+        {"components", capdecls::plugin_action_catalogue_components(), false},
         {"runtimes", capdecls::plugin_action_catalogue_runtimes(), false},
         {"platform_security", capdecls::plugin_action_catalogue_platform_security(), false},
         {"browser_inventory", capdecls::plugin_action_catalogue_browser_inventory(), false},
@@ -222,7 +222,7 @@ struct LabeledSpan {
         capdecls::plugin_action_catalogue_update_source_trust(),
         capdecls::plugin_action_catalogue_app_control(),
         capdecls::plugin_action_catalogue_firmware_posture(),
-        capdecls::plugin_action_catalogue_component_inventory(),
+        capdecls::plugin_action_catalogue_components(),
         capdecls::plugin_action_catalogue_runtimes(),
         capdecls::plugin_action_catalogue_platform_security(),
         capdecls::plugin_action_catalogue_browser_inventory(),
@@ -1257,20 +1257,20 @@ TEST_CASE("capability catalogue: runtimes.dotnet, runtimes.jvm and runtimes.pyth
     }
 }
 
-/// Exact-row pin for `component_inventory.scan`, `.native`, `.python` and `.node`, the four rows of
+/// Exact-row pin for `components.java`, `.native`, `.python` and `.node`, the four rows of
 /// its fragment. `Inventory` (a software-inventory fact), not `Infrastructure`: all four are seeded
 /// securables, so the generic invariants accept either and only this pin catches a silent
 /// re-typing. `native` is on by default and switched off by the action-level kill switch, so its gate
 /// stays None: a gate here would be a second, different off-switch. `python` and `node` ship enabled, gate None.
-TEST_CASE("capability catalogue: component_inventory's four rows pin their exact classification",
+TEST_CASE("capability catalogue: components's four rows pin their exact classification",
           "[server][dispatch][capability]") {
-    const auto rows = capdecls::plugin_action_catalogue_component_inventory();
+    const auto rows = capdecls::plugin_action_catalogue_components();
     REQUIRE(rows.size() == 4);
-    const char* const kActions[] = {"scan", "native", "python", "node"};
+    const char* const kActions[] = {"java", "native", "python", "node"};
     for (std::size_t i = 0; i < 4; ++i) {
         const auto& row = rows[i];
         INFO("action " << kActions[i]);
-        CHECK(row.plugin == "component_inventory");
+        CHECK(row.plugin == "components");
         CHECK(row.action == kActions[i]);
         CHECK(row.dispatch_class == DispatchClass::ReadOnly);
         CHECK(row.mutability == Mutability::None);
@@ -1279,6 +1279,39 @@ TEST_CASE("capability catalogue: component_inventory's four rows pin their exact
         CHECK(row.risk_tier == authz::RiskTier::Low);
         CHECK_FALSE(row.system_reserved);
         CHECK(row.execute_gate == ExecuteGate::None);
+    }
+}
+
+/// The five `components` rows together, the operator root's ruling in code: reading a named directory is
+/// the read the rows already are (names, versions and paths), so the rows stay ReadOnly, ungated,
+/// `Inventory`-typed and in the tier they store in, and none declares a continuation (the sealed `cursor` is
+/// the agent's own, erased from records, and covers no spent approval). `sweep` alone is system-reserved.
+/// Moving a row to a gate, the Forensics tier or a continuation is a security decision (owner ruling
+/// 2026-12-14); this case is what makes it a visible diff.
+TEST_CASE("capability catalogue: the five components rows keep today's tier, no gate and no continuation",
+          "[server][dispatch][capability]") {
+    std::vector<CommandCapability> rows;
+    for (const auto& r : capdecls::plugin_action_catalogue_components())
+        rows.push_back(r);
+    const auto core = capdecls::core_dispatch_capabilities();
+    const auto sweep = std::find_if(core.begin(), core.end(), [](const auto& r) {
+        return r.plugin == "components" && r.action == "sweep";
+    });
+    REQUIRE(sweep != core.end());
+    rows.push_back(*sweep);
+    REQUIRE(rows.size() == 5);
+    for (const auto& row : rows) {
+        INFO("action " << row.action);
+        CHECK(row.plugin == "components");
+        CHECK(row.dispatch_class == DispatchClass::ReadOnly);
+        CHECK(row.mutability == Mutability::None);
+        CHECK(row.securable == "Inventory");
+        CHECK(row.operation == authz::Operation::Read);
+        CHECK(row.risk_tier == authz::RiskTier::Low);
+        CHECK(row.execute_gate == ExecuteGate::None);
+        CHECK(row.stored_rows == StoredRowTier::Ordinary);
+        CHECK(row.continuation_param.empty());
+        CHECK(row.system_reserved == (row.action == "sweep"));
     }
 }
 
