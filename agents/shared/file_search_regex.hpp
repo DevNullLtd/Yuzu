@@ -366,6 +366,68 @@ public:
         return r;
     }
 
+    /// `raw_name`, canonicalised, matched whole. `not_evaluated` only when the canonical name is
+    /// over kMaxCanonicalNameBytes (the walk's `name_too_long` gap): there is no other give-up.
+    [[nodiscard]] Match evaluate(std::string_view raw_name) const {
+        std::size_t steps = 0;
+        return evaluate_counted(raw_name, steps);
+    }
+
+    /// `steps` grows by one per (instruction, position) pair visited: at most program_size() times
+    /// (units of the canonical name + 1), whatever the pattern and the name.
+    [[nodiscard]] Match evaluate_counted(std::string_view raw_name, std::size_t& steps) const {
+        const std::string name = canon_fn_ ? canon_fn_(raw_name) : std::string(raw_name);
+        if (name.size() > kMaxCanonicalNameBytes)
+            return Match::not_evaluated;
+        std::vector<std::size_t> now, next, pending;
+        std::vector<std::size_t> queued(program_.size(), 0); // the position each pc was last met at
+        std::size_t position = 1;
+        // Follow the splits and jumps from `pc`, listing what reads a unit or accepts.
+        const auto follow = [&](std::size_t pc, std::vector<std::size_t>& list) {
+            pending.assign(1, pc);
+            while (!pending.empty()) {
+                const std::size_t at = pending.back();
+                pending.pop_back();
+                if (queued[at] == position)
+                    continue;
+                queued[at] = position;
+                ++steps;
+                const regex_detail::Inst& in = program_[at];
+                const auto to = [at](std::int32_t offset) {
+                    return static_cast<std::size_t>(static_cast<std::ptrdiff_t>(at) + offset);
+                };
+                if (in.op == regex_detail::Op::jump || in.op == regex_detail::Op::split) {
+                    pending.push_back(to(in.x));
+                    if (in.op == regex_detail::Op::split)
+                        pending.push_back(to(in.y));
+                } else {
+                    list.push_back(at);
+                }
+            }
+        };
+        follow(0, now);
+        std::size_t i = 0;
+        while (i < name.size() && !now.empty()) {
+            const auto [packed, len] = regex_detail::unit_at(name, i);
+            ++position;
+            next.clear();
+            for (const std::size_t at : now) {
+                const regex_detail::Inst& in = program_[at];
+                bool hit = in.op == regex_detail::Op::literal && in.arg == packed;
+                if (in.op == regex_detail::Op::set) {
+                    const regex_detail::UnitClass& set = classes_[in.arg];
+                    hit = len == 1 && packed < 128 ? set.ascii[packed] : set.others;
+                }
+                if (hit)
+                    follow(at + 1, next);
+            }
+            now.swap(next);
+            i += len;
+        }
+        // The accepting instruction is the last one; it was met at this position or it was not.
+        return i == name.size() && queued.back() == position ? Match::yes : Match::no;
+    }
+
     [[nodiscard]] std::size_t program_size() const noexcept { return program_.size(); }
     [[nodiscard]] const std::string& source() const noexcept { return source_; }
     [[nodiscard]] const std::string& semantics_id() const noexcept { return sem_id_; }
