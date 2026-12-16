@@ -124,7 +124,7 @@ inline void begin_request() noexcept {
     return current().refused_other;
 }
 
-/// One request's scope, for a driver that is not the httplib pipeline.
+/// One request-credential scope, for code that runs outside the pre-routing and post-routing pair.
 struct RequestScope {
     RequestScope() noexcept { begin_request(); }
     ~RequestScope() { end_request(); }

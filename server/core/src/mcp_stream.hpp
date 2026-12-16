@@ -229,10 +229,10 @@ using StreamRevalidateFn = std::function<StreamRevalidate(const httplib::Request
                                                           const std::string& expected_principal)>;
 
 /// One recheck of a held-open stream, bound to the credential the stream was opened with.
-/// `admitted` is the session the attach request was authenticated as. `revalidate` runs inside a
-/// request-credential scope pinned to it, so only that credential answers
-/// (`request_credential_pin.hpp`). Call it only outside a request scope (a content provider): the
-/// scope it opens would end an enclosing one.
+/// `admitted` is the session the attach request was authenticated as. `revalidate` runs on the
+/// calling thread inside a request-credential scope pinned to it, so only that credential is
+/// accepted (`request_credential_pin.hpp`). Call it only outside a request scope (a content
+/// provider): the scope it opens would end an enclosing one.
 [[nodiscard]] StreamRevalidate revalidate_attached(const StreamRevalidateFn& revalidate,
                                                    const auth::Session& admitted,
                                                    const httplib::Request& original_req,
@@ -945,6 +945,7 @@ private:
 /// body), and the class case is told apart only in the audit row and the
 /// `credential_mismatch` reject counter. `binding.principal` is what feeds the
 /// StreamBudget per-principal lease and the per-tick revalidation.
+/// `admitted` is the attach session; the recheck is pinned to its credential.
 ///
 /// `per_principal_cap` is the operator's `--mcp-max-streams-per-principal`. It is a
 /// PARAMETER, not a constant read at the call site: threading it from Config is what

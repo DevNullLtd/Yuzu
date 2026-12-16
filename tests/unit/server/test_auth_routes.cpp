@@ -2338,24 +2338,49 @@ TEST_CASE("revalidate_attached: a stream's recheck answers for the credential it
     CHECK(mcp::revalidate_attached(recheck, *by_token, req, "test_user") ==
           auth::CredentialCheck::kValid);
     CHECK(request_pin::first_actor() == nullptr); // the recheck leaves no pin behind
+
+    // Revoking the attach token ends the stream even with a live cookie on the request.
+    const auto fresh = f.auth_mgr.authenticate("test_user", "test_password");
+    REQUIRE(fresh.has_value());
+    httplib::Request with_live_cookie;
+    with_live_cookie.set_header("Cookie", "yuzu_session=" + *fresh);
+    with_live_cookie.set_header("Authorization", "Bearer " + *token);
+    REQUIRE(f.api_tokens->revoke_token(by_token->api_token_id));
+    CHECK(mcp::revalidate_attached(recheck, *by_token, with_live_cookie, "test_user") ==
+          auth::CredentialCheck::kRevoked);
+}
+
+TEST_CASE("revalidate_attached: a recheck that throws leaves no request scope open",
+          "[auth][stream]") {
+    namespace mcp = yuzu::server::mcp;
+    const mcp::StreamRevalidateFn throwing = [](const httplib::Request&,
+                                                const std::string&) -> mcp::StreamRevalidate {
+        throw std::runtime_error("recheck");
+    };
+    request_pin::end_request();
+    CHECK_THROWS_AS(mcp::revalidate_attached(throwing, auth::Session{}, httplib::Request{}, "u"),
+                    std::runtime_error);
+    CHECK_FALSE(request_pin::current().open);
 }
 
 TEST_CASE("revalidate_attached: the recheck follows the attach token",
           "[pg][auth][stream]") {
     namespace mcp = yuzu::server::mcp;
     AuthRoutesFixture f;
-    // Only an MCP-tier token can open an MCP stream (mcp_admission.hpp).
     const auto tier = GENERATE(std::string{}, std::string{"readonly"});
     const auto scope = GENERATE(std::string{}, std::string{"web"});
-    INFO("tier=" << tier << " scope=" << scope);
+    const auto mode =
+        GENERATE(auth::CredentialReadMode::kCached, auth::CredentialReadMode::kAuthoritative);
+    INFO("tier=" << tier << " scope=" << scope << " mode=" << static_cast<int>(mode));
     const auto expiry = service_scope_flip_now_epoch() + 3600;
+    // Only an MCP-tier token can open an MCP stream (mcp_admission.hpp).
     auto first = f.api_tokens->create_token("unit-test", "test_user", expiry, {}, "readonly");
     REQUIRE(first.has_value());
     auto second = f.api_tokens->create_token("unit-test", "test_user", expiry, scope, tier);
     REQUIRE(second.has_value());
-    const mcp::StreamRevalidateFn recheck = [&f](const httplib::Request& r,
-                                                 const std::string& principal) {
-        return f.ar->revalidate_stream(r, principal, auth::CredentialReadMode::kAuthoritative);
+    const mcp::StreamRevalidateFn recheck = [&f, mode](const httplib::Request& r,
+                                                       const std::string& principal) {
+        return f.ar->revalidate_stream(r, principal, mode);
     };
     httplib::Request req;
     req.set_header("Authorization", "Bearer " + *first);

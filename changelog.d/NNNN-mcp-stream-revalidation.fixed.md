@@ -1,1 +1,1 @@
-- **MCP streams: the periodic revalidation follows the credential the stream was opened with.**
+- **MCP streams: the periodic revalidation follows the credential the stream was opened with.** A `GET` or streamed `POST` stream ends with `credential_revoked` when that credential stops authenticating. After a token rotation, open a new stream with the new token on the same `Mcp-Session-Id`. Send one credential per request.
