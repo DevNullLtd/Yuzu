@@ -70,16 +70,25 @@
  * ownership/mode check (an agents/core data_dir decision, deferred). The
  * Windows dangling-reparse-point CREATE_NEW question stays open under #4723.
  *
+ * HELD-PARENT WRITES (`write_file_atomic_at` and its siblings) take a directory the caller holds open and one
+ * leaf name in it, so no path is resolved here and a directory swapped after the caller judged it cannot move
+ * the write. Nothing is written or renamed at or after `stop_at`, so a caller that stopped waiting is not
+ * followed by a late commit. Their temps follow the orphan rule above.
+ *
  * PosixFdOps / `forced_temp_suffix` are TEST SEAMS ONLY: production callers
  * pass neither. The suffix's unpredictability is not itself the security
  * boundary — the boundary is O_CREAT|O_EXCL|O_NOFOLLOW (or noreplace).
  */
 
+#include <fs_read.hpp> // fs_read::FileStamp: the stamp a replace is expected to find
+
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <optional>
 #include <random>
 #include <string>
@@ -93,6 +102,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <posix_secure_read.hpp> // mtime_of, ctime_of, detail::is_single_component
 #else
 #include <win_str.hpp> // NOMINMAX/WIN32_LEAN_AND_MEAN-sanitised <windows.h> (ReplaceFileW)
 #endif
@@ -136,11 +146,64 @@ struct PosixFdOps {
     int (*fsync)(int) = &durable_fsync;
     int (*fchmod)(int, mode_t) = &::fchmod;
     int (*close)(int) = &::close;
+    // The held-parent writes only.
+    int (*openat)(int, const char*, int, mode_t) = [](int d, const char* n, int f, mode_t m) {
+        return ::openat(d, n, f, m);
+    };
+    int (*fstatat)(int, const char*, struct stat*, int) = [](int d, const char* n, struct stat* st,
+                                                             int f) { return ::fstatat(d, n, st, f); };
+    ssize_t (*write)(int, const void*, std::size_t) = &::write;
+    int (*renameat)(int, const char*, int, const char*) = &::renameat;
+    int (*unlinkat)(int, const char*, int) = &::unlinkat;
+    std::chrono::steady_clock::time_point (*now)() = [] { return std::chrono::steady_clock::now(); };
 };
 inline constexpr PosixFdOps kRealFdOps{};
 #else
 struct PosixFdOps; // POSIX-only; the pointer in AtomicWriteOptions stays unused here
 #endif
+
+/// What a held-parent write did. Only `written` and `partial` changed the target.
+enum class WriteOutcome : std::uint8_t {
+    written,
+    partial,
+    not_committed,  ///< the stop point came first
+    target_changed, ///< the target is not the file the caller read
+    exists,
+    not_found,
+    link,
+    not_regular,
+    mount_refused,
+    permission_denied,
+    invalid,
+    io,
+    unsupported,
+};
+
+[[nodiscard]] constexpr std::string_view to_token(WriteOutcome o) noexcept {
+    constexpr std::string_view kTokens[] = {
+        "written",           "partial",   "not_committed", "target_changed", "exists",
+        "not_found",         "link",      "not_regular",   "mount_refused",  "permission_denied",
+        "invalid",           "io",        "unsupported"};
+    static_assert(std::size(kTokens) == static_cast<std::size_t>(WriteOutcome::unsupported) + 1);
+    return kTokens[static_cast<std::size_t>(o)];
+}
+
+struct HeldWriteOptions {
+    /// Replace only: the stamp the leaf must still carry, compared before the temp is created and
+    /// again before the rename.
+    std::optional<fs_read::FileStamp> expect{};
+    bool create{true};     ///< without `expect`: whether an absent leaf may be created
+    bool carry_mode{true}; ///< an existing leaf's rwx bits go onto the file that replaces it
+    std::chrono::steady_clock::time_point stop_at{std::chrono::steady_clock::time_point::max()};
+    const PosixFdOps* fd_ops{nullptr}; ///< TEST SEAM; nullptr = real syscalls
+};
+
+struct HeldWrite {
+    WriteOutcome outcome{WriteOutcome::io};
+    std::uint64_t bytes_written{0}; ///< how many of the caller's bytes the target now holds
+    std::uint64_t size{0};          ///< the target's size after the write
+    std::optional<WriteWarning> warning{};
+};
 
 struct AtomicWriteOptions {
     bool owner_only_mode = true;           ///< POSIX 0600 (true) vs 0666 under umask (false)
