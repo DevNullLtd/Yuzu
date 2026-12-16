@@ -26,12 +26,14 @@
 ///
 /// DESTINATION POLICY. Every delivery-time judgement takes a `DestinationPolicy`, a REQUIRED
 /// argument with no default: a caller states which address tier it accepts, so a new outbound
-/// caller cannot inherit another caller's behaviour by omission. There is one tier today,
-/// `legacy_delivery()`, the behaviour described under SCOPE: it refuses only the never-allowed tier
+/// caller cannot inherit another caller's behaviour by omission. There are two tiers.
+/// `legacy_delivery()`, the behaviour described under SCOPE, refuses only the never-allowed tier
 /// and accepts loopback, RFC 1918, carrier-grade NAT, unique-local and the other non-global
-/// classes. An opt-in stricter policy is a separate setting (`security.offload_url_policy`, #4816,
-/// still open), not part of this tier. A further tier must be an additional factory on
-/// `DestinationPolicy`, added and reviewed together with its first caller. A delivery-time
+/// classes. `public_only()`, the tier of an outbound connection (outbound_connection.hpp), accepts
+/// public addresses only. An opt-in stricter policy for the legacy callers is a separate setting
+/// (`security.offload_url_policy`, #4816, still open), not part of either tier. A further tier must
+/// be an additional factory on `DestinationPolicy`, added and reviewed together with its first
+/// caller. A delivery-time
 /// judgement applies ONE rule to a literal host and to every resolved answer
 /// (`detail::judge_address`). What it judges is the address AS THE SERVER SEES IT: see the KNOWN
 /// LIMIT in oidc_egress_policy.hpp for a translator or proxy (DNS64, a NAT64 prefix, Teredo) the
@@ -181,13 +183,16 @@ enum class ClassRuling : std::uint8_t { Allow, Refuse };
     case DestinationPolicy::AddressTier::LegacyDelivery:
         return ClassRuling::Allow;
     case DestinationPolicy::AddressTier::PublicOnly:
-        return ClassRuling::Refuse;
+        return oidc::egress::decision(c, /*allow_private=*/false) == oidc::egress::Verdict::Allow
+                   ? ClassRuling::Allow
+                   : ClassRuling::Refuse;
     }
     return ClassRuling::Refuse;
 }
 
-/// The legacy ruling agrees with `oidc::egress::decision(c, true)`, and the never-allowed tier is
-/// refused, for every underlying value in [first, last). The sweep is split over several
+/// The legacy ruling agrees with `oidc::egress::decision(c, true)`, the public-only ruling allows
+/// the public class and no other, and the never-allowed tier is refused under both, for every
+/// underlying value in [first, last). The sweep is split over several
 /// `static_assert`s below because a compiler's constexpr step limit applies to each constant
 /// evaluation separately, and one 256-value evaluation could exceed it.
 [[nodiscard]] constexpr bool class_rulings_hold(unsigned first, unsigned last) noexcept {
@@ -198,21 +203,23 @@ enum class ClassRuling : std::uint8_t { Allow, Refuse };
         const auto c = static_cast<AddressClass>(v);
         const bool legacy_ok = (class_ruling(Tier::LegacyDelivery, c) == ClassRuling::Allow) ==
                                (oidc::egress::decision(c, true) == Verdict::Allow);
+        const bool public_ok = (class_ruling(Tier::PublicOnly, c) == ClassRuling::Allow) ==
+                               (c == AddressClass::Public);
         const bool never_ok = !destination_class_never_allowed(c) ||
                               class_ruling(Tier::LegacyDelivery, c) == ClassRuling::Refuse;
-        if (!legacy_ok || !never_ok)
+        if (!legacy_ok || !public_ok || !never_ok)
             return false;
     }
     return true;
 }
-static_assert(class_rulings_hold(0, 32), "the legacy tier must track oidc::egress::decision");
-static_assert(class_rulings_hold(32, 64), "the legacy tier must track oidc::egress::decision");
-static_assert(class_rulings_hold(64, 96), "the legacy tier must track oidc::egress::decision");
-static_assert(class_rulings_hold(96, 128), "the legacy tier must track oidc::egress::decision");
-static_assert(class_rulings_hold(128, 160), "the legacy tier must track oidc::egress::decision");
-static_assert(class_rulings_hold(160, 192), "the legacy tier must track oidc::egress::decision");
-static_assert(class_rulings_hold(192, 224), "the legacy tier must track oidc::egress::decision");
-static_assert(class_rulings_hold(224, 256), "the legacy tier must track oidc::egress::decision");
+static_assert(class_rulings_hold(0, 32), "a tier ruling moved away from its rule");
+static_assert(class_rulings_hold(32, 64), "a tier ruling moved away from its rule");
+static_assert(class_rulings_hold(64, 96), "a tier ruling moved away from its rule");
+static_assert(class_rulings_hold(96, 128), "a tier ruling moved away from its rule");
+static_assert(class_rulings_hold(128, 160), "a tier ruling moved away from its rule");
+static_assert(class_rulings_hold(160, 192), "a tier ruling moved away from its rule");
+static_assert(class_rulings_hold(192, 224), "a tier ruling moved away from its rule");
+static_assert(class_rulings_hold(224, 256), "a tier ruling moved away from its rule");
 
 struct AddressJudgement {
     bool allowed{false};

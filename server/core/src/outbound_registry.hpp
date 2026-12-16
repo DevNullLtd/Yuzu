@@ -262,7 +262,8 @@ inline constexpr std::size_t kMaxEvidenceNoteBytes = 1024;
 /// management, the credential, cookies, the body's content type and encoding, method and URL
 /// overrides, the proxy hop headers (Via, Forwarded, X-Original-Host, X-Real-IP), Proxy (CGI turns
 /// it into HTTP_PROXY) and the API key. Any name starting "Proxy-" or "X-Forwarded-" is reserved as
-/// well (see header_reserved).
+/// well (see header_reserved). One exception, for a connection only: its API-key header may be
+/// X-Api-Key (connection_header_allowed, outbound_request_definition.hpp).
 inline constexpr std::array<std::string_view, 25> kReservedHeaders{"Host",
                                                                    "Content-Length",
                                                                    "Transfer-Encoding",
@@ -306,6 +307,18 @@ namespace detail {
 }
 
 } // namespace detail
+
+/// A non-empty secret whose every byte is 0x21 to 0x7E (visible ASCII, no space): what a bearer
+/// token or an API key may hold. The connection store and the credential injector both use it.
+[[nodiscard]] constexpr bool visible_ascii_secret(std::span<const std::uint8_t> secret) noexcept {
+    if (secret.empty())
+        return false;
+    for (const auto b : secret) {
+        if (b < 0x21 || b > 0x7E)
+            return false;
+    }
+    return true;
+}
 
 /// True when `header` is on kReservedHeaders or starts with "Proxy-" or "X-Forwarded-", in any
 /// letter case.
