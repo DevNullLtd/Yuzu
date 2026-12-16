@@ -267,7 +267,7 @@ TEST_CASE("name: the cap, a buffer that overflowed and an unpaired surrogate",
                                                                           "b"}));
 }
 
-TEST_CASE("name: an anonymous pipe has none, any other failed name has a cause",
+TEST_CASE("name: a pipe whose name query finds no path reads empty, any other failure has a cause",
           "[open_descriptors][agent]") {
     auto f = facts_of(kWinDevNamedPipe, 0, u"");
     f.name_status = kNtObjectPathInvalid;

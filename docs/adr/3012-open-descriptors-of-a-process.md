@@ -65,10 +65,12 @@ be read.
 
 The name is the OS's text for the target, byte for byte: nothing is trimmed, decoded or escaped. On
 Windows that text is UTF-16, so the name is the same text as UTF-8, an unpaired surrogate replaced. An
-empty name is a value (a pipe on macOS has none, and neither has an anonymous pipe on Windows). A name
-the OS did not give is a cause (`oversized`, `unreadable`, on Windows also `permission_denied`), not an
-empty string. On Linux and macOS two descriptors of one socket, in one process or in two, point at one
-endpoint; Windows gives no socket identity.
+empty name is a value: a pipe on macOS has none, and on Windows an anonymous pipe has none and a pipe
+client whose server has closed reads empty too, because the name query answers both alike and a
+duplicate with no access cannot tell them apart. A name the OS did not give is a cause (`oversized`,
+`unreadable`, on Windows also `permission_denied`), not an empty string. On Linux and macOS two
+descriptors of one socket, in one process or in two, point at one endpoint; Windows gives no socket
+identity.
 
 ### D3. The identity invariant
 
@@ -241,7 +243,7 @@ that is not a list makes the listing `failed`.
 | | Linux | macOS | Windows |
 |---|---|---|---|
 | Answer | listing | listing | listing of File handles |
-| Names | the link text; a deleted file's text ends in ` (deleted)`; a pipe is `pipe:[N]`, a socket `socket:[N]` | the vnode path; a pipe or socket has an empty name; kinds without a vnode (kqueue, shared memory and the like) are `other` and named by a closed label | the NT object name (`\Device\...`); an anonymous pipe has an empty name |
+| Names | the link text; a deleted file's text ends in ` (deleted)`; a pipe is `pipe:[N]`, a socket `socket:[N]` | the vnode path; a pipe or socket has an empty name; kinds without a vnode (kqueue, shared memory and the like) are `other` and named by a closed label | the NT object name (`\Device\...`); an anonymous pipe, and a pipe client whose server closed, have an empty name |
 | `object_id` | inode | vnode inode, pipe handle, socket id | none (0): the kernel object address is never reported |
 | `link_state` | from the link count when the answer carries it, else `unknown` | from the vnode's link count; `unknown` for a pipe or socket | a file or directory: `unlinked` when delete-pending or with no link, else `linked`; other kinds `unknown` |
 | Socket endpoints | joined by inode to the agent's own `/proc/<pid>/net/{tcp,tcp6,udp,udp6}` | taken from the same libproc answer as the socket id | per process, in `pid_endpoints`; a row is `pid_only`, `not_in_tables` or `unavailable` |

@@ -200,8 +200,9 @@ constexpr DescriptorKind win_kind_of(const WinFileFacts& facts) {
 }
 
 /// One row from a handle's facts. A name past the name cap in UTF-8, or one that overflowed the
-/// query's buffer, is `oversized` and marks the account. An anonymous pipe has no name: empty by
-/// proof. There is no object id: the kernel object address is not one to report.
+/// query's buffer, is `oversized` and marks the account. An anonymous pipe has no name, and a pipe
+/// client whose server closed answers the name query with the same status: both read the empty name.
+/// There is no object id: the kernel object address is not one to report.
 inline OpenDescriptor settle_windows_row(std::uint64_t number, const WinFileFacts& facts,
                                          detail::RowAccount& account) {
     OpenDescriptor row;
