@@ -41289,7 +41289,7 @@ TEST_CASE("MCP search_agents_by_tag: the published key and value bounds are enfo
         expect_refused("role", std::string(449, 'v'), "value must be at most 448 bytes");
         expect_accepted("probe", std::string(448, 'v'));
     }
-    SECTION("a value holding a NUL byte is refused (a text bind would stop at it)") {
+    SECTION("a value holding a NUL byte is refused as caller input, not left to fail in the bind") {
         expect_refused("role", std::string("we\0b", 4), "value must be at most 448 bytes");
         expect_refused("role", std::string(1, '\0'), "value must be at most 448 bytes");
     }
@@ -41305,6 +41305,18 @@ TEST_CASE("MCP search_agents_by_tag: the published key and value bounds are enfo
         REQUIRE(res);
         CHECK(search_tag_ids(res) == std::set<std::string>{"agent-1"});
         CHECK(ts.audit_log.back() == "mcp.search_agents_by_tag|success");
+    }
+    SECTION("a stored value with a 0x01 byte, and a 448-byte value of newlines, are findable") {
+        const std::string low("a\x01" "b");
+        const std::string longnl(448, '\n');
+        REQUIRE(ts.tag_store_for_test->set_tag("agent-3", "owner_note", low, "test").has_value());
+        REQUIRE(ts.tag_store_for_test->set_tag("agent-4", "owner_note", longnl, "test").has_value());
+        auto r1 = ts.call(search_tag_call_json("owner_note", low));
+        REQUIRE(r1);
+        CHECK(search_tag_ids(r1) == std::set<std::string>{"agent-3"});
+        auto r2 = ts.call(search_tag_call_json("owner_note", longnl));
+        REQUIRE(r2);
+        CHECK(search_tag_ids(r2) == std::set<std::string>{"agent-4"});
     }
     SECTION("the fleet gate is consulted once, before the refusal") {
         gate_calls = 0;
@@ -41368,6 +41380,10 @@ TEST_CASE("MCP search_agents_by_tag: a non-string key or value is refused, never
     SECTION("an empty key is refused, as it is on both REST twins") {
         expect_refused({{"key", ""}});
         expect_refused({{"key", ""}, {"value", "web"}});
+        // The refusal is the empty-key branch, not some other -32602.
+        auto res = call_args({{"key", ""}});
+        REQUIRE(res);
+        CHECK(res->body.find("key is required (a non-empty string)") != std::string::npos);
     }
     SECTION("an omitted value and a string value are still served") {
         auto res = call_args({{"key", "role"}});

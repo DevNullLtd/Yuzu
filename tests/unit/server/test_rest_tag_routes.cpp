@@ -809,6 +809,8 @@ TEST_CASE("POST /api/v1/tags/query: a malformed body is a 400 and never reaches 
              std::string(R"({"key":"role","value":["web"]})"),
              std::string(R"({"key":"a\u0001b"})"),
              std::string(R"({"key":"role","value":"a\u0000b"})"),
+             std::string(R"({"key":"role","value":"\u0000"})"),
+             std::string(R"({"key":"","value":"web"})"),
              std::string(R"({"key":")") + long_key + R"("})",
              std::string(R"({"key":"role","value":")") + long_value + R"("})",
          }) {
@@ -818,6 +820,11 @@ TEST_CASE("POST /api/v1/tags/query: a malformed body is a 400 and never reaches 
         CHECK(res->status == 400);
         CHECK(res->body.find("agent-") == std::string::npos);
     }
+    // A NUL is refused as caller input with the fixed value text, not as a store fault.
+    auto nul = h.query(R"({"key":"role","value":"a\u0000b"})");
+    REQUIRE(nul);
+    CHECK(nul->status == 400);
+    CHECK(nul->body.find("Invalid tag value.") != std::string::npos);
     // The documented upper bounds are accepted.
     auto edge = h.query(std::string(R"({"key":")") + std::string(64, 'k') + R"(","value":")" +
                         ok_value + R"("})");

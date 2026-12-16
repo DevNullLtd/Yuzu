@@ -10911,8 +10911,9 @@ void RestApiV1::register_routes(
     // admits). The service-scoped deny runs FIRST because the gate admits a service-scoped token
     // narrowed to its minter's authority, and a service-scoped token is refused on this read.
     // Rows are filtered through `authz::in_scope` on agent_id; `devices_omitted` (top level, as
-    // `data` is an array) is how many rows the caller's scope withheld, so "out of my scope" is
-    // not read as "compliant".
+    // `data` is an array) is how many rows the caller's scope withheld. It does not make an absent
+    // device readable: only devices with at least one tag row are evaluated, so an absent
+    // device is compliant, untagged or out of scope.
     sink.Get("/api/v1/tag-compliance",
              [fleet_read_fn, tag_store, deny_fleet_wide_service_scoped](
                  const httplib::Request& req, httplib::Response& res) {
@@ -11033,9 +11034,11 @@ void RestApiV1::register_routes(
                 return;
             }
             value = value_it->get<std::string>();
-            // NUL only: it ends the text bind early (the filter would match the prefix before
-            // it). Every other byte, newline and tab included, is a value the writer stores,
-            // so it must be findable. The value is never audited.
+            // NUL only: `pg::exec_params` cannot bind one and fails the statement, which
+            // would surface as a retryable 503 for a caller-input fault (the writer stores a
+            // NUL as U+FFFD, so no stored value holds one). Every other byte, newline and tab
+            // included, is a value the writer stores, so it must be findable. The value is
+            // never audited.
             const bool nul_byte = value.find('\0') != std::string::npos;
             if (value.size() > kMaxTagValueBytes || nul_byte) {
                 res.status = 400;

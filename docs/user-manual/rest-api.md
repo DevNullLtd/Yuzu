@@ -4426,7 +4426,7 @@ Identify agents missing required structured tag categories.
 }
 ```
 
-`devices_omitted` is a top-level sibling of `data` (the data is an array) and is always present: the number of agents with a gap that the caller's scope withheld. It is `0` for an unconfined caller. The report evaluates only devices that hold at least one tag row, and lists only those missing at least one category. A device that is absent from `data` is therefore one of three things: compliant, holding no tag row at all (never evaluated), or outside the caller's scope. `devices_omitted` counts only the withheld devices with a gap; it does not say which absent device is which, so never read an absent device as compliant, and never as out of scope.
+`devices_omitted` is a top-level sibling of `data` (the data is an array) and is always present: the number of agents with a gap that the caller's scope withheld. It is `0` for an unconfined caller. The report evaluates only devices that hold at least one tag row, and lists only those missing at least one category. A device that is absent from `data` is therefore one of three things: compliant, holding no tag row at all (never evaluated), or outside the caller's scope. `devices_omitted` counts only the withheld devices with a gap; it does not say which absent device is which, so do not read an absent device as any one of the three.
 
 ---
 

@@ -10701,9 +10701,11 @@ McpServer::HandlerFn McpServer::build_handler(
             // (`search_agents_by_tag`): the 448-byte bound `TagStore::validate_value` enforces
             // on a write and the schema publishes. A filter is never stored and never audited
             // (the success and failure rows carry the key alone); it reaches only the store
-            // read, where it is a text bind parameter. A NUL ends that bind early, so a filter
-            // holding one would match the prefix before it: refused. Every other byte,
-            // newline and tab included, is a value `set_tag` stores, so it must be findable.
+            // read, where it is a text bind parameter. `pg::exec_params` cannot bind a NUL and
+            // fails the statement, which would surface as a retryable "Tag store unavailable"
+            // for a caller-input fault, so a NUL is refused here instead. `set_tag` stores a
+            // NUL as U+FFFD, so no stored value holds one. Every other byte, newline and tab
+            // included, is a value `set_tag` stores, so it must be findable.
             // Same contract as `refuse_unsafe_tag_key`: fixed text, no request data, no audit
             // row.
             const auto refuse_unsafe_tag_value = [&](const std::string& value) -> bool {
@@ -16314,7 +16316,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 // Strict argument types: `param_str` turns a number, null or object into "", and
                 // an empty `value` means "every agent holding the key", so a malformed filter
                 // would answer a wider question than the caller asked. `key` must be present
-                // and a string; `value` may be absent but, when present, must be a string.
+                // and a non-empty string (both REST twins answer 400 on an empty key);
+                // `value` may be absent but, when present, must be a string.
                 // After the gate (a denied caller sees the gate's answer first), before any
                 // store read or audit row. Fixed text, no request data.
                 const bool key_ok = args.contains("key") && args["key"].is_string() &&
