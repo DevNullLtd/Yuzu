@@ -168,6 +168,29 @@ UnitLeg os_make_leg(const Unit& unit) {
         request.expected_id = id.file_id;
         return version_facts_of(yuzu::agent::read_binary_version(request, yuzu::agent::kBinaryVersionDeadline));
     };
+    // The digest of a candidate: the path the walk listed, opened again hop by hop by agent core's bounded chunk
+    // read. The unit's network spellings are its refused mounts, so a share's second spelling is refused on this
+    // open as on the walk; no mount table is read here. The reserved check and each chunk run inside
+    // around_lookup_hook(): the call's worker thread is made there, so it holds what the walk's lookups hold.
+    out.digest = [network = unit.network](const std::string& dir, const fsw::DirEntry& entry, fsr::FileIdentity id,
+                                          const ReservedCheck& reserved, const std::function<bool()>& stop) {
+        const std::string path = fsw::walk_detail::join(dir, entry.name);
+        const auto around = around_lookup_hook();
+        const auto held = [&around](const std::function<void()>& call) { around ? around(call) : call(); };
+        const ReservedCheck guarded = [&](const std::string& candidate) {
+            bool is = true;
+            held([&] { is = !reserved || reserved(candidate); });
+            return is;
+        };
+        return search_digest(path, id, guarded, stop, [&](std::uint64_t offset, std::size_t max_bytes) {
+            yuzu::agent::FileContentRead piece;
+            held([&] {
+                piece = yuzu::agent::read_file_content_chunk(path, network, offset, max_bytes,
+                                                             yuzu::agent::kFileContentDeadline);
+            });
+            return piece;
+        });
+    };
     out.facts = [facts = std::move(leg.facts), cell](const std::string& dir, const fsw::DirEntry& entry) {
         *cell = FileExtents{};
         cell->state = ExtentsState::failed; // stays so when the leg never reached the extent reader

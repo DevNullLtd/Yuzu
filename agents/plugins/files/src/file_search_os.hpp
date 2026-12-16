@@ -40,6 +40,7 @@
 
 #include <yuzu/agent/binary_version_read.hpp>
 
+#include <chrono>
 #include <expected>
 #include <functional>
 #include <optional>
@@ -81,6 +82,22 @@ using PackageProbeFactory = std::function<PackageProbe()>;
 /// OS shells, each of which makes exactly one such call.
 [[nodiscard]] inline VersionFacts version_facts_of(yuzu::agent::BinaryVersionRead read) {
     return {read.status == yuzu::agent::BoundedStatus::Completed, std::move(read.facts)};
+}
+
+/// The one digest rule both OS shells apply: the reserved refusal first (an unset check refuses), then the
+/// SHA-256 of the whole file through `chunk`, one bounded call per piece, held to the listed identity, within
+/// kSearchDigestMaxBytes and kSearchDigestLimit. `path` is the path `chunk` opens.
+[[nodiscard]] inline DigestFacts search_digest(const std::string& path, fsr::FileIdentity listed,
+                                               const ReservedCheck& reserved, const std::function<bool()>& stop,
+                                               const yuzu::shared::fs_read::ContentChunkFn& chunk) {
+    if (!reserved || reserved(path))
+        return {.reserved = true, .digest = {}};
+    const auto now = [] { return std::chrono::steady_clock::now(); };
+    const yuzu::shared::fs_read::StreamLimits limits{.max_bytes = kSearchDigestMaxBytes,
+                                                     .deadline = now() + kSearchDigestLimit,
+                                                     .listed_dev = listed.dev,
+                                                     .listed_id = listed.file_id};
+    return {.reserved = false, .digest = yuzu::shared::fs_read::digest_content(chunk, limits, now, stop)};
 }
 
 extern const Os kOs;

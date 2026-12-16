@@ -483,6 +483,33 @@ public:
         return version_facts_of(yuzu::agent::read_binary_version(request, yuzu::agent::kBinaryVersionDeadline));
     }
 
+    /// The digest of a candidate. Decided from the LISTING first, as `version` is: a placeholder is never handed to
+    /// the reader. The content read opens a drive-letter path only, so a file of a volume with no letter is not
+    /// read. It is held to the listing's file id where ids are stable (NTFS); the stamp's volume serial is 32 bits,
+    /// so the volume is not compared (no hop crosses one: the reader refuses a reparse point).
+    [[nodiscard]] DigestFacts digest(const std::string& dir, const fsw::DirEntry& entry, fsr::FileIdentity id,
+                                     const std::vector<std::string>& network, const ReservedCheck& reserved,
+                                     const std::function<bool()>& stop) const {
+        using yuzu::shared::fs_read::StreamEnd;
+        const auto attributes = static_cast<std::uint32_t>(entry.leg_hint >> 32);
+        const auto tag = static_cast<std::uint32_t>(entry.leg_hint & 0xFFFFFFFFu);
+        DigestFacts out;
+        if (!wr::extents_decision(attributes, wr::classify(attributes, tag).family).open) {
+            out.digest.read.cause = yuzu::shared::fs_read::ReadStatus::placeholder;
+            return out;
+        }
+        // The walk label `/C:/dir/name` without its leading slash is the reader's path form.
+        const std::string path = fsw::walk_detail::join(dir, entry.name).substr(1);
+        out = search_digest(path, {}, reserved, stop, [&](std::uint64_t offset, std::size_t max_bytes) {
+            return yuzu::agent::read_file_content_chunk(path, network, offset, max_bytes,
+                                                        yuzu::agent::kFileContentDeadline);
+        });
+        auto& read = out.digest.read;
+        if (stable_ && id.file_id != 0 && read.end == StreamEnd::ok && read.stamp && read.stamp->id != id.file_id)
+            read.end = StreamEnd::changed;
+        return out;
+    }
+
 private:
     /// Bytes per cluster, read once on the first file that reaches the ioctl; 0 when it cannot be read (the
     /// mapper then fails the file rather than guess).
@@ -518,6 +545,10 @@ UnitLeg os_make_leg(const Unit& unit) {
     leg.facts = [fs](const std::string& dir, const fsw::DirEntry& entry) { return fs->facts(dir, entry); };
     leg.version = [fs](const std::string& dir, const fsw::DirEntry& entry, fsr::FileIdentity id) {
         return fs->version(dir, entry, id);
+    };
+    leg.digest = [fs, network = unit.network](const std::string& dir, const fsw::DirEntry& entry, fsr::FileIdentity id,
+                                              const ReservedCheck& reserved, const std::function<bool()>& stop) {
+        return fs->digest(dir, entry, id, network, reserved, stop);
     };
     leg.root_state = [fs](const std::string&) { return fs->root_state(); };
     return leg;

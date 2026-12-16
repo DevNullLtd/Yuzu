@@ -19,6 +19,9 @@
  *   UnitLeg::version  the version and product a matched file's own header declares, asked only when the search
  *                  carries a version or product filter. The leg reaches it through the one bounded agent-core read
  *                  (yuzu::agent::read_binary_version, called once in each OS shell); the driver never reads a byte.
+ *   UnitLeg::digest   the SHA-256 of a matched file, asked only when the search carries a digest: the reserved
+ *                  refusal first, then agent core's bounded chunk read (yuzu::agent::read_file_content_chunk,
+ *                  called once in each OS shell). No content leaves the leg.
  *
  * WORKER LIFETIME. The callable handed to the runner outlives the call that made it when it times out, so
  * it owns every byte it touches (values and shared_ptrs, never a reference to the caller's state) and
@@ -27,6 +30,7 @@
 #pragma once
 
 #include <binary_version.hpp>
+#include <file_content_stream.hpp>
 #include <file_search_extents.hpp>
 #include <fs_walk.hpp>
 #include <network_fstype.hpp>
@@ -63,14 +67,33 @@ struct VersionFacts {
     yuzu::shared::binary_version::BinaryVersionFacts facts;
 };
 
-/// One unit's filesystem: the walk's listing seam, the per-match facts, the version read and the root check.
-/// All four are required: the driver calls them without a null check (`version` only when the search carries
-/// a filter). `facts` and `version` receive the LISTED entry, so a leg sees its own `leg_hint` and decides from
-/// the listing before it opens anything; `version` also gets the identity the listing gave the file.
+/// Whether a path is the agent's own secret, which nothing reads. One per slice, so it keeps its own cache; it
+/// refuses whatever it cannot decide. The path is the one the leg would open.
+using ReservedCheck = std::function<bool(const std::string& path)>;
+
+/// What hashing a matched file came to. `reserved`: the agent's own secret, refused before any read.
+struct DigestFacts {
+    bool reserved{false};
+    yuzu::shared::fs_read::DigestResult digest;
+};
+
+/// The most of one file a search hashes (inclusive) and the longest it reads one.
+inline constexpr std::uint64_t kSearchDigestMaxBytes = std::uint64_t{4} << 30;
+inline constexpr std::chrono::seconds kSearchDigestLimit{120};
+
+/// One unit's filesystem: the walk's listing seam, the per-match facts, the version read, the digest and the
+/// root check. All five are required: the driver calls them without a null check (`version` only when the search
+/// carries a version or product filter, `digest` only when it carries a digest). `facts`, `version` and `digest`
+/// receive the LISTED entry, so a leg sees its own `leg_hint` and decides from the listing before it opens
+/// anything; `version` and `digest` also get the identity the listing gave the file, and `digest` ends its read
+/// between chunks when `stop` says so.
 struct UnitLeg {
     fsw::FsOps ops;
     std::function<FileFacts(const std::string& dir, const fsw::DirEntry& entry)> facts;
     std::function<VersionFacts(const std::string& dir, const fsw::DirEntry& entry, fsr::FileIdentity id)> version;
+    std::function<DigestFacts(const std::string& dir, const fsw::DirEntry& entry, fsr::FileIdentity id,
+                              const ReservedCheck& reserved, const std::function<bool()>& stop)>
+        digest;
     std::function<fsw::RootState(const std::string& path)> root_state;
 };
 

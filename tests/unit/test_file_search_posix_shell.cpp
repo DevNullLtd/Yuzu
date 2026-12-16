@@ -54,9 +54,11 @@
 #include <linux_thread_caps.hpp>
 #include <macos_network_mounts.hpp>
 #include <network_fstype.hpp>
+#include <sha256.hpp>
 #include <yuzu/agent/scoped_fd.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -762,6 +764,79 @@ TEST_CASE("file_search posix: a directory skipped only through the typed root's 
         const auto shell = os_make_leg(unit).ops.list(unit.walk_root, 100); // the shell passes `respelled` on
         CHECK(std::ranges::count_if(shell.entries, [](const auto& e) { return e.gap.has_value(); }) == 1);
     }
+}
+
+// ---- the digest hook ----
+
+namespace {
+
+std::atomic<int> g_chunks{0};
+
+/// What agent core's seam serves: a three-byte file, device 7, file 9.
+yuzu::shared::fs_read::Chunk abc_chunk(const std::string&, std::uint64_t offset, std::size_t) {
+    ++g_chunks;
+    yuzu::shared::fs_read::Chunk c;
+    c.status = yuzu::shared::fs_read::ReadStatus::ok;
+    c.stamp = {7, 9, 3, 0, 0, 0, 0};
+    c.bytes = yuzu::shared::SecretBytes(std::string_view{"abc"}.substr(std::min<std::uint64_t>(offset, 3)));
+    c.eof = true;
+    return c;
+}
+
+const ReservedCheck kNotReserved = [](const std::string&) { return false; };
+
+fsw::DirEntry named(const char* name) {
+    fsw::DirEntry e;
+    e.name = name;
+    return e;
+}
+
+} // namespace
+
+TEST_CASE("file_search digest: the hook refuses the unit's network spellings on its own open",
+          "[file_search][file_search_shell][file_search_digest]") {
+    // Refused on the path, before any open, so nothing need exist and no mount table is read.
+    const std::string top = "/yuzu_test_digest_no_such_dir";
+    Unit unit;
+    unit.walk_root = top;
+    unit.network = {top + "/share", top + "/caf\xC3\xA9"};
+    const auto cause = [](const Unit& u, const std::string& dir) {
+        const DigestFacts d = os_make_leg(u).digest(dir, named("f"), {}, kNotReserved, {});
+        CHECK(d.digest.read.end == yuzu::shared::fs_read::StreamEnd::unreadable);
+        return d.digest.read.cause;
+    };
+    using yuzu::shared::fs_read::ReadStatus;
+    CHECK(cause(unit, top + "/share") == ReadStatus::mount_refused);
+#if defined(__APPLE__)
+    CHECK(cause(unit, top + "/SHARE") == ReadStatus::mount_refused);      // a case twin
+    CHECK(cause(unit, top + "/cafe\xCC\x81") == ReadStatus::mount_refused); // the decomposed spelling
+    CHECK(cause(unit, "/System/Volumes/Data" + top + "/share") == ReadStatus::mount_refused); // the Data volume's
+#endif
+    unit.network.clear(); // the control: with no list the same path is only not found
+    CHECK(cause(unit, top + "/share") == ReadStatus::not_found);
+}
+
+TEST_CASE("file_search digest: the hook hashes agent core's chunks, holds them to the listed identity and reads no "
+          "reserved file",
+          "[file_search][file_search_shell][file_search_digest]") {
+    using yuzu::shared::fs_read::StreamEnd;
+    const yuzu::test::ScopeExit restore{[] { yuzu::agent::detail::set_file_content_for_test(nullptr, false); }};
+    yuzu::agent::detail::set_file_content_for_test(&abc_chunk, true);
+    const UnitLeg leg = os_make_leg(Unit{});
+    const DigestFacts read = leg.digest("/d", named("f"), {7, 9}, kNotReserved, {});
+    CHECK_FALSE(read.reserved);
+    REQUIRE(read.digest.read.end == StreamEnd::ok);
+    yuzu::shared::Sha256 abc;
+    abc.update("abc", 3);
+    CHECK(read.digest.sha256 == abc.raw_digest());
+    CHECK(leg.digest("/d", named("f"), {7, 10}, kNotReserved, {}).digest.read.end == StreamEnd::changed);
+    CHECK(leg.digest("/d", named("f"), {7, 9}, kNotReserved, [] { return true; }).digest.read.end ==
+          StreamEnd::stopped);
+
+    g_chunks = 0;
+    CHECK(leg.digest("/d", named("f"), {7, 9}, [](const std::string& p) { return p == "/d/f"; }, {}).reserved);
+    CHECK(leg.digest("/d", named("f"), {7, 9}, ReservedCheck{}, {}).reserved); // no check: refused
+    CHECK(g_chunks.load() == 0);
 }
 
 #if defined(__APPLE__)

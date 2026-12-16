@@ -112,7 +112,10 @@ ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            # the one consumer of the bounded Windows volume-names listing (the all-volumes root of file_search)
            ("files/src/file_search_win.cpp", "read_volume_names"),
            # the one consumer of the bounded macOS firmlink read (the all-volumes and root `/` searches on macOS)
-           ("files/src/file_search_posix.cpp", "read_macos_firmlinks")}
+           ("files/src/file_search_posix.cpp", "read_macos_firmlinks"),
+           # the digest a search takes of a matched file, one bounded chunk per call, once in each OS shell
+           ("files/src/file_search_posix.cpp", "read_file_content_chunk"),
+           ("files/src/file_search_win.cpp", "read_file_content_chunk")}
 
 # Frozen plugin-local sites, relative to agents/plugins: definitions of bounded_call* wrappers
 # count too. Lower a number when a site moves to agent-core; never raise one (ADR-3008 D7 repeats

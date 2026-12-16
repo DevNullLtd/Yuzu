@@ -3032,6 +3032,17 @@ void yuzu::filesystem::init_reserved_set(yuzu::PluginContext& ctx) {
     g_reserved_set() = std::move(set);
 }
 
+std::function<bool(const std::string&)> yuzu::filesystem::make_reserved_check() {
+    return [walk = std::make_shared<yuzu::filesystem::reserved::WalkCache>()](const std::string& path) {
+        try {
+            const fs::path candidate = path_from_bytes(path);
+            return candidate.empty() || path_is_reserved(candidate, walk.get());
+        } catch (...) {
+            return true;
+        }
+    };
+}
+
 int yuzu::filesystem::execute_file_action(yuzu::CommandContext& ctx, std::string_view action,
                                           yuzu::Params params) {
     FileActions actions;
