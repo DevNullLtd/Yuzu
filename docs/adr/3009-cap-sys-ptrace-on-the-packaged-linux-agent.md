@@ -16,7 +16,7 @@ scope: >-
 builds-on: >-
   ADR-3007 (OS-activated read helpers; the narrower pattern considered here)
 related: ["3007-os-activated-read-helpers", "3002-acquisition-ladder"]
-context-refs: ["deploy/systemd/yuzu-agent.service", "scripts/test/agent-unit-capcheck.sh", "tests/test_firewall_read_wiring_lexical.py", "agents/core/src/main.cpp", "agents/shared/proc_access.hpp", "agents/shared/local_path_policy.hpp", "agents/plugins/filesystem/src/filesystem_reserved_paths.hpp", "docs/agent-privilege-model.md", "docs/user-manual/upgrading.md"]
+context-refs: ["deploy/systemd/yuzu-agent.service", "scripts/test/agent-unit-capcheck.sh", "tests/test_firewall_read_wiring_lexical.py", "agents/core/src/main.cpp", "agents/shared/proc_access.hpp", "agents/shared/local_path_policy.hpp", "agents/plugins/files/src/filesystem_reserved_paths.hpp", "docs/agent-privilege-model.md", "docs/user-manual/upgrading.md"]
 ---
 
 # ADR-3009: `CAP_SYS_PTRACE` on the packaged Linux agent
@@ -231,7 +231,7 @@ The acceptance goes no further than those answers.
   wording for a name the unit's libseccomp does not know, `System call <name> is not known,
   ignoring.`, and so flags a host that drops one of the three names, by the unit's file name,
   before any agent is built. The wording of other systemd versions was not measured.
-- `tests/test_filesystem_reserved_wiring_lexical.py` pins the `/proc` spelling test and the
+- `tests/test_files_reserved_wiring_lexical.py` pins the `/proc` spelling test and the
   `openat2` probe at their call sites in the `filesystem` and `ioc` plugins, and
   `tests/unit/test_filesystem_reserved_paths.cpp` and `tests/unit/test_local_path_policy.cpp` hold
   the pure rows and the Linux-only rows for them.

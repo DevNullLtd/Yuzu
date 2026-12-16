@@ -357,8 +357,8 @@ Measurement for `read_tag_ea_bounded` and `write_tag_ea_bounded` (2026-12-15, on
 | `discovery/src/discovery_plugin.cpp` | 1 |
 | `echo/src/echo_mapdrive_collector.cpp` | 1 |
 | `echo/src/echo_registry_source.cpp` | 2 |
-| `file_search/src/file_search_shell.cpp` | 1 |
-| `file_search/src/file_search_win.cpp` | 1 |
+| `files/src/file_search_shell.cpp` | 1 |
+| `files/src/file_search_win.cpp` | 1 |
 | `installed_apps/src/installed_apps_pkgdb_read.hpp` | 1 |
 | `ioc/src/ioc_plugin.cpp` | 1 |
 | `power_health/src/power_health_plugin.cpp` | 10 |
