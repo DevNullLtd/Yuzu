@@ -10,6 +10,11 @@ source text:
     asking only for the fields the assembly uses; nothing opens, reads, receives, maps or controls a
     descriptor's target, and no /proc entry that holds contents is named;
   * Windows: the TU answers `unsupported`: it names no process, handle or file call;
+  * Windows handle calls live in one TU of their own: two process rights, one duplicate with no
+    access that its probe job owns, no hand close, three queries with the retired flag read between
+    them, and a closed list of entry points. No other source under agents/ takes a right to another
+    process's handles; the pure headers name no Windows type; the probe lane detaches and never
+    joins;
   * the one other /proc file the TU names is this process's `mountinfo`, read once for the hidepid
     judge (agents/shared/proc_visibility.hpp);
   * one bounded read, on the TU's own slot, with the caller's deadline;
@@ -39,8 +44,11 @@ import cpp_lex_helper as lexh  # noqa: E402
 TU = "agents/core/src/open_descriptor_read.cpp"
 WIN_TU = "agents/core/src/open_descriptor_read_win.cpp"
 PUBLIC = "agents/core/include/yuzu/agent/open_descriptor_read.hpp"
+WIN_CORE = "agents/shared/open_descriptors_win.hpp"
+LANE = "agents/core/src/open_descriptor_probe_lane.hpp"
 SHARED = ("agents/shared/open_descriptors.hpp", "agents/shared/proc_net_sockets.hpp",
-          "agents/shared/proc_visibility.hpp")
+          "agents/shared/proc_visibility.hpp", WIN_CORE, LANE)
+AGENTS = "agents"
 PLUGINS = "agents/plugins"
 PLUGIN_SUFFIXES = {".cpp", ".hpp", ".h", ".mm", ".m"}
 
@@ -117,7 +125,8 @@ BUDGET_STARTED_AT_CALL = re.compile(
     r"return\s+run\s*\(\s*deadline\s*,\s*\[\s*pid\s*,\s*started\s*,\s*deadline\s*\]\s*"
     r"\{\s*return\s+read_all\s*\(\s*pid\s*,\s*started\s*,\s*deadline\s*\)\s*;\s*\}\s*\)\s*;")
 SLOT_DEFINITION = re.compile(r"\bSingleFlightSlot\s*&\s*g_open_descriptor_slot\s*=")
-SEAM = re.compile(r"\b(?:read_open_descriptors_for_test|open_descriptor_read_seam)\b")
+SEAM = re.compile(r"\b(?:read_open_descriptors_for_test|parked_descriptor_probes_for_test|"
+                  r"open_descriptor_read_seam)\b")
 # The reader and its public header are agent-core's: a plugin that names either is a plugin that
 # reads another process's descriptors, which is a new action with its own review (ADR-3012 D8).
 READER = re.compile(r"\bread_open_descriptors\b|\bopen_descriptor_read\.hpp\b")
@@ -262,6 +271,86 @@ def win_self_check(win: str) -> list[str]:
         if not any(expected in f for f in win_findings(mutate(win))):
             errs.append(f"self-check: did not flag the Windows mutant: {name}")
     return errs
+
+
+# ── the pure headers, the probe lane, and the rest of agents/ ───────────────
+# The model and the Windows assembly are tested on every host: no Windows header or type.
+PORTABLE = (SHARED[0], WIN_CORE)
+WINDOWS_TEXT = re.compile(r"#\s*include\s*<(?:windows|winsock2|ws2tcpip|winternl|winioctl|iphlpapi)\.h>|"
+                          r"\b(?:HANDLE|DWORD|NTSTATUS)\b")
+# The lane's thread is detached once and never joined, and it releases nothing by hand or log.
+LANE_BANS = re.compile(r"(?:\.|->)\s*join\s*\(|\bjthread\b|\basync\b|\bspdlog\b|\bCloseHandle\b")
+LANE_DETACH = re.compile(r"(?:\.|->)\s*detach\s*\(")
+# A right to another process's handles, and a duplication whose source is not this process.
+FOREIGN_RIGHT = re.compile(r"\b(PROCESS_DUP_HANDLE|PROCESS_ALL_ACCESS|NtDuplicateObject)\b")
+FOREIGN_SOURCE = re.compile(r"\bDuplicateHandle\s*\((?!\s*(?:::\s*)?GetCurrentProcess\s*\(\s*\)\s*,)")
+
+
+def scope_findings(shared: dict[str, str], others: dict[str, str]) -> list[str]:
+    """`others` is every source under agents/ that names a duplication, the Windows TU apart."""
+    out = []
+    for name in PORTABLE:
+        for m in WINDOWS_TEXT.finditer(lexh.lex(shared[name], keep_strings=False)):
+            out.append(f"{name}: a portable header names {m.group(0)}")
+    lane = lexh.lex(shared[LANE], keep_strings=False)
+    for m in LANE_BANS.finditer(lane):
+        out.append(f"{LANE}: names {m.group(0)}")
+    if len(LANE_DETACH.findall(lane)) != 1:
+        out.append(f"{LANE}: exactly one detach")
+    for path in INCLUDE.findall(lexh.lex(shared[LANE])):
+        if "." in path or "/" in path:
+            out.append(f"{LANE}: includes {path}: the lane is std only")
+    for name, src in others.items():
+        for m in FOREIGN_RIGHT.finditer(lexh.lex(src)):
+            out.append(f"{name}: names {m.group(1)}: only {WIN_TU} reaches another process's handles")
+        if FOREIGN_SOURCE.search(lexh.lex(src, keep_strings=False)):
+            out.append(f"{name}: duplicates a handle from another process: only {WIN_TU} may")
+    return out
+
+
+def scope_self_check(shared: dict[str, str]) -> list[str]:
+    """Every planted mutant of a header or of another agent source must be flagged."""
+    errs = []
+    for name, path, text, expected in (
+            ("a Windows include", SHARED[0], "#include <windows.h>", "portable header"),
+            ("a Windows type", WIN_CORE, "HANDLE held;", "portable header"),
+            ("a join", LANE, "thread.join();", "join("),
+            ("a second detach", LANE, "thread.detach();", "one detach"),
+            ("a log line", LANE, "spdlog::warn(x);", "spdlog"),
+            ("an OS header", LANE, "#include <windows.h>", "std only"),
+            ("a hand close", LANE, "::CloseHandle(h);", "CloseHandle")):
+        mutated = dict(shared, **{path: shared[path] + "\n" + text + "\n"})
+        if not any(expected in f for f in scope_findings(mutated, {})):
+            errs.append(f"self-check: did not flag the scope mutant: {name}")
+    other = "agents/core/src/x.cpp"
+    for name, text, expected in (
+            ("the right in a second file", "OpenProcess(PROCESS_DUP_HANDLE, FALSE, 1);",
+             "names PROCESS_DUP_HANDLE"),
+            ("every right", "auto r = PROCESS_ALL_ACCESS;", "names PROCESS_ALL_ACCESS"),
+            ("the native call by name", 'p = GetProcAddress(n, "NtDuplicateObject");',
+             "names NtDuplicateObject"),
+            ("a foreign source", "::DuplicateHandle(process, h, GetCurrentProcess(), &d, 0, FALSE, 0);",
+             "from another process")):
+        if not any(expected in f for f in scope_findings(shared, {other: text})):
+            errs.append(f"self-check: did not flag the scope mutant: {name}")
+    own = ("::DuplicateHandle(::GetCurrentProcess(), h, ::GetCurrentProcess(), &d, 0, FALSE, 0);"
+           " // PROCESS_DUP_HANDLE")
+    if scope_findings(shared, {other: own}):
+        errs.append("self-check: flagged a duplication of this process's own handle")
+    return errs
+
+
+def agent_texts() -> dict[str, str]:
+    """The sources under agents/ that mention a duplication or a right to one."""
+    found = {}
+    for path in sorted((ROOT / AGENTS).rglob("*")):
+        if path.suffix not in PLUGIN_SUFFIXES or not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        name = path.relative_to(ROOT).as_posix()
+        if name != WIN_TU and ("Duplicate" in text or "PROCESS_" in text):
+            found[name] = text
+    return found
 
 
 def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, str]) -> list[str]:
@@ -576,8 +665,13 @@ def main() -> int:
     tu, public = read(TU), read(PUBLIC)
     shared = {p: read(p) for p in SHARED}
     win = read(WIN_TU)
+    others = agent_texts()
+    if not others:
+        print("FAIL: no agent source duplicates a handle: the repo-wide rule would pass vacuously")
+        return 1
     errs = (findings(tu, public, shared, plugin_texts()) + win_findings(win)
-            or self_check(tu, public, shared) + win_self_check(win))
+            + scope_findings(shared, others)
+            or self_check(tu, public, shared) + win_self_check(win) + scope_self_check(shared))
     for e in errs:
         print("FAIL:", e)
     return 1 if errs else 0
