@@ -16,10 +16,7 @@ The unit tests drive the pure formatters directly, so a plugin leg reverted to a
     a raw `std::format("proxy_address|` would leak proxy credentials) and no raw proxy_address row;
   * procfetch_plugin.cpp: three yuzu::procfetch::format_row sites, no raw `"{}|{}|{}|{}"` row;
   * wmi_plugin.cpp: format_row_line once and format_property_line once, no raw row/property row;
-  * files_actions.cpp: row_field on list_dir's entry name and the Windows version-info value;
-    filesystem_search_dir.hpp: search_dir's `result|` row is built in one place, format_result_row,
-    which passes the path through row_field, and the walk emits only through it; the plugin calls
-    that walk once and writes each row it is handed unchanged (#6478).
+  * files_actions.cpp: row_field on list_dir's entry name and the Windows version-info value.
 
   * vuln_scan_plugin.cpp: one yuzu::vuln::finding_row and one yuzu::vuln::inventory_row site (the
     registry-sourced name, version and finding text), and no escape_pipes helper or raw `"{}|{}"` row.
@@ -84,18 +81,10 @@ def check(files: dict) -> list:
         errs.append("wmi_plugin.cpp: expected one format_row_line and one format_property_line")
     if re.search(r'(?:std|fmt)::format\(\s*"(row\{\}|property)\|', wm):
         errs.append("wmi_plugin.cpp: raw row/property format")
-    fsx, sdh = files["files_actions"], files["filesystem_search_dir"]
+    fsx = files["files_actions"]
     for needle in ("row_field(entry_name)", "row_field(val)"):
         if fsx.count("yuzu::filesystem::acl::" + needle) != 1:
             errs.append(f"files_actions.cpp: expected yuzu::filesystem::acl::{needle} once")
-    for needle in ("acl::row_field(path_utf8)", "emit(format_result_row("):
-        if sdh.count(needle) != 1:
-            errs.append(f"filesystem_search_dir.hpp: expected {needle} once")
-    if (fsx + sdh).count('"result|') != 1:
-        errs.append('filesystem: a "result|" row is built outside format_result_row')
-    passthrough = r"sd::walk_search_dir\([^;]*\[&\]\(const std::string& row\)\s*\{\s*ctx\.write_output\(row\);\s*\}\);"
-    if fsx.count("sd::walk_search_dir(") != 1 or not re.search(passthrough, fsx):
-        errs.append("files_actions.cpp: expected one sd::walk_search_dir call that writes each row unchanged")
     vs = files["vuln_scan"]
     for name in ("finding_row(", "inventory_row("):
         if vs.count("yuzu::vuln::" + name) != 1:
@@ -115,7 +104,6 @@ def load() -> dict:
         "procfetch": strip_comments((p / "procfetch/src/procfetch_plugin.cpp").read_text(encoding="utf-8")),
         "wmi": strip_comments((p / "wmi/src/wmi_plugin.cpp").read_text(encoding="utf-8")),
         "files_actions": strip_comments((p / "files/src/files_actions.cpp").read_text(encoding="utf-8")),
-        "filesystem_search_dir": strip_comments((p / "files/src/filesystem_search_dir.hpp").read_text(encoding="utf-8")),
         "vuln_scan": strip_comments((p / "vuln_scan/src/vuln_scan_plugin.cpp").read_text(encoding="utf-8")),
     }
 
@@ -148,15 +136,6 @@ def main() -> int:
     bad = dict(files)
     bad["files_actions"] = files["files_actions"].replace("yuzu::filesystem::acl::row_field(entry_name)", "entry_name", 1)
     assert check(bad), "self-check: reverted filesystem site not caught"
-    bad = dict(files)
-    bad["filesystem_search_dir"] = files["filesystem_search_dir"].replace("acl::row_field(path_utf8)", "std::string(path_utf8)", 1)
-    assert check(bad), "self-check: unescaped search_dir row not caught"
-    bad = dict(files)
-    bad["files_actions"] = files["files_actions"] + 'ctx.write_output(std::format("result|{}|{}", entry_path, type_str));'
-    assert check(bad), "self-check: raw search_dir row in the plugin not caught"
-    bad = dict(files)
-    bad["files_actions"] = files["files_actions"].replace("sd::walk_search_dir(", "walk_by_hand(", 1)
-    assert check(bad), "self-check: search_dir bypassing the walk not caught"
     bad = dict(files)
     bad["vuln_scan"] = files["vuln_scan"].replace("yuzu::vuln::finding_row(", "std::format(\"{}|{}\", ", 1)
     assert check(bad), "self-check: reverted vuln_scan finding site not caught"

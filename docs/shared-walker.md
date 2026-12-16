@@ -18,22 +18,21 @@ Migration debt table lists the same gaps from the decision side. A paragraph tha
 
 ## 1. Which action answers which question
 
-Three plugins look through a disk. The `search` and `find_by_hash` actions of `files` run entirely on the shared walker; its
-`search_dir` does not, and the other two plugins share parts of it (section 13).
+Three plugins look through a disk. The `search`, `search_dir` and `find_by_hash` actions of `files` run entirely on the shared
+walker; the other two plugins share parts of it (section 13).
 
 | Question | Action | Who may run it | Where the stored rows are readable |
 |---|---|---|---|
 | Which files or directories have a name matching this pattern, under this root? | `files` `search` | An administrator, or anyone holding an approval | The ordinary tier (`Response:Read`) |
 | Which files does this installed package own, and are they on disk? (Linux only) | `files` `package_files` | An administrator, or anyone holding an approval | The ordinary tier |
-| Where is a directory or file named like this, within a fixed budget? | `files` `search_dir` | Anyone with `FileRetrieval:Read` | The ordinary tier |
+| Where is a directory named like this, under this root? | `files` `search_dir` | An administrator, or anyone holding an approval | The ordinary tier |
 | Is there a file with this SHA-256 under this directory? | `files` `find_by_hash` | An administrator, or anyone holding an approval | The ordinary tier |
 | What is in this one directory? | `files` `list_dir` | Anyone with `FileRetrieval:Read` | The ordinary tier |
 | Which components are installed under the standard roots, or under one directory? | `components` `java`, `native`, `python`, `node` | Anyone with `Inventory` read | The ordinary tier |
 | Which certificates and keystores are on the device? | `certificates` `discover` (stores), `scan` and `walk` (files) | `discover`: `Security` read; `scan` and `walk`: an administrator or an approval | The restricted read tier, every row |
 
-`search` and `search_dir` ask a similar question of different engines, and they can disagree: `search_dir`
-compares the bytes of a name on every operating system and has no resumable position, where `search`
-follows the name rule of section 5.
+`search_dir` is `search` with `kinds` defaulting to `directories`. It also reports `CONSTRAINED` when a slice
+did not search everything, so a result set does not read a part-searched device as not found.
 
 ## 2. Root, pattern and kinds
 
@@ -229,8 +228,7 @@ that one search for a bounded window. Reading what a search stored needs
 
 The decision behind this is [ADR-3013 D7](adr/3013-shared-walker-framework.md): the same gate and the same
 stored tier for every action that searches across a tree from a caller-chosen root. A one-level listing, the
-component and certificate actions and fixed sweeps are outside it, each for the reason the ADR gives. Today
-`search_dir` has no gate and its stored rows are in the ordinary tier; that is Migration debt in the ADR.
+component and certificate actions and fixed sweeps are outside it, each for the reason the ADR gives.
 
 # Part B. Architecture
 
@@ -294,9 +292,8 @@ shutdown. A page a kept pass serves may be as old as the pass.
 
 | Plugin | Takes from the framework | Carries itself |
 |---|---|---|
-| `files` `search`, `find_by_hash` | All of it: ordered walk, plan, governor, load checks, cursor, coverage, names | The question (a name, with optional version and product filters, or a SHA-256 digest) and the shape of its rows |
+| `files` `search`, `search_dir`, `find_by_hash` | All of it: ordered walk, plan, governor, load checks, cursor, coverage, names | The question (a name, with optional version and product filters, or a SHA-256 digest) and the shape of its rows |
 | `certificates` | `scan` and `walk` list directories through the ordered walk; `walk` plans volumes with the shared plan and paces on the shared governor and load tracker | Its own cursor and stages, its user-directory rule, no operator-chosen root, and a link seen on Linux or macOS is not counted |
-| `files` `search_dir` | Nothing of the walk | Its own `walk_bounded` |
 | `components` | The ordered walk, the slice governor and load tracker, the cursor's position, the sealed token and the coverage rows | Its four kinds' per-entry rules and readers, its operator root, and its `cc1` cursor, which binds the position to the plan hash and carries each kind's state across slices |
 
 ## 14. Shipped and proposed, side by side
@@ -305,15 +302,14 @@ The same facts as the ADR's Migration debt table, read by decision.
 
 | ADR decision | This build | Proposed |
 |---|---|---|
-| D3 Every answer states what it covered | `files` `search` and `find_by_hash` state coverage and name gaps up to a bound, counting the rest. `certificates` gives a reason on the source for a directory it could not list, and names no path. `files` `search_dir` reports with words of its own. `components` states `gap`, `gaps_dropped` and `coverage` rows. | Every plugin uses the framework's coverage statement. |
-| D4 A call is one slice | `files` `search`, `find_by_hash` and `certificates` slice with a sealed, authenticated cursor. `components` slices with a sealed `cc1` cursor over the framework's position. `files` `search_dir` has no resumable position. | Every walk is resumable. |
-| D5 The walk protects the device | Load checks run in `files` `search` and `find_by_hash` and in `certificates` `walk`; `certificates` `scan` takes one load reading before its first stage, and `files` `search_dir` takes none; `components` reads the load before each slice and paces on the shared governor. `files` `search` (with `find_by_hash` and `package_files`), `certificates` `walk` and `components` each keep a per-device slot of their own; `files` `search_dir` has none. | One bound on walk slices at once on a device, shared across plugins. |
-| D7 Choosing where to look | `search`, `package_files`, `find_by_hash`, `scan` and `walk` need an administrator or an approval. `search_dir` has no gate. Stored `files` rows are ordinary rows. | One gate for every cross-tree search action. |
+| D3 Every answer states what it covered | `files` `search`, `search_dir` and `find_by_hash` state coverage and name gaps up to a bound, counting the rest. `certificates` gives a reason on the source for a directory it could not list, and names no path. `components` states `gap`, `gaps_dropped` and `coverage` rows. | Every plugin uses the framework's coverage statement. |
+| D4 A call is one slice | `files` `search`, `search_dir`, `find_by_hash` and `certificates` slice with a sealed, authenticated cursor. `components` slices with a sealed `cc1` cursor over the framework's position. | Every walk is resumable. |
+| D5 The walk protects the device | Load checks run in `files` `search`, `search_dir` and `find_by_hash` and in `certificates` `walk`; `certificates` `scan` takes one load reading before its first stage; `components` reads the load before each slice and paces on the shared governor. `files` `search` (with `search_dir`, `find_by_hash` and `package_files`), `certificates` `walk` and `components` each keep a per-device slot of their own. | One bound on walk slices at once on a device, shared across plugins. |
 | D8 The walk lists; reading is separate | The header read of `files` `search` and the digest read of `find_by_hash` re-open each candidate by its path from the root, one open per directory level. | A held-directory model where the walk can offer one, under ADR-3008 and ADR-3010 in their own change. |
-| D9 One vocabulary | `files` `search` and `find_by_hash` compare names by the per-OS rule and state it in the `search` row. The other actions compare in their own way. | Every consumer reports the same kinds of fact in the same way. |
+| D9 One vocabulary | `files` `search`, `search_dir` and `find_by_hash` compare names by the per-OS rule and state it in the `search` row. The other actions compare in their own way. | Every consumer reports the same kinds of fact in the same way. |
 | D10 A walk across the estate | A job over an explicit list of devices; a device ends `capped` at the retained bound. | A target set from a scope, a group or all devices; the search continues past the retained page. |
 | D11 Every surface reaches the same walk | REST, MCP and the YAML definition start and read the search. No console page starts or reads an estate job. A workflow step carries no parameters and is recorded from the dispatch acknowledgment, not from the devices' answers. | The console reaches the job. A step carries parameters and reads the typed outcome. |
-| D13 Consumers move wholesale | `files` `search` and `find_by_hash` are wholly on the framework; `certificates` partly; `components` is on it; `files` `search_dir` is not. | Every plugin that walks does so on the framework alone, under the names `files`, `components` and `certificates`. |
+| D13 Consumers move wholesale | `files` `search`, `search_dir` and `find_by_hash` are wholly on the framework; `certificates` partly; `components` is on it. | Every plugin that walks does so on the framework alone, under the names `files`, `components` and `certificates`. |
 
 ## 15. Rules for a new consumer
 

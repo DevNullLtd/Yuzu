@@ -1,9 +1,9 @@
 /**
  * test_files_actions.cpp -- Unit tests for files plugin new actions
  *
- * Tests the helper functions (glob_match, has_nested_quantifiers,
- * atomic_write_file) and core file operation logic (search, replace,
- * append, delete_lines) by replicating the algorithms from the plugin.
+ * Tests the helper functions (has_nested_quantifiers, atomic_write_file) and
+ * core file operation logic (search, replace, append, delete_lines) by
+ * replicating the algorithms from the plugin.
  * Also covers the macOS get_signature/get_version_info plugin-level seams
  * (select_info_plist's PLAN-08 base_dir re-validation, the BR-006 immediate
  * pre-exec TOCTOU re-check, and the PLAN-02 timed_out short-circuit) -- the
@@ -101,54 +101,6 @@ struct TempDir {
         fs::remove_all(path, ec);
     }
 };
-
-// ── Replicated: glob_match ──────────────────────────────────────────────
-// Exact copy from files_actions.cpp's anonymous-namespace glob_match
-// (agents/plugins/files/src/files_actions.cpp). This test links a
-// COPY, not the plugin symbol, so the two can silently diverge (qe-L1): keep
-// this replica byte-identical to the plugin, and re-sync it on any change to
-// the plugin-side helper. If a third consumer ever needs it, promote it to a
-// pure header (the *_macos.hpp pattern) so there is a single source of truth.
-
-bool glob_match(std::string_view pattern, std::string_view text) {
-    size_t px = 0, tx = 0;
-    size_t star_px = std::string_view::npos, star_tx = 0;
-
-    while (tx < text.size()) {
-        if (px < pattern.size() && (pattern[px] == '?' ||
-            (pattern[px] != '*' && pattern[px] != '[' && (pattern[px] == text[tx])))) {
-            ++px; ++tx;
-        } else if (px < pattern.size() && pattern[px] == '[') {
-            ++px;
-            bool negate = (px < pattern.size() && pattern[px] == '!');
-            if (negate) ++px;
-            bool matched = false;
-            while (px < pattern.size() && pattern[px] != ']') {
-                if (px + 2 < pattern.size() && pattern[px + 1] == '-') {
-                    if (text[tx] >= pattern[px] && text[tx] <= pattern[px + 2])
-                        matched = true;
-                    px += 3;
-                } else {
-                    if (text[tx] == pattern[px]) matched = true;
-                    ++px;
-                }
-            }
-            if (px < pattern.size()) ++px; // skip ']'
-            if (matched == negate) {
-                if (star_px != std::string_view::npos) { px = star_px + 1; tx = ++star_tx; }
-                else return false;
-            } else { ++tx; }
-        } else if (px < pattern.size() && pattern[px] == '*') {
-            star_px = px; star_tx = tx; ++px;
-        } else if (star_px != std::string_view::npos) {
-            px = star_px + 1; tx = ++star_tx;
-        } else {
-            return false;
-        }
-    }
-    while (px < pattern.size() && pattern[px] == '*') ++px;
-    return px == pattern.size();
-}
 
 // ── Replicated: has_nested_quantifiers ──────────────────────────────────
 // Exact copy from files_actions.cpp
@@ -291,80 +243,6 @@ yuzu::filesystem_macos::PlutilExtractResult version_field_for(bool timed_out,
 }
 
 } // namespace
-
-// ============================================================================
-// Section A: glob_match tests
-// ============================================================================
-
-TEST_CASE("GlobMatch: wildcard *.txt matches hello.txt", "[filesystem][glob]") {
-    CHECK(glob_match("*.txt", "hello.txt") == true);
-}
-
-TEST_CASE("GlobMatch: wildcard *.txt does not match hello.cpp", "[filesystem][glob]") {
-    CHECK(glob_match("*.txt", "hello.cpp") == false);
-}
-
-TEST_CASE("GlobMatch: prefix wildcard test*", "[filesystem][glob]") {
-    CHECK(glob_match("test*", "testing") == true);
-}
-
-TEST_CASE("GlobMatch: single char ? matches one char", "[filesystem][glob]") {
-    CHECK(glob_match("test?", "test1") == true);
-}
-
-TEST_CASE("GlobMatch: single char ? does not match two chars", "[filesystem][glob]") {
-    CHECK(glob_match("test?", "test12") == false);
-}
-
-TEST_CASE("GlobMatch: character class [abc] matches 'a'", "[filesystem][glob]") {
-    CHECK(glob_match("[abc]", "a") == true);
-}
-
-TEST_CASE("GlobMatch: character class [abc] does not match 'd'", "[filesystem][glob]") {
-    CHECK(glob_match("[abc]", "d") == false);
-}
-
-TEST_CASE("GlobMatch: character range [a-z] matches 'm'", "[filesystem][glob]") {
-    CHECK(glob_match("[a-z]", "m") == true);
-}
-
-TEST_CASE("GlobMatch: negated class [!a-z] matches digit", "[filesystem][glob]") {
-    CHECK(glob_match("[!a-z]", "1") == true);
-}
-
-TEST_CASE("GlobMatch: bare * matches anything", "[filesystem][glob]") {
-    CHECK(glob_match("*", "anything") == true);
-}
-
-TEST_CASE("GlobMatch: empty pattern matches empty string", "[filesystem][glob]") {
-    CHECK(glob_match("", "") == true);
-}
-
-TEST_CASE("GlobMatch: empty pattern does not match non-empty", "[filesystem][glob]") {
-    CHECK(glob_match("", "x") == false);
-}
-
-TEST_CASE("GlobMatch: exact match without wildcards", "[filesystem][glob]") {
-    CHECK(glob_match("hello.txt", "hello.txt") == true);
-    CHECK(glob_match("hello.txt", "hello.txT") == false);
-}
-
-TEST_CASE("GlobMatch: multiple wildcards", "[filesystem][glob]") {
-    CHECK(glob_match("*test*", "my_test_file") == true);
-    CHECK(glob_match("*test*", "nope") == false);
-}
-
-TEST_CASE("GlobMatch: ? in middle of pattern", "[filesystem][glob]") {
-    CHECK(glob_match("h?llo", "hello") == true);
-    CHECK(glob_match("h?llo", "hallo") == true);
-    CHECK(glob_match("h?llo", "hllo") == false);
-}
-
-TEST_CASE("GlobMatch: combined wildcards and classes", "[filesystem][glob]") {
-    CHECK(glob_match("[a-z]*.[ch]pp", "main.cpp") == true);
-    CHECK(glob_match("[a-z]*.[ch]pp", "test.hpp") == true);
-    CHECK(glob_match("[a-z]*.[ch]pp", "Main.cpp") == false);
-}
 
 // ============================================================================
 // Section B: has_nested_quantifiers tests (ReDoS guard)

@@ -41,13 +41,12 @@
 #include <yuzu/string_utils.hpp>
 
 #include "filesystem_acl_parsers.hpp"
-#include "filesystem_find_by_hash.hpp"
+#include "files_action_mounts.hpp"
 #include <agent_reserved_path_keys.hpp>
 #include "filesystem_reserved_paths.hpp" // WP06 F55: refuse the agent's own secrets
 #include "filesystem_reserved_walk_cache.hpp" // #8731: per-walk reuse of the reserved decision
 #include "filesystem_stdio_identity.hpp"  // POSIX: the agent's own stdout/stderr when a regular file
 #include "filesystem_posix_names.hpp"
-#include "filesystem_search_dir.hpp"
 #include "files_actions.hpp"
 #include "file_search_os.hpp"      // os_normalise_root, the front door's injected normaliser
 #include "file_search_request.hpp" // judge_action_path
@@ -137,10 +136,10 @@ namespace fs = std::filesystem;
 
 // A path as UTF-8 bytes, NON-THROWING: path::string() throws on Windows for a name the active code
 // page cannot represent and u8string() throws for a name with an unpaired UTF-16 surrogate (which
-// Windows allows). The shared converter (find_by_hash::path_utf8, from_wide on Windows) does neither:
+// Windows allows). The shared converter (action_mounts::path_utf8, from_wide on Windows) does neither:
 // such a unit becomes U+FFFD. Used for comparison and for the reserved Set; a path is rebuilt from
 // those bytes only through path_from_bytes.
-std::string path_bytes(const fs::path& p) { return yuzu::filesystem::find_by_hash::path_utf8(p); }
+std::string path_bytes(const fs::path& p) { return yuzu::filesystem::action_mounts::path_utf8(p); }
 
 // The inverse of path_bytes for every name that has a UTF-8 form (a lone UTF-16 surrogate was already
 // replaced by U+FFFD and cannot be rebuilt; invalid UTF-8 yields an empty path). The reserved Set is
@@ -564,12 +563,12 @@ void add_reserved(yuzu::filesystem::reserved::Set& set, std::string_view raw, bo
 // Windows network/device refusal. The agent runs as LocalSystem, so a `\\host\share\f` path would
 // make the machine account authenticate to that host and read from it, outside the caller's
 // per-device dispatch visibility. The shared predicate (agents/shared/local_path_policy.hpp;
-// action_refused_mounts applies the same drive-type rule to a walk root) judges the LEXICAL spelling BEFORE any
+// action_refused_mounts applies the same drive-type rule to a list_dir target) judges the LEXICAL spelling BEFORE any
 // filesystem call, and again on the canonical result. RESIDUAL: the Windows decision is lexical, so
 // a junction or directory symlink to a share is followed by the canonicalising call itself before
 // the re-check can refuse it (follow-up: #8208); this plugin does not open handle-relative. POSIX: no mount-table
 // check here -- validate_path runs several times per action and operators legitimately read NFS
-// paths; search_dir keeps its own mount guard.
+// paths.
 [[nodiscard]] yuzu::shared::local_path::Refusal path_refusal([[maybe_unused]] std::string_view p) {
 #ifdef _WIN32
     return yuzu::shared::local_path::local_path_refusal(p);
@@ -746,23 +745,23 @@ std::string validate_path_or_parent(std::string_view raw_path, std::string_view 
     return validate_path_or_parent_ex(raw_path, base_dir, nullptr);
 }
 
-// ── network-mount list of the bounded walk: search_dir (#5624, #6478) ──
+// ── network-mount list of the path actions (#5624, #6478) ──
 
-// The mount points the bounded walk must not touch, acquired ONCE per dispatch BEFORE any call that
+// The mount points a path action must not touch, acquired ONCE per dispatch BEFORE any call that
 // names the caller's path: an open/stat/getdents on a dead hard-mounted server pins one of the
 // agent's shared command workers with no deadline, so the guard has to decide from a source that
 // never reads the target (the kernel's mount table; on Windows the raw path's own spelling).
-// Stacked filesystems, a bare `fuse` mount over a dead server and a mount made mid-walk are
+// Stacked filesystems, a bare `fuse` mount over a dead server and a mount made mid-action are
 // disclosed residuals (#4875): this is a deny-list by filesystem name.
 #if defined(_WIN32)
 
-yuzu::filesystem::find_by_hash::MountList action_refused_mounts(const std::string& directory) {
+yuzu::filesystem::action_mounts::MountList action_refused_mounts(const std::string& directory) {
     // The root as the pre-validation guard will judge it (absolute, lexically normalised: a
     // relative root lands on the drive of the agent's working directory; fs::absolute resolves
     // that lexically via GetFullPathNameW and never touches the target). If it cannot, refuse.
-    // The refusal's "mount" is this same spelling, so root_lexically_under_mount matches it.
+    // The refusal's "mount" is this same spelling.
     std::error_code ec;
-    const fs::path judged = yuzu::filesystem::find_by_hash::lexical_root(directory, ec);
+    const fs::path judged = yuzu::filesystem::action_mounts::lexical_root(directory, ec);
     const std::string where = judged.string();
     // A UNC root IS the mount. A drive letter is judged by its drive type: anything but a fixed
     // disk (a mapped network drive, removable, optical, RAM disk, unknown) is refused; a
@@ -771,7 +770,7 @@ yuzu::filesystem::find_by_hash::MountList action_refused_mounts(const std::strin
         return {{where}, true};
     if (judged.has_root_name()) {
         const std::wstring root = judged.root_name().wstring() + L"\\";
-        if (yuzu::filesystem::find_by_hash::win_root_drive_refused(GetDriveTypeW(root.c_str())))
+        if (yuzu::filesystem::action_mounts::win_root_drive_refused(GetDriveTypeW(root.c_str())))
             return {{where}, true};
     }
     return {};
@@ -779,26 +778,24 @@ yuzu::filesystem::find_by_hash::MountList action_refused_mounts(const std::strin
 
 #elif defined(__linux__)
 
-yuzu::filesystem::find_by_hash::MountList action_refused_mounts(const std::string&) {
+yuzu::filesystem::action_mounts::MountList action_refused_mounts(const std::string&) {
     // The shared reader (agents/shared/mount_table_read.hpp) streams /proc/<pid>/mountinfo to its own bounds and keeps the
     // listed network types. A table it cannot have in full, or with a row the parser cannot take, is an incomplete answer:
-    // mount_list_from discards what was parsed, the walk runs unguarded, the result is reported constrained, and the reason
-    // is logged once.
+    // mount_list_from discards what was parsed, the caller refuses (mount_table_unreadable), and the reason is logged once.
     auto read = yuzu::shared::fs_walk::read_network_mounts();
     if (!read.complete) {
         static std::once_flag warned;
         std::call_once(warned, [] {
-            spdlog::warn("files walk: /proc/self/mountinfo is unreadable or has a row that does "
-                         "not parse; the "
-                         "network-mount guard is off");
+            spdlog::warn("files: /proc/self/mountinfo is unreadable or has a row that does "
+                         "not parse; the network-mount list is unavailable");
         });
     }
-    return yuzu::filesystem::find_by_hash::mount_list_from(read.complete, std::move(read.mounts));
+    return yuzu::filesystem::action_mounts::mount_list_from(read.complete, std::move(read.mounts));
 }
 
 #elif defined(__APPLE__)
 
-yuzu::filesystem::find_by_hash::MountList action_refused_mounts(const std::string&) {
+yuzu::filesystem::action_mounts::MountList action_refused_mounts(const std::string&) {
     // getmntinfo_r_np(MNT_NOWAIT) answers from the kernel's cache and never calls into a server.
     struct statfs* raw = nullptr;
     const int n = ::getmntinfo_r_np(&raw, MNT_NOWAIT);
@@ -808,8 +805,8 @@ yuzu::filesystem::find_by_hash::MountList action_refused_mounts(const std::strin
     if (n <= 0 || raw == nullptr) {
         static std::once_flag warned;
         std::call_once(warned, [] {
-            spdlog::warn("files walk: getmntinfo_r_np returned no mounts; the "
-                         "network-mount guard is off");
+            spdlog::warn("files: getmntinfo_r_np returned no mounts; the network-mount list "
+                         "is unavailable");
         });
     }
     std::vector<std::string> out;
@@ -820,12 +817,12 @@ yuzu::filesystem::find_by_hash::MountList action_refused_mounts(const std::strin
     // A mount the system creates is listed as /System/Volumes/Data/<path> (autofs /home): refuse
     // both spellings.
     yuzu::shared::add_macos_data_volume_aliases(out);
-    return yuzu::filesystem::find_by_hash::mount_list_from(n > 0 && raw != nullptr, std::move(out));
+    return yuzu::filesystem::action_mounts::mount_list_from(n > 0 && raw != nullptr, std::move(out));
 }
 
 #else
 
-yuzu::filesystem::find_by_hash::MountList action_refused_mounts(const std::string&) {
+yuzu::filesystem::action_mounts::MountList action_refused_mounts(const std::string&) {
     return {};
 }
 
@@ -871,31 +868,6 @@ inline constexpr std::chrono::seconds kFileHashLimit{300};
     }
 }
 
-#ifdef _WIN32
-// Can the directory be listed? The walker's can_enter probe on Windows: a directory_iterator open, which is what the walk would do next.
-bool can_enter_win(const fs::path& dir) {
-    std::error_code probe_ec;
-    fs::directory_iterator probe{dir, probe_ec};
-    return !probe_ec;
-}
-#endif
-
-// The one report of a finished (or refused) bounded walk:
-// the closing rows (the guard-off row, the trailer when anything was skipped or stopped short, then
-// the count under `count_label`), then the typed CONSTRAINED/PARTIAL status when part of the tree
-// was not examined.
-int emit_walk_outcome(yuzu::CommandContext& ctx,
-                      const yuzu::filesystem::find_by_hash::WalkOutcome& o,
-                      std::string_view count_label) {
-    namespace fbh = yuzu::filesystem::find_by_hash;
-    for (const auto& row : fbh::format_outcome_rows(o, count_label))
-        ctx.write_output(row);
-    if (o.constrained())
-        ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              fbh::constrained_reason(o));
-    return 0;
-}
-
 // ── Regex subject SIZE limit (F9) ──────────────────────────────────────
 // Operator-pattern regex runs only on subjects up to this size. This is a SIZE limit and nothing
 // more: it does NOT prevent stack exhaustion. libstdc++'s std::regex executor recurses per matched
@@ -935,48 +907,6 @@ bool has_nested_quantifiers(std::string_view pattern) {
                                (c == '}' && pattern.substr(0, i).rfind('{') != std::string_view::npos));
     }
     return false;
-}
-
-// ── Glob pattern matching ──────────────────────────────────────────────
-// Simple glob matcher: * matches any chars, ? matches one char, [abc] char class.
-bool glob_match(std::string_view pattern, std::string_view text) {
-    size_t px = 0, tx = 0;
-    size_t star_px = std::string_view::npos, star_tx = 0;
-
-    while (tx < text.size()) {
-        if (px < pattern.size() && (pattern[px] == '?' ||
-            (pattern[px] != '*' && pattern[px] != '[' && (pattern[px] == text[tx])))) {
-            ++px; ++tx;
-        } else if (px < pattern.size() && pattern[px] == '[') {
-            ++px;
-            bool negate = (px < pattern.size() && pattern[px] == '!');
-            if (negate) ++px;
-            bool matched = false;
-            while (px < pattern.size() && pattern[px] != ']') {
-                if (px + 2 < pattern.size() && pattern[px + 1] == '-') {
-                    if (text[tx] >= pattern[px] && text[tx] <= pattern[px + 2])
-                        matched = true;
-                    px += 3;
-                } else {
-                    if (text[tx] == pattern[px]) matched = true;
-                    ++px;
-                }
-            }
-            if (px < pattern.size()) ++px; // skip ']'
-            if (matched == negate) {
-                if (star_px != std::string_view::npos) { px = star_px + 1; tx = ++star_tx; }
-                else return false;
-            } else { ++tx; }
-        } else if (px < pattern.size() && pattern[px] == '*') {
-            star_px = px; star_tx = tx; ++px;
-        } else if (star_px != std::string_view::npos) {
-            px = star_px + 1; tx = ++star_tx;
-        } else {
-            return false;
-        }
-    }
-    while (px < pattern.size() && pattern[px] == '*') ++px;
-    return px == pattern.size();
 }
 
 // ── Atomic file write helper ───────────────────────────────────────────
@@ -1250,7 +1180,7 @@ struct FileActions {
             if (path_is_reserved(entry.path()))
                 continue;
             // UTF-8 and non-throwing: path::string() throws on MSVC for a name the active code page cannot hold.
-            std::string entry_name = yuzu::filesystem::find_by_hash::path_utf8(entry.path().filename());
+            std::string entry_name = yuzu::filesystem::action_mounts::path_utf8(entry.path().filename());
             std::string entry_type = "other";
             std::uintmax_t entry_size = 0;
 
@@ -2021,157 +1951,6 @@ struct FileActions {
         ctx.write_output("error|code signature verification is not supported on this platform");
         return 1;
 #endif
-    }
-
-    // ── search_dir: Find directories/files by name pattern ────────────────
-
-    //
-    // A thin shell over the bounded walk (filesystem_search_dir.hpp, #6478). The ORDER is part of the
-    // safety property: validate the parameters without touching the
-    // filesystem, read the mount list and refuse the RAW root (and base_dir) lexically under a
-    // network mount, and only then validate_path, whose exists/canonical would block on a dead hard
-    // mount.
-
-    int do_search_dir(yuzu::CommandContext& ctx, yuzu::Params params) {
-        namespace fbh = yuzu::filesystem::find_by_hash;
-        namespace sd = yuzu::filesystem::search_dir;
-
-        auto root = params.get("root");
-        auto pattern = params.get("pattern");
-        if (root.empty() || pattern.empty()) {
-            ctx.write_output("error|missing required parameters: root, pattern");
-            return 1;
-        }
-        if (pattern.size() > sd::kMaxPatternBytes) {
-            ctx.write_output("error|pattern too long (max 256 chars)");
-            return 1;
-        }
-        const auto match_type = sd::parse_match_type(params.get("match_type", "directories"));
-        if (!match_type) {
-            ctx.write_output("error|invalid match_type (expected directories, files or both)");
-            return 1;
-        }
-
-        const bool use_regex = (params.get("regex", "false") == "true");
-        std::regex re;
-        if (use_regex) {
-            std::string pat_str{pattern};
-            if (has_nested_quantifiers(pat_str)) {
-                ctx.write_output("error|regex contains nested quantifiers (potential ReDoS)");
-                return 1;
-            }
-            // No standard library bounds a lookahead and one regex_match cannot be interrupted
-            // by the walk's deadline (sd::has_lookahead), so it never reaches the engine.
-            if (sd::has_lookahead(pat_str)) {
-                ctx.write_output("error|regex lookahead is not supported (use (?: to group)");
-                return 1;
-            }
-            auto flags = std::regex::ECMAScript | std::regex::optimize;
-#if defined(__GLIBCXX__)
-            // The GNU library's breadth-first executor does not backtrack: with no lookahead
-            // (refused above) one match costs about the name's length times the compiled pattern's
-            // size, which can far exceed its text (has_nested_quantifiers is a heuristic, not a
-            // bound). Without the flag one name could outlive the walk deadline. A back-reference,
-            // or a compiled pattern over the library's limit, fails the compile below.
-            flags |= std::regex_constants::__polynomial;
-#endif
-            try {
-                re = std::regex(pat_str, flags);
-            } catch (const std::regex_error& e) {
-                ctx.write_output(std::format("error|invalid regex: {}", e.what()));
-                return 1;
-            }
-        }
-
-        // Refuse a root (or base_dir) under a network mount on its spelling, before any call that
-        // touches it.
-        auto base_dir = params.get("base_dir");
-        auto mounts = action_refused_mounts(std::string{root});
-        bool refused = fbh::root_lexically_under_mount(root, mounts.mounts);
-        if (!refused && !base_dir.empty()) {
-#ifdef _WIN32
-            // Windows judges a path by its own spelling, so base_dir gets its own answer.
-            const auto base_mounts = action_refused_mounts(std::string{base_dir});
-            refused = fbh::root_lexically_under_mount(base_dir, base_mounts.mounts);
-#else
-            // The table is host-wide: the one read above answers for base_dir too, and a second
-            // read could fail where the first succeeded.
-            refused = fbh::root_lexically_under_mount(base_dir, mounts.mounts);
-#endif
-        }
-        if (refused) {
-            fbh::WalkOutcome o;
-            o.c.skipped_network_mount = 1;
-            return emit_walk_outcome(ctx, o, sd::kCountLabel);
-        }
-
-        auto validated = validate_path(root, base_dir);
-        if (validated.empty()) {
-            ctx.write_output("error|root is not accessible or outside allowed base directory");
-            return 1;
-        }
-
-        std::error_code ec;
-        if (!fs::is_directory(validated, ec)) {
-            ctx.write_output("error|root is not a directory");
-            return 1;
-        }
-
-        int max_depth = 5;
-        try { max_depth = std::stoi(std::string{params.get("max_depth", "5")}); } catch (...) {}
-        if (max_depth < 1) max_depth = 1;
-        if (max_depth > 20) max_depth = 20;
-
-        int max_results = 100;
-        try { max_results = std::stoi(std::string{params.get("max_results", "100")}); } catch (...) {}
-        if (max_results < 1) max_results = 1;
-        if (max_results > 1000) max_results = 1000;
-
-        // Set by the name predicate when the regex library gives up on a name: the walk then ends
-        // through env.cancelled and the shell ends the run with the regex-too-complex error row
-        // (return code 1, no trailer and no count).
-        bool regex_gave_up = false;
-        yuzu::filesystem::reserved::WalkCache reserved_walk; // #8731: one per walk
-        fbh::WalkEnv env;
-        env.is_refused = [&reserved_walk](const fs::path& p) { return path_is_reserved(p, &reserved_walk); }; // WP06 F55, #8731
-        env.cancelled = [&regex_gave_up] {
-            return regex_gave_up || yuzu::agent::subprocess_cancel_requested();
-        };
-#ifdef _WIN32
-        env.can_enter = can_enter_win;
-        // The refusal was decided on the RAW root above; a canonical, real-cased path would not
-        // string-match it, so the walk core is handed no mount list here.
-#else
-        env.can_enter = fbh::can_enter_posix;
-        env.set_mounts(std::move(mounts));
-#endif
-
-        const std::function<bool(std::string_view)> name_matches =
-            [&](std::string_view name) -> bool {
-            if (!use_regex)
-                return glob_match(pattern, name);
-            try {
-                return std::regex_match(std::string{name}, re);
-            } catch (const std::regex_error&) {
-                regex_gave_up = true; // a too-costly match on this library: stop, say so
-                return false;
-            }
-        };
-
-        try {
-            const auto outcome = sd::walk_search_dir(
-                validated, name_matches, *match_type, max_depth, sd::limits_for(max_results), env,
-                [&](const std::string& row) { ctx.write_output(row); });
-            if (regex_gave_up) {
-                ctx.write_output("error|regex too complex for a file name (simplify the pattern)");
-                return 1;
-            }
-            return emit_walk_outcome(ctx, outcome, sd::kCountLabel);
-        } catch (const std::exception& e) {
-            ctx.write_output("error|search_dir failed: " +
-                             yuzu::filesystem::acl::row_field(e.what()));
-            return 1;
-        }
     }
 
     // ── get_version_info: Extract PE version resource (Windows) ─────────

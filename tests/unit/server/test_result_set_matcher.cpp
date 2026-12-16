@@ -473,7 +473,7 @@ const char* kSearchDir050Schema =
     R"("columns":[{"name":"row_kind","type":"string","discriminator":true},)"
     R"({"name":"path","type":"string"},{"name":"entry_type","type":"string"}]})";
 
-// The verbatim trailer filesystem_find_by_hash.hpp writes (nine fields).
+// A nine-field scan trailer row: a fixture of the matcher, not output of a shipped action.
 const char* kTrailer = "truncated|deadline|visited=5|hashed=9|skipped_unreadable=1|"
                        "skipped_symlink=0|skipped_not_regular=0|skipped_oversize=0|"
                        "skipped_network_mount=0";

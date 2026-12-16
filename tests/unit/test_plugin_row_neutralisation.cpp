@@ -3,7 +3,7 @@
  * pipe/newline-delimited result rows must never add columns or forge rows, and
  * the network_config `proxy` row must not carry URL userinfo (credentials).
  *
- * The pure formatters are exercised on every OS; filesystem list_dir/search_dir
+ * The pure formatters are exercised on every OS; filesystem list_dir
  * run the real built plugin through LocalDispatcher on POSIX (a Windows file
  * name cannot hold '|' or LF).
  */

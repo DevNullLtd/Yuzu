@@ -1,7 +1,7 @@
 #pragma once
 
 /// @file filesystem_reserved_walk_cache.hpp
-/// #8731: what one `search_dir` / `find_by_hash` walk may REUSE across its reserved-path decisions,
+/// #8731: what one `find_by_hash` walk may REUSE across its reserved-path decisions,
 /// and what it must re-check on every one. POSIX only: on Windows `lookup` and `link_index` answer
 /// "not usable" and the plugin runs the full per-entry decision (the pre-#8731 behaviour).
 ///

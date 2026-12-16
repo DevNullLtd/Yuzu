@@ -115,8 +115,8 @@ def main() -> int:
     # path_bytes must be EXACTLY the non-throwing shared converter, validate_path / validate_path_or_parent
     # must turn any throw into a refusal, and do_exists must tell a throw apart from "does not exist".
     flat_code = re.sub(r"\s+", " ", code)
-    if "std::string path_bytes(const fs::path& p) { return yuzu::filesystem::find_by_hash::path_utf8(p); }" not in flat_code:
-        problems.append("path_bytes is not exactly the non-throwing find_by_hash::path_utf8 (u8string()/string() throw on MSVC)")
+    if "std::string path_bytes(const fs::path& p) { return yuzu::filesystem::action_mounts::path_utf8(p); }" not in flat_code:
+        problems.append("path_bytes is not exactly the non-throwing action_mounts::path_utf8 (u8string()/string() throw on MSVC)")
     if not re.search(r"std::string validate_path\(std::string_view raw_path, std::string_view base_dir\) \{ try \{ return validate_path_impl\(raw_path, base_dir\); \} catch \(\.\.\.\) \{ return \{\}; \} \}", flat_code):
         problems.append("validate_path is not exactly a try/catch(...) wrapper returning an empty refusal over validate_path_impl")
     if not re.search(r"std::string validate_path_or_parent_ex\(std::string_view raw_path, std::string_view base_dir, bool\* threw\) \{ try \{ return validate_path_or_parent_impl\(raw_path, base_dir\); \} catch \(\.\.\.\) \{ if \(threw\) \*threw = true; return \{\}; \} \}", flat_code):
@@ -150,13 +150,6 @@ def check_walk_cache_wiring(code: str, flat: str, problems: list) -> None:
     flat_code = re.sub(r"\s+", " ", code)
     if "if (const auto cached = decide_cached(*wc, canon, cs, snapshot)) {" not in flat or "return *cached;" not in flat:
         problems.append("path_is_reserved_unguarded no longer asks decide_cached(*wc, canon, cs, snapshot) before the full decision")
-    sites = re.findall(r"yuzu::filesystem::reserved::WalkCache reserved_walk; fbh::WalkEnv env; env\.is_refused = "
-                       r"\[&reserved_walk\]\(const fs::path& p\) \{ return path_is_reserved\(p, &reserved_walk\); \};",
-                       re.sub(r"//[^\n]*", "", flat_code))
-    if len(sites) != 1:
-        problems.append(f"expected exactly 1 walk site that declares a WalkCache before env and wires it into is_refused, found {len(sites)}")
-    if flat_code.count("env.is_refused =") != 1:
-        problems.append("a walk wires env.is_refused somewhere other than the pinned site")
     made = re.sub(r"\s+", " ", body(code, "std::function<bool(const std::string&)> yuzu::filesystem::make_reserved_check("))
     if ("[walk = std::make_shared<yuzu::filesystem::reserved::WalkCache>()]" not in made
             or "path_is_reserved(candidate, walk.get())" not in made):
