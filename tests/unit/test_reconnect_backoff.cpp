@@ -17,6 +17,7 @@
 #include <random>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 using namespace yuzu::agent;
@@ -383,4 +384,42 @@ TEST_CASE("reconnect_seed: a throw part-way through discards the partial words",
     CHECK(seed.degraded);
     // All four words come from the fallback; none is a mix of the two sources.
     CHECK(seed.words == std::array<std::uint32_t, 4>{9, 9, 9, 9});
+}
+
+TEST_CASE("a refusal's retry-after value is read in whole seconds, and junk is no hint",
+          "[agent][reconnect_backoff][retry_after]") {
+    CHECK(parse_retry_after_secs("1") == 1);
+    CHECK(parse_retry_after_secs("1000") == 1);
+    CHECK(parse_retry_after_secs("1001") == 2);
+    CHECK(parse_retry_after_secs("60000") == 60);
+    // Capped: a hint can never stop the agent from trying again.
+    CHECK(parse_retry_after_secs("300001") == kMaxReconnectDelaySecs);
+    CHECK(parse_retry_after_secs("18446744073709551615") == kMaxReconnectDelaySecs);
+    CHECK(parse_retry_after_secs("99999999999999999999999") == kMaxReconnectDelaySecs);
+    for (const char* junk : {"", "0", "-1", "+5", " 5", "5 ", "5s", "1.5", "0x10", "soon"}) {
+        CAPTURE(junk);
+        CHECK_FALSE(parse_retry_after_secs(junk).has_value());
+    }
+    CHECK_FALSE(parse_retry_after_secs(std::string_view{}).has_value());
+}
+
+TEST_CASE("a hinted wait is never shorter than the hint or the agent's own delay, and is spread",
+          "[agent][reconnect_backoff][retry_after]") {
+    // Own delay shorter: the hint, plus up to a tenth.
+    CHECK(hinted_delay(2, 40, FixedSource{0}) == 40);
+    CHECK(hinted_delay(2, 40, TopSource{}) == 44);
+    // At least one second of spread for a short hint.
+    CHECK(hinted_delay(1, 3, TopSource{}) == 4);
+    // Own delay longer: kept.
+    CHECK(hinted_delay(90, 40, TopSource{}) == 90);
+    // Never above the cap, and a faulty source cannot shorten or stretch the wait.
+    CHECK(hinted_delay(1, kMaxReconnectDelaySecs, TopSource{}) == kMaxReconnectDelaySecs);
+    CHECK(hinted_delay(1, 40, FixedSource{-100}) == 40);
+    CHECK(hinted_delay(1, 40, FixedSource{100'000}) == 44);
+
+    std::mt19937 engine{7u};
+    std::set<int> seen;
+    for (int i = 0; i < 1000; ++i)
+        seen.insert(hinted_delay(1, 40, EngineSource{engine}));
+    CHECK(seen == std::set<int>{40, 41, 42, 43, 44});
 }

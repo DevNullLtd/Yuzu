@@ -52,6 +52,8 @@ permit_test_() ->
                      fun hopeless_wait_is_refused_at_once/0}},
       {timeout, 30, {"a permit handed back without a call says nothing about the server's pace",
                      fun unused_permit_is_not_measured/0}},
+      {timeout, 60, {"registers refused for the queue are told to return in turn",
+                     fun refused_registers_get_successive_turns/0}},
       {timeout, 30, {"the regulator runs at high priority", fun regulator_priority_is_high/0}},
       {timeout, 30, {"a timeout forced by the caller's own deadline does not open the breaker",
                      fun cut_short_timeout_is_not_a_failure/0}},
@@ -194,12 +196,39 @@ hopeless_wait_is_refused_at_once() ->
     [spawn(fun() -> Test ! {done, I, register_within(I, 30000)} end) || I <- lists:seq(1, 11)],
     await_waiting(10),
     T0 = erlang:monotonic_time(millisecond),
-    ?assertEqual({error, overloaded}, register_within(<<"hopeless">>, 2000)),
+    ?assertMatch({error, {overloaded, _}}, register_within(<<"hopeless">>, 2000)),
     ?assert(erlang:monotonic_time(millisecond) - T0 < 500),
     ?assertMatch({ok, _}, register_within(<<"patient">>, 30000)),
     [receive {done, I, R} -> ?assertMatch({ok, _}, R) after 10000 -> error({hung, I}) end
      || I <- lists:seq(1, 11)],
     ?assertNot(lists:member(<<"hopeless">>, rpc_tokens())).
+
+%% One permit at about 200 ms a call, so one turn every 200 ms: registers
+%% refused one after the other are told to return one after the other, not all
+%% at once, and never more than a minute away.
+refused_registers_get_successive_turns() ->
+    application:set_env(yuzu_gw, upstream_register_concurrency, 1),
+    mock_latency(200),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    ?assertMatch({ok, _}, register_within(<<"measured">>, 30000)),
+    Test = self(),
+    [spawn(fun() -> Test ! {done, I, register_within(I, 30000)} end) || I <- lists:seq(1, 11)],
+    await_waiting(10),
+    Refuse = fun() ->
+                     {error, {overloaded, Ms}} = register_within(<<"hopeless">>, 1000),
+                     Ms
+             end,
+    Returns = [Refuse() || _ <- lists:seq(1, 60)],
+    %% The first turns are nearer than the lead: back after the least delay.
+    ?assertEqual(1000, hd(Returns)),
+    %% 60 turns of 200 ms after a queue of about 2 s, less the lead of 5 s.
+    Last = lists:last(Returns),
+    ?assert(Last > 5000),
+    ?assert(Last < 20000),
+    Spread = lists:usort([Ms || Ms <- Returns, Ms > 1000]),
+    ?assert(length(Spread) > 20),
+    ?assertEqual(60000, lists:max([Refuse() || _ <- lists:seq(1, 400)])),
+    [receive {done, I, _} -> ok after 10000 -> error({hung, I}) end || I <- lists:seq(1, 11)].
 
 %% Permits handed back unused (the breaker opened while the caller waited) must
 %% not teach the regulator that the server answers in no time.
@@ -216,7 +245,7 @@ unused_permit_is_not_measured() ->
     Test = self(),
     [spawn(fun() -> Test ! {done, I, register_within(I, 30000)} end) || I <- lists:seq(1, 11)],
     await_waiting(10),
-    ?assertEqual({error, overloaded}, register_within(<<"hopeless">>, 2000)),
+    ?assertMatch({error, {overloaded, _}}, register_within(<<"hopeless">>, 2000)),
     [receive {done, I, _} -> ok after 10000 -> error({hung, I}) end || I <- lists:seq(1, 11)].
 
 regulator_priority_is_high() ->

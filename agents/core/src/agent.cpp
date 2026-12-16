@@ -2314,6 +2314,9 @@ public:
         // Minimum for the NEXT wait only: raised for the no-cert retries (server CSR throttle),
         // consumed at the loop top.
         int reconnect_floor_secs = yuzu::agent::kReconnectBaseSecs;
+        // The seconds the refusal of the last Register asked this agent to stay away, if any.
+        // For the NEXT wait only, consumed at the loop top.
+        std::optional<int> retry_after_secs;
         std::mt19937 reconnect_rng{[] {
             // std::random_device THROWS when no entropy source can be opened, and run() has no
             // handler on this path (main.cpp calls it bare), so a throw here would be a
@@ -2383,13 +2386,19 @@ public:
         while (!stop_requested_.load(std::memory_order_acquire)) {
             if (reconnect_count > 0) {
                 // Decorrelated jitter: random in [1 s, 3 x the previous delay], at most 5 min.
-                const int delay = reconnect_backoff.next(
-                    [&reconnect_rng](int lo, int hi) {
-                        return std::uniform_int_distribution<int>{lo, hi}(reconnect_rng);
-                    },
-                    reconnect_floor_secs);
+                const auto uniform_in = [&reconnect_rng](int lo, int hi) {
+                    return std::uniform_int_distribution<int>{lo, hi}(reconnect_rng);
+                };
+                int delay = reconnect_backoff.next(uniform_in, reconnect_floor_secs);
                 reconnect_floor_secs = yuzu::agent::kReconnectBaseSecs;
-                spdlog::info("Reconnecting in {}s (attempt #{})", delay, reconnect_count);
+                if (retry_after_secs) {
+                    delay = yuzu::agent::hinted_delay(delay, *retry_after_secs, uniform_in);
+                    spdlog::info("Reconnecting in {}s (attempt #{}; asked to wait {}s)", delay,
+                                 reconnect_count, *retry_after_secs);
+                    retry_after_secs.reset();
+                } else {
+                    spdlog::info("Reconnecting in {}s (attempt #{})", delay, reconnect_count);
+                }
                 plugin_ctx_.config["agent.reconnect_count"] = std::to_string(reconnect_count);
                 for (int i = 0; i < delay && !stop_requested_.load(std::memory_order_acquire); ++i)
                     std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -2553,6 +2562,14 @@ public:
                 auto status = stub->Register(&ctx, req, &resp);
                 if (!status.ok()) {
                     spdlog::error("Failed to register with server: {}", status.error_message());
+                    if (status.error_code() == grpc::StatusCode::UNAVAILABLE) {
+                        const auto& trailers = ctx.GetServerTrailingMetadata();
+                        const auto& name = yuzu::agent::kRetryAfterTrailer;
+                        if (const auto it = trailers.find(grpc::string_ref{name.data(), name.size()});
+                            it != trailers.end())
+                            retry_after_secs = yuzu::agent::parse_retry_after_secs(
+                                {it->second.data(), it->second.size()});
+                    }
                     ++reconnect_count;
                     continue; // Retry registration
                 }

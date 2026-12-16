@@ -137,8 +137,8 @@ register_checked(Ctx, RegisterReq0) ->
 
 %% The answer to a Register the gateway sheds. It carries how long the agent
 %% should stay away as a trailer field (yuzu_gw_retry_hint): an agent that
-%% reads the field can wait at least that long, and one that does not know it
-%% (every agent daemon today, issue #10067) retries with its own growing delay.
+%% reads the field waits at least that long, and one that does not know it
+%% (a build older than issue #10067) retries with its own growing delay.
 shed(owner_start_backlog = Why) ->
     Hint = yuzu_gw_retry_hint:trailers(yuzu_gw_owner_admission:retry_delay_ms()),
     case map_size(Hint) of
@@ -289,8 +289,17 @@ register_upstream(Ctx, RegisterReq, PeerAddr, Reservation) ->
             {grpc_error, {?GRPC_STATUS_INTERNAL,
                           <<"Upstream registration failed: malformed response">>}};
 
+        {error, {overloaded, AfterMs}} ->
+            %% The queue is too long for this Register: the regulator gave it a
+            %% time to come back (yuzu_gw_upstream_regulator).
+            hinted(retryable_error(<<"Registration">>, overloaded),
+                   yuzu_gw_retry_hint:turn_trailers(AfterMs));
+
         {error, Reason} when ?RETRYABLE(Reason) ->
-            retryable_error(<<"Registration">>, Reason);
+            %% No turn to give: spread the return, so that the agents refused
+            %% together do not come back together.
+            hinted(retryable_error(<<"Registration">>, Reason),
+                   yuzu_gw_retry_hint:spread_trailers());
 
         {error, Reason} ->
             yuzu_gw_safe_call:warn_limited(register_failed,
@@ -638,7 +647,8 @@ upstream_opts(Ctx) ->
 %% A refusal that means "try again later", answered UNAVAILABLE (the retryable
 %% gRPC status the agent backs off on) with a fixed message per reason:
 %%   circuit_open  the server is unreachable (the breaker is open)
-%%   overloaded    every permit is held and the wait queue is full
+%%   overloaded    every permit is held and the wait queue is full, or too long to
+%%                 serve the caller in time
 %%   deadline      the agent's deadline passed while it waited for a permit
 %%   stopping      this gateway is stopping (planned)
 %%   upstream_unavailable  the upstream client or its regulator is not running
@@ -656,6 +666,11 @@ retryable_error(What, Reason) ->
           end,
     {grpc_error, {?GRPC_STATUS_UNAVAILABLE, <<What/binary, " not forwarded: ", Why/binary,
                                               "; retry">>}}.
+
+hinted({grpc_error, Error}, Trailers) when map_size(Trailers) =:= 0 ->
+    {grpc_error, Error};
+hinted({grpc_error, Error}, Trailers) ->
+    {grpc_error, Error, Trailers}.
 
 %% The answer to a session refused by the per-connection quota: UNAVAILABLE, the
 %% retryable status (the agent backs off and registers again; the quota frees as

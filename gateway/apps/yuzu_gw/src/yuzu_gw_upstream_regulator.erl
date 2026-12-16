@@ -126,6 +126,21 @@
 %%%     and the other two bounds apply alone. A permit handed back without a call
 %%%     (unused/1) is not measured.
 %%%
+%%% == When a refused Register should come back ==
+%%%
+%%% A refusal costs the gateway a whole request, and an agent left to its own
+%%% delay is back in 1 to 3 s: in a burst the returning agents took the CPU the
+%%% admitted registrations needed. So a Register refused for the queue is told
+%%% when to return (`{overloaded, Ms}', sent to the agent by
+%%% yuzu_gw_agent_service): each one gets the next free turn after the queue and
+%%% after the turns given out before it, one turn every pace / permits ms. The
+%%% refused agents then come back about as fast as they can be served. The
+%%% return is ?RETURN_LEAD_MS before the turn, so that the queue does not run
+%%% dry when the server turns out faster, and at most ?RETURN_MAX_MS away, so
+%%% that a slow spell does not send the fleet away for longer than it lasts. A
+%%% turn is advice, not a reservation: an agent that does not return, or returns
+%%% early, holds nothing.
+%%%
 %%% == Priority ==
 %%%
 %%% This process runs at priority high. Every registration waits for it, and at
@@ -183,6 +198,10 @@
 %% The weight of one finished call in the pace average: at 48 permits the
 %% average follows a change of the server's speed within a few rounds of calls.
 -define(PACE_WEIGHT, 1 / 32).
+%% See "When a refused Register should come back".
+-define(RETURN_LEAD_MS, 5000).
+-define(RETURN_MIN_MS, 1000).
+-define(RETURN_MAX_MS, 60000).
 
 %% Cell slots: held then waiting, per class, in this order.
 -define(SLOT_REGISTER_HELD, 1).
@@ -198,7 +217,7 @@
 
 -type class() :: register | replay | inventory.
 -opaque permit() :: {pid(), reference()}.
--type refusal() :: overloaded | deadline | stopping | unavailable.
+-type refusal() :: overloaded | {overloaded, pos_integer()} | deadline | stopping | unavailable.
 
 -record(entry, {
     pid      :: pid(),
@@ -226,6 +245,8 @@
     %% how long a Register holds its permit, in ms (a moving average), or
     %% `undefined' before the first one finished
     pace     = undefined :: float() | undefined,
+    %% the last turn given to a refused Register (monotonic ms)
+    turn     = undefined :: float() | undefined,
     stopping = false :: boolean()
 }).
 
@@ -402,7 +423,8 @@ handle_call({ask, Tag, Class, Deadline}, {Pid, _} = From, St) ->
                     case refuse_wait(Class, Deadline - Now, St) of
                         {true, Why} ->
                             refused(Class, Why),
-                            {reply, {refused, overloaded}, St};
+                            {Answer, St1} = next_turn(Class, Now, St),
+                            {reply, {refused, Answer}, St1};
                         false ->
                             {noreply, enqueue(Tag, From, Class, Deadline, St)}
                     end
@@ -524,6 +546,21 @@ expected_wait(register, #st{pace = Pace, waiting = #{register := W}, limit = #{r
     (W + 1) * Pace / L;
 expected_wait(_Class, _St) ->
     0.
+
+%% The refusal of a caller for the length of the queue: with the ms after which
+%% a Register should return, once the pace is known.
+next_turn(register, Now, #st{pace = Pace, turn = Last, limit = #{register := L}} = St)
+  when is_float(Pace) ->
+    AfterQueue = Now + expected_wait(register, St),
+    Turn = case Last of
+               undefined -> AfterQueue;
+               _         -> max(AfterQueue, Last + Pace / L)
+           end,
+    %% The turns are not given out further ahead than an agent is sent away.
+    Kept = min(Turn, float(Now + ?RETURN_MAX_MS + ?RETURN_LEAD_MS)),
+    {{overloaded, max(?RETURN_MIN_MS, round(Kept - Now) - ?RETURN_LEAD_MS)}, St#st{turn = Kept}};
+next_turn(_Class, _Now, St) ->
+    {overloaded, St}.
 
 %% A permit of Class, granted at Since, came back: take the time into the pace.
 measure(register, Since, #st{pace = Pace} = St) ->

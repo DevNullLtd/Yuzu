@@ -992,8 +992,10 @@ proxy_register(RegisterReq) ->
 %%             grpc-timeout); default now + upstream_call_timeout_ms.
 %% Errors, besides the server's own answer:
 %%   circuit_open          the breaker is open (no permit asked for)
-%%   overloaded            the register wait queue is full, or so long that the
-%%                         call could not be made in time
+%%   {overloaded, Ms}      the register wait queue is full, or so long that the
+%%                         call could not be made in time; Ms is when to return
+%%   overloaded            the same, with no time to return yet (no registration
+%%                         has been timed)
 %%   deadline              the deadline passed while waiting for a permit, or
 %%                         too little of it was left to make the call
 %%   stopping              a planned stop is in progress

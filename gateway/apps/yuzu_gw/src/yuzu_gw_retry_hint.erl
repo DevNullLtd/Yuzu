@@ -4,10 +4,10 @@
 %%% A Register that the gateway refuses because it is shedding load is answered
 %%% UNAVAILABLE with one extra trailer field, ?TRAILER, whose value is how long
 %%% the agent should stay away, in decimal milliseconds. An agent that reads
-%%% the field can use it as a floor under its own reconnect delay (with its own
-%%% jitter); no agent daemon reads it yet (issue #10067), and a daemon that
-%%% does not know the field ignores it, so sending it changes nothing for that
-%%% daemon. Only load-shedding refusals carry it: a
+%%% the field uses it as a floor under its own reconnect delay, with its own
+%%% jitter (agents/core/include/yuzu/agent/reconnect_backoff.hpp, issue #10067);
+%%% a daemon that does not know the field ignores it, so sending it changes
+%%% nothing for that daemon. A
 %%% refusal that waiting cannot cure (an invalid agent id, a full connection)
 %%% must not tell the agent to come back later.
 %%%
@@ -31,6 +31,13 @@
 %%% (800 a second with the defaults). No random part is added here: the agent
 %%% daemon spreads its own return above the floor.
 %%%
+%%% For a Register refused because the queue to the server is too long
+%%% (turn_trailers/1) the delay is the turn yuzu_gw_upstream_regulator gave it.
+%%% For one refused because the server cannot be reached, or whose deadline
+%%% passed in the queue (spread_trailers/0), there is no turn to give: a random
+%%% delay from Base to 3 x Base, so that agents refused together do not return
+%%% together. A Base of 0 sends neither.
+%%%
 %%% ?MAX_MS is the agent daemon's longest reconnect delay (300 s): a larger
 %%% value would be clamped there, so none is ever sent.
 %%%
@@ -39,12 +46,13 @@
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_retry_hint).
 
--export([trailer_name/0, trailers/1, backlog_delay_ms/2, base_ms/0, check_env/0]).
+-export([trailer_name/0, trailers/1, backlog_delay_ms/2, turn_trailers/1, spread_trailers/0,
+         base_ms/0, check_env/0]).
 
 %% The gateway's own field, not the gRPC retry design's pushback field: a gRPC
 %% client acts on that one itself wherever a retry policy is configured, and
 %% this delay is for the agent daemon's reconnect loop, which has to read the
-%% field itself (no daemon does yet: issue #10067). The name starts with `x-',
+%% field itself (issue #10067). The name starts with `x-',
 %% as every field a handler may attach must (yuzu_grpc_frame).
 -define(TRAILER, <<"x-yuzu-retry-after-ms">>).
 -define(DEFAULT_MS, 5000).
@@ -74,6 +82,22 @@ backlog_delay_ms(Backlog, Bound) ->
             min(?MAX_MS, Base * Backlog div Bound);
         Base ->
             Base
+    end.
+
+%% @doc The trailer for a Register that was given a turn DelayMs from now.
+-spec turn_trailers(pos_integer()) -> #{binary() => binary()}.
+turn_trailers(DelayMs) ->
+    case base_ms() of
+        0 -> #{};
+        _ -> trailers(DelayMs)
+    end.
+
+%% @doc The trailer for a Register refused with no turn to give.
+-spec spread_trailers() -> #{binary() => binary()}.
+spread_trailers() ->
+    case base_ms() of
+        0    -> #{};
+        Base -> trailers(Base + rand:uniform(2 * Base))
     end.
 
 %% @doc `register_retry_hint_ms'. Read at every refusal, so a change on a

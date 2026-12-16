@@ -14,7 +14,8 @@
 
 -define(ENV_KEYS, [upstream_register_concurrency, upstream_register_queue_max,
                    circuit_breaker_failure_threshold, circuit_breaker_reset_timeout_ms,
-                   circuit_breaker_max_reset_timeout_ms, upstream_call_timeout_ms]).
+                   circuit_breaker_max_reset_timeout_ms, upstream_call_timeout_ms,
+                   register_retry_hint_ms]).
 
 refusal_status_test_() ->
     {foreach,
@@ -26,6 +27,8 @@ refusal_status_test_() ->
                      fun inventory_circuit_open_is_unavailable/0}},
       {timeout, 30, {"Register refused by a full permit queue is UNAVAILABLE",
                      fun register_overloaded_is_unavailable/0}},
+      {timeout, 30, {"Register refused for the length of the queue names its turn",
+                     fun register_wait_too_long_names_the_turn/0}},
       {timeout, 30, {"the agent's grpc-timeout bounds the upstream Register",
                      fun register_carries_the_agent_deadline/0}},
       {timeout, 30, {"Register and inventory with the upstream client not running are UNAVAILABLE",
@@ -48,8 +51,35 @@ cleanup(Prev) ->
 
 register_circuit_open_is_unavailable() ->
     trip(),
-    ?assertMatch({grpc_error, {?GRPC_STATUS_UNAVAILABLE, _}},
-                 yuzu_gw_agent_service:register(ctx(#{}), req(<<"a1">>))).
+    Refused = fun() -> yuzu_gw_agent_service:register(ctx(#{}), req(<<"a1">>)) end,
+    %% With the time to stay away: 5 to 15 s by default, not the same for all.
+    Delays = [begin
+                  {grpc_error, {?GRPC_STATUS_UNAVAILABLE, _}, Trailers} = Refused(),
+                  retry_after(Trailers)
+              end || _ <- lists:seq(1, 50)],
+    ?assert(lists:min(Delays) > 5000),
+    ?assert(lists:max(Delays) =< 15000),
+    ?assert(length(lists:usort(Delays)) > 10),
+    %% 0 sends no field.
+    application:set_env(yuzu_gw, register_retry_hint_ms, 0),
+    ?assertMatch({grpc_error, {?GRPC_STATUS_UNAVAILABLE, _}}, Refused()).
+
+%% The queue is too long for this agent: it is told the turn the regulator gave it.
+register_wait_too_long_names_the_turn() ->
+    ok = meck:expect(yuzu_grpc_client, unary, fun(_, _, _, _, _) -> error(no_rpc_expected) end),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    ok = meck:new(yuzu_gw_upstream_regulator, [passthrough, no_link]),
+    try
+        ok = meck:expect(yuzu_gw_upstream_regulator, ask,
+                         fun(register, _) -> {error, {overloaded, 12345}} end),
+        Refused = fun() -> yuzu_gw_agent_service:register(ctx(#{}), req(<<"a5">>)) end,
+        {grpc_error, {?GRPC_STATUS_UNAVAILABLE, _}, Trailers} = Refused(),
+        ?assertEqual(12345, retry_after(Trailers)),
+        application:set_env(yuzu_gw, register_retry_hint_ms, 0),
+        ?assertMatch({grpc_error, {?GRPC_STATUS_UNAVAILABLE, _}}, Refused())
+    after
+        meck:unload(yuzu_gw_upstream_regulator)
+    end.
 
 inventory_circuit_open_is_unavailable() ->
     trip(),
@@ -72,7 +102,7 @@ register_overloaded_is_unavailable() ->
     _ = yuzu_gw_test_upstream:start_upstream(),
     _ = spawn(fun() -> yuzu_gw_upstream:proxy_register(req(<<"hold">>)) end),
     Rpc = receive {held, P} -> P after 5000 -> error(no_hold) end,
-    ?assertMatch({grpc_error, {?GRPC_STATUS_UNAVAILABLE, _}},
+    ?assertMatch({grpc_error, {?GRPC_STATUS_UNAVAILABLE, _}, _},
                  yuzu_gw_agent_service:register(ctx(#{}), req(<<"a2">>))),
     Rpc ! go.
 
@@ -98,7 +128,7 @@ upstream_not_running_is_unavailable() ->
     ok = meck:expect(yuzu_grpc_client, unary, fun(_, _, _, _, _) -> error(no_rpc_expected) end),
     ?assertEqual(undefined, whereis(yuzu_gw_upstream)),
     ?assertMatch({error, upstream_unavailable}, yuzu_gw_upstream:proxy_register(req(<<"a4">>))),
-    ?assertMatch({grpc_error, {?GRPC_STATUS_UNAVAILABLE, _}},
+    ?assertMatch({grpc_error, {?GRPC_STATUS_UNAVAILABLE, _}, _},
                  yuzu_gw_agent_service:register(ctx(#{}), req(<<"a4">>))),
     with_held_session(<<"a4">>, fun(Session) ->
         ?assertMatch({grpc_error, {?GRPC_STATUS_UNAVAILABLE, _}},
@@ -114,6 +144,12 @@ trip() ->
     ok = meck:expect(yuzu_grpc_client, unary, fun(_, _, _, _, _) -> {error, econnrefused} end),
     _ = yuzu_gw_test_upstream:start_upstream(),
     yuzu_gw_test_upstream:trip_breaker(req(<<"trip">>), 1).
+
+retry_after(Trailers) ->
+    Name = yuzu_gw_retry_hint:trailer_name(),
+    ?assertEqual([Name], maps:keys(Trailers)),
+    ?assertEqual(Trailers, yuzu_grpc_frame:normalize_extra_trailers(Trailers)),
+    binary_to_integer(maps:get(Name, Trailers)).
 
 req(Id) -> #{info => #{agent_id => Id}}.
 
