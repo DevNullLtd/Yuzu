@@ -22,6 +22,10 @@ A typed unit of endpoint work. Instructions are defined as YAML-backed `Instruct
 
 A packaged set of instruction content that represents a coherent operational capability. Product packs are build-time embedded from `content/packs/*.yaml` and seed the server's instruction store on first boot.
 
+## Outbound pack
+
+A JSON document of request definitions for the outbound REST engine, embedded at build time from `content/packs/*.json` and checked at server start (`docs/outbound-pack-format.md`). Not a product pack, which is YAML instruction content.
+
 ## Scope
 
 The device target expression for an instruction, policy, query, or workflow. Scopes compose filters such as tags, OS, management groups, and prior result sets; they are part of the authorization and audit boundary.

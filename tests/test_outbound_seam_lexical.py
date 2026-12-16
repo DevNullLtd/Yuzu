@@ -24,6 +24,12 @@ Checks live in PR 1.1a (1 and 5 extended to the 1.1b, 1.1c-1 and 1.1c-2 files):
 Live from PR 1.1b:
   9. every test title named in a `kRows*` contract-row table of a 1.1 header exists as a
      `TEST_CASE` title in a `tests/unit/server/test_outbound_*.cpp` file.
+Live from PR 1.2:
+ 11. no `server/core/src/outbound_*` file except `outbound_strict_json.cpp` holds `json::parse(`
+     or `sax_parse(` (comments stripped), so one parser reads every vendor body and pack.
+ 12. `outbound_pack.{hpp,cpp}` construct no `json_pointer`; `parse_pack_pointer` builds them all.
+ 13. `server.cpp` calls `load_packs(kBundledOutboundPacks)` and the failure branch sets
+     `startup_failed_`. A source scan only; it does not prove behaviour.
 Live from PR 1.1c-2:
   6. every header name in the brace list of `forbidden_header` in `outbound_transport.cpp` (the
      names the transport owns) is also reserved by the registry (`kReservedHeaders` or the
@@ -140,6 +146,10 @@ ONE_ONE_FILES = (
     "tests/unit/server/test_outbound_prepare.cpp",
     "tests/unit/server/test_outbound_injection.cpp",
     "tests/unit/server/test_outbound_injection_freed.cpp",
+    "server/core/src/outbound_pack.hpp",
+    "server/core/src/outbound_pack.cpp",
+    "tests/unit/server/outbound_header_names.hpp",
+    "tests/unit/server/test_outbound_pack.cpp",
 )
 
 # The only two 1.1 files that may include outbound_transport.hpp (checks 1 and 2).
@@ -311,6 +321,58 @@ def check3(files):
     )
 
 
+# --- one parser (check 11) --------------------------------------------------------------------
+_PARSE_RE = re.compile(r"json::parse\s*\(|sax_parse\s*\(", re.IGNORECASE)
+STRICT_JSON_CPP = "server/core/src/outbound_strict_json.cpp"
+
+
+def check11(files):
+    """Paths of `server/core/src/outbound_*` files, the strict parser aside, that hold
+    `json::parse(` or `sax_parse(` outside comments."""
+    return sorted(
+        rel
+        for rel, text in files.items()
+        if rel != STRICT_JSON_CPP and _PARSE_RE.search(_strip_comments(text))
+    )
+
+
+# --- no pointer built by the pack parser (check 12) -------------------------------------------
+PACK_FILES = ("server/core/src/outbound_pack.hpp", "server/core/src/outbound_pack.cpp")
+_POINTER_CTOR_RE = re.compile(r"json_pointer\s*[({]")
+
+
+def check12(files):
+    """Paths of pack files that construct a `json_pointer`, comments aside."""
+    return sorted(
+        rel for rel, text in files.items() if _POINTER_CTOR_RE.search(_strip_comments(text))
+    )
+
+
+# --- the boot hook (check 13) -----------------------------------------------------------------
+SERVER_CPP = "server/core/src/server.cpp"
+_BOOT_CALL_RE = re.compile(r"\bload_packs\s*\(\s*kBundledOutboundPacks\s*\)")
+_FAIL_BRANCH_RE = re.compile(r"if\s*\(\s*!\s*(\w+)\s*\)\s*\{(.*?)\n\s*\}", re.DOTALL)
+
+
+def check13(server_text):
+    """Problems with the boot hook: no `load_packs(kBundledOutboundPacks)` call, or no
+    `if (!<result>) { ... startup_failed_ = true; ... }` after it."""
+    code = _strip_comments(server_text)
+    call = _BOOT_CALL_RE.search(code)
+    if call is None:
+        return ["server.cpp does not call load_packs(kBundledOutboundPacks)"]
+    assigned = re.search(r"(\w+)\s*=\s*[\w:]*$", code[:call.start()].rstrip())
+    if assigned is None:
+        return ["the result of load_packs is not kept"]
+    name = assigned.group(1)
+    for branch in _FAIL_BRANCH_RE.finditer(code, call.end()):
+        if branch.group(1) == name:
+            if re.search(r"\bstartup_failed_\s*=\s*true\s*;", branch.group(2)):
+                return []
+            return ["the failure branch does not set startup_failed_"]
+    return ["no failure branch for the result of load_packs"]
+
+
 # --- the live run ----------------------------------------------------------------------------
 def real_check7_hits(root=ROOT):
     return check7(read_scope(root, CHECK7_SCOPE))
@@ -385,6 +447,56 @@ class Check6RealTree(unittest.TestCase):
         reserved = reserved_header_names(
             (ROOT / REGISTRY_HPP).read_text(encoding="utf-8", errors="replace"))
         self.assertGreaterEqual(len(reserved), 18)
+
+
+class Check11To13RealTree(unittest.TestCase):
+    def test_one_parser(self):
+        files = read_scope(ROOT, (("server/core/src", "outbound_"),))
+        self.assertIn(STRICT_JSON_CPP, files)
+        self.assertEqual([], check11(files))
+        # not vacuous: the strict parser does hold the SAX call the rule keeps out of the others
+        self.assertTrue(_PARSE_RE.search(_strip_comments(files[STRICT_JSON_CPP])))
+
+    def test_pack_files_build_no_pointer(self):
+        self.assertEqual([], check12(read_files(ROOT, PACK_FILES)))
+
+    def test_boot_hook(self):
+        text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check13(text))
+
+
+class Check11To13Mutants(unittest.TestCase):
+    SRC = "server/core/src/outbound_x.cpp"
+    HOOK = """
+        auto packs = outbound::load_packs(kBundledOutboundPacks);
+        if (!packs) {
+            spdlog::error("bad {}", 1);
+            startup_failed_ = true;
+        } else {
+            spdlog::info("ok");
+        }
+"""
+
+    def test_check11(self):
+        for text in ("auto j = nlohmann::json::parse(body);\n", "json::sax_parse(b, &s);\n",
+                     "x = Json::parse (b);\n"):
+            self.assertEqual([self.SRC], check11({self.SRC: text}), text)
+        self.assertEqual([], check11({self.SRC: "// json::parse( in a comment\nint a;\n"}))
+        self.assertEqual([], check11({STRICT_JSON_CPP: "json::sax_parse(b, &s);\n"}))
+        self.assertEqual([], check11({self.SRC: "auto r = parse_strict(b, n);\n"}))
+
+    def test_check12(self):
+        for text in ("json::json_pointer{\"/a\"};\n", "Json::json_pointer(t);\n"):
+            self.assertTrue(check12({PACK_FILES[1]: text}), text)
+        self.assertEqual([], check12({PACK_FILES[1]: "// json_pointer(\nPackPointer p;\n"}))
+
+    def test_check13(self):
+        self.assertEqual([], check13(self.HOOK))
+        self.assertTrue(check13(""))
+        self.assertTrue(check13(self.HOOK.replace("load_packs", "other")))
+        self.assertTrue(check13(self.HOOK.replace("startup_failed_ = true;", "")))
+        self.assertTrue(check13(self.HOOK.replace("if (!packs)", "if (packs)")))
+        self.assertTrue(check13(self.HOOK.replace("kBundledOutboundPacks", "none")))
 
 
 class Check9RealTree(unittest.TestCase):

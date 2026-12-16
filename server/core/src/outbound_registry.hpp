@@ -2,8 +2,9 @@
 
 /// @file outbound_registry.hpp
 /// The closed, versioned vocabulary of the outbound REST engine (PR 1.1b): the enums a request
-/// definition may use, their stable names, the numeric bounds the validator, the renderer, the
-/// Retry-After reader and the response evaluator read from here, and the reserved header list. Pure
+/// definition or a pack may use, their stable names, the numeric bounds the validator, the
+/// renderer, the Retry-After reader, the response evaluator and the pack parser read from here, and
+/// the reserved header list. Pure
 /// and header-only: no I/O, no store, no transport, no secret type.
 ///
 /// Closed means closed. Each enum below has a fixed number of enumerators, ending in `kCount`
@@ -19,7 +20,8 @@
 /// has a caller yet; each would arrive with its caller, as new enumerators, under a new registry
 /// version.
 ///
-/// Used by the definition model (outbound_request_definition.hpp), the renderer
+/// Used by the pack parser (outbound_pack.hpp), the definition model
+/// (outbound_request_definition.hpp), the renderer
 /// (outbound_render.hpp), the Retry-After reader (outbound_retry_after.hpp), the response
 /// evaluator (outbound_outcome_rules.hpp) and the credential injector
 /// (outbound_credential_injection.hpp). The renderer acts on `EncoderPosition` and
@@ -31,6 +33,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -40,8 +43,9 @@ namespace yuzu::server::outbound {
 /// Version of this vocabulary. A change to any enum below or to a bound raises it. Version 2 (PR
 /// 1.1c-1) added the three bounds that follow kMaxTemplateEntries and widened what
 /// kMaxRequestBodyBytes bounds. Version 3 (PR 1.1c-2) added kMaxResponseBodyBytes and
-/// kMaxExtractedBytes.
-inline constexpr std::uint32_t kOutboundRegistryVersion = 3;
+/// kMaxExtractedBytes. Version 4 (PR 1.2) added the pack bounds, EvidenceSource and more reserved
+/// headers, and tightened what a definition may hold (see outbound_request_definition.hpp).
+inline constexpr std::uint32_t kOutboundRegistryVersion = 4;
 
 /// Whether a request may change the vendor's state.
 enum class Effect : std::uint8_t { Read, Mutation, kCount };
@@ -111,6 +115,9 @@ enum class VariableType : std::uint8_t { String, Integer, Boolean, kCount };
 /// How a variable's value is treated downstream.
 enum class DataClass : std::uint8_t { Operational, Personal, kCount };
 
+/// Where a pack's evidence for a guarantee class comes from.
+enum class EvidenceSource : std::uint8_t { VendorDocumentation, RecordedTest, kCount };
+
 /// The names of one enum's enumerators, in enumerator order.
 template <class E, std::size_t N> struct NameTable {
     std::array<std::string_view, N> names;
@@ -168,6 +175,9 @@ template <class E, std::size_t N> struct NameTable {
 }
 [[nodiscard]] constexpr std::string_view name(DataClass v) noexcept {
     return NameTable<DataClass, 2>{{"operational", "personal"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(EvidenceSource v) noexcept {
+    return NameTable<EvidenceSource, 2>{{"vendor_documentation", "recorded_test"}}(v);
 }
 
 /// One contract row: an enumerator and the titles of the unit tests that exercise it, one that
@@ -234,13 +244,26 @@ inline constexpr std::size_t kMaxExtractedBytes = 1024;
 inline constexpr std::chrono::seconds kMinDedupWindow{1};
 inline constexpr std::chrono::seconds kMaxDedupWindow{30 * 24 * 3600};
 
+// Pack bounds (outbound_pack.hpp).
+/// Largest pack document, in bytes.
+inline constexpr std::size_t kMaxPackBytes = 1024 * 1024;
+/// Most definitions in one pack, and in one set given to validate_definitions.
+inline constexpr std::size_t kMaxDefinitionsPerPack = 64;
+/// Most parts in one header value.
+inline constexpr std::size_t kMaxHeaderValueParts = 16;
+/// Longest evidence reference, in bytes.
+inline constexpr std::size_t kMaxEvidenceReferenceBytes = 256;
+/// Longest evidence note, in bytes.
+inline constexpr std::size_t kMaxEvidenceNoteBytes = 1024;
+
 // --- reserved headers --------------------------------------------------------------------------
 
 /// Header names a definition may never set, compared without regard to case: framing, connection
-/// management, the credential, cookies, the body's content type and encoding, the method override,
-/// the proxy hop headers (Via, Forwarded) and the API key. Any name starting "Proxy-" is reserved
-/// as well (see header_reserved).
-inline constexpr std::array<std::string_view, 18> kReservedHeaders{"Host",
+/// management, the credential, cookies, the body's content type and encoding, method and URL
+/// overrides, the proxy hop headers (Via, Forwarded, X-Original-Host, X-Real-IP), Proxy (CGI turns
+/// it into HTTP_PROXY) and the API key. Any name starting "Proxy-" or "X-Forwarded-" is reserved as
+/// well (see header_reserved).
+inline constexpr std::array<std::string_view, 25> kReservedHeaders{"Host",
                                                                    "Content-Length",
                                                                    "Transfer-Encoding",
                                                                    "Connection",
@@ -257,7 +280,14 @@ inline constexpr std::array<std::string_view, 18> kReservedHeaders{"Host",
                                                                    "Content-Encoding",
                                                                    "Via",
                                                                    "Forwarded",
-                                                                   "X-Api-Key"};
+                                                                   "X-Api-Key",
+                                                                   "X-HTTP-Method",
+                                                                   "X-Method-Override",
+                                                                   "X-Original-URL",
+                                                                   "X-Rewrite-URL",
+                                                                   "X-Original-Host",
+                                                                   "X-Real-IP",
+                                                                   "Proxy"};
 
 namespace detail {
 
@@ -277,12 +307,15 @@ namespace detail {
 
 } // namespace detail
 
-/// True when `header` is on kReservedHeaders or starts with "Proxy-", in any letter case.
+/// True when `header` is on kReservedHeaders or starts with "Proxy-" or "X-Forwarded-", in any
+/// letter case.
 [[nodiscard]] constexpr bool header_reserved(std::string_view header) noexcept {
-    constexpr std::string_view kProxyPrefix = "Proxy-";
-    if (header.size() >= kProxyPrefix.size() &&
-        detail::ascii_iequals(header.substr(0, kProxyPrefix.size()), kProxyPrefix))
-        return true;
+    for (const std::string_view prefix :
+         {std::string_view{"Proxy-"}, std::string_view{"X-Forwarded-"}}) {
+        if (header.size() >= prefix.size() &&
+            detail::ascii_iequals(header.substr(0, prefix.size()), prefix))
+            return true;
+    }
     for (const auto reserved : kReservedHeaders) {
         if (detail::ascii_iequals(header, reserved))
             return true;
