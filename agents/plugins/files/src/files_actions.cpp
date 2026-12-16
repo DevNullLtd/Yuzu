@@ -564,7 +564,7 @@ void add_reserved(yuzu::filesystem::reserved::Set& set, std::string_view raw, bo
 // Windows network/device refusal. The agent runs as LocalSystem, so a `\\host\share\f` path would
 // make the machine account authenticate to that host and read from it, outside the caller's
 // per-device dispatch visibility. The shared predicate (agents/shared/local_path_policy.hpp;
-// find_by_hash_network_mounts applies the same drive-type rule to a walk root) judges the LEXICAL spelling BEFORE any
+// action_refused_mounts applies the same drive-type rule to a walk root) judges the LEXICAL spelling BEFORE any
 // filesystem call, and again on the canonical result. RESIDUAL: the Windows decision is lexical, so
 // a junction or directory symlink to a share is followed by the canonicalising call itself before
 // the re-check can refuse it (follow-up: #8208); this plugin does not open handle-relative. POSIX: no mount-table
@@ -890,7 +890,7 @@ std::string compute_hash_unix(const std::string& path, std::string_view algorith
 // disclosed residuals (#4875): this is a deny-list by filesystem name.
 #if defined(_WIN32)
 
-yuzu::filesystem::find_by_hash::MountList find_by_hash_network_mounts(const std::string& directory) {
+yuzu::filesystem::find_by_hash::MountList action_refused_mounts(const std::string& directory) {
     // The root as the pre-validation guard will judge it (absolute, lexically normalised: a
     // relative root lands on the drive of the agent's working directory; fs::absolute resolves
     // that lexically via GetFullPathNameW and never touches the target). If it cannot, refuse.
@@ -913,7 +913,7 @@ yuzu::filesystem::find_by_hash::MountList find_by_hash_network_mounts(const std:
 
 #elif defined(__linux__)
 
-yuzu::filesystem::find_by_hash::MountList find_by_hash_network_mounts(const std::string&) {
+yuzu::filesystem::find_by_hash::MountList action_refused_mounts(const std::string&) {
     // The shared reader (agents/shared/mount_table_read.hpp) streams /proc/<pid>/mountinfo to its own bounds and keeps the
     // listed network types. A table it cannot have in full, or with a row the parser cannot take, is an incomplete answer:
     // mount_list_from discards what was parsed, the walk runs unguarded, the result is reported constrained, and the reason
@@ -932,7 +932,7 @@ yuzu::filesystem::find_by_hash::MountList find_by_hash_network_mounts(const std:
 
 #elif defined(__APPLE__)
 
-yuzu::filesystem::find_by_hash::MountList find_by_hash_network_mounts(const std::string&) {
+yuzu::filesystem::find_by_hash::MountList action_refused_mounts(const std::string&) {
     // getmntinfo_r_np(MNT_NOWAIT) answers from the kernel's cache and never calls into a server.
     struct statfs* raw = nullptr;
     const int n = ::getmntinfo_r_np(&raw, MNT_NOWAIT);
@@ -959,7 +959,7 @@ yuzu::filesystem::find_by_hash::MountList find_by_hash_network_mounts(const std:
 
 #else
 
-yuzu::filesystem::find_by_hash::MountList find_by_hash_network_mounts(const std::string&) {
+yuzu::filesystem::find_by_hash::MountList action_refused_mounts(const std::string&) {
     return {};
 }
 
@@ -2196,12 +2196,12 @@ struct FileActions {
         // Refuse a root (or base_dir) under a network mount on its spelling, before any call that
         // touches it.
         auto base_dir = params.get("base_dir");
-        auto mounts = find_by_hash_network_mounts(std::string{root});
+        auto mounts = action_refused_mounts(std::string{root});
         bool refused = fbh::root_lexically_under_mount(root, mounts.mounts);
         if (!refused && !base_dir.empty()) {
 #ifdef _WIN32
             // Windows judges a path by its own spelling, so base_dir gets its own answer.
-            const auto base_mounts = find_by_hash_network_mounts(std::string{base_dir});
+            const auto base_mounts = action_refused_mounts(std::string{base_dir});
             refused = fbh::root_lexically_under_mount(base_dir, base_mounts.mounts);
 #else
             // The table is host-wide: the one read above answers for base_dir too, and a second

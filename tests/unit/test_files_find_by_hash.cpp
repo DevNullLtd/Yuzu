@@ -329,7 +329,7 @@ TEST_CASE("find_by_hash mount list: a failed table read is an empty, incomplete 
 #if !defined(_WIN32)
 TEST_CASE("find_by_hash mount list: a table with a row that does not parse is an empty, incomplete list, the rest of it the same mounts",
           "[find_by_hash][mount_table]") {
-    // The production composition of files_actions.cpp's find_by_hash_network_mounts over a table
+    // The production composition of files_actions.cpp's action_refused_mounts over a table
     // text served in one read: the shared reader kept to the listed network types, reduced to its
     // network mounts, then mount_list_from.
     const auto list_of = [](std::string table) {
