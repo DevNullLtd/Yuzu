@@ -1099,7 +1099,10 @@
     gdeliv = [] :: [{integer(), term()}],
     %% The monotonic ms of the last sweep of the owed rows (undefined before the first),
     %% so the tick sweeps them every OWED_SWEEP_MS and not every second.
-    gowed_swept_ms = undefined :: undefined | integer()
+    gowed_swept_ms = undefined :: undefined | integer(),
+    %% The Seqs with a weak charged try after their first (memory only; see
+    %% guardian_retry/8): an entry not in it retires as poison, one in it as attempts.
+    gweak = #{} :: #{pos_integer() => true}
 }).
 
 %%%===================================================================
@@ -2802,7 +2805,8 @@ add_trailing_fields(State) when is_tuple(State), element(1, State) =:= state ->
                 ?MAX_GUARDIAN_INFLIGHT, ?MAX_GUARDIAN_INFLIGHT, #{}, undefined, undefined,
                 false, false,                       %% gsweep, gdrain_cont
                 #{}, [],                            %% gfirst, gdeliv
-                undefined],                         %% gowed_swept_ms
+                undefined,                          %% gowed_swept_ms
+                #{}],                               %% gweak
     Missing = record_info(size, state) - tuple_size(State),
     case Missing > 0 andalso Missing =< length(Defaults) of
         true  -> settle_upgraded(list_to_tuple(tuple_to_list(State) ++
@@ -2910,7 +2914,7 @@ redact_state(#state{replay_queue = Queue, recent_replays = Recent,
     (maps:without([replay_queue, recent_replays, notify_pending, notify_probe,
                    replay_pids, replay_walk, notify_pids, settle_waiters, notify_unacked,
                    notify_unacked_ready, notify_unacked_pids, notify_unacked_cancelled,
-                   guardian_pids, gq, gfails, gtimer, gfirst, gdeliv],
+                   guardian_pids, gq, gfails, gtimer, gfirst, gdeliv, gweak],
                   Fields))#{
         guardian_inflight => map_size(GPids),
         guardian_held => guardian_index_size(maps:get(gq, Fields, undefined)),
@@ -4597,7 +4601,7 @@ guardian_endpoint_local(_Reason, _Info, _State) ->
     false.
 
 guardian_retry(AgentId, Seq, Attempts, Reason, Kind, Now, EndpointLocal,
-               #state{gfails = Fails, gfirst = First, gdeliv = Deliv,
+               #state{gfails = Fails, gfirst = First, gdeliv = Deliv, gweak = Weak,
                       glast_ok_ms = Last, gwin = Win} = State) ->
     %% The window halves on an unacknowledged answer or a timeout, except a timeout
     %% that is one endpoint's (see guardian_endpoint_local/3).
@@ -4621,26 +4625,54 @@ guardian_retry(AgentId, Seq, Attempts, Reason, Kind, Now, EndpointLocal,
     %% every head at once and delivers nothing, so it ends by the TTL, not as a mass
     %% of `attempts' losses. Anchored to the first failed try, never to "the last 30
     %% s": eight tries fit in well under 30 s after the store breaks.
-    Counted = case Kind =:= counted andalso guardian_healthy(Last, Now)
-                   andalso guardian_failure_is_own(AgentId, Seq, First1, Deliv) of
-                  true  -> maps:get(Seq, Fails, 0) + 1;
-                  false -> maps:get(Seq, Fails, 0)
-              end,
+    Prior = maps:get(Seq, Fails, 0),
+    {Counted, Weak1} =
+        case Kind =:= counted andalso guardian_healthy(Last, Now) of
+            true ->
+                case guardian_try_class(AgentId, Seq, First1, Deliv) of
+                    none   -> {Prior, Weak};
+                    %% The entry's first charged try is not classified: the anchor is its
+                    %% own first failure, so no other delivery can be after it yet.
+                    _Class when Prior =:= 0 -> {1, Weak};
+                    strong -> {Prior + 1, Weak};
+                    weak   -> {Prior + 1, Weak#{Seq => true}}
+                end;
+            false ->
+                {Prior, Weak}
+        end,
     case Kind =:= counted andalso Counted >= ?GUARDIAN_ANSWERED_LIMIT of
         true ->
-            guardian_lost(AgentId, Seq, attempts,
-                          State#state{gwin = Win1, gfirst = First1});
+            %% Poison only when every charged try after the first was strong (another
+            %% agent's report got through after this entry's first failure: the fleet
+            %% shows the report itself is the problem). A weak try (it was the only
+            %% failing agent) leaves it unproven: the agent is owed, not given up on.
+            Retired = case Weak1 of
+                          #{Seq := true} -> attempts;
+                          _              -> poison
+                      end,
+            guardian_lost(AgentId, Seq, Retired,
+                          State#state{gwin = Win1, gfirst = First1, gweak = Weak1});
         false ->
             Fails1 = case Counted of 0 -> Fails; _ -> Fails#{Seq => Counted} end,
             guardian_requeue(AgentId, Seq, Attempts, Reason, Now,
-                             State#state{gfails = Fails1, gfirst = First1, gwin = Win1})
+                             State#state{gfails = Fails1, gfirst = First1, gwin = Win1,
+                                         gweak = Weak1})
     end.
 
-%% Whether the failure of Seq's entry is its own (see guardian_retry/8). `First'
-%% already holds Seq. Every other entry in it is another agent's failing head.
-guardian_failure_is_own(AgentId, Seq, First, Deliv) ->
+%% How a charged try's failure is its own (see guardian_retry/8). `First' already
+%% holds Seq. strong: another agent's Guardian forward was delivered after the entry's
+%% first failed try (tested first, so a try where both hold is strong). weak: no
+%% delivery shows it, but no other agent has a failing head. none: neither, so the
+%% failure is shared and the try is not charged.
+guardian_try_class(AgentId, Seq, First, Deliv) ->
     {_, FirstMs} = maps:get(Seq, First),
-    map_size(First) =:= 1 orelse delivered_by_other_after(AgentId, FirstMs, Deliv).
+    case delivered_by_other_after(AgentId, FirstMs, Deliv) of
+        true  -> strong;
+        false -> case map_size(First) =:= 1 of
+                     true  -> weak;
+                     false -> none
+                 end
+    end.
 
 delivered_by_other_after(AgentId, Ms, [{Ms1, A1} | Rest]) ->
     case A1 =/= AgentId of
@@ -4689,13 +4721,15 @@ guardian_worker_died(AgentId, Seq, Attempts, State) ->
 
 %% The entry in flight for AgentId leaves the index (Outcome: delivered | retired),
 %% its row is deleted and its in-memory count forgotten.
-guardian_leave(AgentId, Seq, Outcome, #state{gq = Q, gfails = Fails, gfirst = First} = State) ->
+guardian_leave(AgentId, Seq, Outcome, #state{gq = Q, gfails = Fails, gfirst = First,
+                                             gweak = Weak} = State) ->
     Q1 = case yuzu_gw_guardian_queue:done(AgentId, Outcome, Q) of
              {ok, Done}                -> Done;
              {error, not_in_flight}    -> Q
          end,
     ok = yuzu_gw_guardian_store:delete(Seq),
-    State#state{gq = Q1, gfails = maps:remove(Seq, Fails), gfirst = maps:remove(Seq, First)}.
+    State#state{gq = Q1, gfails = maps:remove(Seq, Fails), gfirst = maps:remove(Seq, First),
+                gweak = maps:remove(Seq, Weak)}.
 
 %% The same, counted lost with Reason.
 guardian_lost(AgentId, Seq, Reason, State) ->
@@ -4772,7 +4806,8 @@ guardian_sweep_step(State) ->
 %% counted all the same; the wake-up then finds it gone.
 guardian_sweep(_Now, _Deadline, 0, State) ->
     {more, State};
-guardian_sweep(Now, Deadline, Left, #state{gq = Q, gfails = Fails, gfirst = First} = State) ->
+guardian_sweep(Now, Deadline, Left, #state{gq = Q, gfails = Fails, gfirst = First,
+                                           gweak = Weak} = State) ->
     case yuzu_gw_guardian_store:oldest_idle() of
         none ->
             {done, State};
@@ -4793,7 +4828,8 @@ guardian_sweep(Now, Deadline, Left, #state{gq = Q, gfails = Fails, gfirst = Firs
                             ok = yuzu_gw_guardian_store:delete(Seq),
                             ok = yuzu_gw_guardian:give_up(AgentId, ttl),
                             State1 = State#state{gq = Q2, gfails = maps:remove(Seq, Fails),
-                                                 gfirst = maps:remove(Seq, First)},
+                                                 gfirst = maps:remove(Seq, First),
+                                                 gweak = maps:remove(Seq, Weak)},
                             case erlang:monotonic_time(microsecond) >= Deadline of
                                 true  -> {more, State1};
                                 false -> guardian_sweep(Now, Deadline, Left - 1, State1)

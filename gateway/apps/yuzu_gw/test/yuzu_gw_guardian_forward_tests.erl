@@ -83,8 +83,8 @@ guardian_forward_test_() ->
        {timeout, 30, fun local_error_is_rejected/0}},
       {"transport failures are held with no attempt limit, even while others deliver",
        {timeout, 60, fun transport_failures_have_no_attempt_limit/0}},
-      {"CH-2a (UP-3): a frame that always times out ends as attempts while others deliver, and the window recovers",
-       {timeout, 60, fun timeout_poison_ends_as_attempts/0}},
+      {"CH-2a (UP-3): a frame that always times out ends as lost poison while others deliver, and the window recovers",
+       {timeout, 60, fun timeout_poison_ends_as_poison/0}},
       {"UP-3: timeouts and unacknowledged answers with nothing delivering never reach the attempt limit",
        {timeout, 60, fun counted_failures_in_an_outage_have_no_limit/0}},
       {"B5: with only a registration succeeding (no forward delivered) a poison frame ends as attempts",
@@ -101,8 +101,8 @@ guardian_forward_test_() ->
        {timeout, 60, fun answered_errors_in_an_outage_have_no_limit/0}},
       {"B5 combined rule: a Guardian store broken for every agent while upstream calls succeed ends by TTL, not as attempts",
        {timeout, 60, fun shared_failure_is_not_a_poison_frame/0}},
-      {"B5 combined rule: two poison agents among a delivering one both end as attempts",
-       {timeout, 90, fun poison_among_delivering_agents_ends_as_attempts/0}},
+      {"B5 combined rule: two poison agents among a delivering one both end as lost poison",
+       {timeout, 90, fun poison_among_delivering_agents_ends_as_poison/0}},
       {"a send uses the configured upstream_rpc_timeout_ms, not the fixed default",
        {timeout, 30, fun send_uses_the_configured_rpc_timeout/0}},
       {"a kill of the upstream process leaves no Guardian worker alive, and none beyond the window",
@@ -147,6 +147,12 @@ guardian_forward_test_() ->
        {timeout, 60, fun owed_at_the_retire_site/0}},
       {"attempts marks the agent owed",
        {timeout, 60, fun owed_after_attempts/0}},
+      {"a lone poison entry among delivering agents ends as lost poison and the agent is not owed",
+       {timeout, 60, fun lone_poison_among_delivering_ends_as_poison/0}},
+      {"a quiet gateway with one poison agent and only heartbeats ends as returned attempts, owed",
+       {timeout, 60, fun quiet_gateway_poison_is_owed/0}},
+      {"one weak charged try after the first makes the retirement returned attempts, owed",
+       {timeout, 60, fun one_weak_try_makes_it_attempts/0}},
       {"the TTL sweep marks the agent owed",
        {timeout, 30, fun owed_at_the_sweep_site/0}},
       {"the recovery of an entry in flight at two restarts marks the agent owed",
@@ -884,10 +890,11 @@ transport_failures_have_no_attempt_limit() ->
     [?assert(c(forward_retried, R) >= 1) || R <- [transport, stream_limit]].
 
 %% CH-2a (UP-3): one agent's frame always times out while the others deliver. It ends
-%% as attempts after the limit, well before the TTL, and the window it cut regrows.
+%% as lost poison after the limit (every charged try after the first had another
+%% agent's delivery after it), well before the TTL, and the window it cut regrows.
 %% The delivered forwards between its tries are the node's health (and keep its
 %% failures from being consecutive, so the breaker stays closed).
-timeout_poison_ends_as_attempts() ->
+timeout_poison_ends_as_poison() ->
     fwd(agent(0), 0),
     await(fun() -> c(forward_delivered) =:= 1 end),
     behave(fun(_N, A, _F) ->
@@ -904,8 +911,9 @@ timeout_poison_ends_as_attempts() ->
          ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
          expedite()
      end || I <- lists:seq(1, ?ANSWERED_LIMIT - 1)],
+    ?assertEqual(0, c(forward_lost, poison)),
+    await(fun() -> c(forward_lost, poison) =:= 1 end),
     ?assertEqual(0, c(forward_returned, attempts)),
-    await(fun() -> c(forward_returned, attempts) =:= 1 end),
     ?assertEqual(?ANSWERED_LIMIT, length(calls_of(<<"agent-poison">>))),
     await(fun() -> held() =:= 0 end),
     %% eight halvings left the window at one; deliveries regrow it
@@ -1048,8 +1056,8 @@ shared_failure_is_not_a_poison_frame() ->
 
 %% Two agents whose frames always time out, one agent delivering: the deliveries come
 %% after each poison's first failed try, so the failures are its own and both end as
-%% attempts (a delivery BEFORE a poison's first failure does not count for that poison).
-poison_among_delivering_agents_ends_as_attempts() ->
+%% lost poison (a delivery BEFORE a poison's first failure does not count for that poison).
+poison_among_delivering_agents_ends_as_poison() ->
     fwd(agent(0), 0),
     await(fun() -> c(forward_delivered) =:= 1 end),
     behave(fun(_N, A, _F) ->
@@ -1060,10 +1068,10 @@ poison_among_delivering_agents_ends_as_attempts() ->
            end),
     fwd(<<"agent-poison-1">>, 91),
     fwd(<<"agent-poison-2">>, 92),
-    Events = fun() -> c(forward_retried, timeout) + c(forward_returned, attempts) end,
+    Events = fun() -> c(forward_retried, timeout) + c(forward_lost, poison) end,
     Round = fun Loop(I) when I > 40 -> ok;
                 Loop(I) ->
-                    case c(forward_returned, attempts) of
+                    case c(forward_lost, poison) of
                         2 -> ok;
                         _ ->
                             Before = Events(),
@@ -1075,7 +1083,8 @@ poison_among_delivering_agents_ends_as_attempts() ->
                     end
             end,
     Round(1),
-    ?assertEqual(2, c(forward_returned, attempts)),
+    ?assertEqual(2, c(forward_lost, poison)),
+    ?assertEqual(0, c(forward_returned, attempts)),
     await(fun() -> held() =:= 0 end),
     ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
     assert_balanced().
@@ -1845,6 +1854,83 @@ owed_after_attempts() ->
         ?assertEqual(none, owed(<<"agent-poison">>)),
         await(fun() -> c(forward_returned, attempts) =:= 1 end),
         ?assertMatch(#{state := owed, rounds := 0}, owed(<<"agent-poison">>))
+    end).
+
+%% Eight charged tries, one other agent delivering between every try: the poison
+%% decision, with no owed row for the agent (a lost report is not resent).
+lone_poison_among_delivering_ends_as_poison() ->
+    with_sessions([<<"agent-poison">>], fun() ->
+        fwd(agent(0), 0),
+        await(fun() -> c(forward_delivered) =:= 1 end),
+        behave(fun(_N, A, _F) ->
+                   case A of
+                       <<"agent-poison">> -> timeout_answer();
+                       _ -> acked()
+                   end
+               end),
+        fwd(<<"agent-poison">>, 99),
+        [begin
+             await(fun() -> c(forward_retried, timeout) >= I end),
+             fwd(agent(100 + I), I),
+             await(fun() -> c(forward_delivered) =:= 1 + I end),
+             expedite()
+         end || I <- lists:seq(1, ?ANSWERED_LIMIT - 1)],
+        await(fun() -> c(forward_lost, poison) =:= 1 end),
+        await(fun() -> held() =:= 0 end),
+        ?assertEqual(0, c(forward_returned, attempts)),
+        ?assertEqual(none, owed(<<"agent-poison">>)),
+        assert_balanced()
+    end).
+
+%% Only a registration succeeds and no forward is ever delivered: every charged try
+%% is weak (the only failing agent), so it is returned as attempts and the agent owed.
+quiet_gateway_poison_is_owed() ->
+    with_sessions([<<"agent-poison">>], fun() ->
+        high_threshold(),
+        other(fun() -> {ok, #{acknowledged => true}, #{}} end),
+        {ok, _} = yuzu_gw_upstream:proxy_register(#{info => #{}}),
+        barrier(),
+        behave(fun(_N, _A, _F) -> timeout_answer() end),
+        fwd(<<"agent-poison">>, 99),
+        [begin
+             await(fun() -> c(forward_retried, timeout) >= I end),
+             expedite()
+         end || I <- lists:seq(1, ?ANSWERED_LIMIT - 1)],
+        await(fun() -> c(forward_returned, attempts) =:= 1 end),
+        ?assertEqual(0, c(forward_lost, poison)),
+        ?assertEqual(0, c(forward_delivered)),
+        ?assertMatch(#{state := owed}, owed(<<"agent-poison">>)),
+        await(fun() -> held() =:= 0 end),
+        assert_balanced()
+    end).
+
+%% No delivery between the first and the second charged try (that try is weak), the
+%% others deliver from then on (the later tries are strong): one weak try is enough
+%% to return the report as attempts and owe the agent.
+one_weak_try_makes_it_attempts() ->
+    with_sessions([<<"agent-poison">>], fun() ->
+        fwd(agent(0), 0),
+        await(fun() -> c(forward_delivered) =:= 1 end),
+        behave(fun(_N, A, _F) ->
+                   case A of
+                       <<"agent-poison">> -> timeout_answer();
+                       _ -> acked()
+                   end
+               end),
+        fwd(<<"agent-poison">>, 99),
+        await(fun() -> c(forward_retried, timeout) >= 1 end),
+        expedite(),
+        [begin
+             await(fun() -> c(forward_retried, timeout) >= I end),
+             fwd(agent(100 + I), I),
+             await(fun() -> c(forward_delivered) =:= I end),
+             expedite()
+         end || I <- lists:seq(2, ?ANSWERED_LIMIT - 1)],
+        await(fun() -> c(forward_returned, attempts) =:= 1 end),
+        ?assertEqual(0, c(forward_lost, poison)),
+        ?assertMatch(#{state := owed}, owed(<<"agent-poison">>)),
+        await(fun() -> held() =:= 0 end),
+        assert_balanced()
     end).
 
 owed_at_the_sweep_site() ->

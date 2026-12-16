@@ -2652,8 +2652,9 @@ read "What can still be lost" below before you rely on it.
   own copy of its recent Guardian reports can send a returned report again; an agent build that does
   not (no released build does yet) cannot, and for such an agent a returned report is as gone as a
   lost one, so read `returned` as a loss until your agents keep that copy. **Lost** means sending the
-  same report again cannot work: `rejected` (the server says the request is wrong), `poison` (other
-  agents' deliveries show that this report itself is the problem; the gateway does not emit it yet),
+  same report again cannot work: `rejected` (the server says the request is wrong), `poison` (after
+  the eighth counted try, see "Limits on retrying": every counted try after the first had another
+  agent's delivery after it, so the fleet shows the report itself is the problem),
   `too_large` (over the 128 KiB cap) and `unavailable` (the hold table does not exist: a defect).
   The two counters share no reason, and `lost` is the one that always means a report is gone.
 - **Owed agents.** When the gateway gives up on a report with a `returned` reason and this node
@@ -2703,8 +2704,14 @@ read "What can still be lost" below before you rely on it.
 - **Limits on retrying.** Only the 10 minute TTL limits a retry after a failure that says nothing
   about the event (a refused or lost connection, a stream limit). After 8 tries that ended in a
   timeout, an `acknowledged=false` answer, or an error status that is not a request fault (for example
-  `INTERNAL`), the event ends as `returned{reason="attempts"}`: a frame the server never takes ends in a
-  minute or two at the default timeout instead of holding its agent's queue until the TTL. A try
+  `INTERNAL`), the event ends instead of holding its agent's queue until the TTL, in a minute or two at the
+  default timeout, and which counter it lands on depends on the evidence. If every counted try after
+  the first had another agent's Guardian forward delivered after this event's first failed try, the
+  report itself is the problem and it ends as `lost{reason="poison"}`: the agent is not marked owed.
+  If any counted try after the first had no such delivery (it was counted only because no other agent
+  had a failing event, as on a quiet gateway with heartbeats alone), nothing proves the report is bad
+  and it ends as `returned{reason="attempts"}`: the agent is owed. The first counted try is not
+  classified (the anchor is its own first failure, so nothing can be after it yet). A try
   counts only when it points at the event and not at the server: some upstream call must have
   succeeded in the last 30 seconds (a heartbeat, a notify, a registration or any forward, not only a
   Guardian one), AND either another agent's Guardian forward was delivered after this event's first
