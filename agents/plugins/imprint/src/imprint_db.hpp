@@ -420,8 +420,8 @@ public:
     ImprintDb& operator=(const ImprintDb&) = delete;
 
     /// A shutdown: the running statement is interrupted, a wait for another connection's lock ends, a caller
-    /// waiting for the store stops waiting, every
-    /// later call answers an error, and the store closes without folding its log back (the next open reads it).
+    /// waiting for the store stops waiting, every later call answers an error, and the store closes without
+    /// folding its log back (the next open reads it).
     void request_stop() noexcept;
 
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
