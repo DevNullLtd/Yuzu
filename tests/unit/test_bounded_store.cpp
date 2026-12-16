@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -45,30 +46,39 @@ using yuzu::test::Joined;
 
 namespace {
 
+constexpr StoreOpenOptions kCreate{.create = true};
+
 /// A scratch directory spelled without links (macOS /var is one, and no_follow refuses links).
+/// A case declares it first: it ends only after every worker it opened has exited, so no case
+/// sees another's in the worker counts and no file is held when the directory is removed.
 struct Scratch {
     yuzu::test::TempDir dir{"yuzu_test_bounded_store_"};
     std::filesystem::path root;
+    std::vector<std::function<bool(std::chrono::milliseconds)>> exits;
     Scratch() {
         std::filesystem::create_directories(dir.path);
         root = std::filesystem::canonical(dir.path);
     }
+    ~Scratch() {
+        for (const auto& exited : exits)
+            (void)exited(30s); // the stores, declared after this, are already gone
+    }
+    Scratch(const Scratch&) = delete;
+    Scratch& operator=(const Scratch&) = delete;
     [[nodiscard]] std::string path(const char* name) const {
         const auto u8 = (root / name).u8string();
         return {u8.begin(), u8.end()};
     }
+    [[nodiscard]] BoundedStore opened(const std::string& file, StoreOpenOptions options = kCreate) {
+        StoreOpened out = BoundedStore::open(file, options, 30s);
+        INFO(out.error);
+        REQUIRE(out.status == BoundedStatus::Completed);
+        REQUIRE(out.sqlite_rc == SQLITE_OK);
+        REQUIRE(out.store);
+        exits.push_back(Seam::exit_waiter_for_test(*out.store));
+        return std::move(*out.store);
+    }
 };
-
-constexpr StoreOpenOptions kCreate{.create = true};
-
-BoundedStore opened(const std::string& path, StoreOpenOptions options = kCreate) {
-    StoreOpened out = BoundedStore::open(path, options, 30s);
-    INFO(out.error);
-    REQUIRE(out.status == BoundedStatus::Completed);
-    REQUIRE(out.sqlite_rc == SQLITE_OK);
-    REQUIRE(out.store);
-    return std::move(*out.store);
-}
 
 constexpr StoreLimits kAll{.max_rows = 1000, .max_bytes = 1 << 20};
 
@@ -94,8 +104,8 @@ std::int64_t count(BoundedStore& store, std::string_view sql) {
 } // namespace
 
 TEST_CASE("bounded store: open creates the file and close answers", "[bounded_store][agent]") {
-    const Scratch scratch;
-    BoundedStore store = opened(scratch.path("a.db"));
+    Scratch scratch;
+    BoundedStore store = scratch.opened(scratch.path("a.db"));
     CHECK(std::filesystem::exists(scratch.root / "a.db"));
     const auto closed = store.close(30s);
     CHECK(closed.status == BoundedStatus::Completed);
@@ -106,7 +116,7 @@ TEST_CASE("bounded store: open creates the file and close answers", "[bounded_st
 
 TEST_CASE("bounded store: a path that cannot be opened answers its rc and leaves no worker",
           "[bounded_store][agent]") {
-    const Scratch scratch;
+    Scratch scratch;
     for (const auto& [path, create] :
          {std::pair{scratch.path("missing/a.db"), true}, std::pair{scratch.path("a.db"), false},
           std::pair{std::string{}, true}, std::pair{scratch.path("a.db") + '\0', true}}) {
@@ -122,23 +132,23 @@ TEST_CASE("bounded store: a path that cannot be opened answers its rc and leaves
 
 #ifndef _WIN32 // SQLite's Windows file layer has no link refusal (bounded_store.hpp)
 TEST_CASE("bounded store: no_follow refuses a linked path", "[bounded_store][agent]") {
-    const Scratch scratch;
+    Scratch scratch;
     std::filesystem::create_directory(scratch.root / "real");
     std::filesystem::create_directory_symlink(scratch.root / "real", scratch.root / "link");
     const std::string through = scratch.path("link/a.db");
     const StoreOpened refused = BoundedStore::open(through, kCreate, 30s);
     CHECK(refused.sqlite_rc == SQLITE_CANTOPEN);
     CHECK(!refused.store);
-    BoundedStore followed = opened(through, {.create = true, .no_follow = false});
+    BoundedStore followed = scratch.opened(through, {.create = true, .no_follow = false});
     CHECK(std::filesystem::exists(scratch.root / "real" / "a.db"));
 }
 #endif
 
 TEST_CASE("bounded store: destruction without close leaves no worker", "[bounded_store][agent]") {
-    const Scratch scratch;
+    Scratch scratch;
     std::function<bool(std::chrono::milliseconds)> exited;
     {
-        BoundedStore first = opened(scratch.path("a.db"));
+        BoundedStore first = scratch.opened(scratch.path("a.db"));
         BoundedStore moved = std::move(first);
         CHECK(first.close(30s).status == BoundedStatus::Rejected); // moved from
         exited = Seam::exit_waiter_for_test(moved);
@@ -148,8 +158,8 @@ TEST_CASE("bounded store: destruction without close leaves no worker", "[bounded
 }
 
 TEST_CASE("bounded store: after request_stop, calls are Rejected", "[bounded_store][agent]") {
-    const Scratch scratch;
-    BoundedStore store = opened(scratch.path("a.db"));
+    Scratch scratch;
+    BoundedStore store = scratch.opened(scratch.path("a.db"));
     const auto exited = Seam::exit_waiter_for_test(store);
     store.request_stop();
     CHECK(store.close(30s).status == BoundedStatus::Rejected);
@@ -157,8 +167,8 @@ TEST_CASE("bounded store: after request_stop, calls are Rejected", "[bounded_sto
 }
 
 TEST_CASE("bounded store: each value kind round-trips", "[bounded_store][agent]") {
-    const Scratch scratch;
-    BoundedStore store = opened(scratch.path("a.db"));
+    Scratch scratch;
+    BoundedStore store = scratch.opened(scratch.path("a.db"));
     ok(store, "CREATE TABLE t(v)");
     const std::vector<StoreValue> values{
         std::monostate{}, std::int64_t{-9223372036854775807}, std::string{"a\0b", 3},
@@ -176,8 +186,8 @@ TEST_CASE("bounded store: each value kind round-trips", "[bounded_store][agent]"
 }
 
 TEST_CASE("bounded store: the row cap and the byte cap set truncated", "[bounded_store][agent]") {
-    const Scratch scratch;
-    BoundedStore store = opened(scratch.path("a.db"));
+    Scratch scratch;
+    BoundedStore store = scratch.opened(scratch.path("a.db"));
     ok(store, "CREATE TABLE t(v)");
     for (const char* v : {"aaaa", "bbbb", "cccc"})
         ok(store, "INSERT INTO t VALUES(?1)", {std::string{v}});
@@ -201,8 +211,8 @@ TEST_CASE("bounded store: the row cap and the byte cap set truncated", "[bounded
 
 TEST_CASE("bounded store: only one statement runs, and errors carry SQLite's answer",
           "[bounded_store][agent]") {
-    const Scratch scratch;
-    BoundedStore store = opened(scratch.path("a.db"));
+    Scratch scratch;
+    BoundedStore store = scratch.opened(scratch.path("a.db"));
     ok(store, "CREATE TABLE t(v UNIQUE)");
     ok(store, "INSERT INTO t VALUES(1); -- a comment ;");
     const auto refused = [&](std::string_view sql, int rc) {
@@ -229,24 +239,24 @@ TEST_CASE("bounded store: only one statement runs, and errors carry SQLite's ans
 
 TEST_CASE("bounded store: autocommit reflects an open transaction, and closing rolls it back",
           "[bounded_store][agent]") {
-    const Scratch scratch;
+    Scratch scratch;
     const std::string path = scratch.path("a.db");
     {
-        BoundedStore store = opened(path);
+        BoundedStore store = scratch.opened(path);
         ok(store, "CREATE TABLE t(v)");
         CHECK(run(store, "INSERT INTO t VALUES(1)").autocommit);
         CHECK(!run(store, "BEGIN IMMEDIATE").autocommit);
         CHECK(!run(store, "INSERT INTO t VALUES(2)").autocommit);
         REQUIRE(store.close(30s).status == BoundedStatus::Completed);
     }
-    BoundedStore store = opened(path);
+    BoundedStore store = scratch.opened(path);
     CHECK(count(store, "SELECT count(*) FROM t") == 1);
 }
 
 // Hidden: the figure ADR-3008 D6 records for one call's hand-off to the worker and back.
 TEST_CASE("bounded store: measure one call's round trip", "[.][bounded_store_measure]") {
-    const Scratch scratch;
-    BoundedStore store = opened(scratch.path("a.db"));
+    Scratch scratch;
+    BoundedStore store = scratch.opened(scratch.path("a.db"));
     std::vector<double> ms;
     for (int i = 0; i < 2000; ++i) {
         const auto before = std::chrono::steady_clock::now();
@@ -264,11 +274,11 @@ TEST_CASE("bounded store: measure one call's round trip", "[.][bounded_store_mea
 TEST_CASE("bounded store: a statement the caller gave up on does not run, and its transaction "
           "rolls back",
           "[bounded_store][agent]") {
-    const Scratch scratch;
+    Scratch scratch;
     const std::string path = scratch.path("a.db");
     std::function<bool(std::chrono::milliseconds)> exited;
     {
-        BoundedStore store = opened(path);
+        BoundedStore store = scratch.opened(path);
         ok(store, "CREATE TABLE t(v)");
         ok(store, "INSERT INTO t VALUES(1)");
         ok(store, "BEGIN IMMEDIATE");
@@ -287,18 +297,18 @@ TEST_CASE("bounded store: a statement the caller gave up on does not run, and it
     REQUIRE(exited(30s));
     CHECK(Seam::abandoned_workers_for_test() == 0);
     CHECK(Seam::live_workers_for_test() == 0);
-    BoundedStore again = opened(path);
+    BoundedStore again = scratch.opened(path);
     CHECK(count(again, "SELECT count(*) FROM t") == 1);
 }
 
 TEST_CASE("bounded store: a commit that landed before the caller gave up is kept, and the "
           "abandoned close leaves the WAL",
           "[bounded_store][agent]") {
-    const Scratch scratch;
+    Scratch scratch;
     const std::string path = scratch.path("a.db");
     const auto wal = scratch.root / "a.db-wal";
     {
-        BoundedStore store = opened(path);
+        BoundedStore store = scratch.opened(path);
         ok(store, "PRAGMA journal_mode=WAL");
         ok(store, "CREATE TABLE t(v)");
         ok(store, "BEGIN IMMEDIATE");
@@ -320,7 +330,7 @@ TEST_CASE("bounded store: a commit that landed before the caller gave up is kept
         CHECK(std::filesystem::exists(wal)); // no checkpoint, so SQLite kept the log
     }
     {
-        BoundedStore again = opened(path);
+        BoundedStore again = scratch.opened(path);
         CHECK(count(again, "SELECT count(*) FROM t") == 1);
         REQUIRE(again.close(30s).status == BoundedStatus::Completed);
     }
@@ -329,8 +339,8 @@ TEST_CASE("bounded store: a commit that landed before the caller gave up is kept
 
 TEST_CASE("bounded store: a running statement is cut through the progress handler",
           "[bounded_store][agent]") {
-    const Scratch scratch;
-    BoundedStore store = opened(scratch.path("a.db"));
+    Scratch scratch;
+    BoundedStore store = scratch.opened(scratch.path("a.db"));
     const auto exited = Seam::exit_waiter_for_test(store);
     const auto running = std::make_shared<Gate>();
     Seam::set_hooks_for_test(store, StoreHooks{.progress = [running] { running->enter(); }});
@@ -352,8 +362,8 @@ TEST_CASE("bounded store: a running statement is cut through the progress handle
 
 TEST_CASE("bounded store: wal_bytes is the log's size, absent distinct from zero",
           "[bounded_store][agent]") {
-    const Scratch scratch;
-    BoundedStore store = opened(scratch.path("a.db"));
+    Scratch scratch;
+    BoundedStore store = scratch.opened(scratch.path("a.db"));
     ok(store, "CREATE TABLE t(v)"); // the default journal mode makes no -wal file
     auto size = store.wal_bytes(30s);
     CHECK(size.status == BoundedStatus::Completed);
@@ -370,7 +380,7 @@ TEST_CASE("bounded store: wal_bytes is the log's size, absent distinct from zero
     REQUIRE(size.bytes);
     CHECK(*size.bytes == 0);
 
-    BoundedStore memory = opened(":memory:");
+    BoundedStore memory = scratch.opened(":memory:");
     CHECK(!memory.wal_bytes(30s).bytes);
 
     const auto exited = Seam::exit_waiter_for_test(store);
