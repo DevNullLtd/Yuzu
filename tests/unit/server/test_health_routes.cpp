@@ -2097,11 +2097,11 @@ TEST_CASE("health_routes: resolve_session and request_carries_credential read th
     CHECK(probe_reads == expected);
 
     // The wrapper reads no credential itself: it walks via `resolve_session_unbound` and applies
-    // the per-request binding to whatever that returns, so no path of the walk can skip it.
+    // the request credential pin to whatever that returns, so no path of the walk can skip it.
     CHECK(header_names_read(*wrapper).empty());
-    const std::set<std::string> wrapper_callees{"resolve_session_unbound",
-                                                "step_up_binding_admits"};
+    const std::set<std::string> wrapper_callees{"resolve_session_unbound"};
     CHECK(req_argument_callees(*wrapper) == wrapper_callees);
+    CHECK(wrapper->find("request_pin::admits(*session)") != std::string::npos);
 }
 
 // ---------------------------------------------------------------------------

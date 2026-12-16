@@ -21,6 +21,7 @@
 #include "me_response.hpp" // shared get_me body builder (REST /api/v1/me + legacy /api/me twin)
 #include "rbac_enforcement_read.hpp" // shared builder behind get_rbac_enforcement (REST twin: GET /api/v1/rbac/enforcement, #6033)
 #include "mcp_policy.hpp"
+#include "request_credential_pin.hpp" // request_pin::refused_principal
 #include "hardware_routes.hpp"   // HardwareRoutes::*Fn: the static_asserts pinning ToolDeps
 #include "mcp_tool_registry.hpp" // ToolRecord/ToolCallContext: the registry seam (merged by catalogue())
 #include "mcp_stream_bridge.hpp" // progress bridge core (2f PR 3a)
@@ -24978,11 +24979,12 @@ McpServer::HandlerFn McpServer::build_handler(
                     // A credential that now resolves to a DIFFERENT principal names that second
                     // principal in the row detail (through `audit_token`: caller-influenced text);
                     // the row itself stays attributed to the session the call began as.
-                    const bool principal_changed = fresh && fresh->username != session->username;
+                    const std::string second = fresh && fresh->username != session->username
+                                                   ? fresh->username
+                                                   : request_pin::refused_principal();
                     const bool row_ok = domain_row(
-                        "failure", principal_changed
-                                       ? withdrawn + " now=" + audit_token(fresh->username)
-                                       : withdrawn);
+                        "failure",
+                        second.empty() ? withdrawn : withdrawn + " now=" + audit_token(second));
                     res.status = 200;
                     if (*outcome == live::LiveOutcome::kGateUnreadable) {
                         res.set_content(
@@ -25869,11 +25871,12 @@ McpServer::HandlerFn McpServer::build_handler(
                     // A credential that now resolves to a DIFFERENT principal names that second
                     // principal in the row detail (through `audit_token`: caller-influenced text);
                     // the row itself stays attributed to the session the call began as.
-                    const bool principal_changed = fresh && fresh->username != session->username;
+                    const std::string second = fresh && fresh->username != session->username
+                                                   ? fresh->username
+                                                   : request_pin::refused_principal();
                     const bool row_ok = domain_row(
-                        "failure", principal_changed
-                                       ? withdrawn + " now=" + audit_token(fresh->username)
-                                       : withdrawn);
+                        "failure",
+                        second.empty() ? withdrawn : withdrawn + " now=" + audit_token(second));
                     res.status = 200;
                     if (*outcome == live::LiveOutcome::kGateUnreadable) {
                         res.set_content(

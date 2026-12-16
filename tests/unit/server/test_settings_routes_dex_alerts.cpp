@@ -102,6 +102,7 @@ struct DexAlertsHarness {
     bool is_admin{true};
     int admin_calls{0}; // admin_fn invocations: a GET that probed would bump this
     int apply_calls{0};
+    bool caller_resolves{true};       // false: admin_fn admits but auth_fn yields no session
     std::vector<std::string> audited; // "action|target_id|detail"
 
     explicit DexAlertsHarness(const std::string& dsn, bool open_store = true)
@@ -121,6 +122,8 @@ struct DexAlertsHarness {
         }
         auto auth_fn = [this](const httplib::Request&,
                               httplib::Response&) -> std::optional<auth::Session> {
+            if (!caller_resolves)
+                return std::nullopt;
             auth::Session s;
             s.username = is_admin ? "admin" : "viewer";
             s.role = is_admin ? auth::Role::admin : auth::Role::user;
@@ -226,6 +229,28 @@ TEST_CASE("cohort-export POST: non-admin → 403, nothing persisted",
     CHECK(res->status == 403);
     CHECK(h.runtime_config->get_value("dex_cohort_export_key").empty());
     CHECK(h.apply_calls == 0);
+}
+
+// #7815: the three DEX alert saves name the caller; when that look-up yields nothing, nothing
+// is saved, applied or audited.
+TEST_CASE("DEX alert saves do nothing when the caller no longer resolves",
+          "[pg][settings][dex][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, dex_alerts_tpl);
+    DexAlertsHarness h(db.dsn());
+    h.caller_resolves = false;
+    const std::pair<const char*, const char*> posts[] = {
+        {"/api/settings/dex-alerts/routing", "types=process.crashed"},
+        {"/api/settings/dex-alerts/blast", "min_devices=7&window_seconds=900&cooldown_seconds=60"},
+        {"/api/settings/dex-alerts/cohort-export", "export_key=model"}};
+    for (const auto& [path, body] : posts) {
+        INFO(path);
+        REQUIRE(h.sink.Post(path, body, "application/x-www-form-urlencoded"));
+    }
+    CHECK(h.runtime_config->get_value("dex_alert_routing").empty());
+    CHECK(h.runtime_config->get_value("dex_blast_min_devices").empty());
+    CHECK(h.runtime_config->get_value("dex_cohort_export_key").empty());
+    CHECK(h.apply_calls == 0);
+    CHECK(h.audited.empty());
 }
 
 // #4644: a present-but-malformed blast-radius threshold is a 400 with NOTHING saved and

@@ -73,6 +73,8 @@ public:
         return *token;
     }
 
+    server::EnginePrincipalStore& store() { return store_; }
+
     /// The counter series' value (creates it at 0 when absent).
     double refused(const char* gate, const char* site) {
         return metrics_

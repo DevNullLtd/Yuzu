@@ -943,7 +943,8 @@ release.
 `quarantine.enable` (create) or `quarantine.disable` (release), result `denied`, target type
 `Security`, target id the device's agent id; `detail` holds `reason=<label> securable=<name>`. A
 `denied` row whose `detail` is `authenticated principal changed during the request now=<account>` is a
-session that changed between the route's two look-ups. A refusal by the per-device scoped permission
+request whose first credential stopped working part-way through while it also carried one for
+`<account>`; that second credential was refused. A refusal by the per-device scoped permission
 gate (the caller has no `Security:Execute` on the device) is audited by that gate, not under
 `quarantine.enable`. `yuzu_server_dispatch_denied_total{reason}` shows the fleet-wide trend only.
 

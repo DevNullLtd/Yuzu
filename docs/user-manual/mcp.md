@@ -1040,7 +1040,12 @@ admission check now prevents.
 > 1. Call `execute_instruction` → receive `execution_id` in the response.
 > 2. Open `GET /api/v1/events?execution_id=<execution_id>` with `Accept: text/event-stream`.
 > 3. Stream JSON envelopes until the `execution-completed` event arrives. Events can arrive late,
->    twice or not at all, so confirm the final state with `get_execution_status`.
+>    twice or not at all, so confirm the final state with `get_execution_status`. The server can end
+>    the stream first: on `stream-renew`, or when the body ends without a final event, wait
+>    `retry_after_ms` and reconnect with `Last-Event-ID`, retrying a `401`, `403`, `429` or `503` with
+>    backoff; on `404` stop, and on `410` read the result with `get_execution_status`. On
+>    `stream-closed` with reason `credential_revoked` stop; with `authority_changed` reconnect, and
+>    stop if the reconnect is refused.
 >
 > For a non-streaming collect (e.g. batch fan-out across tens of thousands of devices), poll `query_responses` with that same `execution_id` instead of subscribing — it returns exactly the rows produced by that dispatch (exact-correlation; no cross-execution bleed). Use `get_execution_status` (or watch for the `execution-completed` SSE event) to decide when the run is terminal: an **empty** `query_responses` result means "no responses have landed *yet*", not necessarily "done with zero responses" — a result carrying `retry_after_ms` (#3344) confirms the dispatch is still in flight; its absence, even with zero rows, is the honest "no rows currently match" answer. `limit` caps the page at 1000 rows; collecting an execution that fans out to more than 1000 devices is a keyset-pagination follow-up (offset-based paging is intentionally not offered — it would skip/duplicate rows while responses are still arriving). **Confined by management group (#1634):** the fleet-read gate admits the caller and the returned rows are narrowed to their in-scope agents — real cross-operator isolation on a multi-operator deployment. **Do not treat `count < limit` as "done"** — if the result object carries `result_truncated_by_cap: true`, the CALLER'S OWN scoped query (scope is pushed into SQL before `LIMIT`, ADR-0017 INV-3 — never a raw-then-filtered cap hit that could fire entirely inside another operator's rows) hit the 1000-row cap and the page is incomplete (wait for the keyset follow-up to collect the remainder). A `result_truncated_by_cap` absent + an `execution-completed` SSE event (or terminal `get_execution_status`) is the reliable "done" signal. This is the canonical fleet-scale dispatch→collect loop.
 >
