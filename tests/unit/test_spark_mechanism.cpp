@@ -31257,7 +31257,7 @@ TEST_CASE("Registry spark (real mechanism): a deleted held shelter is re-committ
         auto ctl = [&](std::chrono::milliseconds verify) {
             auto c = strike_controls(verify);
             c.health_grace = 30000ms; // the staged re-arm must not trip the grace fault
-        c.chain = false; // pre-chain oracle (A-6c audit)
+            c.chain = false;          // pre-chain oracle (A-6c audit)
             c.name_hook = names.hook();
             return c;
         };
@@ -36532,16 +36532,17 @@ TEST_CASE("Registry chain (real mechanism): stop and unwatch with an event verif
 }
 
 // W35, the install counts (the arm counts are A-5's): a root-sheltered Ancestor watch arms no
-// node, and `root` is not a partial cause, so since #9604 its periodic verifications carry no chain:
-// each harvest is one KEEP visit and installs nothing, while no worker stage ever runs. Positive
-// control: the establishment installs a chain. The watch sits on the HKCU root, so a new top-level
-// key made by anything else on the box fires it and re-arms with one more install: each count is
-// exact with no root notification, and bounded by them otherwise.
-// Mutation pinned: periodic_wants_chain true for `root` (the install count grows per interval; a
-// run with enough root notifications can mask it).
-TEST_CASE("Registry chain (real mechanism): a root-sheltered watch keeps its zero-node chain across "
-          "periodic verifications (#7877 R3 A-6b, W35 install counts, #9604)",
-          "[spark][mechanism][windows][5719][7877][r3chain]") {
+// node, and `root` is not a partial cause, so since #9604 its periodic verifications carry no
+// chain: each harvest is one KEEP visit and installs nothing, while no worker stage ever runs.
+// Positive control: the establishment installs a chain. The watch sits on the HKCU root, so a new
+// top-level key made by anything else on the box fires it and re-arms with one more install: each
+// count is exact with no root notification, and bounded by them otherwise. Mutation pinned:
+// periodic_wants_chain true for `root` (the install count grows per interval; a run with enough
+// root notifications can mask it).
+TEST_CASE(
+    "Registry chain (real mechanism): a root-sheltered watch keeps its zero-node chain across "
+    "periodic verifications (#7877 R3 A-6b, W35 install counts, #9604)",
+    "[spark][mechanism][windows][5719][7877][r3chain]") {
     RegRootShelterRig rig("chain_w35c", 1);
     auto st = std::make_shared<ChainHookState>();
     auto ctl = [&](std::chrono::milliseconds verify) {

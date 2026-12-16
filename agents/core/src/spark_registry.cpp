@@ -2927,9 +2927,9 @@ private:
     }
 
     /// The harvest of an EVENT verification (`snap != 0`: nothing else sets it) ended WITHOUT a
-    /// decided, installed answer: a strike, an excused delete, a fault, an Ancestor re-arm verdict, an
-    /// appearance, or a decided answer whose install degraded. The snapshot is void and the floor
-    /// holds (`snap = 0; due_at = max(now, last_launch_at + floor)`,
+    /// decided, installed answer: a strike, an excused delete, a fault, an Ancestor re-arm verdict,
+    /// an appearance, or a decided answer whose install degraded. The snapshot is void and the
+    /// floor holds (`snap = 0; due_at = max(now, last_launch_at + floor)`,
     /// registry_chain::void_snapshot);
     /// `gen` and `settled` are untouched, so the debt stays owed. A harvest of a PERIODIC job
     /// (`snap == 0`) owed nothing and touches no debt scalar, so the guard is here, once, for

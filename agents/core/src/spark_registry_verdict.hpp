@@ -270,16 +270,16 @@ enum class FreshClass : std::uint8_t {
 /// FA is Recommit, FAr is Discard, FAc is SteadyConstrained or Strike) and Deleted (FA is
 /// Recommit; FAc and FAr are ExcusedDeleted the first time per handle, then Strike).
 enum class AncestorAction : std::uint8_t {
-    Appeared,         ///< A3: the target exists now; stage an ordinary confirmed re-arm, never commit
-    Recommit,         ///< A1: a proven loss with a clean readable walk; re-arm on the fresh shelter
-    RecommitDeeper,   ///< A4: the walk reaches a deeper shelter than the held one; re-arm on it
-    FaultHeldLost,    ///< A2: a proven loss with nothing committable; fault with the held reason
-    FaultRepointed,   ///< A5f: the fresh result is shallower or unrelated with no refusal, or the
-                      ///< walk reached the hive root (FAr) while the held shelter is readable; fault
-    Discard,          ///< A6: the same shelter (or the forced root outcome); keep the live notify
+    Appeared,       ///< A3: the target exists now; stage an ordinary confirmed re-arm, never commit
+    Recommit,       ///< A1: a proven loss with a clean readable walk; re-arm on the fresh shelter
+    RecommitDeeper, ///< A4: the walk reaches a deeper shelter than the held one; re-arm on it
+    FaultHeldLost,  ///< A2: a proven loss with nothing committable; fault with the held reason
+    FaultRepointed, ///< A5f: the fresh result is shallower or unrelated with no refusal, or the
+                    ///< walk reached the hive root (FAr) while the held shelter is readable; fault
+    Discard,        ///< A6: the same shelter (or the forced root outcome); keep the live notify
     SteadyConstrained, ///< A6c: the same shelter, constrained at commit and again now; decided
-    ExcusedDeleted,   ///< a deleted held key as the sole indecision, first time per handle
-    Strike            ///< A7 and every other undecided cell: one strike of the streak
+    ExcusedDeleted,    ///< a deleted held key as the sole indecision, first time per handle
+    Strike             ///< A7 and every other undecided cell: one strike of the streak
 };
 
 /// Everything the verdict reads. `held` comes from classify_held, `fresh` from
