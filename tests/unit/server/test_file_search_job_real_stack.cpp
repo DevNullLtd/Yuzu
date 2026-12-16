@@ -413,9 +413,9 @@ TEST_CASE("an administrator's job slice clears the production chokepoint and rea
 
     // The wire id is the production shape; the `fsjob-` id is the EXECUTION id only.
     const std::string command_id = queued.front().cmd.command_id();
-    REQUIRE(command_id.starts_with("file_search-"));
-    CHECK(command_id.size() == std::string("file_search-").size() + 32);
-    CHECK(is_lower_hex(command_id.substr(std::string("file_search-").size())));
+    REQUIRE(command_id.starts_with("files-"));
+    CHECK(command_id.size() == std::string("files-").size() + 32);
+    CHECK(is_lower_hex(command_id.substr(std::string("files-").size())));
     CHECK_FALSE(command_id.starts_with("fsjob-"));
 
     // The dispatch record joins the two: the plugin label and the execution id of the claimed slice.

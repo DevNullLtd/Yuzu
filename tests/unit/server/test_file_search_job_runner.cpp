@@ -2844,10 +2844,10 @@ TEST_CASE("FileSearchJobRunner: a background audit row that does not persist cha
         fx.answer(slice.execution_id, ok_answer(match_rows(0, 1)));
 
     fx.audit_log.rows.clear();
-    fx.audit_log.ok = false; // the end row and the read row both fail to persist
+    fx.audit_log.ok = false; // the end row fails to persist
     fx.now += 1000;
     runner.tick();
-    CHECK(fx.audit_log.rows.size() == 2);
+    CHECK(fx.audit_log.rows.size() == 1);
     CHECK(fx.job(job).status == "complete");
     CHECK(fx.count_state(job, "done") == 2);
     REQUIRE(fx.ends.size() == 1);

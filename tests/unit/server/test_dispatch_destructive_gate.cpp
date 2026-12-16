@@ -736,6 +736,7 @@ TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 21,
         capdecls::plugin_action_catalogue_remote_access_audit(),
         capdecls::plugin_action_catalogue_certificates(),
         capdecls::plugin_action_catalogue_interaction(),
+        capdecls::plugin_action_catalogue_files(),
         capdecls::core_dispatch_capabilities(),
     });
 

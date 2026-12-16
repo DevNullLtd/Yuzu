@@ -46,7 +46,6 @@
 #include "approval_manager.hpp"
 #include "authz_model.hpp"
 #include "capability_decls/core_dispatch_capabilities.hpp"
-#include "capability_decls/plugin_action_catalogue_a.hpp"
 #include "capability_decls/plugin_action_catalogue_files.hpp"
 #include "command_capability.hpp"
 #include "dispatch_denial_text.hpp"
@@ -187,12 +186,12 @@ TEST_CASE("arming_check composition: a system_reserved capability is refused to 
     // operator-referencable — and reach the fleet under system authority.
     //
     // The registry is composed over BOTH fragments deliberately:
-    // `plugin_action_catalogue_a()` declares no system_reserved row at all
-    // (see its header note), so a registry built from it alone cannot
+    // `plugin_action_catalogue_files()` declares no system_reserved row at
+    // all, so a registry built from it alone cannot
     // express this case — which is part of why the old mirror never covered
     // it. `echo.fleet_snapshot` is declared by the core fragment.
     CommandCapabilityRegistry registry{capdecls::core_dispatch_capabilities(),
-                                       capdecls::plugin_action_catalogue_a()};
+                                       capdecls::plugin_action_catalogue_files()};
 
     TWINS_RBAC(rbac);
     rbac.set_rbac_enabled(true);
