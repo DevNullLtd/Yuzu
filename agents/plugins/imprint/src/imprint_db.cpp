@@ -333,6 +333,17 @@ void ImprintDb::request_stop() noexcept {
         sqlite3_interrupt(db_.get()); // thread-safe on a FULLMUTEX connection
 }
 
+int ImprintDb::wait_while_busy(void* self, int waits) noexcept {
+    constexpr int kNapMs = 10;
+    auto& db = *static_cast<ImprintDb*>(self);
+    if (db.stop_.load() || waits >= db.busy_ms_ / kNapMs)
+        return 0; // the statement answers SQLITE_BUSY
+    if (db.on_busy_wait_)
+        db.on_busy_wait_();
+    sqlite3_sleep(kNapMs);
+    return 1;
+}
+
 ImprintDb::StoreCall::StoreCall(ImprintDb& db) : db_(db), lock_(db.mu_, std::defer_lock) {
     using Clock = std::chrono::steady_clock;
     constexpr std::chrono::milliseconds kPoll{50};
@@ -597,6 +608,10 @@ ImprintDb::open(const std::filesystem::path& configured, const OpenSeams& seams)
 #endif
     if (seams.call_deadline)
         db->call_deadline_ = *seams.call_deadline;
+    // From here the lock wait ends on a stop; the open above uses SQLite's timeout, and no stop can reach it.
+    db->busy_ms_ = busy_ms;
+    db->on_busy_wait_ = seams.on_busy_wait;
+    sqlite3_busy_handler(raw_db, &ImprintDb::wait_while_busy, db.get());
     return db;
 }
 

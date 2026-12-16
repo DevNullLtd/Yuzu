@@ -504,6 +504,33 @@ TEST_CASE("imprint db: a caller does not wait past the deadline, or past a stop,
     }
 }
 
+TEST_CASE("imprint db: a stop ends a wait for another connection's lock", "[imprint][db][deadline]") {
+    ScratchDir dir{"yuzu_test_imprint_busy_stop_"};
+    const auto path = dir.path / "imprint.db";
+    std::atomic<bool> waiting{false};
+    OpenSeams seams;
+    seams.busy_timeout_ms = 600'000; // far past the wait below: only the stop can end the statement
+    seams.call_deadline = 10min;
+    seams.on_busy_wait = [&waiting] { waiting = true; };
+    auto db = ImprintDb::open(path, seams);
+    REQUIRE(db.has_value());
+    auto holder = raw_open(path);
+    raw_exec(holder.get(), "BEGIN IMMEDIATE");
+    std::atomic<bool> answered{false};
+    std::thread writer([&] {
+        SettingsChange off;
+        off.enabled = false;
+        answered = !(*db)->update_settings(off).has_value();
+    });
+    const yuzu::test::ScopeExit join{[&] {
+        (void)sqlite3_exec(holder.get(), "ROLLBACK", nullptr, nullptr, nullptr); // cutover-ok: the SQL statement
+        writer.join();
+    }};
+    REQUIRE(yuzu::test::spin_until([&] { return waiting.load(); }));
+    (*db)->request_stop();
+    CHECK(yuzu::test::spin_until([&] { return answered.load(); }));
+}
+
 TEST_CASE("imprint db: a store closed after a stop leaves its log for the next open", "[imprint][db][deadline]") {
     ScratchDir dir{"yuzu_test_imprint_stop_close_"};
     const auto db = dir.path / "imprint.db";

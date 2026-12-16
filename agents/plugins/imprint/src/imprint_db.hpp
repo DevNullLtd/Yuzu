@@ -116,6 +116,9 @@ struct OpenSeams {
     std::optional<std::chrono::milliseconds> call_deadline;
     /// Replaces kStoreOpenDeadline.
     std::optional<std::chrono::milliseconds> open_deadline;
+    /// Called each time a statement of an opened store finds another connection holding the file, before the
+    /// wait.
+    std::function<void()> on_busy_wait;
 };
 
 /// A volume's state (ADR-3019 D6). `partial` is an answer verdict and is never a volume state.
@@ -416,7 +419,8 @@ public:
     ImprintDb(const ImprintDb&) = delete;
     ImprintDb& operator=(const ImprintDb&) = delete;
 
-    /// A shutdown: the running statement is interrupted, a caller waiting for the store stops waiting, every
+    /// A shutdown: the running statement is interrupted, a wait for another connection's lock ends, a caller
+    /// waiting for the store stops waiting, every
     /// later call answers an error, and the store closes without folding its log back (the next open reads it).
     void request_stop() noexcept;
 
@@ -612,6 +616,10 @@ private:
     ImprintDb(std::unique_ptr<sqlite3, DbCloser> db, std::filesystem::path path,
               std::filesystem::path resolved_dir);
 
+    /// The connection's busy handler: waits for another connection's lock for up to busy_ms_, and not at all
+    /// once a stop is asked. SQLite's own busy timeout does not see a stop.
+    static int wait_while_busy(void* self, int waits) noexcept;
+
     /// Runs `body` (which assumes the lock and an open transaction) as one BEGIN IMMEDIATE
     /// transaction under mu_: committed when it answers a value, dropped unwritten when it answers an
     /// error, so the `_locked` entry writers below compose into one transaction.
@@ -679,6 +687,8 @@ private:
     std::timed_mutex mu_;
     std::atomic<bool> stop_{false};
     std::chrono::milliseconds call_deadline_{kStoreCallDeadline};
+    int busy_ms_{kBusyTimeoutMs};                // read by the busy handler: declared before db_
+    std::function<void()> on_busy_wait_;         // as above
     std::unique_ptr<sqlite3, DbCloser> db_;
     std::filesystem::path path_;
     std::filesystem::path resolved_dir_;
