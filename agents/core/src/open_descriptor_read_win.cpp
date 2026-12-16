@@ -41,7 +41,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -304,6 +306,54 @@ sh::WinDescribe describe_handle(ProbeLane<WinProbeJob>& lane, HANDLE process, co
 }
 
 } // namespace
+
+/// One listing: the process snapshot, then the handle snapshot with NUL held open across it, then
+/// each process's handles in turn on one probe lane.
+yuzu::shared::OpenDescriptorList
+read_windows_descriptors(std::optional<std::uint32_t> only,
+                         std::chrono::steady_clock::time_point started,
+                         std::chrono::milliseconds deadline) {
+    const NtApi* nt = nt_api();
+    if (!nt) {
+        sh::OpenDescriptorList failed;
+        failed.list_error = ERROR_PROC_NOT_FOUND;
+        return failed;
+    }
+    // A failed fetch is an empty buffer, which the walker calls malformed: the list fails. A named
+    // pid is looked for in the whole snapshot.
+    const std::vector<unsigned char> processes = sh::fetch_system_process_snapshot();
+    const sh::WinListedPids listed = sh::settle_windows_pids(
+        sh::parse_system_process_buffer(
+            processes, reinterpret_cast<std::uintptr_t>(processes.data()),
+            only ? std::numeric_limits<std::size_t>::max() : sh::kMaxProcessDetailRows),
+        only);
+    const sh::WinEndpointTables tables{.complete = false}; // no table is read
+    const KernelHandle probe = open_null_device();
+    const sh::WinFileHandles files =
+        sh::collect_file_handles(fetch_system_handle_snapshot(*nt), ::GetCurrentProcessId(),
+                                 reinterpret_cast<std::uintptr_t>(probe.get()));
+
+    ProbeLane<WinProbeJob> lane{g_probe_registry, kMaxParkedDescriptorProbes};
+    ProcessBinding binding;
+    sh::WinHandleSource source;
+    source.open = [&binding](std::uint32_t pid) {
+        return binding.open(pid);
+    };
+    source.life = [&binding] {
+        return binding.life();
+    };
+    source.describe = [&](const sh::WinHandleEntry& entry, std::uint64_t created) {
+        return describe_handle(lane, binding.process.get(), *nt, entry, created);
+    };
+    sh::DescriptorBudget budget;
+    budget.out_of_time = [started, deadline] {
+        // One describe can wait out a whole stall, so the stall is counted before it starts.
+        return sh::time_budget_spent(started, deadline,
+                                     std::chrono::steady_clock::now() + kDescriptorProbeStall);
+    };
+    return sh::assemble_windows_descriptor_list(listed.pids, listed.created, files, tables, source,
+                                                std::move(budget));
+}
 
 } // namespace yuzu::agent::detail
 
