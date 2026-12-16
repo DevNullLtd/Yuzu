@@ -13,12 +13,15 @@
  * `not_in_tables` or `unavailable`. `error` is a Win32 code. Each query on a duplicated handle
  * runs on a probe thread: a handle that does not answer inside its stall wait, matches a query
  * still stuck or finds no probe thread is a row of kind `other` with an unreadable name, counted
- * in `stalled`. A stuck probe keeps its zero-access duplicate until the OS answers.
+ * in `stalled`. A stuck probe keeps its zero-access duplicate until the OS answers. A listing of
+ * the agent's own process shows the reader's own handles too: the NUL handle it holds to read the
+ * File type from the same snapshot, and any duplicate a stuck probe holds.
  *
  * Reading the result: the list is meaningful only when status == Completed. When status is not
  * Completed the list is empty, with outcome `failed` and list_error 0. When it is Completed and the
- * list outcome is `failed`, the process enumeration did not finish or held no process, list_error
- * is set and there are NO entries. `cut_*` outcomes keep the entries read and count the processes
+ * list outcome is `failed`, the process enumeration did not finish or held no process (on Windows
+ * also: the handle snapshot could not be read or is malformed), list_error is set and there are NO
+ * entries. `cut_*` outcomes keep the entries read and count the processes
  * not reached (not_read). Each entry ends in one ProcessOutcome and holds rows only for `complete`
  * and the partial outcomes. None of these is an empty success.
  *
