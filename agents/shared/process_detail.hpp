@@ -11,19 +11,19 @@
  * Linux sources: /proc/<pid>/stat (name, ppid, start time, CPU time, resident bytes, threads, state,
  * session id, controlling terminal), status (real and effective uid; private bytes = RssAnon), io
  * (read_bytes and write_bytes: block I/O), and the number of names in fd/ (handles). Elevation is the
- * uid pair. arch, integrity_rid and elevated are `unsupported`. When either stat read shows the
- * first thread exiting or exited (state Z or the exiting flag) while others run, resident and
- * private bytes and handles are `unsupported`. A zero handle count is `unsupported` unless the first
- * stat read shows no resident memory. So are the io fields of a live process that has no
+ * uid pair. arch, integrity_rid, elevated and owner_sid are `unsupported`. When either stat read
+ * shows the first thread exiting or exited (state Z or the exiting flag) while others run, resident
+ * and private bytes and handles are `unsupported`. A zero handle count is `unsupported` unless the
+ * first stat read shows no resident memory. So are the io fields of a live process that has no
  * io file (a kernel without task I/O accounting).
  *
  * macOS sources: proc_pid_rusage (start stamp, private bytes = physical footprint, io = disk I/O)
  * and the task and BSD info (ppid, start time, CPU time, resident bytes, threads, state,
  * controlling terminal, real and effective uid, name). handles is the number of open descriptors,
  * counted from the descriptor list and never taken from the table's allocated size. arch comes from
- * the CPU type. session_id, integrity_rid and elevated are `unsupported`. A caller that is not root
- * is refused for other accounts' processes, so those rows are all permission_denied. A zombie
- * answers "no such process" to the task read and is counted in `exited`, not listed.
+ * the CPU type. session_id, integrity_rid, elevated and owner_sid are `unsupported`. A caller that
+ * is not root is refused for other accounts' processes, so those rows are all permission_denied. A
+ * zombie answers "no such process" to the task read and is counted in `exited`, not listed.
  *
  * Windows sources are in process_detail_win.hpp: one system snapshot (io = every transfer) and
  * limited handle reads for integrity, elevation and arch. state, controlling_tty and the uids are
@@ -114,6 +114,7 @@ struct ProcessDetail {
     Field<std::uint32_t> real_uid, effective_uid, integrity_rid;
     Field<bool> elevated;
     Field<ProcArch> arch;
+    Field<std::string> owner_sid; ///< Windows: the SID of the process token's user, S-1-... text
 };
 
 /// Rows are meaningful only when `listed`.
@@ -166,6 +167,7 @@ template <typename Fn> void for_each_field(ProcessDetail& d, Fn&& fn) {
     fn(d.integrity_rid);
     fn(d.elevated);
     fn(d.arch);
+    fn(d.owner_sid);
 }
 
 /// The pid was listed but its identity could not be read. Gone means no row; any other cause means a
@@ -419,6 +421,7 @@ inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& s
     row.arch = std::unexpected(FieldCause::unsupported);
     row.integrity_rid = std::unexpected(FieldCause::unsupported);
     row.elevated = std::unexpected(FieldCause::unsupported);
+    row.owner_sid = std::unexpected(FieldCause::unsupported);
 
     if (const RawRead status = source.read("status", kStatusCap);
         status.error != RawRead::Err::none) {
@@ -693,6 +696,7 @@ inline RowOutcome assemble_macos_row(std::uint32_t pid, const MacProcSource& sou
     row.session_id = std::unexpected(FieldCause::unsupported);
     row.integrity_rid = std::unexpected(FieldCause::unsupported);
     row.elevated = std::unexpected(FieldCause::unsupported);
+    row.owner_sid = std::unexpected(FieldCause::unsupported);
 
     if (task.err != 0) {
         const FieldCause cause = classify_macos_errno(task.err);
