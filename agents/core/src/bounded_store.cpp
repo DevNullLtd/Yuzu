@@ -6,6 +6,7 @@
 #include <yuzu/agent/bounded_store.hpp>
 
 #include "bounded_store_seam.hpp"
+#include "bounded_store_seam.hpp"
 #include "bounded_store_worker.hpp"
 
 #include <atomic>
@@ -23,12 +24,20 @@ namespace yuzu::agent {
 namespace {
 
 struct CloseDb {
+    const std::atomic<bool>* abandoned;
     std::shared_ptr<std::atomic<int>> close_rc;
-    void operator()(sqlite3* db) const noexcept { close_rc->store(sqlite3_close_v2(db)); }
+    void operator()(sqlite3* db) const noexcept {
+        // A worker nobody waits for leaves the log as it is. Closing rolls a transaction back.
+        if (abandoned->load())
+            sqlite3_db_config(db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
+        close_rc->store(sqlite3_close_v2(db));
+    }
 };
 
-/// What the worker thread owns.
+/// What the worker thread owns. `db` is last, so it closes while the rest is still there.
 struct Connection {
+    const std::atomic<bool>* abandoned = nullptr; ///< the worker's own flag
+    std::shared_ptr<const detail::StoreHooks> hooks; ///< the running job's; null in production
     std::unique_ptr<sqlite3, CloseDb> db;
 };
 
@@ -38,13 +47,38 @@ std::chrono::steady_clock::time_point from_now(std::chrono::milliseconds deadlin
     return std::chrono::steady_clock::now() + deadline;
 }
 
+/// SQLite calls this on the worker while a statement runs; non-zero ends the statement.
+int stop_if_abandoned(void* context) noexcept {
+    const auto* connection = static_cast<const Connection*>(context);
+    if (connection->hooks && connection->hooks->progress)
+        connection->hooks->progress();
+    return connection->abandoned->load() ? 1 : 0;
+}
+
+/// A job that runs `work` between the seam's hooks, unless the caller has given up meanwhile.
+template <typename Work>
+Worker::Job hooked(std::shared_ptr<const detail::StoreHooks> hooks, Work work) {
+    return [hooks = std::move(hooks), work = std::move(work)](Connection& connection,
+                                                              const std::atomic<bool>& abandoned) {
+        connection.hooks = hooks;
+        if (hooks && hooks->before)
+            hooks->before();
+        const int rc = abandoned.load() ? SQLITE_INTERRUPT : work(connection);
+        if (hooks && hooks->after)
+            hooks->after(rc);
+        return true;
+    };
+}
+
 struct OpenAnswer {
     int rc = SQLITE_OK;
     std::string error;
 };
 
-int open_on_worker(Connection& connection, const std::string& path, StoreOpenOptions options,
+int open_on_worker(Connection& connection, const std::atomic<bool>& abandoned,
+                   const std::string& path, StoreOpenOptions options,
                    std::shared_ptr<std::atomic<int>> close_rc) {
+    connection.abandoned = &abandoned;
     // An empty path would make SQLite open a private temporary database, and an embedded NUL
     // would open a shorter path than the one given.
     if (path.empty() || path.find('\0') != std::string::npos)
@@ -53,9 +87,11 @@ int open_on_worker(Connection& connection, const std::string& path, StoreOpenOpt
                       (options.no_follow ? SQLITE_OPEN_NOFOLLOW : 0);
     sqlite3* raw = nullptr;
     const int rc = sqlite3_open_v2(path.c_str(), &raw, flags, nullptr);
-    connection.db = {raw, CloseDb{std::move(close_rc)}};
+    connection.db = {raw, CloseDb{&abandoned, std::move(close_rc)}};
     if (rc != SQLITE_OK)
         return rc;
+    // Every 1000 virtual machine steps; no call from another thread touches the connection.
+    sqlite3_progress_handler(raw, 1000, &stop_if_abandoned, &connection);
     return sqlite3_busy_timeout(raw, options.busy_timeout_ms);
 }
 
@@ -198,6 +234,7 @@ void run_statement(sqlite3* db, const std::string& sql, const std::vector<StoreV
 struct BoundedStore::Impl {
     std::shared_ptr<Worker> worker;
     std::shared_ptr<std::atomic<int>> close_rc = std::make_shared<std::atomic<int>>(SQLITE_OK);
+    std::shared_ptr<const detail::StoreHooks> hooks; ///< set only through the test seam
 
     ~Impl() {
         if (worker)
@@ -222,8 +259,9 @@ StoreOpened BoundedStore::open(std::string path_utf8, StoreOpenOptions options,
         auto answer = std::make_shared<OpenAnswer>();
         out.status = impl->worker->run(
             until, [answer, path = std::move(path_utf8), options,
-                    close_rc = impl->close_rc](Connection& connection, const std::atomic<bool>&) {
-                answer->rc = open_on_worker(connection, path, options, close_rc);
+                    close_rc = impl->close_rc](Connection& connection,
+                                               const std::atomic<bool>& abandoned) {
+                answer->rc = open_on_worker(connection, abandoned, path, options, close_rc);
                 if (answer->rc != SQLITE_OK)
                     answer->error = connection.db ? sqlite3_errmsg(connection.db.get())
                                                   : sqlite3_errstr(answer->rc);
@@ -249,14 +287,15 @@ StoreResult BoundedStore::exec(std::string_view sql, std::span<const StoreValue>
         if (!impl_)
             return out;
         auto answer = std::make_shared<StoreResult>();
-        const BoundedStatus status = impl_->worker->run(
-            until, [answer, sql = std::string{sql},
-                    params = std::vector<StoreValue>(params.begin(), params.end()),
-                    limits](Connection& connection, const std::atomic<bool>&) {
-                run_statement(connection.db.get(), sql, params, limits, *answer);
-                answer->autocommit = sqlite3_get_autocommit(connection.db.get()) != 0;
-                return true;
-            });
+        auto work = [answer, sql = std::string{sql},
+                     params = std::vector<StoreValue>(params.begin(), params.end()),
+                     limits](Connection& connection) {
+            run_statement(connection.db.get(), sql, params, limits, *answer);
+            answer->autocommit = sqlite3_get_autocommit(connection.db.get()) != 0;
+            return answer->sqlite_rc;
+        };
+        const BoundedStatus status =
+            impl_->worker->run(until, hooked(impl_->hooks, std::move(work)));
         if (status == BoundedStatus::Completed)
             out = std::move(*answer);
         out.status = status;
@@ -295,6 +334,18 @@ BoundedStoreSeam::exit_waiter_for_test(const BoundedStore& store) {
 }
 
 int BoundedStoreSeam::live_workers_for_test() { return g_live_store_workers.load(); }
+
+} // namespace detail
+
+namespace detail {
+
+void BoundedStoreSeam::set_hooks_for_test(BoundedStore& store, StoreHooks hooks) {
+    store.impl_->hooks = std::make_shared<const StoreHooks>(std::move(hooks));
+}
+
+int BoundedStoreSeam::abandoned_workers_for_test() {
+    return g_abandoned_store_workers.load();
+}
 
 } // namespace detail
 

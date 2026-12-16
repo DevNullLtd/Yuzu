@@ -13,6 +13,7 @@
 
 #include <yuzu/agent/bounded_store.hpp>
 
+#include "bounded_store_gate.hpp"
 #include "bounded_store_seam.hpp" // agents/core/src
 #include "test_helpers.hpp"
 
@@ -37,6 +38,10 @@ using yuzu::agent::StoreOpenOptions;
 using yuzu::agent::StoreResult;
 using yuzu::agent::StoreValue;
 using Seam = yuzu::agent::detail::BoundedStoreSeam;
+using yuzu::agent::detail::StoreHooks;
+using yuzu::test::Gate;
+using yuzu::test::GateOpener;
+using yuzu::test::Joined;
 
 namespace {
 
@@ -255,4 +260,93 @@ TEST_CASE("bounded store: measure one call's round trip", "[.][bounded_store_mea
     std::sort(ms.begin(), ms.end());
     WARN("SELECT 1 over 2000 calls, ms: p50 " << ms[1000] << " p95 " << ms[1900] << " p99 "
                                               << ms[1980] << " worst " << ms.back());
+}
+
+TEST_CASE("bounded store: a statement the caller gave up on does not run, and its transaction "
+          "rolls back",
+          "[bounded_store][agent]") {
+    const Scratch scratch;
+    const std::string path = scratch.path("a.db");
+    std::function<bool(std::chrono::milliseconds)> exited;
+    {
+        BoundedStore store = opened(path);
+        ok(store, "CREATE TABLE t(v)");
+        ok(store, "INSERT INTO t VALUES(1)");
+        ok(store, "BEGIN IMMEDIATE");
+        ok(store, "INSERT INTO t VALUES(2)");
+        exited = Seam::exit_waiter_for_test(store);
+        const auto gate = std::make_shared<Gate>();
+        const GateOpener opener{gate};
+        Seam::set_hooks_for_test(store, StoreHooks{.before = [gate] { gate->block(); }});
+        const StoreResult commit = store.exec("COMMIT", {}, kAll, 100ms);
+        CHECK(commit.status == BoundedStatus::TimedOut);
+        CHECK(commit.rows.empty());
+        CHECK(run(store, "SELECT 1").status == BoundedStatus::Abandoned);
+        CHECK(store.close(30s).status == BoundedStatus::Abandoned);
+        CHECK(Seam::abandoned_workers_for_test() == 1);
+    }
+    REQUIRE(exited(30s));
+    CHECK(Seam::abandoned_workers_for_test() == 0);
+    CHECK(Seam::live_workers_for_test() == 0);
+    BoundedStore again = opened(path);
+    CHECK(count(again, "SELECT count(*) FROM t") == 1);
+}
+
+TEST_CASE("bounded store: a commit that landed before the caller gave up is kept, and the "
+          "abandoned close leaves the WAL",
+          "[bounded_store][agent]") {
+    const Scratch scratch;
+    const std::string path = scratch.path("a.db");
+    const auto wal = scratch.root / "a.db-wal";
+    {
+        BoundedStore store = opened(path);
+        ok(store, "PRAGMA journal_mode=WAL");
+        ok(store, "CREATE TABLE t(v)");
+        ok(store, "BEGIN IMMEDIATE");
+        ok(store, "INSERT INTO t VALUES(1)");
+        const auto exited = Seam::exit_waiter_for_test(store);
+        const auto gate = std::make_shared<Gate>();
+        const GateOpener opener{gate};
+        Seam::set_hooks_for_test(store, StoreHooks{.after = [gate](int) { gate->block(); }});
+        StoreResult commit;
+        {
+            Joined caller{[&] { commit = store.exec("COMMIT", {}, kAll, 1h); }};
+            CHECK(gate->wait_entered()); // the commit has returned on the worker
+            store.request_stop();        // the caller gives up on it
+        }
+        CHECK(commit.status == BoundedStatus::TimedOut);
+        CHECK(run(store, "SELECT 1").status == BoundedStatus::Rejected);
+        gate->open();
+        REQUIRE(exited(30s));
+        CHECK(std::filesystem::exists(wal)); // no checkpoint, so SQLite kept the log
+    }
+    {
+        BoundedStore again = opened(path);
+        CHECK(count(again, "SELECT count(*) FROM t") == 1);
+        REQUIRE(again.close(30s).status == BoundedStatus::Completed);
+    }
+    CHECK(!std::filesystem::exists(wal)); // a healthy close checkpoints and removes it
+}
+
+TEST_CASE("bounded store: a running statement is cut through the progress handler",
+          "[bounded_store][agent]") {
+    const Scratch scratch;
+    BoundedStore store = opened(scratch.path("a.db"));
+    const auto exited = Seam::exit_waiter_for_test(store);
+    const auto running = std::make_shared<Gate>();
+    Seam::set_hooks_for_test(store, StoreHooks{.progress = [running] { running->enter(); }});
+    StoreResult endless;
+    {
+        Joined caller{[&] {
+            endless = store.exec("WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) "
+                                 "SELECT count(*) FROM r",
+                                 {}, kAll, 1h);
+        }};
+        CHECK(running->wait_entered()); // SQLite is executing it
+        store.request_stop();
+    }
+    CHECK(endless.status == BoundedStatus::TimedOut);
+    REQUIRE(exited(30s)); // only the interrupt ends this statement
+    CHECK(Seam::live_workers_for_test() == 0);
+    CHECK(Seam::abandoned_workers_for_test() == 0);
 }

@@ -12,7 +12,19 @@
 
 namespace yuzu::agent::detail {
 
+/// Run on the worker around each exec and wal_bytes of one store.
+struct StoreHooks {
+    /// Before the call's work. A call the caller gave up on during it does nothing.
+    std::function<void()> before;
+    /// From the progress handler, while a statement runs.
+    std::function<void()> progress;
+    /// After the work, with its SQLite result code.
+    std::function<void(int)> after;
+};
+
 struct YUZU_EXPORT BoundedStoreSeam {
+    static void set_hooks_for_test(BoundedStore& store, StoreHooks hooks);
+    static int abandoned_workers_for_test();
     /// Waits until this store's worker has destroyed its connection; usable after the store is gone.
     static std::function<bool(std::chrono::milliseconds)>
     exit_waiter_for_test(const BoundedStore& store);
