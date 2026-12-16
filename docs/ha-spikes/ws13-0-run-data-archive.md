@@ -1,4 +1,4 @@
-# #7051: the archive of the F2, F3 and refusal-control run data
+# #7051: the archive of the F2, F3, refusal-control and H7-control run data
 
 Record of what is kept. **No product code changed. The HA safe-to-scale gate is NOT lifted, and a second
 server replica is NOT a supported deployment.** This advances #7051 (its archive-with-manifest item); it does not
@@ -28,6 +28,13 @@ record names them, the sampler files (`haproxy-sampler.csv` in F2 run 3; `breake
 `agents-features.yml` and `run4.sh` in F3). The per-file SHA-256 of `summary.json`, `recovery.txt` and the sampler
 files agree with the prefixes the F2 and F3 records already cite (for example F3's `summary.json`
 `268204a534601de5`, F2 run 3's `haproxy-sampler.csv` `20e805a05b34a2e6`) [measured, compared by the author on 2026-12-16].
+
+The H7 control (`ws13-0-h7-control.md`) adds a subdirectory, `h7-control/`, in the same archive directory
+(mode 0700): one tarball and one per-file SHA-256 manifest for each of its ten run directories
+(`run-F1-dns-113312` to `run-F1-dns-125712`, 113 to 116 files each), the driver script and the driver logs, and
+two manifests, `tarballs.sha256` (the ten tarballs) and `h7-control.files.sha256` (every other file in that
+subdirectory). It is the same kind of copy as the rest: **same machine, no off-host copy**, unscrubbed, and
+`../tarballs.sha256` does not cover it. To check it, run `sha256sum -c tarballs.sha256` from inside `h7-control/`.
 
 ## What is not archived, and what a reader cannot do
 
