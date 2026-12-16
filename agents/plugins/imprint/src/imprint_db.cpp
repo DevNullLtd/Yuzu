@@ -321,7 +321,34 @@ ImprintDb::ImprintDb(std::unique_ptr<sqlite3, DbCloser> db, std::filesystem::pat
                      std::filesystem::path resolved_dir)
     : db_{std::move(db)}, path_{std::move(path)}, resolved_dir_{std::move(resolved_dir)} {}
 
-ImprintDb::~ImprintDb() = default;
+ImprintDb::~ImprintDb() {
+    // A shutdown does not fold the log back into the database: the next open reads it.
+    if (stop_.load() && db_)
+        (void)sqlite3_db_config(db_.get(), SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
+}
+
+void ImprintDb::request_stop() noexcept {
+    stop_.store(true);
+    if (db_)
+        sqlite3_interrupt(db_.get()); // thread-safe on a FULLMUTEX connection
+}
+
+ImprintDb::StoreCall::StoreCall(ImprintDb& db) : db_(db), lock_(db.mu_, std::defer_lock) {
+    using Clock = std::chrono::steady_clock;
+    constexpr std::chrono::milliseconds kPoll{50};
+    const auto until = Clock::now() + db.call_deadline_;
+    while (!db.stop_.load() && !lock_.try_lock_for(kPoll < db.call_deadline_ ? kPoll : db.call_deadline_) &&
+           Clock::now() < until) {
+    }
+    if (!lock_.owns_lock() || db.stop_.load())
+        return;
+    progress_.emplace(db.db_.get(), [&db, until] { return db.stop_.load() || Clock::now() >= until; });
+}
+
+std::string ImprintDb::StoreCall::refusal() const {
+    return db_.stop_.load() ? "imprint.db call refused: the agent is stopping"
+                            : "imprint.db call refused: the store stayed busy past the call deadline";
+}
 
 std::expected<std::unique_ptr<ImprintDb>, std::string>
 ImprintDb::open(const std::filesystem::path& configured, const OpenSeams& seams) {
@@ -414,7 +441,13 @@ ImprintDb::open(const std::filesystem::path& configured, const OpenSeams& seams)
     if (seams.before_integrity_check)
         seams.before_integrity_check();
 
-    auto checked = check_integrity(guard.get());
+    const auto checked_within = [&](sqlite3* handle) {
+        const auto until = std::chrono::steady_clock::now() + seams.open_deadline.value_or(kStoreOpenDeadline);
+        const yuzu::shared::ScopedProgressHandler limit{
+            handle, [until] { return std::chrono::steady_clock::now() >= until; }};
+        return check_integrity(handle);
+    };
+    auto checked = checked_within(guard.get());
     if (seams.integrity_rc) {
         if (const auto forced = seams.integrity_rc())
             checked = {*forced == SQLITE_OK ? IntegrityVerdict::ok : classify_integrity_rc(*forced),
@@ -472,7 +505,7 @@ ImprintDb::open(const std::filesystem::path& configured, const OpenSeams& seams)
             return std::unexpected(
                 std::format("failed to re-open imprint.db after quarantine: {}", reopened.error()));
         }
-        if (const auto rechecked = check_integrity(guard.get());
+        if (const auto rechecked = checked_within(guard.get());
             rechecked.verdict != IntegrityVerdict::ok) {
             return std::unexpected(std::format(
                 "imprint.db re-created after quarantine still fails integrity_check (sqlite rc "
@@ -562,6 +595,8 @@ ImprintDb::open(const std::filesystem::path& configured, const OpenSeams& seams)
     if (auto refusal = secure())
         return std::unexpected(*refusal);
 #endif
+    if (seams.call_deadline)
+        db->call_deadline_ = *seams.call_deadline;
     return db;
 }
 
@@ -606,7 +641,9 @@ std::expected<bool, std::string> read_flag(sqlite3* db, const char* key) {
 
 template <class Body>
 auto ImprintDb::in_write_txn(Body&& body) -> decltype(body()) {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     auto txn = Txn::begin(db_.get());
     if (!txn)
         return std::unexpected(std::move(txn.error()));
@@ -619,7 +656,9 @@ auto ImprintDb::in_write_txn(Body&& body) -> decltype(body()) {
 }
 
 std::expected<Settings, std::string> ImprintDb::settings() {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     return settings_locked();
 }
 
@@ -631,7 +670,9 @@ constexpr const char* kDropCountRowsSql =
 } // namespace
 
 std::expected<FencedSettings, std::string> ImprintDb::fenced_settings() {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     auto settings = settings_locked();
     if (!settings)
         return std::unexpected(std::move(settings.error()));
@@ -673,7 +714,9 @@ std::expected<Settings, std::string> ImprintDb::settings_locked() {
 }
 
 std::expected<Settings, std::string> ImprintDb::update_settings(const SettingsChange& change) {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     if (!change.any())
         return settings_locked();
     // BEGIN IMMEDIATE: the writes and the read that answers for them are one unit, and another
@@ -762,7 +805,9 @@ std::expected<int64_t, std::string> ImprintDb::upsert_volume(std::string_view vo
                                                              std::string_view mount_path,
                                                              std::string_view fs_type,
                                                              bool tag_capable, int64_t now) {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     return upsert_volume_locked(volume_key, mount_path, fs_type, tag_capable, now);
 }
 
@@ -793,7 +838,9 @@ std::expected<int64_t, std::string> ImprintDb::upsert_volume_locked(std::string_
 
 std::expected<void, std::string> ImprintDb::set_volume_state(int64_t volume_id, VolumeState state,
                                                              int64_t now) {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     return set_volume_state_locked(volume_id, state, now);
 }
 
@@ -814,12 +861,16 @@ std::expected<void, std::string> ImprintDb::set_volume_state_locked(int64_t volu
 }
 
 std::expected<VolumeRecord, std::string> ImprintDb::volume(int64_t volume_id) {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     return volume_locked(volume_id);
 }
 
 std::expected<std::vector<VolumeRecord>, std::string> ImprintDb::volumes() {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     auto stmt = prepare(db_.get(),
                         "SELECT volume_id, volume_key, mount_path, fs_type, tag_capable, state, "
                         "identity_established, notify_position_set, coverage_generation, "
@@ -860,7 +911,9 @@ std::expected<std::optional<VolumeRecord>, std::string> ImprintDb::find_volume_l
 }
 
 std::expected<std::optional<int64_t>, std::string> ImprintDb::root_dir(int64_t volume_id) {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     auto stmt = prepare(db_.get(), "SELECT dir_row FROM dirs WHERE volume_id = ?1 AND parent_dir_row IS NULL");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
@@ -892,7 +945,9 @@ std::expected<VolumeRecord, std::string> ImprintDb::volume_locked(int64_t volume
 }
 
 std::expected<std::optional<BaselineProgress>, std::string> ImprintDb::progress(int64_t volume_id) {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     auto stmt = prepare(db_.get(), "SELECT phase, walk_cursor, policy, volume_identity, stalls, "
                                    "updated_at FROM baseline_progress WHERE volume_id = ?1");
     if (!stmt)
@@ -922,7 +977,9 @@ std::expected<std::optional<BaselineProgress>, std::string> ImprintDb::progress(
 
 std::expected<std::vector<PendingFile>, std::string>
 ImprintDb::pending_batch(int64_t after_size, int64_t after_row, int64_t limit) {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     auto stmt = prepare(db_.get(), kPendingBatchSql);
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
@@ -979,7 +1036,9 @@ ImprintDb::pending_batch(int64_t after_size, int64_t after_row, int64_t limit) {
 }
 
 std::expected<DigestCursor, std::string> ImprintDb::digest_cursor() {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     DigestCursor out;
     using Key = std::pair<const char*, int64_t*>;
     for (const auto& [key, slot] : {Key{"digest_after_size", &out.after_size},
@@ -1028,7 +1087,9 @@ ImprintDb::record_coverage_locked(int64_t volume_id, std::string_view scope_path
 }
 
 std::expected<std::vector<CoverageRow>, std::string> ImprintDb::coverage(int64_t volume_id) {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     auto stmt = prepare(db_.get(), "SELECT scope_path, kind, reason, entries, recorded_at FROM "
                                    "coverage WHERE volume_id = ?1 ORDER BY scope_path, kind");
     if (!stmt)
@@ -1575,7 +1636,9 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
         return std::unexpected("the next position was planned under another policy than the fence");
     // Not in_write_txn: a store that is full must keep nothing and still answer `no_space`, not a
     // value the helper would commit.
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     auto txn = Txn::begin(db_.get());
     if (!txn)
         return std::unexpected(std::move(txn.error()));
@@ -1684,7 +1747,9 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
 std::expected<std::vector<ChildDir>, std::string>
 ImprintDb::child_dirs_page(int64_t volume_id, int64_t parent_dir_row, std::string_view after_name,
                            int64_t limit) {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     auto stmt = prepare(db_.get(), kChildDirsPageSql);
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
@@ -1755,7 +1820,9 @@ std::expected<PurgeStep, std::string> ImprintDb::purge_dir(const WriteFence& fen
 }
 
 std::expected<void, std::string> ImprintDb::remove_path(int64_t path_row) {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     auto txn = Txn::begin(db_.get());
     if (!txn)
         return std::unexpected(std::move(txn.error()));
@@ -1815,12 +1882,16 @@ std::optional<int64_t> wal_file_bytes(const std::filesystem::path& main_file) {
 } // namespace
 
 std::expected<int64_t, std::string> ImprintDb::entry_count() {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     return pragma_int(db_.get(), "SELECT count(*) FROM paths");
 }
 
 StorageBytes ImprintDb::storage_bytes() {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return StorageBytes{};
     return storage_bytes_locked();
 }
 
@@ -1841,7 +1912,9 @@ StorageBytes ImprintDb::storage_bytes_locked() {
 }
 
 std::expected<int64_t, std::string> ImprintDb::apply_budget(int64_t budget_bytes) {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     return apply_budget_locked(budget_bytes);
 }
 
@@ -1863,7 +1936,9 @@ std::expected<int64_t, std::string> ImprintDb::pragma_value(std::string_view nam
         if (!(c >= 'a' && c <= 'z') && c != '_')
             return std::unexpected("not a pragma name");
     }
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     return pragma_int(db_.get(), std::format("PRAGMA {}", name));
 }
 
@@ -1880,7 +1955,9 @@ IndexingState ImprintDb::indexing_state_locked(const Settings& settings,
 
 IndexingState ImprintDb::indexing_state_now(const Settings& settings,
                                             std::optional<int64_t> free_disk_bytes) {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return IndexingState::measurement_failed;
     return indexing_state_locked(settings, free_disk_bytes);
 }
 
@@ -2216,7 +2293,9 @@ std::expected<std::string, std::string> ImprintDb::dir_scope_locked(int64_t dir_
 }
 
 std::expected<int64_t, std::string> ImprintDb::trim(int64_t batch_pages) {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     return trim_locked(batch_pages);
 }
 
@@ -2302,7 +2381,9 @@ std::expected<MakeRoom, std::string> ImprintDb::make_room(const WriteFence& fenc
 
 std::expected<BudgetStep, std::string> ImprintDb::enforce_budget(int64_t batch_rows,
                                                                  int64_t batch_pages, int64_t now) {
-    std::lock_guard lock(mu_);
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
     BudgetStep step;
     const auto stored = settings_locked();
     if (!stored)

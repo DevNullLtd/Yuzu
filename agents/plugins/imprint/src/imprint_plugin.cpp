@@ -203,11 +203,14 @@ public:
             if (cancel_)
                 cancel_->store(true); // a hash in flight ends at its next read, before the stop request
         }
+        if (db)
+            db->request_stop(); // the store's statements and lock waits end before the join
         // The worker's destructor signals its thread and joins it. A nap ends on the stop request and a step
         // between its batches. A listing, stamp, hash or mount table read is a bounded agent-core call that the
         // cancel flag ends within the give-up grace, stalled in the kernel or not; the Windows volume list and
-        // the load reading return at their own deadlines, and the free-space probe is a bounded call too. The
-        // store's own I/O has no deadline. The store closes after.
+        // the load reading return at their own deadlines, and the free-space probe is a bounded call too. A
+        // store statement or lock wait ends on request_stop; a system call that itself blocks inside SQLite or
+        // the file system holds the worker and this join until it returns. The store closes after.
         worker.reset();
         db.reset();
     }
@@ -239,6 +242,8 @@ private:
         std::lock_guard lock(mu_);
         if (cancel_)
             cancel_->store(true);
+        if (db_)
+            db_->request_stop();
         worker_.reset();
         db_.reset();
         open_error_.clear();
@@ -262,6 +267,8 @@ private:
         std::lock_guard lock(mu_);
         if (cancel_)
             cancel_->store(true);
+        if (db_)
+            db_->request_stop();
         worker_.reset();
         db_.reset();
     }

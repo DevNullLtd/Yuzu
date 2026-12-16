@@ -169,6 +169,12 @@ def problems(srcs):
         elif not containment.search(body_after(plugin, m.end())):
             found.append(f"{PLUGIN_HOME}: {entry} runs outside the shared containment: an exception "
                          f"would cross the plugin ABI")
+    # A shutdown interrupts the store before it joins the worker (ADR-3019 D6).
+    m = re.search(r"\bvoid\s+shutdown\s*\(", plugin)
+    teardown = body_after(plugin, m.end()) if m else ""
+    stop, join = teardown.find("request_stop("), teardown.find("worker.reset(")
+    if stop < 0 or join < 0 or stop > join:
+        found.append(f"{PLUGIN_HOME}: shutdown does not call request_stop( on the store before it joins the worker")
     if threads != 1:
         found.append(f"plugin text names std::thread {threads} times; exactly one, in {THREAD_HOME}")
     if not JOIN.search(blank(srcs.get(THREAD_HOME, ""))):
@@ -296,6 +302,10 @@ class ImprintSourceTripwire(unittest.TestCase):
                 self.assertTrue(any(f"{entry} runs outside" in h for h in hits), hits)
         missing = self.run_gate(edits={PLUGIN_HOME: "// nothing here\n"})
         self.assertTrue(any("no init(" in h for h in missing))
+
+    def test_selftest_a_shutdown_that_does_not_stop_the_store_is_caught(self):
+        edit = {PLUGIN_HOME: self.srcs[PLUGIN_HOME].replace("db->request_stop();", "")}
+        self.assertTrue(any("request_stop(" in h for h in self.run_gate(edits=edit)))
 
     def test_selftest_a_worker_with_no_join_is_caught(self):
         edit = {THREAD_HOME: re.sub(r"\bjoin\s*\(", "joinx(", self.srcs[THREAD_HOME])}

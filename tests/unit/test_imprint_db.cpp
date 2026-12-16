@@ -22,12 +22,14 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <semaphore>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifndef _WIN32
@@ -36,6 +38,7 @@
 
 namespace fs = std::filesystem;
 using namespace yuzu::imprint;
+using namespace std::chrono_literals; // NOLINT: the deadline cases
 
 namespace {
 
@@ -416,6 +419,110 @@ TEST_CASE("imprint db: a store in a directory with a non-ASCII name opens and ke
         CHECK((*opened)->settings().has_value());
     }
     CHECK(std::filesystem::exists(data / "imprint.db")); // one file, under the directory's own name
+}
+
+namespace {
+
+/// Enough coverage rows that listing them, or checking the store, runs well past the 1000 instructions
+/// between two looks of the interrupt guard.
+void add_many_coverage_rows(ImprintDb& db) {
+    const auto volume = db.upsert_volume("key", "/vol", "ext4", false, 1);
+    REQUIRE(volume.has_value());
+    for (int i = 0; i < 600; ++i)
+        REQUIRE(db.record_coverage(*volume, "/vol/d" + std::to_string(i), CoverageKind::failed, "r", 1, 1).has_value());
+}
+
+} // namespace
+
+TEST_CASE("imprint db: a statement past the call deadline is interrupted and the store stays usable",
+          "[imprint][db][deadline]") {
+    ScratchDir dir{"yuzu_test_imprint_deadline_"};
+    OpenSeams seams;
+    {
+        auto opened = ImprintDb::open(dir.path / "imprint.db");
+        REQUIRE(opened.has_value());
+        add_many_coverage_rows(**opened);
+    }
+    seams.call_deadline = 0ms;
+    auto opened = ImprintDb::open(dir.path / "imprint.db", seams);
+    REQUIRE(opened.has_value());
+    CHECK_FALSE((*opened)->coverage(1).has_value());
+    opened->reset();
+    auto again = ImprintDb::open(dir.path / "imprint.db"); // no transaction was left open
+    REQUIRE(again.has_value());
+    CHECK((*again)->coverage(1).value().size() >= 600);
+}
+
+TEST_CASE("imprint db: an integrity check past its deadline fails the open and moves nothing",
+          "[imprint][db][deadline]") {
+    ScratchDir dir{"yuzu_test_imprint_open_deadline_"};
+    {
+        auto opened = ImprintDb::open(dir.path / "imprint.db");
+        REQUIRE(opened.has_value());
+        add_many_coverage_rows(**opened);
+    }
+    OpenSeams seams;
+    seams.open_deadline = 0ms;
+    CHECK_FALSE(ImprintDb::open(dir.path / "imprint.db", seams).has_value());
+    for (const auto& e : std::filesystem::directory_iterator(dir.path))
+        CHECK(e.path().filename().string().find(".corrupt-") == std::string::npos);
+    CHECK(ImprintDb::open(dir.path / "imprint.db").has_value());
+}
+
+TEST_CASE("imprint db: a caller does not wait past the deadline, or past a stop, for a held store",
+          "[imprint][db][deadline]") {
+    for (const bool stop : {false, true}) {
+        INFO(stop);
+        ScratchDir dir{"yuzu_test_imprint_held_"};
+        std::promise<void> release;
+        auto gate = release.get_future().share();
+        std::atomic<bool> held{false};
+        OpenSeams seams;
+        seams.wal_bytes = [gate, &held](const std::filesystem::path&) -> std::optional<int64_t> {
+            held = true;
+            gate.wait(); // a file system call that does not return, under the store lock
+            return 0;
+        };
+        seams.call_deadline = stop ? std::chrono::milliseconds{10min} : std::chrono::milliseconds{200ms};
+        auto db = ImprintDb::open(dir.path / "imprint.db", seams);
+        REQUIRE(db.has_value());
+        std::thread holder([&] { (void)(*db)->storage_bytes(); });
+        std::atomic<bool> answered{false};
+        std::thread waiter;
+        const yuzu::test::ScopeExit join{[&] {
+            release.set_value();
+            holder.join();
+            if (waiter.joinable())
+                waiter.join();
+        }};
+        REQUIRE(yuzu::test::spin_until([&] { return held.load(); }));
+        waiter = std::thread([&] { answered = !(*db)->settings().has_value(); });
+        if (stop)
+            (*db)->request_stop();
+        // the waiter is refused while the store is still held
+        CHECK(yuzu::test::spin_until([&] { return answered.load(); }));
+    }
+}
+
+TEST_CASE("imprint db: a store closed after a stop leaves its log for the next open", "[imprint][db][deadline]") {
+    ScratchDir dir{"yuzu_test_imprint_stop_close_"};
+    const auto db = dir.path / "imprint.db";
+    auto wal = db;
+    wal += "-wal";
+    {
+        auto opened = ImprintDb::open(db);
+        REQUIRE(opened.has_value());
+        SettingsChange off;
+        off.enabled = false;
+        REQUIRE((*opened)->update_settings(off).has_value());
+        (*opened)->request_stop();
+        CHECK_FALSE((*opened)->settings().has_value()); // every later call is refused
+    }
+    std::error_code ec;
+    CHECK(std::filesystem::file_size(wal, ec) > 0); // a checkpoint on close would have removed it
+    auto again = ImprintDb::open(db);
+    REQUIRE(again.has_value());
+    CHECK_FALSE((*again)->settings().value().enabled);
 }
 
 TEST_CASE("imprint db: a store that cannot be made owner-only is not opened",

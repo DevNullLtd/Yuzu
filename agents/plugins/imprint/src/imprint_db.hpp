@@ -16,9 +16,13 @@
 
 #include "imprint_budget.hpp"
 
+#include <sqlite_progress.hpp> // ScopedProgressHandler, the statement interrupt guard
+
 #include <sqlite_quarantine.hpp> // FsOps, the quarantine's filesystem seam carried by OpenSeams
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -80,6 +84,12 @@ struct SettingsChange {
 
 /// Fault points and clocks for the open path. Every member defaults to the production behaviour;
 /// production never sets one.
+/// How long one store call may wait for the store and run its statements, and how long the integrity check of
+/// an open may run. Past it the statement is interrupted and the call answers an error. A system call that
+/// itself blocks inside SQLite or the file system is not ended by either.
+inline constexpr std::chrono::milliseconds kStoreCallDeadline{30'000};
+inline constexpr std::chrono::milliseconds kStoreOpenDeadline{120'000};
+
 struct OpenSeams {
     /// Called right before every sqlite3_open_v2 on the database name (a link swapped in after the
     /// last name check, which SQLITE_OPEN_NOFOLLOW closes).
@@ -102,6 +112,10 @@ struct OpenSeams {
     /// Makes one store file owner-only (POSIX; Windows has its own DACL pass). Empty = mode 0600 by
     /// `fs::permissions`, replacing the mode and refusing to follow a link.
     std::function<std::error_code(const std::filesystem::path&)> set_owner_only;
+    /// Replaces kStoreCallDeadline.
+    std::optional<std::chrono::milliseconds> call_deadline;
+    /// Replaces kStoreOpenDeadline.
+    std::optional<std::chrono::milliseconds> open_deadline;
 };
 
 /// A volume's state (ADR-3019 D6). `partial` is an answer verdict and is never a volume state.
@@ -402,6 +416,10 @@ public:
     ImprintDb(const ImprintDb&) = delete;
     ImprintDb& operator=(const ImprintDb&) = delete;
 
+    /// A shutdown: the running statement is interrupted, a caller waiting for the store stops waiting, every
+    /// later call answers an error, and the store closes without folding its log back (the next open reads it).
+    void request_stop() noexcept;
+
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
 
     /// The data directory with every link in it resolved. The store is checked and opened through it, and it is
@@ -578,6 +596,19 @@ public:
     [[nodiscard]] std::expected<void, std::string> remove_path(int64_t path_row);
 
 private:
+    /// One store call: the store lock, taken within the call deadline and given up on a stop, and the interrupt
+    /// guard for the statements run under it.
+    class StoreCall {
+    public:
+        explicit StoreCall(ImprintDb& db);
+        [[nodiscard]] explicit operator bool() const noexcept { return progress_.has_value(); }
+        [[nodiscard]] std::string refusal() const;
+
+    private:
+        ImprintDb& db_;
+        std::unique_lock<std::timed_mutex> lock_;
+        std::optional<yuzu::shared::ScopedProgressHandler> progress_; // destroyed before the lock is released
+    };
     ImprintDb(std::unique_ptr<sqlite3, DbCloser> db, std::filesystem::path path,
               std::filesystem::path resolved_dir);
 
@@ -645,7 +676,9 @@ private:
                                                            const std::string& parent, int64_t now,
                                                            int64_t& names_left);
 
-    std::mutex mu_;
+    std::timed_mutex mu_;
+    std::atomic<bool> stop_{false};
+    std::chrono::milliseconds call_deadline_{kStoreCallDeadline};
     std::unique_ptr<sqlite3, DbCloser> db_;
     std::filesystem::path path_;
     std::filesystem::path resolved_dir_;
