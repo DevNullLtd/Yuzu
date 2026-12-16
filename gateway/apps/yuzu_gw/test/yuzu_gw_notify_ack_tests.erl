@@ -657,8 +657,9 @@ code_change_reads_the_configured_slow_phase() ->
     Old1 = setelement(field_index(unacked_max_ms), Old0, 900),
     PreSlow = list_to_tuple(lists:sublist(tuple_to_list(Old1),
                                           field_index(unacked_slow_after_ms) - 1)),
-    %% The four slow-phase fields and `eps' (#5648, appended after them) are cut off.
-    ?assertEqual(Size - 5, tuple_size(PreSlow)),
+    %% The four slow-phase fields, `eps' (#5648, appended after them) and the six fields
+    %% of the Guardian hold (gq .. gtimer, appended after `eps') are cut off.
+    ?assertEqual(Size - 11, tuple_size(PreSlow)),
     application:set_env(yuzu_gw, notify_unacked_slow_after_ms, 1000),
     application:set_env(yuzu_gw, notify_unacked_slow_max_ms, 700),
     {ok, Up1} = yuzu_gw_upstream:code_change(old, PreSlow, []),
