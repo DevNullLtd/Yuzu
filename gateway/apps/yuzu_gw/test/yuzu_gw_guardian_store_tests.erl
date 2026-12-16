@@ -10,6 +10,9 @@
 -module(yuzu_gw_guardian_store_tests).
 -include_lib("eunit/include/eunit.hrl").
 
+-export([log/2]).
+
+-define(MIB, 1048576).
 -define(KEYS, [guardian_hold_max, guardian_hold_max_bytes, guardian_hold_max_per_agent,
                guardian_hold_ttl_ms]).
 
@@ -20,11 +23,19 @@ with_store(Env, Fun) ->
     %% runs on.
     with_store(Env, fun() -> undefined end, Fun).
 
-%% As with_store/2 with the memory limit the table sees given by MemFun.
+%% As with_store/2 with the memory limit the table sees given by MemFun. The lowest valid
+%% byte budget is lowered to 1 MiB (the test seam of ensure_table/2), so a test can fill a
+%% small budget; with_production_store/3 keeps the real 80 MiB minimum.
 with_store(Env, MemFun, Fun) ->
+    with_store(Env, MemFun, #{min_max_bytes => ?MIB}, Fun).
+
+with_production_store(Env, MemFun, Fun) ->
+    with_store(Env, MemFun, #{}, Fun).
+
+with_store(Env, MemFun, Options, Fun) ->
     ok = yuzu_gw_guardian_store:delete_table(),
     [application:set_env(yuzu_gw, K, V) || {K, V} <- Env],
-    ok = yuzu_gw_guardian_store:ensure_table(MemFun),
+    ok = yuzu_gw_guardian_store:ensure_table(MemFun, Options),
     try Fun()
     after
         yuzu_gw_guardian_store:delete_table(),
@@ -74,32 +85,33 @@ defaults_test() ->
     end).
 
 environment_keys_are_read_test() ->
-    with_store([{guardian_hold_max, 2000}, {guardian_hold_max_bytes, 2097152},
-                {guardian_hold_max_per_agent, 20}, {guardian_hold_ttl_ms, 30000}], fun() ->
-        ?assertEqual(#{max => 2000, max_bytes => 2097152, max_per_agent => 20,
+    with_production_store([{guardian_hold_max, 2000}, {guardian_hold_max_bytes, 100 * ?MIB},
+                {guardian_hold_max_per_agent, 20}, {guardian_hold_ttl_ms, 30000}], fun() -> undefined end, fun() ->
+        ?assertEqual(#{max => 2000, max_bytes => 100 * ?MIB, max_per_agent => 20,
                        ttl_ms => 30000}, yuzu_gw_guardian_store:limits())
     end).
 
 values_outside_the_valid_range_fall_back_to_the_default_test() ->
-    with_store([{guardian_hold_max, 999}, {guardian_hold_max_bytes, 1048575},
-                {guardian_hold_max_per_agent, 15}, {guardian_hold_ttl_ms, 600001}], fun() ->
+    %% 80 MiB less one byte, and 1 MiB (the old lowest value), are both invalid now
+    with_production_store([{guardian_hold_max, 999}, {guardian_hold_max_bytes, 80 * ?MIB - 1},
+                {guardian_hold_max_per_agent, 15}, {guardian_hold_ttl_ms, 600001}], fun() -> undefined end, fun() ->
         ?assertEqual(#{max => 250000, max_bytes => 268435456, max_per_agent => 512,
                        ttl_ms => 600000}, yuzu_gw_guardian_store:limits())
     end),
-    with_store([{guardian_hold_max, 1000001}, {guardian_hold_max_bytes, 1073741825},
-                {guardian_hold_max_per_agent, 10001}, {guardian_hold_ttl_ms, 9999}], fun() ->
+    with_production_store([{guardian_hold_max, 1000001}, {guardian_hold_max_bytes, 1073741825},
+                {guardian_hold_max_per_agent, 10001}, {guardian_hold_ttl_ms, 9999}], fun() -> undefined end, fun() ->
         ?assertEqual(#{max => 250000, max_bytes => 268435456, max_per_agent => 512,
                        ttl_ms => 600000}, yuzu_gw_guardian_store:limits())
     end).
 
 the_range_ends_are_accepted_test() ->
-    with_store([{guardian_hold_max, 1000}, {guardian_hold_max_bytes, 1048576},
-                {guardian_hold_max_per_agent, 16}, {guardian_hold_ttl_ms, 10000}], fun() ->
-        ?assertEqual(#{max => 1000, max_bytes => 1048576, max_per_agent => 16,
+    with_production_store([{guardian_hold_max, 1000}, {guardian_hold_max_bytes, 80 * ?MIB},
+                {guardian_hold_max_per_agent, 16}, {guardian_hold_ttl_ms, 10000}], fun() -> undefined end, fun() ->
+        ?assertEqual(#{max => 1000, max_bytes => 80 * ?MIB, max_per_agent => 16,
                        ttl_ms => 10000}, yuzu_gw_guardian_store:limits())
     end),
-    with_store([{guardian_hold_max, 1000000}, {guardian_hold_max_bytes, 1073741824},
-                {guardian_hold_max_per_agent, 10000}, {guardian_hold_ttl_ms, 600000}], fun() ->
+    with_production_store([{guardian_hold_max, 1000000}, {guardian_hold_max_bytes, 1073741824},
+                {guardian_hold_max_per_agent, 10000}, {guardian_hold_ttl_ms, 600000}], fun() -> undefined end, fun() ->
         ?assertEqual(#{max => 1000000, max_bytes => 1073741824, max_per_agent => 10000,
                        ttl_ms => 600000}, yuzu_gw_guardian_store:limits())
     end).
@@ -181,8 +193,10 @@ byte_cap_test() ->
     end).
 
 a_frame_larger_than_the_byte_cap_is_refused_test() ->
+    %% on a 1 MiB budget (the test seam) an agent's share is the whole budget, so the
+    %% agent bound names the refusal first
     with_store([{guardian_hold_max_bytes, 1048576}], fun() ->
-        ?assertEqual({error, bytes_full},
+        ?assertEqual({error, agent_full},
                      yuzu_gw_guardian_store:admit(a, frame_of_size(1048577), 0)),
         ?assertEqual(#{count => 0, bytes => 0}, yuzu_gw_guardian_store:counts()),
         ?assertEqual([], yuzu_gw_guardian_store:scan())
@@ -285,7 +299,7 @@ an_agent_with_nothing_held_leaves_no_row_test() ->
 
 a_refused_admission_leaves_no_agent_row_test() ->
     with_store([{guardian_hold_max_bytes, 1048576}], fun() ->
-        ?assertEqual({error, bytes_full},
+        ?assertEqual({error, agent_full},
                      yuzu_gw_guardian_store:admit(b, frame_of_size(1048577), 0)),
         ?assertEqual([], ets:lookup(yuzu_gw_guardian_hold, {agent, b}))
     end).
@@ -449,10 +463,11 @@ oldest_idle_without_a_table_is_none_test() ->
 
 agent_byte_share_is_derived_test() ->
     MiB = 1048576,
-    %% 1/16 of the budget, never below 5 MiB
+    %% 1/16 of the budget, never below 1 MiB (the lowest valid budget, 80 MiB, gives 5 MiB)
     ?assertEqual(16 * MiB, yuzu_gw_guardian_store:agent_bytes_limit(256 * MiB)),
-    ?assertEqual(5 * MiB, yuzu_gw_guardian_store:agent_bytes_limit(16 * MiB)),
-    ?assertEqual(5 * MiB, yuzu_gw_guardian_store:agent_bytes_limit(1 * MiB)),
+    ?assertEqual(5 * MiB, yuzu_gw_guardian_store:agent_bytes_limit(80 * MiB)),
+    ?assertEqual(1 * MiB, yuzu_gw_guardian_store:agent_bytes_limit(16 * MiB)),
+    ?assertEqual(1 * MiB, yuzu_gw_guardian_store:agent_bytes_limit(1 * MiB)),
     ?assertEqual(64 * MiB, yuzu_gw_guardian_store:agent_bytes_limit(1024 * MiB)).
 
 one_agent_cannot_take_the_byte_budget_test() ->
@@ -477,11 +492,10 @@ one_agent_cannot_take_the_byte_budget_test() ->
         ?assertEqual(fb(Big), yuzu_gw_guardian_store:agent_bytes(<<"hog">>))
     end).
 
-a_frame_over_the_share_floor_is_still_admissible_alone_test() ->
-    %% budget 1 MiB: the share floor (5 MiB) keeps a 4 MiB frame admissible for the
-    %% agent; the node bound then decides
+a_frame_over_the_share_is_refused_as_agent_full_and_leaves_no_row_test() ->
+    %% budget 1 MiB (the test seam): the share is 1 MiB, so a 4 MiB frame is over it
     with_store([{guardian_hold_max_bytes, 1048576}], fun() ->
-        ?assertEqual({error, bytes_full},
+        ?assertEqual({error, agent_full},
                      yuzu_gw_guardian_store:admit(<<"a">>, frame_of_size(4194304), 0)),
         ?assertEqual(0, yuzu_gw_guardian_store:agent_count(<<"a">>)),
         ?assertEqual(0, yuzu_gw_guardian_store:agent_bytes(<<"a">>))
@@ -586,9 +600,11 @@ default_byte_budget_for_a_memory_limit_test() ->
     %% 0.15 of 1700 MiB is 255 MiB; of 1800 MiB, 270 MiB, so 256 MiB
     ?assertEqual(trunc(1700 * MiB * 0.15), yuzu_gw_guardian_store:default_max_bytes(1700 * MiB)),
     ?assertEqual(256 * MiB, yuzu_gw_guardian_store:default_max_bytes(1800 * MiB)),
-    %% never below the range floor of the key
-    ?assertEqual(MiB, yuzu_gw_guardian_store:default_max_bytes(MiB)),
-    ?assertEqual(MiB, yuzu_gw_guardian_store:default_max_bytes(0)).
+    %% never below the range floor of the key: 80 MiB (0.15 of 533 MiB is 79.95 MiB)
+    ?assertEqual(80 * MiB, yuzu_gw_guardian_store:default_max_bytes(MiB)),
+    ?assertEqual(80 * MiB, yuzu_gw_guardian_store:default_max_bytes(0)),
+    ?assertEqual(80 * MiB, yuzu_gw_guardian_store:default_max_bytes(533 * MiB)),
+    ?assertEqual(trunc(600 * MiB * 0.15), yuzu_gw_guardian_store:default_max_bytes(600 * MiB)).
 
 table_without_a_known_memory_limit_keeps_256_mib_test() ->
     with_store([], fun() -> undefined end, fun() ->
@@ -647,9 +663,69 @@ an_explicit_byte_budget_is_never_clamped_test() ->
 
 an_invalid_byte_budget_falls_back_to_the_clamped_default_test() ->
     MiB = 1048576,
-    with_store([{guardian_hold_max_bytes, 12}], fun() -> 1024 * MiB end, fun() ->
+    with_production_store([{guardian_hold_max_bytes, 12}], fun() -> 1024 * MiB end, fun() ->
         ?assertEqual(trunc(1024 * MiB * 0.15), maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
     end).
+
+%%--------------------------------------------------------------------
+%% The 80 MiB floor of the byte budget and its clamp warning
+%%--------------------------------------------------------------------
+
+%% 0.15 of a 256 MiB limit is 38.4 MiB, below the 80 MiB minimum: the budget is 80 MiB and a
+%% WARNING (not the info line of an ordinary clamp) says why. A value the operator sets
+%% below 80 MiB is invalid and falls back to this same default, with the same warning.
+a_limit_that_clamps_below_the_minimum_gives_80_mib_and_a_warning_test() ->
+    MiB = 1048576,
+    Seen = capture_logs(fun() ->
+        with_production_store([], fun() -> 256 * MiB end, fun() ->
+            ?assertEqual(80 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
+        end)
+    end),
+    ?assertMatch([_], [M || {warning, M} <- Seen, string:find(M, "byte minimum") =/= nomatch]),
+    ?assertEqual([], [M || {info, M} <- Seen, string:find(M, "clamped to") =/= nomatch]),
+    ?assertEqual(80 * MiB, yuzu_gw_guardian_store:default_max_bytes(256 * MiB)),
+    ?assertEqual(80 * MiB, yuzu_gw_guardian_store:default_max_bytes(0)),
+    %% a clamp that stays above the minimum is the ordinary info line, no warning
+    Seen2 = capture_logs(fun() ->
+        with_production_store([], fun() -> 1024 * MiB end, fun() ->
+            ?assertEqual(trunc(1024 * MiB * 0.15), maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
+        end)
+    end),
+    ?assertEqual([], [M || {warning, M} <- Seen2, string:find(M, "byte minimum") =/= nomatch]),
+    ?assertMatch([_], [M || {info, M} <- Seen2, string:find(M, "clamped to") =/= nomatch]),
+    %% an explicit value below the minimum is invalid and takes the clamped default
+    with_production_store([{guardian_hold_max_bytes, 79 * MiB}], fun() -> 256 * MiB end, fun() ->
+        ?assertEqual(80 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
+    end).
+
+%% Run Fun with a logger handler that forwards each event's level and text to this process,
+%% and return the {Level, Text} list in order.
+capture_logs(Fun) ->
+    Id = yuzu_gw_store_tests_capture,
+    ok = logger:add_handler(Id, ?MODULE, #{config => #{pid => self()}, level => all}),
+    Old = logger:get_primary_config(),
+    ok = logger:set_primary_config(level, all),
+    try Fun()
+    after
+        logger:remove_handler(Id),
+        logger:set_primary_config(maps:get(level, Old))
+    end,
+    drain_logs([]).
+
+drain_logs(Acc) ->
+    receive {captured_log, L, T} -> drain_logs([{L, T} | Acc])
+    after 0 -> lists:reverse(Acc)
+    end.
+
+%% logger handler callback
+log(#{level := Level, msg := Msg, meta := _}, #{config := #{pid := Pid}}) ->
+    Text = case Msg of
+               {string, S}    -> lists:flatten(io_lib:format("~ts", [S]));
+               {Format, Args} -> lists:flatten(io_lib:format(Format, Args));
+               _              -> ""
+           end,
+    Pid ! {captured_log, Level, Text},
+    ok.
 
 %%--------------------------------------------------------------------
 %% The 128 KiB payload cap (too_large)

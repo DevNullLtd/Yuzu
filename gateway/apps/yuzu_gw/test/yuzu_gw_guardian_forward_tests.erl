@@ -1447,7 +1447,8 @@ refusals_are_lost_not_accepted() ->
     %% the byte bound and the count bound name their own reasons
     yuzu_gw_guardian_store:delete_table(),
     application:set_env(yuzu_gw, guardian_hold_max_bytes, 1048576),
-    ok = yuzu_gw_guardian_store:ensure_table(),
+    %% 1 MiB is below the 80 MiB minimum: the test seam of ensure_table/2 lowers it
+    ok = yuzu_gw_guardian_store:ensure_table(fun() -> undefined end, #{min_max_bytes => 1048576}),
     Big = #{plugin => <<"__guard__">>, payload => <<1>>, output => binary:copy(<<0>>, 900000)},
     ok = yuzu_gw_upstream:forward_guardian_message(<<"b1">>, Big),
     ok = yuzu_gw_upstream:forward_guardian_message(<<"b2">>, Big),
@@ -1455,7 +1456,7 @@ refusals_are_lost_not_accepted() ->
 
 %% CH-5 (sec-1 fairness): with the breaker open nothing drains, so the hold fills. One
 %% agent of 100 KiB frames takes only its own byte share (1/16 of the budget, never below
-%% 5 MiB); ten agents of small frames are all accepted; every refusal is agent_full and
+%% 1 MiB); ten agents of small frames are all accepted; every refusal is agent_full and
 %% the counters balance.
 byte_hog_is_refused_others_accepted() ->
     yuzu_gw_guardian_store:delete_table(),

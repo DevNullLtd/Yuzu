@@ -21,14 +21,15 @@
 %%%   alone (the serialized event the agent sends; a legitimate frame is a few hundred
 %%%   bytes to a few KiB, the largest one the agent can build from bounded fields is
 %%%   about 66.5 KB, and the registry value and detail fields it does not bound take
-%%%   up the rest). The bounds: per agent entry count and per agent
-%%%   frame bytes (both refuse as `agent_full'), node-wide entry count
-%%%   (`queue_full') and node-wide frame bytes (`bytes_full'). The per agent byte
-%%%   bound is derived, not an operator key: max(5 MiB, guardian_hold_max_bytes
-%%%   div 16) (see `agent_bytes_limit/1'). Without it the entry
-%%%   cap alone lets one agent of ~4 MiB frames take the whole byte budget (512 x 4 MiB
-%%%   is 2 GiB) and leave every other agent `bytes_full'; the floor keeps one
-%%%   maximum-size frame admissible whatever the byte budget is.
+%%%   up the rest). The bounds: per agent entry count and per agent frame bytes (both
+%%%   refuse as `agent_full'), node-wide entry count (`queue_full') and node-wide
+%%%   frame bytes (`bytes_full'). The per agent byte bound is derived, not an operator
+%%%   key: max(1 MiB, guardian_hold_max_bytes div 16) (see `agent_bytes_limit/1'). The
+%%%   budget is at least 80 MiB, so the share is at least 5 MiB, 40 maximum-size frames,
+%%%   and the 1 MiB floor (eight of them) binds only a table created through the test
+%%%   seam of `ensure_table/2'. Without the share the entry cap alone lets one agent
+%%%   of large frames take the whole byte budget and leave every other agent
+%%%   `bytes_full'; with it no agent holds more than 1/16 of the budget.
 %%%   A refusal NEVER evicts or alters a held entry and leaves every counter as it
 %%%   found it. The bounds are reserved with atomic counters before the row is
 %%%   written, so the stored totals never exceed a bound; under concurrent
@@ -59,10 +60,13 @@
 %%% read once, when the table is created, through yuzu_gw_env:env_int/4 (an
 %%% invalid value is logged and replaced by its default):
 %%%   guardian_hold_max            entries, node-wide        250000   (1000 .. 1000000)
-%%%   guardian_hold_max_bytes      frame bytes, node-wide    256 MiB  (1 MiB .. 1 GiB)
+%%%   guardian_hold_max_bytes      frame bytes, node-wide    256 MiB  (80 MiB .. 1 GiB)
 %%%                                when unset, the default is clamped to 0.15 of the
 %%%                                memory limit the memory shedder reads, when that is
-%%%                                known (an explicit value is never clamped)
+%%%                                known, but never below 80 MiB (a warning is logged
+%%%                                when the floor decides); an explicit value is never
+%%%                                clamped, and one below 80 MiB is invalid and falls back
+%%%                                to that default
 %%%   guardian_hold_max_per_agent  entries per agent         512      (16 .. 10000)
 %%%   guardian_hold_ttl_ms         hold time to live         600000   (10000 .. 600000)
 %%%
@@ -75,7 +79,7 @@
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian_store).
 
--export([ensure_table/0, ensure_table/1, delete_table/0, admit/2, admit/3, take/1, release/2, delete/1,
+-export([ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, take/1, release/2, delete/1,
          scan/0, oldest/0, oldest_idle/0, counts/0, agent_count/1, agent_bytes/1, agent_bytes_limit/1, default_max_bytes/1, max_payload_bytes/0, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
 
 -export_type([entry/0, refusal/0, limits/0]).
@@ -85,15 +89,16 @@
 -define(DEFAULT_MAX, 250000).
 -define(DEFAULT_MAX_BYTES, 268435456).          %% 256 MiB
 -define(DEFAULT_MAX_PER_AGENT, 512).
--define(MIN_MAX_BYTES, 1048576).
+%% The lowest valid guardian_hold_max_bytes (80 MiB), and the least the default is clamped to.
+-define(MIN_MAX_BYTES, 83886080).
 %% The largest payload a frame may carry (128 KiB), the same bound and unit as the
 %% agent's resend tail. Above it a frame is refused as `too_large'.
 -define(MAX_PAYLOAD_BYTES, 131072).
-%% One agent's share of the byte budget is 1/16 of it, never below 5 MiB: the largest
-%% request the server accepts is 4 MiB (yuzu_gw_upstream), so a frame the forward could
-%% deliver always fits, with 1 MiB of headroom for the frame's own framing.
+%% One agent's share of the byte budget is 1/16 of it, never below 1 MiB (eight frames of
+%% the largest payload). A valid budget is at least 80 MiB, whose share is 5 MiB, so the
+%% floor is not reached except by a table created with a lower minimum for a test.
 -define(AGENT_BYTES_DIVISOR, 16).
--define(AGENT_BYTES_FLOOR, 5242880).
+-define(AGENT_BYTES_FLOOR, 1048576).
 %% The default byte budget is at most this fraction of the memory limit, so the hold
 %% cannot alone take the memory the shedder's high-water mark (0.75) is measured from.
 -define(MEMORY_FRACTION, 0.15).
@@ -128,17 +133,25 @@ ensure_table() ->
 %% `undefined' when none is known, in which case the byte default stays 256 MiB.
 -spec ensure_table(fun(() -> non_neg_integer() | undefined)) -> ok.
 ensure_table(MemoryFun) when is_function(MemoryFun, 0) ->
+    ensure_table(MemoryFun, #{}).
+
+%% @doc ensure_table/1 with Options. `min_max_bytes' replaces the 80 MiB lowest valid
+%% byte budget: a seam for tests that need a small budget to fill; production never
+%% passes it.
+-spec ensure_table(fun(() -> non_neg_integer() | undefined), #{min_max_bytes => pos_integer()}) -> ok.
+ensure_table(MemoryFun, Options) when is_function(MemoryFun, 0), is_map(Options) ->
+    MinBytes = maps:get(min_max_bytes, Options, ?MIN_MAX_BYTES),
     case ets:whereis(?TABLE) of
         undefined ->
             ?TABLE = ets:new(?TABLE, [named_table, public, ordered_set, {read_concurrency, true},
                                       {write_concurrency, true}]),
             Atomics = atomics:new(3, [{signed, true}]),
             Max = yuzu_gw_env:env_int(guardian_hold_max, ?DEFAULT_MAX, 1000, 1000000),
-            Default = default_max_bytes_logged(MemoryFun),
+            Default = default_max_bytes_logged(MemoryFun, MinBytes),
             %% env_int/4 returns Default for an unset or invalid key, so only a valid
             %% explicit value escapes the clamp.
             MaxBytes = yuzu_gw_env:env_int(guardian_hold_max_bytes, Default,
-                                           ?MIN_MAX_BYTES, 1073741824),
+                                           MinBytes, 1073741824),
             PerAgent = yuzu_gw_env:env_int(guardian_hold_max_per_agent, ?DEFAULT_MAX_PER_AGENT,
                                            16, 10000),
             Ttl = yuzu_gw_env:env_int(guardian_hold_ttl_ms, ?DEFAULT_TTL_MS, 10000, 600000),
@@ -150,23 +163,33 @@ ensure_table(MemoryFun) when is_function(MemoryFun, 0) ->
 
 %% @doc The byte budget used when the operator sets none, for a memory limit of
 %% MemoryLimit bytes (`undefined' when none is known): 256 MiB, or 0.15 of the limit
-%% when that is smaller, never below the 1 MiB floor of the key's range.
+%% when that is smaller, never below the 80 MiB floor of the key's range.
 -spec default_max_bytes(non_neg_integer() | undefined) -> pos_integer().
-default_max_bytes(MemoryLimit) when is_integer(MemoryLimit), MemoryLimit >= 0 ->
-    max(?MIN_MAX_BYTES, min(?DEFAULT_MAX_BYTES, trunc(MemoryLimit * ?MEMORY_FRACTION)));
-default_max_bytes(_Unknown) ->
+default_max_bytes(MemoryLimit) ->
+    default_max_bytes(MemoryLimit, ?MIN_MAX_BYTES).
+
+default_max_bytes(MemoryLimit, MinBytes) when is_integer(MemoryLimit), MemoryLimit >= 0 ->
+    max(MinBytes, min(?DEFAULT_MAX_BYTES, trunc(MemoryLimit * ?MEMORY_FRACTION)));
+default_max_bytes(_Unknown, _MinBytes) ->
     ?DEFAULT_MAX_BYTES.
 
 %% The default for a table being created: only an unset key reaches it (an explicit
-%% value never does, see ensure_table/1), so the info line is logged for a clamped
-%% default only.
-default_max_bytes_logged(MemoryFun) ->
+%% value never does, see ensure_table/2), so the line is logged for a clamped default
+%% only: an info line for 0.15 of the limit, a warning when the 80 MiB floor decided
+%% (0.15 of the limit is below it, so the hold may be a larger share of the memory
+%% than the 0.15 the clamp aims at).
+default_max_bytes_logged(MemoryFun, MinBytes) ->
     Limit = try MemoryFun() catch _:_ -> undefined end,
-    case default_max_bytes(Limit) of
+    case default_max_bytes(Limit, MinBytes) of
         ?DEFAULT_MAX_BYTES ->
             ?DEFAULT_MAX_BYTES;
         Clamped ->
             case application:get_env(yuzu_gw, guardian_hold_max_bytes) of
+                undefined when Clamped =:= MinBytes, trunc(Limit * ?MEMORY_FRACTION) < MinBytes ->
+                    logger:warning("Guardian hold byte budget raised to its ~b byte minimum (default ~b): "
+                                   "0.15 of the ~b byte memory limit is below it, so the hold can be "
+                                   "more than 0.15 of the memory; give the gateway more memory or "
+                                   "set guardian_hold_max_bytes", [Clamped, ?DEFAULT_MAX_BYTES, Limit]);
                 undefined ->
                     logger:info("Guardian hold byte budget clamped to ~b bytes (default ~b): "
                                 "0.15 of the ~b byte memory limit; set guardian_hold_max_bytes "
