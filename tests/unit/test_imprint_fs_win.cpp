@@ -189,7 +189,8 @@ TEST_CASE("imprint fs win: a listing names the entries by type and the directory
     CHECK(page.entries[1].name == "b.txt");
     CHECK(page.entries[2].type == fsw::DirEntry::Type::dir);
     // The directory's own id is stable, so reported, only on NTFS (`stable_id`); any other filesystem the
-    // temp root can sit on answers 0 = unknown, which the walker answers by never paging that directory.
+    // temp root can sit on answers 0 = unknown: the walker still lists it, and imprint treats a 0 root id as
+    // unknown.
     CHECK((page.file_id != 0) == t.on_ntfs());
 }
 

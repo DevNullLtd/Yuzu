@@ -188,6 +188,8 @@ filesystem mounted at the same place) has its entries removed by row and is walk
   the volume is replaced. A name created behind the walk's position (between two slices, or between two pages
   of a directory being listed) can be missing from the index, and nothing in this build finds it later. The
   volume never reads `current`.
+- A local filesystem mounted during a slice is walked under the enclosing volume and again under its own,
+  and rows can stay under the parent after it is detached.
 - **Bounded calls.** A directory listing, a file stamp, a hash, the Linux and macOS mount table read, the
   Windows volume list and the device load reading are agent-core calls with a deadline (ADR-3008). A listing
   or stamp that does not answer drops its slice, and the walk position stands; at the third deadline passed in a
