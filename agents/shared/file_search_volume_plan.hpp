@@ -768,13 +768,15 @@ struct NetworkSpelling {
                 if (!planned)
                     refused.push_back({listed, m.fstype.substr(0, kMaxFstypeBytes), Reason::fstype_not_allowed});
             }
-        // The walk compares these byte for byte with the paths it builds below walk_root.
-        for (std::string& pruned : u.prune) {
-            std::string walked = detail::respelled_below(pruned, u.walk_root);
-            if (walked != pruned)
-                u.respelled.push_back(walked);
-            pruned = std::move(walked);
-        }
+        // The walk compares these byte for byte with the paths it builds below walk_root. Only the typed root's unit
+        // is respelled: every other walks from the table's spelling, where another case can name another directory.
+        if (e == containing)
+            for (std::string& pruned : u.prune) {
+                std::string walked = detail::respelled_below(pruned, u.walk_root);
+                if (walked != pruned)
+                    u.respelled.push_back(walked);
+                pruned = std::move(walked);
+            }
         for (auto* list : {&u.prune, &u.network, &u.respelled}) {
             std::ranges::sort(*list);
             const auto twice = std::ranges::unique(*list);

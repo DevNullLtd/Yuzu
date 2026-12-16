@@ -1828,3 +1828,15 @@ TEST_CASE("file_search volumes: a mount below a root typed in another case is pr
     CHECK(named.prune == Strs{"/users/shared/disk", "/users/shared/usb"});
     CHECK(named.respelled == named.prune);
 }
+
+TEST_CASE("file_search volumes: a tree walked from the table's own spelling is not respelled",
+          "[file_search][file_search_volumes]") {
+    // NAS/disk lies under the mount at nas only when case is folded: a case-sensitive volume also has nas/disk
+    Mounts m = boot_container();
+    m.add("/Users/Shared/nas", "apfs", "9:8", "/", "/dev/disk8s1").add("/Users/Shared/NAS/disk", "apfs", "9:9", "/", "/dev/disk9s1");
+    const VolumePlan p = build_plan(m.table(), "/", Os::macos);
+    REQUIRE(p.valid);
+    const Unit& named = unit_at(p, "/Users/Shared/nas");
+    CHECK(std::ranges::find(named.prune, "/Users/Shared/nas/disk") == named.prune.end());
+    CHECK(named.respelled.empty());
+}

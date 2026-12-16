@@ -759,6 +759,8 @@ TEST_CASE("file_search posix: a directory skipped only through the typed root's 
             CHECK(e.gap == (e.name == "disk" ? std::optional{cause} : std::nullopt));
         CHECK(leg.ops.list(top + "/nas/disk", 100).error); // still never entered
         CHECK(os_make_leg(unit).ops.list(top + "/nas/disk", 100).error);
+        const auto shell = os_make_leg(unit).ops.list(unit.walk_root, 100); // the shell passes `respelled` on
+        CHECK(std::ranges::count_if(shell.entries, [](const auto& e) { return e.gap.has_value(); }) == 1);
     }
 }
 
