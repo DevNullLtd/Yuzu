@@ -12,7 +12,7 @@ write). The read is ONE exported agent-core function (ADR-3008: the worker owns 
 re-opens the file itself and returns copied values), so the plugin sources still spell no open-for-read, no
 read and no hash. A unit test sees the pure request value (`fiemap_request()`), not the statement that
 copies it into the ioctl, and an open flag set is checked for set bits only (`O_RDONLY` is 0, so a bit test
-cannot see a write flag added beside it). Pinned lexically over `agents/plugins/files/src/**`,
+cannot see a write flag added beside it). Pinned lexically over `agents/plugins/files/src/**/file_search_*`,
 `agents/shared/file_search_*` and `agents/shared/win_placeholder_view.hpp` (the thread-scoped cloud-files view
 the search worker and the reader share: it holds the placeholder-mode call, so it is scanned too) (comments
 stripped), as EXACT spellings, never a `write*` or `read_file*`
@@ -299,11 +299,16 @@ SRC_ONCE: list[tuple[str, str, str, str, str]] = [
 ]
 
 
+# The plugin directory also holds the file actions, which read and write files by design; this gate is
+# about the search, whose sources all carry this prefix.
+_SEARCH_PREFIX = "file_search_"
+
+
 def _scope_files(root: str) -> list[str]:
     out: list[str] = []
     for dirpath, _dirs, files in sorted(os.walk(os.path.join(root, PLUGIN_SRC))):
         for name in sorted(files):
-            if name.endswith(_SRC_EXTS):
+            if name.startswith(_SEARCH_PREFIX) and name.endswith(_SRC_EXTS):
                 out.append(os.path.relpath(os.path.join(dirpath, name), root))
     shared = os.path.join(root, SHARED)
     for name in sorted(os.listdir(shared)):
@@ -571,12 +576,14 @@ def selftest() -> int:
     expect("win-process-state" in src_ids(PLACEHOLDER_VIEW, "RtlSetProcessPlaceholderCompatibilityMode(2);"),
            "win-process-state: the process-wide placeholder call planted in the shared placeholder view was NOT detected")
     with tempfile.TemporaryDirectory(prefix="yuzu_test_fs_tripwire_") as tmp:  # the scan walks subdirectories and reads every source extension
-        for rel in (os.path.join(PLUGIN_SRC, "sub", "deep.mm"), os.path.join(PLUGIN_SRC, "x.inl"),
+        for rel in (os.path.join(PLUGIN_SRC, "sub", "file_search_deep.mm"),
+                    os.path.join(PLUGIN_SRC, "file_search_x.inl"), os.path.join(PLUGIN_SRC, "files_actions.cpp"),
                     os.path.join(SHARED, "file_search_y.c"), os.path.join(SHARED, "other.hpp"), PLACEHOLDER_VIEW):
             os.makedirs(os.path.dirname(os.path.join(tmp, rel)), exist_ok=True)
             open(os.path.join(tmp, rel), "w").close()
         scanned = set(_scope_files(tmp))
-        expect(scanned == {os.path.join(PLUGIN_SRC, "sub", "deep.mm"), os.path.join(PLUGIN_SRC, "x.inl"),
+        expect(scanned == {os.path.join(PLUGIN_SRC, "sub", "file_search_deep.mm"),
+                           os.path.join(PLUGIN_SRC, "file_search_x.inl"),
                            os.path.join(SHARED, "file_search_y.c"), PLACEHOLDER_VIEW},
                f"scope: a subdirectory, .mm, .inl and .c source and the placeholder view must be scanned, others not; "
                f"scanned {sorted(scanned)}")
