@@ -98,7 +98,6 @@ std::vector<unsigned char> sid_bytes(std::uint64_t authority,
 }
 
 void set_owner(WinHandleFacts& facts, const std::vector<unsigned char>& sid) {
-    facts.owner_sid = {};
     std::copy(sid.begin(), sid.end(), facts.owner_sid.begin());
     facts.owner_sid_len = static_cast<std::uint32_t>(sid.size());
 }
