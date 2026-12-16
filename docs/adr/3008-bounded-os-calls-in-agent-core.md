@@ -296,12 +296,13 @@ has, while a call that did not complete returns an empty list with outcome `fail
 time is reported in the pull request. What a listing proves, and what it does not, is ADR-3012.
 
 Measurement for the Windows leg of `read_open_descriptors` (2026-12-16, one Windows 11 x64 host, about 101,000
-handles of which 4,500 to 4,700 were File handles, an administrator token with the debug privilege, an optimised
-MSVC build of a throwaway program that makes the same calls, not committed and not the shipped reader, the host not
-guaranteed idle): the first listing of the whole host took 5,711 ms with a 250 ms stall wait, of which 5,591 ms were
-stall waits on 22 stuck objects, and later listings by the same process took 104 to 439 ms. The 30,000 ms deadline
-is about 5 times the worst of them. With a 1,000 ms stall wait the first listing took 21,318 ms. LocalSystem was not
-measured; a host that measures a healthy listing over 7,500 ms raises the constant.
+handles of which 4,500 to 4,700 were File handles, an optimised MSVC build of a throwaway program that makes the
+same calls, not committed and not the shipped reader, the host not guaranteed idle and shared with another build for
+the LocalSystem runs): with a 250 ms stall wait the first listing of the whole host took 5,711 ms as an
+administrator with the debug privilege and 5,859 ms as LocalSystem, of which 5,591 and 5,620 ms were stall waits on
+22 stuck objects, and later listings by the administrator's process took 104 to 439 ms. The 30,000 ms deadline is
+5.1 times the worst first listing at that wait. With a 1,000 ms stall wait the first listing took 21,318 and
+22,358 ms. A host that measures a healthy listing over 7,500 ms raises the constant.
 
 The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
 so its constant covers a limited gap only: the header states how large, and a caller that must cover

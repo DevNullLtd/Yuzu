@@ -218,7 +218,8 @@ buffer, and a `refused` or `unreadable` entry records a Win32 code. The stall wa
 from one measured host (2026-12-16, Windows 11 x64, about 101,000 handles of which 4,500 to 4,700 were
 File handles, an administrator token with the debug privilege, a program making the same calls):
 answered queries took up to 136 ms, so a wait under about 150 ms would call healthy handles stalled,
-and 22 distinct objects did not answer. A healthy query slower than the wait reads `stalled`.
+and 22 distinct objects did not answer, the same number as LocalSystem. A healthy query slower than the
+wait reads `stalled`.
 
 A process cut more than one way reports the first cut the read met; a name cut is reported only when
 nothing else cut it. A cut is never reported as `complete`.
@@ -286,8 +287,9 @@ No grant is added on any OS.
   duplicate right is strong (its holder can duplicate the target's own process handle and so gain full
   access to the process), so one translation unit takes it and the source gate holds it there. A
   process the account may not open is `refused`: on the measured host, 15 to 19 processes for the
-  administrator token with the debug privilege and 152 to 159 for a restricted, medium-integrity token
-  of the same account. LocalSystem was not measured.
+  administrator token with the debug privilege, 152 to 159 for a restricted, medium-integrity token of
+  the same account, and 17 for LocalSystem (7 more had exited). LocalSystem holds the debug privilege,
+  so a process's access list does not limit the open; those refusals are the remaining limit.
 
 ## Consequences
 
@@ -295,5 +297,5 @@ No grant is added on any OS.
   `not_read`, `refused` and `endpoint_tables_complete` before it says anything about what is absent
   from a listing.
 - On Windows the first listing of a host with stuck objects waits one stall for each (measured: 5.7 s
-  for the whole host, then 104 to 439 ms for later listings by the same process while those probes
-  stayed parked). A parked probe thread and its duplicate stay until the OS answers or the agent exits.
+  for the whole host as administrator and 5.9 s as LocalSystem, then 104 to 439 ms for later listings
+  by the administrator's process while those probes stayed parked). A parked probe thread and its duplicate stay until the OS answers or the agent exits.
