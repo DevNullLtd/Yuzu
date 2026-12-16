@@ -22775,15 +22775,15 @@ TEST_CASE("MCP get_execution_targets: an unrestricted caller sees never-reached 
     const auto page = rig.page({{"execution_id", id}});
     CHECK(rig.gate_calls ==
           std::vector<std::pair<std::string, std::string>>{{"Execution", "Read"}});
-    CHECK(mcp_target_ids(page) ==
-          std::vector<std::string>{"a-offline", "b-contacted", "c-withheld"});
+    REQUIRE(mcp_target_ids(page) ==
+            std::vector<std::string>{"a-offline", "b-contacted", "c-withheld"});
     CHECK(page.at("targets")[0].at("disposition") == "offline");
     CHECK(page.at("targets")[2].at("disposition") == "withheld");
     CHECK(page.at("population") == "listed");
     CHECK(page.at("targets_state") == "recorded");
-    CHECK(rig.ts.audit_log ==
-          std::vector<std::string>{"execution.targets.fetch|success",
-                                   "mcp.get_execution_targets|success"});
+    REQUIRE(rig.ts.audit_log ==
+            std::vector<std::string>{"execution.targets.fetch|success",
+                                     "mcp.get_execution_targets|success"});
     CHECK(rig.ts.audit_target_ids.front() == id);
     CHECK(rig.ts.audit_details.front() == "surface=mcp rows=3");
 }
