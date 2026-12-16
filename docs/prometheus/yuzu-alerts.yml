@@ -1836,9 +1836,10 @@ groups:
             permit because every permit of its pool was held (the pools are
             sized from the configured pool sizes and the server's declared
             stream limit), or every stream-status notification or Guardian forward
-            slot was held. A waiting registration queues until the agent's own
-            deadline; past it, or with the queue full, it is refused
-            UNAVAILABLE and the agent retries
+            slot was held. A registration that the queue cannot serve within
+            half of the time its agent allows, or that finds the queue full, is
+            refused UNAVAILABLE at once and told when to return; one whose
+            deadline passes while it waits is refused too, and the agent retries
             (yuzu_gw_upstream_permit_refused_total{class="register"}). A
             notification is held while its slots are full and lost only when
             the held store is full (yuzu_gw_upstream_notify_dropped_total); a
