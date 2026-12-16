@@ -73,12 +73,12 @@ database. This release opens no credential and makes no such check. So that the 
 is the row's own, **a change to any of those five needs the credential again** (a change to `none`
 drops the credential). A change to the allowed list alone keeps the stored one.
 
-A KEK rotation can run while a credential is being written. The write then seals the credential
-again under the new key before it returns. If that second seal or its write fails, the call returns
-an error although the change is stored: retrying a create answers `slug_taken`, retrying an update
-`changed`. A KEK re-wrap (`POST /api/v1/secrets/kek/rewrap`) brings the row onto the active key.
-This covers the server process that runs the rotation; another server process keeps its own view of
-the key versions.
+A credential is written under the same database lock a KEK rotation or re-wrap holds. A write that
+starts while one is running waits for it and seals under the new key; if the wait exceeds the
+database lock timeout, nothing is stored and the call answers `store_unavailable`. A rotation or
+re-wrap asked for while a credential is being written is answered busy (`409`), and the KEK status
+shows the lock as held for that moment. This covers the server process that runs the rotation;
+another server process keeps its own view of the key versions.
 
 A stored definition that a later server build no longer ships stays in the connection's list. The
 catalogue does not find it (a sender must refuse it), and an update of the connection is refused

@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 
+#include "kek_op_lock.hpp"
 #include "pg/pg_array.hpp"
 #include "pg/pg_exec.hpp"
 #include "pg/pg_migration_runner.hpp"
@@ -250,47 +251,24 @@ std::optional<std::vector<std::uint8_t>> seal(pg::SecretCodec& codec, std::int64
     return std::move(*blob);
 }
 
-/// The KEK version a sealed blob was made under: the big-endian field of its header.
-std::uint32_t kek_version_of(Bytes blob) {
-    std::uint32_t version = 0;
-    for (std::size_t i = 0; i < 4; ++i)
-        version = (version << 8) | blob[pg::SecretCodec::kKekVersionOffset + i];
-    return version;
-}
-
-/// Run after a credential write commits. A KEK rotation that re-wrapped the rows while the write
-/// was in flight did not see its blob, or lost the compare-and-swap to it. Rotation moves the
-/// codec's version before it reads the rows, so while the version still matches the blob's, a later
-/// re-wrap sees the blob. Otherwise seal again and swap it in, if the row still holds `written`
-/// (another writer's blob is that writer's to check).
-std::expected<void, Error> reseal_if_rotated(pg::PgPool& pool, pg::SecretCodec& codec,
-                                             std::int64_t id, const ConnectionSpec& spec,
-                                             const CredentialInput& credential,
-                                             std::vector<std::uint8_t> written) {
-    constexpr int kAttempts = 3;
-    for (int attempt = 0; attempt < kAttempts; ++attempt) {
-        if (codec.active_kek_version() == kek_version_of(written))
-            return {};
-        auto sealed = seal(codec, id, spec, credential);
-        if (!sealed)
-            return std::unexpected(Error::StoreUnavailable);
-        auto lease = pool.try_acquire_for(kWriteTimeout);
-        if (!lease)
-            return std::unexpected(Error::StoreUnavailable);
-        const pg::PgResult res = pg::exec_params(
-            lease.get(),
-            "UPDATE outbound_connection_store.connection SET credential = decode($2, 'hex') "
-            "WHERE id = $1::bigint AND credential = decode($3, 'hex') RETURNING id",
-            std::vector<std::string>{std::to_string(id), to_hex(*sealed), to_hex(written)});
-        if (res.status() != PGRES_TUPLES_OK) {
-            spdlog::error("outbound_connection_store: {}", failure(res, "reseal failed"));
-            return std::unexpected(Error::DbError);
-        }
-        if (PQntuples(res.get()) == 0)
-            return {};
-        written = std::move(*sealed);
+/// Hold the KEK operation lock, shared, until the transaction ends, and seal under it. A rotation
+/// or re-wrap holds the same lock from before it moves the codec's version until its last re-wrap,
+/// so the write either commits before it starts or seals after it ends. Taken before any other
+/// lock, so a writer that waits holds nothing. StoreUnavailable when the lock is not granted in
+/// time or the seal fails.
+std::expected<std::string, Error> seal_under_kek_lock(PGconn* conn, pg::SecretCodec& codec,
+                                                      std::int64_t id, const ConnectionSpec& spec,
+                                                      const CredentialInput& credential) {
+    const std::string lock_sql = ::yuzu::server::detail::kek_op_shared_xact_lock_sql();
+    const pg::PgResult lock = pg::exec_params(conn, lock_sql.c_str(), std::vector<std::string>{});
+    if (lock.status() != PGRES_TUPLES_OK) {
+        spdlog::warn("outbound_connection_store: {}", failure(lock, "KEK operation lock not held"));
+        return std::unexpected(Error::StoreUnavailable);
     }
-    return std::unexpected(Error::StoreUnavailable);
+    const auto sealed = seal(codec, id, spec, credential);
+    if (!sealed)
+        return std::unexpected(Error::StoreUnavailable);
+    return to_hex(*sealed);
 }
 
 void count_degrade(yuzu::MetricsRegistry* metrics, const char* reason) {
@@ -410,16 +388,16 @@ OutboundConnectionStore::create(const ConnectionSpec& spec,
         }
         id = int_at(res, 0, 0);
     }
-    std::optional<std::vector<std::uint8_t>> sealed;
-    std::optional<std::string> blob;
-    if (credential) {
-        sealed = seal(codec_, id, spec, *credential);
-        if (!sealed)
-            return std::unexpected(Error::StoreUnavailable);
-        blob = to_hex(*sealed);
-    }
-
     const auto done = in_transaction(pool_, [&](PGconn* conn, Error& fault) {
+        std::optional<std::string> blob;
+        if (credential) {
+            auto sealed = seal_under_kek_lock(conn, codec_, id, spec, *credential);
+            if (!sealed) {
+                fault = sealed.error();
+                return false;
+            }
+            blob = std::move(*sealed);
+        }
         // Creates take turns, so the count below cannot be passed by a concurrent one.
         const pg::PgResult lock = pg::exec_params(
             conn,
@@ -459,16 +437,6 @@ OutboundConnectionStore::create(const ConnectionSpec& spec,
     if (!done)
         return std::unexpected(done.error());
     spdlog::info("outbound_connection_store: connection {} ({}) created", id, spec.slug);
-    if (credential) {
-        const auto current =
-            reseal_if_rotated(pool_, codec_, id, spec, *credential, std::move(*sealed));
-        if (!current) {
-            spdlog::error("outbound_connection_store: connection {} is stored under an old KEK "
-                          "version; run a KEK re-wrap",
-                          id);
-            return std::unexpected(current.error());
-        }
-    }
     return id;
 }
 
@@ -496,19 +464,20 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t revision, const Co
         if (const auto fault = validate_credential(spec.auth, credential))
             return std::unexpected(*fault);
     }
-    // Sealed before the transaction, so no lease is held while the codec works.
-    std::optional<std::vector<std::uint8_t>> sealed;
-    std::optional<std::string> blob;
-    if (credential) {
-        sealed = seal(codec_, id, spec, *credential);
-        if (!sealed)
-            return std::unexpected(Error::StoreUnavailable);
-        blob = to_hex(*sealed);
-    }
     const bool authenticated = spec.auth != AuthScheme::None;
     const bool keep = authenticated && !credential;
 
     const auto done = in_transaction(pool_, [&](PGconn* conn, Error& fault) {
+        // Sealed before the row lock is taken, under the KEK operation lock.
+        std::optional<std::string> blob;
+        if (credential) {
+            auto sealed = seal_under_kek_lock(conn, codec_, id, spec, *credential);
+            if (!sealed) {
+                fault = sealed.error();
+                return false;
+            }
+            blob = std::move(*sealed);
+        }
         const pg::PgResult old = pg::exec_params(
             conn,
             "SELECT slug, host, port, path_prefix, auth_scheme, api_key_header, "
@@ -560,19 +529,8 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t revision, const Co
         }
         return insert_allowed(conn, id, spec.allowed);
     });
-    if (!done)
-        return done;
-    spdlog::info("outbound_connection_store: connection {} ({}) updated", id, spec.slug);
-    if (credential) {
-        const auto current =
-            reseal_if_rotated(pool_, codec_, id, spec, *credential, std::move(*sealed));
-        if (!current) {
-            spdlog::error("outbound_connection_store: connection {} is stored under an old KEK "
-                          "version; run a KEK re-wrap",
-                          id);
-            return current;
-        }
-    }
+    if (done)
+        spdlog::info("outbound_connection_store: connection {} ({}) updated", id, spec.slug);
     return done;
 }
 

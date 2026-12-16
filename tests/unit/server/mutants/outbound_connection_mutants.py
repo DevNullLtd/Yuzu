@@ -88,9 +88,8 @@ MUTANTS = [
     ("14-injector-value-cap-removed", "outbound_credential_injection.hpp", [
         ("if (value.size() > kMaxHeaderValueBytes)",
          "if (false && value.size() > kMaxHeaderValueBytes)")]),
-    ("15-reseal-after-rotation-removed", "outbound_connection_store.cpp", [
-        ("if (codec.active_kek_version() == kek_version_of(written))",
-         "if (true || codec.active_kek_version() == kek_version_of(written))")]),
+    ("15-kek-lock-not-taken", "outbound_connection_store.cpp", [
+        ("::yuzu::server::detail::kek_op_shared_xact_lock_sql();", '"SELECT 1";')]),
 ]
 WIRING_MUTANTS = [
     ("11-codec-enrolment-removed", "out.push_back(outbound_secret_codec_.get());", ""),

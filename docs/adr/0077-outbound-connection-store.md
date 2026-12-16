@@ -47,11 +47,15 @@ administrator, so it must not let the server be pointed at internal addresses.
 8. **One destination per connection** and a pause flag; no roles, no separate enabled flag.
 9. **Updates are optimistic.** A row carries a revision; an update states the one it read and is
    refused when it has moved.
-10. **A write that races a KEK rotation seals again.** After the commit, if the codec's KEK version
-    moved past the blob's, the store seals again and swaps the blob in only if the row still holds
-    the old one. This was chosen over holding the rotation lock across seal and write, which would
-    tie the store to the server's lock and hold a database connection while the codec works. It
-    covers one server process.
+10. **A credential is sealed under the KEK operation lock.** `create` and `update` take the
+    advisory lock that the rotate and re-wrap routes hold (`kek_op_lock.hpp`), shared and for the
+    transaction, before any other lock, and seal inside it. A write commits before a rotation starts
+    or seals after it ends, so no row is left on an old key by a race. The costs: a database
+    connection is held while the codec seals, the store depends on the server's lock key, a rotation
+    or re-wrap asked for during a write is answered busy, and `GET .../kek/status` shows the lock as
+    held for that moment. Sealing before the transaction and sealing again after the commit was
+    rejected: a lost commit reply, a crash or a failed second write left the row on the old key.
+    This covers one server process.
 
 ## Consequences
 

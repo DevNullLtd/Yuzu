@@ -60,10 +60,10 @@ public:
 
     /// A new connection, unpaused. Returns its id.
     ///
-    /// create and update seal again, after the commit, a credential that a KEK rotation passed by
-    /// while it was being written. If that fails they return StoreUnavailable or DbError although
-    /// the change is stored (a retried create then answers SlugTaken, a retried update Changed);
-    /// a KEK re-wrap brings the row onto the active key.
+    /// create and update seal a credential inside their transaction, holding the KEK operation
+    /// lock shared (kek_op_lock.hpp): a rotation asked for meanwhile is answered busy, and a write
+    /// that starts during one waits for it, up to the pool's lock_timeout (then StoreUnavailable,
+    /// nothing stored).
     [[nodiscard]] Result<std::int64_t> create(const ConnectionSpec& spec,
                                               const std::optional<CredentialInput>& credential);
     [[nodiscard]] Result<Connection> get(std::int64_t id) const;

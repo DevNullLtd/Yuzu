@@ -5309,7 +5309,7 @@ The whole-database dump covers every Yuzu schema, including the per-operator `/c
 
 Secret columns in PostgreSQL (including the outbound connection credentials, [outbound connections](../outbound-connections.md)) are **envelope-encrypted app-side** (ADR-0010): each value is sealed under a fresh data-encryption key (DEK), and the DEK is wrapped by the install's key-encryption key (KEK). The KEK is a 32-byte key file generated on first boot (`secrets-kek-v1.key`, mode 0600, in the same key directory as the CA root key — `--ca-dir`, default `/etc/yuzu/certs` on Linux and on macOS running as root, `~/Library/Application Support/Yuzu/certs` on macOS running non-root, `C:\ProgramData\Yuzu\certs` on Windows) and **never enters the database** — `kek_meta` in the `secrets` schema records only non-secret fingerprints (key-check values), which the server verifies against the key files at every boot.
 
-> Three of the four gated stores now write secret columns through this machinery: `auth` (TOTP secrets, since 2026-07-16), `webhooks` (the outbound HMAC signing secret, ADR-0057), and `runtime_config_store` (the OIDC client secret, ADR-0060). `offload_targets` adopts it once it migrates to Postgres (ADR-0059). Set your backup procedure up for the pairing below **now** — every additional migration widens the blast radius of a KEK/DB backup mismatch, never narrows it.
+> These stores write secret columns through this machinery: `auth` (TOTP secrets), `webhooks` (the outbound HMAC signing secret, ADR-0057), `runtime_config_store` (the OIDC client secret, ADR-0060), the plugin configuration store (plugin secrets), `offload_targets` (offload credentials, ADR-0059) and `outbound_connection_store` (outbound connection credentials, ADR-0077). Set your backup procedure up for the pairing below **now**: every secret column widens the blast radius of a KEK/DB backup mismatch.
 
 **The restore-pairing invariant.** `pg_dump` output and volume snapshots contain **ciphertext and wrapped DEKs only** — a database backup alone recovers no secrets, and a database restore is unusable without the matching keys directory. DB backups and keys-dir backups are a *pair*: back them up on the same schedule, restore them **together**, and keep a separate offline copy of the KEK file exactly like the CA root key. The restore-verification drill must restore both halves and confirm a clean boot — the server checks every registered KEK fingerprint at startup and **fails closed** rather than serving with unreadable secrets. The failure classes below are stable error *prefixes* at the start of the fatal startup message (match the prefix in the message text when writing log-scraping alerts; they are not structured log fields):
 
@@ -5563,6 +5563,10 @@ half-committed contract above always wins, because the operator must still
 be told to call `/rewrap`, never to retry `/rotate`.
 
 #### Diagnosing a stuck KEK op lock (#2530)
+
+A holder can also be a short one that is not a KEK operation: writing an outbound connection
+credential holds the same lock in shared mode for that transaction
+([outbound connections](../outbound-connections.md)).
 
 Before this, a backend wedged holding the `secrets_kek_op` advisory lock
 made every KEK operation return `409` forever, with no way to see why and no
