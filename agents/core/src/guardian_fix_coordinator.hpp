@@ -20,7 +20,11 @@
  * mutex here is held across a report, a recheck, a read or a write. One that never
  * returns holds its own key, which is not written again until it does. A write past
  * its deadline is counted in stalled_writes() and reported once through
- * IFixPort::report_stalled. A key whose
+ * IFixPort::report_stalled. So is each rule refused a write behind a call that is past its
+ * deadline (an edited generation of the same rule, a sibling rule of the key), once per
+ * generation: that rule is not fixed either, and nothing else says why. A call that is
+ * back but whose pass is not still holds the key, so a rule refused behind it is reported
+ * too. Those reports are not counted in stalled_writes(), which counts writes. A key whose
  * thread has been busy 5 s is no longer given its events, and one already waiting
  * goes to the recheck thread. Past max_fixers keys share one overflow thread, which is
  * replaced if a write on it stalls while others wait, with at most 8 stalled

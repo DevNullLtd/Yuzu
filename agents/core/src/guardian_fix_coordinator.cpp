@@ -150,6 +150,7 @@ struct Rule {
     std::uint64_t job{0};          ///< the write in flight for this generation, or 0
     bool dirty{false};             ///< drift seen while that write was in flight
     bool waiting{false};           ///< refused admission; recheck when any write finishes
+    bool stall_noted{false};       ///< reported stalled for this generation: said once
     bool act_on_next_drift{false}; ///< sticky: survives Unknown and a lost pass
     SparkSpec spec;                ///< with `assertion`, what a fix pass applies
     RuleAssertion assertion;
@@ -492,6 +493,63 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         });
     }
 
+    [[nodiscard]] static IoClass class_of(const Rule& r) {
+        return r.assertion.kind == AssertionKind::RegistryEquals ? IoClass::Registry
+                                                                 : IoClass::Service;
+    }
+
+    /// A job past its deadline whose key this rule's target is, or null. A write that is
+    /// back counts until its pass completes: the key is held until then. Under state_mu.
+    [[nodiscard]] const Job* overdue_holder(const Rule& r) const {
+        const IoClass cls = class_of(r);
+        for (const auto& e : jobs)
+            if (e.second.overdue && e.second.cls == cls && e.second.target == r.target)
+                return &e.second;
+        return nullptr;
+    }
+
+    /// A rule that is refused, or put off, behind a call past its deadline is reported
+    /// stalled once per generation, as that call's own rule is: nothing else says why it is
+    /// not fixed (#10470). A rule that is not refused has nothing to say, and nor has one
+    /// whose own write is back. The holder's own rule has its record from fire_due(). A
+    /// report that cannot be queued is tried again at the rule's next refusal. Under state_mu.
+    void note_held(const std::string& rule_id, Rule& r) noexcept {
+        try {
+            if (r.stall_noted)
+                return;
+            const Job* holder = overdue_holder(r);
+            if (holder == nullptr)
+                return;
+            if (holder->returned || holder->rule_id != rule_id ||
+                holder->generation != r.generation)
+                pending.push_back(Record{.rule_id = rule_id,
+                                         .generation = r.generation,
+                                         .drift = {},
+                                         .stalled = true});
+            r.stall_noted = true;
+        } catch (...) {}
+    }
+
+    /// The call that held these rules is back, or its pass is over: what was said of them
+    /// is no longer true. A report not yet stored is dropped; one stored is replaced by
+    /// sending the verdict again. The holder's own rule has its handling in on_completion;
+    /// `own_restated` says it has just been sent again. Under state_mu.
+    void release_held(const Job& j, bool own_restated) {
+        for (auto& [rule_id, r] : rules) {
+            if (!r.stall_noted || class_of(r) != j.cls || r.target != j.target ||
+                overdue_holder(r) != nullptr)
+                continue;
+            r.stall_noted = false;
+            std::erase_if(pending, [&, id = rule_id](const Record& rec) {
+                return rec.stalled && rec.rule_id == id && rec.generation == r.generation;
+            });
+            const bool own = rule_id == j.rule_id && r.generation == j.generation;
+            if (own && (!j.returned || own_restated))
+                continue;
+            restate(rule_id, r.generation);
+        }
+    }
+
     /// A write of this target has not come back, whichever path started it. Under state_mu.
     [[nodiscard]] bool write_out(IoClass cls, const std::string& target) const {
         return std::any_of(jobs.begin(), jobs.end(), [&](const auto& e) {
@@ -523,16 +581,16 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             r.last_verdict = ComplianceVerdict::Drifted;
             if (r.job != 0) {
                 r.dirty = true;
+                note_held(rule_id, r);
                 return 0;
             }
-            const IoClass cls = r.assertion.kind == AssertionKind::RegistryEquals
-                                    ? IoClass::Registry
-                                    : IoClass::Service;
+            const IoClass cls = class_of(r);
             // A write still out on another thread (the key has moved off the overflow
             // thread) holds the key. Writes of this pass are all back.
             if (write_out(cls, r.target) || rule_writing(rule_id)) {
                 r.waiting = true;
                 r.act_on_next_drift = true;
+                note_held(rule_id, r);
                 return 0;
             }
             const TimePoint now = clock();
@@ -743,7 +801,8 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     /// it is not applied while queuing. Under state_mu.
     void trim_pending() {
         while (pending.size() > cfg.max_pending_records) {
-            // A stall report is never dropped: it is sent once, and there is one per write.
+            // A stall report is never dropped: it is sent once, and there is one per write and
+            // one per rule refused behind it (so the rule count bounds them).
             const auto oldest = std::find_if(pending.begin(), pending.end(),
                                              [](const Record& r) { return !r.stalled; });
             if (oldest == pending.end())
@@ -771,6 +830,13 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             queue_record(s.rule_id, s.generation, s.drift, s.detected_wall_ns);
     }
 
+    /// The stall report of a rule held behind another rule's call, still true. Under state_mu.
+    [[nodiscard]] bool held_stall_true(const Record& rec) const {
+        const auto it = rules.find(rec.rule_id);
+        return it != rules.end() && it->second.generation == rec.generation &&
+               it->second.stall_noted;
+    }
+
     /// In order; a refusal stops the flush until retry_delay has passed. Takes state_mu
     /// itself and releases it around report().
     void flush(TimePoint now) {
@@ -796,7 +862,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 if (!r.stalled || std::any_of(jobs.begin(), jobs.end(), [&r](const auto& e) {
                         return !e.second.returned && e.second.rule_id == r.rule_id &&
                                e.second.generation == r.generation;
-                    }))
+                    }) || held_stall_true(r))
                     pending.push_front(std::move(r));
                 report_retry_at = now + cfg.retry_delay;
                 trim_pending();
@@ -902,6 +968,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 else
                     alert_if_due(s);
             }
+            note_held(s.rule_id, r); // after the alert: "errored" replaces the drift
             return;
         }
         if (!act) {
@@ -921,6 +988,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             r.waiting = true;
             r.act_on_next_drift = true;
             alert_if_due(s);
+            note_held(s.rule_id, r); // after the alert: "errored" replaces the drift
             return;
         }
         const auto strategy_before = r.strategy;
@@ -1130,6 +1198,8 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         // before the write, has since taken the verdict that was to be sent again.
         if (j.overdue && j.recorded && out.success)
             restate(j.rule_id, j.generation);
+        if (j.overdue)
+            release_held(j, !out.attempted || (j.recorded && out.success));
         try {
             const std::string key = recheck ? j.key : std::string{};
             if (out.attempted && !j.recorded) {
@@ -1165,10 +1235,16 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     }
 
     void fire_due(TimePoint now) {
+        std::vector<std::string> held; // refused behind a call that has just passed its deadline
         for (auto& [id, j] : jobs) {
             if (j.overdue || now < j.deadline)
                 continue;
             j.overdue = true;
+            // Before the wait below ends for the job's own rule: that is the edited one.
+            for (const auto& [rule_id, r] : rules)
+                if ((r.waiting || r.dirty) && !r.stall_noted && class_of(r) == j.cls &&
+                    r.target == j.target)
+                    held.push_back(rule_id);
             if (!j.returned) {
                 j.stall_owed = true;
                 j.counted = true;
@@ -1207,6 +1283,10 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                                  .stalled = true});
             j.stall_owed = false;
         }
+        // After the holders' own reports and drift records, so "errored" replaces them.
+        for (const auto& rule_id : held)
+            if (const auto it = rules.find(rule_id); it != rules.end())
+                note_held(rule_id, it->second);
         for (auto& [rule_id, r] : rules) {
             if (!r.wake_at || now < *r.wake_at)
                 continue;

@@ -8,6 +8,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -32,6 +33,8 @@ struct Actions : IFixActions {
     std::string hold_only; ///< hold just this value_name; empty = every write
     std::atomic<bool> skip{false}; ///< the write finds it cannot write yet
     std::atomic<bool> hold_read{false}; ///< block in the read, before the gate
+    std::mutex read_mu;
+    std::string hold_read_only; ///< block the read of just this value_name (under read_mu)
     std::atomic<int> reading{0};
     std::atomic<bool> right{false}; ///< the read finds the target already right
     std::atomic<int> found_right{0};
@@ -46,6 +49,10 @@ struct Actions : IFixActions {
         if (hold_read.load()) {
             ++reading;
             yuzu::test::spin_until([this] { return !hold_read.load(); }, 300s);
+        }
+        if (reads_held(a.value_name)) {
+            ++reading;
+            yuzu::test::spin_until([this, &a] { return !reads_held(a.value_name); }, 300s);
         }
         if (right.load()) {
             ++found_right;
@@ -66,6 +73,14 @@ struct Actions : IFixActions {
             return !hold || (!hold_only.empty() && hold_only != a.value_name);
         });
         return result;
+    }
+    bool reads_held(const std::string& value_name) {
+        std::lock_guard<std::mutex> lk{read_mu};
+        return !hold_read_only.empty() && hold_read_only == value_name;
+    }
+    void set_read_hold(const std::string& value_name) {
+        std::lock_guard<std::mutex> lk{read_mu};
+        hold_read_only = value_name;
     }
     std::size_t count() {
         std::lock_guard<std::mutex> lk{mu};
@@ -91,7 +106,9 @@ struct Port : IFixPort {
     std::vector<GuardDrift> records;
     std::vector<std::int64_t> detected;
     std::vector<std::string> stalls; ///< rule ids reported stalled
+    std::vector<std::uint64_t> stall_generations; ///< the generation of each, in the same order
     bool refuse{false};
+    std::string refuse_stalled_id; ///< report_stalled refuses just this rule
     int refusals{0};
     mutable bool throw_once{false}; ///< still_current throws the next time it is asked
     mutable int stale_after{-1}; ///< still_current answers true this many more times
@@ -147,14 +164,24 @@ struct Port : IFixPort {
         std::lock_guard<std::mutex> lk{mu};
         return stalls;
     }
-    bool report_stalled(const std::string& id, std::uint64_t) override {
+    // As the runtime does: a report for a generation that is no longer armed is answered
+    // "done" and stores nothing.
+    bool report_stalled(const std::string& id, std::uint64_t gen) override {
         std::lock_guard<std::mutex> lk{mu};
-        if (refuse) {
+        if (refuse || (!refuse_stalled_id.empty() && refuse_stalled_id == id)) {
             ++refusals;
             return false;
         }
+        const auto it = current.find(id);
+        if (it == current.end() || it->second != gen)
+            return true;
         stalls.push_back(id);
+        stall_generations.push_back(gen);
         return true;
+    }
+    std::vector<std::uint64_t> stalled_generations() const {
+        std::lock_guard<std::mutex> lk{mu};
+        return stall_generations;
     }
     std::size_t stall_count() const {
         std::lock_guard<std::mutex> lk{mu};
@@ -184,7 +211,11 @@ struct Rig {
     // Releases held writes before the coordinator goes, on every exit path.
     struct Release {
         std::shared_ptr<Actions> a;
-        ~Release() { a->set_hold(false); }
+        ~Release() {
+            a->set_hold(false);
+            a->hold_read = false;
+            a->set_read_hold({});
+        }
     } release{actions};
 
     explicit Rig(GuardianFixCoordinator::Config cfg = {}) {
@@ -1652,4 +1683,197 @@ TEST_CASE("fix coordinator: a queued registry write does not go ahead on an unre
         [&] { return actions->asked.load() == 1 && co.active_workers() == 0; }));
     // A service that cannot be opened is still asked for, so its failure is reported.
     CHECK(actions->admitted.load() == service);
+}
+
+// ── #10470: a stuck call names every rule it holds ──────────────────────────────
+
+namespace {
+std::vector<std::string> sorted_ids(std::vector<std::string> v) {
+    std::sort(v.begin(), v.end());
+    return v;
+}
+std::size_t times(const std::vector<std::string>& v, const std::string& id) {
+    return static_cast<std::size_t>(std::count(v.begin(), v.end(), id));
+}
+} // namespace
+
+TEST_CASE("fix coordinator: a rule edited under a stuck write is reported stalled itself",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    auto edited = drift(rig, "a");
+    edited.generation = 2;
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->current["a"] = 2;
+    }
+    rig.send(edited); // inside the window: refused behind the write of generation 1
+    CHECK(rig.actions->count() == 1);
+    rig.advance(10s);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 1; }));
+    // The runtime drops the report of generation 1, which is no longer armed.
+    CHECK(rig.port->stalled_generations() == std::vector<std::uint64_t>{2});
+    rig.advance(60s);
+    CHECK(rig.port->stall_count() == 1);
+}
+
+TEST_CASE("fix coordinator: a rule refused behind a stuck write is reported stalled once",
+          "[guardian][fix]") {
+    Rig rig;
+    {
+        std::lock_guard<std::mutex> lk{rig.actions->mu};
+        rig.actions->hold_only = "a";
+    }
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.send(drift(rig, "b")); // same key: refused behind a's write
+    auto fine = drift(rig, "c");
+    fine.verdict = ComplianceVerdict::Compliant; // nothing to write: nothing is held
+    rig.send(fine);
+    CHECK(rig.port->stall_count() == 0); // within the deadline nobody is called stuck
+    rig.advance(10s);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 2; }));
+    CHECK(sorted_ids(rig.port->stalled_ids()) == std::vector<std::string>{"a", "b"});
+    CHECK(rig.co->stalled_writes() == 1); // one write, not one per rule
+    rig.advance(60s);
+    CHECK(rig.port->stall_count() == 2);
+    rig.actions->set_hold(false);
+    rig.rest();
+    CHECK(rig.port->stall_count() == 2);
+    const auto restated = rig.port->restated_ids();
+    CHECK(times(restated, "b") == 1); // b's "errored" is replaced
+    CHECK(times(restated, "a") == 1);
+    CHECK(times(restated, "c") == 0);
+}
+
+TEST_CASE("fix coordinator: a stall report for a held rule is retried until stored",
+          "[guardian][fix]") {
+    Rig rig;
+    {
+        std::lock_guard<std::mutex> lk{rig.actions->mu};
+        rig.actions->hold_only = "a";
+    }
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.send(drift(rig, "b"));
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse_stalled_id = "b"; // a's own report is stored; b's is the one refused
+    }
+    rig.advance(10s);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 1; }));
+    rig.advance(60s);
+    CHECK(rig.port->stalled_ids() == std::vector<std::string>{"a"});
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse_stalled_id.clear();
+    }
+    rig.advance(60s);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 2; }));
+    CHECK(sorted_ids(rig.port->stalled_ids()) == std::vector<std::string>{"a", "b"});
+    rig.advance(60s);
+    CHECK(rig.port->stall_count() == 2);
+}
+
+TEST_CASE("fix coordinator: a stall report for a held rule is dropped once the write is back",
+          "[guardian][fix]") {
+    Rig rig;
+    {
+        std::lock_guard<std::mutex> lk{rig.actions->mu};
+        rig.actions->hold_only = "a";
+    }
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.send(drift(rig, "b"));
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = true;
+    }
+    rig.advance(10s);
+    rig.actions->set_hold(false);
+    rig.rest();
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = false;
+    }
+    rig.advance(60s);
+    CHECK(rig.port->stall_count() == 0); // neither is still true
+}
+
+TEST_CASE("fix coordinator: a rule is not called stalled before its holder's deadline",
+          "[guardian][fix]") {
+    Rig rig;
+    {
+        std::lock_guard<std::mutex> lk{rig.actions->mu};
+        rig.actions->hold_only = "a";
+    }
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.advance(9s);
+    rig.send(drift(rig, "b")); // refused, but the write is still within its deadline
+    CHECK(rig.port->stall_count() == 0);
+    rig.advance(1s);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 2; }));
+}
+
+TEST_CASE("fix coordinator: a rule refused after the deadline is reported stalled at once",
+          "[guardian][fix]") {
+    Rig rig;
+    {
+        std::lock_guard<std::mutex> lk{rig.actions->mu};
+        rig.actions->hold_only = "a";
+    }
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.advance(10s);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 1; }));
+    rig.send(drift(rig, "b")); // the deadline has passed: the refusal is what names b
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 2; }));
+    CHECK(sorted_ids(rig.port->stalled_ids()) == std::vector<std::string>{"a", "b"});
+    rig.send(drift(rig, "b"));
+    rig.advance(60s);
+    CHECK(rig.port->stall_count() == 2);
+}
+
+TEST_CASE("fix coordinator: a drift refused while its returned write's pass hangs is reported",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    rig.send(drift(rig, "b"));
+    rig.expect(2, 2);
+    rig.advance(10s); // past the spacing between writes of one rule
+    rig.actions->set_read_hold("b");
+    REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead&) {}));
+    // a writes and returns; b, later in the pass, hangs in its read.
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 3; }));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->reading.load() >= 1; }));
+    // Not advance(): a pass that is inside a call never looks idle.
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->record_count() >= 3; }));
+    CHECK(rig.co->stalled_writes() == 0); // a's write is back: not a stuck write
+    CHECK(rig.port->stall_count() == 0);
+    rig.feed({drift(rig, "a")}); // a drifts again: held by the pass, so not written
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 1; }));
+    CHECK(rig.port->stalled_ids() == std::vector<std::string>{"a"});
+    CHECK(rig.co->stalled_writes() == 0);
+    rig.feed({drift(rig, "a")});
+    rig.ms->fetch_add(60'000);
+    rig.co->wake_for_test();
+    CHECK(rig.port->stall_count() == 1); // said once
+    const auto restated_before = times(rig.port->restated_ids(), "a");
+    rig.actions->set_read_hold({});
+    REQUIRE(yuzu::test::spin_until([&] { return rig.co->idle_for_test(); }));
+    CHECK(rig.co->stalled_writes() == 0);
+    CHECK(rig.port->record(2).rule_id == "a"); // a's result is not sent twice
+    // The pass's completion sends a's verdict again once, as it does without a notice.
+    CHECK(times(rig.port->restated_ids(), "a") == restated_before + 1);
 }
