@@ -25,6 +25,8 @@
  * file through its own SQLite or any other descriptor: closing that descriptor drops the POSIX
  * locks this connection holds.
  *
+ * A call already inside SQLite's file I/O when its caller gives up can still commit afterwards.
+ *
  * Not bounded: the OS call itself. A blocked worker keeps its thread, descriptor and file lock
  * until the OS returns, and a thread in uninterruptible kernel I/O can hold up process exit.
  */
@@ -59,7 +61,10 @@ struct StoreOpenOptions {
     /// Refuse a link anywhere in the path (SQLITE_CANTOPEN). macOS and Linux only: SQLite's
     /// Windows file layer ignores it. On macOS /var and /tmp are links, so pass a resolved path.
     bool no_follow = true;
-    int busy_timeout_ms = 0; ///< SQLite's own lock wait, inside the call's deadline
+    /// How long a statement waits for another connection's lock before it answers SQLITE_BUSY.
+    /// The wait also ends 100 ms before the call's deadline, and as soon as the caller has given
+    /// up. PRAGMA busy_timeout has no effect.
+    int busy_timeout_ms = 0;
 };
 
 struct StoreLimits {

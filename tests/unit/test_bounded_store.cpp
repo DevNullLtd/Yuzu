@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -52,6 +53,25 @@ using yuzu::test::must_return_within;
 namespace {
 
 constexpr StoreOpenOptions kCreate{.create = true};
+
+struct CloseRaw {
+    void operator()(sqlite3* db) const noexcept { sqlite3_close(db); }
+};
+
+/// Another connection to the file, holding its write lock until release().
+struct WriteLock {
+    std::unique_ptr<sqlite3, CloseRaw> db;
+    explicit WriteLock(const std::string& path) {
+        sqlite3* raw = nullptr;
+        const int rc = sqlite3_open_v2(path.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr);
+        db.reset(raw);
+        REQUIRE(rc == SQLITE_OK);
+        REQUIRE(sqlite3_exec(raw, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+    }
+    bool release() {
+        return sqlite3_exec(db.get(), "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK;
+    }
+};
 
 /// A scratch directory spelled without links (macOS /var is one, and no_follow refuses links).
 /// A case declares it first: it ends only after every worker it opened has exited, so no case
@@ -411,4 +431,74 @@ TEST_CASE("bounded store: wal_bytes is the log's size, absent distinct from zero
         CHECK(store.wal_bytes(30s).status == BoundedStatus::Abandoned);
     }
     CHECK(exited(30s));
+}
+
+TEST_CASE("bounded store: a lock wait lasts busy_timeout_ms and answers SQLITE_BUSY",
+          "[bounded_store][agent]") {
+    Scratch scratch;
+    const std::string path = scratch.path("a.db");
+    BoundedStore store = scratch.opened(path, {.create = true, .busy_timeout_ms = 3'600'000});
+    BoundedStore brief = scratch.opened(path, {.busy_timeout_ms = 50});
+    ok(store, "CREATE TABLE t(v)");
+    WriteLock lock{path};
+    const StoreResult short_wait = run(brief, "INSERT INTO t VALUES(1)");
+    CHECK(short_wait.status == BoundedStatus::Completed);
+    CHECK(short_wait.sqlite_rc == SQLITE_BUSY);
+    // A lock released during the wait lets the statement through.
+    const auto released = std::make_shared<bool>(false);
+    Seam::set_hooks_for_test(store, StoreHooks{.busy = [&lock, released] {
+                                 if (!*released)
+                                     *released = lock.release();
+                             }});
+    ok(store, "INSERT INTO t VALUES(2)");
+    CHECK(*released);
+}
+
+TEST_CASE("bounded store: a lock wait ends before the deadline and keeps the store",
+          "[bounded_store][agent]") {
+    Scratch scratch;
+    const std::string path = scratch.path("a.db");
+    BoundedStore store = scratch.opened(path, {.create = true, .busy_timeout_ms = 3'600'000});
+    ok(store, "CREATE TABLE t(v)");
+    ok(store, "PRAGMA busy_timeout = 3600000"); // replaces SQLite's handler; has no effect here
+    WriteLock lock{path};
+    StoreResult result;
+    must_return_within(kHung, "exec behind another connection's lock", [&] {
+        result = store.exec("INSERT INTO t VALUES(1)", {}, kAll, kMissed);
+    });
+    CHECK(result.status == BoundedStatus::Completed);
+    CHECK(result.sqlite_rc == SQLITE_BUSY);
+    REQUIRE(lock.release());
+    CHECK(count(store, "SELECT count(*) FROM t") == 0);
+}
+
+TEST_CASE("bounded store: a write given up on during a lock wait never lands",
+          "[bounded_store][agent]") {
+    Scratch scratch;
+    const std::string path = scratch.path("a.db");
+    {
+        BoundedStore store = scratch.opened(path, {.create = true, .busy_timeout_ms = 3'600'000});
+        ok(store, "CREATE TABLE t(v)");
+        const auto exited = Seam::exit_waiter_for_test(store);
+        WriteLock lock{path};
+        const auto gate = std::make_shared<Gate>();
+        const GateOpener opener{gate};
+        Seam::set_hooks_for_test(store, StoreHooks{.busy = [gate] { gate->block(); }});
+        StoreResult insert;
+        {
+            Joined caller{[&] {
+                must_return_within(kHung, "waiting exec ended by request_stop", [&] {
+                    insert = store.exec("INSERT INTO t VALUES(1)", {}, kAll, 1h);
+                });
+            }};
+            CHECK(gate->wait_entered()); // the worker is waiting for the lock
+            store.request_stop();
+        }
+        CHECK(insert.status == BoundedStatus::TimedOut);
+        REQUIRE(lock.release()); // the lock is free before the worker looks again
+        gate->open();
+        REQUIRE(exited(30s));
+    }
+    BoundedStore again = scratch.opened(path);
+    CHECK(count(again, "SELECT count(*) FROM t") == 0);
 }

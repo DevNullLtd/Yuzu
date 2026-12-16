@@ -18,6 +18,8 @@ struct StoreHooks {
     std::function<void()> before;
     /// From the progress handler, while a statement runs.
     std::function<void()> progress;
+    /// From the busy handler, while another connection holds a lock the statement needs.
+    std::function<void()> busy;
     /// After the work, with its SQLite result code.
     std::function<void(int)> after;
 };

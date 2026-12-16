@@ -9,12 +9,14 @@
 #include "bounded_store_seam.hpp"
 #include "bounded_store_worker.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -36,10 +38,16 @@ struct CloseDb {
     }
 };
 
+/// A lock wait ends this long before the call's deadline, so the SQLITE_BUSY answer is in time.
+constexpr std::chrono::milliseconds kBusyAnswerMargin{100};
+
 /// What the worker thread owns. `db` is last, so it closes while the rest is still there.
 struct Connection {
     const std::atomic<bool>* abandoned = nullptr;    ///< the worker's own flag
     std::shared_ptr<const detail::StoreHooks> hooks; ///< the running job's; null in production
+    std::chrono::milliseconds busy_timeout{0};
+    std::chrono::steady_clock::time_point busy_since; ///< when the current lock wait began
+    std::chrono::steady_clock::time_point answer_by;  ///< the running call's last retry
     std::unique_ptr<sqlite3, CloseDb> db;
 };
 
@@ -57,12 +65,35 @@ int stop_if_abandoned(void* context) noexcept {
     return connection->abandoned->load() ? 1 : 0;
 }
 
+/// SQLite calls this on the worker while another connection holds a lock it needs; non-zero tries
+/// again. It never tries again for a caller that has given up: the write would land after it.
+int wait_while_busy(void* context, int attempts) noexcept {
+    auto* connection = static_cast<Connection*>(context);
+    const auto now = std::chrono::steady_clock::now();
+    if (attempts == 0)
+        connection->busy_since = now;
+    const auto until =
+        std::min(connection->busy_since + connection->busy_timeout, connection->answer_by);
+    if (connection->hooks && connection->hooks->busy)
+        connection->hooks->busy();
+    if (now >= until)
+        return 0;
+    std::this_thread::sleep_for(std::min<std::chrono::steady_clock::duration>(
+        std::chrono::milliseconds{std::min(attempts + 1, 10)}, until - now));
+    return connection->abandoned->load() ? 0 : 1;
+}
+
 /// A job that runs `work` between the seam's hooks, unless the caller has given up meanwhile.
+/// `until` is the call's deadline.
 template <typename Work>
-Worker::Job hooked(std::shared_ptr<const detail::StoreHooks> hooks, Work work) {
-    return [hooks = std::move(hooks), work = std::move(work)](Connection& connection,
-                                                              const std::atomic<bool>& abandoned) {
+Worker::Job hooked(std::shared_ptr<const detail::StoreHooks> hooks,
+                   std::chrono::steady_clock::time_point until, Work work) {
+    return [hooks = std::move(hooks), until, work = std::move(work)](
+               Connection& connection, const std::atomic<bool>& abandoned) {
         connection.hooks = hooks;
+        connection.answer_by = until - kBusyAnswerMargin;
+        // Set for every call: a PRAGMA busy_timeout in an earlier one replaces the handler.
+        sqlite3_busy_handler(connection.db.get(), &wait_while_busy, &connection);
         if (hooks && hooks->before)
             hooks->before();
         const int rc = abandoned.load() ? SQLITE_INTERRUPT : work(connection);
@@ -81,6 +112,7 @@ int open_on_worker(Connection& connection, const std::atomic<bool>& abandoned,
                    const std::string& path, StoreOpenOptions options,
                    std::shared_ptr<std::atomic<int>> close_rc) {
     connection.abandoned = &abandoned;
+    connection.busy_timeout = std::chrono::milliseconds{options.busy_timeout_ms};
     // An empty path would make SQLite open a private temporary database, and an embedded NUL
     // would open a shorter path than the one given.
     if (path.empty() || path.find('\0') != std::string::npos)
@@ -94,7 +126,7 @@ int open_on_worker(Connection& connection, const std::atomic<bool>& abandoned,
         return rc;
     // Every 1000 virtual machine steps; no call from another thread touches the connection.
     sqlite3_progress_handler(raw, 1000, &stop_if_abandoned, &connection);
-    return sqlite3_busy_timeout(raw, options.busy_timeout_ms);
+    return SQLITE_OK;
 }
 
 /// The size of the -wal file beside the database SQLite opened.
@@ -311,7 +343,7 @@ StoreResult BoundedStore::exec(std::string_view sql, std::span<const StoreValue>
             return answer->sqlite_rc;
         };
         const BoundedStatus status =
-            impl_->worker->run(until, hooked(impl_->hooks, std::move(work)));
+            impl_->worker->run(until, hooked(impl_->hooks, until, std::move(work)));
         if (status == BoundedStatus::Completed)
             out = std::move(*answer);
         out.status = status;
@@ -333,7 +365,7 @@ StoreSize BoundedStore::wal_bytes(std::chrono::milliseconds deadline) {
             return SQLITE_OK;
         };
         const BoundedStatus status =
-            impl_->worker->run(until, hooked(impl_->hooks, std::move(work)));
+            impl_->worker->run(until, hooked(impl_->hooks, until, std::move(work)));
         if (status == BoundedStatus::Completed)
             out = std::move(*answer);
         out.status = status;
