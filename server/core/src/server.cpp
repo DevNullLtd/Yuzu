@@ -21487,17 +21487,18 @@ private:
                           "refused as unavailable",
                           "counter");
         metrics_.counter("yuzu_file_search_job_approval_unavailable_total");
-        metrics_.describe("yuzu_file_search_job_results_total",
-                          "Answers of GET /api/v1/file-search/jobs/{id}/results and the MCP tool "
-                          "get_file_search_job_results by result: served, "
-                          "or the refusal token (forensics_read_required, not_found, unavailable, "
-                          "audit_unavailable), or invalid_request for a refused query; an "
-                          "unwired route counts as unavailable. A refusal by the shared gate "
-                          "(authentication, a service-scoped token, an engine principal, "
-                          "Execution:Execute, a changed principal) is not counted here",
-                          "counter");
-        for (const auto result : {"served", "forensics_read_required", "not_found", "unavailable",
-                                  "audit_unavailable", "invalid_request"})
+        metrics_.describe(
+            "yuzu_file_search_job_results_total",
+            "Answers of GET /api/v1/file-search/jobs/{id}/results and the MCP tool "
+            "get_file_search_job_results by result: served, "
+            "or the refusal token (not_found, unavailable, "
+            "audit_unavailable), or invalid_request for a refused query; an "
+            "unwired route counts as unavailable. A refusal by the shared gate "
+            "(authentication, a service-scoped token, an engine principal, "
+            "Execution:Execute, Response:Read, a changed principal) is not counted here",
+            "counter");
+        for (const auto result :
+             {"served", "not_found", "unavailable", "audit_unavailable", "invalid_request"})
             metrics_.counter("yuzu_file_search_job_results_total", {{"result", result}});
         // The creator's CURRENT legacy admin role, read fresh and never cached (the read
         // schedule_arming makes). One copy for the two bindings below.

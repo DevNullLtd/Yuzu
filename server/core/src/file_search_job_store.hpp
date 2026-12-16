@@ -20,10 +20,10 @@
 /// terminal job holds no admission capacity. Job status changes only in
 /// `advance_job` and `finish_job`.
 ///
-/// `job_match` holds Forensics-tier rows. Its ONE reader is `read_results_page`, whose one caller
-/// is `FileSearchJobRunner::results` behind the read-time Forensics:Read gate; the store itself
-/// decides no authority. Failures are logged as SQLSTATE only, because a Postgres message can
-/// quote a row.
+/// `job_match` holds the jobs' match rows. Its ONE reader is `read_results_page`, whose one caller
+/// is `FileSearchJobRunner::results`, given the reader's `Response:Read` device scope; the store
+/// itself decides no authority. Failures are logged as SQLSTATE only, because a Postgres message
+/// can quote a row.
 ///
 /// Substrate contract (ADR-0008/0012): holds a `PgPool&`, runs its migration at
 /// construction on a pinned lease, schema-qualifies every runtime statement (the

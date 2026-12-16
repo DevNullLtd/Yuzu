@@ -1269,13 +1269,13 @@ TEST_CASE("openapi_spec_json(): the file search job operations are typed, closed
     for (const char* sentence :
          {"STORED role", "complete means every device settled", "not that every device answered",
           "decide on status and never on the counts", "no device pending or in flight",
-          "does not check Forensics:Read", "writes no audit row"})
+          "checks no other permission", "writes no audit row"})
         CHECK(status_text.find(sentence) != std::string::npos);
     for (const char* sentence : {"Stops new claims", "may still be sent", "job_cancelled", "needs Content-Length",
                                  "STORED role", "changed false"})
         CHECK(cancel_text.find(sentence) != std::string::npos);
     for (const char* sentence :
-         {"Forensics:Read grant", "forensics_read_required", "never an empty page", "STORED role",
+         {"and Response:Read", "Response:Read device scope", "never an empty page", "STORED role",
           "the same 404", "not_found", "unavailable", "audit_unavailable", "at most 4 MiB",
           "appears on both pages", "next_cursor", "gate on each device's state and coverage"})
         CHECK(results_text.find(sentence) != std::string::npos);

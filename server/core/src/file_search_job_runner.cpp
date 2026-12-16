@@ -27,8 +27,7 @@ namespace fsj = file_search_job;
 
 namespace {
 
-// The pair every slice dispatches, taken from the catalogue row that classifies
-// it and puts its stored rows in the Forensics tier.
+// The pair every slice dispatches, taken from the catalogue row that classifies it.
 constexpr const CommandCapability& kSliceCapability =
     capdecls::detail::kPluginActionCatalogueFileSearch[0];
 static_assert(kSliceCapability.action == "search", "a slice runs the search action");

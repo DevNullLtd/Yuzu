@@ -674,9 +674,9 @@ TEST_CASE(
 
     CHECK_FALSE(rig.run(&tools::results, json{{"job_id", "job-1"}, {"limit", 0}})->ok);
     CHECK(rig.counted("invalid_request") == 1.0);
-    rig.results_answer = std::unexpected(std::string("forensics_read_required"));
-    CHECK(rig.run(&tools::results, job_args())->reason == "forensics_read_required");
-    CHECK(rig.counted("forensics_read_required") == 1.0);
+    rig.results_answer = std::unexpected(std::string("not_found"));
+    CHECK(rig.run(&tools::results, job_args())->reason == "not_found");
+    CHECK(rig.counted("not_found") == 1.0);
 
     // A refused gate has written its answer: no port is called, so no job is looked up.
     Rig refused;

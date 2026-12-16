@@ -280,7 +280,6 @@ TEST_CASE("file search job routes: each refusal token has its status, retry hint
         {"invalid_targets", 400, false, false, ""},
         {"empty_targets", 400, false, false, ""},
         {"confirmation_required", 400, false, false, ""},
-        {"forensics_read_required", 403, false, false, "Forensics:Read"},
         {"file_retrieval_read_required", 403, false, false, "FileRetrieval:Read"},
         {"creator_not_administrator", 403, false, false, ""},
         {"approval_refused", 403, false, false, ""},
@@ -1544,9 +1543,9 @@ TEST_CASE("file search job routes: every results token is answered as the table 
         bool retry;
         bool audit_failed;
     };
-    for (const Expect& e : {Expect{"forensics_read_required", 403, false, false},
-                            Expect{"not_found", 404, false, false}, Expect{"unavailable", 503, true, false},
-                            Expect{"audit_unavailable", 503, true, true}}) {
+    for (const Expect& e :
+         {Expect{"not_found", 404, false, false}, Expect{"unavailable", 503, true, false},
+          Expect{"audit_unavailable", 503, true, true}}) {
         Rig rig;
         rig.results_answer = std::unexpected(std::string(e.token));
         INFO(e.token);
@@ -1559,9 +1558,6 @@ TEST_CASE("file search job routes: every results token is answered as the table 
         CHECK(results_count(rig, e.token) == 1.0);
         CHECK(results_count(rig, "served") == 0.0);
     }
-    Rig forbidden;
-    forbidden.results_answer = std::unexpected(std::string("forensics_read_required"));
-    CHECK(body_of(*forbidden.get(kResultsPath)).at("error").at("permission") == "Forensics:Read");
     Rig unavailable;
     unavailable.results_answer = std::unexpected(std::string("unavailable"));
     CHECK(unavailable.get(kResultsPath)->get_header_value("Retry-After") == "5");
@@ -1599,8 +1595,8 @@ TEST_CASE("file search job routes: the results counter has three exits and the g
             rig.second = token_session("mallory");
         INFO(refusal);
         CHECK(rig.get(kResultsPath)->status != 200);
-        for (const char* series : {"served", "invalid_request", "unavailable", "not_found",
-                                   "forensics_read_required", "audit_unavailable"})
+        for (const char* series :
+             {"served", "invalid_request", "unavailable", "not_found", "audit_unavailable"})
             CHECK(results_count(rig, series) == 0.0);
     }
     // No registry wired: nothing to count, and the answer is the same.
@@ -1616,7 +1612,8 @@ TEST_CASE("file search job routes: results serves stored text as data, never as 
           "[file_search_job][routes]") {
     Rig rig;
     FileSearchJobStore::ResultsPage page;
-    page.entries.push_back(results_entry("a1", 0, std::string("ab\xff\xfe") + "cd", "forensics_read_required"));
+    page.entries.push_back(
+        results_entry("a1", 0, std::string("ab\xff\xfe") + "cd", "audit_unavailable"));
     page.entries.push_back(results_entry("a1", 1, "not_found"));
     page.entries.push_back(results_entry("a2", -1, {}, "not_found"));
     rig.results_answer = page;
@@ -1625,7 +1622,7 @@ TEST_CASE("file search job routes: results serves stored text as data, never as 
     const json data = body_of(*res).at("data");
     CHECK(data.at("job_id") == "job-1");
     const json& first = data.at("devices").at(0);
-    CHECK(first.at("reason") == "forensics_read_required");
+    CHECK(first.at("reason") == "audit_unavailable");
     CHECK(first.at("rows").at(0).get<std::string>() == "ab\xEF\xBF\xBD\xEF\xBF\xBD" "cd");
     CHECK(first.at("rows").at(1) == "not_found");
     CHECK(data.at("devices").at(1).at("reason") == "not_found");
