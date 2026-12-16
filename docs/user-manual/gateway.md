@@ -1832,30 +1832,41 @@ is stopping is told nothing: another gateway can take the agent at once. Setting
 `register_retry_hint_ms` to 0 stops the field on every refusal; do not do that before a
 large enrolment. An agent of this release waits at least as long as it is told, plus a
 random part of up to a tenth of the wait, or of up to 3 s if that is longer, and never
-longer than 300 s. **Enroll a large fleet with agents of this release.** An agent that
-does not know the field first returns after 1 to 3 s, and the quick refusals then cost
-more than they save. Measured with 40,000 synthetic agents (a load generator that
-follows the field as the agent does, not the agent program) enrolling through two
-gateways and one server on one 16-core machine, eight enrollment tokens, all live after:
-110 and 111 s with agents that read the field, 242 to 312 s with agents that do not, 166
-and 186 s with the previous gateway. With the server stopped twice for 4 s during the
-enrolment: 111 s, and 231 s with the previous gateway. With one enrollment token: 336
-and 387 s (99.9% of the agents after 251 and 281 s), and 452 s (371 s) with the previous
-gateway. The server takes registrations that share one enrollment token one at a time,
-so use several tokens for a large enrolment.
+longer than 300 s.
+
+**Enroll a large fleet with agents of this release.** An agent that does not know the
+field first returns after 1 to 3 s, and the quick refusals then cost more than they
+save. Measured with 40,000 synthetic agents (a load generator that follows the field as
+the agent does, not the agent program) enrolling through two gateways and one server on
+one 16-core machine, eight enrollment tokens, all live after: 110 to 116 s with agents
+that read the field, 242 to 312 s with agents that do not, 166 and 186 s with the
+previous gateway. With the server stopped twice for 4 s during the enrolment: 110 and
+111 s, and 231 s with the previous gateway. With one enrollment token: 336 to 387 s (99%
+of the agents after 206 to 221 s), and 452 s (321 s) with the previous gateway. 100,000
+agents were not measured; at the same rates they would take about 5 minutes with eight
+tokens and about 14 to 16 minutes with one. The server takes registrations that share
+one enrollment token one at a time, so use several tokens for a large enrolment, each
+with enough uses (`max_uses`) for its share of the agents: for 40,000 agents and 8
+tokens at least 5,000 each, and some to spare.
 
 **Before a large enrolment.** Start every gateway first: an agent that is refused keeps
 its connection and returns to the same gateway, so one added later takes new agents
-only. Keep the calls within the time the gateway gives them: the number of gateways,
-times `upstream_register_concurrency` (48), times the time the server needs for one
-registration, should stay under about 3 s (with one enrollment token the server takes
-registrations one at a time, so the calls of all gateways wait for each other; at 5 ms
-each, 12 gateways are the limit). Above `upstream_rpc_timeout_ms` (5 s) calls time out
-although the server is working, and the circuit breaker opens. Use more tokens, lower
-`upstream_register_concurrency`, or raise `upstream_rpc_timeout_ms`. With
-`--agent-reregistration-proof=enforce` read "A new fleet" in the [upgrade
+only. Use at least 8 enrollment tokens for 40,000 agents. Keep the calls within the time
+the gateway gives them: the number of gateways, times `upstream_register_concurrency`
+(48), times the time the server needs for one registration, should stay under about 3 s.
+With one enrollment token, where the calls of all gateways wait for each other, the test
+machine needed 8 to 10 ms for one, so about 7 gateways are the limit there; with several
+tokens the server works on that many at once and the limit is higher. Above
+`upstream_rpc_timeout_ms` (5 s) calls time out although the server is working, and the
+circuit breaker opens: use more tokens or lower `upstream_register_concurrency`. Expect
+the alert `YuzuGatewayUpstreamSlow` when the enrolment lasts longer than about 5
+minutes: a line of agents that waits for the server looks the same as a slow server. No
+alert watches `yuzu_gw_upstream_permit_refused_total{reason="wait_too_long"}`, which
+rises during every large enrolment. While `yuzu_gw_agents_current` rises and the circuit
+breaker is closed, let it run. With `--agent-reregistration-proof=enforce` read "Agents
+whose first answer is lost" in the [upgrade
 guide](upgrading.md#behaviour-change-re-registering-an-already-enrolled-agent-can-require-proof-of-its-identity-wp01)
-too: an agent whose first answer is lost needs a token of its own.
+first.
 
 A request whose process
 is stopped (a reset stream, a closed connection) frees its permit or its place by
