@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -163,4 +164,133 @@ TEST_CASE("the per-process cap: at the cap nothing is missing, one past it says 
     const auto none = handles_of(files, 1, 2); // a pid with no File handle
     CHECK(none.handles.empty());
     CHECK_FALSE(none.more);
+}
+
+// ── one File handle's facts ─────────────────────────────────────────────────
+
+namespace {
+
+/// Every query answered, one link, the name given.
+WinFileFacts facts_of(std::uint32_t device, std::uint32_t standard = 0,
+                      std::u16string name = u"\\Device\\HarddiskVolume3\\a.txt") {
+    WinFileFacts f;
+    f.device_status = 0;
+    f.device_type = device;
+    f.standard_status = standard;
+    f.links = 1;
+    f.name_status = 0;
+    f.name = std::move(name);
+    return f;
+}
+
+struct Settled {
+    OpenDescriptor row;
+    bool name_cap{false};
+};
+
+Settled settle(const WinFileFacts& facts) {
+    DescriptorBudget budget;
+    detail::RowAccount account{budget};
+    Settled out;
+    out.row = settle_windows_row(8, facts, account);
+    out.name_cap = account.name_cap;
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("kind table: each kind from numeric facts", "[open_descriptors][agent]") {
+    using enum DescriptorKind;
+    CHECK(win_kind_of(facts_of(kWinDevDisk)) == file);
+    auto folder = facts_of(kWinDevDisk);
+    folder.directory = true;
+    CHECK(win_kind_of(folder) == directory);
+    CHECK(win_kind_of(facts_of(kWinDevNamedPipe)) == pipe);
+    CHECK(win_kind_of(facts_of(kWinDevNamedPipe, kNtNotImplemented)) == socket);
+    CHECK(win_kind_of(facts_of(0x15)) == device);                          // NUL
+    CHECK(win_kind_of(facts_of(0x50, kNtInvalidDeviceRequest)) == device); // console
+    CHECK(win_kind_of(facts_of(kWinDevMailslot)) == other);
+    CHECK(win_kind_of(facts_of(kWinDevUnknown)) == other);
+    CHECK(win_kind_of(facts_of(kWinDevNetworkFs)) == file);
+}
+
+TEST_CASE("kind table: what is not a socket and what is not a file", "[open_descriptors][agent]") {
+    using enum DescriptorKind;
+    CHECK(win_kind_of(facts_of(kWinDevNamedPipe, kNtInvalidDeviceRequest)) == other);
+    CHECK(win_kind_of(facts_of(0x12, kNtNotImplemented)) == device); // network device, no socket
+    CHECK(win_kind_of(facts_of(kWinDevDisk, kNtInvalidDeviceRequest)) == device); // a volume
+    CHECK(win_kind_of(facts_of(kWinDevDisk, kNtInvalidParameter)) == device);     // a raw disk
+    CHECK(win_kind_of(facts_of(kWinDevDisk, 0xC00000BB)) == other);
+}
+
+TEST_CASE("a type query that failed gives no kind and no name", "[open_descriptors][agent]") {
+    auto f = facts_of(kWinDevDisk);
+    f.device_status = kNtNotImplemented;
+    const auto got = settle(f);
+    CHECK(got.row.kind == DescriptorKind::other);
+    CHECK(got.row.name.error() == FieldCause::unreadable);
+    CHECK(got.row.link_state == LinkState::unknown);
+    // Facts nobody filled read as nothing answered.
+    CHECK(settle(WinFileFacts{}).row.kind == DescriptorKind::other);
+    CHECK(settle(WinFileFacts{}).row.name.error() == FieldCause::unreadable);
+}
+
+TEST_CASE("a disk file whose name says NamedPipe or Afd stays a file",
+          "[open_descriptors][agent]") {
+    for (const char16_t* name : {u"\\Device\\HarddiskVolume3\\NamedPipe\\x", u"\\Device\\Afd"}) {
+        const auto got = settle(facts_of(kWinDevDisk, 0, name));
+        CHECK(got.row.kind == DescriptorKind::file);
+    }
+}
+
+TEST_CASE("name: the cap, a buffer that overflowed and an unpaired surrogate",
+          "[open_descriptors][agent]") {
+    const auto at_cap = settle(facts_of(kWinDevDisk, 0, std::u16string(kDescriptorNameCap, u'a')));
+    CHECK((at_cap.row.name == std::string(kDescriptorNameCap, 'a')));
+    CHECK_FALSE(at_cap.name_cap);
+    const auto past =
+        settle(facts_of(kWinDevDisk, 0, std::u16string(kDescriptorNameCap + 1, u'a')));
+    CHECK(past.row.name.error() == FieldCause::oversized);
+    CHECK(past.name_cap);
+    for (const std::uint32_t status :
+         {kNtBufferOverflow, kNtBufferTooSmall, kNtInfoLengthMismatch}) {
+        auto f = facts_of(kWinDevDisk);
+        f.name_status = status;
+        CHECK(settle(f).row.name.error() == FieldCause::oversized);
+        CHECK(settle(f).name_cap);
+    }
+    const std::u16string lone{u'a', char16_t{0xD800}, u'b'};
+    CHECK((settle(facts_of(kWinDevDisk, 0, lone)).row.name == std::string{"a\xEF\xBF\xBD"
+                                                                          "b"}));
+}
+
+TEST_CASE("name: an anonymous pipe has none, any other failed name has a cause",
+          "[open_descriptors][agent]") {
+    auto f = facts_of(kWinDevNamedPipe, 0, u"");
+    f.name_status = kNtObjectPathInvalid;
+    CHECK((settle(f).row.name == std::string{}));
+    f.device_type = kWinDevDisk;
+    CHECK(settle(f).row.name.error() == FieldCause::unreadable);
+    f.name_status = 0xC0000022;
+    f.name_win32 = kWinAccessDenied;
+    CHECK(settle(f).row.name.error() == FieldCause::permission_denied);
+}
+
+TEST_CASE("link state is a file's or a directory's, and there is no object id",
+          "[open_descriptors][agent]") {
+    auto f = facts_of(kWinDevDisk);
+    CHECK(settle(f).row.link_state == LinkState::linked);
+    f.delete_pending = true;
+    CHECK(settle(f).row.link_state == LinkState::unlinked);
+    f.delete_pending = false;
+    f.links = 0;
+    CHECK(settle(f).row.link_state == LinkState::unlinked);
+    for (const auto& g : {facts_of(kWinDevNamedPipe), facts_of(kWinDevNamedPipe, kNtNotImplemented),
+                          facts_of(0x15)}) {
+        const auto got = settle(g);
+        CHECK(got.row.link_state == LinkState::unknown);
+        CHECK(got.row.object_id == 0);
+    }
+    CHECK(settle(f).row.number == 8);
+    CHECK(settle(f).row.object_id == 0);
 }

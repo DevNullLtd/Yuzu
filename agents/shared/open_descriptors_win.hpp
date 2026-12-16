@@ -18,6 +18,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -129,6 +130,105 @@ inline WinPidHandles handles_of(const WinFileHandles& all, std::uint32_t pid,
     const auto range = std::ranges::equal_range(all.entries, pid, {}, &WinHandleEntry::pid);
     const std::size_t count = range.size();
     return {{range.begin(), std::min(count, per_process_cap)}, count > per_process_cap};
+}
+
+// ── one File handle's facts ─────────────────────────────────────────────────
+
+/// The NTSTATUS values the listing tells apart. A type mismatch and an invalid handle convert to
+/// one Win32 code, so a raw status is what separates them.
+inline constexpr std::uint32_t kNtUnsuccessful = 0xC0000001, kNtNotImplemented = 0xC0000002,
+                               kNtInfoLengthMismatch = 0xC0000004, kNtInvalidParameter = 0xC000000D,
+                               kNtInvalidDeviceRequest = 0xC0000010, kNtBufferTooSmall = 0xC0000023,
+                               kNtObjectPathInvalid = 0xC0000039, kNtBufferOverflow = 0x80000005;
+
+/// The FILE_DEVICE_* values the kind table reads.
+inline constexpr std::uint32_t kWinDevCdRom = 0x02, kWinDevCdRomFs = 0x03, kWinDevDisk = 0x07,
+                               kWinDevDiskFs = 0x08, kWinDevMailslot = 0x0C,
+                               kWinDevNamedPipe = 0x11, kWinDevNetworkFs = 0x14,
+                               kWinDevUnknown = 0x22, kWinDevVirtualDisk = 0x24;
+
+/// What the queries on one duplicated handle answered: each query's raw NTSTATUS and its Win32
+/// code. The name is asked for only when the type query answered. A query not made reads as failed.
+struct WinFileFacts {
+    std::uint32_t device_status{kNtUnsuccessful}; ///< the device type query
+    std::uint32_t device_win32{0};
+    std::uint32_t device_type{0};
+    std::uint32_t standard_status{kNtUnsuccessful}; ///< the standard information query
+    std::uint32_t standard_win32{0};
+    bool directory{false};
+    bool delete_pending{false};
+    std::uint32_t links{0};
+    std::uint32_t name_status{kNtUnsuccessful}; ///< the object name query
+    std::uint32_t name_win32{0};
+    std::u16string name{}; ///< owned: it outlives the probe that read it
+};
+
+/// The kind from numbers only, never from the name. A socket is the named-pipe device type whose
+/// standard query answers "not implemented". A disk object that refuses the standard query is a
+/// volume or a raw disk: a device, not a file. What the facts cannot separate is `other`.
+constexpr DescriptorKind win_kind_of(const WinFileFacts& facts) {
+    using enum DescriptorKind;
+    if (facts.device_status != 0)
+        return other;
+    switch (facts.device_type) {
+    case kWinDevNamedPipe:
+        if (facts.standard_status == 0)
+            return pipe;
+        return facts.standard_status == kNtNotImplemented ? socket : other;
+    case kWinDevMailslot:
+    case kWinDevUnknown:
+        return other;
+    case kWinDevCdRom:
+    case kWinDevCdRomFs:
+    case kWinDevDisk:
+    case kWinDevDiskFs:
+    case kWinDevNetworkFs:
+    case kWinDevVirtualDisk:
+        if (facts.standard_status == 0)
+            return facts.directory ? directory : file;
+        return facts.standard_status == kNtInvalidDeviceRequest ||
+                       facts.standard_status == kNtInvalidParameter
+                   ? device
+                   : other;
+    default:
+        return device;
+    }
+}
+
+/// One row from a handle's facts. A name past the name cap in UTF-8, or one that overflowed the
+/// query's buffer, is `oversized` and marks the account. An anonymous pipe has no name: empty by
+/// proof. There is no object id: the kernel object address is not one to report.
+inline OpenDescriptor settle_windows_row(std::uint64_t number, const WinFileFacts& facts,
+                                         detail::RowAccount& account) {
+    OpenDescriptor row;
+    row.number = number;
+    row.kind = win_kind_of(facts);
+    if (facts.device_status != 0) { // no name was asked for
+        row.name = std::unexpected(win_cause(facts.device_win32));
+        return row;
+    }
+    if (row.kind == DescriptorKind::file || row.kind == DescriptorKind::directory)
+        row.link_state =
+            facts.delete_pending || facts.links == 0 ? LinkState::unlinked : LinkState::linked;
+
+    bool oversized = facts.name_status == kNtBufferOverflow ||
+                     facts.name_status == kNtBufferTooSmall ||
+                     facts.name_status == kNtInfoLengthMismatch;
+    std::string text;
+    if (facts.name_status == 0) {
+        text = binary_header::utf16_to_utf8(facts.name);
+        oversized = text.size() > kDescriptorNameCap;
+    }
+    if (oversized) {
+        row.name = std::unexpected(FieldCause::oversized);
+        account.name_cap = true;
+    } else if (facts.name_status == 0 ||
+               (row.kind == DescriptorKind::pipe && facts.name_status == kNtObjectPathInvalid)) {
+        row.name = std::move(text);
+    } else {
+        row.name = std::unexpected(win_cause(facts.name_win32));
+    }
+    return row;
 }
 
 } // namespace yuzu::shared
