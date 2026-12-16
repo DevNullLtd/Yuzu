@@ -409,7 +409,7 @@ def store_problems(store_srcs):
     header, source = (blank(store_srcs[rel]) for rel in STORE_UNIT)
     found = [f"{STORE_UNIT[0]}: an exported store call takes {m[1]!r}: no std::function and no default argument "
              "(ADR-3008 D5)" for m in STORE_SIGNATURE.finditer(header)]
-    found += [f"{STORE_UNIT[1]}: exec does not copy `{name}` for its worker (ADR-3008 D3)"
+    found += [f"{STORE_UNIT[1]}: a store job does not copy `{name}` for its worker (ADR-3008 D3)"
               for name, pattern in STORE_COPIES if not pattern.search(source)]
     return found
 
