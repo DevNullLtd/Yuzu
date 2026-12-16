@@ -100,7 +100,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "resumable sorted depth-first search of the requested root, one slice per call, through no-follow "
          "directory opens; the mount table from getmntinfo_r_np decides which mounts are searched, and a "
-         "root of /, of * or on the data volume adds one bounded agent-core read of the verified firmlinks; the "
+         "root of / or * adds one bounded agent-core read of the verified firmlinks; the "
          "extents of every matched regular file from F_LOG2PHYS_EXT; dataless files are never "
          "materialised; matched files are opened and read only when a version filter asks, by one bounded "
          "agent-core read of the executable header",
@@ -108,7 +108,8 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "rule, so a case-sensitive volume can over-match, and a directory spelled as a share in another case is not "
          "entered (a network_mount gap); folders protected by the system's privacy "
          "controls are permission-denied gaps; a search rooted at / or * reaches the data volume through its "
-         "firmlinks and searches the part of that volume no firmlink names, each file once, and when the "
+         "firmlinks and searches the part of that volume no firmlink names, each file once (a root on the data "
+         "volume reads the firmlink list too), and when the "
          "verified firmlinks are not read in time the data volume reads firmlinks_only and the verdict "
          "partial; the volumes of one APFS container are one unit, an APFS snapshot of a volume that "
          "does not hold the root is refused (snapshot), and so is a removable volume or attached disk image "
