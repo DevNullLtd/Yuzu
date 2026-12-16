@@ -144,6 +144,9 @@ open_stream_is_recovered() ->
     #{owner := Owner, session := S, home := Home, relay := Relay, conn := Conn} =
         start_relayed(Id),
     TKill = erlang:monotonic_time(microsecond),
+    %% The gateway owes this agent a replay: a recovered session is the same stream, which
+    %% the agent will not resend on, so the row stays.
+    ok = yuzu_gw_guardian_store:mark_owed(Id, erlang:monotonic_time(millisecond)),
     exit(Owner, kill),
     %% DISCONNECTED, then the session presented again, then CONNECTED again,
     %% with the same session id and the same stream home.
@@ -163,6 +166,7 @@ open_stream_is_recovered() ->
                                                     plugin => <<"p">>, action => <<"a">>},
                                              #{}),
     ?assertEqual(ok, wait_until(fun() -> frames_with(Conn, <<"or-cmd-1">>) > 0 end, ?PROMPT_MS)),
+    ?assertMatch(#{state := owed}, yuzu_gw_guardian_store:owed(Id)),
     ?assertEqual([recovered], outcomes()).
 
 %% The owner keeps the hostname alone, so a restarted owner must
@@ -195,10 +199,13 @@ gone_stream_is_not_resurrected() ->
     Id = <<"or-gone">>,
     %% A stand-in stream that ends when its owner dies (no re-attach).
     #{owner := Owner, session := S} = start_with_stream(Id, fun mortal_stream/1),
+    ok = yuzu_gw_guardian_store:mark_owed(Id, erlang:monotonic_time(millisecond)),
     exit(Owner, kill),
     ?assertEqual(ok, wait_until(fun() -> notices(S, 'DISCONNECTED') =/= [] end, ?PROMPT_MS)),
     ?assertEqual(ok, wait_until(fun() -> children() =:= [] end, ?PROMPT_MS)),
     timer:sleep(300),
+    %% the restarted owner ended the session (plan v2 3.2): its owed row goes with it
+    ?assertEqual(none, yuzu_gw_guardian_store:owed(Id)),
     ?assertEqual(1, length(notices(S, 'DISCONNECTED'))),
     ?assertEqual(1, length(notices(S, 'CONNECTED'))),
     ?assertEqual([], presented(Id, S)),

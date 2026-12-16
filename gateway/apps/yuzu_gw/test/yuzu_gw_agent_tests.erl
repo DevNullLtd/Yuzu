@@ -91,6 +91,12 @@ agent_test_() ->
        fun signal_for_no_session_and_only_two_signals/0},
       {"plan 3.10: an old agent's answer to a signal is dropped and counted, never forwarded upstream; a real command with such an id still completes",
        fun signal_reply_is_dropped_not_forwarded/0},
+      {"plan 3.2: a new session clears the owed row an earlier one of the agent left (a reconnect resends the agent's copy)",
+       fun new_session_clears_the_owed_row/0},
+      {"plan 3.2: the end of the session clears its owed row, so the owed gauge falls",
+       fun session_end_clears_the_owed_row/0},
+      {"plan 3.2: a superseded session ending later does not clear the row of the live session",
+       fun superseded_session_end_keeps_the_new_rows/0},
       {"stream handler death triggers disconnect", fun stream_handler_death/0},
       {"stream handler death in connecting state", fun stream_handler_death_connecting/0},
       {"HA WS-4 4.4: reannounce for the CURRENT session re-sends CONNECTED",
@@ -408,6 +414,78 @@ signal_reply_is_dropped_not_forwarded() ->
                                <- meck:history(telemetry)]),
     meck:delete(yuzu_gw_upstream, forward_guardian_message, 2),
     stop_agent(Pid).
+
+%% The hold table is owned by a helper process, as the supervisor owns it in production.
+with_store(Fun) ->
+    Test = self(),
+    Owner = spawn(fun() ->
+        yuzu_gw_guardian_store:delete_table(),
+        ok = yuzu_gw_guardian_store:ensure_table(),
+        Test ! {store_ready, self()},
+        receive stop -> ok end
+    end),
+    receive {store_ready, Owner} -> ok after 5000 -> ?assert(false, store_not_ready) end,
+    try Fun()
+    after
+        MRef = monitor(process, Owner),
+        Owner ! stop,
+        receive {'DOWN', MRef, process, Owner, _} -> ok after 5000 -> ok end
+    end.
+
+owed_state(AgentId) ->
+    case yuzu_gw_guardian_store:owed(AgentId) of
+        none          -> none;
+        #{state := S} -> S
+    end.
+
+new_session_clears_the_owed_row() ->
+    with_store(fun() ->
+        ok = yuzu_gw_guardian_store:mark_owed(<<"own-1">>, 0),
+        ?assertEqual(1, yuzu_gw_guardian_store:owed_count()),
+        {Pid, _} = start_agent(<<"own-1">>, self()),
+        ?assertEqual(none, owed_state(<<"own-1">>)),
+        ?assertEqual(0, yuzu_gw_guardian_store:owed_count()),
+        stop_agent(Pid)
+    end).
+
+session_end_clears_the_owed_row() ->
+    with_store(fun() ->
+        [begin
+             {Pid, AgentId} = start_agent(Id, self()),
+             ok = yuzu_gw_guardian_store:mark_owed(AgentId, 0),
+             ?assertEqual(owed, owed_state(AgentId)),
+             End(Pid),
+             ok = wait_for_death(Pid, 2000),
+             ?assertEqual(none, owed_state(AgentId))
+         end || {Id, End} <- [{<<"own-2">>, fun(P) -> P ! stream_closed end},
+                              {<<"own-3">>, fun(P) -> P ! {stream_error, boom} end},
+                              {<<"own-4">>, fun(P) -> yuzu_gw_agent:disconnect(P) end}]],
+        %% a replayed row too
+        {Pid5, Id5} = start_agent(<<"own-5">>, self()),
+        ok = yuzu_gw_guardian_store:mark_owed(Id5, 0),
+        ok = yuzu_gw_guardian_store:set_replayed(Id5, 1),
+        Pid5 ! stream_closed,
+        ok = wait_for_death(Pid5, 2000),
+        ?assertEqual(none, owed_state(Id5)),
+        ?assertEqual(0, yuzu_gw_guardian_store:owed_count())
+    end).
+
+%% The older session of an agent that reconnected keeps running after the registry stops
+%% routing the agent to it; when it ends it must not delete a row marked for the new one.
+superseded_session_end_keeps_the_new_rows() ->
+    with_store(fun() ->
+        {Old, AgentId} = start_agent(<<"own-6">>, self()),
+        {New, AgentId} = start_agent(<<"own-6">>, self()),
+        ?assertNotEqual(Old, New),
+        ok = yuzu_gw_guardian_store:mark_owed(AgentId, 0),
+        Old ! stream_closed,
+        ok = wait_for_death(Old, 2000),
+        ?assertEqual(owed, owed_state(AgentId)),
+        ?assert(is_process_alive(New)),
+        New ! stream_closed,
+        ok = wait_for_death(New, 2000),
+        ?assertEqual(none, owed_state(AgentId))
+    end).
 
 stops_on_close() ->
     {Pid, AgentId} = start_agent(<<"soc-1">>, self()),

@@ -381,6 +381,10 @@ registering(internal, {register, ConnKey, Ack},
             %% The cross-node lookup group, joined here and not by the registry
             %% (yuzu_gw_registry's module doc).
             ok = yuzu_gw_registry:join_agent_group(AgentId),
+            %% A new session is a reconnect: the agent resends its own copy of what it
+            %% holds when its stream starts, so a row left by an earlier session of it
+            %% (this node still owed it a replay) has no use (plan v2 3.2).
+            ok = yuzu_gw_guardian_store:clear_owed(AgentId),
             %% Recorded before the notice is cast: a successor of an owner
             %% killed in between sends a DISCONNECTED, never leaves a session
             %% the server thinks is connected.
@@ -524,6 +528,7 @@ give_up(#data{agent_id = AgentId, session_id = SessionId, stream_pid = StreamPid
         Outcome, Why) ->
     _ = yuzu_gw_registry:leave_agent_group(AgentId),
     yuzu_gw_registry:deregister_agent(AgentId, self(), SessionId),
+    clear_owed_row(AgentId),
     case StreamPid of
         undefined -> ok;
         _         -> StreamPid ! close_stream
@@ -1060,8 +1065,23 @@ do_cleanup(#data{agent_id = AgentId, session_id = SessionId, owner_key = Key} = 
     %% under a newer session, only this session's index entry goes.
     _ = yuzu_gw_registry:leave_agent_group(AgentId),
     yuzu_gw_registry:deregister_agent(AgentId, self(), SessionId),
+    clear_owed_row(AgentId),
     fail_pending(Data),
     announce_disconnected(Data, normal).
+
+%% The session ended for good: the gateway no longer owes this agent a replay on this
+%% session, and a reconnect resends the agent's own copy (plan v2 3.2), so the owed row
+%% goes, which is what lets the owed gauges fall. Fenced like the deregistration above:
+%% a session that a newer one of the same agent superseded ends later than the newer
+%% one starts, and its row (the agent's, marked for the live session) is not its to
+%% delete. Called after the deregistration, so a session of this agent that the registry
+%% still routes is another process's.
+clear_owed_row(AgentId) ->
+    Self = self(),
+    case yuzu_gw_registry:lookup_local_session(AgentId) of
+        {ok, {Other, _SessionId}} when Other =/= Self -> ok;
+        _                                              -> yuzu_gw_guardian_store:clear_owed(AgentId)
+    end.
 
 %% Notify pending command waiters that the agent disconnected, and notify the
 %% router so it can complete fanout tracking.
