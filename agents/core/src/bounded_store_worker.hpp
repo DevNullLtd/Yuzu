@@ -10,6 +10,10 @@
  * owns everything it touches, because it can outlive the caller's frame. A job that returns false
  * is the last one: the thread destroys the context, then answers. The mutex guards flags only and
  * is never held while a job or the context's destructor runs.
+ *
+ * A caller never waits past its deadline. One that gives up on a running job, or a job that throws,
+ * ends the worker for good: later calls answer Abandoned, and the thread destroys the context when
+ * the job returns. Completed or TimedOut is decided once, under the mutex.
  */
 
 #include <atomic>
@@ -25,6 +29,9 @@
 
 namespace yuzu::agent::detail {
 
+/// At this many workers a caller gave up on that have not exited yet, no new worker starts.
+inline constexpr int kMaxAbandonedStoreWorkers = 4;
+inline std::atomic<int> g_abandoned_store_workers{0};
 /// Workers whose context is not destroyed yet, process-wide.
 inline std::atomic<int> g_live_store_workers{0};
 
@@ -33,14 +40,18 @@ inline constexpr auto kDetachedThread = [](auto body) { std::thread{std::move(bo
 
 template <typename Context> class StoreWorker {
 public:
-    /// Returns false when no further job follows.
-    using Job = std::function<bool(Context&)>;
+    /// Returns false when no further job follows. `abandoned` turns true when the caller has
+    /// given up on this worker.
+    using Job = std::function<bool(Context&, const std::atomic<bool>& abandoned)>;
 
     /// Starts the thread through `launch`, which runs the body it is given on a new thread. A
-    /// setup that throws (allocation, thread start) is Rejected and leaves nothing behind.
+    /// setup that throws (allocation, thread start) is Rejected and leaves nothing behind. At the
+    /// abandoned-worker cap the answer is Abandoned and nothing starts.
     template <typename Launch>
     [[nodiscard]] static BoundedStatus start(std::shared_ptr<StoreWorker>& out,
                                              Launch launch) noexcept {
+        if (g_abandoned_store_workers.load() >= kMaxAbandonedStoreWorkers)
+            return BoundedStatus::Abandoned;
         try {
             auto self = std::make_shared<StoreWorker>();
             launch([self, live = std::make_unique<Live>()]() mutable noexcept {
@@ -53,27 +64,33 @@ public:
         }
     }
 
-    /// Runs `job` on the worker, after any job already there. Busy: the turn was not obtained by
-    /// `until` and nothing ran. Rejected: the worker takes no more jobs, and the job did not run.
-    /// TimedOut: the job threw.
+    /// Runs `job` on the worker, after any job already there; `until` bounds the wait for the turn
+    /// and the job together. Busy: the turn was not obtained in time and nothing ran. Rejected: the
+    /// worker takes no more jobs, and the job did not run. TimedOut: no answer (the deadline
+    /// passed, or the job threw). Abandoned: an earlier call was TimedOut, so the job did not run.
     [[nodiscard]] BoundedStatus run(std::chrono::steady_clock::time_point until, Job job) {
         std::unique_lock lock{mtx_};
-        cv_.wait_until(lock, until, [this] { return stop_ || !busy_; });
+        cv_.wait_until(lock, until, [this] { return stop_ || abandoned_ || !busy_; });
         if (stop_)
             return BoundedStatus::Rejected;
-        if (busy_)
+        if (abandoned_)
+            return BoundedStatus::Abandoned;
+        // A spent budget on a free worker starts nothing either.
+        if (busy_ || std::chrono::steady_clock::now() >= until)
             return BoundedStatus::Busy;
         job_ = std::move(job);
         busy_ = true;
         done_ = false;
-        threw_ = false;
         cv_.notify_all();
-        cv_.wait(lock, [this] { return done_ || exited_; });
-        if (!done_)
-            return BoundedStatus::Rejected;
+        cv_.wait_until(lock, until, [this] { return done_; });
+        if (!done_) {
+            give_up_locked();
+            return BoundedStatus::TimedOut;
+        }
         busy_ = false;
         cv_.notify_all();
-        return threw_ ? BoundedStatus::TimedOut : BoundedStatus::Completed;
+        // Set here only by a job that threw.
+        return abandoned_ ? BoundedStatus::TimedOut : BoundedStatus::Completed;
     }
 
     /// Tells the worker to destroy its context and exit. Never waits.
@@ -97,10 +114,19 @@ private:
         Live& operator=(const Live&) = delete;
     };
 
+    void give_up_locked() noexcept {
+        abandoned_ = true;
+        if (!exited_) {
+            counted_ = true;
+            ++g_abandoned_store_workers;
+        }
+        cv_.notify_all();
+    }
+
     Job next_job() {
         std::unique_lock lock{mtx_};
-        cv_.wait(lock, [this] { return job_ || stop_; });
-        if (stop_)
+        cv_.wait(lock, [this] { return job_ || stop_ || abandoned_; });
+        if (stop_ || abandoned_)
             return nullptr;
         return std::exchange(job_, nullptr);
     }
@@ -114,12 +140,13 @@ private:
                 bool keep = false;
                 bool threw = false;
                 try {
-                    keep = job(context);
+                    keep = job(context, abandoned_);
                 } catch (...) {
                     threw = true;
                 }
                 const std::lock_guard lock{mtx_};
-                threw_ = threw;
+                if (threw)
+                    abandoned_ = true;
                 if (!keep) {
                     last = true;
                     break;
@@ -129,8 +156,11 @@ private:
             }
         }
         const std::lock_guard lock{mtx_};
+        if (counted_)
+            --g_abandoned_store_workers;
         if (last) {
-            stop_ = true;
+            if (!abandoned_)
+                stop_ = true; // a normal last job: later calls are Rejected
             done_ = true;
         }
         exited_ = true;
@@ -142,8 +172,9 @@ private:
     Job job_;
     bool busy_ = false;
     bool done_ = false;
-    bool threw_ = false;
     bool stop_ = false;
+    std::atomic<bool> abandoned_{false}; // written under mtx_, read by the running job without it
+    bool counted_ = false;
     bool exited_ = false;
 };
 
