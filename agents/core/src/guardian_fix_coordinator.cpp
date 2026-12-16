@@ -12,6 +12,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <list>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -250,7 +251,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     TimePoint next_prune{};
     std::map<std::uint64_t, Job> jobs;
     std::set<std::pair<IoClass, std::string>> busy_keys;
-    std::deque<Record> pending;
+    std::list<Record> pending; ///< a list: flush() takes the head and puts it back
     std::optional<TimePoint> report_retry_at;
     std::uint64_t next_job{0};
 
@@ -934,8 +935,11 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         }
         report_retry_at.reset();
         while (!pending.empty()) {
-            Record r = std::move(pending.front());
-            pending.pop_front();
+            // Made before the splice, so a record put back below costs no allocation and
+            // cannot be lost to one.
+            std::list<Record> offered;
+            offered.splice(offered.begin(), pending, pending.begin());
+            Record& r = offered.front();
             state.unlock();
             bool stored = false;
             try {
@@ -951,7 +955,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                         return o.stalled && o.rule_id == r.rule_id && o.generation == r.generation;
                     });
                 if (!r.stalled || (!anew && stall_true(r)))
-                    pending.push_front(std::move(r));
+                    pending.splice(pending.begin(), offered);
                 report_retry_at = now + cfg.retry_delay;
                 trim_pending();
                 return;
@@ -1346,8 +1350,10 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             // allocates nothing, and before the wait below ends, so that an edited
             // generation of the job's own rule is marked too.
             for (auto& [rule_id, r] : rules)
-                if ((r.waiting || r.dirty) && r.stall == Stall::None && class_of(r) == j.cls &&
-                    r.target == j.target && !own_unreturned(rule_id, r.generation))
+                // Not one that has read compliant since: `dirty` outlives that verdict.
+                if ((r.waiting || r.dirty) && r.last_verdict != ComplianceVerdict::Compliant &&
+                    r.stall == Stall::None && class_of(r) == j.cls && r.target == j.target &&
+                    !own_unreturned(rule_id, r.generation))
                     r.stall = Stall::Owed;
             // A rule moved off this target waited for the write: the wait ends here.
             if (const auto rit = rules.find(j.rule_id); rit != rules.end() && rit->second.waiting) {

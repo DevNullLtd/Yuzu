@@ -2260,3 +2260,29 @@ TEST_CASE("fix coordinator: held reports take none of the backlog cap", "[guardi
     REQUIRE(yuzu::test::spin_until(
         [&] { return rig.port->record_count() == 4 && rig.port->stall_count() == 4; }));
 }
+
+TEST_CASE("fix coordinator: a rule that reads compliant before the deadline is not held",
+          "[guardian][fix]") {
+    Rig rig;
+    for (FixSignal s : {drift(rig, "a"), drift(rig, "z")}) {
+        s.verdict = ComplianceVerdict::Compliant;
+        rig.send(s);
+    }
+    rig.actions->set_read_hold("z");
+    // a writes and returns, z hangs in its read: the pass keeps a's job.
+    REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead&) {}));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->reading.load() >= 1; }));
+    rig.feed({drift(rig, "a")}); // seen while its own job is open
+    auto fine = drift(rig, "a");
+    fine.verdict = ComplianceVerdict::Compliant;
+    rig.feed({fine});
+    auto marker = drift(rig, "m"); // another key and value: handled after those two
+    on_key(marker, "key-m");
+    rig.feed({marker});
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->record_count() >= 1; }));
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    rig.feed({drift(rig, "c")}); // refused by a's unfinished pass, so named
+    REQUIRE(yuzu::test::spin_until([&] { return times(rig.port->stalled_ids(), "c") == 1; }));
+    CHECK(times(rig.port->stalled_ids(), "a") == 0);
+}

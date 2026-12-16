@@ -81,7 +81,8 @@ public:
         std::chrono::milliseconds fixer_stall{5000};
         std::size_t max_fixers{64}; ///< keys beyond it share one overflow thread
         std::chrono::milliseconds prune_interval{30000}; ///< how often withdrawn rules are dropped
-        std::size_t max_pending_records{256}; ///< refused records kept; oldest dropped beyond it
+        std::size_t max_pending_records{256}; ///< refused drift and result records kept, oldest
+                                              ///< dropped beyond it; stall reports not counted
     };
     using Clock = std::function<std::chrono::steady_clock::time_point()>;
 
