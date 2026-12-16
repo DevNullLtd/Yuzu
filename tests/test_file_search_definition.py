@@ -97,7 +97,7 @@ class FileSearchDefinitionParameters(unittest.TestCase):
         self.assertEqual(props["root"]["validation"]["maxLength"],
                          _int_constant(PLUGIN_SRC / "file_search_rows.hpp", "kMaxRootBytes"))
         self.assertEqual(props["pattern"]["validation"]["maxLength"],
-                         _int_constant(SHARED / "file_search_query.hpp", "kMaxPatternBytes"))
+                         _int_constant(SHARED / "file_search_regex.hpp", "kMaxPatternBytes"))
         # The filters' bounds are the grammar's own, in the query header.
         self.assertEqual(props["version"]["validation"]["maxLength"],
                          _int_constant(SHARED / "file_search_query.hpp", "kMaxVersionFilterBytes"))
