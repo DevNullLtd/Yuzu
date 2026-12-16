@@ -418,7 +418,7 @@ jobs:
       # raw caller path (the refusal is Windows-only code, so this pins the shape on every host).
       # Also registered in tests/meson.build for local `meson test --suite docs` parity.
       - name: filesystem exists has no raw-path fallback
-        run: python3 tests/test_filesystem_exists_no_raw_fallback_lexical.py
+        run: python3 tests/test_files_exists_no_raw_fallback_lexical.py
 
       # Per-family seam-enforcement scaffold (ADR-0031 migration step 3, WS-A4
       # item 1): a family's presentation/handler TUs must not reach a store

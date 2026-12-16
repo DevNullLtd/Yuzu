@@ -5,7 +5,7 @@ import pathlib
 import re
 import unittest
 
-SRC = pathlib.Path(__file__).resolve().parents[1] / "agents/plugins/filesystem/src/filesystem_plugin.cpp"
+SRC = pathlib.Path(__file__).resolve().parents[1] / "agents/plugins/files/src/filesystem_plugin.cpp"
 
 
 class ExistsNoRawFallback(unittest.TestCase):

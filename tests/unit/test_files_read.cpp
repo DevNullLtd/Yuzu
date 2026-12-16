@@ -1,5 +1,5 @@
 /**
- * test_filesystem_read.cpp — Unit tests for filesystem plugin read action
+ * test_files_read.cpp — Unit tests for filesystem plugin read action
  *
  * Tests the path validation and read parameter logic.
  * Actual plugin read is tested via integration; these unit tests
@@ -56,7 +56,7 @@ std::string validate_path(std::string_view raw_path, std::string_view base_dir) 
 }
 
 // Every fixture below lives under ONE process-salted base dir — same
-// rationale as test_filesystem_actions.cpp: the fixed literal names stay,
+// rationale as test_files_actions.cpp: the fixed literal names stay,
 // but concurrent CI jobs on a shared-identity box no longer collide (#1883).
 // NOTE for "validate_path outside base_dir": TempFile and TempDir become
 // SIBLINGS under this base, which the canonical-prefix check still correctly

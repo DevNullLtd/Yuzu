@@ -1,9 +1,9 @@
 /**
- * test_filesystem_find_by_hash_dispatcher.cpp -- loads the ACTUAL built filesystem plugin via
+ * test_files_find_by_hash_dispatcher.cpp -- loads the ACTUAL built filesystem plugin via
  * PluginHandle::load and drives `find_by_hash` through yuzu::agent::LocalDispatcher (#5624), so
  * the real shell around the walk core runs on the build host: the parameter and root checks, the
  * real per-OS hasher and readability probe, the row order, the trailer and the typed result
- * status. test_filesystem_find_by_hash.cpp covers the walk core and its bounds with fakes.
+ * status. test_files_find_by_hash.cpp covers the walk core and its bounds with fakes.
  *
  * UNGUARDED TU on every OS; only the symlink / permission cases are #ifndef _WIN32.
  */
@@ -12,7 +12,7 @@
 #include <yuzu/agent/subprocess_runner.hpp>
 #include <yuzu/plugin.h>
 
-#include "filesystem_dispatcher_test_support.hpp"
+#include "files_dispatcher_test_support.hpp"
 #include "local_dispatcher.hpp"
 #include "test_helpers.hpp"
 
@@ -265,10 +265,10 @@ TEST_CASE("filesystem find_by_hash: a non-ASCII file name is reported as UTF-8",
     const auto u8 = file.u8string();
     CHECK(result.rc == 0);
     CHECK(captured_rows(result.captured) ==
-          std::vector<std::string>{"match|" + std::string{reinterpret_cast<const char*>(u8.data()),
-                                                          u8.size()} +
-                                       "|" + std::to_string(content.size()),
-                                   "matches_found|1"});
+          std::vector<std::string>{
+              "match|" + std::string{reinterpret_cast<const char*>(u8.data()), u8.size()} + "|" +
+                  std::to_string(content.size()),
+              "matches_found|1"});
 }
 
 #endif // _WIN32

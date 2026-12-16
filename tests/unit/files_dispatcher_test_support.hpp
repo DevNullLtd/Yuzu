@@ -1,5 +1,5 @@
 /**
- * filesystem_dispatcher_test_support.hpp -- helpers shared by the filesystem plugin's unit TUs
+ * files_dispatcher_test_support.hpp -- helpers shared by the filesystem plugin's unit TUs
  * that load the ACTUAL built plugin through yuzu::agent::LocalDispatcher (get_acl, find_by_hash)
  * and by the find_by_hash walk-core TU. Header-only, inline: a plugin locator / loader, a
  * captured-output splitter, and the canonical-root TempDir fixture. The per-action dispatch
@@ -79,12 +79,11 @@ inline fs::path find_plugin() {
 #pragma warning(pop)
 #endif
     if (build_root)
-        candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "filesystem" /
-                                lib_name);
-    candidates.emplace_back(fs::path{"agents"} / "plugins" / "filesystem" / lib_name);
-    candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "filesystem" / lib_name);
+        candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "files" / lib_name);
+    candidates.emplace_back(fs::path{"agents"} / "plugins" / "files" / lib_name);
+    candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "files" / lib_name);
     for (const char* b : {"build-macos", "build-linux", "build-windows"})
-        candidates.emplace_back(fs::path{b} / "agents" / "plugins" / "filesystem" / lib_name);
+        candidates.emplace_back(fs::path{b} / "agents" / "plugins" / "files" / lib_name);
     for (const auto& c : candidates)
         if (std::error_code ec; fs::exists(c, ec))
             return c;
@@ -205,9 +204,9 @@ struct JunctionCleanup {
 /// handle opened with FILE_FLAG_OPEN_REPARSE_POINT sees the attribute. Returns false if the volume
 /// refuses the fixture.
 inline bool make_file_reparse_point(const fs::path& file) {
-    const yuzu::agent::confined_fs::WinHandle h{CreateFileW(
-        file.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT,
-        nullptr)};
+    const yuzu::agent::confined_fs::WinHandle h{CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr,
+                                                            OPEN_EXISTING,
+                                                            FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
     if (!h)
         return false;
     // The 8-byte header only: ReparseTag, ReparseDataLength = 0, Reserved.

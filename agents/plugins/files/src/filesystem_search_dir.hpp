@@ -84,30 +84,29 @@ enum class MatchType { directories, files, both };
     return l;
 }
 
-/// Walk `root` to `max_depth` (root's children are depth 1), emitting one `result|...` row per entry
-/// of a kind `type` admits whose NAME `name_matches`. A symlink, junction, FIFO, device or socket
-/// is never offered to the predicate (the walker counts it).
+/// Walk `root` to `max_depth` (root's children are depth 1), emitting one `result|...` row per
+/// entry of a kind `type` admits whose NAME `name_matches`. A symlink, junction, FIFO, device or
+/// socket is never offered to the predicate (the walker counts it).
 template <class Emit>
 fbh::WalkOutcome walk_search_dir(const std::string& root,
                                  const std::function<bool(std::string_view)>& name_matches,
                                  MatchType type, int max_depth, const fbh::WalkLimits& limits,
                                  const fbh::WalkEnv& env, Emit emit) {
-    return fbh::walk_bounded(
-        root, max_depth, limits, env,
-        [&](const fbh::fs::directory_entry& entry, fbh::EntryKind kind, fbh::HashBudget&,
-            fbh::WalkCounters&) {
-            const bool is_dir = kind == fbh::EntryKind::directory;
-            if (type == MatchType::directories && !is_dir)
-                return fbh::Visit::none;
-            if (type == MatchType::files && is_dir)
-                return fbh::Visit::none;
-            // path_utf8, never path::string(): that throws on MSVC for a name the ANSI code page
-            // cannot hold.
-            if (!name_matches(fbh::path_utf8(entry.path().filename())))
-                return fbh::Visit::none;
-            emit(format_result_row(fbh::path_utf8(entry.path()), is_dir));
-            return fbh::Visit::match;
-        });
+    return fbh::walk_bounded(root, max_depth, limits, env,
+                             [&](const fbh::fs::directory_entry& entry, fbh::EntryKind kind,
+                                 fbh::HashBudget&, fbh::WalkCounters&) {
+                                 const bool is_dir = kind == fbh::EntryKind::directory;
+                                 if (type == MatchType::directories && !is_dir)
+                                     return fbh::Visit::none;
+                                 if (type == MatchType::files && is_dir)
+                                     return fbh::Visit::none;
+                                 // path_utf8, never path::string(): that throws on MSVC for a name
+                                 // the ANSI code page cannot hold.
+                                 if (!name_matches(fbh::path_utf8(entry.path().filename())))
+                                     return fbh::Visit::none;
+                                 emit(format_result_row(fbh::path_utf8(entry.path()), is_dir));
+                                 return fbh::Visit::match;
+                             });
 }
 
 } // namespace yuzu::filesystem::search_dir

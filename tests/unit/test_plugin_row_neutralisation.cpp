@@ -22,7 +22,7 @@
 #include <vector>
 
 #ifndef _WIN32
-#include "filesystem_dispatcher_test_support.hpp"
+#include "files_dispatcher_test_support.hpp"
 #include "local_dispatcher.hpp"
 #include <yuzu/plugin.h>
 #include <vector>

@@ -1,5 +1,5 @@
 /**
- * test_filesystem_actions.cpp -- Unit tests for filesystem plugin new actions
+ * test_files_actions.cpp -- Unit tests for filesystem plugin new actions
  *
  * Tests the helper functions (glob_match, has_nested_quantifiers,
  * atomic_write_file) and core file operation logic (search, replace,
@@ -8,9 +8,9 @@
  * (select_info_plist's PLAN-08 base_dir re-validation, the BR-006 immediate
  * pre-exec TOCTOU re-check, and the PLAN-02 timed_out short-circuit) -- the
  * classify_codesign_result/classify_plutil_extract mappers themselves are
- * covered separately by test_filesystem_macos_sig.cpp.
+ * covered separately by test_files_macos_sig.cpp.
  *
- * Same pattern as test_filesystem_read.cpp: helpers are copied into the
+ * Same pattern as test_files_read.cpp: helpers are copied into the
  * test file's anonymous namespace since we cannot link the plugin directly.
  */
 
@@ -104,7 +104,7 @@ struct TempDir {
 
 // ── Replicated: glob_match ──────────────────────────────────────────────
 // Exact copy from filesystem_plugin.cpp's anonymous-namespace glob_match
-// (agents/plugins/filesystem/src/filesystem_plugin.cpp). This test links a
+// (agents/plugins/files/src/filesystem_plugin.cpp). This test links a
 // COPY, not the plugin symbol, so the two can silently diverge (qe-L1): keep
 // this replica byte-identical to the plugin, and re-sync it on any change to
 // the plugin-side helper. If a third consumer ever needs it, promote it to a
@@ -115,13 +115,16 @@ bool glob_match(std::string_view pattern, std::string_view text) {
     size_t star_px = std::string_view::npos, star_tx = 0;
 
     while (tx < text.size()) {
-        if (px < pattern.size() && (pattern[px] == '?' ||
-            (pattern[px] != '*' && pattern[px] != '[' && (pattern[px] == text[tx])))) {
-            ++px; ++tx;
+        if (px < pattern.size() &&
+            (pattern[px] == '?' ||
+             (pattern[px] != '*' && pattern[px] != '[' && (pattern[px] == text[tx])))) {
+            ++px;
+            ++tx;
         } else if (px < pattern.size() && pattern[px] == '[') {
             ++px;
             bool negate = (px < pattern.size() && pattern[px] == '!');
-            if (negate) ++px;
+            if (negate)
+                ++px;
             bool matched = false;
             while (px < pattern.size() && pattern[px] != ']') {
                 if (px + 2 < pattern.size() && pattern[px + 1] == '-') {
@@ -129,24 +132,35 @@ bool glob_match(std::string_view pattern, std::string_view text) {
                         matched = true;
                     px += 3;
                 } else {
-                    if (text[tx] == pattern[px]) matched = true;
+                    if (text[tx] == pattern[px])
+                        matched = true;
                     ++px;
                 }
             }
-            if (px < pattern.size()) ++px; // skip ']'
+            if (px < pattern.size())
+                ++px; // skip ']'
             if (matched == negate) {
-                if (star_px != std::string_view::npos) { px = star_px + 1; tx = ++star_tx; }
-                else return false;
-            } else { ++tx; }
+                if (star_px != std::string_view::npos) {
+                    px = star_px + 1;
+                    tx = ++star_tx;
+                } else
+                    return false;
+            } else {
+                ++tx;
+            }
         } else if (px < pattern.size() && pattern[px] == '*') {
-            star_px = px; star_tx = tx; ++px;
+            star_px = px;
+            star_tx = tx;
+            ++px;
         } else if (star_px != std::string_view::npos) {
-            px = star_px + 1; tx = ++star_tx;
+            px = star_px + 1;
+            tx = ++star_tx;
         } else {
             return false;
         }
     }
-    while (px < pattern.size() && pattern[px] == '*') ++px;
+    while (px < pattern.size() && pattern[px] == '*')
+        ++px;
     return px == pattern.size();
 }
 
@@ -158,8 +172,16 @@ bool has_nested_quantifiers(std::string_view pattern) {
     bool last_was_quantifier = false;
     for (size_t i = 0; i < pattern.size(); ++i) {
         char c = pattern[i];
-        if (c == '\\' && i + 1 < pattern.size()) { ++i; last_was_quantifier = false; continue; }
-        if (c == '(') { ++paren_depth; last_was_quantifier = false; continue; }
+        if (c == '\\' && i + 1 < pattern.size()) {
+            ++i;
+            last_was_quantifier = false;
+            continue;
+        }
+        if (c == '(') {
+            ++paren_depth;
+            last_was_quantifier = false;
+            continue;
+        }
         if (c == ')') {
             --paren_depth;
             if (i + 1 < pattern.size() && last_was_quantifier) {
@@ -170,8 +192,9 @@ bool has_nested_quantifiers(std::string_view pattern) {
             last_was_quantifier = false;
             continue;
         }
-        last_was_quantifier = (c == '+' || c == '*' || c == '?' ||
-                               (c == '}' && pattern.substr(0, i).rfind('{') != std::string_view::npos));
+        last_was_quantifier =
+            (c == '+' || c == '*' || c == '?' ||
+             (c == '}' && pattern.substr(0, i).rfind('{') != std::string_view::npos));
     }
     return false;
 }
@@ -186,8 +209,7 @@ bool atomic_write_file(const fs::path& target, std::string_view content) {
 
 std::string read_file(const fs::path& p) {
     std::ifstream f(p, std::ios::binary);
-    return std::string((std::istreambuf_iterator<char>(f)),
-                        std::istreambuf_iterator<char>());
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
 
 // ── Helper: read file lines ─────────────────────────────────────────────
@@ -272,19 +294,17 @@ std::string select_info_plist(const std::string& validated, std::string_view bas
 // classify_codesign_result/classify_plutil_extract would otherwise read the
 // partial data as a genuine verdict.
 
-yuzu::filesystem_macos::SignatureStatus signature_status_for(bool timed_out,
-                                                              bool output_truncated,
-                                                              bool tool_ran, int exit_code,
-                                                              std::string_view output) {
+yuzu::filesystem_macos::SignatureStatus signature_status_for(bool timed_out, bool output_truncated,
+                                                             bool tool_ran, int exit_code,
+                                                             std::string_view output) {
     if (timed_out || output_truncated)
         return yuzu::filesystem_macos::SignatureStatus::unknown;
     return yuzu::filesystem_macos::classify_codesign_result(tool_ran, exit_code, output);
 }
 
-yuzu::filesystem_macos::PlutilExtractResult version_field_for(bool timed_out,
-                                                               bool output_truncated,
-                                                               bool tool_ran, int exit_code,
-                                                               std::string_view output) {
+yuzu::filesystem_macos::PlutilExtractResult version_field_for(bool timed_out, bool output_truncated,
+                                                              bool tool_ran, int exit_code,
+                                                              std::string_view output) {
     if (timed_out || output_truncated)
         return {};
     return yuzu::filesystem_macos::classify_plutil_extract(tool_ran, exit_code, output);
@@ -427,7 +447,10 @@ TEST_CASE("AtomicWrite: writes new file in existing directory", "[filesystem][at
     auto target = td.path / "new_file.txt";
 
     // Create an initial file so rename target exists
-    { std::ofstream f(target); f << ""; }
+    {
+        std::ofstream f(target);
+        f << "";
+    }
 
     bool ok = atomic_write_file(target, "hello world");
     CHECK(ok == true);
@@ -450,7 +473,10 @@ TEST_CASE("AtomicWrite: a planted file at the exact temp path fails the write",
     TempDir td("yuzu_test_atomic_planted");
     auto target = td.path / "target.txt";
     auto planted = fs::path{target.string() + ".tmp.forced"};
-    { std::ofstream f(planted, std::ios::binary); f << "SENTINEL"; }
+    {
+        std::ofstream f(planted, std::ios::binary);
+        f << "SENTINEL";
+    }
 
     auto r = yuzu::shared::write_file_atomic(
         target, "PAYLOAD", {.owner_only_mode = false, .forced_temp_suffix = "forced"});
@@ -478,13 +504,16 @@ TEST_CASE("AtomicWrite: owner_only_mode=false keeps an existing file's rwx bits"
           "[filesystem][atomic]") {
     TempDir td("yuzu_test_atomic_carry");
     auto target = td.path / "carry.txt";
-    { std::ofstream f(target, std::ios::binary); f << "old"; }
+    {
+        std::ofstream f(target, std::ios::binary);
+        f << "old";
+    }
 
     // Each differs from 0666 & ~umask at the usual umask 022.
     for (const mode_t want : {mode_t{0755}, mode_t{0664}, mode_t{0600}}) {
         REQUIRE(::chmod(target.c_str(), want) == 0);
-        REQUIRE(yuzu::shared::write_file_atomic(target, "new", {.owner_only_mode = false})
-                    .has_value());
+        REQUIRE(
+            yuzu::shared::write_file_atomic(target, "new", {.owner_only_mode = false}).has_value());
         struct stat st{};
         REQUIRE(::stat(target.c_str(), &st) == 0);
         CHECK((st.st_mode & 0777) == want);
@@ -496,7 +525,10 @@ TEST_CASE("AtomicWrite: owner_only_mode=false fails on a file fsync error, keeps
           "[filesystem][atomic]") {
     TempDir td("yuzu_test_atomic_fsync_eio");
     auto target = td.path / "keep.txt";
-    { std::ofstream f(target, std::ios::binary); f << "ORIGINAL"; }
+    {
+        std::ofstream f(target, std::ios::binary);
+        f << "ORIGINAL";
+    }
 
     // Capture-less seam: every fsync fails. The file fsync runs first, so the
     // write must fail before the rename publishes anything.
@@ -711,7 +743,8 @@ TEST_CASE("Replace: dry run does not modify file", "[filesystem][replace]") {
 
     while (pos < data.size()) {
         size_t found = data.find(search, pos);
-        if (found == std::string::npos) break;
+        if (found == std::string::npos)
+            break;
         ++count;
         pos = found + search.size();
     }
@@ -923,9 +956,11 @@ TEST_CASE("DeleteLines: delete middle range", "[filesystem][deletelines]") {
     std::string result;
     for (size_t i = 0; i < lines.size(); ++i) {
         result += lines[i];
-        if (i + 1 < lines.size()) result += '\n';
+        if (i + 1 < lines.size())
+            result += '\n';
     }
-    if (!lines.empty()) result += '\n';
+    if (!lines.empty())
+        result += '\n';
 
     bool ok = atomic_write_file(tf.path, result);
     CHECK(ok == true);
@@ -949,9 +984,11 @@ TEST_CASE("DeleteLines: delete first line", "[filesystem][deletelines]") {
     std::string result;
     for (size_t i = 0; i < lines.size(); ++i) {
         result += lines[i];
-        if (i + 1 < lines.size()) result += '\n';
+        if (i + 1 < lines.size())
+            result += '\n';
     }
-    if (!lines.empty()) result += '\n';
+    if (!lines.empty())
+        result += '\n';
 
     bool ok = atomic_write_file(tf.path, result);
     CHECK(ok == true);
@@ -976,9 +1013,11 @@ TEST_CASE("DeleteLines: delete last line", "[filesystem][deletelines]") {
     std::string result;
     for (size_t i = 0; i < lines.size(); ++i) {
         result += lines[i];
-        if (i + 1 < lines.size()) result += '\n';
+        if (i + 1 < lines.size())
+            result += '\n';
     }
-    if (!lines.empty()) result += '\n';
+    if (!lines.empty())
+        result += '\n';
 
     bool ok = atomic_write_file(tf.path, result);
     CHECK(ok == true);
@@ -1043,9 +1082,11 @@ TEST_CASE("DeleteLines: delete single line from multi-line file", "[filesystem][
     std::string result;
     for (size_t i = 0; i < lines.size(); ++i) {
         result += lines[i];
-        if (i + 1 < lines.size()) result += '\n';
+        if (i + 1 < lines.size())
+            result += '\n';
     }
-    if (!lines.empty()) result += '\n';
+    if (!lines.empty())
+        result += '\n';
 
     bool ok = atomic_write_file(tf.path, result);
     CHECK(ok == true);
@@ -1069,7 +1110,8 @@ TEST_CASE("DeleteLines: end_line clamped to total lines", "[filesystem][deleteli
     // Request delete lines 2-100, should clamp end_line to 3
     int start_line = 2;
     int end_line = 100;
-    if (end_line > total_before) end_line = total_before;
+    if (end_line > total_before)
+        end_line = total_before;
 
     CHECK(end_line == 3);
 
@@ -1078,9 +1120,11 @@ TEST_CASE("DeleteLines: end_line clamped to total lines", "[filesystem][deleteli
     std::string result;
     for (size_t i = 0; i < lines.size(); ++i) {
         result += lines[i];
-        if (i + 1 < lines.size()) result += '\n';
+        if (i + 1 < lines.size())
+            result += '\n';
     }
-    if (!lines.empty()) result += '\n';
+    if (!lines.empty())
+        result += '\n';
 
     bool ok = atomic_write_file(tf.path, result);
     CHECK(ok == true);
@@ -1172,7 +1216,7 @@ TEST_CASE("SelectInfoPlist: PLAN-08 -- a symlinked Info.plist resolving outside 
     REQUIRE(!ec);
 
     // The escape target lives OUTSIDE base -- a sibling of it, not nested
-    // inside (mirrors test_filesystem_read.cpp's sibling convention for an
+    // inside (mirrors test_files_read.cpp's sibling convention for an
     // unambiguous "outside base_dir" fixture).
     auto outside_target = fsaction_base() / "yuzu_test_plist_escape_target.plist";
     {
@@ -1318,29 +1362,29 @@ TEST_CASE("PLAN-02: a timed-out codesign run is unknown despite a nonzero exit a
     // nonzero exit_code, and partial stderr text that would otherwise
     // classify as `invalid`.
     auto status = signature_status_for(/*timed_out=*/true, /*output_truncated=*/false,
-                                        /*tool_ran=*/true, /*exit_code=*/1,
-                                        "a sealed resource is missing or invalid");
+                                       /*tool_ran=*/true, /*exit_code=*/1,
+                                       "a sealed resource is missing or invalid");
     CHECK(status == yuzu::filesystem_macos::SignatureStatus::unknown);
 }
 
 TEST_CASE("PLAN-02: a codesign run that finishes before the deadline still classifies normally",
           "[filesystem][macos_sig][plan02]") {
     auto status = signature_status_for(/*timed_out=*/false, /*output_truncated=*/false,
-                                        /*tool_ran=*/true, /*exit_code=*/0, "");
+                                       /*tool_ran=*/true, /*exit_code=*/0, "");
     CHECK(status == yuzu::filesystem_macos::SignatureStatus::valid);
 }
 
 TEST_CASE("PLAN-02: a timed-out plutil run is honest-absent despite captured stdout",
           "[filesystem][macos_sig][plan02]") {
     auto result = version_field_for(/*timed_out=*/true, /*output_truncated=*/false,
-                                     /*tool_ran=*/true, /*exit_code=*/0, "1.2.3\n");
+                                    /*tool_ran=*/true, /*exit_code=*/0, "1.2.3\n");
     CHECK(result.available == false);
 }
 
 TEST_CASE("PLAN-02: a plutil run that finishes before the deadline still classifies normally",
           "[filesystem][macos_sig][plan02]") {
     auto result = version_field_for(/*timed_out=*/false, /*output_truncated=*/false,
-                                     /*tool_ran=*/true, /*exit_code=*/0, "1.2.3\n");
+                                    /*tool_ran=*/true, /*exit_code=*/0, "1.2.3\n");
     CHECK(result.available == true);
     CHECK(result.value == "1.2.3");
 }
@@ -1357,15 +1401,15 @@ TEST_CASE("PLAN-02: a plutil run that finishes before the deadline still classif
 TEST_CASE("BR-008: a truncated codesign capture is unknown despite a clean exit",
           "[filesystem][macos_sig][br008]") {
     auto status = signature_status_for(/*timed_out=*/false, /*output_truncated=*/true,
-                                        /*tool_ran=*/true, /*exit_code=*/0,
-                                        "valid on disk\nsatisfies its Designated Requirement");
+                                       /*tool_ran=*/true, /*exit_code=*/0,
+                                       "valid on disk\nsatisfies its Designated Requirement");
     CHECK(status == yuzu::filesystem_macos::SignatureStatus::unknown);
 }
 
 TEST_CASE("BR-008: a truncated plutil capture is honest-absent despite a clean exit",
           "[filesystem][macos_sig][br008]") {
     auto result = version_field_for(/*timed_out=*/false, /*output_truncated=*/true,
-                                     /*tool_ran=*/true, /*exit_code=*/0, "1.2.3\n");
+                                    /*tool_ran=*/true, /*exit_code=*/0, "1.2.3\n");
     CHECK(result.available == false);
 }
 

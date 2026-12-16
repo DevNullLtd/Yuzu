@@ -1,8 +1,8 @@
 /**
- * test_filesystem_get_acl_dispatcher.cpp -- loads the ACTUAL built filesystem plugin via
+ * test_files_get_acl_dispatcher.cpp -- loads the ACTUAL built filesystem plugin via
  * PluginHandle::load and drives `get_acl` through yuzu::agent::LocalDispatcher, so the real
  * per-OS acquisition leg (Linux getxattr, macOS acl_get_file, Windows GetNamedSecurityInfo)
- * runs on the build host. test_filesystem_acl_parsers.cpp covers the decoders; this TU covers
+ * runs on the build host. test_files_acl_parsers.cpp covers the decoders; this TU covers
  * the shell around them: the row order, the failure rows and, on Linux, the default-ACL-only
  * aggregation.
  *
@@ -15,7 +15,7 @@
 #include <yuzu/plugin.hpp>
 
 #include "filesystem_acl_parsers.hpp"
-#include "filesystem_dispatcher_test_support.hpp"
+#include "files_dispatcher_test_support.hpp"
 #include "local_dispatcher.hpp"
 #include "test_helpers.hpp"
 
@@ -48,8 +48,9 @@ using yuzu::test::filesystem_dispatcher_support::LoadedPlugin;
 
 namespace {
 
-bool starts_with(const std::string& s, const std::string& p) { return s.rfind(p, 0) == 0; }
-
+bool starts_with(const std::string& s, const std::string& p) {
+    return s.rfind(p, 0) == 0;
+}
 
 yuzu::agent::LocalDispatcher::Result get_acl(const LoadedPlugin& p, const std::string& path) {
     const YuzuParam params[] = {{"path", path.c_str()}};
@@ -64,9 +65,10 @@ fs::path make_file(const yuzu::test::TempDir& d) {
     return f;
 }
 
-}  // namespace
+} // namespace
 
-TEST_CASE("filesystem get_acl: a missing path parameter is refused", "[filesystem][acl][dispatcher]") {
+TEST_CASE("filesystem get_acl: a missing path parameter is refused",
+          "[filesystem][acl][dispatcher]") {
     auto plugin = load_or_fail();
     if (!plugin)
         return;
@@ -131,7 +133,7 @@ TEST_CASE("filesystem get_acl: a plain file reports owner, mode and an acl row, 
     CHECK(starts_with(rows[1], "group|"));
     CHECK(starts_with(rows[2], "permissions|"));
     CHECK(starts_with(rows[3], "mode|"));
-    CHECK(starts_with(rows[4], "acl|"));  // none, extended or unsupported -- never absent
+    CHECK(starts_with(rows[4], "acl|")); // none, extended or unsupported -- never absent
 #endif
 }
 
@@ -199,7 +201,7 @@ std::size_t expected_entries(const std::string& blob) {
     return decoded->size();
 }
 
-}  // namespace
+} // namespace
 
 TEST_CASE("filesystem get_acl: a directory with only a default ACL reports every entry as default",
           "[filesystem][acl][dispatcher][linux]") {
@@ -274,11 +276,11 @@ TEST_CASE("filesystem get_acl: a file with an extended ACL reports its allow ent
     const auto file = make_file(dir);
 
     uuid_t who;
-    uuid_generate_random(who);  // unresolved on purpose: the row names the UUID
+    uuid_generate_random(who); // unresolved on purpose: the row names the UUID
     std::unique_ptr<std::remove_pointer_t<acl_t>, int (*)(void*)> acl{acl_init(1), acl_free};
     REQUIRE(acl);
     acl_entry_t entry = nullptr;
-    acl_t raw = acl.release();  // acl_create_entry may reallocate, so hand it the raw handle
+    acl_t raw = acl.release(); // acl_create_entry may reallocate, so hand it the raw handle
     const int create_rc = acl_create_entry(&raw, &entry);
     acl.reset(raw);
     REQUIRE(create_rc == 0);
@@ -296,7 +298,8 @@ TEST_CASE("filesystem get_acl: a file with an extended ACL reports its allow ent
     std::size_t allow_rows = 0;
     for (const auto& r : rows) {
         extended = extended || r == "acl|extended|-";
-        if (starts_with(r, "ace|allow|user:") && r.size() > 7 && r.substr(r.size() - 7) == "|read|-")
+        if (starts_with(r, "ace|allow|user:") && r.size() > 7 &&
+            r.substr(r.size() - 7) == "|read|-")
             ++allow_rows;
     }
     CHECK(extended);
@@ -307,8 +310,8 @@ TEST_CASE("filesystem get_acl: a file with an extended ACL reports its allow ent
 #ifndef _WIN32
 // F63: owner/group resolve through the reentrant lookups, so concurrent get_acl calls on
 // different pool threads never see each other's (or a torn) name. Two paths with different owners
-// are interleaved; every call must report ITS path's owner. Under TSan the old getpwuid()/getgrgid()
-// statics are reported as a race.
+// are interleaved; every call must report ITS path's owner. Under TSan the old
+// getpwuid()/getgrgid() statics are reported as a race.
 TEST_CASE("filesystem get_acl: concurrent owner/group lookups stay coherent",
           "[filesystem][acl][dispatcher][tsan]") {
     auto plugin = load_or_fail();

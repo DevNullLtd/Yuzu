@@ -1,7 +1,8 @@
-// #8731: the per-walk cache the filesystem plugin's reserved-path decision uses. These cases pin the
-// COST (how often the reserved set is resolved and the reserved trees scanned across many decisions)
-// and the FRESHNESS (a reserved entry created, or a symlink planted, after the walk began is seen).
-// POSIX only: on Windows the cache answers "not usable" and the plugin runs the full decision.
+// #8731: the per-walk cache the filesystem plugin's reserved-path decision uses. These cases pin
+// the COST (how often the reserved set is resolved and the reserved trees scanned across many
+// decisions) and the FRESHNESS (a reserved entry created, or a symlink planted, after the walk
+// began is seen). POSIX only: on Windows the cache answers "not usable" and the plugin runs the
+// full decision.
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -32,10 +33,13 @@ void settle() { // longer than the kernel's coarse timestamp tick
 }
 
 // The same shape the plugin's resolver has: leaves the list as it is (nothing here is a link).
-bool identity_resolver(std::vector<std::string>&) { return true; }
+bool identity_resolver(std::vector<std::string>&) {
+    return true;
+}
 
-// The plugin's own shape: every entry becomes its canonical spelling. A case with a link on the path
-// must use this one: the cache checks the resolver's answer against the spelling its print observed.
+// The plugin's own shape: every entry becomes its canonical spelling. A case with a link on the
+// path must use this one: the cache checks the resolver's answer against the spelling its print
+// observed.
 bool canon_resolver(std::vector<std::string>& v) {
     for (auto& s : v) {
         std::error_code ec;
@@ -58,7 +62,8 @@ TEST_CASE("walk cache: the reserved set is resolved once across many decisions (
     touch(dir / "key.pem");
     rsv::Set set;
     set.dirs = {(fs::weakly_canonical(tmp.path) / "data").string()};
-    set.files = {(dir / "key.pem").string(), (fs::weakly_canonical(tmp.path) / "absent.log").string()};
+    set.files = {(dir / "key.pem").string(),
+                 (fs::weakly_canonical(tmp.path) / "absent.log").string()};
 
     rsv::WalkCache wc;
     int resolver_calls = 0;
@@ -144,13 +149,17 @@ TEST_CASE("walk cache: a resolver failure refuses but is never cached (#8731)",
     set.dirs = {(fs::weakly_canonical(tmp.path) / "data").string()};
     rsv::WalkCache wc;
     int calls = 0;
-    auto failing = [&](std::vector<std::string>&) { ++calls; return false; };
+    auto failing = [&](std::vector<std::string>&) {
+        ++calls;
+        return false;
+    };
     for (int i = 0; i < 5; ++i) {
         const auto* r = wc.lookup(set, failing);
         REQUIRE(r != nullptr);
         CHECK(r->refused);
     }
-    CHECK(calls == 5); // each decision resolves again: a transient error must not refuse the whole walk
+    CHECK(calls ==
+          5); // each decision resolves again: a transient error must not refuse the whole walk
     // and a later success is served, then cached.
     const auto* ok = wc.lookup(set, identity_resolver);
     REQUIRE(ok != nullptr);
@@ -168,7 +177,10 @@ TEST_CASE("walk cache: a dangling symlink at a reserved name is never cached (#8
     set.dirs = {(root / "data").string()};
     rsv::WalkCache wc;
     int calls = 0;
-    auto counting = [&](std::vector<std::string>& v) { ++calls; return identity_resolver(v); };
+    auto counting = [&](std::vector<std::string>& v) {
+        ++calls;
+        return identity_resolver(v);
+    };
     // No fingerprint can stand for a dangling chain, so the cache steps aside (nullptr: the plugin
     // runs the full decision) on every call rather than serving a stale resolution.
     for (int i = 0; i < 3; ++i)
@@ -192,8 +204,9 @@ TEST_CASE("walk cache: an unreadable ancestor of a reserved path falls back, nev
     CHECK(r == nullptr);
 }
 
-TEST_CASE("walk cache: a freshly touched reserved tree is never trusted inside the racy window (#8731)",
-          "[agent][filesystem_plugin][reserved][walk_cache]") {
+TEST_CASE(
+    "walk cache: a freshly touched reserved tree is never trusted inside the racy window (#8731)",
+    "[agent][filesystem_plugin][reserved][walk_cache]") {
     yuzu::test::TempDir tmp{"yuzu_test_walkcache_"};
     fs::create_directories(tmp.path);
     const fs::path data = fs::weakly_canonical(tmp.path) / "data";
@@ -201,11 +214,12 @@ TEST_CASE("walk cache: a freshly touched reserved tree is never trusted inside t
     touch(data / "f");
     rsv::Set set;
     set.dirs = {data.string()};
-    rsv::WalkCache wc(std::chrono::hours(1)); // a window no runner stall can outlast: the fixture is "just now"
+    rsv::WalkCache wc(
+        std::chrono::hours(1)); // a window no runner stall can outlast: the fixture is "just now"
     const auto* r = wc.lookup(set, identity_resolver);
     REQUIRE(r != nullptr);
-    auto lister = [](const fs::path& d, std::vector<rsv::ObjId>& ids, std::vector<rsv::DirStamp>& stamps,
-                     std::size_t& entries, bool&) {
+    auto lister = [](const fs::path& d, std::vector<rsv::ObjId>& ids,
+                     std::vector<rsv::DirStamp>& stamps, std::size_t& entries, bool&) {
         if (auto st = rsv::dir_stamp(d))
             stamps.push_back(*st);
         for (const auto& e : fs::directory_iterator(d)) {
@@ -231,7 +245,8 @@ TEST_CASE("walk cache: an index that lists a symlink, or has aged out, is rebuil
     settle();
     auto make_lister = [](bool report_symlink) {
         return [report_symlink](const fs::path& d, std::vector<rsv::ObjId>& ids,
-                                std::vector<rsv::DirStamp>& stamps, std::size_t& entries, bool& cacheable) {
+                                std::vector<rsv::DirStamp>& stamps, std::size_t& entries,
+                                bool& cacheable) {
             if (auto st = rsv::dir_stamp(d))
                 stamps.push_back(*st);
             for (const auto& e : fs::directory_iterator(d)) {
@@ -263,7 +278,8 @@ TEST_CASE("walk cache: an index that lists a symlink, or has aged out, is rebuil
     }
 }
 
-TEST_CASE("walk cache: the hard-link scan runs once per walk, and again when the reserved tree changes (#8731)",
+TEST_CASE("walk cache: the hard-link scan runs once per walk, and again when the reserved tree "
+          "changes (#8731)",
           "[agent][filesystem_plugin][reserved][walk_cache]") {
     yuzu::test::TempDir tmp{"yuzu_test_walkcache_"};
     fs::create_directories(tmp.path);
@@ -280,11 +296,12 @@ TEST_CASE("walk cache: the hard-link scan runs once per walk, and again when the
     rsv::WalkCache wc(std::chrono::nanoseconds{0}, std::chrono::hours(1));
     const auto* r = wc.lookup(set, identity_resolver);
     REQUIRE(r != nullptr);
-    auto lister = [](const fs::path& d, std::vector<rsv::ObjId>& ids, std::vector<rsv::DirStamp>& stamps,
-                     std::size_t& entries, bool&) {
+    auto lister = [](const fs::path& d, std::vector<rsv::ObjId>& ids,
+                     std::vector<rsv::DirStamp>& stamps, std::size_t& entries, bool&) {
         if (auto s = rsv::dir_stamp(d))
             stamps.push_back(*s);
-        for (auto it = fs::recursive_directory_iterator(d); it != fs::recursive_directory_iterator(); ++it) {
+        for (auto it = fs::recursive_directory_iterator(d);
+             it != fs::recursive_directory_iterator(); ++it) {
             ++entries;
             if (it->is_directory()) {
                 if (auto s = rsv::dir_stamp(it->path()))
@@ -324,7 +341,8 @@ TEST_CASE("walk cache: a scan over the entry cap refuses and is never reused (#8
     rsv::WalkCache wc(std::chrono::nanoseconds{0}, std::chrono::hours(1));
     const auto* r = wc.lookup(set, identity_resolver);
     REQUIRE(r != nullptr);
-    auto over = [](const fs::path&, std::vector<rsv::ObjId>&, std::vector<rsv::DirStamp>&, std::size_t& entries, bool&) {
+    auto over = [](const fs::path&, std::vector<rsv::ObjId>&, std::vector<rsv::DirStamp>&,
+                   std::size_t& entries, bool&) {
         entries = rsv::kMaxLinkScanEntries + 1;
         return true;
     };
@@ -336,13 +354,13 @@ TEST_CASE("walk cache: a scan over the entry cap refuses and is never reused (#8
     CHECK(wc.scans() == 3); // a refusal is recomputed every time, never cached
 }
 
-
-
-// Review of #10083 (blocking): an ancestor renamed away and replaced by a symlink leaves the reserved
-// FILE's own (dev, ino) unchanged, but the file now lives under a new real path, so a rotated sibling
-// of it is reserved under that path. The cache must re-resolve, not keep the old spelling.
-TEST_CASE("walk cache: an ancestor swapped for a symlink re-resolves a present reserved file (#8731)",
-          "[agent][filesystem_plugin][reserved][walk_cache]") {
+// Review of #10083 (blocking): an ancestor renamed away and replaced by a symlink leaves the
+// reserved FILE's own (dev, ino) unchanged, but the file now lives under a new real path, so a
+// rotated sibling of it is reserved under that path. The cache must re-resolve, not keep the old
+// spelling.
+TEST_CASE(
+    "walk cache: an ancestor swapped for a symlink re-resolves a present reserved file (#8731)",
+    "[agent][filesystem_plugin][reserved][walk_cache]") {
     yuzu::test::TempDir tmp{"yuzu_test_walkcache_anc_"};
     const fs::path base = fs::weakly_canonical(tmp.path.parent_path()) / tmp.path.filename();
     fs::create_directories(base / "outside" / "a");
@@ -411,7 +429,8 @@ TEST_CASE("walk cache: a retargeted symlink and a replaced reserved file are see
     CHECK(wc.resolves() == 2);
     CHECK(r2->resolved.files[0] == (base / "two.log").string());
 
-    // A reserved regular file replaced by another object at the same name: new identity, new answer.
+    // A reserved regular file replaced by another object at the same name: new identity, new
+    // answer.
     rsv::Set set2;
     set2.files = {(base / "one.log").string()};
     rsv::WalkCache wc2;
@@ -427,7 +446,6 @@ TEST_CASE("walk cache: a retargeted symlink and a replaced reserved file are see
     REQUIRE(id_before.has_value());
     CHECK_FALSE(*b->file_ids[0] == *id_before);
 }
-
 
 // Gate 8 (#8731): the same swap, one link away. The reserved path is a symlink; the directory its
 // TARGET lives under is swapped for a link. The link text and the followed identity do not change.
@@ -455,8 +473,8 @@ TEST_CASE("walk cache: swapping an ancestor of a reserved symlink's target re-re
 }
 
 // The print is taken BEFORE the resolver runs. A link retargeted and
-// restored around the resolve leaves the next print equal to the stored one while `resolved` holds the
-// other target. The resolver's answer must agree with what the print saw, or it is not cached.
+// restored around the resolve leaves the next print equal to the stored one while `resolved` holds
+// the other target. The resolver's answer must agree with what the print saw, or it is not cached.
 TEST_CASE("walk cache: a link retargeted and restored around the resolve is never cached (#8731)",
           "[agent][filesystem_plugin][reserved][walk_cache]") {
     yuzu::test::TempDir tmp{"yuzu_test_walkcache_race_"};
@@ -485,7 +503,8 @@ TEST_CASE("walk cache: a link retargeted and restored around the resolve is neve
     };
 
     rsv::WalkCache wc;
-    CHECK(wc.lookup(set, racing_resolver) == nullptr); // not trusted, not cached: the caller runs the full decision
+    CHECK(wc.lookup(set, racing_resolver) ==
+          nullptr); // not trusted, not cached: the caller runs the full decision
     REQUIRE(raced);
     // The next decision resolves afresh and sees the restored link.
     const auto* r = wc.lookup(set, canon_resolver);
@@ -495,9 +514,10 @@ TEST_CASE("walk cache: a link retargeted and restored around the resolve is neve
 }
 
 // Every other cache case drives a hand-written lister, so dropping a
-// stamp or always clearing `cacheable` in the PRODUCTION lister stayed green. This one builds the index
-// with `rsv::list_reserved_dir` itself, on a fixture aged past the racy window.
-TEST_CASE("walk cache: the production lister's stamps keep an unchanged index and expire a changed one (#8731)",
+// stamp or always clearing `cacheable` in the PRODUCTION lister stayed green. This one builds the
+// index with `rsv::list_reserved_dir` itself, on a fixture aged past the racy window.
+TEST_CASE("walk cache: the production lister's stamps keep an unchanged index and expire a changed "
+          "one (#8731)",
           "[agent][filesystem_plugin][reserved][walk_cache]") {
     yuzu::test::TempDir tmp{"yuzu_test_walkcache_prod_"};
     const fs::path root = fs::weakly_canonical(tmp.path.parent_path()) / tmp.path.filename();
@@ -527,8 +547,8 @@ TEST_CASE("walk cache: the production lister's stamps keep an unchanged index an
         REQUIRE(wc.link_index(*r, rsv::list_reserved_dir) != nullptr);
     CHECK(wc.scans() == 1);
 
-    // A file brought into a SUBdirectory is seen: that directory's stamp moved. (A lister that drops
-    // its stamps keeps serving the old index and misses it.)
+    // A file brought into a SUBdirectory is seen: that directory's stamp moved. (A lister that
+    // drops its stamps keeps serving the old index and misses it.)
     std::this_thread::sleep_for(kRacy * 2);
     fs::rename(root / "outside.txt", data / "sub" / "deeper" / "moved-in");
     const auto* second = wc.link_index(*r, rsv::list_reserved_dir);
@@ -547,7 +567,8 @@ TEST_CASE("walk cache: the production lister's stamps keep an unchanged index an
 
 // The identities are stat'ed after the print as well. A reserved file replaced by another object
 // between the print and that stat must not be cached with the new identity under the old print.
-TEST_CASE("walk cache: a reserved file replaced between the print and its identity stat is never cached (#8731)",
+TEST_CASE("walk cache: a reserved file replaced between the print and its identity stat is never "
+          "cached (#8731)",
           "[agent][filesystem_plugin][reserved][walk_cache]") {
     yuzu::test::TempDir tmp{"yuzu_test_walkcache_idrace_"};
     const fs::path base = fs::weakly_canonical(tmp.path.parent_path()) / tmp.path.filename();
@@ -560,7 +581,8 @@ TEST_CASE("walk cache: a reserved file replaced between the print and its identi
     const auto swapping_resolver = [&](std::vector<std::string>& v) {
         if (!swapped && !v.empty()) {
             swapped = true;
-            touch(base / "other.log", "a different object"); // both exist: the inode cannot be reused
+            touch(base / "other.log",
+                  "a different object"); // both exist: the inode cannot be reused
             fs::rename(base / "other.log", base / "agent.log");
         }
         return canon_resolver(v);

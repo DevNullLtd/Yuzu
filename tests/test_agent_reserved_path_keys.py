@@ -116,7 +116,7 @@ class AgentReservedPathKeys(unittest.TestCase):
         self.assertEqual('x = "a//b"; ', blank_comments('x = "a//b"; // tail')[:12])
 
     def test_plugin_derives_from_the_list_not_a_copy(self):
-        p = (ROOT / "agents/plugins/filesystem/src/filesystem_plugin.cpp").read_text()
+        p = (ROOT / "agents/plugins/files/src/filesystem_plugin.cpp").read_text()
         self.assertIn("kReservedDirKeys", p)
         self.assertIn("kReservedFileKeys", p)
         self.assertNotIn('get_config("agent.tls_client_key")', p)

@@ -114,8 +114,8 @@ def load() -> dict:
         "installed_apps": strip_comments((p / "installed_apps/src/installed_apps_plugin.cpp").read_text(encoding="utf-8")),
         "procfetch": strip_comments((p / "procfetch/src/procfetch_plugin.cpp").read_text(encoding="utf-8")),
         "wmi": strip_comments((p / "wmi/src/wmi_plugin.cpp").read_text(encoding="utf-8")),
-        "filesystem": strip_comments((p / "filesystem/src/filesystem_plugin.cpp").read_text(encoding="utf-8")),
-        "filesystem_search_dir": strip_comments((p / "filesystem/src/filesystem_search_dir.hpp").read_text(encoding="utf-8")),
+        "filesystem": strip_comments((p / "files/src/filesystem_plugin.cpp").read_text(encoding="utf-8")),
+        "filesystem_search_dir": strip_comments((p / "files/src/filesystem_search_dir.hpp").read_text(encoding="utf-8")),
         "vuln_scan": strip_comments((p / "vuln_scan/src/vuln_scan_plugin.cpp").read_text(encoding="utf-8")),
     }
 

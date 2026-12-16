@@ -1,11 +1,11 @@
 /**
- * test_filesystem_local_dispatcher.cpp -- loads the ACTUAL built filesystem
+ * test_files_local_dispatcher.cpp -- loads the ACTUAL built filesystem
  * plugin (filesystem.dylib/.so/.dll) via PluginHandle::load and drives
  * `replace` through yuzu::agent::LocalDispatcher (pattern:
  * test_filesystem_posture_local_dispatcher.cpp). #4728: `replace` is one of the
  * three production call sites of the plugin's atomic_write_file adapter over
  * yuzu::shared::write_file_atomic, and no other test reaches it (the
- * test_filesystem_actions.cpp helper suite exercises replicas, not the plugin).
+ * test_files_actions.cpp helper suite exercises replicas, not the plugin).
  *
  * One case: the replacement lands, no temp sibling survives, and on POSIX the
  * file mode follows the umask (owner_only_mode=false at the production site).
@@ -67,17 +67,13 @@ fs::path find_filesystem_plugin() {
 
     std::vector<fs::path> candidates;
     if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
-        candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "filesystem" /
-                                lib_name);
+        candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "files" / lib_name);
     }
-    candidates.emplace_back(fs::path{"agents"} / "plugins" / "filesystem" / lib_name);
-    candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "filesystem" / lib_name);
-    candidates.emplace_back(fs::path{"build-macos"} / "agents" / "plugins" / "filesystem" /
-                            lib_name);
-    candidates.emplace_back(fs::path{"build-windows"} / "agents" / "plugins" / "filesystem" /
-                            lib_name);
-    candidates.emplace_back(fs::path{"build-linux"} / "agents" / "plugins" / "filesystem" /
-                            lib_name);
+    candidates.emplace_back(fs::path{"agents"} / "plugins" / "files" / lib_name);
+    candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "files" / lib_name);
+    candidates.emplace_back(fs::path{"build-macos"} / "agents" / "plugins" / "files" / lib_name);
+    candidates.emplace_back(fs::path{"build-windows"} / "agents" / "plugins" / "files" / lib_name);
+    candidates.emplace_back(fs::path{"build-linux"} / "agents" / "plugins" / "files" / lib_name);
 
     for (const auto& p : candidates) {
         std::error_code ec;

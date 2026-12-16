@@ -39,7 +39,7 @@ namespace yuzu::server::capdecls {
 namespace detail {
 
 inline constexpr std::array<CommandCapability, 48> kPluginActionCatalogueA{{
-    // ── filesystem (agents/plugins/filesystem/src/filesystem_plugin.cpp) ──
+    // ── filesystem (agents/plugins/files/src/filesystem_plugin.cpp) ──
     // All 16 actions classified under the `FileRetrieval` securable — the
     // plugin's own doc comment names it a file-operations surface requiring
     // admin role. Reads are ReadOnly/None/Read/Low. create_temp(_dir) create

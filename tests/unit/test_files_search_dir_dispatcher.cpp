@@ -1,9 +1,9 @@
 /**
- * test_filesystem_search_dir_dispatcher.cpp -- loads the ACTUAL built filesystem plugin via
+ * test_files_search_dir_dispatcher.cpp -- loads the ACTUAL built filesystem plugin via
  * PluginHandle::load and drives `search_dir` through yuzu::agent::LocalDispatcher (#6478), so the
  * real shell around the walk core runs on the build host: the parameter and root checks, the
  * mount refusal that precedes validate_path, the real per-OS readability probe, the regex bound,
- * the row order, the trailer and the typed result status. test_filesystem_search_dir.cpp covers
+ * the row order, the trailer and the typed result status. test_files_search_dir.cpp covers
  * the walk core and its bounds with fakes.
  *
  * MUTATION NOTES (what each case catches):
@@ -20,7 +20,7 @@
  *   error order            -- a root check that runs before the parameter checks (a bad root with a
  *                             bad parameter must answer the parameter error).
  *   dataless policy        -- the restore after the walk; that the walk switches it off at all is
- *                             pinned at the core, test_filesystem_search_dir.cpp.
+ *                             pinned at the core, test_files_search_dir.cpp.
  *   trailer / status       -- a skip that is not reported, or reported with the wrong status.
  *   unpaired surrogate     -- a name conversion that throws on a Windows name with no UTF-8 form:
  *                             such a name ended the whole walk with an error row.
@@ -35,7 +35,7 @@
 #include <yuzu/agent/subprocess_runner.hpp>
 #include <yuzu/plugin.h>
 
-#include "filesystem_dispatcher_test_support.hpp"
+#include "files_dispatcher_test_support.hpp"
 #include "local_dispatcher.hpp"
 #include "test_helpers.hpp"
 
@@ -131,7 +131,8 @@ TEST_CASE("filesystem search_dir: a clean run writes exactly the result rows the
     CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
 }
 
-TEST_CASE("filesystem search_dir: match_type defaults to directories", "[filesystem][search_dir][dispatcher]") {
+TEST_CASE("filesystem search_dir: match_type defaults to directories",
+          "[filesystem][search_dir][dispatcher]") {
     auto plugin = load_or_fail();
     if (!plugin)
         return;
@@ -174,7 +175,8 @@ TEST_CASE("filesystem search_dir: error rows for bad parameters and roots",
         CHECK(captured_rows(r.captured) == Rows{"total_matches|0"});
     }
     {
-        const auto r = search_dir(*plugin, {{"root", (t.root / "absent").string()}, {"pattern", "*"}});
+        const auto r =
+            search_dir(*plugin, {{"root", (t.root / "absent").string()}, {"pattern", "*"}});
         CHECK(r.rc == 1);
         CHECK(captured_rows(r.captured) ==
               Rows{"error|root is not accessible or outside allowed base directory"});
@@ -211,7 +213,8 @@ TEST_CASE("filesystem search_dir: regex mode matches, and a nested-quantifier re
     t.write("foo.txt");
     t.write("bar.log");
     {
-        const auto r = search(*plugin, t, "f.*\\.txt", {{"regex", "true"}, {"match_type", "files"}});
+        const auto r =
+            search(*plugin, t, "f.*\\.txt", {{"regex", "true"}, {"match_type", "files"}});
         CHECK(r.rc == 0);
         CHECK(captured_rows(r.captured) ==
               Rows{"result|" + (t.root / "foo.txt").string() + "|file", "total_matches|1"});
@@ -233,7 +236,7 @@ TEST_CASE("filesystem search_dir: a regex lookahead is refused before it reaches
           "[filesystem][search_dir][dispatcher]") {
     // Nesting depth 3 at most: unrefused, each pattern returns at once without the refusal row,
     // so a missing check FAILS this case and never hangs it. Deeper shapes are pinned on the pure
-    // predicate (test_filesystem_search_dir.cpp) and never executed.
+    // predicate (test_files_search_dir.cpp) and never executed.
     auto plugin = load_or_fail();
     if (!plugin)
         return;
@@ -265,8 +268,8 @@ TEST_CASE("filesystem search_dir: a regex lookahead is refused before it reaches
 
 TEST_CASE("filesystem search_dir: an ambiguous-alternation regex over a long name RETURNS",
           "[filesystem][search_dir][dispatcher]") {
-    // `(a|aa)+b` passes the nested-quantifier heuristic. With a backtracking executor one name of 64
-    // 'a's would outlive the walk deadline; the suite timeout is the oracle here, no timer.
+    // `(a|aa)+b` passes the nested-quantifier heuristic. With a backtracking executor one name of
+    // 64 'a's would outlive the walk deadline; the suite timeout is the oracle here, no timer.
     auto plugin = load_or_fail();
     if (!plugin)
         return;
@@ -355,10 +358,10 @@ TEST_CASE("filesystem search_dir: a non-ASCII name is reported as UTF-8",
     const auto u8 = file.u8string();
     const auto r = search(*plugin, t, "*.txt", {{"match_type", "files"}});
     CHECK(r.rc == 0);
-    CHECK(captured_rows(r.captured) ==
-          Rows{"result|" + std::string{reinterpret_cast<const char*>(u8.data()), u8.size()} +
-                   "|file",
-               "total_matches|1"});
+    CHECK(
+        captured_rows(r.captured) ==
+        Rows{"result|" + std::string{reinterpret_cast<const char*>(u8.data()), u8.size()} + "|file",
+             "total_matches|1"});
 }
 
 #ifdef _WIN32
@@ -407,10 +410,15 @@ TEST_CASE("filesystem search_dir: a name with an unpaired surrogate does not end
     // ... and the odd one is matched and reported with U+FFFD in the surrogate's place.
     const auto lossy = search(*plugin, t, "a*b.txt", {{"match_type", "files"}});
     CHECK(lossy.rc == 0);
-    CHECK(captured_rows(lossy.captured) ==
-          Rows{"result|" + t.root.string() + "\\a\xEF\xBF\xBD" "b.txt|file", "total_matches|1"});
+    CHECK(captured_rows(lossy.captured) == Rows{"result|" + t.root.string() +
+                                                    "\\a\xEF\xBF\xBD"
+                                                    "b.txt|file",
+                                                "total_matches|1"});
     // search_dir matches the name in that form: the reported name, given as the pattern, finds it.
-    const auto shown = search(*plugin, t, "a\xEF\xBF\xBD" "b.txt", {{"match_type", "files"}});
+    const auto shown = search(*plugin, t,
+                              "a\xEF\xBF\xBD"
+                              "b.txt",
+                              {{"match_type", "files"}});
     CHECK(captured_rows(shown.captured) == captured_rows(lossy.captured));
 }
 
@@ -418,8 +426,8 @@ TEST_CASE("filesystem search_dir: a name with an unpaired surrogate does not end
 
 namespace {
 
-// ponytail: second copy of the helper in test_filesystem_find_by_hash_dispatcher.cpp; fold both
-// into filesystem_dispatcher_test_support.hpp (follow-up: #8301).
+// ponytail: second copy of the helper in test_files_find_by_hash_dispatcher.cpp; fold both
+// into files_dispatcher_test_support.hpp (follow-up: #8301).
 /// The network mount points in the live kernel mount table, read from the test's side with the same
 /// shared reader the plugin uses.
 std::vector<std::string> live_network_mounts() {
@@ -457,8 +465,9 @@ TEST_CASE("filesystem search_dir: a root on a live network mount is refused befo
     check_mount_refusal(search_dir(*plugin, {{"root", root}, {"pattern", "*"}}));
 }
 
-TEST_CASE("filesystem search_dir: a base_dir on a live network mount is refused before it is touched",
-          "[filesystem][search_dir][dispatcher]") {
+TEST_CASE(
+    "filesystem search_dir: a base_dir on a live network mount is refused before it is touched",
+    "[filesystem][search_dir][dispatcher]") {
     auto plugin = load_or_fail();
     if (!plugin)
         return;
@@ -501,9 +510,8 @@ TEST_CASE("filesystem search_dir: an unreadable subdirectory is CONSTRAINED / PA
     yuzu::test::ScopeExit restore{[&] { ::chmod((t.root / "locked").c_str(), 0700); }};
     const auto r = search(*plugin, t, "*");
     CHECK(r.rc == 0);
-    CHECK(captured_rows(r.captured) ==
-          Rows{"result|" + (t.root / "locked").string() + "|directory", trailer("none", 1, 1),
-               "total_matches|1"});
+    CHECK(captured_rows(r.captured) == Rows{"result|" + (t.root / "locked").string() + "|directory",
+                                            trailer("none", 1, 1), "total_matches|1"});
     CHECK(r.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
     CHECK(r.result_provenance == "filesystem:skipped_unreadable");
@@ -515,7 +523,7 @@ TEST_CASE("filesystem search_dir: the dataless-materialization policy is restore
     // The walk switches this per-THREAD policy off and LocalDispatcher runs it on this thread, so
     // a missed restore would show here. This is the restore half through the real shell; that the
     // walk switches the policy off DURING the walk is observed at the core, in
-    // test_filesystem_search_dir.cpp, where the walk's own hooks run on the walking thread.
+    // test_files_search_dir.cpp, where the walk's own hooks run on the walking thread.
     auto plugin = load_or_fail();
     if (!plugin)
         return;
