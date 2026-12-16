@@ -183,7 +183,7 @@ This section matters as much as the positive grants — it documents the privile
 | Privilege | Platform | Why NOT granted |
 |---|---|---|
 | Generic `ALL=(ALL)` sudo | macOS, Linux | Makes the audit surface infinite. Every privileged operation must be itemized. |
-| `SeDebugPrivilege` | Windows | Effective full-system access via process token theft. Reserved for LocalSystem and a small set of debug tools. |
+| `SeDebugPrivilege` | Windows | Effective full-system access via process token theft. Reserved for LocalSystem and a small set of debug tools. The Windows descriptor listing enables no privilege ([the handle-duplication right](#descriptor-listing-on-windows-the-handle-duplication-right)). |
 | `SeLoadDriverPrivilege` | Windows | Drivers run in kernel mode. The agent stays user-mode; if a plugin ever needs kernel-mode telemetry, it goes through ETW, not a custom driver. |
 | `SeImpersonatePrivilege` | Windows | Lets the agent impersonate any logged-in user. Not held and not needed: the per-session helper is started by Task Scheduler and its pipe is authenticated by the pipe's access list and the client's session id, with no `ImpersonateNamedPipeClient` (ADR-3003, Update of 2026-11-28). It is not reserved for the helper; do not add it. |
 | `SeTakeOwnershipPrivilege` | Windows | Agent should never seize files. If a plugin needs to write a file the agent doesn't own, that's a configuration problem, not a privilege problem. |
@@ -266,6 +266,18 @@ What it does not defend against:
 - **An unauthenticated tag.** A decoded tag is bytes until `TagKey::verify` answers; the calls authenticate nothing.
 - **A write that lands after its deadline.** It answers `TimedOut` and can still land. The change time it moves makes the retry with the same stamp `changed`, so the file is hashed again, and the write that follows finds the stored bytes equal and sets nothing.
 - **A rewrite that leaves the stamp alone.** Change detection is by stamp, and `agents/shared/fs_read.hpp` lists what a stamp cannot see.
+
+### Descriptor listing on Windows: the handle-duplication right
+
+`yuzu::agent::read_open_descriptors` (ADR-3012) lists a process's File handles by duplicating each one into the agent. No plugin calls it in this build.
+
+- **One translation unit.** `agents/core/src/open_descriptor_read_win.cpp` is the only source under `agents/` that asks for the duplication right or duplicates a handle out of another process; `tests/test_open_descriptors_lexical.py` holds that.
+- **Two process rights.** `OpenProcess` with `PROCESS_DUP_HANDLE` and `PROCESS_QUERY_LIMITED_INFORMATION` only, not inheritable. The first is strong: its holder can duplicate the target's own process handle and so gain full access to the process.
+- **A duplicate with no access.** `DuplicateHandle` asks for no access rights and no inheritance. The agent asks the duplicate for its device type, standard information and name, and reads nothing through it.
+- **How long a duplicate lives.** A handle is duplicated only once a probe thread can take it, and only that thread closes it, as soon as its queries answer. A query that does not answer within 250 ms leaves its thread parked, holding the duplicate, until the operating system answers or the agent exits; closing can block as long as the query, so at most 32 threads are parked across listings, each counted until its duplicate is closed. The duplicate keeps the object open, so the object's last close can then happen in the agent.
+- **What the owner sees while a duplicate is held.** While the listing holds its duplicate of another program's pipe or socket handle, that program's own close can behave differently. Measured on one Windows 11 x64 host with child processes the probe owned, the peer watched for 1 to 2 s: with a pipe read or a synchronous socket receive pending, the owner's close returns at once where it would otherwise wait (the peer is disconnected when it would be otherwise); with an overlapped socket, the owner's close cancels no pending receive or accept and a listening port stays open until the duplicate is released. A duplicate is released after its queries answer; a parked one lasts until the other program's operation ends.
+- **No privilege is enabled or adjusted** by the code. A process the account may not open reads `refused`.
+- **What was measured.** On one host (2026-12-16, Windows 11 x64), an administrator token with the debug privilege was refused 15 to 19 processes, a restricted, medium-integrity token of the same account 152 to 159, and LocalSystem, which the service runs as today (#1442), 17 (7 more had exited). LocalSystem holds the debug privilege, so a process's access list does not limit what it can open: those refusals are the remaining limit. A separate non-administrator account and the virtual service account were not measured.
 
 ---
 
