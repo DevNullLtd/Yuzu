@@ -1151,8 +1151,12 @@ std::expected<std::string, std::string> WorkflowEngine::execute(
             // sleep_for (ADR-0064 "Lease discipline").
             bool step_succeeded = false;
             std::string step_result;
+            // The token of a four-eyes refusal (StepDispatchError::stops_run) that the step's LAST
+            // attempt ended on. Reset every attempt, so a refusal that a retry got past stops nothing.
+            std::optional<std::string> refusal_stop;
 
             for (int attempt = 1; attempt <= (step.retry_count + 1); ++attempt) {
+                refusal_stop.reset();
                 // For foreach, aggregate results
                 nlohmann::json foreach_results = nlohmann::json::array();
                 bool foreach_failed = false;
@@ -1226,6 +1230,8 @@ std::expected<std::string, std::string> WorkflowEngine::execute(
                                            : dispatch_result.error().message}}));
                         if (!depth_exceeded && dispatch_result.error().permanent)
                             permanent_failure = true;
+                        if (!depth_exceeded && dispatch_result.error().stops_run)
+                            refusal_stop = dispatch_result.error().stop_reason;
                     }
                     // A permanent failure repeats for every remaining item, so it ends the
                     // expansion as well as the retries.
@@ -1317,6 +1323,26 @@ std::expected<std::string, std::string> WorkflowEngine::execute(
                             wf_update_step_result(c, exec_id, remaining.index, "skipped",
                                                   skip_reason_json());
                         }
+                    }
+                });
+                execution_failed = true;
+                break;
+            }
+
+            if (!step_succeeded && refusal_stop) {
+                // A four-eyes refusal ends the run at this step whatever on_failure says (docs/
+                // user-manual/four-eyes.md "Who sees a refusal"): the steps before it stay applied,
+                // the steps after it are recorded skipped with the refusal's token and never
+                // dispatched. Only reached once the step's retries are spent.
+                spdlog::warn("WorkflowEngine: step {} (execution {}) was refused ({}); skipping the "
+                             "remaining steps whatever its on_failure policy says",
+                             step.index, exec_id, *refusal_stop);
+                const std::string refusal_skip = nlohmann::json({{"reason", *refusal_stop}}).dump();
+                with_write_lease([&](PGconn* c) {
+                    for (const auto& remaining : workflow.steps) {
+                        if (remaining.index > step.index)
+                            wf_update_step_result(c, exec_id, remaining.index, "skipped",
+                                                  refusal_skip);
                     }
                 });
                 execution_failed = true;

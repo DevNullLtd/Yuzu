@@ -2845,6 +2845,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             yuzu::server::detail::DispatchDenial denial;
             std::string plugin;
             std::string action;
+            std::string instruction_id; // the step it refused, so a retry that succeeds clears it
         };
         std::optional<FourEyesRefusal> four_eyes_refusal;
 
@@ -2990,15 +2991,27 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 const auto denial = yuzu::server::zero_reach_denial(dispatch_outcome.denied->reason);
                 if (!four_eyes_refusal)
                     four_eyes_refusal = FourEyesRefusal{*dispatch_outcome.denied, def.plugin,
-                                                        def.action};
-                return std::unexpected(yuzu::server::StepDispatchError{
+                                                        def.action, instruction_id};
+                // Ends the run at this step once its retries are spent, whatever the step's
+                // on_failure policy says: the steps before it stay applied, the later ones are
+                // recorded skipped with the token.
+                yuzu::server::StepDispatchError refused{
                     "no agents reached for " + instruction_id + " (" + std::string(denial.token) +
                         ")",
-                    /*is_permanent=*/!denial.retryable});
+                    /*is_permanent=*/!denial.retryable};
+                refused.stops_run = true;
+                refused.stop_reason = std::string(denial.token);
+                return std::unexpected(std::move(refused));
             }
 
             if (sent == 0)
                 return std::unexpected<std::string>("no agents reached for " + instruction_id);
+
+            // A refusal that the step's own retry then got past (a failed four-eyes state read that
+            // recovered) did not stop the run. Nothing else can send after an unrecovered one: it
+            // ends the run, so a later send of the same instruction is that retry.
+            if (four_eyes_refusal && four_eyes_refusal->instruction_id == instruction_id)
+                four_eyes_refusal.reset();
 
             return nlohmann::json({{"status", "dispatched"},
                                    {"command_id", command_id},
@@ -4628,9 +4641,13 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             else
                 return; // auth_fn answered 401
         }
+        // The dispatch reason of the first fragment the authorizer refused (`second_person_required`,
+        // `forbidden`, ...), so a pack refused for it answers with `error.reason`. install() runs
+        // install_fn synchronously below and reports only a string error, whose prefix keeps the class.
+        std::string authz_refusal_reason;
         auto install_fn =
             [instruction_store, policy_store, workflow_engine, authorize_instruction_fn,
-             policy_binding_refusal_fn, &audit_fn, &installer, &req](
+             policy_binding_refusal_fn, &audit_fn, &installer, &req, &authz_refusal_reason](
                 const std::string& kind,
                 const std::string& yaml_source) -> std::expected<std::string, std::string> {
             if (kind == "InstructionDefinition") {
@@ -4710,6 +4727,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                                    what + " could not be authorized: " + reason);
                         if (a.status == 400) // unknown instruction: validation, not authorization
                             return std::unexpected(what + ": " + reason);
+                        if (authz_refusal_reason.empty())
+                            authz_refusal_reason = a.denial_reason;
                         // fjarvis-3: word the refusal by its dispatch reason. Only `forbidden`
                         // (or no reason) is about the installer's grants; a gate refusal is not.
                         const char* why = " is not authorized for the installing principal: ";
@@ -4842,8 +4861,12 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                      yuzu::server::genericize_db_error("product_pack.install", result.error()));
             res.status = product_pack_error_status(result.error());
             detail::A4ErrorOpts opts;
-            if (std::string_view(result.error()).starts_with(kProductPackAuthzUnavailablePrefix))
+            if (std::string_view(result.error()).starts_with(kProductPackAuthzUnavailablePrefix)) {
                 opts.retry_after_ms = kAuthorizationRetryAfterMs;
+                opts.reason = "authorization_unavailable"; // docs/user-manual/four-eyes.md
+            } else if (std::string_view(result.error()).starts_with(kProductPackAuthzDeniedPrefix)) {
+                opts.reason = authz_refusal_reason; // empty (no token) unless a fragment named one
+            }
             res.set_content(detail::a4_error(res,
                                              product_pack_client_message("POST /api/product-packs",
                                                                          result.error()),

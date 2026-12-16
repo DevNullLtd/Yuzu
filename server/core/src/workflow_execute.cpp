@@ -1416,9 +1416,18 @@ WorkflowExecuteOutcome drive_run(const WorkflowExecutePorts& ports, const Workfl
             // The step's retry policy follows the cause's own flag: a permanent cause (a
             // permission refusal, quarantine, an absent plugin, a per-OS kill switch) is not
             // retried, so the run reports that cause and never a later deadline_exceeded.
-            return std::unexpected(StepDispatchError{
+            StepDispatchError refused{
                 "no agents reached for " + instruction_id + " (" + note.reason + ")",
-                /*is_permanent=*/!note.retryable});
+                /*is_permanent=*/!note.retryable};
+            if (out.denied && is_four_eyes_refusal(out.denied->reason)) {
+                // Ends the run at this step once its retries are spent, whatever its on_failure
+                // policy says. The stored text keeps the late-denied prefix, so a replay of the
+                // finished run classifies it as the live answer did (aborted).
+                refused.message = std::string(kStepErrorLateDenied) + refused.message;
+                refused.stops_run = true;
+                refused.stop_reason = note.reason;
+            }
+            return std::unexpected(std::move(refused));
         }
         notes.push_back(note);
         return nlohmann::json({{"status", "dispatched"},

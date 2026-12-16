@@ -48,7 +48,8 @@ body; the workflow pre-check no longer reports them as a plain `dispatch_denied`
 
 Creating or approving a policy fragment, and installing a product pack, that names a Mutating or
 Destructive instruction is refused `403 second_person_required` at that moment, while four-eyes
-is enforcing, not only when the instruction is later sent. The fragment or pack is not stored. If the server cannot read its four-eyes state at that moment (`four_eyes_state_unknown`), authoring answers `503` `authorization_unavailable`, which is retryable, and not a `second_person_required`.
+is enforcing, not only when the instruction is later sent. The fragment or pack is not stored. The
+token is in `error.reason`. If the server cannot read its four-eyes state at that moment (`four_eyes_state_unknown`), authoring answers `503` with `error.reason` `authorization_unavailable`, which is retryable, and not a `second_person_required`.
 
 ### Who sees a refusal
 
@@ -59,7 +60,12 @@ workflows run by the server) do not write a `denied` audit row: they count the r
 refused `second_person_required` is recorded as a missed occurrence and the schedule moves on;
 one refused `four_eyes_state_unknown` is retried with back-off, as for a secret-store outage, until
 the state can be read. A workflow that is already running when four-eyes turns on stops at its
-first refused step, and the steps before it stay applied.
+first refused step, whatever that step's `onFailure` says, and the steps before it stay applied;
+the steps after it are not sent and are recorded `skipped` with the refusal's reason token. A step
+refused `four_eyes_state_unknown` is retried first, as its retry count allows, and stops the run
+only if it is still refused. The dashboard route `POST /api/workflows/{id}/execute` answers a run
+stopped this way with the refusal (`403` or `500`, with `error.reason` and `error.execution_id`)
+and an error toast, not the started-run answer.
 
 ### Device quarantine
 

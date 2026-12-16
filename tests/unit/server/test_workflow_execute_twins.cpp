@@ -390,6 +390,7 @@ struct Fx {
                 }
             };
             int position = -1;
+            bool run_refused = false;
             for (const auto& sid : step_ids) {
                 ++position;
                 auto& row = rows[static_cast<size_t>(position)];
@@ -404,7 +405,9 @@ struct Fx {
                 bool ok = false;
                 int attempt = 0;
                 std::string last;
+                std::optional<std::string> refusal_stop; // as the real engine: the LAST attempt's
                 for (;; ++attempt) {
+                    refusal_stop.reset();
                     if (control.on_attempt)
                         control.on_attempt(position, attempt + 1);
                     if (control.before_attempt && !control.before_attempt()) {
@@ -435,6 +438,8 @@ struct Fx {
                         break;
                     }
                     step_errors.push_back(r.error());
+                    if (r.error().stops_run)
+                        refusal_stop = r.error().stop_reason;
                     last = nlohmann::json::array({nlohmann::json{{"error", r.error().message}}}).dump();
                     if (r.error().permanent || attempt >= engine_retries)
                         break;
@@ -447,12 +452,20 @@ struct Fx {
                     skip_from(static_cast<size_t>(position) + 1, "run stopped");
                     break;
                 }
+                if (!ok && refusal_stop) {
+                    // A four-eyes refusal ends the run whatever on_failure says (the real engine
+                    // does this after the step's retries); the later steps are skipped.
+                    run_refused = true;
+                    skip_from(static_cast<size_t>(position) + 1, refusal_stop->c_str());
+                    break;
+                }
             }
-            stored_status[exec] = engine_status;
+            const std::string final_status = run_refused ? "failed" : engine_status;
+            stored_status[exec] = final_status;
             events.push_back("engine_returned");
             if (control.idempotency)
                 bound[{control.idempotency->principal, control.idempotency->key}].status =
-                    engine_status;
+                    final_status;
             return engine_error;
         };
     }
@@ -1605,7 +1618,60 @@ TEST_CASE("workflow execute: a four-eyes refusal at send time writes a denied ro
         CHECK(f.audit_details.back().find(" late_denied=true") != std::string::npos);
         // The chokepoint counted the refusal where it was made; the sequence counts nothing twice.
         CHECK(f.counted_denials.empty());
+
+        // CDX-06: the run stops at the refused step whatever on_failure says. The step after it is
+        // never dispatched and is recorded skipped with the token; the step before it stays sent.
+        CHECK(std::count(f.events.begin(), f.events.end(), "dispatch:i-ro") == 1);
+        CHECK(std::count(f.events.begin(), f.events.end(), "dispatch:i-ro2") == 0);
+        REQUIRE(f.stored_rows.contains(out.execution_id));
+        const auto& stored = f.stored_rows.at(out.execution_id);
+        REQUIRE(stored.size() == 3);
+        CHECK(stored[0].status == "success");
+        CHECK(stored[1].status == "failed");
+        CHECK(stored[2].status == "skipped");
+        CHECK(json::parse(stored[2].result_json).value("reason", "") == row.token);
+        // A replay of the finished run reads the same class the live answer did.
+        WorkflowExecution replay;
+        replay.id = out.execution_id;
+        replay.status = f.stored_status.at(out.execution_id);
+        replay.step_results = stored;
+        CHECK(replay.status == "failed");
+        const auto replayed = classify_stored_workflow_run(replay);
+        REQUIRE(replayed.has_value());
+        CHECK(*replayed == WorkflowRunOutcome::kAborted);
     }
+}
+
+// CDX-06 and a retried refusal: a `four_eyes_state_unknown` that a retry gets past stops nothing, is
+// audited once, and leaves the run unaborted.
+TEST_CASE("workflow execute: a four-eyes refusal that a retry gets past does not stop the run",
+          "[workflow][twin][security][authorize][four_eyes]") {
+    Fx f;
+    f.step_ids = {"i-ro", "i-change", "i-ro2"};
+    f.defs["i-change"] = def("i-change", "filesystem", "create_temp");
+    f.defs["i-ro2"] = def("i-ro2", "os_info", "os_version");
+    f.step_retries = {{0, 0}, {1, 0}, {0, 0}};
+    f.engine_retries = 1;
+    int change_calls = 0;
+    f.dispatch_override = [&](const WorkflowStepInstruction& d, const std::vector<std::string>&,
+                              const DispatchCaller&) -> ConfinedDispatchOutcome {
+        if (d.id == "i-change" && ++change_calls == 1)
+            return {.denied = detail::DispatchDenial{
+                        detail::DispatchDenialReason::FourEyesStateUnknown, "Infrastructure",
+                        authz::Operation::Write}};
+        return {.sent = 1, .command_id = "cmd-" + d.id};
+    };
+    auto request = f.request();
+    request.caller.principal_is_admin = true;
+    const auto out = f.run(request);
+    CAPTURE(f.events, f.audit_details);
+    CHECK(out.status == WorkflowExecuteStatus::kOk);
+    CHECK_FALSE(out.late_denied);
+    CHECK(change_calls == 2);
+    CHECK(std::count(f.events.begin(), f.events.end(), "dispatch:i-ro2") == 1);
+    // The refusal that happened is still on the record, once, and the closing row is the success.
+    CHECK(std::count(f.events.begin(), f.events.end(), "audit:denied") == 1);
+    CHECK(f.events.back() == "audit:success");
 }
 
 TEST_CASE("workflow execute: the chokepoint is asked once per DISTINCT step pair, with the caller's real "

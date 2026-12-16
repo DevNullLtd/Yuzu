@@ -5232,6 +5232,90 @@ TEST_CASE("workflow execute: a four-eyes refusal at send time is audited denied 
     }
 }
 
+// CDX-06 on this route: a refused step ends the run whatever its onFailure says, so the step after it
+// is never dispatched; the step before it stays sent.
+TEST_CASE("workflow execute: a four-eyes refusal stops the run under onFailure: continue",
+          "[pg][workflow][executions][execute][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecHarness h(pool, /*with_bus=*/true, /*budget=*/nullptr, /*wire_exec_visible=*/true,
+                  /*with_workflow_engine=*/true);
+    h.make_def("def-S1", "Step one");
+    h.make_def("def-S2", "Step two");
+    h.make_def("def-S3", "Step three");
+    const std::string yaml = "kind: Workflow\nmetadata:\n  displayName: wf-stop\nspec:\n  steps:\n"
+                             "    - instruction: def-S1\n"
+                             "    - instruction: def-S2\n"
+                             "      onFailure: continue\n"
+                             "    - instruction: def-S3\n";
+    auto wf = h.workflows->create_workflow(yaml);
+    REQUIRE(wf.has_value());
+    h.dispatch_sent_override = 1;
+    h.dispatch_side_effect = [&h] {
+        if (h.dispatch_calls == 2) { // step two: four-eyes turned on since step one
+            h.dispatch_sent_override = 0;
+            h.dispatch_denied_override = yuzu::server::detail::DispatchDenial{
+                yuzu::server::detail::DispatchDenialReason::SecondPersonRequired, "Execution",
+                yuzu::server::authz::Operation::Execute};
+        }
+    };
+
+    auto res = h.sink.Post("/api/workflows/" + *wf + "/execute", R"({"agent_ids":["agent-A"]})");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(h.dispatch_calls == 2); // step three was never dispatched
+    const auto body = nlohmann::json::parse(res->body);
+    CHECK(body["error"]["reason"] == "second_person_required");
+    auto exec = h.workflows->get_execution(body["error"]["execution_id"].get<std::string>());
+    REQUIRE(exec.has_value());
+    REQUIRE(exec->has_value());
+    CHECK((*exec)->status == "failed");
+    REQUIRE((*exec)->step_results.size() == 3);
+    CHECK((*exec)->step_results[0].status == "success");
+    CHECK((*exec)->step_results[1].status == "failed");
+    CHECK((*exec)->step_results[2].status == "skipped");
+}
+
+// A four_eyes_state_unknown that the step's retry gets past stops nothing: the run completes, and the
+// route answers and audits it as any other success.
+TEST_CASE("workflow execute: a four-eyes refusal that a retry gets past is a normal run",
+          "[pg][workflow][executions][execute][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecHarness h(pool, /*with_bus=*/true, /*budget=*/nullptr, /*wire_exec_visible=*/true,
+                  /*with_workflow_engine=*/true);
+    h.make_def("def-FR", "Retried step");
+    const std::string yaml = "kind: Workflow\nmetadata:\n  displayName: wf-fr\nspec:\n  steps:\n"
+                             "    - instruction: def-FR\n"
+                             "      retryCount: 1\n"
+                             "      retryDelay: 0\n";
+    auto wf = h.workflows->create_workflow(yaml);
+    REQUIRE(wf.has_value());
+    h.dispatch_sent_override = 0;
+    h.dispatch_denied_override = yuzu::server::detail::DispatchDenial{
+        yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown, "Execution",
+        yuzu::server::authz::Operation::Execute};
+    h.dispatch_side_effect = [&h] {
+        if (h.dispatch_calls == 2) { // the retry: the four-eyes state is readable again
+            h.dispatch_denied_override.reset();
+            h.dispatch_sent_override = 1;
+        }
+    };
+
+    auto res = h.sink.Post("/api/workflows/" + *wf + "/execute", R"({"agent_ids":["agent-A"]})");
+    REQUIRE(res);
+    CHECK(res->status == 202);
+    CHECK(h.dispatch_calls == 2);
+    bool success = false;
+    for (const auto& call : h.audit_calls) {
+        if (call.action != "workflow.execute")
+            continue;
+        CHECK(call.result != "denied");
+        success = success || call.result == "success";
+    }
+    CHECK(success);
+}
+
 TEST_CASE("workflow execute: a secret refusal at send time still reads as generic zero reach "
           "(only the two four-eyes reasons are read by this route)",
           "[pg][workflow][executions][execute][four_eyes]") {
@@ -9208,6 +9292,8 @@ TEST_CASE("POST /api/product-packs (fjarvis-3): a refusal by the dispatch gate i
         auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
         REQUIRE(res);
         CHECK(res->status == 403);
+        // The refusal's own token reaches the caller in error.reason (CDX-07), not only in the text.
+        CHECK(nlohmann::json::parse(res->body).at("error").value("reason", "") == reason);
         return res->body;
     };
     constexpr std::string_view kGrantWording = "is not authorized for the installing principal";
@@ -9247,6 +9333,9 @@ TEST_CASE("POST /api/product-packs (D5): an authoriser that cannot answer is a 5
     REQUIRE(res);
     CHECK(res->status == 503);
     CHECK(res->body.find("authz_unavailable") == std::string::npos);
+    // The token four-eyes.md publishes for an authoring outage (CDX-07), the marker never shown.
+    CHECK(nlohmann::json::parse(res->body).at("error").value("reason", "") ==
+          "authorization_unavailable");
 }
 
 TEST_CASE("POST /api/product-packs (C-g8-4): a 503 a retry cannot clear (an answer with no pair, or "
@@ -9266,6 +9355,8 @@ TEST_CASE("POST /api/product-packs (C-g8-4): a 503 a retry cannot clear (an answ
         CHECK(res->status == 503);
         CHECK(nlohmann::json::parse(res->body).at("error").at("retry_after_ms").is_null());
         CHECK(res->body.find("authz_") == std::string::npos); // no marker is ever shown
+        // A server defect is not an outage a retry clears: no reason token is invented for it.
+        CHECK_FALSE(nlohmann::json::parse(res->body).at("error").contains("reason"));
     }
     {
         YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);

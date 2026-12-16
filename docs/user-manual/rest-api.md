@@ -8142,7 +8142,12 @@ unknown-instruction `400` run only when the approval manager and the instruction
 wired and open; if either is not, this legacy route skips them and goes on to dispatch. The v1 twin
 refuses with `503` instead. The route replies `202` after the steps have been dispatched.
 A step refused at send time by the targeting gate is recorded failed at once, with no retry and no
-retry sleep. If a step throws, the engine closes the execution `failed`, marks its remaining steps
+retry sleep. A step refused at send time by four-eyes (`second_person_required`, or
+`four_eyes_state_unknown` once its retries are spent) stops the run whatever its `onFailure` says:
+the later steps are not sent and are recorded `skipped` with the reason token, the route writes one
+`workflow.execute` `denied` row (`reason=<token> (execution_id=<id>)`) instead of `success`, and it
+answers `403` (`500` for `four_eyes_state_unknown`) with `error.reason`, `error.execution_id` and an
+error toast instead of `202`. If a step throws, the engine closes the execution `failed`, marks its remaining steps
 `skipped`, and the request fails with the server's generic `500` (an empty body). The close is one
 write, tried once more with a longer lease when the first fails; if both fail the row stays
 `running` (counted on `yuzu_server_workflow_finalize_failed_total`; see "A workflow run left
