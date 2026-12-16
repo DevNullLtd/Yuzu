@@ -112,6 +112,9 @@ struct MockHarness {
     bool audit_succeeds{true};
     std::vector<AuditRow> audits;
 
+    /// Definition lookup for the secret-reference check (ADR-3011). Empty = unwired.
+    schedule::DefinitionLookupFn lookup;
+
     yuzu::server::test::TestRouteSink sink;
 
     void wire() {
@@ -135,6 +138,7 @@ struct MockHarness {
             audits.push_back({a, r, tt, ti, d});
             return audit_succeeds;
         };
+        deps.secret_ref_lookup_fn = lookup;
         schedule::register_schedule_routes(sink, deps);
     }
 };
@@ -2003,5 +2007,28 @@ TEST_CASE("POST /api/schedules: an unwired definition lookup is 503 and stores n
                                "application/json", headers);
     REQUIRE(res);
     CHECK(res->status == 503);
+    CHECK(h.schedule_engine->query_schedules().empty());
+}
+
+// #7815: the create route resolves the caller again after its gates; when that yields nothing it
+// creates no schedule, so none exists with an empty `created_by`.
+TEST_CASE("POST /api/schedules creates nothing when the caller no longer resolves",
+          "[server][routes][schedule_routes][7815][rest][pg]") {
+    ScheduleRouteHarness h;
+    MockHarness gates_pass; // gates admit; the session look-up yields nothing
+    gates_pass.schedule_engine = h.schedule_engine.get();
+    // Wired, so the parameter check before the caller look-up admits an empty body.
+    gates_pass.lookup = [](const std::string&) {
+        return schedule::ScheduleDefinitionLookup{
+            schedule::ScheduleDefinitionLookup::Result::kAbsent, std::nullopt};
+    };
+    gates_pass.wire();
+
+    auto res = gates_pass.sink.Post(
+        "/api/schedules",
+        R"({"name":"nightly-scan","definition_id":"def-1","frequency_type":"daily"})");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->body.find("unable to resolve caller identity") != std::string::npos);
     CHECK(h.schedule_engine->query_schedules().empty());
 }

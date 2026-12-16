@@ -140,8 +140,8 @@ clustered gateways, a real server and Postgres, and 20 / 100 / 300 agents.
 - **Docker is not a real network.** A kill produced a gateway-side FIN/RST within tens of milliseconds
   (the Peer FIN/RST column). Real node loss can be silent; that is what F2p covers.
 - **DNS here is a static zone served by CoreDNS on the same host.** Resolver behaviour (TTL, caching,
-  negative caching) was not modelled. Fixed-order A records were **not** measured: a fixed order might
-  concentrate all agents on one node.
+  negative caching) was not modelled. Fixed-order A records were **not** measured here: a fixed order might
+  concentrate all agents on one node (measured later, in `ws13-0-h7-control.md`: it does, all 100 on one node).
 - **One server replica.** Dispatch results (F3, H7) say nothing about a second replica, where the route
   directory is used instead of the server's own session.
 - **Run order.** The runs of one configuration were taken consecutively. HAProxy's 3 s health-check phase
@@ -323,7 +323,7 @@ could not resolve, so both of its probes failed); they were not used for any cla
    and a graceful stop of a DNS-addressed gateway about 16 s (the Failover table; no graceful stop was run behind a VIP).
    No agent log in any of the 45 runs contains the gateway's "the gateway is busy" refusal. But the gateway
    returns that only when its register wait queue is full (10,000 entries by default), which a fleet of 300
-   agents cannot fill, so its absence says nothing about capacity. What the data show is the time to recover,
+   agents cannot fill, so its absence says nothing about capacity. (A later single-run control, `ws13-0-refusal-positive-control.md`, showed that the `overloaded` refusal, and only that one of the gateway's five retryable refusals, reaches an agent log when a gateway refuses. It does not detect the other four texts, does not show that the logs of these 45 runs are complete, and says nothing about capacity.) What the data show is the time to recover,
    with registration peaks up to 28 per second at 300 agents.
 
 10. **After the agent-port-only fault, commands to agents that had re-attached elsewhere were sometimes lost
@@ -348,7 +348,7 @@ could not resolve, so both of its probes failed); they were not used for any cla
 | H4 | Reconnect of a third of the fleet with 13.1 jitter does not overload Register | Recovery times observed up to 114 agents at once; capacity was **not** tested (finding 9) |
 | H5 | A restored node stays empty | Seen informally in early runs; no retained artefact; unverified here |
 | H6 | DNS: a replaced node on a new IP is found only after the resolver cooldown | **Not run** |
-| H7 | Single management address: killing that node breaks dispatch fleet-wide | Observed (2 runs) |
+| H7 | Single management address: killing that node breaks dispatch fleet-wide | Observed (2 runs); a later control changing only the management address (`ws13-0-h7-control.md`: 3 runs in each of two arms, one host, one shuffled-zone run in each of arms A and B, with 100 agents where this record's H7 runs had 300, and the probes of a run share an agent) saw 0 of 6 other-node probes delivered with the address on the killed node and 6 of 6 with it behind the VIP |
 | H8 | Stale session re-announce after a partition heals | No reversion seen during the windows; post-heal period not observed |
 | H9 | In-flight command at fault time: lost / duplicated / delivered once | **Not run** (no suitable long-running action was identified) |
 
@@ -360,12 +360,12 @@ could not resolve, so both of its probes failed); they were not used for any cla
      `yuzu_gw_upstream_circuit_transitions_total` and the victim's `/readyz` once a second, to see whether
      the breaker opens and a VIP ejects the node (finding 4); a later single run (`ws13-0-f3-dropped-upstream-100-agents.md`) partly did this (features on, churn, about 1.3 s sampling; a VIP ejection inferred, not sampled) and saw the breaker open at +14 s;
   3. a positive control for refusals: lower the gateway's register queue limit (`upstream_register_queue_max`)
-     until "the gateway is busy" is produced and appears in an agent log, then repeat a kill (finding 9);
-  4. an H7 control that proves the management address was the only difference;
+     until "the gateway is busy" is produced and appears in an agent log, then repeat a kill (finding 9); done once, on a single kill with a one-permit (concurrency 1, queue 0) gateway, in `ws13-0-refusal-positive-control.md`;
+  4. an H7 control that proves the management address was the only difference; advanced, not proven, in `ws13-0-h7-control.md` (one host, 3 runs in each of the two main arms, one shuffled-zone run in each of arms A and B at 100 agents (300 here), the arms not randomised);
   5. a re-run of the early-harness runs on the corrected clock, to replace the corrections described above;
   6. the finding 10 experiment, with the management address on a node other than the victim, repeated
      several times (a verification, since the loss is intermittent).
-- **Not run:** H6, H9, fixed-order DNS, a static endpoint list with no DNS (13.2's case), a real
+- **Not run:** H6, H9, fixed-order DNS (apart from six runs in `ws13-0-h7-control.md`, with every agent on one node), a static endpoint list with no DNS (13.2's case), a real
   resolver with TTLs, a multi-replica server, PROXY-protocol / client-address attribution behind a VIP, and
   TLS session resumption across nodes.
 - **Voided or qualified runs** (kept in `ws13-0/results.csv` with a note): two runs (one kill, one
@@ -405,7 +405,7 @@ could not resolve, so both of its probes failed); they were not used for any cla
 - **Management address on `gateway-1` only (the H7 runs):** `run-F1-dns-005812`, `run-F1-dns-011727`,
   `run-F1-dns-212006`, `run-F2-dns-212901`. Every other run had the management plane behind the VIP.
 - **DNS zone order:** shuffled in every DNS run (the fixed-order zone was built but not used for any run in
-  this record).
+  this record; six later runs used it, in `ws13-0-h7-control.md`).
 
 ## Operator documentation this record contradicts or extends
 

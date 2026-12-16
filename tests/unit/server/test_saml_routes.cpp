@@ -69,6 +69,8 @@
 
 #include <cstring>
 #include <ctime>
+
+using yuzu::server::auth::SessionTouch;
 #endif // !_WIN32
 
 namespace fs = std::filesystem;
@@ -1096,7 +1098,7 @@ TEST_CASE("SAML ACS — valid signed SAMLResponse creates session with auth_sour
     // ── Step 7: Validate session properties ───────────────────────────────────
     // AuthRoutes was constructed with auth_mgr by reference, so the session
     // minted inside the POST handler is visible via fix.auth_mgr.
-    auto maybe_session = fix.auth_mgr.validate_session(session_token);
+    auto maybe_session = fix.auth_mgr.validate_session(session_token, SessionTouch::kSlide);
     REQUIRE(maybe_session.has_value());
     const auto& sess = maybe_session.value();
     CHECK(sess.auth_source == "saml");
@@ -1377,7 +1379,7 @@ TEST_CASE("SAML ACS — assertion groups containing --saml-admin-group mint an a
     }
     REQUIRE_FALSE(session_token.empty());
 
-    auto maybe_session = fix.auth_mgr.validate_session(session_token);
+    auto maybe_session = fix.auth_mgr.validate_session(session_token, SessionTouch::kSlide);
     REQUIRE(maybe_session.has_value());
     CHECK(maybe_session->role == auth::Role::admin);
     // ADR-2001 PR4a — stable principal, not the raw NameID (see the first
@@ -1470,7 +1472,7 @@ TEST_CASE("SAML ACS — display-name/email attributes set the session display (n
             break;
         }
         REQUIRE_FALSE(token.empty());
-        auto sess = fix.auth_mgr.validate_session(token);
+        auto sess = fix.auth_mgr.validate_session(token, SessionTouch::kSlide);
         REQUIRE(sess.has_value());
         // Identity is ALWAYS the stable principal, never the display attribute.
         CHECK(sess->username == saml::saml_principal_id(f.idp_entity_id, name_id));
@@ -1571,7 +1573,7 @@ TEST_CASE("SAML ACS — assertion groups not containing --saml-admin-group mint 
     }
     REQUIRE_FALSE(session_token.empty());
 
-    auto maybe_session = fix.auth_mgr.validate_session(session_token);
+    auto maybe_session = fix.auth_mgr.validate_session(session_token, SessionTouch::kSlide);
     REQUIRE(maybe_session.has_value());
     CHECK(maybe_session->role == auth::Role::user);
     // ADR-2001 PR4a — stable principal, not the raw NameID.
@@ -1603,7 +1605,7 @@ TEST_CASE("SAML ACS — a near-miss group value does not mint admin (qa-S1)",
                                          {"administrators"});
     REQUIRE_FALSE(token.empty());
 
-    auto session = fix.auth_mgr.validate_session(token);
+    auto session = fix.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(session.has_value());
     CHECK(session->role == auth::Role::user);
 #endif
@@ -1628,7 +1630,7 @@ TEST_CASE("SAML ACS — a case-differing group value does not mint admin (qa-S1)
     const auto token = run_saml_acs_flow(fix, f, "case_diff_user@example.test", {"Admins"});
     REQUIRE_FALSE(token.empty());
 
-    auto session = fix.auth_mgr.validate_session(token);
+    auto session = fix.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(session.has_value());
     CHECK(session->role == auth::Role::user);
 #endif
@@ -1706,7 +1708,7 @@ TEST_CASE("SAML ACS — a trailing space in --saml-admin-group still matches aft
     const auto token = run_saml_acs_flow(fix, f, "trimmed_admin_user@example.test", {"Admins"});
     REQUIRE_FALSE(token.empty());
 
-    auto session = fix.auth_mgr.validate_session(token);
+    auto session = fix.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(session.has_value());
     CHECK(session->role == auth::Role::admin);
 #endif
@@ -1802,7 +1804,7 @@ TEST_CASE("SAML ACS — assertion with no AttributeStatement mints a user sessio
     }
     REQUIRE_FALSE(session_token.empty());
 
-    auto maybe_session = fix.auth_mgr.validate_session(session_token);
+    auto maybe_session = fix.auth_mgr.validate_session(session_token, SessionTouch::kSlide);
     REQUIRE(maybe_session.has_value());
     CHECK(maybe_session->role == auth::Role::user);
 
@@ -2396,7 +2398,7 @@ TEST_CASE("SAML ACS — rbac_store absent skips reconcile; coarse --saml-admin-g
     const auto token = run_saml_acs_flow(fix, f, name_id, {"admins", "eng"});
     REQUIRE_FALSE(token.empty());
 
-    auto session = fix.auth_mgr.validate_session(token);
+    auto session = fix.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(session.has_value());
     // The coarse --saml-admin-group mechanism still resolves admin.
     CHECK(session->role == auth::Role::admin);
