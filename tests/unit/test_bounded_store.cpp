@@ -2,8 +2,9 @@
  * test_bounded_store.cpp -- yuzu::agent::BoundedStore (ADR-3008) on real SQLite files in a
  * scratch directory, every SQLite call on the store's own worker thread in agent-core.
  *
- * Healthy calls get 30 s. A call that is meant to miss its deadline gets a short one and is held
- * on a gate the test owns, so it cannot complete early. No test depends on a slow or hung disk.
+ * Healthy calls get 30 s. A call that is meant to miss its deadline gets kMissed and is held on a
+ * gate the test owns, so it cannot complete early; the gate shows that its job was taken. No test
+ * depends on a slow or hung disk.
  *
  * TEST-EFFICIENCY JUSTIFICATION (disk, clock, thread creation): SQLite files, their locks and the
  * worker thread are the thing under test. Each case uses one small database.
@@ -15,6 +16,7 @@
 
 #include "bounded_store_gate.hpp"
 #include "bounded_store_seam.hpp" // agents/core/src
+#include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
 
 #include <sqlite3.h>
@@ -43,6 +45,9 @@ using yuzu::agent::detail::StoreHooks;
 using yuzu::test::Gate;
 using yuzu::test::GateOpener;
 using yuzu::test::Joined;
+using yuzu::test::kHung;
+using yuzu::test::kMissed;
+using yuzu::test::must_return_within;
 
 namespace {
 
@@ -287,7 +292,10 @@ TEST_CASE("bounded store: a statement the caller gave up on does not run, and it
         const auto gate = std::make_shared<Gate>();
         const GateOpener opener{gate};
         Seam::set_hooks_for_test(store, StoreHooks{.before = [gate] { gate->block(); }});
-        const StoreResult commit = store.exec("COMMIT", {}, kAll, 100ms);
+        StoreResult commit;
+        must_return_within(kHung, "exec past its deadline",
+                           [&] { commit = store.exec("COMMIT", {}, kAll, kMissed); });
+        CHECK(gate->wait_entered());
         CHECK(commit.status == BoundedStatus::TimedOut);
         CHECK(commit.rows.empty());
         CHECK(run(store, "SELECT 1").status == BoundedStatus::Abandoned);
@@ -319,7 +327,10 @@ TEST_CASE("bounded store: a commit that landed before the caller gave up is kept
         Seam::set_hooks_for_test(store, StoreHooks{.after = [gate](int) { gate->block(); }});
         StoreResult commit;
         {
-            Joined caller{[&] { commit = store.exec("COMMIT", {}, kAll, 1h); }};
+            Joined caller{[&] {
+                must_return_within(kHung, "exec ended by request_stop",
+                                   [&] { commit = store.exec("COMMIT", {}, kAll, 1h); });
+            }};
             CHECK(gate->wait_entered()); // the commit has returned on the worker
             store.request_stop();        // the caller gives up on it
         }
@@ -347,9 +358,12 @@ TEST_CASE("bounded store: a running statement is cut through the progress handle
     StoreResult endless;
     {
         Joined caller{[&] {
-            endless = store.exec("WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) "
-                                 "SELECT count(*) FROM r",
-                                 {}, kAll, 1h);
+            must_return_within(kHung, "endless exec ended by request_stop", [&] {
+                endless =
+                    store.exec("WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) "
+                               "SELECT count(*) FROM r",
+                               {}, kAll, 1h);
+            });
         }};
         CHECK(running->wait_entered()); // SQLite is executing it
         store.request_stop();
@@ -388,7 +402,10 @@ TEST_CASE("bounded store: wal_bytes is the log's size, absent distinct from zero
     {
         const GateOpener opener{gate};
         Seam::set_hooks_for_test(store, StoreHooks{.before = [gate] { gate->block(); }});
-        const auto late = store.wal_bytes(100ms);
+        yuzu::agent::StoreSize late;
+        must_return_within(kHung, "wal_bytes past its deadline",
+                           [&] { late = store.wal_bytes(kMissed); });
+        CHECK(gate->wait_entered());
         CHECK(late.status == BoundedStatus::TimedOut);
         CHECK(!late.bytes);
         CHECK(store.wal_bytes(30s).status == BoundedStatus::Abandoned);

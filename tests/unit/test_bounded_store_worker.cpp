@@ -3,8 +3,8 @@
  * BoundedStore (ADR-3008). No SQLite: the context and the jobs are injected.
  *
  * A blocked job is a job waiting on a gate the test holds, so it cannot complete early. Ordering
- * comes from the gate's "entered" latch, never from a sleep. Healthy calls get 30 s; only a call
- * that is meant to miss its deadline gets a short one.
+ * comes from the gate's "entered" latch, never from a sleep. Healthy calls get 30 s; a call that is
+ * meant to miss its deadline gets kMissed, and the gate shows that its job was taken.
  *
  * TEST-EFFICIENCY JUSTIFICATION (runtime depends on a clock and on thread creation): a deadline
  * on a detached worker is the property under test. Short-lived threads only; no disk, no network.
@@ -14,6 +14,7 @@
 
 #include "bounded_store_gate.hpp"
 #include "bounded_store_worker.hpp" // agents/core/src
+#include "test_bounded_return.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -31,6 +32,9 @@ using yuzu::agent::detail::kMaxAbandonedStoreWorkers;
 using yuzu::test::Gate;
 using yuzu::test::GateOpener;
 using yuzu::test::Joined;
+using yuzu::test::kHung;
+using yuzu::test::kMissed;
+using yuzu::test::must_return_within;
 
 namespace {
 
@@ -64,6 +68,9 @@ auto soon() {
 auto shortly() {
     return std::chrono::steady_clock::now() + 100ms;
 }
+auto missed() {
+    return std::chrono::steady_clock::now() + kMissed;
+}
 
 Worker::Job blocked_on(const std::shared_ptr<Gate>& gate) {
     return [gate](Context&, const std::atomic<bool>&) {
@@ -96,10 +103,12 @@ TEST_CASE("store worker: a second caller is Busy at its deadline and its job nev
         Joined caller{[&] { first = worker->run(soon(), blocked_on(gate)); }};
         const GateOpener opener{gate};
         REQUIRE(gate->wait_entered());
-        CHECK(worker->run(shortly(), [ran](Context&, const std::atomic<bool>&) {
-            ++*ran;
-            return true;
-        }) == BoundedStatus::Busy);
+        must_return_within(kHung, "run behind a held turn", [&] {
+            CHECK(worker->run(shortly(), [ran](Context&, const std::atomic<bool>&) {
+                ++*ran;
+                return true;
+            }) == BoundedStatus::Busy);
+        });
     }
     CHECK(first == BoundedStatus::Completed);
     CHECK(*ran == 0);
@@ -162,7 +171,10 @@ TEST_CASE("store worker: a job past its deadline is TimedOut and ends the worker
     }) == BoundedStatus::Completed);
     {
         const GateOpener opener{gate};
-        CHECK(worker->run(shortly(), blocked_on(gate)) == BoundedStatus::TimedOut);
+        must_return_within(kHung, "run past its deadline", [&] {
+            CHECK(worker->run(missed(), blocked_on(gate)) == BoundedStatus::TimedOut);
+        });
+        CHECK(gate->wait_entered());
         CHECK(worker->run(soon(), [ran](Context&, const std::atomic<bool>&) {
             ++*ran;
             return true;
@@ -206,13 +218,14 @@ TEST_CASE("store worker: at the abandoned cap no worker starts", "[bounded_store
         const GateOpener opener{gate};
         for (int i = 0; i < kMaxAbandonedStoreWorkers; ++i) {
             stuck.push_back(started());
-            // The warm-up call leaves the thread waiting for work, and the deadline is long
-            // enough for it to take the job: only a job it has taken keeps it stuck.
+            // The warm-up call leaves the thread waiting for work: only a job it has taken
+            // keeps it stuck.
             REQUIRE(stuck.back()->run(soon(), [](Context&, const std::atomic<bool>&) {
                 return true;
             }) == BoundedStatus::Completed);
-            CHECK(stuck.back()->run(std::chrono::steady_clock::now() + 500ms, blocked_on(gate)) ==
-                  BoundedStatus::TimedOut);
+            must_return_within(kHung, "run on a worker to be stuck", [&] {
+                CHECK(stuck.back()->run(missed(), blocked_on(gate)) == BoundedStatus::TimedOut);
+            });
         }
         CHECK(g_abandoned_store_workers == kMaxAbandonedStoreWorkers);
         CHECK(Worker::start(refused, kDetachedThread) == BoundedStatus::Abandoned);
@@ -237,7 +250,9 @@ TEST_CASE("store worker: stop ends an in-flight wait and refuses later calls",
         {
             // An hour: only the stop can end this wait while the gate is shut.
             Joined caller{[&] {
-                first = worker->run(std::chrono::steady_clock::now() + 1h, blocked_on(gate));
+                must_return_within(kHung, "run ended by request_stop", [&] {
+                    first = worker->run(std::chrono::steady_clock::now() + 1h, blocked_on(gate));
+                });
             }};
             CHECK(gate->wait_entered()); // not REQUIRE: the stop below frees the caller
             worker->request_stop();

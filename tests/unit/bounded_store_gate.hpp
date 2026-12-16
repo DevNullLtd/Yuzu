@@ -15,6 +15,13 @@
 
 namespace yuzu::test {
 
+/// The deadline of a call that is meant to miss it while its job runs: long enough for an idle
+/// worker on a loaded runner to take the job first.
+inline constexpr std::chrono::milliseconds kMissed{1000};
+/// A call whose return is under test goes through must_return_within with this bound, so a call
+/// that stops returning ends the process with its name instead of hanging the run.
+inline constexpr std::chrono::seconds kHung{30};
+
 class Gate {
 public:
     /// Marks the gate entered and waits for open().
