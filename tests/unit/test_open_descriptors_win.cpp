@@ -8,10 +8,12 @@
 
 #include <open_descriptors_win.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -293,4 +295,178 @@ TEST_CASE("link state is a file's or a directory's, and there is no object id",
     }
     CHECK(settle(f).row.number == 8);
     CHECK(settle(f).row.object_id == 0);
+}
+
+// ── the owner-pid TCP and UDP tables ────────────────────────────────────────
+
+namespace {
+
+/// One table: the row count, then rows of `size` bytes filled by the callers below.
+struct Table {
+    std::size_t size;
+    std::vector<unsigned char> bytes = std::vector<unsigned char>(4, 0);
+
+    /// Appends a row and returns where it starts.
+    std::size_t add() {
+        const std::size_t at = bytes.size();
+        bytes.resize(at + size, 0);
+        put<std::uint32_t>(bytes, 0, static_cast<std::uint32_t>((bytes.size() - 4) / size));
+        return at;
+    }
+};
+
+void port_at(std::vector<unsigned char>& b, std::size_t off, std::uint16_t port) {
+    b[off] = static_cast<unsigned char>(port >> 8);
+    b[off + 1] = static_cast<unsigned char>(port & 0xFF);
+}
+
+struct Tables {
+    Table tcp{24}, tcp6{56}, udp{12}, udp6{28};
+
+    void add_tcp(std::uint32_t pid, std::uint16_t port, std::uint32_t state = 5) {
+        const std::size_t at = tcp.add();
+        put<std::uint32_t>(tcp.bytes, at, state);
+        tcp.bytes[at + 4] = 10;
+        port_at(tcp.bytes, at + 8, port);
+        tcp.bytes[at + 12] = 20;
+        port_at(tcp.bytes, at + 16, 443);
+        put<std::uint32_t>(tcp.bytes, at + 20, pid);
+    }
+    void add_tcp6(std::uint32_t pid, std::uint16_t port, std::uint32_t state = 2) {
+        const std::size_t at = tcp6.add();
+        tcp6.bytes[at] = 30;
+        port_at(tcp6.bytes, at + 20, port);
+        tcp6.bytes[at + 24] = 40;
+        port_at(tcp6.bytes, at + 44, 8443);
+        put<std::uint32_t>(tcp6.bytes, at + 48, state);
+        put<std::uint32_t>(tcp6.bytes, at + 52, pid);
+    }
+    void add_udp(std::uint32_t pid, std::uint16_t port) {
+        const std::size_t at = udp.add();
+        udp.bytes[at] = 50;
+        port_at(udp.bytes, at + 4, port);
+        put<std::uint32_t>(udp.bytes, at + 8, pid);
+    }
+    void add_udp6(std::uint32_t pid, std::uint16_t port) {
+        const std::size_t at = udp6.add();
+        udp6.bytes[at] = 60;
+        port_at(udp6.bytes, at + 20, port);
+        put<std::uint32_t>(udp6.bytes, at + 24, pid);
+    }
+
+    std::array<std::span<const unsigned char>, 4> spans() const {
+        return {tcp.bytes, tcp6.bytes, udp.bytes, udp6.bytes};
+    }
+};
+
+/// "<bytes>:<first byte>"
+std::string address_text(std::span<const unsigned char> b) {
+    return std::to_string(b.size()) + ":" + std::to_string(b[0]);
+}
+
+} // namespace
+
+TEST_CASE("endpoint tables: each of the four layouts", "[open_descriptors][agent]") {
+    Tables t;
+    t.add_tcp(1, 0x1234);
+    t.add_tcp6(2, 8080);
+    t.add_udp(3, 53);
+    t.add_udp6(4, 5353);
+    const auto got = parse_win_endpoint_tables(t.spans(), address_text);
+    REQUIRE(got.complete);
+    REQUIRE(got.rows.size() == 4);
+    const auto& v4 = got.rows[0].endpoint;
+    CHECK(v4.proto == "tcp");
+    CHECK(v4.local_addr == "4:10");
+    CHECK(v4.local_port == 0x1234);
+    CHECK(v4.remote_addr == "4:20");
+    CHECK(v4.remote_port == 443);
+    CHECK(v4.state == "ESTABLISHED");
+    const auto& v6 = got.rows[1].endpoint;
+    CHECK(v6.proto == "tcp6");
+    CHECK(v6.local_addr == "16:30");
+    CHECK(v6.local_port == 8080);
+    CHECK(v6.remote_addr == "16:40");
+    CHECK(v6.remote_port == 8443);
+    CHECK(v6.state == "LISTEN");
+    for (const std::size_t i : {std::size_t{2}, std::size_t{3}}) {
+        const auto& udp = got.rows[i].endpoint;
+        CHECK(udp.proto == (i == 2 ? "udp" : "udp6"));
+        CHECK(udp.local_addr == (i == 2 ? "4:50" : "16:60"));
+        CHECK(udp.local_port == (i == 2 ? 53 : 5353));
+        CHECK(udp.remote_addr.empty());
+        CHECK(udp.remote_port == 0);
+        CHECK(udp.state.empty());
+    }
+}
+
+TEST_CASE("endpoint tables: one pid keeps every endpoint it owns, and only its own",
+          "[open_descriptors][agent]") {
+    Tables t;
+    t.add_tcp(kPid, 1);
+    t.add_tcp(7, 90);
+    t.add_tcp(kPid, 1); // equal addresses, another socket: still its own endpoint
+    t.add_tcp6(kPid, 3);
+    t.add_udp(kPid, 4);
+    t.add_udp(kPid, 5);
+    t.add_udp6(kPid, 6);
+    const auto got = parse_win_endpoint_tables(t.spans(), address_text);
+    const auto mine = got.endpoints_of(kPid);
+    REQUIRE(mine.size() == 6);
+    const std::array<std::uint16_t, 6> ports{1, 1, 3, 4, 5, 6};
+    for (std::size_t i = 0; i < mine.size(); ++i) {
+        CHECK(mine[i].pid == kPid);
+        CHECK(mine[i].endpoint.local_port == ports[i]);
+    }
+    CHECK(got.endpoints_of(7).size() == 1);
+    CHECK(got.endpoints_of(8).empty());
+}
+
+TEST_CASE("endpoint tables: a missing, short, over-counted or over-cap table is incomplete",
+          "[open_descriptors][agent]") {
+    Tables t;
+    t.add_tcp(kPid, 1);
+    t.add_udp(kPid, 2);
+    const auto with_udp = [&t](std::span<const unsigned char> udp) {
+        auto spans = t.spans();
+        spans[2] = udp;
+        return parse_win_endpoint_tables(spans, address_text);
+    };
+    CHECK(with_udp(t.udp.bytes).complete);
+    CHECK_FALSE(with_udp({}).complete);
+    CHECK_FALSE(with_udp(std::span{t.udp.bytes}.first(3)).complete);
+    const auto cut = with_udp(std::span{t.udp.bytes}.first(t.udp.bytes.size() - 1));
+    CHECK_FALSE(cut.complete);
+    CHECK(cut.endpoints_of(kPid).size() == 1); // the whole TCP table still counts
+    auto counted = t.udp.bytes;
+    put<std::uint32_t>(counted, 0, 2);
+    CHECK_FALSE(with_udp(counted).complete);
+    put<std::uint32_t>(counted, 0, 0xFFFF'FFFF);
+    CHECK_FALSE(with_udp(counted).complete);
+    std::vector<unsigned char> large(kWinEndpointTableCap, 0);
+    CHECK(with_udp(large).complete);
+    large.push_back(0);
+    CHECK_FALSE(with_udp(large).complete);
+}
+
+TEST_CASE("endpoint tables: TCP state numbers", "[open_descriptors][agent]") {
+    CHECK(win_tcp_state_str(1) == "CLOSE");
+    CHECK(win_tcp_state_str(2) == "LISTEN");
+    CHECK(win_tcp_state_str(5) == "ESTABLISHED");
+    CHECK(win_tcp_state_str(11) == "TIME_WAIT");
+    for (const std::uint32_t unknown : {0u, 12u, 99u})
+        CHECK(win_tcp_state_str(unknown) == "UNKNOWN");
+#if !defined(_WIN32)
+    // The names are the Linux leg's: the Linux number of each Windows state, in Windows order.
+    constexpr std::array<int, 11> linux_number{7, 10, 2, 3, 1, 4, 5, 8, 11, 9, 6};
+    for (std::uint32_t state = 1; state <= linux_number.size(); ++state)
+        CHECK(win_tcp_state_str(state) == proc_net::tcp_state_str(linux_number[state - 1]));
+#endif
+}
+
+TEST_CASE("endpoint tables: the three answers of a socket row", "[open_descriptors][agent]") {
+    CHECK(win_socket_endpoint_state(true, 2) == EndpointState::pid_only);
+    CHECK(win_socket_endpoint_state(true, 0) == EndpointState::not_in_tables);
+    CHECK(win_socket_endpoint_state(false, 2) == EndpointState::unavailable);
+    CHECK(win_socket_endpoint_state(false, 0) == EndpointState::unavailable);
 }

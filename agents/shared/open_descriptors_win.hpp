@@ -13,12 +13,15 @@
 #include <process_detail_win.hpp> // detail::load_at, snapshot_capacity_for, win_cause
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -229,6 +232,105 @@ inline OpenDescriptor settle_windows_row(std::uint64_t number, const WinFileFact
         row.name = std::unexpected(win_cause(facts.name_win32));
     }
     return row;
+}
+
+// ── the owner-pid TCP and UDP tables ────────────────────────────────────────
+
+/// Largest owner-pid table accepted.
+inline constexpr std::size_t kWinEndpointTableCap = std::size_t{8} << 20;
+
+/// A MIB_TCP_STATE number under the names the Linux leg uses; any other number is "UNKNOWN".
+constexpr std::string_view win_tcp_state_str(std::uint32_t state) {
+    constexpr std::array<std::string_view, 11> names{
+        "CLOSE",     "LISTEN",     "SYN_SENT", "SYN_RECV", "ESTABLISHED", "FIN_WAIT1",
+        "FIN_WAIT2", "CLOSE_WAIT", "CLOSING",  "LAST_ACK", "TIME_WAIT"};
+    return state >= 1 && state <= names.size() ? names[state - 1] : "UNKNOWN";
+}
+
+struct WinEndpoint {
+    std::uint32_t pid{0};
+    SocketEndpoint endpoint;
+};
+
+/// What the four tables hold, every table row its own endpoint: two sockets of one process can
+/// have equal addresses, and nothing here ties a row to a socket handle.
+struct WinEndpointTables {
+    bool complete{true};           ///< false: a table was missing, short or over the cap
+    std::vector<WinEndpoint> rows; ///< sorted by pid, table order kept inside a pid
+
+    std::span<const WinEndpoint> endpoints_of(std::uint32_t pid) const {
+        const auto [first, last] = std::ranges::equal_range(rows, pid, {}, &WinEndpoint::pid);
+        return {first, last};
+    }
+};
+
+namespace detail {
+
+/// Byte offsets in one MIB_*ROW_OWNER_PID. The rows follow a 32-bit count.
+struct WinTableLayout {
+    std::string_view proto;
+    std::size_t row, address_bytes, local_addr, local_port, pid;
+    bool tcp;
+    std::size_t remote_addr, remote_port, state;
+};
+inline constexpr std::array<WinTableLayout, 4> kWinTables{{
+    {"tcp", 24, 4, 4, 8, 20, true, 12, 16, 0},
+    {"tcp6", 56, 16, 0, 20, 52, true, 24, 44, 48},
+    {"udp", 12, 4, 0, 4, 8, false, 0, 0, 0},
+    {"udp6", 28, 16, 0, 20, 24, false, 0, 0, 0},
+}};
+
+} // namespace detail
+
+/// Renders the 4 or 16 address bytes of a row.
+using WinAddressText = std::function<std::string(std::span<const unsigned char>)>;
+
+/// `tables` in the order TCP, TCP6, UDP, UDP6; an empty span is a table that could not be read.
+inline WinEndpointTables
+parse_win_endpoint_tables(const std::array<std::span<const unsigned char>, 4>& tables,
+                          const WinAddressText& text) {
+    constexpr std::size_t kCountBytes = sizeof(std::uint32_t);
+    WinEndpointTables out;
+    for (std::size_t t = 0; t < tables.size(); ++t) {
+        const std::span<const unsigned char> buf = tables[t];
+        const detail::WinTableLayout& at = detail::kWinTables[t];
+        if (buf.size() < kCountBytes || buf.size() > kWinEndpointTableCap) {
+            out.complete = false;
+            continue;
+        }
+        const std::size_t count = detail::load_at<std::uint32_t>(buf, 0);
+        if (count > (buf.size() - kCountBytes) / at.row) {
+            out.complete = false;
+            continue;
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto row = buf.subspan(kCountBytes + i * at.row, at.row);
+            const auto port = [row](std::size_t off) { // network byte order
+                return static_cast<std::uint16_t>(row[off] << 8 | row[off + 1]);
+            };
+            WinEndpoint found;
+            found.pid = detail::load_at<std::uint32_t>(row, at.pid);
+            found.endpoint.proto = at.proto;
+            found.endpoint.local_addr = text(row.subspan(at.local_addr, at.address_bytes));
+            found.endpoint.local_port = port(at.local_port);
+            if (at.tcp) {
+                found.endpoint.remote_addr = text(row.subspan(at.remote_addr, at.address_bytes));
+                found.endpoint.remote_port = port(at.remote_port);
+                found.endpoint.state =
+                    win_tcp_state_str(detail::load_at<std::uint32_t>(row, at.state));
+            }
+            out.rows.push_back(std::move(found));
+        }
+    }
+    std::ranges::stable_sort(out.rows, {}, &WinEndpoint::pid);
+    return out;
+}
+
+/// The endpoint answer of a socket row. `endpoints` counts those of the socket's process.
+constexpr EndpointState win_socket_endpoint_state(bool tables_complete, std::size_t endpoints) {
+    if (!tables_complete)
+        return EndpointState::unavailable;
+    return endpoints > 0 ? EndpointState::pid_only : EndpointState::not_in_tables;
 }
 
 } // namespace yuzu::shared
