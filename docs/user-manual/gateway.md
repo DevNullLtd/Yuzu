@@ -2675,11 +2675,20 @@ read "What can still be lost" below before you rely on it.
 - **Limits on retrying.** Only the 10 minute TTL limits a retry after a failure that says nothing
   about the event (a refused or lost connection, a stream limit). After 8 tries that ended in a
   timeout, an `acknowledged=false` answer, or an error status that is not a request fault (for example
-  `INTERNAL`), counted only while some upstream call succeeded in the last 30 seconds (a heartbeat, a
-  notify, a registration or any forward, not only a Guardian one), the
-  event ends as `lost{reason="attempts"}`: a frame the server never takes ends in a minute or two at the default timeout
-  instead of holding its agent's queue until the TTL. With nothing succeeding (an outage, or a server
-  that answers everything the same way) the limit does not apply and only the TTL does. A send worker that dies without a result is retried once, then the event
+  `INTERNAL`), the event ends as `lost{reason="attempts"}`: a frame the server never takes ends in a
+  minute or two at the default timeout instead of holding its agent's queue until the TTL. A try
+  counts only when it points at the event and not at the server: some upstream call must have
+  succeeded in the last 30 seconds (a heartbeat, a notify, a registration or any forward, not only a
+  Guardian one), AND either another agent's Guardian forward was delivered after this event's first
+  failed try, or no other agent has a failing event at the head of its queue. So one poison frame on a
+  quiet gateway ends as `attempts` while heartbeats succeed, but when the Guardian path fails for every
+  agent at once (for example the server's Guardian store is broken while heartbeats still succeed),
+  nothing is delivered and several agents fail together, the tries do not count and each event ends by
+  the TTL, not as a mass of `attempts` losses. With nothing succeeding (an outage) the limit does not
+  apply and only the TTL does. The first failure of each event is the anchor, not "the last 30
+  seconds": a broken store fails eight tries in much less than 30 seconds. A failure that is not yet
+  shared (the first agent to fail, before any other has failed) is counted, so a store that fails for
+  every agent can still charge a few tries before the others fail too. The state is in memory only. A send worker that dies without a result is retried once, then the event
   ends as `lost{reason="crashed"}`; an upstream restart with the send in flight counts toward the
   same limit of two. A send gets the `upstream_rpc_timeout_ms` the other calls get; a worker still
   out two seconds after that is killed by the gateway and the event is held again as a timeout. A

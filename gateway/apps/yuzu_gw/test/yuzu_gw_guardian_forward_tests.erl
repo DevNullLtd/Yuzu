@@ -99,6 +99,10 @@ guardian_forward_test_() ->
        {timeout, 60, fun answered_errors_hit_the_attempt_limit_only_when_healthy/0}},
       {"answered errors with nothing delivering never reach the attempt limit",
        {timeout, 60, fun answered_errors_in_an_outage_have_no_limit/0}},
+      {"B5 combined rule: a Guardian store broken for every agent while upstream calls succeed ends by TTL, not as attempts",
+       {timeout, 60, fun shared_failure_is_not_a_poison_frame/0}},
+      {"B5 combined rule: two poison agents among a delivering one both end as attempts",
+       {timeout, 90, fun poison_among_delivering_agents_ends_as_attempts/0}},
       {"a send uses the configured upstream_rpc_timeout_ms, not the fixed default",
        {timeout, 30, fun send_uses_the_configured_rpc_timeout/0}},
       {"a kill of the upstream process leaves no Guardian worker alive, and none beyond the window",
@@ -980,6 +984,73 @@ answered_errors_hit_the_attempt_limit_only_when_healthy() ->
     await(fun() -> c(forward_lost, attempts) =:= 1 end),
     ?assertEqual(?ANSWERED_LIMIT, length(calls_of(<<"agent-poison">>))),
     await(fun() -> held() =:= 0 end),
+    assert_balanced().
+
+%% B5 combined rule (owner ruling 2026-12-16): the Guardian store is broken for everyone. An
+%% earlier delivery (before the failures) is no corroboration, heartbeats-type calls
+%% succeed, and every agent's head fails: nothing is the poison, so no `attempts' loss;
+%% the entries wait for the TTL, and are delivered when the store works again.
+shared_failure_is_not_a_poison_frame() ->
+    high_threshold(),
+    other(fun() -> {ok, #{acknowledged => true}, #{}} end),
+    fwd(agent(0), 0),
+    await(fun() -> c(forward_delivered) =:= 1 end),
+    {ok, _} = yuzu_gw_upstream:proxy_register(#{info => #{}}),
+    Broken = [agent(1), agent(2), agent(3)],
+    behave(fun(_N, A, _F) ->
+               case lists:member(A, Broken) of
+                   true  -> {error, {<<"13">>, <<"internal">>}, #{}};
+                   false -> acked()
+               end
+           end),
+    [fwd(A, N) || {A, N} <- lists:zip(Broken, [1, 2, 3])],
+    [begin
+         await(fun() -> lists:all(fun(A) -> length(calls_of(A)) >= I end, Broken) end),
+         await(fun() -> map_size(up_get(guardian_pids)) =:= 0 end),
+         expedite()
+     end || I <- lists:seq(1, ?ANSWERED_LIMIT + 3)],
+    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(3, held()),
+    %% a first failure may be charged before the others have failed, never more than a few
+    ?assert(lists:all(fun(N) -> N < ?ANSWERED_LIMIT end, maps:values(up_get(gfails)))),
+    behave(fun(_, _, _) -> acked() end),
+    expedite(),
+    await(fun() -> c(forward_delivered) =:= 4 end),
+    await(fun() -> held() =:= 0 end),
+    assert_balanced().
+
+%% Two agents whose frames always time out, one agent delivering: the deliveries come
+%% after each poison's first failed try, so the failures are its own and both end as
+%% attempts (a delivery BEFORE a poison's first failure does not count for that poison).
+poison_among_delivering_agents_ends_as_attempts() ->
+    fwd(agent(0), 0),
+    await(fun() -> c(forward_delivered) =:= 1 end),
+    behave(fun(_N, A, _F) ->
+               case A of
+                   <<"agent-poison-", _/binary>> -> timeout_answer();
+                   _ -> acked()
+               end
+           end),
+    fwd(<<"agent-poison-1">>, 91),
+    fwd(<<"agent-poison-2">>, 92),
+    Events = fun() -> c(forward_retried, timeout) + c(forward_lost, attempts) end,
+    Round = fun Loop(I) when I > 40 -> ok;
+                Loop(I) ->
+                    case c(forward_lost, attempts) of
+                        2 -> ok;
+                        _ ->
+                            Before = Events(),
+                            await(fun() -> Events() > Before end),
+                            fwd(agent(100 + I), I),
+                            await(fun() -> c(forward_delivered) =:= 1 + I end),
+                            expedite(),
+                            Loop(I + 1)
+                    end
+            end,
+    Round(1),
+    ?assertEqual(2, c(forward_lost, attempts)),
+    await(fun() -> held() =:= 0 end),
+    ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
     assert_balanced().
 
 answered_errors_in_an_outage_have_no_limit() ->

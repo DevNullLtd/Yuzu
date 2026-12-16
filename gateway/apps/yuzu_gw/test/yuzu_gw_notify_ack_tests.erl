@@ -658,13 +658,13 @@ code_change_reads_the_configured_slow_phase() ->
     PreSlow = list_to_tuple(lists:sublist(tuple_to_list(Old1),
                                           field_index(unacked_slow_after_ms) - 1)),
     %% The four slow-phase fields, `eps' (#5648, appended after them) and the Guardian hold's
-    %% fields (gq .. gdrain_cont, appended after `eps') are cut off. The count is derived
+    %% fields (gq .. gdeliv, appended after `eps') are cut off. The count is derived
     %% from the record, not written down: the cut runs from the first slow-phase field to
     %% the last field of the record, and `eps' sits between the slow phase and the hold.
-    ?assertEqual(Size, field_index(gdrain_cont)),
+    ?assertEqual(Size, field_index(gdeliv)),
     ?assert(field_index(unacked_slow_after_ms) < field_index(eps)),
     ?assert(field_index(eps) < field_index(gq)),
-    Cut = field_index(gdrain_cont) - field_index(unacked_slow_after_ms) + 1,
+    Cut = field_index(gdeliv) - field_index(unacked_slow_after_ms) + 1,
     ?assertEqual(Size - Cut, tuple_size(PreSlow)),
     application:set_env(yuzu_gw, notify_unacked_slow_after_ms, 1000),
     application:set_env(yuzu_gw, notify_unacked_slow_max_ms, 700),
@@ -681,6 +681,8 @@ code_change_reads_the_configured_slow_phase() ->
     ?assertEqual(undefined, element(field_index(gtimer), Up1)),
     ?assertEqual(false, element(field_index(gsweep), Up1)),
     ?assertEqual(false, element(field_index(gdrain_cont), Up1)),
+    ?assertEqual(#{}, element(field_index(gfirst), Up1)),
+    ?assertEqual([], element(field_index(gdeliv), Up1)),
     ?assertEqual(1000, element(field_index(unacked_slow_after_ms), Up1)),
     ?assertEqual(900, element(field_index(unacked_slow_max_ms), Up1)),
     ?assertEqual(1, element(field_index(notify_unacked_slow), Up1)),

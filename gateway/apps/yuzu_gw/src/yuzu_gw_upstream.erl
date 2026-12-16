@@ -77,8 +77,10 @@
 %%%       stream limit, UNAVAILABLE, RESOURCE_EXHAUSTED)    held again; TTL only
 %%%     a timeout (DEADLINE_EXCEEDED), or an answered
 %%%       error (INTERNAL, UNKNOWN...), or acknowledged=false  held again; after 8 such
-%%%       tries lost (attempts), counted only while some upstream call (a heartbeat, a
-%%%       notify, a registration or a forward) succeeded in the last 30 s, else TTL only
+%%%       tries lost (attempts); a try counts only while some upstream call (a heartbeat,
+%%%       a notify, a registration or a forward) succeeded in the last 30 s AND either
+%%%       another agent's forward was delivered after this entry's first failed try or
+%%%       no other agent has a failing head; otherwise TTL only
 %%%     worker died without a result                        held again once, then
 %%%       lost (crashed); a restart of this process counts an entry that was in
 %%%       flight as the same kind of end
@@ -587,7 +589,7 @@
 -define(MAX_GUARDIAN_INFLIGHT, 50).
 %% The hold's timing (see "Guardian forwards: the hold"): the sweep, gauge and
 %% safety-net tick; the attempt limit for answered errors and the window in which
-%% another delivery makes it count; how many times an entry may be in flight when
+%% an upstream success makes it count (guardian_retry/8 adds the second condition); how many times an entry may be in flight when
 %% its sender dies before it is given up; and the bounds of one slice of expiry work
 %% (the sweep, and the dequeue-side expiry of the drain): at most GUARDIAN_SLICE_US
 %% microseconds of work, and at most GUARDIAN_SLICE_MAX entries as a safety bound.
@@ -1079,7 +1081,15 @@
     %% of the dequeue-side expiry). Each is set when its message is sent and cleared
     %% when it is handled, so a tick or a drain never starts a second chain.
     gsweep = false :: boolean(),
-    gdrain_cont = false :: boolean()
+    gdrain_cont = false :: boolean(),
+    %% The attempt limit's corroboration (memory only; see guardian_retry/8). gfirst:
+    %% Seq => {AgentId, the monotonic ms of that entry's first failed try} for every
+    %% held entry that has failed once (an agent's head only, so one per agent while
+    %% it is failing). gdeliv: the two latest Guardian deliveries by DIFFERENT
+    %% agents, newest first, as [{Ms, AgentId}], so "the latest delivery by an agent
+    %% other than A" is one comparison.
+    gfirst = #{} :: #{pos_integer() => {term(), integer()}},
+    gdeliv = [] :: [{integer(), term()}]
 }).
 
 %%%===================================================================
@@ -2767,7 +2777,8 @@ add_trailing_fields(State) when is_tuple(State), element(1, State) =:= state ->
                 #{},                                %% eps (#5648), filled by settle_upgraded/1
                 yuzu_gw_guardian_queue:new(),       %% gq .. gdrain_cont: the Guardian hold
                 ?MAX_GUARDIAN_INFLIGHT, ?MAX_GUARDIAN_INFLIGHT, #{}, undefined, undefined,
-                false, false],                      %% gsweep, gdrain_cont
+                false, false,                       %% gsweep, gdrain_cont
+                #{}, []],                           %% gfirst, gdeliv
     Missing = record_info(size, state) - tuple_size(State),
     case Missing > 0 andalso Missing =< length(Defaults) of
         true  -> settle_upgraded(list_to_tuple(tuple_to_list(State) ++
@@ -2862,9 +2873,10 @@ redact_state(#state{replay_queue = Queue, recent_replays = Recent,
                     replay_pids = RPids, replay_walk = Walk,
                     notify_unacked = U, notify_unacked_ready = UReady,
                     notify_unacked_pids = UPids, notify_unacked_cancelled = UCancelled,
-                    guardian_pids = GPids, gfails = GFails} = State)
+                    guardian_pids = GPids, gfails = GFails, gfirst = GFirst} = State)
   when is_list(Queue), is_map(Recent), is_map(RPids), is_map(NPids),
-       is_map(U), is_map(UPids), is_map(UCancelled), is_map(GPids), is_map(GFails) ->
+       is_map(U), is_map(UPids), is_map(UCancelled), is_map(GPids), is_map(GFails),
+       is_map(GFirst) ->
     Fields = maps:from_list(lists:zip(record_info(fields, state),
                                       tl(tuple_to_list(State)))),
     %% The retry set holds held events (session ids, peer addresses) and keys:
@@ -2874,11 +2886,12 @@ redact_state(#state{replay_queue = Queue, recent_replays = Recent,
     (maps:without([replay_queue, recent_replays, notify_pending, notify_probe,
                    replay_pids, replay_walk, notify_pids, settle_waiters, notify_unacked,
                    notify_unacked_ready, notify_unacked_pids, notify_unacked_cancelled,
-                   guardian_pids, gq, gfails, gtimer],
+                   guardian_pids, gq, gfails, gtimer, gfirst, gdeliv],
                   Fields))#{
         guardian_inflight => map_size(GPids),
         guardian_held => guardian_index_size(maps:get(gq, Fields, undefined)),
         guardian_answered_counts => map_size(GFails),
+        guardian_failing_agents => map_size(GFirst),
         settle_waiters => case Fields of
                               #{settle_waiters := W} when is_map(W) -> map_size(W);
                               _ -> '$redacted'
@@ -4532,7 +4545,8 @@ guardian_outcome(AgentId, Seq, Attempts, Result, Info,
         delivered ->
             telemetry:execute([yuzu, gw, guardian, forward_delivered], #{count => 1}, #{}),
             State1 = guardian_leave(AgentId, Seq, delivered, State),
-            State1#state{glast_ok_ms = Now, gwin = min(WinMax, Win + 1)};
+            State1#state{glast_ok_ms = Now, gwin = min(WinMax, Win + 1),
+                         gdeliv = note_delivery(AgentId, Now, State1#state.gdeliv)};
         {retire, rejected} ->
             log_guardian_failure(AgentId, Result),
             guardian_lost(AgentId, Seq, rejected, State);
@@ -4557,7 +4571,8 @@ guardian_endpoint_local(_Reason, _Info, _State) ->
     false.
 
 guardian_retry(AgentId, Seq, Attempts, Reason, Kind, Now, EndpointLocal,
-               #state{gfails = Fails, glast_ok_ms = Last, gwin = Win} = State) ->
+               #state{gfails = Fails, gfirst = First, gdeliv = Deliv,
+                      glast_ok_ms = Last, gwin = Win} = State) ->
     %% The window halves on an unacknowledged answer or a timeout, except a timeout
     %% that is one endpoint's (see guardian_endpoint_local/3).
     Win1 = case {Reason, EndpointLocal} of
@@ -4565,22 +4580,58 @@ guardian_retry(AgentId, Seq, Attempts, Reason, Kind, Now, EndpointLocal,
                {timeout, false}    -> max(1, Win div 2);
                _                   -> Win
            end,
+    %% The entry's first failed try of any kind is the anchor of the rule below.
+    First1 = case First of
+                 #{Seq := _} -> First;
+                 _           -> First#{Seq => {AgentId, Now}}
+             end,
     %% A counted try (an answered error, an unacknowledged answer, a timeout) counts
-    %% toward the attempt limit only while some upstream call succeeded lately (a
-    %% heartbeat, a notify, a registration, a forward: glast_ok_ms): with nothing
-    %% succeeding it is an outage, not a poison entry, and only the TTL applies.
-    Counted = case {Kind, guardian_healthy(Last, Now)} of
-                  {counted, true} -> maps:get(Seq, Fails, 0) + 1;
-                  _               -> maps:get(Seq, Fails, 0)
+    %% toward the attempt limit only when it says the ENTRY is the problem, not the
+    %% server: some upstream call succeeded lately (a heartbeat, a notify, a
+    %% registration, a forward: glast_ok_ms; with nothing succeeding it is an outage)
+    %% AND the failure is not shared: another agent's Guardian forward was delivered
+    %% after this entry's first failed try, or no other agent has a failing head. A
+    %% Guardian store that fails for every agent while heartbeats still succeed fails
+    %% every head at once and delivers nothing, so it ends by the TTL, not as a mass
+    %% of `attempts' losses. Anchored to the first failed try, never to "the last 30
+    %% s": eight tries fit in well under 30 s after the store breaks.
+    Counted = case Kind =:= counted andalso guardian_healthy(Last, Now)
+                   andalso guardian_failure_is_own(AgentId, Seq, First1, Deliv) of
+                  true  -> maps:get(Seq, Fails, 0) + 1;
+                  false -> maps:get(Seq, Fails, 0)
               end,
     case Kind =:= counted andalso Counted >= ?GUARDIAN_ANSWERED_LIMIT of
         true ->
-            guardian_lost(AgentId, Seq, attempts, State#state{gwin = Win1});
+            guardian_lost(AgentId, Seq, attempts,
+                          State#state{gwin = Win1, gfirst = First1});
         false ->
             Fails1 = case Counted of 0 -> Fails; _ -> Fails#{Seq => Counted} end,
             guardian_requeue(AgentId, Seq, Attempts, Reason, Now,
-                             State#state{gfails = Fails1, gwin = Win1})
+                             State#state{gfails = Fails1, gfirst = First1, gwin = Win1})
     end.
+
+%% Whether the failure of Seq's entry is its own (see guardian_retry/8). `First'
+%% already holds Seq. Every other entry in it is another agent's failing head.
+guardian_failure_is_own(AgentId, Seq, First, Deliv) ->
+    {_, FirstMs} = maps:get(Seq, First),
+    map_size(First) =:= 1 orelse delivered_by_other_after(AgentId, FirstMs, Deliv).
+
+delivered_by_other_after(AgentId, Ms, [{Ms1, A1} | Rest]) ->
+    case A1 =/= AgentId of
+        true  -> Ms1 > Ms;
+        false -> case Rest of
+                     [{Ms2, _} | _] -> Ms2 > Ms;
+                     []             -> false
+                 end
+    end;
+delivered_by_other_after(_AgentId, _Ms, []) ->
+    false.
+
+%% Record a delivery by AgentId. The list keeps the newest delivery and the newest
+%% by an agent other than that one, so the agents in it always differ.
+note_delivery(AgentId, Now, [{_, AgentId} | Rest]) -> [{Now, AgentId} | Rest];
+note_delivery(AgentId, Now, [Newest | _])          -> [{Now, AgentId}, Newest];
+note_delivery(AgentId, Now, [])                    -> [{Now, AgentId}].
 
 guardian_healthy(undefined, _Now) -> false;
 guardian_healthy(Last, Now)       -> Now - Last =< ?GUARDIAN_HEALTHY_WINDOW_MS.
@@ -4612,13 +4663,13 @@ guardian_worker_died(AgentId, Seq, Attempts, State) ->
 
 %% The entry in flight for AgentId leaves the index (Outcome: delivered | retired),
 %% its row is deleted and its in-memory count forgotten.
-guardian_leave(AgentId, Seq, Outcome, #state{gq = Q, gfails = Fails} = State) ->
+guardian_leave(AgentId, Seq, Outcome, #state{gq = Q, gfails = Fails, gfirst = First} = State) ->
     Q1 = case yuzu_gw_guardian_queue:done(AgentId, Outcome, Q) of
              {ok, Done}                -> Done;
              {error, not_in_flight}    -> Q
          end,
     ok = yuzu_gw_guardian_store:delete(Seq),
-    State#state{gq = Q1, gfails = maps:remove(Seq, Fails)}.
+    State#state{gq = Q1, gfails = maps:remove(Seq, Fails), gfirst = maps:remove(Seq, First)}.
 
 %% The same, counted lost with Reason.
 guardian_lost(AgentId, Seq, Reason, State) ->
@@ -4688,7 +4739,7 @@ guardian_sweep_step(State) ->
 %% counted all the same; the wake-up then finds it gone.
 guardian_sweep(_Now, _Deadline, 0, State) ->
     {more, State};
-guardian_sweep(Now, Deadline, Left, #state{gq = Q, gfails = Fails} = State) ->
+guardian_sweep(Now, Deadline, Left, #state{gq = Q, gfails = Fails, gfirst = First} = State) ->
     case yuzu_gw_guardian_store:oldest_idle() of
         none ->
             {done, State};
@@ -4709,7 +4760,8 @@ guardian_sweep(Now, Deadline, Left, #state{gq = Q, gfails = Fails} = State) ->
                             ok = yuzu_gw_guardian_store:delete(Seq),
                             telemetry:execute([yuzu, gw, guardian, forward_lost],
                                               #{count => 1}, #{reason => ttl}),
-                            State1 = State#state{gq = Q2, gfails = maps:remove(Seq, Fails)},
+                            State1 = State#state{gq = Q2, gfails = maps:remove(Seq, Fails),
+                                                 gfirst = maps:remove(Seq, First)},
                             case erlang:monotonic_time(microsecond) >= Deadline of
                                 true  -> {more, State1};
                                 false -> guardian_sweep(Now, Deadline, Left - 1, State1)
