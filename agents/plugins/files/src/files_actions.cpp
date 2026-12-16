@@ -51,7 +51,6 @@
 #include "files_actions.hpp"
 #include "file_search_os.hpp"      // os_normalise_root, the front door's injected normaliser
 #include "file_search_request.hpp" // judge_action_path
-#include <atomic_file_write.hpp> // yuzu::shared::write_file_atomic
 #include <file_content_stream.hpp> // the streamed reads: digest_content, stream_content, feed_lines
 #include <local_path_policy.hpp> // yuzu::shared::local_path: UNC / device / non-fixed-drive refusal
 #include <wire_utf8.hpp>         // yuzu::shared::scrub_wire_bytes
@@ -965,6 +964,7 @@ struct Original {
 }
 
 inline constexpr std::string_view kOldOrNew = "the file holds the complete old or the complete new content";
+inline constexpr std::string_view kAbsentOrComplete = "once the blocked write ends the file is absent or complete";
 
 // ── Regex subject SIZE limit (F9) ──────────────────────────────────────
 // Operator-pattern regex runs only on subjects up to this size. This is a SIZE limit and nothing
@@ -1005,21 +1005,6 @@ bool has_nested_quantifiers(std::string_view pattern) {
                                (c == '}' && pattern.substr(0, i).rfind('{') != std::string_view::npos));
     }
     return false;
-}
-
-// ── Atomic file write helper ───────────────────────────────────────────
-// Delegates to the shared exclusive-create temp + fsync + rename helper.
-bool atomic_write_file(const fs::path& target, std::string_view content) {
-    // owner_only_mode=false: a new file is created at 0666 & ~umask; an existing
-    // regular file keeps its rwx bits (POSIX).
-    auto r = yuzu::shared::write_file_atomic(target, content, {.owner_only_mode = false});
-    if (!r) {
-        spdlog::warn("files: atomic write failed: {}", r.error().message);
-        return false;
-    }
-    if (*r)
-        spdlog::warn("files: atomic write: {}", (*r)->message);
-    return true;
 }
 
 // ── ABI4 capability declarations (#2204) ─────────────────────────────────
@@ -1116,9 +1101,9 @@ constexpr YuzuActionDescriptor kActionDescriptors[] = {
     },
     {
         "write_content",
-        {YUZU_SUPPORT_SUPPORTED, 1, "atomic_write_file", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "atomic_write_file", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "atomic_write_file", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
     },
     {
         "append",
@@ -2454,56 +2439,42 @@ struct FileActions {
             return 1;
         }
 
-        auto base_dir = params.get("base_dir");
-        if (!front_door(ctx, path, base_dir))
+        const auto target = front_door(ctx, path, params.get("base_dir"));
+        if (!target)
             return 1;
-        bool create = (params.get("create", "false") == "true");
-        bool overwrite = (params.get("overwrite", "false") == "true");
+        const bool create = (params.get("create", "false") == "true");
+        const bool overwrite = (params.get("overwrite", "false") == "true");
+        if (content.size() > kContentMaxBytes) {
+            ctx.write_output(
+                std::format("error|content too large ({} bytes, max {})", content.size(), kContentMaxBytes));
+            return 1;
+        }
+        auto refused = admit_target(ctx, *target);
+        if (!refused)
+            return 1;
 
-        // Validate path FIRST (canonicalize + base_dir check) before
-        // checking existence to prevent TOCTOU with symlinks.
-        // Try validate_path (for existing files), fall back to
-        // validate_path_or_parent (for new files).
-        auto validated = validate_path(path, base_dir);
-        bool exists = !validated.empty();
-        if (!exists) {
-            validated = validate_path_or_parent(path, base_dir);
-            if (validated.empty()) {
-                ctx.write_output("error|path is not accessible or outside allowed base directory");
+        const auto done = write_file({.op = overwrite ? yuzu::agent::FileWriteOp::replace
+                                                      : yuzu::agent::FileWriteOp::create_exclusive,
+                                      .path = *target,
+                                      .bytes = std::string{content},
+                                      .refused_mounts = std::move(*refused),
+                                      .create = create});
+        if (done.status == yuzu::agent::BoundedStatus::Completed) {
+            if (done.outcome == yuzu::shared::WriteOutcome::exists) {
+                ctx.write_output("error|file exists and overwrite=false");
+                return 1;
+            }
+            if (done.outcome == yuzu::shared::WriteOutcome::not_found && !create) {
+                ctx.write_output("error|file does not exist and create=false");
                 return 1;
             }
         }
-
-        if (!exists && !create) {
-            ctx.write_output("error|file does not exist and create=false");
+        if (!report_write(ctx, done, overwrite ? kOldOrNew : kAbsentOrComplete))
             return 1;
-        }
-        if (exists && !overwrite) {
-            ctx.write_output("error|file exists and overwrite=false");
-            return 1;
-        }
-
-        constexpr size_t kMaxWriteSize = 100ULL * 1024 * 1024;
-        if (content.size() > kMaxWriteSize) {
-            ctx.write_output(std::format("error|content too large ({} bytes, max {})", content.size(), kMaxWriteSize));
-            return 1;
-        }
-
-        if (exists) {
-            if (!atomic_write_file(fs::path(validated), content)) {
-                ctx.write_output("error|failed to write file");
-                return 1;
-            }
-        } else {
-            std::ofstream ofs(validated, std::ios::binary | std::ios::trunc);
-            if (!ofs) { ctx.write_output("error|failed to create file"); return 1; }
-            ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
-            if (!ofs) { ctx.write_output("error|write failed"); return 1; }
-        }
 
         ctx.write_output("status|ok");
         ctx.write_output(std::format("bytes_written|{}", content.size()));
-        ctx.write_output(std::format("path|{}", validated));
+        ctx.write_output(std::format("path|{}", path_bytes(path_from_bytes(*target).make_preferred())));
         return 0;
     }
 
