@@ -1825,22 +1825,37 @@ least 1 s and at the most 60 s away. A stall of a few seconds hardly changes the
 times, and when a slow server recovers the next refused agents are told a short time
 again at once. A `Register` refused for another reason that will pass (the server cannot
 be reached, the deadline passed in the queue) is told a random time between
-`register_retry_hint_ms` and three times that. One refused because the gateway is
-stopping is told nothing: another gateway can take the agent at once. Setting
+`register_retry_hint_ms` and three times that, and so is one refused because the queue
+is full before the gateway has completed its first registration since it started: until
+then it has no rate to work a turn or a wait out from. One refused because the gateway
+is stopping is told nothing: another gateway can take the agent at once. Setting
 `register_retry_hint_ms` to 0 stops the field on every refusal; do not do that before a
 large enrolment. An agent of this release waits at least as long as it is told, plus a
-random part of up to a tenth (at least up to 3 s), and never longer than 300 s.
-**Upgrade the agents before the gateway, or together with it.** An agent that does not
-know the field returns after 1 to 3 s, and the quick refusals then cost more than they
-save. Measured with 40,000 synthetic agents (a load generator that follows the field as
-the agent does, not the agent program) enrolling through two gateways and one server on
-one 16-core machine, eight enrollment tokens, all live after: 110 and 111 s with agents
-that read the field, 242 to 312 s with agents that do not, 166 and 186 s with the
-previous gateway. With the server stopped twice for 4 s during the enrolment: 111 s, and
-231 s with the previous gateway. With one enrollment token: 336 and 387 s (99.9% of the
-agents after 251 and 281 s), and 452 s (371 s) with the previous gateway. The server
-takes registrations that share one enrollment token one at a time, so use several tokens
-for a large enrolment.
+random part of up to a tenth of the wait, or of up to 3 s if that is longer, and never
+longer than 300 s. **Enroll a large fleet with agents of this release.** An agent that
+does not know the field first returns after 1 to 3 s, and the quick refusals then cost
+more than they save. Measured with 40,000 synthetic agents (a load generator that
+follows the field as the agent does, not the agent program) enrolling through two
+gateways and one server on one 16-core machine, eight enrollment tokens, all live after:
+110 and 111 s with agents that read the field, 242 to 312 s with agents that do not, 166
+and 186 s with the previous gateway. With the server stopped twice for 4 s during the
+enrolment: 111 s, and 231 s with the previous gateway. With one enrollment token: 336
+and 387 s (99.9% of the agents after 251 and 281 s), and 452 s (371 s) with the previous
+gateway. The server takes registrations that share one enrollment token one at a time,
+so use several tokens for a large enrolment.
+
+**Before a large enrolment.** Start every gateway first: an agent that is refused keeps
+its connection and returns to the same gateway, so one added later takes new agents
+only. Keep the calls within the time the gateway gives them: the number of gateways,
+times `upstream_register_concurrency` (48), times the time the server needs for one
+registration, should stay under about 3 s (with one enrollment token the server takes
+registrations one at a time, so the calls of all gateways wait for each other; at 5 ms
+each, 12 gateways are the limit). Above `upstream_rpc_timeout_ms` (5 s) calls time out
+although the server is working, and the circuit breaker opens. Use more tokens, lower
+`upstream_register_concurrency`, or raise `upstream_rpc_timeout_ms`. With
+`--agent-reregistration-proof=enforce` read "A new fleet" in the [upgrade
+guide](upgrading.md#behaviour-change-re-registering-an-already-enrolled-agent-can-require-proof-of-its-identity-wp01)
+too: an agent whose first answer is lost needs a token of its own.
 
 A request whose process
 is stopped (a reset stream, a closed connection) frees its permit or its place by
@@ -5142,7 +5157,7 @@ plus the call.
 | Symptom | What you see | Cause | Action |
 |---|---|---|---|
 | Agents slow to come back after a server restart on a large fleet | The server log shows more than one `[gateway] ProxyRegister succeeded` line per agent; agents give up on a `Register` after 30 s; `yuzu_gw_upstream_rpc_duration_ms` for the `register` rpc name has a high mean | Before the `upstream_tcp_nodelay` change, the 43 ms per-`Register` Nagle delay (OBSERVED on a rig, see above); otherwise a slow server: the register pool (48) drains at 48 divided by the server's answer time | Confirm `upstream_tcp_nodelay` is not `false` in the `yuzu_gw` section of `sys.config` (and that no endpoint has a hand-set `{nodelay, false}`); check the server's `ProxyRegister` latency and `yuzu_gw_upstream_permits_waiting{class="register"}`. A slow server shows as `yuzu_gw_upstream_slow` 1 and a duty cycle near 1; see "Slow server" below |
-| Registrations are being refused or abandoned while the gateway is busy | `yuzu_gw_upstream_permit_refused_total{class="register"}` rises (`queue_full`, `wait_too_long` or `deadline`), with `yuzu_gw_upstream_calls_dropped_total{rpc_name="register"}` for the deadline case; agents log `UNAVAILABLE` and retry | Every register permit is held and the wait queue is full or too long to serve the request in time, or a request's deadline passed while it waited; nothing is sent for it, so no server session is created for a request nobody waits for | Look at the cause (a slow server `ProxyRegister`, a restart herd; see the table above). The refused agents retry; a sustained `wait_too_long` while the server answers at its usual speed can also mean agents of an earlier release, which return after 1 to 3 s instead of waiting as they are told: upgrade them. Otherwise a sustained `queue_full` or `wait_too_long` with a healthy server points at raising `upstream_register_concurrency` together with the server's stream limit (see "Upstream call permits"; keep the channel's `pool_size` at 1, see "Several connections per channel") |
+| Registrations are being refused or abandoned while the gateway is busy | `yuzu_gw_upstream_permit_refused_total{class="register"}` rises (`queue_full`, `wait_too_long` or `deadline`), with `yuzu_gw_upstream_calls_dropped_total{rpc_name="register"}` for the deadline case; agents log `UNAVAILABLE` and retry | Every register permit is held and the wait queue is full or too long to serve the request in time, or a request's deadline passed while it waited; nothing is sent for it, so no server session is created for a request nobody waits for | Look at the cause (a slow server `ProxyRegister`, a restart herd; see the table above). The refused agents retry; a sustained `wait_too_long` while the server answers at its usual speed can also mean agents of an earlier release, which first return after 1 to 3 s instead of waiting as they are told: upgrade them. Otherwise a sustained `queue_full` or `wait_too_long` with a healthy server points at raising `upstream_register_concurrency` together with the server's stream limit (see "Upstream call permits"; keep the channel's `pool_size` at 1, see "Several connections per channel") |
 
 **Slow server.** A gateway reaches the server through lanes of bounded capacity, and
 "slow" is defined from how often those lanes are full, not from a latency figure.
