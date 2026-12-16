@@ -267,7 +267,7 @@ On Linux and macOS the whole ACL is read before any row is written, so a failure
 ```mermaid
 sequenceDiagram
   participant S as Server
-  participant P as filesystem plugin
+  participant P as files plugin
   participant D as Disk
   S->>P: replace with path, search, replacement, optional base_dir
   P->>D: canonicalize path, check base_dir, regular file, size cap

@@ -1,5 +1,5 @@
 /**
- * file_search_posix.cpp -- the POSIX shell of the file_search plugin: the live mount table, the leg of each
+ * file_search_posix.cpp -- the POSIX shell of the files plugin: the live mount table, the leg of each
  * searched unit, the worker thread's environment, the cursor key's entropy draw and the name rule of each
  * OS, bound to the neutral shell through file_search_os.hpp. The slot, the stop flag, the search state, the
  * worker runner and the slice live once, in file_search_shell.cpp. Everything pure lives in the headers

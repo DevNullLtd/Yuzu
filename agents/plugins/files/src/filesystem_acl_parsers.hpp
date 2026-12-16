@@ -1,7 +1,7 @@
 #pragma once
 
 // filesystem_acl_parsers.hpp -- pure ACL decoders/formatters for the
-// filesystem plugin's get_acl action.
+// files plugin's get_acl action.
 //
 // Portable and header-only: only the standard library, <row_field.hpp> (over
 // <yuzu/string_utils.hpp>) and <wire_utf8.hpp> (both OS-free), no OS headers, so every host

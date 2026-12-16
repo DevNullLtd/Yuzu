@@ -1,6 +1,6 @@
 #pragma once
 
-// filesystem_find_by_hash.hpp -- the bounded, symlink-safe walk behind the filesystem plugin's
+// filesystem_find_by_hash.hpp -- the bounded, symlink-safe walk behind the files plugin's
 // find_by_hash action (#5624). The header holds THE bounded walker of the plugin (walk_bounded):
 // search_dir (#6478) rides it too, with a name-only visitor. It keeps its find_by_hash name; the
 // numbers listed below are find_by_hash's limits, and search_dir passes its own

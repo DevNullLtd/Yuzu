@@ -1,5 +1,5 @@
 /**
- * file_search_win.cpp -- the Windows shell of the file_search plugin: the one volume that holds the root, the
+ * file_search_win.cpp -- the Windows shell of the files plugin: the one volume that holds the root, the
  * leg of the searched unit over confined_fs, the facts of a matched file with the two ioctls, the NTFS reads
  * bound to the volume, the name rule, the cursor key and the worker environment, bound to the neutral shell
  * through file_search_os.hpp. It binds Win32 and NT calls to the pure rules of file_search_win_rules.hpp and

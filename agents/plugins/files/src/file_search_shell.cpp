@@ -1,5 +1,5 @@
 /**
- * file_search_shell.cpp -- the OS-neutral shell of the file_search plugin: the process-wide single-flight slot
+ * file_search_shell.cpp -- the OS-neutral shell of the files plugin: the process-wide single-flight slot
  * and stop flag, the in-memory search state, the cursor-key holder, the worker runner and the one live slice.
  * It compiles on every OS and stands on the bindings each OS shell defines once (file_search_os.hpp), so there
  * is exactly one copy of the single-flight seam. Everything pure lives in the headers beside it.

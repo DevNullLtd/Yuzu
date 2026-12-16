@@ -364,19 +364,19 @@ today, and `files`'s own values are inconsistent between actions** (`max_depth` 
 in one action, 10 in another — per-action local bounds, plain runtime `int`s clamped by an `if`
 check, not `constexpr` as an earlier draft claimed (corrected following adversarial review,
 2026-07-08) — not a single source of truth).
-"Reuse" therefore requires a prerequisite step: extracting and reconciling `filesystem`'s clamps
+"Reuse" therefore requires a prerequisite step: extracting and reconciling `files`'s clamps
 into one real shared location (`sdk/include/yuzu/` or `agents/shared/`, not a plugin-to-plugin
 `#include`, which would create exactly the awkward coupling this split is meant to avoid) and
-re-testing `filesystem` against the reconciled values, *before* `component_inventory` can depend on
+re-testing `files` against the reconciled values, *before* `component_inventory` can depend on
 it. **What is shared, once that groundwork lands: the bound-checking constants/helpers** (depth
-clamps, entry caps, size ceilings). **What is not shared: the walk's domain logic** — `filesystem`'s
+clamps, entry caps, size ceilings). **What is not shared: the walk's domain logic** — `files`'s
 actions are general-purpose, operator/forensics-facing primitives (`list_dir`, `find_by_hash`,
 content search/replace) individually invoked for ad-hoc investigation; `component_inventory`'s walk
 is a passive, domain-specific loop that decides *what to do* per entry (`*.asar` → Electron;
 `package-lock.json` → parse as an npm lockfile; a `.dll`/`.so`/`.dylib` → read VERSIONINFO/soname/
-Mach-O header) — that interpretation belongs in the new plugin, not composed out of `filesystem`'s
+Mach-O header) — that interpretation belongs in the new plugin, not composed out of `files`'s
 generic actions, for the same reason CVE-matching interpretation doesn't belong in `installed_apps`.
-**Decompression-bomb ceilings are a distinct, additional budget this tier needs that `filesystem`'s
+**Decompression-bomb ceilings are a distinct, additional budget this tier needs that `files`'s
 walk-bound constants don't cover at all** (found during Gate 2 security review): JARs are ZIP
 archives (classic zip-bomb applicable) and a malformed `.asar` header can drive over-allocation even
 though the format is nominally uncompressed — max-decompressed-size, max-entry-count, and a
@@ -432,7 +432,7 @@ ADR follows the same shape at the agent-core/plugin boundary: a new plugin, **`c
 does the actual filesystem walking, binary parsing, and Electron/buildinfo detection from Decision
 1; a new, thin `sync_source_component_inventory.cpp` (agent-core) schedules it and reports results.
 
-**Internal-conventions precedent: model this plugin's bounded-walk safety on `filesystem`, not on
+**Internal-conventions precedent: model this plugin's bounded-walk safety on `files`, not on
 `installed_apps` (corrected following Gate 3 plugin-architecture review, 2026-07-07; the citation
 itself corrected following adversarial review, 2026-07-08, which found the original `echo`
 citation below doesn't actually solve the problem it was cited for).** `installed_apps` is the
@@ -454,7 +454,7 @@ dropping the **entire cycle** on capture-cap truncation (line ~306 in that file)
 bigger risk here given this tier's higher cardinality and heterogeneity — a truncated
 component-inventory cycle should not silently look like a small, complete one (see Decision 4's
 failure posture, which now names this explicitly). Whoever implements Decision 8 should read
-`filesystem`'s bounded-walk conventions before `installed_apps`'s simpler ones.
+`files`'s bounded-walk conventions before `installed_apps`'s simpler ones.
 
 **Considered and rejected: extend the existing `vuln_scan` plugin instead of creating a new one.**
 Domain proximity makes this the obvious first instinct — this data feeds CVE matching, same as
@@ -1248,8 +1248,8 @@ principle, and shared-schema intent. It explicitly **does not** fully specify:
   work.
 - **Fuzz-harness coverage** for each new binary/archive parser (Decision 2) — named as a ship
   precondition, with the specific harnesses/targets left to implementation.
-- The **prerequisite `filesystem`-plugin bound-checking-constants refactor** (Decision 2) —
-  extracting and reconciling `filesystem`'s currently-inconsistent per-action clamps into one
+- The **prerequisite `files`-plugin bound-checking-constants refactor** (Decision 2) —
+  extracting and reconciling `files`'s currently-inconsistent per-action clamps into one
   shared location before `component_inventory` can depend on them.
 - **RBAC and audit-verb design for the future read surface** — Decision 8 names the store schema as
   deferred; the specific RBAC/audit posture is deferred with it, but per Gate 6 compliance review

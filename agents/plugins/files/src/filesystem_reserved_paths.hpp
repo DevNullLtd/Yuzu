@@ -1,7 +1,7 @@
 #pragma once
 
 /// @file filesystem_reserved_paths.hpp
-/// WP06 F55: paths the filesystem plugin REFUSES because they hold the agent's own control-plane
+/// WP06 F55: paths the files plugin REFUSES because they hold the agent's own control-plane
 /// secrets. `filesystem.read` / `search` / `get_acl` / `file_hash` are authorized by
 /// `FileRetrieval:Read` with no execute gate, while the same bytes (the agent log, which has
 /// carried the session credential; the mTLS key; the data directory) are reachable through

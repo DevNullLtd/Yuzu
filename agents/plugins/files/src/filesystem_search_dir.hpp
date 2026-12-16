@@ -1,6 +1,6 @@
 #pragma once
 
-// filesystem_search_dir.hpp -- the pure core of the filesystem plugin's search_dir action (#6478).
+// filesystem_search_dir.hpp -- the pure core of the files plugin's search_dir action (#6478).
 //
 // search_dir finds directories and/or files by NAME. It rides the plugin's ONE bounded walker
 // (find_by_hash::walk_bounded) with a name-matching visitor, so it has the same bounds and the same

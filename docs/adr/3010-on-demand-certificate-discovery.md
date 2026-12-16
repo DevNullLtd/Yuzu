@@ -44,7 +44,7 @@ for.
 
 The action is `ReadOnly`, `Security:Read`, risk `Low`, with no approval gate, and ships on with no
 kill-switch seed (an operator can still turn it off through the plugin-config kill switch, as for
-`file_search`; the plugin README says how). It declares no `continuation_param`: the answer is paged by a
+`files`; the plugin README says how). It declares no `continuation_param`: the answer is paged by a
 sealed `cursor` that the agent issues and checks. The server never retains the `cursor` request
 parameter (it erases it from the execution record and from approval arguments). The `cursor` row an
 answer carries is the sealed token, stored like every other row of the plugin, in the restricted tier.

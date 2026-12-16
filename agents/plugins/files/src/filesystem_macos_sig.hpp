@@ -1,7 +1,7 @@
 #pragma once
 
 // filesystem_macos_sig.hpp -- pure macOS signature/version-info mappers for
-// the filesystem plugin's get_signature and get_version_info actions.
+// the files plugin's get_signature and get_version_info actions.
 //
 // Two independent, framework-free mappings live here (rather than inline in
 // files_actions.cpp) so they are fixture-testable on every host platform
