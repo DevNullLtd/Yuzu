@@ -314,11 +314,17 @@ parse_win_endpoint_tables(const std::array<std::span<const unsigned char>, 4>& t
             found.endpoint.proto = at.proto;
             found.endpoint.local_addr = text(row.subspan(at.local_addr, at.address_bytes));
             found.endpoint.local_port = port(at.local_port);
+            // A UDP row leaves the remote empty: its table has none.
             if (at.tcp) {
-                found.endpoint.remote_addr = text(row.subspan(at.remote_addr, at.address_bytes));
-                found.endpoint.remote_port = port(at.remote_port);
                 found.endpoint.state =
                     win_tcp_state_str(detail::load_at<std::uint32_t>(row, at.state));
+                // A listener has no peer, whatever its row holds: the zero address and port 0.
+                const bool listening = found.endpoint.state == "LISTEN";
+                static constexpr std::array<unsigned char, 16> kNoPeer{};
+                found.endpoint.remote_addr =
+                    text(listening ? std::span<const unsigned char>{kNoPeer}.first(at.address_bytes)
+                                   : row.subspan(at.remote_addr, at.address_bytes));
+                found.endpoint.remote_port = listening ? 0 : port(at.remote_port);
             }
             out.rows.push_back(std::move(found));
         }

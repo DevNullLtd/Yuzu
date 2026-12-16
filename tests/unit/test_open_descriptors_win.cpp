@@ -373,9 +373,11 @@ TEST_CASE("endpoint tables: each of the four layouts", "[open_descriptors][agent
     t.add_tcp6(2, 8080);
     t.add_udp(3, 53);
     t.add_udp6(4, 5353);
+    t.add_tcp(5, 80, 2);    // a listener
+    t.add_tcp6(6, 8081, 5); // a connected socket
     const auto got = parse_win_endpoint_tables(t.spans(), address_text);
     REQUIRE(got.complete);
-    REQUIRE(got.rows.size() == 4);
+    REQUIRE(got.rows.size() == 6);
     const auto& v4 = got.rows[0].endpoint;
     CHECK(v4.proto == "tcp");
     CHECK(v4.local_addr == "4:10");
@@ -387,9 +389,18 @@ TEST_CASE("endpoint tables: each of the four layouts", "[open_descriptors][agent
     CHECK(v6.proto == "tcp6");
     CHECK(v6.local_addr == "16:30");
     CHECK(v6.local_port == 8080);
-    CHECK(v6.remote_addr == "16:40");
-    CHECK(v6.remote_port == 8443);
     CHECK(v6.state == "LISTEN");
+    // A listener reports the zero address and port 0, though its row holds others.
+    CHECK(v6.remote_addr == "16:0");
+    CHECK(v6.remote_port == 0);
+    const auto& listener = got.rows[4].endpoint;
+    CHECK(listener.state == "LISTEN");
+    CHECK(listener.remote_addr == "4:0");
+    CHECK(listener.remote_port == 0);
+    const auto& connected = got.rows[5].endpoint;
+    CHECK(connected.state == "ESTABLISHED");
+    CHECK(connected.remote_addr == "16:40");
+    CHECK(connected.remote_port == 8443);
     for (const std::size_t i : {std::size_t{2}, std::size_t{3}}) {
         const auto& udp = got.rows[i].endpoint;
         CHECK(udp.proto == (i == 2 ? "udp" : "udp6"));

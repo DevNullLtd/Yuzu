@@ -329,7 +329,7 @@ TEST_CASE("a real Windows listing of this process names its File handles, and re
     CHECK(std::any_of(self.pid_endpoints.begin(), self.pid_endpoints.end(), [&](std::uint32_t i) {
         const auto& e = read.list.endpoints.at(i);
         return e.proto == "tcp" && e.local_addr == "127.0.0.1" && e.local_port == port &&
-               e.state == "LISTEN";
+               e.state == "LISTEN" && e.remote_addr == "0.0.0.0" && e.remote_port == 0;
     }));
 
     // The busy end is a row: a pipe if it answered, else a stalled `other`.
