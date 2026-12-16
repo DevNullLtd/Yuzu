@@ -229,6 +229,15 @@ this build, and all four are this build's choices, not ADR text.
 The hard ceiling is the budget less a 16 MiB write-ahead-log allowance, in whole pages. Admission stops
 32 MiB below that ceiling, so maintenance always has room to work.
 
+**What one transaction can add.** The page ceiling covers the database file, not the log, and a
+transaction's log is bounded only by what that transaction writes. A slice of the walk is at most 400 names
+or 512 KiB, which wrote at most 14 MiB of log on a measured store of 4 million files, inside the allowance;
+an eviction or removal batch of 500 names wrote 12 MiB. A merge of coverage rows (below) is the exception:
+removing 4096 names wrote 89 MiB, so the database and its log can stand about 90 MiB above the budget from
+that merge until a checkpoint folds the log back. Another connection that holds a read open on the store
+keeps the log from being folded back; admission reads the log, and the store reads `capped` while database
+and log exceed the budget.
+
 **A budget under 64 MiB** stops admission, and the state reads `disabled_budget_too_small` for as long as it
 stands, but eviction still brings the store down to that budget less the 16 MiB allowance. At 16 MiB or
 less (0 included) the ceiling is no pages, so maintenance evicts every directory below a volume root, in

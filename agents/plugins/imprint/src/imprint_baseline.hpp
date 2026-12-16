@@ -341,10 +341,15 @@ enum class Continuity { same, replaced, unknown };
 // ---- enumerating one volume ----
 
 /// One slice walks at most this many rows or this many estimated store bytes, whichever comes first.
-/// A slice's own buffer plus the transaction it makes must stay inside the maintenance headroom.
-inline constexpr std::size_t kSliceEntries = 2000;
-inline constexpr int64_t kSliceBytes = 4 * kMiB;
+/// A slice's own buffer plus the transaction it makes must stay inside the maintenance headroom. A slice is
+/// one transaction, so the row bound also bounds its write-ahead log, which must fit the log allowance, or an
+/// admitted slice could take the database and its log past the byte budget. kLogBytesPerEntry is what one
+/// entry with a 765-byte name wrote at most on a store of 4 million files.
+inline constexpr std::size_t kSliceEntries = 400;
+inline constexpr int64_t kSliceBytes = kMiB / 2;
+inline constexpr int64_t kLogBytesPerEntry = 34 * 1024;
 static_assert(4 * kSliceBytes <= kMaintenanceHeadroomBytes);
+static_assert(static_cast<int64_t>(kSliceEntries) * kLogBytesPerEntry <= kWalAllowanceBytes);
 /// Consecutive slices that move the position no further before the volume's walk is ended with a gap row.
 inline constexpr int64_t kMaxStalls = 3;
 
