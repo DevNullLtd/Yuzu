@@ -197,6 +197,89 @@ notify_dropped_test_() ->
        end}
      ]}.
 
+%% The Guardian hold series: every one exists straight after setup, each event moves
+%% its own series, a reason outside the closed set folds into unknown, and the
+%% retired dropped counter is still there at 0.
+guardian_hold_series_test_() ->
+    {setup,
+     fun() ->
+        {ok, S1} = application:ensure_all_started(prometheus),
+        {ok, S2} = application:ensure_all_started(telemetry),
+        catch telemetry:detach(yuzu_gw_prometheus),
+        ok = yuzu_gw_telemetry:setup(),
+        S1 ++ S2
+     end,
+     fun(_) -> catch telemetry:detach(yuzu_gw_prometheus) end,
+     [
+      {"every series exists at 0 (the window at the full limit) after setup, one per closed reason",
+       fun() ->
+           [?assertNotEqual(undefined, prometheus_counter:value(N, []))
+            || N <- [yuzu_gw_guardian_forward_accepted_total,
+                     yuzu_gw_guardian_forward_delivered_total,
+                     yuzu_gw_guardian_forward_recovered_total]],
+           [?assertNotEqual(undefined,
+                            prometheus_counter:value(yuzu_gw_guardian_forward_retried_total, [R]))
+            || R <- [<<"transport">>, <<"timeout">>, <<"status">>, <<"unacknowledged">>,
+                     <<"stream_limit">>, <<"crashed">>]],
+           [?assertNotEqual(undefined,
+                            prometheus_counter:value(yuzu_gw_guardian_forward_lost_total, [R]))
+            || R <- [<<"queue_full">>, <<"bytes_full">>, <<"agent_full">>, <<"unavailable">>,
+                     <<"ttl">>, <<"attempts">>, <<"rejected">>, <<"crashed">>]],
+           [?assertNotEqual(undefined,
+                            prometheus_counter:value(yuzu_gw_guardian_forward_dropped_total, [R]))
+            || R <- [<<"circuit_open">>, <<"at_capacity">>]],
+           [?assertNotEqual(undefined, prometheus_gauge:value(G, []))
+            || G <- [yuzu_gw_guardian_forward_held, yuzu_gw_guardian_forward_held_bytes,
+                     yuzu_gw_guardian_forward_oldest_age_seconds,
+                     yuzu_gw_guardian_forward_window]]
+       end},
+      {"each event moves its own counter, by reason where it has one",
+       fun() ->
+           Ev = fun(Name, Meta) ->
+                    telemetry:execute([yuzu, gw, guardian, Name], #{count => 1}, Meta) end,
+           C = fun(Name, L) -> counter_val(Name, L) end,
+           B1 = C(yuzu_gw_guardian_forward_accepted_total, []),
+           B2 = C(yuzu_gw_guardian_forward_delivered_total, []),
+           B3 = C(yuzu_gw_guardian_forward_retried_total, [<<"timeout">>]),
+           B4 = C(yuzu_gw_guardian_forward_lost_total, [<<"ttl">>]),
+           B5 = C(yuzu_gw_guardian_forward_recovered_total, []),
+           Ev(forward_accepted, #{}),
+           Ev(forward_delivered, #{}),
+           Ev(forward_retried, #{reason => timeout}),
+           Ev(forward_lost, #{reason => ttl}),
+           Ev(forward_recovered, #{}),
+           ?assertEqual(B1 + 1, C(yuzu_gw_guardian_forward_accepted_total, [])),
+           ?assertEqual(B2 + 1, C(yuzu_gw_guardian_forward_delivered_total, [])),
+           ?assertEqual(B3 + 1, C(yuzu_gw_guardian_forward_retried_total, [<<"timeout">>])),
+           ?assertEqual(B4 + 1, C(yuzu_gw_guardian_forward_lost_total, [<<"ttl">>])),
+           ?assertEqual(B5 + 1, C(yuzu_gw_guardian_forward_recovered_total, []))
+       end},
+      {"a reason outside the closed set folds into unknown and makes no series of its own",
+       fun() ->
+           assert_folds_into_unknown([yuzu, gw, guardian, forward_lost],
+                                     yuzu_gw_guardian_forward_lost_total,
+                                     [#{reason => <<"shutdown">>}, #{reason => <<"encode">>},
+                                      #{}, #{reason => {not_a, label}}]),
+           assert_folds_into_unknown([yuzu, gw, guardian, forward_retried],
+                                     yuzu_gw_guardian_forward_retried_total,
+                                     [#{reason => <<"other">>}, #{}])
+       end},
+      {"the held event sets the four gauges",
+       fun() ->
+           telemetry:execute([yuzu, gw, guardian, forward_held],
+                             #{held => 7, bytes => 4096, oldest_age_seconds => 12.5, window => 25},
+                             #{}),
+           ?assertEqual(7, prometheus_gauge:value(yuzu_gw_guardian_forward_held, [])),
+           ?assertEqual(4096, prometheus_gauge:value(yuzu_gw_guardian_forward_held_bytes, [])),
+           ?assertEqual(12.5,
+                        prometheus_gauge:value(yuzu_gw_guardian_forward_oldest_age_seconds, [])),
+           ?assertEqual(25, prometheus_gauge:value(yuzu_gw_guardian_forward_window, [])),
+           telemetry:execute([yuzu, gw, guardian, forward_held],
+                             #{held => 0, bytes => 0, oldest_age_seconds => 0, window => 50}, #{}),
+           ?assertEqual(0, prometheus_gauge:value(yuzu_gw_guardian_forward_held, []))
+       end}
+     ]}.
+
 counter_val(Name, Labels) ->
     case prometheus_counter:value(Name, Labels) of
         undefined -> 0;

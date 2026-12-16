@@ -2645,8 +2645,8 @@ a retry, and counts every event it gives up on, by reason.
 - **Retry.** A call that fails, times out, is refused for a stream limit, or is answered with an
   `acknowledged` field of `false` is retried after a delay per agent that starts at 500 ms and doubles
   to 15 s, each delay multiplied by a random factor between 0.5 and 1.0. An answer that says the
-  request itself is bad is not retried: it ends as `lost{reason="rejected"}`. A request the gateway
-  cannot encode ends as `lost{reason="encode"}`.
+  request itself is bad, and a request the gateway cannot encode, are not retried: they end as
+  `lost{reason="rejected"}`.
 - **Limits on retrying.** Only the 10 minute TTL limits a retry after a failure that says nothing
   about the event (a refused or lost connection, a timeout, a stream limit, an unacknowledged
   answer). After 8 answered errors that are not request faults (for example `INTERNAL`), counted only
@@ -2689,6 +2689,13 @@ fleet. The 10 minute maximum for the TTL is fixed.
   refused at a full store, or refused by the server as a bad request or after repeated errors.
 - An event the agent has already handed to the gateway is gone from the agent. Nothing in the agent
   re-sends it after the gateway node dies; that is outside this change.
+
+The counters balance on a node whose gateway process has not restarted: `accepted` = `delivered`
++ the events lost with reason `ttl`, `attempts`, `rejected` or `crashed` + `held`. The reasons
+`queue_full`, `bytes_full`, `agent_full` and `unavailable` are refusals at admission: counted
+lost, never accepted, so leave them out of that sum. The `held` gauges are sampled once a second.
+The Guardian lane counts as saturated in the backpressure series only at the full limit of 50
+forwards in flight, not at a drain window the gateway has lowered.
 
 Read the counters in [Metrics](metrics.md) (`yuzu_gw_guardian_forward_*`). Any increase of
 `yuzu_gw_guardian_forward_lost_total` means at least one Guardian event did not reach the server.
@@ -6182,7 +6189,7 @@ that are actually emitted are listed.
 | `yuzu_gw_guardian_forward_accepted_total` | counter | Guardian forwards admitted to the hold store (before this change: accepted for forwarding). Created at 0 |
 | `yuzu_gw_guardian_forward_delivered_total` | counter | Held forwards the server answered as delivered, and removed from the store. Created at 0 |
 | `yuzu_gw_guardian_forward_retried_total` | counter | Sends that failed and were held again, by `reason` (`transport`, `timeout`, `status`, `unacknowledged`, `stream_limit`, `crashed`; all created at 0) |
-| `yuzu_gw_guardian_forward_lost_total` | counter | Guardian forwards the gateway gave up on, by `reason` (`queue_full`, `bytes_full`, `agent_full`, `ttl`, `attempts`, `rejected`, `encode`, `crashed`; all created at 0). Any increase means a Guardian event did not reach the server. See "Guardian forward hold" |
+| `yuzu_gw_guardian_forward_lost_total` | counter | Guardian forwards the gateway gave up on, by `reason` (`queue_full`, `bytes_full`, `agent_full`, `unavailable`, `ttl`, `attempts`, `rejected`, `crashed`; all created at 0). Any increase means a Guardian event did not reach the server. See "Guardian forward hold" |
 | `yuzu_gw_guardian_forward_recovered_total` | counter | Held forwards put back in a queue after the upstream process restarted. Created at 0 |
 | `yuzu_gw_guardian_forward_dropped_total` | counter | Superseded by `yuzu_gw_guardian_forward_lost_total`: kept and created at 0 (`reason` `circuit_open`, `at_capacity`) so a dashboard that reads it does not break, but no longer incremented |
 | `yuzu_gw_guardian_forward_held` | gauge | Guardian forwards held now |
