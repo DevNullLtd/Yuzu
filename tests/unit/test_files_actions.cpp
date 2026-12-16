@@ -103,8 +103,8 @@ struct TempDir {
 };
 
 // ── Replicated: glob_match ──────────────────────────────────────────────
-// Exact copy from filesystem_plugin.cpp's anonymous-namespace glob_match
-// (agents/plugins/files/src/filesystem_plugin.cpp). This test links a
+// Exact copy from files_actions.cpp's anonymous-namespace glob_match
+// (agents/plugins/files/src/files_actions.cpp). This test links a
 // COPY, not the plugin symbol, so the two can silently diverge (qe-L1): keep
 // this replica byte-identical to the plugin, and re-sync it on any change to
 // the plugin-side helper. If a third consumer ever needs it, promote it to a
@@ -151,7 +151,7 @@ bool glob_match(std::string_view pattern, std::string_view text) {
 }
 
 // ── Replicated: has_nested_quantifiers ──────────────────────────────────
-// Exact copy from filesystem_plugin.cpp
+// Exact copy from files_actions.cpp
 
 bool has_nested_quantifiers(std::string_view pattern) {
     int paren_depth = 0;
@@ -203,7 +203,7 @@ std::vector<std::string> read_lines(const fs::path& p) {
 }
 
 // ── Replicated: validate_path (macOS get_signature/get_version_info seam) ──
-// Same logic as filesystem_plugin.cpp -- select_info_plist below re-validates
+// Same logic as files_actions.cpp -- select_info_plist below re-validates
 // the derived Info.plist through this exact function (PLAN-08).
 
 std::string validate_path(std::string_view raw_path, std::string_view base_dir) {

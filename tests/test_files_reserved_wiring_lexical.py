@@ -16,7 +16,7 @@ import pathlib
 import re
 import sys
 
-SRC = pathlib.Path(__file__).resolve().parent.parent / "agents/plugins/files/src/filesystem_plugin.cpp"
+SRC = pathlib.Path(__file__).resolve().parent.parent / "agents/plugins/files/src/files_actions.cpp"
 IOC_SRC = pathlib.Path(__file__).resolve().parent.parent / "agents/plugins/ioc/src/ioc_plugin.cpp"
 
 

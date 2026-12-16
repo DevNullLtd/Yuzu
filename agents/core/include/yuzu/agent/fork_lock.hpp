@@ -39,7 +39,7 @@
  * other launcher it can collide with. Sites covered as of BR-001:
  *   - agents/core/src/subprocess_runner.cpp   (run_bounded_subprocess)
  *   - agents/core/src/trigger_engine.cpp (query_service_status, macOS popen)
- * (filesystem_plugin.cpp's compute_hash_unix no longer forks directly -- it
+ * (files_actions.cpp's compute_hash_unix no longer forks directly -- it
  * now routes through the shared bounded runner, which is the first site above.
  * The bitlocker, content_dist, msi_packages, script_exec, services, users,
  * network_config, interaction, wifi, certificates, and event_logs plugins

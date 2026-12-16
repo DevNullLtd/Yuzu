@@ -5,7 +5,7 @@
 /// and what it must re-check on every one. POSIX only: on Windows `lookup` and `link_index` answer
 /// "not usable" and the plugin runs the full per-entry decision (the pre-#8731 behaviour).
 ///
-/// The reserved-path decision (filesystem_plugin.cpp `path_is_reserved_unguarded`) re-resolves every
+/// The reserved-path decision (files_actions.cpp `path_is_reserved_unguarded`) re-resolves every
 /// reserved path at each call, so a symlink planted at a reserved name, or a reserved file created,
 /// after the walk began is still seen. That is a security property and it stays. What this header
 /// removes is the REPEATED WORK when nothing has changed:
@@ -67,7 +67,7 @@ struct StatResult {
     ObjId id{};
 };
 
-/// THE cap: the inline scan in filesystem_plugin.cpp uses this constant too.
+/// THE cap: the inline scan in files_actions.cpp uses this constant too.
 inline constexpr std::size_t kMaxLinkScanEntries = 20000;
 /// A directory changed this recently at scan time cannot be trusted by its timestamps.
 inline constexpr std::chrono::seconds kRacyWindow{2};

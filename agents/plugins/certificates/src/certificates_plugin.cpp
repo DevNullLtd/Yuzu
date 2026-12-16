@@ -1284,7 +1284,7 @@ CertRecord parse_pem_block_macos(const std::string& pem_block, const std::string
     // off before serial/fingerprint/Key Usage, which would silently shift
     // every subsequent positional field read below onto the wrong line.
     // Treated as wholly unusable rather than parsed piecemeal, the same
-    // discipline filesystem_plugin.cpp applies to a timed-out codesign run
+    // discipline files_actions.cpp applies to a timed-out codesign run
     // (PLAN-02: never report a partial capture as if it were a complete,
     // trustworthy read) -- BR-03's "honest sentinel on truncation/timeout".
     // A nonzero exit is rejected too (fix-round finding FP-CERTS-05): a

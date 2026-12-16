@@ -16,7 +16,7 @@ The unit tests drive the pure formatters directly, so a plugin leg reverted to a
     a raw `std::format("proxy_address|` would leak proxy credentials) and no raw proxy_address row;
   * procfetch_plugin.cpp: three yuzu::procfetch::format_row sites, no raw `"{}|{}|{}|{}"` row;
   * wmi_plugin.cpp: format_row_line once and format_property_line once, no raw row/property row;
-  * filesystem_plugin.cpp: row_field on list_dir's entry name and the Windows version-info value;
+  * files_actions.cpp: row_field on list_dir's entry name and the Windows version-info value;
     filesystem_search_dir.hpp: search_dir's `result|` row is built in one place, format_result_row,
     which passes the path through row_field, and the walk emits only through it; the plugin calls
     that walk once and writes each row it is handed unchanged (#6478).
@@ -87,7 +87,7 @@ def check(files: dict) -> list:
     fsx, sdh = files["filesystem"], files["filesystem_search_dir"]
     for needle in ("row_field(entry_name)", "row_field(val)"):
         if fsx.count("yuzu::filesystem::acl::" + needle) != 1:
-            errs.append(f"filesystem_plugin.cpp: expected yuzu::filesystem::acl::{needle} once")
+            errs.append(f"files_actions.cpp: expected yuzu::filesystem::acl::{needle} once")
     for needle in ("acl::row_field(path_utf8)", "emit(format_result_row("):
         if sdh.count(needle) != 1:
             errs.append(f"filesystem_search_dir.hpp: expected {needle} once")
@@ -95,7 +95,7 @@ def check(files: dict) -> list:
         errs.append('filesystem: a "result|" row is built outside format_result_row')
     passthrough = r"sd::walk_search_dir\([^;]*\[&\]\(const std::string& row\)\s*\{\s*ctx\.write_output\(row\);\s*\}\);"
     if fsx.count("sd::walk_search_dir(") != 1 or not re.search(passthrough, fsx):
-        errs.append("filesystem_plugin.cpp: expected one sd::walk_search_dir call that writes each row unchanged")
+        errs.append("files_actions.cpp: expected one sd::walk_search_dir call that writes each row unchanged")
     vs = files["vuln_scan"]
     for name in ("finding_row(", "inventory_row("):
         if vs.count("yuzu::vuln::" + name) != 1:
@@ -114,7 +114,7 @@ def load() -> dict:
         "installed_apps": strip_comments((p / "installed_apps/src/installed_apps_plugin.cpp").read_text(encoding="utf-8")),
         "procfetch": strip_comments((p / "procfetch/src/procfetch_plugin.cpp").read_text(encoding="utf-8")),
         "wmi": strip_comments((p / "wmi/src/wmi_plugin.cpp").read_text(encoding="utf-8")),
-        "filesystem": strip_comments((p / "files/src/filesystem_plugin.cpp").read_text(encoding="utf-8")),
+        "filesystem": strip_comments((p / "files/src/files_actions.cpp").read_text(encoding="utf-8")),
         "filesystem_search_dir": strip_comments((p / "files/src/filesystem_search_dir.hpp").read_text(encoding="utf-8")),
         "vuln_scan": strip_comments((p / "vuln_scan/src/vuln_scan_plugin.cpp").read_text(encoding="utf-8")),
     }

@@ -1,5 +1,6 @@
 /**
- * filesystem_plugin.cpp — Filesystem operations plugin for Yuzu
+ * files_actions.cpp — the file actions: exists, list, read, write, hash and search
+ * (files_actions.hpp)
  *
  * Actions:
  *   "exists"          — Check if a path exists, report type and size.
@@ -47,6 +48,7 @@
 #include "filesystem_stdio_identity.hpp"  // POSIX: the agent's own stdout/stderr when a regular file
 #include "filesystem_posix_names.hpp"
 #include "filesystem_search_dir.hpp"
+#include "files_actions.hpp"
 #include <atomic_file_write.hpp> // yuzu::shared::write_file_atomic
 #include <local_path_policy.hpp> // yuzu::shared::local_path: UNC / device / non-fixed-drive refusal
 #include <network_fstype.hpp>
@@ -1243,105 +1245,10 @@ std::string select_info_plist(const std::string& validated, std::string_view bas
 
 } // namespace
 
-class FilesystemPlugin final : public yuzu::Plugin {
-public:
-    std::string_view name() const noexcept override { return "filesystem"; }
-    std::string_view version() const noexcept override { return "0.4.0"; }
-    std::string_view description() const noexcept override {
-        return "Filesystem operations — exists, list_dir, file_hash, search_dir, text ops "
-               "(admin-only)";
-    }
+namespace {
 
-    const char* const* actions() const noexcept override {
-        static const char* acts[] = {"exists",          "list_dir",        "file_hash",
-                                     "create_temp",     "create_temp_dir", "read",
-                                     "get_acl",         "get_signature",   "find_by_hash",
-                                     "search_dir",      "get_version_info",
-                                     "search",          "replace",         "write_content",
-                                     "append",          "delete_lines",    nullptr};
-        return acts;
-    }
-
-    [[nodiscard]] const YuzuActionDescriptor* action_descriptors() const noexcept override {
-        return kActionDescriptors;
-    }
-
-    [[nodiscard]] size_t action_descriptor_count() const noexcept override {
-        return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
-    }
-
-    yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
-        // WP06 F55: capture the agent's own paths once; an absent key simply reserves nothing.
-        yuzu::filesystem::reserved::Set set = baseline_reserved(); // init only ADDS to the baseline
-        // Derived from the ONE authoritative list (agent_reserved_path_keys.hpp).
-        for (auto key : yuzu::shared::agent_paths::kReservedDirKeys)
-            add_reserved(set, ctx.get_config(key), /*is_dir=*/true);
-        for (auto key : yuzu::shared::agent_paths::kReservedFileKeys)
-            add_reserved(set, ctx.get_config(key), /*is_dir=*/false);
-        std::lock_guard lk(g_reserved_mu);
-        g_reserved_set() = std::move(set);
-        return {};
-    }
-
-    // The reserved set is deliberately NOT cleared here: nothing is safer for it to be empty, and a
-    // call racing shutdown must still refuse (fail closed).
-    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {}
-
-    int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
-        if (action == "exists") {
-            return do_exists(ctx, params);
-        }
-        if (action == "list_dir") {
-            return do_list_dir(ctx, params);
-        }
-        if (action == "file_hash") {
-            return do_file_hash(ctx, params);
-        }
-        if (action == "create_temp") {
-            return do_create_temp(ctx, params);
-        }
-        if (action == "create_temp_dir") {
-            return do_create_temp_dir(ctx, params);
-        }
-        if (action == "read") {
-            return do_read(ctx, params);
-        }
-        if (action == "get_acl") {
-            return do_get_acl(ctx, params);
-        }
-        if (action == "get_signature") {
-            return do_get_signature(ctx, params);
-        }
-        if (action == "find_by_hash") {
-            return do_find_by_hash(ctx, params);
-        }
-        if (action == "search_dir") {
-            return do_search_dir(ctx, params);
-        }
-        if (action == "get_version_info") {
-            return do_get_version_info(ctx, params);
-        }
-        if (action == "search") {
-            return do_search(ctx, params);
-        }
-        if (action == "replace") {
-            return do_replace(ctx, params);
-        }
-        if (action == "write_content") {
-            return do_write_content(ctx, params);
-        }
-        if (action == "append") {
-            return do_append(ctx, params);
-        }
-        if (action == "delete_lines") {
-            return do_delete_lines(ctx, params);
-        }
-
-        ctx.write_output(std::format("unknown action: {}", action));
-        return 1;
-    }
-
-private:
+// The action bodies. Stateless: execute_file_action builds one per call.
+struct FileActions {
     int do_exists(yuzu::CommandContext& ctx, yuzu::Params params) {
         auto path = params.get("path");
         if (path.empty()) {
@@ -3097,6 +3004,128 @@ private:
                                    [&](const std::string& row) { ctx.write_output(row); });
 
         return emit_walk_outcome(ctx, outcome, fbh::kCountLabel);
+    }
+};
+
+} // namespace
+
+void yuzu::filesystem::init_reserved_set(yuzu::PluginContext& ctx) {
+    // WP06 F55: capture the agent's own paths once; an absent key simply reserves nothing.
+    yuzu::filesystem::reserved::Set set = baseline_reserved(); // init only ADDS to the baseline
+    // Derived from the ONE authoritative list (agent_reserved_path_keys.hpp).
+    for (auto key : yuzu::shared::agent_paths::kReservedDirKeys)
+        add_reserved(set, ctx.get_config(key), /*is_dir=*/true);
+    for (auto key : yuzu::shared::agent_paths::kReservedFileKeys)
+        add_reserved(set, ctx.get_config(key), /*is_dir=*/false);
+    std::lock_guard lk(g_reserved_mu);
+    g_reserved_set() = std::move(set);
+}
+
+int yuzu::filesystem::execute_file_action(yuzu::CommandContext& ctx, std::string_view action,
+                                          yuzu::Params params) {
+    FileActions actions;
+    if (action == "exists") {
+        return actions.do_exists(ctx, params);
+    }
+    if (action == "list_dir") {
+        return actions.do_list_dir(ctx, params);
+    }
+    if (action == "file_hash") {
+        return actions.do_file_hash(ctx, params);
+    }
+    if (action == "create_temp") {
+        return actions.do_create_temp(ctx, params);
+    }
+    if (action == "create_temp_dir") {
+        return actions.do_create_temp_dir(ctx, params);
+    }
+    if (action == "read") {
+        return actions.do_read(ctx, params);
+    }
+    if (action == "get_acl") {
+        return actions.do_get_acl(ctx, params);
+    }
+    if (action == "get_signature") {
+        return actions.do_get_signature(ctx, params);
+    }
+    if (action == "find_by_hash") {
+        return actions.do_find_by_hash(ctx, params);
+    }
+    if (action == "search_dir") {
+        return actions.do_search_dir(ctx, params);
+    }
+    if (action == "get_version_info") {
+        return actions.do_get_version_info(ctx, params);
+    }
+    if (action == "search") {
+        return actions.do_search(ctx, params);
+    }
+    if (action == "replace") {
+        return actions.do_replace(ctx, params);
+    }
+    if (action == "write_content") {
+        return actions.do_write_content(ctx, params);
+    }
+    if (action == "append") {
+        return actions.do_append(ctx, params);
+    }
+    if (action == "delete_lines") {
+        return actions.do_delete_lines(ctx, params);
+    }
+
+    ctx.write_output(std::format("unknown action: {}", action));
+    return 1;
+}
+
+class FilesystemPlugin final : public yuzu::Plugin {
+public:
+    std::string_view name() const noexcept override { return "filesystem"; }
+    std::string_view version() const noexcept override { return "0.4.0"; }
+    std::string_view description() const noexcept override {
+        return "Filesystem operations — exists, list_dir, file_hash, search_dir, text ops "
+               "(admin-only)";
+    }
+
+    const char* const* actions() const noexcept override {
+        static const char* acts[] = {"exists",
+                                     "list_dir",
+                                     "file_hash",
+                                     "create_temp",
+                                     "create_temp_dir",
+                                     "read",
+                                     "get_acl",
+                                     "get_signature",
+                                     "find_by_hash",
+                                     "search_dir",
+                                     "get_version_info",
+                                     "search",
+                                     "replace",
+                                     "write_content",
+                                     "append",
+                                     "delete_lines",
+                                     nullptr};
+        return acts;
+    }
+
+    [[nodiscard]] const YuzuActionDescriptor* action_descriptors() const noexcept override {
+        return kActionDescriptors;
+    }
+
+    [[nodiscard]] size_t action_descriptor_count() const noexcept override {
+        return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
+    }
+
+    yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
+        yuzu::filesystem::init_reserved_set(ctx);
+        return {};
+    }
+
+    // The reserved set is deliberately NOT cleared here: nothing is safer for it to be empty, and a
+    // call racing shutdown must still refuse (fail closed).
+    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {}
+
+    int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
+        return yuzu::filesystem::execute_file_action(ctx, action, params);
     }
 };
 

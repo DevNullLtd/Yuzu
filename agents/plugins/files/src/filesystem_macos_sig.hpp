@@ -4,7 +4,7 @@
 // the filesystem plugin's get_signature and get_version_info actions.
 //
 // Two independent, framework-free mappings live here (rather than inline in
-// filesystem_plugin.cpp) so they are fixture-testable on every host platform
+// files_actions.cpp) so they are fixture-testable on every host platform
 // without a macOS box or a real codesign/plutil binary — mirroring the
 // "impure collection / pure mapping" split dex_macos_signals.hpp uses:
 //
@@ -12,10 +12,10 @@
 //      exit code + captured stdout+stderr -> an HONEST macOS signature status.
 //      This is a DIFFERENT vocabulary from the Windows Authenticode statuses
 //      (valid/distrusted/untrusted/security_settings_blocked) that
-//      filesystem_plugin.cpp emits under _WIN32 -- codesign/Gatekeeper model
+//      files_actions.cpp emits under _WIN32 -- codesign/Gatekeeper model
 //      trust differently than WinVerifyTrust, and reusing the Windows strings
 //      would misrepresent a macOS result as a Windows one. See
-//      filesystem_plugin.cpp do_get_signature().
+//      files_actions.cpp do_get_signature().
 //
 //   2. classify_plutil_extract() -- `plutil -extract <key> raw -o - <Info.plist>`
 //      exit code + captured stdout -> an optional trimmed string value. Used
@@ -24,7 +24,7 @@
 //      license_scan text-plist reader at licensing_macos.cpp, which knowingly
 //      skips binary plists), so this needs no bplist parsing of its own.
 //
-// Neither function execs anything -- filesystem_plugin.cpp owns the
+// Neither function execs anything -- files_actions.cpp owns the
 // subprocess plumbing (fork/execvp, no shell) and hands this header the
 // already-captured exit code + output text.
 
