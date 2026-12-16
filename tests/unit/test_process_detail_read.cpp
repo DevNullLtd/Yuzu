@@ -15,9 +15,14 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <memory>
+#include <string>
 
 #ifdef _WIN32
 #include <process.h> // _getpid
+#include <windows.h>
+
+#include <sddl.h> // ConvertSidToStringSidA
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -48,6 +53,22 @@ std::uint32_t own_pid() {
     return static_cast<std::uint32_t>(::getpid());
 #endif
 }
+
+#ifdef _WIN32
+/// This process's token user SID as the OS itself prints it.
+std::string own_sid_string() {
+    HANDLE raw = nullptr;
+    REQUIRE(::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &raw));
+    const std::unique_ptr<void, decltype(&::CloseHandle)> token{raw, &::CloseHandle};
+    alignas(TOKEN_USER) unsigned char user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+    DWORD size = 0;
+    REQUIRE(::GetTokenInformation(token.get(), TokenUser, user, sizeof user, &size));
+    LPSTR text = nullptr;
+    REQUIRE(::ConvertSidToStringSidA(reinterpret_cast<const TOKEN_USER*>(user)->User.Sid, &text));
+    const std::unique_ptr<char, decltype(&::LocalFree)> owned{text, &::LocalFree};
+    return text;
+}
+#endif
 
 /// This process's row of a real listing.
 sh::ProcessDetail own_row(const ProcessDetailRead& read) {
@@ -97,7 +118,11 @@ TEST_CASE("the real listing holds this process",
 #ifdef _WIN32
     CHECK(self.integrity_rid.has_value());
     CHECK(self.elevated.has_value());
+    REQUIRE(self.owner_sid.has_value());
+    CHECK(*self.owner_sid == own_sid_string());
 #else
+    REQUIRE_FALSE(self.owner_sid.has_value());
+    CHECK(self.owner_sid.error() == sh::FieldCause::unsupported);
     CHECK(self.state.has_value());
     REQUIRE(self.real_uid.has_value());
     CHECK(*self.real_uid == ::getuid());
