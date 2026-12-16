@@ -355,7 +355,7 @@ TEST_CASE("bounded store: wal_bytes is the log's size, absent distinct from zero
           "[bounded_store][agent]") {
     const Scratch scratch;
     BoundedStore store = opened(scratch.path("a.db"));
-    ok(store, "CREATE TABLE t(v)"); // rollback journal: no -wal file
+    ok(store, "CREATE TABLE t(v)"); // the default journal mode makes no -wal file
     auto size = store.wal_bytes(30s);
     CHECK(size.status == BoundedStatus::Completed);
     CHECK(size.error.empty());
