@@ -156,11 +156,19 @@ namespace detail {
 /// user makes is listed under the path it was made at.
 inline constexpr std::string_view kMacosDataVolume = "/System/Volumes/Data";
 
+/// True when `path` is the Data volume's mount point or lies below it, the fixed ASCII prefix compared without regard
+/// to case (the volume is case-insensitive, so a mount can be listed under any spelling of it).
+[[nodiscard]] inline bool on_macos_data_volume(std::string_view path) {
+    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+    const std::size_t n = kMacosDataVolume.size();
+    return path.size() >= n && std::ranges::equal(path.substr(0, n), kMacosDataVolume, {}, lower, lower) &&
+           (path.size() == n || path[n] == '/');
+}
+
 /// The root-relative spelling of a path that lives under the Data volume (`/System/Volumes/Data/home` is
 /// `/home`); nullopt for any other path, for the volume's own mount point and for it spelled with a trailing slash.
 [[nodiscard]] inline std::optional<std::string> macos_data_volume_alias(std::string_view path) {
-    if (path.size() > kMacosDataVolume.size() + 1 && path.substr(0, kMacosDataVolume.size()) == kMacosDataVolume &&
-        path[kMacosDataVolume.size()] == '/')
+    if (path.size() > kMacosDataVolume.size() + 1 && on_macos_data_volume(path))
         return std::string{path.substr(kMacosDataVolume.size())};
     return std::nullopt;
 }
@@ -174,9 +182,7 @@ inline void add_macos_data_volume_aliases(std::vector<std::string>& mounts) {
     for (const std::string_view m : mounts) {
         if (m.size() < 2 || m.front() != '/')
             continue;
-        const bool on_data_volume = m.starts_with(kMacosDataVolume) &&
-                                    (m.size() == kMacosDataVolume.size() || m[kMacosDataVolume.size()] == '/');
-        if (!on_data_volume)
+        if (!on_macos_data_volume(m))
             aliases.push_back(std::string{kMacosDataVolume} + std::string{m});
         else if (auto stripped = macos_data_volume_alias(m))
             aliases.push_back(std::move(*stripped));

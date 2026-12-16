@@ -1690,20 +1690,22 @@ TEST_CASE("file_search volumes: a network share listed only under the Data volum
 TEST_CASE("file_search volumes: a root above, at or below a share is judged by both spellings of the share on macOS",
           "[file_search][file_search_volumes][firmlinks]") {
     const std::string data = "/System/Volumes/Data";
-    for (const std::string listed : {std::string{"/usr/local"}, data + "/usr/local"}) {
+    // the last one spells the Data volume in another case
+    for (const std::string listed : {std::string{"/usr/local"}, data + "/usr/local", std::string{"/system/volumes/data/usr/local"}}) {
         Mounts m = boot_container();
         m.add(listed, "nfs4", "9:9", "/", "server:/share");
-        std::vector<std::string> points;
-        for (const auto& e : m.table().entries)
-            points.push_back(e.mount_point);
-        const auto table = with_firmlinks(m, yuzu::shared::probeable_firmlinks(kLinks, points));
+        const auto probed = yuzu::shared::probeable_firmlinks(kLinks, fsr::firmlink_probe_mounts(m.table()));
+        CHECK(std::ranges::none_of(probed, [](const Firmlink& l) { return l.system == "/usr/local"; }));
+        const auto table = with_firmlinks(m, probed);
         for (const std::string& spelling : {std::string{}, data}) {
             CAPTURE(listed, spelling);
             const VolumePlan above = build_plan(table, spelling + "/usr", Os::macos);
             REQUIRE(above.units.size() == 1);
             const Unit& u = above.units[0];
             CHECK(std::ranges::find(u.prune, spelling + "/usr/local") != u.prune.end());
-            CHECK(std::ranges::find(u.network, spelling + "/usr/local") != u.network.end());
+            CHECK(std::ranges::any_of(u.network, [&](const std::string& n) {
+                return fsr::detail::plan_spelling(Os::macos, n) == fsr::detail::plan_spelling(Os::macos, spelling + "/usr/local");
+            }));
             for (const char* rest : {"/usr/local", "/usr/local/sub"}) {
                 CAPTURE(rest);
                 const VolumePlan p = build_plan(table, spelling + rest, Os::macos);
