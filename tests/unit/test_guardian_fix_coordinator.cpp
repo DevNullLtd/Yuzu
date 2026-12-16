@@ -2337,6 +2337,11 @@ TEST_CASE("fix coordinator: a held report outlives the end of its rule's own pas
     REQUIRE(yuzu::test::spin_until([&] { return times(rig.port->stalled_ids(), "b") == 1; }));
     rig.feed({drift(rig, "a")}); // refused behind b's write; its report is not taken yet
     REQUIRE(yuzu::test::spin_until([&] { return rig.port->attempts("a") >= 1; }));
+    // A marker the policy thread handles only after the refused offer is back in its queue.
+    auto marker = drift(rig, "m");
+    on_key(marker, "key-m");
+    rig.feed({marker});
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 3; }));
     rig.actions->set_read_hold({}); // a's pass ends; b still holds the key
     REQUIRE(yuzu::test::spin_until([&] { return rig.co->active_workers() == 1; }));
     {
@@ -2402,4 +2407,33 @@ TEST_CASE("fix coordinator: a refused rule that is then written is not later cal
     rig.feed({marker});
     REQUIRE(yuzu::test::spin_until([&] { return rig.port->last_event("m") == 'd'; }));
     CHECK(times(rig.port->stalled_ids(), "b") == 0);
+}
+
+TEST_CASE("fix coordinator: a rule refused by a pass is named although another write finished",
+          "[guardian][fix]") {
+    Rig rig;
+    auto b = drift(rig, "b");
+    b.key = "key2"; // its own thread, the same registry key
+    auto fine = b;
+    fine.verdict = ComplianceVerdict::Compliant;
+    rig.send(fine);
+    {
+        std::lock_guard<std::mutex> lk{rig.actions->mu};
+        rig.actions->hold_only = "a";
+    }
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    std::atomic<bool> passed{false};
+    REQUIRE(rig.co->dispatcher()("key2", [&passed](const FixPreRead&) { passed = true; }));
+    REQUIRE(yuzu::test::spin_until([&] { return passed.load(); })); // b refused behind a
+    auto other = drift(rig, "c");
+    on_key(other, "key3");
+    rig.send(other);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->record_count() >= 1; }));
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until([&] {
+        return times(rig.port->stalled_ids(), "a") == 1 && times(rig.port->stalled_ids(), "b") == 1;
+    }));
 }
