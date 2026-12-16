@@ -47,15 +47,19 @@ administrator, so it must not let the server be pointed at internal addresses.
 8. **One destination per connection** and a pause flag; no roles, no separate enabled flag.
 9. **Updates are optimistic.** A row carries a revision; an update states the one it read and is
    refused when it has moved.
-10. **A credential is sealed under the KEK operation lock.** `create` and `update` take the
-    advisory lock that the rotate and re-wrap routes hold (`kek_op_lock.hpp`), shared and for the
+10. **A credential is sealed under the KEK operation lock.** `create` and `update` try the advisory
+    lock that the rotate and re-wrap routes hold (`kek_op_lock.hpp`), shared and for the
     transaction, before any other lock, and seal inside it. A write commits before a rotation starts
-    or seals after it ends, so no row is left on an old key by a race. The costs: a database
-    connection is held while the codec seals, the store depends on the server's lock key, a rotation
-    or re-wrap asked for during a write is answered busy, and `GET .../kek/status` shows the lock as
-    held for that moment. Sealing before the transaction and sealing again after the commit was
-    rejected: a lost commit reply, a crash or a failed second write left the row on the old key.
-    This covers one server process.
+    or seals after it ends, so no row is left on an old key by a race. A write that finds the lock
+    taken is refused at once and never waits: waiting writers would each hold a pool connection that
+    the KEK operation needs for its audit rows. The costs: a database connection is held while the
+    codec seals, the store depends on the server's lock key, a write during a rotation or re-wrap
+    fails, a rotation or re-wrap asked for during a write is answered busy (writes that keep
+    overlapping can keep it busy), and `GET .../kek/status` shows the lock as held for that moment.
+    The transaction bounds its own idle time (15 s, or a stricter setting of the connection), so a
+    writer that died or froze does not keep the lock. Sealing before the transaction and sealing
+    again after the commit was rejected: a lost commit reply, a crash or a failed second write left
+    the row on the old key. This covers one server process.
 
 ## Consequences
 

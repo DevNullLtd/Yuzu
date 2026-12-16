@@ -62,8 +62,7 @@ public:
     ///
     /// create and update seal a credential inside their transaction, holding the KEK operation
     /// lock shared (kek_op_lock.hpp): a rotation asked for meanwhile is answered busy, and a write
-    /// that starts during one waits for it, up to the pool's lock_timeout (then StoreUnavailable,
-    /// nothing stored).
+    /// that starts during one is refused at once (StoreUnavailable, nothing stored).
     [[nodiscard]] Result<std::int64_t> create(const ConnectionSpec& spec,
                                               const std::optional<CredentialInput>& credential);
     [[nodiscard]] Result<Connection> get(std::int64_t id) const;

@@ -54,10 +54,11 @@ inline const pg::PgAdvisoryLockKey& kek_op_lock_key() {
 }
 
 /// The same lock, SHARED and released with the transaction: for a writer that seals a secret. It
-/// waits while a KEK operation holds the lock (bounded by lock_timeout), and while it is held
-/// try_lock_kek_op answers kConflict. Writers do not block each other.
-[[nodiscard]] inline std::string kek_op_shared_xact_lock_sql() {
-    return std::string{"SELECT pg_advisory_xact_lock_shared("} + kKekOpLockClassSql + ", " +
+/// never waits. The statement succeeds either way and returns one boolean: false while a KEK
+/// operation holds the lock. While a writer holds it, try_lock_kek_op answers kConflict. Writers do
+/// not block each other.
+[[nodiscard]] inline std::string kek_op_try_shared_xact_lock_sql() {
+    return std::string{"SELECT pg_try_advisory_xact_lock_shared("} + kKekOpLockClassSql + ", " +
            kKekOpLockObjectSql + ")";
 }
 

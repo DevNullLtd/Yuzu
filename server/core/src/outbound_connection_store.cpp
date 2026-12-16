@@ -32,6 +32,8 @@ constexpr const char* kSecretColumn = "credential";
 // Bounded acquires (ADR-0012 §2). Construction is the only unbounded acquire.
 constexpr std::chrono::milliseconds kReadTimeout{2000};
 constexpr std::chrono::milliseconds kWriteTimeout{4000};
+/// Longest a write that holds the KEK operation lock may sit idle between statements.
+constexpr std::chrono::milliseconds kIdleInWriteTimeout{15000};
 
 constexpr const char* kDegradeMetric = "yuzu_server_outbound_connection_read_degrade_total";
 constexpr const char* kReasonStoreNotOpen = "store_not_open";
@@ -253,16 +255,38 @@ std::optional<std::vector<std::uint8_t>> seal(pg::SecretCodec& codec, std::int64
 
 /// Hold the KEK operation lock, shared, until the transaction ends, and seal under it. A rotation
 /// or re-wrap holds the same lock from before it moves the codec's version until its last re-wrap,
-/// so the write either commits before it starts or seals after it ends. Taken before any other
-/// lock, so a writer that waits holds nothing. StoreUnavailable when the lock is not granted in
-/// time or the seal fails.
+/// so the write either commits before it starts or seals after it ends. The lock is only tried:
+/// while a KEK operation holds it the write is refused, so no writer keeps a connection waiting for
+/// it. StoreUnavailable when the lock is not granted or the seal fails.
 std::expected<std::string, Error> seal_under_kek_lock(PGconn* conn, pg::SecretCodec& codec,
                                                       std::int64_t id, const ConnectionSpec& spec,
                                                       const CredentialInput& credential) {
-    const std::string lock_sql = ::yuzu::server::detail::kek_op_shared_xact_lock_sql();
+    // A writer whose process is gone or frozen mid-transaction would keep the lock, and so refuse
+    // every KEK operation, until the database noticed. Bound its idle time, keeping a stricter
+    // setting of the connection (the shape of management_group_store.cpp).
+    const pg::PgResult bound =
+        pg::exec_params(conn,
+                        "SELECT set_config('idle_in_transaction_session_timeout', "
+                        "(CASE WHEN cur.v > 0 AND cur.v < $1::bigint THEN cur.v ELSE $1::bigint "
+                        "END)::text || 'ms', "
+                        "true) FROM (SELECT setting::bigint AS v FROM pg_settings "
+                        "WHERE name = 'idle_in_transaction_session_timeout') cur",
+                        std::vector<std::string>{std::to_string(kIdleInWriteTimeout.count())});
+    if (bound.status() != PGRES_TUPLES_OK) {
+        spdlog::warn("outbound_connection_store: {}", failure(bound, "idle bound not set"));
+        return std::unexpected(Error::StoreUnavailable);
+    }
+    const std::string lock_sql = ::yuzu::server::detail::kek_op_try_shared_xact_lock_sql();
     const pg::PgResult lock = pg::exec_params(conn, lock_sql.c_str(), std::vector<std::string>{});
     if (lock.status() != PGRES_TUPLES_OK) {
-        spdlog::warn("outbound_connection_store: {}", failure(lock, "KEK operation lock not held"));
+        spdlog::warn("outbound_connection_store: {}", failure(lock, "KEK operation lock failed"));
+        return std::unexpected(Error::StoreUnavailable);
+    }
+    // The statement succeeds whether or not the lock was granted: the answer is in the row.
+    if (PQntuples(lock.get()) != 1 || !flag_at(lock, 0, 0)) {
+        spdlog::warn("outbound_connection_store: connection {}: a KEK operation is running; the "
+                     "credential was not written",
+                     id);
         return std::unexpected(Error::StoreUnavailable);
     }
     const auto sealed = seal(codec, id, spec, credential);

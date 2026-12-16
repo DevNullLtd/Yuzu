@@ -89,7 +89,13 @@ MUTANTS = [
         ("if (value.size() > kMaxHeaderValueBytes)",
          "if (false && value.size() > kMaxHeaderValueBytes)")]),
     ("15-kek-lock-not-taken", "outbound_connection_store.cpp", [
-        ("::yuzu::server::detail::kek_op_shared_xact_lock_sql();", '"SELECT 1";')]),
+        ("::yuzu::server::detail::kek_op_try_shared_xact_lock_sql();", '"SELECT true";')]),
+    ("16-lock-answer-ignored", "outbound_connection_store.cpp", [
+        ("if (PQntuples(lock.get()) != 1 || !flag_at(lock, 0, 0)) {",
+         "if (PQntuples(lock.get()) != 1) {")]),
+    ("17-idle-bound-removed", "outbound_connection_store.cpp", [
+        ("std::to_string(kIdleInWriteTimeout.count())",
+         'std::string{"0"}')]),
 ]
 WIRING_MUTANTS = [
     ("11-codec-enrolment-removed", "out.push_back(outbound_secret_codec_.get());", ""),
