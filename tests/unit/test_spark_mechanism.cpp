@@ -36046,27 +36046,43 @@ TEST_CASE("Registry chain (real mechanism): an Ancestor watch's event verificati
 
 // #9604, an EVENT verification that finds the shelter moved: it stages an ordinary re-arm and
 // commits nothing, so the debt it was launched for must stay payable. The periodic interval is a
-// day, so only event verifications run: the one after the re-arm settles the debt.
-// Mutation pinned: void_event_snapshot_locked(w) removed from the Recommit branch of
-// resolve_ancestor_verify_locked -> the snapshot stays set, no further event verification is
-// staged and the debt never returns to 0.
+// day, so only event verifications run. The one after the re-arm is held at its worker hook: the
+// new shelter is committed and the debt is still owed; only when that verification is released
+// and decides does the debt settle.
+// Mutations pinned, both on void_event_snapshot_locked(w) in the Recommit branch of
+// resolve_ancestor_verify_locked: replaced by a settle -> the debt reads 0 while the later
+// verification has not run; removed -> the snapshot stays set and no later event verification
+// is launched.
 TEST_CASE("Registry chain (real mechanism): an event verification that moves the shelter stages a "
           "re-arm and the debt still settles (#9604)",
           "[spark][mechanism][windows][5719][7877][9604][r3chain]") {
     RegShelterRig rig("chain_evmove", 0);
     REQUIRE(rig.ok);
+    ProbeGate gate; // before the harness: the hook runs on detached workers
     auto st = std::make_shared<ChainHookState>();
     auto ctl = ev_controls(86400s, st, 200ms, true, /*strike=*/true);
     ctl.health_grace = 30000ms; // the staged re-arm must not trip the grace fault: not under test
+    // Probes of the target in order: 1 the establishment, 2 the event verification that finds the
+    // shelter moved, 3 the re-arm, 4 the event verification after it, which is held.
+    ctl.probe_hook = gate.hook_for_arrival(rig.target, 4);
     RegVerifyHarness h({rig.target}, ctl, nullptr, "HKCU", /*wait_healthy=*/false);
     REQUIRE(await_shelter(h, 0, rig.b));
     REQUIRE(quiesced(h));
+    REQUIRE(h.counters().chain_verify_launched == 0);
     REQUIRE(rig.rename_a() == ERROR_SUCCESS); // above the shelter B: signals the chain
     REQUIRE(eventually([&] { return committed_names(h, 0, rig.s); }, kDeafBound));
+    REQUIRE(h.counters().chain_debt_owed_now == 1); // the re-arm's commit settles nothing
+    REQUIRE(eventually([&] { return gate.arrival_parked_count() == 1; }, kDeafBound));
+    const auto held = h.counters();
+    CHECK(held.chain_debt_owed_now == 1);
+    CHECK(held.chain_same_resync == 0);
+    gate.release_one();
     REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
     REQUIRE(quiesced(h));
+    CHECK_FALSE(gate.arrival_timed_out());
     const auto c = h.counters();
-    CHECK(c.chain_verify_launched >= 1);
+    CHECK(c.chain_same_resync >= 1); // the later verification decided, and that settled the debt
+    CHECK(c.chain_verify_launched >= 2);
     CHECK(c.verify_launched == 0); // no periodic verification can have rescued it
     CHECK(c.verify_ancestor_recommitted == 1);
     CHECK(faulted_events(h, 0) == 0);
