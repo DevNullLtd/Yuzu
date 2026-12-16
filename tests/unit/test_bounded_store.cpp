@@ -464,9 +464,8 @@ TEST_CASE("bounded store: a lock wait ends before the deadline and keeps the sto
     ok(store, "PRAGMA busy_timeout = 3600000"); // replaces SQLite's handler; has no effect here
     WriteLock lock{path};
     StoreResult result;
-    must_return_within(kHung, "exec behind another connection's lock", [&] {
-        result = store.exec("INSERT INTO t VALUES(1)", {}, kAll, kMissed);
-    });
+    must_return_within(kHung, "exec behind another connection's lock",
+                       [&] { result = store.exec("INSERT INTO t VALUES(1)", {}, kAll, kMissed); });
     CHECK(result.status == BoundedStatus::Completed);
     CHECK(result.sqlite_rc == SQLITE_BUSY);
     REQUIRE(lock.release());
@@ -611,8 +610,7 @@ TEST_CASE("bounded store: the longest deadline is not an already spent one",
           "[bounded_store][agent]") {
     Scratch scratch;
     BoundedStore store = scratch.opened(scratch.path("a.db"));
-    const StoreResult result =
-        store.exec("SELECT 1", {}, kAll, std::chrono::milliseconds::max());
+    const StoreResult result = store.exec("SELECT 1", {}, kAll, std::chrono::milliseconds::max());
     CHECK(result.status == BoundedStatus::Completed);
     CHECK(result.rows.size() == 1);
 }

@@ -91,8 +91,8 @@ int wait_while_busy(void* context, int attempts) noexcept {
 template <typename Work>
 Worker::Job hooked(std::shared_ptr<const detail::StoreHooks> hooks,
                    std::chrono::steady_clock::time_point until, Work work) {
-    return [hooks = std::move(hooks), until, work = std::move(work)](
-               Connection& connection, const std::atomic<bool>& abandoned) {
+    return [hooks = std::move(hooks), until,
+            work = std::move(work)](Connection& connection, const std::atomic<bool>& abandoned) {
         connection.hooks = hooks;
         connection.answer_by = until - kBusyAnswerMargin;
         // Set for every call: a PRAGMA busy_timeout in an earlier one replaces the handler.
@@ -388,15 +388,14 @@ StoreClosed BoundedStore::close(std::chrono::milliseconds deadline) {
     try {
         if (!impl_)
             return out;
-        out.status = impl_->worker->run(
-            from_now(deadline),
-            [hooks = impl_->hooks](Connection& connection, const std::atomic<bool>&) {
-                if (hooks && hooks->before)
-                    hooks->before();
-                sqlite3_db_config(connection.db.get(), SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 0,
-                                  nullptr);
-                return false;
-            });
+        out.status = impl_->worker->run(from_now(deadline), [hooks = impl_->hooks](
+                                                                Connection& connection,
+                                                                const std::atomic<bool>&) {
+            if (hooks && hooks->before)
+                hooks->before();
+            sqlite3_db_config(connection.db.get(), SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 0, nullptr);
+            return false;
+        });
         if (out.status == BoundedStatus::Completed)
             out.sqlite_rc = impl_->close_rc->load();
     } catch (...) {
