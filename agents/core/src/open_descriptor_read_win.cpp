@@ -5,6 +5,10 @@
  * CONTRACT, pinned by tests/test_open_descriptors_lexical.py:
  *   - a process is opened with the right to duplicate a handle and the limited query right, and
  *     nothing else; no privilege is enabled;
+ *   - a handle is duplicated once, with no access and not inheritable, and the job that queries it
+ *     owns the duplicate, so the thread that used it closes it;
+ *   - the three queries on a duplicate (device type, standard information, name) are made only by
+ *     the probe job, on a probe lane, and stop once that thread is retired;
  *   - a handle snapshot holds kernel object addresses: they are in-memory keys and reach no row,
  *     log or error;
  *   - nothing here closes a handle by name: every close is an owner's destructor.
@@ -19,16 +23,26 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <winternl.h> // NTSTATUS (after windows.h)
+
+#include <winioctl.h> // FILE_DEVICE_*
+#include <winternl.h> // NTSTATUS, IO_STATUS_BLOCK, UNICODE_STRING (after windows.h)
 
 #include "open_descriptor_read_win.hpp"
 
 #include "guard_win_handle.hpp"
+#include "open_descriptor_probe_lane.hpp"
+
+#include <yuzu/agent/open_descriptor_read.hpp> // kOpenDescriptorsDeadline
 
 #include <open_descriptors_win.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -39,6 +53,18 @@ namespace {
 namespace sh = yuzu::shared;
 
 using KernelHandle = ScopedWinHandle<&close_handle_>;
+
+/// From the measured listing of one busy host: healthy queries took up to 136 ms and 22 handles
+/// never answered (docs/adr/3012-open-descriptors-of-a-process.md D5).
+constexpr std::chrono::milliseconds kDescriptorProbeStall{250};
+constexpr std::size_t kMaxParkedDescriptorProbes = 32;
+static_assert(kDescriptorProbeStall < kOpenDescriptorsDeadline - kOpenDescriptorsDeadline / 4,
+              "a probe can start under the default deadline");
+
+/// A parked probe thread outlives the listing that started it, so this reference is never released
+/// (the new_slot() rule).
+const std::shared_ptr<ProbeRegistry>& g_probe_registry =
+    *new std::shared_ptr<ProbeRegistry>(std::make_shared<ProbeRegistry>());
 
 static_assert(sh::kWinAccessDenied == ERROR_ACCESS_DENIED);
 static_assert(sh::kWinInvalidParameter == ERROR_INVALID_PARAMETER);
@@ -70,11 +96,50 @@ static_assert(offsetof(HandleEntryMirror, value) == sh::syshandle::kHandleValue)
 static_assert(offsetof(HandleEntryMirror, type_index) == sh::syshandle::kObjectTypeIndex);
 static_assert(offsetof(HandleTableMirror, entries) == sh::syshandle::kHeaderSize);
 
+static_assert(sh::kWinDevCdRom == FILE_DEVICE_CD_ROM);
+static_assert(sh::kWinDevCdRomFs == FILE_DEVICE_CD_ROM_FILE_SYSTEM);
+static_assert(sh::kWinDevDisk == FILE_DEVICE_DISK);
+static_assert(sh::kWinDevDiskFs == FILE_DEVICE_DISK_FILE_SYSTEM);
+static_assert(sh::kWinDevMailslot == FILE_DEVICE_MAILSLOT);
+static_assert(sh::kWinDevNamedPipe == FILE_DEVICE_NAMED_PIPE);
+static_assert(sh::kWinDevNetworkFs == FILE_DEVICE_NETWORK_FILE_SYSTEM);
+static_assert(sh::kWinDevUnknown == FILE_DEVICE_UNKNOWN);
+static_assert(sh::kWinDevVirtualDisk == FILE_DEVICE_VIRTUAL_DISK);
+
+/// FILE_FS_DEVICE_INFORMATION, which the user-mode headers do not declare. The standard
+/// information is the SDK's FILE_STANDARD_INFO, the same layout.
+struct DeviceInfoMirror {
+    ULONG device_type;
+    ULONG characteristics;
+};
+static_assert(sizeof(DeviceInfoMirror) == 8);
+static_assert(sizeof(FILE_STANDARD_INFO) == 24);
+static_assert(offsetof(FILE_STANDARD_INFO, NumberOfLinks) == 16);
+static_assert(offsetof(FILE_STANDARD_INFO, DeletePending) == 20);
+static_assert(offsetof(FILE_STANDARD_INFO, Directory) == 21);
+
+/// A name of the whole name cap and its terminator, after the string header the answer starts with.
+constexpr std::size_t kNameUnits = sh::kDescriptorNameCap + 1;
+constexpr std::size_t kNameInfoBytes = sizeof(UNICODE_STRING) + kNameUnits * sizeof(wchar_t);
+static_assert(sizeof(wchar_t) == sizeof(char16_t));
+
+constexpr ULONG kFileFsDeviceInformation = 4; // FS_INFORMATION_CLASS
+constexpr ULONG kFileStandardInformation = 5; // FILE_INFORMATION_CLASS
+constexpr ULONG kObjectNameInformation = 1;   // OBJECT_INFORMATION_CLASS
+
 using NtQuerySystemFn = NTSTATUS(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
+/// NtQueryVolumeInformationFile and NtQueryInformationFile have one shape.
+using NtQueryFileFn = NTSTATUS(NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
+using NtQueryObjectFn = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+using NtStatusToDosFn = ULONG(NTAPI*)(NTSTATUS);
 
 /// ntdll's entry points, held by value: what a probe thread calls touches no static storage.
 struct NtApi {
     NtQuerySystemFn system{};
+    NtQueryFileFn volume{};
+    NtQueryFileFn file{};
+    NtQueryObjectFn object{};
+    NtStatusToDosFn to_dos{};
 };
 
 template <class Fn> Fn nt_symbol(HMODULE ntdll, const char* name) {
@@ -85,11 +150,18 @@ template <class Fn> Fn nt_symbol(HMODULE ntdll, const char* name) {
 const NtApi* nt_api() {
     static const NtApi resolved = [] {
         NtApi api;
-        if (const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll"))
+        if (const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll")) {
             api.system = nt_symbol<NtQuerySystemFn>(ntdll, "NtQuerySystemInformation");
+            api.volume = nt_symbol<NtQueryFileFn>(ntdll, "NtQueryVolumeInformationFile");
+            api.file = nt_symbol<NtQueryFileFn>(ntdll, "NtQueryInformationFile");
+            api.object = nt_symbol<NtQueryObjectFn>(ntdll, "NtQueryObject");
+            api.to_dos = nt_symbol<NtStatusToDosFn>(ntdll, "RtlNtStatusToDosError");
+        }
         return api;
     }();
-    return resolved.system ? &resolved : nullptr;
+    const bool complete =
+        resolved.system && resolved.volume && resolved.file && resolved.object && resolved.to_dos;
+    return complete ? &resolved : nullptr;
 }
 
 /// The system handle snapshot; empty on any failure and past the ceiling. Only a successful fill is
@@ -131,8 +203,8 @@ struct ProcessBinding {
     KernelHandle process;
 
     std::uint32_t open(std::uint32_t pid) {
-        KernelHandle opened{::OpenProcess(
-            PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)};
+        KernelHandle opened{
+            ::OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)};
         const DWORD err = opened ? 0 : ::GetLastError();
         process = std::move(opened);
         return err;
@@ -146,6 +218,90 @@ struct ProcessBinding {
         return {.created = filetime_bits(created), .exited = filetime_bits(exited)};
     }
 };
+
+/// The name of an ObjectNameInformation answer, copied into `out` within its reserved capacity.
+/// False when the string does not lie inside the answer.
+bool copy_object_name(const unsigned char (&info)[kNameInfoBytes], std::u16string& out) noexcept {
+    UNICODE_STRING name{};
+    std::memcpy(&name, info, sizeof name);
+    if (name.Length == 0)
+        return true; // an object with no name
+    const auto base = reinterpret_cast<std::uintptr_t>(info);
+    const auto text = reinterpret_cast<std::uintptr_t>(name.Buffer);
+    if (name.Length > kNameInfoBytes - sizeof name || text < base + sizeof name ||
+        text - base > kNameInfoBytes - name.Length)
+        return false;
+    out.resize(name.Length / sizeof(char16_t));
+    std::memcpy(out.data(), name.Buffer, out.size() * sizeof(char16_t));
+    return true;
+}
+
+/// The three queries on one duplicate, which the job owns. `run` makes Nt calls on fixed buffers
+/// and allocates nothing: the name goes into the capacity the reader reserved.
+struct WinProbeJob {
+    KernelHandle duplicate;
+    NtApi nt;
+    sh::WinFileFacts facts;
+
+    sh::WinFileFacts run(const std::atomic<bool>& retired) noexcept {
+        sh::WinFileFacts out = std::move(facts);
+        const auto win32_of = [this](std::uint32_t status) {
+            return static_cast<std::uint32_t>(nt.to_dos(static_cast<NTSTATUS>(status)));
+        };
+        IO_STATUS_BLOCK io{};
+        DeviceInfoMirror device{};
+        out.device_status = static_cast<std::uint32_t>(
+            nt.volume(duplicate.get(), &io, &device, sizeof device, kFileFsDeviceInformation));
+        out.device_win32 = win32_of(out.device_status);
+        if (out.device_status != 0)
+            return out; // no name query unless the device type answered
+        out.device_type = device.device_type;
+        if (retired)
+            return out;
+        FILE_STANDARD_INFO standard{};
+        out.standard_status = static_cast<std::uint32_t>(
+            nt.file(duplicate.get(), &io, &standard, sizeof standard, kFileStandardInformation));
+        out.standard_win32 = win32_of(out.standard_status);
+        out.directory = standard.Directory != 0;
+        out.delete_pending = standard.DeletePending != 0;
+        out.links = standard.NumberOfLinks;
+        if (retired)
+            return out;
+        alignas(UNICODE_STRING) unsigned char info[kNameInfoBytes];
+        ULONG needed = 0;
+        out.name_status = static_cast<std::uint32_t>(
+            nt.object(duplicate.get(), kObjectNameInformation, info, sizeof info, &needed));
+        out.name_win32 = win32_of(out.name_status);
+        if (out.name_status == 0 && !copy_object_name(info, out.name)) {
+            out.name_status = sh::kNtUnsuccessful;
+            out.name_win32 = sh::kWinInvalidData;
+        }
+        return out;
+    }
+};
+
+/// One handle: skipped when it matches a stuck probe, else duplicated and asked about on the lane.
+/// The duplicate belongs to the job once a lane thread takes it; a job no thread took closes it
+/// here.
+sh::WinDescribe describe_handle(ProbeLane<WinProbeJob>& lane, HANDLE process, const NtApi& nt,
+                                const sh::WinHandleEntry& entry, std::uint64_t created) {
+    const ProbeKey key{entry.object, entry.pid, created, entry.value};
+    if (lane.stuck(key))
+        return {.stalled = true};
+    HANDLE raw = nullptr;
+    const BOOL copied = ::DuplicateHandle(
+        process, reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(entry.value)),
+        ::GetCurrentProcess(), &raw, 0, FALSE, 0);
+    KernelHandle duplicate{copied ? raw : nullptr};
+    if (!duplicate)
+        return {.duplicate_err = ::GetLastError()};
+    WinProbeJob job{std::move(duplicate), nt, {}};
+    job.facts.name.reserve(kNameUnits);
+    auto answered = lane.ask(key, std::move(job), kDescriptorProbeStall);
+    if (!answered)
+        return {.stalled = true};
+    return {.facts = std::move(*answered)};
+}
 
 } // namespace
 
