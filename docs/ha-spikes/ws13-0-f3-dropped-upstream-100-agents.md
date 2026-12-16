@@ -158,4 +158,4 @@ rig script and `haproxy.cfg` were run from repository commit `d164a588b7` on bra
 
 A 16-character prefix detects an accidental swap and is not a tamper-evident chain. **No off-host copy of the
 CSV inputs is kept or promised by this record**, so the figures above cannot be re-derived from the repository
-alone. #7051's archive-with-manifest item stays open.
+alone. A same-machine archive with a per-file manifest was made on 2026-12-16 (`ws13-0-run-data-archive.md`); there is still no off-host copy, and #7051's archive item stays open.

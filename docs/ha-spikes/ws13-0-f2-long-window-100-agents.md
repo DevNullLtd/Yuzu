@@ -165,4 +165,4 @@ repository commit only by assumption), and the faults were injected at 2026-12-1
 The sampler file's SHA-256 begins `20e805a05b34a2e6`. A 16-character prefix detects an accidental swap and is
 not a tamper-evident chain. **No off-host copy of
 the CSV inputs is kept or promised by this record**, so the figures above cannot be re-derived from the
-repository alone. #7051's archive-with-manifest item stays open.
+repository alone. A same-machine archive with a per-file manifest was made on 2026-12-16 (`ws13-0-run-data-archive.md`); there is still no off-host copy, and #7051's archive item stays open.
