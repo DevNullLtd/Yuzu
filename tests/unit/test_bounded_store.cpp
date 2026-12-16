@@ -350,3 +350,39 @@ TEST_CASE("bounded store: a running statement is cut through the progress handle
     CHECK(Seam::live_workers_for_test() == 0);
     CHECK(Seam::abandoned_workers_for_test() == 0);
 }
+
+TEST_CASE("bounded store: wal_bytes is the log's size, absent distinct from zero",
+          "[bounded_store][agent]") {
+    const Scratch scratch;
+    BoundedStore store = opened(scratch.path("a.db"));
+    ok(store, "CREATE TABLE t(v)"); // rollback journal: no -wal file
+    auto size = store.wal_bytes(30s);
+    CHECK(size.status == BoundedStatus::Completed);
+    CHECK(size.error.empty());
+    CHECK(!size.bytes);
+    ok(store, "PRAGMA journal_mode=WAL");
+    ok(store, "INSERT INTO t VALUES(1)");
+    size = store.wal_bytes(30s);
+    REQUIRE(size.bytes);
+    CHECK(*size.bytes > 0);
+    CHECK(*size.bytes == std::filesystem::file_size(scratch.root / "a.db-wal"));
+    ok(store, "PRAGMA wal_checkpoint(TRUNCATE)");
+    size = store.wal_bytes(30s);
+    REQUIRE(size.bytes);
+    CHECK(*size.bytes == 0);
+
+    BoundedStore memory = opened(":memory:");
+    CHECK(!memory.wal_bytes(30s).bytes);
+
+    const auto exited = Seam::exit_waiter_for_test(store);
+    const auto gate = std::make_shared<Gate>();
+    {
+        const GateOpener opener{gate};
+        Seam::set_hooks_for_test(store, StoreHooks{.before = [gate] { gate->block(); }});
+        const auto late = store.wal_bytes(100ms);
+        CHECK(late.status == BoundedStatus::TimedOut);
+        CHECK(!late.bytes);
+        CHECK(store.wal_bytes(30s).status == BoundedStatus::Abandoned);
+    }
+    CHECK(exited(30s));
+}

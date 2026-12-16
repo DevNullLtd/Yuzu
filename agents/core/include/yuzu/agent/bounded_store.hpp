@@ -82,6 +82,12 @@ struct StoreClosed {
     int sqlite_rc = 0; ///< SQLite's answer to the close, when Completed
 };
 
+struct StoreSize {
+    BoundedStatus status = BoundedStatus::Rejected;
+    std::optional<std::uint64_t> bytes; ///< empty: there is no -wal file
+    std::string error;                  ///< set when the file could not be examined
+};
+
 class BoundedStore;
 struct StoreOpened;
 
@@ -109,6 +115,9 @@ public:
     /// Ends a waiting caller's wait (TimedOut), refuses later calls and tells the worker to close
     /// the connection once any running call returns. Never waits.
     void request_stop() noexcept;
+
+    /// The size of the database's -wal file, read on the worker.
+    [[nodiscard]] StoreSize wal_bytes(std::chrono::milliseconds deadline);
 
 private:
     struct Impl;

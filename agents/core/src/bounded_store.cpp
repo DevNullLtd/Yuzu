@@ -11,8 +11,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -93,6 +95,21 @@ int open_on_worker(Connection& connection, const std::atomic<bool>& abandoned,
     // Every 1000 virtual machine steps; no call from another thread touches the connection.
     sqlite3_progress_handler(raw, 1000, &stop_if_abandoned, &connection);
     return sqlite3_busy_timeout(raw, options.busy_timeout_ms);
+}
+
+/// The size of the -wal file beside the database SQLite opened.
+void read_wal_size(sqlite3* db, StoreSize& out) {
+    const char* name = sqlite3_db_filename(db, "main");
+    if (!name || !*name)
+        return; // an in-memory database has no file
+    const std::string wal = std::string{name} + "-wal";
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(
+        std::filesystem::path{std::u8string(wal.begin(), wal.end())}, ec);
+    if (!ec)
+        out.bytes = size;
+    else if (ec != std::errc::no_such_file_or_directory)
+        out.error = ec.message();
 }
 
 struct FinalizeStmt {
@@ -293,6 +310,28 @@ StoreResult BoundedStore::exec(std::string_view sql, std::span<const StoreValue>
             run_statement(connection.db.get(), sql, params, limits, *answer);
             answer->autocommit = sqlite3_get_autocommit(connection.db.get()) != 0;
             return answer->sqlite_rc;
+        };
+        const BoundedStatus status =
+            impl_->worker->run(until, hooked(impl_->hooks, std::move(work)));
+        if (status == BoundedStatus::Completed)
+            out = std::move(*answer);
+        out.status = status;
+    } catch (...) {
+        out = {};
+    }
+    return out;
+}
+
+StoreSize BoundedStore::wal_bytes(std::chrono::milliseconds deadline) {
+    StoreSize out;
+    try {
+        const auto until = from_now(deadline);
+        if (!impl_)
+            return out;
+        auto answer = std::make_shared<StoreSize>();
+        auto work = [answer](Connection& connection) {
+            read_wal_size(connection.db.get(), *answer);
+            return SQLITE_OK;
         };
         const BoundedStatus status =
             impl_->worker->run(until, hooked(impl_->hooks, std::move(work)));
