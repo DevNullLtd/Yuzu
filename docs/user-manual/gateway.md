@@ -1851,20 +1851,25 @@ tokens at least 5,000 each, and some to spare.
 
 **Before a large enrolment.** Start every gateway first: an agent that is refused keeps
 its connection and returns to the same gateway, so one added later takes new agents
-only. Use at least 8 enrollment tokens for 40,000 agents. Keep the calls within the time
-the gateway gives them: the number of gateways, times `upstream_register_concurrency`
-(48), times the time the server needs for one registration, should stay under about 3 s.
-With one enrollment token, where the calls of all gateways wait for each other, the test
-machine needed 8 to 10 ms for one, so about 7 gateways are the limit there; with several
-tokens the server works on that many at once and the limit is higher. Above
-`upstream_rpc_timeout_ms` (5 s) calls time out although the server is working, and the
-circuit breaker opens: use more tokens or lower `upstream_register_concurrency`. Expect
-the alert `YuzuGatewayUpstreamSlow` when the enrolment lasts longer than about 5
-minutes: a line of agents that waits for the server looks the same as a slow server. No
-alert watches `yuzu_gw_upstream_permit_refused_total{reason="wait_too_long"}`, which
-rises during every large enrolment. While `yuzu_gw_agents_current` rises and the circuit
-breaker is closed, let it run. With `--agent-reregistration-proof=enforce` read "Agents
-whose first answer is lost" in the [upgrade
+only. Use at least 8 enrollment tokens for 40,000 agents: `POST
+/api/settings/enrollment-tokens/batch` with `count` 8, `max_uses` 5500 and a `ttl_hours`
+longer than the rollout, and give each eighth of the agents its own token. Keep the
+calls within the time the gateway gives them: the number of gateways, times
+`upstream_register_concurrency` (48), times the time the server needs for one
+registration, should stay under about 3 s. With one enrollment token, where the calls of
+all gateways wait for each other, the test machine took 8 to 10 ms for each agent
+averaged over the whole run (5 to 6 ms until 99% were live), so plan for at most 7
+gateways there; with several tokens the server works on that many at once and the limit
+is higher. Above `upstream_rpc_timeout_ms` (5 s) calls time out although the server is
+working, and the circuit breaker opens: use more tokens or lower
+`upstream_register_concurrency`. Expect the alert `YuzuGatewayUpstreamSlow` when agents
+wait in line for more than about 5 minutes: a line of agents that waits for the server
+looks the same as a slow server. No alert watches
+`yuzu_gw_upstream_permit_refused_total{reason="wait_too_long"}`, which rises during
+every large enrolment. While `yuzu_gw_agents_current` rises and the circuit breaker is
+closed (`yuzu_gw_upstream_endpoint_state` is 0), let it run. With
+`--agent-reregistration-proof=enforce` read "Agents whose first answer is lost" in the
+[upgrade
 guide](upgrading.md#behaviour-change-re-registering-an-already-enrolled-agent-can-require-proof-of-its-identity-wp01)
 first.
 
