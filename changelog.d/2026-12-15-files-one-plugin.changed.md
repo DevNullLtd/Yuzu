@@ -24,3 +24,9 @@
   hashes root-only files. `read` and `search_content` read through the same chunk reads: they
   follow no link in the path, take at most 100 MB and 120 seconds, and write their rows only once
   the read ended well.
+  `replace`, `delete_lines`, `write_content` and `append` follow no link either and refuse a path on
+  a network mount. One bounded agent write makes every change, holding the target's parent
+  directory: a replacement is renamed over the target, a file changed since it was read is left
+  alone (`target_changed`), and a write not answered in time reads `deadline_exceeded`.
+  `create_temp` and `create_temp_dir` create their entry the same way, and refuse a link anywhere in
+  a `directory` the caller names.
