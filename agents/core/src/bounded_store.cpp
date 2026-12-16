@@ -344,6 +344,7 @@ StoreSize BoundedStore::wal_bytes(std::chrono::milliseconds deadline) {
     return out;
 }
 
+// floor-ok: defines the store's own close(); the sqlite3* itself is closed by CloseDb::operator()
 StoreClosed BoundedStore::close(std::chrono::milliseconds deadline) {
     StoreClosed out;
     try {
