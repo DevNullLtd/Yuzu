@@ -6,19 +6,29 @@
  * gets copied rows. The row types, every decision that builds a row, the outcomes and the limits of
  * the snapshot are in open_descriptors.hpp and docs/adr/3012-open-descriptors-of-a-process.md.
  *
- * Linux and macOS only: on Windows the answer is Completed with ListOutcome::unsupported and no
- * worker is started.
+ * Windows lists File-object handles only: files, directories, pipes, sockets, devices and, where
+ * the queries cannot separate them, `other`. A row's number is the handle value, its name the NT
+ * object name (\Device\...) and its object_id 0. A socket's endpoints are not joined to its row:
+ * those of the process are in ProcessDescriptors::pid_endpoints, and the row says `pid_only`,
+ * `not_in_tables` or `unavailable`. `error` is a Win32 code. Each query on a duplicated handle
+ * runs on a probe thread: a handle that does not answer inside its stall wait, matches a query
+ * still stuck, is a duplicate a probe holds or finds no probe thread is a row of kind `other` with
+ * an unreadable name, counted in `stalled`. A stuck probe keeps its zero-access duplicate until the OS answers. A listing of
+ * the agent's own process shows the reader's own handles too: the NUL handle it holds to read the
+ * File type from the same snapshot, and any duplicate a stuck probe holds.
  *
  * Reading the result: the list is meaningful only when status == Completed. When status is not
  * Completed the list is empty, with outcome `failed` and list_error 0. When it is Completed and the
- * list outcome is `failed`, the process enumeration did not finish or held no process, list_error is
- * set and there are NO entries. `cut_*` outcomes keep the entries read and count the processes not
- * reached (not_read). Each entry ends in one ProcessOutcome and holds rows only for `complete` and
- * the partial outcomes. None of these is an empty success.
+ * list outcome is `failed`, the process enumeration did not finish or held no process (on Windows
+ * also: the handle snapshot could not be read or is malformed), list_error is set and there are NO
+ * entries. `cut_*` outcomes keep the entries read and count the processes
+ * not reached (not_read). Each entry ends in one ProcessOutcome and holds rows only for `complete`
+ * and the partial outcomes. None of these is an empty success.
  *
  * `pid` names one process; without it every process is read, up to kMaxProcessDetailRows. The
  * deadline covers the wait for the one slot and the read: the worker takes no new process or
- * descriptor after three quarters of it and answers what it has.
+ * descriptor after three quarters of it (on Windows one stall wait earlier) and answers what it
+ * has.
  *
  * A named pid that /proc (Linux) answers "no such file" for is `exited` only when the agent's own
  * mount table shows /proc without hidepid=2 or above; where /proc hides other accounts' processes,

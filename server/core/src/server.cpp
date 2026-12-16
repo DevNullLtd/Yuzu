@@ -363,6 +363,7 @@
 #include "delivery_pool_metrics.hpp"
 #include "webhook_store.hpp"
 #include "offload_target_store.hpp"
+#include "outbound_connection_store.hpp"
 #include "workflow_engine.hpp"
 #include "directory_sync.hpp"
 #include "patch_manager.hpp"
@@ -6215,8 +6216,8 @@ public:
         }
 
         // Outbound request packs (#9381): every shipped pack must parse and validate, or boot is
-        // refused. Needs no database. The loaded packs are not kept after the constructor; only
-        // their count is logged.
+        // refused. Needs no database. The loaded packs are kept as the definition catalogue of the
+        // connection store (built further down); their count is logged here.
         // The log line names the file, the fault code, the place and the definition id; no other
         // text from the pack.
         auto packs = outbound::load_packs(kBundledOutboundPacks);
@@ -6234,6 +6235,8 @@ public:
             startup_failed_ = true;
         } else {
             spdlog::info("[Outbound] {} shipped outbound pack(s) validated", packs->size());
+            outbound_catalogue_ =
+                std::make_unique<const outbound::DefinitionCatalogue>(std::move(*packs));
         }
 
         // The plugin label of yuzu_fleet_plugin_init_failed is bounded to this server's own
@@ -9469,6 +9472,60 @@ public:
                                      // kek_version and the failure class
                                      // ONLY — never ciphertext, plaintext,
                                      // DEK or key bytes (secret_codec.hpp).
+                                     .detail = detail_json,
+                                     .result = failure ? "failure" : "success"});
+                            });
+                    }
+                }
+            }
+        }
+
+        // OutboundConnectionStore (#9381, ADR-0077): born on Postgres, authoritative, fail-closed.
+        // Same order as the block above: its own SecretCodec (constructed only), then the store
+        // (migrates `outbound_connection_store` and registers connection.credential), then
+        // SecretCodec::init(). Nothing sends a request yet.
+        if (pg_pool_ && !startup_failed_) {
+            outbound_secret_codec_ = std::make_unique<pg::SecretCodec>(*auth_key_provider_);
+            outbound_connection_store_ = std::make_unique<outbound::OutboundConnectionStore>(
+                *pg_pool_, *outbound_secret_codec_, *outbound_catalogue_);
+            if (!outbound_connection_store_->is_open()) {
+                spdlog::error(
+                    "[PG] Refusing to start: outbound connection store migration/open failed");
+                startup_failed_ = true;
+            } else {
+                auto lease = pg_pool_->acquire();
+                if (!lease) {
+                    spdlog::error("[PG] Refusing to start: could not acquire a connection to run "
+                                  "SecretCodec::init() for outbound_connection_store ({})",
+                                  pg_pool_->last_error());
+                    startup_failed_ = true;
+                } else {
+                    auto init_res = outbound_secret_codec_->init(lease.get());
+                    lease.reset();
+                    if (!init_res) {
+                        spdlog::error("[PG] Refusing to start: outbound_connection_store "
+                                      "SecretCodec::init() failed — {}: {}",
+                                      pg::SecretCodec::to_string(init_res.error().kind),
+                                      init_res.error().message);
+                        startup_failed_ = true;
+                    } else {
+                        outbound_connection_store_->set_metrics(&metrics_);
+                        // ADR-0010 §Decision 3: audit every decrypt failure, as the offload
+                        // hook above. The lambda reads `audit_store_` at call time; stop()
+                        // clears the hook before destroying the codec.
+                        outbound_secret_codec_->set_audit_hook(
+                            [this](std::string_view verb, const std::string& detail_json) {
+                                if (!audit_store_ || !audit_store_->is_open())
+                                    return;
+                                const bool failure = (verb == "secret.decrypt_failure");
+                                (void)audit_store_->log(
+                                    {.timestamp = std::time(nullptr),
+                                     .principal = "system:secret-codec",
+                                     .principal_role = "system",
+                                     .action = std::string(verb),
+                                     .target_type = "Secret",
+                                     .target_id = "outbound_connection_store",
+                                     // AAD coordinates, kek_version and failure class only.
                                      .detail = detail_json,
                                      .result = failure ? "failure" : "success"});
                             });
@@ -13934,6 +13991,12 @@ public:
         if (offload_secret_codec_)
             offload_secret_codec_->set_audit_hook({});
         offload_secret_codec_.reset();
+        // The outbound connection store borrows its codec and the codec borrows
+        // auth_key_provider_: store, hook, codec, before the provider below.
+        outbound_connection_store_.reset();
+        if (outbound_secret_codec_)
+            outbound_secret_codec_->set_audit_hook({});
+        outbound_secret_codec_.reset();
         // CrlPublisher (HA WS-6 CRL follow-ups) borrows auth_key_provider_, audit_store_
         // AND ca_store_ by raw pointer (its Deps struct) — reset it HERE, before any of
         // those three, per the exact ordering discipline the RuntimeConfigStore comment
@@ -19914,6 +19977,7 @@ private:
                              .guaranteed_state_store = guaranteed_state_store_.get(),
                              .baseline_store = baseline_store_.get(),
                              .offload_target_store = offload_target_store_.get(),
+                             .outbound_connection_store = outbound_connection_store_.get(),
                              .webhook_store = webhook_store_.get(),
                              .ca_store = ca_store_.get(),
                              .update_registry = update_registry_.get(),
@@ -28691,6 +28755,9 @@ private:
             out.push_back(runtime_config_secret_codec_.get());
         if (offload_secret_codec_)
             out.push_back(offload_secret_codec_.get());
+        // OutboundConnectionStore's SecretCodec (ADR-0077): same reason as the two above.
+        if (outbound_secret_codec_)
+            out.push_back(outbound_secret_codec_.get());
         return out;
     }
 
@@ -28818,6 +28885,12 @@ private:
     // auth_key_provider_.reset() to after that quiesce for the same reason).
     std::unique_ptr<pg::SecretCodec> offload_secret_codec_;
     std::unique_ptr<OffloadTargetStore> offload_target_store_;
+
+    // Outbound connections (ADR-0077). Declared in this order, so destruction tears down the
+    // store first, then the codec it borrows, then the catalogue it reads.
+    std::unique_ptr<const outbound::DefinitionCatalogue> outbound_catalogue_;
+    std::unique_ptr<pg::SecretCodec> outbound_secret_codec_;
+    std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;
 
     // Phase 7: Inventory Store (Issue 7.17)
     std::unique_ptr<InventoryStore> inventory_store_;

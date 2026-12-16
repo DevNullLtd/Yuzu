@@ -435,6 +435,9 @@ struct PosixFsOptions {
     // is opened and its device read and before one name of it is read. 0 = off. It is the backstop for a mount the
     // caller's refused list did not name; the open and the fstat still reach the foreign filesystem.
     std::uint64_t only_device{0};
+    // Judge the filesystem of a directory opened for listing (local_path::posix_fd_refusal) and refuse a
+    // network, FUSE or pseudo one before a name is read: a mount that appeared after the caller's mount list.
+    bool judge_listed_fs{false};
     // Mount spellings no hop, listed entry or match may name, compared in the judged spelling (NFC and case folded on
     // macOS), on top of the exact `network_mounts`.
     std::vector<std::string> folded_mounts;
@@ -803,6 +806,11 @@ private:
         if (opts_.only_device != 0 && dev != opts_.only_device) { // fails closed: nothing of it is enumerated
             out.error = true;
             out.cause = ListError::other_device;
+            return a;
+        }
+        int fs_err = 0;
+        if (opts_.judge_listed_fs && local_path::posix_fd_refusal(a.fd(), fs_err) != local_path::Refusal::none) {
+            out.error = true;
             return a;
         }
         out.dev = dev;

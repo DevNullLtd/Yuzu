@@ -432,6 +432,8 @@ def _contract_string(name: str, def_id: str = "") -> str | None:
         return str(int(time.time()))
     if name == "source_kinds":
         return "file" if def_id == "security.certificates.scan" else "trust"
+    if name == "excluded_dirs":
+        return "[]"
     return None
 
 
