@@ -1034,8 +1034,8 @@ metric_specs() ->
             {help, "Guardian forwards the gateway gave up on, by reason: queue_full, "
                    "bytes_full, agent_full (one agent's entries or its share of the bytes) and unavailable (refused at admission, never "
                    "accepted), ttl (held too long), attempts (8 counted failures: an "
-                   "answered error, a timeout or an unacknowledged answer, while other "
-                   "forwards were being delivered), rejected (the server says the request is wrong), "
+                   "answered error, a timeout or an unacknowledged answer, while some "
+                   "upstream call was succeeding), rejected (the server says the request is wrong), "
                    "crashed (the send's worker died, or this process restarted with the send in "
                    "flight, twice over). Any increase means a "
                    "Guardian event did not reach the server"}]},

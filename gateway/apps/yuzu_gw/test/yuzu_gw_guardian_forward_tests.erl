@@ -55,6 +55,8 @@ guardian_forward_test_() ->
        {timeout, 30, fun open_holds_half_open_single_endpoint_drains/0}},
       {"CH-7 (UP-11): all endpoints half_open: one send at a time is the probe, and its answer moves that endpoint",
        {timeout, 60, fun multi_endpoint_half_open_sends_one_probe/0}},
+      {"CH-7b (sec8-1): all endpoints half_open, every held entry sent before, endpoint 1 blackholed: its probe timeout opens it, endpoint 2 is probed and closes, the hold drains",
+       {timeout, 60, fun retried_entries_do_not_starve_the_second_endpoint_probe/0}},
       {"UP-9: while half_open one send is in flight, with one endpoint too; the window is whole again once closed",
        {timeout, 60, fun half_open_has_one_in_flight/0}},
       {"CH-1 (UP-1): one dead endpoint of two opens its own breaker, the healthy one keeps delivering, the window holds",
@@ -85,6 +87,14 @@ guardian_forward_test_() ->
        {timeout, 60, fun timeout_poison_ends_as_attempts/0}},
       {"UP-3: timeouts and unacknowledged answers with nothing delivering never reach the attempt limit",
        {timeout, 60, fun counted_failures_in_an_outage_have_no_limit/0}},
+      {"B5: with only a registration succeeding (no forward delivered) a poison frame ends as attempts",
+       {timeout, 60, fun poison_ends_as_attempts_when_a_registration_succeeds/0}},
+      {"B5: with only an inventory call succeeding a poison frame ends as attempts",
+       {timeout, 60, fun poison_ends_as_attempts_when_an_inventory_call_succeeds/0}},
+      {"B5: with only a stream-status notification succeeding a poison frame ends as attempts",
+       {timeout, 60, fun poison_ends_as_attempts_when_a_notify_succeeds/0}},
+      {"B5: an upstream success older than 30 s is an outage, not health: no attempt limit",
+       {timeout, 60, fun a_stale_success_is_an_outage/0}},
       {"answered errors end as attempts after 8, counted only while other forwards deliver",
        {timeout, 60, fun answered_errors_hit_the_attempt_limit_only_when_healthy/0}},
       {"answered errors with nothing delivering never reach the attempt limit",
@@ -237,7 +247,7 @@ mock_unary(_Metadata, Path, Request, Def, Opts) ->
         _ ->
             #{agent_id := Agent, response := Frame} = Request,
             N = ets:update_counter(?CNT, calls, 1),
-    true = ets:insert(?CNT, {last_timeout, maps:get(timeout, Opts)}),
+            true = ets:insert(?CNT, {last_timeout, maps:get(timeout, Opts)}),
             true = ets:insert(?CALLS, {N, Agent, Frame}),
             %% A test that sets `encode' runs the request through the REAL marshal fun
             %% (the one do_rpc_planned gives the client), as grpcbox does before sending.
@@ -427,7 +437,10 @@ field_name({record_field, _, {atom, _, Name}, _Default}) -> Name.
 %% Skip the backoff: index every held entry that is not in flight afresh (as a
 %% recovery does) so it is ready at once, then settle. The answered-error counts and
 %% every counter are untouched.
-expedite() ->
+expedite() -> expedite(0).
+
+%% As expedite/0, with every entry indexed as one that was sent Tried times before.
+expedite(Tried) ->
     await(fun() -> map_size(up_get(guardian_pids)) =:= 0 end),
     Now = erlang:monotonic_time(millisecond),
     Entries = [E || E = #{in_flight := false} <- yuzu_gw_guardian_store:scan()],
@@ -435,7 +448,7 @@ expedite() ->
     Q = lists:foldl(fun(#{seq := Seq, agent := A}, Acc) ->
                         case lists:member(Seq, InFlight) of
                             true  -> Acc;
-                            false -> element(2, yuzu_gw_guardian_queue:put(A, Seq, 0, Now, Acc))
+                            false -> element(2, yuzu_gw_guardian_queue:put(A, Seq, Tried, Now, Acc))
                         end
                     end, yuzu_gw_guardian_queue:new(), Entries),
     up_set(gq, Q),
@@ -551,6 +564,43 @@ multi_endpoint_half_open_sends_one_probe() ->
     ?assertEqual(0, c(forward_lost)),
     assert_balanced().
 
+%% CH-7b (sec8-1): as CH-7, but every held entry was sent before (Tried 1, as the
+%% entries whose timeouts opened the breakers are) and endpoint 1 is a blackhole (every
+%% send to it times out). A probe's result must always decide its endpoint: endpoint
+%% 1's first probe timeout is charged although the entry was sent before, so it
+%% reopens, its token is free but it is no longer a candidate, and endpoint 2 is
+%% probed, answers, and closes. Uncharged, endpoint 1 stays half_open and is probed
+%% again with every next entry for ever, and endpoint 2 never is.
+retried_entries_do_not_starve_the_second_endpoint_probe() ->
+    two_endpoints(),
+    ep_behave(fun(1, _N, _A, _F) ->
+                  ets:update_counter(?CNT, e1_calls, 1, {e1_calls, 0}),
+                  timeout_answer();
+                 (2, _N, _A, _F) ->
+                  ets:update_counter(?CNT, e2_calls, 1, {e2_calls, 0}),
+                  acked()
+              end),
+    fail_endpoint(1, 3),
+    fail_endpoint(2, 3),
+    ?assertEqual([open, open], [ep_state(1), ep_state(2)]),
+    [fwd(agent(I), I) || I <- lists:seq(1, 4)],
+    barrier(),
+    ?assertEqual(0, calls()),
+    expedite(1),
+    yuzu_gw_upstream ! {circuit_half_open, 1},
+    yuzu_gw_upstream ! {circuit_half_open, 2},
+    ?assertEqual(half_open, yuzu_gw_upstream:circuit_state()),
+    await(fun() -> ep_state(2) =:= closed end),
+    ?assertEqual(open, ep_state(1)),
+    ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
+    %% the blackholed endpoint was probed once, and no send went to it after it reopened
+    [{e1_calls, 1}] = ets:lookup(?CNT, e1_calls),
+    await(fun() -> expedite(), held() =:= 0 end),
+    ?assertEqual(ok, wait_until(fun() -> c(forward_delivered) =:= 4 end, 10000)),
+    [{e1_calls, 1}] = ets:lookup(?CNT, e1_calls),
+    ?assertEqual(0, c(forward_lost)),
+    assert_balanced().
+
 entered_ep() ->
     receive {entered, W, E, A} -> {W, E, A} after 5000 -> erlang:error(no_worker_entered) end.
 
@@ -651,6 +701,10 @@ answered_poison_leaves_the_breaker_closed() ->
 %% succeeding: its first send is charged, its retries are not, so it cannot reach the
 %% threshold (3 here). Real backoff between tries.
 repeated_timeout_is_charged_once() ->
+    %% The backoff is the real one (the entry must keep its Tried count, which
+    %% expedite/0 resets), at the bottom of its jitter band (a draw of 0.0): 0.25, 0.5,
+    %% 1 and 2 s, not up to twice that. Only the index's random source is replaced.
+    up_set(gq, yuzu_gw_guardian_queue:new(#{rand => fun() -> 0.0 end})),
     behave(fun(_, _, _) -> timeout_answer() end),
     fwd(agent(1), 1),
     await(fun() -> c(forward_retried, timeout) >= 5 end),
@@ -846,6 +900,64 @@ counted_failures_in_an_outage_have_no_limit() ->
     ?assertEqual(0, c(forward_lost)),
     ?assertEqual(1, held()),
     [?assert(c(forward_retried, R) >= 1) || R <- [timeout, unacknowledged, status]].
+
+%% B5 (owner ruling 2026-12-16): the node is healthy when ANY upstream call succeeded in
+%% the last 30 s, not only a Guardian forward. A quiet gateway whose only traffic is
+%% heartbeats, notifications and registrations must still end a poison frame as attempts
+%% before the TTL. No Guardian forward is ever delivered in these tests.
+poison_with_a_success_by(SuccessFun) ->
+    high_threshold(),
+    other(fun() -> {ok, #{acknowledged => true}, #{}} end),
+    SuccessFun(),
+    barrier(),
+    ?assertEqual(0, c(forward_delivered)),
+    behave(fun(_N, _A, _F) -> timeout_answer() end),
+    fwd(<<"agent-poison">>, 99),
+    [begin
+         await(fun() -> c(forward_retried, timeout) >= I end),
+         expedite()
+     end || I <- lists:seq(1, ?ANSWERED_LIMIT - 1)],
+    ?assertEqual(0, c(forward_lost, attempts)),
+    ?assertEqual(1, held()),
+    await(fun() -> c(forward_lost, attempts) =:= 1 end),
+    ?assertEqual(?ANSWERED_LIMIT, length(calls_of(<<"agent-poison">>))),
+    ?assertEqual(0, c(forward_delivered)),
+    await(fun() -> held() =:= 0 end),
+    assert_balanced().
+
+poison_ends_as_attempts_when_a_registration_succeeds() ->
+    poison_with_a_success_by(fun() -> {ok, _} = yuzu_gw_upstream:proxy_register(#{info => #{}}) end).
+
+poison_ends_as_attempts_when_an_inventory_call_succeeds() ->
+    poison_with_a_success_by(fun() -> {ok, _} = yuzu_gw_upstream:proxy_inventory(#{}) end).
+
+poison_ends_as_attempts_when_a_notify_succeeds() ->
+    poison_with_a_success_by(
+      fun() ->
+          ok = yuzu_gw_upstream:notify_stream_status(<<"agent-n">>, <<"s1">>, connected,
+                                                     <<"127.0.0.1">>, <<"home">>),
+          %% the notice is settled once its (acknowledged) send has been charged
+          ok = yuzu_gw_upstream:notify_settled(<<"agent-n">>, <<"s1">>, <<"home">>, self()),
+          receive {_, notify_settled} -> ok after 5000 -> erlang:error(notify_not_settled) end
+      end).
+
+%% The window is 30 s: a success older than that is no health, so an outage that follows
+%% it (nothing since) applies no attempt limit.
+a_stale_success_is_an_outage() ->
+    high_threshold(),
+    other(fun() -> {ok, #{acknowledged => true}, #{}} end),
+    {ok, _} = yuzu_gw_upstream:proxy_register(#{info => #{}}),
+    barrier(),
+    Old = erlang:monotonic_time(millisecond) - 31000,
+    up_set(glast_ok_ms, Old),
+    behave(fun(_N, _A, _F) -> timeout_answer() end),
+    fwd(agent(1), 1),
+    [begin
+         await(fun() -> c(forward_retried, timeout) >= I end),
+         expedite()
+     end || I <- lists:seq(1, ?ANSWERED_LIMIT + 3)],
+    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(1, held()).
 
 answered_errors_hit_the_attempt_limit_only_when_healthy() ->
     high_threshold(),

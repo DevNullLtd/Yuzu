@@ -58,7 +58,8 @@
 %%%   answered gRPC status of any kind (a notification charges those; a Guardian
 %%%   forward does not, as one agent's frame must not open the breaker every call
 %%%   shares), acknowledged=false, a stream limit refusal and a repeated timeout of
-%%%   the same entry leave it as it is. Half_open, the
+%%%   the same entry leave it as it is (a half_open probe's timeout is always charged,
+%%%   whatever the entry's history: the probe must decide its endpoint). Half_open, the
 %%%   window is ONE (guardian_window/1): with one endpoint the send passes as every
 %%%   call does and decides nothing (the fence needs the endpoint closed); with
 %%%   several endpoints and none closed, the send is the probe of one half_open
@@ -76,8 +77,8 @@
 %%%       stream limit, UNAVAILABLE, RESOURCE_EXHAUSTED)    held again; TTL only
 %%%     a timeout (DEADLINE_EXCEEDED), or an answered
 %%%       error (INTERNAL, UNKNOWN...), or acknowledged=false  held again; after 8 such
-%%%       tries lost (attempts), counted only while some other forward was
-%%%       delivered in the last 30 s, else TTL only
+%%%       tries lost (attempts), counted only while some upstream call (a heartbeat, a
+%%%       notify, a registration or a forward) succeeded in the last 30 s, else TTL only
 %%%     worker died without a result                        held again once, then
 %%%       lost (crashed); a restart of this process counts an entry that was in
 %%%       flight as the same kind of end
@@ -1012,7 +1013,8 @@
     %% when the send is the probe of a half_open endpoint (several endpoints, none
     %% closed), else `none'; the token is given back when the worker ends without a
     %% result. Tried is how many times the entry was sent and failed before this send
-    %% (0 for a first send): a timeout is charged to the breaker on a first send only.
+    %% (0 for a first send): a timeout is charged to the breaker on a first send only,
+    %% except a probe's, which is always charged (guardian_charge/5).
     %% Never a frame: those stay in the hold table.
     guardian_pids   :: #{pid() => {binary(), pos_integer(), non_neg_integer(), boolean(),
                                    reference(), guardian_ticket(), non_neg_integer()}},
@@ -1061,14 +1063,16 @@
     %% the supervisor-owned hold table (ids and attempts only, never a frame).
     %% gwin_max: the configured in-flight limit (guardian_forward_max_inflight,
     %% at most MAX_GUARDIAN_INFLIGHT); gwin: the live drain window, 1 to gwin_max.
-    %% gfails: answered-error counts by Seq (kept in memory only). gdelivered_ms:
-    %% when a forward was last delivered (monotonic ms), for the attempt limit.
+    %% gfails: answered-error counts by Seq (kept in memory only). glast_ok_ms:
+    %% when any upstream call last succeeded (monotonic ms: a heartbeat, a notify, a
+    %% registration or a Guardian forward; set by record_result/3, the one place a
+    %% success is recorded, and by a delivered forward), for the attempt limit.
     %% gtimer: the one backoff timer, as {Due, TimerRef}.
     gq = yuzu_gw_guardian_queue:new() :: yuzu_gw_guardian_queue:t(),
     gwin_max = ?MAX_GUARDIAN_INFLIGHT :: pos_integer(),
     gwin = ?MAX_GUARDIAN_INFLIGHT :: pos_integer(),
     gfails = #{} :: #{pos_integer() => pos_integer()},
-    gdelivered_ms = undefined :: undefined | integer(),
+    glast_ok_ms = undefined :: undefined | integer(),
     gtimer = undefined :: undefined | {integer(), reference()},
     %% gsweep: a self-sent guardian_sweep_continue is in flight (the one sweep chain);
     %% gdrain_cont: a self-sent guardian_drain_continue is in flight (the one chain
@@ -3011,7 +3015,10 @@ record_result(Result, State) ->
 %% (see the module doc): the first result naming a connection is a failure, any
 %% later one naming the same connection is ignored.
 record_result({ok, _}, E, State) ->
-    ep_success(E, State);
+    %% The one place an upstream success is recorded (every call path ends here when
+    %% its breaker accepts the result): the Guardian attempt limit reads it as the
+    %% node's health (guardian_healthy/2).
+    ep_success(E, State#state{glast_ok_ms = erlang:monotonic_time(millisecond)});
 record_result({error, {connection_lost, Conn}}, E, #state{cb_lost_conns = Lost} = State)
   when is_pid(Conn) ->
     case lists:member(Conn, Lost) of
@@ -4382,21 +4389,28 @@ guardian_answered(Pid, {ok, {AgentId, Seq, Attempts, false, TRef, Ticket, Tried}
 %% machinery every other call uses, never a second breaker. A send that is no probe
 %% counts only while its endpoint is closed and in the generation the send started
 %% under; a probe, only while its endpoint is half_open under that generation (its
-%% success closes the endpoint, its failure reopens it). What is charged is narrower
-%% than for a notification, on purpose (guardian_breaker_result/2).
+%% success closes the endpoint, its failure reopens it, a timeout included whether or
+%% not the entry was sent before). What is charged is narrower than for a
+%% notification, on purpose (guardian_breaker_result/2).
 guardian_charge(_Result, undefined, _Ticket, _Tried, State) ->
     State;
 guardian_charge(Result, Info, Ticket, Tried, State) ->
-    Require = case Ticket of
-                  none -> closed;
-                  _    -> half_open
-              end,
-    charge_info(guardian_breaker_result(Result, Tried), Info, Require, State).
+    %% A probe's result must decide its endpoint, so a probe's timeout is charged
+    %% whatever the entry's send count (the first-send-only rule is for a send into a
+    %% closed breaker): else a blackholed endpoint probed with an entry that was sent
+    %% before would keep its token for ever, stay half_open and starve the healthy
+    %% endpoint beside it of its probe.
+    {Require, Sent} = case Ticket of
+                          none -> {closed, Tried};
+                          _    -> {half_open, 0}
+                      end,
+    charge_info(guardian_breaker_result(Result, Sent), Info, Require, State).
 
 %% What a Guardian result says about the ENDPOINT. A frame is whatever an agent sent, so
 %% what one frame can provoke must not open the breaker every other call shares:
 %%   charged        a success; no connection, a lost connection or a client exception;
-%%                  a timeout, on the entry's first send only
+%%                  a timeout, on the entry's first send only (a probe's timeout is
+%%                  always charged: the probe must decide its endpoint)
 %%   not charged    an answered gRPC status of any kind (the endpoint answered, whatever
 %%                  it thinks of this frame: a notification charges these, a Guardian
 %%                  forward does not), acknowledged=false, a stream-limit refusal, a
@@ -4518,7 +4532,7 @@ guardian_outcome(AgentId, Seq, Attempts, Result, Info,
         delivered ->
             telemetry:execute([yuzu, gw, guardian, forward_delivered], #{count => 1}, #{}),
             State1 = guardian_leave(AgentId, Seq, delivered, State),
-            State1#state{gdelivered_ms = Now, gwin = min(WinMax, Win + 1)};
+            State1#state{glast_ok_ms = Now, gwin = min(WinMax, Win + 1)};
         {retire, rejected} ->
             log_guardian_failure(AgentId, Result),
             guardian_lost(AgentId, Seq, rejected, State);
@@ -4543,7 +4557,7 @@ guardian_endpoint_local(_Reason, _Info, _State) ->
     false.
 
 guardian_retry(AgentId, Seq, Attempts, Reason, Kind, Now, EndpointLocal,
-               #state{gfails = Fails, gdelivered_ms = Last, gwin = Win} = State) ->
+               #state{gfails = Fails, glast_ok_ms = Last, gwin = Win} = State) ->
     %% The window halves on an unacknowledged answer or a timeout, except a timeout
     %% that is one endpoint's (see guardian_endpoint_local/3).
     Win1 = case {Reason, EndpointLocal} of
@@ -4552,9 +4566,9 @@ guardian_retry(AgentId, Seq, Attempts, Reason, Kind, Now, EndpointLocal,
                _                   -> Win
            end,
     %% A counted try (an answered error, an unacknowledged answer, a timeout) counts
-    %% toward the attempt limit only while the node delivered some other forward
-    %% lately: with nothing succeeding it is an outage, not a poison entry, and only
-    %% the TTL applies.
+    %% toward the attempt limit only while some upstream call succeeded lately (a
+    %% heartbeat, a notify, a registration, a forward: glast_ok_ms): with nothing
+    %% succeeding it is an outage, not a poison entry, and only the TTL applies.
     Counted = case {Kind, guardian_healthy(Last, Now)} of
                   {counted, true} -> maps:get(Seq, Fails, 0) + 1;
                   _               -> maps:get(Seq, Fails, 0)
