@@ -519,6 +519,7 @@ struct Fixture {
     bool more{false};
     WinEndpointTables tables;
     DescriptorBudget budget;
+    EndpointJoin join;
 
     WinHandleSource source() {
         return {[this](std::uint32_t) {
@@ -534,8 +535,8 @@ struct Fixture {
                 }};
     }
     ProcessDescriptors run(std::optional<std::uint64_t> listed = kCreated) {
-        return assemble_windows_descriptors(kPid, listed, {entries, more}, tables, source(),
-                                            budget);
+        return assemble_windows_descriptors(kPid, listed, {entries, more}, tables, source(), budget,
+                                            join);
     }
 };
 
@@ -731,4 +732,49 @@ TEST_CASE("a socket row takes the state of its process's endpoints", "[open_desc
     Fixture none;
     none.answers = fx.answers;
     CHECK(none.run().rows[0].endpoint_state == EndpointState::not_in_tables);
+}
+
+TEST_CASE("race W10: a process that exits or changes before the closing sample gives no row",
+          "[open_descriptors][agent]") {
+    for (const WinLife last :
+         {WinLife{0, kCreated + 1, 0}, WinLife{0, kCreated, kCreated + 9}, WinLife{5, 0, 0}}) {
+        Fixture fx;
+        fx.lives = {{0, kCreated, 0}, last};
+        fx.answers[4] = {0, true, {}};
+        fx.tables.rows = {{kPid, {}}};
+        const auto p = fx.run();
+        check_read(p, last.err != 0 ? ProcessOutcome::refused : ProcessOutcome::changed_during_read,
+                   0, 0, last.err != 0 ? 1 : 0, 0);
+        CHECK(p.pid_endpoints.empty());
+        CHECK(fx.join.endpoints.empty());
+        CHECK(fx.described.size() == 2);
+        CHECK(fx.budget.rows_left == kMaxDescriptorRows); // given back
+        CHECK(fx.budget.name_bytes_left == kMaxDescriptorNameBytes);
+    }
+}
+
+TEST_CASE("the process's endpoints hang off the process, one index each",
+          "[open_descriptors][agent]") {
+    Tables t;
+    t.add_tcp(kPid, 1);
+    t.add_tcp(kPid, 1);
+    t.add_tcp(7, 90);
+    t.add_tcp6(kPid, 3);
+    t.add_udp(kPid, 4);
+    t.add_udp(kPid, 5);
+    t.add_udp6(kPid, 6);
+    Fixture fx; // two disk files, no socket row
+    fx.tables = parse_win_endpoint_tables(t.spans(), address_text);
+    fx.join.endpoints.push_back({}); // an earlier process's
+    const auto p = fx.run();
+    CHECK((p.pid_endpoints == std::vector<std::uint32_t>{1, 2, 3, 4, 5, 6}));
+    REQUIRE(fx.join.endpoints.size() == 7);
+    CHECK(fx.join.endpoints[3].local_port == 3);
+    CHECK(fx.join.endpoints[6].proto == "udp6");
+
+    Fixture refused;
+    refused.tables = fx.tables;
+    refused.open_err = 5;
+    CHECK(refused.run().pid_endpoints.empty());
+    CHECK(refused.join.endpoints.empty());
 }

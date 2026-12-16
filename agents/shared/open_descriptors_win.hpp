@@ -401,12 +401,14 @@ struct WinHandleSource {
 inline ProcessDescriptors
 assemble_windows_descriptors(std::uint32_t pid, std::optional<std::uint64_t> listed_created,
                              const WinPidHandles& handles, const WinEndpointTables& tables,
-                             const WinHandleSource& source, DescriptorBudget& budget) {
+                             const WinHandleSource& source, DescriptorBudget& budget,
+                             EndpointJoin& join) {
     using enum ProcessOutcome;
     ProcessDescriptors out;
     out.pid = pid;
     WinErrorLog errors;
     detail::RowAccount account{budget};
+    const std::span<const WinEndpoint> own_endpoints = tables.endpoints_of(pid);
     const auto finish = [&](ProcessOutcome outcome) {
         out.outcome = outcome;
         out.error = static_cast<int>(errors.first);
@@ -415,6 +417,11 @@ assemble_windows_descriptors(std::uint32_t pid, std::optional<std::uint64_t> lis
             account.give_back();
             out.rows.clear();
             out.stalled = 0;
+        } else { // the OS attributes these to the pid, so no row needs to name them
+            for (const WinEndpoint& own : own_endpoints) {
+                out.pid_endpoints.push_back(static_cast<std::uint32_t>(join.endpoints.size()));
+                join.endpoints.push_back(own.endpoint);
+            }
         }
         return std::move(out);
     };
@@ -444,7 +451,6 @@ assemble_windows_descriptors(std::uint32_t pid, std::optional<std::uint64_t> lis
     };
     if (handles.more)
         note_cut(partial_descriptor_cap);
-    const std::size_t own_endpoints = tables.endpoints_of(pid).size();
 
     for (const WinHandleEntry& handle : handles.handles) {
         if (time_spent(budget)) {
@@ -484,7 +490,8 @@ assemble_windows_descriptors(std::uint32_t pid, std::optional<std::uint64_t> lis
                     errors.note(got.facts.name_win32);
             }
             if (row.kind == DescriptorKind::socket)
-                row.endpoint_state = win_socket_endpoint_state(tables.complete, own_endpoints);
+                row.endpoint_state =
+                    win_socket_endpoint_state(tables.complete, own_endpoints.size());
         }
         if (!account.take(row)) {
             note_cut(partial_list_cap);
@@ -494,6 +501,11 @@ assemble_windows_descriptors(std::uint32_t pid, std::optional<std::uint64_t> lis
         out.rows.push_back(std::move(row));
     }
 
+    const WinLife last = source.life();
+    if (last.err != 0)
+        return after_failure(last.err);
+    if (last.created != first.created || last.exited != 0)
+        return finish(changed_during_read);
     return finish(cut != complete ? cut : account.name_cap ? partial_name_cap : complete);
 }
 
