@@ -1604,6 +1604,10 @@ TEST_CASE("imprint baseline: a store whose size cannot be read stores nothing an
     r.reopen();
     REQUIRE_FALSE(r.db->storage_bytes().ok);
     const auto rows = *r.db->entry_count();
+    // The decision is measurement_failed, for the unread log and for an unread disk, never capped.
+    CHECK(r.db->admit(r.fence, r.volume_id, r.free_bytes, r.now).value() == IndexingState::measurement_failed);
+    CHECK(r.db->admit(r.fence, r.volume_id, std::nullopt, r.now).value() == IndexingState::measurement_failed);
+    CHECK(r.db->volume(r.volume_id).value().state != VolumeState::capped);
     CHECK(r.step() == TickOutcome::idle);
     CHECK(*r.db->entry_count() == rows);
     CHECK(r.stamp_calls == 0);
