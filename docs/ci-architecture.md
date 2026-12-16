@@ -5416,9 +5416,9 @@ E under four overlapping test phases is an ESTIMATE, about 139 s (58% of 240 s),
 the agent shards degrade like the server suite, not a measurement.
 Shard F (#7877 R3 PR-A) is the dedicated `[r3chain]` shard for the Registry ancestor-chain
 cases, carved after E and before D. A new Registry chain case MUST carry `[r3chain]` (a case that
-does not runs in shard D, which has almost no headroom). F holds the 62 Windows chain cases of
+does not runs in shard D, which has almost no headroom). F holds the 63 Windows chain cases of
 `test_spark_mechanism.cpp` and the 43 cross-platform pure model cases of
-`test_spark_registry_chain.cpp`, 105 cases in all, so it is non-empty on Linux and macOS (43
+`test_spark_registry_chain.cpp`, 106 cases in all, so it is non-empty on Linux and macOS (43
 cases) and the checker's `matched ZERO cases` guard holds there. The chain cases keep `[7877]`
 and every other tag; shards A, B, C and D carry `~[r3chain]`, so a `[r3chain]` case runs in F
 only, and F carries `~[f2sentinel]`, so E stays first. Shard D measured 118 s standalone on the
@@ -5430,6 +5430,7 @@ timeout, and the timeout is deliberately not raised.
 Measured on one Windows rig (an elevated Administrator token, December 2026), at 99 cases in F (three
 more, two cause-text model cases and the W10h Windows case, made it 102, and three further model
 cases of the last review round (a cut-rules case, a wide-character case and a scenario) make it 105;
+one later Windows case (#9604) makes it 106, a total with no timing in this paragraph;
 the 102-case total was timed once, and the 105-case total in the two bursts of four whole-suite runs described below), under the real
 concurrent arrangement (`meson test --suite agent --num-processes 4`, the environment variable
 `YUZU_R3_REQUIRE_QUIET` unset, as CI runs it), three consecutive whole-suite runs of the final tree,

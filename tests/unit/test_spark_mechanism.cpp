@@ -26316,8 +26316,9 @@ void run_sweeper_first_race(bool recreate) {
 
 // REG-15-I2 (owner ruling 2026-11-16): the Registry mechanism opens no key for path verification
 // unless the operator opted in at boot. Each verification opens the watched key by path, and on a
-// key carrying an auditing SACL that open writes a Security-log event; an open per key per
-// interval can evict older events. THIS CASE OBSERVES THE OPENS (the probe hook counts each key's
+// key carrying an auditing SACL verification can write Security-log events (which ones depends on
+// the audit rule and policy; see spark_mechanism.hpp), and those can evict older events.
+// THIS CASE OBSERVES THE OPENS (the probe hook counts each key's
 // open attempts) AND NOTHING ELSE: Security-log behaviour (event 4656 counts, eviction) is NOT
 // observed or asserted here, and no SACL is set.
 //

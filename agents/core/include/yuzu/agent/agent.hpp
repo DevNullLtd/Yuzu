@@ -150,12 +150,14 @@ struct Config {
     // does not exist yet holds its nearest existing ancestor and re-walks the path instead,
     // one open per level; the Security-log cost of that walk is not measured). A check
     // registers no change notification on the key it opens (#9604), so on a key with an
-    // auditing SACL a check that does not move a watch with a complete ancestor chain
-    // is DERIVED to write 0 events under Registry auditing alone (from a per-operation
-    // measurement, not measured on this code); with Handle Manipulation also on it still
-    // writes events (total not measured). A partial chain, a chain signal, a moved shelter
-    // or an appeared target still write events, which can evict older ones. With the check
-    // ON, three checks in a row that cannot decide fault the watch ("registry watch unverifiable"),
+    // auditing SACL a check that succeeds and does not move a watch with a complete
+    // ancestor chain is DERIVED to write 0 events under Registry auditing alone (from a
+    // per-operation measurement with an audit rule for the Notify right only, not measured
+    // on this code); with Handle Manipulation also on it still writes events (total not
+    // measured). A partial chain, a chain signal, a moved shelter or an appeared target
+    // still write events, or a check faults the watch (the retry re-establishes it); those
+    // events can evict older ones. With the check ON, three checks in a row that cannot
+    // decide fault the watch ("registry watch unverifiable"),
     // and each establishment, re-arm and retry of a non-root Target
     // watch whose first name read succeeds also opens the key a second time to confirm its
     // name (derived: no event with Registry auditing alone, about four with Handle

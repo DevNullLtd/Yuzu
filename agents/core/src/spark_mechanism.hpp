@@ -556,12 +556,13 @@ make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
 /// The Registry mechanism's periodic path verification (#5719 item 5, #7836) is OFF
 /// by default: each verification opens the watched key by path. It registers no
 /// change notification on that handle (#9604), so on a key carrying an auditing
-/// SACL a check that does not move a watch with a complete ancestor chain is
-/// DERIVED to write no event under Registry auditing alone (from a per-operation
-/// measurement, not measured on this code); with Handle Manipulation also on it
-/// still writes events (total not measured), and a partial chain, a chain signal,
-/// a moved shelter or an appeared target write events under either. Those events
-/// can evict older ones (irreversible). The operator opts
+/// SACL a check that succeeds and does not move a watch with a complete ancestor
+/// chain is DERIVED to write no event under Registry auditing alone (from a
+/// per-operation measurement with an audit rule for the Notify right only, not
+/// measured on this code); with Handle Manipulation also on it still writes events
+/// (total not measured), and a partial chain, a chain signal, a moved shelter or an
+/// appeared target write events under either, or a check faults the watch (the retry
+/// re-establishes it). Those events can evict older ones (irreversible). The operator opts
 /// in at boot with --spark-registry-path-verify-interval SECONDS; the value reaches
 /// the factory below through this pure helper. Zero is off. A non-zero value below
 /// the floor is raised to it (a 1 s setting would be five times the audit volume of

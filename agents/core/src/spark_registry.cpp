@@ -171,10 +171,11 @@
  *     OPENS, READS THE NAME AND CLOSES: it registers no notification on the target or
  *     shelter handle it opened (#9604; ProbeResult::armed, and commit_locked refuses a
  *     result without it). A handle's first registration is what writes the event under
- *     Registry auditing alone, so a periodic check that does not move a watch with a
- *     complete chain is DERIVED to write 0 events there (per-operation measurement,
- *     one box, 2026-12-13,
- *     not of this code); with Handle Manipulation also on the open, the close and the
+ *     Registry auditing alone, so a periodic check that succeeds and does not move a watch
+ *     with a complete chain is DERIVED to write 0 events there (per-operation
+ *     measurement with an audit rule for the Notify right only, one box, 2026-12-13,
+ *     not of this code; a check that faults the watch is re-established by the retry,
+ *     which writes events); with Handle Manipulation also on the open, the close and the
  *     duplicate of the held handle still write events (new total not measured). A check
  *     of a partial chain and every event verification still register on the chain nodes,
  *     and a verdict that moves the shelter opens a second time, in the re-arm it stages,
@@ -1435,9 +1436,11 @@ struct RegWatch {
     /// precomputed due time, so a shortened interval takes effect at once).
     /// `verify_probe` marks the outstanding probe as a verification of an
     /// ARMED watch rather than an establishment or a re-arm: its result is
-    /// judged, never committed. Set only with probe Deferred/Pending, cleared
-    /// only at resolution. A fire that consumes the notification while it is
-    /// outstanding leaves it set: resolve_probe_locked() then sees `armed` false,
+    /// judged, never committed. Set only with probe Deferred/Pending. Cleared at
+    /// resolution, and earlier when the verification is converted into the re-arm
+    /// before its job runs (on_fire's Deferred arm, and refuse_launch_locked for a
+    /// launch refused after a fire). A fire that consumes the notification while its
+    /// job is Pending leaves it set: resolve_probe_locked() then sees `armed` false,
     /// so the result is neither judged nor committed (it holds no notification,
     /// #9604): an ok result is retried as an ordinary re-arm, a failed one takes the
     /// ordinary backend retry.
@@ -1670,13 +1673,16 @@ struct SweepWork {
     /// shelter installed or verified as constrained (#7877 item 33, ShelterConstrained), an
     /// installed partial ancestor chain (ChainPartial) and owed chain debt that went unlaunched for
     /// three floors (DebtStarved): seven kinds, each with its own flag and hold-off slot.
-    /// At most THREE are staged per visited watch per pass (a verification visit can stage a
-    /// no-name warn and one of the undecided and constrained warns, a commit a no-name warn, a
-    /// constrained one and a ChainPartial one;
-    /// every other visit stages at most one; the Idle arm's DebtStarved comes from
-    /// chain_due_locked, once per Idle visit, and an Idle visit stages no other kind), so the
-    /// per-pass reservation of 3 * `cap` entries bounds it; staged inside a try/catch that drops
-    /// the line on an allocation failure (a lost diagnostic, never a failed pass).
+    /// The per-pass reservation is 3 * `cap` entries, three per visited watch: a verification
+    /// visit can stage a no-name warn, one of the undecided and constrained warns and a
+    /// ChainPartial one; a commit a no-name warn, a constrained one and a ChainPartial one;
+    /// every other visit stages at most one (the Idle arm's DebtStarved comes from
+    /// chain_due_locked, once per Idle visit, and an Idle visit stages no other kind). By code
+    /// reading (not tested) one corner stages four: an event verification of an unnamed
+    /// Ancestor watch that reads SteadyConstrained is converted into a strike, so both the
+    /// constrained and the undecided warns are staged beside the other two. The push is inside a
+    /// try/catch that drops the line on an allocation failure (a lost diagnostic, never a failed
+    /// pass).
     /// `watch` and `serial` are the identity the claim re-checks under mu_ (the pointer is
     /// compared, never dereferenced; the serial is what makes a reused address distinct).
     struct StagedWarn {
@@ -3919,9 +3925,9 @@ private:
     /// the kind is already claimed. The claim is NOT taken here but in log_staged_warns (at log
     /// time), so a staged line that is never logged (a pass that threw before run_off_lock, or
     /// watch(), which logs nothing) does not consume the watch's warn: the next occurrence stages
-    /// it again. At most three entries per visited watch per pass (see StagedWarn), so the per-pass
-    /// reservation of 3 * cap (sweep_locked) bounds it. A failed push_back drops the line (a lost
-    /// diagnostic, never a failed pass or commit).
+    /// it again. The per-pass reservation is 3 * cap (sweep_locked), three entries per visited
+    /// watch (see StagedWarn for the one corner with four). A failed push_back drops the line
+    /// (a lost diagnostic, never a failed pass or commit).
     void stage_warn_locked(SweepWork& work, SweepWork::StagedWarn::Kind kind, RegWatch& w,
                            LONG code, bool win32, const char* what) {
         if (warned_flag(w, kind))
@@ -4455,13 +4461,12 @@ private:
         work.old_events.reserve(2 * cap);
         work.old_keys.reserve(cap); // also takes a never-launched job's duplicate (<= 1 per visit)
         work.old_chains.reserve(cap);
-        // At most three staged warns per visited watch (one visit runs one arm of the
+        // Three staged warns reserved per visited watch (one visit runs one arm of the
         // switch: a commit's NameMissing plus ShelterConstrained plus ChainPartial, or a
         // deferral's CommitUnconfirmed, a verification's NameMissing plus one of Undecided
-        // and ShelterConstrained, or a
-        // Deferred launch's DupFailed). An Idle visit runs the one arm that stages at most
-        // one warn (the DebtStarved of chain_due_locked, once per visit), so the Idle arm
-        // stays under the same limit of three.
+        // and ShelterConstrained plus ChainPartial, or a Deferred launch's DupFailed; see
+        // StagedWarn for the one corner with four). An Idle visit runs the one arm that
+        // stages at most one warn (the DebtStarved of chain_due_locked, once per visit).
         work.warns.reserve(3 * cap);
         work.dead_results.reserve(cap);
         work.stale_calls.reserve(cap + kDrainLaneCap);
