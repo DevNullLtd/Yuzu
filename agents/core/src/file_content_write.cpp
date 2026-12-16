@@ -10,7 +10,10 @@
 
 #include <spdlog/spdlog.h>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <fs_walk_win.hpp> // the walker's directory open and content_stamp
+#include <win_no_reparse_open.hpp>
+#else
 #include <fs_walk_posix.hpp>
 #endif
 #if defined(__APPLE__)
@@ -41,16 +44,69 @@ using yuzu::shared::WriteOutcome;
     return out;
 }
 
+namespace fsw = yuzu::shared::fs_walk;
+
 #if defined(_WIN32)
 
-[[nodiscard]] FileWrite write_os(const FileWriteRequest&, std::chrono::steady_clock::time_point) {
-    return answer(WriteOutcome::unsupported);
+using Held = yuzu::win::NoReparseHandle;
+[[nodiscard]] void* native(const Held& held) { return held.get(); }
+
+/// A walk path the opener takes as written (no stream, `.`, `..` or trailing dot) on a local fixed disk, or the
+/// outcome that refuses it. The drive class is the mount rule here.
+[[nodiscard]] std::optional<WriteOutcome> refused_spelling(const std::string& walk, const FileWriteRequest&) {
+    const auto wide = fsw::native_path_from_walk(walk);
+    if (!fsw::is_drive_root_walk_path(walk) &&
+        (!wide || !yuzu::win::drive_relative_name(fsw::win_detail::to_wstring(*wide))))
+        return WriteOutcome::invalid;
+    if (!fsw::volume_is_fixed(walk, fsw::live_drive_class))
+        return WriteOutcome::mount_refused;
+    return std::nullopt;
+}
+
+/// The directory a write happens in, held: opened relative to the volume root, no reparse point at any component.
+[[nodiscard]] std::expected<Held, WriteOutcome> hold_directory(const std::string& dir,
+                                                               const std::vector<std::string>&) {
+    const fsw::DirOpen kind = fsw::dir_open_of(dir, fsw::live_drive_class);
+    if (kind == fsw::DirOpen::refused)
+        return std::unexpected(WriteOutcome::invalid);
+    const bool root = kind == fsw::DirOpen::volume_root;
+    auto opened = root ? yuzu::win::open_drive_root_no_reparse(static_cast<wchar_t>(dir[0]))
+                       : yuzu::win::open_dir_no_reparse(
+                             fsw::win_detail::to_wstring(*fsw::native_path_from_walk(dir)));
+    if (opened.status == yuzu::win::NoReparseOpen::ok)
+        return std::move(opened.file);
+    if (opened.status == yuzu::win::NoReparseOpen::absent)
+        return std::unexpected(WriteOutcome::not_found);
+    if (opened.status == yuzu::win::NoReparseOpen::unsupported)
+        return std::unexpected(WriteOutcome::unsupported);
+    if (root)
+        return std::unexpected(WriteOutcome::io);
+    const auto status = static_cast<unsigned long>(opened.nt_status);
+    if (status == 0) // opened, then refused by its attributes: the leaf is a reparse point
+        return std::unexpected(WriteOutcome::link);
+    if (status == 0xC0000103UL) // not a directory
+        return std::unexpected(WriteOutcome::not_found);
+    return std::unexpected(yuzu::shared::detail::outcome_of_status(opened.nt_status));
 }
 
 #else
 
-namespace fsw = yuzu::shared::fs_walk;
 namespace lp = yuzu::shared::local_path;
+
+using Held = yuzu::shared::ScopedFile;
+[[nodiscard]] int native(const Held& held) { return held.fd(); }
+
+/// An absolute path on or under no refused mount, judged whole before anything is opened (the walker's rule), or
+/// the outcome that refuses it.
+[[nodiscard]] std::optional<WriteOutcome> refused_spelling(const std::string& walk, const FileWriteRequest& q) {
+    const std::string spelled = lp::posix_spelling(walk, {}, /*resolve_dotdot=*/false);
+    if (spelled.empty())
+        return WriteOutcome::invalid;
+    if (lp::posix_under_mount(fsw::posix_detail::judged_spelling(spelled),
+                              fsw::posix_detail::judged_mounts(q.refused_mounts)))
+        return WriteOutcome::mount_refused;
+    return std::nullopt;
+}
 
 [[nodiscard]] WriteOutcome outcome_of(yuzu::shared::fs_read::ReadStatus status) {
     using yuzu::shared::fs_read::ReadStatus;
@@ -72,11 +128,11 @@ namespace lp = yuzu::shared::local_path;
 
 /// The directory a write happens in, held: the walker's confinement (no link at any component, the refused
 /// mounts and the pseudo filesystems), then checked on the descriptor to be a directory.
-[[nodiscard]] std::expected<yuzu::shared::ScopedFile, WriteOutcome>
-hold_directory(const std::string& dir, const std::vector<std::string>& refused_mounts) {
-    yuzu::shared::ScopedFile held;
+[[nodiscard]] std::expected<Held, WriteOutcome> hold_directory(const std::string& dir,
+                                                               const std::vector<std::string>& refused_mounts) {
+    Held held;
     if (dir == "/") { // no component to follow, and the walker's open takes a leaf
-        held = yuzu::shared::ScopedFile{::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+        held = Held{::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
         if (!held.valid())
             return std::unexpected(WriteOutcome::io);
     } else {
@@ -94,47 +150,65 @@ hold_directory(const std::string& dir, const std::vector<std::string>& refused_m
     return held;
 }
 
+#endif
+
+/// The system's temporary directory in the walker's form, resolved since no link is followed below; empty on
+/// failure.
+[[nodiscard]] std::string system_temp_directory() {
+    std::error_code ec;
+    const auto resolved = std::filesystem::canonical(std::filesystem::temp_directory_path(ec), ec);
+    if (ec)
+        return {};
+    const auto utf8 = resolved.generic_u8string();
+    return {utf8.begin(), utf8.end()};
+}
+
 [[nodiscard]] FileWrite write_os(const FileWriteRequest& q, std::chrono::steady_clock::time_point stop_at) {
     namespace sh = yuzu::shared;
     const bool temp = q.op == FileWriteOp::make_temp_file || q.op == FileWriteOp::make_temp_dir;
-    std::string dir = q.path;
-    std::string leaf;
 #if defined(__APPLE__)
     // A dataless file or directory then fails (EDEADLK) instead of downloading.
     const sh::DatalessMaterializationOff guard;
     if (!guard.engaged())
         return answer(WriteOutcome::io);
 #endif
-    if (temp && dir.empty()) { // resolved, since no link is followed below
-        std::error_code ec;
-        const auto system_temp = std::filesystem::canonical(std::filesystem::temp_directory_path(ec), ec);
-        if (ec)
+#if defined(_WIN32)
+    std::string dir = fsw::walk_path_from_native(q.path);
+#else
+    std::string dir = q.path;
+#endif
+    if (temp && dir.empty()) {
+        dir = system_temp_directory();
+        if (dir.empty())
             return answer(WriteOutcome::io);
-        dir = system_temp.string();
     }
-    // The whole target is judged against the refused mounts before anything is opened (the walker's rule).
-    const std::string spelled = lp::posix_spelling(temp ? dir : q.path, {}, /*resolve_dotdot=*/false);
-    if (spelled.empty())
-        return answer(WriteOutcome::invalid);
-    if (lp::posix_under_mount(fsw::posix_detail::judged_spelling(spelled),
-                              fsw::posix_detail::judged_mounts(q.refused_mounts)))
-        return answer(WriteOutcome::mount_refused);
+    if (const auto refused = refused_spelling(dir, q))
+        return answer(*refused);
+    std::string leaf;
     if (!temp) {
-        const std::size_t slash = q.path.rfind('/'); // present: the spelling is absolute
-        leaf = q.path.substr(slash + 1);
-        dir = q.path.substr(0, slash);
+        const std::size_t slash = dir.rfind('/'); // present: the spelling is absolute
+        leaf = dir.substr(slash + 1);
+        dir.resize(slash);
         while (dir.size() > 1 && dir.back() == '/')
             dir.pop_back();
+#if defined(_WIN32)
+        if (dir.size() == 2) // the drive designator alone: the volume root
+            dir += '/';
+#else
         if (dir.empty())
             dir = "/";
+#endif
     }
     const auto held = hold_directory(dir, q.refused_mounts);
     if (!held)
         return answer(held.error());
 
-    const int parent = held->fd();
-    const sh::HeldWriteOptions opts{
+    const auto parent = native(*held);
+    sh::HeldWriteOptions opts{
         .expect = q.expect, .create = q.create, .carry_mode = q.carry_mode, .stop_at = stop_at};
+#if defined(_WIN32)
+    opts.stamp = &fsw::content_stamp;
+#endif
     sh::HeldWrite done;
     switch (q.op) {
     case FileWriteOp::replace:
@@ -155,12 +229,14 @@ hold_directory(const std::string& dir, const std::vector<std::string>& refused_m
     out.warnings = std::move(done.warning);
     out.bytes_written = done.bytes_written;
     out.size = done.size;
-    if (!done.name.empty())
-        out.created_path = (dir == "/" ? std::string{} : dir) + '/' + done.name;
+    if (!done.name.empty()) {
+        out.created_path = dir;
+        if (!out.created_path.ends_with('/'))
+            out.created_path += '/';
+        out.created_path += done.name;
+    }
     return out;
 }
-
-#endif
 
 } // namespace
 

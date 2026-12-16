@@ -21,12 +21,10 @@
 
 #include <yuzu/agent/file_content_write.hpp>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include "files_dispatcher_test_support.hpp" // create_junction
+#else
 #include <fs_walk_posix.hpp> // content_stamp: the stamp a replace is handed
-
-#include <filesystem>
-#include <fstream>
-#include <iterator>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -36,7 +34,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <future>
+#include <iterator>
 #include <new>
 #include <string>
 #include <thread>
@@ -46,6 +47,7 @@ using namespace std::chrono_literals;
 namespace agent = yuzu::agent;
 using agent::BoundedStatus;
 using agent::FileWrite;
+using agent::FileWriteOp;
 using agent::FileWriteRequest;
 using yuzu::shared::WriteOutcome;
 
@@ -183,7 +185,6 @@ TEST_CASE("file content write: the deadline is 5 s plus the bytes at 4 MiB/s", "
 namespace {
 
 namespace fs = std::filesystem;
-using agent::FileWriteOp;
 
 /// A salted directory spelled with no link in it (the worker follows none), holding "t".
 struct Tree {
@@ -317,6 +318,56 @@ TEST_CASE("file content write: a refused parent, a changed target and a passed s
     CHECK(tree.get(tree.at("t")) == "ORIGINAL");
     CHECK(tree.entries() == before); // no temp left by any of them
     CHECK(fs::is_empty(tree.dir / "sub"));
+}
+
+#else
+
+TEST_CASE("file content write: the Windows worker writes, and refuses a junction, a changed target and a passed "
+          "stop point",
+          "[file_content_write]") {
+    namespace fs = std::filesystem;
+    namespace support = yuzu::test::filesystem_dispatcher_support;
+    yuzu::test::TempDir td{"yuzu_test_content_write_"};
+    fs::create_directories(td.path / "sub");
+    const fs::path dir = fs::canonical(td.path);
+    std::ofstream(dir / "t", std::ios::binary) << "ORIGINAL";
+    REQUIRE(support::create_junction(dir / "hop", dir / "sub"));
+    const support::JunctionCleanup cleanup{dir / "hop"};
+    const auto get = [](const fs::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    };
+    const auto run = [](FileWriteOp op, const std::string& path, std::string bytes = "new") {
+        FileWriteRequest request;
+        request.op = op;
+        request.path = path;
+        request.bytes = std::move(bytes);
+        return agent::write_file_content(std::move(request), kPatient);
+    };
+    const std::string target = (dir / "t").string();
+
+    CHECK(run(FileWriteOp::replace, (dir / "hop" / "x").string()).outcome == WriteOutcome::link);
+    CHECK(run(FileWriteOp::replace, dir.string() + "\\sub\\..\\t").outcome == WriteOutcome::invalid);
+    CHECK(run(FileWriteOp::replace, target + "\\x").outcome == WriteOutcome::not_found);
+    CHECK(run(FileWriteOp::replace, "relative").outcome == WriteOutcome::invalid);
+    CHECK(run(FileWriteOp::replace, "\\\\host\\share\\f").outcome == WriteOutcome::invalid);
+    {
+        yuzu::test::ScopeExit restore{[] { agent::detail::set_file_write_setup_for_test(nullptr); }};
+        agent::detail::set_file_write_setup_for_test(
+            [](std::chrono::steady_clock::time_point& stop_at) { stop_at = std::chrono::steady_clock::now() - 1s; });
+        CHECK(run(FileWriteOp::replace, target).outcome == WriteOutcome::not_committed);
+    }
+    CHECK(get(dir / "t") == "ORIGINAL");
+
+    CHECK(run(FileWriteOp::replace, target, "REPLACED").outcome == WriteOutcome::written);
+    CHECK(run(FileWriteOp::append, target, "+").outcome == WriteOutcome::written);
+    CHECK(get(dir / "t") == "REPLACED+");
+    CHECK(run(FileWriteOp::create_exclusive, target).outcome == WriteOutcome::exists);
+    const FileWrite made = run(FileWriteOp::make_temp_dir, dir.string());
+    CHECK(made.outcome == WriteOutcome::written);
+    CHECK(fs::is_directory(made.created_path));
+    CHECK(std::distance(fs::directory_iterator(dir), fs::directory_iterator{}) == 4); // t, sub, hop, the temp
+    CHECK(fs::is_empty(dir / "sub"));
 }
 
 #endif
