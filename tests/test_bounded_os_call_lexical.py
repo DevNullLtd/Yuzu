@@ -216,7 +216,8 @@ BOUNDED_STORE = re.compile(r"\b(BoundedStore|StoreWorker)\b")
 # once, so no unit test can see a borrowed argument: the copies are pinned as text.
 STORE_UNIT = ("include/yuzu/agent/bounded_store.hpp", "src/bounded_store.cpp")
 STORE_SIGNATURE = re.compile(r"\b(?:open|exec|close|wal_bytes)\s*\([^;{)]*(std::function|=)")
-STORE_COPIES = (("sql", re.compile(r"\bsql\s*=\s*std::string\{\s*sql\s*\}")),
+STORE_COPIES = (("path", re.compile(r"\bpath\s*=\s*std::move\(\s*path_utf8\s*\)")),
+                ("sql", re.compile(r"\bsql\s*=\s*std::string\{\s*sql\s*\}")),
                 ("params", re.compile(
                     r"\bparams\s*=\s*std::vector<StoreValue>\(\s*params\.begin\(\)\s*,\s*params\.end\(\)\s*\)")))
 # (l): agent-core's tag attribute unit, relative to agents/core. Its one open is ReOpenFile on the duplicate with
@@ -480,6 +481,7 @@ class BoundedOsCall(unittest.TestCase):
              "StoreLimits limits, std::chrono::milliseconds deadline = {});", "takes '='"),
             (header, "wal_bytes(std::chrono::milliseconds deadline);",
              "wal_bytes(std::function<void()> then);", "takes 'std::function'"),
+            (source, "path = std::move(path_utf8)", "&path = path_utf8", "copy `path`"),
             (source, "sql = std::string{sql}", "sql", "copy `sql`"),
             (source, "params = std::vector<StoreValue>(params.begin(), params.end())", "params",
              "copy `params`"),
