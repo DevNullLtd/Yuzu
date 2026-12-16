@@ -326,10 +326,10 @@ For `package_files` the catalogue row is the same (`FileRetrieval` · Read · ri
 <!-- BEGIN GENERATED: plugin-doc-gen capability -->
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
-| `append` | ✅ supported · rung 1 · std::ofstream | ✅ supported · rung 1 · std::ofstream | ✅ supported · rung 1 · std::ofstream |
-| `create_temp` | ✅ supported · rung 1 · yuzu_create_temp_file | ✅ supported · rung 1 · yuzu_create_temp_file | ✅ supported · rung 1 · yuzu_create_temp_file |
-| `create_temp_dir` | ✅ supported · rung 1 · yuzu_create_temp_dir | ✅ supported · rung 1 · yuzu_create_temp_dir | ✅ supported · rung 1 · yuzu_create_temp_dir |
-| `delete_lines` | ✅ supported · rung 1 · atomic_write_file | ✅ supported · rung 1 · atomic_write_file | ✅ supported · rung 1 · atomic_write_file |
+| `append` | ✅ supported · rung 1 · agent-core bounded write | ✅ supported · rung 1 · agent-core bounded write | ✅ supported · rung 1 · agent-core bounded write |
+| `create_temp` | ✅ supported · rung 1 · agent-core bounded write | ✅ supported · rung 1 · agent-core bounded write | ✅ supported · rung 1 · agent-core bounded write |
+| `create_temp_dir` | ✅ supported · rung 1 · agent-core bounded write | ✅ supported · rung 1 · agent-core bounded write | ✅ supported · rung 1 · agent-core bounded write |
+| `delete_lines` | ✅ supported · rung 1 · agent-core bounded chunk read and write | ✅ supported · rung 1 · agent-core bounded chunk read and write | ✅ supported · rung 1 · agent-core bounded chunk read and write |
 | `exists` | ✅ supported · rung 1 · std::filesystem | ✅ supported · rung 1 · std::filesystem | ✅ supported · rung 1 · std::filesystem |
 | `file_hash` | ✅ supported · rung 1 · agent-core bounded chunk read | ✅ supported · rung 1 · agent-core bounded chunk read | ✅ supported · rung 1 · agent-core bounded chunk read |
 | `find_by_hash` | 🟡 constrained · rung 1 · the walk or NTFS records, volume rules and slices of search; each name-matched file is read through agent core's bounded chunk reads and hashed with SHA-256 | 🟡 constrained · rung 1 · the walk, mount rules and slices of search; each name-matched regular file is read through agent core's bounded chunk reads and hashed with SHA-256 | 🟡 constrained · rung 1 · the walk, mount rules and slices of search; each name-matched regular file is read through agent core's bounded chunk reads and hashed with SHA-256 |
@@ -339,11 +339,11 @@ For `package_files` the catalogue row is the same (`FileRetrieval` · Read · ri
 | `list_dir` | ✅ supported · rung 1 · std::filesystem | ✅ supported · rung 1 · std::filesystem | ✅ supported · rung 1 · std::filesystem |
 | `package_files` | 🟡 planned · rung 1 · none yet | 🟡 planned · rung 1 · none yet | 🟡 constrained · rung 1 · the file lists of one package name from the dpkg and rpm databases through one bounded agent-core read; each listed path is reached from / through no-follow directory opens, with the extents of every regular file from FIEMAP; files are opened and never read |
 | `read` | ✅ supported · rung 1 · agent-core bounded chunk read | ✅ supported · rung 1 · agent-core bounded chunk read | ✅ supported · rung 1 · agent-core bounded chunk read |
-| `replace` | ✅ supported · rung 1 · atomic_write_file | ✅ supported · rung 1 · atomic_write_file | ✅ supported · rung 1 · atomic_write_file |
+| `replace` | ✅ supported · rung 1 · agent-core bounded chunk read and write | ✅ supported · rung 1 · agent-core bounded chunk read and write | ✅ supported · rung 1 · agent-core bounded chunk read and write |
 | `search` | 🟡 constrained · rung 1 · resumable search of one fixed volume, or of every fixed volume in turn for a root of * (the volumes listed by one bounded agent-core read of their names, each queried by a bounded read of its facts), one slice per call: a whole-volume search of an NTFS volume by an elevated agent, on a device that reports no seek penalty and a bus that is reported and is not USB, FireWire, SD or MMC, enumerates the volume's NTFS file records through agent core and resolves every name of each match by file id; every other search is a sorted depth-first walk through parent-handle-relative no-reparse opens; the volume type and the drive type decide whether it is searched; the extents of every matched file from FSCTL_GET_RETRIEVAL_POINTERS on an attribute-only handle, after FSCTL_GET_EXTERNAL_BACKING rules out an externally backed file; matched files are opened for their attributes and read only when a version or product filter asks, by one bounded agent-core read that re-opens the file itself | 🟡 constrained · rung 1 · resumable sorted depth-first search of the requested root, one slice per call, through no-follow directory opens; the mount table from getmntinfo_r_np decides which mounts are searched, and a root of / or * adds one bounded agent-core read of the verified firmlinks; the extents of every matched regular file from F_LOG2PHYS_EXT; dataless files are never materialised; matched files are opened and read only when a version filter asks, by one bounded agent-core read of the executable header | 🟡 constrained · rung 1 · resumable sorted depth-first search of the requested root, one slice per call, through no-follow directory opens; the mount table from /proc/<pid>/mountinfo decides which mounts are searched; the extents of every matched regular file from FIEMAP; matched files are opened and read only when a version filter asks, by one bounded agent-core read of the executable header |
 | `search_content` | ✅ supported · rung 1 · agent-core bounded chunk read+std::regex | ✅ supported · rung 1 · agent-core bounded chunk read+std::regex | ✅ supported · rung 1 · agent-core bounded chunk read+std::regex |
 | `search_dir` | 🟡 constrained · rung 1 · the walk or NTFS records, volume rules and slices of search, with kinds defaulting to directories | 🟡 constrained · rung 1 · the walk, mount rules and slices of search, with kinds defaulting to directories | 🟡 constrained · rung 1 · the walk, mount rules and slices of search, with kinds defaulting to directories |
-| `write_content` | ✅ supported · rung 1 · atomic_write_file | ✅ supported · rung 1 · atomic_write_file | ✅ supported · rung 1 · atomic_write_file |
+| `write_content` | ✅ supported · rung 1 · agent-core bounded write | ✅ supported · rung 1 · agent-core bounded write | ✅ supported · rung 1 · agent-core bounded write |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
@@ -889,7 +889,7 @@ total_lines_after|1
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-16 · euid 501 (jsmith) · leg-hash c8ed9bae709e
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-16 · euid 501 (jsmith) · leg-hash 4d1c38563e1d
 
 ```
 == action=search root=/private/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
@@ -1041,7 +1041,7 @@ total_lines_after|1
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS aarch64 · container · 2026-12-16 · euid 0 · leg-hash c8ed9bae709e
+**Linux** — captured: linux Ubuntu 26.04.1 LTS aarch64 · container · 2026-12-16 · euid 0 · leg-hash 4d1c38563e1d
 
 ```
 == action=search root=/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both

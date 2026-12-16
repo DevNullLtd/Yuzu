@@ -8,19 +8,19 @@
       "legs": {
         "linux": {
           "fallback": "",
-          "mechanism": "std::ofstream",
+          "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
           "fallback": "",
-          "mechanism": "std::ofstream",
+          "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
           "fallback": "",
-          "mechanism": "std::ofstream",
+          "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
         }
@@ -34,19 +34,19 @@
       "legs": {
         "linux": {
           "fallback": "",
-          "mechanism": "yuzu_create_temp_file",
+          "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
           "fallback": "",
-          "mechanism": "yuzu_create_temp_file",
+          "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
           "fallback": "",
-          "mechanism": "yuzu_create_temp_file",
+          "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
         }
@@ -60,19 +60,19 @@
       "legs": {
         "linux": {
           "fallback": "",
-          "mechanism": "yuzu_create_temp_dir",
+          "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
           "fallback": "",
-          "mechanism": "yuzu_create_temp_dir",
+          "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
           "fallback": "",
-          "mechanism": "yuzu_create_temp_dir",
+          "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
         }
@@ -86,19 +86,19 @@
       "legs": {
         "linux": {
           "fallback": "",
-          "mechanism": "atomic_write_file",
+          "mechanism": "agent-core bounded chunk read and write",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
           "fallback": "",
-          "mechanism": "atomic_write_file",
+          "mechanism": "agent-core bounded chunk read and write",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
           "fallback": "",
-          "mechanism": "atomic_write_file",
+          "mechanism": "agent-core bounded chunk read and write",
           "rung": "1",
           "support": "supported"
         }
@@ -348,19 +348,19 @@
       "legs": {
         "linux": {
           "fallback": "",
-          "mechanism": "atomic_write_file",
+          "mechanism": "agent-core bounded chunk read and write",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
           "fallback": "",
-          "mechanism": "atomic_write_file",
+          "mechanism": "agent-core bounded chunk read and write",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
           "fallback": "",
-          "mechanism": "atomic_write_file",
+          "mechanism": "agent-core bounded chunk read and write",
           "rung": "1",
           "support": "supported"
         }
@@ -452,19 +452,19 @@
       "legs": {
         "linux": {
           "fallback": "",
-          "mechanism": "atomic_write_file",
+          "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
           "fallback": "",
-          "mechanism": "atomic_write_file",
+          "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
           "fallback": "",
-          "mechanism": "atomic_write_file",
+          "mechanism": "agent-core bounded write",
           "rung": "1",
           "support": "supported"
         }
@@ -1884,7 +1884,7 @@
     "gathered": true,
     "mutating": true
   },
-  "leg_hash": "c8ed9bae709e",
+  "leg_hash": "4d1c38563e1d",
   "manifest_version": 1,
   "name": "files",
   "outputs": [
@@ -3581,7 +3581,7 @@
       "stamp": {
         "date": "2026-12-16",
         "host_class": "container",
-        "leg_hash": "c8ed9bae709e",
+        "leg_hash": "4d1c38563e1d",
         "os": "linux",
         "os_version": "Ubuntu 26.04.1 LTS aarch64",
         "privilege": "euid 0"
@@ -3921,7 +3921,7 @@
       "stamp": {
         "date": "2026-12-16",
         "host_class": "bare-metal",
-        "leg_hash": "c8ed9bae709e",
+        "leg_hash": "4d1c38563e1d",
         "os": "macos",
         "os_version": "macOS 27.2.1 arm64",
         "privilege": "euid 501 (jsmith)"

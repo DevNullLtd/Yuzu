@@ -460,12 +460,12 @@ implementation is.
 | files | file_hash | linux | supported | 1 | agent-core bounded chunk read | - |
 | files | file_hash | macos | supported | 1 | agent-core bounded chunk read | - |
 | files | file_hash | windows | supported | 1 | agent-core bounded chunk read | - |
-| files | create_temp | linux | supported | 1 | yuzu_create_temp_file | - |
-| files | create_temp | macos | supported | 1 | yuzu_create_temp_file | - |
-| files | create_temp | windows | supported | 1 | yuzu_create_temp_file | - |
-| files | create_temp_dir | linux | supported | 1 | yuzu_create_temp_dir | - |
-| files | create_temp_dir | macos | supported | 1 | yuzu_create_temp_dir | - |
-| files | create_temp_dir | windows | supported | 1 | yuzu_create_temp_dir | - |
+| files | create_temp | linux | supported | 1 | agent-core bounded write | - |
+| files | create_temp | macos | supported | 1 | agent-core bounded write | - |
+| files | create_temp | windows | supported | 1 | agent-core bounded write | - |
+| files | create_temp_dir | linux | supported | 1 | agent-core bounded write | - |
+| files | create_temp_dir | macos | supported | 1 | agent-core bounded write | - |
+| files | create_temp_dir | windows | supported | 1 | agent-core bounded write | - |
 | files | read | linux | supported | 1 | agent-core bounded chunk read | - |
 | files | read | macos | supported | 1 | agent-core bounded chunk read | - |
 | files | read | windows | supported | 1 | agent-core bounded chunk read | - |
@@ -481,18 +481,18 @@ implementation is.
 | files | search_content | linux | supported | 1 | agent-core bounded chunk read+std::regex | - |
 | files | search_content | macos | supported | 1 | agent-core bounded chunk read+std::regex | - |
 | files | search_content | windows | supported | 1 | agent-core bounded chunk read+std::regex | - |
-| files | replace | linux | supported | 1 | atomic_write_file | - |
-| files | replace | macos | supported | 1 | atomic_write_file | - |
-| files | replace | windows | supported | 1 | atomic_write_file | - |
-| files | write_content | linux | supported | 1 | atomic_write_file | - |
-| files | write_content | macos | supported | 1 | atomic_write_file | - |
-| files | write_content | windows | supported | 1 | atomic_write_file | - |
-| files | append | linux | supported | 1 | std::ofstream | - |
-| files | append | macos | supported | 1 | std::ofstream | - |
-| files | append | windows | supported | 1 | std::ofstream | - |
-| files | delete_lines | linux | supported | 1 | atomic_write_file | - |
-| files | delete_lines | macos | supported | 1 | atomic_write_file | - |
-| files | delete_lines | windows | supported | 1 | atomic_write_file | - |
+| files | replace | linux | supported | 1 | agent-core bounded chunk read and write | - |
+| files | replace | macos | supported | 1 | agent-core bounded chunk read and write | - |
+| files | replace | windows | supported | 1 | agent-core bounded chunk read and write | - |
+| files | write_content | linux | supported | 1 | agent-core bounded write | - |
+| files | write_content | macos | supported | 1 | agent-core bounded write | - |
+| files | write_content | windows | supported | 1 | agent-core bounded write | - |
+| files | append | linux | supported | 1 | agent-core bounded write | - |
+| files | append | macos | supported | 1 | agent-core bounded write | - |
+| files | append | windows | supported | 1 | agent-core bounded write | - |
+| files | delete_lines | linux | supported | 1 | agent-core bounded chunk read and write | - |
+| files | delete_lines | macos | supported | 1 | agent-core bounded chunk read and write | - |
+| files | delete_lines | windows | supported | 1 | agent-core bounded chunk read and write | - |
 | filesystem_posture | mounts | linux | constrained | 1 | /proc/self/mountinfo + statvfs(3) | capacity columns are omitted for network filesystems (nfs/cifs/smb/ceph/afs and network FUSE mounts) because a statvfs against an unreachable server blocks the dispatch worker indefinitely; the mount itself is still listed |
 | filesystem_posture | mounts | macos | supported | 1 | getmntinfo(3) MNT_NOWAIT | - |
 | filesystem_posture | mounts | windows | constrained | 1 | FindFirstVolumeW + GetVolumeInformationW + GetDriveTypeW + GetDiskFreeSpaceExW | enumerates local volumes only; a mapped network drive is not a volume and is not listed, and no per-mount option string exists so that column reads '-' |

@@ -1,4 +1,4 @@
-captured: linux Ubuntu 26.04.1 LTS aarch64 · container · 2026-12-16 · euid 0 · leg-hash c8ed9bae709e
+captured: linux Ubuntu 26.04.1 LTS aarch64 · container · 2026-12-16 · euid 0 · leg-hash 4d1c38563e1d
 == action=search root=/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
 match|/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|000000000000003f:000000000000a354|2|1797455287|system
 extents|000000000000003f:000000000000a354|ok|1|0:0:4096:delalloc
