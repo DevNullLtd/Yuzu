@@ -1,10 +1,10 @@
-captured: linux Ubuntu 26.04.1 LTS aarch64 · container · 2026-12-14 · euid 0 · leg-hash pending
+captured: linux Ubuntu 26.04.1 LTS aarch64 · container · 2026-12-16 · euid 0 · leg-hash c8ed9bae709e
 == action=search root=/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
-match|/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|000000000000003f:00000000000042ef|2|1797273123|system
-extents|000000000000003f:00000000000042ef|ok|1|0:0:4096:delalloc
-match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|000000000000003f:00000000000042f3|2|1797273123|system
-extents|000000000000003f:00000000000042f3|ok|1|0:0:4096:delalloc
-match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|000000000000003f:00000000000042fd|-|-|system
+match|/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|000000000000003f:000000000000a354|2|1797455287|system
+extents|000000000000003f:000000000000a354|ok|1|0:0:4096:delalloc
+match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|000000000000003f:000000000000a351|2|1797455287|system
+extents|000000000000003f:000000000000a351|ok|1|0:0:4096:delalloc
+match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|000000000000003f:000000000000a347|-|-|system
 volume|/|overlay|complete|none|extents=collected|entries=14
 coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
 search|ok|none|bytes|seq=0|q=a3032aca|links_skipped=0
@@ -29,123 +29,168 @@ files|checked=27|found=6|dirs=13|links=1|missing=7|listed=27|list=ea6c5832bb3ffa
 coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
 search|ok|none|-|seq=0|q=-|links_skipped=1
 [result_status] OK / FULL / 
+
 == action=exists path=/etc/hosts
 exists|true
 type|file
-size|177
+size|172
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=list_dir path=/etc
-entry|nsswitch.conf|file|494
-entry|update-motd.d|directory|0
-entry|dpkg|directory|0
-entry|skel|directory|0
-entry|rc1.d|directory|0
-entry|xattr.conf|file|681
-entry|fstab|file|37
-entry|logrotate.d|directory|0
+entry|nsswitch.conf|file|526
 entry|libaudit.conf|file|191
-entry|os-release|file|286
-entry|pam.d|directory|0
-entry|issue.net|file|20
-entry|rc5.d|directory|0
-entry|apt|directory|0
-entry|passwd-|file|839
-entry|resolv.conf|file|222
-entry|default|directory|0
-entry|group|file|434
-entry|gshadow|file|364
-entry|localtime|file|114
-entry|debconf.conf|file|2967
-entry|subuid|file|0
-entry|shadow|file|474
-entry|login.defs|file|5939
-entry|security|directory|0
-entry|ld.so.conf|file|34
-entry|passwd|file|839
-entry|cron.daily|directory|0
-entry|rc0.d|directory|0
-entry|opt|directory|0
-entry|gai.conf|file|2584
-entry|ld.so.conf.d|directory|0
-entry|bash.bashrc|file|1997
-entry|rc2.d|directory|0
-entry|subgid|file|0
-entry|profile|file|828
-entry|environment|file|0
-entry|.pwd.lock|file|0
-entry|issue|file|27
-entry|host.conf|file|9
-entry|debian_version|file|5
-entry|rc4.d|directory|0
-entry|shells|file|118
+entry|gshadow|file|597
+entry|hosts|file|172
+entry|passwd-|file|1281
 entry|systemd|directory|0
-entry|rmt|file|68728
-entry|rc3.d|directory|0
-entry|profile.d|directory|0
-entry|rc6.d|directory|0
-entry|group-|file|434
-entry|alternatives|directory|0
-entry|terminfo|directory|0
-entry|bindresvport.blacklist|file|367
-entry|ld.so.cache|file|9187
-entry|motd|file|286
-entry|kernel|directory|0
-entry|hostname|file|18
-entry|selinux|directory|0
-entry|pam.conf|file|552
+entry|ld.so.conf.d|directory|0
+entry|issue|file|26
 entry|rcS.d|directory|0
-entry|mtab|file|0
-entry|hosts|file|177
-entry|ca-certificates.conf|file|6422
-entry|mime.types|file|78282
-entry|emacs|directory|0
-entry|python3.13|directory|0
-entry|rpc|file|911
+entry|kernel|directory|0
+entry|profile.d|directory|0
+entry|e2scrub.conf|file|685
+entry|resolv.conf|file|222
+entry|legal|file|267
+entry|host.conf|file|92
+entry|shadow|file|670
+entry|pam.conf|file|552
+entry|apt|directory|0
+entry|rc3.d|directory|0
+entry|issue.net|file|19
+entry|debian_version|file|10
+entry|environment|file|106
+entry|bash.bashrc|file|2553
+entry|fstab|file|37
+entry|alternatives|directory|0
+entry|passwd|file|1305
+entry|opt|directory|0
+entry|debconf.conf|file|2967
+entry|default|directory|0
+entry|shells|file|118
+entry|cron.d|directory|0
+entry|subuid|file|20
+entry|login.defs|file|5939
+entry|rc1.d|directory|0
+entry|cron.daily|directory|0
+entry|update-motd.d|directory|0
+entry|xattr.conf|file|681
+entry|mke2fs.conf|file|775
+entry|selinux|directory|0
+entry|skel|directory|0
+entry|security|directory|0
+entry|hostname|file|13
+entry|pam.d|directory|0
+entry|rc6.d|directory|0
+entry|terminfo|directory|0
+entry|init.d|directory|0
+entry|subgid-|file|0
+entry|subuid-|file|0
+entry|rc0.d|directory|0
+entry|profile|file|641
+entry|sysctl.d|directory|0
+entry|ld.so.conf|file|34
+entry|machine-id|file|33
+entry|group|file|695
+entry|logrotate.d|directory|0
+entry|rc4.d|directory|0
+entry|rc5.d|directory|0
+entry|dpkg|directory|0
+entry|networks|file|91
+entry|.pwd.lock|file|0
+entry|cloud|directory|0
+entry|bindresvport.blacklist|file|367
+entry|os-release|file|410
+entry|lsb-release|file|107
+entry|gshadow-|file|589
+entry|rmt|file|68312
+entry|shadow-|file|647
+entry|group-|file|687
+entry|rc2.d|directory|0
+entry|subgid|file|20
+entry|ld.so.cache|file|17711
+entry|gai.conf|file|2584
+entry|X11|directory|0
+entry|adduser.conf|file|4027
+entry|init|directory|0
+entry|gss|directory|0
+entry|logcheck|directory|0
+entry|cron.monthly|directory|0
+entry|tmpfiles.d|directory|0
+entry|credstore|directory|0
+entry|gprofng.rc|file|3986
+entry|ucf.conf|file|1259
+entry|crontab|file|1136
+entry|xdg|directory|0
+entry|netconfig|file|767
 entry|ssl|directory|0
 entry|services|file|12990
-entry|networks|file|60
-entry|gprofng.rc|file|3986
-entry|magic|file|111
-entry|gss|directory|0
-entry|sysctl.d|directory|0
-entry|perl|directory|0
-entry|ethertypes|file|1936
-entry|bash_completion.d|directory|0
-entry|python3|directory|0
-entry|ca-certificates|directory|0
-entry|inputrc|file|1875
-entry|init.d|directory|0
-entry|magic.mime|file|111
+entry|cron.weekly|directory|0
+entry|nftables.conf|file|243
+entry|python3.14|directory|0
+entry|binfmt.d|directory|0
+entry|supercat|directory|0
+entry|localtime|file|114
+entry|sensors3.conf|file|10749
 entry|protocols|file|3144
+entry|apparmor.d|directory|0
+entry|ldap|directory|0
+entry|bash_completion.d|directory|0
+entry|emacs|directory|0
+entry|gnutls|directory|0
+entry|bash_completion|file|45
+entry|rpc|file|911
+entry|logrotate.conf|file|586
+entry|magic.mime|file|111
+entry|sysstat|directory|0
+entry|cron.hourly|directory|0
+entry|postgresql-common|directory|0
+entry|dhcp|directory|0
+entry|magic|file|111
+entry|sensors.d|directory|0
+entry|locale.conf|file|35
+entry|mime.types|file|78419
+entry|network|directory|0
+entry|postgresql|directory|0
+entry|ca-certificates|directory|0
+entry|ssh|directory|0
+entry|inputrc|file|1875
+entry|vconsole.conf|symlink|0
+entry|NetworkManager|directory|0
+entry|dbus-1|directory|0
+entry|apparmor|directory|0
+entry|perl|directory|0
+entry|deluser.conf|file|1706
+entry|python3|directory|0
+entry|ca-certificates.conf|file|4971
+entry|credstore.encrypted|directory|0
+entry|dnsmasq.d|directory|0
+entry|ethertypes|file|1936
+entry|cron.yearly|directory|0
+entry|locale.gen|file|9636
+entry|modules-load.d|directory|0
+entry|docker|directory|0
 [result_status] UNDECLARED / UNKNOWN / 
 
-== action=file_hash path=/etc/hosts
-hash|5ed49ae76ca451e9f063a9b28d11f6e8784a851e983664cb495206b75453c412
+== action=file_hash path=/etc/debian_version
+hash|3c84b36be589a13576e4d54126a87ca950fe4b01716c42ef4ceb462e7445401c
 algorithm|sha256
-size|177
+size|10
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=create_temp
-path|/tmp/yuzu-GqGF5B.tmp
+path|/tmp/yuzu-dbcd14a7df7fc183.tmp
 persist|true
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=create_temp_dir
-path|/tmp/yuzu-CtDWtd
+path|/tmp/yuzu-cbcd14a7df7fc183
 persist|true
 [result_status] UNDECLARED / UNKNOWN / 
 
-== action=read path=/etc/hosts
-line|1|127.0.0.1	localhost
-line|2|::1	localhost ip6-localhost ip6-loopback
-line|3|fe00::	ip6-localnet
-line|4|ff00::	ip6-mcastprefix
-line|5|ff02::1	ip6-allnodes
-line|6|ff02::2	ip6-allrouters
-line|7|172.17.0.3	yuzu-capture-host
-total_lines|7
-file_size|177
+== action=read path=/etc/debian_version
+line|1|forky/sid
+total_lines|1
+file_size|10
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=get_acl path=/tmp/yuzu_test_acl/f
@@ -167,51 +212,55 @@ error|code signature verification is not supported on this platform
 [result_status] UNDECLARED / UNKNOWN / 
 [rc] 1
 
-== action=find_by_hash directory=/etc sha256=ed9ab7f958d4c01aa81e80a108e2c69db299b3e7cd6577b286905f1ee4c47b4c
-match|/etc/hosts|413
-truncated|none|visited=1676|hashed=1922709|skipped_unreadable=0|skipped_symlink=720|skipped_not_regular=0|skipped_oversize=0|skipped_network_mount=0
-matches_found|1
-[result_status] UNDECLARED / UNKNOWN / 
+== action=find_by_hash root=/etc sha256=3c84b36be589a13576e4d54126a87ca950fe4b01716c42ef4ceb462e7445401c
+match|/etc/debian_version|file|000000000000003f:000000000000008b|10|1776674791|system
+extents|000000000000003f:000000000000008b|ok|1|0:11447140352:4096:-
+volume|/|overlay|complete|none|extents=collected|entries=1219
+coverage|partial|slices=1|prior_gaps=0|consistency=not_a_snapshot|load_busy=none|load_unchecked=none
+cursor|fsv1.1.70f4f118f4c777fd.3acd3490d37cbc08.fs1:kKIl59/aWbVQ3OgBkfij3l/8c6ig6XxV7k0v5Nl5C1CIkHH0lSWL2csK+Z5hEHl6LFGx7Anuw0VON5Y=.ecf31d85dd529bc36ae8d0505dc335fe
+search|ok|none|bytes|seq=0|q=71ff7f06|links_skipped=567
+[result_status] OK / PARTIAL / 
 
-== action=search_dir root=/etc pattern=*hosts* match_type=both
-result|/etc/hosts|file
-result|/etc/apparmor.d/abstractions/hosts_access|file
-result|/etc/cloud/templates/hosts.debian.tmpl|file
-truncated|none|visited=1806|hashed=0|skipped_unreadable=0|skipped_symlink=807|skipped_not_regular=0|skipped_oversize=0|skipped_network_mount=0
-total_matches|3
-[result_status] UNDECLARED / UNKNOWN / 
+== action=search_dir root=/etc pattern=*hosts* kinds=both
+match|/etc/apparmor.d/abstractions/hosts_access|file|000000000000003f:0000000000018283|507|1783964626|system
+extents|000000000000003f:0000000000018283|ok|1|0:26035077120:4096:-
+volume|/|overlay|complete|none|extents=collected|entries=1219
+coverage|partial|slices=1|prior_gaps=0|consistency=not_a_snapshot|load_busy=none|load_unchecked=none
+cursor|fsv1.1.70f4f118f4c777fd.3acd3490d37cbc08.fs1:MAW33Dt9A5Gcw3HptgWFeDJLQtpaXRVOsnoI9o0R48XnUcv0PMUd6bAMNy373hwyHUlyIae+uFmb3ZE=.3715c7249555ab0944cc38ebcb24ca59
+search|ok|none|bytes|seq=0|q=0e4f4a4b|links_skipped=567
+[result_status] CONSTRAINED / PARTIAL / 
 
 == action=get_version_info path=/bin/ls
 error|version info extraction is not supported on this platform
 [result_status] UNDECLARED / UNKNOWN / 
 [rc] 1
 
-== action=search_content path=/etc/hosts pattern=localhost
-match|1|127.0.0.1	localhost
-match|2|::1	localhost ip6-localhost ip6-loopback
-total_matches|2
+== action=search_content path=/etc/debian_version pattern=sid
+match|1|forky/sid
+total_matches|1
 [result_status] UNDECLARED / UNKNOWN / 
 
-== action=replace path=/tmp/yuzu_capture_vySwPCm6/yuzu_capture_tmp.txt search=yuzu-capture replace=yuzu-replaced
+== action=replace path=/tmp/yuzu_capture_files/yuzu_capture_tmp.txt search=yuzu-capture replacement=yuzu-replaced
 replacements_made|2
-file_size_before|37
-file_size_after|13
+file_size_before|34
+file_size_after|36
 [result_status] UNDECLARED / UNKNOWN / 
 
-== action=write_content path=/tmp/yuzu_capture_vySwPCm6/yuzu_capture_tmp.txt content="yuzu-capture written" overwrite=true
+== action=write_content path=/tmp/yuzu_capture_files/yuzu_capture_tmp.txt content="yuzu-capture written" overwrite=true
 status|ok
 bytes_written|20
-path|/tmp/yuzu_capture_vySwPCm6/yuzu_capture_tmp.txt
+path|/tmp/yuzu_capture_files/yuzu_capture_tmp.txt
 [result_status] UNDECLARED / UNKNOWN / 
 
-== action=append path=/tmp/yuzu_capture_vySwPCm6/yuzu_capture_tmp.txt content="yuzu-capture appended"
+== action=append path=/tmp/yuzu_capture_files/yuzu_capture_tmp.txt content="yuzu-capture appended"
 status|ok
 bytes_appended|22
-total_size|20
+total_size|42
 [result_status] UNDECLARED / UNKNOWN / 
 
-== action=delete_lines path=/tmp/yuzu_capture_vySwPCm6/yuzu_capture_tmp.txt start_line=1 end_line=1
+== action=delete_lines path=/tmp/yuzu_capture_files/yuzu_capture_tmp.txt start_line=1 end_line=1
 lines_deleted|1
 total_lines_before|2
 total_lines_after|1
 [result_status] UNDECLARED / UNKNOWN / 
+

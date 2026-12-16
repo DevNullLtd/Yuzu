@@ -3260,11 +3260,11 @@
           },
           "row_count": 8,
           "rows": [
-            "match|/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|000000000000003f:00000000000042ef|2|1797273123|system",
-            "extents|000000000000003f:00000000000042ef|ok|1|0:0:4096:delalloc",
-            "match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|000000000000003f:00000000000042f3|2|1797273123|system",
-            "extents|000000000000003f:00000000000042f3|ok|1|0:0:4096:delalloc",
-            "match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|000000000000003f:00000000000042fd|-|-|system"
+            "match|/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|000000000000003f:000000000000a354|2|1797455287|system",
+            "extents|000000000000003f:000000000000a354|ok|1|0:0:4096:delalloc",
+            "match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|000000000000003f:000000000000a351|2|1797455287|system",
+            "extents|000000000000003f:000000000000a351|ok|1|0:0:4096:delalloc",
+            "match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|000000000000003f:000000000000a347|-|-|system"
           ],
           "truncated": false
         },
@@ -3302,7 +3302,7 @@
           "rows": [
             "exists|true",
             "type|file",
-            "size|177"
+            "size|172"
           ],
           "truncated": false
         },
@@ -3316,20 +3316,20 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 82,
+          "row_count": 132,
           "rows": [
-            "entry|nsswitch.conf|file|494",
-            "entry|update-motd.d|directory|0",
-            "entry|dpkg|directory|0",
-            "entry|skel|directory|0",
-            "entry|rc1.d|directory|0"
+            "entry|nsswitch.conf|file|526",
+            "entry|libaudit.conf|file|191",
+            "entry|gshadow|file|597",
+            "entry|hosts|file|172",
+            "entry|passwd-|file|1281"
           ],
           "truncated": false
         },
         {
           "action": "file_hash",
           "not_captured": null,
-          "params": "path=/etc/hosts",
+          "params": "path=/etc/debian_version",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
@@ -3338,9 +3338,9 @@
           },
           "row_count": 3,
           "rows": [
-            "hash|5ed49ae76ca451e9f063a9b28d11f6e8784a851e983664cb495206b75453c412",
+            "hash|3c84b36be589a13576e4d54126a87ca950fe4b01716c42ef4ceb462e7445401c",
             "algorithm|sha256",
-            "size|177"
+            "size|10"
           ],
           "truncated": false
         },
@@ -3356,7 +3356,7 @@
           },
           "row_count": 2,
           "rows": [
-            "path|/tmp/yuzu-GqGF5B.tmp",
+            "path|/tmp/yuzu-dbcd14a7df7fc183.tmp",
             "persist|true"
           ],
           "truncated": false
@@ -3373,7 +3373,7 @@
           },
           "row_count": 2,
           "rows": [
-            "path|/tmp/yuzu-CtDWtd",
+            "path|/tmp/yuzu-cbcd14a7df7fc183",
             "persist|true"
           ],
           "truncated": false
@@ -3381,20 +3381,18 @@
         {
           "action": "read",
           "not_captured": null,
-          "params": "path=/etc/hosts",
+          "params": "path=/etc/debian_version",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 9,
+          "row_count": 3,
           "rows": [
-            "line|1|127.0.0.1\tlocalhost",
-            "line|2|::1\tlocalhost ip6-localhost ip6-loopback",
-            "line|3|fe00::\tip6-localnet",
-            "line|4|ff00::\tip6-mcastprefix",
-            "line|5|ff02::1\tip6-allnodes"
+            "line|1|forky/sid",
+            "total_lines|1",
+            "file_size|10"
           ],
           "truncated": false
         },
@@ -3437,38 +3435,40 @@
         {
           "action": "find_by_hash",
           "not_captured": null,
-          "params": "directory=/etc sha256=ed9ab7f958d4c01aa81e80a108e2c69db299b3e7cd6577b286905f1ee4c47b4c",
+          "params": "root=/etc sha256=3c84b36be589a13576e4d54126a87ca950fe4b01716c42ef4ceb462e7445401c",
           "rc": 0,
           "result_status": {
-            "completeness": "UNKNOWN",
+            "completeness": "PARTIAL",
             "provenance": "",
-            "status": "UNDECLARED"
+            "status": "OK"
           },
-          "row_count": 3,
+          "row_count": 6,
           "rows": [
-            "match|/etc/hosts|413",
-            "truncated|none|visited=1676|hashed=1922709|skipped_unreadable=0|skipped_symlink=720|skipped_not_regular=0|skipped_oversize=0|skipped_network_mount=0",
-            "matches_found|1"
+            "match|/etc/debian_version|file|000000000000003f:000000000000008b|10|1776674791|system",
+            "extents|000000000000003f:000000000000008b|ok|1|0:11447140352:4096:-",
+            "volume|/|overlay|complete|none|extents=collected|entries=1219",
+            "coverage|partial|slices=1|prior_gaps=0|consistency=not_a_snapshot|load_busy=none|load_unchecked=none",
+            "cursor|fsv1.1.70f4f118f4c777fd.3acd3490d37cbc08.fs1:kKIl59/aWbVQ3OgBkfij3l/8c6ig6XxV7k0v5Nl5C1CIkHH0lSWL2csK+Z5hEHl6LFGx7Anuw0VON5Y=.ecf31d85dd529bc36ae8d0505dc335fe"
           ],
           "truncated": false
         },
         {
           "action": "search_dir",
           "not_captured": null,
-          "params": "root=/etc pattern=*hosts* match_type=both",
+          "params": "root=/etc pattern=*hosts* kinds=both",
           "rc": 0,
           "result_status": {
-            "completeness": "UNKNOWN",
+            "completeness": "PARTIAL",
             "provenance": "",
-            "status": "UNDECLARED"
+            "status": "CONSTRAINED"
           },
-          "row_count": 5,
+          "row_count": 6,
           "rows": [
-            "result|/etc/hosts|file",
-            "result|/etc/apparmor.d/abstractions/hosts_access|file",
-            "result|/etc/cloud/templates/hosts.debian.tmpl|file",
-            "truncated|none|visited=1806|hashed=0|skipped_unreadable=0|skipped_symlink=807|skipped_not_regular=0|skipped_oversize=0|skipped_network_mount=0",
-            "total_matches|3"
+            "match|/etc/apparmor.d/abstractions/hosts_access|file|000000000000003f:0000000000018283|507|1783964626|system",
+            "extents|000000000000003f:0000000000018283|ok|1|0:26035077120:4096:-",
+            "volume|/|overlay|complete|none|extents=collected|entries=1219",
+            "coverage|partial|slices=1|prior_gaps=0|consistency=not_a_snapshot|load_busy=none|load_unchecked=none",
+            "cursor|fsv1.1.70f4f118f4c777fd.3acd3490d37cbc08.fs1:MAW33Dt9A5Gcw3HptgWFeDJLQtpaXRVOsnoI9o0R48XnUcv0PMUd6bAMNy373hwyHUlyIae+uFmb3ZE=.3715c7249555ab0944cc38ebcb24ca59"
           ],
           "truncated": false
         },
@@ -3491,25 +3491,24 @@
         {
           "action": "search_content",
           "not_captured": null,
-          "params": "path=/etc/hosts pattern=localhost",
+          "params": "path=/etc/debian_version pattern=sid",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 3,
+          "row_count": 2,
           "rows": [
-            "match|1|127.0.0.1\tlocalhost",
-            "match|2|::1\tlocalhost ip6-localhost ip6-loopback",
-            "total_matches|2"
+            "match|1|forky/sid",
+            "total_matches|1"
           ],
           "truncated": false
         },
         {
           "action": "replace",
           "not_captured": null,
-          "params": "path=/tmp/yuzu_capture_vySwPCm6/yuzu_capture_tmp.txt search=yuzu-capture replace=yuzu-replaced",
+          "params": "path=/tmp/yuzu_capture_files/yuzu_capture_tmp.txt search=yuzu-capture replacement=yuzu-replaced",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
@@ -3519,15 +3518,15 @@
           "row_count": 3,
           "rows": [
             "replacements_made|2",
-            "file_size_before|37",
-            "file_size_after|13"
+            "file_size_before|34",
+            "file_size_after|36"
           ],
           "truncated": false
         },
         {
           "action": "write_content",
           "not_captured": null,
-          "params": "path=/tmp/yuzu_capture_vySwPCm6/yuzu_capture_tmp.txt content=\"yuzu-capture written\" overwrite=true",
+          "params": "path=/tmp/yuzu_capture_files/yuzu_capture_tmp.txt content=\"yuzu-capture written\" overwrite=true",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
@@ -3538,14 +3537,14 @@
           "rows": [
             "status|ok",
             "bytes_written|20",
-            "path|/tmp/yuzu_capture_vySwPCm6/yuzu_capture_tmp.txt"
+            "path|/tmp/yuzu_capture_files/yuzu_capture_tmp.txt"
           ],
           "truncated": false
         },
         {
           "action": "append",
           "not_captured": null,
-          "params": "path=/tmp/yuzu_capture_vySwPCm6/yuzu_capture_tmp.txt content=\"yuzu-capture appended\"",
+          "params": "path=/tmp/yuzu_capture_files/yuzu_capture_tmp.txt content=\"yuzu-capture appended\"",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
@@ -3556,14 +3555,14 @@
           "rows": [
             "status|ok",
             "bytes_appended|22",
-            "total_size|20"
+            "total_size|42"
           ],
           "truncated": false
         },
         {
           "action": "delete_lines",
           "not_captured": null,
-          "params": "path=/tmp/yuzu_capture_vySwPCm6/yuzu_capture_tmp.txt start_line=1 end_line=1",
+          "params": "path=/tmp/yuzu_capture_files/yuzu_capture_tmp.txt start_line=1 end_line=1",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
@@ -3580,9 +3579,9 @@
         }
       ],
       "stamp": {
-        "date": "2026-12-14",
+        "date": "2026-12-16",
         "host_class": "container",
-        "leg_hash": "pending",
+        "leg_hash": "c8ed9bae709e",
         "os": "linux",
         "os_version": "Ubuntu 26.04.1 LTS aarch64",
         "privilege": "euid 0"
@@ -3602,11 +3601,11 @@
           },
           "row_count": 8,
           "rows": [
-            "match|/private/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000001000011:000000004095c312|2|1797272705|system",
-            "extents|0000000001000011:000000004095c312|ok|1|0:351251296256:2:-",
-            "match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000001000011:000000004095c313|2|1797272705|system",
-            "extents|0000000001000011:000000004095c313|ok|1|0:351252500480:2:-",
-            "match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000001000011:000000004095c314|-|-|system"
+            "match|/private/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000001000011:000000004177866f|2|1797455242|system",
+            "extents|0000000001000011:000000004177866f|ok|1|0:156934459392:2:-",
+            "match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000001000011:000000004177866e|2|1797455242|system",
+            "extents|0000000001000011:000000004177866e|ok|1|0:156934455296:2:-",
+            "match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000001000011:000000004177866d|-|-|system"
           ],
           "truncated": false
         },
@@ -3641,7 +3640,7 @@
           "rows": [
             "exists|true",
             "type|file",
-            "size|213"
+            "size|279"
           ],
           "truncated": false
         },
@@ -3655,7 +3654,7 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 76,
+          "row_count": 77,
           "rows": [
             "entry|manpaths|file|36",
             "entry|rc.common|file|1560",
@@ -3668,7 +3667,7 @@
         {
           "action": "file_hash",
           "not_captured": null,
-          "params": "path=/etc/hosts",
+          "params": "path=/private/etc/shells",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
@@ -3677,9 +3676,9 @@
           },
           "row_count": 3,
           "rows": [
-            "hash|c7dd0e2ed261ce76d76f852596c5b54026b9a894fa481381ffd399b556c0e2da",
+            "hash|9d5aa72f807091b481820d12e693093293ba33c73854909ad7b0fb192c2db193",
             "algorithm|sha256",
-            "size|213"
+            "size|189"
           ],
           "truncated": false
         },
@@ -3695,7 +3694,7 @@
           },
           "row_count": 2,
           "rows": [
-            "path|/var/folders/hq/lc3t_rsx2blfc8rhys6kzh4r0000gn/T//yuzu-qyNWxb.tmp",
+            "path|/private/var/folders/hq/lc3t_rsx2blfc8rhys6kzh4r0000gn/T/yuzu-4162b9170dba9a6e.tmp",
             "persist|true"
           ],
           "truncated": false
@@ -3712,7 +3711,7 @@
           },
           "row_count": 2,
           "rows": [
-            "path|/var/folders/hq/lc3t_rsx2blfc8rhys6kzh4r0000gn/T//yuzu-8C0dp6",
+            "path|/private/var/folders/hq/lc3t_rsx2blfc8rhys6kzh4r0000gn/T/yuzu-5162b9170dba9a6e",
             "persist|true"
           ],
           "truncated": false
@@ -3720,27 +3719,27 @@
         {
           "action": "read",
           "not_captured": null,
-          "params": "path=/etc/hosts",
+          "params": "path=/private/etc/shells",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 11,
+          "row_count": 13,
           "rows": [
-            "line|1|##",
-            "line|2|# Host Database",
-            "line|3|#",
-            "line|4|# localhost is used to configure the loopback interface",
-            "line|5|# when the system is booting.  Do not change this entry."
+            "line|1|# List of acceptable shells for chpass(1).",
+            "line|2|# Ftpd will not allow users to connect who are not using",
+            "line|3|# one of these shells.",
+            "line|4|",
+            "line|5|/bin/bash"
           ],
           "truncated": false
         },
         {
           "action": "get_acl",
           "not_captured": null,
-          "params": "path=/tmp/yuzu_test_acl_ToU95z/acl_file",
+          "params": "path=/private/tmp/yuzu_test_acl_SXfZPT/acl_file",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
@@ -3776,38 +3775,40 @@
         {
           "action": "find_by_hash",
           "not_captured": null,
-          "params": "directory=/etc sha256=c7dd0e2ed261ce76d76f852596c5b54026b9a894fa481381ffd399b556c0e2da",
+          "params": "root=/private/etc sha256=9d5aa72f807091b481820d12e693093293ba33c73854909ad7b0fb192c2db193",
           "rc": 0,
           "result_status": {
             "completeness": "PARTIAL",
-            "provenance": "files:skipped_unreadable",
-            "status": "CONSTRAINED"
+            "provenance": "",
+            "status": "OK"
           },
-          "row_count": 3,
+          "row_count": 24,
           "rows": [
-            "match|/private/etc/hosts|213",
-            "truncated|none|visited=261|hashed=2997701|skipped_unreadable=17|skipped_symlink=4|skipped_not_regular=0|skipped_oversize=0|skipped_network_mount=0",
-            "matches_found|1"
+            "match|/private/etc/shells|file|0000000001000011:000000003b2d6c01|189|1793942531|system",
+            "extents|0000000001000011:000000003b2d6c01|ok|1|0:479960780800:189:-",
+            "volume|/|apfs|complete|none|extents=collected|entries=277",
+            "gap|/private/etc/cups/certs|permission_denied",
+            "gap|/private/etc/aliases.db|hash_unreadable"
           ],
           "truncated": false
         },
         {
           "action": "search_dir",
           "not_captured": null,
-          "params": "root=/etc pattern=*hosts* match_type=both",
+          "params": "root=/private/etc pattern=*hosts* kinds=both",
           "rc": 0,
           "result_status": {
             "completeness": "PARTIAL",
-            "provenance": "files:skipped_unreadable",
+            "provenance": "",
             "status": "CONSTRAINED"
           },
-          "row_count": 6,
+          "row_count": 12,
           "rows": [
-            "result|/private/etc/hosts.equiv|file",
-            "result|/private/etc/apache2/original/extra/httpd-vhosts.conf|file",
-            "result|/private/etc/apache2/extra/httpd-vhosts.conf|file",
-            "result|/private/etc/hosts|file",
-            "truncated|none|visited=274|hashed=0|skipped_unreadable=1|skipped_symlink=4|skipped_not_regular=0|skipped_oversize=0|skipped_network_mount=0"
+            "match|/private/etc/apache2/extra/httpd-vhosts.conf|file|0000000001000011:000000003b2d6eea|1519|1793942531|system",
+            "extents|0000000001000011:000000003b2d6eea|compressed|0|-",
+            "match|/private/etc/apache2/original/extra/httpd-vhosts.conf|file|0000000001000011:000000003b2d6c06|1519|1793942531|system",
+            "extents|0000000001000011:000000003b2d6c06|compressed|0|-",
+            "match|/private/etc/hosts|file|0000000001000011:0000000041778446|279|1797454796|system"
           ],
           "truncated": false
         },
@@ -3830,26 +3831,24 @@
         {
           "action": "search_content",
           "not_captured": null,
-          "params": "path=/etc/hosts pattern=localhost",
+          "params": "path=/private/etc/shells pattern=zsh",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 4,
+          "row_count": 2,
           "rows": [
-            "match|4|# localhost is used to configure the loopback interface",
-            "match|7|127.0.0.1\tlocalhost",
-            "match|9|::1             localhost",
-            "total_matches|3"
+            "match|11|/bin/zsh",
+            "total_matches|1"
           ],
           "truncated": false
         },
         {
           "action": "replace",
           "not_captured": null,
-          "params": "path=/var/folders/hq/lc3t_rsx2blfc8rhys6kzh4r0000gn/T//yuzu_capture_TLWTIhRI/yuzu_capture_tmp.txt search=yuzu-capture replace=yuzu-replaced",
+          "params": "path=/private/tmp/yuzu_capture_R20MebOa/yuzu_capture_tmp.txt search=yuzu-capture replacement=yuzu-replaced",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
@@ -3859,15 +3858,15 @@
           "row_count": 3,
           "rows": [
             "replacements_made|2",
-            "file_size_before|37",
-            "file_size_after|13"
+            "file_size_before|34",
+            "file_size_after|36"
           ],
           "truncated": false
         },
         {
           "action": "write_content",
           "not_captured": null,
-          "params": "path=/var/folders/hq/lc3t_rsx2blfc8rhys6kzh4r0000gn/T//yuzu_capture_TLWTIhRI/yuzu_capture_tmp.txt content=\"yuzu-capture written\" overwrite=true",
+          "params": "path=/private/tmp/yuzu_capture_R20MebOa/yuzu_capture_tmp.txt content=\"yuzu-capture written\" overwrite=true",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
@@ -3878,14 +3877,14 @@
           "rows": [
             "status|ok",
             "bytes_written|20",
-            "path|/private/var/folders/hq/lc3t_rsx2blfc8rhys6kzh4r0000gn/T/yuzu_capture_TLWTIhRI/yuzu_capture_tmp.txt"
+            "path|/private/tmp/yuzu_capture_R20MebOa/yuzu_capture_tmp.txt"
           ],
           "truncated": false
         },
         {
           "action": "append",
           "not_captured": null,
-          "params": "path=/var/folders/hq/lc3t_rsx2blfc8rhys6kzh4r0000gn/T//yuzu_capture_TLWTIhRI/yuzu_capture_tmp.txt content=\"yuzu-capture appended\"",
+          "params": "path=/private/tmp/yuzu_capture_R20MebOa/yuzu_capture_tmp.txt content=\"yuzu-capture appended\"",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
@@ -3896,14 +3895,14 @@
           "rows": [
             "status|ok",
             "bytes_appended|22",
-            "total_size|20"
+            "total_size|42"
           ],
           "truncated": false
         },
         {
           "action": "delete_lines",
           "not_captured": null,
-          "params": "path=/var/folders/hq/lc3t_rsx2blfc8rhys6kzh4r0000gn/T//yuzu_capture_TLWTIhRI/yuzu_capture_tmp.txt start_line=1 end_line=1",
+          "params": "path=/private/tmp/yuzu_capture_R20MebOa/yuzu_capture_tmp.txt start_line=1 end_line=1",
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
@@ -3920,12 +3919,12 @@
         }
       ],
       "stamp": {
-        "date": "2026-12-14",
+        "date": "2026-12-16",
         "host_class": "bare-metal",
-        "leg_hash": "pending",
+        "leg_hash": "c8ed9bae709e",
         "os": "macos",
         "os_version": "macOS 27.2.1 arm64",
-        "privilege": "euid 501"
+        "privilege": "euid 501 (jsmith)"
       }
     },
     "windows": {

@@ -872,15 +872,15 @@ total_lines_after|1
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-14 · euid 501 · leg-hash pending
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-16 · euid 501 (jsmith) · leg-hash c8ed9bae709e
 
 ```
 == action=search root=/private/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
-match|/private/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000001000011:000000004095c312|2|1797272705|system
-extents|0000000001000011:000000004095c312|ok|1|0:351251296256:2:-
-match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000001000011:000000004095c313|2|1797272705|system
-extents|0000000001000011:000000004095c313|ok|1|0:351252500480:2:-
-match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000001000011:000000004095c314|-|-|system
+match|/private/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000001000011:000000004177866f|2|1797455242|system
+extents|0000000001000011:000000004177866f|ok|1|0:156934459392:2:-
+match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000001000011:000000004177866e|2|1797455242|system
+extents|0000000001000011:000000004177866e|ok|1|0:156934455296:2:-
+match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000001000011:000000004177866d|-|-|system
 volume|/|apfs|complete|none|extents=collected|entries=14
 coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
 search|ok|none|macos_nfc_casefold_v1|seq=0|q=f25c9ba4|links_skipped=0
@@ -894,7 +894,7 @@ search|failed|unsupported|-|seq=0|q=-|links_skipped=0
 == action=exists path=/etc/hosts
 exists|true
 type|file
-size|213
+size|279
 [result_status] UNDECLARED / UNKNOWN
 
 == action=list_dir path=/etc
@@ -908,42 +908,44 @@ entry|sudoers.d|directory|0
 entry|ssl|directory|0
 entry|csh.logout|file|39
 entry|aliases.db|file|16384
-entry|bashrc_Apple_Terminal|file|9293
+entry|bashrc_Apple_Terminal|file|13416
 entry|yuzu|directory|0
-… 12 of 76 rows shown
+… 12 of 77 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
-== action=file_hash path=/etc/hosts
-hash|c7dd0e2ed261ce76d76f852596c5b54026b9a894fa481381ffd399b556c0e2da
+== action=file_hash path=/private/etc/shells
+hash|9d5aa72f807091b481820d12e693093293ba33c73854909ad7b0fb192c2db193
 algorithm|sha256
-size|213
+size|189
 [result_status] UNDECLARED / UNKNOWN
 
 == action=create_temp
-path|/var/folders/hq/lc3t_rsx2blfc8rhys6kzh4r0000gn/T//yuzu-qyNWxb.tmp
+path|/private/var/folders/hq/lc3t_rsx2blfc8rhys6kzh4r0000gn/T/yuzu-4162b9170dba9a6e.tmp
 persist|true
 [result_status] UNDECLARED / UNKNOWN
 
 == action=create_temp_dir
-path|/var/folders/hq/lc3t_rsx2blfc8rhys6kzh4r0000gn/T//yuzu-8C0dp6
+path|/private/var/folders/hq/lc3t_rsx2blfc8rhys6kzh4r0000gn/T/yuzu-5162b9170dba9a6e
 persist|true
 [result_status] UNDECLARED / UNKNOWN
 
-== action=read path=/etc/hosts
-line|1|##
-line|2|# Host Database
-line|3|#
-line|4|# localhost is used to configure the loopback interface
-line|5|# when the system is booting.  Do not change this entry.
-line|6|##
-line|7|127.0.0.1	localhost
-line|8|255.255.255.255	broadcasthost
-line|9|::1             localhost
-total_lines|9
-file_size|213
+== action=read path=/private/etc/shells
+line|1|# List of acceptable shells for chpass(1).
+line|2|# Ftpd will not allow users to connect who are not using
+line|3|# one of these shells.
+line|4|
+line|5|/bin/bash
+line|6|/bin/csh
+line|7|/bin/dash
+line|8|/bin/ksh
+line|9|/bin/sh
+line|10|/bin/tcsh
+line|11|/bin/zsh
+total_lines|11
+… 12 of 13 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
-== action=get_acl path=/tmp/yuzu_test_acl_ToU95z/acl_file
+== action=get_acl path=/private/tmp/yuzu_test_acl_SXfZPT/acl_file
 owner|jsmith
 group|wheel
 permissions|rw-r--r--
@@ -957,66 +959,80 @@ ace|allow|user:_www|read,write|file_inherit
 signature_status|valid
 [result_status] UNDECLARED / UNKNOWN
 
-== action=find_by_hash directory=/etc sha256=c7dd0e2ed261ce76d76f852596c5b54026b9a894fa481381ffd399b556c0e2da
-match|/private/etc/hosts|213
-truncated|none|visited=261|hashed=2997701|skipped_unreadable=17|skipped_symlink=4|skipped_not_regular=0|skipped_oversize=0|skipped_network_mount=0
-matches_found|1
-[result_status] CONSTRAINED / PARTIAL / files:skipped_unreadable
+== action=find_by_hash root=/private/etc sha256=9d5aa72f807091b481820d12e693093293ba33c73854909ad7b0fb192c2db193
+match|/private/etc/shells|file|0000000001000011:000000003b2d6c01|189|1793942531|system
+extents|0000000001000011:000000003b2d6c01|ok|1|0:479960780800:189:-
+volume|/|apfs|complete|none|extents=collected|entries=277
+gap|/private/etc/cups/certs|permission_denied
+gap|/private/etc/aliases.db|hash_unreadable
+gap|/private/etc/cups/classes.conf|hash_unreadable
+gap|/private/etc/cups/classes.conf.pre-update|hash_unreadable
+gap|/private/etc/cups/printers.conf|hash_unreadable
+gap|/private/etc/cups/printers.conf.O|hash_unreadable
+gap|/private/etc/cups/printers.conf.pre-update|hash_unreadable
+gap|/private/etc/krb5.keytab|hash_unreadable
+gap|/private/etc/master.passwd|hash_unreadable
+… 12 of 24 rows shown
+[result_status] OK / PARTIAL
 
-== action=search_dir root=/etc pattern=*hosts* match_type=both
-result|/private/etc/hosts.equiv|file
-result|/private/etc/apache2/original/extra/httpd-vhosts.conf|file
-result|/private/etc/apache2/extra/httpd-vhosts.conf|file
-result|/private/etc/hosts|file
-truncated|none|visited=274|hashed=0|skipped_unreadable=1|skipped_symlink=4|skipped_not_regular=0|skipped_oversize=0|skipped_network_mount=0
-total_matches|4
-[result_status] CONSTRAINED / PARTIAL / files:skipped_unreadable
+== action=search_dir root=/private/etc pattern=*hosts* kinds=both
+match|/private/etc/apache2/extra/httpd-vhosts.conf|file|0000000001000011:000000003b2d6eea|1519|1793942531|system
+extents|0000000001000011:000000003b2d6eea|compressed|0|-
+match|/private/etc/apache2/original/extra/httpd-vhosts.conf|file|0000000001000011:000000003b2d6c06|1519|1793942531|system
+extents|0000000001000011:000000003b2d6c06|compressed|0|-
+match|/private/etc/hosts|file|0000000001000011:0000000041778446|279|1797454796|system
+extents|0000000001000011:0000000041778446|ok|1|0:156939100160:279:-
+match|/private/etc/hosts.equiv|file|0000000001000011:000000003b2d6c00|0|1793942531|system
+extents|0000000001000011:000000003b2d6c00|ok|0|-
+volume|/|apfs|complete|none|extents=collected|entries=277
+gap|/private/etc/cups/certs|permission_denied
+coverage|partial|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
+search|ok|none|macos_nfc_casefold_v1|seq=0|q=bd9b8915|links_skipped=4
+[result_status] CONSTRAINED / PARTIAL
 
 == action=get_version_info path=/bin/ls
 version_status|not_available
 [result_status] UNDECLARED / UNKNOWN
 
-== action=search_content path=/etc/hosts pattern=localhost
-match|4|# localhost is used to configure the loopback interface
-match|7|127.0.0.1	localhost
-match|9|::1             localhost
-total_matches|3
+== action=search_content path=/private/etc/shells pattern=zsh
+match|11|/bin/zsh
+total_matches|1
 [result_status] UNDECLARED / UNKNOWN
 
-== action=replace path=/var/folders/hq/lc3t_rsx2blfc8rhys6kzh4r0000gn/T//yuzu_capture_TLWTIhRI/yuzu_capture_tmp.txt search=yuzu-capture replace=yuzu-replaced
+== action=replace path=/private/tmp/yuzu_capture_R20MebOa/yuzu_capture_tmp.txt search=yuzu-capture replacement=yuzu-replaced
 replacements_made|2
-file_size_before|37
-file_size_after|13
+file_size_before|34
+file_size_after|36
 [result_status] UNDECLARED / UNKNOWN
 
-== action=write_content path=/var/folders/hq/lc3t_rsx2blfc8rhys6kzh4r0000gn/T//yuzu_capture_TLWTIhRI/yuzu_capture_tmp.txt content="yuzu-capture written" overwrite=true
+== action=write_content path=/private/tmp/yuzu_capture_R20MebOa/yuzu_capture_tmp.txt content="yuzu-capture written" overwrite=true
 status|ok
 bytes_written|20
-path|/private/var/folders/hq/lc3t_rsx2blfc8rhys6kzh4r0000gn/T/yuzu_capture_TLWTIhRI/yuzu_capture_tmp.txt
+path|/private/tmp/yuzu_capture_R20MebOa/yuzu_capture_tmp.txt
 [result_status] UNDECLARED / UNKNOWN
 
-== action=append path=/var/folders/hq/lc3t_rsx2blfc8rhys6kzh4r0000gn/T//yuzu_capture_TLWTIhRI/yuzu_capture_tmp.txt content="yuzu-capture appended"
+== action=append path=/private/tmp/yuzu_capture_R20MebOa/yuzu_capture_tmp.txt content="yuzu-capture appended"
 status|ok
 bytes_appended|22
-total_size|20
+total_size|42
 [result_status] UNDECLARED / UNKNOWN
 
-== action=delete_lines path=/var/folders/hq/lc3t_rsx2blfc8rhys6kzh4r0000gn/T//yuzu_capture_TLWTIhRI/yuzu_capture_tmp.txt start_line=1 end_line=1
+== action=delete_lines path=/private/tmp/yuzu_capture_R20MebOa/yuzu_capture_tmp.txt start_line=1 end_line=1
 lines_deleted|1
 total_lines_before|2
 total_lines_after|1
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS aarch64 · container · 2026-12-14 · euid 0 · leg-hash pending
+**Linux** — captured: linux Ubuntu 26.04.1 LTS aarch64 · container · 2026-12-16 · euid 0 · leg-hash c8ed9bae709e
 
 ```
 == action=search root=/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
-match|/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|000000000000003f:00000000000042ef|2|1797273123|system
-extents|000000000000003f:00000000000042ef|ok|1|0:0:4096:delalloc
-match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|000000000000003f:00000000000042f3|2|1797273123|system
-extents|000000000000003f:00000000000042f3|ok|1|0:0:4096:delalloc
-match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|000000000000003f:00000000000042fd|-|-|system
+match|/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|000000000000003f:000000000000a354|2|1797455287|system
+extents|000000000000003f:000000000000a354|ok|1|0:0:4096:delalloc
+match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|000000000000003f:000000000000a351|2|1797455287|system
+extents|000000000000003f:000000000000a351|ok|1|0:0:4096:delalloc
+match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|000000000000003f:000000000000a347|-|-|system
 volume|/|overlay|complete|none|extents=collected|entries=14
 coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
 search|ok|none|bytes|seq=0|q=a3032aca|links_skipped=0
@@ -1041,51 +1057,45 @@ match|/usr/share/doc/tar/copyright|file|000000000000003f:000000000000675c|6560|1
 == action=exists path=/etc/hosts
 exists|true
 type|file
-size|177
+size|172
 [result_status] UNDECLARED / UNKNOWN
 
 == action=list_dir path=/etc
-entry|nsswitch.conf|file|494
-entry|update-motd.d|directory|0
-entry|dpkg|directory|0
-entry|skel|directory|0
-entry|rc1.d|directory|0
-entry|xattr.conf|file|681
-entry|fstab|file|37
-entry|logrotate.d|directory|0
+entry|nsswitch.conf|file|526
 entry|libaudit.conf|file|191
-entry|os-release|file|286
-entry|pam.d|directory|0
-entry|issue.net|file|20
-… 12 of 82 rows shown
+entry|gshadow|file|597
+entry|hosts|file|172
+entry|passwd-|file|1281
+entry|systemd|directory|0
+entry|ld.so.conf.d|directory|0
+entry|issue|file|26
+entry|rcS.d|directory|0
+entry|kernel|directory|0
+entry|profile.d|directory|0
+entry|e2scrub.conf|file|685
+… 12 of 132 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
-== action=file_hash path=/etc/hosts
-hash|5ed49ae76ca451e9f063a9b28d11f6e8784a851e983664cb495206b75453c412
+== action=file_hash path=/etc/debian_version
+hash|3c84b36be589a13576e4d54126a87ca950fe4b01716c42ef4ceb462e7445401c
 algorithm|sha256
-size|177
+size|10
 [result_status] UNDECLARED / UNKNOWN
 
 == action=create_temp
-path|/tmp/yuzu-GqGF5B.tmp
+path|/tmp/yuzu-dbcd14a7df7fc183.tmp
 persist|true
 [result_status] UNDECLARED / UNKNOWN
 
 == action=create_temp_dir
-path|/tmp/yuzu-CtDWtd
+path|/tmp/yuzu-cbcd14a7df7fc183
 persist|true
 [result_status] UNDECLARED / UNKNOWN
 
-== action=read path=/etc/hosts
-line|1|127.0.0.1	localhost
-line|2|::1	localhost ip6-localhost ip6-loopback
-line|3|fe00::	ip6-localnet
-line|4|ff00::	ip6-mcastprefix
-line|5|ff02::1	ip6-allnodes
-line|6|ff02::2	ip6-allrouters
-line|7|172.17.0.3	yuzu-capture-host
-total_lines|7
-file_size|177
+== action=read path=/etc/debian_version
+line|1|forky/sid
+total_lines|1
+file_size|10
 [result_status] UNDECLARED / UNKNOWN
 
 == action=get_acl path=/tmp/yuzu_test_acl/f
@@ -1107,50 +1117,53 @@ error|code signature verification is not supported on this platform
 [result_status] UNDECLARED / UNKNOWN
 [rc] 1
 
-== action=find_by_hash directory=/etc sha256=ed9ab7f958d4c01aa81e80a108e2c69db299b3e7cd6577b286905f1ee4c47b4c
-match|/etc/hosts|413
-truncated|none|visited=1676|hashed=1922709|skipped_unreadable=0|skipped_symlink=720|skipped_not_regular=0|skipped_oversize=0|skipped_network_mount=0
-matches_found|1
-[result_status] UNDECLARED / UNKNOWN
+== action=find_by_hash root=/etc sha256=3c84b36be589a13576e4d54126a87ca950fe4b01716c42ef4ceb462e7445401c
+match|/etc/debian_version|file|000000000000003f:000000000000008b|10|1776674791|system
+extents|000000000000003f:000000000000008b|ok|1|0:11447140352:4096:-
+volume|/|overlay|complete|none|extents=collected|entries=1219
+coverage|partial|slices=1|prior_gaps=0|consistency=not_a_snapshot|load_busy=none|load_unchecked=none
+cursor|fsv1.1.70f4f118f4c777fd.3acd3490d37cbc08.fs1:kKIl59/aWbVQ3OgBkfij3l/8c6ig6XxV7k0v5Nl5C1CIkHH0lSWL2csK+Z5hEHl6LFGx7Anuw0VON5Y=.ecf31d85dd529bc36ae8d0505dc335fe
+search|ok|none|bytes|seq=0|q=71ff7f06|links_skipped=567
+[result_status] OK / PARTIAL
 
-== action=search_dir root=/etc pattern=*hosts* match_type=both
-result|/etc/hosts|file
-result|/etc/apparmor.d/abstractions/hosts_access|file
-result|/etc/cloud/templates/hosts.debian.tmpl|file
-truncated|none|visited=1806|hashed=0|skipped_unreadable=0|skipped_symlink=807|skipped_not_regular=0|skipped_oversize=0|skipped_network_mount=0
-total_matches|3
-[result_status] UNDECLARED / UNKNOWN
+== action=search_dir root=/etc pattern=*hosts* kinds=both
+match|/etc/apparmor.d/abstractions/hosts_access|file|000000000000003f:0000000000018283|507|1783964626|system
+extents|000000000000003f:0000000000018283|ok|1|0:26035077120:4096:-
+volume|/|overlay|complete|none|extents=collected|entries=1219
+coverage|partial|slices=1|prior_gaps=0|consistency=not_a_snapshot|load_busy=none|load_unchecked=none
+cursor|fsv1.1.70f4f118f4c777fd.3acd3490d37cbc08.fs1:MAW33Dt9A5Gcw3HptgWFeDJLQtpaXRVOsnoI9o0R48XnUcv0PMUd6bAMNy373hwyHUlyIae+uFmb3ZE=.3715c7249555ab0944cc38ebcb24ca59
+search|ok|none|bytes|seq=0|q=0e4f4a4b|links_skipped=567
+[result_status] CONSTRAINED / PARTIAL
 
 == action=get_version_info path=/bin/ls
 error|version info extraction is not supported on this platform
 [result_status] UNDECLARED / UNKNOWN
 [rc] 1
 
-== action=search_content path=/etc/hosts pattern=localhost
-match|1|127.0.0.1	localhost
-match|2|::1	localhost ip6-localhost ip6-loopback
-total_matches|2
+== action=search_content path=/etc/debian_version pattern=sid
+match|1|forky/sid
+total_matches|1
 [result_status] UNDECLARED / UNKNOWN
 
-== action=replace path=/tmp/yuzu_capture_vySwPCm6/yuzu_capture_tmp.txt search=yuzu-capture replace=yuzu-replaced
+== action=replace path=/tmp/yuzu_capture_files/yuzu_capture_tmp.txt search=yuzu-capture replacement=yuzu-replaced
 replacements_made|2
-file_size_before|37
-file_size_after|13
+file_size_before|34
+file_size_after|36
 [result_status] UNDECLARED / UNKNOWN
 
-== action=write_content path=/tmp/yuzu_capture_vySwPCm6/yuzu_capture_tmp.txt content="yuzu-capture written" overwrite=true
+== action=write_content path=/tmp/yuzu_capture_files/yuzu_capture_tmp.txt content="yuzu-capture written" overwrite=true
 status|ok
 bytes_written|20
-path|/tmp/yuzu_capture_vySwPCm6/yuzu_capture_tmp.txt
+path|/tmp/yuzu_capture_files/yuzu_capture_tmp.txt
 [result_status] UNDECLARED / UNKNOWN
 
-== action=append path=/tmp/yuzu_capture_vySwPCm6/yuzu_capture_tmp.txt content="yuzu-capture appended"
+== action=append path=/tmp/yuzu_capture_files/yuzu_capture_tmp.txt content="yuzu-capture appended"
 status|ok
 bytes_appended|22
-total_size|20
+total_size|42
 [result_status] UNDECLARED / UNKNOWN
 
-== action=delete_lines path=/tmp/yuzu_capture_vySwPCm6/yuzu_capture_tmp.txt start_line=1 end_line=1
+== action=delete_lines path=/tmp/yuzu_capture_files/yuzu_capture_tmp.txt start_line=1 end_line=1
 lines_deleted|1
 total_lines_before|2
 total_lines_after|1
