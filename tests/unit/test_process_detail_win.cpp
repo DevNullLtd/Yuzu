@@ -497,3 +497,24 @@ TEST_CASE("format_sid: bytes that are not exactly one SID are refused", "[proces
     miscounted[1] = 2;
     CHECK_FALSE(format_sid(miscounted).has_value());
 }
+
+TEST_CASE("windows list: each row keeps its own owner or cause, and refusals are summed",
+          "[process_detail][agent]") {
+    const auto buf = snapshot({{.pid = 10}, {.pid = 11}, {.pid = 12}, {.pid = 13}});
+    const auto list = yuzu::shared::assemble_windows_list(walk(buf), [](std::uint32_t pid) {
+        auto facts = good_facts();
+        if (pid == 11)
+            set_owner(facts, sid_bytes(5, {21, 1004336348, 1177238915, 682003330, 1001}));
+        else if (pid == 12)
+            facts.token_err = 5;
+        else if (pid == 13)
+            facts.owner_err = 5;
+        return facts;
+    });
+    REQUIRE(list.rows.size() == 4);
+    CHECK(got(list.rows[0].owner_sid) == "S-1-5-18");
+    CHECK(got(list.rows[1].owner_sid) == "S-1-5-21-1004336348-1177238915-682003330-1001");
+    CHECK(cause(list.rows[2].owner_sid) == FieldCause::permission_denied);
+    CHECK(cause(list.rows[3].owner_sid) == FieldCause::permission_denied);
+    CHECK(list.refused == 2);
+}
