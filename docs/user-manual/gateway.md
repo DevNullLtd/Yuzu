@@ -2675,9 +2675,10 @@ read "What can still be lost" below before you rely on it.
 - **Limits on retrying.** Only the 10 minute TTL limits a retry after a failure that says nothing
   about the event (a refused or lost connection, a stream limit). After 8 tries that ended in a
   timeout, an `acknowledged=false` answer, or an error status that is not a request fault (for example
-  `INTERNAL`), counted only while the node delivered some other forward in the last 30 seconds, the
+  `INTERNAL`), counted only while some upstream call succeeded in the last 30 seconds (a heartbeat, a
+  notify, a registration or any forward, not only a Guardian one), the
   event ends as `lost{reason="attempts"}`: a frame the server never takes ends in a minute or two at the default timeout
-  instead of holding its agent's queue until the TTL. With nothing delivering (an outage, or a server
+  instead of holding its agent's queue until the TTL. With nothing succeeding (an outage, or a server
   that answers everything the same way) the limit does not apply and only the TTL does. A send worker that dies without a result is retried once, then the event
   ends as `lost{reason="crashed"}`; an upstream restart with the send in flight counts toward the
   same limit of two. A send gets the `upstream_rpc_timeout_ms` the other calls get; a worker still
@@ -2766,8 +2767,10 @@ written by the VM, and whether it contains the held frames has not been checked.
   refused at a full store, or refused by the server as a bad request or after repeated errors.
 - **Delivered means the server answered `acknowledged=true`, not that it stored the event.**
   Until a later release, the server can acknowledge an event it did not store: a payload it
-  cannot read, an empty rule id, a detail field that is too large, a store error, a frame that is
-  not a Guardian event, or a server with no Guardian store wired. The gateway counts these as
+  cannot read, an empty rule id, a store error, an event whose id collides with a stored event
+  that has different fields, a `__guard__` frame whose action is not `event`, a frame that is
+  not a Guardian event, or a server with no Guardian store wired. (A detail field that is too
+  large is not one of these: the server clears that field and stores the event.) The gateway counts these as
   `delivered`, so `delivered_total` is an upper bound on what the server holds.
 - An event the agent has already handed to the gateway is gone from the agent. Nothing in the agent
   re-sends it after the gateway node dies; that is not covered by the hold.
