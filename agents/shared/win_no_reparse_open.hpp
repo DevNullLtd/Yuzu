@@ -236,9 +236,9 @@ inline NoReparseHandle open_volume_root(wchar_t drive_letter) {
 /// The one NtCreateFile call: `relative` resolved from the held directory `root` with
 /// OBJ_DONT_REPARSE. `access`, `share_access`, `disposition` and `create_options` are NtCreateFile's.
 /// The status mapping is the file banner's.
-[[nodiscard]] inline NoReparseOpenResult open_relative(HANDLE root, const std::wstring& relative,
-                                                       ACCESS_MASK access, ULONG share_access,
-                                                       ULONG disposition, ULONG create_options) {
+[[nodiscard]] inline NoReparseOpenResult
+open_relative(HANDLE root, const std::wstring& relative, ACCESS_MASK access, ULONG share_access,
+              ULONG disposition, ULONG create_options, PSECURITY_DESCRIPTOR security = nullptr) {
     NoReparseOpenResult result;
 
     const NtCreateFileFn nt_create_file = resolve_ntcreatefile();
@@ -265,6 +265,7 @@ inline NoReparseHandle open_volume_root(wchar_t drive_letter) {
     attrs.RootDirectory = root;
     attrs.ObjectName = &name;
     attrs.Attributes = kObjCaseInsensitive | kObjDontReparse;
+    attrs.SecurityDescriptor = security; // used by a create only
 
     HANDLE raw = INVALID_HANDLE_VALUE;
     IO_STATUS_BLOCK iosb{};
@@ -398,13 +399,13 @@ open_file_no_reparse(const std::wstring& path,
 /// Open or create (`disposition`: kFileOpen, kFileCreate) the single name `leaf` inside the held
 /// directory `dir`, no reparse point followed. A leaf reparse point opens as itself when
 /// `create_options` has FILE_OPEN_REPARSE_POINT. A name that is not one component is `refused`.
-[[nodiscard]] inline NoReparseOpenResult open_in_dir(HANDLE dir, const std::wstring& leaf,
-                                                     ACCESS_MASK access, ULONG share_access,
-                                                     ULONG disposition, ULONG create_options) {
+[[nodiscard]] inline NoReparseOpenResult
+open_in_dir(HANDLE dir, const std::wstring& leaf, ACCESS_MASK access, ULONG share_access,
+            ULONG disposition, ULONG create_options, PSECURITY_DESCRIPTOR security = nullptr) {
     if (!is_single_name(leaf))
         return {};
     return no_reparse_detail::open_relative(dir, leaf, access, share_access, disposition,
-                                            create_options);
+                                            create_options, security);
 }
 
 /// Rename the open `file` (DELETE access) to `leaf` inside the held directory `dir`, replacing a

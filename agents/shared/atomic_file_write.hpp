@@ -110,6 +110,8 @@
 #include <win_no_reparse_open.hpp> // open_in_dir, rename_in_dir: the held-parent writes
 #include <wtf8.hpp>                // a leaf name is WTF-8, as the walker spells it
 #include <cstddef>
+#include <memory>
+#include <sddl.h>
 #include <vector>
 #endif
 
@@ -925,6 +927,123 @@ private:
             .warning = std::move(warning)};
 }
 
+/// The Windows leg of append_at.
+[[nodiscard]] inline HeldWrite append_at(void* parent, const std::string& leaf,
+                                         std::string_view bytes, bool newline,
+                                         const HeldWriteOptions& opts = {}) {
+    namespace nt = yuzu::win::no_reparse_detail;
+    const auto name = detail::wide_leaf(leaf);
+    if (!name)
+        return {.outcome = WriteOutcome::invalid};
+    // FILE_APPEND_DATA without FILE_WRITE_DATA: every write lands at the end of the file.
+    const auto opened = yuzu::win::open_in_dir(
+        parent, *name,
+        FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE | (newline ? FILE_READ_DATA : 0),
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nt::kFileOpen,
+        nt::kFileNonDirectoryFile | nt::kFileOpenReparsePoint | nt::kFileSynchronousIoNonalert);
+    if (opened.status != yuzu::win::NoReparseOpen::ok)
+        return {.outcome = detail::outcome_of_status(opened.nt_status)};
+    const HANDLE file = opened.file.get();
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(file, &info))
+        return {.outcome = WriteOutcome::io};
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        return {.outcome = WriteOutcome::link};
+    const std::uint64_t old =
+        (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    char last = '\n';
+    if (newline && old > 0) {
+        OVERLAPPED at{};
+        at.Offset = static_cast<DWORD>(old - 1);
+        at.OffsetHigh = static_cast<DWORD>((old - 1) >> 32);
+        DWORD n = 0;
+        if (!ReadFile(file, &last, 1, &n, &at) || n != 1)
+            return {.outcome = WriteOutcome::io};
+    }
+    if (std::chrono::steady_clock::now() >= opts.stop_at)
+        return {.outcome = WriteOutcome::not_committed};
+
+    constexpr auto kNever = (std::chrono::steady_clock::time_point::max)();
+    std::uint64_t separator = 0;
+    std::uint64_t done = 0;
+    WriteOutcome o = last == '\n' ? WriteOutcome::written
+                                  : detail::write_chunks(file, "\n", kNever, separator);
+    if (o == WriteOutcome::written)
+        o = detail::write_chunks(file, bytes, kNever, done);
+    if (o == WriteOutcome::written && !FlushFileBuffers(file))
+        o = WriteOutcome::io;
+    if (o != WriteOutcome::written && separator + done > 0)
+        o = WriteOutcome::partial;
+    return {.outcome = o, .bytes_written = done, .size = old + separator + done};
+}
+
+/// The Windows leg of create_file_exclusive_at.
+[[nodiscard]] inline HeldWrite create_file_exclusive_at(void* parent, const std::string& leaf,
+                                                        std::string_view bytes,
+                                                        const HeldWriteOptions& opts = {}) {
+    namespace nt = yuzu::win::no_reparse_detail;
+    const auto name = detail::wide_leaf(leaf);
+    if (!name)
+        return {.outcome = WriteOutcome::invalid};
+    if (!opts.create) {
+        const auto probe = yuzu::win::open_in_dir(
+            parent, *name, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nt::kFileOpen,
+            nt::kFileOpenReparsePoint | nt::kFileSynchronousIoNonalert);
+        if (probe.status == yuzu::win::NoReparseOpen::ok)
+            return {.outcome = WriteOutcome::exists};
+        return {.outcome = detail::outcome_of_status(probe.nt_status)};
+    }
+    if (std::chrono::steady_clock::now() >= opts.stop_at)
+        return {.outcome = WriteOutcome::not_committed};
+    const auto created = yuzu::win::open_in_dir(
+        parent, *name, FILE_GENERIC_WRITE | DELETE | SYNCHRONIZE, FILE_SHARE_READ, nt::kFileCreate,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+    if (created.status != yuzu::win::NoReparseOpen::ok)
+        return {.outcome = detail::outcome_of_status(created.nt_status)};
+    const HANDLE file = created.file.get();
+    detail::DeleteGuard made(file);
+    std::uint64_t done = 0;
+    if (const auto o = detail::write_chunks(file, bytes, opts.stop_at, done);
+        o != WriteOutcome::written)
+        return {.outcome = o};
+    if (!FlushFileBuffers(file))
+        return {.outcome = WriteOutcome::io};
+    made.dismiss();
+    return {.outcome = WriteOutcome::written, .bytes_written = done, .size = done};
+}
+
+/// The Windows leg of make_temp_at: the owner-only DACL goes on at the create, so the entry is at
+/// no moment open to anyone else.
+[[nodiscard]] inline HeldWrite make_temp_at(void* parent, const std::string& prefix,
+                                            const std::string& suffix, bool directory, bool keep,
+                                            const HeldWriteOptions& opts = {}) {
+    namespace nt = yuzu::win::no_reparse_detail;
+    std::string name = prefix + detail::temp_suffix() + suffix;
+    const auto wide = detail::wide_leaf(name);
+    if (!wide)
+        return {.outcome = WriteOutcome::invalid};
+    if (std::chrono::steady_clock::now() >= opts.stop_at)
+        return {.outcome = WriteOutcome::not_committed};
+    PSECURITY_DESCRIPTOR raw = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;OW)", SDDL_REVISION_1,
+                                                              &raw, nullptr))
+        return {.outcome = WriteOutcome::io};
+    const std::unique_ptr<void, decltype(&LocalFree)> owner_only(raw, &LocalFree);
+    const auto created = yuzu::win::open_in_dir(
+        parent, *wide,
+        (directory ? FILE_LIST_DIRECTORY : FILE_GENERIC_WRITE) | DELETE | SYNCHRONIZE, 0,
+        nt::kFileCreate,
+        (directory ? nt::kFileDirectoryFile : nt::kFileNonDirectoryFile) |
+            nt::kFileSynchronousIoNonalert,
+        owner_only.get());
+    if (created.status != yuzu::win::NoReparseOpen::ok)
+        return {.outcome = detail::outcome_of_status(created.nt_status)};
+    detail::DeleteGuard made(created.file.get()); // keep == false: deleted by handle here
+    if (keep)
+        made.dismiss();
+    return {.outcome = WriteOutcome::written, .name = std::move(name)};
+}
 #endif
 
 } // namespace yuzu::shared

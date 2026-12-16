@@ -468,4 +468,32 @@ TEST_CASE("WriteAt: a refused write leaves the target and no temp", "[filesystem
     CHECK(held.entries() == 2);
 }
 
+TEST_CASE("WriteAt: append, exclusive create and temp creation in a held directory",
+          "[filesystem][write_at]") {
+    const Held held;
+    const auto appended = yuzu::shared::append_at(held.dir.get(), "t", "more", true);
+    CHECK(appended.outcome == WriteOutcome::written);
+    CHECK(appended.size == 13);
+    CHECK(held.get("t") == "ORIGINAL\nmore");
+    CHECK(yuzu::shared::append_at(held.dir.get(), "absent", "x", true).outcome ==
+          WriteOutcome::not_found);
+
+    CHECK(yuzu::shared::create_file_exclusive_at(held.dir.get(), "t", "NEW").outcome ==
+          WriteOutcome::exists);
+    CHECK(yuzu::shared::create_file_exclusive_at(held.dir.get(), "n", "NEW", {.stop_at = {}})
+              .outcome == WriteOutcome::not_committed);
+    CHECK(held.entries() == 1);
+    CHECK(yuzu::shared::create_file_exclusive_at(held.dir.get(), "n", "NEW").outcome ==
+          WriteOutcome::written);
+    CHECK(held.get("n") == "NEW");
+
+    for (const bool directory : {false, true}) {
+        const auto got = yuzu::shared::make_temp_at(held.dir.get(), "pre-", ".suf", directory, true);
+        REQUIRE(got.outcome == WriteOutcome::written);
+        CHECK(fs::is_directory(held.root / got.name) == directory);
+        CHECK(yuzu::shared::make_temp_at(held.dir.get(), "pre-", "", directory, false).outcome ==
+              WriteOutcome::written);
+    }
+    CHECK(held.entries() == 4);
+}
 #endif
