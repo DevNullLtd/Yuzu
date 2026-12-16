@@ -23183,6 +23183,10 @@ TEST_CASE("MCP get_execution_targets: an unwired gate or tracker fails closed",
     const auto answer = rig.call({{"execution_id", id}});
     REQUIRE(answer.contains("error"));
     CHECK(answer.at("error").at("code") == kInternalError);
+    const auto& data = answer.at("error").at("data");
+    CHECK_FALSE(data.at("correlation_id").get<std::string>().empty());
+    // An unwired gate cannot succeed on a retry; a missing tracker answers as a store fault does.
+    CHECK(data.at("retry_after_ms") == (no_gate ? nlohmann::json() : nlohmann::json(5000)));
     CHECK(answer.dump().find("agent-secret") == std::string::npos);
     CHECK(rig.ts.audit_log.empty());
 }

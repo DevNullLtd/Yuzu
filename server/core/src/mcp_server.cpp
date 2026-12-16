@@ -18259,7 +18259,8 @@ McpServer::HandlerFn McpServer::build_handler(
             if (tool_name == "get_execution_targets") {
                 if (!fleet_read_fn_) {
                     spdlog::error("get_execution_targets: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    // No retry hint: the gate is wired once at construction.
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
