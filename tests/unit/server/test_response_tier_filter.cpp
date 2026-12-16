@@ -581,7 +581,7 @@ TEST_CASE("response.forensics.read detail: rows, plugins and a closed surface to
 // Option B: interaction's stored rows are Forensics-tier by one catalogue flag, so serving one is a
 // Forensics read -- counted, named and audited on the same verb as every other Forensics plugin.
 // Over the set the server derives from the real catalogue, not a hand-made one. Not a [pg] case:
-// those skip on the lanes and on braga, which would leave CI's pg shard as the first run.
+// those skip without a database, which would leave CI's pg shard as the first run.
 TEST_CASE("response.forensics.read: a served interaction row is counted and named over the real "
           "catalogue",
           "[server][responses][security][forensics][audit]") {
