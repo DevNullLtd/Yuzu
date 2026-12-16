@@ -34,7 +34,7 @@ The H7 control (`ws13-0-h7-control.md`) adds a subdirectory, `h7-control/`, in t
 (`run-F1-dns-113312` to `run-F1-dns-125712`, 113 to 116 files each), the driver script and the driver logs, and
 two manifests, `tarballs.sha256` (the ten tarballs) and `h7-control.files.sha256` (every other file in that
 subdirectory). It is the same kind of copy as the rest: **same machine, no off-host copy**, unscrubbed, and
-`../tarballs.sha256` does not cover it. To check it, run `sha256sum -c tarballs.sha256` from inside `h7-control/`.
+`../tarballs.sha256` does not cover it. To check it, run `sha256sum -c tarballs.sha256` and `sha256sum -c h7-control.files.sha256` from inside `h7-control/` (the second lists every other file there; a run's own files are in its `*.files.sha256`).
 
 ## What is not archived, and what a reader cannot do
 
