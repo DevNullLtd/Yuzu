@@ -1533,7 +1533,7 @@ place, **Hardware** and **Software**, each its own page:
     documented inputs, each of default, description and choices is kept only where the plugin's
     definitions agree on it (a dropped description is empty); an input is marked required only if
     all of them require it, and one that only some declare has no default. Among the built-in
-    definitions this applies to `echo.sql`, `filesystem.get_version_info`, `filesystem.replace`
+    definitions this applies to `echo.sql`, `files.get_version_info`, `files.replace`
     and `windows_updates.patch_connectivity`. On the Actions tab, a plugin with more than 500
     enabled definitions uses the built-in documentation, as do the plugins after it.
 

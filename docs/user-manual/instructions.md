@@ -1414,7 +1414,7 @@ Dispatches the instruction definition to agents. Requires `Execution:Execute` pe
   "command_id": "filesystem-a1b2c3",
   "execution_id": "exec-d4e5f6",
   "agents_reached": 3,
-  "definition_id": "filesystem.exists"
+  "definition_id": "crossplatform.files.exists"
 }
 ```
 
@@ -1426,7 +1426,7 @@ Dispatches the instruction definition to agents. Requires `Execution:Execute` pe
 ```bash
 curl -s -b cookies.txt \
   -H "Origin: http://localhost:8080" \
-  -X POST http://localhost:8080/api/instructions/filesystem.exists/execute \
+  -X POST http://localhost:8080/api/instructions/crossplatform.files.exists/execute \
   -H "Content-Type: application/json" \
   -d '{"params":{"path":"C:\\Windows"}}'
 ```

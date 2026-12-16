@@ -1284,17 +1284,17 @@ Each SBOM names its file and records its SHA-256, and lists the vcpkg libraries 
 
 **What to do.** Nothing for existing exports. Before relying on XLSX at scale, check that the data volume has the headroom, or lower `--inventory-export-max-bytes`.
 
-## ⚠️ Breaking: regex `replace` is limited to 64 KiB files, regex `search` skips long lines, and `ioc.check` accepts at most 100 domains
+## ⚠️ Breaking: regex `replace` is limited to 64 KiB files, regex `search_content` skips long lines, and `ioc.check` accepts at most 100 domains
 
-**In short.** Affected: any script, instruction or agentic worker that runs `filesystem.replace` with `regex=true` on a file over 64 KiB, relies on `filesystem.search` with `regex=true` seeing every line, sends more than 100 `domains` to `ioc.check`, or reads Windows `ioc.check` domain results as clean (they can now be constrained, meaning unknown). Agents on the new build refuse or skip these where the old build ran them.
+**In short.** Affected: any script, instruction or agentic worker that runs `files.replace` with `regex=true` on a file over 64 KiB, relies on `files.search_content` with `regex=true` seeing every line, sends more than 100 `domains` to `ioc.check`, or reads Windows `ioc.check` domain results as clean (they can now be constrained, meaning unknown). Agents refuse or skip these as described below.
 
 **What changed.**
 
-- **`filesystem.replace`, `regex=true`.** A file over 64 KiB (65,536 bytes) is refused with `error|regex replace refused: file exceeds 65536 bytes (use a literal search)` and rc 1; the file is not changed. The old limit was the 100 MiB file cap.
-- **`filesystem.search`, `regex=true`.** A line over 64 KiB is not searched. It is reported as `skipped|<line number>|line exceeds regex limit (65536 bytes)` and the search continues. The `total_matches` count covers only the lines that were searched.
+- **`files.replace`, `regex=true`.** A file over 64 KiB (65,536 bytes) is refused with `error|regex replace refused: file exceeds 65536 bytes (use a literal search)` and rc 1; the file is not changed.
+- **`files.search_content`, `regex=true`.** A line over 64 KiB is not searched. It is reported as `skipped|<line number>|line exceeds regex limit (65536 bytes)` and the search continues. The `total_matches` count covers only the lines that were searched.
 - **`ioc.check`.** More than 100 entries in `domains` are refused whole: one `error|domains|false|Too many domains (N, max 100)` row, rc 1, no header row and no check of any kind (IPs, hashes, paths and ports in the same call are not checked either). The old build accepted any number.
 - **Windows `ioc.check` `domains`.** An unreadable DNS resolver cache is now a **constrained / partial** result (`windows:ioc:dns_cache_unreadable`, row detail `DNS resolver cache could not be read`) instead of `Not in DNS cache`. Some Windows 11 builds (seen on build 26200) return failure from the cache API on every call, so every domain answer there is now constrained. Constrained means the cache is UNKNOWN, not clean; do not read it as a negative. A distinct token for an API that is unsupported on a build is not provided: a permanent failure cannot be told from a transient one.
-- Literal (non-regex) `replace` and `search` are unchanged.
+- Literal (non-regex) `replace` and `search_content` have no line limit.
 
 **This is a size limit, not a safety bound.** A regex over a long subject can still overflow the agent's stack with the standard library's engine, well under 64 KiB; a linear-time engine is the real fix and is tracked in issue #3866.
 
@@ -1302,7 +1302,7 @@ Each SBOM names its file and records its SHA-256, and lists the vcpkg libraries 
 
 **Who is affected.** Callers that regex-replace large files, regex-search files with very long lines (minified or single-line data), or batch more than 100 domains into one `ioc.check`.
 
-**What to do.** For a large file use a literal replace, or split the work. For `search`, read the `skipped|` rows and fall back to a literal search for those lines. For `ioc.check`, send the domains in batches of at most 100 and treat a rc 1 `Too many domains` row as an error, not an empty result.
+**What to do.** For a large file use a literal replace, or split the work. For `search_content`, read the `skipped|` rows and fall back to a literal search for those lines. For `ioc.check`, send the domains in batches of at most 100 and treat a rc 1 `Too many domains` row as an error, not an empty result.
 
 ## ⚠️ Breaking: agent plugin result rows neutralise `|`, CR and LF, and the `network_config` proxy row redacts credentials (WP11)
 
@@ -6713,7 +6713,7 @@ section has the per-route reference including the `503` shape and the `rerun` es
 ## Behaviour change: Destructive-class dispatch now requires explicit `agent_ids` on REST and MCP (#3685)
 
 17 `plugin.action` pairs are classified `Destructive` in the command catalogue: `echo.purge_source`,
-`echo.rollup`, `filesystem.delete_lines`, `registry.delete_value`, `registry.delete_key`,
+`echo.rollup`, `files.delete_lines`, `registry.delete_value`, `registry.delete_key`,
 `storage.clear`, `content_dist.stage`, `content_dist.execute_staged`, `content_dist.cleanup`,
 `content_dist.upload_file`, `tags.clear`, `script_exec.exec`, `script_exec.powershell`,
 `script_exec.bash`, `http_client.download`, `certificates.delete`, and `quarantine.quarantine`
@@ -9256,7 +9256,7 @@ succeeded may now be refused.
 Every dispatchable `plugin.action` pair now carries a compiled `ExecuteGate`
 (`None`/`AdminOrApproval`/`AlwaysApproval`), derived strictest-wins from every shipped
 `InstructionDefinition` targeting that pair. **42 pairs are gated** as of this release —
-including every `script_exec.*` action, `filesystem.delete_lines`/`.write_content`/`.replace`,
+including every `script_exec.*` action, `files.delete_lines`/`.write_content`/`.replace`,
 `registry.set_value`/`.delete_key`/`.delete_value`, `interaction.*`, `network_actions.*`,
 `wol.*`, `quarantine.quarantine`/`.unquarantine`/`.whitelist`, `rdp_control.set_state`,
 `certificates.delete`, `storage.*`, `tags.clear`, `discovery.scan_subnet`, `chargen.chargen_start`,

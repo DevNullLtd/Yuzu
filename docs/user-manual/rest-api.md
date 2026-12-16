@@ -4701,7 +4701,7 @@ The request body is required: send `{}` when you have no `agent_ids`, `scope` or
     "command_id": "echo-3f2a...",
     "execution_id": "ex-91c0...",
     "agents_reached": 3,
-    "definition_id": "filesystem.exists"
+    "definition_id": "crossplatform.files.exists"
   },
   "meta": { "api_version": "v1" }
 }
@@ -4715,7 +4715,7 @@ The request body is required: send `{}` when you have no `agent_ids`, `scope` or
     "status": "pending_approval",
     "approval_id": "a1b2c3...",
     "approval_mode": "role-gated",
-    "definition_id": "filesystem.exists"
+    "definition_id": "crossplatform.files.exists"
   },
   "meta": { "api_version": "v1" }
 }
@@ -14805,7 +14805,7 @@ must be a JSON object; anything else is `400`.
 
 **Destructive-class capabilities require explicit, non-empty `agent_ids` — broadcast and `scope`
 fan-out are refused (#3685).** The command catalogue currently classifies 21 `plugin.action` pairs
-`Destructive` (e.g. `echo.purge_source`, `filesystem.delete_lines`, `registry.delete_key`); dispatching
+`Destructive` (e.g. `echo.purge_source`, `files.delete_lines`, `registry.delete_key`); dispatching
 any of them with `agent_ids` omitted or empty, or with `scope` present at all — including
 `"__all__"` — is refused **before** the command reaches an agent. This is a narrower carve-out
 than the general targeting rule two paragraphs above: for an ordinary (non-Destructive) row,
@@ -15314,7 +15314,7 @@ agents reached" (`503`).
 {
   "command_id": "plugin-hexid",
   "agents_reached": 3,
-  "definition_id": "filesystem.exists"
+  "definition_id": "crossplatform.files.exists"
 }
 ```
 
