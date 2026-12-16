@@ -18,9 +18,9 @@
  * The store serialises calls, not transactions: a caller that spans calls with BEGIN ... COMMIT
  * keeps its own lock around them. Closing or ending a store rolls an open transaction back.
  *
- * Only close() checkpoints a WAL database. Destroying a store, request_stop() or giving up on a
- * call closes the connection without a checkpoint and leaves the -wal file for the next open. A
- * checkpoint already running when close() gives up is not cut.
+ * Only close() checkpoints a WAL database, as a step of its own that leaves the -wal file empty.
+ * Destroying a store, request_stop() or giving up on a call closes the connection without a
+ * checkpoint and leaves the -wal file as it is for the next open.
  *
  * Threads: exec, wal_bytes, close and request_stop may be called from any thread. Moving or
  * destroying the object while another thread is inside one of them is not allowed.
@@ -90,7 +90,9 @@ struct StoreResult {
 
 struct StoreClosed {
     BoundedStatus status = BoundedStatus::Rejected;
-    int sqlite_rc = 0; ///< SQLite's answer to the close, when Completed
+    /// When Completed: SQLite's answer to the checkpoint if that failed (SQLITE_BUSY: another
+    /// connection held the database), else to the close.
+    int sqlite_rc = 0;
 };
 
 struct StoreSize {
@@ -119,8 +121,8 @@ public:
     [[nodiscard]] StoreResult exec(std::string_view sql, std::span<const StoreValue> params,
                                    StoreLimits limits, std::chrono::milliseconds deadline);
 
-    /// Closes the connection and waits for the worker to finish with it. A Completed close leaves
-    /// no worker; later calls are Rejected. SQLite does not report a checkpoint that failed here.
+    /// Rolls back, checkpoints, closes the connection and waits for the worker to finish with it.
+    /// A Completed close leaves no worker; later calls are Rejected.
     [[nodiscard]] StoreClosed close(std::chrono::milliseconds deadline);
 
     /// Ends a waiting caller's wait (TimedOut), refuses later calls and tells the worker to close

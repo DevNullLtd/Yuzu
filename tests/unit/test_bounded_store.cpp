@@ -366,7 +366,7 @@ TEST_CASE("bounded store: a commit that landed before the caller gave up is kept
         CHECK(count(again, "SELECT count(*) FROM t") == 1);
         REQUIRE(again.close(30s).status == BoundedStatus::Completed);
     }
-    CHECK(!std::filesystem::exists(wal)); // a healthy close checkpoints and removes it
+    CHECK(std::filesystem::file_size(wal) == 0); // a healthy close checkpoints and empties it
 }
 
 TEST_CASE("bounded store: a running statement is cut through the progress handler",
@@ -613,4 +613,30 @@ TEST_CASE("bounded store: the longest deadline is not an already spent one",
     const StoreResult result = store.exec("SELECT 1", {}, kAll, std::chrono::milliseconds::max());
     CHECK(result.status == BoundedStatus::Completed);
     CHECK(result.rows.size() == 1);
+}
+
+TEST_CASE("bounded store: close checkpoints past an open transaction and reports a checkpoint "
+          "that cannot finish",
+          "[bounded_store][agent]") {
+    Scratch scratch;
+    const std::string path = scratch.path("a.db");
+    const auto wal = scratch.root / "a.db-wal";
+    {
+        BoundedStore store = scratch.opened(path);
+        ok(store, "PRAGMA journal_mode=WAL");
+        ok(store, "CREATE TABLE t(v)");
+        ok(store, "BEGIN IMMEDIATE");
+        ok(store, "INSERT INTO t VALUES(1)");
+        const auto closed = store.close(30s);
+        CHECK(closed.status == BoundedStatus::Completed);
+        CHECK(closed.sqlite_rc == SQLITE_OK);
+        CHECK(std::filesystem::file_size(wal) == 0);
+    }
+    BoundedStore store = scratch.opened(path);
+    CHECK(count(store, "SELECT count(*) FROM t") == 0);
+    ok(store, "INSERT INTO t VALUES(2)");
+    const WriteLock lock{path};
+    const auto closed = store.close(30s);
+    CHECK(closed.status == BoundedStatus::Completed);
+    CHECK(closed.sqlite_rc == SQLITE_BUSY);
 }

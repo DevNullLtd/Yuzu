@@ -27,13 +27,10 @@ namespace yuzu::agent {
 namespace {
 
 struct CloseDb {
-    const std::atomic<bool>* abandoned;
     std::shared_ptr<std::atomic<int>> close_rc;
     void operator()(sqlite3* db) const noexcept {
-        // Only close() lets SQLite checkpoint here (NO_CKPT_ON_CLOSE is set from the open), and not
-        // for a caller that has given up on it. Closing rolls a transaction back.
-        if (abandoned->load())
-            sqlite3_db_config(db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
+        // Closing never checkpoints (NO_CKPT_ON_CLOSE, set at the open); it rolls a transaction
+        // back. close() runs its checkpoint as a step of its own.
         close_rc->store(sqlite3_close_v2(db));
     }
 };
@@ -86,6 +83,15 @@ int wait_while_busy(void* context, int attempts) noexcept {
     return connection->abandoned->load() ? 0 : 1;
 }
 
+/// Sets the connection up for the call that is about to run, whose deadline is `until`.
+void begin_call(Connection& connection, std::shared_ptr<const detail::StoreHooks> hooks,
+                std::chrono::steady_clock::time_point until) {
+    connection.hooks = std::move(hooks);
+    connection.answer_by = until - kBusyAnswerMargin;
+    // Set for every call: a PRAGMA busy_timeout in an earlier one replaces the handler.
+    sqlite3_busy_handler(connection.db.get(), &wait_while_busy, &connection);
+}
+
 /// A job that runs `work` between the seam's hooks, unless the caller has given up meanwhile.
 /// `until` is the call's deadline.
 template <typename Work>
@@ -93,10 +99,7 @@ Worker::Job hooked(std::shared_ptr<const detail::StoreHooks> hooks,
                    std::chrono::steady_clock::time_point until, Work work) {
     return [hooks = std::move(hooks), until,
             work = std::move(work)](Connection& connection, const std::atomic<bool>& abandoned) {
-        connection.hooks = hooks;
-        connection.answer_by = until - kBusyAnswerMargin;
-        // Set for every call: a PRAGMA busy_timeout in an earlier one replaces the handler.
-        sqlite3_busy_handler(connection.db.get(), &wait_while_busy, &connection);
+        begin_call(connection, hooks, until);
         if (hooks && hooks->before)
             hooks->before();
         const int rc = abandoned.load() ? SQLITE_INTERRUPT : work(connection);
@@ -104,6 +107,14 @@ Worker::Job hooked(std::shared_ptr<const detail::StoreHooks> hooks,
             hooks->after(rc);
         return true;
     };
+}
+
+/// Moves the WAL into the database and empties it; SQLite's answer. A no-op outside WAL mode.
+int checkpoint(sqlite3* db) {
+    // SQLite refuses a checkpoint inside a transaction; closing would roll it back anyway.
+    if (!sqlite3_get_autocommit(db))
+        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+    return sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
 }
 
 struct OpenAnswer {
@@ -125,7 +136,7 @@ int open_on_worker(Connection& connection, const std::atomic<bool>& abandoned,
                       (options.no_follow ? SQLITE_OPEN_NOFOLLOW : 0);
     sqlite3* raw = nullptr;
     const int rc = sqlite3_open_v2(path.c_str(), &raw, flags, nullptr);
-    connection.db = {raw, CloseDb{&abandoned, std::move(close_rc)}};
+    connection.db = {raw, CloseDb{std::move(close_rc)}};
     if (rc != SQLITE_OK)
         return rc;
     sqlite3_db_config(raw, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
@@ -388,16 +399,20 @@ StoreClosed BoundedStore::close(std::chrono::milliseconds deadline) {
     try {
         if (!impl_)
             return out;
-        out.status = impl_->worker->run(from_now(deadline), [hooks = impl_->hooks](
-                                                                Connection& connection,
-                                                                const std::atomic<bool>&) {
-            if (hooks && hooks->before)
-                hooks->before();
-            sqlite3_db_config(connection.db.get(), SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 0, nullptr);
-            return false;
-        });
+        const auto until = from_now(deadline);
+        auto checkpointed = std::make_shared<int>(SQLITE_OK);
+        out.status = impl_->worker->run(
+            until, [hooks = impl_->hooks, until, checkpointed](Connection& connection,
+                                                               const std::atomic<bool>& abandoned) {
+                begin_call(connection, hooks, until);
+                if (hooks && hooks->before)
+                    hooks->before();
+                if (!abandoned.load())
+                    *checkpointed = checkpoint(connection.db.get());
+                return false;
+            });
         if (out.status == BoundedStatus::Completed)
-            out.sqlite_rc = impl_->close_rc->load();
+            out.sqlite_rc = *checkpointed != SQLITE_OK ? *checkpointed : impl_->close_rc->load();
     } catch (...) {
         out.status = BoundedStatus::Rejected;
     }
