@@ -9,7 +9,8 @@
 ## changed.
 ## Plugin: files | Actions: search, package_files, find_by_hash, and the actions on one path:
 ## exists, list_dir, file_hash, read, create_temp, create_temp_dir, get_acl, get_signature,
-## get_version_info. Those canonicalize their path to prevent traversal.
+## get_version_info. exists, list_dir, get_acl, get_signature and get_version_info canonicalize
+## their path; file_hash, read, create_temp and create_temp_dir follow no link in it.
 ##
 ## Dispatched under the FileRetrieval securable with AdminOrApproval, NOT the single-target
 ## Forensics securable, so a search can be sent to a group or the fleet. What it stores is read
