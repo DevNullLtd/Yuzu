@@ -100,10 +100,21 @@ TEST_CASE("imprint volumes: a macOS table keeps the system volume, refuses its d
     REQUIRE(p.ok);
     CHECK(mount_paths(p) == Strs{"/"});
     CHECK(reason_of(p, "/System/Volumes/Data") == "firmlinks_only");
-    CHECK(reason_of(p, "/System/Volumes/Update/mnt1") == "duplicate_mount");
+    CHECK(reason_of(p, "/System/Volumes/Update/mnt1") == "snapshot"); // disk3s1s1 names a snapshot
     CHECK(reason_of(p, "/dev") == "fstype_not_allowed");
     CHECK(p.units[0].prune ==
           Strs{"/System/Volumes/Data", "/System/Volumes/Update/mnt1", "/dev"});
+}
+
+TEST_CASE("imprint volumes: a removable macOS volume is indexed", "[imprint][volumes]") {
+    Mounts m;
+    m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1").add("/Volumes/card", "apfs", "1:3", "/", "/dev/disk5s1");
+    auto table = m.table();
+    for (auto& entry : table.entries)
+        entry.removable = entry.mount_point == "/Volumes/card";
+    const ImprintPlan p = plan_posix(table, Os::macos);
+    REQUIRE(p.ok);
+    CHECK(mount_paths(p) == Strs{"/", "/Volumes/card"});
 }
 
 TEST_CASE("imprint volumes: a volume with unstable file ids is named, not indexed", "[imprint][volumes]") {

@@ -90,7 +90,12 @@ struct ImprintPlan {
     ImprintPlan out;
     if (!table)
         return out;
-    const fs::VolumePlan plan = fs::build_plan(*table, "/", os);
+    // ADR-3019 D3: a removable volume is indexed while attached. The shared plan refuses one (a name search
+    // does not look there), so this plan is made without the removable mark.
+    yuzu::shared::MountTable mounts = *table;
+    for (auto& entry : mounts.entries)
+        entry.removable = false;
+    const fs::VolumePlan plan = fs::build_plan(mounts, "/", os);
     if (!plan.valid)
         return out;
     out.ok = true;
