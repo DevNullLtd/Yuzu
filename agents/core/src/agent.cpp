@@ -178,13 +178,13 @@ constexpr const char* kSessionMetadataKey = "x-yuzu-session-id";
 // claim below is unaffected — a TerminateProcess exit never reports SERVICE_STOPPED,
 // which IS the recovery-actions trigger condition.
 //
-// This two-watchdog analysis does NOT cover every hang: the reconnect loop's own inline
-// final-teardown block (trigger_engine_.stop() + the per-plugin shutdown() loop, see that
-// code) runs on run()'s own thread BETWEEN stop_requested_ being noticed and the ScopeExit
-// even arming its watchdog (W2) — if a plugin's shutdown() hangs there, run() never
-// returns, W2 never arms, and NEITHER watchdog catches it (external review, PR #3737).
-// Pre-existing, not introduced by this PR; tracked as #3756 item 5 (item 3 on that same
-// issue is the separate composition-aware-budget design work above), not fixed here.
+// The reconnect loop's own inline final-teardown block (the worker joins, trigger_engine_.stop()
+// and the per-plugin shutdown() loop, see that code) runs on run()'s own thread BETWEEN
+// stop_requested_ being noticed and the ScopeExit arming W2, so it arms a guard of its own,
+// scoped to that block: a plugin shutdown() that never returns ends in hard_exit(4) there. The
+// guard is cancelled when the block ends and the block is entered only on a final stop. It is a
+// third independent budget: on run()'s thread it composes sequentially with W2, so a
+// slow-but-finite stop can take longer than any one of them without a guard firing.
 //
 // Also unwatched by this analysis: the OTA self-stop path can race stop_mu_ against an
 // external trigger — a caller that blocks on the mutex is still bounded by ITS OWN
@@ -4815,6 +4815,9 @@ public:
 
                 // Only shutdown plugins on final exit — keep them loaded for reconnect
                 if (stop_requested_.load(std::memory_order_acquire)) {
+                    // Bounds this block, which runs before run()'s ScopeExit arms its own guard
+                    // (see kShutdownDeadlineGrace). Cancelled when the block ends.
+                    yuzu::agent::ShutdownDeadlineGuard teardown_watchdog{kShutdownDeadlineGrace};
                     // #1420 — the snapshot pump borrows a descriptor into
                     // `plugins_`; join it (and the other Run() workers) BEFORE
                     // shutting the plugins down and clearing the vector below,
