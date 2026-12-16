@@ -106,7 +106,11 @@ file ids are not stable (the FAT family, or any Windows volume that is not NTFS)
 is not fixed (`not_fixed`). A Windows volume reached only through a folder (`mounted_folder`) is not a drive
 of its own: it has no volume row, and the volume that holds the folder carries one `excluded` coverage row
 for it. A mount table the reader could not read whole, or one that holds more than 16,384 mounts, is not
-walked at all: the plan changes no row, and a volume it does not name is not reported detached.
+walked at all: the plan changes no row, and a volume it does not name is not reported detached. A Linux or
+macOS device indexes a removable volume while it is attached and keeps its entries after it is detached.
+
+**Proposed (ADR-3019 D3, not built):** a removable volume on Windows is indexed while it is attached. This
+build does not walk a Windows drive that is not fixed.
 
 **Exclusions.** Four categories are always excluded, have no setting and are each reported under their own
 reason: network mounts, cloud placeholders (a file or folder whose content is not on the device),
