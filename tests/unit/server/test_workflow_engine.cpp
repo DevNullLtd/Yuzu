@@ -553,39 +553,88 @@ TEST_CASE("WorkflowEngine: a permanent failure still obeys on_failure=continue",
 // refused step whatever the step's on_failure says (docs/user-manual/four-eyes.md "Who sees a
 // refusal"); the steps before it stay applied, the later ones are skipped with the token and are
 // never dispatched. An ordinary permanent failure under on_failure=continue is unchanged (above).
-TEST_CASE("WorkflowEngine: a stops_run refusal ends the run under on_failure=continue",
+TEST_CASE("WorkflowEngine: a stops_run refusal ends the run whatever on_failure says",
           "[workflow_engine][pg][execute][four_eyes]") {
     WORKFLOW_ENGINE(engine);
-    const std::string yaml = "kind: Workflow\nmetadata:\n  name: refusal-stops\nspec:\n  steps:\n"
+    // Every policy ends in the same place: the refusal's token, not the policy's own skip reason.
+    for (const std::string& policy :
+         {std::string("continue"), std::string("skip_remaining"), std::string("abort")}) {
+        CAPTURE(policy);
+        const std::string yaml =
+            "kind: Workflow\nmetadata:\n  name: refusal-stops-" + policy +
+            "\nspec:\n  steps:\n"
+            "    - instruction: inst-1\n"
+            "    - instruction: inst-2\n"
+            "      onFailure: " + policy + "\n"
+            "    - instruction: inst-3\n";
+        auto wf_id = *engine.create_workflow(yaml);
+
+        std::vector<std::string> dispatched;
+        StepDispatchFn fn = [&](const std::string& instruction_id, const std::string&,
+                                const std::string&) -> std::expected<std::string, StepDispatchError> {
+            dispatched.push_back(instruction_id);
+            if (instruction_id == "inst-2") {
+                StepDispatchError refused{"refused", /*permanent=*/true};
+                refused.stops_run = true;
+                refused.stop_reason = "second_person_required";
+                return std::unexpected(std::move(refused));
+            }
+            return std::string(R"({"status":"ok"})");
+        };
+        auto exec_result = engine.execute(wf_id, {"agent-1"}, fn);
+        REQUIRE(exec_result.has_value());
+        CHECK(dispatched == std::vector<std::string>{"inst-1", "inst-2"}); // inst-3 never dispatched
+        const auto exec = only_execution(engine, wf_id);
+        CHECK(exec.status == "failed");
+        REQUIRE(exec.step_results.size() == 3);
+        CHECK(exec.step_results[0].status == "success"); // the step before the refusal stays applied
+        CHECK(exec.step_results[1].status == "failed");
+        CHECK(exec.step_results[2].status == "skipped");
+        CHECK(nlohmann::json::parse(exec.step_results[2].result_json).value("reason", "") ==
+              "second_person_required");
+    }
+}
+
+// A foreach step that has one item refused (a retryable refusal does not end the expansion) and a
+// later item sent in the same attempt still stops the run: the step is left failed, whatever its
+// other items did. The refusal does not vanish because a later item succeeded.
+TEST_CASE("WorkflowEngine: a foreach item refused with stops_run stops the run though a later item "
+          "is sent",
+          "[workflow_engine][pg][execute][four_eyes]") {
+    WORKFLOW_ENGINE(engine);
+    const std::string yaml = "kind: Workflow\nmetadata:\n  name: refusal-foreach\nspec:\n  steps:\n"
                              "    - instruction: inst-1\n"
                              "    - instruction: inst-2\n"
+                             "      foreach: items\n"
                              "      onFailure: continue\n"
                              "    - instruction: inst-3\n";
     auto wf_id = *engine.create_workflow(yaml);
 
     std::vector<std::string> dispatched;
-    StepDispatchFn fn = [&](const std::string& instruction_id, const std::string&, const std::string&)
-        -> std::expected<std::string, StepDispatchError> {
-        dispatched.push_back(instruction_id);
-        if (instruction_id == "inst-2") {
-            StepDispatchError refused{"refused", /*permanent=*/true};
+    StepDispatchFn fn = [&](const std::string& instruction_id, const std::string&,
+                            const std::string& params) -> std::expected<std::string, StepDispatchError> {
+        if (instruction_id == "inst-1")
+            return std::string(R"({"items":["a","b"]})");
+        dispatched.push_back(instruction_id + ":" + params);
+        if (params == "\"a\"") {
+            StepDispatchError refused{"state unreadable", /*permanent=*/false};
             refused.stops_run = true;
-            refused.stop_reason = "second_person_required";
+            refused.stop_reason = "four_eyes_state_unknown";
             return std::unexpected(std::move(refused));
         }
         return std::string(R"({"status":"ok"})");
     };
-    auto exec_result = engine.execute(wf_id, {"agent-1"}, fn);
-    REQUIRE(exec_result.has_value());
-    CHECK(dispatched == std::vector<std::string>{"inst-1", "inst-2"}); // inst-3 never dispatched
+    REQUIRE(engine.execute(wf_id, {"agent-1"}, fn).has_value());
+    // Both items were tried (the refusal was retryable), step three never was.
+    CHECK(dispatched == std::vector<std::string>{"inst-2:\"a\"", "inst-2:\"b\""});
     const auto exec = only_execution(engine, wf_id);
     CHECK(exec.status == "failed");
     REQUIRE(exec.step_results.size() == 3);
-    CHECK(exec.step_results[0].status == "success"); // the step before the refusal stays applied
+    CHECK(exec.step_results[0].status == "success");
     CHECK(exec.step_results[1].status == "failed");
     CHECK(exec.step_results[2].status == "skipped");
     CHECK(nlohmann::json::parse(exec.step_results[2].result_json).value("reason", "") ==
-          "second_person_required");
+          "four_eyes_state_unknown");
 }
 
 TEST_CASE("WorkflowEngine: a retryable stops_run refusal is retried first, and stops the run only if "

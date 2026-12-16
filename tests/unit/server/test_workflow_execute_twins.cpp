@@ -1674,6 +1674,52 @@ TEST_CASE("workflow execute: a four-eyes refusal that a retry gets past does not
     CHECK(f.events.back() == "audit:success");
 }
 
+// A refusal that a retry got past on one step, then a refusal that stands on a later step: each is
+// audited at its own send, the run stops at the second, and the answer is the aborted class.
+TEST_CASE("workflow execute: a refusal a retry got past, then a refusal that stands, audits both "
+          "and stops at the second",
+          "[workflow][twin][security][authorize][four_eyes]") {
+    Fx f;
+    f.step_ids = {"i-ro", "i-change", "i-ro2", "i-ro3"};
+    f.defs["i-change"] = def("i-change", "filesystem", "create_temp");
+    f.defs["i-ro2"] = def("i-ro2", "os_info", "os_version");
+    f.defs["i-ro3"] = def("i-ro3", "os_info", "os_version");
+    f.step_retries = {{0, 0}, {1, 0}, {0, 0}, {0, 0}};
+    f.engine_retries = 1;
+    int change_calls = 0;
+    f.dispatch_override = [&](const WorkflowStepInstruction& d, const std::vector<std::string>&,
+                              const DispatchCaller&) -> ConfinedDispatchOutcome {
+        if (d.id == "i-change" && ++change_calls == 1)
+            return {.denied = detail::DispatchDenial{
+                        detail::DispatchDenialReason::FourEyesStateUnknown, "Infrastructure",
+                        authz::Operation::Write}};
+        if (d.id == "i-ro2")
+            return {.denied = detail::DispatchDenial{detail::DispatchDenialReason::SecondPersonRequired,
+                                                     "Infrastructure", authz::Operation::Write}};
+        return {.sent = 1, .command_id = "cmd-" + d.id};
+    };
+    auto request = f.request();
+    request.caller.principal_is_admin = true;
+    const auto out = f.run(request);
+    CAPTURE(f.events, f.audit_details);
+    REQUIRE(out.status == WorkflowExecuteStatus::kRunIncomplete);
+    CHECK(out.late_denied);
+    CHECK(out.run_outcome == WorkflowRunOutcome::kAborted);
+    CHECK(change_calls == 2);
+    CHECK(std::count(f.events.begin(), f.events.end(), "dispatch:i-ro3") == 0);
+    // One denied row per refused step: the one a retry got past, and the one that stood.
+    CHECK(std::count(f.events.begin(), f.events.end(), "audit:denied") == 2);
+    const auto named = [&](const char* token, const char* step) {
+        return std::count_if(f.audit_details.begin(), f.audit_details.end(), [&](const auto& d) {
+            return d.find(std::string("reason=") + token) != std::string::npos &&
+                   d.find(std::string("step=") + step) != std::string::npos;
+        });
+    };
+    CHECK(named("four_eyes_state_unknown", "i-change") == 1);
+    CHECK(named("second_person_required", "i-ro2") == 1);
+    CHECK(f.events.back() == "audit:failure");
+}
+
 TEST_CASE("workflow execute: the chokepoint is asked once per DISTINCT step pair, with the caller's real "
           "DispatchCaller",
           "[workflow][twin][security][authorize]") {

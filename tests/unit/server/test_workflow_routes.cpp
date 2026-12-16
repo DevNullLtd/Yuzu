@@ -5233,8 +5233,92 @@ TEST_CASE("workflow execute: a four-eyes refusal at send time is audited denied 
 }
 
 // CDX-06 on this route: a refused step ends the run whatever its onFailure says, so the step after it
-// is never dispatched; the step before it stays sent.
-TEST_CASE("workflow execute: a four-eyes refusal stops the run under onFailure: continue",
+// is never dispatched; the step before it stays sent. Because that step WAS sent, the answer must not
+// invite a blind retry (a retry sends it again): 200 with status "incomplete", the reason, no retry
+// hint, a warning toast, and still exactly one denied row and no success row.
+TEST_CASE("workflow execute: a four-eyes refusal after a sent step stops the run and answers "
+          "incomplete, not a retryable refusal",
+          "[pg][workflow][executions][execute][four_eyes]") {
+    struct Row {
+        yuzu::server::detail::DispatchDenialReason reason;
+        const char* token;
+    };
+    const Row rows[] = {
+        {yuzu::server::detail::DispatchDenialReason::SecondPersonRequired, "second_person_required"},
+        {yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown, "four_eyes_state_unknown"},
+    };
+    for (const auto& row : rows) {
+        CAPTURE(row.token);
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        ExecHarness h(pool, /*with_bus=*/true, /*budget=*/nullptr, /*wire_exec_visible=*/true,
+                      /*with_workflow_engine=*/true);
+        h.make_def("def-S1", "Step one");
+        h.make_def("def-S2", "Step two");
+        h.make_def("def-S3", "Step three");
+        const std::string yaml = "kind: Workflow\nmetadata:\n  displayName: wf-stop\nspec:\n  steps:\n"
+                                 "    - instruction: def-S1\n"
+                                 "    - instruction: def-S2\n"
+                                 "      onFailure: continue\n"
+                                 "    - instruction: def-S3\n";
+        auto wf = h.workflows->create_workflow(yaml);
+        REQUIRE(wf.has_value());
+        h.dispatch_sent_override = 1;
+        h.dispatch_side_effect = [&h, &row] {
+            if (h.dispatch_calls == 2) { // step two: four-eyes turned on since step one
+                h.dispatch_sent_override = 0;
+                h.dispatch_denied_override = yuzu::server::detail::DispatchDenial{
+                    row.reason, "Execution", yuzu::server::authz::Operation::Execute};
+            }
+        };
+
+        auto res = h.sink.Post("/api/workflows/" + *wf + "/execute", R"({"agent_ids":["agent-A"]})");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(h.dispatch_calls == 2); // step three was never dispatched
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body["status"] == "incomplete");
+        CHECK(body["reason"] == row.token);
+        CHECK_FALSE(body.contains("retry_after_ms"));
+        CHECK_FALSE(body.contains("error"));
+        const auto message = body["message"].get<std::string>();
+        CHECK(message.find("already sent") != std::string::npos);
+        CHECK(message.find("repeats them") != std::string::npos);
+        const auto toast = res->get_header_value("HX-Trigger");
+        CHECK(toast.find("\"level\":\"warning\"") != std::string::npos);
+        CHECK(toast.find("Workflow execution started") == std::string::npos);
+
+        int denied_rows = 0;
+        for (const auto& call : h.audit_calls) {
+            if (call.action != "workflow.execute")
+                continue;
+            CHECK(call.result != "success");
+            if (call.result == "denied") {
+                ++denied_rows;
+                CHECK(call.detail.find(std::string("reason=") + row.token) != std::string::npos);
+                CHECK(call.detail.find("execution_id=" + body["execution_id"].get<std::string>()) !=
+                      std::string::npos);
+            }
+        }
+        CHECK(denied_rows == 1);
+
+        auto exec = h.workflows->get_execution(body["execution_id"].get<std::string>());
+        REQUIRE(exec.has_value());
+        REQUIRE(exec->has_value());
+        CHECK((*exec)->status == "failed");
+        REQUIRE((*exec)->step_results.size() == 3);
+        CHECK((*exec)->step_results[0].status == "success");
+        CHECK((*exec)->step_results[1].status == "failed");
+        CHECK((*exec)->step_results[2].status == "skipped");
+    }
+}
+
+// The same stop with NOTHING sent first (the refused step is the first one): the answer keeps the
+// refusal's class status and, for the retryable one, its retry hint. A foreach step cannot be
+// driven through this route with more than one item (its dispatch result carries no array), so
+// the foreach case is covered at the engine (test_workflow_engine.cpp); what is pinned here is that
+// the route's answer follows the engine's attempts.
+TEST_CASE("workflow execute: a refusal in the run's first step answers the class status",
           "[pg][workflow][executions][execute][four_eyes]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -5242,17 +5326,47 @@ TEST_CASE("workflow execute: a four-eyes refusal stops the run under onFailure: 
                   /*with_workflow_engine=*/true);
     h.make_def("def-S1", "Step one");
     h.make_def("def-S2", "Step two");
-    h.make_def("def-S3", "Step three");
-    const std::string yaml = "kind: Workflow\nmetadata:\n  displayName: wf-stop\nspec:\n  steps:\n"
+    auto wf_id = h.make_workflow2("wf-first", "def-S1", "def-S2");
+    h.dispatch_sent_override = 0;
+    h.dispatch_denied_override = yuzu::server::detail::DispatchDenial{
+        yuzu::server::detail::DispatchDenialReason::SecondPersonRequired, "Execution",
+        yuzu::server::authz::Operation::Execute};
+    auto res = h.sink.Post("/api/workflows/" + wf_id + "/execute", R"({"agent_ids":["agent-A"]})");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(h.dispatch_calls == 1);
+    const auto body = nlohmann::json::parse(res->body);
+    CHECK(body["error"]["reason"] == "second_person_required");
+    CHECK(body["error"]["execution_id"].is_string());
+}
+
+// Case (c) then a standing refusal: step one is refused once (unreadable state) and a retry gets
+// past it, so its refusal is forgotten; step two is then refused for good. The route answers the
+// refusal that stood (step two's), and writes ONE denied row naming it.
+TEST_CASE("workflow execute: a refusal a retry got past is forgotten when a later step is refused",
+          "[pg][workflow][executions][execute][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecHarness h(pool, /*with_bus=*/true, /*budget=*/nullptr, /*wire_exec_visible=*/true,
+                  /*with_workflow_engine=*/true);
+    h.make_def("def-S1", "Retried step");
+    h.make_def("def-S2", "Refused step");
+    const std::string yaml = "kind: Workflow\nmetadata:\n  displayName: wf-two\nspec:\n  steps:\n"
                              "    - instruction: def-S1\n"
-                             "    - instruction: def-S2\n"
-                             "      onFailure: continue\n"
-                             "    - instruction: def-S3\n";
+                             "      retryCount: 1\n"
+                             "      retryDelay: 0\n"
+                             "    - instruction: def-S2\n";
     auto wf = h.workflows->create_workflow(yaml);
     REQUIRE(wf.has_value());
-    h.dispatch_sent_override = 1;
+    h.dispatch_sent_override = 0;
+    h.dispatch_denied_override = yuzu::server::detail::DispatchDenial{
+        yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown, "Execution",
+        yuzu::server::authz::Operation::Execute};
     h.dispatch_side_effect = [&h] {
-        if (h.dispatch_calls == 2) { // step two: four-eyes turned on since step one
+        if (h.dispatch_calls == 2) { // the retry of step one: the state is readable again
+            h.dispatch_denied_override.reset();
+            h.dispatch_sent_override = 1;
+        } else if (h.dispatch_calls == 3) { // step two: four-eyes is enforcing
             h.dispatch_sent_override = 0;
             h.dispatch_denied_override = yuzu::server::detail::DispatchDenial{
                 yuzu::server::detail::DispatchDenialReason::SecondPersonRequired, "Execution",
@@ -5262,18 +5376,60 @@ TEST_CASE("workflow execute: a four-eyes refusal stops the run under onFailure: 
 
     auto res = h.sink.Post("/api/workflows/" + *wf + "/execute", R"({"agent_ids":["agent-A"]})");
     REQUIRE(res);
-    CHECK(res->status == 403);
-    CHECK(h.dispatch_calls == 2); // step three was never dispatched
+    CHECK(res->status == 200); // step one was sent
+    CHECK(h.dispatch_calls == 3);
     const auto body = nlohmann::json::parse(res->body);
-    CHECK(body["error"]["reason"] == "second_person_required");
-    auto exec = h.workflows->get_execution(body["error"]["execution_id"].get<std::string>());
+    CHECK(body["status"] == "incomplete");
+    CHECK(body["reason"] == "second_person_required");
+    int denied_rows = 0;
+    for (const auto& call : h.audit_calls) {
+        if (call.action != "workflow.execute")
+            continue;
+        CHECK(call.result != "success");
+        if (call.result == "denied") {
+            ++denied_rows;
+            CHECK(call.detail.find("reason=second_person_required") != std::string::npos);
+        }
+    }
+    CHECK(denied_rows == 1);
+}
+
+// Case (d): a refusal in attempt one, then attempt two fails for another reason. The engine's run
+// outcome is a plain failed step, not a four-eyes stop, so the route must not claim one.
+TEST_CASE("workflow execute: a refused attempt followed by a non-four-eyes failure is not answered "
+          "as a four-eyes refusal",
+          "[pg][workflow][executions][execute][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecHarness h(pool, /*with_bus=*/true, /*budget=*/nullptr, /*wire_exec_visible=*/true,
+                  /*with_workflow_engine=*/true);
+    h.make_def("def-S1", "Retried step");
+    const std::string yaml = "kind: Workflow\nmetadata:\n  displayName: wf-d\nspec:\n  steps:\n"
+                             "    - instruction: def-S1\n"
+                             "      retryCount: 1\n"
+                             "      retryDelay: 0\n";
+    auto wf = h.workflows->create_workflow(yaml);
+    REQUIRE(wf.has_value());
+    h.dispatch_sent_override = 0;
+    h.dispatch_denied_override = yuzu::server::detail::DispatchDenial{
+        yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown, "Execution",
+        yuzu::server::authz::Operation::Execute};
+    h.dispatch_side_effect = [&h] {
+        if (h.dispatch_calls == 2) // the retry: no refusal, but nobody reached
+            h.dispatch_denied_override.reset();
+    };
+
+    auto res = h.sink.Post("/api/workflows/" + *wf + "/execute", R"({"agent_ids":["agent-A"]})");
+    REQUIRE(res);
+    CHECK(res->status == 202); // the ordinary answer for a run the engine closed failed
+    CHECK(h.dispatch_calls == 2);
+    for (const auto& call : h.audit_calls)
+        CHECK(call.result != "denied");
+    const auto body = nlohmann::json::parse(res->body);
+    auto exec = h.workflows->get_execution(body["execution_id"].get<std::string>());
     REQUIRE(exec.has_value());
     REQUIRE(exec->has_value());
     CHECK((*exec)->status == "failed");
-    REQUIRE((*exec)->step_results.size() == 3);
-    CHECK((*exec)->step_results[0].status == "success");
-    CHECK((*exec)->step_results[1].status == "failed");
-    CHECK((*exec)->step_results[2].status == "skipped");
 }
 
 // A four_eyes_state_unknown that the step's retry gets past stops nothing: the run completes, and the

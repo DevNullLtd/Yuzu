@@ -1364,7 +1364,8 @@
       var chooser = deviceChooser();
       body.appendChild(chooser.node);
       var baseline = newestRunId(id);
-      var outcome = '';   // 'ok' (202) or 'timeout' (the request did not finish in time)
+      var outcome = '';   // 'ok' (202), 'incomplete' (200: stopped after sending) or 'timeout'
+      var incompleteMsg = '';
       YuzuDialog.form({
         title: 'Run workflow',
         body: body,
@@ -1387,7 +1388,20 @@
             return r.text().then(function (t) {
               var data = null;
               try { data = JSON.parse(t); } catch (e) { /* not JSON */ }
-              if (r.ok) { outcome = 'ok'; return null; }
+              if (r.ok) {
+                if (data && data.status === 'incomplete') {
+                  // A four-eyes refusal stopped the run after earlier steps were sent: not a
+                  // started run, and not safe to run again blind.
+                  outcome = 'incomplete';
+                  incompleteMsg = typeof data.message === 'string' && data.message ? data.message :
+                    'The run stopped before it finished. Steps that were sent stay applied.';
+                } else {
+                  outcome = 'ok';
+                }
+                return null;
+              }
+              // A refused run still exists when the error names it: show it in the list.
+              if (data && data.error && typeof data.error.execution_id === 'string') loadRuns();
               if (r.status === 401) return 'Your session has expired. Sign in again.';
               var msg = data && data.error && typeof data.error.message === 'string' ? data.error.message : '';
               if (r.status === 403) return msg || 'You do not have permission to run this workflow.';
@@ -1410,7 +1424,11 @@
           watchRun(id, baseline);
           return;
         }
-        showToast('Workflow run started', 'success');
+        if (outcome === 'incomplete') {
+          showToast(incompleteMsg, 'warning');
+        } else {
+          showToast('Workflow run started', 'success');
+        }
         loadRuns();
         if (recentDet.open && selectedId === id) loadRecent();
       }, function () { /* another dialog is open: nothing to do */ });

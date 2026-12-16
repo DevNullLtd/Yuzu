@@ -11,10 +11,13 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "authz_model.hpp"
+#include "workflow_types.hpp"
 
 namespace yuzu::server::detail {
 
@@ -195,6 +198,24 @@ dispatch_denial_class(detail::DispatchDenialReason reason) noexcept {
 [[nodiscard]] constexpr bool is_four_eyes_refusal(detail::DispatchDenialReason reason) noexcept {
     return reason == detail::DispatchDenialReason::SecondPersonRequired ||
            reason == detail::DispatchDenialReason::FourEyesStateUnknown;
+}
+
+/// The run-stopping `StepDispatchError` for a four-eyes refusal, or nullopt for any other reason.
+/// The ONE place `StepDispatchError::stops_run` is set, and it is set under the same test
+/// (`is_four_eyes_refusal`) the workflow surfaces audit by, so the predicate and the stop flag
+/// cannot drift apart. Both step dispatchers (the dashboard route and the shared REST v1 / MCP
+/// sequence) build their refusal through it. `message` is the stored step text; `token` is the
+/// refusal's token (`zero_reach_denial(reason).token`), recorded as the skip reason of the later
+/// steps; `permanent` is false for `four_eyes_state_unknown`, so the step's own retries try again.
+[[nodiscard]] inline std::optional<StepDispatchError>
+four_eyes_stop_error(detail::DispatchDenialReason reason, std::string message, bool permanent,
+                     std::string token) {
+    if (!is_four_eyes_refusal(reason))
+        return std::nullopt;
+    StepDispatchError refused{std::move(message), permanent};
+    refused.stops_run = true;
+    refused.stop_reason = std::move(token);
+    return refused;
 }
 
 /// The HTTP status a REST surface answers a refusal of this class with (400, 403, 500).

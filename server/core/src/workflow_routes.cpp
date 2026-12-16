@@ -2845,9 +2845,16 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             yuzu::server::detail::DispatchDenial denial;
             std::string plugin;
             std::string action;
-            std::string instruction_id; // the step it refused, so a retry that succeeds clears it
         };
+        // The refusal the run's LAST attempt of a step ended on, as the engine judges it: cleared
+        // when the engine announces a new attempt (`control.on_attempt` below), the same moment
+        // the engine forgets its own `refusal_stop`, and never cleared by a later send, because
+        // a foreach step that refused one item stops the run however its other items fared.
         std::optional<FourEyesRefusal> four_eyes_refusal;
+        // True once any dispatch of this run sent to an agent, in any step, item or attempt. It
+        // decides whether the refusal answer may invite a retry: a run that sent nothing can be
+        // started again, a run that sent something must not be repeated blind.
+        bool run_sent_any = false;
 
         // Create a dispatch function that uses the real command dispatch.
         // caller is captured by value (workflow_engine->execute invokes this
@@ -2856,7 +2863,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         auto dispatch_fn =
             [instruction_store, &cmd_dispatch, &cmd_dispatch_concurrency, caller,
              capability_registry, &late_targeting_denied, &late_targeting_reason,
-             &four_eyes_refusal](  // BR2-001/BR4-001
+             &four_eyes_refusal, &run_sent_any](  // BR2-001/BR4-001
                 const std::string& instruction_id, const std::string& agent_ids_json,
                 const std::string& parameters_json)
             -> std::expected<std::string, yuzu::server::StepDispatchError> {
@@ -2986,32 +2993,27 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             // denial reasons (the secret refusals) still read as generic zero reach here, as
             // before. Permanent unless the refusal is a failed state read, which the step's retry
             // policy may try again.
-            if (dispatch_outcome.denied &&
-                yuzu::server::is_four_eyes_refusal(dispatch_outcome.denied->reason)) {
+            if (dispatch_outcome.denied) {
                 const auto denial = yuzu::server::zero_reach_denial(dispatch_outcome.denied->reason);
-                if (!four_eyes_refusal)
-                    four_eyes_refusal = FourEyesRefusal{*dispatch_outcome.denied, def.plugin,
-                                                        def.action, instruction_id};
                 // Ends the run at this step once its retries are spent, whatever the step's
                 // on_failure policy says: the steps before it stay applied, the later ones are
-                // recorded skipped with the token.
-                yuzu::server::StepDispatchError refused{
-                    "no agents reached for " + instruction_id + " (" + std::string(denial.token) +
-                        ")",
-                    /*is_permanent=*/!denial.retryable};
-                refused.stops_run = true;
-                refused.stop_reason = std::string(denial.token);
-                return std::unexpected(std::move(refused));
+                // recorded skipped with the token. The factory answers only for the two
+                // four-eyes reasons.
+                if (auto stop = yuzu::server::four_eyes_stop_error(
+                        dispatch_outcome.denied->reason,
+                        "no agents reached for " + instruction_id + " (" +
+                            std::string(denial.token) + ")",
+                        /*permanent=*/!denial.retryable, std::string(denial.token))) {
+                    if (!four_eyes_refusal)
+                        four_eyes_refusal =
+                            FourEyesRefusal{*dispatch_outcome.denied, def.plugin, def.action};
+                    return std::unexpected(std::move(*stop));
+                }
             }
 
             if (sent == 0)
                 return std::unexpected<std::string>("no agents reached for " + instruction_id);
-
-            // A refusal that the step's own retry then got past (a failed four-eyes state read that
-            // recovered) did not stop the run. Nothing else can send after an unrecovered one: it
-            // ends the run, so a later send of the same instruction is that retry.
-            if (four_eyes_refusal && four_eyes_refusal->instruction_id == instruction_id)
-                four_eyes_refusal.reset();
+            run_sent_any = true;
 
             return nlohmann::json({{"status", "dispatched"},
                                    {"command_id", command_id},
@@ -3041,6 +3043,20 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 return true;
             deadline_hit = true;
             return false;
+        };
+        // The engine forgets a four-eyes refusal when it starts a new attempt of a step (its
+        // `refusal_stop` is per attempt) and stops the run only on the refusal its LAST attempt
+        // ended on. Mirror that: items of one attempt share its number, so only a changed
+        // (step, attempt) pair clears the captured refusal.
+        int attempt_step = -1;
+        int attempt_no = -1;
+        control.on_attempt = [&four_eyes_refusal, &attempt_step, &attempt_no](int step_index,
+                                                                           int attempt) {
+            if (step_index != attempt_step || attempt != attempt_no) {
+                attempt_step = step_index;
+                attempt_no = attempt;
+                four_eyes_refusal.reset();
+            }
         };
         auto result = workflow_engine->execute(workflow_id, agent_ids, dispatch_fn, condition_fn,
                                                control);
@@ -3105,13 +3121,39 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         }
         emit_fn("workflow.executed", req);
         if (four_eyes_refusal) {
-            // The refusal, not "Workflow execution started": the dashboard treats any 2xx as a
-            // started run. The class decides the status (403 permanent, 500 retryable).
+            // The refusal, not "Workflow execution started". A run that sent nothing answers with
+            // the class status (403 permanent, 500 retryable). The refusal the engine stopped the
+            // run on stands even when the run's deadline also ended it in the same attempt: the
+            // step was refused and not got past, and a 202 would hide that.
             const auto text = describe_dispatch_denial(
                 four_eyes_refusal->denial.reason, four_eyes_refusal->plugin,
                 four_eyes_refusal->action, four_eyes_refusal->denial, DenialSurface::kRest);
             const bool retryable =
                 yuzu::server::zero_reach_denial(four_eyes_refusal->denial.reason).retryable;
+            if (run_sent_any) {
+                // The run had already sent steps when the refusal stopped it, and they stay applied.
+                // A 403/500 would invite the caller to run it again, which sends them again, so
+                // this answers like the v1 twin's kRunIncomplete: 2xx, a typed status, no retry
+                // hint. The denied audit row above still names the reason.
+                const auto message =
+                    text.message +
+                    "; the steps before it were already sent and stay applied, and running the "
+                    "workflow again repeats them";
+                res.set_header("HX-Trigger",
+                               nlohmann::json({{"showToast", {{"message", message},
+                                                              {"level", "warning"}}}})
+                                   .dump());
+                res.status = 200;
+                res.set_content(
+                    nlohmann::json({{"execution_id", *result},
+                                    {"status", "incomplete"},
+                                    {"reason", std::string(yuzu::server::detail::to_string(
+                                                   four_eyes_refusal->denial.reason))},
+                                    {"message", message}})
+                        .dump(),
+                    "application/json");
+                return;
+            }
             const int denial_status = denial_http_status(text.cls);
             res.set_header("HX-Trigger",
                            nlohmann::json({{"showToast", {{"message", text.message},

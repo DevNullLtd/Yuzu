@@ -1406,9 +1406,11 @@ WorkflowExecuteOutcome drive_run(const WorkflowExecutePorts& ports, const Workfl
                 // other late refusals above (docs/user-manual/four-eyes.md "Who sees a refusal"):
                 // the closing row alone names no refusal. Once per step, not once per attempt. The
                 // chokepoint has already counted it in yuzu_server_dispatch_denied_total.
+                // The engine announces every attempt (`on_attempt`) before it calls this, so the
+                // step is known here; a run driven by anything else keys its refusals as step -1
+                // and audits one for the whole run.
                 if (is_four_eyes_refusal(out.denied->reason) &&
-                    (progress.current_step < 0 ||
-                     progress.four_eyes_refused_steps.insert(progress.current_step).second)) {
+                    progress.four_eyes_refused_steps.insert(progress.current_step).second) {
                     deny_audit(denial.token, " step=" + clip_token(instruction_id) + " (late)");
                 }
             }
@@ -1416,18 +1418,19 @@ WorkflowExecuteOutcome drive_run(const WorkflowExecutePorts& ports, const Workfl
             // The step's retry policy follows the cause's own flag: a permanent cause (a
             // permission refusal, quarantine, an absent plugin, a per-OS kill switch) is not
             // retried, so the run reports that cause and never a later deadline_exceeded.
-            StepDispatchError refused{
-                "no agents reached for " + instruction_id + " (" + note.reason + ")",
-                /*is_permanent=*/!note.retryable};
-            if (out.denied && is_four_eyes_refusal(out.denied->reason)) {
+            const std::string refused_text =
+                "no agents reached for " + instruction_id + " (" + note.reason + ")";
+            if (out.denied) {
                 // Ends the run at this step once its retries are spent, whatever its on_failure
                 // policy says. The stored text keeps the late-denied prefix, so a replay of the
                 // finished run classifies it as the live answer did (aborted).
-                refused.message = std::string(kStepErrorLateDenied) + refused.message;
-                refused.stops_run = true;
-                refused.stop_reason = note.reason;
+                if (auto stop = four_eyes_stop_error(
+                        out.denied->reason, std::string(kStepErrorLateDenied) + refused_text,
+                        /*permanent=*/!note.retryable, note.reason))
+                    return std::unexpected(std::move(*stop));
             }
-            return std::unexpected(std::move(refused));
+            return std::unexpected(
+                StepDispatchError{refused_text, /*is_permanent=*/!note.retryable});
         }
         notes.push_back(note);
         return nlohmann::json({{"status", "dispatched"},
