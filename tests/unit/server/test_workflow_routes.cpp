@@ -5166,6 +5166,93 @@ TEST_CASE("BR4-001 — a step mutated to Forensics between preflight and its own
               .value() == 1.0);
 }
 
+// Four-eyes P1 (CDX-03): the chokepoint's two four-eyes refusals reach this route through
+// `ConfinedDispatchOutcome::denied` (sent == 0). The step's dispatch_fn used to fold that into
+// "no agents reached", so the route audited workflow.execute "success" and answered 202 with a
+// "Workflow execution started" toast for a run whose step was refused. It now answers the refusal
+// and writes one denied row naming the reason.
+TEST_CASE("workflow execute: a four-eyes refusal at send time is audited denied and answered with "
+          "its reason, never success/202",
+          "[pg][workflow][executions][execute][four_eyes]") {
+    struct Row {
+        yuzu::server::detail::DispatchDenialReason reason;
+        const char* token;
+        int status;
+        bool retryable;
+    };
+    const Row rows[] = {
+        {yuzu::server::detail::DispatchDenialReason::SecondPersonRequired, "second_person_required",
+         403, false},
+        {yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown, "four_eyes_state_unknown",
+         500, true},
+    };
+    for (const auto& row : rows) {
+        CAPTURE(row.token);
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        ExecHarness h(pool, /*with_bus=*/true, /*budget=*/nullptr, /*wire_exec_visible=*/true,
+                      /*with_workflow_engine=*/true);
+        h.make_def("def-FE", "Four-eyes step");
+        auto wf_id = h.make_workflow("wf-fe", "def-FE");
+        h.dispatch_sent_override = 0;
+        h.dispatch_denied_override = yuzu::server::detail::DispatchDenial{
+            row.reason, "Execution", yuzu::server::authz::Operation::Execute};
+
+        auto res = h.sink.Post("/api/workflows/" + wf_id + "/execute", R"({"agent_ids":["agent-A"]})");
+        REQUIRE(res);
+        CHECK(res->status == row.status);
+        CHECK(h.dispatch_calls == 1);
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body["error"]["reason"] == row.token);
+        CHECK(body["error"]["code"] == row.status);
+        CHECK(body["error"]["execution_id"].is_string());
+        CHECK_FALSE(body["error"]["execution_id"].get<std::string>().empty());
+        if (row.retryable)
+            CHECK(body["error"]["retry_after_ms"] == 5000);
+        else
+            CHECK(body["error"]["retry_after_ms"].is_null());
+        // An error toast, never the started-run one.
+        const auto toast = res->get_header_value("HX-Trigger");
+        CHECK(toast.find("\"level\":\"error\"") != std::string::npos);
+        CHECK(toast.find("Workflow execution started") == std::string::npos);
+
+        int denied_rows = 0;
+        for (const auto& call : h.audit_calls) {
+            if (call.action != "workflow.execute")
+                continue;
+            CHECK(call.result != "success");
+            if (call.result == "denied") {
+                ++denied_rows;
+                CHECK(call.target_id == wf_id);
+                CHECK(call.detail.find(std::string("reason=") + row.token) != std::string::npos);
+                CHECK(call.detail.find("execution_id=") != std::string::npos);
+            }
+        }
+        CHECK(denied_rows == 1);
+    }
+}
+
+TEST_CASE("workflow execute: a secret refusal at send time still reads as generic zero reach "
+          "(only the two four-eyes reasons are read by this route)",
+          "[pg][workflow][executions][execute][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecHarness h(pool, /*with_bus=*/true, /*budget=*/nullptr, /*wire_exec_visible=*/true,
+                  /*with_workflow_engine=*/true);
+    h.make_def("def-SE", "Secret step");
+    auto wf_id = h.make_workflow("wf-se", "def-SE");
+    h.dispatch_sent_override = 0;
+    h.dispatch_denied_override = yuzu::server::detail::DispatchDenial{
+        yuzu::server::detail::DispatchDenialReason::SecretNotConfigured, "PluginSecret",
+        yuzu::server::authz::Operation::Read};
+
+    auto res = h.sink.Post("/api/workflows/" + wf_id + "/execute", R"({"agent_ids":["agent-A"]})");
+    REQUIRE(res);
+    CHECK(res->status == 202); // unchanged: the route is not widened beyond the four-eyes reasons
+    for (const auto& call : h.audit_calls)
+        CHECK(call.result != "denied");
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // K-R7-02 — instruction execute dispatch confinement handoff
 //

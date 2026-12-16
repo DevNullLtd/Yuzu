@@ -3796,4 +3796,3 @@ TEST_CASE("redispatch_stored_containment claims the apply: the token is empty in
     REQUIRE(reclaim.has_value()); // and would refuse this one
     REQUIRE(qstore.release_apply_claim("agent-1", id, *reclaim).has_value());
 }
-

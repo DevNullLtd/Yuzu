@@ -2836,13 +2836,26 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         bool late_targeting_denied = false;
         std::string late_targeting_reason;
 
+        // Four-eyes refusal at send time (the chokepoint's SecondPersonRequired and
+        // FourEyesStateUnknown). Same capture pattern and the same reason: dispatch_fn cannot
+        // audit or answer, and without this the route below audits "success" and answers 202
+        // for a run whose step was refused. The FIRST refusal is kept; the chokepoint has already
+        // counted every one in yuzu_server_dispatch_denied_total, so this route counts nothing.
+        struct FourEyesRefusal {
+            yuzu::server::detail::DispatchDenial denial;
+            std::string plugin;
+            std::string action;
+        };
+        std::optional<FourEyesRefusal> four_eyes_refusal;
+
         // Create a dispatch function that uses the real command dispatch.
         // caller is captured by value (workflow_engine->execute invokes this
         // synchronously below, but a value capture is lifetime-safe
         // regardless) so every step narrows to AND identifies the operator.
         auto dispatch_fn =
             [instruction_store, &cmd_dispatch, &cmd_dispatch_concurrency, caller,
-             capability_registry, &late_targeting_denied, &late_targeting_reason](  // BR2-001/BR4-001
+             capability_registry, &late_targeting_denied, &late_targeting_reason,
+             &four_eyes_refusal](  // BR2-001/BR4-001
                 const std::string& instruction_id, const std::string& agent_ids_json,
                 const std::string& parameters_json)
             -> std::expected<std::string, yuzu::server::StepDispatchError> {
@@ -2967,6 +2980,23 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             const auto& command_id = dispatch_outcome.command_id;
             const auto sent = dispatch_outcome.sent;
 
+            // A four-eyes refusal is read BEFORE the zero-reach fold below, which would turn it
+            // into "no agents reached" and let the route answer 202 and audit success. The other
+            // denial reasons (the secret refusals) still read as generic zero reach here, as
+            // before. Permanent unless the refusal is a failed state read, which the step's retry
+            // policy may try again.
+            if (dispatch_outcome.denied &&
+                yuzu::server::is_four_eyes_refusal(dispatch_outcome.denied->reason)) {
+                const auto denial = yuzu::server::zero_reach_denial(dispatch_outcome.denied->reason);
+                if (!four_eyes_refusal)
+                    four_eyes_refusal = FourEyesRefusal{*dispatch_outcome.denied, def.plugin,
+                                                        def.action};
+                return std::unexpected(yuzu::server::StepDispatchError{
+                    "no agents reached for " + instruction_id + " (" + std::string(denial.token) +
+                        ")",
+                    /*is_permanent=*/!denial.retryable});
+            }
+
             if (sent == 0)
                 return std::unexpected<std::string>("no agents reached for " + instruction_id);
 
@@ -3044,12 +3074,54 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             }
             audit_fn(req, "workflow.execute", "denied", "workflow", workflow_id,
                      "reason=" + late_targeting_reason + " (late; execution_id=" + *result + ")");
-        } else {
+        }
+        if (four_eyes_refusal) {
+            // A step was refused by the four-eyes check at send time. docs/user-manual/four-eyes.md
+            // "Who sees a refusal": a request-driven surface answers the caller and writes a denied
+            // audit row naming the reason. The run exists (earlier steps stay applied), so the row
+            // carries its execution id and so does the answer.
+            const auto reason_token = std::string(
+                yuzu::server::detail::to_string(four_eyes_refusal->denial.reason));
+            audit_fn(req, "workflow.execute", "denied", "workflow", workflow_id,
+                     "reason=" + reason_token + " (execution_id=" + *result + ")");
+        }
+        if (!late_targeting_denied && !four_eyes_refusal) {
             audit_fn(req, "workflow.execute", "success", "workflow", workflow_id,
                      "execution_id=" + *result +
                          (deadline_hit ? " (run stopped: deadline_exceeded)" : ""));
         }
         emit_fn("workflow.executed", req);
+        if (four_eyes_refusal) {
+            // The refusal, not "Workflow execution started": the dashboard treats any 2xx as a
+            // started run. The class decides the status (403 permanent, 500 retryable).
+            const auto text = describe_dispatch_denial(
+                four_eyes_refusal->denial.reason, four_eyes_refusal->plugin,
+                four_eyes_refusal->action, four_eyes_refusal->denial, DenialSurface::kRest);
+            const bool retryable =
+                yuzu::server::zero_reach_denial(four_eyes_refusal->denial.reason).retryable;
+            const int denial_status = denial_http_status(text.cls);
+            res.set_header("HX-Trigger",
+                           nlohmann::json({{"showToast", {{"message", text.message},
+                                                          {"level", "error"}}}})
+                               .dump());
+            res.status = denial_status;
+            res.set_content(
+                nlohmann::json(
+                    {{"error",
+                      {{"code", denial_status},
+                       {"message", text.message},
+                       {"remediation", text.remediation},
+                       {"reason", std::string(yuzu::server::detail::to_string(
+                                      four_eyes_refusal->denial.reason))},
+                       {"execution_id", *result},
+                       {"retry_after_ms", retryable ? nlohmann::json(kRetryableDenialRetryAfterMs)
+                                                    : nlohmann::json(nullptr)},
+                       {"correlation_id", detail::ensure_correlation_id(res)}}},
+                     {"meta", {{"api_version", "v1"}}}})
+                    .dump(),
+                "application/json");
+            return;
+        }
         res.set_header(
             "HX-Trigger",
             R"({"showToast":{"message":"Workflow execution started","level":"success"}})");

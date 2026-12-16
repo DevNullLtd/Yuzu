@@ -1211,6 +1211,10 @@ struct RunProgress {
     int current_attempt{1};
     std::map<int, int> attempts;
     bool late_denied{false};
+    /// Steps whose send was refused by the four-eyes check, each audited once however many
+    /// attempts it took (a refused `four_eyes_state_unknown` is retried). `late_denied` is judged
+    /// from this after the run, over each step's FINAL outcome.
+    std::set<int> four_eyes_refused_steps;
     /// The engine asked `before_attempt` after the deadline and was told to stop.
     bool deadline_hit{false};
     /// The engine ended the run because the server is stopping (`on_interrupted`).
@@ -1398,6 +1402,15 @@ WorkflowExecuteOutcome drive_run(const WorkflowExecutePorts& ports, const Workfl
                 const auto denial = zero_reach_denial(out.denied->reason);
                 note.reason = std::string(denial.token);
                 note.retryable = denial.retryable;
+                // A four-eyes refusal is audited NOW, at the send, with its own token, like the
+                // other late refusals above (docs/user-manual/four-eyes.md "Who sees a refusal"):
+                // the closing row alone names no refusal. Once per step, not once per attempt. The
+                // chokepoint has already counted it in yuzu_server_dispatch_denied_total.
+                if (is_four_eyes_refusal(out.denied->reason) &&
+                    (progress.current_step < 0 ||
+                     progress.four_eyes_refused_steps.insert(progress.current_step).second)) {
+                    deny_audit(denial.token, " step=" + clip_token(instruction_id) + " (late)");
+                }
             }
             notes.push_back(note);
             // The step's retry policy follows the cause's own flag: a permanent cause (a
@@ -1457,6 +1470,15 @@ WorkflowExecuteOutcome drive_run(const WorkflowExecutePorts& ports, const Workfl
         return credential_admits_attempt(req, deadline, progress);
     };
     const auto run = ports.run(req.workflow_id, req.agent_ids, dispatch_fn, condition_fn, control);
+    // A four-eyes refusal makes the run `late_denied` (aborted) only when the step it refused
+    // ended unreached: a retried `four_eyes_state_unknown` that then succeeded is still audited
+    // above, but the run it belongs to completed.
+    if (!progress.four_eyes_refused_steps.empty()) {
+        for (const auto& f : workflow_step_finals(notes, progress.attempts)) {
+            if (!f.reached && progress.four_eyes_refused_steps.contains(f.step_index))
+                late_denied = true;
+        }
+    }
     if (!run && progress.replay) {
         // The race: this call passed the pre-check, wrote its `requested` row, and lost the
         // engine's atomic claim to a call with the same key. Nothing was dispatched. Close the

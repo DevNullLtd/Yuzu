@@ -189,6 +189,14 @@ dispatch_denial_class(detail::DispatchDenialReason reason) noexcept {
     return DispatchDenialClass::kInternal;
 }
 
+/// True for the two four-eyes refusals (`second_person_required`, `four_eyes_state_unknown`). The one
+/// test a workflow surface uses to tell a four-eyes refusal from every other chokepoint denial, so
+/// those two are audited and (with `StepDispatchError::stops_run`) stop a run, and no other reason does.
+[[nodiscard]] constexpr bool is_four_eyes_refusal(detail::DispatchDenialReason reason) noexcept {
+    return reason == detail::DispatchDenialReason::SecondPersonRequired ||
+           reason == detail::DispatchDenialReason::FourEyesStateUnknown;
+}
+
 /// The HTTP status a REST surface answers a refusal of this class with (400, 403, 500).
 [[nodiscard]] constexpr int denial_http_status(DispatchDenialClass cls) noexcept {
     switch (cls) {
