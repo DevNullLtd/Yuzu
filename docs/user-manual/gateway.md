@@ -2666,12 +2666,50 @@ read "What can still be lost" below before you rely on it.
   The row also holds the backoff for asking the agent to replay: an agent marked owed again within 20
   minutes of its last replay waits `min(30 minutes, 30 s * 2^rounds)` more, and a report of that agent
   that gets through resets the rounds. A row of an agent that has been asked to replay and has been
-  quiet for 30 minutes is deleted. This build records the rows and counts them; it does not yet
-  send an agent a `hold` or a `replay` signal, so no agent is asked to send anything yet, and
-  nothing yet deletes a row of an agent that is still owed (not when its session ends, not when it
-  reconnects): in this build `yuzu_gw_guardian_owed_agents` only rises, and
-  `yuzu_gw_guardian_owed_oldest_age_seconds` grows, until the gateway node restarts. Do not alert on
-  either yet.
+  quiet for 30 minutes is deleted. A row also ends with the agent's session: when the session ends,
+  or the agent registers again on a new connection (it sends its own copy then, so there is nothing
+  left to ask), the row is deleted. So `yuzu_gw_guardian_owed_agents` rises when an agent becomes
+  owed and falls when the agent is asked to replay, ends its session, or never answers; a value that
+  stays high means agents are owed and the gateway cannot ask them (see "The hold and replay
+  signals" below).
+- **The hold and replay signals.** The hold is a short shock absorber: it keeps a report for at most
+  10 minutes and refuses new ones when full. What brings back a report it had to give up on is the
+  agent's own copy: an agent build that keeps its recent Guardian reports (no released build does
+  yet; PR 4 of this work adds it) sends them again when the gateway asks. The gateway asks with two
+  fixed commands sent to its own connected agent, as the `__guard__` plugin's `hold` and `replay`
+  actions, with no parameters. The gateway sends no other command of its own, and nothing an
+  upstream server or a request parameter says can make it send one.
+  - `hold` goes to an owed agent on the first one-second tick that finds it owed, and again every 60
+    s while it is still owed and has not been asked to replay, five times at most. It tells the agent to
+    keep its copy for now, and is repeated because the gateway drops a command under stream backpressure and
+    so one send is not enough.
+  - `replay` goes to an owed agent only while the gateway is able to take what comes back: the
+    upstream client is running, the circuit breaker is closed (not half open), a call to the server
+    succeeded in the last 30 s, and no agent has a report failing at the head of its queue. It is
+    also paced: at most 200 new agents a tick, oldest first, and an agent whose backoff (above) has
+    not passed is held, not replayed. Each replaying agent reserves room for a full tail (384
+    reports, 768 KiB) until it has been quiet for 5 s, or 45 s after the replay, and a replay goes
+    only while the held reports plus the reservations stay under half of the entry cap and half of
+    the byte budget (`yuzu_gw_guardian_replay_reserved` counts the agents reserving). At the 8 MiB
+    minimum budget that leaves room for about 5 agents replaying at once; the default 256 MiB leaves
+    room for about 170 (the byte half is the tighter bound).
+  - **Answered and not answered.** A replay is answered when a report of that agent is admitted to
+    the hold after the replay was sent (one already in flight when it was sent does not count). An
+    answered agent's row stays, quiet and out of the owed gauges, as the backoff memory. A replay
+    that is not answered in 35 s is sent again (`yuzu_gw_guardian_signal_resent_total`), with no
+    backoff. After the third replay with no answer the gateway deletes the row, logs one rate-limited
+    line and counts `yuzu_gw_guardian_signal_unanswered_total`: that agent does not keep its own copy
+    (or has none to send), and it is not asked again until it is owed again.
+  - **Old agents.** An agent build that does not know the actions answers "unknown __guard__ action".
+    The gateway drops that reply (its command id starts `gwg-`, which the gateway mints only for these two
+    commands, and a Guardian event carries no command id), does not forward it to the server and does not log it as an orphan; it is counted
+    in `yuzu_gw_guardian_signal_replies_dropped_total`. Such an agent is replayed three times, then
+    left, as above.
+  - **A signal not sent.** A signal goes through the agent's session process. If the agent has no
+    session here, nothing is sent (`..._signal_not_sent_total`, reason `no_session`) and its row is
+    deleted. If the session exists but is not streaming yet, the session process drops the signal
+    (reason `not_streaming`); a `hold` is then sent again after 60 s and a `replay` after 35 s, as for
+    any signal that gets no answer.
 - **Held, not dropped.** A forward waits while the Guardian lane has no free slot, while the
   breaker does not allow it, and while its own agent has a forward in flight. The gate allows a send
   when the breaker is closed or half open, and never while it is open. With several upstream
@@ -2864,7 +2902,9 @@ an event and handed it back to its agent; it is a loss for any agent that does n
 and give-ups after acceptance, and an alert should name the reasons it means (the metrics table
 lists which is which). The old
 `yuzu_gw_guardian_forward_dropped_total` is retired: it stays at 0, so an alert on it never fires.
-No alert ships for these series yet.
+`yuzu_gw_guardian_owed_agents` and `yuzu_gw_guardian_owed_oldest_age_seconds` now fall as agents are
+asked and answer, so a rule on the oldest age is meaningful, but a short rise at every server outage is
+normal, and no alert ships for any of these series yet.
 
 ### TLS posture (M1)
 
@@ -6362,8 +6402,14 @@ that are actually emitted are listed.
 | `yuzu_gw_guardian_forward_held` | gauge | Guardian forwards held now. A restart of the gateway discards them uncounted: wait for 0 before a planned restart |
 | `yuzu_gw_guardian_forward_held_bytes` | gauge | Bytes held now (the encoded size of each held frame, not resident memory) |
 | `yuzu_gw_guardian_forward_oldest_age_seconds` | gauge | Age of the oldest held forward |
-| `yuzu_gw_guardian_owed_agents` | gauge | Agents the gateway owes a replay of their Guardian reports (see "Owed agents" in the hold section); 0 when none |
+| `yuzu_gw_guardian_owed_agents` | gauge | Agents the gateway owes a replay of their Guardian reports and has not yet asked (see "Owed agents" in the hold section); falls when an agent is asked to replay, ends its session, or does not answer three replays; 0 when none |
 | `yuzu_gw_guardian_owed_oldest_age_seconds` | gauge | How long the longest-owed agent has been owed |
+| `yuzu_gw_guardian_signal_sent_total{signal}` | counter | `hold` and `replay` commands written to an agent's session, by `signal` (`hold`, `replay`; created at 0) |
+| `yuzu_gw_guardian_signal_resent_total{signal}` | counter | The signals above that were repeats: a `hold` every 60 s after the first, a `replay` after 35 s with no answer (created at 0) |
+| `yuzu_gw_guardian_signal_not_sent_total{reason}` | counter | A signal that could not be sent, by `reason` (`no_session`, `not_streaming`; created at 0) |
+| `yuzu_gw_guardian_signal_replies_dropped_total` | counter | Replies to a gateway-sent signal that were dropped, not forwarded and not counted as orphans: an old agent's "unknown __guard__ action", or any reply to a `hold` or `replay` |
+| `yuzu_gw_guardian_signal_unanswered_total` | counter | Agents that did not answer three replays; the row was deleted and the agent is not asked again until it is owed again |
+| `yuzu_gw_guardian_replay_reserved` | gauge | Agents replaying now that hold a reservation of a full tail against the hold's bounds (0 when none) |
 | `yuzu_gw_guardian_forward_window` | gauge | The live number of Guardian forwards allowed in flight (the drain window) |
 | `yuzu_gw_session_limit_rejected_total` | counter | Registrations refused because one connection already holds the configured number of agent sessions, pending plus live (`max_sessions_per_connection`, default 8). Unlabelled, created at 0 at start. A `Register` over the cap is answered `UNAVAILABLE` (14); a `Subscribe` over the cap is also answered `UNAVAILABLE` (14) and is counted the same. A stock agent holds one session per connection (INFERRED), so a rise points to an L4 balancer, forwarder or client that carries several agents on one connection; see "Per-connection session cap" under Configuration. |
 | `yuzu_gw_mgmt_auth_rejected_total` | counter | Management-listener (`:50063`) streams refused by the peer authorization (the SPKI pin and/or, since #6016, the server identity and the serial deny-list), by `reason` (closed set: `pin_mismatch`, `missing_server_auth_eku`, `no_pins_resolved`, `no_pins_configured`, `bad_peer_cert`, `bad_pin_config`, `no_uri_san`, `identity_mismatch`, `identity_unresolved`, `revoked`, `revocation_unknown`, `revocation_stale`, `crl_revoked`, `internal_error`; all created at 0 at start). Alerts: `YuzuGatewayMgmtAuthRejected` (every reason but `pin_mismatch`), `YuzuGatewayMgmtPinMismatch`, `YuzuGatewayMgmtIdentityOutage` |
