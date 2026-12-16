@@ -39,7 +39,7 @@ Base path `/api/v1/outbound/connections`. Errors use the standard A4 envelope; r
 
 Every write needs MFA step-up for a session with an enrolled factor. **An API token is not asked for
 MFA** (as on every step-up route), so an administrator's API token can write a connection and its
-credential with no second factor. A cookie session's write must be same-origin.
+credential with no second factor. A cookie session's write must be same-site.
 
 A create or replace body is at most 96 KiB and needs a `Content-Length` (`411` without one). Pause
 and resume have no body and must still send `Content-Length: 0`.
@@ -121,13 +121,15 @@ a connection (recorded in the ADR-1005 exception ledger).
 
 Writes are audited as `outbound.connection.create`, `.update`, `.delete`, `.pause` and `.resume`
 (`target_type` `OutboundConnection`): an `attempted` row first (if it cannot be stored, `503` and no
-change), then `success`, `denied` or `failure`. A request refused before that point writes one
-`denied` or `failure` row. The detail holds the correlation id, slug, destination origin with a
+change), then `success`, `denied` or `failure`. A request refused for its body, values,
+destination or id before that writes one `denied` or `failure` row; the permission, same-site and
+step-up gates write their own rows, and a `413` or a store that is not open writes none. The detail
+of an attempted or success row holds the correlation id, slug, destination origin with a
 fingerprint of the full URL, scheme name, whether the credential was set, kept or absent, the number
 of definitions and, on a replace, up to eight added and eight removed. It never holds a secret, a
 user name or the path prefix in clear. If a success row is lost the reply keeps its status, with
-`Sec-Audit-Failed: true` and `audit_persisted: false`. REST reads are not audited; each MCP call
-writes its `mcp.<tool>` row.
+`Sec-Audit-Failed: true` and `audit_persisted: false`. Successful REST reads write no row; each MCP
+call writes its `mcp.<tool>` row.
 
 ## Known limits
 

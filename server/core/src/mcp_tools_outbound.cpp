@@ -156,9 +156,11 @@ constexpr ToolRecord kToolRecords[] = {
      kListInputSchema, kListOutputSchema, "OutboundConnection", "Read", ServiceScopeClass::denied,
      ToolEffect::ReadOnly, true, "List outbound connections", &handle_list_outbound_connections},
     {"get_outbound_connection",
-     "One outbound connection by id: slug, paused flag, authentication scheme, origin and allowed "
-     "definitions. Read-only. No credential, path prefix or header name is returned. Requires "
-     "OutboundConnection:Read.",
+     "One outbound connection by its id (from list_outbound_connections): slug, paused flag, "
+     "authentication scheme, origin (https, host and port) and the request definitions it allows. "
+     "Read-only. No credential, path prefix or header name is returned, and no MCP tool creates "
+     "or changes a connection. An unknown id is refused as invalid params. Nothing sends a "
+     "request yet. Requires OutboundConnection:Read.",
      kGetInputSchema, kGetOutputSchema, "OutboundConnection", "Read", ServiceScopeClass::denied,
      ToolEffect::ReadOnly, true, "Get outbound connection", &handle_get_outbound_connection},
 };

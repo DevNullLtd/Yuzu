@@ -13,8 +13,10 @@
 ///
 /// AUDIT: reads write no row. A mutation writes `outbound.connection.<create|update|delete|
 /// pause|resume>`: an `attempted` row first (no row, no change: 503), then the outcome row
-/// (`success`, `denied` for a caller fault, `failure` otherwise). A request refused before the
-/// attempted row writes one `denied` or `failure` row. A lost success row keeps the 2xx, sets
+/// (`success`, `denied` for a caller fault, `failure` otherwise). A request refused for its body,
+/// values, destination or id before that writes one `denied` or `failure` row; the permission,
+/// same-site and step-up gates write their own; a 413 and a store that is not open write none. A
+/// lost success row keeps the 2xx, sets
 /// `Sec-Audit-Failed` and `audit_persisted: false`.
 ///
 /// Every response is `Cache-Control: no-store, private`. Errors are the A4 envelope.

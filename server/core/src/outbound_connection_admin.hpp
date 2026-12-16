@@ -7,9 +7,9 @@
 /// store error and the audit detail. It holds no store and logs nothing; this header includes no
 /// store header, so an MCP tool may include it.
 ///
-/// Credential bytes: a body's user name and secret are copied into wiping buffers and the parsed
-/// JSON strings are zeroed. The request body the HTTP library holds, and any copy the JSON parser
-/// made while reading it, are not wiped.
+/// Credential bytes: a body's user name and secret are copied into wiping buffers and the strings
+/// of the parsed `credential` object are zeroed. The request body the HTTP library holds, and any
+/// copy the JSON parser made while reading it, are not wiped.
 
 #include <nlohmann/json.hpp>
 

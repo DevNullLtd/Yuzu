@@ -240,10 +240,10 @@ TEST_CASE("topology_floor_applies: exactly the thirteen documented pairs are flo
     CHECK_FALSE(topology_floor_applies("Forensics", "Write"));
     CHECK_FALSE(topology_floor_applies("AuditLog", "Write")); // #5771: the READ pair only
 
-    // Cardinality lock: a twelfth pair silently added to kTopologyFloor
+    // Cardinality lock: a further pair silently added to kTopologyFloor
     // without updating this file's positive/negative lists must still break
     // this test even though every entry it DOES check still round-trips.
-    CHECK(std::size(kTopologyFloor) == 12);
+    CHECK(std::size(kTopologyFloor) == 13);
 }
 
 // ── 1b. Every floored securable must actually EXIST in the catalogue ─────

@@ -37,22 +37,17 @@ static_assert(resolve_body_cap("PUT", "/api/v1/outbound/connections/1").max_body
 constexpr std::int64_t kRetryAfterMs = 5000;
 const std::string kTargetType{ob::kConnectionTargetType};
 
-/// One mutating route: its audit verb, RBAC operation and step-up label.
+/// One mutating route: its audit verb and RBAC operation. Its step-up label is written at the
+/// handler's own call, where the label pinning test reads it.
 struct Action {
     const char* verb;
     const char* operation;
-    const char* label;
 };
-constexpr Action kCreate{"outbound.connection.create", "Write",
-                         "POST /api/v1/outbound/connections"};
-constexpr Action kUpdate{"outbound.connection.update", "Write",
-                         "PUT /api/v1/outbound/connections/{id}"};
-constexpr Action kDelete{"outbound.connection.delete", "Delete",
-                         "DELETE /api/v1/outbound/connections/{id}"};
-constexpr Action kPause{"outbound.connection.pause", "Write",
-                        "POST /api/v1/outbound/connections/{id}/pause"};
-constexpr Action kResume{"outbound.connection.resume", "Write",
-                         "POST /api/v1/outbound/connections/{id}/resume"};
+constexpr Action kCreate{"outbound.connection.create", "Write"};
+constexpr Action kUpdate{"outbound.connection.update", "Write"};
+constexpr Action kDelete{"outbound.connection.delete", "Delete"};
+constexpr Action kPause{"outbound.connection.pause", "Write"};
+constexpr Action kResume{"outbound.connection.resume", "Write"};
 
 std::string ok_json(json data) {
     json out;
@@ -74,7 +69,7 @@ void rest_error(httplib::Response& res, int status, std::string_view message,
     detail::A4ErrorOpts opts;
     if (retryable)
         opts.retry_after_ms = kRetryAfterMs;
-    opts.remediation = std::string{remediation};
+    opts.remediation = remediation;
     res.set_content(detail::a4_error(res, message, opts), "application/json");
 }
 
@@ -134,28 +129,27 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         return store_ready(res);
     };
 
-    // Every gate of a mutation, in the order of the file banner of the header.
-    const auto write_gate = [this, unwired,
-                             store_ready](const httplib::Request& req, httplib::Response& res,
-                                          const Action& action, const std::string& target) {
+    // The first gates of a mutation, in the order of the file banner of the header. The session
+    // when they pass; the handler then runs MFA step-up and checks the store.
+    const auto write_gate =
+        [this, unwired](const httplib::Request& req, httplib::Response& res, const Action& action,
+                        const std::string& target) -> std::optional<auth::Session> {
         (void)prepare(res);
         if (unwired(res))
-            return false;
-        const auto session = deps_.auth_fn(req, res);
+            return std::nullopt;
+        auto session = deps_.auth_fn(req, res);
         if (!session)
-            return false;
+            return std::nullopt;
         if (detail::deny_mcp_token_session(
                 *session, req, res, deps_.audit_fn, action.verb, kTargetType.c_str(), "",
                 target.c_str(),
                 "MCP tokens cannot change outbound connections; MCP can only read them"))
-            return false;
+            return std::nullopt;
         if (!deps_.perm_fn(req, res, kTargetType, action.operation))
-            return false; // the gate wrote 401/403/503 and its own denial row
+            return std::nullopt; // the gate wrote 401/403/503 and its own denial row
         if (deps_.write_gate.refuse_cross_site(deps_.audit_fn, req, res, action.verb))
-            return false;
-        if (deps_.step_up_fn && !deps_.step_up_fn(req, res, *session, action.label))
-            return false;
-        return store_ready(res);
+            return std::nullopt;
+        return session;
     };
 
     // A refusal before or after the attempted row: one row, then the A4 error.
@@ -304,9 +298,15 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
              });
 
     sink.Post("/api/v1/outbound/connections",
-              [this, write_gate, read_body, host_admitted, refuse_error, succeed,
+              [this, write_gate, store_ready, read_body, host_admitted, refuse_error, succeed,
                reread](const httplib::Request& req, httplib::Response& res) {
-                  if (!write_gate(req, res, kCreate, "new"))
+                  const auto session = write_gate(req, res, kCreate, "new");
+                  if (!session)
+                      return;
+                  if (deps_.step_up_fn &&
+                      !deps_.step_up_fn(req, res, *session, "POST /api/v1/outbound/connections"))
+                      return;
+                  if (!store_ready(res))
                       return;
                   const auto body = read_body(req, res, kCreate, "new", ob::BodyMode::Create);
                   if (!body || !host_admitted(req, res, kCreate, "new", body->spec))
@@ -331,10 +331,16 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
               });
 
     sink.Put(R"(/api/v1/outbound/connections/([0-9]+))",
-             [this, write_gate, read_body, target_of, host_admitted, refuse_error, succeed,
-              reread](const httplib::Request& req, httplib::Response& res) {
+             [this, write_gate, store_ready, read_body, target_of, host_admitted, refuse_error,
+              succeed, reread](const httplib::Request& req, httplib::Response& res) {
                  const std::string raw = req.matches[1].str();
-                 if (!write_gate(req, res, kUpdate, raw))
+                 const auto session = write_gate(req, res, kUpdate, raw);
+                 if (!session)
+                     return;
+                 if (deps_.step_up_fn &&
+                     !deps_.step_up_fn(req, res, *session, "PUT /api/v1/outbound/connections/{id}"))
+                     return;
+                 if (!store_ready(res))
                      return;
                  const auto body = read_body(req, res, kUpdate, raw, ob::BodyMode::Replace);
                  if (!body)
@@ -366,58 +372,84 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  succeed(req, res, kUpdate, raw, detail_text, 200, reread(current->id));
              });
 
-    sink.Delete(R"(/api/v1/outbound/connections/([0-9]+))",
-                [this, write_gate, target_of, refuse_error, succeed](const httplib::Request& req,
-                                                                     httplib::Response& res) {
-                    const std::string raw = req.matches[1].str();
-                    if (!write_gate(req, res, kDelete, raw))
-                        return;
-                    const auto current = target_of(req, res, kDelete, raw);
-                    if (!current)
-                        return;
-                    const auto detail_text = ob::connection_audit_detail(
-                        detail::ensure_correlation_id(res), current->spec,
-                        snapshot_credential(current->spec));
-                    if (!detail::audit_attempted(deps_.audit_fn, req, res, kDelete.verb,
-                                                 kTargetType, raw, detail_text))
-                        return;
-                    const auto done = deps_.store->remove(current->id);
-                    if (!done) {
-                        refuse_error(req, res, kDelete, raw, done.error(), current->spec.slug);
-                        return;
-                    }
-                    succeed(req, res, kDelete, raw, detail_text, 200,
-                            json{{"id", current->id}, {"removed", true}});
-                });
+    sink.Delete(R"(/api/v1/outbound/connections/([0-9]+))", [this, write_gate, store_ready,
+                                                             target_of, refuse_error,
+                                                             succeed](const httplib::Request& req,
+                                                                      httplib::Response& res) {
+        const std::string raw = req.matches[1].str();
+        const auto session = write_gate(req, res, kDelete, raw);
+        if (!session)
+            return;
+        if (deps_.step_up_fn &&
+            !deps_.step_up_fn(req, res, *session, "DELETE /api/v1/outbound/connections/{id}"))
+            return;
+        if (!store_ready(res))
+            return;
+        const auto current = target_of(req, res, kDelete, raw);
+        if (!current)
+            return;
+        const auto detail_text = ob::connection_audit_detail(
+            detail::ensure_correlation_id(res), current->spec, snapshot_credential(current->spec));
+        if (!detail::audit_attempted(deps_.audit_fn, req, res, kDelete.verb, kTargetType, raw,
+                                     detail_text))
+            return;
+        const auto done = deps_.store->remove(current->id);
+        if (!done) {
+            refuse_error(req, res, kDelete, raw, done.error(), current->spec.slug);
+            return;
+        }
+        succeed(req, res, kDelete, raw, detail_text, 200,
+                json{{"id", current->id}, {"removed", true}});
+    });
 
     // Pause and resume differ only in the flag. Neither looks a name up: the stop switch must
     // work during a name service outage.
-    const auto pause_route = [this, write_gate, target_of, refuse_error, succeed,
-                              reread](const Action& action, bool paused) {
-        return [this, write_gate, target_of, refuse_error, succeed, reread, action,
-                paused](const httplib::Request& req, httplib::Response& res) {
-            const std::string raw = req.matches[1].str();
-            if (!write_gate(req, res, action, raw))
-                return;
-            const auto current = target_of(req, res, action, raw);
-            if (!current)
-                return;
-            const auto detail_text =
-                ob::connection_audit_detail(detail::ensure_correlation_id(res), current->spec,
-                                            snapshot_credential(current->spec));
-            if (!detail::audit_attempted(deps_.audit_fn, req, res, action.verb, kTargetType, raw,
-                                         detail_text))
-                return;
-            const auto done = deps_.store->set_paused(current->id, paused);
-            if (!done) {
-                refuse_error(req, res, action, raw, done.error(), current->spec.slug);
-                return;
-            }
-            succeed(req, res, action, raw, detail_text, 200, reread(current->id));
-        };
+    const auto set_flag = [this, target_of, refuse_error, succeed,
+                           reread](const httplib::Request& req, httplib::Response& res,
+                                   const Action& action, bool paused) {
+        const std::string raw = req.matches[1].str();
+        const auto current = target_of(req, res, action, raw);
+        if (!current)
+            return;
+        const auto detail_text = ob::connection_audit_detail(
+            detail::ensure_correlation_id(res), current->spec, snapshot_credential(current->spec));
+        if (!detail::audit_attempted(deps_.audit_fn, req, res, action.verb, kTargetType, raw,
+                                     detail_text))
+            return;
+        const auto done = deps_.store->set_paused(current->id, paused);
+        if (!done) {
+            refuse_error(req, res, action, raw, done.error(), current->spec.slug);
+            return;
+        }
+        succeed(req, res, action, raw, detail_text, 200, reread(current->id));
     };
-    sink.Post(R"(/api/v1/outbound/connections/([0-9]+)/pause)", pause_route(kPause, true));
-    sink.Post(R"(/api/v1/outbound/connections/([0-9]+)/resume)", pause_route(kResume, false));
+
+    sink.Post(R"(/api/v1/outbound/connections/([0-9]+)/pause)",
+              [this, write_gate, store_ready, set_flag](const httplib::Request& req,
+                                                        httplib::Response& res) {
+                  const auto session = write_gate(req, res, kPause, req.matches[1].str());
+                  if (!session)
+                      return;
+                  if (deps_.step_up_fn &&
+                      !deps_.step_up_fn(req, res, *session,
+                                        "POST /api/v1/outbound/connections/{id}/pause"))
+                      return;
+                  if (store_ready(res))
+                      set_flag(req, res, kPause, true);
+              });
+    sink.Post(R"(/api/v1/outbound/connections/([0-9]+)/resume)",
+              [this, write_gate, store_ready, set_flag](const httplib::Request& req,
+                                                        httplib::Response& res) {
+                  const auto session = write_gate(req, res, kResume, req.matches[1].str());
+                  if (!session)
+                      return;
+                  if (deps_.step_up_fn &&
+                      !deps_.step_up_fn(req, res, *session,
+                                        "POST /api/v1/outbound/connections/{id}/resume"))
+                      return;
+                  if (store_ready(res))
+                      set_flag(req, res, kResume, false);
+              });
 }
 
 } // namespace yuzu::server
