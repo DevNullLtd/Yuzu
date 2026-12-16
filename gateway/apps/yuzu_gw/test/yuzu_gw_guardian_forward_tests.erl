@@ -1447,7 +1447,7 @@ refusals_are_lost_not_accepted() ->
     %% the byte bound and the count bound name their own reasons
     yuzu_gw_guardian_store:delete_table(),
     application:set_env(yuzu_gw, guardian_hold_max_bytes, 1048576),
-    %% 1 MiB is below the 80 MiB minimum: the test seam of ensure_table/2 lowers it
+    %% 1 MiB is below the 8 MiB minimum: the test seam of ensure_table/2 lowers it
     ok = yuzu_gw_guardian_store:ensure_table(fun() -> undefined end, #{min_max_bytes => 1048576}),
     Big = #{plugin => <<"__guard__">>, payload => <<1>>, output => binary:copy(<<0>>, 900000)},
     ok = yuzu_gw_upstream:forward_guardian_message(<<"b1">>, Big),

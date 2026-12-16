@@ -25,9 +25,9 @@
 %%%   refuse as `agent_full'), node-wide entry count (`queue_full') and node-wide
 %%%   frame bytes (`bytes_full'). The per agent byte bound is derived, not an operator
 %%%   key: max(1 MiB, guardian_hold_max_bytes div 16) (see `agent_bytes_limit/1'). The
-%%%   budget is at least 80 MiB, so the share is at least 5 MiB, 40 maximum-size frames,
-%%%   and the 1 MiB floor (eight of them) binds only a table created through the test
-%%%   seam of `ensure_table/2'. Without the share the entry cap alone lets one agent
+%%%   budget is at least 8 MiB (16 shares of four maximum-size frames each); the 1 MiB floor
+%%%   (eight maximum-size frames) binds from 8 MiB to 16 MiB, where it keeps the share at
+%%%   eight frames (1/8 of an 8 MiB budget); from 16 MiB up the share is 1/16. Without the share the entry cap alone lets one agent
 %%%   of large frames take the whole byte budget and leave every other agent
 %%%   `bytes_full'; with it no agent holds more than 1/16 of the budget.
 %%%   A refusal NEVER evicts or alters a held entry and leaves every counter as it
@@ -60,12 +60,12 @@
 %%% read once, when the table is created, through yuzu_gw_env:env_int/4 (an
 %%% invalid value is logged and replaced by its default):
 %%%   guardian_hold_max            entries, node-wide        250000   (1000 .. 1000000)
-%%%   guardian_hold_max_bytes      frame bytes, node-wide    256 MiB  (80 MiB .. 1 GiB)
+%%%   guardian_hold_max_bytes      frame bytes, node-wide    256 MiB  (8 MiB .. 1 GiB)
 %%%                                when unset, the default is clamped to 0.15 of the
 %%%                                memory limit the memory shedder reads, when that is
-%%%                                known, but never below 80 MiB (a warning is logged
+%%%                                known, but never below 8 MiB (a warning is logged
 %%%                                when the floor decides); an explicit value is never
-%%%                                clamped, and one below 80 MiB is invalid and falls back
+%%%                                clamped, and one below 8 MiB is invalid and falls back
 %%%                                to that default
 %%%   guardian_hold_max_per_agent  entries per agent         512      (16 .. 10000)
 %%%   guardian_hold_ttl_ms         hold time to live         600000   (10000 .. 600000)
@@ -89,14 +89,15 @@
 -define(DEFAULT_MAX, 250000).
 -define(DEFAULT_MAX_BYTES, 268435456).          %% 256 MiB
 -define(DEFAULT_MAX_PER_AGENT, 512).
-%% The lowest valid guardian_hold_max_bytes (80 MiB), and the least the default is clamped to.
--define(MIN_MAX_BYTES, 83886080).
+%% The lowest valid guardian_hold_max_bytes (8 MiB), and the least the default is clamped to.
+-define(MIN_MAX_BYTES, 8388608).
 %% The largest payload a frame may carry (128 KiB), the same bound and unit as the
 %% agent's resend tail. Above it a frame is refused as `too_large'.
 -define(MAX_PAYLOAD_BYTES, 131072).
 %% One agent's share of the byte budget is 1/16 of it, never below 1 MiB (eight frames of
-%% the largest payload). A valid budget is at least 80 MiB, whose share is 5 MiB, so the
-%% floor is not reached except by a table created with a lower minimum for a test.
+%% the largest payload). A valid budget is at least 8 MiB, whose 1/16 is 512 KiB (four such
+%% frames), so the floor decides the share for a budget below 16 MiB and is a backstop
+%% for a table created with a lower minimum in a test.
 -define(AGENT_BYTES_DIVISOR, 16).
 -define(AGENT_BYTES_FLOOR, 1048576).
 %% The default byte budget is at most this fraction of the memory limit, so the hold
@@ -135,7 +136,7 @@ ensure_table() ->
 ensure_table(MemoryFun) when is_function(MemoryFun, 0) ->
     ensure_table(MemoryFun, #{}).
 
-%% @doc ensure_table/1 with Options. `min_max_bytes' replaces the 80 MiB lowest valid
+%% @doc ensure_table/1 with Options. `min_max_bytes' replaces the 8 MiB lowest valid
 %% byte budget: a seam for tests that need a small budget to fill; production never
 %% passes it.
 -spec ensure_table(fun(() -> non_neg_integer() | undefined), #{min_max_bytes => pos_integer()}) -> ok.
@@ -163,7 +164,7 @@ ensure_table(MemoryFun, Options) when is_function(MemoryFun, 0), is_map(Options)
 
 %% @doc The byte budget used when the operator sets none, for a memory limit of
 %% MemoryLimit bytes (`undefined' when none is known): 256 MiB, or 0.15 of the limit
-%% when that is smaller, never below the 80 MiB floor of the key's range.
+%% when that is smaller, never below the 8 MiB floor of the key's range.
 -spec default_max_bytes(non_neg_integer() | undefined) -> pos_integer().
 default_max_bytes(MemoryLimit) ->
     default_max_bytes(MemoryLimit, ?MIN_MAX_BYTES).
@@ -175,7 +176,7 @@ default_max_bytes(_Unknown, _MinBytes) ->
 
 %% The default for a table being created: only an unset key reaches it (an explicit
 %% value never does, see ensure_table/2), so the line is logged for a clamped default
-%% only: an info line for 0.15 of the limit, a warning when the 80 MiB floor decided
+%% only: an info line for 0.15 of the limit, a warning when the 8 MiB floor decided
 %% (0.15 of the limit is below it, so the hold may be a larger share of the memory
 %% than the 0.15 the clamp aims at).
 default_max_bytes_logged(MemoryFun, MinBytes) ->

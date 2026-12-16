@@ -25,7 +25,7 @@ with_store(Env, Fun) ->
 
 %% As with_store/2 with the memory limit the table sees given by MemFun. The lowest valid
 %% byte budget is lowered to 1 MiB (the test seam of ensure_table/2), so a test can fill a
-%% small budget; with_production_store/3 keeps the real 80 MiB minimum.
+%% small budget; with_production_store/3 keeps the real 8 MiB minimum.
 with_store(Env, MemFun, Fun) ->
     with_store(Env, MemFun, #{min_max_bytes => ?MIB}, Fun).
 
@@ -92,8 +92,8 @@ environment_keys_are_read_test() ->
     end).
 
 values_outside_the_valid_range_fall_back_to_the_default_test() ->
-    %% 80 MiB less one byte, and 1 MiB (the old lowest value), are both invalid now
-    with_production_store([{guardian_hold_max, 999}, {guardian_hold_max_bytes, 80 * ?MIB - 1},
+    %% 8 MiB less one byte is invalid (and so is the old lowest value, 1 MiB)
+    with_production_store([{guardian_hold_max, 999}, {guardian_hold_max_bytes, 8 * ?MIB - 1},
                 {guardian_hold_max_per_agent, 15}, {guardian_hold_ttl_ms, 600001}], fun() -> undefined end, fun() ->
         ?assertEqual(#{max => 250000, max_bytes => 268435456, max_per_agent => 512,
                        ttl_ms => 600000}, yuzu_gw_guardian_store:limits())
@@ -105,9 +105,9 @@ values_outside_the_valid_range_fall_back_to_the_default_test() ->
     end).
 
 the_range_ends_are_accepted_test() ->
-    with_production_store([{guardian_hold_max, 1000}, {guardian_hold_max_bytes, 80 * ?MIB},
+    with_production_store([{guardian_hold_max, 1000}, {guardian_hold_max_bytes, 8 * ?MIB},
                 {guardian_hold_max_per_agent, 16}, {guardian_hold_ttl_ms, 10000}], fun() -> undefined end, fun() ->
-        ?assertEqual(#{max => 1000, max_bytes => 80 * ?MIB, max_per_agent => 16,
+        ?assertEqual(#{max => 1000, max_bytes => 8 * ?MIB, max_per_agent => 16,
                        ttl_ms => 10000}, yuzu_gw_guardian_store:limits())
     end),
     with_production_store([{guardian_hold_max, 1000000}, {guardian_hold_max_bytes, 1073741824},
@@ -463,9 +463,12 @@ oldest_idle_without_a_table_is_none_test() ->
 
 agent_byte_share_is_derived_test() ->
     MiB = 1048576,
-    %% 1/16 of the budget, never below 1 MiB (the lowest valid budget, 80 MiB, gives 5 MiB)
+    %% 1/16 of the budget, never below 1 MiB (the lowest valid budget, 8 MiB, would give
+    %% 512 KiB, four maximum-size frames, so the 1 MiB floor decides up to 16 MiB)
     ?assertEqual(16 * MiB, yuzu_gw_guardian_store:agent_bytes_limit(256 * MiB)),
     ?assertEqual(5 * MiB, yuzu_gw_guardian_store:agent_bytes_limit(80 * MiB)),
+    ?assertEqual(1 * MiB, yuzu_gw_guardian_store:agent_bytes_limit(8 * MiB)),
+    ?assertEqual(2 * MiB, yuzu_gw_guardian_store:agent_bytes_limit(32 * MiB)),
     ?assertEqual(1 * MiB, yuzu_gw_guardian_store:agent_bytes_limit(16 * MiB)),
     ?assertEqual(1 * MiB, yuzu_gw_guardian_store:agent_bytes_limit(1 * MiB)),
     ?assertEqual(64 * MiB, yuzu_gw_guardian_store:agent_bytes_limit(1024 * MiB)).
@@ -600,10 +603,10 @@ default_byte_budget_for_a_memory_limit_test() ->
     %% 0.15 of 1700 MiB is 255 MiB; of 1800 MiB, 270 MiB, so 256 MiB
     ?assertEqual(trunc(1700 * MiB * 0.15), yuzu_gw_guardian_store:default_max_bytes(1700 * MiB)),
     ?assertEqual(256 * MiB, yuzu_gw_guardian_store:default_max_bytes(1800 * MiB)),
-    %% never below the range floor of the key: 80 MiB (0.15 of 533 MiB is 79.95 MiB)
-    ?assertEqual(80 * MiB, yuzu_gw_guardian_store:default_max_bytes(MiB)),
-    ?assertEqual(80 * MiB, yuzu_gw_guardian_store:default_max_bytes(0)),
-    ?assertEqual(80 * MiB, yuzu_gw_guardian_store:default_max_bytes(533 * MiB)),
+    %% never below the range floor of the key: 8 MiB (0.15 of 53 MiB is 7.95 MiB)
+    ?assertEqual(8 * MiB, yuzu_gw_guardian_store:default_max_bytes(MiB)),
+    ?assertEqual(8 * MiB, yuzu_gw_guardian_store:default_max_bytes(0)),
+    ?assertEqual(8 * MiB, yuzu_gw_guardian_store:default_max_bytes(53 * MiB)),
     ?assertEqual(trunc(600 * MiB * 0.15), yuzu_gw_guardian_store:default_max_bytes(600 * MiB)).
 
 table_without_a_known_memory_limit_keeps_256_mib_test() ->
@@ -668,23 +671,23 @@ an_invalid_byte_budget_falls_back_to_the_clamped_default_test() ->
     end).
 
 %%--------------------------------------------------------------------
-%% The 80 MiB floor of the byte budget and its clamp warning
+%% The 8 MiB floor of the byte budget and its clamp warning
 %%--------------------------------------------------------------------
 
-%% 0.15 of a 256 MiB limit is 38.4 MiB, below the 80 MiB minimum: the budget is 80 MiB and a
+%% 0.15 of a 32 MiB limit is 4.8 MiB, below the 8 MiB minimum: the budget is 8 MiB and a
 %% WARNING (not the info line of an ordinary clamp) says why. A value the operator sets
-%% below 80 MiB is invalid and falls back to this same default, with the same warning.
-a_limit_that_clamps_below_the_minimum_gives_80_mib_and_a_warning_test() ->
+%% below 8 MiB is invalid and falls back to this same default.
+a_limit_that_clamps_below_the_minimum_gives_8_mib_and_a_warning_test() ->
     MiB = 1048576,
     Seen = capture_logs(fun() ->
-        with_production_store([], fun() -> 256 * MiB end, fun() ->
-            ?assertEqual(80 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
+        with_production_store([], fun() -> 32 * MiB end, fun() ->
+            ?assertEqual(8 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
         end)
     end),
     ?assertMatch([_], [M || {warning, M} <- Seen, string:find(M, "byte minimum") =/= nomatch]),
     ?assertEqual([], [M || {info, M} <- Seen, string:find(M, "clamped to") =/= nomatch]),
-    ?assertEqual(80 * MiB, yuzu_gw_guardian_store:default_max_bytes(256 * MiB)),
-    ?assertEqual(80 * MiB, yuzu_gw_guardian_store:default_max_bytes(0)),
+    ?assertEqual(8 * MiB, yuzu_gw_guardian_store:default_max_bytes(32 * MiB)),
+    ?assertEqual(8 * MiB, yuzu_gw_guardian_store:default_max_bytes(0)),
     %% a clamp that stays above the minimum is the ordinary info line, no warning
     Seen2 = capture_logs(fun() ->
         with_production_store([], fun() -> 1024 * MiB end, fun() ->
@@ -694,8 +697,15 @@ a_limit_that_clamps_below_the_minimum_gives_80_mib_and_a_warning_test() ->
     ?assertEqual([], [M || {warning, M} <- Seen2, string:find(M, "byte minimum") =/= nomatch]),
     ?assertMatch([_], [M || {info, M} <- Seen2, string:find(M, "clamped to") =/= nomatch]),
     %% an explicit value below the minimum is invalid and takes the clamped default
-    with_production_store([{guardian_hold_max_bytes, 79 * MiB}], fun() -> 256 * MiB end, fun() ->
-        ?assertEqual(80 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
+    with_production_store([{guardian_hold_max_bytes, 8 * MiB - 1}], fun() -> 32 * MiB end, fun() ->
+        ?assertEqual(8 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
+    end),
+    %% an explicit value of 8 MiB or more is honoured as given, whatever the memory limit
+    with_production_store([{guardian_hold_max_bytes, 8 * MiB}], fun() -> 32 * MiB end, fun() ->
+        ?assertEqual(8 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
+    end),
+    with_production_store([{guardian_hold_max_bytes, 20 * MiB}], fun() -> 64 * MiB end, fun() ->
+        ?assertEqual(20 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
     end).
 
 %% Run Fun with a logger handler that forwards each event's level and text to this process,
