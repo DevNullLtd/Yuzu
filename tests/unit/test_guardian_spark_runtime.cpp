@@ -17470,9 +17470,11 @@ TEST_CASE("#5718 case 20: a rule that cannot emit a compliant verdict is never m
 
 // ── Ruling 108 / #9907 item 1 (Spark half): a drift that follows a REPORTED compliant edge is
 // not folded by the window an earlier drift opened. The outbox coalesces Compliance entries to
-// the latest per rule, so every step DRAINS before the next: an undrained sequence would hide the
-// effect and pass against the broken code. The clock is a SettableClock, so each step sits inside
-// the 72 s debounce window (the Registry/Service default) by construction.
+// the latest per rule, so every step DRAINS before the next: that makes every intermediate verdict
+// (each drift and each compliant edge) observable, where an undrained sequence leaves only the
+// last queued payload (a size-only check cannot tell the fixed decider from the broken one). The
+// clock is a SettableClock, so each step sits inside the 72 s debounce window (the
+// Registry/Service default) by construction.
 
 namespace {
 struct DriftAfterCompliantRig {
@@ -17491,10 +17493,11 @@ struct DriftAfterCompliantRig {
         (void)drain_all(*rt); // arm-time entries are not what these tests assert on
     }
     /// Set the registry value, advance the clock, run one event pass, drain, return the entries.
-    std::vector<OutboxEntry> pass(const char* value, std::int64_t advance_ms) {
+    std::vector<OutboxEntry> pass(const char* value, std::int64_t advance_ms,
+                                  EvalReason reason = EvalReason::Event) {
         reader->reg_snap = read_known(RegistrySnapshot{.present = true, .value = value});
         clock.advance(advance_ms);
-        rt->evaluate_key(key, EvalReason::Event);
+        rt->evaluate_key(key, reason);
         return drain_all(*rt);
     }
 };
@@ -17533,8 +17536,9 @@ TEST_CASE("persistent drift with no compliant read between still folds inside th
     DriftAfterCompliantRig rig;
     rig.arm(/*enforce=*/false);
     REQUIRE(rig.pass("bad", 1000).size() == 1);
-    CHECK(rig.pass("bad", 60000).empty());     // +60 s: inside the 72 s window, folded
-    const auto later = rig.pass("bad", 12000); // +72 s from the emit: window elapsed
+    // Repeated reads arrive as convergence sweeps, the reason the scheduler dispatches.
+    CHECK(rig.pass("bad", 60000, EvalReason::Convergence).empty()); // +60 s: inside 72 s, folded
+    const auto later = rig.pass("bad", 12000, EvalReason::Convergence); // +72 s: window elapsed
     REQUIRE(later.size() == 1);
     CHECK_FALSE(later[0].drift.compliant);
 }
@@ -17545,7 +17549,10 @@ TEST_CASE("drifts folded before a compliant edge are carried into the next repor
     rig.arm(/*enforce=*/false);
     REQUIRE(rig.pass("bad", 1000).size() == 1);
     CHECK(rig.pass("bad", 10000).empty()); // folded: suppressed = 1
-    REQUIRE(rig.pass("good", 10000).size() == 1);
+    const auto ok = rig.pass("good", 10000);
+    REQUIRE(ok.size() == 1);
+    CHECK(ok[0].drift.compliant);
+    CHECK(ok[0].drift.collapsed_count == 0); // the edge never carries the count
     const auto d2 = rig.pass("bad", 10000); // inside the window of the first drift
     REQUIRE(d2.size() == 1);
     CHECK_FALSE(d2[0].drift.compliant);

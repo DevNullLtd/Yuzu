@@ -103,7 +103,9 @@ TEST_CASE("decide_emit: folded drifts before a compliant edge are carried into t
     EmitDeciderState s;
     REQUIRE(decide_emit(false, s, 1000, at_ms(0)).kind == EmitKind::Drift);
     REQUIRE(decide_emit(false, s, 1000, at_ms(50)).kind == EmitKind::Silent); // suppressed = 1
-    REQUIRE(decide_emit(true, s, 1000, at_ms(100)).kind == EmitKind::CompliantEdge);
+    const auto edge = decide_emit(true, s, 1000, at_ms(100));
+    REQUIRE(edge.kind == EmitKind::CompliantEdge);
+    REQUIRE(edge.collapsed_count == 0); // the edge never carries the count: the next drift does
     const auto r = decide_emit(false, s, 1000, at_ms(200));
     REQUIRE(r.kind == EmitKind::Drift);
     REQUIRE(r.collapsed_count == 1); // no count lost across the edge (folded_edge parity)
