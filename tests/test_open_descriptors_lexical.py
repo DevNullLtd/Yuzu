@@ -178,6 +178,10 @@ WIN_QUERY_ORDER = re.compile(
     r".*?nt\.file\s*\(.*?if\s*\(\s*retired\s*\)\s*return\s+out\s*;.*?nt\.object\s*\(", re.S)
 WIN_SNAPSHOT = re.compile(r"\bkSystemExtendedHandleInformation\s*=\s*64\s*;")
 WIN_SNAPSHOT_CALL = re.compile(r"\bnt\.system\s*\(\s*kSystemExtendedHandleInformation\s*,")
+# The snapshot's ceiling (ADR-3012 D6): the buffer grows only to what snapshot_capacity_for allows.
+WIN_SNAPSHOT_CAPACITY = re.compile(
+    r"\bconst\s+auto\s+capacity\s*=\s*sh::snapshot_capacity_for\s*\(\s*needed\s*\)\s*;\s*"
+    r"if\s*\(\s*!\s*capacity\s*\)\s*return\s*\{\s*\}\s*;\s*buf\.resize\s*\(\s*\*\s*capacity\s*\)\s*;")
 # One describe can wait out a whole stall, so the budget counts it first.
 WIN_BUDGET = re.compile(r"\btime_budget_spent\s*\(\s*started\s*,\s*deadline\s*,\s*"
                         r"std::chrono::steady_clock::now\s*\(\s*\)\s*\+\s*kDescriptorProbeStall\s*\)")
@@ -231,6 +235,7 @@ def win_findings(win: str) -> list[str]:
         out.append(f"{WIN_TU}: the retired flag is read before the second and the third query")
     once(WIN_SNAPSHOT, "the handle snapshot class is 64")
     once(WIN_SNAPSHOT_CALL, "the snapshot call names that class")
+    once(WIN_SNAPSHOT_CAPACITY, "the snapshot buffer grows only to a capped capacity")
     once(r"\btime_budget_spent\b", "one time budget check")
     once(WIN_BUDGET, "the time budget adds the stall to now")
     once(WIN_REGISTRY, "the probe registry is never destroyed (bound through *new)")
@@ -306,6 +311,7 @@ def win_self_check(win: str) -> list[str]:
             ("another snapshot class", swap("HandleInformation = 64", "HandleInformation = 51"),
              "class is 64"),
             ("a second system query", add("nt.system(5, b, n, &x);"), "one system query"),
+            ("an uncapped snapshot buffer", swap("resize(*capacity)", "resize(needed)"), "capped capacity"),
             ("a budget without the stall", swap(" + kDescriptorProbeStall", ""), "adds the stall"),
             ("a second budget check", add("bool b = time_budget_spent(started, deadline, now);"),
              "one time budget check"),
