@@ -336,6 +336,7 @@ agent_test_exe = executable(
     'unit/test_capability_registry_tables.cpp',
     'unit/test_sdk_utilities.cpp',
     'unit/test_temp_file.cpp',
+    'unit/test_atomic_file_write_at.cpp', # writes relative to a held parent: outcomes, stop point, expected stamp
     'unit/test_updater.cpp',
     'unit/test_files_read.cpp',
     'unit/test_files_actions.cpp',

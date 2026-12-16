@@ -82,6 +82,7 @@
 
 #include <fs_read.hpp> // fs_read::FileStamp: the stamp a replace is expected to find
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -94,6 +95,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 
 #ifndef _WIN32
@@ -450,5 +452,181 @@ write_file_atomic(const std::filesystem::path& dest, std::string_view bytes,
 #endif
     return warning;
 }
+
+#ifndef _WIN32
+namespace detail {
+
+/// The outcome a failed call on the leaf or on a temp answers.
+[[nodiscard]] inline WriteOutcome outcome_of_errno(int err) noexcept {
+    switch (err) {
+    case ENOENT:
+        return WriteOutcome::not_found;
+    case EACCES:
+    case EPERM:
+    case EROFS:
+        return WriteOutcome::permission_denied;
+    case ELOOP:
+        return WriteOutcome::link;
+    case EEXIST:
+        return WriteOutcome::exists;
+    case EISDIR:
+    case ENXIO: // a FIFO opened for writing with no reader
+        return WriteOutcome::not_regular;
+    case EINVAL:
+    case ENAMETOOLONG:
+        return WriteOutcome::invalid;
+    default:
+        return WriteOutcome::io;
+    }
+}
+
+[[nodiscard]] inline bool is_leaf_name(const std::string& leaf) noexcept {
+    return leaf.find('\0') == std::string::npos && is_single_component(leaf.c_str());
+}
+
+/// The stamp a content read takes of an open descriptor (fs_walk_posix.hpp, content_stamp), from a
+/// stat of the name.
+[[nodiscard]] inline fs_read::FileStamp stamp_of(const struct stat& st) noexcept {
+    const struct timespec mt = mtime_of(st);
+    const struct timespec ct = ctime_of(st);
+    return {static_cast<std::uint64_t>(
+                static_cast<std::make_unsigned_t<decltype(st.st_dev)>>(st.st_dev)),
+            static_cast<std::uint64_t>(st.st_ino),
+            static_cast<std::uint64_t>(st.st_size),
+            static_cast<std::int64_t>(mt.tv_sec),
+            static_cast<std::int64_t>(mt.tv_nsec),
+            static_cast<std::int64_t>(ct.tv_sec),
+            static_cast<std::int64_t>(ct.tv_nsec)};
+}
+
+/// The leaf as it is now against what the options allow: `written` means the write may go on. `st`
+/// is filled when a leaf is there (`present`).
+[[nodiscard]] inline WriteOutcome judge_leaf(const PosixFdOps& ops, int parent,
+                                             const std::string& leaf, const HeldWriteOptions& opts,
+                                             struct stat& st, bool& present) noexcept {
+    present = ops.fstatat(parent, leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0;
+    if (!present) {
+        if (errno != ENOENT)
+            return outcome_of_errno(errno);
+        if (opts.expect)
+            return WriteOutcome::target_changed;
+        return opts.create ? WriteOutcome::written : WriteOutcome::not_found;
+    }
+    if (opts.expect)
+        return S_ISREG(st.st_mode) && stamp_of(st) == *opts.expect ? WriteOutcome::written
+                                                                   : WriteOutcome::target_changed;
+    if (S_ISLNK(st.st_mode))
+        return WriteOutcome::link;
+    return S_ISREG(st.st_mode) ? WriteOutcome::written : WriteOutcome::not_regular;
+}
+
+/// Writes `bytes` in chunks, the stop point read before each. `done` counts what reached the file.
+[[nodiscard]] inline WriteOutcome write_chunks(const PosixFdOps& ops, int fd, std::string_view bytes,
+                                               std::chrono::steady_clock::time_point stop_at,
+                                               std::uint64_t& done) noexcept {
+    constexpr std::size_t kChunk = std::size_t{1} << 20;
+    while (done < bytes.size()) {
+        if (ops.now() >= stop_at)
+            return WriteOutcome::not_committed;
+        const auto at = static_cast<std::size_t>(done);
+        const ssize_t n = ops.write(fd, bytes.data() + at, std::min(kChunk, bytes.size() - at));
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return n < 0 ? outcome_of_errno(errno) : WriteOutcome::io;
+        done += static_cast<std::uint64_t>(n);
+    }
+    return WriteOutcome::written;
+}
+
+/// Removes `name` from the held directory unless dismissed. Built only after this process's
+/// exclusive create of that name succeeded (see TempFileGuard).
+class EntryGuard {
+public:
+    EntryGuard(const PosixFdOps& ops, int parent, const std::string& name) noexcept
+        : ops_(ops), parent_(parent), name_(name) {}
+    EntryGuard(const EntryGuard&) = delete;
+    EntryGuard& operator=(const EntryGuard&) = delete;
+    ~EntryGuard() {
+        if (armed_)
+            ops_.unlinkat(parent_, name_.c_str(), 0);
+    }
+    void dismiss() noexcept { armed_ = false; }
+
+private:
+    const PosixFdOps& ops_;
+    int parent_;
+    const std::string& name_;
+    bool armed_{true};
+};
+
+/// Makes a change of names in the held directory durable; a failure is a warning, never an error.
+inline void flush_parent(const PosixFdOps& ops, int parent, std::optional<WriteWarning>& warning) {
+    const int raw = ops.openat(parent, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    bool ok = raw >= 0;
+    if (ok) {
+        FdOwner dir(ops, raw);
+        ok = ops.fsync(dir.get()) == 0;
+        ok = dir.close() == 0 && ok;
+    }
+    if (ok)
+        return;
+    if (!warning)
+        warning.emplace();
+    warning->dir_fsync_failed = true;
+}
+
+} // namespace detail
+
+/// Atomically replace, or create, `leaf` in the held directory `parent`: an exclusive temp beside
+/// it, the bytes in chunks, the mode carry-over, a flush, the rename, a flush of the directory.
+/// Every failure up to and including the rename leaves the old file whole and no temp. After the
+/// rename the answer is `written`, a hardening step that failed being its warning.
+[[nodiscard]] inline HeldWrite write_file_atomic_at(int parent, const std::string& leaf,
+                                                    std::string_view bytes,
+                                                    const HeldWriteOptions& opts = {}) {
+    const PosixFdOps& ops = opts.fd_ops ? *opts.fd_ops : kRealFdOps;
+    if (!detail::is_leaf_name(leaf))
+        return {.outcome = WriteOutcome::invalid};
+    struct stat st{};
+    bool present = false;
+    if (const auto o = detail::judge_leaf(ops, parent, leaf, opts, st, present);
+        o != WriteOutcome::written)
+        return {.outcome = o};
+    if (ops.now() >= opts.stop_at)
+        return {.outcome = WriteOutcome::not_committed};
+
+    const std::string tmp = leaf + ".tmp." + detail::temp_suffix();
+    std::optional<WriteWarning> warning;
+    const int raw = ops.openat(parent, tmp.c_str(),
+                               O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0666);
+    if (raw < 0)
+        return {.outcome = detail::outcome_of_errno(errno)};
+    detail::FdOwner file(ops, raw);
+    detail::EntryGuard temp(ops, parent, tmp);
+    // Before the first byte, so the new file is never wider than the one it replaces.
+    if (present && opts.carry_mode && ops.fchmod(file.get(), st.st_mode & 0777) != 0)
+        warning.emplace().mode_reassert_failed = true;
+    std::uint64_t done = 0;
+    if (const auto o = detail::write_chunks(ops, file.get(), bytes, opts.stop_at, done);
+        o != WriteOutcome::written)
+        return {.outcome = o};
+    if (ops.fsync(file.get()) != 0 || file.close() != 0)
+        return {.outcome = WriteOutcome::io};
+    if (const auto o = detail::judge_leaf(ops, parent, leaf, opts, st, present);
+        o != WriteOutcome::written)
+        return {.outcome = o};
+    if (ops.now() >= opts.stop_at)
+        return {.outcome = WriteOutcome::not_committed};
+    if (ops.renameat(parent, tmp.c_str(), parent, leaf.c_str()) != 0)
+        return {.outcome = detail::outcome_of_errno(errno)};
+    temp.dismiss();
+    detail::flush_parent(ops, parent, warning);
+    return {.outcome = WriteOutcome::written,
+            .bytes_written = bytes.size(),
+            .size = bytes.size(),
+            .warning = std::move(warning)};
+}
+#endif
 
 } // namespace yuzu::shared
