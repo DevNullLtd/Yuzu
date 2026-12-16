@@ -5,8 +5,8 @@
  * CONTRACT, pinned by tests/test_open_descriptors_lexical.py:
  *   - a process is opened with the right to duplicate a handle and the limited query right, and
  *     nothing else; no privilege is enabled;
- *   - a handle is duplicated once, with no access and not inheritable, and the job that queries it
- *     owns the duplicate, so the thread that used it closes it;
+ *   - a handle is duplicated once, with no access and not inheritable, only when a probe thread can
+ *     take the job that queries it; that job owns the duplicate, so only a probe thread closes it;
  *   - the three queries on a duplicate (device type, standard information, name) are made only by
  *     the probe job, on a probe lane, and stop once that thread is retired;
  *   - a handle snapshot holds kernel object addresses: they are in-memory keys and reach no row,
@@ -359,27 +359,35 @@ struct WinProbeJob {
     }
 };
 
-/// One handle: skipped when it matches a stuck probe, else duplicated and asked about on the lane.
-/// The duplicate belongs to the job once a lane thread takes it; a job no thread took closes it
-/// here.
+/// One handle: skipped when it matches a stuck probe, else asked about on the lane, which has the
+/// duplicate made only once a probe thread can take it. Only that thread closes it: a close can
+/// block for as long as the query could.
 sh::WinDescribe describe_handle(ProbeLane<WinProbeJob>& lane, HANDLE process, const NtApi& nt,
                                 const sh::WinHandleEntry& entry, std::uint64_t created) {
     const ProbeKey key{entry.object, entry.pid, created, entry.value};
     if (lane.stuck(key))
         return {.stalled = true};
-    HANDLE raw = nullptr;
-    const BOOL copied = ::DuplicateHandle(
-        process, reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(entry.value)),
-        ::GetCurrentProcess(), &raw, 0, FALSE, 0);
-    KernelHandle duplicate{copied ? raw : nullptr};
-    if (!duplicate)
-        return {.duplicate_err = ::GetLastError()};
-    WinProbeJob job{std::move(duplicate), nt, {}};
-    job.facts.name.reserve(kNameUnits);
-    auto answered = lane.ask(key, std::move(job), kDescriptorProbeStall);
-    if (!answered)
-        return {.stalled = true};
-    return {.facts = std::move(*answered)};
+    std::u16string name;
+    name.reserve(kNameUnits); // here: nothing between the duplicate and its hand-over may throw
+    DWORD refused = 0;
+    auto answered = lane.ask(
+        key, kDescriptorProbeStall, [&]() noexcept -> std::optional<WinProbeJob> {
+            HANDLE raw = nullptr;
+            const BOOL copied = ::DuplicateHandle(
+                process, reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(entry.value)),
+                ::GetCurrentProcess(), &raw, 0, FALSE, 0);
+            KernelHandle duplicate{copied ? raw : nullptr};
+            if (!duplicate) {
+                refused = ::GetLastError();
+                return std::nullopt;
+            }
+            return WinProbeJob{std::move(duplicate), nt, {.name = std::move(name)}};
+        });
+    if (answered)
+        return {.facts = std::move(*answered)};
+    if (answered.error() == ProbeMiss::no_job)
+        return {.duplicate_err = refused};
+    return {.stalled = true}; // no probe thread could take a job, or no answer inside the stall
 }
 
 } // namespace

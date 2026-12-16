@@ -15,6 +15,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -83,24 +84,34 @@ struct FakeJob {
 
 const std::vector<std::string> kOneProbe{"use1", "use2", "use3", "close"};
 
+/// The factory `ProbeLane::ask` takes: makes one job when the lane asks, counted in `made`.
+auto make_job(std::shared_ptr<Trace> trace, std::shared_future<void> gate = {}, int block_at = 0,
+              int* made = nullptr) {
+    return [=]() noexcept -> std::optional<FakeJob> {
+        if (made)
+            ++*made;
+        return FakeJob{trace, gate, block_at};
+    };
+}
+
 } // namespace
 
 TEST_CASE("probe lane: the job runs and is released on the lane thread before the answer",
           "[open_descriptors][bounded_os_call][agent]") {
     auto trace = std::make_shared<Trace>();
     ProbeLane<FakeJob> lane{std::make_shared<ProbeRegistry>(), 4};
-    const auto first = lane.ask({}, FakeJob{trace}, kLong);
+    const auto first = lane.ask({}, kLong, make_job(trace));
     REQUIRE(first);
     CHECK(*first == "answer");
     CHECK(trace->read() == kOneProbe);
-    REQUIRE(lane.ask({}, FakeJob{trace}, kLong));
+    REQUIRE(lane.ask({}, kLong, make_job(trace)));
     CHECK(trace->read().size() == 2 * kOneProbe.size());
     REQUIRE(trace->closed_on.size() == 2); // once per job
     CHECK(trace->closed_on[0] != std::this_thread::get_id());
     CHECK(trace->closed_on[0] == trace->closed_on[1]); // one thread serves both
 }
 
-TEST_CASE("probe lane: a thread that cannot start leaves the job with the caller",
+TEST_CASE("probe lane: a thread that cannot start makes no job",
           "[open_descriptors][bounded_os_call][agent]") {
     auto trace = std::make_shared<Trace>();
     auto registry = std::make_shared<ProbeRegistry>();
@@ -108,17 +119,25 @@ TEST_CASE("probe lane: a thread that cannot start leaves the job with the caller
                                 throw std::system_error{std::make_error_code(
                                     std::errc::resource_unavailable_try_again)};
                             }};
-    {
-        FakeJob job{trace};
-        const auto got = lane.ask({}, std::move(job), kLong);
-        REQUIRE_FALSE(got);
-        CHECK(got.error() == ProbeMiss::no_lane);
-        CHECK(job.trace == trace); // not moved from
-        CHECK(trace->read().empty());
-    }
-    CHECK(trace->read() == std::vector<std::string>{"close"});
-    CHECK(trace->closed_on == std::vector{std::this_thread::get_id()});
+    int made = 0;
+    const auto got = lane.ask({}, kLong, make_job(trace, {}, 0, &made));
+    REQUIRE_FALSE(got);
+    CHECK(got.error() == ProbeMiss::no_lane);
+    CHECK(made == 0); // so nothing is released on the caller's thread
+    CHECK(trace->read().empty());
     CHECK(registry->wait_idle(std::chrono::steady_clock::now()) == 0);
+}
+
+TEST_CASE("probe lane: a factory that answers nothing hands no job over",
+          "[open_descriptors][bounded_os_call][agent]") {
+    auto trace = std::make_shared<Trace>();
+    ProbeLane<FakeJob> lane{std::make_shared<ProbeRegistry>(), 4};
+    const auto got =
+        lane.ask({}, kLong, []() noexcept -> std::optional<FakeJob> { return std::nullopt; });
+    REQUIRE_FALSE(got);
+    CHECK(got.error() == ProbeMiss::no_job);
+    REQUIRE(lane.ask({}, kLong, make_job(trace))); // the thread is still there
+    CHECK(trace->read() == kOneProbe);
 }
 
 TEST_CASE("probe lane: the thread starts at the first ask and ends with the lane",
@@ -138,7 +157,7 @@ TEST_CASE("probe lane: the thread starts at the first ask and ends with the lane
     CHECK(started == 0);
     {
         ProbeLane<FakeJob> lane{registry, 4, watched};
-        REQUIRE(lane.ask({}, FakeJob{std::make_shared<Trace>()}, kLong));
+        REQUIRE(lane.ask({}, kLong, make_job(std::make_shared<Trace>())));
         CHECK(started == 1);
     }
     CHECK(done.wait_for(kLong) == std::future_status::ready);
@@ -152,19 +171,22 @@ TEST_CASE("probe lane: a blocked job is stalled and parked, and a fresh thread s
     std::promise<void> release;
     {
         ProbeLane<FakeJob> lane{registry, 4};
-        FakeJob job{blocked, release.get_future().share(), 1};
-        job.answer = "stale";
-        const auto first = lane.ask({}, std::move(job), kStall);
+        const std::shared_future<void> gate = release.get_future().share();
+        const auto first = lane.ask({}, kStall, [&]() noexcept -> std::optional<FakeJob> {
+            FakeJob job{blocked, gate, 1};
+            job.answer = "stale";
+            return job;
+        });
         REQUIRE_FALSE(first);
         CHECK(first.error() == ProbeMiss::stalled);
         CHECK(registry->parked() == 1);
-        const auto second = lane.ask({}, FakeJob{healthy}, kLong);
+        const auto second = lane.ask({}, kLong, make_job(healthy));
         REQUIRE(second);
         CHECK(*second == "answer");
         CHECK(healthy->read() == kOneProbe);
         release.set_value();
         // The retired thread posts nothing: a later ask gets its own job's answer.
-        const auto third = lane.ask({}, FakeJob{healthy}, kLong);
+        const auto third = lane.ask({}, kLong, make_job(healthy));
         REQUIRE(third);
         CHECK(*third == "answer");
     }
@@ -188,7 +210,7 @@ TEST_CASE("probe lane: a retire during the second query stops the third",
         std::promise<void> release;
         {
             ProbeLane<FakeJob> lane{registry, 4};
-            const auto got = lane.ask({}, FakeJob{trace, release.get_future().share(), 2}, stall);
+            const auto got = lane.ask({}, stall, make_job(trace, release.get_future().share(), 2));
             REQUIRE_FALSE(got);
             release.set_value();
         }
@@ -201,7 +223,7 @@ TEST_CASE("probe lane: a retire during the second query stops the third",
     CHECK(log == std::vector<std::string>{"use1", "use2", "close"});
 }
 
-TEST_CASE("probe lane: at the parked cap no thread starts and the job stays with the caller",
+TEST_CASE("probe lane: at the parked cap no thread starts and no job is made",
           "[open_descriptors][bounded_os_call][agent]") {
     auto registry = std::make_shared<ProbeRegistry>();
     auto trace = std::make_shared<Trace>();
@@ -215,19 +237,19 @@ TEST_CASE("probe lane: at the parked cap no thread starts and the job stays with
     {
         ProbeLane<FakeJob> lane{registry, 2, counted};
         for (int i = 0; i < 2; ++i)
-            REQUIRE_FALSE(lane.ask({}, FakeJob{trace, gate, 1}, kStall));
+            REQUIRE_FALSE(lane.ask({}, kStall, make_job(trace, gate, 1)));
         CHECK(registry->parked() == 2);
-        FakeJob kept{trace};
-        const auto got = lane.ask({}, std::move(kept), kLong);
+        int made = 0;
+        const auto got = lane.ask({}, kLong, make_job(trace, {}, 0, &made));
         REQUIRE_FALSE(got);
         CHECK(got.error() == ProbeMiss::no_lane);
-        CHECK(kept.trace == trace);
+        CHECK(made == 0);
         CHECK(registry->parked() == 2);
         CHECK(started == 2);
         release.set_value();
         REQUIRE(registry->wait_idle(soon()) == 0); // both lane threads were retired
         CHECK(registry->parked() == 0);
-        CHECK(lane.ask({}, FakeJob{trace}, kLong)); // room again
+        CHECK(lane.ask({}, kLong, make_job(trace))); // room again
     }
     CHECK(registry->wait_idle(soon()) == 0);
 }
@@ -246,7 +268,7 @@ TEST_CASE("probe lane: a parked thread outlives its lane and the caller's regist
                                         ended->set_value();
                                     }).detach();
                                 }};
-        REQUIRE_FALSE(lane.ask({}, FakeJob{trace, release.get_future().share(), 1}, kStall));
+        REQUIRE_FALSE(lane.ask({}, kStall, make_job(trace, release.get_future().share(), 1)));
     }
     release.set_value();
     REQUIRE(done.wait_for(kLong) == std::future_status::ready);
@@ -267,8 +289,8 @@ TEST_CASE("probe lane: a stuck object is skipped by its address, else by its exa
     constexpr std::uint64_t kObject = 0xFFFF'A801'0000'1000;
     const ProbeKey addressed{.object = kObject, .pid = 10, .created = 100, .value = 4};
     const ProbeKey unaddressed{.object = 0, .pid = 10, .created = 100, .value = 8};
-    REQUIRE_FALSE(lane.ask(addressed, FakeJob{trace, gate, 1}, kStall));
-    REQUIRE_FALSE(lane.ask(unaddressed, FakeJob{trace, gate, 1}, kStall));
+    REQUIRE_FALSE(lane.ask(addressed, kStall, make_job(trace, gate, 1)));
+    REQUIRE_FALSE(lane.ask(unaddressed, kStall, make_job(trace, gate, 1)));
 
     CHECK(lane.stuck(addressed));
     CHECK(lane.stuck({kObject, 99, 5, 12})); // the same object, whoever holds it
@@ -285,5 +307,5 @@ TEST_CASE("probe lane: a stuck object is skipped by its address, else by its exa
     REQUIRE(registry->wait_idle(soon()) == 0);
     CHECK_FALSE(lane.stuck(addressed)); // the object is probed again
     CHECK_FALSE(lane.stuck(unaddressed));
-    CHECK(lane.ask(addressed, FakeJob{trace}, kLong));
+    CHECK(lane.ask(addressed, kLong, make_job(trace)));
 }

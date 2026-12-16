@@ -8,8 +8,9 @@
  *
  * The job owns what it queries. It is a local of the lane thread, destroyed there after its last
  * use and before its answer is posted, so nothing is released under a running query and no other
- * thread releases it. A job no thread took stays with the caller. The thread is detached and never
- * joined, holds its own state, logs nothing and touches no object with static storage.
+ * thread releases it: releasing can block too. The lane makes a job only once a thread can take it,
+ * so the caller never holds what a job owns. The thread is detached and never joined, holds its own
+ * state, logs nothing and touches no object with static storage.
  *
  * A probe with no answer inside its stall wait retires its thread: the thread is counted as parked,
  * ends by itself when its query returns and posts nothing; the next ask starts another. The parked
@@ -54,7 +55,8 @@ constexpr bool same_stuck_object(const ProbeKey& a, const ProbeKey& b) noexcept 
 
 enum class ProbeMiss {
     stalled, ///< no answer inside the stall wait
-    no_lane  ///< no thread took the job: it is still the caller's
+    no_lane, ///< no thread could take a job (the parked cap, or none starts), so none was made
+    no_job   ///< the factory answered nothing
 };
 
 /// Starts a thread that runs `body` and is never joined. Throws when the OS cannot start one.
@@ -153,14 +155,22 @@ public:
     /// Whether to skip `key` as stuck. Never waits and starts no thread.
     [[nodiscard]] bool stuck(const ProbeKey& key) const { return registry_->stuck(key); }
 
-    /// Runs `job` on the lane thread. `job` is moved from only when a thread exists to take it.
-    std::expected<Answer, ProbeMiss> ask(const ProbeKey& key, Job&& job,
-                                         std::chrono::milliseconds stall) {
+    /// Runs the job `make` answers on the lane thread. `make` is called only once a thread can take
+    /// that job, so the job's thread is the one that releases what it owns; it returns
+    /// `std::optional<Job>` and does not throw.
+    template <class Make>
+    std::expected<Answer, ProbeMiss> ask(const ProbeKey& key, std::chrono::milliseconds stall,
+                                         Make&& make) {
+        static_assert(std::is_nothrow_invocable_r_v<std::optional<Job>, Make&>,
+                      "a throw would release a half-made job on this thread");
         if (registry_->parked() >= max_parked_ || (!state_ && !start()))
             return std::unexpected(ProbeMiss::no_lane);
         const std::shared_ptr<State> state = state_; // held past a retire
-        std::unique_lock lock{state->mutex};
-        state->job.emplace(std::move(job));
+        std::unique_lock lock{state->mutex};         // before the job: nothing may fail after it
+        std::optional<Job> made = make();
+        if (!made)
+            return std::unexpected(ProbeMiss::no_job);
+        state->job.emplace(std::move(*made));
         state->wake.notify_all();
         // An answer that is there when the wait ends is taken, however late.
         if (!state->wake.wait_for(lock, stall, [&state] { return state->answer.has_value(); })) {

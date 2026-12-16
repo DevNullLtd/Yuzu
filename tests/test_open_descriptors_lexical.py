@@ -12,10 +12,10 @@ source text:
   * Windows: this TU forwards to the Windows TU with the caller's start and unscaled deadline and
     names no process, handle or file call;
   * Windows handle calls live in one TU of their own: two process rights, one duplicate with no
-    access that its probe job owns, no hand close, three queries with the retired flag read between
-    them, and a closed list of entry points. No other source under agents/ takes a right to another
-    process's handles; the pure headers name no Windows type; the probe lane detaches and never
-    joins;
+    access, made by the factory the probe lane calls and owned by its probe job, no hand close,
+    three queries with the retired flag read between them, and a closed list of entry points. No
+    other source under agents/ takes a right to another process's handles; the pure headers name no
+    Windows type; the probe lane makes a job only after it admits it, detaches and never joins;
   * the one other /proc file the TU names is this process's `mountinfo`, read once for the hidepid
     judge (agents/shared/proc_visibility.hpp);
   * one bounded read, on the TU's own slot, with the caller's deadline;
@@ -154,7 +154,13 @@ WIN_DUPLICATE = re.compile(
     r"::\s*DuplicateHandle\s*\(\s*process\s*,[^;]*?,\s*::\s*GetCurrentProcess\s*\(\s*\)\s*,"
     r"\s*&raw\s*,\s*0\s*,\s*FALSE\s*,\s*0\s*\)\s*;\s*"
     r"KernelHandle\s+duplicate\s*\{\s*copied\s*\?\s*raw\s*:\s*nullptr\s*\}\s*;")
-WIN_JOB_OWNS = re.compile(r"\bWinProbeJob\s+job\s*\{\s*std\s*::\s*move\s*\(\s*duplicate\s*\)\s*,")
+# Made only by the factory the lane calls once a probe thread can take the job, so no other thread
+# holds a duplicate.
+WIN_FACTORY = re.compile(r"\blane\s*\.\s*ask\s*\(\s*key\s*,\s*kDescriptorProbeStall\s*,\s*\[\s*&\s*\]"
+                         r"\s*\(\s*\)\s*noexcept\s*->\s*std\s*::\s*optional\s*<\s*WinProbeJob\s*>\s*\{"
+                         r"\s*HANDLE\s+raw\s*=\s*nullptr\s*;\s*const\s+BOOL\s+copied\s*=\s*::\s*"
+                         r"DuplicateHandle\b")
+WIN_JOB_OWNS = re.compile(r"\breturn\s+WinProbeJob\s*\{\s*std\s*::\s*move\s*\(\s*duplicate\s*\)\s*,")
 WIN_STUCK_FIRST = re.compile(r"\blane\s*\.\s*stuck\s*\(\s*key\s*\).*?\bDuplicateHandle\b", re.S)
 # The retired flag is read between the queries.
 WIN_QUERY_ORDER = re.compile(
@@ -199,6 +205,7 @@ def win_findings(win: str) -> list[str]:
         out.append(f"{WIN_TU}: names a process right beyond its two rights")
     once(r"\bDuplicateHandle\w*", "one DuplicateHandle")
     once(WIN_DUPLICATE, "the duplicate has no access, is not inheritable and is owned at once")
+    once(WIN_FACTORY, "the duplicate is made by the factory the lane calls")
     once(WIN_JOB_OWNS, "the probe job takes the duplicate")
     if not WIN_STUCK_FIRST.search(ident):
         out.append(f"{WIN_TU}: a stuck object is skipped before it is duplicated")
@@ -255,8 +262,11 @@ def win_self_check(win: str) -> list[str]:
             ("an inheritable duplicate", swap(dup, "&raw, 0, TRUE, 0)"), "has no access"),
             ("a use before the owner", swap("KernelHandle duplicate{", "use(raw); KernelHandle duplicate{"),
              "owned at once"),
-            ("a job without the duplicate", swap("job{std::move(duplicate),", "job{KernelHandle{},"),
-             "takes the duplicate"),
+            ("a job without the duplicate",
+             swap("WinProbeJob{std::move(duplicate),", "WinProbeJob{KernelHandle{},"), "takes the duplicate"),
+            ("a duplicate made outside the factory",
+             swap("std::optional<WinProbeJob> {", "std::optional<WinProbeJob> { return {}; }, [&] {"),
+             "made by the factory"),
             ("no stuck check", swap("lane.stuck(key)", "false"), "stuck object"),
             ("a close of the duplicate", add("::CloseHandle(raw);"), "names CloseHandle"),
             ("a reset of an owner", add("duplicate.reset();"), "names .reset("),
@@ -304,6 +314,12 @@ WINDOWS_TEXT = re.compile(r"#\s*include\s*<(?:windows|winsock2|ws2tcpip|winternl
 # The lane's thread is detached once and never joined, and it releases nothing by hand or log.
 LANE_BANS = re.compile(r"(?:\.|->)\s*join\s*\(|\bjthread\b|\basync\b|\bspdlog\b|\bCloseHandle\b")
 LANE_DETACH = re.compile(r"(?:\.|->)\s*detach\s*\(")
+# A job is made once, after the cap and the thread were checked: what a refused one would own is
+# released on the caller's thread.
+LANE_MAKE = re.compile(r"\bmake\s*\(\s*\)")
+LANE_ADMISSION = re.compile(r"parked\s*\(\s*\)\s*>=\s*max_parked_\s*\|\|\s*\(\s*!\s*state_\s*&&\s*!\s*start"
+                            r"\s*\(\s*\)\s*\)\s*\)\s*return\s+std\s*::\s*unexpected\s*\(\s*ProbeMiss\s*::\s*"
+                            r"no_lane\s*\)\s*;.*?\bmake\s*\(\s*\)", re.S)
 # A right to another process's handles, and a duplication whose source is not this process.
 FOREIGN_RIGHT = re.compile(r"\b(PROCESS_DUP_HANDLE|PROCESS_ALL_ACCESS|NtDuplicateObject)\b")
 FOREIGN_SOURCE = re.compile(r"\bDuplicateHandle\s*\((?!\s*(?:::\s*)?GetCurrentProcess\s*\(\s*\)\s*,)")
@@ -320,6 +336,8 @@ def scope_findings(shared: dict[str, str], others: dict[str, str]) -> list[str]:
         out.append(f"{LANE}: names {m.group(0)}")
     if len(LANE_DETACH.findall(lane)) != 1:
         out.append(f"{LANE}: exactly one detach")
+    if len(LANE_MAKE.findall(lane)) != 1 or not LANE_ADMISSION.search(lane):
+        out.append(f"{LANE}: a job is made once, only after the lane admitted it")
     for path in INCLUDE.findall(lexh.lex(shared[LANE])):
         if "." in path or "/" in path:
             out.append(f"{LANE}: includes {path}: the lane is std only")
@@ -345,6 +363,14 @@ def scope_self_check(shared: dict[str, str]) -> list[str]:
         mutated = dict(shared, **{path: shared[path] + "\n" + text + "\n"})
         if not any(expected in f for f in scope_findings(mutated, {})):
             errs.append(f"self-check: did not flag the scope mutant: {name}")
+    made = "std::optional<Job> made = make();"
+    for name, mutate in (
+            ("a job made before admission",
+             lambda src: src.replace(made, "").replace("if (registry_->parked()", made + " if (registry_->parked()")),
+            ("an admission past the cap", lambda src: src.replace(">= max_parked_", "> max_parked_"))):
+        mutated = dict(shared, **{LANE: mutate(shared[LANE])})
+        if mutated[LANE] == shared[LANE] or not any("only after the lane" in f for f in scope_findings(mutated, {})):
+            errs.append(f"self-check: did not flag the lane mutant: {name}")
     other = "agents/core/src/x.cpp"
     for name, text, expected in (
             ("the right in a second file", "OpenProcess(PROCESS_DUP_HANDLE, FALSE, 1);",
