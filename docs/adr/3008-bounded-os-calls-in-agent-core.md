@@ -150,8 +150,8 @@ covers the wait for the slot and the call together.
 
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
   `process_detail_read.hpp` and `open_descriptor_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
-  `file_content_read.hpp`, `efi_variable_read.hpp` and the `win_*.hpp` headers only. It does not include
-  `bounded_single_flight.hpp`.
+  `file_content_read.hpp`, `efi_variable_read.hpp`, `bounded_store.hpp` and the `win_*.hpp` headers only. It does
+  not include `bounded_single_flight.hpp` or `bounded_store_worker.hpp`.
 - One transitive exception: `process_introspect` includes `proc_snapshot_read.hpp` for its status
   type, and that header includes the driver. Instantiating the driver there does not compile
   (`YUZU_AGENT_CORE_CONSUMER`).
