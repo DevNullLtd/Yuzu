@@ -312,7 +312,6 @@
 #include "file_search_job_routes.hpp" // /api/v1/file-search/jobs: create (approval mint and spend), status, cancel, results
 #include "file_search_job_runner.hpp"
 #include "file_search_job_store.hpp"
-#include "forensics_visibility_stored.hpp" // the file search job tick's creator check
 #include "echo_tree_routes.hpp"
 #include "background_jobs.hpp" // WS-10: pass-classification table + YUZU_ASSERT_BACKGROUND_JOB gate
 #include "coord_dsn.hpp"       // WS-3: build the elector's dedicated coordination DSN (testable)
