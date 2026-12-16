@@ -98,7 +98,7 @@
 #include "echo_fold.hpp"
 #include "echo_fold_schema.hpp"
 #include "echo_schema_registry.hpp" // source_default_enabled: the usage feed decision
-#include "echo_sqlite_progress.hpp" // ScopedProgressHandler: the deadline and cancel guard
+#include <sqlite_progress.hpp> // ScopedProgressHandler: the deadline and cancel guard
 #include "echo_status_format.hpp"   // kFreeSpaceRefusalPrefix
 #include "echo_usage.hpp"           // usage_active_in, usage_fold_in: the lagged rows reach usage
 
@@ -1596,7 +1596,7 @@ std::expected<void, std::string> EchoDatabase::migrate_to_v10(EchoDatabase& db,
         // The deadline and the cancel poll interrupt the running statement; the guard is gone
         // before checked_transaction's COMMIT/ROLLBACK. (No other guard is installed on this path:
         // EchoFold::gc_dictionary's is a separate transaction.)
-        ScopedProgressHandler guard(h.raw(), expired);
+        yuzu::shared::ScopedProgressHandler guard(h.raw(), expired);
 
         // Re-read, under the write lock, what the pre-checks above read without it. A second
         // opener may have finished the migration (nothing left to do), or the retired set may have

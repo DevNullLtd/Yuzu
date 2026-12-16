@@ -11,6 +11,14 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## Behaviour change: new `outbound_connection_store` schema
+
+The server creates the `outbound_connection_store` schema at its first start and refuses to start if
+the schema or its secret codec cannot be opened. There is nothing to configure. `pg_dump` covers the
+new tables; as for every secret column, restore a dump together with the matching KEK files. Nothing
+sends a request yet and there is no management API yet. See
+[outbound connections](../outbound-connections.md).
+
 ## ⚠️ Breaking: `version_gte` / `version_lte` compare exact digit strings, and a version with a suffix matches neither (#10161)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version fleet.

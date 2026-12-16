@@ -3,15 +3,31 @@
  *
  * The injected-reader cases run on every OS and share the production process-wide slot, so the one
  * that blocks a reader opens its gate with a ScopeExit and waits for the slot to recover. Ordering
- * comes from promises; anything an abandonable reader touches is captured BY VALUE. The real-process
- * cases ask the shipped reader about this process, a held-unreaped child and a pid that cannot exist:
- * what the OS answers for each is the property under test and no fixture stands in for it.
+ * comes from promises; anything an abandonable reader touches is captured BY VALUE. The
+ * real-process cases ask the shipped reader about this process, a held-unreaped child and a pid
+ * that cannot exist: what the OS answers for each is the property under test and no fixture stands
+ * in for it.
  *
  * TEST-EFFICIENCY JUSTIFICATION (runtime depends on a clock, descriptors and a child process): the
  * deadline on a detached worker is the property under test (one 200 ms wait); the real listing of
- * one pid needs a handful of real descriptors (a temp file, a pipe, three sockets, /dev/null) and one
- * forked child that exits at once; neither reads a /proc or libproc table of the whole host.
+ * one pid needs a handful of real descriptors (a temp file, a pipe, three sockets, /dev/null) and
+ * one forked child that exits at once; neither reads a /proc or libproc table of the whole host. On
+ * Windows the listing of this process takes the host's handle and process snapshots, which is what
+ * is under test, with a temp file, NUL, a socket and a named pipe one test thread reads from.
  */
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h> // before windows.h
+#include <ws2tcpip.h>
+
+#include "guard_win_handle.hpp" // agents/core/src
+#endif
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -31,6 +47,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 
 #ifndef _WIN32
 #include <yuzu/agent/scoped_fd.hpp>
@@ -160,13 +177,11 @@ TEST_CASE("a never-returning descriptor reader times out, then Abandoned, then r
     const auto second = read_open_descriptors_for_test(5000ms, stalled);
     CHECK(second.status == BoundedStatus::Abandoned);
     CHECK(calls->load() == 1);
-#ifndef _WIN32
     // The shipped function shares the slot: it answers Abandoned and starts no reader of its own.
     const auto shipped = read_open_descriptors(std::nullopt, 5000ms);
     CHECK(shipped.status == BoundedStatus::Abandoned);
     CHECK(shipped.list.outcome == sh::ListOutcome::failed);
     CHECK(shipped.list.processes.empty());
-#endif
 
     release();
     CHECK(yuzu::test::spin_until([] {
@@ -177,16 +192,199 @@ TEST_CASE("a never-returning descriptor reader times out, then Abandoned, then r
 
 #ifdef _WIN32
 
-TEST_CASE("Windows answers unsupported and starts no worker", "[open_descriptors][bounded_os_call][agent]") {
-    using Pid = std::optional<std::uint32_t>;
-    for (const Pid pid : {Pid{}, Pid{4}}) {
-        const auto read = read_open_descriptors(pid, yuzu::agent::kOpenDescriptorsDeadline);
-        CHECK(read.status == BoundedStatus::Completed);
-        CHECK(read.list.outcome == sh::ListOutcome::unsupported);
-        CHECK(read.list.processes.empty());
+namespace {
+
+using Handle = yuzu::agent::detail::ScopedWinHandle<&yuzu::agent::detail::close_handle_>;
+
+const sh::OpenDescriptor* row_numbered(const sh::ProcessDescriptors& process, std::uint64_t value) {
+    const auto it =
+        std::find_if(process.rows.begin(), process.rows.end(),
+                     [value](const sh::OpenDescriptor& r) { return r.number == value; });
+    return it == process.rows.end() ? nullptr : &*it;
+}
+
+std::uint64_t value_of(const Handle& handle) {
+    return reinterpret_cast<std::uintptr_t>(handle.get());
+}
+
+DWORD handle_count() {
+    DWORD count = 0;
+    REQUIRE(::GetProcessHandleCount(::GetCurrentProcess(), &count));
+    return count;
+}
+
+/// Winsock for the life of one case.
+struct Winsock {
+    WSADATA data{};
+    const bool ok{::WSAStartup(MAKEWORD(2, 2), &data) == 0};
+    ~Winsock() {
+        if (ok)
+            ::WSACleanup();
     }
-    // A spent deadline changes nothing: there is no wait to spend.
-    CHECK(read_open_descriptors(std::nullopt, 0ms).list.outcome == sh::ListOutcome::unsupported);
+};
+
+} // namespace
+
+TEST_CASE("a real Windows listing of this process names its File handles, and reads none",
+          "[open_descriptors][open_descriptors_real][bounded_os_call][agent]") {
+    const Winsock winsock;
+    REQUIRE(winsock.ok);
+    const auto list_self = [] {
+        return read_open_descriptors(static_cast<std::uint32_t>(::GetCurrentProcessId()),
+                                     yuzu::agent::kOpenDescriptorsDeadline);
+    };
+
+    const auto path = yuzu::test::unique_temp_path("yuzu_test_open_descriptors-");
+    yuzu::test::ScopeExit remove_file{[&] {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }};
+    const Handle file{::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+                                    nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    REQUIRE(file);
+    // A duplicate shares the file object, so anything read through it would move this offset, which
+    // is left between bytes there are to read.
+    DWORD stored = 0;
+    REQUIRE(::WriteFile(file.get(), "abc", 3, &stored, nullptr));
+    REQUIRE(::SetFilePointer(file.get(), 1, nullptr, FILE_BEGIN) == 1);
+    // A pipe holding one byte nobody has read: it is still there after the listing.
+    HANDLE unread_read = nullptr;
+    HANDLE unread_write = nullptr;
+    REQUIRE(::CreatePipe(&unread_read, &unread_write, nullptr, 0));
+    const Handle unread{unread_read};
+    const Handle unread_end{unread_write};
+    REQUIRE(::WriteFile(unread_end.get(), "u", 1, &stored, nullptr));
+    const Handle null_device{::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                           nullptr, OPEN_EXISTING, 0, nullptr)};
+    REQUIRE(null_device);
+
+    const SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    REQUIRE(listener != INVALID_SOCKET);
+    yuzu::test::ScopeExit close_listener{[listener] { ::closesocket(listener); }};
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE(::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof address) == 0);
+    REQUIRE(::listen(listener, 1) == 0);
+    int length = sizeof address;
+    REQUIRE(::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+    const std::uint16_t port = ntohs(address.sin_port);
+
+    // A first listing, so what its calls open once per process is open before the count.
+    REQUIRE(list_self().status == BoundedStatus::Completed);
+    REQUIRE(yuzu::agent::parked_descriptor_probes_for_test(10s) == 0);
+
+    // A synchronous pipe end with a read pending on another thread: a query on it waits.
+    const std::wstring pipe_name = L"\\\\.\\pipe\\" + path.filename().wstring();
+    const Handle server{::CreateNamedPipeW(pipe_name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1,
+                                           512, 512, 0, nullptr)};
+    REQUIRE(server);
+    const Handle client{::CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                      OPEN_EXISTING, 0, nullptr)};
+    REQUIRE(client);
+    char received = 0;
+    std::promise<void> read_done;
+    auto read_done_f = read_done.get_future();
+    std::thread reader([&] {
+        DWORD got = 0;
+        ::ReadFile(server.get(), &received, 1, &got, nullptr);
+        read_done.set_value();
+    });
+    bool written = false;
+    const auto write_byte = [&] {
+        DWORD put = 0;
+        written = written || ::WriteFile(client.get(), "x", 1, &put, nullptr);
+    };
+    // The reader is released and joined however the case ends.
+    yuzu::test::ScopeExit join_reader{[&] {
+        write_byte();
+        reader.join();
+    }};
+    REQUIRE(yuzu::test::spin_until([&] {
+        BOOL pending = FALSE;
+        return ::GetThreadIOPendingFlag(reinterpret_cast<HANDLE>(reader.native_handle()),
+                                        &pending) &&
+               pending;
+    }));
+
+    const DWORD before = handle_count();
+    // A query on the busy end waits for the read. A listing that ran before the reader was inside
+    // ReadFile is answered for it, so list again, a fixed number of times.
+    auto read = list_self();
+    const auto busy_stalled = [&] {
+        if (read.status != BoundedStatus::Completed || read.list.processes.size() != 1)
+            return false;
+        const auto* row = row_numbered(read.list.processes[0], value_of(server));
+        return row != nullptr && row->kind == sh::DescriptorKind::other;
+    };
+    for (int again = 0; again < 3 && !busy_stalled(); ++again)
+        read = list_self();
+    REQUIRE(read.status == BoundedStatus::Completed);
+    REQUIRE(read.list.outcome == sh::ListOutcome::listed);
+    REQUIRE(read.list.processes.size() == 1);
+    const auto& self = read.list.processes[0];
+    CHECK((self.outcome == sh::ProcessOutcome::complete ||
+           self.outcome == sh::ProcessOutcome::partial_enumeration_error));
+    CHECK(self.start_token != 0);
+    CHECK(read.list.endpoint_tables_complete);
+
+    const auto* f = row_numbered(self, value_of(file));
+    REQUIRE(f != nullptr);
+    CHECK(f->kind == sh::DescriptorKind::file);
+    CHECK(f->link_state == sh::LinkState::linked);
+    REQUIRE(f->name.has_value());
+    CHECK(f->name->ends_with(path.filename().string()));
+
+    const auto* n = row_numbered(self, value_of(null_device));
+    REQUIRE(n != nullptr);
+    CHECK(n->kind == sh::DescriptorKind::device);
+    REQUIRE(n->name.has_value());
+    CHECK(*n->name == "\\Device\\Null");
+
+    const auto* s = row_numbered(self, listener);
+    REQUIRE(s != nullptr);
+    CHECK(s->kind == sh::DescriptorKind::socket);
+    CHECK(s->endpoint_state == sh::EndpointState::pid_only);
+    CHECK(std::any_of(self.pid_endpoints.begin(), self.pid_endpoints.end(), [&](std::uint32_t i) {
+        const auto& e = read.list.endpoints.at(i);
+        return e.proto == "tcp" && e.local_addr == "127.0.0.1" && e.local_port == port &&
+               e.state == "LISTEN" && e.remote_addr == "0.0.0.0" && e.remote_port == 0;
+    }));
+
+    // The busy end did not answer: a stalled `other` row, and the process says so.
+    const auto* p = row_numbered(self, value_of(server));
+    REQUIRE(p != nullptr);
+    REQUIRE(p->kind == sh::DescriptorKind::other);
+    REQUIRE(self.stalled >= 1);
+
+    // Describing is not reading: the pending read gets the byte written after the listing.
+    write_byte();
+    REQUIRE(read_done_f.wait_for(10s) == std::future_status::ready);
+    CHECK(received == 'x');
+    CHECK(::SetFilePointer(file.get(), 0, nullptr, FILE_CURRENT) == 1);
+    DWORD available = 0;
+    CHECK(::PeekNamedPipe(unread.get(), nullptr, 0, nullptr, &available, nullptr));
+    CHECK(available == 1);
+    // Every probe thread has ended, so its duplicate is closed; no handle was closed twice.
+    CHECK(yuzu::agent::parked_descriptor_probes_for_test(10s) == 0);
+    CHECK(handle_count() == before);
+}
+
+TEST_CASE("a pid no process has is exited, and the System process never reads complete and empty",
+          "[open_descriptors][open_descriptors_real][bounded_os_call][agent]") {
+    const auto absent = read_open_descriptors(0x7fffffffu, yuzu::agent::kOpenDescriptorsDeadline);
+    REQUIRE(absent.status == BoundedStatus::Completed);
+    CHECK(absent.list.outcome == sh::ListOutcome::listed);
+    REQUIRE(absent.list.processes.size() == 1);
+    CHECK(absent.list.processes[0].outcome == sh::ProcessOutcome::exited);
+    CHECK(absent.list.processes[0].rows.empty());
+
+    const auto system = read_open_descriptors(4u, yuzu::agent::kOpenDescriptorsDeadline);
+    REQUIRE(system.status == BoundedStatus::Completed);
+    REQUIRE(system.list.processes.size() == 1);
+    const auto& p = system.list.processes[0];
+    // Refused for a caller without the right to its handles, rows otherwise.
+    CHECK(((p.outcome == sh::ProcessOutcome::refused && p.rows.empty()) || !p.rows.empty()));
 }
 
 #else

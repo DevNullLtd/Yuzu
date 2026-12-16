@@ -631,4 +631,17 @@ load_packs(std::span<const std::pair<std::string, std::string>> embedded) {
     return packs;
 }
 
+const RequestDefinition* DefinitionCatalogue::find(std::string_view pack,
+                                                   std::string_view id) const noexcept {
+    for (const auto& p : packs_) {
+        if (p.name() != pack)
+            continue;
+        for (const auto& def : p.definitions()) {
+            if (def.id == id)
+                return &def;
+        }
+    }
+    return nullptr;
+}
+
 } // namespace yuzu::server::outbound
