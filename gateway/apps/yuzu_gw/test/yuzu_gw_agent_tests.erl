@@ -83,6 +83,14 @@ agent_test_() ->
        fun hostname_key_shapes/0},
       {"code_change/4 on an old record: no owner_key, whole AgentInfo in the hostname slot",
        fun code_change_pure_pre_g1_tuple/0},
+      {"plan 3.3: hold and replay write exactly the fixed command, with a fresh non-empty id and no pending entry",
+       fun signals_write_the_fixed_command/0},
+      {"plan 3.3: a signal to an agent that is not streaming is dropped and counted, never postponed, and nothing crashes",
+       fun signal_to_a_connecting_agent_is_dropped/0},
+      {"plan 3.11: a signal for an agent with no session is refused and counted; only the two atoms are accepted",
+       fun signal_for_no_session_and_only_two_signals/0},
+      {"plan 3.10: an old agent's answer to a signal is dropped and counted, never forwarded upstream; a real command with such an id still completes",
+       fun signal_reply_is_dropped_not_forwarded/0},
       {"stream handler death triggers disconnect", fun stream_handler_death/0},
       {"stream handler death in connecting state", fun stream_handler_death_connecting/0},
       {"HA WS-4 4.4: reannounce for the CURRENT session re-sends CONNECTED",
@@ -310,6 +318,95 @@ streaming_orphaned_response() ->
     Pid ! {stream_data, #{command_id => <<"no-such-cmd">>, status => 'SUCCESS'}},
     timer:sleep(20),
     ?assert(is_process_alive(Pid)),
+    stop_agent(Pid).
+
+%% Plan v2 3.3: the command is the three keys of the plan and nothing else, so no request,
+%% upstream answer or agent value reaches it; the id is the gateway's own, never empty.
+signals_write_the_fixed_command() ->
+    {Pid, AgentId} = start_agent(<<"sig-1">>, self()),
+    meck:reset(telemetry),
+    ok = yuzu_gw_agent:guardian_signal(AgentId, hold, false),
+    HoldCmd = receive {send_command, C1} -> C1 after 1000 -> ?assert(false, no_hold) end,
+    ok = yuzu_gw_agent:guardian_signal(AgentId, replay, true),
+    ReplayCmd = receive {send_command, C2} -> C2 after 1000 -> ?assert(false, no_replay) end,
+    ?assertEqual([action, command_id, plugin], lists:sort(maps:keys(HoldCmd))),
+    ?assertEqual([action, command_id, plugin], lists:sort(maps:keys(ReplayCmd))),
+    ?assertMatch(#{plugin := <<"__guard__">>, action := <<"hold">>}, HoldCmd),
+    ?assertMatch(#{plugin := <<"__guard__">>, action := <<"replay">>}, ReplayCmd),
+    [?assertMatch(<<"gwg-", _, _/binary>>, maps:get(command_id, C)) || C <- [HoldCmd, ReplayCmd]],
+    ?assertNotEqual(maps:get(command_id, HoldCmd), maps:get(command_id, ReplayCmd)),
+    %% it encodes with the vendored proto: the fields reach the wire
+    Bin = iolist_to_binary(agent_pb:encode_msg(HoldCmd, 'yuzu.agent.v1.CommandRequest')),
+    ?assertMatch(#{command_id := <<"gwg-", _/binary>>, plugin := <<"__guard__">>,
+                   action := <<"hold">>},
+                 agent_pb:decode_msg(Bin, 'yuzu.agent.v1.CommandRequest')),
+    %% no pending entry: nobody waits for an answer
+    {ok, Info} = yuzu_gw_agent:get_info(Pid),
+    ?assertEqual(0, maps:get(pending_cmds, Info)),
+    Sent = [Meta || {_, {telemetry, execute, [[yuzu, gw, guardian, signal_sent], _, Meta]}, _}
+                        <- meck:history(telemetry)],
+    ?assertEqual([#{signal => hold, resent => false}, #{signal => replay, resent => true}], Sent),
+    stop_agent(Pid).
+
+signal_to_a_connecting_agent_is_dropped() ->
+    {Pid, AgentId} = start_agent(<<"sig-2">>, undefined),
+    meck:reset(telemetry),
+    ok = yuzu_gw_agent:guardian_signal(AgentId, hold, false),
+    {ok, Info} = yuzu_gw_agent:get_info(Pid),
+    ?assertEqual(connecting, maps:get(state, Info)),
+    ?assertEqual([#{reason => not_streaming}],
+                 [Meta || {_, {telemetry, execute, [[yuzu, gw, guardian, signal_not_sent], _, Meta]}, _}
+                              <- meck:history(telemetry)]),
+    %% it was dropped, not postponed: streaming starts and nothing is written
+    gen_statem:cast(Pid, {stream_ready, self()}),
+    {ok, Info2} = yuzu_gw_agent:get_info(Pid),
+    ?assertEqual(streaming, maps:get(state, Info2)),
+    receive {send_command, _} -> ?assert(false, postponed_signal_was_sent) after 50 -> ok end,
+    stop_agent(Pid).
+
+signal_for_no_session_and_only_two_signals() ->
+    meck:reset(telemetry),
+    ?assertEqual({error, no_session}, yuzu_gw_agent:guardian_signal(<<"sig-nobody">>, hold, false)),
+    ?assertEqual([#{reason => no_session}],
+                 [Meta || {_, {telemetry, execute, [[yuzu, gw, guardian, signal_not_sent], _, Meta]}, _}
+                              <- meck:history(telemetry)]),
+    {Pid, AgentId} = start_agent(<<"sig-3">>, self()),
+    [?assertError(function_clause, yuzu_gw_agent:guardian_signal(AgentId, Other, false))
+     || Other <- [push_rules, <<"hold">>, "replay", get_status, undefined]],
+    ?assertError(function_clause, yuzu_gw_agent:guardian_signal(AgentId, hold, perhaps)),
+    receive {send_command, _} -> ?assert(false, unexpected_command) after 50 -> ok end,
+    stop_agent(Pid).
+
+%% An agent that does not know the signals answers "unknown __guard__ action" with the
+%% command id it was sent. A reply with a non-empty id is not a Guardian event, so it must
+%% not be forwarded upstream; and it is not an orphan the session logs as a fault.
+signal_reply_is_dropped_not_forwarded() ->
+    meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _) -> ok end),
+    {Pid, AgentId} = start_agent(<<"sig-4">>, self()),
+    ok = yuzu_gw_agent:guardian_signal(AgentId, replay, false),
+    #{command_id := Id} = receive {send_command, C} -> C after 1000 -> ?assert(false, no_cmd) end,
+    meck:reset(telemetry),
+    Pid ! {stream_data, #{command_id => Id, plugin => <<"__guard__">>, status => 'FAILED',
+                          error => <<"unknown __guard__ action">>}},
+    {ok, _} = yuzu_gw_agent:get_info(Pid),
+    ?assertEqual(0, meck:num_calls(yuzu_gw_upstream, forward_guardian_message, '_')),
+    ?assertEqual(1, length([x || {_, {telemetry, execute,
+                                      [[yuzu, gw, guardian, signal_reply_dropped], _, _]}, _}
+                                     <- meck:history(telemetry)])),
+    %% the same id as a DISPATCHED command is that command's reply, not a dropped one
+    FanoutRef = make_ref(),
+    yuzu_gw_agent:dispatch(Pid, #{command_id => <<"gwg-from-the-server">>, plugin => <<"svc">>},
+                           {self(), FanoutRef}),
+    receive {send_command, _} -> ok after 1000 -> ?assert(false, no_dispatch) end,
+    meck:reset(telemetry),
+    Pid ! {stream_data, #{command_id => <<"gwg-from-the-server">>, status => 'SUCCESS'}},
+    receive {command_response, FanoutRef, _, _} -> ok
+    after 1000 -> ?assert(false, "Expected the dispatched command's reply")
+    end,
+    ?assertEqual([], [x || {_, {telemetry, execute,
+                                [[yuzu, gw, guardian, signal_reply_dropped], _, _]}, _}
+                               <- meck:history(telemetry)]),
+    meck:delete(yuzu_gw_upstream, forward_guardian_message, 2),
     stop_agent(Pid).
 
 stops_on_close() ->

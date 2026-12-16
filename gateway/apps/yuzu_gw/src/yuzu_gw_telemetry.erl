@@ -61,6 +61,10 @@
     [yuzu, gw, guardian, forward_held],
     [yuzu, gw, guardian, owed],
     [yuzu, gw, guardian, forward_dropped],
+    %% The hold and replay signals the gateway sends its agents (yuzu_gw_guardian_signal)
+    [yuzu, gw, guardian, signal_sent],
+    [yuzu, gw, guardian, signal_not_sent],
+    [yuzu, gw, guardian, signal_reply_dropped],
 
     %% Heartbeat admission (connection-bound sessions)
     [yuzu, gw, heartbeat, rejected],
@@ -402,6 +406,29 @@ handle_event([yuzu, gw, guardian, owed], #{agents := Agents, oldest_age_seconds 
              _Meta, _Config) ->
     prometheus_gauge:set(yuzu_gw_guardian_owed_agents, [], Agents),
     prometheus_gauge:set(yuzu_gw_guardian_owed_oldest_age_seconds, [], Oldest);
+
+%% The signals (plan v2 3.3, 3.9). `signal_sent' counts a command written to an agent's
+%% stream, by signal (hold, replay), and counts it again in signal_resent when the
+%% gateway had sent that signal before; `signal_not_sent' a signal that was not written
+%% (no live session for the agent, or the session was not streaming), by reason;
+%% `signal_reply_dropped' an agent's answer to a signal (an old agent's "unknown
+%% __guard__ action"), dropped in the session and never forwarded. The label values are
+%% closed sets: anything else folds to "unknown".
+handle_event([yuzu, gw, guardian, signal_sent], #{count := N}, Meta, _Config) ->
+    Signal = closed(maps:get(signal, Meta, unknown), guardian_signals()),
+    prometheus_counter:inc(yuzu_gw_guardian_signal_sent_total, [Signal], N),
+    case maps:get(resent, Meta, false) of
+        true -> prometheus_counter:inc(yuzu_gw_guardian_signal_resent_total, [Signal], N);
+        _    -> ok
+    end;
+
+handle_event([yuzu, gw, guardian, signal_not_sent], #{count := N}, Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_signal_not_sent_total,
+                           [closed(maps:get(reason, Meta, unknown), guardian_signal_not_sent_reasons())],
+                           N);
+
+handle_event([yuzu, gw, guardian, signal_reply_dropped], #{count := N}, _Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_signal_replies_dropped_total, [], N);
 
 %% Superseded by forward_returned and forward_lost: nothing emits it any more, the handler stays so a
 %% test or an older producer's event is still counted.
@@ -799,6 +826,8 @@ notify_lost_reasons() -> [at_capacity, evicted, rejected, crashed, shutdown, una
 guardian_retry_reasons() -> [transport, timeout, status, unacknowledged, stream_limit, crashed].
 guardian_returned_reasons() -> yuzu_gw_guardian:returned_reasons().
 guardian_lost_reasons() -> yuzu_gw_guardian:lost_reasons().
+guardian_signals() -> yuzu_gw_guardian_signal:signals().
+guardian_signal_not_sent_reasons() -> [no_session, not_streaming].
 
 %% NOTIFY-ACK workstream (#5695): how a notice awaiting a resend ended.
 notify_unacked_outcomes() -> [acknowledged, superseded, session_gone, lost].
@@ -1082,6 +1111,35 @@ metric_specs() ->
                    "yuzu_gw_guardian_forward_lost_total: kept so an "
                    "existing dashboard does not break, created at 0 and no longer "
                    "incremented (reason: circuit_open | at_capacity)"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_signal_sent_total},
+            {labels, [signal]},
+            {help, "Commands the gateway wrote to an agent's stream about the Guardian "
+                   "reports it gave up on, by signal: hold (keep your own copy; sent when "
+                   "the agent is first owed a replay, then every 60 seconds, five times "
+                   "at most) and replay (send your copy again; sent when the server is "
+                   "reachable and the hold has room). A sent signal is not an answered "
+                   "one: the down channel has no acknowledgement"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_signal_resent_total},
+            {labels, [signal]},
+            {help, "The signals counted in yuzu_gw_guardian_signal_sent_total that the "
+                   "gateway had already sent to that agent in the same owed period: a "
+                   "second or later hold, a replay sent again after the agent was silent"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_signal_not_sent_total},
+            {labels, [reason]},
+            {help, "Signals that were not written to an agent's stream, by reason: "
+                   "no_session (this node holds no live session for the agent) and "
+                   "not_streaming (the session was not yet or no longer streaming). The "
+                   "gateway sends again"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_signal_replies_dropped_total},
+            {labels, []},
+            {help, "Agents' answers to a hold or replay, dropped in the session and never "
+                   "forwarded upstream. Only an agent that does not know the signals "
+                   "answers (unknown __guard__ action): a build before the agent keeps "
+                   "its own copy of the reports"}]},
         {gauge, [
             {name, yuzu_gw_guardian_forward_held},
             {labels, []},
@@ -1899,6 +1957,12 @@ seed_metrics() ->
      || R <- guardian_returned_reasons()],
     [prometheus_counter:inc(yuzu_gw_guardian_forward_lost_total, [atom_to_binary(R, utf8)], 0)
      || R <- guardian_lost_reasons()],
+    [prometheus_counter:inc(C, [atom_to_binary(S, utf8)], 0)
+     || C <- [yuzu_gw_guardian_signal_sent_total, yuzu_gw_guardian_signal_resent_total],
+        S <- guardian_signals()],
+    [prometheus_counter:inc(yuzu_gw_guardian_signal_not_sent_total, [atom_to_binary(R, utf8)], 0)
+     || R <- guardian_signal_not_sent_reasons()],
+    prometheus_counter:inc(yuzu_gw_guardian_signal_replies_dropped_total, [], 0),
     [prometheus_gauge:set(G, [], 0)
      || G <- [yuzu_gw_guardian_forward_held, yuzu_gw_guardian_forward_held_bytes,
               yuzu_gw_guardian_forward_oldest_age_seconds, yuzu_gw_guardian_owed_agents,

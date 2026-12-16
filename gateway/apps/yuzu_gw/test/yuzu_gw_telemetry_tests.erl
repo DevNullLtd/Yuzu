@@ -245,6 +245,40 @@ guardian_hold_series_test_() ->
                      yuzu_gw_guardian_forward_window,
                      yuzu_gw_guardian_owed_agents, yuzu_gw_guardian_owed_oldest_age_seconds]]
        end},
+      {"the signal series exist at 0 after setup and each event moves its own, a label outside the closed set folds into unknown",
+       fun() ->
+           [?assertNotEqual(undefined, prometheus_counter:value(N, [S]))
+            || N <- [yuzu_gw_guardian_signal_sent_total, yuzu_gw_guardian_signal_resent_total],
+               S <- [<<"hold">>, <<"replay">>]],
+           [?assertNotEqual(undefined,
+                            prometheus_counter:value(yuzu_gw_guardian_signal_not_sent_total, [R]))
+            || R <- [<<"no_session">>, <<"not_streaming">>]],
+           ?assertNotEqual(undefined,
+                           prometheus_counter:value(yuzu_gw_guardian_signal_replies_dropped_total, [])),
+           C = fun(N, L) -> prometheus_counter:value(N, L) end,
+           S0 = C(yuzu_gw_guardian_signal_sent_total, [<<"hold">>]),
+           R0 = C(yuzu_gw_guardian_signal_resent_total, [<<"hold">>]),
+           telemetry:execute([yuzu, gw, guardian, signal_sent], #{count => 1},
+                             #{signal => hold, resent => false}),
+           telemetry:execute([yuzu, gw, guardian, signal_sent], #{count => 1},
+                             #{signal => hold, resent => true}),
+           ?assertEqual(S0 + 2, C(yuzu_gw_guardian_signal_sent_total, [<<"hold">>])),
+           ?assertEqual(R0 + 1, C(yuzu_gw_guardian_signal_resent_total, [<<"hold">>])),
+           U0 = case C(yuzu_gw_guardian_signal_sent_total, [<<"unknown">>]) of
+                    undefined -> 0;
+                    V         -> V
+                end,
+           telemetry:execute([yuzu, gw, guardian, signal_sent], #{count => 1},
+                             #{signal => <<"rm -rf">>, resent => false}),
+           ?assertEqual(U0 + 1, C(yuzu_gw_guardian_signal_sent_total, [<<"unknown">>])),
+           N0 = C(yuzu_gw_guardian_signal_not_sent_total, [<<"no_session">>]),
+           telemetry:execute([yuzu, gw, guardian, signal_not_sent], #{count => 1},
+                             #{reason => no_session}),
+           ?assertEqual(N0 + 1, C(yuzu_gw_guardian_signal_not_sent_total, [<<"no_session">>])),
+           D0 = C(yuzu_gw_guardian_signal_replies_dropped_total, []),
+           telemetry:execute([yuzu, gw, guardian, signal_reply_dropped], #{count => 1}, #{}),
+           ?assertEqual(D0 + 1, C(yuzu_gw_guardian_signal_replies_dropped_total, []))
+       end},
       {"the owed event sets the two owed gauges",
        fun() ->
            telemetry:execute([yuzu, gw, guardian, owed],

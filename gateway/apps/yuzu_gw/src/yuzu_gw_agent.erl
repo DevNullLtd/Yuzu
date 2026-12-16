@@ -98,7 +98,8 @@
          dispatch/3,
          get_info/1,
          disconnect/1,
-         reannounce/2]).
+         reannounce/2,
+         guardian_signal/3]).
 
 %% gen_statem callbacks
 -export([callback_mode/0, init/1, terminate/3, code_change/4, format_status/1]).
@@ -261,6 +262,27 @@ disconnect(Pid) ->
 reannounce(Pid, SessionId) ->
     gen_statem:cast(Pid, {upstream_reannounced, SessionId}).
 
+%% @doc Tell the agent AgentId, if this node holds a live session for it, to `hold' or
+%% to `replay' its Guardian reports (plan v2 3.3; see yuzu_gw_guardian_signal). Fire and
+%% forget: `ok' means the session process was handed the request, not that the command
+%% was written (a session that is not streaming drops it and counts it) or that the
+%% agent heard it (the down channel has no acknowledgement and drops a command under
+%% backpressure, which is why the caller sends again). `Resent' is true for a signal
+%% the caller has sent before, for the counter only. The signal is one of the two atoms;
+%% any other value does not match.
+-spec guardian_signal(binary(), yuzu_gw_guardian_signal:signal(), boolean()) ->
+    ok | {error, no_session}.
+guardian_signal(AgentId, Signal, Resent)
+  when Signal =:= hold orelse Signal =:= replay, is_boolean(Resent) ->
+    case yuzu_gw_registry:lookup_local_session(AgentId) of
+        {ok, {Pid, _SessionId}} ->
+            gen_statem:cast(Pid, {guardian_signal, Signal, Resent});
+        _NoSession ->
+            telemetry:execute([yuzu, gw, guardian, signal_not_sent], #{count => 1},
+                              #{reason => no_session}),
+            {error, no_session}
+    end.
+
 %%%===================================================================
 %%% gen_statem callbacks
 %%%===================================================================
@@ -378,6 +400,11 @@ registering(internal, {register, ConnKey, Ack},
             {stop, normal}
     end;
 
+registering(cast, {guardian_signal, _Signal, _Resent}, _Data) ->
+    %% Not streaming yet: a signal is dropped, never postponed (the caller sends again).
+    signal_not_sent(),
+    keep_state_and_data;
+
 registering(_EventType, _Event, _Data) ->
     %% Unreachable in practice (the registration is the first event, and the
     %% registry call runs inside it); anything else waits for its outcome.
@@ -424,6 +451,10 @@ recovering(internal, recover, {recover, Key, Predecessor}) ->
         {ok, Row} -> recover(Key, Predecessor, Row);
         none      -> {stop, normal}
     end;
+
+recovering(cast, {guardian_signal, _Signal, _Resent}, _Data) ->
+    signal_not_sent(),
+    keep_state_and_data;
 
 recovering(_EventType, _Event, _Data) ->
     %% Unreachable in practice (recover is the first event and decides the
@@ -654,6 +685,10 @@ connecting(info, {'DOWN', MonRef, process, _Pid, _Reason},
 connecting(cast, disconnect, Data) ->
     {next_state, disconnected, Data};
 
+connecting(cast, {guardian_signal, _Signal, _Resent}, _Data) ->
+    signal_not_sent(),
+    keep_state_and_data;
+
 connecting(info, {yuzu_gw_registry, unrouted, Id}, Data) ->
     leave_if_own(Id, Data);
 
@@ -710,6 +745,23 @@ streaming(cast, {dispatch, CommandReq, {ReplyTo, FanoutRef}}, Data) ->
     Pending2 = Pending#{CmdId => {ReplyTo, FanoutRef, erlang:monotonic_time(millisecond),
                                   Plugin}},
     {keep_state, Data#data{pending = Pending2}};
+
+streaming(cast, {guardian_signal, Signal, Resent}, #data{stream_pid = StreamPid, agent_id = AgentId})
+  when Signal =:= hold orelse Signal =:= replay, is_pid(StreamPid) ->
+    %% The gateway's own command to its agent (plan v2 3.3): built from the closed atom
+    %% (yuzu_gw_guardian_signal:command/1), written like any command but with NO pending
+    %% entry (nobody waits for an answer: a new agent writes none, an old one answers
+    %% "unknown __guard__ action", which handle_stream_response/2 drops by its id).
+    StreamPid ! {send_command, yuzu_gw_guardian_signal:command(Signal)},
+    telemetry:execute([yuzu, gw, guardian, signal_sent], #{count => 1},
+                      #{signal => Signal, resent => Resent}),
+    logger:debug("Agent ~s: sent the guardian ~s signal",
+                 [yuzu_gw_env:log_text(AgentId), Signal]),
+    keep_state_and_data;
+
+streaming(cast, {guardian_signal, _Signal, _Resent}, _Data) ->
+    signal_not_sent(),
+    keep_state_and_data;
 
 streaming(info, {stream_data, ResponseFrame}, #data{agent_id = AgentId} = Data) ->
     %% Guardian side-channel ("__guard__") frames are unsolicited (no
@@ -968,10 +1020,26 @@ handle_stream_response(ResponseFrame, #data{agent_id = AgentId, pending = Pendin
             {keep_state, Data#data{pending = Pending2}};
 
         error ->
-            logger:debug("Orphaned response from ~s for cmd ~s",
-                         [yuzu_gw_env:log_text(AgentId), yuzu_gw_env:log_text(CmdId)]),
+            case yuzu_gw_guardian_signal:is_signal_reply(CmdId) of
+                true ->
+                    %% The agent's answer to a hold or replay of the gateway's own: only
+                    %% an old agent writes one ("unknown __guard__ action"). Counted,
+                    %% never forwarded upstream and never a pending entry.
+                    telemetry:execute([yuzu, gw, guardian, signal_reply_dropped],
+                                      #{count => 1}, #{}),
+                    logger:debug("Agent ~s answered a guardian signal; dropped",
+                                 [yuzu_gw_env:log_text(AgentId)]);
+                false ->
+                    logger:debug("Orphaned response from ~s for cmd ~s",
+                                 [yuzu_gw_env:log_text(AgentId), yuzu_gw_env:log_text(CmdId)])
+            end,
             keep_state_and_data
     end.
+
+%% A signal the session could not write: it was not streaming.
+signal_not_sent() ->
+    telemetry:execute([yuzu, gw, guardian, signal_not_sent], #{count => 1},
+                      #{reason => not_streaming}).
 
 %% The registry no longer routes AgentId to this process (a newer registration
 %% replaced it): leave `{agent, AgentId}' so the cross-node lookup fallback
