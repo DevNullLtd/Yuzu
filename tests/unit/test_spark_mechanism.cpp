@@ -30034,6 +30034,7 @@ void run_ancestor_strike_row(const char* tag, const StrikeRowSetup& row, bool du
     const std::shared_ptr<std::atomic<int>> parked(gate.st, &gate.st->arrival_parked);
     auto ctl = [&](std::chrono::milliseconds verify, bool park) {
         auto c = strike_controls(verify);
+        c.health_grace = 30000ms; // the staged re-arm must not trip the grace fault: not under test
         c.chain = false; // pre-chain oracle (A-6c audit)
         if (park)
             c.probe_hook = gate.hook_for_arrival(rig.target, 1);
@@ -30154,6 +30155,7 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter is re-committed with
     ScriptedNameHook names;
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.health_grace = 30000ms; // the staged re-arm must not trip the grace fault: not under test
         c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = names.hook();
         return c;
@@ -30251,6 +30253,7 @@ TEST_CASE("Registry spark (real mechanism): a shelter whose name changed only in
     ScriptedNameHook names;
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.health_grace = 30000ms; // the staged re-arm must not trip the grace fault: not under test
         c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = names.hook();
         return c;
@@ -30316,6 +30319,7 @@ TEST_CASE("Registry spark (real mechanism): an Ancestor verification a shelter c
     ProbeGate gate; // before the harness
     auto ctl = [&](std::chrono::milliseconds verify, bool park) {
         auto c = strike_controls(verify);
+        c.health_grace = 30000ms; // the parked re-arm must not trip the grace fault: not under test
         c.chain = false;
         if (park)
             c.probe_hook = gate.hook_for_arrival(rig.target, 1);
@@ -30357,6 +30361,7 @@ TEST_CASE("Registry spark (real mechanism): a target created between a moved-she
     ProbeGate gate; // before the harness
     auto ctl = [&](std::chrono::milliseconds verify, bool park) {
         auto c = strike_controls(verify);
+        c.health_grace = 30000ms; // the parked re-arm must not trip the grace fault: not under test
         c.chain = false;
         if (park) // arrival 1 is the verification, arrival 2 the re-arm it stages
             c.probe_hook = gate.hook_for_arrival(rig.target, 2);
@@ -30381,6 +30386,78 @@ TEST_CASE("Registry spark (real mechanism): a target created between a moved-she
     std::this_thread::sleep_for(200ms);
     CHECK(h.fired(0) == fired0 + 1);
     CHECK_FALSE(gate.arrival_timed_out());
+    h.engine.stop();
+}
+
+// #9604, the staged re-arm fails: the shelter moved, the verdict staged the re-arm, and the
+// re-arm's probe throws once. The watch takes the ordinary backend retry: one fault, no retry
+// inside the backoff, one recovery onto the surviving ancestor, and the target's appearance
+// still fires once. An Ancestor watch reports coverage None until the target is committed.
+// The hook counts matching calls from the apply that enables verification: call 1 is the
+// verification, call 2 the re-arm it stages, call 3 the retry. It is passed again at the later
+// apply, because applying controls without a hook clears it.
+// Mutation pinned: fail_backend_locked with `w.next_retry_at = Clock::now()` -> the retry runs
+// inside the backoff.
+TEST_CASE("Registry spark (real mechanism): a failed re-arm staged by a moved-shelter verdict "
+          "faults once, retries after the backoff and still reports the appearance (#9604)",
+          "[spark][mechanism][windows][5719][9604]") {
+    RegShelterRig rig("anc_rearm_fail", 0);
+    REQUIRE(rig.ok);
+    struct Calls {
+        std::atomic<int> matching{0};
+        std::atomic<std::chrono::steady_clock::rep> failed_at{0};
+        std::atomic<std::chrono::steady_clock::rep> retried_at{0};
+    };
+    auto calls = std::make_shared<Calls>(); // held by value: the hook runs on detached workers
+    const std::function<void(std::string_view)> hook = [calls,
+                                                        match = rig.target](std::string_view sub) {
+        if (sub != match)
+            return;
+        const int n = calls->matching.fetch_add(1, std::memory_order_acq_rel) + 1;
+        const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        if (n == 2) {
+            calls->failed_at.store(now, std::memory_order_release);
+            throw std::runtime_error("injected re-arm failure");
+        }
+        if (n == 3)
+            calls->retried_at.store(now, std::memory_order_release);
+    };
+    auto ctl = [&](std::chrono::milliseconds verify, bool hooked) {
+        auto c = strike_controls(verify);
+        c.health_grace = 30000ms; // the fault under test is the backend one, never the grace
+        c.chain = false;
+        if (hooked)
+            c.probe_hook = hook;
+        return c;
+    };
+    RegVerifyHarness h({rig.target}, ctl(60s, false), nullptr, "HKCU", /*wait_healthy=*/false);
+    REQUIRE(await_shelter(h, 0, rig.b));
+    REQUIRE(rig.rename_a() == ERROR_SUCCESS);
+
+    h.apply(ctl(20ms, true));
+    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    h.apply(ctl(60s, true)); // no further verification; the hook stays for the retry
+    CHECK(first_fault_reason(h) == "registry probe threw");
+    REQUIRE(eventually([&] { return committed_names(h, 0, rig.s); }, kDeafBound));
+    REQUIRE(eventually([&] { return recovered_events(h) >= 1; }, kDeafBound));
+    const auto failed_at = calls->failed_at.load(std::memory_order_acquire);
+    const auto retried_at = calls->retried_at.load(std::memory_order_acquire);
+    REQUIRE(failed_at != 0);
+    REQUIRE(retried_at != 0);
+    const std::chrono::steady_clock::duration waited{retried_at - failed_at};
+    CHECK(waited >= ctl(60s, false).backend_retry_base);
+    CHECK(faulted_events(h) == 1);
+    CHECK(recovered_events(h) == 1);
+    CHECK(h.counters().verify_ancestor_recommitted == 1);
+
+    const auto fired0 = h.fired(0);
+    REQUIRE(rig.create_target());
+    REQUIRE(eventually([&] { return h.fired(0) > fired0; }, kDeafBound));
+    CHECK(eventually(
+        [&] { return deaf_coverage(h.engine, h.subs[0]) == SparkCoverage::Notification; },
+        kDeafBound));
+    std::this_thread::sleep_for(200ms);
+    CHECK(h.fired(0) == fired0 + 1);
     h.engine.stop();
 }
 
@@ -31174,6 +31251,7 @@ TEST_CASE("Registry spark (real mechanism): a deleted held shelter is re-committ
         ScriptedNameHook names;
         auto ctl = [&](std::chrono::milliseconds verify) {
             auto c = strike_controls(verify);
+            c.health_grace = 30000ms; // the staged re-arm must not trip the grace fault
         c.chain = false; // pre-chain oracle (A-6c audit)
             c.name_hook = names.hook();
             return c;
@@ -34743,8 +34821,13 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
         RegShelterRig rig("chain_w35a", 0);
         REQUIRE(rig.ok);
         auto st = std::make_shared<ChainHookState>();
-        RegVerifyHarness h({rig.target}, chain_controls(60s, st, true, /*strike=*/true), nullptr,
-                           "HKCU", /*wait_healthy=*/false);
+        const auto leg_controls = [&](std::chrono::milliseconds verify) {
+            auto c = chain_controls(verify, st, true, /*strike=*/true);
+            c.health_grace = 30000ms; // the staged re-arm must not trip the grace fault
+            return c;
+        };
+        RegVerifyHarness h({rig.target}, leg_controls(60s), nullptr, "HKCU",
+                           /*wait_healthy=*/false);
         REQUIRE(await_shelter(h, 0, rig.b));
         REQUIRE(quiesced(h));
         CHECK(h.counters().chain_nodes_live == 3); // Software, <salted>, A under the shelter B
@@ -34764,9 +34847,9 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
                 CHECK(chain_partial_of(c_est, registry_chain::ChainCause::complete) == 1);
             }
         }
-        h.apply(chain_controls(20ms, st, true, true));
+        h.apply(leg_controls(20ms));
         REQUIRE(eventually([&] { return h.counters().verify_launched >= 4; }, kDeafBound));
-        h.apply(chain_controls(60s, st, true, true));
+        h.apply(leg_controls(60s));
         REQUIRE(quiesced(h));
         {
             const auto c = h.counters();
@@ -34789,12 +34872,12 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
         // The shelter moves silently; the periodic verification stages a re-arm onto `S` (two
         // components, one node). The commit REPLACES the chain: no stale mark, one live node.
         REQUIRE(rig.rename_a() == ERROR_SUCCESS);
-        h.apply(chain_controls(20ms, st, true, true));
+        h.apply(leg_controls(20ms));
         REQUIRE(eventually([&] { return h.counters().verify_ancestor_recommitted >= 1; },
                            kDeafBound));
         REQUIRE(eventually([&] { return committed_names(h, 0, rig.s); }, kDeafBound));
         REQUIRE(decided_result_after(h));
-        h.apply(chain_controls(60s, st, true, true));
+        h.apply(leg_controls(60s));
         REQUIRE(quiesced(h));
         const auto c = h.counters();
         CHECK(c.chain_nodes_live == 1);
@@ -35954,6 +36037,39 @@ TEST_CASE("Registry chain (real mechanism): an Ancestor watch's event verificati
         CHECK(c.synthetic_fires - c0.synthetic_fires == c.chain_same_resync - c0.chain_same_resync);
         h.engine.stop();
     }
+}
+
+// #9604, an EVENT verification that finds the shelter moved: it stages an ordinary re-arm and
+// commits nothing, so the debt it was launched for must stay payable. The periodic interval is a
+// day, so only event verifications run: the one after the re-arm settles the debt.
+// Mutation pinned: void_event_snapshot_locked(w) removed from the Recommit branch of
+// resolve_ancestor_verify_locked -> the snapshot stays set, no further event verification is
+// staged and the debt never returns to 0.
+TEST_CASE("Registry chain (real mechanism): an event verification that moves the shelter stages a "
+          "re-arm and the debt still settles (#9604)",
+          "[spark][mechanism][windows][5719][7877][9604][r3chain]") {
+    RegShelterRig rig("chain_evmove", 0);
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    auto ctl = ev_controls(86400s, st, 200ms, true, /*strike=*/true);
+    ctl.health_grace = 30000ms; // the staged re-arm must not trip the grace fault: not under test
+    RegVerifyHarness h({rig.target}, ctl, nullptr, "HKCU", /*wait_healthy=*/false);
+    REQUIRE(await_shelter(h, 0, rig.b));
+    REQUIRE(quiesced(h));
+    REQUIRE(rig.rename_a() == ERROR_SUCCESS); // above the shelter B: signals the chain
+    REQUIRE(eventually([&] { return committed_names(h, 0, rig.s); }, kDeafBound));
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    CHECK(c.chain_verify_launched >= 1);
+    CHECK(c.verify_launched == 0); // no periodic verification can have rescued it
+    CHECK(c.verify_ancestor_recommitted == 1);
+    CHECK(faulted_events(h, 0) == 0);
+
+    const auto fired0 = h.fired(0);
+    REQUIRE(rig.create_target());
+    CHECK(eventually([&] { return h.fired(0) > fired0; }, kDeafBound));
+    h.engine.stop();
 }
 
 // W36: the failed fire-converted resolution (10e). The event verification's worker is parked; the

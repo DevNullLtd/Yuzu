@@ -185,8 +185,12 @@ agents/core/src/spark_registry.cpp:
      the file, inside `commit_locked`. `resolve_ancestor_verify_locked` (the verdict on an
      Ancestor-mode verification) calls no `commit_locked(`, and in `resolve_probe_locked` a
      converted verification leaves through `if (was_verification) {` ... `return;` before the one
-     `commit_locked(` call. Stated limit: a second name for the result or the watch evades the
-     write and install counts; the runtime refusal in `commit_locked` is the net for the first.
+     `commit_locked(` call. The flag itself is pinned at its source: of the three `ProbeJob{`
+     sites, the one arming site (first initialiser `root`) passes `false` for `is_verification`
+     (the 12th initialiser), the two re-arm sites (`w.root`) pass `w.verify_probe`, and no
+     `is_verification` assignment exists anywhere. Stated limit: a second name for the result or
+     the watch evades the write and install counts; the runtime refusal in `commit_locked` is the
+     net for the first.
 
 Robustness: `//` and `/* */` comments are blanked (the text of a string or character literal is
 blanked too, so a log or stage string that names an API cannot count as a call) and whitespace is
@@ -312,6 +316,9 @@ ROW6_BEFORE_PUSH = (
     "w.resync_epoch = ++resync_epoch_;",
 )
 VERIFY_GUARD = "if (!is_verification) {"
+VERIFY_FLAG_INDEX = 11  # `is_verification` among the ProbeJob initialisers
+VERIFY_FLAG_BY_ROOT = {"root": ("false", 1), "w.root": ("w.verify_probe", 2)}
+_VERIFY_FLAG_ASSIGN = re.compile(r"(?<![A-Za-z0-9_])is_verification ?(?:[|&^]?=)(?!=)")
 ARMED_WRITE = re.compile(r"(?<![A-Za-z0-9_])(?:r|res)(?:\.|->)armed\s*=(?!=)")
 COMMIT_HEADER = "void commit_locked(RegWatch& w, ProbeResult res, SweepWork& work)"
 COMMIT_REFUSAL = "if (!res.armed) {"
@@ -896,6 +903,25 @@ def arm_problems(t):
                 for w in writes):
             out.append(f"{SOURCE}: probe_once must set `r.armed` exactly twice, each inside"
                        f" `{VERIFY_GUARD}` after that block's notify ({pin})")
+    seen = {root: 0 for root in VERIFY_FLAG_BY_ROOT}
+    for i, m in enumerate(_PROBE_JOB_SITE.finditer(t), 1):
+        args = brace_args(t, m.end() - 1)
+        if args is None or len(args) <= VERIFY_FLAG_INDEX or args[0] not in VERIFY_FLAG_BY_ROOT:
+            out.append(f"{SOURCE}: `ProbeJob{{` site {i} has no readable `is_verification`"
+                       f" initialiser ({pin})")
+            continue
+        seen[args[0]] += 1
+        want = VERIFY_FLAG_BY_ROOT[args[0]][0]
+        if args[VERIFY_FLAG_INDEX] != want:
+            out.append(f"{SOURCE}: `ProbeJob{{` site {i} must pass `{want}` for `is_verification`,"
+                       f" found `{args[VERIFY_FLAG_INDEX]}` ({pin})")
+    if any(seen[root] != count for root, (_, count) in VERIFY_FLAG_BY_ROOT.items()):
+        out.append(f"{SOURCE}: expected 1 arming and 2 re-arm `ProbeJob{{` sites, found {seen}"
+                   f" ({pin})")
+    if _VERIFY_FLAG_ASSIGN.search(t):
+        out.append(f"{SOURCE}: `is_verification` must only be set by the `ProbeJob{{` initialiser,"
+                   f" found an assignment ({pin})")
+
     total = len(ARMED_WRITE.findall(t))
     if total != 2:
         out.append(f"{SOURCE}: expected exactly 2 writes of `armed` on a probe result (both in"
@@ -2420,6 +2446,18 @@ class RegistryRootGuardPin(unittest.TestCase):
                            "commit_locked(w, std::move(*r), work);", which="last"),
                 "a converted verification no longer leaves before the commit":
                     mutate(src, CONVERTED, "if (was_verification && false) {"),
+                "a new watch launched as a verification":
+                    mutate(src, "/*is_verification=*/false", "/*is_verification=*/true"),
+                "the first re-arm site ignores the verification flag":
+                    mutate(src, "/*is_verification=*/w.verify_probe,",
+                           "/*is_verification=*/false,"),
+                "the last re-arm site ignores the verification flag":
+                    mutate(src, "/*is_verification=*/w.verify_probe,",
+                           "/*is_verification=*/false,", which="last"),
+                "the flag reassigned after the job is built":
+                    mutate(src, "stage_ancestor_rearm_locked(w);",
+                           "job.is_verification = false; stage_ancestor_rearm_locked(w);",
+                           which="last"),
             }
             for name, mutated in cases.items():
                 with self.subTest(source=label, mutation=name):
