@@ -500,6 +500,35 @@ TEST_CASE("walk plan: every reason a plan refuses a mount is one note, its token
         CHECK(cd::known_reason(token));
 }
 
+TEST_CASE("walk plan: the overlay root of a container is walked, one over a network mount or one that cannot be judged is a note",
+          "[certificates_walk][plan][overlay]") {
+    const auto overlay_root = [](const std::string& options) {
+        auto root = mount("/", "overlay", 9);
+        root.super_options = options;
+        return root;
+    };
+    const auto local = volumes_over({overlay_root("rw,lowerdir=/var/lib/c/l/A:/var/lib/c/l/B,upperdir=/var/lib/c/u,workdir=/var/lib/c/w"),
+                                     mount("/proc", "proc", 4)},
+                                    fsr::Os::linux_os);
+    CHECK(unit_paths(local) == std::vector<std::string>{"/"});
+    CHECK(local.units[0].prune == std::vector<std::string>{"/proc"});
+    REQUIRE(note_named(local, "walk:/proc") != nullptr);
+
+    const auto over_nfs = volumes_over({overlay_root("rw,lowerdir=/mnt/nfs/l,upperdir=/u,workdir=/w"), mount("/mnt/nfs", "nfs4", 5)},
+                                       fsr::Os::linux_os);
+    CHECK(unit_paths(over_nfs).empty());
+    const auto* net = note_named(over_nfs, "walk:/");
+    REQUIRE(net != nullptr);
+    CHECK(net->status.state == "not_attempted");
+    CHECK(net->status.reason == "network_mount");
+
+    const auto unjudged = volumes_over({overlay_root("rw")}, fsr::Os::linux_os);
+    CHECK(unit_paths(unjudged).empty());
+    const auto* why = note_named(unjudged, "walk:/");
+    REQUIRE(why != nullptr);
+    CHECK(why->status.reason == "fstype_not_allowed");
+}
+
 TEST_CASE("walk plan: a Linux /home is its own unit and is not pruned from itself; its mount point is pruned from /",
           "[certificates_walk][plan]") {
     const auto v = volumes_over({mount("/", "ext4", 1), mount("/home", "ext4", 2)}, fsr::Os::linux_os);
@@ -526,6 +555,29 @@ TEST_CASE("walk plan: on macOS the data volume is pruned from /, user directorie
     CHECK(cw::user_dir_pruned("/private/var", "root", v));
     CHECK_FALSE(cw::user_dir_pruned("/Users", "Shared", v));
     CHECK_FALSE(cw::user_dir_pruned("/Applications", "Safari.app", v));
+}
+
+TEST_CASE("walk plan: every tree of a macOS disk container is a disk source of its own, in the plan's order",
+          "[certificates_walk][plan]") {
+    // the system snapshot and a sibling volume of one container, an external disk, and a snapshot elsewhere
+    auto disk = [](std::string point, std::uint32_t minor, std::string source) {
+        auto e = mount(std::move(point), "apfs", minor);
+        e.source = std::move(source);
+        return e;
+    };
+    const auto v = volumes_over({disk("/", 1, "/dev/disk3s1s1"), disk("/System/Volumes/VM", 2, "/dev/disk3s6"),
+                                 disk("/Volumes/Ext", 3, "/dev/disk4s2"),
+                                 disk("/Volumes/snap", 4, "snap@/dev/disk4s2")},
+                                fsr::Os::macos);
+    CHECK(unit_paths(v) == std::vector<std::string>{"/", "/System/Volumes/VM", "/Volumes/Ext"});
+    CHECK(v.units[0].prune ==
+          std::vector<std::string>{"/System/Volumes/VM", "/Volumes/Ext", "/Volumes/snap"}); // every mount below is pruned
+    const auto* snap = note_named(v, "walk:/Volumes/snap"); // a snapshot is a not-attempted note, never a source
+    REQUIRE(snap != nullptr);
+    CHECK(snap->status.state == "not_attempted");
+    CHECK(snap->status.reason == "snapshot");
+    CHECK(cd::known_reason(snap->status.reason));
+    CHECK(cd::known_reason("snapshot"));
 }
 
 TEST_CASE("walk plan: D10a holds for a unit root the plan schedules on its own (a volume mounted in a user directory)",

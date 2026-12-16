@@ -1469,7 +1469,7 @@ TEST_CASE("discover slices: coverage reasons are the closed table, and a reader 
                          "resource_exhausted", "abandoned_call_pending", "call_in_progress", "slice_continues", "owner_or_link_refused", ""})
         CHECK(cd::known_reason(r));
     CHECK_FALSE(cd::known_reason("because"));
-    CHECK(cd::kCoverageReasons.size() == 38);
+    CHECK(cd::kCoverageReasons.size() == 39);
     for (const auto s : {"complete", "partial", "inaccessible", "unsupported", "not_attempted"})
         CHECK(std::ranges::find(cd::kCoverageStates, std::string_view(s)) != cd::kCoverageStates.end());
 

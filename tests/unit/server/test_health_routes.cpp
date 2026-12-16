@@ -25,6 +25,10 @@
 
 #include "enablement_store.hpp"
 #include "file_search_job_store.hpp"
+#include "key_provider.hpp"
+#include "outbound_connection_store.hpp"
+#include "outbound_pack.hpp"
+#include "pg/secret_codec.hpp"
 #include "health_routes.hpp"
 #include "http_route_sink.hpp"
 #include "key_provider.hpp"
@@ -117,6 +121,7 @@ struct Harness {
     EnablementStore* enablement_store{nullptr}; // null unless a case wires one
     FileSearchJobStore* file_search_job_store{nullptr}; // null unless a case wires one
     CaStore* ca_store{nullptr}; // #6527: null unless a case wires one
+    outbound::OutboundConnectionStore* outbound_connection_store{nullptr}; // null unless wired
     ExecutionTracker* execution_tracker{nullptr}; // null unless a case wires one
 
     bool session_present{true};
@@ -221,6 +226,7 @@ struct Harness {
         deps.enablement_store = enablement_store;
         deps.file_search_job_store = file_search_job_store;
         deps.ca_store = ca_store;
+        deps.outbound_connection_store = outbound_connection_store;
         deps.execution_tracker = execution_tracker;
         deps.plaintext_probe_sink =
             plain_override ? plain_override : (plain_wired ? &plain_sink : nullptr);
@@ -1101,6 +1107,43 @@ TEST_CASE("health_routes: a null or not-open file_search_job_store fails /readyz
         const auto body = json::parse(health->body);
         CHECK(body["status"] == "degraded");
         CHECK(body["stores"]["file_search_job_store"] == "error");
+    }
+}
+
+TEST_CASE("health_routes: a null or not-open outbound_connection_store fails /readyz and shows on "
+          "/health",
+          "[server][routes][health_routes][outbound_connection]") {
+    const auto listed = [](Harness& h) {
+        const auto r = h.sink.Get("/readyz");
+        REQUIRE(r);
+        CHECK(r->status == 503);
+        const auto failed = json::parse(r->body)["failed_stores"].get<std::vector<std::string>>();
+        return std::find(failed.begin(), failed.end(), "outbound_connection_store") != failed.end();
+    };
+    SECTION("null") {
+        Harness h;
+        h.wire();
+        CHECK(listed(h));
+    }
+    SECTION("wired but not open: listed on both, and /health reads degraded") {
+        yuzu::server::pg::PgPool pool{{.conninfo = "this is not a conninfo string"}};
+        yuzu::test::TempDir keys;
+        yuzu::server::FileKeyProvider provider(keys.path);
+        yuzu::server::pg::SecretCodec codec(provider);
+        const outbound::DefinitionCatalogue catalogue{{}};
+        outbound::OutboundConnectionStore store{pool, codec, catalogue};
+        REQUIRE_FALSE(store.is_open());
+        Harness h;
+        h.session_present = false;
+        h.outbound_connection_store = &store;
+        h.wire();
+        CHECK(listed(h));
+        const auto health = h.sink.Get("/health");
+        REQUIRE(health);
+        const auto body = json::parse(health->body);
+        CHECK(body["status"] == "degraded");
+        REQUIRE(body["stores"].contains("outbound_connection_store"));
+        CHECK(body["stores"]["outbound_connection_store"] == "error");
     }
 }
 

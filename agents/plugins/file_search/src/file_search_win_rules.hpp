@@ -61,11 +61,16 @@
 
 #include <yuzu/agent/confined_fs_rules.hpp> // Reason, ReparseDirs and the cloud tag family: one definition
 #include <yuzu/agent/win_ntfs_enum.hpp>     // NtfsVolume: the facts the source rule reads (no OS header)
+#include <yuzu/agent/win_volumes.hpp>      // Volumes: the listing the volume table is built from (no OS header)
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -152,6 +157,32 @@ using yuzu::shared::fs_walk::win_rules::detail::is_ascii_letter;
     return s.size() >= prefix.size() && ascii_ieq(s.substr(0, prefix.size()), prefix);
 }
 
+/// `/Volume{<guid>}` with the GUID lower-cased: the label of a volume with no drive letter.
+[[nodiscard]] inline std::string guid_label(std::string_view guid) {
+    std::string label = "/Volume{";
+    for (const char c : guid)
+        label += ascii_lower(c);
+    label += '}';
+    return label;
+}
+
+/// The label a slash-spelled root starts with, `/<letter>:` or `/Volume{<guid>}` (the prefix case-insensitive),
+/// with `rest` the text after it; false when `raw` begins with neither, or the label is glued to more text.
+[[nodiscard]] inline bool slash_label(std::string_view raw, std::string& label, std::string_view& rest) {
+    constexpr std::string_view kVolume = "/Volume{";
+    if (raw.size() >= 3 && raw[0] == '/' && is_ascii_letter(raw[1]) && raw[2] == ':') {
+        label = {'/', static_cast<char>(raw[1] >= 'a' ? raw[1] - 'a' + 'A' : raw[1]), ':'};
+        rest = raw.substr(3);
+    } else if (starts_icase(raw, kVolume) && raw.size() >= kVolume.size() + 37 && raw[kVolume.size() + 36] == '}' &&
+               is_guid_text(raw.substr(kVolume.size(), 36))) {
+        label = guid_label(raw.substr(kVolume.size(), 36));
+        rest = raw.substr(kVolume.size() + 37);
+    } else {
+        return false;
+    }
+    return rest.empty() || is_sep(rest.front());
+}
+
 /// The components of `rest`, the text after a root prefix: empty, or a separator followed by components
 /// separated by single separators, with ONE trailing separator ignored. A doubled separator, an empty
 /// component and every component the OS could misread is root_bad_component.
@@ -187,7 +218,8 @@ using yuzu::shared::fs_walk::win_rules::detail::is_ascii_letter;
 } // namespace detail
 
 /// The root a Windows request may carry, as the canonical label, or the reason it may not. Accepted forms:
-/// `<letter>:\...` or `<letter>:/...`, and `\\?\Volume{<guid>}\...` (the prefix case-insensitive). A UNC or
+/// `<letter>:\...` or `<letter>:/...`, `\\?\Volume{<guid>}\...` (the prefix case-insensitive), and the label's
+/// own spelling `/<letter>:` or `/Volume{<guid>}`, bare or followed by `/components` and no backslash. A UNC or
 /// network root is root_unc; any other `\\?\`, `\\.\` or `\??\` form (including `\\?\C:\` and a malformed
 /// volume GUID) is root_device_path; everything else that is not absolute (`C:`, `C:foo`, `\foo`, `/foo`, a
 /// relative path) is root_not_absolute. A byte that is not well-formed UTF-8 is root_bad_component: the
@@ -220,10 +252,7 @@ using yuzu::shared::fs_walk::win_rules::detail::is_ascii_letter;
         rest = after.substr(kVolume.size() + 37);
         if (!rest.empty() && !is_sep(rest.front()))
             return std::unexpected(RequestError::root_device_path);
-        label = "/Volume{";
-        for (const char c : guid)
-            label += ascii_lower(c);
-        label += '}';
+        label = detail::guid_label(guid);
     } else if (raw.starts_with("\\??\\") ||
                (raw.size() >= 4 && is_sep(raw[0]) && is_sep(raw[1]) && (raw[2] == '?' || raw[2] == '.') &&
                 is_sep(raw[3]))) {
@@ -237,6 +266,11 @@ using yuzu::shared::fs_walk::win_rules::detail::is_ascii_letter;
         label += static_cast<char>(raw[0] >= 'a' ? raw[0] - 'a' + 'A' : raw[0]);
         label += ':';
         rest = raw.substr(2);
+    } else if (detail::slash_label(raw, label, rest)) {
+        // The label's own spelling, `/C:/dir` or `/Volume{guid}/dir`: the form every row and cursor carries.
+        // One separator only; a backslash anywhere in it is a component the OS would read as a separator.
+        if (raw.find('\\') != std::string_view::npos)
+            return std::unexpected(RequestError::root_bad_component);
     } else {
         return std::unexpected(RequestError::root_not_absolute);
     }
@@ -485,7 +519,7 @@ inline constexpr std::uint32_t kDriveRamdisk = 6;
     case kDriveFixed:
         if (!has_volume_guid)
             return "not_a_volume"; // a SUBST drive
-        return info_ok ? std::string(fs_name) : "unreadable";
+        return info_ok ? std::string(fs_name) : std::string(kUnreadableVolume);
     case kDriveRemovable:
         return "removable";
     case kDriveCdrom:
@@ -551,6 +585,133 @@ inline constexpr std::string_view kNoteDatalessFolder = "dataless_folder";
     const std::string_view name = guid_path.substr(kPrefix.size(), guid_path.size() - kPrefix.size() - 1);
     return name.starts_with("Volume{") && yuzu::shared::ntfs::valid_volume_name(name) ? std::string(name)
                                                                                       : std::string{};
+}
+
+// ---- the volumes of an all-volumes search ----
+
+/// What one bounded volume query learns: strings and numbers only, because the closure that fills it outlives its
+/// caller when the bound passes. `source` is enum_source_token's answer (empty is the walk).
+struct VolumeFacts {
+    bool has_guid{false};
+    std::string guid_path; // `\\?\Volume{guid}\`
+    std::uint32_t drive_type{kDriveUnknown};
+    std::string fs_name;
+    bool info_ok{false};
+    std::uint32_t serial{0};
+    std::string source;
+};
+
+/// The mount entry of the volume `volume` (`C:` or `Volume{guid}`) that answered `v`: the one place facts become an
+/// entry. The plan reads `root` and `dev_minor` as the identity of the volume, and `source` only for its token.
+[[nodiscard]] inline yuzu::shared::MountEntry mount_entry_of(const std::string& volume, const VolumeFacts& v) {
+    yuzu::shared::MountEntry e;
+    e.mount_point = "/" + volume;
+    e.root = v.has_guid ? v.guid_path : "-";
+    e.fstype = fstype_token(v.drive_type, v.fs_name, v.has_guid, v.info_ok);
+    e.source = v.source.empty() ? e.root : v.source;
+    e.dev_major = 0;
+    e.dev_minor = v.serial;
+    return e;
+}
+
+/// The entry of a volume that could not be read: nothing is known of it but its label, and its filesystem is the
+/// unreadable token, which the plan reports as volume_unreadable.
+[[nodiscard]] inline yuzu::shared::MountEntry unreadable_entry_of(const std::string& volume) {
+    yuzu::shared::MountEntry e;
+    e.mount_point = "/" + volume;
+    e.root = "-";
+    e.fstype = std::string(kUnreadableVolume);
+    e.source = e.root;
+    return e;
+}
+
+/// The label of a volume the system lists as `name` (`\\?\Volume{guid}\`) with `mount_points` (`C:\`, `D:\dir\`):
+/// `C:` for its lowest drive-letter mount, else `Volume{guid}` with the GUID lower-cased. A folder mount is never a
+/// label. nullopt for a name that is not a volume GUID path.
+[[nodiscard]] inline std::optional<std::string> volume_label(std::string_view name,
+                                                             std::span<const std::string> mount_points) {
+    std::string guid = ntfs_volume_name(name);
+    if (guid.empty())
+        return std::nullopt;
+    char lowest = 0;
+    for (const std::string& mp : mount_points)
+        if (mp.size() == 3 && detail::is_ascii_letter(mp[0]) && mp[1] == ':' && mp[2] == '\\') {
+            const char letter = static_cast<char>(ascii_lower(mp[0]) - 'a' + 'A');
+            if (lowest == 0 || letter < lowest)
+                lowest = letter;
+        }
+    if (lowest != 0)
+        return std::string{lowest, ':'};
+    for (std::size_t i = std::string_view{"Volume{"}.size(); i < guid.size(); ++i)
+        guid[i] = ascii_lower(guid[i]); // the GUID only: the prefix keeps its spelling
+    return guid;
+}
+
+/// What asking about one volume came to: its facts, a query that is blocked (it timed out, or an earlier attempt's
+/// is still in the system), or no query at all (no worker to run it on).
+enum class AskStatus { answered, blocked, not_asked };
+
+struct Asked {
+    AskStatus status{AskStatus::not_asked};
+    VolumeFacts facts;
+};
+
+/// Asks about the volume `volume` (a label's volume) and returns inside `allowance`.
+using VolumeAsk = std::function<Asked(const std::string& volume, std::chrono::milliseconds allowance)>;
+using Clock = std::chrono::steady_clock;
+
+/// The mount table of every volume of the host, from the listing and one bounded query per volume, all inside ONE
+/// budget that ends at `until`. nullopt, never a partial table, when: the listing did not complete or was capped;
+/// a volume name is malformed or two volumes would share a label; `stop` is set or no time is left before a
+/// volume is asked about; or no worker could be asked. Each ask is given min(`per_volume`, the time left), so the
+/// bound does not grow with the number of volumes. A volume whose mount points could not be read, whose query
+/// blocked, or that answered with no root (a listed GUID that stopped resolving) is an entry of the unreadable
+/// token, which the plan reports while the others are searched.
+[[nodiscard]] inline std::optional<yuzu::shared::MountTable>
+windows_mount_table(const yuzu::agent::win::Volumes& listing, const VolumeAsk& ask, std::chrono::milliseconds per_volume,
+                    const std::function<Clock::time_point()>& now, Clock::time_point until,
+                    const std::function<bool()>& stop) {
+    if (listing.status != yuzu::agent::BoundedStatus::Completed ||
+        listing.enum_end != yuzu::agent::win::VolumeEnumEnd::Complete)
+        return std::nullopt;
+    yuzu::shared::MountTable table;
+    std::set<std::string> labels;
+    for (const auto& listed : listing.volumes) {
+        if (stop())
+            return std::nullopt;
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - now());
+        if (left <= std::chrono::milliseconds{0})
+            return std::nullopt;
+        const bool readable = !listed.unread && !listed.mounts_error;
+        const auto label = volume_label(listed.name, readable ? std::span<const std::string>{listed.mount_points}
+                                                              : std::span<const std::string>{});
+        if (!label || !labels.insert(*label).second)
+            return std::nullopt;
+        if (!readable) {
+            table.entries.push_back(unreadable_entry_of(*label));
+            continue;
+        }
+        // Asked by the GUID the listing named, never by the label's drive letter: a letter moved between the listing
+        // and the query would answer for another volume (or none) and drop this one with no row.
+        const Asked asked = ask(ntfs_volume_name(listed.name), (std::min)(per_volume, left));
+        switch (asked.status) {
+        case AskStatus::answered:
+            // A listed GUID that stopped resolving answers with no root: it is an unreadable volume, not a drive
+            // type the plan would refuse as not allowed.
+            table.entries.push_back(asked.facts.drive_type == kDriveNoRootDir || asked.facts.drive_type == kDriveUnknown
+                                        ? unreadable_entry_of(*label)
+                                        : mount_entry_of(*label, asked.facts));
+            break;
+        case AskStatus::blocked:
+            // The volume's timeout is its own outcome even when it ends the budget; a volume still to ask finds no
+            // time left at the top of the loop and drops the table there.
+            table.entries.push_back(unreadable_entry_of(*label));
+            break;
+        case AskStatus::not_asked:
+            return std::nullopt;
+        }
+    }
+    return table;
 }
 
 } // namespace yuzu::file_search::win_rules
