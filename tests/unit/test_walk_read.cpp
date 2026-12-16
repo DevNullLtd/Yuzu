@@ -101,6 +101,31 @@ TEST_CASE("walk read: a hash reads the device's load between its reads", "[walk_
 }
 #endif
 
+TEST_CASE("walk read: a read that never returns holds its own volume's slot and no other",
+          "[walk_read][bounded_os_call][agent]") {
+    std::promise<void> release;
+    stall() = release.get_future().share();
+    static std::atomic<int> entered;
+    entered = 0;
+    yuzu::agent::detail::set_walk_read_hook_for_test(+[] {
+        if (entered.fetch_add(1) == 0)
+            stall().wait();
+    });
+    const auto stop = std::make_shared<std::atomic<bool>>(true);
+    const yuzu::agent::WalkVolume hung{"/yuzu_test_hung", {}, {}};
+    const yuzu::agent::WalkVolume healthy{"/yuzu_test_healthy", {}, {}};
+    yuzu::test::must_return_within(60s, "a stamp stalled on its worker", [&] {
+        CHECK(yuzu::agent::read_walk_stamp(hung, "/", "x", stop, 10min).status == yuzu::agent::BoundedStatus::TimedOut);
+    });
+    CHECK(yuzu::agent::read_walk_stamp(healthy, "/", "x", nullptr, 10s).status == yuzu::agent::BoundedStatus::Completed);
+    CHECK(yuzu::agent::read_walk_stamp(hung, "/", "x", nullptr, 10s).status == yuzu::agent::BoundedStatus::Abandoned);
+    yuzu::agent::detail::set_walk_read_hook_for_test(nullptr);
+    release.set_value();
+    CHECK(yuzu::test::spin_until([&] {
+        return yuzu::agent::read_walk_stamp(hung, "/", "x", nullptr, 10s).status == yuzu::agent::BoundedStatus::Completed;
+    }));
+}
+
 TEST_CASE("walk read: a stalled worker holds neither the caller nor the next call once the stop flag is set",
           "[walk_read][bounded_os_call][agent]") {
     std::promise<void> release;

@@ -187,7 +187,13 @@ filesystem mounted at the same place) has its entries removed by row and is walk
 - **Bounded calls.** A directory listing, a file stamp, a hash, the Linux and macOS mount table read, the
   Windows volume list and the device load reading are agent-core calls with a deadline (ADR-3008). A listing
   or stamp that does not answer drops its slice, and the walk position stands; at the third deadline passed in a
-  row the slice is kept, what did not answer is a `failed` coverage row, and the walk goes on. A shutdown ends
+  row the slice is kept, what did not answer is a `failed` coverage row, and the walk goes on. That count needs
+  the call to come back between attempts. A listing, stamp or hash that never returns keeps its volume's read of
+  that kind held: its volume is not walked further, its pending files stay pending, no row is written for a read
+  that never started, and every other volume is walked and hashed. It lasts until the call returns or the agent
+  restarts. The mount table read (the volume list on Windows), the free-space probe and the device load reading
+  have one call in flight for the whole device: while a mount table read or volume list does not return, nothing
+  is walked, and while the free-space probe does not return, admission pauses. A shutdown ends
   the wait for a stalled listing, stamp, hash, mount table read or free-space probe within two seconds. The
   store's own calls wait for the store lock and run their statements under a 30 s deadline (the integrity check
   of an open under 120 s), and a shutdown interrupts them, ends a wait for another connection's lock and

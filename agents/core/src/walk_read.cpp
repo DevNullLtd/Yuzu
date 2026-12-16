@@ -17,9 +17,13 @@
 
 #include <yuzu/agent/walk_read.hpp>
 
-#include "win_bounded_run.hpp" // new_slot
+#include "win_bounded_run.hpp" // new_slot, contained_setup
 
 #include <yuzu/agent/bounded_single_flight.hpp>
+
+#include <map>
+#include <mutex>
+#include <utility>
 
 #if defined(_WIN32)
 #include <yuzu/agent/confined_fs.hpp>
@@ -70,10 +74,29 @@ namespace {
 namespace fsw = yuzu::shared::fs_walk;
 namespace fsr = yuzu::shared::fs_read;
 
-// Process-wide, one call of each kind in flight.
-SingleFlightSlot& g_page_slot = win::detail::new_slot();
-SingleFlightSlot& g_stamp_slot = win::detail::new_slot();
-SingleFlightSlot& g_hash_slot = win::detail::new_slot();
+// One page, stamp and hash in flight PER VOLUME, so a read that never returns holds its own volume's slot
+// and no other's. The slots are never destroyed. Past kMaxVolumeSlots distinct (kind, root) pairs the later
+// roots share one slot per kind.
+enum class Kind { page, stamp, hash };
+constexpr std::size_t kMaxVolumeSlots = 384;
+
+/// nullptr when the slot could not be made (the caller's read is then Rejected).
+[[nodiscard]] SingleFlightSlot* volume_slot(Kind kind, const std::string& walk_root) noexcept {
+    const auto made = win::detail::contained_setup([&] {
+        static std::mutex mtx;
+        static auto* const slots = new std::map<std::pair<Kind, std::string>, SingleFlightSlot*>;
+        const std::lock_guard lock{mtx};
+        std::pair<Kind, std::string> key{kind, walk_root};
+        if (!slots->contains(key) && slots->size() >= kMaxVolumeSlots)
+            key.second.clear();
+        SingleFlightSlot*& slot = (*slots)[key];
+        if (slot == nullptr)
+            slot = &win::detail::new_slot();
+        return slot;
+    });
+    return made.value_or(nullptr);
+}
+
 SingleFlightSlot& g_space_slot = win::detail::new_slot();
 #if !defined(_WIN32)
 SingleFlightSlot& g_mounts_slot = win::detail::new_slot();
@@ -505,14 +528,20 @@ WalkMountsRead read_walk_mounts(std::shared_ptr<std::atomic<bool>> cancel, std::
 WalkPageRead read_walk_page(const WalkVolume& volume, const std::string& dir, const fsw::ListFloor& floor,
                             std::size_t cap, std::shared_ptr<std::atomic<bool>> cancel,
                             std::chrono::milliseconds deadline) {
-    return bounded<WalkPageRead>(g_page_slot, deadline, cancel, [volume = volume, dir = dir, floor = floor, cap, cancel = cancel] {
+    SingleFlightSlot* const slot = volume_slot(Kind::page, volume.walk_root);
+    if (slot == nullptr)
+        return {};
+    return bounded<WalkPageRead>(*slot, deadline, cancel, [volume = volume, dir = dir, floor = floor, cap, cancel = cancel] {
         return page_os(volume, dir, floor, cap, cancel.get());
     });
 }
 
 WalkStampRead read_walk_stamp(const WalkVolume& volume, const std::string& dir, const std::string& name,
                               std::shared_ptr<std::atomic<bool>> cancel, std::chrono::milliseconds deadline) {
-    return bounded<WalkStampRead>(g_stamp_slot, deadline, cancel,
+    SingleFlightSlot* const slot = volume_slot(Kind::stamp, volume.walk_root);
+    if (slot == nullptr)
+        return {};
+    return bounded<WalkStampRead>(*slot, deadline, cancel,
                                   [volume = volume, dir = dir, name = name] { return stamp_os(volume, dir, name); });
 }
 
@@ -520,7 +549,10 @@ WalkHashRead hash_walk_file(const WalkVolume& volume, const std::string& path,
                             const yuzu::shared::file_search::GovernorLimits& pace,
                             std::shared_ptr<std::atomic<bool>> cancel,
                             std::chrono::milliseconds deadline) {
-    return bounded<WalkHashRead>(g_hash_slot, deadline + kWalkStampDeadline, cancel,
+    SingleFlightSlot* const slot = volume_slot(Kind::hash, volume.walk_root);
+    if (slot == nullptr)
+        return {};
+    return bounded<WalkHashRead>(*slot, deadline + kWalkStampDeadline, cancel,
                                  [volume = volume, path = path, pace = pace, cancel = cancel, deadline] {
 #if defined(_WIN32)
                                      return hash_os(volume, path, pace, cancel, deadline);

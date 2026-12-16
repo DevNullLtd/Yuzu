@@ -420,6 +420,8 @@ struct Rig {
 
     Unanswered unanswered{Unanswered::none}; // a read of the volume did not complete
     std::set<std::string> silent_dirs;       // directories whose listing runs past its deadline
+    std::set<std::string> mute_pages;        // directories whose paged listing never starts (a held slot)
+    bool mute_roots{false};                  // no root listing starts
     std::shared_ptr<Unanswered> silent;      // what this unit's silent listings have set
     bool scope_refused{false}; // the shell could not make filesystem work safe: no guard is handed out
     ScopeGuard scope() {
@@ -484,9 +486,23 @@ struct Rig {
         u.paces_hash = paces_hash;
         silent = std::make_shared<Unanswered>(Unanswered::none);
         u.unanswered = [this, silent = silent] { return unanswered != Unanswered::none ? unanswered : *silent; };
+        u.ops.list = [this, silent = silent, inner = u.ops.list](const std::string& d, std::size_t cap) {
+            if (!mute_roots)
+                return inner(d, cap);
+            *silent = Unanswered::not_asked;
+            fsw::ListResult r;
+            r.error = true;
+            return r;
+        };
         u.ops.list_page = [this, silent = silent, inner = u.ops.list_page](
                               const std::string& d, const fsw::ListFloor& f, std::size_t cap,
                               const std::function<bool()>& stop) {
+            if (mute_pages.contains(d)) {
+                *silent = Unanswered::not_asked;
+                fsw::ListResult r;
+                r.error = true;
+                return r;
+            }
             if (!silent_dirs.contains(d))
                 return inner(d, f, cap, stop);
             *silent = Unanswered::timed_out;
@@ -595,13 +611,49 @@ TEST_CASE("imprint baseline: a slice with a read that did not answer stores noth
     Rig r;
     r.add_file("/r/a", 1, 5);
     r.unanswered = Unanswered::not_asked;
-    CHECK(r.slice() == SliceOutcome::store_error);
+    CHECK(r.slice() == SliceOutcome::unanswered);
     CHECK(*r.db->entry_count() == 0);
     CHECK(r.progress().phase == BaselinePhase::enumerating);
     CHECK(r.progress().stalls == 0);
     r.unanswered = Unanswered::none;
     CHECK(r.slice() == SliceOutcome::finished);
     CHECK(*r.db->entry_count() == 1);
+}
+
+TEST_CASE("imprint baseline: a volume whose read never starts is passed over, and the next volume is walked",
+          "[imprint][baseline][volumes]") {
+    Rig r;
+    const ImprintUnit second{"ext4\x1f/\x1f/s", "/s", "ext4", "/s", {}};
+    r.plan.units.push_back(second);
+    r.listing_ids["/r"] = 77;
+    r.listing_ids["/s"] = 88;
+    r.add_file("/r/a", 1);
+    r.add_file("/s/b", 2);
+    r.mute_pages = {"/r"};
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(r.text("SELECT group_concat(name) FROM paths") == "b"); // the second volume was walked
+    CHECK(r.progress().stalls == 0);                              // and the first left as it stood
+    CHECK(r.coverage_of_volume().empty());
+}
+
+TEST_CASE("imprint baseline: a root read that never starts writes nothing for the volume",
+          "[imprint][baseline][volumes]") {
+    Rig r;
+    const ImprintUnit fresh{"ext4\x1f/\x1f/s", "/s", "ext4", "/s", {}};
+    r.plan.units.push_back(fresh);
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 1);
+    r.mute_roots = true;
+    const auto result = r.sync();
+    CHECK(result.outcome == SyncOutcome::synced);
+    CHECK(result.units.empty());
+    CHECK(r.volume_state(fresh.volume_key) == "absent");
+    CHECK(r.coverage_of_volume().empty());
+    r.mute_roots = false;
+    r.scope_refused = true; // no thread scope: the read is not made either
+    CHECK(r.sync().units.empty());
+    CHECK(r.volume_state(fresh.volume_key) == "absent");
+    CHECK(r.coverage_of_volume().empty());
 }
 
 TEST_CASE("imprint baseline: a directory that keeps running past its deadline is left as a gap and the walk goes on",
@@ -612,7 +664,7 @@ TEST_CASE("imprint baseline: a directory that keeps running past its deadline is
     r.add_file("/r/z", 3);
     r.silent_dirs = {"/r/slow"};
     for (int attempt = 1; attempt < 3; ++attempt) {
-        CHECK(r.slice() == SliceOutcome::store_error);
+        CHECK(r.slice() == SliceOutcome::unanswered);
         CHECK(r.progress().stalls == attempt);
         CHECK(*r.db->entry_count() == 0);
     }

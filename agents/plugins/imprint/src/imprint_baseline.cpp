@@ -141,7 +141,7 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
                 if (const auto counted = db.apply_enumeration(fence, volume_id, {}, {}, held, now); !counted)
                     spdlog::warn("Imprint: a stalled slice could not be counted: {}", counted.error());
             }
-            return SliceOutcome::store_error;
+            return SliceOutcome::unanswered;
         }
     }
 
@@ -402,8 +402,9 @@ SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPla
                 const ScopeGuard hold = boundary.fs_scope();
                 if (hold)
                     root = fs.ops.list(unit.walk_root, 1);
-                else
-                    root.error = true; // read as unreadable: the volume is left as stored
+                // A read that never started says nothing about the disk: nothing is written for the volume.
+                if (!hold || (fs.unanswered && fs.unanswered() == Unanswered::not_asked))
+                    continue;
             }
             continuity = volume_continuity(identity, root);
             if (continuity == Continuity::unknown) {
@@ -712,25 +713,26 @@ TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& s
         break;
     }
 
-    // The first volume still being walked; with none, the digest pass.
-    const SyncedUnit* walking = nullptr;
+    // The volumes still being walked, the first first; with none, the digest pass.
+    std::vector<const SyncedUnit*> walking;
     for (const SyncedUnit& unit : synced.units) {
         const auto progress = db.progress(unit.volume_id);
         if (!progress) {
             spdlog::warn("Imprint: a walk position could not be read: {}", progress.error());
             return TickOutcome::store_error;
         }
-        if (*progress && (*progress)->phase == BaselinePhase::enumerating && walking == nullptr)
-            walking = &unit;
+        if (*progress && (*progress)->phase == BaselinePhase::enumerating)
+            walking.push_back(&unit);
     }
     if (synced.units.empty())
         return TickOutcome::idle;
     // With nothing left to walk, a digest pass runs when a slice stored entries since the last one or the retry
     // interval has passed.
-    if (walking == nullptr && !state.entries_since_pass && state.pass_ended_at &&
-        boundary.now() - *state.pass_ended_at < kDigestRetryInterval)
+    const bool digest_due = state.entries_since_pass || !state.pass_ended_at ||
+                            boundary.now() - *state.pass_ended_at >= kDigestRetryInterval;
+    if (walking.empty() && !digest_due)
         return TickOutcome::idle;
-    const int64_t asking = walking ? walking->volume_id : synced.units.front().volume_id;
+    const int64_t asking = walking.empty() ? synced.units.front().volume_id : walking.front()->volume_id;
 
     // Only an active store takes more. A capped one is given room first; every other state waits.
     // Admission is decided on the settings stored now, behind the fence: none means a switch or a list changed
@@ -751,10 +753,14 @@ TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& s
     if (**decision != IndexingState::active)
         return TickOutcome::idle;
 
+    // A volume whose read does not answer is passed over for this step, so it holds back no other volume and
+    // not the digest pass.
     const fsr::GovernorLimits limits;
-    if (walking != nullptr) {
+    for (const SyncedUnit* unit : walking) {
+        if (stop())
+            return TickOutcome::more;
         fsr::SliceGovernor governor(limits, {boundary.now, boundary.nap}, &load);
-        switch (enumerate_slice(db, fence, walking->volume_id, *walking->unit, policy, boundary, governor, stop, now)) {
+        switch (enumerate_slice(db, fence, unit->volume_id, *unit->unit, policy, boundary, governor, stop, now)) {
         case SliceOutcome::more:
         case SliceOutcome::finished:
         case SliceOutcome::stalled:
@@ -774,9 +780,12 @@ TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& s
         }
         case SliceOutcome::store_error:
             return TickOutcome::store_error;
+        case SliceOutcome::unanswered:
+            break; // the next volume
         }
-        return TickOutcome::store_error;
     }
+    if (!digest_due)
+        return TickOutcome::idle;
     switch (digest_batch(db, fence, synced.units, policy, boundary, limits, &load, stop, now)) {
     case BatchOutcome::more:
     case BatchOutcome::stale:

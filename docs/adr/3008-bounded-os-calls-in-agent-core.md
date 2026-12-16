@@ -48,8 +48,9 @@ Considered and rejected:
 
 ### D2. One shared driver
 
-`bounded_single_flight.hpp` is the driver. Each function has its own process-wide slot. The deadline
-covers the wait for the slot and the call together.
+`bounded_single_flight.hpp` is the driver. Each function has its own process-wide slot, except the walk's
+page, stamp and hash reads, which have one per volume (D6). The deadline covers the wait for the slot and the
+call together.
 
 | Status | Meaning |
 |---|---|
@@ -340,13 +341,13 @@ Measurement for `read_tag_ea_bounded` and `write_tag_ea_bounded` (2026-12-15, on
 
 The walk reads of the Imprint baseline (`yuzu::agent`, `walk_read.hpp`, ADR-3019) run on the same driver on
 every OS. Each takes the caller's stop flag: once it is set, the wait ends within `kGiveUpGrace` (2000 ms) and
-the call reads `TimedOut`.
+the call reads `TimedOut`. The page, stamp and hash reads below have one slot per volume each, keyed by the volume's walk root, so a call that never returns holds its own volume's slot only; past 384 distinct (read, root) pairs the later roots share one slot per read.
 
 | Function (`yuzu::agent`) | Constant | Deadline | Slot | One deadline covers |
 |---|---|---|---|---|
-| `read_walk_page` | `kWalkPageDeadline` | 60000 ms | `g_page_slot` | one directory acquired hop by hop (Windows: the volume root and each directory below it) and one page of at most the caller's cap of names |
-| `read_walk_stamp` | `kWalkStampDeadline` | 10000 ms | `g_stamp_slot` | the no-follow open of one entry and its stamp; no byte is read |
-| `hash_walk_file` | the caller's deadline plus `kWalkStampDeadline` | Imprint: `handle_hash_deadline(size)` times 100/50 (its duty percent), at most 3590000 ms, plus 10000 ms | `g_hash_slot` of `walk_read.cpp` | the open, the two stamps and the reads of one file; on Windows the reads are `hash_file_handle_bounded`, whose own ceiling applies |
+| `read_walk_page` | `kWalkPageDeadline` | 60000 ms | one per volume | one directory acquired hop by hop (Windows: the volume root and each directory below it) and one page of at most the caller's cap of names |
+| `read_walk_stamp` | `kWalkStampDeadline` | 10000 ms | one per volume | the no-follow open of one entry and its stamp; no byte is read |
+| `hash_walk_file` | the caller's deadline plus `kWalkStampDeadline` | Imprint: `handle_hash_deadline(size)` times 100/50 (its duty percent), at most 3590000 ms, plus 10000 ms | one per volume | the open, the two stamps and the reads of one file; on Windows the reads are `hash_file_handle_bounded`, whose own ceiling applies |
 | `read_walk_mounts` (Linux, macOS) | `kWalkMountsDeadline` | 10000 ms | `g_mounts_slot` | the whole mount table |
 | `read_free_space` | `kWalkSpaceDeadline` | 5000 ms | `g_space_slot` | one free-space query of the volume holding one directory |
 | `walk_thread_scope` | none | none | none | the calling thread's priority and cloud-file settings; no file or device is read |

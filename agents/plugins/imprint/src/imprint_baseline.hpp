@@ -361,6 +361,7 @@ enum class SliceOutcome {
     stale,       // the settings changed under the slice: nothing was stored
     no_space,    // the store's page ceiling: nothing was stored, the position stands
     store_error, // the store failed: nothing was stored, the position stands
+    unanswered,  // a read of the volume did not answer: nothing but its stall count was stored
 };
 
 /// Walks one slice of `unit`, from the position the store holds, and stores its entries, coverage rows

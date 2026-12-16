@@ -3,8 +3,9 @@
 /**
  * walk_read.hpp -- agent core's bounded reads of a walked volume: one page of a directory, one file's stamp,
  * one file's SHA-256 (ADR-3008). The open, the listing and the read block on a stalled disk, so each runs on
- * an agent-core worker behind the single-flight driver, with a process-wide slot of its own, and the caller
- * gets its thread back within the deadline it passes. `cancel`, the caller's stop flag from
+ * an agent-core worker behind the single-flight driver, and the caller gets its thread back within the
+ * deadline it passes. A page, a stamp and a hash have one slot per volume (WalkVolume::walk_root), so a read
+ * that never returns holds up its own volume only; the mount table and free-space reads have one slot each. `cancel`, the caller's stop flag from
  * make_hash_cancel_flag() (may be null), also ends the wait: a worker still blocked in the OS
  * yuzu::shared::kGiveUpGrace after the flag is set is left behind and the call reads TimedOut.
  *
@@ -78,7 +79,7 @@ struct FreeSpaceRead {
 
 /// The volume a read is made on.
 struct WalkVolume {
-    std::string walk_root;          ///< Windows: "X:/". Not read on POSIX.
+    std::string walk_root;          ///< The volume's key for its read slots. Windows: "X:/", also opened.
     std::vector<std::string> prune; ///< POSIX: mount points that are never opened or listed.
     std::string fs_type;            ///< Windows: the volume's filesystem name.
 };
