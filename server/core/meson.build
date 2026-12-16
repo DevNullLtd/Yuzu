@@ -741,6 +741,7 @@ yuzu_server_core_lib = static_library(
     'src/outbound_retry_after.cpp', # outbound REST engine (PR 1.1c-1): Retry-After delta and HTTP-date reading, horizon (pure leaf, no caller yet)
     'src/outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response evaluator and extraction (pure leaf, no caller yet)
     'src/outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1 parser and loader (pure; server.cpp calls it at boot)
+    'src/outbound_connection.cpp', # outbound REST engine (PR 1.3): connection types and write validation (pure; caller: the connection store)
     'src/app_shell.cpp',
     'src/enrolment_render.cpp', # Groups and enrolment page: pure enrolment fragment renderers
     'src/groups_render.cpp', # Groups and enrolment page: pure group tree / detail / members renderers
@@ -985,6 +986,7 @@ yuzu_server_core_lib = static_library(
     'src/webhook_store.cpp',
     'src/outbound_transport.cpp',   # #9380: outbound HTTP transport (no caller yet; the sender lands later)
     'src/offload_target_store.cpp',
+    'src/outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store (Postgres, SecretCodec)
     'src/directory_sync.cpp',
     'src/patch_manager.cpp',
     'src/deployment_store.cpp',

@@ -217,8 +217,8 @@ TEST_CASE("T20 refusals leave the request unchanged: colon in user, header prese
 
     // A header name an ApiKeyHeader may not use: not a token, a `_`, reserved, empty.
     for (const char* bad :
-         {"X_Key", "Authorization", "authorization", "Host", "Cookie", "Content-Type", "X-Api-Key",
-          "x-api-key", "Proxy-Foo", "Bad Name", "", "X:Y", "x\r\ny", "X-K\xC3\xA9"}) {
+         {"X_Key", "X_Api_Key", "Authorization", "authorization", "Host", "Cookie", "Content-Type",
+          "Proxy-Foo", "Bad Name", "", "X:Y", "x\r\ny", "X-K\xC3\xA9"}) {
         INFO(bad);
         check_refused(AuthScheme::ApiKeyHeader, "", "secret", bad, Fault::BadHeaderName);
     }
@@ -378,5 +378,21 @@ TEST_CASE("contract rows: auth scheme table", "[outbound_injection]") {
     for (const auto& r : kRowsAuthScheme) {
         CHECK(r.positive_test == "T-SWEEP auth scheme: every scheme injects");
         CHECK(r.negative_test == "T-AUTH auth scheme: refusals per scheme");
+    }
+}
+
+TEST_CASE("T-AUTH X-Api-Key is a key header a connection may use", "[outbound_injection]") {
+    for (const char* key : {"X-Api-Key", "x-api-key"}) {
+        INFO(key);
+        PreparedRequest r{"https://h.example/a", "GET", {}, {}, {},
+                          yuzu::server::DestinationPolicy::public_only()};
+        const std::string secret = "tok-1";
+        const CredentialView view{
+            {}, {reinterpret_cast<const std::uint8_t*>(secret.data()), secret.size()}};
+        REQUIRE(inject_credential(r, AuthInjection{AuthScheme::ApiKeyHeader, key}, view)
+                    .has_value());
+        REQUIRE(r.headers.size() == 1);
+        CHECK(r.headers[0].first == key);
+        CHECK(r.headers[0].second == secret);
     }
 }

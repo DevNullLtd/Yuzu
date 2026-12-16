@@ -126,10 +126,16 @@ delivery_resolver_outcome_counts() {
 /// const reference.
 class DestinationPolicy {
   public:
-    enum class AddressTier : std::uint8_t { LegacyDelivery };
+    enum class AddressTier : std::uint8_t { LegacyDelivery, PublicOnly };
 
     [[nodiscard]] static constexpr DestinationPolicy legacy_delivery() noexcept {
         return DestinationPolicy{AddressTier::LegacyDelivery};
+    }
+
+    /// Public addresses only: loopback, private, carrier-grade NAT, unique-local and the other
+    /// non-global classes are refused as well as the never-allowed tier.
+    [[nodiscard]] static constexpr DestinationPolicy public_only() noexcept {
+        return DestinationPolicy{AddressTier::PublicOnly};
     }
 
     [[nodiscard]] constexpr AddressTier tier() const noexcept { return tier_; }
@@ -174,6 +180,8 @@ enum class ClassRuling : std::uint8_t { Allow, Refuse };
     switch (tier) {
     case DestinationPolicy::AddressTier::LegacyDelivery:
         return ClassRuling::Allow;
+    case DestinationPolicy::AddressTier::PublicOnly:
+        return ClassRuling::Refuse;
     }
     return ClassRuling::Refuse;
 }

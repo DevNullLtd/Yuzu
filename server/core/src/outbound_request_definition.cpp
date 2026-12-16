@@ -694,6 +694,10 @@ bool is_request_header_name(std::string_view name) noexcept {
            });
 }
 
+bool connection_header_allowed(std::string_view name) noexcept {
+    return is_request_header_name(name) && !header_reserved(name);
+}
+
 std::expected<PackPointer, DefinitionFaultCode> parse_pack_pointer(std::string_view text) {
     if (text.size() > kMaxConstantBytes || !is_clean_text(text))
         return std::unexpected(Code::BadPointer);
