@@ -3,13 +3,15 @@
 /**
  * bounded_store.hpp -- a SQLite connection that agent-core owns, with a deadline on every call
  * (ADR-3008). One detached core thread per open store owns the sqlite3*: it opens, uses and
- * closes it. The caller waits with a deadline and never enters SQLite. A plugin passes SQL text
+ * closes it. The caller waits with a deadline; its one SQLite call is
+ * sqlite3_interrupt, on a close() it gave up on during the checkpoint. A plugin passes SQL text
  * and parameters, which are copied, and receives copied rows.
  *
  * What a caller sees (BoundedStatus):
  *   Completed  the call answered; sqlite_rc and error say what SQLite said.
  *   Busy       another call held the turn until the deadline. Nothing ran; the store stays usable.
- *   TimedOut   no answer. No rows. A write may have landed or not; it is atomic either way. A call
+ *   TimedOut   no answer. No rows. A write may have landed or not; it is atomic either way unless
+ *              the statement asks SQLite to keep partial work (INSERT OR FAIL). A call
  *              the worker never started (its budget was spent) ran nothing and ends nothing.
  *   Abandoned  an earlier call gave up on the running worker: the handle is ended for good.
  *   Rejected   the store is closed, or setup failed (allocation, thread start).

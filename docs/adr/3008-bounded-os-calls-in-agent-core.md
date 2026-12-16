@@ -82,13 +82,14 @@ covers the wait for the slot and the call together.
 - Update (2026-12-16): SQLite file work has a second shape, `yuzu::agent::BoundedStore`
   (`bounded_store.hpp`): a connection lives across many calls, so it has one detached agent-core worker thread for
   as long as it is open, and the slot, the driver and the D6 constants do not apply to it. The worker opens,
-  uses and closes the `sqlite3*`; a caller waits with a deadline and a stop flag and never enters SQLite. The
+  uses and closes the `sqlite3*`; a caller waits with a deadline and a stop flag. The only call a caller makes into SQLite is
+  `sqlite3_interrupt`, when a `close()` it gave up on is still checkpointing. The
   statuses keep their meanings per store: `Busy` means the turn was not obtained and nothing ran; `TimedOut` ends
   the handle, and every later call on it answers `Abandoned` (a budget already spent, or spent before the worker
   starts the call, also answers `TimedOut`, runs nothing and leaves the handle as it was); a stop answers a waiting caller `TimedOut` and later
   calls `Rejected`. The worker's own progress handler ends a statement nobody waits for; an ended worker closes
   without a checkpoint, and closing rolls an open transaction back. A write that answered `TimedOut` can have
-  landed or not, and is atomic either way. At most four workers that callers gave up on may be unexited before
+  landed or not, and is atomic either way unless the statement asks SQLite to keep partial work (`INSERT OR FAIL`). At most four workers that callers gave up on may be unexited before
   `open` answers `Abandoned` (`kMaxAbandonedStoreWorkers`; the cap is checked at open, so stores already open can
   exceed it). Not bounded: the OS call a worker is blocked in, and process exit while a thread is in
   uninterruptible kernel I/O.
