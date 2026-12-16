@@ -405,7 +405,7 @@ could not resolve, so both of its probes failed); they were not used for any cla
 - **Management address on `gateway-1` only (the H7 runs):** `run-F1-dns-005812`, `run-F1-dns-011727`,
   `run-F1-dns-212006`, `run-F2-dns-212901`. Every other run had the management plane behind the VIP.
 - **DNS zone order:** shuffled in every DNS run (the fixed-order zone was built but not used for any run in
-  this record).
+  this record; six later runs used it, in `ws13-0-h7-control.md`).
 
 ## Operator documentation this record contradicts or extends
 

@@ -28,21 +28,22 @@ management address change whether a command reaches an agent on a surviving gate
   and 100 real agents over TLS, on one host. Agents address the gateways by DNS (`gw-dns.ha.test`, three static
   A records).
 - **The fault is the same in every run [measured].** `F1`: `docker kill` of one gateway, then a 150 s window,
-  with dispatch probes (one `os_info` command to one agent each). The harness calls its probes "+10 s" and
-  "+120 s"; **the measured offsets from the fault are +16.3 s (the victim-attached probe), +22.3 to 22.4 s (the
-  other-node probe, sent after the first probe's 6 s read wait) and +126.5 s**, identical in every run checked
-  (`113312`, `123050`, `124828`, `125712`). This record uses the harness labels and gives the real offsets here.
+  with dispatch probes (one `os_info` command to one agent each) **sent** at about +10 s, +16 s and +120 s after the
+  fault; the harness labels them "+10 s" (two probes) and "+120 s". The dispatch CSV's timestamp is when the
+  harness **read** each result, 6 s after sending it, so it shows +16.2 to 16.3 s, +22.3 to 22.4 s and +126.5 s in
+  all ten runs (the victim-attached probe exists in eight of them); the server log's first dispatch line of
+  `113312` is at +10.3 s.
   Each run began with the harness's settle step, which restarts the 100 agents so every run starts from a
   freshly spread fleet.
 - **How a probe's agent is chosen [code, `ha-gateway-failover-spike.sh` probe loop; measured].** The
   victim-attached probe goes to the first agent whose route row names the victim, and the other-node probe to
   the first agent whose route row names any other node, **read from the route table at probe time**, with no
   ordering. So "other-node" means "routed to another gateway at that moment", which in the fixed-order runs is
-  necessarily an agent that had re-attached from the victim. The +22 s and +126 s other-node probes of a run went
-  to the **same agent** in every one of the ten runs, and in `123050` and `123951` the victim-attached and
-  other-node probes of the +10 s pair also named one agent (it had re-attached in the 6 s between). The six
-  arm A probes are therefore **three agents probed twice each**, not six independent samples, and the same holds
-  for the other arms. The dispatch CSV does not record which gateway the chosen agent was on.
+  [inferred] necessarily an agent that had re-attached from the victim. The two other-node probes of a run (sent at about +16 s and +120 s) went to the **same agent in nine of the
+  ten runs** (not `123050`, arm B, where they went to two different agents), and in `123050` and `123951` the
+  victim-attached probe and the first other-node probe also named one agent (it had re-attached in the 6 s
+  between). So the six arm A probes are **three agents probed twice each**, arm B's six probes are **four
+  agents**, and arm C's four counted probes are **two agents**: not independent samples. The dispatch CSV does not record which gateway the chosen agent was on.
 - **What varies [measured].** (a) The management address, set with the harness's `mgmt` command, which recreates
   the server: `node1` is `gateway-1:50063` alone, `vip` is `gw-mgmt.ha.test:50063` behind HAProxy. (b) The victim,
   forced with `--victim`.
@@ -87,29 +88,30 @@ management address change whether a command reaches an agent on a surviving gate
 Probes to an agent routed to a gateway other than the victim at probe time ("other-node") are the ones that bear on
 H7. Each arm's probes are few and not independent (see above): read the counts as a direction, not a rate.
 
-| Arm | Zone | Runs | Other-node probes delivered |
-|---|---|---|---|
-| A, address `node1`, kill gateway-1 | fixed, fixed, shuffled | 3 | **0 of 6** |
-| B, address `vip`, kill gateway-1 | fixed, fixed, shuffled | 3 | **6 of 6** |
-| C, address `node1`, kill gateway-2, agents on gateway-2 | shuffled, shuffled | 2 | **4 of 4** |
-| C, address `node1`, kill gateway-2, **no** agents on it | fixed, fixed | 2 | 4 of 4 (not counted: empty node) |
+| Arm | Zone | Runs | Distinct agents probed | Other-node probes delivered |
+|---|---|---|---|---|
+| A, address `node1`, kill gateway-1 | fixed, fixed, shuffled | 3 | 3 | **0 of 6** |
+| B, address `vip`, kill gateway-1 | fixed, fixed, shuffled | 3 | 4 | **6 of 6** |
+| C, address `node1`, kill gateway-2, agents on gateway-2 | shuffled, shuffled | 2 | 2 | **4 of 4** |
+| C, address `node1`, kill gateway-2, **no** agents on it | fixed, fixed | 2 | 2 | 4 of 4 (not counted: empty node) |
 
 - **[measured]** In arm A, none of six other-node probes was delivered. Four came back as status 2 with
-  `[gateway_unavailable] Gateway unreachable`; two (the +22 s probes of `113312` and `124828`) had **no response
-  recorded when the harness read them** and the server log shows them failing about 6 s later, after the same
-  three attempts. In arm B, all six were delivered with status 1. In arm C, all four were delivered. At the
+  `[gateway_unavailable] Gateway unreachable`; two (the second probe of `113312` and of `124828`, read at +22.4 s and +22.3 s) had **no response
+  recorded when the harness read them**; the server log shows the same three attempts ending at about the read time
+  (`113312`) or about 4 s after it (`124828`). three attempts. In arm B, all six were delivered with status 1. In arm C, all four were delivered. At the
   later probe, arm A is 3 of 3 explicit failures and arm B 3 of 3 delivered.
 - **[measured]** Re-registration after the kill was the same shape in every run that moved agents, whichever
   address was set: p50 8.95 to 9.93 s, max 12.7 to 13.2 s (arm A, shuffled: 26 agents; arm B, shuffled: 41; arm C,
   shuffled: 27 and 43). The management address did not change how fast agents re-attached; it changed whether a
   command could reach them.
 - **[measured]** The victim-attached probe was not delivered in any arm (every run that had one: arm A 3 of 3,
-  arm B 3 of 3, arm C 2 of 2). **Why is not established.** At +16 s most of the victim's agents had already
-  re-registered (re-registration max about 13 s), yet the probe's agent was still routed to the victim at the
-  moment it was chosen, and in two runs the same agent was reached 6 s later as an other-node probe. The probe
-  fails in all three arms, including the VIP arm where the management address is not at issue, so it carries no
-  weight for H7. No run had a victim-attached probe at the later time, because by then no route row named the
-  dead node.
+  arm B 3 of 3, arm C 2 of 2; in four of those runs it was recorded as status 2 with no error text, which this
+  record does not explain). **[inferred]** It is sent at about +10 s, when the victim's agents had not finished
+  re-registering (lost-connection p50 about 7.5 s, re-registration p50 about 9 to 10 s and max about 13 s), so a route
+  row still naming the victim at that moment is expected; in two runs the same agent was reached 6 s later as an
+  other-node probe, after it had re-attached. The probe fails in all three arms, including the VIP arm where the
+  management address is not at issue, so it carries no weight for H7. No run had a victim-attached probe at the
+  later time, because by then no route row named the dead node.
 - **[code] and [measured]** The mechanism is the one the 13.0 record names. The server's command forwarder
   (`forward_worker`, `server/core/src/server.cpp`) retries a `SendCommand` three times, only on `UNAVAILABLE`,
   against the single stub it resolved, then answers `gateway_unavailable` ("Gateway unreachable after 3
@@ -123,8 +125,8 @@ H7. Each arm's probes are few and not independent (see above): read the counts a
 
 ## What this does and does not show
 
-- **It shows, on this rig, that of the settings changed, the management address is what decides whether
-  dispatch to agents on surviving gateways works after a kill.** Arms A and B are consistent in all three pairs,
+- **It shows, on this rig, that the result is consistent with the management address being what decides
+  whether dispatch to agents on surviving gateways works after a kill.** Arms A and B are consistent in all three pairs,
   in two distributions; arm C shows the single address is not at fault when the node it names survives. It does
   **not** show that nothing else differed: the arms were not randomised or interleaved, a server recreate
   preceded most A and B runs, the host's load ranged from 0.64 to 1.27 and the dial failure differed by zone, and
@@ -137,7 +139,7 @@ H7. Each arm's probes are few and not independent (see above): read the counts a
   not change it.
 - **What an operator would see.** [code, `docs/prometheus/yuzu-alerts.yml`] `YuzuGatewayForwardUnavailable` alerts on
   `yuzu_server_gateway_forward_total{status="unavailable"}` rising, and it can only move after a command has been
-  tried and failed (about 6 s for a refused connection and longer for a silent node, plus its `for: 2m`). It was
+  tried and failed (measured from the server log: about 6 s with a name-resolution failure, `113312`, and about 16 s with a connect timeout, `124828`, plus its `for: 2m`). It was
   **not** exercised here: the rig has no Prometheus. Nothing probes the management address before a command is
   sent, so "the address names a dead node" is not distinguishable beforehand from "one gateway is dead".
 - **It does not say how long dispatch stays broken in arm A.** The window ended at 150 s, with the last probe
@@ -152,8 +154,9 @@ H7. Each arm's probes are few and not independent (see above): read the counts a
 
 ## State left
 
-The rig is up with the management address back on the VIP, the shuffled zone selected, and no fault active (a
-point-in-time statement, not a lasting one). The run directories are under `~/.local/share/yuzu/ws13-spike/current/`
+The rig is up with the management address on the VIP and the shuffled zone selected. The last run killed gateway-2;
+it was restarted afterwards and holds no agents (agents do not rebalance), with gateways 1 and 3 holding 51 and 49 at
+the check. These are point-in-time statements, not lasting ones. The run directories are under `~/.local/share/yuzu/ws13-spike/current/`
 (never the repository): the ten runs are `run-F1-dns-113312`, `-114449`, `-115412`, `-120323`, `-121246`, `-122113`
 (fixed zone) and `-123050`, `-123951`, `-124828`, `-125712` (shuffled zone). A same-machine copy with checksums, the
 driver script and the driver logs, **unscrubbed and not off-host**, is described in `ws13-0-run-data-archive.md`.
