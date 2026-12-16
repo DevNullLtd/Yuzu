@@ -253,8 +253,16 @@ peer node) or because it is a histogram; every other family exists from start.
 | `yuzu_gw_registration_replay_total` | counter | | Registration replay attempts |
 | `yuzu_gw_registration_replay_queue_depth` | gauge | `node` | Agents queued for registration replay |
 | `yuzu_gw_registration_replay_triggered_total` | counter | `trigger` | Registration replays started: `heartbeat` (a heartbeat verdict listed sessions for replay: sessions the server does not know, and sessions it knows but this replica cannot deliver to; only those are replayed), `server_lost_state` (the verdict's `directory_unknown_session_count` was at least half of its batch, and at least one session per 64 agents held, or the verdict was truncated with at least one such session: every agent is replayed, at most once a minute), `notify_loss` (a held `CONNECTED` was lost: every agent is replayed), `manual` (a full replay asked for by hand). `breaker` is kept at 0: since #5695 a breaker recovery replays nothing |
-| `yuzu_gw_guardian_forward_accepted_total` | counter | | Guardian drift events accepted for forwarding |
-| `yuzu_gw_guardian_forward_dropped_total` | counter | `reason` | Guardian drift events dropped (`circuit_open`, `at_capacity`) |
+| `yuzu_gw_guardian_forward_accepted_total` | counter | | Guardian drift events admitted to the hold store |
+| `yuzu_gw_guardian_forward_delivered_total` | counter | | Held Guardian events the server answered as delivered |
+| `yuzu_gw_guardian_forward_retried_total` | counter | `reason` | Guardian sends that failed and were held again (`transport`, `timeout`, `status`, `unacknowledged`, `stream_limit`, `crashed`) |
+| `yuzu_gw_guardian_forward_lost_total` | counter | `reason` | Guardian events the gateway gave up on (`queue_full`, `bytes_full`, `agent_full`, `ttl`, `attempts`, `rejected`, `encode`, `crashed`). Any increase means a Guardian event did not reach the server. The hold store is in memory, so events held by a gateway node that crashes or is killed are lost and are not counted. See [Guardian forward hold](gateway.md#guardian-forward-hold) |
+| `yuzu_gw_guardian_forward_recovered_total` | counter | | Held Guardian events put back in a queue after the upstream process restarted |
+| `yuzu_gw_guardian_forward_dropped_total` | counter | `reason` | Superseded by `yuzu_gw_guardian_forward_lost_total`. Kept and created at 0 (`circuit_open`, `at_capacity`) so existing dashboards do not break; no longer incremented |
+| `yuzu_gw_guardian_forward_held` | gauge | | Guardian events held now |
+| `yuzu_gw_guardian_forward_held_bytes` | gauge | | Payload bytes held now |
+| `yuzu_gw_guardian_forward_oldest_age_seconds` | gauge | | Age of the oldest held Guardian event |
+| `yuzu_gw_guardian_forward_window` | gauge | | The live number of Guardian forwards allowed in flight (the drain window, at most 50) |
 | `yuzu_gw_heartbeat_rejected_total` | counter | `reason` | Heartbeats refused for want of a usable session binding |
 | `yuzu_gw_heartbeat_session_mismatch_total` | counter | `event` | Heartbeats refused because they came on another connection (`event="security"`) |
 | `yuzu_gw_inventory_rejected_total` | counter | `reason` | `ReportInventory` calls refused before forwarding because no session is held on the calling connection (`unknown_session`, `no_connection`, `registry_unavailable`, `connection_mismatch`) |
