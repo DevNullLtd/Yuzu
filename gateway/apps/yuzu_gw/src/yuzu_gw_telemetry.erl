@@ -65,6 +65,8 @@
     [yuzu, gw, guardian, signal_sent],
     [yuzu, gw, guardian, signal_not_sent],
     [yuzu, gw, guardian, signal_reply_dropped],
+    [yuzu, gw, guardian, signal_unanswered],
+    [yuzu, gw, guardian, replay_reserved],
 
     %% Heartbeat admission (connection-bound sessions)
     [yuzu, gw, heartbeat, rejected],
@@ -429,6 +431,14 @@ handle_event([yuzu, gw, guardian, signal_not_sent], #{count := N}, Meta, _Config
 
 handle_event([yuzu, gw, guardian, signal_reply_dropped], #{count := N}, _Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_signal_replies_dropped_total, [], N);
+
+%% An owed agent that did not answer three replays, whose row the gateway then deleted;
+%% and the agents holding a replay reservation, once a second.
+handle_event([yuzu, gw, guardian, signal_unanswered], #{count := N}, _Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_signal_unanswered_total, [], N);
+
+handle_event([yuzu, gw, guardian, replay_reserved], #{agents := Agents}, _Meta, _Config) ->
+    prometheus_gauge:set(yuzu_gw_guardian_replay_reserved, [], Agents);
 
 %% Superseded by forward_returned and forward_lost: nothing emits it any more, the handler stays so a
 %% test or an older producer's event is still counted.
@@ -1140,6 +1150,21 @@ metric_specs() ->
                    "forwarded upstream. Only an agent that does not know the signals "
                    "answers (unknown __guard__ action): a build before the agent keeps "
                    "its own copy of the reports"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_signal_unanswered_total},
+            {labels, []},
+            {help, "Owed agents that did not answer three replays (no Guardian report of "
+                   "theirs reached the gateway within 35 seconds of any of them), whose "
+                   "owed row the gateway then deleted. An agent that does not know the "
+                   "signals, or has nothing to send, ends this way"}]},
+        {gauge, [
+            {name, yuzu_gw_guardian_replay_reserved},
+            {labels, []},
+            {help, "Agents holding a replay reservation: room for a full copy of their "
+                   "reports (384 entries, 768 KiB) is set aside in the hold from the "
+                   "replay until the agent has been quiet for 5 seconds, 45 seconds at "
+                   "most. The hold plus the reservations stays under half its limits. "
+                   "Sampled once a second"}]},
         {gauge, [
             {name, yuzu_gw_guardian_forward_held},
             {labels, []},
@@ -1963,8 +1988,10 @@ seed_metrics() ->
     [prometheus_counter:inc(yuzu_gw_guardian_signal_not_sent_total, [atom_to_binary(R, utf8)], 0)
      || R <- guardian_signal_not_sent_reasons()],
     prometheus_counter:inc(yuzu_gw_guardian_signal_replies_dropped_total, [], 0),
+    prometheus_counter:inc(yuzu_gw_guardian_signal_unanswered_total, [], 0),
     [prometheus_gauge:set(G, [], 0)
-     || G <- [yuzu_gw_guardian_forward_held, yuzu_gw_guardian_forward_held_bytes,
+     || G <- [yuzu_gw_guardian_replay_reserved, yuzu_gw_guardian_forward_held,
+              yuzu_gw_guardian_forward_held_bytes,
               yuzu_gw_guardian_forward_oldest_age_seconds, yuzu_gw_guardian_owed_agents,
               yuzu_gw_guardian_owed_oldest_age_seconds]],
     prometheus_gauge:set(yuzu_gw_guardian_forward_window, [], yuzu_gw_upstream:guardian_limit()),

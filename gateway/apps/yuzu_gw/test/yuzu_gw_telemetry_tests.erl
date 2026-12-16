@@ -279,6 +279,20 @@ guardian_hold_series_test_() ->
            telemetry:execute([yuzu, gw, guardian, signal_reply_dropped], #{count => 1}, #{}),
            ?assertEqual(D0 + 1, C(yuzu_gw_guardian_signal_replies_dropped_total, []))
        end},
+      {"the unanswered counter and the reserved gauge exist at 0 after setup and their events move them",
+       fun() ->
+           ?assertNotEqual(undefined,
+                           prometheus_counter:value(yuzu_gw_guardian_signal_unanswered_total, [])),
+           ?assertNotEqual(undefined, prometheus_gauge:value(yuzu_gw_guardian_replay_reserved, [])),
+           U0 = prometheus_counter:value(yuzu_gw_guardian_signal_unanswered_total, []),
+           telemetry:execute([yuzu, gw, guardian, signal_unanswered], #{count => 1}, #{}),
+           ?assertEqual(U0 + 1,
+                        prometheus_counter:value(yuzu_gw_guardian_signal_unanswered_total, [])),
+           telemetry:execute([yuzu, gw, guardian, replay_reserved], #{agents => 7}, #{}),
+           ?assertEqual(7, prometheus_gauge:value(yuzu_gw_guardian_replay_reserved, [])),
+           telemetry:execute([yuzu, gw, guardian, replay_reserved], #{agents => 0}, #{}),
+           ?assertEqual(0, prometheus_gauge:value(yuzu_gw_guardian_replay_reserved, []))
+       end},
       {"the owed event sets the two owed gauges",
        fun() ->
            telemetry:execute([yuzu, gw, guardian, owed],

@@ -751,7 +751,7 @@ streaming(cast, {dispatch, CommandReq, {ReplyTo, FanoutRef}}, Data) ->
                                   Plugin}},
     {keep_state, Data#data{pending = Pending2}};
 
-streaming(cast, {guardian_signal, Signal, Resent}, #data{stream_pid = StreamPid, agent_id = AgentId})
+streaming(cast, {guardian_signal, Signal, Resent}, #data{stream_pid = StreamPid})
   when Signal =:= hold orelse Signal =:= replay, is_pid(StreamPid) ->
     %% The gateway's own command to its agent (plan v2 3.3): built from the closed atom
     %% (yuzu_gw_guardian_signal:command/1), written like any command but with NO pending
@@ -760,8 +760,6 @@ streaming(cast, {guardian_signal, Signal, Resent}, #data{stream_pid = StreamPid,
     StreamPid ! {send_command, yuzu_gw_guardian_signal:command(Signal)},
     telemetry:execute([yuzu, gw, guardian, signal_sent], #{count => 1},
                       #{signal => Signal, resent => Resent}),
-    logger:debug("Agent ~s: sent the guardian ~s signal",
-                 [yuzu_gw_env:log_text(AgentId), Signal]),
     keep_state_and_data;
 
 streaming(cast, {guardian_signal, _Signal, _Resent}, _Data) ->

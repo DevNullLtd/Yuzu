@@ -1102,7 +1102,10 @@
     gowed_swept_ms = undefined :: undefined | integer(),
     %% The Seqs with a weak charged try after their first (memory only; see
     %% guardian_retry/8): an entry not in it retires as poison, one in it as attempts.
-    gweak = #{} :: #{pos_integer() => true}
+    gweak = #{} :: #{pos_integer() => true},
+    %% What the signal tick keeps between ticks (memory only; see yuzu_gw_guardian_signal):
+    %% the replays in the air, the holds' stamps and the agents' silent counts.
+    gsig = yuzu_gw_guardian_signal:new() :: yuzu_gw_guardian_signal:state()
 }).
 
 %%%===================================================================
@@ -2085,7 +2088,7 @@ handle_cast({rpc_result, Gen, Result}, #state{cb_state = CbState, cb_gen = CbGen
 handle_cast({rpc_result, _Gen, _Result}, State) ->
     {noreply, State};
 
-handle_cast({guardian_wake, Seq, AgentId}, #state{gq = Q} = State) ->
+handle_cast({guardian_wake, Seq, AgentId}, #state{gq = Q, gsig = Sig} = State) ->
     %% A frame was admitted to the hold table (forward_guardian_message/2). A Seq the
     %% index already holds (a recovery scan found it first) is a duplicate and changes
     %% nothing; a Seq already delivered or expired is found gone at dequeue.
@@ -2097,7 +2100,10 @@ handle_cast({guardian_wake, Seq, AgentId}, #state{gq = Q} = State) ->
     %% that does change its outcome.
     Before = notify_counts(State),
     {_, Q1} = yuzu_gw_guardian_queue:put(AgentId, Seq, 0, erlang:monotonic_time(millisecond), Q),
-    {noreply, report_notify_counts(Before, drain_guardian(State#state{gq = Q1}))};
+    %% The frame is also the agent's answer to a replay it may have been sent (one lookup
+    %% in a map that is empty unless a replay is in the air).
+    Sig1 = yuzu_gw_guardian_signal:note_frame(AgentId, Seq, Sig),
+    {noreply, report_notify_counts(Before, drain_guardian(State#state{gq = Q1, gsig = Sig1}))};
 
 handle_cast({replay_sessions, SessionIds}, State) ->
     handle_cast({replay_sessions, SessionIds, #{}}, State);
@@ -2445,10 +2451,11 @@ handle_info(guardian_tick, State) ->
     Before = notify_counts(State),
     State0 = guardian_sweep_start(State),
     State1 = guardian_owed_sweep(State0),
-    emit_guardian_held(State1),
+    State2 = guardian_signal_tick(State1),
+    emit_guardian_held(State2),
     emit_guardian_owed(),
     erlang:send_after(?GUARDIAN_TICK_MS, self(), guardian_tick),
-    {noreply, report_notify_counts(Before, settle(State1))};
+    {noreply, report_notify_counts(Before, settle(State2))};
 
 %% The next slice of a sweep that did not finish in one (see guardian_sweep_start/1).
 handle_info(guardian_sweep_continue, State) ->
@@ -2806,7 +2813,8 @@ add_trailing_fields(State) when is_tuple(State), element(1, State) =:= state ->
                 false, false,                       %% gsweep, gdrain_cont
                 #{}, [],                            %% gfirst, gdeliv
                 undefined,                          %% gowed_swept_ms
-                #{}],                               %% gweak
+                #{},                                %% gweak
+                yuzu_gw_guardian_signal:new()],     %% gsig
     Missing = record_info(size, state) - tuple_size(State),
     case Missing > 0 andalso Missing =< length(Defaults) of
         true  -> settle_upgraded(list_to_tuple(tuple_to_list(State) ++
@@ -2914,12 +2922,16 @@ redact_state(#state{replay_queue = Queue, recent_replays = Recent,
     (maps:without([replay_queue, recent_replays, notify_pending, notify_probe,
                    replay_pids, replay_walk, notify_pids, settle_waiters, notify_unacked,
                    notify_unacked_ready, notify_unacked_pids, notify_unacked_cancelled,
-                   guardian_pids, gq, gfails, gtimer, gfirst, gdeliv, gweak],
+                   guardian_pids, gq, gfails, gtimer, gfirst, gdeliv, gweak, gsig],
                   Fields))#{
         guardian_inflight => map_size(GPids),
         guardian_held => guardian_index_size(maps:get(gq, Fields, undefined)),
         guardian_answered_counts => map_size(GFails),
         guardian_failing_agents => map_size(GFirst),
+        guardian_replay_reserved => case Fields of
+                                        #{gsig := Sig} -> guardian_replay_reserved(Sig);
+                                        _              -> 0
+                                    end,
         settle_waiters => case Fields of
                               #{settle_waiters := W} when is_map(W) -> map_size(W);
                               _ -> '$redacted'
@@ -2939,6 +2951,11 @@ redact_state(_Other) ->
     '$redacted'.
 
 %% The Guardian index shown as a count; '$redacted' for a value that is not one.
+guardian_replay_reserved(Sig) ->
+    try yuzu_gw_guardian_signal:reserved(Sig)
+    catch error:_ -> 0
+    end.
+
 guardian_index_size(Q) ->
     try yuzu_gw_guardian_queue:size(Q)
     catch error:_ -> '$redacted'
@@ -4887,6 +4904,43 @@ guardian_owed_sweep(#state{gowed_swept_ms = Last} = State) ->
         false ->
             State
     end.
+
+%% The signal tick (plan v2 3.2, 3.4; yuzu_gw_guardian_signal): holds for the agents that are
+%% owed and replays for the ones the gate lets go. The gate reading is here because the
+%% breaker, the last success and the failing heads are this process's; the module decides
+%% the rest. A fault in it is logged (at most once a second) and costs this tick's signals,
+%% never this process: it also drives the notify path.
+guardian_signal_tick(#state{gsig = Sig} = State) ->
+    Now = erlang:monotonic_time(millisecond),
+    try yuzu_gw_guardian_signal:tick(Now, guardian_signal_gate(State, Now), Sig) of
+        Sig1 -> State#state{gsig = Sig1}
+    catch
+        Class:Reason ->
+            yuzu_gw_safe_call:warn_limited(guardian_signal_tick_failed,
+                                           "The guardian signal tick failed: ~p:~p", [Class, Reason]),
+            State
+    end.
+
+%% Open only when this process is running (not stopping or flushing), the aggregate breaker
+%% is closed (half_open is a probe, not health), some upstream call succeeded in the last
+%% 30 s and no agent has a failing head: a store that fails every frame must close the
+%% gate after the first small batch. Closed too without a hold table.
+-spec guardian_signal_gate(#state{}, integer()) -> yuzu_gw_guardian_signal:gate().
+guardian_signal_gate(#state{mode = running, cb_state = closed, glast_ok_ms = Last,
+                            gfirst = First}, Now) when map_size(First) =:= 0 ->
+    case guardian_healthy(Last, Now) of
+        true ->
+            try
+                #{count := Held, bytes := Bytes} = yuzu_gw_guardian_store:counts(),
+                #{max := Max, max_bytes := MaxBytes} = yuzu_gw_guardian_store:limits(),
+                #{held => Held, bytes => Bytes, max => Max, max_bytes => MaxBytes}
+            catch error:badarg -> closed
+            end;
+        false ->
+            closed
+    end;
+guardian_signal_gate(_State, _Now) ->
+    closed.
 
 %% The owed gauges: agents the gateway owes a replay (not yet asked), and the age of the
 %% longest owed one. Both 0 with no table or nothing owed.
