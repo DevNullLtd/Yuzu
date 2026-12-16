@@ -7,8 +7,11 @@
  *
  * One snapshot entry gives name, pid, parent, session, create time, kernel and user time, working
  * set, private bytes (PrivatePageCount), thread and handle counts and all-transfer I/O bytes. Only
- * integrity, elevation and architecture need a handle, and they are attached only when that handle's
- * creation time equals the entry's. Process state, controlling terminal and uids are `unsupported`.
+ * integrity, elevation, the owner and architecture need a handle, and they are attached only when
+ * that handle's creation time equals the entry's. The owner is the SID of the process token's user,
+ * as text; no account name is looked up. These four read `exited` when the open answers 87 or the
+ * handle's creation time differs from the listed one; any other failed call reports that call's own
+ * cause. Process state, controlling terminal and uids are `unsupported`.
  * The offsets are the x64 layout. The snapshot is bounded at 64 MiB (`kMaxSystemProcessSnapshotBytes`,
  * less 64 KiB of headroom for processes that start meanwhile): a table the system reports as larger
  * is refused, never read in part.
@@ -17,6 +20,7 @@
 #include <binary_header_pe.hpp> // utf16_to_utf8
 #include <process_detail.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -202,6 +206,9 @@ struct WinHandleFacts {
     std::uint32_t integrity_rid{0};
     std::uint32_t elevation_err{0};
     bool elevated{false};
+    std::uint32_t owner_err{0};
+    std::uint32_t owner_sid_len{0}; ///< bytes of `owner_sid` that hold the token user's SID
+    std::array<unsigned char, kMaxSidBytes> owner_sid{};
     std::uint32_t wow64_err{0};
     std::uint16_t process_machine{0};
     std::uint16_t native_machine{0};
@@ -287,11 +294,12 @@ inline void settle_windows_row(const SysProcRow& entry, const WinHandleFacts* fa
     row.effective_uid = std::unexpected(FieldCause::unsupported);
 
     if (facts == nullptr || entry.create_time_100ns == 0)
-        return; // integrity, elevation and architecture stay unreadable
+        return; // integrity, elevation, owner and architecture stay unreadable
 
-    const auto all_three = [&row](FieldCause cause) {
+    const auto handle_fields = [&row](FieldCause cause) {
         row.integrity_rid = std::unexpected(cause);
         row.elevated = std::unexpected(cause);
+        row.owner_sid = std::unexpected(cause);
         row.arch = std::unexpected(cause);
     };
     // One failed call: its cause, and one refusal when the OS denied it.
@@ -302,22 +310,23 @@ inline void settle_windows_row(const SysProcRow& entry, const WinHandleFacts* fa
     };
 
     if (facts->open_err != 0) {
-        all_three(facts->open_err == kWinInvalidParameter ? FieldCause::exited
-                                                          : failed(facts->open_err));
+        handle_fields(facts->open_err == kWinInvalidParameter ? FieldCause::exited
+                                                              : failed(facts->open_err));
         return;
     }
     if (facts->times_err != 0) { // identity not established: no handle value is attached
-        all_three(failed(facts->times_err));
+        handle_fields(failed(facts->times_err));
         return;
     }
     if (facts->creation_filetime != static_cast<std::uint64_t>(entry.create_time_100ns)) {
-        all_three(FieldCause::exited); // the listed process is gone; this handle is another one
+        handle_fields(FieldCause::exited); // the listed process is gone; this handle is another one
         return;
     }
     if (facts->token_err != 0) {
         const FieldCause cause = failed(facts->token_err);
         row.integrity_rid = std::unexpected(cause);
         row.elevated = std::unexpected(cause);
+        row.owner_sid = std::unexpected(cause);
     } else {
         if (facts->integrity_err != 0)
             row.integrity_rid = std::unexpected(failed(facts->integrity_err));
@@ -327,6 +336,12 @@ inline void settle_windows_row(const SysProcRow& entry, const WinHandleFacts* fa
             row.elevated = std::unexpected(failed(facts->elevation_err));
         else
             row.elevated = facts->elevated;
+        // A SID that does not format stays `unreadable`: never an empty string.
+        if (facts->owner_err != 0)
+            row.owner_sid = std::unexpected(failed(facts->owner_err));
+        else if (facts->owner_sid_len <= kMaxSidBytes)
+            if (auto text = format_sid(std::span{facts->owner_sid}.first(facts->owner_sid_len)))
+                row.owner_sid = std::move(*text);
     }
     if (facts->wow64_err != 0)
         row.arch = std::unexpected(failed(facts->wow64_err));

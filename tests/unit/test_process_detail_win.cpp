@@ -8,6 +8,7 @@
 
 #include <process_detail_win.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -84,11 +85,30 @@ SysProcRow entry() {
     return e;
 }
 
+/// The binary layout: revision, count, the authority big-endian, then little-endian sub-authorities.
+std::vector<unsigned char> sid_bytes(std::uint64_t authority,
+                                     const std::vector<std::uint32_t>& subs) {
+    std::vector<unsigned char> out{1, static_cast<unsigned char>(subs.size())};
+    for (int shift = 40; shift >= 0; shift -= 8)
+        out.push_back(static_cast<unsigned char>(authority >> shift));
+    for (const std::uint32_t sub : subs)
+        for (int shift = 0; shift < 32; shift += 8)
+            out.push_back(static_cast<unsigned char>(sub >> shift));
+    return out;
+}
+
+void set_owner(WinHandleFacts& facts, const std::vector<unsigned char>& sid) {
+    facts.owner_sid = {};
+    std::copy(sid.begin(), sid.end(), facts.owner_sid.begin());
+    facts.owner_sid_len = static_cast<std::uint32_t>(sid.size());
+}
+
 WinHandleFacts good_facts() {
     WinHandleFacts f;
     f.creation_filetime = static_cast<std::uint64_t>(kCreated);
     f.integrity_rid = 0x2000;
     f.native_machine = yuzu::shared::kMachineAmd64;
+    set_owner(f, sid_bytes(5, {18}));
     return f;
 }
 
@@ -111,21 +131,9 @@ template <typename T> std::optional<FieldCause> cause(const Field<T>& field) {
     return field ? std::nullopt : std::optional<FieldCause>{field.error()};
 }
 
-bool all_three_are(const ProcessDetail& row, FieldCause expected) {
+bool handle_fields_are(const ProcessDetail& row, FieldCause expected) {
     return cause(row.integrity_rid) == expected && cause(row.elevated) == expected &&
-           cause(row.arch) == expected;
-}
-
-/// The binary layout: revision, count, the authority big-endian, then little-endian sub-authorities.
-std::vector<unsigned char> sid_bytes(std::uint64_t authority,
-                                     const std::vector<std::uint32_t>& subs) {
-    std::vector<unsigned char> out{1, static_cast<unsigned char>(subs.size())};
-    for (int shift = 40; shift >= 0; shift -= 8)
-        out.push_back(static_cast<unsigned char>(authority >> shift));
-    for (const std::uint32_t sub : subs)
-        for (int shift = 0; shift < 32; shift += 8)
-            out.push_back(static_cast<unsigned char>(sub >> shift));
-    return out;
+           cause(row.owner_sid) == expected && cause(row.arch) == expected;
 }
 
 } // namespace
@@ -261,7 +269,7 @@ TEST_CASE("windows list: pid 0 is skipped and facts are read once per row with a
     CHECK(asked == std::vector<std::uint32_t>{2});
 }
 
-TEST_CASE("settle: the open error names the three handle fields' cause",
+TEST_CASE("settle: the open error names the handle fields' cause",
           "[process_detail][agent]") {
     const std::vector<std::pair<std::uint32_t, FieldCause>> cases{
         {87, FieldCause::exited}, {5, FieldCause::permission_denied}, {6, FieldCause::unreadable}};
@@ -269,7 +277,7 @@ TEST_CASE("settle: the open error names the three handle fields' cause",
         WinHandleFacts facts;
         facts.open_err = err;
         const auto s = settle(facts);
-        CHECK(all_three_are(s.row, expected));
+        CHECK(handle_fields_are(s.row, expected));
         CHECK(s.tally.refused == (err == 5 ? 1u : 0u));
     }
 }
@@ -278,7 +286,7 @@ TEST_CASE("settle: a different creation time attaches no handle value",
           "[process_detail][agent]") {
     auto facts = good_facts();
     facts.creation_filetime += 1;
-    CHECK(all_three_are(settle(facts).row, FieldCause::exited));
+    CHECK(handle_fields_are(settle(facts).row, FieldCause::exited));
 }
 
 TEST_CASE("settle: a failed GetProcessTimes keeps its own cause", "[process_detail][agent]") {
@@ -287,19 +295,20 @@ TEST_CASE("settle: a failed GetProcessTimes keeps its own cause", "[process_deta
         facts.times_err = err;
         facts.creation_filetime = 0;
         const auto s = settle(facts);
-        CHECK(all_three_are(s.row, err == 5 ? FieldCause::permission_denied
+        CHECK(handle_fields_are(s.row, err == 5 ? FieldCause::permission_denied
                                             : FieldCause::unreadable));
         CHECK(s.tally.refused == (err == 5 ? 1u : 0u));
     }
 }
 
-TEST_CASE("settle: a refused token marks integrity and elevation, not architecture",
+TEST_CASE("settle: a refused token marks integrity, elevation and owner, not architecture",
           "[process_detail][agent]") {
     auto facts = good_facts();
     facts.token_err = 5;
     const auto s = settle(facts);
     CHECK(cause(s.row.integrity_rid) == FieldCause::permission_denied);
     CHECK(cause(s.row.elevated) == FieldCause::permission_denied);
+    CHECK(cause(s.row.owner_sid) == FieldCause::permission_denied);
     CHECK(got(s.row.arch) == ProcArch::x64);
     CHECK(s.tally.refused == 1);
 }
@@ -318,6 +327,41 @@ TEST_CASE("settle: an integrity or elevation error alone marks only its own fiel
     CHECK(got(b.row.integrity_rid) == 0x2000u);
     CHECK(cause(b.row.elevated) == FieldCause::permission_denied);
     CHECK(b.tally.refused == 1);
+}
+
+TEST_CASE("settle: the owner is the text of the token user's SID", "[process_detail][agent]") {
+    const auto s = settle(good_facts());
+    CHECK(got(s.row.owner_sid) == "S-1-5-18");
+    CHECK(s.tally.refused == 0);
+}
+
+TEST_CASE("settle: a failed token user read marks only the owner", "[process_detail][agent]") {
+    for (const std::uint32_t err : {5u, 6u}) {
+        auto facts = good_facts();
+        facts.owner_err = err;
+        const auto s = settle(facts);
+        CHECK(cause(s.row.owner_sid) ==
+              (err == 5 ? FieldCause::permission_denied : FieldCause::unreadable));
+        CHECK(got(s.row.integrity_rid) == 0x2000u);
+        CHECK(got(s.row.elevated) == false);
+        CHECK(got(s.row.arch) == ProcArch::x64);
+        CHECK(s.tally.refused == (err == 5 ? 1u : 0u));
+    }
+}
+
+TEST_CASE("settle: owner bytes that are not one SID are unreadable, never an empty string",
+          "[process_detail][agent]") {
+    auto none = good_facts();
+    none.owner_sid_len = 0;
+    auto too_long = good_facts();
+    too_long.owner_sid_len = yuzu::shared::kMaxSidBytes + 1;
+    auto revision = good_facts();
+    revision.owner_sid[0] = 2;
+    for (const auto& facts : {none, too_long, revision}) {
+        const auto s = settle(facts);
+        CHECK(cause(s.row.owner_sid) == FieldCause::unreadable);
+        CHECK(s.tally.refused == 0);
+    }
 }
 
 TEST_CASE("settle: an IsWow64Process2 error marks only the architecture",
@@ -395,7 +439,7 @@ TEST_CASE("settle: a create time of 0 leaves the start fields and handle facts u
     yuzu::shared::settle_windows_row(e, &facts, row, tally);
     CHECK(cause(row.start_token) == FieldCause::unreadable);
     CHECK(cause(row.start_unix_ms) == FieldCause::unreadable);
-    CHECK(all_three_are(row, FieldCause::unreadable));
+    CHECK(handle_fields_are(row, FieldCause::unreadable));
 }
 
 TEST_CASE("settle: FILETIME becomes Unix milliseconds", "[process_detail][agent]") {
