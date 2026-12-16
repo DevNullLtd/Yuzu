@@ -87,7 +87,9 @@ shows the same live process.
   `GetProcessTimes` on the opened process is read before the first handle and after the last. Rows are
   returned only when all three show the same creation time and neither sample carries an exit time,
   which the reader zeroes before each call because a running process leaves it undefined. No handle is
-  duplicated before the first sample agrees.
+  duplicated before the first sample agrees. The handle list and the endpoint tables are read after the
+  process snapshot and before the first sample, so an entry under a pid whose creation time holds is
+  that process's; the handles are described between the two samples.
 
 On Linux nothing is re-resolved from a path after the pid directory is open, so a recycled pid or a
 planted link cannot redirect a read.
