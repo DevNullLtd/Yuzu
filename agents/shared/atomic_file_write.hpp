@@ -213,7 +213,7 @@ struct HeldWriteOptions {
 
 struct HeldWrite {
     WriteOutcome outcome{WriteOutcome::io};
-    std::uint64_t bytes_written{0}; ///< how many of the caller's bytes the target now holds
+    std::uint64_t bytes_written{0}; ///< how many bytes this call put in the target (append: its separator too)
     std::uint64_t size{0};          ///< the target's size after the write
     std::optional<WriteWarning> warning{};
     std::string name{}; ///< make_temp_at: the name it created
@@ -642,7 +642,7 @@ inline void flush_parent(const PosixFdOps& ops, int parent, std::optional<WriteW
 
 /// Appends `bytes` to the existing regular file `leaf`, a '\n' first when `newline` is set and the
 /// file is neither empty nor ends in one. Not atomic: the stop point is read once, before the first
-/// byte, and a failure after a byte reached the file is `partial` with the caller's bytes that did.
+/// byte, and a failure after a byte reached the file is `partial` with the count that did.
 [[nodiscard]] inline HeldWrite append_at(int parent, const std::string& leaf,
                                          std::string_view bytes, bool newline,
                                          const HeldWriteOptions& opts = {}) {
@@ -680,7 +680,7 @@ inline void flush_parent(const PosixFdOps& ops, int parent, std::optional<WriteW
     if (o != WriteOutcome::written && separator + done > 0)
         o = WriteOutcome::partial;
     return {.outcome = o,
-            .bytes_written = done,
+            .bytes_written = separator + done,
             .size = static_cast<std::uint64_t>(st.st_size) + separator + done};
 }
 
@@ -974,7 +974,7 @@ private:
         o = WriteOutcome::io;
     if (o != WriteOutcome::written && separator + done > 0)
         o = WriteOutcome::partial;
-    return {.outcome = o, .bytes_written = done, .size = old + separator + done};
+    return {.outcome = o, .bytes_written = separator + done, .size = old + separator + done};
 }
 
 /// The Windows leg of create_file_exclusive_at.

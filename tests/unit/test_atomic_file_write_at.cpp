@@ -252,7 +252,7 @@ TEST_CASE("WriteAt: append adds the separator only where the file does not end a
     const Held held;
     const auto got = append_at(held.dir.fd(), "t", "more", true);
     CHECK(got.outcome == WriteOutcome::written);
-    CHECK(got.bytes_written == 4);
+    CHECK(got.bytes_written == 5); // the separator counts
     CHECK(got.size == 13);
     CHECK(held.get("t") == "ORIGINAL\nmore");
 
@@ -473,6 +473,7 @@ TEST_CASE("WriteAt: append, exclusive create and temp creation in a held directo
     const Held held;
     const auto appended = yuzu::shared::append_at(held.dir.get(), "t", "more", true);
     CHECK(appended.outcome == WriteOutcome::written);
+    CHECK(appended.bytes_written == 5);
     CHECK(appended.size == 13);
     CHECK(held.get("t") == "ORIGINAL\nmore");
     CHECK(yuzu::shared::append_at(held.dir.get(), "absent", "x", true).outcome ==
