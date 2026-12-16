@@ -23079,6 +23079,10 @@ TEST_CASE("MCP get_execution_targets: outcome none selects the undecided rows",
     CHECK(mcp_target_ids(undecided) == std::vector<std::string>{"c", "d"});
     for (const auto& row : undecided.at("targets"))
         CHECK(row.at("outcome") == "");
+    // The filter applies before the limit: the first undecided row, not an empty first page.
+    const auto first = rig.page({{"execution_id", id}, {"outcome", {"none"}}, {"limit", 1}});
+    CHECK(mcp_target_ids(first) == std::vector<std::string>{"c"});
+    CHECK(first.at("has_more") == true);
     CHECK(mcp_target_ids(rig.page({{"execution_id", id}, {"outcome", {"none", "failure"}}})) ==
           std::vector<std::string>{"b", "c", "d"});
     CHECK(rig.call({{"execution_id", id}, {"disposition", {"none"}}}).contains("error"));
