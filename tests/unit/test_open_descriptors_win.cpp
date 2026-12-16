@@ -780,6 +780,15 @@ TEST_CASE("race W10: a process that exits or changes before the closing sample g
     }
 }
 
+TEST_CASE("race W11: a handle that opens after the handle snapshot is not listed",
+          "[open_descriptors][agent]") {
+    Fixture fx; // the snapshot holds handles 4 and 8
+    fx.answers[12] = {0, false, facts_of(kWinDevDisk)}; // opened afterwards
+    const auto p = fx.run();
+    check_read(p, ProcessOutcome::complete, 2);
+    CHECK(fx.described == std::vector<std::uint64_t>{4, 8});
+}
+
 TEST_CASE("the process's endpoints hang off the process, one index each",
           "[open_descriptors][agent]") {
     Tables t;
@@ -842,11 +851,14 @@ TEST_CASE("list: every process of the enumeration, its own handles and the table
     Listing l;
     l.created.erase(kThird);
     l.fx.tables.complete = false;
+    l.fx.answers[4] = {0, false, facts_of(kWinDevNamedPipe, kNtNotImplemented)}; // a socket
     const auto got = l.run();
     CHECK(got.outcome == ListOutcome::listed);
     CHECK_FALSE(got.endpoint_tables_complete);
     REQUIRE(got.processes.size() == 3);
     CHECK(got.processes[0].rows.size() == 3);
+    // Unread tables are not an empty join.
+    CHECK(got.processes[0].rows.at(0).endpoint_state == EndpointState::unavailable);
     CHECK(got.processes[1].rows.size() == 3);
     CHECK(got.processes[2].outcome == ProcessOutcome::exited); // not in the process snapshot
 }
