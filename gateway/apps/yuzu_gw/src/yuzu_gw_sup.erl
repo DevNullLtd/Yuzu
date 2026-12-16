@@ -74,6 +74,9 @@ init([]) ->
     %% outlives a restart of yuzu_gw_agent_sup (whose fresh instance restarts
     %% the owners the old one left behind; see yuzu_gw_agent_sup's module doc).
     ok = yuzu_gw_agent_sup:ensure_owner_table(),
+    %% The held Guardian frames live in an ETS table owned here too, so a restart
+    %% of yuzu_gw_upstream (which indexes them) loses none of them.
+    ok = yuzu_gw_guardian_store:ensure_table(),
 
     SupFlags = #{
         strategy  => one_for_one,
