@@ -125,10 +125,11 @@
 %%%     of full length (yuzu_gw_upstream holds only such a call's timeout
 %%%     against the server). Until the first call has finished there is no pace
 %%%     and the other two bounds apply alone. A permit handed back without a call
-%%%     (unused/1) is not measured, and one whose holder died only when it was
-%%%     held longer than the pace: the call was cut short, so its time is a
-%%%     lower bound. (Otherwise Registers reset as soon as they are granted
-%%%     would make the server look fast and switch this bound off.)
+%%%     (unused/1) is not measured, and one whose holder died or whose call its
+%%%     caller's deadline ended (cut_short/1) only when it was held longer than
+%%%     the pace: its time is a lower bound. (Otherwise Registers reset as soon
+%%%     as they are granted would make the server look fast and switch this
+%%%     bound off.)
 %%%
 %%% == When a refused Register should come back ==
 %%%
@@ -152,11 +153,11 @@
 %%% minutes long.
 %%%
 %%% A turn is advice, not a reservation: an agent that does not return, or
-%%% returns early, holds nothing. Only a caller that came with a real agent's
-%%% time (?TURN_MIN_LEFT_MS or more left) uses one up: it is refused only when
-%%% the queue is long for everyone, whereas a caller with a very short deadline
-%%% is refused for almost any queue and could otherwise push the turns of real
-%%% agents out at will.
+%%% returns early, holds nothing. A refusal uses one up only when a caller with
+%%% a real agent's time (?AGENT_LEFT_MS) would have been refused too, and only
+%%% for a caller with ?TURN_MIN_LEFT_MS or more left: one with a short deadline
+%%% is refused for a queue that real agents still join, and could otherwise push
+%%% their turns out at will.
 %%%
 %%% == Priority ==
 %%%
@@ -196,7 +197,8 @@
 -module(yuzu_gw_upstream_regulator).
 -behaviour(gen_server).
 
--export([start_link/0, ask/2, done/1, unused/1, refuse_all/0, snapshot/0, limits/0]).
+-export([start_link/0, ask/2, done/1, cut_short/1, unused/1, refuse_all/0, snapshot/0, limits/0]).
+-export([averages/2]).
 -export([server_capacity/2, effective_limits/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 -export_type([class/0, permit/0]).
@@ -216,17 +218,25 @@
 %% average follows a change of the server's speed within a few rounds of calls.
 -define(PACE_WEIGHT, 1 / 32).
 %% The same for the steady average, in which one call counts for at most
-%% ?STEADY_PACE_CLIP times the average: the calls that a stall of a few seconds
-%% held up (one or two for each permit) raise it by less than half, however long
-%% they took, and a server that stays ten times slower is followed within about
-%% 600 calls.
+%% ?STEADY_PACE_CLIP times the average: 100 calls that a stall held up (two for
+%% each of the default 48 permits) raise it by less than half, however long they
+%% took. It cannot follow a server that really is slower that way, nor a mix of
+%% many fast calls and some very slow ones, so when the fast average has been
+%% more than ?STEADY_GAP times the steady one for ?STEADY_GAP_CALLS calls in a
+%% row the steady one is set to it. After a stall of 100 calls the fast average
+%% is back within about 100 more, well before that.
 -define(STEADY_PACE_WEIGHT, 1 / 512).
 -define(STEADY_PACE_CLIP, 3).
+-define(STEADY_GAP, 2).
+-define(STEADY_GAP_CALLS, 512).
 %% The most of a caller's time that counts for the outlook bound: the agent
 %% daemon's deadline for a Register (kRegisterTimeout, agents/core/src/agent.cpp).
 -define(OUTLOOK_MAX_MS, 30000).
 %% See "When a refused Register should come back".
 -define(TURN_MIN_LEFT_MS, 20000).
+%% What an agent's 30 s leave here, less the stream handler's margin (1 s) and
+%% up to a second on the way.
+-define(AGENT_LEFT_MS, 28000).
 -define(RETURN_LEAD_MS, 5000).
 -define(RETURN_MIN_MS, 1000).
 -define(RETURN_MAX_MS, 60000).
@@ -274,7 +284,9 @@
     %% `undefined' before the first one finished
     pace     = undefined :: float() | undefined,
     %% the same, hardly moved by a short stall; set whenever pace is
-    steady = undefined :: float() | undefined,
+    steady   = undefined :: float() | undefined,
+    %% calls in a row after which pace was far above steady (averages/2)
+    gap_calls = 0 :: non_neg_integer(),
     %% the turns still ahead for refused Registers, the queue included, as of
     %% turns_at (monotonic ms); see drain_turns/2
     turns    = 0.0 :: float(),
@@ -332,6 +344,12 @@ ask(Class, Deadline) when Class =:= register; Class =:= replay; Class =:= invent
 -spec done(permit()) -> ok.
 done({Pid, Tag}) ->
     gen_server:cast(Pid, {done, Tag}).
+
+%% @doc Hand back a permit whose call the caller's own deadline ended early: the
+%% time it was held is only a lower bound of the time a call takes.
+-spec cut_short(permit()) -> ok.
+cut_short({Pid, Tag}) ->
+    gen_server:cast(Pid, {cut_short, Tag}).
 
 %% @doc Hand back a permit that no call was made under, so that the time it was
 %% held is not taken for the time a call takes.
@@ -472,6 +490,8 @@ handle_call(_Req, _From, St) ->
 
 handle_cast({done, Tag}, St) ->
     {noreply, grant_next(release(Tag, done, St))};
+handle_cast({cut_short, Tag}, St) ->
+    {noreply, grant_next(release(Tag, cut_short, St))};
 handle_cast({unused, Tag}, St) ->
     {noreply, grant_next(release(Tag, unused, St))};
 handle_cast({server_capacity, Capacity}, St) ->
@@ -482,7 +502,7 @@ handle_cast(_Msg, St) ->
 
 handle_info({'DOWN', Mon, process, _Pid, _Reason}, #st{mons = Mons} = St) ->
     case maps:find(Mon, Mons) of
-        {ok, Tag} -> {noreply, grant_next(release(Tag, killed, St))};
+        {ok, Tag} -> {noreply, grant_next(release(Tag, cut_short, St))};
         error     -> {noreply, St}
     end;
 handle_info(_Info, St) ->
@@ -590,7 +610,9 @@ next_turn(register, Left, Now, #st{pace = Pace, waiting = #{register := W}} = St
     %% The turns are not given out further ahead than an agent is sent away.
     Turn = min(max(W, Ahead) + 1, (?RETURN_MAX_MS + ?RETURN_LEAD_MS) / Step),
     Ms = max(?RETURN_MIN_MS, round(Turn * Step) - ?RETURN_LEAD_MS),
-    {{overloaded, Ms}, case Left >= ?TURN_MIN_LEFT_MS of
+    UsesTurn = Left >= ?TURN_MIN_LEFT_MS
+               andalso refuse_wait(register, ?AGENT_LEFT_MS, St) =/= false,
+    {{overloaded, Ms}, case UsesTurn of
                            true  -> St#st{turns = float(Turn)};
                            false -> St
                        end};
@@ -612,21 +634,33 @@ drain_turns(Now, St) ->
 
 %% A permit of Class, granted at Since, came back: take the time into the pace,
 %% unless it says nothing about how long a call takes.
-measure(register, Since, How, #st{pace = Pace, steady = Steady} = St) when How =/= unused ->
+measure(register, Since, How, #st{pace = Pace, steady = Steady, gap_calls = Gap} = St)
+  when How =/= unused ->
     Ms = erlang:convert_time_unit(erlang:monotonic_time() - Since, native, microsecond) / 1000,
-    case Pace of
-        _ when How =:= killed, (Pace =:= undefined orelse Ms =< Pace) ->
-            St;
-        undefined ->
-            St#st{pace = Ms, steady = Ms};
-        _ ->
-            St1 = drain_turns(erlang:monotonic_time(millisecond), St),
-            St1#st{pace = Pace + (Ms - Pace) * ?PACE_WEIGHT,
-                   steady = Steady + (min(Ms, Steady * ?STEADY_PACE_CLIP) - Steady)
-                                * ?STEADY_PACE_WEIGHT}
+    case How =:= cut_short andalso (Pace =:= undefined orelse Ms =< Pace) of
+        true  -> St;
+        false ->
+            {Pace1, Steady1, Gap1} = averages(Ms, {Pace, Steady, Gap}),
+            (drain_turns(erlang:monotonic_time(millisecond), St))
+                #st{pace = Pace1, steady = Steady1, gap_calls = Gap1}
     end;
 measure(_Class, _Since, _How, St) ->
     St.
+
+%% The two averages after a call of Ms, with the number of calls in a row after
+%% which the fast one was far above the steady one (see ?STEADY_PACE_WEIGHT).
+%% Exported for the tests.
+-spec averages(float(), {float() | undefined, float() | undefined, non_neg_integer()}) ->
+    {float(), float(), non_neg_integer()}.
+averages(Ms, {undefined, _, _}) ->
+    {Ms, Ms, 0};
+averages(Ms, {Pace0, Steady0, Gap}) ->
+    Pace = Pace0 + (Ms - Pace0) * ?PACE_WEIGHT,
+    Steady = Steady0 + (min(Ms, Steady0 * ?STEADY_PACE_CLIP) - Steady0) * ?STEADY_PACE_WEIGHT,
+    if Pace =< Steady * ?STEADY_GAP  -> {Pace, Steady, 0};
+       Gap + 1 >= ?STEADY_GAP_CALLS  -> {Pace, Pace, 0};
+       true                          -> {Pace, Steady, Gap + 1}
+    end.
 
 hold(Tag, Pid, Class, Deadline, Asked, #st{entries = E, mons = M, held = H} = St) ->
     Mon = erlang:monitor(process, Pid),

@@ -1496,6 +1496,9 @@ proxied_attempt(Method, Class, Request, Deadline, Pause, Metadata, Failover) ->
                                  {unsent, Failed} ->
                                      yuzu_gw_upstream_regulator:unused(Permit),
                                      Failed;
+                                 {cut_short, Failed} ->
+                                     yuzu_gw_upstream_regulator:cut_short(Permit),
+                                     Failed;
                                  {not_called, _} = None ->
                                      %% The time this permit was held is not the time
                                      %% a call takes; done/1 below then finds nothing.
@@ -1548,10 +1551,11 @@ stream_limit_pause(Class, Deadline, Pause, Retry) ->
 %% caller waited), and so is the clock: a caller that has run out of time makes
 %% no RPC. `{not_called, Why}' says that nothing was sent and the breaker is told
 %% nothing; `{unsent, Error}' that the request could not be encoded, which the
-%% breaker is told. Otherwise the result goes to this process by cast, with the endpoint
-%% it was charged to and every endpoint's generation read before the call
-%% (do_rpc/6), and is returned to the caller without waiting for it. A call gun
-%% refused locally for the server's stream limit is `{not_called, stream_limit}':
+%% breaker is told; `{cut_short, Error}' that the caller's deadline ended the
+%% call before it had a full call's time. The result of a call goes to this
+%% process by cast, with the endpoint it was charged to and every endpoint's
+%% generation read before the call (do_rpc/6), and is returned to the caller
+%% without waiting for it. A call gun refused locally for the server's stream limit is `{not_called, stream_limit}':
 %% proxied_attempt/7 retries it. A failover (see do_rpc/6) casts its failed first
 %% attempt too.
 permitted_call(Method, Class, Request, Deadline, Metadata, Failover) ->
@@ -1581,10 +1585,12 @@ permitted_call(Method, Class, Request, Deadline, Metadata, Failover) ->
                         {{error, circuit_open}, #{ep := skip}} ->
                             {not_called, circuit_open};
                         {Result, Info} ->
-                            report_attempts(Gen, breaker_result(Result, Info), Info),
+                            Told = breaker_result(Result, Info),
+                            report_attempts(Gen, Told, Info),
                             case Result of
-                                {local_error, _} -> {unsent, public_result(Result)};
-                                _                -> public_result(Result)
+                                {local_error, _}                -> {unsent, public_result(Result)};
+                                _ when Told =:= caller_deadline -> {cut_short, public_result(Result)};
+                                _                               -> public_result(Result)
                             end
                     end
             end

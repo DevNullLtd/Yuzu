@@ -60,6 +60,15 @@ permit_test_() ->
                      fun turns_come_near_again_when_the_server_recovers/0}},
       {timeout, 30, {"a short stall of the server does not lengthen the turns",
                      fun a_short_stall_does_not_lengthen_the_turns/0}},
+      {"a stall hardly moves the price of a turn", fun averages_after_a_stall/0},
+      {"the price of a turn follows a server that stays slower",
+       fun averages_follow_a_slower_server/0},
+      {"the price of a turn follows a mix of fast and slow calls", fun averages_follow_a_mix/0},
+      {"the price of a turn falls when the server gets faster", fun averages_after_a_recovery/0},
+      {timeout, 30, {"a refusal that agents would not get uses no turn",
+                     fun a_refusal_agents_would_not_get_uses_no_turn/0}},
+      {timeout, 30, {"the time of a call cut short is a lower bound",
+                     fun a_call_cut_short_is_a_lower_bound/0}},
       {timeout, 30, {"callers with a very short deadline use no turns",
                      fun short_deadlines_use_no_turns/0}},
       {timeout, 30, {"a caller with a very long deadline does not skip the outlook bound",
@@ -277,17 +286,81 @@ turns_come_near_again_when_the_server_recovers() ->
     ?assert(refused_for(100) < 5000),
     kill(Holders).
 
-%% A few calls that a stall held up must not send agents away for long: five
-%% calls of 1 s after calls of 20 ms raise the pace of the queue bound to about
-%% 160 ms, which would price 300 turns at 48 s.
+%% A few calls that a stall held up must not send agents away for long: after
+%% them the pace of the queue bound is about four times as high, and would price
+%% the 120 or so turns here at 40 s and more.
 a_short_stall_does_not_lengthen_the_turns() ->
     application:set_env(yuzu_gw, upstream_register_concurrency, 1),
     _ = yuzu_gw_test_upstream:start_upstream(),
-    _ = [teach(20) || _ <- lists:seq(1, 20)],
-    _ = [teach(1000) || _ <- lists:seq(1, 5)],
-    Holders = busy(80),
-    _ = [refused_for(21000) || _ <- lists:seq(1, 220)],
-    ?assert(refused_for(21000) < 6000),
+    _ = [teach(100) || _ <- lists:seq(1, 10)],
+    _ = [teach(2000) || _ <- lists:seq(1, 5)],
+    Holders = fill(),
+    _ = [refused_for(30000) || _ <- lists:seq(1, 80)],
+    ?assert(refused_for(30000) < 20000),
+    kill(Holders).
+
+%% 100 calls of 5 s in a server of 100 ms (two for each permit): the price of a
+%% turn rises by less than half and is never set to the fast average.
+averages_after_a_stall() ->
+    Before = calls(200, 100.0, {undefined, undefined, 0}),
+    {Pace, Steady, _} = Stalled = calls(100, 5000.0, Before),
+    ?assert(Pace > 4000),
+    ?assert(Steady < 150),
+    {Pace1, Steady1, Gap} = calls(300, 100.0, Stalled),
+    ?assert(Pace1 < 110),
+    ?assert(Steady1 < 150),
+    ?assertEqual(0, Gap).
+
+%% A server that stays slower, after a quiet time with fast calls: the price of
+%% a turn is the real one within 600 calls.
+averages_follow_a_slower_server() ->
+    Before = calls(200, 8.0, {undefined, undefined, 0}),
+    {_, Early, _} = calls(100, 800.0, Before),
+    ?assert(Early < 20),
+    {_, Steady, _} = calls(600, 800.0, Before),
+    ?assert(Steady > 700).
+
+%% Every fifth call is slow (the mean is 84 ms): one call may count for little,
+%% but the price of a turn must not stay at that of the fast calls.
+averages_follow_a_mix() ->
+    {_, Steady, _} =
+        lists:foldl(fun(N, A) ->
+                            Ms = case N rem 5 of 0 -> 400.0; _ -> 5.0 end,
+                            yuzu_gw_upstream_regulator:averages(Ms, A)
+                    end, {undefined, undefined, 0}, lists:seq(1, 1000)),
+    ?assert(Steady > 30).
+
+%% Both fall at once for the price when the server gets faster.
+averages_after_a_recovery() ->
+    Before = calls(200, 1000.0, {undefined, undefined, 0}),
+    {Pace, Steady, _} = calls(100, 10.0, Before),
+    ?assert(min(Pace, Steady) < 60).
+
+calls(N, Ms, Averages) ->
+    lists:foldl(fun(_, A) -> yuzu_gw_upstream_regulator:averages(Ms, A) end, Averages,
+                lists:seq(1, N)).
+
+%% A caller with 21 s left is refused for a queue that an agent still joins: that
+%% must not move the turns that agents get later.
+a_refusal_agents_would_not_get_uses_no_turn() ->
+    application:set_env(yuzu_gw, upstream_register_concurrency, 1),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    Holders = busy_at(1000, 11),
+    First = refused_for(21000),
+    _ = [refused_for(21000) || _ <- lists:seq(1, 200)],
+    ?assert(refused_for(21000) =< First + 1000),
+    kill(Holders).
+
+%% The time of a call that its caller's deadline ended is a lower bound: a short
+%% one must not make the server look fast, a long one counts.
+a_call_cut_short_is_a_lower_bound() ->
+    application:set_env(yuzu_gw, upstream_register_concurrency, 1),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    teach(1000),
+    _ = [begin {ok, P} = ask(30000), ok = yuzu_gw_upstream_regulator:cut_short(P) end
+         || _ <- lists:seq(1, 200)],
+    Holders = busy(11),
+    ?assertMatch({error, {overloaded, _}}, ask(21000)),
     kill(Holders).
 
 %% A caller with a very short deadline is refused for almost any queue, so it
@@ -497,7 +570,39 @@ busy_at(PaceMs, N) ->
 %% The queue as long as callers with an agent's deadline make it at this pace:
 %% the next one is refused.
 full_at(PaceMs) ->
-    busy_at(PaceMs, 15000 div PaceMs - 1).
+    teach(PaceMs),
+    fill().
+
+%% Add callers until one is refused. Not a computed number: the pace is a
+%% measured time, longer on a loaded machine.
+fill() -> fill([]).
+
+fill(Pids) ->
+    Self = self(),
+    Pid = spawn(fun() ->
+                        case ask(30000) of
+                            {ok, _}    -> timer:sleep(60000);
+                            {error, _} -> Self ! {refused, self()}
+                        end
+                end),
+    case joined(Pid, length(Pids) + 1, erlang:monotonic_time(millisecond) + 5000) of
+        true  -> fill([Pid | Pids]);
+        false -> Pids
+    end.
+
+%% Whether Pid is the Nth that holds or waits for a permit; false: refused.
+joined(Pid, N, Deadline) ->
+    receive
+        {refused, Pid} -> false
+    after 1 ->
+        #{register := #{held := H, waiting := W}} = yuzu_gw_upstream_regulator:snapshot(),
+        case H + W >= N of
+            true  -> true;
+            false ->
+                ?assert(erlang:monotonic_time(millisecond) < Deadline),
+                joined(Pid, N, Deadline)
+        end
+    end.
 
 kill(Pids) ->
     [exit(P, kill) || P <- Pids],
