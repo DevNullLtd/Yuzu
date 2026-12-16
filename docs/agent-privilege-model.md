@@ -183,7 +183,7 @@ This section matters as much as the positive grants — it documents the privile
 | Privilege | Platform | Why NOT granted |
 |---|---|---|
 | Generic `ALL=(ALL)` sudo | macOS, Linux | Makes the audit surface infinite. Every privileged operation must be itemized. |
-| `SeDebugPrivilege` | Windows | Effective full-system access via process token theft. Reserved for LocalSystem and a small set of debug tools. |
+| `SeDebugPrivilege` | Windows | Effective full-system access via process token theft. Reserved for LocalSystem and a small set of debug tools. The Windows descriptor listing enables no privilege ([the handle-duplication right](#descriptor-listing-on-windows-the-handle-duplication-right)). |
 | `SeLoadDriverPrivilege` | Windows | Drivers run in kernel mode. The agent stays user-mode; if a plugin ever needs kernel-mode telemetry, it goes through ETW, not a custom driver. |
 | `SeImpersonatePrivilege` | Windows | Lets the agent impersonate any logged-in user. Not held and not needed: the per-session helper is started by Task Scheduler and its pipe is authenticated by the pipe's access list and the client's session id, with no `ImpersonateNamedPipeClient` (ADR-3003, Update of 2026-11-28). It is not reserved for the helper; do not add it. |
 | `SeTakeOwnershipPrivilege` | Windows | Agent should never seize files. If a plugin needs to write a file the agent doesn't own, that's a configuration problem, not a privilege problem. |
@@ -245,6 +245,17 @@ What it does not defend against:
 - **A copy of the whole device carries the key.** A full disk image, a virtual machine clone or a restore from backup holds `tag.key`; on Windows the DPAPI wrap stops it unwrapping on a different machine, and on a restore to the same machine it does not stop anything. ADR-3019 D10 accepts this: a copied key proves nothing on its own, and a tag is relied on only together with a continuity record.
 - **An administrator of the device.** A process running as the agent's account, SYSTEM or an administrator reads the key (ADR-3019 D12).
 - **Loss.** A damaged or foreign file answers `unavailable` and no key exists until the file is dealt with; an absent file gets a new key, and every tag made under the lost key then answers `mismatch`. In both cases the index treats every tag as a lead and rehashes (ADR-3019 D10). Recovery is `TagKey::rotate`, the only call that replaces an existing key file: it steps the generation 0, 1, 2, 3 and wraps to 0, and uses 0 when the file it replaces cannot be decoded. No operator command or plugin calls it in this build.
+
+### Descriptor listing on Windows: the handle-duplication right
+
+`yuzu::agent::read_open_descriptors` (ADR-3012) lists a process's File handles by duplicating each one into the agent. No plugin calls it in this build.
+
+- **One translation unit.** `agents/core/src/open_descriptor_read_win.cpp` is the only source under `agents/` that asks for the duplication right or duplicates a handle out of another process; `tests/test_open_descriptors_lexical.py` holds that.
+- **Two process rights.** `OpenProcess` with `PROCESS_DUP_HANDLE` and `PROCESS_QUERY_LIMITED_INFORMATION` only, not inheritable. The first is strong: its holder can duplicate the target's own process handle and so gain full access to the process.
+- **A duplicate with no access.** `DuplicateHandle` asks for no access rights and no inheritance. The agent asks the duplicate for its device type, standard information and name, and reads nothing through it.
+- **How long a duplicate lives.** It is closed as soon as its queries answer. A query that does not answer within 250 ms leaves its probe thread parked, holding the duplicate, until the operating system answers or the agent exits; at most 32 threads are parked across listings. The duplicate keeps the object open, so the object's last close can then happen in the agent.
+- **No privilege is enabled or adjusted** by the code. A process the account may not open reads `refused`.
+- **What was measured.** On one host (2026-12-16, Windows 11 x64), an administrator token with the debug privilege was refused 15 to 19 processes, and a restricted, medium-integrity token of the same account 152 to 159. LocalSystem, which the service runs as today (#1442), and a separate non-administrator account were not measured.
 
 ---
 
