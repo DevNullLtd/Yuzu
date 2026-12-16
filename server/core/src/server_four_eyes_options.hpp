@@ -28,7 +28,9 @@ inline void register_four_eyes_options(CLI::App& app, Config& cfg) {
     app.add_flag(std::string{kFourEyesMandatoryFlag}, cfg.four_eyes_mandatory,
                  "PREVIEW, do not enable in production. Require a second person's approval for "
                  "every action that changes a device. This build has no way to approve one yet, "
-                 "so with this on every such action is refused. Turning it on is recorded in the "
+                 "so with this on every such action is refused, except three system pushes "
+                 "(__guard__.push_rules, asset_tags.sync, __sync__.settings; see "
+                 "docs/user-manual/four-eyes.md). Turning it on is recorded in the "
                  "database; a later start without it refuses to start unless "
                  "--four-eyes-acknowledge-disable is also given.")
         ->envname(std::string{kFourEyesMandatoryEnv});

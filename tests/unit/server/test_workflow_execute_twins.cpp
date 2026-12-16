@@ -2440,6 +2440,13 @@ TEST_CASE("POST /api/v1/workflows/{id}/execute: the precheck answers the two fou
         CHECK_FALSE(at_path(j, "/error/remediation").get<std::string>().empty());
         CHECK_FALSE(r.fx.dispatched_anything());
         CHECK_FALSE(r.fx.engine_called);
+        // The one audit row is a `workflow.execute` `denied` row naming the reason (never the
+        // generic `dispatch_denied`), so the cause is in the evidence as well as the response.
+        REQUIRE(r.audit_actions.size() == 1);
+        CHECK(r.audit_actions[0] == "workflow.execute");
+        CHECK(r.audit_results[0] == "denied");
+        REQUIRE(r.fx.audit_details.size() == 1);
+        CHECK(r.fx.audit_details[0].find(std::string("reason=") + row.token) != std::string::npos);
     }
 }
 

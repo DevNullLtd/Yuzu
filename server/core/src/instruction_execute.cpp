@@ -21,7 +21,9 @@ namespace yuzu::server::instruction_execute {
 
 namespace {
 
-constexpr int kRetryAfterMs = 5000;
+// The shared retry hint (`dispatch_zero_reach.hpp`): a retryable denial and every other retryable
+// answer here carry the same 5 s.
+constexpr int kRetryAfterMs = static_cast<int>(kRetryableDenialRetryAfterMs);
 
 /// A kMisconfigured, kClassifierUnavailable or kApprovalUnavailable refusal is a SERVER defect (a
 /// required port was never wired at boot): it does not clear by itself, so it carries NO retry

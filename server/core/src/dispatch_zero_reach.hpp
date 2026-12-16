@@ -220,8 +220,8 @@ enum class ZeroReachCause {
     return false;
 }
 
-/// The retry hint (ms) a retryable chokepoint denial carries on every surface that has no hint of
-/// its own: the surface pairs it with `zero_reach_denial(reason).retryable`, so a failed read (a
+/// The retry hint (ms) a retryable chokepoint denial carries on every REST, MCP and workflow
+/// surface: the surface pairs it with `zero_reach_denial(reason).retryable`, so a failed read (a
 /// secret, the four-eyes state) says when to try again and a refusal no retry can lift says
 /// nothing. The same 5 s as every other retryable zero-reach cause above.
 inline constexpr std::int64_t kRetryableDenialRetryAfterMs = 5000;

@@ -9134,6 +9134,12 @@ TEST_CASE("POST /api/product-packs (fjarvis-3): a refusal by the dispatch gate i
         CHECK(body.find(kGrantWording) == std::string::npos);
         CHECK(body.find("switched off") != std::string::npos);
     }
+    SECTION("second_person_required") {
+        const auto body = post_refused("second_person_required");
+        CHECK(body.find(kGrantWording) == std::string::npos);
+        CHECK(body.find("needs a second person's approval") != std::string::npos);
+        CHECK(body.find("four-eyes is enforcing") != std::string::npos);
+    }
     SECTION("unclassified") {
         const auto body = post_refused("unclassified");
         CHECK(body.find(kGrantWording) == std::string::npos);

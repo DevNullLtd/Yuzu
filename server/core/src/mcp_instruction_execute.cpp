@@ -211,7 +211,8 @@ Rendered render_outcome(const Outcome& o, const std::string& cid) {
                          {"plugin", z->plugin},
                          {"action", z->action},
                          {"message", message},
-                         {"retry_after_ms", retry ? nlohmann::json(5000) : nlohmann::json(nullptr)},
+                         {"retry_after_ms", retry ? nlohmann::json(kRetryableDenialRetryAfterMs)
+                                : nlohmann::json(nullptr)},
                          {"agents_quarantined", z->agents_quarantined},
                          {"agents_unknown_plugin", z->agents_unknown_plugin},
                          {"agents_kill_switched_os", z->agents_kill_switched_os}};

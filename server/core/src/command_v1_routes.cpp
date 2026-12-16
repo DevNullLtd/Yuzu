@@ -29,7 +29,9 @@ namespace yuzu::server::command_v1 {
 
 namespace {
 
-constexpr std::int64_t kRetryAfterMs = 5000;
+// The shared retry hint (`dispatch_zero_reach.hpp`): a retryable denial and every other retryable
+// answer on this route carry the same 5 s.
+constexpr std::int64_t kRetryAfterMs = kRetryableDenialRetryAfterMs;
 
 [[nodiscard]] std::string lowered(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(),

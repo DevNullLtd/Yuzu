@@ -327,6 +327,24 @@ TEST_CASE("four-eyes state: a flag-off server enforces once another turns the ro
     CHECK(off->mode() == FourEyesMode::Enforcing);
 }
 
+TEST_CASE("four-eyes state: transition(on) answers AlreadySet when another server turned the row on "
+          "first",
+          "[pg][store][four_eyes]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx{db.dsn()};
+    auto a = fx.make(false, false, nullptr);
+    REQUIRE_FALSE(a->boot().has_value()); // A booted with the row absent: it serves, not enforcing
+    CHECK(a->mode() == FourEyesMode::NotEnforcing);
+    auto b = fx.make(true, false, nullptr);
+    REQUIRE_FALSE(b->boot().has_value()); // B turns the row on
+    REQUIRE(row_state(fx.pool) == "true");
+    // A has not re-read yet; its own transition finds the row already on, writes nothing, and its
+    // view is in step with the row.
+    CHECK(a->transition(true, "test") == FourEyesTransitionResult::AlreadySet);
+    CHECK(a->mode() == FourEyesMode::Enforcing);
+    CHECK(audit_rows(fx.pool, "four_eyes.enabled") == 1);
+}
+
 TEST_CASE("four-eyes state: failed re-reads keep the last-known value, then enforce, then "
           "recover",
           "[pg][store][four_eyes]") {
@@ -560,6 +578,25 @@ TEST_CASE("four-eyes state: after a failed read the thread retries on the short 
     s->stop();
 }
 
+TEST_CASE("four-eyes state: the thread reads once at once, not after a full period",
+          "[pg][store][four_eyes]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx{db.dsn()};
+    // Both periods are an hour: only a read made at thread start can move the state in the test.
+    // No boot() here, so no read has succeeded and the state reads as unknown.
+    auto options = fast_options(false);
+    options.refresh_every = std::chrono::hours{1};
+    options.retry_after_failure = std::chrono::hours{1};
+    auto s = fx.make_with(options, nullptr);
+    REQUIRE(s->mode() == FourEyesMode::StateUnknown);
+    s->start();
+    const auto deadline = Clock::now() + 5s;
+    while (Clock::now() < deadline && s->mode() == FourEyesMode::StateUnknown)
+        std::this_thread::sleep_for(10ms);
+    CHECK(s->mode() == FourEyesMode::NotEnforcing); // the row is absent, so off
+    s->stop();
+}
+
 TEST_CASE("four-eyes state: a refresh after stop writes nothing", "[pg][store][four_eyes]") {
     YUZU_REQUIRE_PG_DB(db);
     Fx fx{db.dsn()};
@@ -579,6 +616,18 @@ bool try_exec(PGconn* conn, const char* sql) {
     return r.ok();
 }
 
+/// The SQLSTATE of a failed statement, or an empty string when it succeeded.
+std::string failed_sqlstate(PGconn* conn, const char* sql) {
+    auto r = pg::exec_params(conn, sql, std::vector<std::string>{});
+    if (r.ok())
+        return {};
+    const char* s = PQresultErrorField(r.get(), PG_DIAG_SQLSTATE);
+    return s != nullptr ? s : "?";
+}
+
+/// integrity_constraint_violation: what the guard raises.
+constexpr const char* kGuardSqlState = "23000";
+
 } // namespace
 
 TEST_CASE("four-eyes state: the database guard refuses a direct SQL turn-off, delete and truncate",
@@ -596,9 +645,10 @@ TEST_CASE("four-eyes state: the database guard refuses a direct SQL turn-off, de
     PGconn* c = lease.get();
     // A turn-off, a delete and a truncate that do not go through the transition are refused, and
     // the row is unchanged.
-    CHECK_FALSE(try_exec(c, "UPDATE approval_manager.four_eyes_state SET enforcing = false"));
-    CHECK_FALSE(try_exec(c, "DELETE FROM approval_manager.four_eyes_state"));
-    CHECK_FALSE(try_exec(c, "TRUNCATE approval_manager.four_eyes_state"));
+    CHECK(failed_sqlstate(c, "UPDATE approval_manager.four_eyes_state SET enforcing = false") ==
+          kGuardSqlState);
+    CHECK(failed_sqlstate(c, "DELETE FROM approval_manager.four_eyes_state") == kGuardSqlState);
+    CHECK(failed_sqlstate(c, "TRUNCATE approval_manager.four_eyes_state") == kGuardSqlState);
     CHECK(row_state(fx.pool) == "true");
     // The same statements with some other setting value are refused too.
     CHECK(try_exec(c, "BEGIN"));
@@ -646,6 +696,10 @@ TEST_CASE("four-eyes state: the database guard allows a write that does not turn
     // An absent row: a delete finds nothing and is allowed.
     exec(fx.pool, "DELETE FROM approval_manager.four_eyes_state");
     // An insert and an off row: an off-to-on write and a delete of an off row are allowed.
+    exec(fx.pool, "INSERT INTO approval_manager.four_eyes_state (id, enforcing, since_ms) "
+                  "VALUES (1, false, 1)");
+    exec(fx.pool, "DELETE FROM approval_manager.four_eyes_state"); // an off row may be deleted
+    CHECK(row_state(fx.pool) == "<none>");
     exec(fx.pool, "INSERT INTO approval_manager.four_eyes_state (id, enforcing, since_ms) "
                   "VALUES (1, false, 1)");
     exec(fx.pool, "UPDATE approval_manager.four_eyes_state SET enforcing = true");

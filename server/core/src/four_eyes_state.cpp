@@ -157,7 +157,11 @@ FourEyesTransitionResult FourEyesState::transition(bool to_on, std::string_view 
                                     " changed_by=" + std::string(changed_by)});
     });
     if (!committed) {
-        spdlog::error("four-eyes: turning the durable state {} failed; nothing was committed",
+        // A failure before the commit changed nothing; a failure AT the commit cannot tell, so the
+        // outcome is not claimed. A restart (or the next refresh) reads the row again.
+        spdlog::error("four-eyes: turning the durable state {} failed; it may not have been "
+                      "committed (a failure at the commit itself cannot tell), and the next read "
+                      "of the row shows which",
                       to_on ? "on" : "off");
         return FourEyesTransitionResult::Failed;
     }
@@ -284,12 +288,20 @@ void FourEyesState::start() {
     stop_requested_ = false;
     thread_ = std::thread([this] {
         std::unique_lock lk(thread_mu_);
+        // The first read comes at once, not after a full period: the thread starts in run(),
+        // possibly long after the constructor's own read, and a wait first would leave the state
+        // aging toward the stale limit in that gap.
+        bool first = true;
         while (!stop_requested_) {
-            // The normal period, or the shorter one while the last read failed.
-            const auto wait = decide_next_wait(last_read_ok_.load(std::memory_order_acquire),
-                                               options_.refresh_every, options_.retry_after_failure);
-            if (thread_cv_.wait_for(lk, wait, [this] { return stop_requested_; }))
-                break;
+            if (!first) {
+                // The normal period, or the shorter one while the last read failed.
+                const auto wait = decide_next_wait(last_read_ok_.load(std::memory_order_acquire),
+                                                   options_.refresh_every,
+                                                   options_.retry_after_failure);
+                if (thread_cv_.wait_for(lk, wait, [this] { return stop_requested_; }))
+                    break;
+            }
+            first = false;
             lk.unlock();
             try {
                 YUZU_ASSERT_BACKGROUND_JOB("four_eyes_state.refresh"); // WS-10 ReplicaSafe (per-replica)

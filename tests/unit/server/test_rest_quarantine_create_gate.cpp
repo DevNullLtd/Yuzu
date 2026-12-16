@@ -212,6 +212,9 @@ struct Rig {
     FakeSteady steady; // the reconciler's monotonic clock; settle() advances it, nothing waits
 
     RestApiV1::AuthorizeDispatchFn authorize_dispatch;
+    // The four-eyes mode the authorize closure hands the chokepoint (what ServerImpl's
+    // `four_eyes_mode()` supplies); read per call, so a case sets it after construction.
+    FourEyesMode four_eyes{FourEyesMode::NotEnforcing};
     detail::KillSwitchFn kill_switch; // empty = unwired (legacy-open), as server.cpp without a store
     // The held-open budget the DELETE route's reply wait leases from (`SseSurface::kLiveRead`),
     // with the default global cap. Declared before the sink so it outlives the route handlers.
@@ -263,7 +266,8 @@ struct Rig {
                 caps, caller, plugin, action,
                 [this](std::string_view principal, std::string_view securable, authz::Operation op) {
                     return has_permission(principal, securable, op);
-                });
+                },
+                /*parameters=*/nullptr, four_eyes);
             if (!decision)
                 return decision;
             if (auto os_set = detail::kill_switch_denial(*decision, kill_switch); !os_set)
@@ -744,6 +748,67 @@ TEST_CASE("quarantine create gate (b): a non-admin under RBAC off is refused app
     REQUIRE(rig.leader_tick());
     CHECK(rig.drain().empty());
     CHECK(rig.sent_log.empty());
+}
+
+TEST_CASE("quarantine create gate (four-eyes): create and release are refused by cause, the state "
+          "read failure retryable, no record changes and nothing is sent",
+          "[rest][quarantine][authz][dispatch][integration][pg][four_eyes]") {
+    struct Row {
+        FourEyesMode mode;
+        int status;
+        const char* token;
+        bool retryable;
+    };
+    const Row rows[] = {
+        {FourEyesMode::Enforcing, 403, "second_person_required", false},
+        {FourEyesMode::StateUnknown, 500, "four_eyes_state_unknown", true},
+    };
+    for (const auto& row : rows) {
+        INFO(row.token);
+        YUZU_REQUIRE_PG_DB_TPL(db, create_gate_tpl);
+        Rig rig(db.dsn());
+        REQUIRE(rig.elector.try_acquire());
+        rig.set_rbac(false);
+        rig.as_admin("root"); // every grant held: only four-eyes refuses
+        rig.four_eyes = row.mode;
+
+        auto create = rig.post();
+        REQUIRE(create);
+        INFO(create->body);
+        CHECK(create->status == row.status);
+        auto err = err_of(create->body);
+        CHECK(err.value("reason", std::string()) == row.token);
+        CHECK_FALSE(err.contains("permission"));
+        if (row.retryable)
+            CHECK(err["retry_after_ms"] == 5000);
+        else
+            CHECK(err["retry_after_ms"].is_null());
+        CHECK(rig.audit_detail("quarantine.enable/denied") ==
+              std::string("reason=") + row.token + " securable=Security");
+        CHECK(rig.quarantined_count() == 0);
+        CHECK(rig.sent_log.empty());
+
+        // A release is the same gate for the pair firewall.release: quarantine the device while
+        // four-eyes is off, then ask for the release while it is not.
+        rig.four_eyes = FourEyesMode::NotEnforcing;
+        auto created = rig.post();
+        REQUIRE(created);
+        REQUIRE(created->status == 201);
+        const auto sent_before = rig.sent_log.size();
+        rig.four_eyes = row.mode;
+        auto release = rig.del();
+        REQUIRE(release);
+        INFO(release->body);
+        CHECK(release->status == row.status);
+        err = err_of(release->body);
+        CHECK(err.value("reason", std::string()) == row.token);
+        if (row.retryable)
+            CHECK(err["retry_after_ms"] == 5000);
+        else
+            CHECK(err["retry_after_ms"].is_null());
+        CHECK(rig.quarantined_count() == 1); // the record is untouched
+        CHECK(rig.sent_log.size() == sent_before); // no firewall.release was sent
+    }
 }
 
 TEST_CASE("quarantine create gate (c): RBAC on, a non-admin holding Security:Execute through a "

@@ -139,7 +139,8 @@ struct FourEyesRowRead {
 enum class FourEyesTransitionResult : uint8_t {
     Changed,    ///< the row and its critical audit row were committed
     AlreadySet, ///< the row already held the target value; nothing written
-    Failed,     ///< nothing committed (no connection, a statement or the audit row failed)
+    Failed,     ///< did not complete (no connection, a statement or the audit row failed); a failure at
+                ///< the COMMIT itself leaves the outcome unknown, so read the row to know
 };
 
 class FourEyesState {
@@ -176,10 +177,14 @@ public:
     /// thread and by tests.
     void refresh();
 
-    /// Starts / stops the background refresh thread (every `refresh_every`, or
-    /// `retry_after_failure` while the last read failed). `start` does nothing when the thread
-    /// is already running. `stop` joins, is idempotent and may be called before `start`; the
-    /// destructor calls it. The server starts the thread in `run()`, never in its constructor.
+    /// Starts / stops the background refresh thread: one read at once, then every
+    /// `refresh_every`, or `retry_after_failure` while the last read failed. `start` does
+    /// nothing when the thread is already running. `stop` joins, is idempotent and may be called
+    /// before `start`; the destructor calls it. The server starts the thread in `run()`, never in
+    /// its constructor. `start` and `stop` must not race each other (one owner calls both, or
+    /// the caller serialises them: the server does, under `lifecycle_mu_`): a `start` that
+    /// overlaps a `stop` can clear the stop request the old thread has not yet seen. Two
+    /// concurrent `stop` calls are safe.
     void start();
     void stop();
 
