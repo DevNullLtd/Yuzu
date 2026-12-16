@@ -323,7 +323,7 @@ could not resolve, so both of its probes failed); they were not used for any cla
    and a graceful stop of a DNS-addressed gateway about 16 s (the Failover table; no graceful stop was run behind a VIP).
    No agent log in any of the 45 runs contains the gateway's "the gateway is busy" refusal. But the gateway
    returns that only when its register wait queue is full (10,000 entries by default), which a fleet of 300
-   agents cannot fill, so its absence says nothing about capacity. What the data show is the time to recover,
+   agents cannot fill, so its absence says nothing about capacity. (A later single-run control, `ws13-0-refusal-positive-control.md`, showed that the `overloaded` refusal, and only that one of the gateway's five retryable refusals, reaches an agent log when a gateway refuses. It does not detect the other four texts, does not show that the logs of these 45 runs are complete, and says nothing about capacity.) What the data show is the time to recover,
    with registration peaks up to 28 per second at 300 agents.
 
 10. **After the agent-port-only fault, commands to agents that had re-attached elsewhere were sometimes lost
@@ -360,7 +360,7 @@ could not resolve, so both of its probes failed); they were not used for any cla
      `yuzu_gw_upstream_circuit_transitions_total` and the victim's `/readyz` once a second, to see whether
      the breaker opens and a VIP ejects the node (finding 4); a later single run (`ws13-0-f3-dropped-upstream-100-agents.md`) partly did this (features on, churn, about 1.3 s sampling; a VIP ejection inferred, not sampled) and saw the breaker open at +14 s;
   3. a positive control for refusals: lower the gateway's register queue limit (`upstream_register_queue_max`)
-     until "the gateway is busy" is produced and appears in an agent log, then repeat a kill (finding 9);
+     until "the gateway is busy" is produced and appears in an agent log, then repeat a kill (finding 9); done once, on a single kill with a one-permit (concurrency 1, queue 0) gateway, in `ws13-0-refusal-positive-control.md`;
   4. an H7 control that proves the management address was the only difference;
   5. a re-run of the early-harness runs on the corrected clock, to replace the corrections described above;
   6. the finding 10 experiment, with the management address on a node other than the victim, repeated
