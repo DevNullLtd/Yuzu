@@ -204,7 +204,8 @@ filesystem mounted at the same place) has its entries removed by row and is walk
   the wait for a stalled listing, stamp, hash, mount table read or free-space probe within two seconds. The
   store's own calls wait for the store lock and run their statements under a 30 s deadline (the integrity check
   of an open under 120 s plus 120 s for each GiB of the file, so agent start-up can wait that long on a large
-  store on a slow disk), and a shutdown interrupts them, ends a wait for another connection's lock and
+  store on a slow disk). A shutdown interrupts the store calls, but not the open's integrity check; it ends
+  a wait for another connection's lock and
   closes without folding the log back. File and database calls on a disk that never answers are not
   time-limited per call (ADR-3019 D6): a read, write, sync or file lock inside SQLite, the file checks of an
   open and the close of the store wait for the disk. A shutdown waiting on one ends at the agent's shutdown
