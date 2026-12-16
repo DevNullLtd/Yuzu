@@ -166,6 +166,12 @@ struct Fixture {
     }
 };
 
+/// The error of a result, or kCount when it holds a value: a wrong success fails the check instead
+/// of aborting in `.error()`.
+template <class T> Err error_of(const std::expected<T, Err>& result) {
+    return result ? Err::kCount : result.error();
+}
+
 std::string str(std::span<const std::uint8_t> bytes) {
     return std::string{bytes.begin(), bytes.end()};
 }
@@ -248,14 +254,14 @@ TEST_CASE("connection store: a store that did not open refuses everything",
     CHECK(codec.registered_columns().empty());
 
     const auto spec = spec_for(AuthScheme::None);
-    CHECK(store.create(spec, std::nullopt).error() == Err::StoreUnavailable);
-    CHECK(store.update(1, spec, std::nullopt).error() == Err::StoreUnavailable);
-    CHECK(store.set_paused(1, true).error() == Err::StoreUnavailable);
-    CHECK(store.remove(1).error() == Err::StoreUnavailable);
+    CHECK(error_of(store.create(spec, std::nullopt)) == Err::StoreUnavailable);
+    CHECK(error_of(store.update(1, spec, std::nullopt)) == Err::StoreUnavailable);
+    CHECK(error_of(store.set_paused(1, true)) == Err::StoreUnavailable);
+    CHECK(error_of(store.remove(1)) == Err::StoreUnavailable);
     CHECK(count("store_not_open") == 0); // writes are not reads
-    CHECK(store.get(1).error() == Err::StoreUnavailable);
-    CHECK(store.list().error() == Err::StoreUnavailable);
-    CHECK(store.open_credential(Connection{}).error() == Err::StoreUnavailable);
+    CHECK(error_of(store.get(1)) == Err::StoreUnavailable);
+    CHECK(error_of(store.list()) == Err::StoreUnavailable);
+    CHECK(error_of(store.open_credential(Connection{})) == Err::StoreUnavailable);
     CHECK(count("store_not_open") == 3);
 }
 
@@ -350,15 +356,15 @@ TEST_CASE("connection store[pg]: a refused write stores nothing", "[pg][outbound
     const CredentialInput spaced{as_bytes(""), as_bytes("t k")};
     auto bad = spec;
     bad.host = "10.0.0.1";
-    CHECK(f.store->create(bad, good).error() == Err::DestinationRefused);
-    CHECK(f.store->create(spec, std::nullopt).error() == Err::CredentialRequired);
-    CHECK(f.store->create(spec, spaced).error() == Err::BadCredential);
-    CHECK(f.store->create(spec_for(AuthScheme::None), good).error() == Err::CredentialNotWanted);
+    CHECK(error_of(f.store->create(bad, good)) == Err::DestinationRefused);
+    CHECK(error_of(f.store->create(spec, std::nullopt)) == Err::CredentialRequired);
+    CHECK(error_of(f.store->create(spec, spaced)) == Err::BadCredential);
+    CHECK(error_of(f.store->create(spec_for(AuthScheme::None), good)) == Err::CredentialNotWanted);
     CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "0");
 
     const auto id = f.create(spec);
-    CHECK(f.store->update(id, bad, good).error() == Err::DestinationRefused);
-    CHECK(f.store->update(id, spec, spaced).error() == Err::BadCredential);
+    CHECK(error_of(f.store->update(id, bad, good)) == Err::DestinationRefused);
+    CHECK(error_of(f.store->update(id, spec, spaced)) == Err::BadCredential);
     CHECK(f.get(id).spec == spec);
 }
 
@@ -367,10 +373,10 @@ TEST_CASE("connection store[pg]: the slug is unique and cannot change",
     Fixture f;
     const auto spec = spec_for(AuthScheme::None, "one");
     const auto id = f.create(spec);
-    CHECK(f.store->create(spec, std::nullopt).error() == Err::SlugTaken);
+    CHECK(error_of(f.store->create(spec, std::nullopt)) == Err::SlugTaken);
     auto renamed = spec;
     renamed.slug = "two";
-    CHECK(f.store->update(id, renamed, std::nullopt).error() == Err::SlugImmutable);
+    CHECK(error_of(f.store->update(id, renamed, std::nullopt)) == Err::SlugImmutable);
     CHECK(f.get(id).spec.slug == "one");
     CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection_definition") == "2");
 }
@@ -382,7 +388,7 @@ TEST_CASE("connection store[pg]: the store holds at most kMaxConnections",
           "SELECT 's' || g, 'h.example', 443, 'none' FROM generate_series(1, " +
           std::to_string(kMaxConnections - 1) + ") g");
     f.create(spec_for(AuthScheme::None, "last"));
-    CHECK(f.store->create(spec_for(AuthScheme::None, "over"), std::nullopt).error() ==
+    CHECK(error_of(f.store->create(spec_for(AuthScheme::None, "over"), std::nullopt)) ==
           Err::TooManyConnections);
     const auto listed = f.store->list();
     REQUIRE(listed.has_value());
@@ -406,9 +412,9 @@ TEST_CASE("connection store[pg]: the allowed list is replaced with the row, or n
           "EXECUTE FUNCTION public.refuse_insert()");
     auto broken = spec;
     broken.host = "other.example.com";
-    CHECK(f.store->update(id, broken, std::nullopt).error() == Err::DbError);
+    CHECK(error_of(f.store->update(id, broken, std::nullopt)) == Err::DbError);
     CHECK(f.get(id).spec == next);
-    CHECK(f.store->create(spec_for(AuthScheme::None, "second"), std::nullopt).error() ==
+    CHECK(error_of(f.store->create(spec_for(AuthScheme::None, "second"), std::nullopt)) ==
           Err::DbError);
     CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "1");
 }
@@ -428,11 +434,11 @@ TEST_CASE("connection store[pg]: pause, resume, remove and a missing id",
     const auto snapshot = f.get(id);
     REQUIRE(f.store->remove(id).has_value());
     CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection_definition") == "0");
-    CHECK(f.store->get(id).error() == Err::NotFound);
-    CHECK(f.store->set_paused(id, true).error() == Err::NotFound);
-    CHECK(f.store->remove(id).error() == Err::NotFound);
-    CHECK(f.store->update(id, spec_for(AuthScheme::None), std::nullopt).error() == Err::NotFound);
-    CHECK(f.store->open_credential(snapshot).error() == Err::NotFound);
+    CHECK(error_of(f.store->get(id)) == Err::NotFound);
+    CHECK(error_of(f.store->set_paused(id, true)) == Err::NotFound);
+    CHECK(error_of(f.store->remove(id)) == Err::NotFound);
+    CHECK(error_of(f.store->update(id, spec_for(AuthScheme::None), std::nullopt)) == Err::NotFound);
+    CHECK(error_of(f.store->open_credential(snapshot)) == Err::NotFound);
     const auto listed = f.store->list();
     REQUIRE(listed.has_value());
     CHECK(listed->empty());
@@ -489,13 +495,13 @@ TEST_CASE("connection store[pg]: a change of destination needs the credential ag
     auto none = next;
     none.auth = AuthScheme::None;
     none.api_key_header = "";
-    CHECK(f.store->update(id, none, CredentialInput{as_bytes(""), as_bytes("x")}).error() ==
+    CHECK(error_of(f.store->update(id, none, CredentialInput{as_bytes(""), as_bytes("x")})) ==
           Err::CredentialNotWanted);
     REQUIRE(f.store->update(id, none, std::nullopt).has_value());
     CHECK(f.value("SELECT (credential IS NULL)::int FROM outbound_connection_store.connection") ==
           "1");
     CHECK(f.open_error(id) == Err::CredentialUnavailable);
-    CHECK(f.store->update(id, next, std::nullopt).error() == Err::CredentialRequired);
+    CHECK(error_of(f.store->update(id, next, std::nullopt)) == Err::CredentialRequired);
 }
 
 TEST_CASE("connection store[pg]: an opened credential holds the exact bytes",
@@ -531,15 +537,15 @@ TEST_CASE("connection store[pg]: a snapshot that no longer matches the row is Ch
     const auto id = f.create(spec);
     const auto before = f.get(id);
     REQUIRE(f.store->set_paused(id, true).has_value());
-    CHECK(f.store->open_credential(before).error() == Err::Changed);
+    CHECK(error_of(f.store->open_credential(before)) == Err::Changed);
     REQUIRE(f.store->set_paused(id, false).has_value());
     CHECK(f.store->open_credential(before).has_value());
     spec.allowed = {{"example_api", "ping"}};
     REQUIRE(f.store->update(id, spec, std::nullopt).has_value());
-    CHECK(f.store->open_credential(before).error() == Err::Changed);
+    CHECK(error_of(f.store->open_credential(before)) == Err::Changed);
     auto forged = f.get(id);
     forged.spec.host = "other.example.com";
-    CHECK(f.store->open_credential(forged).error() == Err::Changed);
+    CHECK(error_of(f.store->open_credential(forged)) == Err::Changed);
 }
 
 TEST_CASE("connection store[pg]: a credential does not follow an edited row",
@@ -642,14 +648,13 @@ TEST_CASE("connection store[pg]: a sealed plaintext of the wrong shape is unavai
 TEST_CASE("connection store[pg]: without an initialised codec no credential is written",
           "[pg][outbound_connection]") {
     Fixture f{/*init_codec=*/false};
-    CHECK(f.store
-              ->create(spec_for(AuthScheme::BearerStatic),
-                       CredentialInput{as_bytes(""), as_bytes("tok")})
-              .error() == Err::StoreUnavailable);
+    CHECK(error_of(f.store->create(spec_for(AuthScheme::BearerStatic),
+                                   CredentialInput{as_bytes(""), as_bytes("tok")})) ==
+          Err::StoreUnavailable);
     CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "0");
     const auto id = f.create(spec_for(AuthScheme::None));
     auto spec = spec_for(AuthScheme::BearerStatic);
-    CHECK(f.store->update(id, spec, CredentialInput{as_bytes(""), as_bytes("tok")}).error() ==
+    CHECK(error_of(f.store->update(id, spec, CredentialInput{as_bytes(""), as_bytes("tok")})) ==
           Err::StoreUnavailable);
     CHECK(f.get(id).spec.auth == AuthScheme::None);
 }
@@ -680,13 +685,13 @@ TEST_CASE("connection store[pg]: a failing query is an error and is counted",
     const auto snapshot = f.get(id);
     f.sql("DROP TABLE outbound_connection_store.connection_definition;"
           "DROP TABLE outbound_connection_store.connection");
-    CHECK(f.store->get(id).error() == Err::DbError);
-    CHECK(f.store->list().error() == Err::DbError);
-    CHECK(f.store->open_credential(snapshot).error() == Err::DbError);
+    CHECK(error_of(f.store->get(id)) == Err::DbError);
+    CHECK(error_of(f.store->list()) == Err::DbError);
+    CHECK(error_of(f.store->open_credential(snapshot)) == Err::DbError);
     CHECK(f.degrades("query_error") == 3);
-    CHECK(f.store->set_paused(id, true).error() == Err::DbError);
-    CHECK(f.store->remove(id).error() == Err::DbError);
-    CHECK(f.store->update(id, snapshot.spec, std::nullopt).error() == Err::DbError);
+    CHECK(error_of(f.store->set_paused(id, true)) == Err::DbError);
+    CHECK(error_of(f.store->remove(id)) == Err::DbError);
+    CHECK(error_of(f.store->update(id, snapshot.spec, std::nullopt)) == Err::DbError);
     const auto created = f.store->create(spec_for(AuthScheme::None, "after"), std::nullopt);
     REQUIRE_FALSE(created.has_value());
     CHECK(created.error() == Err::DbError);
@@ -698,9 +703,9 @@ TEST_CASE("connection store[pg]: no connection within the bound is StoreUnavaila
     Fixture f{true, 1};
     const auto held = f.pool->try_acquire_for(std::chrono::seconds(5));
     REQUIRE(held);
-    CHECK(f.store->get(1).error() == Err::StoreUnavailable);
+    CHECK(error_of(f.store->get(1)) == Err::StoreUnavailable);
     CHECK(f.degrades("pool_acquire_timeout") == 1);
-    CHECK(f.store->set_paused(1, true).error() == Err::StoreUnavailable);
+    CHECK(error_of(f.store->set_paused(1, true)) == Err::StoreUnavailable);
     CHECK(f.degrades("pool_acquire_timeout") == 1);
 }
 
@@ -752,10 +757,9 @@ TEST_CASE("connection store[pg]: T-LEAK no credential byte in a row, a log line 
           "length(credential) - 1, get_byte(credential, length(credential) - 1) # 1) WHERE id = " +
           std::to_string(bearer));
     CHECK(f.open_error(bearer) == Err::CredentialUnavailable);
-    CHECK(f.store
-              ->create(spec_for(AuthScheme::Basic, "leak_basic"),
-                       CredentialInput{as_bytes(user), as_bytes(basic_secret)})
-              .error() == Err::SlugTaken);
+    CHECK(error_of(f.store->create(spec_for(AuthScheme::Basic, "leak_basic"),
+                                   CredentialInput{as_bytes(user), as_bytes(basic_secret)})) ==
+          Err::SlugTaken);
 
     const std::string rows =
         f.value("SELECT row_to_json(t)::text FROM outbound_connection_store.connection t") +
