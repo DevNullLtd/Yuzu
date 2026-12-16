@@ -156,7 +156,7 @@ private:
 void checkpoint(sqlite3* db, const std::atomic<bool>& abandoned, Checkpoint& shared) {
     // SQLite refuses a checkpoint inside a transaction; closing would roll it back anyway.
     if (!sqlite3_get_autocommit(db))
-        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr); // cutover-ok: a SQL transaction
     if (const Interruptible running{shared, db, abandoned})
         shared.rc =
             sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
