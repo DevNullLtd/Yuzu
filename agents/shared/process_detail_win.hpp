@@ -11,7 +11,8 @@
  * that handle's creation time equals the entry's. The owner is the SID of the process token's user,
  * as text; no account name is looked up. These four read `exited` when the open answers 87 or the
  * handle's creation time differs from the listed one; any other failed call reports that call's own
- * cause. Process state, controlling terminal and uids are `unsupported`.
+ * cause, except a failed `GetProcessInformation` machine-type query, which reads arch `unknown`.
+ * Process state, controlling terminal and uids are `unsupported`.
  * The offsets are the x64 layout. The snapshot is bounded at 64 MiB (`kMaxSystemProcessSnapshotBytes`,
  * less 64 KiB of headroom for processes that start meanwhile): a table the system reports as larger
  * is refused, never read in part.
