@@ -123,7 +123,7 @@ verified_firmlinks_of(const std::string& root, const yuzu::shared::MountTable& t
 /// for `/`, for every volume or for a root on the Data volume also carries the verified firmlinks when the bounded read
 /// answered them.
 std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root,
-                                                       const std::function<bool()>& /*stop*/) {
+                                                       const std::function<bool()>& /*stop*/, bool /*depth_limited*/) {
     auto table = fsw::read_mount_table(keep_for(root));
 #if defined(__APPLE__)
     if (table)

@@ -546,10 +546,11 @@ inline constexpr std::uint32_t kBusSd = 12;
 inline constexpr std::uint32_t kBusMmc = 13;
 
 /// Whether the volume's NTFS facts are worth asking: a whole-volume search of a fixed drive whose filesystem
-/// answered NTFS (`fs_name` is empty when it did not answer).
+/// answered NTFS (`fs_name` is empty when it did not answer), with no depth bound of the request's own
+/// (`depth_limited`): the depth gap is the walk's, and a shallow search reads no whole volume's records.
 [[nodiscard]] constexpr bool ntfs_source_candidate(std::uint32_t drive_type, std::string_view fs_name,
-                                                   bool root_is_volume_root) noexcept {
-    return root_is_volume_root && drive_type == kDriveFixed && fs_name == "NTFS";
+                                                   bool root_is_volume_root, bool depth_limited) noexcept {
+    return !depth_limited && root_is_volume_root && drive_type == kDriveFixed && fs_name == "NTFS";
 }
 
 /// The ONE rule that picks a unit's source: kNtfsEnumSource, or empty for the walk. A candidate whose facts
@@ -557,13 +558,13 @@ inline constexpr std::uint32_t kBusMmc = 13;
 /// names a device with no seek penalty on a bus that is reported and is not on the refused list. Media with a
 /// seek penalty, or that do not answer, are walked.
 [[nodiscard]] inline std::string_view enum_source_token(std::uint32_t drive_type, std::string_view fs_name,
-                                                        bool root_is_volume_root,
+                                                        bool root_is_volume_root, bool depth_limited,
                                                         const yuzu::agent::win::NtfsVolume& facts) noexcept {
     const bool answered =
         facts.status == yuzu::agent::BoundedStatus::Completed && facts.win_error == 0 && facts.ntfs;
     const bool refused_bus = facts.bus_type == kBusUnknown || facts.bus_type == kBus1394 || facts.bus_type == kBusUsb ||
                              facts.bus_type == kBusSd || facts.bus_type == kBusMmc;
-    return ntfs_source_candidate(drive_type, fs_name, root_is_volume_root) && answered &&
+    return ntfs_source_candidate(drive_type, fs_name, root_is_volume_root, depth_limited) && answered &&
                    facts.seek_penalty == yuzu::agent::win::SeekPenalty::none && !refused_bus
                ? kNtfsEnumSource
                : std::string_view{};

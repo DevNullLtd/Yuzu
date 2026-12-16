@@ -104,9 +104,11 @@ extern const Os kOs;
 extern const std::string_view kExceptionProvenance;
 
 /// `stop` is the agent-stop predicate (the one Boundaries::stop_requested carries); a reader that spends a budget
-/// polls it between its steps.
+/// polls it between its steps. `depth_limited` says the request bounds the walk's depth; only the Windows source
+/// rule reads it.
 [[nodiscard]] std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root,
-                                                                     const std::function<bool()>& stop);
+                                                                     const std::function<bool()>& stop,
+                                                                     bool depth_limited);
 [[nodiscard]] UnitLeg os_make_leg(const Unit& unit);
 [[nodiscard]] NtfsOps os_ntfs_ops(const Unit& unit);
 [[nodiscard]] bool os_draw_cursor_key(CursorKey& key) noexcept;

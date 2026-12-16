@@ -870,6 +870,7 @@ TEST_CASE("file_search driver: the governor limits map to the walk limits in one
     fsr::GovernorLimits small;
     small.max_entries = 7;
     small.max_rows = 3;
+    CHECK(walk_limits_for(defaults, 2).max_depth == 2); // the request's own bound
     const auto v = walk_limits_for(small);
     CHECK(v.max_entries == 7);
     CHECK(v.max_rows == 3);
@@ -2248,6 +2249,27 @@ std::string nest(Rig& rig, std::string base, std::size_t levels, const std::stri
 }
 
 } // namespace
+
+TEST_CASE("file_search driver: a request's regex and max_depth steer the walk; nothing past the depth is read",
+          "[file_search][file_search_driver][depth]") {
+    Rig rig;
+    for (const char* dir : {"/r/a", "/r/a/b"})
+        rig.fs.add_dir(dir);
+    rig.fs.add_file("/r/a/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/r/a/b/yuzu-fs-control-2.bin", "");
+    const WalkOptions options{.regex = "true", .max_depth = "1"};
+    auto req = parse_request("/r", "yuzu-fs-control-[0-9].*", "files", "", fsr::byte_exact(), &normalise_root, {}, {},
+                             false, std::nullopt, options);
+    REQUIRE(req.has_value());
+    const Run run{{checked_slice(*req, rig.b)}};
+    CHECK(found(run) == Strs{"/r/a/yuzu-fs-control-1.bin"});
+    CHECK(rows_of_kind(run, "gap|") == Strs{"gap|/r/a/b|depth"});
+    CHECK(rig.facts_calls == Strs{"/r/a/yuzu-fs-control-1.bin"});
+    CHECK_FALSE(complete(run));
+    req->query.sha256 = std::string(64, 'a'); // the digest is taken at the same depth, and no further
+    static_cast<void>(checked_slice(*req, rig.b));
+    CHECK(rig.digest_calls == Strs{"/r/a/yuzu-fs-control-1.bin"});
+}
 
 TEST_CASE("file_search driver: an entry at the depth limit is visited and one depth gap names it, a walk or a records read alike",
           "[file_search][file_search_driver][depth]") {

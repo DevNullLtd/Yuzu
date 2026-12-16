@@ -214,7 +214,7 @@ static_assert(yuzu::agent::win::kVolumeNamesDeadline < kVolumeDiscoveryDeadline,
 
 /// Asks the OS about `volume` (`C:` or `Volume{guid}`). Never the process-wide error mode: a thread-scoped
 /// guard holds for the whole closure.
-[[nodiscard]] VolumeFacts query_volume(const std::string& volume, bool root_is_volume_root) {
+[[nodiscard]] VolumeFacts query_volume(const std::string& volume, bool root_is_volume_root, bool depth_limited) {
     const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
     VolumeFacts v;
     const std::string root_utf8 = wr::volume_root_path(volume);
@@ -242,9 +242,10 @@ static_assert(yuzu::agent::win::kVolumeNamesDeadline < kVolumeDiscoveryDeadline,
             v.fs_name = yuzu::win::from_wide(fs_name);
         }
     }
-    if (wr::ntfs_source_candidate(v.drive_type, v.fs_name, root_is_volume_root)) {
+    if (wr::ntfs_source_candidate(v.drive_type, v.fs_name, root_is_volume_root, depth_limited)) {
         const auto facts = yuzu::agent::win::read_ntfs_volume(wr::ntfs_volume_name(v.guid_path), kNtfsFactsDeadline);
-        v.source = std::string(wr::enum_source_token(v.drive_type, v.fs_name, root_is_volume_root, facts));
+        v.source = std::string(
+            wr::enum_source_token(v.drive_type, v.fs_name, root_is_volume_root, depth_limited, facts));
     }
     return v;
 }
@@ -278,10 +279,11 @@ BlockedQueries g_blocked_queries;
 /// returns: each retry would leave one more thread, and one more of the module's bounded-call slots, behind.
 /// Another volume is unaffected. The rule is driver_detail::bounded_blockable_query, pinned by a portable test.
 /// `blocked` tells a query that is stuck in the system from one that could not be asked at all (no worker).
-[[nodiscard]] wr::Asked ask_volume(const std::string& volume, std::chrono::milliseconds allowance, bool whole) {
+[[nodiscard]] wr::Asked ask_volume(const std::string& volume, std::chrono::milliseconds allowance, bool whole,
+                                  bool depth_limited) {
     auto ran = driver_detail::bounded_blockable_query<VolumeFacts>(
         g_blocked_queries, volume, allowance, &run_bounded_volume_query,
-        [volume, whole] { return query_volume(volume, whole); });
+        [volume, whole, depth_limited] { return query_volume(volume, whole, depth_limited); });
     if (ran)
         return {wr::AskStatus::answered, std::move(*ran)};
     return {ran.error() == driver_detail::QueryFailure::blocked ? wr::AskStatus::blocked : wr::AskStatus::not_asked, {}};
@@ -292,22 +294,25 @@ BlockedQueries g_blocked_queries;
 /// The mount table of a Windows search. A named root: the ONE entry of the volume that holds it; a timeout or a
 /// refused worker reads as an unreadable table. The all-volumes root: an entry per volume of the host, from one
 /// bounded listing and one bounded query per volume, all inside kVolumeDiscoveryDeadline (win_rules).
-std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root, const std::function<bool()>& stop) {
+std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root, const std::function<bool()>& stop,
+                                                       bool depth_limited) {
     if (root == fsr::kAllVolumesRoot) {
         const auto until = wr::Clock::now() + kVolumeDiscoveryDeadline;
         // The ONE read of the volume names; the lexical gate allows this file to call it and no other.
         const auto listing = yuzu::agent::win::read_volume_names(yuzu::agent::win::kVolumeNamesDeadline);
         return wr::windows_mount_table(
             listing,
-            [](const std::string& volume, std::chrono::milliseconds allowance) {
-                return ask_volume(volume, allowance, true); // every unit is walked from its own mount point
+            [depth_limited](const std::string& volume, std::chrono::milliseconds allowance) {
+                // every unit is walked from its own mount point
+                return ask_volume(volume, allowance, true, depth_limited);
             },
             kVolumeQueryDeadline, &wr::Clock::now, until, stop);
     }
     const auto label = wr::split_label(root);
     if (!label)
         return std::nullopt;
-    const wr::Asked asked = ask_volume(label->volume, kVolumeQueryDeadline, label->components.empty());
+    const wr::Asked asked =
+        ask_volume(label->volume, kVolumeQueryDeadline, label->components.empty(), depth_limited);
     if (asked.status != wr::AskStatus::answered)
         return std::nullopt;
     yuzu::shared::MountTable table;

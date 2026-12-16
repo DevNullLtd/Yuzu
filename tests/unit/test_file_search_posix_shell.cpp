@@ -1042,7 +1042,7 @@ TEST_CASE("file_search macOS mounts: the table of `/` and of every volume carrie
         CAPTURE(root);
         std::optional<yuzu::shared::MountTable> table;
         CHECK(yuzu::test::spin_until([&] {
-            table = os_read_mounts(root, kNeverStop);
+            table = os_read_mounts(root, kNeverStop, false);
             return table && table->firmlinks;
         }));
         REQUIRE(table);
@@ -1060,7 +1060,7 @@ TEST_CASE("file_search macOS mounts: a root outside `/`, every volume and the Da
           "[file_search][file_search_shell][file_search_mounts][firmlinks]") {
     for (const char* root : {"/System", "/Users", "/tmp"}) {
         CAPTURE(root);
-        const auto table = os_read_mounts(root, kNeverStop);
+        const auto table = os_read_mounts(root, kNeverStop, false);
         REQUIRE(table);
         CHECK_FALSE(table->firmlinks.has_value());
     }

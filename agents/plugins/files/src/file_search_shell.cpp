@@ -135,7 +135,9 @@ fsr::LoadReader make_live_load_reader() {
 
 SliceResult run_live_slice(const Request& req, ReservedCheck (*make_reserved)()) {
     Boundaries b{.state = search_state(), .slot = g_slot};
-    b.read_mounts = [](const std::string& root) { return os_read_mounts(root, &stop_flag_set); };
+    b.read_mounts = [depth_limited = req.query.max_depth != 0](const std::string& root) {
+        return os_read_mounts(root, &stop_flag_set, depth_limited);
+    };
     b.make_leg = &os_make_leg;
     b.make_ntfs_ops = &os_ntfs_ops; // bound by the driver on the worker, as the leg is
     b.read_user_roots = &os_user_roots; // read by the driver on the worker, never here
@@ -157,7 +159,7 @@ SliceResult run_live_slice(const Request& req, ReservedCheck (*make_reserved)())
 
 SliceResult run_live_package_slice(const PackageRequest& req) {
     Boundaries b{.state = search_state(), .slot = g_slot};
-    b.read_mounts = [](const std::string& root) { return os_read_mounts(root, &stop_flag_set); };
+    b.read_mounts = [](const std::string& root) { return os_read_mounts(root, &stop_flag_set, false); };
     b.make_load_reader = &make_live_load_reader; // made on the worker
     b.run_bounded = &run_on_worker;
     b.now = [] { return fsr::Clock::now(); };

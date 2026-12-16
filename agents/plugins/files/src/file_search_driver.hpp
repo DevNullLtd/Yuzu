@@ -101,14 +101,14 @@ namespace yuzu::file_search {
 
 // ---- the one mapping of the governor's limits to the walk's ----
 
-/// The walk limits of a slice: entries and rows from the governor, depth as deep as a position can name,
-/// the per-directory listing cap left at its default. The ONE place the two are mapped.
-[[nodiscard]] inline fsw::WalkLimits walk_limits_for(const fsr::GovernorLimits& g) {
+/// The walk limits of a slice: entries and rows from the governor, depth from the request (`max_depth` 0: as deep
+/// as a position can name), the per-directory listing cap left at its default. The ONE place the two are mapped.
+[[nodiscard]] inline fsw::WalkLimits walk_limits_for(const fsr::GovernorLimits& g, std::size_t max_depth = 0) {
     fsw::WalkLimits w;
     w.max_entries = g.max_entries;
     w.max_rows = g.max_rows;
     w.max_wall = std::chrono::duration_cast<std::chrono::seconds>(g.slice);
-    w.max_depth = fsr::kMaxPositionDepth;
+    w.max_depth = max_depth == 0 ? fsr::kMaxPositionDepth : max_depth;
     return w;
 }
 
@@ -864,7 +864,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                    .search_root = req.query.root,
                    .walk_root = unit.walk_root,
                    .resume = inner.position,
-                   .walk = walk_limits_for(b.limits),
+                   .walk = walk_limits_for(b.limits, req.query.max_depth),
                    .limits = b.limits,
                    .now = b.now,
                    .sleep = b.sleep,

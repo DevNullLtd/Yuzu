@@ -101,7 +101,7 @@ std::string label_of(const fs::path& p) {
 /// The one planned unit of `root`, from the real volume reader and the unchanged plan.
 Unit unit_for(const fs::path& root) {
     const std::string label = label_of(root);
-    const auto table = os_read_mounts(label, &never_stop);
+    const auto table = os_read_mounts(label, &never_stop, false);
     REQUIRE(table.has_value());
     const VolumePlan plan = build_plan(*table, label, Os::windows);
     REQUIRE(plan.valid);
@@ -545,7 +545,7 @@ TEST_CASE("file_search windows shell: the volume reader answers one entry for th
           "[file_search][file_search_win_shell]") {
     Fixture fx{"yuzu_test_fs_win_mounts_"};
     const std::string label = label_of(fx.root);
-    const auto table = os_read_mounts(label, &never_stop);
+    const auto table = os_read_mounts(label, &never_stop, false);
     REQUIRE(table.has_value());
     REQUIRE(table->entries.size() == 1);
     const auto& e = table->entries[0];
@@ -556,7 +556,7 @@ TEST_CASE("file_search windows shell: the volume reader answers one entry for th
     CHECK_FALSE(e.fstype.empty());
 
     // Asked again for the same healthy volume it answers again: a query that returned is never recorded as blocked.
-    const auto again = os_read_mounts(label, &never_stop);
+    const auto again = os_read_mounts(label, &never_stop, false);
     REQUIRE(again.has_value());
     CHECK(again->entries.size() == 1);
 
@@ -564,7 +564,7 @@ TEST_CASE("file_search windows shell: the volume reader answers one entry for th
     // an abandoned worker is recorded under (label, root, type) is one key for both spellings.
     const auto guid_label = wr::normalise_windows_root(e.root);
     REQUIRE(guid_label.has_value());
-    const auto by_guid = os_read_mounts(*guid_label, &never_stop);
+    const auto by_guid = os_read_mounts(*guid_label, &never_stop, false);
     REQUIRE(by_guid.has_value());
     REQUIRE(by_guid->entries.size() == 1);
     const auto& g = by_guid->entries[0];
@@ -585,7 +585,7 @@ TEST_CASE("file_search windows shell: the volume reader answers one entry for th
         WARN("unused-letter case skipped: every letter D to Z is in use");
         return;
     }
-    const auto none = os_read_mounts(std::string("/") + unused + ":", &never_stop);
+    const auto none = os_read_mounts(std::string("/") + unused + ":", &never_stop, false);
     REQUIRE(none.has_value());
     REQUIRE(none->entries.size() == 1);
     CHECK(none->entries[0].fstype == "no_volume");
@@ -595,12 +595,12 @@ TEST_CASE("file_search windows shell: the volume reader answers one entry for th
 TEST_CASE("file_search windows shell: the all-volumes root lists the volume that holds the temp tree, by label",
           "[file_search][file_search_win_shell]") {
     Fixture fx{"yuzu_test_fs_win_all_volumes_"};
-    const auto one = os_read_mounts(label_of(fx.root), &never_stop);
+    const auto one = os_read_mounts(label_of(fx.root), &never_stop, false);
     REQUIRE(one.has_value());
     REQUIRE(one->entries.size() == 1);
     const auto& mine = one->entries[0];
 
-    const auto all = os_read_mounts(std::string(fsr::kAllVolumesRoot), &never_stop);
+    const auto all = os_read_mounts(std::string(fsr::kAllVolumesRoot), &never_stop, false);
     REQUIRE(all.has_value());
     REQUIRE_FALSE(all->entries.empty());
     std::set<std::string> labels;
@@ -639,7 +639,7 @@ TEST_CASE("file_search windows shell: the all-volumes root lists the volume that
 
 TEST_CASE("file_search windows shell: the all-volumes root reads no table once the agent is stopping",
           "[file_search][file_search_win_shell]") {
-    const auto stopped = os_read_mounts(std::string(fsr::kAllVolumesRoot), [] { return true; });
+    const auto stopped = os_read_mounts(std::string(fsr::kAllVolumesRoot), [] { return true; }, false);
     CHECK_FALSE(stopped.has_value());
 }
 
