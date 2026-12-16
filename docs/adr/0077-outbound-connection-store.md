@@ -45,6 +45,13 @@ administrator, so it must not let the server be pointed at internal addresses.
 7. **A definition no longer shipped stays in the row**, for a sender to refuse; it does not fail
    the boot.
 8. **One destination per connection** and a pause flag; no roles, no separate enabled flag.
+9. **Updates are optimistic.** A row carries a revision; an update states the one it read and is
+   refused when it has moved.
+10. **A write that races a KEK rotation seals again.** After the commit, if the codec's KEK version
+    moved past the blob's, the store seals again and swaps the blob in only if the row still holds
+    the old one. This was chosen over holding the rotation lock across seal and write, which would
+    tie the store to the server's lock and hold a database connection while the codec works. It
+    covers one server process.
 
 ## Consequences
 

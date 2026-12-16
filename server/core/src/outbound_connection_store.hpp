@@ -59,12 +59,18 @@ public:
     void set_metrics(yuzu::MetricsRegistry* metrics);
 
     /// A new connection, unpaused. Returns its id.
+    ///
+    /// create and update seal again, after the commit, a credential that a KEK rotation passed by
+    /// while it was being written. If that fails they return StoreUnavailable or DbError although
+    /// the change is stored (a retried create then answers SlugTaken, a retried update Changed);
+    /// a KEK re-wrap brings the row onto the active key.
     [[nodiscard]] Result<std::int64_t> create(const ConnectionSpec& spec,
                                               const std::optional<CredentialInput>& credential);
     [[nodiscard]] Result<Connection> get(std::int64_t id) const;
     /// Every connection, by id.
     [[nodiscard]] Result<std::vector<Connection>> list() const;
-    /// Replace everything but the slug and the pause flag. With a scheme other than none, an
+    /// Replace everything but the slug and the pause flag. `revision` is the one the caller read:
+    /// `Changed` when another update has committed since. With a scheme other than none, an
     /// omitted credential keeps the stored one, which is allowed only when host, port, path prefix,
     /// scheme and key header are unchanged (CredentialRequired otherwise). Scheme none drops it.
     [[nodiscard]] Result<void> update(std::int64_t id, std::int64_t revision,

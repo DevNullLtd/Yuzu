@@ -50,9 +50,8 @@ TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(f"tests/unit/server/{n}.cpp
 
 # name, file, [(old, new)]
 MUTANTS = [
-    ("01-binding-check-removed", "outbound_connection_store.cpp", [
-        ("if (!std::ranges::equal(all.subspan(at[i], length[i]), binding.fields[i]))",
-         "if (false && !std::ranges::equal(all.subspan(at[i], length[i]), binding.fields[i]))")]),
+    ("01-scheme-not-sealed", "outbound_connection_store.cpp", [
+        ("bytes_of(name(spec.auth))", 'bytes_of("")')]),
     ("02-public-tier-loosened", "outbound_destination_guard.hpp", [
         ("return oidc::egress::decision(c, /*allow_private=*/false) == oidc::egress::Verdict::Allow",
          "return oidc::egress::decision(c, /*allow_private=*/true) == oidc::egress::Verdict::Allow"),
@@ -73,28 +72,28 @@ MUTANTS = [
     ("07-numeric-spelling-check-removed", "outbound_connection.cpp", [
         ("if (::yuzu::server::detail::resolver_reads_as_numeric_host(host))",
          "if (false && ::yuzu::server::detail::resolver_reads_as_numeric_host(host))")]),
-    ("08-snapshot-comparison-removed", "outbound_connection_store.cpp", [
-        ("if (stored.connection.spec != snapshot.spec || stored.connection.paused != snapshot.paused)",
-         "if (false)")]),
+    ("08-host-not-sealed", "outbound_connection_store.cpp", [
+        ("fields{bytes_of(spec.host),", 'fields{bytes_of(""),')]),
     ("09-connection-cap-removed", "outbound_connection_store.cpp", [
         ("if (static_cast<std::size_t>(int_at(count, 0, 0)) >= kMaxConnections) {",
          "if (false) {")]),
     ("10-secret-byte-rule-removed", "outbound_connection.cpp", [
         ("} else if (!user.empty() || !visible_ascii_secret(secret)) {",
          "} else if (!user.empty()) {")]),
-    ("12-mismatch-report-removed", "outbound_connection_store.cpp", [
-        ("on_binding_mismatch_(snapshot.id);", "static_cast<void>(snapshot.id);")]),
+    ("12-revision-check-removed", "outbound_connection_store.cpp", [
+        ("if (int_at(old, 0, 7) != revision) {", "if (static_cast<void>(revision), false) {")]),
     ("13-header-value-cap-removed", "outbound_connection.cpp", [
         ("header_value_bytes(scheme, user.size(), secret.size()) > kMaxHeaderValueBytes)",
          "(static_cast<void>(&header_value_bytes), false))")]),
     ("14-injector-value-cap-removed", "outbound_credential_injection.hpp", [
         ("if (value.size() > kMaxHeaderValueBytes)",
          "if (false && value.size() > kMaxHeaderValueBytes)")]),
+    ("15-reseal-after-rotation-removed", "outbound_connection_store.cpp", [
+        ("if (codec.active_kek_version() == kek_version_of(written))",
+         "if (true || codec.active_kek_version() == kek_version_of(written))")]),
 ]
 WIRING_MUTANTS = [
     ("11-codec-enrolment-removed", "out.push_back(outbound_secret_codec_.get());", ""),
-    ("15-mismatch-sink-unwired", "outbound_connection_store_->set_binding_mismatch_sink(",
-     "static_cast<void>("),
 ]
 
 

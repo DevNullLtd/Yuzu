@@ -62,6 +62,7 @@ const std::vector<pg::PgMigration>& migrations() {
             // independent flag, and the CHECK makes the pairing structural.
             "  credential     BYTEA,"
             "  paused         BOOLEAN NOT NULL DEFAULT FALSE,"
+            "  revision       BIGINT  NOT NULL DEFAULT 1,"
             "  created_at     BIGINT  NOT NULL DEFAULT (EXTRACT(EPOCH FROM now()))::bigint,"
             "  updated_at     BIGINT  NOT NULL DEFAULT (EXTRACT(EPOCH FROM now()))::bigint,"
             "  CHECK ((auth_scheme = 'none') = (credential IS NULL)),"
@@ -123,7 +124,7 @@ std::optional<std::vector<Connection>> read_connections(PGconn* conn,
                                                         std::optional<std::int64_t> id) {
     std::string sql =
         "SELECT c.id, c.slug, c.host, c.port, c.path_prefix, c.auth_scheme, c.api_key_header, "
-        "c.paused, c.created_at, c.updated_at, d.pack_name, d.definition_id "
+        "c.paused, c.created_at, c.updated_at, c.revision, d.pack_name, d.definition_id "
         "FROM outbound_connection_store.connection c "
         "LEFT JOIN outbound_connection_store.connection_definition d ON d.connection_id = c.id ";
     std::vector<std::string> params;
@@ -158,11 +159,12 @@ std::optional<std::vector<Connection>> read_connections(PGconn* conn,
             c.paused = flag_at(res, row, 7);
             c.created_at = int_at(res, row, 8);
             c.updated_at = int_at(res, row, 9);
+            c.revision = int_at(res, row, 10);
             out.push_back(std::move(c));
         }
-        if (PQgetisnull(res.get(), row, 10) == 0)
+        if (PQgetisnull(res.get(), row, 11) == 0)
             out.back().spec.allowed.push_back(
-                {std::string{text_at(res, row, 10)}, std::string{text_at(res, row, 11)}});
+                {std::string{text_at(res, row, 11)}, std::string{text_at(res, row, 12)}});
     }
     return out;
 }
@@ -246,6 +248,49 @@ std::optional<std::vector<std::uint8_t>> seal(pg::SecretCodec& codec, std::int64
         return std::nullopt;
     }
     return std::move(*blob);
+}
+
+/// The KEK version a sealed blob was made under: the big-endian field of its header.
+std::uint32_t kek_version_of(Bytes blob) {
+    std::uint32_t version = 0;
+    for (std::size_t i = 0; i < 4; ++i)
+        version = (version << 8) | blob[pg::SecretCodec::kKekVersionOffset + i];
+    return version;
+}
+
+/// Run after a credential write commits. A KEK rotation that re-wrapped the rows while the write
+/// was in flight did not see its blob, or lost the compare-and-swap to it. Rotation moves the
+/// codec's version before it reads the rows, so while the version still matches the blob's, a later
+/// re-wrap sees the blob. Otherwise seal again and swap it in, if the row still holds `written`
+/// (another writer's blob is that writer's to check).
+std::expected<void, Error> reseal_if_rotated(pg::PgPool& pool, pg::SecretCodec& codec,
+                                             std::int64_t id, const ConnectionSpec& spec,
+                                             const CredentialInput& credential,
+                                             std::vector<std::uint8_t> written) {
+    constexpr int kAttempts = 3;
+    for (int attempt = 0; attempt < kAttempts; ++attempt) {
+        if (codec.active_kek_version() == kek_version_of(written))
+            return {};
+        auto sealed = seal(codec, id, spec, credential);
+        if (!sealed)
+            return std::unexpected(Error::StoreUnavailable);
+        auto lease = pool.try_acquire_for(kWriteTimeout);
+        if (!lease)
+            return std::unexpected(Error::StoreUnavailable);
+        const pg::PgResult res = pg::exec_params(
+            lease.get(),
+            "UPDATE outbound_connection_store.connection SET credential = decode($2, 'hex') "
+            "WHERE id = $1::bigint AND credential = decode($3, 'hex') RETURNING id",
+            std::vector<std::string>{std::to_string(id), to_hex(*sealed), to_hex(written)});
+        if (res.status() != PGRES_TUPLES_OK) {
+            spdlog::error("outbound_connection_store: {}", failure(res, "reseal failed"));
+            return std::unexpected(Error::DbError);
+        }
+        if (PQntuples(res.get()) == 0)
+            return {};
+        written = std::move(*sealed);
+    }
+    return std::unexpected(Error::StoreUnavailable);
 }
 
 void count_degrade(yuzu::MetricsRegistry* metrics, const char* reason) {
@@ -365,9 +410,10 @@ OutboundConnectionStore::create(const ConnectionSpec& spec,
         }
         id = int_at(res, 0, 0);
     }
+    std::optional<std::vector<std::uint8_t>> sealed;
     std::optional<std::string> blob;
     if (credential) {
-        const auto sealed = seal(codec_, id, spec, *credential);
+        sealed = seal(codec_, id, spec, *credential);
         if (!sealed)
             return std::unexpected(Error::StoreUnavailable);
         blob = to_hex(*sealed);
@@ -413,6 +459,16 @@ OutboundConnectionStore::create(const ConnectionSpec& spec,
     if (!done)
         return std::unexpected(done.error());
     spdlog::info("outbound_connection_store: connection {} ({}) created", id, spec.slug);
+    if (credential) {
+        const auto current =
+            reseal_if_rotated(pool_, codec_, id, spec, *credential, std::move(*sealed));
+        if (!current) {
+            spdlog::error("outbound_connection_store: connection {} is stored under an old KEK "
+                          "version; run a KEK re-wrap",
+                          id);
+            return std::unexpected(current.error());
+        }
+    }
     return id;
 }
 
@@ -430,8 +486,7 @@ OutboundConnectionStore::Result<std::vector<Connection>> OutboundConnectionStore
 }
 
 OutboundConnectionStore::Result<void>
-OutboundConnectionStore::update(std::int64_t id, std::int64_t /*revision*/,
-                                const ConnectionSpec& spec,
+OutboundConnectionStore::update(std::int64_t id, std::int64_t revision, const ConnectionSpec& spec,
                                 const std::optional<CredentialInput>& credential) {
     if (!open_)
         return std::unexpected(Error::StoreUnavailable);
@@ -442,9 +497,10 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t /*revision*/,
             return std::unexpected(*fault);
     }
     // Sealed before the transaction, so no lease is held while the codec works.
+    std::optional<std::vector<std::uint8_t>> sealed;
     std::optional<std::string> blob;
     if (credential) {
-        const auto sealed = seal(codec_, id, spec, *credential);
+        sealed = seal(codec_, id, spec, *credential);
         if (!sealed)
             return std::unexpected(Error::StoreUnavailable);
         blob = to_hex(*sealed);
@@ -453,18 +509,22 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t /*revision*/,
     const bool keep = authenticated && !credential;
 
     const auto done = in_transaction(pool_, [&](PGconn* conn, Error& fault) {
-        const pg::PgResult old =
-            pg::exec_params(conn,
-                            "SELECT slug, host, port, path_prefix, auth_scheme, api_key_header, "
-                            "credential IS NOT NULL FROM outbound_connection_store.connection "
-                            "WHERE id = $1::bigint FOR UPDATE",
-                            std::vector<std::string>{std::to_string(id)});
+        const pg::PgResult old = pg::exec_params(
+            conn,
+            "SELECT slug, host, port, path_prefix, auth_scheme, api_key_header, "
+            "credential IS NOT NULL, revision FROM outbound_connection_store.connection "
+            "WHERE id = $1::bigint FOR UPDATE",
+            std::vector<std::string>{std::to_string(id)});
         if (old.status() != PGRES_TUPLES_OK) {
             spdlog::error("outbound_connection_store: {}", failure(old, "row lock failed"));
             return false;
         }
         if (PQntuples(old.get()) == 0) {
             fault = Error::NotFound;
+            return false;
+        }
+        if (int_at(old, 0, 7) != revision) {
+            fault = Error::Changed; // another update committed since the caller read the row
             return false;
         }
         if (text_at(old, 0, 0) != spec.slug) {
@@ -484,7 +544,8 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t /*revision*/,
             "UPDATE outbound_connection_store.connection SET host = $2, port = $3::integer, "
             "path_prefix = $4, auth_scheme = $5, api_key_header = $6, "
             "credential = CASE WHEN $7::boolean THEN credential ELSE decode($8, 'hex') END, "
-            "updated_at = (EXTRACT(EPOCH FROM now()))::bigint WHERE id = $1::bigint",
+            "revision = revision + 1, updated_at = (EXTRACT(EPOCH FROM now()))::bigint "
+            "WHERE id = $1::bigint",
             std::vector<std::optional<std::string>>{
                 std::to_string(id), spec.host, std::to_string(spec.port), spec.path_prefix,
                 std::string{name(spec.auth)}, spec.api_key_header, keep ? "t" : "f", blob});
@@ -499,8 +560,19 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t /*revision*/,
         }
         return insert_allowed(conn, id, spec.allowed);
     });
-    if (done)
-        spdlog::info("outbound_connection_store: connection {} ({}) updated", id, spec.slug);
+    if (!done)
+        return done;
+    spdlog::info("outbound_connection_store: connection {} ({}) updated", id, spec.slug);
+    if (credential) {
+        const auto current =
+            reseal_if_rotated(pool_, codec_, id, spec, *credential, std::move(*sealed));
+        if (!current) {
+            spdlog::error("outbound_connection_store: connection {} is stored under an old KEK "
+                          "version; run a KEK re-wrap",
+                          id);
+            return current;
+        }
+    }
     return done;
 }
 

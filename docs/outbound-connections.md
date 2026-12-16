@@ -24,6 +24,9 @@ connection yet. The store, its rules and its place in the server start are what 
 A key header that equals, ignoring case, a header or the key carrier header of an allowed
 definition is refused. The store holds at most 1000 connections.
 
+Each connection has a revision. An update states the revision it read and is refused as `changed`
+when another update has committed since. Pausing does not move it.
+
 The allowed list and the pause flag are stored data. Nothing in this release checks either when a
 request is sent, because nothing sends a request.
 
@@ -69,6 +72,13 @@ authentication and key header, so that a sender can refuse a row that was change
 database. This release opens no credential and makes no such check. So that the sealed destination
 is the row's own, **a change to any of those five needs the credential again** (a change to `none`
 drops the credential). A change to the allowed list alone keeps the stored one.
+
+A KEK rotation can run while a credential is being written. The write then seals the credential
+again under the new key before it returns. If that second seal or its write fails, the call returns
+an error although the change is stored: retrying a create answers `slug_taken`, retrying an update
+`changed`. A KEK re-wrap (`POST /api/v1/secrets/kek/rewrap`) brings the row onto the active key.
+This covers the server process that runs the rotation; another server process keeps its own view of
+the key versions.
 
 A stored definition that a later server build no longer ships stays in the connection's list. The
 catalogue does not find it (a sender must refuse it), and an update of the connection is refused
