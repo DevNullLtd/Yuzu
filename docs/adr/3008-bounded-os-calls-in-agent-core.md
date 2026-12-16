@@ -79,6 +79,18 @@ covers the wait for the slot and the call together.
   cannot be built) is `Rejected` in `hash_file_handle_bounded` and in `read_tag_ea_bounded` and
   `write_tag_ea_bounded`: no worker starts, and the duplicate of the handle closes on the calling thread.
   The tag attribute calls wait behind a healthy call inside their own deadline (`SlotWait::within_deadline`).
+- Update (2026-12-16): SQLite file work has a second shape, `yuzu::agent::BoundedStore`
+  (`bounded_store.hpp`): a connection lives across many calls, so it has one detached agent-core worker thread for
+  as long as it is open, and the slot, the driver and the D6 constants do not apply to it. The worker opens,
+  uses and closes the `sqlite3*`; a caller waits with a deadline and a stop flag and never enters SQLite. The
+  statuses keep their meanings per store: `Busy` means the turn was not obtained and nothing ran; `TimedOut` ends
+  the handle, and every later call on it answers `Abandoned`; a stop answers a waiting caller `TimedOut` and later
+  calls `Rejected`. The worker's own progress handler ends a statement nobody waits for; an ended worker closes
+  without a checkpoint, and closing rolls an open transaction back. A write that answered `TimedOut` can have
+  landed or not, and is atomic either way. At most four workers that callers gave up on may be unexited before
+  `open` answers `Abandoned` (`kMaxAbandonedStoreWorkers`; the cap is checked at open, so stores already open can
+  exceed it). Not bounded: the OS call a worker is blocked in, and process exit while a thread is in
+  uninterruptible kernel I/O.
 
 ### D3. The worker owns every resource
 
@@ -176,6 +188,12 @@ covers the wait for the slot and the call together.
   and open spellings in `win_held_file.hpp`, which makes the duplicate and opens nothing of its own. The gate is
   a best-effort lexical pin on the spellings it lists: a numeric mask, or a right reached through a macro or a
   variable, is not seen.
+- `bounded_store.hpp` is a plugin header by the same rule (it includes only `bounded_status.hpp` of this
+  decision's headers), and no plugin names `BoundedStore` in this build: the gate allow-lists no file for it. On
+  Linux and macOS, where each image links its own SQLite, a plugin that uses it opens the same file through
+  nothing else, because closing that descriptor drops the connection's POSIX locks. Its `no_follow` is SQLite's
+  `SQLITE_OPEN_NOFOLLOW`, which SQLite's Windows file layer ignores. The `bounded_store_seam.hpp` names are for
+  test binaries.
 
 ### D6. Deadline sizing
 
@@ -326,6 +344,9 @@ Measurement for `hash_file_handle_bounded` (2026-12-13, one Windows host, native
 Measurement for `hash_file_handle_bounded`, cold and loaded (2026-12-14, the same Windows host and build, on a renamed copy of the test binary and a data directory that Defender's `Get-MpPreference` does not exclude; no exclusion setting was changed). Idle host, cold and warm passes, both I/O modes: the slowest 1 MiB call took 0.023 s (the base deadline is 87 times that), the slowest healthy rate was 34.3 MiB/s on a cold 4 GiB read (the floor of 4 MiB/s has an 8.6x margin) and the slowest 4 GiB call took 119 s (four times that is 8 minutes, under the 30-minute ceiling), so all three constants hold at the D6 margin on an idle host. Known limit: under a saturating load made by another process on the same volume, a cold 1 GiB read took about 910 s (1.13 MiB/s), which is below the floor, and four times that exceeds the ceiling, so a saturated disk times out. The call answers a retryable `TimedOut` at its deadline and never a wrong digest. The loaded figure comes from a run cut short and reconstructed from a two-second sampler; it is not repeated on a release build, a spinning disk, a network share, ReFS or a milder load. Owner ruling 2026-12-14: the idle result is the healthy time the constants are set from, and the loaded limit stays recorded here.
 
 Measurement for `read_tag_ea_bounded` and `write_tag_ea_bounded` (2026-12-15, one Windows 11 host, MSVC debug build, a local NTFS volume with volume flags `0x3e72eff`, an elevated administrator token; the hidden case `[win_file_ea_measure]` in `tests/unit/test_win_file_ea.cpp`, run by hand once, on a file the case had just made): 200 sequential reads and 200 sequential writes of the 50-byte tag on a held handle, every write a different value so every write set; every call answered `Completed` and every write `ok`. A read took 0.148 ms at the fastest, 0.162 ms at the median, 0.218 ms at the 99th percentile and 0.647 ms at the slowest; a write took 0.169, 0.184, 0.283 and 0.309 ms. `kFileEaDeadline` holds only if the worst healthy time is 1,250 ms or less (4x, D6): the slowest call is under a thousandth of that bar, and the 5000 ms deadline is more than 7,700 times the slowest read and more than 16,000 times the slowest write, so the constant stays at 5000 ms. Not measured: a pass under load, ReFS, a network share, a release build and a standard-user token (no standard account exists on the host); a host that measures a healthy call over 1,250 ms raises the constant. `[win_file_ea_volume]` reports each answer on one volume named by `YUZU_TEST_FILE_EA_DIR`: a volume that keeps no extended attributes answers `unsupported`, and a saturated volume times out and is a recorded limit, as for the handle hash.
+
+`yuzu::agent::BoundedStore` takes each deadline from its caller and names no constant of its own: the consumer
+that passes one reports its measurement under this rule. One call's round trip to the worker and back (2026-12-16, a macOS development host: Apple M4, macOS 27.2.1, debug build, load average about 9; the hidden case `[bounded_store_measure]` in `tests/unit/test_bounded_store.cpp`, `SELECT 1` on an open store, three runs of 2,000 sequential calls): p50 0.006 to 0.007 ms, p99 0.030 to 0.038 ms, worst 0.24 ms. Windows and Linux were not measured.
 
 ### D7. Not covered; stays in #3925
 
