@@ -1721,7 +1721,7 @@ client at start, except `upstream_call_timeout_ms` and `upstream_rpc_timeout_ms`
 | `notify_probe_timeout_ms` | 15000 | 100 to 300000 | The gateway's own deadline for the half-open notification probe. A probe worker that has not reported after this many ms is killed, and the probe fails like any failed probe: its notification goes back to the head of the held queue, the breaker opens again with the doubled backoff, and the next half-open cycle sends a new probe. One WARN `Notify probe worker for <agent> did not answer within <ms>ms and was killed; the notification is held again` is logged per timeout. It bounds the notification probe only, not the call-path RPCs (`ProxyRegister`, `ProxyInventory`, replay), and it does not depend on the upstream client's connect and call bounds. Tuning: 15000 sits above the upstream client's default bounds (a 5000 ms connect and a 5000 ms call), so a healthy upstream answers in milliseconds and a silent one is cut off after one deadline. A `did not answer` WARN that repeats while the server is healthy points at RAISING the value, not lowering it. A value below about 5000 kills probes that would have answered. A killed probe is requeued, so delivery stays at least once. Read once at start (a change needs a gateway restart). Not present in any shipped `sys.config`. A value outside the range, or one that is not an integer, falls back to the default with a WARN that names the key |
 | `upstream_idle_probe` | true | `true` / `false` | With several upstream endpoints, whether the gateway probes a half-open endpoint itself, with an empty `BatchHeartbeat`, whenever no probe of that endpoint is out. `false` leaves a recovered endpoint half open until a call that reports its result reaches it (a quiet fleet may never send one). Ignored with one endpoint. Read when the probe is due. Not present in any shipped `sys.config` |
 | `guardian_hold_max` | 250000 | 1000 to 1000000 | Guardian events the hold keeps for the whole node. Read once at start (a change needs a restart). See "Guardian forward hold" |
-| `guardian_hold_max_bytes` | 256 MiB, clamped to 0.15 of the memory limit when unset | 1 MiB to 1 GiB | Encoded bytes of Guardian frames the hold keeps; also sets each agent's byte share (1/16, at least 5 MiB). Read once at start. See "Guardian forward hold", "Memory" |
+| `guardian_hold_max_bytes` | 256 MiB, clamped to 0.15 of the memory limit when unset, never below 8 MiB | 8 MiB to 1 GiB | Encoded bytes of Guardian frames the hold keeps; also sets each agent's byte share (1/16, at least 1 MiB). A value below 8 MiB is invalid and falls back to the default. Read once at start. See "Guardian forward hold", "Memory" |
 | `guardian_hold_max_per_agent` | 512 | 16 to 10000 | Guardian events the hold keeps for one agent. Read once at start |
 | `guardian_hold_ttl_ms` | 600000 | 10000 to 600000 | How long a held Guardian event waits before it is lost as `ttl`. Read once at start |
 | `guardian_forward_max_inflight` | 50 | 1 to 50 | Guardian forwards in flight at most (it can only lower the limit). Read once at start |
@@ -2710,8 +2710,24 @@ read "What can still be lost" below before you rely on it.
 - **Full store.** An event that does not fit is refused and counted lost (`queue_full`,
   `bytes_full` or `agent_full`) at the moment of arrival. A held event is never evicted to make room.
   `agent_full` means this agent holds as many events as `guardian_hold_max_per_agent` or as many
-  bytes as its share of `guardian_hold_max_bytes` (1/16, at least 5 MiB), so one agent sending large
-  frames cannot take the whole byte budget from the others.
+  bytes as its share of `guardian_hold_max_bytes` (1/16 of it, and never less than 1 MiB, which is eight
+  frames of the largest size), so no agent can take more than 1/16 of a budget of 16 MiB or more
+  from the others, and at the 8 MiB minimum no more than 1/8.
+  The share binds only large frames: an agent's 512 events of ordinary size (a few hundred bytes to a
+  few KiB) are far under 1 MiB. Sixteen agents that each hold large reports can still fill a byte
+  budget between them; then new events are refused as `bytes_full` until some are delivered.
+- **Frame size cap.** A frame whose `payload` (the serialized Guardian event) is over 128 KiB (131,072
+  bytes) is refused at the moment of arrival, counted lost with reason `too_large`, and never held or
+  accepted: retrying it would only be refused again. The cap is measured on the `payload` field alone.
+  A typical event is well under 1 KiB; the largest one the agent builds from fields it bounds is about
+  66.5 KB, and the registry value and the detail text it does not bound make up the rest of the
+  allowance. A `too_large` refusal logs a warning (at most one a second, with the number held back),
+  and is a defect in an agent build or a hostile peer, not a full hold. The other fields of the frame
+  (`output`, `error`) are not measured by the cap; they count against the byte bounds as before.
+- **The hold is a short shock absorber, not storage for an outage.** It holds a report for at most 10
+  minutes and only in the gateway's memory, in order to ride out a busy slot, a failed call or a
+  server that is down for a few minutes. A server outage longer than the TTL, or a gateway restart,
+  discards the reports it was holding.
 - **The newest report is the one refused.** When a cap is hit the gateway refuses the NEW event and
   keeps the older ones it already holds; a refusal never evicts. So after a long outage the server
   can receive an old held verdict (up to the TTL old) while a newer one from the same agent was
@@ -2721,7 +2737,10 @@ read "What can still be lost" below before you rely on it.
 - **Byte budget on a small container.** When `guardian_hold_max_bytes` is not set and the gateway can
   read a memory limit (the same one the memory shedder uses: the smaller of host memory and the cgroup
   limit), the default is the smaller of 256 MiB and 0.15 of that limit, and the gateway logs one info
-  line with both numbers when it clamps. A value you set yourself is never clamped.
+  line with both numbers when it clamps. The default is never below 8 MiB: when 0.15 of the limit is
+  below that (a limit under about 53 MiB), the budget is 8 MiB and the gateway logs a warning that
+  the hold can then be more than 0.15 of the memory (boot is never refused). A value you set yourself
+  is never clamped, and a value of 8 MiB or more is used as given, and a value below 8 MiB is invalid and falls back to the default.
 
 Optional application environment keys of `yuzu_gw`, with the valid range of each. Set them in the
 `yuzu_gw` section of `sys.config` (there is no environment variable and no shipped `sys.config`
@@ -2732,7 +2751,7 @@ its range is logged and replaced by the default:
 | Key | Default | Valid range | Meaning |
 |---|---|---|---|
 | `guardian_hold_max` | 250,000 | 1,000 to 1,000,000 | Held events for the whole node |
-| `guardian_hold_max_bytes` | 256 MiB, or 0.15 of the gateway's memory limit when that is smaller (see "Byte budget on a small container") | 1 MiB to 1 GiB | Bytes held for the whole node, counted as the encoded size of each stored frame (every field the agent sent, not the payload alone). This is not resident memory: see "Memory". One agent may hold at most 1/16 of it, never less than 5 MiB, whatever its entry count: an agent past that share is refused as `agent_full` |
+| `guardian_hold_max_bytes` | 256 MiB, or 0.15 of the gateway's memory limit when that is smaller, never below 8 MiB (see "Byte budget on a small container") | 8 MiB to 1 GiB | Bytes held for the whole node, counted as the encoded size of each stored frame (every field the agent sent, not the payload alone). This is not resident memory: see "Memory". One agent may hold at most 1/16 of it (never less than 1 MiB), whatever its entry count: an agent past that share is refused as `agent_full` |
 | `guardian_hold_max_per_agent` | 512 | 16 to 10,000 | Held events for one agent (an agent also has the byte share described above; either bound refuses as `agent_full`) |
 | `guardian_hold_ttl_ms` | 600,000 (10 minutes) | 10,000 to 600,000 | How long an event may stay held before it ends as `lost{reason="ttl"}` |
 | `guardian_forward_max_inflight` | 50 | 1 to 50 | Forwards in flight; it can only lower the limit, so the 61 streams set aside for the lanes that take no permit do not change |
@@ -2752,14 +2771,15 @@ written by the VM, and whether it contains the held frames has not been checked.
   memory limit by default; see "Node-wide memory load shedding"). Shedding does not free the
   hold: it drains only by delivery, by a loss that is counted, or by the TTL.
 - When `guardian_hold_max_bytes` is not set, the gateway clamps the default to 0.15 of the memory
-  limit the shedder uses. At a 1.5 GiB limit that is about 230 MiB; the full 256 MiB needs a limit
-  of about 1.7 GiB. A value you set yourself is never clamped.
+  limit the shedder uses, but never below 8 MiB. At a 1.5 GiB limit that is about 230 MiB; the full
+  256 MiB needs a limit of about 1.7 GiB; under about 53 MiB the 8 MiB minimum applies and a warning
+  is logged. A value you set yourself is never clamped.
 - Sizing guide: give the gateway container about 1.5 GiB of memory at the defaults. During a long
   server outage the peak is the sum of the gateway's base use (235 to 325 MB at 30 agents, more
   with a larger fleet), the held stream-status notifications (about 0.9 KB each, so about 160 MB
   for 180,000), the heartbeat buffer (64 MiB) and the Guardian hold (about 390 MB), which is about 950 MB
   before your own fleet's base. If your limit is much lower, lower `guardian_hold_max` and
-  `guardian_hold_max_bytes` too. These figures are estimates.
+  `guardian_hold_max_bytes` too (the byte budget cannot go below 8 MiB). These figures are estimates.
 
 **What can still be lost.**
 
@@ -2786,7 +2806,7 @@ written by the VM, and whether it contains the held frames has not been checked.
 
 The counters balance on a node whose gateway process has not restarted: `accepted` = `delivered`
 + the events lost with reason `ttl`, `attempts`, `rejected` or `crashed` + `held`. The reasons
-`queue_full`, `bytes_full`, `agent_full` and `unavailable` are refusals at admission: counted
+`queue_full`, `bytes_full`, `agent_full`, `too_large` and `unavailable` are refusals at admission: counted
 lost, never accepted, so leave them out of that sum. The `held` gauges are sampled once a second.
 The Guardian lane counts as saturated in the backpressure series only at the compile-time limit of 50
 forwards in flight, not at a drain window the gateway has lowered (nor at a lower
@@ -2795,7 +2815,7 @@ forwards in flight, not at a drain window the gateway has lowered (nor at a lowe
 Read the counters in [Metrics](metrics.md) (`yuzu_gw_guardian_forward_*`). Any increase of
 `yuzu_gw_guardian_forward_lost_total` means at least one Guardian event did not reach the server.
 The `reason` label mixes two kinds of loss: refusals at admission (`queue_full`, `bytes_full`,
-`agent_full`, `unavailable`), which the gateway never accepted, and losses after acceptance
+`agent_full`, `too_large`, `unavailable`), which the gateway never accepted, and losses after acceptance
 (`ttl`, `attempts`, `rejected`, `crashed`). An alert should name the reasons it means. The old
 `yuzu_gw_guardian_forward_dropped_total` is retired: it stays at 0, so an alert on it never fires.
 No alert ships for these series yet.
@@ -6289,7 +6309,7 @@ that are actually emitted are listed.
 | `yuzu_gw_guardian_forward_accepted_total` | counter | Guardian forwards admitted to the hold store. A refusal at admission is never counted here. Created at 0 |
 | `yuzu_gw_guardian_forward_delivered_total` | counter | Held forwards the server answered as delivered (`acknowledged=true`; not proof that it stored the event), and removed from the store. Created at 0 |
 | `yuzu_gw_guardian_forward_retried_total` | counter | Sends that failed and were held again, by `reason` (`transport`, `timeout`, `status`, `unacknowledged`, `stream_limit`, `crashed`; all created at 0) |
-| `yuzu_gw_guardian_forward_lost_total` | counter | Guardian forwards the gateway gave up on, by `reason` (`queue_full`, `bytes_full`, `agent_full`, `unavailable`, `ttl`, `attempts`, `rejected`, `crashed`; all created at 0). The first four are refusals at admission (never accepted), the last four are losses after acceptance: an alert should name its reasons. Any increase means a Guardian event did not reach the server. See "Guardian forward hold" |
+| `yuzu_gw_guardian_forward_lost_total` | counter | Guardian forwards the gateway gave up on, by `reason` (`queue_full`, `bytes_full`, `agent_full`, `too_large`, `unavailable`, `ttl`, `attempts`, `rejected`, `crashed`; all created at 0). The first five are refusals at admission (never accepted), the last four are losses after acceptance: an alert should name its reasons. Any increase means a Guardian event did not reach the server. See "Guardian forward hold" |
 | `yuzu_gw_guardian_forward_recovered_total` | counter | Held forwards indexed again after the upstream process restarted, in flight or not. Created at 0 |
 | `yuzu_gw_guardian_forward_dropped_total` | counter | Retired, superseded by `yuzu_gw_guardian_forward_lost_total`: kept and created at 0 (`reason` `circuit_open`, `at_capacity`) so a dashboard that reads it does not break, but no longer incremented |
 | `yuzu_gw_guardian_forward_held` | gauge | Guardian forwards held now. A restart of the gateway discards them uncounted: wait for 0 before a planned restart |
