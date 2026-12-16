@@ -5,8 +5,11 @@
 /// The ONE strict JSON parser of the outbound REST engine (PR 1.1, gold plan section 6.3). Every
 /// caller must parse every vendor response body and every pack-supplied JSON document here, never
 /// with a bare `nlohmann::json::parse` and never with `json_extract.hpp` (which swallows errors).
-/// The response evaluator (outbound_outcome_rules.hpp) is the first caller and parses every
-/// response body here; no lexical gate enforces the rule for any other caller.
+/// The response evaluator (outbound_outcome_rules.hpp) parses every response body it reads here,
+/// and the pack loader (outbound_pack.hpp) every pack. The seam lexical gate
+/// (tests/test_outbound_seam_lexical.py, check 11) refuses `json::parse(` and `sax_parse(` in any
+/// other server/core/src/outbound_* file; it does not look for `json_extract.hpp` or at files
+/// outside that prefix.
 ///
 /// Why a parser of its own: `nlohmann::json::parse` keeps the LAST value of a duplicate key, so
 /// `{"status":"failed","status":"ok"}` reads as success, and two readers that disagree on which

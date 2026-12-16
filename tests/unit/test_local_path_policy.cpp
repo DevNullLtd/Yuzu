@@ -201,10 +201,10 @@ TEST_CASE("network_fstype: every listed network FUSE suffix and every known-loca
         INFO(sfx);
         CHECK(yuzu::shared::is_network_fstype(std::string("fuse.") + sfx));
     }
-    // The ten known-local subtypes: never reported by the strict reading, and the lax one never
+    // The eight known-local subtypes: never reported by the strict reading, and the lax one never
     // lists them either.
-    const std::vector<std::string> local = {"portal", "gvfsd-fuse", "lxcfs", "snapfuse", "squashfuse",
-                                            "ntfs-3g", "ntfs3g", "fuseiso", "archivemount", "encfs"};
+    const std::vector<std::string> local = {"portal", "lxcfs", "snapfuse", "squashfuse",
+                                            "ntfs-3g", "ntfs3g", "fuseiso", "archivemount"};
     std::string text;
     int id = 40;
     for (const auto& l : local) {
@@ -219,6 +219,11 @@ TEST_CASE("network_fstype: every listed network FUSE suffix and every known-loca
     CHECK(rule.finish().empty());
     CHECK(yuzu::shared::network_mount_points(text).empty());
     CHECK_FALSE(yuzu::shared::is_known_local_fuse_suffix("sshfs"));
+    // a GVFS export and an EncFS layer can sit on a network backing: the strict reading reports them
+    for (const char* t : {"fuse.gvfsd-fuse", "fuse.encfs"}) {
+        CHECK_FALSE(yuzu::shared::is_known_local_fuse_suffix(std::string_view{t}.substr(5)));
+        CHECK(yuzu::shared::is_strict_network_fstype(t));
+    }
     CHECK_FALSE(yuzu::shared::is_known_local_fuse_suffix(""));
 }
 

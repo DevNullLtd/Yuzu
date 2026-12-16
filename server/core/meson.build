@@ -508,7 +508,7 @@ content_embed = custom_target(
 
 # Build-time embed of the curated CPE map (PR 3, ADR-0018). Lives under
 # content/cpe-map/ deliberately — embed_content.py above globs ONLY
-# content/{definitions,packs}/**/*.yaml and content/plugin-docs/*.json, so
+# content/{definitions,packs}/**/*.yaml, content/packs/**/*.json and content/plugin-docs/*.json, so
 # this CSV is NOT swept into the
 # Instruction-Engine bundle; it is embedded on its own as a std::string_view
 # (kCuratedCpeMap) that CpeIdentityResolver parses at construction.
@@ -735,11 +735,12 @@ yuzu_server_core_lib = static_library(
     'src/totp.cpp',
     'src/auto_approve.cpp',
     'src/cidr_match.cpp',
-    'src/outbound_strict_json.cpp', # outbound REST engine (PR 1.1a): strict JSON parser for vendor responses and pack data (pure leaf, no caller yet)
-    'src/outbound_request_definition.cpp', # outbound REST engine (PR 1.1b): request definition validation (pure leaf, no caller yet)
+    'src/outbound_strict_json.cpp', # outbound REST engine (PR 1.1a): strict JSON parser for vendor responses and pack data (pure leaf; callers: response evaluator, pack loader)
+    'src/outbound_request_definition.cpp', # outbound REST engine (PR 1.1b): request definition validation (pure leaf; callers: response evaluator, pack loader, request renderer, credential injector)
     'src/outbound_render.cpp', # outbound REST engine (PR 1.1c-1): request renderer and variable digest bytes (pure leaf, no caller yet)
     'src/outbound_retry_after.cpp', # outbound REST engine (PR 1.1c-1): Retry-After delta and HTTP-date reading, horizon (pure leaf, no caller yet)
     'src/outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response evaluator and extraction (pure leaf, no caller yet)
+    'src/outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1 parser and loader (pure; server.cpp calls it at boot)
     'src/app_shell.cpp',
     'src/enrolment_render.cpp', # Groups and enrolment page: pure enrolment fragment renderers
     'src/groups_render.cpp', # Groups and enrolment page: pure group tree / detail / members renderers
