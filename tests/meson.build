@@ -5625,6 +5625,16 @@ test('bundle service ceiling wiring lexical gate (#9162)',
 # with `service_scoped` or knowingly not. A new site (or a half-stamped one, or a stale row) fails, so
 # a hand-built caller cannot silently skip the service-token ceiling. Own in-memory mutation
 # self-test, no build.
+# Four-eyes P1 (ADR-1009): every production chokepoint call passes four_eyes_mode(), the replay
+# provenance is stamped once (the quarantine reconciler's closure), a null state reads as
+# StateUnknown. Own in-memory mutation self-test, no build.
+test('four-eyes chokepoint wiring lexical gate (#6498)',
+  _python3_test,
+  args: [files('test_four_eyes_chokepoint_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 90,
+)
+
 test('dispatch caller stamping sites lexical gate (#9193)',
   _python3_test,
   args: [files('test_dispatch_caller_stamping_sites_lexical.py')],

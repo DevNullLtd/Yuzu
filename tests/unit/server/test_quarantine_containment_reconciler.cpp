@@ -27,6 +27,8 @@
 #include "audit_store.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
+#include "capability_fragments.hpp"
+#include "four_eyes_gate.hpp"
 #include "quarantine_reapply.hpp"
 #include "quarantine_store.hpp"
 #include "response_store.hpp"
@@ -3400,6 +3402,68 @@ TEST_CASE("reconciler (firewall): the owed leg: a record ended by force while an
                                                            std::to_string(rec.id)));
 }
 
+// ── Four-eyes P1 (ADR-1009): the reconciler keeps containment working while four-eyes enforces ──
+
+namespace {
+
+/// Judges every call the reconciler makes as the production reconciler closure does
+/// (server.cpp `quarantine_replay_dispatch_fn`: a system caller stamped StoredContainmentReplay),
+/// through the real chokepoint over the full production catalogue with four-eyes ENFORCING, and
+/// records the pairs it would refuse. An empty list means every send below would have gone out.
+void judge_under_four_eyes(ReconRig& rig, std::vector<std::string>& refused) {
+    static const CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
+    auto previous = rig.dispatch.on_dispatch;
+    rig.dispatch.on_dispatch = [&rig, &refused, previous] {
+        const auto& call = rig.dispatch.calls.back();
+        const DispatchCaller caller{.system = true,
+                                    .approval_provenance = ApprovalProvenance::StoredContainmentReplay};
+        const auto decision = yuzu::server::detail::classify_and_authorize_dispatch(
+            registry, caller, call.plugin, call.action,
+            [](std::string_view, std::string_view, authz::Operation) { return false; },
+            &call.parameters, FourEyesMode::Enforcing);
+        if (!decision)
+            refused.push_back(call.plugin + "." + call.action);
+        if (previous)
+            previous();
+    };
+}
+
+} // namespace
+
+TEST_CASE("four-eyes enforcing: the reconciler still re-applies a stored quarantine with the stored "
+          "whitelist",
+          "[pg][quarantine][reconciler][four_eyes]") {
+    RECON_RIG(rig);
+    std::vector<std::string> refused;
+    judge_under_four_eyes(rig, refused);
+    rig.quarantine();
+    rig.run(2);
+    CHECK(refused.empty());
+    REQUIRE_FALSE(rig.dispatch.calls.empty());
+    CHECK(rig.sent().front() == "firewall.quarantine");
+    CHECK_FALSE(rig.dispatch.calls.front().parameters.at("exceptions").empty());
+}
+
+TEST_CASE("four-eyes enforcing: the reconciler still sends a release it owes",
+          "[pg][quarantine][reconciler][four_eyes]") {
+    RECON_RIG(rig);
+    std::vector<std::string> refused;
+    judge_under_four_eyes(rig, refused);
+    rig.quarantine();
+    // The release was asked for before four-eyes was turned on: a new release request while
+    // enforcing is refused at its route's dry run. The reconciler still owes the device it.
+    REQUIRE(rig.qstore.request_release("agent-1").has_value());
+    int statuses = 0;
+    rig.script = [&statuses](const DispatchCall& c) -> std::string {
+        if (c.action == "quarantine_status")
+            return ++statuses == 1 ? "status|active" : "status|inactive";
+        return c.action == "release" ? "status|active" : std::string{};
+    };
+    rig.run(3);
+    CHECK(refused.empty());
+    CHECK(rig.count_sent("firewall.release") == 1);
+}
+
 #undef RECON_RIG
 
 // ── Cases that need no rig ────────────────────────────────────────────────────
@@ -3687,3 +3751,4 @@ TEST_CASE("redispatch_stored_containment claims the apply: the token is empty in
     REQUIRE(reclaim.has_value()); // and would refuse this one
     REQUIRE(qstore.release_apply_claim("agent-1", id, *reclaim).has_value());
 }
+

@@ -371,6 +371,7 @@
 
 #include "event_bus.hpp"
 #include "agent_registry.hpp"
+#include "dispatch_denial_text.hpp" // describe_dispatch_denial: the four-eyes refusal wording (legacy forward)
 #include "four_eyes_state.hpp"
 #include "agent_service_impl.hpp"
 #include "agent_reregistration_apply.hpp"
@@ -27879,9 +27880,23 @@ private:
                 denial.reason == yuzu::server::detail::DispatchDenialReason::Ambiguous;
             const bool is_approval_required =
                 denial.reason == yuzu::server::detail::DispatchDenialReason::ApprovalRequired;
-            const int status = is_classification_error ? 400 : 403;
+            // Four-eyes P1: the two four-eyes refusals are answered by their cause with the shared
+            // wording (`second_person_required` 403, `four_eyes_state_unknown` retryable 500),
+            // never as a bare "permission denied", the same as /api/command (command_routes.cpp).
+            const bool is_four_eyes =
+                denial.reason == yuzu::server::detail::DispatchDenialReason::SecondPersonRequired ||
+                denial.reason == yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown;
+            const auto four_eyes_text =
+                is_four_eyes ? yuzu::server::describe_dispatch_denial(
+                                   denial.reason, plugin, action, denial,
+                                   yuzu::server::DenialSurface::kRest)
+                             : yuzu::server::DispatchDenialText{};
+            const int status = is_four_eyes ? yuzu::server::denial_http_status(four_eyes_text.cls)
+                               : is_classification_error ? 400
+                                                         : 403;
             const std::string message =
-                is_classification_error
+                is_four_eyes ? four_eyes_text.message
+                : is_classification_error
                     ? std::string{"unknown or ambiguous plugin.action"}
                     : is_approval_required
                           ? "approval required for " + plugin + "." + action +
@@ -27902,6 +27917,10 @@ private:
             res.status = status;
             nlohmann::json err{{"error", {{"code", status}, {"message", message}}},
                                {"meta", {{"api_version", "v1"}}}};
+            if (is_four_eyes) {
+                err["error"]["reason"] = std::string(yuzu::server::detail::to_string(denial.reason));
+                err["error"]["remediation"] = four_eyes_text.remediation;
+            }
             if (audit_store_)
                 err["audit_emitted"] = audit_ok;
             res.set_content(err.dump(), "application/json");

@@ -36,6 +36,79 @@ are the terms on which PR2's dormant authorisation code was accepted, so they bi
 producer whatever this status says, and a producer that ignores them is a defect, not an unratified
 proposal. Whoever flips this ADR owns the two banners in the same change.
 
+## Update (2026-12-16): owner rulings, condition table, and the four-eyes P1 change
+
+This section records the owner's rulings on the two-person integrity plan (2026-12-15 and
+2026-12-16) and the status of every condition above. It is written by the first PR of that plan
+(P1, #6498), which ships a preview flag, `--four-eyes-mandatory`, its durable state and a
+class-derived change gate at the dispatch chokepoint. The status of this ADR stays `proposed`.
+"P1" to "P10" below name the PRs of that plan, not PR1 to PR7 of the delivery map above.
+
+### Owner rulings
+
+| # | Ruling | Where |
+|---|---|---|
+| R-1 | Changes only. Read-only rows stay free. | Section 1 |
+| R-2 | Universal gate first, one chokepoint, no system-caller bypass; Guardian next. | P1, M2 |
+| R-3 | About 8 to 10 complete PRs, none dormant; REST, MCP and dashboard land together. | Section 4 (ten) |
+| R-4 | Break-glass is disarm or contain only. | P8 |
+| D1 | A: no exceptions. Every Mutating or Destructive row needs a second person. | P1 |
+| D2 | A: schedules, policy remediation, `/auto` Deploy, bundles and workflows are refused visibly in the MVP and restored in M1b, after M2. | P2 |
+| D3 | A: one request, one run, many devices. | P6 |
+| D4 | A: governed account-to-person mapping; an unmapped account cannot submit or approve. | P3 |
+| D5 | A: a single-sign-on approver must really re-authenticate, judged by `auth_time`. | P4 |
+| D6 | A: flag off by default at the end of the MVP. | P10 |
+| D7 | B: agent update routes get step-up, a critical audit row and an alert. | P10 |
+| (a) | Default-on is the last PR of M1b. | Section 6 |
+| (b) | No re-send in the MVP. Redemption goes `pending`, `sending`, `sent` by compare-and-set; a crash mid-send leaves the approval spent. | P7 |
+| (c) | Flag state is durable in the database; a server started with the flag off against a row that says on refuses to start without an explicit acknowledge-disable option, which is audited and alerted. | P1 |
+| (d) | Single administrator: the guarantee says so; authority changes are loud; a request stores person ids and mapping versions and is refused at approve or redeem if either mapping changed after submit. | Sections 1, P3, P5, P7, P10 |
+| N1 | A: ADR condition 3 amended for device sends: intent row and spend in one transaction, one send after commit, at most once. Containment meets the original rule. | P7, P9 |
+| N2 | A: ADR condition 4 amended: writer fence plus durable flag state; one server is the supported shape until the HA work. Server registry stays in M4. | P1, P6 |
+| N3 | B: keep `kGuardianDeploy` with a written extension. **Removal deadline 2027-02-28**: if the M2 Guardian approval PR has not merged by then, the dormant part is removed. Recorded in the ADR and on #6060. | P1, M2 |
+| N4 | B: recorded exception for the MVP. Every PR from the first producer on, and any tripwire edit, needs approval from a named maintainer who is not the author. The maintainer is named when the first producer PR is opened. Required code-owner review (two owners everywhere, bypass list reviewed) is a precondition for default-on. | P6 to P10 |
+| N5 | A: the three amended proofs are accepted (SAML and engine refused by class; old build cannot write a bound row; the two N2 tests replace the replica test). | Section 3.4 |
+
+PR numbers under N4: the ruling named the earlier plan's P5 to P8; in the current plan those are
+P6 (first producer), P7, P8, P9 and P10. P5 also edits the approval store, but the owner ruled on
+2026-12-16 that the named review stays on the original PRs only: P5 gets normal governance review.
+
+### Condition 5 is breached, and extended
+
+Condition 5 required the dormant half to be used or removed before the first tag containing PR2.
+`v0.15.0` contains `ApprovalManager::submit_bound` and the `kGuardianDeploy` origin with no
+production caller (checked with `git show v0.15.0:server/core/src/approval_manager.hpp`), so the
+condition has been breached since `v0.15.0`. The owner extended it (ruling N3 B): `kGuardianDeploy`
+stays with a written extension, and **the removal deadline is 2027-02-28**. If the M2 Guardian
+approval PR has not merged by then, the dormant part is removed. P6 gives `submit_bound` and the
+excluded-roots refusal production callers; P7 gives the caller-held `consume_ticket` one. P1 does
+not touch the dormant half or its tripwire (`test_approval_dormant_code_tripwire.cpp`).
+
+### Condition table
+
+| ADR condition | Status | Where and how |
+|
+
+### What P1 ships
+
+* `--four-eyes-mandatory` / `YUZU_FOUR_EYES_MANDATORY`, default off, documented as a preview
+  that must not be enabled in production: this build has no way to approve a change, so with it on
+  every action that changes a device is refused (`second_person_required`).
+* The durable state (ruling (c)): one row, `approval_manager.four_eyes_state` (migration v5),
+  changed only inside one transaction that also writes a critical audit row
+  (`four_eyes.enabled` / `four_eyes.disabled`). A start without the flag against a row that is on
+  refuses to start unless `--four-eyes-acknowledge-disable` is given. A server enforces when its own
+  flag is on, when the row it last read is on, or when it has not read the row for more than 180 s
+  (`four_eyes_state_unknown`). Full rules: `server/core/src/four_eyes_state.hpp`.
+* The gate (rulings R-1, R-2, D1): `requires_second_person` (`command_capability.hpp`) is every
+  Mutating or Destructive row except the three system-reserved ones, 49 operator-reachable rows.
+  While enforcing, `classify_and_authorize_dispatch` refuses them for every caller, system callers
+  included (checked before the system early return). The one admission is
+  `ApprovalProvenance::StoredContainmentReplay`, stamped only by the quarantine reconciler's
+  dispatch closure, on a firewall containment pair, so a stored quarantine keeps being re-applied
+  and an owed release keeps being sent. Administrator, elevation, `Ticket` and `GovernedPipeline`
+  do not admit. Not enforcing, the chokepoint answers exactly as before.
+
 ## Context
 
 Yuzu has one approval primitive, `ApprovalManager`, and one separation-of-duties rule:
