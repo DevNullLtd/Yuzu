@@ -2,10 +2,11 @@
 """Lexical gate for the full-listing process detail reader (agent core).
 
 The reader looks at EVERY process on the host, so what it may do is pinned in source text:
-  * Windows: one OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION only, one OpenProcessToken with
-    TOKEN_QUERY on that handle, and three token queries (integrity level, elevation, user), each on
-    that token; no account lookup, no privilege, no memory, thread, terminate or image-path call, nothing
-    opens a file;
+  * Windows: one OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION only, on the listed pid, one
+    OpenProcessToken with TOKEN_QUERY on that handle, and three token queries (integrity level,
+    elevation, user), each on that token; what `token` is bound to and which answer the owner SID
+    comes from are pinned; no current-process or thread token, no impersonation, no account lookup,
+    no privilege, no memory, thread, terminate or image-path call, nothing opens a file;
   * macOS: libproc reads only, each call naming an allow-listed flavour; no task port, no Mach VM,
     no path call; a descriptor is counted, never described, and the descriptor table's size is never
     read;
@@ -39,7 +40,7 @@ PROCESS_RIGHT = re.compile(r"\bPROCESS_\w+")
 PROCESS_NAME_ALLOWED = {"PROCESS_QUERY_LIMITED_INFORMATION", "PROCESS_INFORMATION_CLASS"}
 OPEN_PROCESS = re.compile(r"\bOpenProcess\b")
 OPEN_PROCESS_CALL = re.compile(
-    r"\bOpenProcess\s*\(\s*PROCESS_QUERY_LIMITED_INFORMATION\s*,\s*FALSE\s*,\s*\w+\s*\)")
+    r"\bOpenProcess\s*\(\s*PROCESS_QUERY_LIMITED_INFORMATION\s*,\s*FALSE\s*,\s*pid\s*\)")
 OPEN_TOKEN = re.compile(r"\bOpenProcessToken\b")
 OPEN_TOKEN_CALL = re.compile(
     r"\bOpenProcessToken\s*\(\s*process\.get\(\)\s*,\s*TOKEN_QUERY\s*,")
@@ -51,12 +52,16 @@ TOKEN_CLASS_ALLOWED = {"TokenIntegrityLevel", "TokenElevation", "TokenIsElevated
 TOKEN_READ = re.compile(r"\bGetTokenInformation\b")
 TOKEN_READ_CALL = re.compile(r"\bGetTokenInformation\s*\(\s*token\.get\(\)\s*,\s*(\w+)\s*,")
 TOKEN_CLASSES_READ = ["TokenElevation", "TokenIntegrityLevel", "TokenUser"]
+# What the call shapes above cannot see: what `token` is bound to, and where the owner SID is from.
+TOKEN_BINDING = re.compile(r"\btoken\s*\{\s*opened\s*\?\s*raw_token\s*:\s*nullptr\s*\}")
+OWNER_SID = re.compile(r"\bTOKEN_USER\s*\*\s*>\s*\(\s*token_user\s*\)\s*->\s*User\.Sid\b")
 BANS = re.compile(
     r"\b(AdjustTokenPrivileges|LookupPrivilegeValue\w*|SeDebugPrivilege|SE_DEBUG_NAME|"
     r"DuplicateHandle|ReadProcessMemory|VirtualQueryEx|OpenThread|CreateRemoteThread\w*|"
     r"TerminateProcess|QueryFullProcessImageName\w*|GetProcessImageFileName\w*|"
     r"GetModuleFileNameEx\w*|CreateFile\w*|K32\w+|EnumProcess\w*|"
     r"LookupAccountSid\w*|LookupAccountName\w*|LsaLookup\w*|ConvertSidToStringSid\w*|"
+    r"GetCurrent\w*Token|OpenThreadToken|SetThreadToken|Impersonate\w+|"
     r"task_for_pid|task_read_for_pid|task_inspect_for_pid|task_name_for_pid|"
     r"processor_set_tasks\w*|task_threads|task_info|(?:mach_)?vm_\w+|ptrace|"
     r"proc_pidpath|proc_regionfilename|proc_pidfdinfo|proc_fd|proc_fdtype|pbi_nfiles)\b")
@@ -144,7 +149,8 @@ def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
             if len(any_use.findall(ident)) != want:
                 out.append(f"{name}: {what} must appear exactly {want} time(s)")
             elif want and not good_call.search(ident):
-                out.append(f"{name}: {what} is not called with the limited right")
+                out.append(
+                    f"{name}: {what} is not called with the limited right on the listed process")
 
     ident = lexh.lex(tu, keep_strings=False)
     if not re.search(r"\b(read_file_no_follow_at|bind_proc_dir)\b", ident):
@@ -155,6 +161,10 @@ def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         out.append(f"{TU}: walks a directory itself ({m.group(1)})")
     for m in TU_BANS.finditer(ident):
         out.append(f"{TU}: names {m.group(1)}")
+    if not TOKEN_BINDING.search(ident):
+        out.append(f"{TU}: `token` is not bound to the opened token handle")
+    if not OWNER_SID.search(ident):
+        out.append(f"{TU}: the owner SID is not read from the TokenUser answer")
     if len(BOUNDED_READ.findall(ident)) != 1 or not BOUNDED_READ_CALL.search(ident):
         out.append(f"{TU}: not exactly one bounded read on its slot with the caller's deadline")
     if len(SLOT_DEFINITION.findall(ident)) != 1:
@@ -245,6 +255,19 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ("a token open on this process",
          swap("OpenProcessToken(process.get()", "OpenProcessToken(GetCurrentProcess()"),
          "OpenProcessToken is not called with the limited right"),
+        ("the token bound to this process's token",
+         swap("opened ? raw_token : nullptr", "GetCurrentProcessToken()"), "`token` is not bound"),
+        ("the token bound to the thread's effective token",
+         swap("opened ? raw_token : nullptr", "GetCurrentThreadEffectiveToken()"),
+         "names GetCurrentThreadEffectiveToken"),
+        ("the raw handle set to this process's token",
+         swap("HANDLE raw_token = nullptr;", "HANDLE raw_token = GetCurrentProcessToken();"),
+         "names GetCurrentProcessToken"),
+        ("another pid opened", swap("FALSE, pid)", "FALSE, self_pid)"),
+         "OpenProcess is not called with the limited right"),
+        ("the owner SID taken from the label",
+         swap("TOKEN_USER*>(token_user)->User.Sid",
+              "TOKEN_MANDATORY_LABEL*>(label)->Label.Sid"), "owner SID is not read"),
         ("a constant deadline",
          swap("g_process_detail_slot, deadline,",
               "g_process_detail_slot, kProcessDetailDeadline,"), "one bounded read"),
@@ -264,7 +287,8 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         "task_inspect_for_pid", "task_name_for_pid", "processor_set_tasks", "task_threads",
         "task_info", "mach_vm_read", "vm_region", "ptrace", "proc_pidpath", "proc_regionfilename",
         "proc_pidfdinfo", "proc_fd", "proc_fdtype", "pbi_nfiles", "LookupAccountSidW",
-        "LookupAccountNameW", "LsaLookupSids2", "ConvertSidToStringSidW")]
+        "LookupAccountNameW", "LsaLookupSids2", "ConvertSidToStringSidW", "OpenThreadToken",
+        "SetThreadToken", "ImpersonateLoggedOnUser")]
 
     errs = []
     got = findings(tu, public, shared)
