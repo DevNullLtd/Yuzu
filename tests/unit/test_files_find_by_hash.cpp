@@ -866,7 +866,7 @@ TEST_CASE("find_by_hash byte budget: a file larger than the remaining budget is 
     CHECK(w.out.c.skipped_oversize == 1);
     CHECK(w.out.stop == fbh::StopReason::byte_cap);
     CHECK(w.out.constrained());
-    CHECK(fbh::constrained_reason(w.out) == "filesystem:byte_cap");
+    CHECK(fbh::constrained_reason(w.out) == "files:byte_cap");
     CHECK(w.out.matches == 1);
     CHECK(w.out.c.hashed_bytes == 4);
 }
@@ -1015,7 +1015,7 @@ TEST_CASE("find_by_hash mount table: an incomplete read constrains the result on
     CHECK(w.out.matches == 1);
     CHECK(w.out.constrained());
     CHECK_FALSE(w.out.trailer_needed()); // the guard-off row, not the trailer, says it
-    CHECK(fbh::constrained_reason(w.out) == "filesystem:mount_table_unreadable");
+    CHECK(fbh::constrained_reason(w.out) == "files:mount_table_unreadable");
 
     // The unreadable-root early return carries it too.
     env.can_enter = [](const fs::path&) {
@@ -1163,19 +1163,19 @@ TEST_CASE("find_by_hash constrained_reason: the provenance names the first appli
           "[find_by_hash]") {
     fbh::WalkOutcome o;
     o.c.skipped_network_mount = 1;
-    CHECK(fbh::constrained_reason(o) == "filesystem:skipped_network_mount");
+    CHECK(fbh::constrained_reason(o) == "files:skipped_network_mount");
     o.c.skipped_unreadable = 1; // unreadable outranks a mount skip
-    CHECK(fbh::constrained_reason(o) == "filesystem:skipped_unreadable");
+    CHECK(fbh::constrained_reason(o) == "files:skipped_unreadable");
     o.mount_table_incomplete = true; // an unguarded walk outranks a skip counter
-    CHECK(fbh::constrained_reason(o) == "filesystem:mount_table_unreadable");
+    CHECK(fbh::constrained_reason(o) == "files:mount_table_unreadable");
     o.stop = fbh::StopReason::deadline; // a tripped bound outranks all of them
-    CHECK(fbh::constrained_reason(o) == "filesystem:deadline");
+    CHECK(fbh::constrained_reason(o) == "files:deadline");
     o.stop = fbh::StopReason::max_results;
-    CHECK(fbh::constrained_reason(o) == "filesystem:max_results");
+    CHECK(fbh::constrained_reason(o) == "files:max_results");
     o.stop = fbh::StopReason::file_cap;
-    CHECK(fbh::constrained_reason(o) == "filesystem:file_cap");
+    CHECK(fbh::constrained_reason(o) == "files:file_cap");
     o.stop = fbh::StopReason::byte_cap;
-    CHECK(fbh::constrained_reason(o) == "filesystem:byte_cap");
+    CHECK(fbh::constrained_reason(o) == "files:byte_cap");
 }
 
 // -- Streaming hasher (POSIX) -------------------------------------------------------------------

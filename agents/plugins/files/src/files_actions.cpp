@@ -860,7 +860,7 @@ std::string compute_hash_unix(const std::string& path, std::string_view algorith
     // Surface a hung/truncated hash tool to operators (sre S1) -- otherwise a
     // wedged shasum/sha256sum is silent, visible only as an empty-hash error.
     if (run.timed_out || run.output_truncated) {
-        spdlog::warn("filesystem file_hash: {} on '{}' (timed_out={}, output_truncated={})",
+        spdlog::warn("files file_hash: {} on '{}' (timed_out={}, output_truncated={})",
                      run.timed_out ? "timed out" : "output truncated", path, run.timed_out,
                      run.output_truncated);
         return {};
@@ -923,7 +923,8 @@ yuzu::filesystem::find_by_hash::MountList find_by_hash_network_mounts(const std:
     if (!read.complete) {
         static std::once_flag warned;
         std::call_once(warned, [] {
-            spdlog::warn("filesystem walk: /proc/self/mountinfo is unreadable or has a row that does not parse; the "
+            spdlog::warn("files walk: /proc/self/mountinfo is unreadable or has a row that does "
+                         "not parse; the "
                          "network-mount guard is off");
         });
     }
@@ -942,7 +943,7 @@ yuzu::filesystem::find_by_hash::MountList find_by_hash_network_mounts(const std:
     if (n <= 0 || raw == nullptr) {
         static std::once_flag warned;
         std::call_once(warned, [] {
-            spdlog::warn("filesystem walk: getmntinfo_r_np returned no mounts; the "
+            spdlog::warn("files walk: getmntinfo_r_np returned no mounts; the "
                          "network-mount guard is off");
         });
     }
@@ -1081,10 +1082,11 @@ bool atomic_write_file(const fs::path& target, std::string_view content) {
     // regular file keeps its rwx bits (POSIX).
     auto r = yuzu::shared::write_file_atomic(target, content, {.owner_only_mode = false});
     if (!r) {
-        spdlog::warn("filesystem: atomic write failed: {}", r.error().message);
+        spdlog::warn("files: atomic write failed: {}", r.error().message);
         return false;
     }
-    if (*r) spdlog::warn("filesystem: atomic write: {}", (*r)->message);
+    if (*r)
+        spdlog::warn("files: atomic write: {}", (*r)->message);
     return true;
 }
 

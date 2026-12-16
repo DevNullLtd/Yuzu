@@ -111,7 +111,7 @@ void check_mount_refusal(const yuzu::agent::LocalDispatcher::Result& r) {
     CHECK(captured_rows(r.captured) == mount_refusal_rows());
     CHECK(r.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
-    CHECK(r.result_provenance == "filesystem:skipped_network_mount");
+    CHECK(r.result_provenance == "files:skipped_network_mount");
 }
 
 } // namespace
@@ -321,7 +321,7 @@ TEST_CASE("filesystem search_dir: the shutdown latch stops the walk before it vi
     CHECK(captured_rows(r.captured) == Rows{trailer("cancelled", 0), "total_matches|0"});
     CHECK(r.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
-    CHECK(r.result_provenance == "filesystem:cancelled");
+    CHECK(r.result_provenance == "files:cancelled");
 }
 
 TEST_CASE("filesystem search_dir: max_results=1 over two matches is CONSTRAINED / PARTIAL",
@@ -341,7 +341,7 @@ TEST_CASE("filesystem search_dir: max_results=1 over two matches is CONSTRAINED 
     CHECK(rows[2] == "total_matches|1");
     CHECK(r.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
-    CHECK(r.result_provenance == "filesystem:max_results");
+    CHECK(r.result_provenance == "files:max_results");
 }
 
 TEST_CASE("filesystem search_dir: a non-ASCII name is reported as UTF-8",
@@ -506,7 +506,7 @@ TEST_CASE("filesystem search_dir: an unreadable subdirectory is CONSTRAINED / PA
                "total_matches|1"});
     CHECK(r.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
-    CHECK(r.result_provenance == "filesystem:skipped_unreadable");
+    CHECK(r.result_provenance == "files:skipped_unreadable");
 }
 
 #ifdef __APPLE__

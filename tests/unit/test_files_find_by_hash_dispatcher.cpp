@@ -206,7 +206,7 @@ TEST_CASE("filesystem find_by_hash: the shutdown latch stops the walk before it 
               "matches_found|0"});
     CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
-    CHECK(result.result_provenance == "filesystem:cancelled");
+    CHECK(result.result_provenance == "files:cancelled");
 }
 
 #ifdef _WIN32
@@ -225,7 +225,7 @@ TEST_CASE("filesystem find_by_hash: a UNC root is refused on its spelling, befor
     CHECK(captured_rows(result.captured) == mount_refusal_rows());
     CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
-    CHECK(result.result_provenance == "filesystem:skipped_network_mount");
+    CHECK(result.result_provenance == "files:skipped_network_mount");
 }
 
 TEST_CASE("filesystem find_by_hash: a junction is skipped by design -- trailer, still UNDECLARED",
@@ -317,7 +317,7 @@ TEST_CASE("filesystem find_by_hash: a root on a live network mount is refused be
     CHECK(captured_rows(result.captured) == mount_refusal_rows());
     CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
-    CHECK(result.result_provenance == "filesystem:skipped_network_mount");
+    CHECK(result.result_provenance == "files:skipped_network_mount");
 }
 
 TEST_CASE(
@@ -368,7 +368,7 @@ TEST_CASE("filesystem find_by_hash: an unreadable subdirectory is CONSTRAINED / 
               "matches_found|1"});
     CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
-    CHECK(result.result_provenance == "filesystem:skipped_unreadable");
+    CHECK(result.result_provenance == "files:skipped_unreadable");
 }
 
 TEST_CASE(
@@ -392,7 +392,7 @@ TEST_CASE(
               "matches_found|0"});
     CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
-    CHECK(result.result_provenance == "filesystem:skipped_unreadable");
+    CHECK(result.result_provenance == "files:skipped_unreadable");
 }
 
 #ifdef __APPLE__

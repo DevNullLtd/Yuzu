@@ -173,15 +173,15 @@ struct WalkOutcome {
     }
 };
 
-/// The CONSTRAINED result's provenance: `filesystem:<first applicable reason>`.
+/// The CONSTRAINED result's provenance: `files:<first applicable reason>`.
 [[nodiscard]] inline std::string constrained_reason(const WalkOutcome& o) {
     if (o.stop != StopReason::none)
-        return "filesystem:" + std::string{stop_reason_token(o.stop)};
+        return "files:" + std::string{stop_reason_token(o.stop)};
     if (o.mount_table_incomplete)
-        return "filesystem:mount_table_unreadable";
+        return "files:mount_table_unreadable";
     if (o.c.skipped_unreadable > 0)
-        return "filesystem:skipped_unreadable";
-    return "filesystem:skipped_network_mount";
+        return "files:skipped_unreadable";
+    return "files:skipped_network_mount";
 }
 
 /// `truncated|<stop token or none>|visited=N|hashed=N|skipped_unreadable=N|skipped_symlink=N|
@@ -590,7 +590,7 @@ inline void latch_openat2_unavailable() noexcept {
     // noexcept: the caller may hold a bare descriptor, and a logging failure must not leak it.
     try {
         if (!openat2_unavailable().exchange(true, std::memory_order_relaxed))
-            spdlog::debug("filesystem find_by_hash: openat2 is unavailable; the no-follow open is "
+            spdlog::debug("files find_by_hash: openat2 is unavailable; the no-follow open is "
                           "leaf-only from here on");
     } catch (...) {
     }
