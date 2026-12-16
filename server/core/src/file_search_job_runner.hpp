@@ -103,7 +103,6 @@ namespace yuzu::server {
 class ApprovalManager; // approval_manager.hpp
 class ResponseStore;
 struct AuditEvent; // audit_store.hpp
-enum class ForensicsSurface : std::uint8_t; // forensics_read_audit.hpp
 
 /// One stored response row of a slice: the only three columns that are copied.
 struct SliceChunk {
@@ -404,15 +403,11 @@ public:
     [[nodiscard]] std::expected<FileSearchJobStore::JobView, std::string>
     view(const std::string& job_id, const std::string& actor) const;
 
-    /// One page of a job's stored match rows, read as `reader`, the caller's Forensics visibility
-    /// for THIS request (`ForensicsVisibilityFn`: the server's one resolver), and as `actor`, who
-    /// may read a job it created, and an administrator any job. This is the ONE reader of
-    /// `job_match`; the REST route and the MCP tool decide no authority and carry the resolver's
-    /// tri-state here. The checks run in this order, and each refusal asks nothing after it: the
-    /// audit sink (not wired:
-    /// `unavailable`); the reader (Unknown: a `failure` row and `unavailable`; a present set, which
-    /// is Denied: a `denied` row `reason=forensics_read_required` and `forensics_read_required`,
-    /// before any store is read, so an unentitled caller learns nothing about a job id);
+    /// One page of a job's stored match rows, read as `actor`, who may read a job it created, and
+    /// an administrator any job, within `devices`: the reader's `Response:Read` device scope
+    /// (nullopt = every device). This is the ONE reader of `job_match`; the REST route and the MCP
+    /// tool ask the server's fleet read gate and carry its scope here. The checks run in this
+    /// order, and each refusal asks nothing after it: the audit sink (not wired: `unavailable`);
     /// `find_for` (`unavailable`: a `failure` row; `hidden`, a caller who is not an administrator
     /// and does not own the id, whether it is another creator's or does not exist: a `denied` row
     /// `reason=not_administrator` and `not_found`; `absent`, an administrator's unknown id:
@@ -420,15 +415,14 @@ public:
     /// `unavailable`, never an empty page). The page is then cut with `results_fit` so the whole
     /// response body stays within `ResultsRequest::page_bytes`; a cut page has `more` set. A page
     /// always holds its first entry, which fits a REST page and may exceed a smaller budget. One
-    /// `response.forensics.read` row (target type `FileSearchJob`, target id the job id, detail
-    /// `forensics_rows=<match rows served> plugins=file_search surface=<surface> devices=<n>`) is
-    /// written for EVERY served page, a page with no row included, and a row that does not persist
-    /// is `audit_unavailable` and the page is dropped. Refusal rows use the verb
-    /// `file_search_job.results`; the served read keeps the one read-audit verb. Every
+    /// `file_search_job.results` `success` row (target type `FileSearchJob`, target id the job id,
+    /// detail `rows=<match rows served> devices=<n> surface=<rest|mcp>`) is written for EVERY
+    /// served page, a page with no row included, and a row that does not persist is
+    /// `audit_unavailable` and the page is dropped. Refusal rows use the same verb. Every
     /// caller-supplied text a row carries is cut to 256 bytes and neutralised.
     [[nodiscard]] std::expected<FileSearchJobStore::ResultsPage, std::string>
-    results(const std::string& job_id, const std::string& actor, const ForensicsVisibility& reader,
-            const ResultsRequest& request, ForensicsSurface surface, const Origin& origin);
+    results(const std::string& job_id, const std::string& actor, const authz::VisibleSet& devices,
+            const ResultsRequest& request, std::string_view surface, const Origin& origin);
 
     /// One scheduler cycle: a page of the active jobs from the resume point, one turn each,
     /// within the budget.

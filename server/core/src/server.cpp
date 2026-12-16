@@ -26887,7 +26887,7 @@ private:
                                 .increment();
                         },
                     .metrics = &metrics_,
-                    .forensics_visibility_fn = forensics_visibility_fn,
+                    .fleet_read_fn = fleet_read_fn,
                     .ports = file_search_job_ports,
                 });
         }

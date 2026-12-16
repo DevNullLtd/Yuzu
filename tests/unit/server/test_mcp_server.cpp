@@ -73822,11 +73822,10 @@ struct FileSearchJobFakes {
             calls.push_back("cancel");
             return Runner::CancelResult{"cancelled", "cancelled", cancel_changes};
         };
-        d.ports.results = [this](const std::string&, const std::string&,
-                                 const yuzu::server::ForensicsVisibility&,
-                                 const yuzu::server::ResultsRequest&, yuzu::server::ForensicsSurface,
-                                 const Runner::Origin&)
-            -> std::expected<Store::ResultsPage, std::string> {
+        d.ports.results =
+            [this](const std::string&, const std::string&, const yuzu::server::authz::VisibleSet&,
+                   const yuzu::server::ResultsRequest&, std::string_view,
+                   const Runner::Origin&) -> std::expected<Store::ResultsPage, std::string> {
             calls.push_back("results");
             return page;
         };

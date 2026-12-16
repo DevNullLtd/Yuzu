@@ -28,10 +28,10 @@ The job results reader (#9233) is pinned the same way: `job_match` is named by n
 file_search_job_store.cpp, which holds exactly the four statements the file holds today (three of the answer
 writer, one the results SELECT); `read_results_page` is called at exactly one production site, an `->` call inside
 `FileSearchJobRunner::results`, and a `.` call anywhere fails; the runner's `results` is bound at exactly one
-site, `make_ports`; and the two functions keep their order of checks (the runner: audit sink, reader
-tri-state, lookup, store read, size trim, read row, the page returned only after its read row; the route:
-the wired check, gate, query, resolver once, port), so a refactor that reads a row before the Forensics
-answer, returns a page before its read row, or asks the resolver twice, fails here.
+site, `make_ports`; and the two functions keep their order of checks (the runner: audit sink, lookup,
+store read, size trim, results row, the page returned only after its row; the route: the wired check,
+gate, query, fleet read gate once, port), so a refactor that reads a row before the lookup, returns a
+page before its row, or asks the gate twice, fails here.
 
 GREP LIMIT: lexical; it cannot see a branch that never runs, a plugin name built at run time or one split
 across adjacent string literals (the unit tests assert the behaviour). `--selftest` deletes each required
@@ -134,32 +134,32 @@ COUNTS: list[tuple[str, str, str, int, str]] = [
 # Spellings counted across the whole tree: (id, snippet, the one file that holds it, why).
 ONE_SITE: list[tuple[str, str, str, str]] = [
     ("results-reader-call", "->read_results_page(", RUNNER_CPP,
-     "FileSearchJobStore::read_results_page is called only by FileSearchJobRunner::results, after the Forensics answer"),
+     "FileSearchJobStore::read_results_page is called only by FileSearchJobRunner::results, after the job lookup"),
     ("results-port-binding", "runner->results(", ROUTES_CPP,
      "the runner's results is bound once, by make_ports: a second route or tool reaches it through that binding"),
 ]
 # Statements that must keep this order inside one function: (id, file, start marker, end marker, snippets, why).
 ORDER: list[tuple[str, str, str, str, list[str], str]] = [
     ("results-order-runner", RUNNER_CPP, "FileSearchJobRunner::results(", "FileSearchJobRunner::view(",
-     ["if (!d_.audit)", "if (!reader)", "reader->has_value()", "find_for(job_id, actor)", "->read_results_page(",
-      "results_fit(page.entries, job_id, request.page_bytes)", "d_.audit(row(kForensicsReadVerb", "return page;"],
-     "no row is read before the audit sink and the Forensics answer are judged, and no page is returned before its read row"),
+     ["if (!d_.audit)", "find_for(job_id, actor)", "->read_results_page(",
+      "results_fit(page.entries, job_id, request.page_bytes)", "d_.audit(row(\"success\"", "return page;"],
+     "no row is read before the audit sink and the job lookup are judged, and no page is returned before its row"),
     ("results-order-route", ROUTES_CPP, "void handle_results(", "void handle_cancel(",
-     ["if (!wired(d) || !d.forensics_visibility_fn || !d.ports.results)", "admit(d, req, res, kResultsVerb",
-      "parse_results_query(", "d.forensics_visibility_fn(req)", "d.ports.results("],
-     "the unwired answer comes first, the gate runs before the query is read, the resolver is asked once and "
+     ["if (!wired(d) || !d.fleet_read_fn || !d.ports.results)", "admit(d, req, res, kResultsVerb",
+      "parse_results_query(", "d.fleet_read_fn(req, res, \"Response\", \"Read\")", "d.ports.results("],
+     "the unwired answer comes first, the gate runs before the query is read, the read gate is asked once and "
      "after the query, and the port is last"),
     ("results-order-mcp", MCP_CPP, "std::optional<Answer> results(", "std::optional<Answer> cancel(",
-     ["if (!wired(d, c) || !c.forensics || !d.ports.results)", "admit(c, rows, routes::kResultsVerb",
-      "parse_results_query(", "c.forensics()", "d.ports.results("],
-     "the same order on the MCP tool: unwired, gate, query, resolver, port"),
+     ["if (!wired(d, c) || !c.response_scope || !d.ports.results)", "admit(c, rows, routes::kResultsVerb",
+      "parse_results_query(", "c.response_scope()", "d.ports.results("],
+     "the same order on the MCP tool: unwired, gate, query, read gate, port"),
 ]
 # Spellings counted inside one function (id, file, start marker, end marker, snippet, count, why).
 IN_FUNCTION: list[tuple[str, str, str, str, str, int, str]] = [
-    ("results-resolver-once", ROUTES_CPP, "void handle_results(", "void handle_cancel(",
-     "d.forensics_visibility_fn(req)", 1, "the resolver is asked once per request"),
-    ("results-mcp-resolver-once", MCP_CPP, "std::optional<Answer> results(", "std::optional<Answer> cancel(",
-     "c.forensics()", 1, "the resolver is asked once per tool call"),
+    ("results-gate-once", ROUTES_CPP, "void handle_results(", "void handle_cancel(",
+     "d.fleet_read_fn(", 1, "the read gate is asked once per request"),
+    ("results-mcp-gate-once", MCP_CPP, "std::optional<Answer> results(", "std::optional<Answer> cancel(",
+     "c.response_scope()", 1, "the read gate is asked once per tool call"),
 ]
 
 # A "row-" statement is required once in EACH catalogue row, not once in the fragment. A row is an

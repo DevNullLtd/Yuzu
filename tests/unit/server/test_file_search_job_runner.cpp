@@ -11,7 +11,6 @@
 #include "file_search_job_runner.hpp"
 
 #include "audit_store.hpp"
-#include "forensics_read_audit.hpp"
 #include "leader_elector.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
@@ -56,9 +55,6 @@ using yuzu::server::ConfinedDispatchOutcome;
 using yuzu::server::DispatchCaller;
 using yuzu::server::FileSearchJobRunner;
 using yuzu::server::FileSearchJobStore;
-using yuzu::server::ForensicsSurface;
-using yuzu::server::ForensicsUnknown;
-using yuzu::server::ForensicsVisibility;
 using yuzu::server::LeaderElector;
 using yuzu::server::read_slice_chunks;
 using yuzu::server::ResponseStore;
@@ -85,10 +81,6 @@ yuzu::test::PgTestTemplate file_search_runner_tpl{
 /// Rows per (command, agent) pair the fixture's ResponseStore keeps. The default (256) would
 /// cap the 450-chunk answers.
 constexpr int kTestRowsPerAgent = 1000;
-
-ForensicsVisibility granted() { return ForensicsVisibility{std::in_place, std::nullopt}; }
-ForensicsVisibility denied() { return ForensicsVisibility{std::in_place, authz::deny_all()}; }
-ForensicsVisibility unknown() { return std::unexpected(ForensicsUnknown::RbacUnavailable); }
 
 using AdminAnswer = std::expected<bool, std::string>;
 AdminAnswer not_admin() { return false; }
@@ -3526,12 +3518,12 @@ FileSearchJobRunner::Origin no_origin() { return {}; }
 
 std::expected<FileSearchJobStore::ResultsPage, std::string>
 read_results(FileSearchJobRunner& runner, const std::string& job, const std::string& actor,
-             const ForensicsVisibility& reader, int limit = 200,
+             const authz::VisibleSet& devices = std::nullopt, int limit = 200,
              std::optional<FileSearchJobStore::ResultsCursor> after = std::nullopt,
              std::size_t page_bytes = fsj::kResultsPageBytes) {
-    return runner.results(job, actor, reader,
+    return runner.results(job, actor, devices,
                           {.after = std::move(after), .limit = limit, .page_bytes = page_bytes},
-                          ForensicsSurface::kRest, no_origin());
+                          "rest", no_origin());
 }
 
 /// An entry of one device with one row, texts of the given kind.
@@ -3555,45 +3547,37 @@ TEST_CASE("FileSearchJobRunner results: no audit sink answers unavailable before
     fx.wire_audit = false;
     auto unwired = fx.make_runner();
     fx.admin_asked.clear();
-    const auto page = read_results(unwired, job, "alice", granted());
+    const auto page = read_results(unwired, job, "alice", std::nullopt);
     REQUIRE_FALSE(page.has_value());
     CHECK(page.error() == "unavailable");
     CHECK(fx.admin_asked.empty());
 }
 
-TEST_CASE("FileSearchJobRunner results: the Forensics answer is judged first, and asks nothing after a refusal",
-          "[pg][file_search_job]") {
+TEST_CASE(
+    "FileSearchJobRunner results: a reader is served the rows of the devices in its scope only",
+    "[pg][file_search_job]") {
     RunnerPg fx;
     auto runner = fx.make_runner();
-    const auto job = fx.create(runner, agents(2));
+    const auto ids = agents(3);
+    const auto job = fx.create(runner, ids, "alice");
+    store_rows(fx, job, ids[0], {"match|/srv/a.log|file"});
+    store_rows(fx, job, ids[1], {"match|/srv/b.log|file"});
     fx.audit_log.rows.clear();
-    fx.admin_asked.clear();
 
-    SECTION("an unknown answer is unavailable, with one failure row") {
-        const auto page = read_results(runner, job, "alice", unknown());
-        REQUIRE_FALSE(page.has_value());
-        CHECK(page.error() == "unavailable");
-        const auto rows = fx.audit_log.of("file_search_job.results");
-        REQUIRE(fx.audit_log.rows.size() == 1);
-        REQUIRE(rows.size() == 1);
-        CHECK(rows.front().result == "failure");
-        CHECK(rows.front().principal == "alice");
-        CHECK(rows.front().target_type == "FileSearchJob");
-        CHECK(rows.front().target_id == job);
-    }
-    SECTION("a denied answer is forensics_read_required, with one denied row, for any job id") {
-        for (const std::string& id : {job, std::string("no-such-job")}) {
-            fx.audit_log.rows.clear();
-            const auto page = read_results(runner, id, "alice", denied());
-            REQUIRE_FALSE(page.has_value());
-            CHECK(page.error() == "forensics_read_required");
-            REQUIRE(fx.audit_log.rows.size() == 1);
-            CHECK(fx.audit_log.rows.front().action == "file_search_job.results");
-            CHECK(fx.audit_log.rows.front().result == "denied");
-            CHECK(fx.audit_log.rows.front().detail == "reason=forensics_read_required");
-        }
-    }
-    CHECK(fx.admin_asked.empty()); // no lookup was made
+    const auto page = read_results(runner, job, "alice", authz::VisibleSet{{ids[1]}});
+    REQUIRE(page.has_value());
+    REQUIRE(page->entries.size() == 1);
+    CHECK(page->entries.front().agent_id == ids[1]);
+    CHECK_FALSE(page->more);
+    REQUIRE(fx.audit_log.rows.size() == 1);
+    CHECK(fx.audit_log.rows.front().detail == "rows=1 devices=1 surface=rest");
+
+    fx.audit_log.rows.clear();
+    const auto none = read_results(runner, job, "alice", authz::deny_all());
+    REQUIRE(none.has_value());
+    CHECK(none->entries.empty());
+    REQUIRE(fx.audit_log.rows.size() == 1);
+    CHECK(fx.audit_log.rows.front().detail == "rows=0 devices=0 surface=rest");
 }
 
 TEST_CASE("FileSearchJobRunner results: not yours and not found answer alike, and only a refusal is evidenced",
@@ -3605,12 +3589,12 @@ TEST_CASE("FileSearchJobRunner results: not yours and not found answer alike, an
     fx.audit_log.rows.clear();
 
     SECTION("a job of another creator, asked by a caller who is not an administrator") {
-        const auto page = read_results(runner, job, "mallory", granted());
+        const auto page = read_results(runner, job, "mallory", std::nullopt);
         REQUIRE_FALSE(page.has_value());
         CHECK(page.error() == "not_found");
     }
     SECTION("an unknown id, asked by a caller who is not an administrator") {
-        const auto page = read_results(runner, "no-such-job", "mallory", granted());
+        const auto page = read_results(runner, "no-such-job", "mallory", std::nullopt);
         REQUIRE_FALSE(page.has_value());
         CHECK(page.error() == "not_found");
     }
@@ -3630,13 +3614,13 @@ TEST_CASE("FileSearchJobRunner results: an administrator's unknown id is not_fou
     const auto job = fx.create(runner, agents(2), "alice");
     fx.audit_log.rows.clear();
 
-    const auto absent = read_results(runner, "no-such-job", "bob", granted());
+    const auto absent = read_results(runner, "no-such-job", "bob", std::nullopt);
     REQUIRE_FALSE(absent.has_value());
     CHECK(absent.error() == "not_found");
     CHECK(fx.audit_log.rows.empty());
 
     fx.admin.insert_or_assign("mallory", admin_unavailable());
-    const auto unavailable = read_results(runner, job, "mallory", granted());
+    const auto unavailable = read_results(runner, job, "mallory", std::nullopt);
     REQUIRE_FALSE(unavailable.has_value());
     CHECK(unavailable.error() == "unavailable");
     REQUIRE(fx.audit_log.rows.size() == 1);
@@ -3650,16 +3634,16 @@ TEST_CASE("FileSearchJobRunner results: a store read that cannot answer is unava
     const auto job = fx.create(runner, agents(2));
     fx.exec("ALTER TABLE file_search_job_store.job_match RENAME TO job_match_moved");
     fx.audit_log.rows.clear();
-    const auto page = read_results(runner, job, "alice", granted());
+    const auto page = read_results(runner, job, "alice");
     REQUIRE_FALSE(page.has_value());
     CHECK(page.error() == "unavailable");
     REQUIRE(fx.audit_log.rows.size() == 1);
     CHECK(fx.audit_log.rows.front().action == "file_search_job.results");
     CHECK(fx.audit_log.rows.front().result == "failure");
-    CHECK(fx.audit_log.of("response.forensics.read").empty());
 }
 
-TEST_CASE("FileSearchJobRunner results: a served page writes one read row, a page with no row included",
+TEST_CASE("FileSearchJobRunner results: a served page writes one results row, a page with no row "
+          "included",
           "[pg][file_search_job]") {
     RunnerPg fx;
     auto runner = fx.make_runner();
@@ -3669,21 +3653,21 @@ TEST_CASE("FileSearchJobRunner results: a served page writes one read row, a pag
     fx.audit_log.rows.clear();
 
     SECTION("a creator reads a page with rows") {
-        const auto page = read_results(runner, job, "alice", granted());
+        const auto page = read_results(runner, job, "alice");
         REQUIRE(page.has_value());
         CHECK(page->entries.size() == 4); // two rows, two devices with none
         CHECK_FALSE(page->more);
         REQUIRE(fx.audit_log.rows.size() == 1);
         const auto& row = fx.audit_log.rows.front();
-        CHECK(row.action == "response.forensics.read");
+        CHECK(row.action == "file_search_job.results");
         CHECK(row.result == "success");
         CHECK(row.principal == "alice");
         CHECK(row.target_type == "FileSearchJob");
         CHECK(row.target_id == job);
-        CHECK(row.detail == "forensics_rows=2 plugins=file_search surface=rest devices=3");
+        CHECK(row.detail == "rows=2 devices=3 surface=rest");
     }
     SECTION("an administrator reads another creator's job") {
-        const auto page = read_results(runner, job, "bob", granted());
+        const auto page = read_results(runner, job, "bob", std::nullopt);
         REQUIRE(page.has_value());
         CHECK(page->entries.size() == 4);
         CHECK(fx.audit_log.rows.front().principal == "bob");
@@ -3691,12 +3675,11 @@ TEST_CASE("FileSearchJobRunner results: a served page writes one read row, a pag
     SECTION("a page of devices with no row still writes its row") {
         const auto none = fx.create(runner, agents(2, "b-"), "alice");
         fx.audit_log.rows.clear();
-        const auto page = read_results(runner, none, "alice", granted());
+        const auto page = read_results(runner, none, "alice", std::nullopt);
         REQUIRE(page.has_value());
         CHECK(page->entries.size() == 2);
         REQUIRE(fx.audit_log.rows.size() == 1);
-        CHECK(fx.audit_log.rows.front().detail ==
-              "forensics_rows=0 plugins=file_search surface=rest devices=2");
+        CHECK(fx.audit_log.rows.front().detail == "rows=0 devices=2 surface=rest");
     }
 }
 
@@ -3708,7 +3691,7 @@ TEST_CASE("FileSearchJobRunner results: a row that does not persist drops the pa
     const auto job = fx.create(runner, ids, "alice");
     store_rows(fx, job, ids[0], {"match|/srv/a.log|file"});
     fx.audit_log.ok = false;
-    const auto page = read_results(runner, job, "alice", granted());
+    const auto page = read_results(runner, job, "alice");
     REQUIRE_FALSE(page.has_value());
     CHECK(page.error() == "audit_unavailable");
 }
@@ -3725,18 +3708,16 @@ TEST_CASE("FileSearchJobRunner results: a page is cut so the whole body stays in
     store_rows(fx, job, ids[1], rows);
     fx.audit_log.rows.clear();
 
-    const auto first = read_results(runner, job, "alice", granted(), 1000);
+    const auto first = read_results(runner, job, "alice", std::nullopt, 1000);
     REQUIRE(first.has_value());
     CHECK(first->entries.size() == 3); // the store's 22 rows are 1.1 MB each on the wire
     CHECK(first->more);
     REQUIRE(fx.audit_log.rows.size() == 1);
-    CHECK(fx.audit_log.rows.front().detail ==
-          "forensics_rows=3 plugins=file_search surface=rest devices=1");
+    CHECK(fx.audit_log.rows.front().detail == "rows=3 devices=1 surface=rest");
 
     const auto& last = first->entries.back();
-    const auto next =
-        read_results(runner, job, "alice", granted(), 1000,
-                     FileSearchJobStore::ResultsCursor{last.agent_id, last.seq});
+    const auto next = read_results(runner, job, "alice", std::nullopt, 1000,
+                                   FileSearchJobStore::ResultsCursor{last.agent_id, last.seq});
     REQUIRE(next.has_value());
     REQUIRE_FALSE(next->entries.empty());
     CHECK(next->entries.front().agent_id == ids[0]);
@@ -3750,7 +3731,7 @@ TEST_CASE("FileSearchJobRunner results: the first entry is served whole, even at
     const auto ids = agents(1);
     const auto job = fx.create(runner, ids, "alice");
     store_rows(fx, job, ids[0], control_rows(1, fsj::kMaxMatchRowBytes));
-    const auto page = read_results(runner, job, "alice", granted());
+    const auto page = read_results(runner, job, "alice");
     REQUIRE(page.has_value());
     CHECK(page->entries.size() == 1);
     CHECK_FALSE(page->more);
@@ -3764,12 +3745,12 @@ TEST_CASE("FileSearchJobRunner results: a smaller page budget cuts the page and 
     const auto job = fx.create(runner, ids, "alice");
     store_rows(fx, job, ids[0], control_rows(6, 100'000)); // about 600,000 bytes each on the wire
 
-    const auto whole = read_results(runner, job, "alice", granted());
+    const auto whole = read_results(runner, job, "alice");
     REQUIRE(whole.has_value());
     CHECK(whole->entries.size() == 6);
     CHECK_FALSE(whole->more);
 
-    const auto cut = read_results(runner, job, "alice", granted(), 1000, std::nullopt,
+    const auto cut = read_results(runner, job, "alice", std::nullopt, 1000, std::nullopt,
                                   fsj::kMcpResultsPageBytes);
     REQUIRE(cut.has_value());
     CHECK(cut->entries.size() == 1);
@@ -3787,17 +3768,17 @@ TEST_CASE("FileSearchJobRunner results: the largest row is served alone under th
     rows.push_back("second");
     store_rows(fx, job, ids[0], rows);
 
-    const auto first = read_results(runner, job, "alice", granted(), 1000, std::nullopt,
+    const auto first = read_results(runner, job, "alice", std::nullopt, 1000, std::nullopt,
                                     fsj::kMcpResultsPageBytes);
     REQUIRE(first.has_value());
     REQUIRE(first->entries.size() == 1);
     CHECK(first->entries.front().row == rows.front());
     CHECK(first->more);
 
-    const auto next = read_results(
-        runner, job, "alice", granted(), 1000,
-        FileSearchJobStore::ResultsCursor{first->entries.front().agent_id, first->entries.front().seq},
-        fsj::kMcpResultsPageBytes);
+    const auto next = read_results(runner, job, "alice", std::nullopt, 1000,
+                                   FileSearchJobStore::ResultsCursor{
+                                       first->entries.front().agent_id, first->entries.front().seq},
+                                   fsj::kMcpResultsPageBytes);
     REQUIRE(next.has_value());
     REQUIRE(next->entries.size() == 1);
     CHECK(next->entries.front().row == "second");
@@ -3810,7 +3791,7 @@ TEST_CASE("FileSearchJobRunner results: a job id of 300 bytes is cut to 256 and 
     auto runner = fx.make_runner();
     fx.admin.insert_or_assign("mallory", not_admin());
     const std::string long_id(300, 'x');
-    const auto page = read_results(runner, long_id, "mallory", granted());
+    const auto page = read_results(runner, long_id, "mallory", std::nullopt);
     REQUIRE_FALSE(page.has_value());
     const auto rows = fx.audit_log.of("file_search_job.results");
     REQUIRE(rows.size() == 1);

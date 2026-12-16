@@ -4,7 +4,6 @@
 #include "file_search_job_api.hpp"
 #include "file_search_job_routes.hpp"
 #include "request_credential_pin.hpp"
-#include "forensics_read_audit.hpp"
 #include "instruction_execute.hpp"
 #include "service_scope_policy.hpp"
 #include "test_route_sink.hpp"
@@ -48,9 +47,6 @@ using yuzu::server::ConsumeFailure;
 using yuzu::server::ConsumePrecondition;
 using yuzu::server::FileSearchJobRunner;
 using yuzu::server::FileSearchJobStore;
-using yuzu::server::ForensicsSurface;
-using yuzu::server::ForensicsUnknown;
-using yuzu::server::ForensicsVisibility;
 using yuzu::server::ResultsRequest;
 using yuzu::server::results_fit;
 using yuzu::server::StoreReadError;
@@ -450,7 +446,9 @@ struct Rig {
     std::expected<FileSearchJobStore::JobView, std::string> view_answer{FileSearchJobStore::JobView{}};
     std::expected<FileSearchJobStore::ResultsPage, std::string> results_answer{
         FileSearchJobStore::ResultsPage{}};
-    ForensicsVisibility visibility_answer{authz::VisibleSet{}}; ///< a global grant
+    bool read_admits = true;                    ///< the fleet read gate's answer
+    authz::VisibleSet read_scope{std::nullopt}; ///< its device scope; nullopt = every device
+    bool read_gate_resolves_other = false;      ///< the pin refuses inside the read gate
 
     // ---- the ports: what they saw ----
     std::vector<std::string> calls; ///< port names, in call order
@@ -470,13 +468,13 @@ struct Rig {
     struct ResultsCall {
         std::string job_id;
         std::string actor;
-        ForensicsVisibility reader;
+        authz::VisibleSet devices;
         ResultsRequest request;
-        ForensicsSurface surface;
+        std::string surface;
         FileSearchJobRunner::Origin origin;
     };
     std::vector<ResultsCall> results_calls;
-    int visibility_asks = 0; ///< how many times the resolver was asked
+    std::vector<std::string> read_asked; ///< each fleet read gate question, `type:operation`
 
     // ---- the audit event the origin is copied from ----
     std::string user_agent = "agent/1.0";
@@ -526,9 +524,20 @@ struct Rig {
             ev.principal_class = "agent";
             return ev;
         };
-        d.forensics_visibility_fn = [this](const httplib::Request&) {
-            ++visibility_asks;
-            return visibility_answer;
+        d.fleet_read_fn = [this](const httplib::Request&, httplib::Response& res,
+                                 const std::string& type,
+                                 const std::string& op) -> authz::FleetReadGate {
+            read_asked.push_back(type + ":" + op);
+            if (pinned && read_gate_resolves_other &&
+                !yuzu::server::request_pin::admits(token_session("mallory"))) {
+                res.status = 401;
+                return {};
+            }
+            if (!read_admits) {
+                res.status = 403;
+                return {};
+            }
+            return {.admitted = true, .scope = read_scope, .session = session};
         };
         d.write_gate.resolve_session = [this](const httplib::Request&) -> std::optional<auth::Session> {
             return session;
@@ -561,10 +570,10 @@ struct Rig {
             return cancel_answer;
         };
         p.results = [this](const std::string& id, const std::string& actor,
-                           const ForensicsVisibility& reader, const ResultsRequest& request,
-                           ForensicsSurface surface, const FileSearchJobRunner::Origin& origin) {
+                           const authz::VisibleSet& devices, const ResultsRequest& request,
+                           std::string_view surface, const FileSearchJobRunner::Origin& origin) {
             calls.push_back("results");
-            results_calls.push_back({id, actor, reader, request, surface, origin});
+            results_calls.push_back({id, actor, devices, request, std::string(surface), origin});
             return results_answer;
         };
         p.view = [this](const std::string& id, const std::string&) {
@@ -1452,14 +1461,14 @@ double results_count(Rig& rig, const char* result) {
 
 } // namespace
 
-TEST_CASE("file search job routes: results is wired by its resolver and its port, or answers 503",
+TEST_CASE("file search job routes: results is wired by its read gate and its port, or answers 503",
           "[file_search_job][routes]") {
     Rig rig;
-    auto no_resolver = rig.deps();
-    no_resolver.forensics_visibility_fn = nullptr;
+    auto no_gate = rig.deps();
+    no_gate.fleet_read_fn = nullptr;
     auto no_port = rig.deps();
     no_port.ports.results = nullptr;
-    for (const routes::Deps* deps : {&no_resolver, &no_port}) {
+    for (const routes::Deps* deps : {&no_gate, &no_port}) {
         TestRouteSink sink;
         routes::register_file_search_job_routes(sink, *deps);
         const auto res = sink.Get(kResultsPath);
@@ -1468,35 +1477,42 @@ TEST_CASE("file search job routes: results is wired by its resolver and its port
         CHECK_FALSE(has_header(*res, "Retry-After"));
     }
     CHECK(rig.calls.empty());
-    CHECK(rig.visibility_asks == 0);
+    CHECK(rig.read_asked.empty());
 }
 
-TEST_CASE("file search job routes: results asks the resolver once and hands its answer to the port unchanged",
-          "[file_search_job][routes]") {
-    const std::vector<ForensicsVisibility> answers{
-        ForensicsVisibility{authz::VisibleSet{}}, ForensicsVisibility{authz::deny_all()},
-        ForensicsVisibility{std::unexpected(ForensicsUnknown::RbacUnavailable)},
-        ForensicsVisibility{std::unexpected(ForensicsUnknown::Unwired)}};
-    for (const auto& answer : answers) {
+TEST_CASE(
+    "file search job routes: results asks Response:Read once and hands the gate's device scope "
+    "to the port",
+    "[file_search_job][routes]") {
+    for (const authz::VisibleSet& scope :
+         {authz::VisibleSet{std::nullopt}, authz::VisibleSet{{std::string("a1")}},
+          authz::deny_all()}) {
         Rig rig;
-        rig.visibility_answer = answer;
+        rig.read_scope = scope;
         const auto res = rig.get(std::string(kResultsPath) + "?limit=5");
         CHECK(res->status == 200);
-        CHECK(rig.visibility_asks == 1);
+        CHECK(rig.read_asked == std::vector<std::string>{"Response:Read"});
         REQUIRE(rig.results_calls.size() == 1);
         const auto& call = rig.results_calls.front();
-        CHECK(call.reader == answer);
+        CHECK(call.devices == scope);
         CHECK(call.job_id == "job-1");
         CHECK(call.actor == "alice");
-        CHECK(call.surface == ForensicsSurface::kRest);
+        CHECK(call.surface == "rest");
         CHECK(call.request.limit == 5);
         CHECK(call.origin.source_ip == "10.1.2.3");
         CHECK(rig.audit.empty()); // the runner writes the rows; the route writes none
     }
+    // A refused gate has written its answer: no port is called, so no job is looked up.
+    Rig refused;
+    refused.read_admits = false;
+    CHECK(refused.get(kResultsPath)->status == 403);
+    CHECK(refused.calls.empty());
+    CHECK(refused.audit.empty());
 }
 
-TEST_CASE("file search job routes: a refused results query is 400, asks no resolver and calls no port",
-          "[file_search_job][routes]") {
+TEST_CASE(
+    "file search job routes: a refused results query is 400, asks no read gate and calls no port",
+    "[file_search_job][routes]") {
     const std::string base = kResultsPath;
     for (const std::string& query : {"?limit=0", "?limit=1001", "?limit=x", "?cursor=bad",
                                      "?cursor=fr1:0:_w", "?other=1", "?limit=1&limit=2"}) {
@@ -1505,7 +1521,7 @@ TEST_CASE("file search job routes: a refused results query is 400, asks no resol
         const auto res = rig.get(base + query);
         CHECK(res->status == 400);
         CHECK(reason_of(*res) == "invalid_request");
-        CHECK(rig.visibility_asks == 0);
+        CHECK(rig.read_asked.empty());
         CHECK(rig.calls.empty());
         CHECK(rig.audit.empty());
         CHECK(results_count(rig, "invalid_request") == 1.0);
@@ -1699,4 +1715,21 @@ TEST_CASE("file search job routes: a second account refused by the request pin i
         CHECK(rig.audit.front().detail == "reason=principal_changed now=mallory");
         CHECK(rig.audit.front().session == "alice");
     }
+}
+
+// The results route asks a second gate, Response:Read: a pin refusal there answers the same way.
+TEST_CASE("file search job routes: a second account refused inside the results read gate is 401 "
+          "principal_changed with its row",
+          "[file_search_job][routes][7815]") {
+    Rig rig;
+    rig.pinned = true;
+    rig.read_gate_resolves_other = true;
+    const auto res = rig.get(kResultsPath);
+    CHECK(res->status == 401);
+    CHECK(reason_of(*res) == "principal_changed");
+    CHECK(rig.calls.empty());
+    REQUIRE(rig.audit.size() == 1);
+    CHECK(rig.audit.front().action == "file_search_job.results");
+    CHECK(rig.audit.front().result == "denied");
+    CHECK(rig.audit.front().detail == "reason=principal_changed now=mallory");
 }

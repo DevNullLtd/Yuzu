@@ -194,16 +194,16 @@ REQUIRED: list[tuple[str, str, str]] = [
      "the dashboard results fragment's response.forensics.read row must be persisted through a real "
      "audit sink (an unwired sink reads as audit-off, not as a failure)"),
     # NOTE (file-search-job-results-fn): anchors on the field ORDER at the tail of the file search job
-    # routes' Deps initializer (`.metrics`, then the visibility fn, then `.ports`), like the hardware rows
+    # routes' Deps initializer (`.metrics`, then the fleet read gate, then `.ports`), like the hardware rows
     # above: update the pattern with a reordering, never "fix" the server to satisfy it.
     ("file-search-job-results-fn",
-     r"file_search_job_routes::Deps\{.{0,2500}?\.metrics=&metrics_,(?P<k>\." + _VF + r"=" + _VF + r"),\.ports=",
-     "the file search job results route must receive the visibility resolver (an unwired one answers 503, "
+     r"file_search_job_routes::Deps\{.{0,2500}?\.metrics=&metrics_,(?P<k>\.fleet_read_fn=fleet_read_fn),\.ports=",
+     "the file search job results route must receive the fleet read gate (an unwired one answers 503, "
      "never a read)"),
     ("file-search-job-mcp-deps",
      r"(?P<k>mcp_server_->set_file_search_job_deps\(\{\.ports=file_search_job_ports,)",
      "the MCP file search job tools must be wired with the ports the routes use (their results tool "
-     "asks the resolver the mcp-fn row pins)"),
+     "asks the server's fleet read gate)"),
     ("workflow-set",
      r"(?P<k>wf_deps\.forensics_plugins=" + _FP + r";).*?workflow_routes_->register_routes\(",
      "the workflow routes (executions drawer, bundle paths) must receive the plugin set"),

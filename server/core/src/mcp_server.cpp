@@ -23002,9 +23002,11 @@ McpServer::HandlerFn McpServer::build_handler(
             // each, which the retry-hint gate scans by name.
             namespace fsjt = yuzu::server::mcp::file_search_job_tools;
             const auto file_search_job_caller = [&]() -> fsjt::Caller {
-                std::function<ForensicsVisibility()> forensics;
-                if (forensics_visibility_fn_)
-                    forensics = [this, &req] { return forensics_visibility_fn_(req); };
+                std::function<yuzu::server::authz::FleetReadGate()> response_scope;
+                if (fleet_read_fn_)
+                    response_scope = [this, &req, &res] {
+                        return fleet_read_fn_(req, res, "Response", "Read");
+                    };
                 return {.request = req,
                         .session = *session,
                         .tier = tier,
@@ -23013,7 +23015,7 @@ McpServer::HandlerFn McpServer::build_handler(
                                 return perm_fn(req, res, securable, operation);
                             },
                         .resolve_again = [&] { return auth_fn(req, res); },
-                        .forensics = std::move(forensics)};
+                        .response_scope = std::move(response_scope)};
             };
             const auto file_search_job_answer = [&](std::optional<fsjt::Answer> a) {
                 if (!a)

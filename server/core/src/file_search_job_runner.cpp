@@ -4,7 +4,6 @@
 #include "approval_manager.hpp"
 #include "audit_store.hpp"
 #include "capability_decls/plugin_action_catalogue_file_search.hpp"
-#include "forensics_read_audit.hpp"
 #include "plugin_config_store.hpp"
 #include "reserved_definition_id.hpp"
 #include "response_store.hpp"
@@ -487,28 +486,18 @@ FileSearchJobRunner::cancel(const std::string& job_id, const std::string& actor,
 
 std::expected<FileSearchJobStore::ResultsPage, std::string>
 FileSearchJobRunner::results(const std::string& job_id, const std::string& actor,
-                             const ForensicsVisibility& reader, const ResultsRequest& request,
-                             ForensicsSurface surface, const Origin& origin) {
+                             const authz::VisibleSet& devices, const ResultsRequest& request,
+                             std::string_view surface, const Origin& origin) {
     const auto refuse = [](std::string_view token) { return std::unexpected(std::string(token)); };
     if (!d_.audit)
         return refuse("unavailable");
-    const auto row = [&](std::string_view action, std::string_view result, std::string detail) {
-        return job_event(d_.now_ms(), actor, origin, action, result, bounded_token(job_id),
+    const auto row = [&](std::string_view result, std::string detail) {
+        return job_event(d_.now_ms(), actor, origin, kResultsVerb, result, bounded_token(job_id),
                          std::move(detail));
     };
     const auto refusal_row = [&](std::string_view result, std::string_view reason) {
-        return row(kResultsVerb, result, "reason=" + ::yuzu::log_token(reason));
+        return row(result, "reason=" + ::yuzu::log_token(reason));
     };
-    // Authority first, and before any store is read: an unentitled caller learns nothing about
-    // whether a job id exists.
-    if (!reader) {
-        static_cast<void>(d_.audit(refusal_row("failure", "forensics_unavailable")));
-        return refuse("unavailable");
-    }
-    if (reader->has_value()) { // a present set is Denied; only nullopt is a global grant
-        static_cast<void>(d_.audit(refusal_row("denied", "forensics_read_required")));
-        return refuse("forensics_read_required");
-    }
     const Lookup found = find_for(job_id, actor);
     switch (found.kind) {
     case Lookup::Kind::unavailable:
@@ -524,7 +513,7 @@ FileSearchJobRunner::results(const std::string& job_id, const std::string& actor
         break;
     }
     auto read = d_.store->read_results_page(job_id, request.after, request.limit,
-                                            request.page_bytes, std::nullopt);
+                                            request.page_bytes, devices);
     if (!read) {
         static_cast<void>(d_.audit(refusal_row("failure", "store_unavailable")));
         return refuse("unavailable");
@@ -536,17 +525,17 @@ FileSearchJobRunner::results(const std::string& job_id, const std::string& actor
         page.more = true;
     }
     // Evidence of what was served, one row a page, and no page without it.
-    std::size_t devices = 0;
-    ForensicsServed served;
-    served.plugins.emplace(kSliceCapability.plugin);
+    std::size_t seen_devices = 0;
+    std::size_t rows = 0;
     for (std::size_t i = 0; i < page.entries.size(); ++i) {
         if (i == 0 || page.entries[i - 1].agent_id != page.entries[i].agent_id)
-            ++devices;
+            ++seen_devices;
         if (page.entries[i].seq >= 0)
-            ++served.rows;
+            ++rows;
     }
-    if (!d_.audit(row(kForensicsReadVerb, "success",
-                      served.detail(surface) + " devices=" + std::to_string(devices))))
+    if (!d_.audit(row("success", "rows=" + std::to_string(rows) +
+                                     " devices=" + std::to_string(seen_devices) +
+                                     " surface=" + std::string(surface))))
         return refuse("audit_unavailable");
     return page;
 }
