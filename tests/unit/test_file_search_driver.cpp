@@ -71,6 +71,7 @@ using namespace yuzu::shared::fs_walk::fixture;
 using namespace yuzu::file_search_test;
 namespace fsr = yuzu::shared::file_search;
 namespace bv = yuzu::shared::binary_version;
+namespace fr = yuzu::shared::fs_read;
 using Type = yuzu::shared::fs_walk::DirEntry::Type;
 using yuzu::shared::fs_walk::DirEntry;
 using yuzu::shared::fs_walk::ListResult;
@@ -122,6 +123,12 @@ struct Rig {
     std::function<VersionFacts(const std::string& path)> version_override;
     std::vector<std::string> version_calls;
     std::map<std::string, fsr::FileIdentity> version_ids;
+    // The digest of a name match: what the leg answers for a path the slice's reserved check let through (default:
+    // a file whose SHA-256 is all zeros), every path it read, the paths that check refuses and how many were made.
+    std::function<fr::DigestResult(const std::string& path)> digest_override;
+    std::vector<std::string> digest_calls;
+    std::set<std::string> reserved_paths;
+    int reserved_made{0};
     std::function<std::vector<std::string>(const Unit&)> user_roots_fn;
     int user_root_reads{0};
     bool bump_root_identity{false};
@@ -142,6 +149,10 @@ struct Rig {
         b.now = [this] { return fs.clock; };
         b.sleep = [this](std::chrono::milliseconds d) { fs.clock += d; };
         b.cursor_key = test_key();
+        b.make_reserved_check = [this] {
+            ++reserved_made;
+            return ReservedCheck{[this](const std::string& p) { return reserved_paths.contains(p); }};
+        };
         fs.add_dir("/r");
         mounts.add("/", "ext4", "8:1");
     }
@@ -226,6 +237,16 @@ struct Rig {
                 return version_override(p);
             return VersionFacts{true, {.outcome = bv::Outcome::not_binary}};
         };
+        l.digest = [this](const std::string& dir, const DirEntry& entry, fsr::FileIdentity,
+                          const ReservedCheck& reserved, const std::function<bool()>&) {
+            const std::string p = yuzu::shared::fs_walk::walk_detail::join(dir, entry.name);
+            if (!reserved || reserved(p))
+                return DigestFacts{.reserved = true, .digest = {}};
+            digest_calls.push_back(p);
+            fr::DigestResult zeros;
+            zeros.read.end = fr::StreamEnd::ok;
+            return DigestFacts{.reserved = false, .digest = digest_override ? digest_override(p) : zeros};
+        };
         l.root_state = [this](const std::string& path) {
             if (link_paths.contains(path))
                 return yuzu::shared::fs_walk::RootState::is_link;
@@ -276,6 +297,21 @@ Request make_filtered(const std::string& pattern, const std::string& version, co
     auto r = parse_request(root, pattern, "files", cursor, fsr::byte_exact(), &normalise_root, version, product, true);
     REQUIRE(r.has_value());
     return std::move(*r);
+}
+
+/// The control request that asks for the files with this digest (64 lower-case hex digits).
+Request make_digest(const std::string& hex = std::string(64, 'a'), const std::string& cursor = "") {
+    Request r = make_request("yuzu-fs-control-*.bin", "/r", "files", cursor);
+    r.query.sha256 = hex;
+    return r;
+}
+
+/// A digest answer that ended as `end`, every byte of its SHA-256 `fill`.
+fr::DigestResult hashed(fr::StreamEnd end, unsigned char fill) {
+    fr::DigestResult d;
+    d.read.end = end;
+    d.sha256.fill(fill);
+    return d;
 }
 
 /// What a leg answers for a file whose header declares `version` and `product`.
@@ -1223,6 +1259,12 @@ TEST_CASE("file_search driver: a timeout abandons its worker, the volume reads s
     CHECK(filtered.last_timeout == filtered.b.limits.slice + filtered.b.header_read_limit + kSliceGrace);
     static_cast<void>(checked_slice(make_filtered(kCtl, "", "YUZU fixture"), filtered.b)); // a product alone too
     CHECK(filtered.last_timeout == filtered.b.limits.slice + filtered.b.header_read_limit + kSliceGrace);
+    Rig digests; // and a digest slice's adds one file's digest limit, which no other slice's does
+    digests.b.digest_limit = std::chrono::milliseconds{125'000};
+    static_cast<void>(checked_slice(make_request(kCtl), digests.b));
+    CHECK(digests.last_timeout == digests.b.limits.slice + kSliceGrace);
+    static_cast<void>(checked_slice(make_digest(), digests.b));
+    CHECK(digests.last_timeout == digests.b.limits.slice + digests.b.digest_limit + kSliceGrace);
     CHECK(rig.state.abandoned_count() == 1);
     CHECK(rig.state.is_stalled(key0));
     CHECK_FALSE(rig.slot.load());
@@ -3014,6 +3056,88 @@ TEST_CASE("file_search driver: a non-satisfying file, a file that declares nothi
     CHECK(count_rows(run, "version|") == 0);
     CHECK(count_rows(run, "gap|") == 0);
     CHECK(complete(run));
+}
+
+TEST_CASE("file_search driver: a digest search reports a match, says nothing of a mismatch and reads each file once",
+          "[file_search][file_search_driver][digest]") {
+    Rig rig;
+    rig.fs.add_file("/r/yuzu-fs-control-match.bin", "");
+    rig.fs.add_file("/r/yuzu-fs-control-other.bin", "");
+    rig.digest_override = [](const std::string& p) {
+        return hashed(fr::StreamEnd::ok, p.ends_with("-match.bin") ? 0xaa : 0xbb);
+    };
+    const Run run{{checked_slice(make_digest(), rig.b)}};
+    CHECK(found(run) == Strs{"/r/yuzu-fs-control-match.bin"});
+    CHECK(count_rows(run, "gap|") == 0);
+    CHECK(complete(run));
+    CHECK(rig.digest_calls.size() == 2);
+    CHECK(rig.version_calls.empty()); // no header is read for a digest
+    CHECK(rig.reserved_made == 1);
+    Rig plain; // a search with no digest makes no check and asks for none
+    plain.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    static_cast<void>(checked_slice(make_request(kCtl), plain.b));
+    CHECK(plain.reserved_made == 0);
+    CHECK(plain.digest_calls.empty());
+}
+
+TEST_CASE("file_search driver: every other end of a digest is a gap, never a silent miss",
+          "[file_search][file_search_driver][digest]") {
+    using End = fr::StreamEnd;
+    const std::vector<std::pair<End, const char*>> ends{
+        {End::changed, "hash_unreadable"},   {End::unreadable, "hash_unreadable"}, {End::stopped, "hash_unreadable"},
+        {End::too_large, "hash_too_large"},  {End::timed_out, "hash_timed_out"},   {End::busy, "hash_busy"}};
+    for (const auto& [end, token] : ends) {
+        Rig rig;
+        rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+        rig.digest_override = [end](const std::string&) { return hashed(end, 0xaa); }; // a match's digest, unread
+        const SliceResult r = checked_slice(make_digest(), rig.b);
+        const Run run{{r}};
+        CAPTURE(token);
+        CHECK(r.status == Status::ok); // a busy content reader never makes the slice busy
+        CHECK(found(run).empty());
+        CHECK(count_rows(run, "gap|/r/yuzu-fs-control-1.bin|" + std::string(token)) == 1);
+        CHECK_FALSE(complete(run));
+    }
+}
+
+TEST_CASE("file_search driver: a reserved file is a reserved gap and is never read, by one check per slice",
+          "[file_search][file_search_driver][digest]") {
+    Rig rig;
+    for (const char* name : {"/r/yuzu-fs-control-1.bin", "/r/yuzu-fs-control-2.bin", "/r/yuzu-fs-control-3.bin"})
+        rig.fs.add_file(name, "");
+    rig.reserved_paths = {"/r/yuzu-fs-control-2.bin"};
+    rig.digest_override = [](const std::string&) { return hashed(fr::StreamEnd::ok, 0xaa); };
+    const Run run{{checked_slice(make_digest(), rig.b)}};
+    CHECK(sorted(found(run)) == Strs{"/r/yuzu-fs-control-1.bin", "/r/yuzu-fs-control-3.bin"});
+    CHECK(rows_of_kind(run, "gap|") == Strs{"gap|/r/yuzu-fs-control-2.bin|reserved"});
+    CHECK(sorted(rig.digest_calls) == Strs{"/r/yuzu-fs-control-1.bin", "/r/yuzu-fs-control-3.bin"});
+    CHECK(rig.reserved_made == 1);
+    Rig unset; // with no check at all, every file is refused
+    unset.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    unset.b.make_reserved_check = {};
+    const Run refused{{checked_slice(make_digest(), unset.b)}};
+    CHECK(rows_of_kind(refused, "gap|") == Strs{"gap|/r/yuzu-fs-control-1.bin|reserved"});
+    CHECK(unset.digest_calls.empty());
+}
+
+TEST_CASE("file_search driver: a digest gap is carried by the cursor, so a later slice still reads partial",
+          "[file_search][file_search_driver][digest]") {
+    Rig rig;
+    for (int i = 1; i <= 4; ++i)
+        rig.fs.add_file("/r/yuzu-fs-control-" + std::to_string(i) + ".bin", "");
+    rig.b.limits.max_entries = 2;
+    rig.digest_override = [](const std::string& p) {
+        return hashed(p.ends_with("-1.bin") ? fr::StreamEnd::busy : fr::StreamEnd::ok, 0);
+    };
+    Run run;
+    std::string cursor;
+    do {
+        run.slices.push_back(checked_slice(make_digest(std::string(64, 'a'), cursor), rig.b));
+        cursor = run.last().cursor;
+    } while (!cursor.empty() && run.slices.size() < 20);
+    REQUIRE(run.slices.size() > 1);
+    CHECK(count_rows(run, "gap|") == 1);
+    CHECK_FALSE(complete(run));
 }
 
 TEST_CASE("file_search driver: a file whose header gave no verdict is a version_unreadable gap, never a silent miss",

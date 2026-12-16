@@ -263,6 +263,10 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
      "b.header_read_limit = yuzu::agent::kBinaryVersionDeadline;",
      "a filtered slice's bound must add the limit both shells give the header read, or a slow healthy filtered "
      "slice answers timed_out and counts toward stalled"),
+    ("shell-digest-limit", os.path.join(PLUGIN_SRC, "file_search_shell.cpp"),
+     "b.digest_limit = kSearchDigestLimit + yuzu::agent::kFileContentDeadline;",
+     "a digest slice's bound must add one file's digest limit and the chunk in flight at it, or a slow healthy "
+     "digest answers timed_out and counts toward stalled"),
     # The Windows leg lists through the ONE shared directory leg, under the populated-cloud policy.
     ("win-shared-leg", WIN_CPP, "fsw::WinDirLeg leg_;",
      "the Windows search lists through the shared directory leg, which opens every directory parent-handle-relative: "

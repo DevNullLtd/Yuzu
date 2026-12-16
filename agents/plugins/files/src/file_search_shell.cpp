@@ -133,7 +133,7 @@ fsr::LoadReader make_live_load_reader() {
     };
 }
 
-SliceResult run_live_slice(const Request& req) {
+SliceResult run_live_slice(const Request& req, ReservedCheck (*make_reserved)()) {
     Boundaries b{.state = search_state(), .slot = g_slot};
     b.read_mounts = [](const std::string& root) { return os_read_mounts(root, &stop_flag_set); };
     b.make_leg = &os_make_leg;
@@ -143,6 +143,9 @@ SliceResult run_live_slice(const Request& req) {
     b.run_bounded = &run_on_worker;
     // The limit the POSIX and Windows shells give each header read.
     b.header_read_limit = yuzu::agent::kBinaryVersionDeadline;
+    // One file's digest, and the chunk in flight when its limit passes.
+    b.digest_limit = kSearchDigestLimit + yuzu::agent::kFileContentDeadline;
+    b.make_reserved_check = make_reserved; // made by the driver on the worker
     b.now = [] { return fsr::Clock::now(); };
     b.sleep = [](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); };
     b.stop_requested = &stop_flag_set;

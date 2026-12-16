@@ -137,9 +137,10 @@ inline int execute_search(yuzu::CommandContext& ctx, std::string_view action, st
 // ---- the OS-neutral shell (file_search_shell.cpp) ----
 
 /// One slice over the live filesystem: the mount table, a leg per unit and the profile roots (each made on
-/// the slice's worker), a worker thread per slice, all bound through file_search_os.hpp. Never throws except
+/// the slice's worker), a worker thread per slice, all bound through file_search_os.hpp. `make_reserved` makes
+/// the reserved check of a slice that takes digests (files_actions.hpp make_reserved_check). Never throws except
 /// for an allocation failure, which the execute seam contains.
-[[nodiscard]] SliceResult run_live_slice(const Request& req);
+[[nodiscard]] SliceResult run_live_slice(const Request& req, ReservedCheck (*make_reserved)());
 
 struct PackageRequest; // file_search_package.hpp
 

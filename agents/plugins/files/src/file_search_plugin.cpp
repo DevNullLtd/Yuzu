@@ -248,6 +248,11 @@ void log_slice(std::string_view action, const fs_plugin::SliceResult& r) {
         spdlog::info("files: {} {} device busy, {}", action, r.query, busy);
 }
 
+/// The live slice with the actions' reserved check, so a digest never reads the agent's own secrets.
+[[nodiscard]] fs_plugin::SliceResult run_slice_of(const fs_plugin::Request& req) {
+    return fs_plugin::run_live_slice(req, &yuzu::filesystem::make_reserved_check);
+}
+
 void after_slice(const fs_plugin::SliceResult& r) {
     publish_heartbeat(r.counters);
     log_slice(fs_plugin::kSearchAction, r);
@@ -373,7 +378,7 @@ public:
         if (action == fs_plugin::kSearchAction)
             return fs_plugin::execute_search(
                 ctx, action, params.get("root"), params.get("pattern"), params.get("kinds"),
-                params.get("cursor"), &fs_plugin::os_name_semantics, &fs_plugin::run_live_slice,
+                params.get("cursor"), &fs_plugin::os_name_semantics, &run_slice_of,
                 &after_slice, fs_plugin::kExceptionProvenance, &fs_plugin::os_normalise_root,
                 params.get("version"), params.get("product"),
                 fs_plugin::os_product_filter_supported(), params.get("approval_binding"));

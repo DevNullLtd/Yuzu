@@ -158,6 +158,11 @@ struct Boundaries {
     /// The time limit of one header read (UnitLeg::version), added to the bound of a slice whose query carries a
     /// filter: the entry the walk is on at its deadline can still make one. Unset is zero.
     std::chrono::milliseconds header_read_limit{};
+    /// The time one file's digest (UnitLeg::digest) can take, added likewise to a slice whose query carries one.
+    std::chrono::milliseconds digest_limit{};
+    /// Makes the reserved check of one slice. Called on the slice's worker when the query carries a digest; unset
+    /// refuses every file.
+    std::function<ReservedCheck()> make_reserved_check{};
     std::function<fsr::Clock::time_point()> now{};
     std::function<void(std::chrono::milliseconds)> sleep{};
     std::function<bool()> stop_requested{}; // optional: polled between entries; true ends the walk
@@ -204,6 +209,8 @@ struct WorkInput {
     fsr::Kinds kinds{fsr::Kinds::files};
     std::optional<fsr::VersionFilter> version; // the request's filters: a header is read only when one is set
     std::string product;                       // lower-cased
+    std::string sha256{};                      // 64 lower-case hex digits; non-empty: only files with this digest
+    std::function<ReservedCheck()> make_reserved_check{}; // called on the worker; may be empty
     std::string search_root;
     std::string walk_root;
     fsr::Position resume;
@@ -307,6 +314,41 @@ enum class VersionVerdict {
     return VersionVerdict::report;
 }
 
+/// Whether `digest` is the value of the lower-case hex digits `want`.
+[[nodiscard]] inline bool digest_equals(const std::array<unsigned char, 32>& digest, std::string_view want) {
+    constexpr std::string_view kHex = "0123456789abcdef";
+    if (want.size() != 2 * digest.size())
+        return false;
+    for (std::size_t i = 0; i < digest.size(); ++i)
+        if (want[2 * i] != kHex[digest[i] >> 4] || want[2 * i + 1] != kHex[digest[i] & 15])
+            return false;
+    return true;
+}
+
+/// What one file's digest means for a search that carries one: true is a match, false a clean mismatch (silent),
+/// and every other end is the gap it leaves, never a silent miss. A file that changed, or is not the listed one,
+/// is unreadable; a read the stop ended is too (the walk ends with it).
+[[nodiscard]] inline std::expected<bool, fsr::GapCause> judge_digest(std::string_view want, const DigestFacts& d) {
+    using End = yuzu::shared::fs_read::StreamEnd;
+    if (d.reserved)
+        return std::unexpected(fsr::GapCause::reserved);
+    switch (d.digest.read.end) {
+    case End::ok:
+        return digest_equals(d.digest.sha256, want);
+    case End::too_large:
+        return std::unexpected(fsr::GapCause::hash_too_large);
+    case End::timed_out:
+        return std::unexpected(fsr::GapCause::hash_timed_out);
+    case End::busy:
+        return std::unexpected(fsr::GapCause::hash_busy);
+    case End::changed:
+    case End::stopped:
+    case End::unreadable:
+        break;
+    }
+    return std::unexpected(fsr::GapCause::hash_unreadable);
+}
+
 /// The ONE gap rule, for the worker's own list and the pool thread's envelope alike: a gap whose path fits
 /// is kept up to fsr::kMaxGaps; any other is counted in `dropped`, never emitted.
 inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, std::string path,
@@ -369,7 +411,11 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             return listed;
         };
 
-        const bool filtering = in.version.has_value() || !in.product.empty();
+        const bool filtering = in.version.has_value() || !in.product.empty() || !in.sha256.empty();
+        // Made once per slice, on the worker, so the check keeps one cache of its own for the whole walk.
+        const ReservedCheck reserved =
+            !in.sha256.empty() && in.make_reserved_check ? in.make_reserved_check() : ReservedCheck{};
+        const std::function<bool()> digest_stop = [&in] { return (in.stop && in.stop()) || in.given_up->load(); };
         yuzu::shared::RowByteBudget budget{.max_bytes = kMatchRowBudget}; // the match, extents and version rows of this slice
         std::unordered_map<std::string, DirTally> per_dir;
         const auto add_gap = [&out](std::string path, fsr::GapCause cause) {
@@ -500,17 +546,29 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                         // still judged.
                         if (in.given_up->load())
                             return Emitted::none;
-                        const VersionFacts v = leg.version(dir, e, m.id);
-                        switch (judge_version(in.version, in.product, v)) {
-                        case VersionVerdict::skip:
-                            return Emitted::none;
-                        case VersionVerdict::unreadable:
-                            effects.push_back([&, full] { add_gap(full, fsr::GapCause::version_unreadable); });
-                            return Emitted::none;
-                        case VersionVerdict::report:
-                            break;
+                        if (in.version || !in.product.empty()) {
+                            const VersionFacts v = leg.version(dir, e, m.id);
+                            switch (judge_version(in.version, in.product, v)) {
+                            case VersionVerdict::skip:
+                                return Emitted::none;
+                            case VersionVerdict::unreadable:
+                                effects.push_back([&, full] { add_gap(full, fsr::GapCause::version_unreadable); });
+                                return Emitted::none;
+                            case VersionVerdict::report:
+                                break;
+                            }
+                            version_row = format_version_row(m.id, v.facts);
                         }
-                        version_row = format_version_row(m.id, v.facts);
+                        if (!in.sha256.empty()) {
+                            const auto matched = judge_digest(in.sha256, leg.digest(dir, e, m.id, reserved, digest_stop));
+                            if (!matched) {
+                                effects.push_back(
+                                    [&, full, cause = matched.error()] { add_gap(full, cause); });
+                                return Emitted::none;
+                            }
+                            if (!*matched)
+                                return Emitted::none;
+                        }
                     }
                 }
             }
@@ -801,6 +859,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                    .kinds = req.query.kinds,
                    .version = req.query.version,
                    .product = req.query.product,
+                   .sha256 = req.query.sha256,
+                   .make_reserved_check = b.make_reserved_check,
                    .search_root = req.query.root,
                    .walk_root = unit.walk_root,
                    .resume = inner.position,
@@ -819,7 +879,9 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     // Nor is the header read a filtered slice can still make after the load reading in flight at its deadline.
     const std::chrono::milliseconds header_read =
         req.query.has_filter() ? b.header_read_limit : std::chrono::milliseconds{0};
-    RunOutcome<WorkResult> ran = b.run_bounded(b.limits.slice + window + header_read + kSliceGrace,
+    // Nor is the digest of the file the walk is on at its deadline.
+    const std::chrono::milliseconds digest = req.query.sha256.empty() ? std::chrono::milliseconds{0} : b.digest_limit;
+    RunOutcome<WorkResult> ran = b.run_bounded(b.limits.slice + window + header_read + digest + kSliceGrace,
                                                [work = std::move(work)]() { return driver_detail::run_unit(work); });
 
     // A slice that returned no result (refused a worker, timed out, threw) is a non-advancing attempt on
