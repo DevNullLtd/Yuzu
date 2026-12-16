@@ -50,9 +50,9 @@ management address change whether a command reaches an agent on a surviving gate
   the server: `node1` is `gateway-1:50063` alone, `vip` is `gw-mgmt.ha.test:50063` behind HAProxy. (b) The victim,
   forced with `--victim`.
 - **Three arms.** A: management address `node1`, victim gateway-1 (the H7 case). B: management address `vip`,
-  victim gateway-1 (the control: only the address was changed from A). C: management address `node1`, victim
+  victim gateway-1 (the control: designed to change only the address from A). C: management address `node1`, victim
   gateway-2 (a second control: the address is the same as A, the victim differs, and gateway-1 stays up).
-- **Two zone orders, and only one of them is comparable to the 13.0 H7 runs [measured].** The first batch
+- **Two zone orders, and only one of them is comparable to the 13.0 H7 runs, in zone order only [measured].** The first batch
   (six runs) ran with the rig's **fixed-order** DNS zone, where every agent resolves the first record, so all
   100 agents were on gateway-1 before every fault. That is not the spread the 13.0 H7 runs had (the 13.0 record
   says every DNS run used the shuffled zone). Arm C in that batch therefore killed a node holding **no** agents
