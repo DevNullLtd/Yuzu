@@ -178,10 +178,11 @@ constexpr const char* kSessionMetadataKey = "x-yuzu-session-id";
 // claim below is unaffected — a TerminateProcess exit never reports SERVICE_STOPPED,
 // which IS the recovery-actions trigger condition.
 //
-// The reconnect loop's own inline final-teardown block (the worker joins, trigger_engine_.stop()
-// and the per-plugin shutdown() loop, see that code) runs on run()'s own thread BETWEEN
-// stop_requested_ being noticed and the ScopeExit arming W2, so it arms a guard of its own,
-// scoped to that block: a plugin shutdown() that never returns ends in hard_exit(4) there. The
+// The reconnect loop's own inline final-teardown block (trigger_engine_.stop() and the per-plugin
+// shutdown() loop, see that code) runs on run()'s own thread BETWEEN stop_requested_ being noticed
+// and the ScopeExit arming W2, so it arms a guard of its own, scoped to that block: a plugin
+// shutdown() that never returns ends in hard_exit(4) there. The command pool's join and the updater,
+// heartbeat, keepalive and sync thread joins come before the block and it does not cover them. The
 // guard is cancelled when the block ends and the block is entered only on a final stop. It is a
 // third independent budget: on run()'s thread it composes sequentially with W2, so a
 // slow-but-finite stop can take longer than any one of them without a guard firing.
