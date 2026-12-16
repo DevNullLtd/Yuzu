@@ -489,12 +489,15 @@ namespace detail {
     // Compared in the plan's own spelling, so a root typed in another case keeps the mounts the plan will judge.
     const std::string mount = detail::plan_spelling(os, e.mount_point);
     const std::string named = detail::plan_spelling(os, root);
-    return root == kAllVolumesRoot || under(mount, named) || under(named, mount) ||
-           yuzu::shared::is_network_mount_fstype(e.fstype) || yuzu::shared::is_strict_network_fstype(e.fstype) ||
-           (os == Os::linux_os && e.fstype == "overlay") ||
-           // the Data tree can reach it under its Data spelling (a root below the Data volume)
-           (os == Os::macos &&
-            under(detail::plan_spelling(os, std::string{detail::kMacosDataVolume} + e.mount_point), named));
+    if (root == kAllVolumesRoot || under(mount, named) || under(named, mount) ||
+        yuzu::shared::is_network_mount_fstype(e.fstype) || yuzu::shared::is_strict_network_fstype(e.fstype) ||
+        (os == Os::linux_os && e.fstype == "overlay"))
+        return true;
+    if (os != Os::macos)
+        return false;
+    // the Data tree can reach it under its Data spelling: a root below the Data volume, or below the mount so spelled
+    const std::string data = detail::plan_spelling(os, std::string{detail::kMacosDataVolume} + e.mount_point);
+    return under(data, named) || under(named, data);
 }
 
 /// Whether the plan of `root` reads the macOS firmlink list: `/`, every volume, or a root on the Data volume, whose
@@ -620,13 +623,14 @@ struct NetworkSpelling {
     };
 
     // A root spelled through the Data volume can lie on a volume of a type no search enters, mounted on a firmlinked
-    // directory and listed under its root-relative path: refused when named as listed, so refused here too.
+    // directory and listed under its root-relative path: refused when named as listed, so refused here too. With no
+    // verified firmlink pair nothing shows the two spellings are two directories, so the root is refused as well.
     const auto refused_under_data = [&](std::string_view walk_root) -> const MountEntry* {
         if (os == Os::macos && in(walk_root, detail::kMacosDataVolume))
             for (const auto& m : table.entries) {
                 const std::string listed{yuzu::shared::detail::without_trailing_separators(m.mount_point)};
                 if (listed.size() > 1 && !network_typed(m) && !yuzu::shared::is_searchable_local_fstype(m.fstype) &&
-                    !in(listed, "/System/Volumes") && on_firmlink(listed) &&
+                    !in(listed, "/System/Volumes") && (!has_verified_firmlinks || on_firmlink(listed)) &&
                     in(walk_root, std::string{detail::kMacosDataVolume} + listed))
                     return &m;
             }
