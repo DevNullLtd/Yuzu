@@ -7,7 +7,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       firewall plugin only; and no spelling at all of the three NTFS-only control codes the NTFS
       reads use and of the volume-extents code read_volumes uses (BANNED_CODES: a code is an
       argument, so a call pattern would not see it);
-  (b) no include of the agent-core driver bounded_single_flight.hpp, and no use of a *_for_test
+  (b) no include of the agent-core driver bounded_single_flight.hpp or of the store worker
+      agents/core/src/bounded_store_worker.hpp, and no use of a *_for_test
       seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp,
       pkgdb_files_read.hpp, binary_version_read.hpp, efi_variable_read.hpp, agents/core/src/device_load_read.hpp or
       agents/core/src/bounded_store_seam.hpp;
@@ -62,7 +63,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       empties it into (ADR-3008 D3, D5). The helper that makes the duplicate (win_held_file.hpp) is held to the
       same open and access-right spellings, since it opens nothing of its own (DuplicateHandle with
       DUPLICATE_SAME_ACCESS).
-  (m) no spelling of `BoundedStore` (agents/core/include/yuzu/agent/bounded_store.hpp) in a plugin: agent-core
+  (m) no spelling of `BoundedStore` (agents/core/include/yuzu/agent/bounded_store.hpp) or of its
+      `StoreWorker` in a plugin: agent-core
       owns a plugin's SQLite connection only for a file named in ALLOWED in this gate, on purpose, in the change
       that adds the consumer; ALLOWED holds no entry for it.
 
@@ -207,7 +209,7 @@ HANDLE_HASH_FORBIDDEN = re.compile(
     r"LookupPrivilegeValue[AW]?|RtlAdjustPrivilege|SetFilePointer(?:Ex)?|spdlog)\b")
 HANDLE_HASH_SIGNATURE = re.compile(r"\bhash_file_handle_bounded\s*\([^)]*(std::function|=)")
 FILE_EA = re.compile(r"\b(read_tag_ea_bounded|write_tag_ea_bounded)\b")
-BOUNDED_STORE = re.compile(r"\b(BoundedStore)\b")
+BOUNDED_STORE = re.compile(r"\b(BoundedStore|StoreWorker)\b")
 # (l): agent-core's tag attribute unit, relative to agents/core. Its one open is ReOpenFile on the duplicate with
 # attribute rights only (FILE_READ_EA, FILE_WRITE_EA, FILE_READ_ATTRIBUTES, SYNCHRONIZE), so no other access right
 # the gate can name, no CreateFile and no privilege or backup spelling. A list of spellings: a numeric mask, or a
@@ -239,7 +241,7 @@ FILE_EA_RUN_CALL = re.compile(
     r"\s*,\s*access\s*\)\s*;\s*\}")
 FILE_EA_ALIAS = re.compile(r"\bNoReparseHandle\s+\w+\s*[({]\s*[\w:]+(?:(?:\.|->)\w+)*?(?:\.|->)get\s*\(")
 INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\b", re.M)
-DRIVER = re.compile(r'[ \t]*[<"][^<>"\n]*\bbounded_single_flight\.hpp[>"]')
+DRIVER = re.compile(r'[ \t]*[<"][^<>"\n]*\b(bounded_single_flight\.hpp|bounded_store_worker\.hpp)[>"]')
 TOKEN = re.compile(
     r"//(?:\\\n|[^\n])*"                                                 # line comment
     r"|/\*.*?(?:\*/|\Z)"                                                 # block comment
@@ -282,8 +284,9 @@ def scan(name, raw, seam):
             found.append(f"{name}: calls {m[1]}: use the bounded agent-core read (ADR-3008)")
     for m in BANNED_CODE.finditer(code):
         found.append(f"{name}: spells {m[1]}: use the bounded agent-core read (ADR-3008)")
-    if any(DRIVER.match(raw, m.end()) for m in INCLUDE.finditer(code)):
-        found.append(f"{name}: includes bounded_single_flight.hpp, which is agent-core only")
+    for header in (DRIVER.match(raw, m.end()) for m in INCLUDE.finditer(code)):
+        if header:
+            found.append(f"{name}: includes {header[1]}, which is agent-core only")
     for m in seam.finditer(code):
         found.append(f"{name}: names {m[1]}, a seam for test binaries")
     if DETACH.search(code):
@@ -487,6 +490,8 @@ class BoundedOsCall(unittest.TestCase):
             (new, "auto r = yuzu::agent::win::read_tag_ea_bounded(h, d);", "names read_tag_ea_bounded"),
             (new, "auto r = yuzu::agent::win::write_tag_ea_bounded(h, v, s, d);", "names write_tag_ea_bounded"),
             (new, "auto s = yuzu::agent::BoundedStore::open(p, {}, d);", "names BoundedStore"),
+            (new, "yuzu::agent::detail::StoreWorker<int>::start(w, f);", "names StoreWorker"),
+            (new, '#include "bounded_store_worker.hpp"', "agent-core only"),
             (new, "Seam::set_hooks_for_test(store, {});", "seam for test binaries"),
             (new, "int n = Seam::live_workers_for_test();", "seam for test binaries"),
             (new, "auto r = yuzu::agent::win::read_tag_ea_for_test(s, f, d);", "seam for test binaries"),

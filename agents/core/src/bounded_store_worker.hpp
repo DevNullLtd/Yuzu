@@ -55,6 +55,10 @@ public:
     template <typename Launch>
     [[nodiscard]] static BoundedStatus start(std::shared_ptr<StoreWorker>& out,
                                              Launch launch) noexcept {
+#if defined(YUZU_AGENT_CORE_CONSUMER) && !defined(YUZU_BOUNDED_DRIVER_TEST_IMAGE)
+        // A plugin image can be unloaded under the detached thread running its code.
+        static_assert(sizeof(Launch) == 0, "the store worker is agent-core only: use BoundedStore");
+#endif
         if (g_abandoned_store_workers.load() >= kMaxAbandonedStoreWorkers)
             return BoundedStatus::Abandoned;
         try {
