@@ -311,8 +311,6 @@ public:
                        const std::string& execution_id, const DispatchCaller& caller) {
                     return dispatch(plugin, action, agent_ids, params, execution_id, caller);
                 },
-            .forensics_for =
-                [](const std::string&) { return ForensicsVisibility{std::in_place, std::nullopt}; },
             .admin_for = [this](const std::string& name) { return admin_for(name); },
             .read_chunks =
                 [this](const std::string& execution_id, const std::string& agent_id) {

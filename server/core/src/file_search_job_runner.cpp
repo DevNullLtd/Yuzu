@@ -265,18 +265,10 @@ FileSearchJobRunner::judge(const JobSpec& spec, std::vector<std::string> targets
     const fsj::CreateDecision decision = fsj::decide_create(ids.size(), confirm);
     if (decision == fsj::CreateDecision::empty_targets)
         return refuse(fsj::to_token(decision));
-    // Entitlement before confirmation: a creator who may not have the job is told
-    // so, not asked to confirm it.
-    if (!d_.forensics_for)
-        return refuse("unavailable");
-    const ForensicsVisibility visible = d_.forensics_for(creator);
-    if (!visible)
-        return refuse("unavailable");
-    if (visible->has_value()) // a present set is Denied; only nullopt is a global grant
-        return refuse("forensics_read_required");
-    // The creator must also be one the dispatch chokepoint will send the slice for: a job whose
-    // every slice would be refused is never minted an approval or spent one. The tick asks
-    // `arming_check` again only when the chokepoint refuses a slice for permission.
+    // Entitlement before confirmation: a creator who may not have the job is told so, not asked
+    // to confirm it. The creator must be one the dispatch chokepoint will send the slice for, so a
+    // job whose every slice would be refused is never minted an approval or spent one. The tick
+    // asks `arming_check` again only when the chokepoint refuses a slice for permission.
     if (!d_.arming_check)
         return refuse("unavailable");
     const auto armed = d_.arming_check(

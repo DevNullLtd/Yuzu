@@ -251,18 +251,11 @@ REQUIRED: list[tuple[str, str, str]] = [
      "the ONE auth-store read of a stored username: the arming check, the dispatch caller derivation "
      "and the file search job tick all read the user through it (an unwired store is an empty "
      "function, never a stub user)"),
-    ("file-search-job-visibility",
-     r"FileSearchJobRunner::Deps\{.{0,900}?(?P<k>\.forensics_for=\[this,creator_is_admin\]"
-     r"\(const std::string&username\)\{"
-     r"return yuzu::server::resolve_forensics_visible_stored\(rbac_store_\.get\(\),&metrics_,username,"
-     r"\[&creator_is_admin,&username\]\{return creator_is_admin\(username\);\}\);\})",
-     "the file search job tick must ask the stored-principal resolver for the job's creator, with "
-     "the RBAC store, the metrics registry and the creator's CURRENT legacy admin role"),
     ("file-search-job-audit",
      r"FileSearchJobRunner::Deps\{.{0,6000}?\.audit=\[this\]\(const AuditEvent&ev\)\{"
      r"(?P<k>const bool persisted=audit_store_&&audit_store_->log\(ev\);)",
-     "the audit sink of the file search job runner's rows (create, end, and the tick's "
-     "response.forensics.read) must persist through the audit store, and report whether it did "
+     "the audit sink of the file search job runner's rows (create, end) must persist through "
+     "the audit store, and report whether it did "
      "(an unwired sink or a literal true would leave a compliance row unwritten and unseen)"),
     ("file-search-job-approval-covers",
      r"FileSearchJobRunner::Deps\{.{0,8000}?\.approval_covers=\[this\]\(const std::string&approval_id,"

@@ -21527,14 +21527,6 @@ private:
                         return command_dispatch_caller_fn(plugin, action, agent_ids, "",
                                                           parameters, execution_id, caller);
                     },
-                // No session exists at tick time: the stored-principal resolver, with the
-                // same fresh legacy-admin read that schedule_arming makes.
-                .forensics_for =
-                    [this, creator_is_admin](const std::string& username) {
-                        return yuzu::server::resolve_forensics_visible_stored(
-                            rbac_store_.get(), &metrics_, username,
-                            [&creator_is_admin, &username] { return creator_is_admin(username); });
-                    },
                 // Held, not ended, when the auth store cannot answer: counted and logged here.
                 .admin_for =
                     [this, creator_is_admin](const std::string& username) {

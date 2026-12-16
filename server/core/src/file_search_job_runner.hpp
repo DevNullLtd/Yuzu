@@ -227,7 +227,6 @@ public:
             const std::unordered_map<std::string, std::string>& parameters,
             const std::string& execution_id, const DispatchCaller& caller)>
             dispatch;
-        std::function<ForensicsVisibility(const std::string& username)> forensics_for;
         /// The creator's CURRENT administrator role, asked by `create` and by every tick. true = an
         /// administrator; false = definitely not (no such account, or another role); unexpected =
         /// the auth store could not answer (`create` answers `unavailable`, a tick holds the job).
@@ -311,14 +310,14 @@ public:
 
     /// The job id, or a refusal token: `invalid_root`, `invalid_pattern`, `invalid_kinds`,
     /// `invalid_targets` (an id that cannot be written to an audit row), `empty_targets`,
-    /// `forensics_read_required`, `file_retrieval_read_required`, `confirmation_required`,
+    /// `file_retrieval_read_required`, `confirmation_required`,
     /// `creator_not_administrator`, `approval_refused`, `unavailable` or `audit_unavailable`. The
     /// last two are the retryable ones, faults of the server and not of the request: `unavailable`
-    /// is Forensics, dispatch-permission, administrator or approval authority that could not be
+    /// is dispatch-permission, administrator or approval authority that could not be
     /// determined, an audit sink that is not wired, a store that is not open or no random id;
     /// `audit_unavailable` is a `requested` row that did not persist. A refusal stores nothing and
     /// dispatches nothing. The shape of the request is judged first and asks no authority. The
-    /// checks run in this order: shape, targets, entitlement (Forensics), dispatch permission
+    /// checks run in this order: shape, targets, dispatch permission
     /// (`Deps::arming_check`: `FileRetrieval:Read`, else `file_retrieval_read_required`),
     /// confirmation, administrator, store; each refusal asks nothing after it.
     /// `confirm` is the caller's explicit choice and is never inferred. `create` asks the same
@@ -326,8 +325,7 @@ public:
     /// job of a creator who stops being one.
     ///
     /// Audit. Every refusal that `create` decides for a reason that is the caller's (the shape,
-    /// the targets, no Forensics grant, no dispatch permission, no confirmation, not an
-    /// administrator) writes ONE
+    /// the targets, no dispatch permission, no confirmation, not an administrator) writes ONE
     /// `file_search_job.create` row with result `denied`, `reason=<token>` and no job id, best
     /// effort: a row that does not persist changes nothing and the caller gets the same token.
     /// `unavailable` and `audit_unavailable` are faults of the server and write no row. A request
@@ -352,10 +350,10 @@ public:
            const Origin& origin = {});
 
     /// Everything `create` decides before it asks for an administrator or an approval, in the same
-    /// order and with the same tokens: the shape of the request, the targets, the Forensics
-    /// entitlement, the dispatch permission, the confirmation and the digest. The answer is the approval subject of the
-    /// request (`file_search_job::approval_subject`), or the refusal token `create` would answer. It
-    /// asks no administrator or approval authority, stores nothing and writes no audit row. A
+    /// order and with the same tokens: the shape of the request, the targets, the dispatch
+    /// permission, the confirmation and the digest. The answer is the approval subject of the
+    /// request (`file_search_job::approval_subject`), or the refusal token `create` would answer.
+    /// It asks no administrator or approval authority, stores nothing and writes no audit row. A
     /// surface that mints or spends a ticket asks it first, so the subject it names is the one
     /// `create` spells and a request `create` would refuse for a reason of its own uses no ticket.
     [[nodiscard]] std::expected<std::string, std::string>
