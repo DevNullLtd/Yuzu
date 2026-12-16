@@ -1,0 +1,12 @@
+- **Files on the local disks are one plugin, `files`.** It carries eighteen actions: `search` and
+  `package_files`, and the path actions `exists`, `list_dir`, `file_hash`, `create_temp`,
+  `create_temp_dir`, `read`, `get_acl`, `get_signature`, `find_by_hash`, `search_dir`,
+  `get_version_info`, `search_content` (search inside one file), `replace`, `write_content`, `append`
+  and `delete_lines`. Definition ids are `crossplatform.files.<action>`, the plugin's kill switch,
+  heartbeat tags and result status tokens are `files`, and there are no other names or aliases for
+  any of them: update saved definitions, workflows, schedules and kill-switch rows that name a plugin
+  or action. **Stored `files` results are ordinary rows**: a caller with `Response:Read` over the
+  device reads them, `Forensics:Read` is not asked to launch a search or a fleet search job, and a
+  job's results stay with its creator or an administrator. Execute gates are unchanged: `search`,
+  `package_files` and the actions that write or sweep a tree need an administrator or an approval.
+  `certificates`, `interaction` and the Forensics plugins keep their restricted tier.
