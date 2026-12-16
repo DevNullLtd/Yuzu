@@ -348,7 +348,7 @@ could not resolve, so both of its probes failed); they were not used for any cla
 | H4 | Reconnect of a third of the fleet with 13.1 jitter does not overload Register | Recovery times observed up to 114 agents at once; capacity was **not** tested (finding 9) |
 | H5 | A restored node stays empty | Seen informally in early runs; no retained artefact; unverified here |
 | H6 | DNS: a replaced node on a new IP is found only after the resolver cooldown | **Not run** |
-| H7 | Single management address: killing that node breaks dispatch fleet-wide | Observed (2 runs); a later control changing only the management address (`ws13-0-h7-control.md`: 3 runs in each of two arms, one host, one comparable run per arm under this record's shuffled zone, the probes of a run share an agent) saw 0 of 6 other-node probes delivered with the address on the killed node and 6 of 6 with it behind the VIP |
+| H7 | Single management address: killing that node breaks dispatch fleet-wide | Observed (2 runs); a later control changing only the management address (`ws13-0-h7-control.md`: 3 runs in each of two arms, one host, one shuffled-zone run in each of arms A and B, with 100 agents where this record's H7 runs had 300, and the probes of a run share an agent) saw 0 of 6 other-node probes delivered with the address on the killed node and 6 of 6 with it behind the VIP |
 | H8 | Stale session re-announce after a partition heals | No reversion seen during the windows; post-heal period not observed |
 | H9 | In-flight command at fault time: lost / duplicated / delivered once | **Not run** (no suitable long-running action was identified) |
 
@@ -361,7 +361,7 @@ could not resolve, so both of its probes failed); they were not used for any cla
      the breaker opens and a VIP ejects the node (finding 4); a later single run (`ws13-0-f3-dropped-upstream-100-agents.md`) partly did this (features on, churn, about 1.3 s sampling; a VIP ejection inferred, not sampled) and saw the breaker open at +14 s;
   3. a positive control for refusals: lower the gateway's register queue limit (`upstream_register_queue_max`)
      until "the gateway is busy" is produced and appears in an agent log, then repeat a kill (finding 9); done once, on a single kill with a one-permit (concurrency 1, queue 0) gateway, in `ws13-0-refusal-positive-control.md`;
-  4. an H7 control that proves the management address was the only difference; advanced, not proven, in `ws13-0-h7-control.md` (one host, 3 runs in each of the two main arms, one comparable run per arm, the arms not randomised);
+  4. an H7 control that proves the management address was the only difference; advanced, not proven, in `ws13-0-h7-control.md` (one host, 3 runs in each of the two main arms, one shuffled-zone run in each of arms A and B at 100 agents (300 here), the arms not randomised);
   5. a re-run of the early-harness runs on the corrected clock, to replace the corrections described above;
   6. the finding 10 experiment, with the management address on a node other than the victim, repeated
      several times (a verification, since the loss is intermittent).
