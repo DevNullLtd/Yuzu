@@ -844,3 +844,55 @@ TEST_CASE("list: a failed or empty enumeration or handle snapshot is failed, wit
         CHECK(l.fx.opens == 0);
     }
 }
+
+TEST_CASE("list: composed caps and time budget, at and around each boundary",
+          "[open_descriptors][agent]") {
+    using enum ProcessOutcome;
+    using enum ListOutcome;
+    constexpr std::size_t kNone = 1000; // a limit no row of this listing reaches
+    struct Cut {
+        std::size_t rows_left, per_process, spent_after; ///< handles described when time is up
+        std::vector<std::pair<ProcessOutcome, std::size_t>> processes; ///< outcome, rows
+        ListOutcome list;
+        std::size_t not_read;
+    };
+    const std::vector<Cut> cuts{
+        // the list's row cap: inside the first process, at its end, one past it
+        {2, kNone, kNone, {{partial_list_cap, 2}}, cut_list_cap, 2},
+        {3, kNone, kNone, {{complete, 3}, {partial_list_cap, 0}}, cut_list_cap, 1},
+        {4, kNone, kNone, {{complete, 3}, {partial_list_cap, 1}}, cut_list_cap, 1},
+        // the time budget: before the first process's last handle, after it, one handle later
+        {kNone, kNone, 2, {{partial_time_budget, 2}}, cut_time_budget, 2},
+        {kNone, kNone, 3, {{complete, 3}}, cut_time_budget, 2},
+        {kNone, kNone, 4, {{complete, 3}, {partial_time_budget, 1}}, cut_time_budget, 1},
+        // each process cut by its own cap, the time budget landing on the second
+        {kNone,
+         2,
+         3,
+         {{partial_descriptor_cap, 2}, {partial_descriptor_cap, 1}},
+         cut_time_budget,
+         1},
+        // both of the list's limits: time is asked first
+        {4, kNone, 4, {{complete, 3}, {partial_time_budget, 1}}, cut_time_budget, 1},
+        {4, kNone, 5, {{complete, 3}, {partial_list_cap, 1}}, cut_list_cap, 1},
+    };
+    for (std::size_t i = 0; i < cuts.size(); ++i) {
+        CAPTURE(i);
+        const Cut& cut = cuts[i];
+        Listing l;
+        DescriptorBudget budget;
+        budget.rows_left = cut.rows_left;
+        budget.per_process = cut.per_process;
+        budget.out_of_time = [&l, &cut] {
+            return l.fx.described.size() >= cut.spent_after;
+        };
+        const auto got = l.run(budget);
+        CHECK(got.outcome == cut.list);
+        CHECK(got.not_read == cut.not_read);
+        REQUIRE(got.processes.size() == cut.processes.size());
+        for (std::size_t p = 0; p < cut.processes.size(); ++p) {
+            CHECK(got.processes[p].outcome == cut.processes[p].first);
+            CHECK(got.processes[p].rows.size() == cut.processes[p].second);
+        }
+    }
+}
