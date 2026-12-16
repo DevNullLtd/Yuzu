@@ -658,13 +658,13 @@ code_change_reads_the_configured_slow_phase() ->
     PreSlow = list_to_tuple(lists:sublist(tuple_to_list(Old1),
                                           field_index(unacked_slow_after_ms) - 1)),
     %% The four slow-phase fields, `eps' (#5648, appended after them) and the Guardian hold's
-    %% fields (gq .. gweak, appended after `eps') are cut off. The count is derived
+    %% fields (gq .. gsig, appended after `eps') are cut off. The count is derived
     %% from the record, not written down: the cut runs from the first slow-phase field to
     %% the last field of the record, and `eps' sits between the slow phase and the hold.
-    ?assertEqual(Size, field_index(gweak)),
+    ?assertEqual(Size, field_index(gsig)),
     ?assert(field_index(unacked_slow_after_ms) < field_index(eps)),
     ?assert(field_index(eps) < field_index(gq)),
-    Cut = field_index(gweak) - field_index(unacked_slow_after_ms) + 1,
+    Cut = field_index(gsig) - field_index(unacked_slow_after_ms) + 1,
     ?assertEqual(Size - Cut, tuple_size(PreSlow)),
     application:set_env(yuzu_gw, notify_unacked_slow_after_ms, 1000),
     application:set_env(yuzu_gw, notify_unacked_slow_max_ms, 700),
@@ -687,6 +687,8 @@ code_change_reads_the_configured_slow_phase() ->
     ?assertEqual(undefined, element(field_index(gowed_swept_ms), Up1)),
     %% and no entry has a weak charged try on record
     ?assertEqual(#{}, element(field_index(gweak), Up1)),
+    %% and the replay signal state starts empty
+    ?assertEqual(yuzu_gw_guardian_signal:new(), element(field_index(gsig), Up1)),
     ?assertEqual(1000, element(field_index(unacked_slow_after_ms), Up1)),
     ?assertEqual(900, element(field_index(unacked_slow_max_ms), Up1)),
     ?assertEqual(1, element(field_index(notify_unacked_slow), Up1)),
