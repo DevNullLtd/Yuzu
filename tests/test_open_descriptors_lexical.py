@@ -160,6 +160,9 @@ WIN_FACTORY = re.compile(r"\blane\s*\.\s*ask\s*\(\s*key\s*,\s*kDescriptorProbeSt
                          r"\s*\(\s*\)\s*noexcept\s*->\s*std\s*::\s*optional\s*<\s*WinProbeJob\s*>\s*\{"
                          r"\s*HANDLE\s+raw\s*=\s*nullptr\s*;\s*const\s+BOOL\s+copied\s*=\s*::\s*"
                          r"DuplicateHandle\b")
+# A kernel object address is not one to report: it only builds the probe key.
+WIN_OBJECT_READ = re.compile(r"\b(?:entry|key)\s*\.\s*object\b")
+WIN_OBJECT_KEY = re.compile(r"\bProbeKey\s+key\s*\{\s*entry\s*\.\s*object\s*,")
 WIN_JOB_OWNS = re.compile(r"\breturn\s+WinProbeJob\s*\{\s*std\s*::\s*move\s*\(\s*duplicate\s*\)\s*,")
 WIN_STUCK_FIRST = re.compile(r"\blane\s*\.\s*stuck\s*\(\s*key\s*\).*?\bDuplicateHandle\b", re.S)
 # A handle that was not asked about, or did not answer, reads stalled: never as a described one.
@@ -214,6 +217,8 @@ def win_findings(win: str) -> list[str]:
     once(WIN_DUPLICATE, "the duplicate has no access, is not inheritable and is owned at once")
     once(WIN_FACTORY, "the duplicate is made by the factory the lane calls")
     once(WIN_JOB_OWNS, "the probe job takes the duplicate")
+    once(WIN_OBJECT_READ, "the object address is read once")
+    once(WIN_OBJECT_KEY, "the object address builds the probe key")
     if not WIN_STUCK_FIRST.search(ident):
         out.append(f"{WIN_TU}: a stuck object is skipped before it is duplicated")
     once(WIN_STUCK_ANSWER, "a stuck handle reads stalled")
@@ -273,6 +278,10 @@ def win_self_check(win: str) -> list[str]:
              "owned at once"),
             ("a job without the duplicate",
              swap("WinProbeJob{std::move(duplicate),", "WinProbeJob{KernelHandle{},"), "takes the duplicate"),
+            ("an object address in a log", add("log(entry.object);"), "read once"),
+            ("a key's address in a log", add("log(key.object);"), "read once"),
+            ("a key without the address", swap("ProbeKey key{entry.object,", "ProbeKey key{0,"),
+             "builds the probe key"),
             ("a duplicate made outside the factory",
              swap("std::optional<WinProbeJob> {", "std::optional<WinProbeJob> { return {}; }, [&] {"),
              "made by the factory"),

@@ -576,6 +576,22 @@ void check_read(const ProcessDescriptors& p, ProcessOutcome outcome, std::size_t
 
 } // namespace
 
+TEST_CASE("a row, stalled or described, and a refusal carry no kernel object address",
+          "[open_descriptors][agent]") {
+    Fixture fx;
+    fx.entries = handle_entries(3); // every entry holds a non-zero object address
+    fx.answers[8] = {.stalled = true};
+    fx.answers[12] = {.duplicate_err = kWinAccessDenied};
+    const auto p = fx.run();
+    REQUIRE(p.rows.size() == 2); // the described handle and the stalled one
+    CHECK(p.stalled == 1);
+    for (const auto& row : p.rows) {
+        CHECK(row.object_id == 0);
+        CHECK((row.number == 4 || row.number == 8)); // the handle value, not an address
+    }
+    CHECK(p.error == static_cast<int>(kWinAccessDenied)); // a Win32 code, nothing else
+}
+
 TEST_CASE("race W12 and W1: a pid that is not listed, or gone at the open, is exited",
           "[open_descriptors][agent]") {
     Fixture unlisted;
