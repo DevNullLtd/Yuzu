@@ -4,6 +4,7 @@
 
 #include "settings_routes.hpp"
 #include "collection_settings_orphan_owner.hpp" // #7274: reap a deleted group's collection settings
+#include "request_credential_pin.hpp" // request_pin::admits: one credential per request (#7815)
 #include "query_int_parse.hpp" // parse_query_int / strict_stoi / strict_stoll (#4644)
 
 #include "cert_upload_files.hpp"
@@ -8643,8 +8644,11 @@ void SettingsRoutes::register_routes(
                           const auto cookie_token = AuthRoutes::extract_session_cookie(req);
                           if (!cookie_token.empty()) {
                               const auto cookie_session = auth_mgr_->validate_session(cookie_token, auth::SessionTouch::kSlide);
+                              // One credential per request (#7815): a cookie that is not the
+                              // credential this request was pinned to is left unstamped.
                               if (cookie_session && cookie_session->auth_source == "local" &&
-                                  cookie_session->username == session->username) {
+                                  cookie_session->username == session->username &&
+                                  request_pin::admits(*cookie_session)) {
                                   if (stamp_fault_hook_) // test seam, empty in production
                                       stamp_fault_hook_();
                                   using Outcome = auth::AuthManager::MfaStampOutcome;

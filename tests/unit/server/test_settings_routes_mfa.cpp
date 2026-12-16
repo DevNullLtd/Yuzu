@@ -30,6 +30,7 @@
 #include "audit_store.hpp"
 #include "credential_change_owner.hpp"
 #include "mfa_disable_owner.hpp" // #6079 PR 2c: the one-transaction factor clear behind the disable route
+#include "request_credential_pin.hpp" // the one-credential-per-request scope (#7815)
 #include "session_store.hpp"
 #include "mfa_factor_state.hpp" // judge_local_mfa_binding: is the stored proof bound (#6079)
 #include "step_up_gate.hpp"
@@ -134,6 +135,11 @@ struct MfaSettingsHarness {
     /// production shape: the session carries the cached proof anchor the generic gate ages)
     /// instead of synthesising a session from `session_user`. Off by default.
     bool use_cookie_sessions{false};
+    /// #7815: a credential the request was FIRST authenticated with. `auth_fn` pins it the way
+    /// `AuthRoutes::resolve_session` pins the first resolved session, so a later direct session
+    /// validation in the handler meets a request that already answers to another credential. (The
+    /// sink opens its own pin scope per dispatch, so a test cannot open one around the call.)
+    std::optional<auth::Session> pin_first_credential;
     std::vector<AuditCall> audit_calls;
 
     explicit MfaSettingsHarness(StepUpFn step_up_fn = {})
@@ -162,6 +168,8 @@ struct MfaSettingsHarness {
                               httplib::Response&) -> std::optional<auth::Session> {
             if (session_user.empty())
                 return std::nullopt;
+            if (pin_first_credential)
+                (void)yuzu::server::request_pin::admits(*pin_first_credential);
             if (use_cookie_sessions)
                 return auth_mgr.validate_session(AuthRoutes::extract_session_cookie(req), SessionTouch::kSlide);
             auth::Session s;
@@ -686,6 +694,31 @@ TEST_CASE("POST /api/settings/mfa/verify stamps only a cookie that resolves to t
         REQUIRE(res);
         CHECK(res->body.find("Store these recovery codes now") != std::string::npos);
         CHECK(h.audit_detail("mfa.enroll.verified") == "step_up_proof=not_stamped");
+    }
+}
+
+TEST_CASE("POST /api/settings/mfa/verify never stamps a cookie that is not the request's pinned "
+          "credential (#7815)",
+          "[pg][mfa][routes][settings][stepup][7815]") {
+    // One credential per request: this request was first authenticated with an API token of the
+    // same account, so a cookie of that account that becomes readable later in the handler is a
+    // second credential and must not receive the proof. The enrolment itself still commits.
+    MfaSettingsHarness h;
+    const auto token = h.auth_mgr.create_local_session_for_test("admin", auth::Role::admin, false);
+    REQUIRE_FALSE(token.empty());
+    const auto code = begin_admin_enrolment(h);
+
+    SECTION("a different pinned credential: not stamped") {
+        auth::Session first;
+        first.username = "admin";
+        first.auth_source = "api_token";
+        first.api_token_id = "tok-first";
+        h.pin_first_credential = first;
+        auto res = post_verify_with_cookie(h, code, token);
+        REQUIRE(res);
+        CHECK(res->body.find("Store these recovery codes now") != std::string::npos);
+        CHECK(h.audit_detail("mfa.enroll.verified") == "step_up_proof=not_stamped");
+        CHECK_FALSE(has_step_up_proof(h, token));
     }
 }
 

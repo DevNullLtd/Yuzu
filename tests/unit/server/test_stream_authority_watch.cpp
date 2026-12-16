@@ -491,6 +491,20 @@ TEST_CASE("a stream past its lifetime AND no longer authorised closes with the a
     CHECK(d.reason == Reason::kCredentialRevoked);
 }
 
+TEST_CASE("a recheck that crosses the lifetime closes the stream on that same pass",
+          "[stream][watch][7815]") {
+    Fixture f;
+    f.cfg.tick = 29min; // the one recheck falls due 1 minute before the lifetime
+    f.make({set_of({"a1", "a2"})});
+    f.recheck_takes = 2min; // and returns 1 minute after it
+    f.advance(29min);
+    const auto d = f.watch->on_pass();
+    CHECK(f.calls == 1);
+    CHECK(d.action == Act::kClose);
+    CHECK(d.reason == Reason::kLifetimeExpired);
+    CHECK(d.cause == Cause::kLifetime);
+}
+
 TEST_CASE("a healthy stream is rechecked until its lifetime and then ends", "[stream][watch][7815]") {
     Fixture f;
     int passes = 0;

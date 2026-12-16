@@ -280,8 +280,10 @@ StreamAuthorityWatch::Decision StreamAuthorityWatch::on_pass() {
     if (grace_expired(now()))
         return close(StreamCloseReason::kAuthUnavailable, StreamCloseCause::kDegradedGraceExpired);
     // The lifetime is judged AFTER the recheck so a stream that is both past its lifetime and
-    // no longer authorised closes with the audited reason.
-    if (t >= lifetime_deadline_)
+    // no longer authorised closes with the audited reason. It is judged against the clock NOW,
+    // not `t`: a recheck that was slow enough to cross the deadline must not buy the stream one
+    // more tick and one more store read.
+    if (now() >= lifetime_deadline_)
         return close(StreamCloseReason::kLifetimeExpired, StreamCloseCause::kLifetime);
     return Decision{};
 }
