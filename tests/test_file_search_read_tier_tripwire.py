@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-"""Tripwire: the stored rows of the file_search and interaction plugins stay in the EXISTING Forensics read tier.
+"""Tripwire: the stored rows of the interaction and certificates plugins stay in the EXISTING Forensics read
+tier, and the file_search rows stay ordinary.
 
-file_search is dispatched under FileRetrieval with AdminOrApproval (a Forensics row is single-target; a
-search must stay launchable at a group or the fleet), yet what it stores is withheld from every reader
-without a global Forensics:Read. ONE catalogue flag on its row (`StoredRowTier::ForensicsRead`) makes
-`derive_forensics_plugin_set` put it in the set every read surface already holds, so the live bus, the
-failure-text sanitiser, the SQL exclusion, the tracker scrub, the result-set refusal, the hardware notice
-and the `response.forensics.read` audit row all apply with no edit: no second tier, no second permission
-check, no new audit verb. A unit test cannot see most of these rows go missing; this gate pins them.
+ONE catalogue flag on a row (`StoredRowTier::ForensicsRead`) makes `derive_forensics_plugin_set` put the
+plugin in the set every read surface already holds, so the live bus, the failure-text sanitiser, the SQL
+exclusion, the tracker scrub, the result-set refusal, the hardware notice and the `response.forensics.read`
+audit row all apply with no edit: no second tier, no second permission check, no new audit verb. A unit test
+cannot see most of these rows go missing; this gate pins them. file_search is dispatched under FileRetrieval
+with AdminOrApproval and its rows carry no flag: its fragment asserts that at compile time.
 
-The interaction plugin is the second flagged plugin: it is dispatched under Infrastructure (a dialog or a
-survey must stay launchable at a group or the fleet), but every one of its seven rows carries the flag,
-because the tier is per plugin and what it stores (the text a user typed, the account that gave it) is
-personal data. Its fragment is pinned for the compile-time check that every row carries the flag, and for
-the two rows the owner ruled on: survey_result (a read) and survey_cancel (Infrastructure Write, no approval).
+The interaction plugin is dispatched under Infrastructure (a dialog or a survey must stay launchable at a
+group or the fleet), but every one of its seven rows carries the flag, because the tier is per plugin and what
+it stores (the text a user typed, the account that gave it) is personal data. Its fragment is pinned for the
+compile-time check that every row carries the flag, and for the two rows the owner ruled on: survey_result (a
+read) and survey_cancel (Infrastructure Write, no approval).
 
 Pinned over server/core/src (comments stripped): the enum and its ordinary default, the one derivation, the
-two catalogue defect rules and the four properties of EACH file_search row (the fragment holds exactly
-FILE_SEARCH_ROWS rows, and each states each property once), the row count and the two new rows of the
-interaction fragment; the tier flag named only in the enum, the derivation and the three
+two catalogue defect rules and the three properties of EACH file_search row (the fragment holds exactly
+FILE_SEARCH_ROWS rows, and each states each property once), its all-Ordinary assert, the row count and the
+two new rows of the interaction fragment; the tier flag named only in the enum, the derivation and the three
 fragments; the plugin named by a string literal only in its fragment, the
 enablement table and the action descriptions (a name-keyed special case, or a seed for the plugin in
 server.cpp, is a second path around the set); no second-tier or new-audit-verb spelling. The four
@@ -62,7 +62,7 @@ RUNNER_CPP = os.path.join(SRC, "file_search_job_runner.cpp")
 ROUTES_CPP = os.path.join(SRC, "file_search_job_routes.cpp")
 MCP_CPP = os.path.join(SRC, "mcp_file_search_job.cpp")
 DESCRIPTIONS = os.path.join(SRC, "agent_registry.cpp")
-HINT = (" (this gate pins where the file_search and interaction stored rows are read; if the rule was legitimately "
+HINT = (" (this gate pins which stored rows are in the Forensics read tier; if the rule was legitimately "
         "changed, update docs/authz-model.md section 4 and the routed-concerns Forensics-tier row first, "
         "then tests/test_file_search_read_tier_tripwire.py)")
 
@@ -91,9 +91,9 @@ REQUIRED: list[tuple[str, str, str, str]] = [
      "a flagged plugin whose name holds '-' cannot be told apart by the hardware poll's command-id split"),
     ("defect-flagged-mixed", SET_HPP, "if (ordinary_elsewhere.contains(plugin))",
      "the tier is per plugin: a flagged plugin with an ordinary row would withhold that row's output too"),
-    ("row-plugin", FRAGMENT, '.plugin = "file_search",', "the flagged row is the file_search row"),
-    ("row-stored-rows", FRAGMENT, ".stored_rows = StoredRowTier::ForensicsRead,",
-     "without the flag the search results are readable at Response:Read"),
+    ("row-plugin", FRAGMENT, '.plugin = "file_search",', "the rows are the file_search rows"),
+    ("fragment-all-ordinary", FRAGMENT, "return row.stored_rows == StoredRowTier::Ordinary;",
+     "the tier is per plugin: a flagged file_search row would withhold every other row's output too"),
     ("row-dispatch-securable", FRAGMENT, '.securable = "FileRetrieval",',
      "the dispatch securable stays FileRetrieval, so fleet and group targeting stay possible"),
     ("row-gate", FRAGMENT, ".execute_gate = ExecuteGate::AdminOrApproval,",
@@ -331,7 +331,7 @@ def selftest() -> int:
         lost = dict(base, **{FRAGMENT: fragment[:row.start()] + fragment[row.end():]})
         expect("row-count" in ids(lost), f"row-count: losing row {i} was NOT detected")
     bare = ids(dict(base, **{FRAGMENT: fragment + canonical('{.action = "x",}')}))
-    expect({"row-count", "row-plugin", "row-stored-rows", "row-dispatch-securable", "row-gate"} <= bare,
+    expect({"row-count", "row-plugin", "row-dispatch-securable", "row-gate"} <= bare,
            "row-*: an added row without the statements was NOT detected")
 
     for rid, pattern, _why in FORBIDDEN:

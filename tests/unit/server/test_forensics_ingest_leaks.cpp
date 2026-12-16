@@ -1478,23 +1478,17 @@ TEST_CASE("tracker error_detail: a message with an embedded NUL is recorded with
     }
 }
 
-// file_search is launched under FileRetrieval (fleet and group targeting stay possible) but its stored
-// rows are Forensics-tier through the catalogue flag (StoredRowTier::ForensicsRead). It is a member of
-// the one derived set, so every consumer of that set treats it as the Forensics plugins are treated; the
-// cases above that loop over the set or name browser_inventory prove the mechanism, and these name
-// file_search so that dropping the flag from its catalogue row fails here.
-TEST_CASE("file_search is in the Forensics plugin set through the stored-row flag",
+// File search rows are ordinary stored rows: the plugin is not in the derived set, so a reader with
+// no Forensics:Read is served them and the fixed-plugin polls admit them.
+TEST_CASE("file_search stores ordinary rows: it is not in the Forensics plugin set",
           "[server][forensics_tier][security]") {
     const auto& set = test::forensics_plugin_set();
-    CHECK(set.contains("file_search"));
-    CHECK(set.contains("FILE_SEARCH")); // the fold is ASCII-case-blind
+    CHECK_FALSE(set.contains("file_search"));
+    CHECK_FALSE(set.contains("FILE_SEARCH")); // the fold is ASCII-case-blind
     const auto filter = ResponseTierFilter::exclude(set, authz::deny_all());
-    CHECK_FALSE(filter.admits("file_search"));
+    CHECK(filter.admits("file_search"));
     CHECK(filter.admits(test::kOrdinaryPlugin));
-    // A global Forensics:Read (nullopt) admits it, exactly like every other Forensics-tier plugin.
-    CHECK(ResponseTierFilter::exclude(set, std::nullopt).admits("file_search"));
-    // The fixed-plugin polls (the live snapshots, the DEX and Echo result polls) exclude it too.
-    CHECK_FALSE(ResponseTierFilter::for_fixed_plugin_poll(&set).admits("file_search"));
+    CHECK(ResponseTierFilter::for_fixed_plugin_poll(&set).admits("file_search"));
 }
 
 TEST_CASE("tracker error_detail: a stored free-text error of an interaction execution is reduced "

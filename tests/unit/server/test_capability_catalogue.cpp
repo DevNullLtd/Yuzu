@@ -787,13 +787,12 @@ TEST_CASE("capability catalogue: process_introspect.inspect pins its exact class
 
 /// Exact-row pin for `file_search.search` and `.package_files`: dispatched under the existing
 /// `FileRetrieval` securable with AdminOrApproval (NOT the single-target Forensics securable, so a
-/// search stays launchable at a group or the fleet), High risk, and their stored rows in the Forensics
-/// read tier through the catalogue flag. The generic invariants accept ANY seeded securable and ANY
-/// stored-row tier, so without this pin a silent re-typing, or a dropped flag that would make the stored
-/// file names readable at Response:Read, ships green. The two rows differ in the continuation parameter
-/// only: `package_files` declares none, so each of its calls is approved on its own. Checked on the
-/// fragment AND as the composed registry classifies it. One row covers each action at the top tier;
-/// contents or a hash would be a new action.
+/// search stays launchable at a group or the fleet), High risk, and ordinary stored rows. The
+/// generic invariants accept ANY seeded securable and ANY stored-row tier, so without this pin a
+/// silent re-typing or a changed tier ships green. The two rows differ in the continuation
+/// parameter only: `package_files` declares none, so each of its calls is approved on its own.
+/// Checked on the fragment AND as the composed registry classifies it. One row covers each action
+/// at the top tier; contents or a hash would be a new action.
 TEST_CASE("capability catalogue: file_search.search and .package_files pin their exact classification",
           "[server][dispatch][capability]") {
     const auto rows = capdecls::plugin_action_catalogue_file_search();
@@ -809,7 +808,7 @@ TEST_CASE("capability catalogue: file_search.search and .package_files pin their
         CHECK(r.operation == authz::Operation::Read);
         CHECK(r.risk_tier == authz::RiskTier::High);
         CHECK(r.execute_gate == ExecuteGate::AdminOrApproval);
-        CHECK(r.stored_rows == StoredRowTier::ForensicsRead);
+        CHECK(r.stored_rows == StoredRowTier::Ordinary);
         // The resume parameter that lets ONE approval cover every slice of a search.
         CHECK(r.continuation_param == continuation);
         CHECK(approval_continuation::covered_param(r) == continuation);
@@ -1457,15 +1456,15 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
     // change for anyone who holds Response:Read but not Forensics:Read.
     // Plus the unresolved-provenance sentinel (#4990): a response whose command id has no server
     // dispatch record is stored under it and is Forensics-tier everywhere.
-    // `file_search`, `interaction` and `certificates` are Forensics-tier through the stored-row flag on
-    // their rows (their dispatch securables are FileRetrieval, Infrastructure and Security, so none is
-    // one of the `forensics_rows` counted above). Every certificates result, already stored ones
-    // included, is read under the tier from this build on: docs/user-manual/upgrading.md records it.
+    // `interaction` and `certificates` are Forensics-tier through the stored-row flag on their rows
+    // (their dispatch securables are Infrastructure and Security, so neither is one of the
+    // `forensics_rows` counted above). Every certificates result, already stored ones
+    // included, is read under the tier from this build on: docs/user-manual/upgrading.md records
+    // it.
     CHECK(set->names() == std::vector<std::string>{"app_usage", "browser_inventory", "certificates",
-                                                   "execution_artifacts", "file_search",
-                                                   "interaction", "privacy_permissions",
-                                                   "process_introspect", "remote_access_audit",
-                                                   "~unverified"});
+                                                   "execution_artifacts", "interaction",
+                                                   "privacy_permissions", "process_introspect",
+                                                   "remote_access_audit", "~unverified"});
     CHECK(set->contains(kUnverifiedProvenanceLabel));
 
     // Every plugin whose row asks for the Forensics read tier is in the set too, and its dispatch
@@ -1484,9 +1483,8 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
             CHECK(std::ranges::binary_search(set->names(), lower));
         }
     }
-    // file_search.search and .package_files (2), the seven certificates rows and the seven interaction
-    // rows (the tier is per plugin).
-    CHECK(flagged_rows == 16);
+    // The seven certificates rows and the seven interaction rows (the tier is per plugin).
+    CHECK(flagged_rows == 14);
 }
 
 // #4990: the unresolved-provenance sentinel "~unverified" is safe as a stored plugin label only

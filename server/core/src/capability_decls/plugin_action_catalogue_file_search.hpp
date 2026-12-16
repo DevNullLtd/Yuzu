@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <span>
 
@@ -18,13 +19,13 @@
 /// product filter is present; no file content is returned or hashed. One call is one slice of the
 /// search; the caller loops on the cursor.
 ///
-/// `package_files` is ReadOnly/None too: it reads the dpkg and rpm databases for one package name and
-/// reports the size, time and extents of each listed file (Linux only; the same contract, nothing is
-/// read). Its row is the `search` row's but for CONTINUATION, below: the same securable, risk tier, gate
-/// and stored-row tier, so what it names is withheld exactly as a search's results are.
+/// `package_files` is ReadOnly/None too: it reads the dpkg and rpm databases for one package name
+/// and reports the size, time and extents of each listed file (Linux only; the same contract,
+/// nothing is read). Its row is the `search` row's but for CONTINUATION, below: the same securable,
+/// risk tier and gate.
 ///
-/// ONE row covers each action at the top tier: data above this contract (file contents returned, hashes)
-/// is a NEW action with its own row here, never a new mode of one of these.
+/// ONE row covers each action at the top tier: data above this contract (file contents returned,
+/// hashes) is a NEW action with its own row here, never a new mode of one of these.
 ///
 /// DISPATCH securable: `FileRetrieval`, the securable the filesystem plugin's file operations
 /// already use (`rbac_store.cpp`'s seeded `types[]` entry; the string below MUST equal that seed
@@ -35,22 +36,18 @@
 /// `authz::RiskTier::High`: a listing of file names under every user's directories is
 /// reconnaissance material. Ships ON by default; the plugin-config kill switch still turns it off.
 ///
-/// STORED-ROW read tier: `StoredRowTier::ForensicsRead`. What the search stored is withheld from
-/// every reader that does not hold a global `Forensics:Read`, exactly like the stored rows of a
-/// plugin on the `Forensics` securable: the same set, the same SQL exclusion, the same live-output
-/// and failure-text rules, and the same `response.forensics.read` audit row. The default roles
-/// that read them are Administrator and ForensicsAnalyst; with RBAC off, Administrator only. The
-/// consequence is deliberate: a non-administrator who launches a search under an approval cannot
-/// read its stored results unless they also hold `Forensics:Read`. There is no second read tier
-/// and no second permission check for this plugin.
+/// STORED-ROW read tier: every row here is `StoredRowTier::Ordinary`, so what these actions store
+/// is read like any other response, at `Response:Read` within the reader's device scope. The tier
+/// is per plugin, so one flagged row would withhold every other row's output too; the assert below
+/// makes that a build failure.
 ///
 /// CONTINUATION: `continuation_param = "cursor"` declares the agent-issued resume token, so ONE
 /// approval covers every slice of one search (`approval_continuation.hpp`): the first slice
 /// spends the approval as for any other action, and later slices that carry a cursor, from the
 /// same principal with the same arguments, ride it for a bounded window. The agent answers
 /// `bad_cursor`, before any read, for a cursor it did not issue for the same arguments. That is
-/// `search` only: `package_files` declares NO continuation (its `offset` is not an agent-authenticated
-/// token), so each of its calls is approved on its own.
+/// `search` only: `package_files` declares NO continuation (its `offset` is not an
+/// agent-authenticated token), so each of its calls is approved on its own.
 namespace yuzu::server::capdecls {
 
 namespace detail {
@@ -66,7 +63,6 @@ inline constexpr std::array<CommandCapability, 2> kPluginActionCatalogueFileSear
         .risk_tier = authz::RiskTier::High,
         .system_reserved = false,
         .execute_gate = ExecuteGate::AdminOrApproval,
-        .stored_rows = StoredRowTier::ForensicsRead,
         .continuation_param = "cursor",
     },
     {
@@ -79,7 +75,6 @@ inline constexpr std::array<CommandCapability, 2> kPluginActionCatalogueFileSear
         .risk_tier = authz::RiskTier::High,
         .system_reserved = false,
         .execute_gate = ExecuteGate::AdminOrApproval,
-        .stored_rows = StoredRowTier::ForensicsRead,
     },
 }};
 
@@ -96,6 +91,11 @@ static_assert(kPluginActionCatalogueFileSearch[0].continuation_param == "cursor"
 // Declaring one here would let a single approval admit calls with any offset: a security decision.
 static_assert(kPluginActionCatalogueFileSearch[1].continuation_param.empty(),
               "the package_files row must declare no continuation parameter");
+static_assert(std::ranges::all_of(kPluginActionCatalogueFileSearch,
+                                  [](const CommandCapability& row) {
+                                      return row.stored_rows == StoredRowTier::Ordinary;
+                                  }),
+              "every row in kPluginActionCatalogueFileSearch stores ordinary rows");
 
 } // namespace detail
 

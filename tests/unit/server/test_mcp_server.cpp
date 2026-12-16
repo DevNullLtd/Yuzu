@@ -25689,7 +25689,8 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
 
 // #8891: a covered read whose stored rows are Forensics-tier is refused up front, before any ticket
 // exists, when the caller cannot read those rows (the approval would be spent on results they
-// cannot see). Keyed on the catalogue row, so it covers file_search.search and certificates.walk.
+// cannot see). Keyed on the catalogue row, so it covers certificates.walk; file_search.search
+// stores ordinary rows and is not refused here.
 TEST_CASE("MCP C8 continuation: a covered Forensics-tier read is refused before any ticket for a "
           "caller without Forensics:Read",
           "[mcp][pg][integration][execute][security][approval][continuation]") {
@@ -25749,9 +25750,17 @@ TEST_CASE("MCP C8 continuation: a covered Forensics-tier read is refused before 
         return body.contains("error") && body["error"]["code"] == code &&
                body["error"]["data"].value("reason", "") == reason;
     };
-    const std::pair<const char*, const char*> kCovered[] = {{"file_search", "search"},
-                                                            {"certificates", "walk"}};
+    const std::pair<const char*, const char*> kCovered[] = {{"certificates", "walk"}};
 
+    SECTION("an ordinary covered read mints a ticket for a caller the Forensics resolver denies") {
+        ts.forensics_for_test.viewer();
+        const auto body = call("file_search", "search");
+        INFO(body.dump());
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["data"].contains("approval_id"));
+        CHECK(appr.pending_count() == 1);
+        CHECK(dispatched == 0);
+    }
     SECTION("a caller the Forensics resolver denies mints nothing, for every covered row") {
         ts.forensics_for_test.viewer();
         for (const auto& [plugin, action] : kCovered) {
@@ -25764,13 +25773,13 @@ TEST_CASE("MCP C8 continuation: a covered Forensics-tier read is refused before 
     }
     SECTION("an approved, unspent ticket recalled after the grant is gone is refused and not consumed") {
         ts.forensics_for_test.admin();
-        const auto minted = call("file_search", "search");
+        const auto minted = call("certificates", "walk");
         REQUIRE(minted.contains("error"));
         const std::string approval_id = minted["error"]["data"]["approval_id"].get<std::string>();
         REQUIRE(appr.approve(approval_id, "reviewer-bob", "").has_value());
 
         ts.forensics_for_test.viewer();
-        CHECK(refused_with(call("file_search", "search", approval_id),
+        CHECK(refused_with(call("certificates", "walk", approval_id),
                            yuzu::server::mcp::kPermissionDenied, "forensics_read_required"));
         const auto row = appr.get(approval_id);
         REQUIRE(row.has_value());
@@ -25779,13 +25788,15 @@ TEST_CASE("MCP C8 continuation: a covered Forensics-tier read is refused before 
     }
     SECTION("an Unknown resolver answer is a retryable internal error and mints nothing") {
         ts.forensics_for_test.unknown();
-        const auto body = call("file_search", "search");
+        const auto body = call("certificates", "walk");
         INFO(body.dump());
         CHECK(refused_with(body, yuzu::server::mcp::kInternalError, "forensics_tier_unresolved"));
         CHECK(body["error"]["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
         CHECK(appr.pending_count() == 0);
     }
-    SECTION("a row with no continuation still mints for the same caller, and a reader mints for both") {
+    SECTION(
+        "a row with no continuation still mints for the same caller, and a reader mints for the "
+        "covered row") {
         ts.forensics_for_test.viewer();
         CHECK(call("file_search", "package_files")["error"]["code"] ==
               yuzu::server::mcp::kApprovalRequired);
@@ -25794,7 +25805,7 @@ TEST_CASE("MCP C8 continuation: a covered Forensics-tier read is refused before 
         ts.forensics_for_test.admin();
         for (const auto& [plugin, action] : kCovered)
             CHECK(call(plugin, action)["error"]["code"] == yuzu::server::mcp::kApprovalRequired);
-        CHECK(appr.pending_count() == 3);
+        CHECK(appr.pending_count() == 2);
     }
 }
 
