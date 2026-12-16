@@ -4,6 +4,7 @@
 
 #include "settings_routes.hpp"
 #include "collection_settings_orphan_owner.hpp" // #7274: reap a deleted group's collection settings
+#include "request_credential_pin.hpp" // request_pin::admits: one credential per request (#7815)
 #include "query_int_parse.hpp" // parse_query_int / strict_stoi / strict_stoll (#4644)
 
 #include "cert_upload_files.hpp"
@@ -4150,9 +4151,10 @@ void SettingsRoutes::register_routes(
                 selected.insert(std::move(decoded));
         }
         auto session = auth_fn_(req, res);
+        if (!session)
+            return; // 401 written: the gate's credential is gone, so nothing is saved
         const auto json = routed_types_to_json(selected);
-        auto rc = runtime_config_store_->set("dex_alert_routing", json,
-                                             session ? session->username : "unknown");
+        auto rc = runtime_config_store_->set("dex_alert_routing", json, session->username);
         if (!rc) {
             res.status = 500;
             res.set_header("HX-Trigger",
@@ -4217,7 +4219,9 @@ void SettingsRoutes::register_routes(
             return;
         }
         auto session = auth_fn_(req, res);
-        const std::string by = session ? session->username : "unknown";
+        if (!session)
+            return; // as above: nothing is saved
+        const std::string by = session->username;
         bool ok = true;
         ok &= runtime_config_store_->set("dex_blast_min_devices", std::to_string(min_dev), by)
                   .has_value();
@@ -4276,8 +4280,9 @@ void SettingsRoutes::register_routes(
             return;
         }
         auto session = auth_fn_(req, res);
-        auto rc = runtime_config_store_->set("dex_cohort_export_key", key,
-                                             session ? session->username : "unknown");
+        if (!session)
+            return; // as above: nothing is saved
+        auto rc = runtime_config_store_->set("dex_cohort_export_key", key, session->username);
         if (!rc) {
             res.status = 500;
             res.set_header(
@@ -5183,10 +5188,9 @@ void SettingsRoutes::register_routes(
         if (!runtime_config_store_) {
             persist_errors.emplace_back("store: runtime configuration store unavailable");
         } else {
-            auto who = std::string("admin");
-            auto session = auth_fn_(req, res);
-            if (session)
-                who = session->username;
+            // The caller resolved above: the provider is already swapped, so the save and its
+            // audit row must not depend on a second lookup.
+            const std::string who = caller->username;
             // Every result is observed. `set()` is [[nodiscard]] for this reason: a
             // discarded rejection reported "saved" for a write the store refused.
             auto note = [&](const char* k, std::expected<void, std::string> r) {
@@ -8639,9 +8643,12 @@ void SettingsRoutes::register_routes(
                       if (auth_mgr_ && session->auth_source == "local") {
                           const auto cookie_token = AuthRoutes::extract_session_cookie(req);
                           if (!cookie_token.empty()) {
-                              const auto cookie_session = auth_mgr_->validate_session(cookie_token);
+                              const auto cookie_session = auth_mgr_->validate_session(cookie_token, auth::SessionTouch::kSlide);
+                              // One credential per request (#7815): a cookie that is not the
+                              // credential this request was pinned to is left unstamped.
                               if (cookie_session && cookie_session->auth_source == "local" &&
-                                  cookie_session->username == session->username) {
+                                  cookie_session->username == session->username &&
+                                  request_pin::admits(*cookie_session)) {
                                   if (stamp_fault_hook_) // test seam, empty in production
                                       stamp_fault_hook_();
                                   using Outcome = auth::AuthManager::MfaStampOutcome;

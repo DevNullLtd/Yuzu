@@ -124,6 +124,7 @@
 #include "step_up_wiring.hpp" // post-read body cap + MFA step-up chokepoint (the post-read stage body)
 #include "mfa_binding_gauge.hpp" // yuzu_auth_mfa_binding_enforcement_ok (#6079)
 #include "step_up_gate.hpp" // MFA step-up chokepoint (policy table: step_up_policy.hpp)
+#include "request_credential_pin.hpp" // one credential per request
 #include "same_site_write_gate.hpp" // cookie-session writes require a same-site Origin or Referer
 #include "rest_a4_envelope_http.hpp"
 #include "inventory_ingestion.hpp"
@@ -338,6 +339,7 @@
 #include "mcp_stream_bridge.hpp" // progress bridge core (2f PR 3a)
 #include "mfa_entropy_signal.hpp" // #6995 — the MFA CSPRNG-failure counter names (boot pre-seed)
 #include "stream_budget.hpp" // shared held-open-SSE admission budget (2f PR 2, Decision 15(h))
+#include "stream_authority_api.hpp" // #7815: the stream authority seam + its close counters
 #include "notification_routes.hpp"
 #include "integrations_sync_routes.hpp"
 #include "offload_routes.hpp"
@@ -5691,6 +5693,10 @@ public:
                           "had already evicted events the client requested via ?since "
                           "or Last-Event-ID.",
                           "counter");
+        // #7815: server-initiated SSE stream closes (the authority recheck and the lifetime cap)
+        // and the close rows that could not be saved. Described and every (surface, reason)
+        // series created at zero here, so a rate() over them reads zero, not "no data".
+        yuzu::server::stream_revalidate::describe_and_seed_stream_close_metrics(metrics_);
         // Fleet visualization observability (PR 3 + PR 6 of feat/viz-engine).
         // gov R6 SRE OBS-1: every metric has a describe() so /metrics
         // includes # HELP and # TYPE lines for Prometheus / Grafana scrapers.
@@ -15133,10 +15139,12 @@ private:
                                                            httplib::Response& res,
                                                            const std::string& securable_type,
                                                            const std::string& operation) {
-        auto result = auth_routes_->require_fleet_read(req, res, securable_type, operation);
+        std::optional<yuzu::server::auth::Session> session;
+        auto result =
+            auth_routes_->require_fleet_read(req, res, securable_type, operation, &session);
         if (!result)
             return {}; // admitted=false, res already written
-        return {true, result->visible_for_query()};
+        return {true, result->visible_for_query(), std::move(session)};
     }
 
     /// `require_fleet_read` for the Dashboard panel fragments: the same decision and scope, with
@@ -18213,6 +18221,9 @@ private:
             // slot above. A stash left by a prior request on this thread must never be seen by
             // this one.
             detail::clear_step_up_pass();
+            // One credential per request: the scope opens here and post-routing
+            // (finish_step_up_pass) ends it. request_credential_pin.hpp.
+            request_pin::begin_request();
 
             // principal_class metric (PR 4.5) — defensive reset at the TOP of
             // pre-routing, before all early returns, mirroring the quota
@@ -19138,11 +19149,10 @@ private:
             } engine_class_stash_clear;
 
             // Step-up chokepoint: a pass that the in-handler gate never spent, on a 2xx
-            // response, is counted as handler_skipped (report-only); always clears the stash,
-            // the per-request principal binding included. It is noexcept and runs before any
-            // later code in this lambda (the quota-slot release, the response headers), so the
-            // stash and the binding are cleared first. The lexical test in test_step_up_wiring.cpp
-            // pins this order.
+            // response, is counted as handler_skipped (report-only); always clears the stash
+            // and ends the request credential pin's scope. It is noexcept and runs before any
+            // later code in this lambda (the quota-slot release, the response headers), so both
+            // happen first. The lexical test in test_step_up_wiring.cpp pins this order.
             detail::finish_step_up_pass(req, res, &metrics_);
 
             // Per-principal quota (PR 4.4) — release the concurrency slot
@@ -19334,6 +19344,17 @@ private:
                                     const std::string& op) -> yuzu::server::authz::FleetReadGate {
             return require_fleet_read(req, res, type, op);
         };
+        // #7815: THE stream authority seam, shared by the three SSE execution surfaces (REST
+        // GET /api/v1/events, the dashboard GET /sse/executions/{id}, the legacy GET /events).
+        // The real AuthRoutes::stream_authority recheck and the real explicit-principal audit
+        // function, the fixed cadence constants (tick, grace, lifetime), the steady clock. Passed
+        // to all three sites below; a lexical gate pins that none is left on the null default,
+        // which every route answers with a 503.
+        const auto stream_authority_api =
+            yuzu::server::stream_revalidate::make_stream_authority_api(
+                yuzu::server::stream_revalidate::recheck_via_auth_routes(*auth_routes_),
+                yuzu::server::stream_revalidate::principal_audit_via_auth_routes(*auth_routes_),
+                &metrics_);
         // Groups and enrolment page (Phase 2 UI): GET /groups, its script and the read-only
         // management-group fragments. The enrolment panels are the existing
         // /fragments/settings/{tokens,pending,auto-approve}. Registered here, after
@@ -20000,7 +20021,7 @@ private:
             // else evaluate) lives in `detail::run_in_handler_step_up` (step_up_wiring.hpp) so a
             // test can drive it with a null store. Chokepoint PR 2 deletes the pass,
             // consume_step_up_pass and the handler_skipped outcome with the in-handler calls;
-            // the principal binding stays until resolve-once lands (#6200).
+            // the request credential pin (request_credential_pin.hpp) is separate and stays.
             const StepUpAuditFn audit = [this](const httplib::Request& r, const std::string& a,
                                                const std::string& rs, const std::string& tt,
                                                const std::string& ti, const std::string& d) {
@@ -20321,8 +20342,10 @@ private:
                              .fleet_read_fn = fleet_read_fn, // WP06 F11
                              .audit_fn = audit_fn,
                              .resolve_session_fn = resolve_session_fn,
+                             .audit_as_session_fn = auth_routes_->audit_as_session_fn(),
                              .event_bus = &event_bus_,
                              .stream_budget = stream_budget_.get(),
+                             .stream_authority_api = stream_authority_api, // #7815
                          });
 
         // #2542 PR-12: the 2-route Instructions HTMX fragment pair,
@@ -24977,6 +25000,7 @@ private:
         // a cookie session, a 503 told apart from a refusal), never the loud `perm_fn`.
         wf_deps.response_probe_fn = draw_fleet_read_fn;
         wf_deps.audit_fn = audit_fn;
+        wf_deps.audit_as_session_fn = auth_routes_->audit_as_session_fn(); // #7815: SSE attach rows
         wf_deps.persist_audit_fn = audit_fn; // #4990: the drawer's response.forensics.read row
         wf_deps.emit_fn = [this](const std::string& event_type, const httplib::Request& req) {
             emit_event(event_type, req);
@@ -25168,6 +25192,7 @@ private:
         // subscribes per-connection.
         wf_deps.execution_event_bus = execution_event_bus_.get();
         wf_deps.stream_budget = stream_budget_.get(); // ADR-0034: one budget, every surface
+        wf_deps.stream_authority_api = stream_authority_api; // #7815: /sse/executions/{id} recheck seam
         wf_deps.draining = [this] {
             return draining_.load(std::memory_order_acquire) ||
                    stop_requested_.load(std::memory_order_acquire);
@@ -26790,7 +26815,10 @@ private:
             // #6065 PR-Q: POST and DELETE /api/v1/quarantine's dispatch-chokepoint pre-check --
             // a copy of the SAME closure MCP's set_authorize_dispatch_fn receives
             // below, never a route-local one. Unwired would make those routes answer 500.
-            authorize_dispatch);
+            authorize_dispatch,
+            // #7815: the SAME stream authority seam the dashboard and legacy streams hold.
+            // Unwired would make GET /api/v1/events answer 503.
+            stream_authority_api);
 
         // POST /api/v1/commands (#2146): the REST v1 twin of POST /api/command and of MCP
         // execute_instruction. Every closure below is the SAME one the sibling surfaces hold --
