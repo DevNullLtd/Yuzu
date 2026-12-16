@@ -111,7 +111,7 @@ Surfaced as `plugin_result_status` on the command response.
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-13 · interactive user (elevated) · leg-hash a4739f4dab72
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-16 · interactive user (elevated) · leg-hash a4739f4dab72
 
 ```
 == action=configure
@@ -119,9 +119,10 @@ setting|enabled|true
 setting|tags_enabled|true
 setting|budget_bytes|4294967296
 setting|free_disk_floor_bytes|1073741824
+setting|excluded_dirs|[]
 indexing|state|active
-store|data_bytes|69632
-store|physical_bytes|139704
+store|data_bytes|86016
+store|physical_bytes|176688
 store|entries|0
 [result_status] OK / FULL
 ```
@@ -142,7 +143,7 @@ store|entries|0
 [result_status] OK / FULL
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-13 · euid 0 · leg-hash a4739f4dab72
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-16 · euid 0 · leg-hash a4739f4dab72
 
 ```
 == action=configure
@@ -150,9 +151,10 @@ setting|enabled|true
 setting|tags_enabled|true
 setting|budget_bytes|4294967296
 setting|free_disk_floor_bytes|1073741824
+setting|excluded_dirs|[]
 indexing|state|active
-store|data_bytes|69632
-store|physical_bytes|139704
+store|data_bytes|86016
+store|physical_bytes|119008
 store|entries|0
 [result_status] OK / FULL
 ```
