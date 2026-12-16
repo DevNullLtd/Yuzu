@@ -67,13 +67,17 @@ fs::path find_filesystem_plugin() {
 
     std::vector<fs::path> candidates;
     if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
-        candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "files" / lib_name);
+        candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "files" /
+                                lib_name);
     }
     candidates.emplace_back(fs::path{"agents"} / "plugins" / "files" / lib_name);
     candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "files" / lib_name);
-    candidates.emplace_back(fs::path{"build-macos"} / "agents" / "plugins" / "files" / lib_name);
-    candidates.emplace_back(fs::path{"build-windows"} / "agents" / "plugins" / "files" / lib_name);
-    candidates.emplace_back(fs::path{"build-linux"} / "agents" / "plugins" / "files" / lib_name);
+    candidates.emplace_back(fs::path{"build-macos"} / "agents" / "plugins" / "files" /
+                            lib_name);
+    candidates.emplace_back(fs::path{"build-windows"} / "agents" / "plugins" / "files" /
+                            lib_name);
+    candidates.emplace_back(fs::path{"build-linux"} / "agents" / "plugins" / "files" /
+                            lib_name);
 
     for (const auto& p : candidates) {
         std::error_code ec;

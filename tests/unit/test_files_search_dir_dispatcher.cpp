@@ -131,8 +131,7 @@ TEST_CASE("filesystem search_dir: a clean run writes exactly the result rows the
     CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
 }
 
-TEST_CASE("filesystem search_dir: match_type defaults to directories",
-          "[filesystem][search_dir][dispatcher]") {
+TEST_CASE("filesystem search_dir: match_type defaults to directories", "[filesystem][search_dir][dispatcher]") {
     auto plugin = load_or_fail();
     if (!plugin)
         return;
@@ -175,8 +174,7 @@ TEST_CASE("filesystem search_dir: error rows for bad parameters and roots",
         CHECK(captured_rows(r.captured) == Rows{"total_matches|0"});
     }
     {
-        const auto r =
-            search_dir(*plugin, {{"root", (t.root / "absent").string()}, {"pattern", "*"}});
+        const auto r = search_dir(*plugin, {{"root", (t.root / "absent").string()}, {"pattern", "*"}});
         CHECK(r.rc == 1);
         CHECK(captured_rows(r.captured) ==
               Rows{"error|root is not accessible or outside allowed base directory"});
@@ -213,8 +211,7 @@ TEST_CASE("filesystem search_dir: regex mode matches, and a nested-quantifier re
     t.write("foo.txt");
     t.write("bar.log");
     {
-        const auto r =
-            search(*plugin, t, "f.*\\.txt", {{"regex", "true"}, {"match_type", "files"}});
+        const auto r = search(*plugin, t, "f.*\\.txt", {{"regex", "true"}, {"match_type", "files"}});
         CHECK(r.rc == 0);
         CHECK(captured_rows(r.captured) ==
               Rows{"result|" + (t.root / "foo.txt").string() + "|file", "total_matches|1"});
@@ -268,8 +265,8 @@ TEST_CASE("filesystem search_dir: a regex lookahead is refused before it reaches
 
 TEST_CASE("filesystem search_dir: an ambiguous-alternation regex over a long name RETURNS",
           "[filesystem][search_dir][dispatcher]") {
-    // `(a|aa)+b` passes the nested-quantifier heuristic. With a backtracking executor one name of
-    // 64 'a's would outlive the walk deadline; the suite timeout is the oracle here, no timer.
+    // `(a|aa)+b` passes the nested-quantifier heuristic. With a backtracking executor one name of 64
+    // 'a's would outlive the walk deadline; the suite timeout is the oracle here, no timer.
     auto plugin = load_or_fail();
     if (!plugin)
         return;
@@ -358,10 +355,10 @@ TEST_CASE("filesystem search_dir: a non-ASCII name is reported as UTF-8",
     const auto u8 = file.u8string();
     const auto r = search(*plugin, t, "*.txt", {{"match_type", "files"}});
     CHECK(r.rc == 0);
-    CHECK(
-        captured_rows(r.captured) ==
-        Rows{"result|" + std::string{reinterpret_cast<const char*>(u8.data()), u8.size()} + "|file",
-             "total_matches|1"});
+    CHECK(captured_rows(r.captured) ==
+          Rows{"result|" + std::string{reinterpret_cast<const char*>(u8.data()), u8.size()} +
+                   "|file",
+               "total_matches|1"});
 }
 
 #ifdef _WIN32
@@ -410,15 +407,10 @@ TEST_CASE("filesystem search_dir: a name with an unpaired surrogate does not end
     // ... and the odd one is matched and reported with U+FFFD in the surrogate's place.
     const auto lossy = search(*plugin, t, "a*b.txt", {{"match_type", "files"}});
     CHECK(lossy.rc == 0);
-    CHECK(captured_rows(lossy.captured) == Rows{"result|" + t.root.string() +
-                                                    "\\a\xEF\xBF\xBD"
-                                                    "b.txt|file",
-                                                "total_matches|1"});
+    CHECK(captured_rows(lossy.captured) ==
+          Rows{"result|" + t.root.string() + "\\a\xEF\xBF\xBD" "b.txt|file", "total_matches|1"});
     // search_dir matches the name in that form: the reported name, given as the pattern, finds it.
-    const auto shown = search(*plugin, t,
-                              "a\xEF\xBF\xBD"
-                              "b.txt",
-                              {{"match_type", "files"}});
+    const auto shown = search(*plugin, t, "a\xEF\xBF\xBD" "b.txt", {{"match_type", "files"}});
     CHECK(captured_rows(shown.captured) == captured_rows(lossy.captured));
 }
 
@@ -465,9 +457,8 @@ TEST_CASE("filesystem search_dir: a root on a live network mount is refused befo
     check_mount_refusal(search_dir(*plugin, {{"root", root}, {"pattern", "*"}}));
 }
 
-TEST_CASE(
-    "filesystem search_dir: a base_dir on a live network mount is refused before it is touched",
-    "[filesystem][search_dir][dispatcher]") {
+TEST_CASE("filesystem search_dir: a base_dir on a live network mount is refused before it is touched",
+          "[filesystem][search_dir][dispatcher]") {
     auto plugin = load_or_fail();
     if (!plugin)
         return;
@@ -510,8 +501,9 @@ TEST_CASE("filesystem search_dir: an unreadable subdirectory is CONSTRAINED / PA
     yuzu::test::ScopeExit restore{[&] { ::chmod((t.root / "locked").c_str(), 0700); }};
     const auto r = search(*plugin, t, "*");
     CHECK(r.rc == 0);
-    CHECK(captured_rows(r.captured) == Rows{"result|" + (t.root / "locked").string() + "|directory",
-                                            trailer("none", 1, 1), "total_matches|1"});
+    CHECK(captured_rows(r.captured) ==
+          Rows{"result|" + (t.root / "locked").string() + "|directory", trailer("none", 1, 1),
+               "total_matches|1"});
     CHECK(r.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
     CHECK(r.result_provenance == "filesystem:skipped_unreadable");

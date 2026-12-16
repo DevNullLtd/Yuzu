@@ -72,7 +72,7 @@ std::vector<std::string> rows(const std::vector<PosixAclEntry>& v, bool is_defau
     return out;
 }
 
-} // namespace
+}  // namespace
 
 // ── row_field ───────────────────────────────────────────────────────────────
 
@@ -89,14 +89,11 @@ TEST_CASE("row_field: bytes that are not well-formed UTF-8 show as '?', valid te
           "[filesystem][acl]") {
     // Mutation notes: dropping the scrub from row_field fails every CHECK in this case.
     using yuzu::shared::count_invalid_wire_bytes;
-    const std::string bad_ff = row_field(std::string_view{"a\xff"
-                                                          "b"});
+    const std::string bad_ff = row_field(std::string_view{"a\xff" "b"});
     CHECK(bad_ff == "a?b");
-    const std::string overlong = row_field(std::string_view{"x\xc0\xaf"
-                                                            "y"});
+    const std::string overlong = row_field(std::string_view{"x\xc0\xaf" "y"});
     CHECK(overlong == "x??y");
-    const std::string lone = row_field(std::string_view{"p\x80"
-                                                        "q"});
+    const std::string lone = row_field(std::string_view{"p\x80" "q"});
     CHECK(lone == "p?q");
     CHECK(count_invalid_wire_bytes(bad_ff) == 0);
     CHECK(count_invalid_wire_bytes(overlong) == 0);
@@ -132,25 +129,22 @@ TEST_CASE("decode_posix_acl_xattr: access fixture decodes to the getfacl entries
     CHECK(format_posix_ace(acl->at(5), "", false) == "ace|other|-|r--|-");
 }
 
-TEST_CASE("decode_posix_acl_xattr: default fixture rows end in |default",
-          "[filesystem][acl][linux]") {
+TEST_CASE("decode_posix_acl_xattr: default fixture rows end in |default", "[filesystem][acl][linux]") {
     auto acl = decode_posix_acl_xattr(hex_bytes(read_fixture("linux", "posix_acl_default.hex")));
     REQUIRE(acl.has_value());
     REQUIRE(acl->size() == 6);
     // getfacl -n: default:user::rwx user:1001:rwx group::r-x group:1002:r-x mask::rwx other::r-x
-    CHECK(rows(*acl, true) ==
-          std::vector<std::string>{"ace|user|-|rwx|default", "ace|user|1001|rwx|default",
-                                   "ace|group|-|r-x|default", "ace|group|1002|r-x|default",
-                                   "ace|mask|-|rwx|default", "ace|other|-|r-x|default"});
+    CHECK(rows(*acl, true) == std::vector<std::string>{
+                                  "ace|user|-|rwx|default", "ace|user|1001|rwx|default",
+                                  "ace|group|-|r-x|default", "ace|group|1002|r-x|default",
+                                  "ace|mask|-|rwx|default", "ace|other|-|r-x|default"});
 }
 
-TEST_CASE("decode_posix_acl_xattr: bad input is nullopt, never partial",
-          "[filesystem][acl][linux]") {
+TEST_CASE("decode_posix_acl_xattr: bad input is nullopt, never partial", "[filesystem][acl][linux]") {
     const std::string good = hex_bytes(read_fixture("linux", "posix_acl_access.hex"));
     CHECK_FALSE(decode_posix_acl_xattr("").has_value());
     CHECK_FALSE(decode_posix_acl_xattr(std::string_view{good}.substr(0, 3)).has_value());
-    CHECK_FALSE(
-        decode_posix_acl_xattr(std::string_view{good}.substr(0, good.size() - 5)).has_value());
+    CHECK_FALSE(decode_posix_acl_xattr(std::string_view{good}.substr(0, good.size() - 5)).has_value());
     CHECK_FALSE(decode_posix_acl_xattr(good + std::string(5, '\0')).has_value());
     std::string bad_version = good;
     bad_version[0] = 0x01;
@@ -196,8 +190,7 @@ TEST_CASE("parse_acl_to_text: captured fixture", "[filesystem][acl][macos]") {
     CHECK(allow.name == "_user");
     CHECK(allow.id == "501");
     CHECK(allow.allow);
-    CHECK(allow.flags ==
-          std::vector<std::string>{"file_inherit", "directory_inherit", "only_inherit"});
+    CHECK(allow.flags == std::vector<std::string>{"file_inherit", "directory_inherit", "only_inherit"});
     CHECK(format_macos_ace(allow) ==
           "ace|allow|user:_user|read|file_inherit,directory_inherit,only_inherit");
 
@@ -217,32 +210,30 @@ TEST_CASE("parse_acl_to_text: captured fixture", "[filesystem][acl][macos]") {
 }
 
 TEST_CASE("parse_acl_to_text: header flags, inherited, malformed", "[filesystem][acl][macos]") {
-    auto acl = parse_acl_to_text(
-        "!#acl 1 no_inherit,defer_inherit\n"
-        "user:85E6C1E9-58CF-44B9-B988-C43D934BF026:u:501:allow,inherited:read,write\n");
+    auto acl = parse_acl_to_text("!#acl 1 no_inherit,defer_inherit\n"
+                                 "user:85E6C1E9-58CF-44B9-B988-C43D934BF026:u:501:allow,inherited:read,write\n");
     REQUIRE(acl.has_value());
     CHECK(acl->acl_flags == std::vector<std::string>{"no_inherit", "defer_inherit"});
     REQUIRE(acl->entries.size() == 1);
     CHECK(acl->entries[0].flags == std::vector<std::string>{"inherited"});
     CHECK(format_macos_ace(acl->entries[0]) == "ace|allow|user:u|read,write|inherited");
 
-    CHECK_FALSE(parse_acl_to_text("user:UUID:u:501:allow:read\n").has_value()); // no header
+    CHECK_FALSE(parse_acl_to_text("user:UUID:u:501:allow:read\n").has_value());  // no header
     CHECK_FALSE(parse_acl_to_text("").has_value());
     CHECK_FALSE(parse_acl_to_text("!#acl 12\n").has_value());
-    // RECONSTRUCTION (not a verbatim capture): hand-written in the 5-field layout real
-    // acl_to_text() calls print for an empty-permission ACE on macOS 26 (no perms field, verdict
-    // last). MUTATION: requiring six fields rejects an ACE with an empty permission set, which
-    // makes the whole get_acl fail (acl_to_text prints no perms field for it).
-    auto no_perms =
-        parse_acl_to_text("!#acl 1\nuser:FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000046:_www:70:deny\n"
-                          "user:85E6C1E9-58CF-44B9-B988-C43D934BF026:::allow,file_inherit\n");
+    // RECONSTRUCTION (not a verbatim capture): hand-written in the 5-field layout real acl_to_text()
+    // calls print for an empty-permission ACE on macOS 26 (no perms field, verdict last).
+    // MUTATION: requiring six fields rejects an ACE with an empty permission set, which makes
+    // the whole get_acl fail (acl_to_text prints no perms field for it).
+    auto no_perms = parse_acl_to_text("!#acl 1\nuser:FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000046:_www:70:deny\n"
+                                      "user:85E6C1E9-58CF-44B9-B988-C43D934BF026:::allow,file_inherit\n");
     REQUIRE(no_perms.has_value());
     REQUIRE(no_perms->entries.size() == 2);
     CHECK(no_perms->entries[0].perms.empty());
     CHECK(format_macos_ace(no_perms->entries[0]) == "ace|deny|user:_www|-|-");
     CHECK(format_macos_ace(no_perms->entries[1]) ==
           "ace|allow|user:85E6C1E9-58CF-44B9-B988-C43D934BF026|-|file_inherit");
-    CHECK_FALSE(parse_acl_to_text("!#acl 1\nuser:UUID:u:501:\n").has_value()); // no verdict
+    CHECK_FALSE(parse_acl_to_text("!#acl 1\nuser:UUID:u:501:\n").has_value());  // no verdict
     // A ':' inside a name and CRLF line ends parse; hostile tokens stay inside their row.
     auto colon = parse_acl_to_text("!#acl 1\r\nuser:UUID:a:b:501:allow:read\r\n");
     REQUIRE(colon.has_value());
@@ -296,8 +287,7 @@ TEST_CASE("format_win_ace: keeps the legacy four-field prefix", "[filesystem][ac
     CHECK(format_win_ace(1, 0, "a|b", 0x1) == "ace|deny|a\\|b|0x00000001|-");
     CHECK(format_win_ace(0x42, 0, "x", 0) == "ace|other|x|0x00000000|-");
     // An undecoded type carries `-` for the mask (a zero mask would read as "no rights"), and an
-    // empty principal is `-`. MUTATION: dropping either reverts to a fabricated 0x00000000 / empty
-    // field.
+    // empty principal is `-`. MUTATION: dropping either reverts to a fabricated 0x00000000 / empty field.
     CHECK(format_win_ace(0xB, 0, "-", std::nullopt) == "ace|other|-|-|-");
     CHECK(format_win_ace(0, 0, "", 0x1) == "ace|allow|-|0x00000001|-");
 }
@@ -314,12 +304,12 @@ TEST_CASE("win_ace_sid_ok: revision 1, at most 15 sub-authorities, inside the AC
     const std::string head(8, 'h');
     CHECK(win_ace_sid_ok(head + sid(1, 2), 8));
     CHECK(win_ace_sid_ok(head + sid(1, 0), 8));
-    CHECK_FALSE(win_ace_sid_ok(head + sid(2, 1), 8));  // revision
-    CHECK_FALSE(win_ace_sid_ok(head + sid(1, 16), 8)); // > 15 sub-authorities
+    CHECK_FALSE(win_ace_sid_ok(head + sid(2, 1), 8));                  // revision
+    CHECK_FALSE(win_ace_sid_ok(head + sid(1, 16), 8));                 // > 15 sub-authorities
     const std::string truncated = (head + sid(1, 3)).substr(0, head.size() + 8 + 4 * 3 - 1);
-    CHECK_FALSE(win_ace_sid_ok(truncated, 8));                   // sub-authority past the ACE
-    CHECK_FALSE(win_ace_sid_ok(head + std::string(4, 'x'), 8));  // no room for a SID header
-    CHECK(win_ace_sid_ok(std::string(12, 'h') + sid(1, 1), 12)); // object ACE offset
+    CHECK_FALSE(win_ace_sid_ok(truncated, 8));                         // sub-authority past the ACE
+    CHECK_FALSE(win_ace_sid_ok(head + std::string(4, 'x'), 8));        // no room for a SID header
+    CHECK(win_ace_sid_ok(std::string(12, 'h') + sid(1, 1), 12));       // object ACE offset
 }
 
 TEST_CASE("win_object_ace_sid_offset: 12 + 16 per present GUID", "[filesystem][acl][windows]") {
@@ -327,8 +317,7 @@ TEST_CASE("win_object_ace_sid_offset: 12 + 16 per present GUID", "[filesystem][a
     for (auto [flags, off] : cases) {
         CAPTURE(flags);
         CHECK(win_object_ace_sid_offset(flags, static_cast<std::uint16_t>(off + 8)) == off);
-        CHECK_FALSE(
-            win_object_ace_sid_offset(flags, static_cast<std::uint16_t>(off + 7)).has_value());
+        CHECK_FALSE(win_object_ace_sid_offset(flags, static_cast<std::uint16_t>(off + 7)).has_value());
     }
 }
 
@@ -372,12 +361,12 @@ fs::path make_file(const yuzu::test::TempDir& d) {
     return f;
 }
 
-} // namespace
+}  // namespace
 
 TEST_CASE("acl_to_text round trip: resolved principal", "[filesystem][acl][macos]") {
     yuzu::test::TempDir dir{"yuzu_test_acl_"};
     uuid_t www;
-    REQUIRE(mbr_uid_to_uuid(70, www) == 0); // _www
+    REQUIRE(mbr_uid_to_uuid(70, www) == 0);  // _www
     auto text = roundtrip(make_file(dir), {&www});
     auto acl = parse_acl_to_text(text);
     REQUIRE(acl.has_value());

@@ -94,7 +94,7 @@ inline bool matches_invalid_diagnostic(std::string_view output) noexcept {
 // COMBINED stdout+stderr codesign produced (its diagnostics go to stderr for
 // a `--verify` run, so both streams must be captured for this to see them).
 inline SignatureStatus classify_codesign_result(bool tool_ran, int exit_code,
-                                                std::string_view output) {
+                                                 std::string_view output) {
     if (!tool_ran)
         return SignatureStatus::unknown;
 
@@ -134,11 +134,11 @@ struct PlutilExtractResult {
 };
 
 inline std::string_view trim(std::string_view s) noexcept {
-    while (!s.empty() &&
-           (s.front() == ' ' || s.front() == '\t' || s.front() == '\n' || s.front() == '\r'))
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\n' ||
+                          s.front() == '\r'))
         s.remove_prefix(1);
-    while (!s.empty() &&
-           (s.back() == ' ' || s.back() == '\t' || s.back() == '\n' || s.back() == '\r'))
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\n' ||
+                          s.back() == '\r'))
         s.remove_suffix(1);
     return s;
 }
@@ -149,7 +149,7 @@ inline std::string_view trim(std::string_view s) noexcept {
 // diagnostic to stderr and nothing to stdout, and exits non-zero. Both
 // failure shapes fold into `available == false` -- never fabricated.
 inline PlutilExtractResult classify_plutil_extract(bool tool_ran, int exit_code,
-                                                   std::string_view output) {
+                                                    std::string_view output) {
     PlutilExtractResult result;
     if (!tool_ran || exit_code != 0)
         return result;

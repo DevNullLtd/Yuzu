@@ -265,10 +265,10 @@ TEST_CASE("filesystem find_by_hash: a non-ASCII file name is reported as UTF-8",
     const auto u8 = file.u8string();
     CHECK(result.rc == 0);
     CHECK(captured_rows(result.captured) ==
-          std::vector<std::string>{
-              "match|" + std::string{reinterpret_cast<const char*>(u8.data()), u8.size()} + "|" +
-                  std::to_string(content.size()),
-              "matches_found|1"});
+          std::vector<std::string>{"match|" + std::string{reinterpret_cast<const char*>(u8.data()),
+                                                          u8.size()} +
+                                       "|" + std::to_string(content.size()),
+                                   "matches_found|1"});
 }
 
 #endif // _WIN32

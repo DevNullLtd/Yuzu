@@ -406,8 +406,7 @@ TEST_CASE("find_by_hash hasher verdicts: a symlink or non-regular file found at 
         return fbh::HashOutcome{e.path().filename() == "swapped_to_link"
                                     ? fbh::HashKind::symlink
                                     : fbh::HashKind::not_regular,
-                                {},
-                                0};
+                                {}, 0};
     };
     const auto w = walk(t, 3, {}, env);
     CHECK(w.out.c.skipped_symlink == 1);
@@ -959,17 +958,14 @@ TEST_CASE("find_by_hash mount list: a failed table read is an empty, incomplete 
 }
 
 #if !defined(_WIN32)
-TEST_CASE("find_by_hash mount list: a table with a row that does not parse is an empty, incomplete "
-          "list, the rest of it the same mounts",
+TEST_CASE("find_by_hash mount list: a table with a row that does not parse is an empty, incomplete list, the rest of it the same mounts",
           "[find_by_hash][mount_table]") {
-    // The production composition of filesystem_plugin.cpp's find_by_hash_network_mounts over a
-    // table text served in one read: the shared reader kept to the listed network types, reduced to
-    // its network mounts, then mount_list_from.
+    // The production composition of filesystem_plugin.cpp's find_by_hash_network_mounts over a table text served in one read:
+    // the shared reader kept to the listed network types, reduced to its network mounts, then mount_list_from.
     const auto list_of = [](std::string table) {
         namespace fsw = yuzu::shared::fs_walk;
         auto read = fsw::network_mounts_of(fsw::read_mount_entries_stream(
-            [table = std::move(table), pos = std::size_t{0}](char* buf,
-                                                             std::size_t len) mutable -> ssize_t {
+            [table = std::move(table), pos = std::size_t{0}](char* buf, std::size_t len) mutable -> ssize_t {
                 const std::size_t n = std::min(len, table.size() - pos);
                 std::memcpy(buf, table.data() + pos, n);
                 pos += n;
@@ -985,11 +981,9 @@ TEST_CASE("find_by_hash mount list: a table with a row that does not parse is an
     const auto clean = list_of(table);
     CHECK(clean.mounts == std::vector<std::string>{"/mnt/nfs", "/mnt/with space"});
     CHECK(clean.complete);
-    for (const std::string& broken :
-         {table + "no separator here\n", "no separator here\n" + table}) {
+    for (const std::string& broken : {table + "no separator here\n", "no separator here\n" + table}) {
         const auto refused = list_of(broken);
-        CHECK(refused.mounts.empty()); // the mounts of the rows that did parse are discarded: the
-                                       // table is not trusted
+        CHECK(refused.mounts.empty()); // the mounts of the rows that did parse are discarded: the table is not trusted
         CHECK_FALSE(refused.complete);
     }
 }
@@ -1298,8 +1292,8 @@ TEST_CASE("find_by_hash walk: an entry the refusal predicate names is never hash
         return p.filename() == "reserved_dir" || p.filename() == "reserved_file.txt";
     };
     std::vector<std::string> rows;
-    (void)fbh::walk_find_by_hash(root.path.string(), std::string{kTarget}, 5, fbh::WalkLimits{},
-                                 env, [&](const std::string& r) { rows.push_back(r); });
+    (void)fbh::walk_find_by_hash(root.path.string(), std::string{kTarget}, 5, fbh::WalkLimits{}, env,
+                                 [&](const std::string& r) { rows.push_back(r); });
     for (const auto& h : probe.hashed) {
         CHECK(h.filename() != "inner.txt");
         CHECK(h.filename() != "reserved_file.txt");
@@ -1308,18 +1302,16 @@ TEST_CASE("find_by_hash walk: an entry the refusal predicate names is never hash
                       [](const fs::path& h) { return h.filename() == "ok.txt"; }));
 }
 
-// WP06 F55 (Gate 8 adjudication): the reserved decision canonicalises, so it follows a link. The
-// walk must therefore ask it only for an entry that is neither under a mount nor a link: a symlink
-// planted in the tree (on Windows one to a UNC share) must never reach a canonicalising call.
-TEST_CASE("find_by_hash walk: the refusal predicate is never asked about a symlink or an entry "
-          "under a mount",
+// WP06 F55 (Gate 8 adjudication): the reserved decision canonicalises, so it follows a link. The walk
+// must therefore ask it only for an entry that is neither under a mount nor a link: a symlink planted
+// in the tree (on Windows one to a UNC share) must never reach a canonicalising call.
+TEST_CASE("find_by_hash walk: the refusal predicate is never asked about a symlink or an entry under a mount",
           "[agent][filesystem_plugin][find_by_hash][reserved][symlink]") {
     yuzu::test::TempDir root{"yuzu_test_fbh_refuse_order_"};
     std::error_code ec;
     fs::create_directories(root.path / "mnt", ec);
     fs::create_directories(root.path / "dir", ec);
-    for (const auto& f :
-         {root.path / "ok.txt", root.path / "mnt" / "m.txt", root.path / "dir" / "d.txt"}) {
+    for (const auto& f : {root.path / "ok.txt", root.path / "mnt" / "m.txt", root.path / "dir" / "d.txt"}) {
         std::ofstream o(f);
         o << "x";
     }
@@ -1335,8 +1327,8 @@ TEST_CASE("find_by_hash walk: the refusal predicate is never asked about a symli
         asked.push_back(p);
         return false;
     };
-    (void)fbh::walk_find_by_hash(root.path.string(), std::string{kTarget}, 5, fbh::WalkLimits{},
-                                 env, [](const std::string&) {});
+    (void)fbh::walk_find_by_hash(root.path.string(), std::string{kTarget}, 5, fbh::WalkLimits{}, env,
+                                 [](const std::string&) {});
     CHECK_FALSE(asked.empty()); // the ordinary entries are still judged
     for (const auto& p : asked) {
         INFO(p.string());
@@ -1345,8 +1337,6 @@ TEST_CASE("find_by_hash walk: the refusal predicate is never asked about a symli
         CHECK(p.filename() != "mnt");
         CHECK(p.filename() != "m.txt");
     }
-    CHECK(std::any_of(asked.begin(), asked.end(),
-                      [](const fs::path& p) { return p.filename() == "ok.txt"; }));
-    CHECK(std::any_of(asked.begin(), asked.end(),
-                      [](const fs::path& p) { return p.filename() == "dir"; }));
+    CHECK(std::any_of(asked.begin(), asked.end(), [](const fs::path& p) { return p.filename() == "ok.txt"; }));
+    CHECK(std::any_of(asked.begin(), asked.end(), [](const fs::path& p) { return p.filename() == "dir"; }));
 }

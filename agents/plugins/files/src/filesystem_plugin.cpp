@@ -42,9 +42,9 @@
 #include "filesystem_acl_parsers.hpp"
 #include "filesystem_find_by_hash.hpp"
 #include <agent_reserved_path_keys.hpp>
-#include "filesystem_reserved_paths.hpp"      // WP06 F55: refuse the agent's own secrets
+#include "filesystem_reserved_paths.hpp" // WP06 F55: refuse the agent's own secrets
 #include "filesystem_reserved_walk_cache.hpp" // #8731: per-walk reuse of the reserved decision
-#include "filesystem_stdio_identity.hpp" // POSIX: the agent's own stdout/stderr when a regular file
+#include "filesystem_stdio_identity.hpp"  // POSIX: the agent's own stdout/stderr when a regular file
 #include "filesystem_posix_names.hpp"
 #include "filesystem_search_dir.hpp"
 #include <atomic_file_write.hpp> // yuzu::shared::write_file_atomic
@@ -132,18 +132,16 @@ using yuzu::filesystem::find_by_hash::kMaxHashFileSize;
 
 // A path as UTF-8 bytes, NON-THROWING: path::string() throws on Windows for a name the active code
 // page cannot represent and u8string() throws for a name with an unpaired UTF-16 surrogate (which
-// Windows allows). The shared converter (find_by_hash::path_utf8, from_wide on Windows) does
-// neither: such a unit becomes U+FFFD. Used for comparison and for the reserved Set; a path is
-// rebuilt from those bytes only through path_from_bytes.
-std::string path_bytes(const fs::path& p) {
-    return yuzu::filesystem::find_by_hash::path_utf8(p);
-}
+// Windows allows). The shared converter (find_by_hash::path_utf8, from_wide on Windows) does neither:
+// such a unit becomes U+FFFD. Used for comparison and for the reserved Set; a path is rebuilt from
+// those bytes only through path_from_bytes.
+std::string path_bytes(const fs::path& p) { return yuzu::filesystem::find_by_hash::path_utf8(p); }
 
-// The inverse of path_bytes for every name that has a UTF-8 form (a lone UTF-16 surrogate was
-// already replaced by U+FFFD and cannot be rebuilt; invalid UTF-8 yields an empty path). The
-// reserved Set is UTF-8 by construction: the narrow fs::path constructor would decode those bytes
-// as the active code page on MSVC and name a different (mojibake) path, so the identity, hard-link
-// and planted-link legs would compare against nothing.
+// The inverse of path_bytes for every name that has a UTF-8 form (a lone UTF-16 surrogate was already
+// replaced by U+FFFD and cannot be rebuilt; invalid UTF-8 yields an empty path). The reserved Set is
+// UTF-8 by construction: the narrow
+// fs::path constructor would decode those bytes as the active code page on MSVC and name a different
+// (mojibake) path, so the identity, hard-link and planted-link legs would compare against nothing.
 fs::path path_from_bytes(const std::string& s) {
 #ifdef _WIN32
     return fs::path{yuzu::win::to_wide(s)};
@@ -167,13 +165,10 @@ yuzu::filesystem::reserved::Set baseline_reserved() {
         ec.clear();
     };
 #ifdef _WIN32
-    if (const char* v = std::getenv("LOCALAPPDATA"); v && *v)
-        add(fs::path{v} / "yuzu");
-    if (const char* v = std::getenv("ProgramData"); v && *v)
-        add(fs::path{v} / "Yuzu");
+    if (const char* v = std::getenv("LOCALAPPDATA"); v && *v) add(fs::path{v} / "yuzu");
+    if (const char* v = std::getenv("ProgramData"); v && *v) add(fs::path{v} / "Yuzu");
 #else
-    if (const char* v = std::getenv("XDG_DATA_HOME"); v && *v)
-        add(fs::path{v} / "yuzu");
+    if (const char* v = std::getenv("XDG_DATA_HOME"); v && *v) add(fs::path{v} / "yuzu");
     if (const char* v = std::getenv("HOME"); v && *v) {
 #ifdef __APPLE__
         add(fs::path{v} / "Library" / "Application Support" / "yuzu");
@@ -313,17 +308,15 @@ bool refresh_reserved_list(std::vector<std::string>& v) {
 }
 
 #ifndef _WIN32
-// The decision against the reserved set, using the per-walk cache. nullopt = the cache cannot
-// answer (a fingerprint or an identity could not be read, or the set is empty): the caller runs the
-// full decision below, which refuses on the same inputs. Same outcome as the full decision whenever
-// it answers; the parts it skips are re-resolution of unchanged reserved paths, the
-// per-reserved-object identity stats and the per-candidate rescan of the reserved trees.
+// The decision against the reserved set, using the per-walk cache. nullopt = the cache cannot answer
+// (a fingerprint or an identity could not be read, or the set is empty): the caller runs the full
+// decision below, which refuses on the same inputs. Same outcome as the full decision whenever it
+// answers; the parts it skips are re-resolution of unchanged reserved paths, the per-reserved-object
+// identity stats and the per-candidate rescan of the reserved trees.
 std::optional<bool> decide_cached(yuzu::filesystem::reserved::WalkCache& wc, const fs::path& canon,
-                                  const std::string& cs,
-                                  const yuzu::filesystem::reserved::Set& original) {
+                                  const std::string& cs, const yuzu::filesystem::reserved::Set& original) {
     namespace rsv = yuzu::filesystem::reserved;
-    const rsv::ResolvedReserved* r =
-        wc.lookup(original, [](std::vector<std::string>& v) { return refresh_reserved_list(v); });
+    const rsv::ResolvedReserved* r = wc.lookup(original, [](std::vector<std::string>& v) { return refresh_reserved_list(v); });
     if (!r)
         return std::nullopt;
     if (r->refused)
@@ -344,8 +337,7 @@ std::optional<bool> decide_cached(yuzu::filesystem::reserved::WalkCache& wc, con
             may_be_hard_link = e3 || links > 1;
         }
     }
-    // The candidate's own identity. A stat failure other than "no such file" refuses
-    // (CandidateUnknown).
+    // The candidate's own identity. A stat failure other than "no such file" refuses (CandidateUnknown).
     const rsv::StatResult cand = rsv::stat_id(canon);
     if (cand.kind == rsv::StatKind::Error)
         return true;
@@ -392,17 +384,15 @@ std::optional<bool> decide_cached(yuzu::filesystem::reserved::WalkCache&, const 
 // identity: there is no object to compare. It is re-checked at every decision (re-resolved in full
 // when its fingerprint changed, #8731) so a symlink
 // planted at it after the snapshot is followed.
-bool path_is_reserved_unguarded(const fs::path& p,
-                                yuzu::filesystem::reserved::WalkCache* wc = nullptr) {
+bool path_is_reserved_unguarded(const fs::path& p, yuzu::filesystem::reserved::WalkCache* wc = nullptr) {
     // path_bytes (UTF-8), never p.string(): on MSVC string() throws for a name the active code page
-    // cannot hold, and the guard turns a throw into a refusal, so such a name would be refused as
-    // if it were reserved.
+    // cannot hold, and the guard turns a throw into a refusal, so such a name would be refused as if it
+    // were reserved.
     if (yuzu::filesystem::reserved::contains_nul(path_bytes(p)))
         return true;
 #ifdef _WIN32
-    // A spelling Win32 normalises to another name (an alternate data stream, a trailing space or
-    // dot) is refused before any comparison: a not-yet-existing reserved file is compared by string
-    // only.
+    // A spelling Win32 normalises to another name (an alternate data stream, a trailing space or dot)
+    // is refused before any comparison: a not-yet-existing reserved file is compared by string only.
     if (yuzu::filesystem::reserved::is_windows_alias_spelling(path_bytes(p)))
         return true;
 #endif
@@ -418,8 +408,8 @@ bool path_is_reserved_unguarded(const fs::path& p,
     if (yuzu::filesystem::reserved::is_proc_secret_path(cs, own_pid()))
         return true;
 #ifndef _WIN32
-    // launchd's StandardErrorPath and systemd's StandardOutput=file: make fd 1 or 2 a regular file
-    // the log-file rule does not name: the same file (st_dev, st_ino) is the agent's own log.
+    // launchd's StandardErrorPath and systemd's StandardOutput=file: make fd 1 or 2 a regular file the
+    // log-file rule does not name: the same file (st_dev, st_ino) is the agent's own log.
     if (yuzu::filesystem::reserved::is_agent_stdio_file(canon))
         return true;
     // macOS has no /proc: the agent's own descriptors are /dev/fd/N, /dev/stdin|stdout|stderr.
@@ -437,8 +427,8 @@ bool path_is_reserved_unguarded(const fs::path& p,
         std::lock_guard lk(g_reserved_mu);
         snapshot = g_reserved_set();
     }
-    // #8731: inside a walk, answer from the per-walk cache when it can; it falls through to the
-    // full decision below on any doubt.
+    // #8731: inside a walk, answer from the per-walk cache when it can; it falls through to the full
+    // decision below on any doubt.
     if (wc) {
         if (const auto cached = decide_cached(*wc, canon, cs, snapshot)) {
 #ifndef _WIN32
@@ -451,8 +441,8 @@ bool path_is_reserved_unguarded(const fs::path& p,
 #endif
     }
     // Re-canonicalise every reserved path NOW: a symlink created after the snapshot at a reserved
-    // name that did not exist then would otherwise hide the real target. (Inside a walk the
-    // per-walk cache above re-resolves whenever a fingerprint changes, #8731.)
+    // name that did not exist then would otherwise hide the real target. (Inside a walk the per-walk
+    // cache above re-resolves whenever a fingerprint changes, #8731.)
     if (!refresh_reserved_list(snapshot.files) || !refresh_reserved_list(snapshot.dirs))
         return true;
     if (yuzu::filesystem::reserved::is_agent_reserved_path(snapshot, cs))
@@ -473,19 +463,17 @@ bool path_is_reserved_unguarded(const fs::path& p,
     }
 
     // Identity: the candidate (or an ancestor of it) IS a reserved object. A candidate-side stat
-    // failure REFUSES; a reserved-side one refuses only a candidate that could be a hard link to
-    // it.
+    // failure REFUSES; a reserved-side one refuses only a candidate that could be a hard link to it.
     for (const auto& f : snapshot.files) {
         const auto id = identity_of(canon, path_from_bytes(f));
         if (id == Ident::Same || id == Ident::CandidateUnknown ||
             (id == Ident::ReservedUnknown && may_be_hard_link))
             return true;
     }
-    // A HARD LINK to a file inside a reserved directory has no ancestor in it: enumerate the
-    // reserved dirs (bounded) and compare identity. EVERY error other than "no such file" refuses.
+    // A HARD LINK to a file inside a reserved directory has no ancestor in it: enumerate the reserved
+    // dirs (bounded) and compare identity. EVERY error other than "no such file" refuses.
     if (may_be_hard_link) {
-        constexpr std::size_t kMaxScan =
-            yuzu::filesystem::reserved::kMaxLinkScanEntries; // ONE cap (#8731)
+        constexpr std::size_t kMaxScan = yuzu::filesystem::reserved::kMaxLinkScanEntries; // ONE cap (#8731)
         std::size_t seen = 0;
         for (const auto& d : snapshot.dirs) {
             std::error_code e4;
@@ -496,8 +484,7 @@ bool path_is_reserved_unguarded(const fs::path& p,
                 continue;
             // No skip_permission_denied: a subdirectory this process cannot read may hold the very
             // file this candidate links to, so an unreadable entry REFUSES.
-            fs::recursive_directory_iterator it{path_from_bytes(d), fs::directory_options::none,
-                                                e4};
+            fs::recursive_directory_iterator it{path_from_bytes(d), fs::directory_options::none, e4};
             if (e4)
                 return true;
             const fs::recursive_directory_iterator end{};
@@ -575,9 +562,9 @@ void add_reserved(yuzu::filesystem::reserved::Set& set, std::string_view raw, bo
 // find_by_hash applies the same drive-type rule to its root) judges the LEXICAL spelling BEFORE any
 // filesystem call, and again on the canonical result. RESIDUAL: the Windows decision is lexical, so
 // a junction or directory symlink to a share is followed by the canonicalising call itself before
-// the re-check can refuse it (follow-up: #8208); this plugin does not open handle-relative. POSIX:
-// no mount-table check here -- validate_path runs several times per action and operators
-// legitimately read NFS paths; find_by_hash keeps its own mount guard.
+// the re-check can refuse it (follow-up: #8208); this plugin does not open handle-relative. POSIX: no mount-table
+// check here -- validate_path runs several times per action and operators legitimately read NFS
+// paths; find_by_hash keeps its own mount guard.
 [[nodiscard]] yuzu::shared::local_path::Refusal path_refusal([[maybe_unused]] std::string_view p) {
 #ifdef _WIN32
     return yuzu::shared::local_path::local_path_refusal(p);
@@ -607,9 +594,8 @@ std::string validate_path_impl(std::string_view raw_path, std::string_view base_
     // First check the path exists (canonical requires it to exist)
     if (!fs::exists(path_str, ec))
         return {};
-    // A route that spells no /proc name (a symlink elsewhere to /proc/<pid>/fd/<n>) still crosses
-    // the link: refuse it. Linux 5.6 and later; elsewhere the spelling test above is the only
-    // guard.
+    // A route that spells no /proc name (a symlink elsewhere to /proc/<pid>/fd/<n>) still crosses the
+    // link: refuse it. Linux 5.6 and later; elsewhere the spelling test above is the only guard.
     if (yuzu::shared::local_path::crosses_procfs_magic_link(path_str))
         return {};
 
@@ -650,8 +636,8 @@ std::string validate_path_impl(std::string_view raw_path, std::string_view base_
 }
 
 // A refusal, never a throw: path::string() throws on MSVC for a canonical name the active code page
-// cannot hold (a long name an 8.3 short name expands to included), and an exception here would
-// leave the action half-run. Any throw is a clean refusal (an empty answer).
+// cannot hold (a long name an 8.3 short name expands to included), and an exception here would leave
+// the action half-run. Any throw is a clean refusal (an empty answer).
 std::string validate_path(std::string_view raw_path, std::string_view base_dir) {
     try {
         return validate_path_impl(raw_path, base_dir);
@@ -672,8 +658,8 @@ std::string validate_path_or_parent_impl(std::string_view raw_path, std::string_
     std::error_code ec;
     std::string path_str{raw_path};
 
-    // If it exists, do full validation (the _impl: a throw must reach this function's wrapper,
-    // which tells `exists` a throw apart from "does not exist")
+    // If it exists, do full validation (the _impl: a throw must reach this function's wrapper, which
+    // tells `exists` a throw apart from "does not exist")
     if (fs::exists(path_str, ec)) {
         return validate_path_impl(raw_path, base_dir);
     }
@@ -739,11 +725,9 @@ std::string validate_path_or_parent_impl(std::string_view raw_path, std::string_
     return path_str;
 }
 
-// Same contract as validate_path: a throw is a clean refusal. `threw` (optional) lets a caller
-// whose empty answer would otherwise read as "does not exist" (`exists`) tell a throw apart from
-// absence.
-std::string validate_path_or_parent_ex(std::string_view raw_path, std::string_view base_dir,
-                                       bool* threw) {
+// Same contract as validate_path: a throw is a clean refusal. `threw` (optional) lets a caller whose
+// empty answer would otherwise read as "does not exist" (`exists`) tell a throw apart from absence.
+std::string validate_path_or_parent_ex(std::string_view raw_path, std::string_view base_dir, bool* threw) {
     try {
         return validate_path_or_parent_impl(raw_path, base_dir);
     } catch (...) {
@@ -902,8 +886,7 @@ std::string compute_hash_unix(const std::string& path, std::string_view algorith
 // disclosed residuals (#4875): this is a deny-list by filesystem name.
 #if defined(_WIN32)
 
-yuzu::filesystem::find_by_hash::MountList
-find_by_hash_network_mounts(const std::string& directory) {
+yuzu::filesystem::find_by_hash::MountList find_by_hash_network_mounts(const std::string& directory) {
     // The root as the pre-validation guard will judge it (absolute, lexically normalised: a
     // relative root lands on the drive of the agent's working directory; fs::absolute resolves
     // that lexically via GetFullPathNameW and never touches the target). If it cannot, refuse.
@@ -927,16 +910,15 @@ find_by_hash_network_mounts(const std::string& directory) {
 #elif defined(__linux__)
 
 yuzu::filesystem::find_by_hash::MountList find_by_hash_network_mounts(const std::string&) {
-    // The shared reader (agents/shared/mount_table_read.hpp) streams /proc/<pid>/mountinfo to its
-    // own bounds and keeps the listed network types. A table it cannot have in full, or with a row
-    // the parser cannot take, is an incomplete answer: mount_list_from discards what was parsed,
-    // the walk runs unguarded, the result is reported constrained, and the reason is logged once.
+    // The shared reader (agents/shared/mount_table_read.hpp) streams /proc/<pid>/mountinfo to its own bounds and keeps the
+    // listed network types. A table it cannot have in full, or with a row the parser cannot take, is an incomplete answer:
+    // mount_list_from discards what was parsed, the walk runs unguarded, the result is reported constrained, and the reason
+    // is logged once.
     auto read = yuzu::shared::fs_walk::read_network_mounts();
     if (!read.complete) {
         static std::once_flag warned;
         std::call_once(warned, [] {
-            spdlog::warn("filesystem walk: /proc/self/mountinfo is unreadable or has a row that "
-                         "does not parse; the "
+            spdlog::warn("filesystem walk: /proc/self/mountinfo is unreadable or has a row that does not parse; the "
                          "network-mount guard is off");
         });
     }
@@ -1026,16 +1008,8 @@ bool has_nested_quantifiers(std::string_view pattern) {
     bool last_was_quantifier = false;
     for (size_t i = 0; i < pattern.size(); ++i) {
         char c = pattern[i];
-        if (c == '\\' && i + 1 < pattern.size()) {
-            ++i;
-            last_was_quantifier = false;
-            continue;
-        }
-        if (c == '(') {
-            ++paren_depth;
-            last_was_quantifier = false;
-            continue;
-        }
+        if (c == '\\' && i + 1 < pattern.size()) { ++i; last_was_quantifier = false; continue; }
+        if (c == '(') { ++paren_depth; last_was_quantifier = false; continue; }
         if (c == ')') {
             --paren_depth;
             // If closing paren follows a quantifier and is itself followed by a quantifier
@@ -1047,9 +1021,8 @@ bool has_nested_quantifiers(std::string_view pattern) {
             last_was_quantifier = false;
             continue;
         }
-        last_was_quantifier =
-            (c == '+' || c == '*' || c == '?' ||
-             (c == '}' && pattern.substr(0, i).rfind('{') != std::string_view::npos));
+        last_was_quantifier = (c == '+' || c == '*' || c == '?' ||
+                               (c == '}' && pattern.substr(0, i).rfind('{') != std::string_view::npos));
     }
     return false;
 }
@@ -1061,16 +1034,13 @@ bool glob_match(std::string_view pattern, std::string_view text) {
     size_t star_px = std::string_view::npos, star_tx = 0;
 
     while (tx < text.size()) {
-        if (px < pattern.size() &&
-            (pattern[px] == '?' ||
-             (pattern[px] != '*' && pattern[px] != '[' && (pattern[px] == text[tx])))) {
-            ++px;
-            ++tx;
+        if (px < pattern.size() && (pattern[px] == '?' ||
+            (pattern[px] != '*' && pattern[px] != '[' && (pattern[px] == text[tx])))) {
+            ++px; ++tx;
         } else if (px < pattern.size() && pattern[px] == '[') {
             ++px;
             bool negate = (px < pattern.size() && pattern[px] == '!');
-            if (negate)
-                ++px;
+            if (negate) ++px;
             bool matched = false;
             while (px < pattern.size() && pattern[px] != ']') {
                 if (px + 2 < pattern.size() && pattern[px + 1] == '-') {
@@ -1078,35 +1048,24 @@ bool glob_match(std::string_view pattern, std::string_view text) {
                         matched = true;
                     px += 3;
                 } else {
-                    if (text[tx] == pattern[px])
-                        matched = true;
+                    if (text[tx] == pattern[px]) matched = true;
                     ++px;
                 }
             }
-            if (px < pattern.size())
-                ++px; // skip ']'
+            if (px < pattern.size()) ++px; // skip ']'
             if (matched == negate) {
-                if (star_px != std::string_view::npos) {
-                    px = star_px + 1;
-                    tx = ++star_tx;
-                } else
-                    return false;
-            } else {
-                ++tx;
-            }
+                if (star_px != std::string_view::npos) { px = star_px + 1; tx = ++star_tx; }
+                else return false;
+            } else { ++tx; }
         } else if (px < pattern.size() && pattern[px] == '*') {
-            star_px = px;
-            star_tx = tx;
-            ++px;
+            star_px = px; star_tx = tx; ++px;
         } else if (star_px != std::string_view::npos) {
-            px = star_px + 1;
-            tx = ++star_tx;
+            px = star_px + 1; tx = ++star_tx;
         } else {
             return false;
         }
     }
-    while (px < pattern.size() && pattern[px] == '*')
-        ++px;
+    while (px < pattern.size() && pattern[px] == '*') ++px;
     return px == pattern.size();
 }
 
@@ -1120,8 +1079,7 @@ bool atomic_write_file(const fs::path& target, std::string_view content) {
         spdlog::warn("filesystem: atomic write failed: {}", r.error().message);
         return false;
     }
-    if (*r)
-        spdlog::warn("filesystem: atomic write: {}", (*r)->message);
+    if (*r) spdlog::warn("filesystem: atomic write: {}", (*r)->message);
     return true;
 }
 
@@ -1295,23 +1253,12 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"exists",
-                                     "list_dir",
-                                     "file_hash",
-                                     "create_temp",
-                                     "create_temp_dir",
-                                     "read",
-                                     "get_acl",
-                                     "get_signature",
-                                     "find_by_hash",
-                                     "search_dir",
-                                     "get_version_info",
-                                     "search",
-                                     "replace",
-                                     "write_content",
-                                     "append",
-                                     "delete_lines",
-                                     nullptr};
+        static const char* acts[] = {"exists",          "list_dir",        "file_hash",
+                                     "create_temp",     "create_temp_dir", "read",
+                                     "get_acl",         "get_signature",   "find_by_hash",
+                                     "search_dir",      "get_version_info",
+                                     "search",          "replace",         "write_content",
+                                     "append",          "delete_lines",    nullptr};
         return acts;
     }
 
@@ -1405,19 +1352,17 @@ private:
         auto base_dir = params.get("base_dir");
 
         // Refuse a network/device path UP FRONT. validate_path_or_parent answers "" both for
-        // "refused" and for "does not exist", so the refusal is decided here, before it, and the
-        // action never touches the raw caller path (a refused UNC path would be stat'ed as
-        // LocalSystem).
+        // "refused" and for "does not exist", so the refusal is decided here, before it, and the action
+        // never touches the raw caller path (a refused UNC path would be stat'ed as LocalSystem).
         if (const auto refusal = path_refusal(path); yuzu::shared::local_path::refused(refusal)) {
-            ctx.write_output(
-                std::format("error|{}", yuzu::shared::local_path::refusal_token(refusal)));
+            ctx.write_output(std::format(
+                "error|{}", yuzu::shared::local_path::refusal_token(refusal)));
             return 1;
         }
 
         // WP06 F55: existence, type and size of the agent's own secrets are refused too (an empty
         // base_dir would otherwise fall back to the raw path below).
-        if (path_is_reserved_raw(
-                path)) { // a refuse-only decision; the raw spelling reaches no other call
+        if (path_is_reserved_raw(path)) { // a refuse-only decision; the raw spelling reaches no other call
             ctx.write_output("error|path is not accessible or outside allowed base directory");
             return 1;
         }
@@ -1426,8 +1371,7 @@ private:
         bool validate_threw = false;
         auto validated = validate_path_or_parent_ex(path, base_dir, &validate_threw);
         if (validate_threw) {
-            // A throw (a canonical name the code page cannot hold) is a refusal, never
-            // `exists|false`.
+            // A throw (a canonical name the code page cannot hold) is a refusal, never `exists|false`.
             ctx.write_output("error|path is not accessible or was refused");
             return 1;
         }
@@ -1506,10 +1450,8 @@ private:
             // A reserved entry is not listed: its name and size are metadata of a refused object.
             if (path_is_reserved(entry.path()))
                 continue;
-            // UTF-8 and non-throwing: path::string() throws on MSVC for a name the active code page
-            // cannot hold.
-            std::string entry_name =
-                yuzu::filesystem::find_by_hash::path_utf8(entry.path().filename());
+            // UTF-8 and non-throwing: path::string() throws on MSVC for a name the active code page cannot hold.
+            std::string entry_name = yuzu::filesystem::find_by_hash::path_utf8(entry.path().filename());
             std::string entry_type = "other";
             std::uintmax_t entry_size = 0;
 
@@ -1525,9 +1467,7 @@ private:
                 entry_type = "symlink";
             }
 
-            ctx.write_output(std::format("entry|{}|{}|{}",
-                                         yuzu::filesystem::acl::row_field(entry_name), entry_type,
-                                         entry_size));
+            ctx.write_output(std::format("entry|{}|{}|{}", yuzu::filesystem::acl::row_field(entry_name), entry_type, entry_size));
             ++count;
         }
 
@@ -1858,16 +1798,9 @@ private:
         const int e = errno;
         r.data.clear();
         switch (e) {
-        case ENODATA:
-            r.kind = XattrRead::Kind::absent;
-            break;
-        case ENOTSUP:
-            r.kind = XattrRead::Kind::unsupported;
-            break; // == EOPNOTSUPP on Linux
-        case ERANGE:
-            r.kind = XattrRead::Kind::error;
-            r.error = "acl too large (over 64 KiB)";
-            break;
+        case ENODATA: r.kind = XattrRead::Kind::absent; break;
+        case ENOTSUP: r.kind = XattrRead::Kind::unsupported; break;  // == EOPNOTSUPP on Linux
+        case ERANGE: r.kind = XattrRead::Kind::error; r.error = "acl too large (over 64 KiB)"; break;
         case EACCES:
         case EPERM:
             r.kind = XattrRead::Kind::error;
@@ -1922,10 +1855,7 @@ private:
         }
         // Decode both before any NSS call: a malformed blob must not cost lookups.
         std::vector<acl::PosixAclEntry> access_entries, default_entries;
-        for (auto [attr, out] : {std::pair{&access, &access_entries}, std::pair {
-                                     &def,
-                                     &default_entries
-                                 }}) {
+        for (auto [attr, out] : {std::pair{&access, &access_entries}, std::pair{&def, &default_entries}}) {
             if (attr->kind != XattrRead::Kind::present)
                 continue;
             auto entries = acl::decode_posix_acl_xattr({attr->data.data(), attr->data.size()});
@@ -1946,7 +1876,7 @@ private:
             if (const auto it = names.find(key); it != names.end())
                 return it->second;
             if (names.size() >= kMaxNameLookups)
-                return {}; // numeric id
+                return {};  // numeric id
             return names.emplace(key, posix_qualifier_name(e.tag, e.id)).first->second;
         };
         for (const auto& e : access_entries)
@@ -1965,12 +1895,11 @@ private:
         AclPtr a{::acl_get_file(path.c_str(), ACL_TYPE_EXTENDED), ::acl_free};
         if (!a) {
             const int e = errno;
-            if (e == ENOENT) { // macOS: no extended ACL on the file (verified with a real call)
+            if (e == ENOENT) {  // macOS: no extended ACL on the file (verified with a real call)
                 rows.emplace_back("acl|none|-");
                 return std::nullopt;
             }
-            if (e == ENOTSUP ||
-                e == EOPNOTSUPP) { // man acl_get_file: the file system has no ACL retrieval
+            if (e == ENOTSUP || e == EOPNOTSUPP) {  // man acl_get_file: the file system has no ACL retrieval
                 rows.emplace_back("acl|unsupported|-");
                 return std::nullopt;
             }
@@ -2030,9 +1959,10 @@ private:
         PACL dacl = nullptr;
         const std::wstring wpath = yuzu::win::to_wide(validated); // (#1681) .c_str() consumer
 
-        DWORD result = GetNamedSecurityInfoW(wpath.c_str(), SE_FILE_OBJECT,
-                                             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                                             nullptr, nullptr, &dacl, nullptr, &sd_raw);
+        DWORD result = GetNamedSecurityInfoW(
+            wpath.c_str(), SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, &dacl, nullptr, &sd_raw);
 
         if (result != ERROR_SUCCESS) {
             ctx.write_output(std::format("error|GetNamedSecurityInfo failed (error {})", result));
@@ -2043,7 +1973,8 @@ private:
         // Convert security descriptor to SDDL string for readable output
         LPSTR sddl_str = nullptr;
         if (ConvertSecurityDescriptorToStringSecurityDescriptorA(
-                sd.get(), SDDL_REVISION_1, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                sd.get(), SDDL_REVISION_1,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 &sddl_str, nullptr)) {
             ctx.write_output(std::format("sddl|{}", sddl_str));
             LocalFree(sddl_str);
@@ -2080,8 +2011,7 @@ private:
                         return 1;
                     };
                     PSID sid = nullptr;
-                    std::optional<std::uint32_t>
-                        mask; // nullopt: a type this plugin does not decode
+                    std::optional<std::uint32_t> mask;  // nullopt: a type this plugin does not decode
                     switch (header->AceType) {
                     case ACCESS_ALLOWED_ACE_TYPE:
                     case ACCESS_DENIED_ACE_TYPE:
@@ -2152,9 +2082,7 @@ private:
         ctx.write_output(std::format("group|{}", group_name));
 
         // Permission string
-        auto perm_char = [](mode_t mode, mode_t bit, char c) {
-            return (mode & bit) ? c : '-';
-        };
+        auto perm_char = [](mode_t mode, mode_t bit, char c) { return (mode & bit) ? c : '-'; };
         std::string perms;
         perms += perm_char(st.st_mode, S_IRUSR, 'r');
         perms += perm_char(st.st_mode, S_IWUSR, 'w');
@@ -2210,8 +2138,8 @@ private:
         trust_data.dwStateAction = WTD_STATEACTION_VERIFY;
         trust_data.dwProvFlags = WTD_SAFER_FLAG;
 
-        LONG status =
-            WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action_id, &trust_data);
+        LONG status = WinVerifyTrust(
+            static_cast<HWND>(INVALID_HANDLE_VALUE), &action_id, &trust_data);
 
         std::string sig_status;
         switch (status) {
@@ -2256,8 +2184,8 @@ private:
         // lower-privileged principals (docs/agent-privilege-model.md).
         if (validate_path(validated, base_dir) != validated) {
             ctx.write_output(std::format("signature_status|{}",
-                                         yuzu::filesystem_macos::to_string(
-                                             yuzu::filesystem_macos::SignatureStatus::unknown)));
+                yuzu::filesystem_macos::to_string(
+                    yuzu::filesystem_macos::SignatureStatus::unknown)));
             return 0;
         }
 
@@ -2292,9 +2220,9 @@ private:
         // capture is only a PREFIX of whatever codesign actually said, so
         // classify_codesign_result must never see it either.
         auto status = (run.timed_out || run.output_truncated)
-                          ? yuzu::filesystem_macos::SignatureStatus::unknown
-                          : yuzu::filesystem_macos::classify_codesign_result(
-                                run.tool_ran, run.exit_code, run.output);
+            ? yuzu::filesystem_macos::SignatureStatus::unknown
+            : yuzu::filesystem_macos::classify_codesign_result(run.tool_ran, run.exit_code,
+                                                                run.output);
         ctx.write_output(
             std::format("signature_status|{}", yuzu::filesystem_macos::to_string(status)));
         return 0;
@@ -2307,8 +2235,8 @@ private:
     // ── search_dir: Find directories/files by name pattern ────────────────
 
     //
-    // A thin shell over the bounded walk (filesystem_search_dir.hpp, #6478). The ORDER is part of
-    // the safety property, as in do_find_by_hash: validate the parameters without touching the
+    // A thin shell over the bounded walk (filesystem_search_dir.hpp, #6478). The ORDER is part of the
+    // safety property, as in do_find_by_hash: validate the parameters without touching the
     // filesystem, read the mount list and refuse the RAW root (and base_dir) lexically under a
     // network mount, and only then validate_path, whose exists/canonical would block on a dead hard
     // mount.
@@ -2399,22 +2327,14 @@ private:
         }
 
         int max_depth = 5;
-        try {
-            max_depth = std::stoi(std::string{params.get("max_depth", "5")});
-        } catch (...) {}
-        if (max_depth < 1)
-            max_depth = 1;
-        if (max_depth > 20)
-            max_depth = 20;
+        try { max_depth = std::stoi(std::string{params.get("max_depth", "5")}); } catch (...) {}
+        if (max_depth < 1) max_depth = 1;
+        if (max_depth > 20) max_depth = 20;
 
         int max_results = 100;
-        try {
-            max_results = std::stoi(std::string{params.get("max_results", "100")});
-        } catch (...) {}
-        if (max_results < 1)
-            max_results = 1;
-        if (max_results > 1000)
-            max_results = 1000;
+        try { max_results = std::stoi(std::string{params.get("max_results", "100")}); } catch (...) {}
+        if (max_results < 1) max_results = 1;
+        if (max_results > 1000) max_results = 1000;
 
         // Set by the name predicate when the regex library gives up on a name: the walk then ends
         // through env.cancelled and the shell ends the run with the regex-too-complex error row
@@ -2422,9 +2342,7 @@ private:
         bool regex_gave_up = false;
         yuzu::filesystem::reserved::WalkCache reserved_walk; // #8731: one per walk
         fbh::WalkEnv env;
-        env.is_refused = [&reserved_walk](const fs::path& p) {
-            return path_is_reserved(p, &reserved_walk);
-        }; // WP06 F55, #8731
+        env.is_refused = [&reserved_walk](const fs::path& p) { return path_is_reserved(p, &reserved_walk); }; // WP06 F55, #8731
         env.cancelled = [&regex_gave_up] {
             return regex_gave_up || yuzu::agent::subprocess_cancel_requested();
         };
@@ -2502,25 +2420,20 @@ private:
         VS_FIXEDFILEINFO* ffi = nullptr;
         UINT ffi_len = 0;
         if (VerQueryValueW(buf.data(), L"\\", reinterpret_cast<LPVOID*>(&ffi), &ffi_len) && ffi) {
-            ctx.write_output(std::format("file_version|{}.{}.{}.{}", HIWORD(ffi->dwFileVersionMS),
-                                         LOWORD(ffi->dwFileVersionMS), HIWORD(ffi->dwFileVersionLS),
-                                         LOWORD(ffi->dwFileVersionLS)));
-            ctx.write_output(
-                std::format("product_version|{}.{}.{}.{}", HIWORD(ffi->dwProductVersionMS),
-                            LOWORD(ffi->dwProductVersionMS), HIWORD(ffi->dwProductVersionLS),
-                            LOWORD(ffi->dwProductVersionLS)));
+            ctx.write_output(std::format("file_version|{}.{}.{}.{}",
+                HIWORD(ffi->dwFileVersionMS), LOWORD(ffi->dwFileVersionMS),
+                HIWORD(ffi->dwFileVersionLS), LOWORD(ffi->dwFileVersionLS)));
+            ctx.write_output(std::format("product_version|{}.{}.{}.{}",
+                HIWORD(ffi->dwProductVersionMS), LOWORD(ffi->dwProductVersionMS),
+                HIWORD(ffi->dwProductVersionLS), LOWORD(ffi->dwProductVersionLS)));
         }
 
         // Get translation table for string queries
-        struct LangCodePage {
-            WORD language;
-            WORD code_page;
-        };
+        struct LangCodePage { WORD language; WORD code_page; };
         LangCodePage* trans = nullptr;
         UINT trans_len = 0;
         if (VerQueryValueW(buf.data(), L"\\VarFileInfo\\Translation",
-                           reinterpret_cast<LPVOID*>(&trans), &trans_len) &&
-            trans) {
+                           reinterpret_cast<LPVOID*>(&trans), &trans_len) && trans) {
             auto lang = trans[0].language;
             auto cp = trans[0].code_page;
 
@@ -2528,9 +2441,8 @@ private:
                 auto sub_block = std::format(L"\\StringFileInfo\\{:04x}{:04x}\\{}", lang, cp, name);
                 wchar_t* val = nullptr;
                 UINT val_len = 0;
-                if (VerQueryValueW(buf.data(), sub_block.c_str(), reinterpret_cast<LPVOID*>(&val),
-                                   &val_len) &&
-                    val && val_len > 0) {
+                if (VerQueryValueW(buf.data(), sub_block.c_str(),
+                                   reinterpret_cast<LPVOID*>(&val), &val_len) && val && val_len > 0) {
                     // (#1681) a -1 convert yields exactly one trailing NUL, which
                     // from_wide drops — equivalent to the old strip-all-trailing loop.
                     return yuzu::win::from_wide(val);
@@ -2540,9 +2452,7 @@ private:
 
             auto emit = [&](const char* key, const wchar_t* name) {
                 auto val = query_string(name);
-                if (!val.empty())
-                    ctx.write_output(
-                        std::format("{}|{}", key, yuzu::filesystem::acl::row_field(val)));
+                if (!val.empty()) ctx.write_output(std::format("{}|{}", key, yuzu::filesystem::acl::row_field(val)));
             };
 
             emit("company_name", L"CompanyName");
@@ -2587,10 +2497,10 @@ private:
 
         // CFBundleShortVersionString is the user-visible "marketing"
         // version (n.n.n) -- the closest analogue of Windows ProductVersion.
-        auto short_ver_run = yuzu::agent::run_bounded_subprocess({"/usr/bin/plutil", "-extract",
-                                                                  "CFBundleShortVersionString",
-                                                                  "raw", "-o", "-", info_plist},
-                                                                 yuzu::agent::SubprocessOptions{});
+        auto short_ver_run = yuzu::agent::run_bounded_subprocess(
+            {"/usr/bin/plutil", "-extract", "CFBundleShortVersionString", "raw", "-o", "-",
+             info_plist},
+            yuzu::agent::SubprocessOptions{});
 
         // CFBundleVersion is the machine-readable, monotonically increasing
         // build number -- the closest analogue of Windows FileVersion.
@@ -2683,8 +2593,7 @@ private:
         auto file_size = fs::file_size(validated, ec);
         constexpr std::uintmax_t kMaxSearchSize = 100ULL * 1024 * 1024;
         if (file_size > kMaxSearchSize) {
-            ctx.write_output(
-                std::format("error|file too large ({} bytes, max {})", file_size, kMaxSearchSize));
+            ctx.write_output(std::format("error|file too large ({} bytes, max {})", file_size, kMaxSearchSize));
             return 1;
         }
 
@@ -2692,13 +2601,9 @@ private:
         bool case_sensitive = (params.get("case_sensitive", "true") == "true");
         int max_matches = 100;
         auto mm_str = params.get("max_matches", "100");
-        try {
-            max_matches = std::stoi(std::string{mm_str});
-        } catch (...) {}
-        if (max_matches < 1)
-            max_matches = 1;
-        if (max_matches > 10000)
-            max_matches = 10000;
+        try { max_matches = std::stoi(std::string{mm_str}); } catch (...) {}
+        if (max_matches < 1) max_matches = 1;
+        if (max_matches > 10000) max_matches = 10000;
 
         std::regex re;
         std::string pattern_str{pattern};
@@ -2709,13 +2614,11 @@ private:
 
         if (use_regex) {
             if (has_nested_quantifiers(pattern_str)) {
-                ctx.write_output(
-                    "error|regex rejected: nested quantifiers risk catastrophic backtracking");
+                ctx.write_output("error|regex rejected: nested quantifiers risk catastrophic backtracking");
                 return 1;
             }
             auto flags = std::regex::ECMAScript | std::regex::optimize;
-            if (!case_sensitive)
-                flags |= std::regex::icase;
+            if (!case_sensitive) flags |= std::regex::icase;
             try {
                 re = std::regex(pattern_str, flags);
             } catch (const std::regex_error& e) {
@@ -2738,14 +2641,12 @@ private:
         int match_count = 0;
         while (std::getline(f, line) && match_count < max_matches) {
             ++line_num;
-            if (!line.empty() && line.back() == '\r')
-                line.pop_back();
+            if (!line.empty() && line.back() == '\r') line.pop_back();
 
             bool matched = false;
             if (use_regex) {
                 if (line.size() > kMaxRegexSubjectBytes) {
-                    // Typed skip, never a silent non-match: the caller must see lines went
-                    // unsearched.
+                    // Typed skip, never a silent non-match: the caller must see lines went unsearched.
                     ctx.write_output(std::format("skipped|{}|line exceeds regex limit ({} bytes)",
                                                  line_num, kMaxRegexSubjectBytes));
                     continue;
@@ -2756,9 +2657,8 @@ private:
                     matched = line.find(pattern_str) != std::string::npos;
                 } else {
                     std::string lower = line;
-                    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
-                        return static_cast<char>(std::tolower(c));
-                    });
+                    std::transform(lower.begin(), lower.end(), lower.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
                     matched = lower.find(pattern_str) != std::string::npos;
                 }
             }
@@ -2800,8 +2700,7 @@ private:
         auto file_size = fs::file_size(validated, ec);
         constexpr std::uintmax_t kMaxReplaceSize = 100ULL * 1024 * 1024;
         if (file_size > kMaxReplaceSize) {
-            ctx.write_output(
-                std::format("error|file too large ({} bytes, max {})", file_size, kMaxReplaceSize));
+            ctx.write_output(std::format("error|file too large ({} bytes, max {})", file_size, kMaxReplaceSize));
             return 1;
         }
 
@@ -2810,16 +2709,11 @@ private:
         bool dry_run = (params.get("dry_run", "false") == "true");
         int max_replacements = 0; // 0 = unlimited
         auto mr_str = params.get("max_replacements", "0");
-        try {
-            max_replacements = std::stoi(std::string{mr_str});
-        } catch (...) {}
+        try { max_replacements = std::stoi(std::string{mr_str}); } catch (...) {}
 
         // Read entire file
         std::ifstream f(validated, std::ios::binary);
-        if (!f) {
-            ctx.write_output("error|failed to open file");
-            return 1;
-        }
+        if (!f) { ctx.write_output("error|failed to open file"); return 1; }
         std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         f.close();
 
@@ -2834,8 +2728,7 @@ private:
                 return 1;
             }
             if (has_nested_quantifiers(search_s)) {
-                ctx.write_output(
-                    "error|regex rejected: nested quantifiers risk catastrophic backtracking");
+                ctx.write_output("error|regex rejected: nested quantifiers risk catastrophic backtracking");
                 return 1;
             }
             if (content.size() > kMaxRegexSubjectBytes) {
@@ -2845,12 +2738,10 @@ private:
                 return 1;
             }
             auto flags = std::regex::ECMAScript | std::regex::optimize;
-            if (!case_sensitive)
-                flags |= std::regex::icase;
+            if (!case_sensitive) flags |= std::regex::icase;
             std::regex re;
-            try {
-                re = std::regex(search_s, flags);
-            } catch (const std::regex_error& e) {
+            try { re = std::regex(search_s, flags); }
+            catch (const std::regex_error& e) {
                 ctx.write_output(std::format("error|invalid regex: {}", e.what()));
                 return 1;
             }
@@ -2927,8 +2818,7 @@ private:
         ctx.write_output(std::format("replacements_made|{}", count));
         ctx.write_output(std::format("file_size_before|{}", size_before));
         ctx.write_output(std::format("file_size_after|{}", content.size()));
-        if (dry_run)
-            ctx.write_output("dry_run|true");
+        if (dry_run) ctx.write_output("dry_run|true");
         return 0;
     }
 
@@ -2971,8 +2861,7 @@ private:
 
         constexpr size_t kMaxWriteSize = 100ULL * 1024 * 1024;
         if (content.size() > kMaxWriteSize) {
-            ctx.write_output(std::format("error|content too large ({} bytes, max {})",
-                                         content.size(), kMaxWriteSize));
+            ctx.write_output(std::format("error|content too large ({} bytes, max {})", content.size(), kMaxWriteSize));
             return 1;
         }
 
@@ -2983,15 +2872,9 @@ private:
             }
         } else {
             std::ofstream ofs(validated, std::ios::binary | std::ios::trunc);
-            if (!ofs) {
-                ctx.write_output("error|failed to create file");
-                return 1;
-            }
+            if (!ofs) { ctx.write_output("error|failed to create file"); return 1; }
             ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
-            if (!ofs) {
-                ctx.write_output("error|write failed");
-                return 1;
-            }
+            if (!ofs) { ctx.write_output("error|write failed"); return 1; }
         }
 
         ctx.write_output("status|ok");
@@ -3090,18 +2973,13 @@ private:
         auto file_size = fs::file_size(validated, ec);
         constexpr std::uintmax_t kMaxSize = 100ULL * 1024 * 1024;
         if (file_size > kMaxSize) {
-            ctx.write_output(
-                std::format("error|file too large ({} bytes, max {})", file_size, kMaxSize));
+            ctx.write_output(std::format("error|file too large ({} bytes, max {})", file_size, kMaxSize));
             return 1;
         }
 
         int start_line = 0, end_line = 0;
-        try {
-            start_line = std::stoi(std::string{start_str});
-        } catch (...) {}
-        try {
-            end_line = std::stoi(std::string{end_str});
-        } catch (...) {}
+        try { start_line = std::stoi(std::string{start_str}); } catch (...) {}
+        try { end_line = std::stoi(std::string{end_str}); } catch (...) {}
         if (start_line < 1 || end_line < start_line) {
             ctx.write_output("error|invalid line range (1-based, start <= end)");
             return 1;
@@ -3109,10 +2987,7 @@ private:
 
         // Read all lines
         std::ifstream f(validated);
-        if (!f) {
-            ctx.write_output("error|failed to open file");
-            return 1;
-        }
+        if (!f) { ctx.write_output("error|failed to open file"); return 1; }
         std::vector<std::string> lines;
         std::string line;
         while (std::getline(f, line)) {
@@ -3127,8 +3002,7 @@ private:
         }
 
         // Clamp end_line
-        if (end_line > total_before)
-            end_line = total_before;
+        if (end_line > total_before) end_line = total_before;
 
         int deleted = end_line - start_line + 1;
         lines.erase(lines.begin() + (start_line - 1), lines.begin() + end_line);
@@ -3137,11 +3011,9 @@ private:
         std::string content;
         for (size_t i = 0; i < lines.size(); ++i) {
             content += lines[i];
-            if (i + 1 < lines.size())
-                content += '\n';
+            if (i + 1 < lines.size()) content += '\n';
         }
-        if (!lines.empty())
-            content += '\n'; // trailing newline
+        if (!lines.empty()) content += '\n'; // trailing newline
 
         if (!atomic_write_file(fs::path(validated), content)) {
             ctx.write_output("error|failed to write file");
@@ -3192,15 +3064,10 @@ private:
         }
 
         int max_depth = 3;
-        try {
-            max_depth = std::stoi(std::string{max_depth_str});
-        } catch (...) {
-            max_depth = 3;
-        }
-        if (max_depth < 1)
-            max_depth = 1;
-        if (max_depth > 10)
-            max_depth = 10;
+        try { max_depth = std::stoi(std::string{max_depth_str}); }
+        catch (...) { max_depth = 3; }
+        if (max_depth < 1) max_depth = 1;
+        if (max_depth > 10) max_depth = 10;
 
         // Normalize target hash to lowercase
         std::string target(target_hash);
@@ -3209,9 +3076,7 @@ private:
 
         yuzu::filesystem::reserved::WalkCache reserved_walk; // #8731: one per walk
         fbh::WalkEnv env;
-        env.is_refused = [&reserved_walk](const fs::path& p) {
-            return path_is_reserved(p, &reserved_walk);
-        }; // WP06 F55, #8731
+        env.is_refused = [&reserved_walk](const fs::path& p) { return path_is_reserved(p, &reserved_walk); }; // WP06 F55, #8731
         env.cancelled = [] {
             return yuzu::agent::subprocess_cancel_requested();
         };
@@ -3236,23 +3101,16 @@ private:
 };
 
 #ifndef _WIN32
-// Read-only diagnostic for the #8731 walk-cost tests (which: 0 resolves, 1 scans, 2 cached
-// decisions, 3 full decisions made inside a walk). Not part of the plugin ABI; nothing in the agent
-// calls it.
-extern "C" __attribute__((visibility("default"))) unsigned long long
-yuzu_filesystem_reserved_totals(int which) noexcept {
+// Read-only diagnostic for the #8731 walk-cost tests (which: 0 resolves, 1 scans, 2 cached decisions,
+// 3 full decisions made inside a walk). Not part of the plugin ABI; nothing in the agent calls it.
+extern "C" __attribute__((visibility("default"))) unsigned long long yuzu_filesystem_reserved_totals(int which) noexcept {
     auto& t = yuzu::filesystem::reserved::totals();
     switch (which) {
-    case 0:
-        return t.resolves.load();
-    case 1:
-        return t.scans.load();
-    case 2:
-        return t.cached.load();
-    case 3:
-        return t.full.load();
-    default:
-        return 0;
+    case 0: return t.resolves.load();
+    case 1: return t.scans.load();
+    case 2: return t.cached.load();
+    case 3: return t.full.load();
+    default: return 0;
     }
 }
 #endif

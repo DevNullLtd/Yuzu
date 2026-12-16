@@ -97,7 +97,8 @@ const std::function<bool(std::string_view)> kAnyName = [](std::string_view) {
 };
 
 Walked walk(const Tree& t, sd::MatchType type, int max_depth, const fbh::WalkLimits& limits,
-            const fbh::WalkEnv& env, const std::function<bool(std::string_view)>& pred = kAnyName) {
+            const fbh::WalkEnv& env,
+            const std::function<bool(std::string_view)>& pred = kAnyName) {
     Walked w;
     w.out = sd::walk_search_dir(t.str(), pred, type, max_depth, limits, env,
                                 [&w](const std::string& row) { w.rows.push_back(row); });
@@ -162,7 +163,7 @@ TEST_CASE("search_dir: has_lookahead refuses every (? group but the non-capturin
     }
     for (const std::string_view accepted :
          {"", "(", "x(", "a?b", "(a)?", "(a|b)c", "(?:a|b)c", "^backup-\\d+$",
-          "\\(?=x\\)",     // an escaped paren is a literal
+          "\\(?=x\\)",      // an escaped paren is a literal
           "\\\\\\(?=x"}) { // an escaped backslash, then an escaped paren
         INFO(accepted);
         CHECK(!sd::has_lookahead(accepted));
@@ -202,16 +203,15 @@ TEST_CASE("search_dir: match_type files, directories and both give the exact row
     CHECK(!dirs.out.constrained());
 
     const auto both = walk(t, sd::MatchType::both, 5, sd::limits_for(100), env);
-    CHECK(both.sorted() ==
-          sorted_of({row_of(t.root / "top.txt", false), row_of(t.root / "d1", true),
-                     row_of(t.root / "d1" / "inner.txt", false)}));
+    CHECK(both.sorted() == sorted_of({row_of(t.root / "top.txt", false),
+                                      row_of(t.root / "d1", true),
+                                      row_of(t.root / "d1" / "inner.txt", false)}));
     CHECK(both.out.matches == 3);
     CHECK(!both.out.trailer_needed());
     CHECK(!both.out.constrained());
 }
 
-TEST_CASE("search_dir: the predicate sees the bare name, not the path",
-          "[filesystem][search_dir]") {
+TEST_CASE("search_dir: the predicate sees the bare name, not the path", "[filesystem][search_dir]") {
     Tree t;
     t.write("keep/target.txt");
     t.write("other.txt");
@@ -221,9 +221,8 @@ TEST_CASE("search_dir: the predicate sees the bare name, not the path",
     CHECK(w.rows == std::vector<std::string>{row_of(t.root / "keep" / "target.txt", false)});
 }
 
-TEST_CASE(
-    "search_dir: root children are depth 1; a directory AT max_depth is matched, never opened",
-    "[filesystem][search_dir]") {
+TEST_CASE("search_dir: root children are depth 1; a directory AT max_depth is matched, never opened",
+          "[filesystem][search_dir]") {
     Tree t;
     t.write("a/b/c.txt");
     {
@@ -236,8 +235,8 @@ TEST_CASE(
     {
         Probe probe;
         const auto w = walk(t, sd::MatchType::both, 2, sd::limits_for(100), fake_env(probe));
-        CHECK(w.sorted() ==
-              sorted_of({row_of(t.root / "a", true), row_of(t.root / "a" / "b", true)}));
+        CHECK(w.sorted() == sorted_of({row_of(t.root / "a", true),
+                                       row_of(t.root / "a" / "b", true)}));
         // a/b sits at depth 2 = max_depth: matched, not entered
         CHECK(probe.entered == std::vector<fs::path>{t.root, t.root / "a"});
     }
@@ -259,15 +258,13 @@ TEST_CASE("search_dir: an injected clock past the deadline stops the walk and co
     Probe probe;
     auto env = fake_env(probe);
     fbh::Clock::time_point now{};
-    env.now = [&now] {
-        return now;
-    };
+    env.now = [&now] { return now; };
     // the first name looked at moves the clock past the deadline
-    const auto w =
-        walk(t, sd::MatchType::files, 5, sd::limits_for(100), env, [&now](std::string_view) {
-            now += fbh::kWalkDeadline + std::chrono::milliseconds{1};
-            return true;
-        });
+    const auto w = walk(t, sd::MatchType::files, 5, sd::limits_for(100), env,
+                        [&now](std::string_view) {
+                            now += fbh::kWalkDeadline + std::chrono::milliseconds{1};
+                            return true;
+                        });
     CHECK(w.out.stop == fbh::StopReason::deadline);
     CHECK(w.out.c.visited == 1);
     CHECK(w.out.matches == 1);
@@ -275,9 +272,8 @@ TEST_CASE("search_dir: an injected clock past the deadline stops the walk and co
     CHECK(fbh::format_outcome_rows(w.out).front().rfind("truncated|deadline|visited=1|", 0) == 0);
 }
 
-TEST_CASE(
-    "search_dir: the entry cap trips as file_cap with exact counters; a tree at the cap is clean",
-    "[filesystem][search_dir]") {
+TEST_CASE("search_dir: the entry cap trips as file_cap with exact counters; a tree at the cap is clean",
+          "[filesystem][search_dir]") {
     Tree t;
     t.write("a.txt");
     t.write("b.txt");
@@ -298,29 +294,25 @@ TEST_CASE(
     CHECK(!exact.out.trailer_needed());
 }
 
-TEST_CASE("search_dir: a cancel that flips mid-walk ends it as cancelled",
-          "[filesystem][search_dir]") {
+TEST_CASE("search_dir: a cancel that flips mid-walk ends it as cancelled", "[filesystem][search_dir]") {
     Tree t;
     t.write("a.txt");
     t.write("b.txt");
     Probe probe;
     auto env = fake_env(probe);
     bool cancel = false;
-    env.cancelled = [&cancel] {
-        return cancel;
-    };
-    const auto w =
-        walk(t, sd::MatchType::files, 5, sd::limits_for(100), env, [&cancel](std::string_view) {
-            cancel = true;
-            return true;
-        });
+    env.cancelled = [&cancel] { return cancel; };
+    const auto w = walk(t, sd::MatchType::files, 5, sd::limits_for(100), env,
+                        [&cancel](std::string_view) {
+                            cancel = true;
+                            return true;
+                        });
     CHECK(w.out.stop == fbh::StopReason::cancelled);
     CHECK(w.out.c.visited == 1);
     CHECK(w.out.constrained());
 }
 
-TEST_CASE("search_dir: max_results truncates only when entries remain",
-          "[filesystem][search_dir]") {
+TEST_CASE("search_dir: max_results truncates only when entries remain", "[filesystem][search_dir]") {
     {
         Tree t; // files
         t.write("a.txt");
@@ -360,8 +352,8 @@ TEST_CASE("search_dir: symlinks are counted, never matched and never followed",
     fs::create_symlink(t.root, t.root / "real" / "loop");
     Probe probe;
     const auto w = walk(t, sd::MatchType::both, 5, sd::limits_for(100), fake_env(probe));
-    CHECK(w.sorted() ==
-          sorted_of({row_of(t.root / "real", true), row_of(t.root / "real" / "file.txt", false)}));
+    CHECK(w.sorted() == sorted_of({row_of(t.root / "real", true),
+                                   row_of(t.root / "real" / "file.txt", false)}));
     CHECK(w.out.c.skipped_symlink == 3);
     CHECK(w.out.trailer_needed());
     CHECK(!w.out.constrained()); // a by-design exclusion does not constrain
@@ -403,31 +395,29 @@ TEST_CASE("search_dir: a junction is counted and never entered", "[filesystem][s
     const JunctionCleanup cleanup{link};
     Probe probe;
     const auto w = walk(t, sd::MatchType::both, 5, sd::limits_for(100), fake_env(probe));
-    CHECK(w.sorted() ==
-          sorted_of({row_of(t.root / "real", true), row_of(t.root / "real" / "file.txt", false)}));
+    CHECK(w.sorted() == sorted_of({row_of(t.root / "real", true),
+                                   row_of(t.root / "real" / "file.txt", false)}));
     CHECK(w.out.c.skipped_symlink == 1);
 }
 
 #endif
 
-TEST_CASE(
-    "search_dir: a directory the probe refuses is counted and constrains, its name still matches",
-    "[filesystem][search_dir]") {
+TEST_CASE("search_dir: a directory the probe refuses is counted and constrains, its name still matches",
+          "[filesystem][search_dir]") {
     Tree t;
     t.write("locked/inside.txt");
     Probe probe;
     auto env = fake_env(probe);
     const fs::path locked = t.root / "locked";
-    env.can_enter = [&locked](const fs::path& p) {
-        return p != locked;
-    };
+    env.can_enter = [&locked](const fs::path& p) { return p != locked; };
     const auto w = walk(t, sd::MatchType::both, 5, sd::limits_for(100), env);
     CHECK(w.rows == std::vector<std::string>{row_of(locked, true)});
     CHECK(w.out.c.skipped_unreadable == 1);
     CHECK(w.out.constrained());
 }
 
-TEST_CASE("search_dir: mounts are refused before any hook runs", "[filesystem][search_dir]") {
+TEST_CASE("search_dir: mounts are refused before any hook runs",
+          "[filesystem][search_dir]") {
     Tree t;
     t.write("net/inside.txt");
     t.write("local.txt");
@@ -472,8 +462,7 @@ TEST_CASE("search_dir: mounts are refused before any hook runs", "[filesystem][s
 static_assert(!std::is_copy_constructible_v<fbh::DatalessMaterializationOff> &&
               !std::is_move_constructible_v<fbh::DatalessMaterializationOff>);
 
-TEST_CASE("search_dir: the walk switches dataless materialization off from its first touch and "
-          "restores it",
+TEST_CASE("search_dir: the walk switches dataless materialization off from its first touch and restores it",
           "[filesystem][search_dir]") {
     // The policy is per THREAD and the walk runs on this one, so the walk's own hooks (the probe,
     // the name predicate) can read it while the walk is in progress.
@@ -511,9 +500,8 @@ TEST_CASE("search_dir: result rows go through row_field", "[filesystem][search_d
     // One name with a pipe, CR LF, a byte that is not UTF-8 (0xFF) and a trailing backslash:
     // row_field escapes the pipe, folds CR LF to two spaces, shows the bad byte as '?' and folds
     // the backslash to '/' (the split literal stops the hex escape swallowing the 'd').
-    CHECK(sd::format_result_row("/r/a|b\r\nc\xff"
-                                "d\\",
-                                true) == "result|/r/a\\|b  c?d/|directory");
+    CHECK(sd::format_result_row("/r/a|b\r\nc\xff" "d\\", true) ==
+          "result|/r/a\\|b  c?d/|directory");
     // the only every-OS literal pin of the file suffix at this level (row_of calls the formatter)
     CHECK(sd::format_result_row("/r/plain.txt", false) == "result|/r/plain.txt|file");
 }
@@ -525,26 +513,21 @@ TEST_CASE("search_dir: path_utf8 gives a name as UTF-8 and survives any Windows 
 #ifdef _WIN32
     // A Windows name is any run of UTF-16 units. An unpaired surrogate has no UTF-8 form:
     // path::u8string() throws on one, path_utf8 writes U+FFFD and keeps a valid pair (U+10000).
-    const auto utf8 = [](const std::wstring& name) {
-        return fbh::path_utf8(fs::path{name});
-    };
+    const auto utf8 = [](const std::wstring& name) { return fbh::path_utf8(fs::path{name}); };
     const wchar_t hi = static_cast<wchar_t>(0xD800);
     const wchar_t lo = static_cast<wchar_t>(0xDC00);
-    CHECK(utf8({L'a', hi, L'b'}) == "a\xEF\xBF\xBD"
-                                    "b");       // a high unit, then one that is no low
-    CHECK(utf8({L'a', lo}) == "a\xEF\xBF\xBD"); // a low unit with no high before it
-    CHECK(utf8({L'a', hi}) == "a\xEF\xBF\xBD"); // a high unit at the end
+    CHECK(utf8({L'a', hi, L'b'}) == "a\xEF\xBF\xBD" "b"); // a high unit, then one that is no low
+    CHECK(utf8({L'a', lo}) == "a\xEF\xBF\xBD");           // a low unit with no high before it
+    CHECK(utf8({L'a', hi}) == "a\xEF\xBF\xBD");           // a high unit at the end
     CHECK(utf8({hi, lo}) == "\xF0\x90\x80\x80");
 #endif
 }
 
 #ifdef __linux__
-TEST_CASE("search_dir: a real file whose name holds 0xFF is matched on its raw name and reported "
-          "with '?'",
+TEST_CASE("search_dir: a real file whose name holds 0xFF is matched on its raw name and reported with '?'",
           "[filesystem][search_dir]") {
     Tree t;
-    const std::string raw_name{"bad\xff"
-                               "name"};
+    const std::string raw_name{"bad\xff" "name"};
     {
         std::ofstream f{t.root / fs::path{raw_name}};
         if (!f)

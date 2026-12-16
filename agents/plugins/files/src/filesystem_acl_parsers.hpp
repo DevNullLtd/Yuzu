@@ -5,8 +5,7 @@
 //
 // Portable and header-only: only the standard library, <row_field.hpp> (over
 // <yuzu/string_utils.hpp>) and <wire_utf8.hpp> (both OS-free), no OS headers, so every host
-// compiles and unit-tests all three legs. The OS shells (getxattr / acl_get_file / GetAce) feed
-// these functions raw bytes or text.
+// compiles and unit-tests all three legs. The OS shells (getxattr / acl_get_file / GetAce) feed these functions raw bytes or text.
 //
 // Every leg emits ONE cross-OS row shape:
 //
@@ -20,11 +19,11 @@
 //   * Windows <type> = allow|deny|allow_object|...|other; <flags> = ACE flags.
 //
 // Row-field escaping (row_field below): a byte that is not well-formed UTF-8, or a NUL, shows as
-// '?'; then yuzu::shared::row_field (shared with procfetch/wmi/installed_apps/network_config):
-// CR/LF fold to a space, a TRAILING backslash folds to '/', pipes are escaped. safe_output_field()
-// is NOT used: it folds every backslash and would rewrite `BUILTIN\Users`. Interior backslashes
-// survive because the server decoder (result_parsing.hpp) treats a backslash not followed by a pipe
-// as literal data; only a trailing one would glue onto the field separator as `\|`.
+// '?'; then yuzu::shared::row_field (shared with procfetch/wmi/installed_apps/network_config): CR/LF
+// fold to a space, a TRAILING backslash folds to '/', pipes are escaped. safe_output_field() is NOT
+// used: it folds every backslash and would rewrite `BUILTIN\Users`. Interior backslashes survive
+// because the server decoder (result_parsing.hpp) treats a backslash not followed by a pipe as
+// literal data; only a trailing one would glue onto the field separator as `\|`.
 
 #include <row_field.hpp>
 #include <wire_utf8.hpp> // yuzu::shared::scrub_wire_bytes
@@ -61,7 +60,7 @@ inline std::string join_or_dash(const std::vector<std::string>& v) {
     }
     return out;
 }
-} // namespace detail
+}  // namespace detail
 
 // ── Linux: system.posix_acl_access / system.posix_acl_default xattr value ───
 
@@ -83,7 +82,7 @@ template <typename T> T le(std::string_view b, std::size_t off) {
         v |= static_cast<T>(static_cast<T>(static_cast<unsigned char>(b[off + i])) << (8 * i));
     return v;
 }
-} // namespace detail
+}  // namespace detail
 
 /// nullopt on size < 4, a version other than 2, no entries at all, an unknown tag, or trailing
 /// bytes that do not form a whole 8-byte entry -- never a partial vector. The kernel only
@@ -112,31 +111,15 @@ inline std::string format_posix_ace(const PosixAclEntry& e, std::string_view qua
     std::string_view type = "other";
     bool qualified = false;
     switch (e.tag) {
-    case kAclUserObj:
-        type = "user";
-        break;
-    case kAclUser:
-        type = "user";
-        qualified = true;
-        break;
-    case kAclGroupObj:
-        type = "group";
-        break;
-    case kAclGroup:
-        type = "group";
-        qualified = true;
-        break;
-    case kAclMask:
-        type = "mask";
-        break;
-    case kAclOther:
-        type = "other";
-        break;
-    default:
-        break;
+    case kAclUserObj: type = "user"; break;
+    case kAclUser: type = "user"; qualified = true; break;
+    case kAclGroupObj: type = "group"; break;
+    case kAclGroup: type = "group"; qualified = true; break;
+    case kAclMask: type = "mask"; break;
+    case kAclOther: type = "other"; break;
+    default: break;
     }
-    std::string perms = {(e.perm & 4) ? 'r' : '-', (e.perm & 2) ? 'w' : '-',
-                         (e.perm & 1) ? 'x' : '-'};
+    std::string perms = {(e.perm & 4) ? 'r' : '-', (e.perm & 2) ? 'w' : '-', (e.perm & 1) ? 'x' : '-'};
     std::string principal = "-";
     if (qualified)
         principal = qualifier_name.empty() ? std::to_string(e.id) : row_field(qualifier_name);
@@ -146,10 +129,10 @@ inline std::string format_posix_ace(const PosixAclEntry& e, std::string_view qua
 // ── macOS: libSystem acl_to_text() ──────────────────────────────────────────
 
 struct MacosAclEntry {
-    std::string kind; // user|group
+    std::string kind;  // user|group
     std::string uuid;
-    std::string name; // empty when the principal is unresolved
-    std::string id;   // empty when the principal is unresolved
+    std::string name;  // empty when the principal is unresolved
+    std::string id;    // empty when the principal is unresolved
     bool allow = true;
     std::vector<std::string> flags;
     std::vector<std::string> perms;
@@ -179,7 +162,7 @@ inline std::vector<std::string> split_nonempty(std::string_view s, char sep) {
     std::erase_if(v, [](const std::string& x) { return x.empty(); });
     return v;
 }
-} // namespace detail
+}  // namespace detail
 
 /// Grammar: `!#acl 1[ <acl-flag>,...]` then one line per entry
 /// `<kind>:<uuid>:<name>:<id>:<allow|deny>[,<flag>...]:<perm>[,<perm>...]`.
@@ -254,44 +237,30 @@ inline std::string format_macos_ace(const MacosAclEntry& e) {
 
 inline std::string_view win_ace_type_name(unsigned char t) {
     switch (t) {
-    case 0x0:
-        return "allow";
-    case 0x1:
-        return "deny";
-    case 0x5:
-        return "allow_object";
-    case 0x6:
-        return "deny_object";
-    case 0x9:
-        return "allow_conditional";
-    case 0xA:
-        return "deny_conditional";
-    default:
-        return "other";
+    case 0x0: return "allow";
+    case 0x1: return "deny";
+    case 0x5: return "allow_object";
+    case 0x6: return "deny_object";
+    case 0x9: return "allow_conditional";
+    case 0xA: return "deny_conditional";
+    default: return "other";
     }
 }
 
 inline std::string win_ace_flags(unsigned char f) {
     std::vector<std::string> v;
-    if (f & 0x01)
-        v.emplace_back("object_inherit");
-    if (f & 0x02)
-        v.emplace_back("container_inherit");
-    if (f & 0x04)
-        v.emplace_back("no_propagate");
-    if (f & 0x08)
-        v.emplace_back("inherit_only");
-    if (f & 0x10)
-        v.emplace_back("inherited");
+    if (f & 0x01) v.emplace_back("object_inherit");
+    if (f & 0x02) v.emplace_back("container_inherit");
+    if (f & 0x04) v.emplace_back("no_propagate");
+    if (f & 0x08) v.emplace_back("inherit_only");
+    if (f & 0x10) v.emplace_back("inherited");
     return detail::join_or_dash(v);
 }
 
 inline std::string win_control_flags(unsigned control) {
     std::vector<std::string> v;
-    if (control & 0x1000)
-        v.emplace_back("protected"); // SE_DACL_PROTECTED
-    if (control & 0x0400)
-        v.emplace_back("auto_inherited"); // SE_DACL_AUTO_INHERITED
+    if (control & 0x1000) v.emplace_back("protected");       // SE_DACL_PROTECTED
+    if (control & 0x0400) v.emplace_back("auto_inherited");  // SE_DACL_AUTO_INHERITED
     return detail::join_or_dash(v);
 }
 
@@ -302,10 +271,8 @@ inline std::string win_control_flags(unsigned control) {
 inline std::optional<std::size_t> win_object_ace_sid_offset(std::uint32_t object_flags,
                                                             std::uint16_t ace_size) {
     std::size_t off = 12;
-    if (object_flags & 0x1)
-        off += 16;
-    if (object_flags & 0x2)
-        off += 16;
+    if (object_flags & 0x1) off += 16;
+    if (object_flags & 0x2) off += 16;
     if (ace_size < off + 8)
         return std::nullopt;
     return off;
@@ -335,4 +302,4 @@ inline std::string format_control_row(unsigned control) {
     return "control|" + win_control_flags(control);
 }
 
-} // namespace yuzu::filesystem::acl
+}  // namespace yuzu::filesystem::acl

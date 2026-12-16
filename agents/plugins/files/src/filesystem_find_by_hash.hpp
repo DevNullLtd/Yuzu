@@ -38,8 +38,8 @@
 #include "filesystem_acl_parsers.hpp" // yuzu::filesystem::acl::row_field (row-field escaping)
 
 #include <macos_dataless_off.hpp> // yuzu::shared::DatalessMaterializationOff (self-gated to __APPLE__)
-#include <network_fstype.hpp> // yuzu::shared::under_network_mount (the one path-on-a-mount matcher)
-#include <sha256.hpp>         // yuzu::shared::Sha256
+#include <network_fstype.hpp>    // yuzu::shared::under_network_mount (the one path-on-a-mount matcher)
+#include <sha256.hpp>             // yuzu::shared::Sha256
 
 #include <atomic>
 #include <chrono>
@@ -365,11 +365,11 @@ struct WalkEnv {
         return true;
     };
     /// WP06 F55: true = the entry is refused (a reserved agent path). It canonicalises, so it is
-    /// asked only AFTER the mount check and the symlink_status classification: for a directory
-    /// (before can_enter; a refused one is not descended into and not visited) and for a regular
-    /// file (before the visitor, so the walk cannot be used as a content-hash oracle on one). Never
-    /// asked for a symlink, a junction, a FIFO, a device, a socket or an entry under a mount. A
-    /// refused entry is counted as unreadable.
+    /// asked only AFTER the mount check and the symlink_status classification: for a directory (before
+    /// can_enter; a refused one is not descended into and not visited) and for a regular file (before
+    /// the visitor, so the walk cannot be used as a content-hash oracle on one). Never asked for a
+    /// symlink, a junction, a FIFO, a device, a socket or an entry under a mount. A refused entry is
+    /// counted as unreadable.
     std::function<bool(const fs::path&)> is_refused = [](const fs::path&) {
         return false;
     };
@@ -530,7 +530,8 @@ WalkOutcome walk_find_by_hash(const std::string& root, std::string_view target_l
     bool over_budget = false; // a file was skipped for want of byte budget
     WalkOutcome out = walk_bounded(
         root, max_depth, limits, env,
-        [&](const fs::directory_entry& entry, EntryKind kind, HashBudget& budget, WalkCounters& c) {
+        [&](const fs::directory_entry& entry, EntryKind kind, HashBudget& budget,
+            WalkCounters& c) {
             if (kind != EntryKind::regular)
                 return Visit::none;
             const HashOutcome h = env.hash_entry(entry, budget, limits);
@@ -591,7 +592,8 @@ inline void latch_openat2_unavailable() noexcept {
         if (!openat2_unavailable().exchange(true, std::memory_order_relaxed))
             spdlog::debug("filesystem find_by_hash: openat2 is unavailable; the no-follow open is "
                           "leaf-only from here on");
-    } catch (...) {}
+    } catch (...) {
+    }
 }
 
 /// open(2) that refuses a symlink in ANY path component where the OS offers that as one call:
