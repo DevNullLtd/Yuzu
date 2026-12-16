@@ -402,6 +402,8 @@ Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`extract_one` and the
 - The value of the spec marked as the reference goes to `reference`; the others go to `values`,
   in definition order. A spec that could not be read goes to `faults` as its name and a code,
   never a value.
+- A kept value, the reference included, is vendor text: the checks above leave quotes, `<`, `&`
+  and bidirectional controls in place. Any consumer that shows a value must escape it.
 - A reference that could not be read turns `delivered` into `effect_assumed` (a success whose
   record cannot be named); `by_rule` and `rule_index` stay as they were. Any other spec that could
   not be read is a fault and the outcome stays `delivered`.

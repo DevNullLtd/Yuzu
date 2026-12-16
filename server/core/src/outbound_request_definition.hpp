@@ -83,13 +83,16 @@ enum class DefinitionFaultCode : std::uint8_t {
     DuplicateVariable,      ///< two variables share a name
     TooManyVariables,       ///< more than kMaxVariablesPerDefinition
     BadConstant,            ///< a constant is too long, not clean text or breaks its position
-    BadPathConstant,        ///< a path constant is not plain unreserved bytes, or is a dot segment
+    BadPathConstant,        ///< a path constant is empty, holds a byte that is not
+                            ///< unreserved, is `.` or holds `..`
     BadQueryName,           ///< a query name is empty, too long or not unreserved bytes
     DuplicateQueryName,     ///< two query names repeat (case, `.`, `-` and space as `_`)
-    BadHeaderName,          ///< a header name is not a token or is too long
+    BadHeaderName,          ///< a definition header name is not a request header name (see
+                            ///< is_request_header_name), or a carrier header is a token but not one
     ReservedHeader,         ///< a header the engine or transport owns
     DuplicateHeader,        ///< two headers share a name, ignoring case
-    BadPointer,             ///< a JSON pointer is malformed, too long or inconsistent
+    BadPointer,             ///< parse_pack_pointer refused the text, or a rule's pointer is
+                            ///< too long, not clean text or its two halves disagree
     BadPlaceholder,         ///< a template names no declared variable or is not a placeholder
     BodyTemplateFault,      ///< the body template is too large, too deep or not clean
     RuleRange,              ///< a status range outside 100-599 or with lo above hi
@@ -97,24 +100,28 @@ enum class DefinitionFaultCode : std::uint8_t {
     TooManyRules,           ///< more than kMaxRulesPerDefinition
     NotProcessedNotAllowed, ///< a not-processed status that is not allowed, or on a read
     TooManyNotProcessed,    ///< more than kMaxNotProcessed
-    ExtractionFault,        ///< an extraction spec is invalid, repeats a name or is on a read
-    ClassAndRepeatSafe,     ///< a mutation names a class and also says repeat_safe
-    MutationWithoutClass,   ///< a mutation names neither a class nor repeat_safe
-    ReadWithClass,          ///< a read names a guarantee class
-    CarrierFault,           ///< the wire key carrier is not declared consistently
-    KeyPointerFault,        ///< the wire key is not in the body exactly once at its pointer
-    DuplicateId,            ///< two definitions in a set share an id
-    BoundOutOfRange,        ///< a numeric bound is outside what the registry allows
-    WireKeyWithoutClass,    ///< a wire key where no receiver-dedup mutation carries it
-    RepeatSafeOnRead,       ///< repeat_safe on a read
-    LiteralWithoutPointer,  ///< a rule compares a literal but names no pointer
+    ExtractionFault,        ///< an extraction spec is invalid, repeats a name or shares one with a
+                     ///< variable, or is on a read; too many specs or more than one reference
+    ClassAndRepeatSafe,    ///< a mutation names a class and also says repeat_safe
+    MutationWithoutClass,  ///< a mutation names neither a class nor repeat_safe
+    ReadWithClass,         ///< a read names a guarantee class
+    CarrierFault,          ///< the wire key carrier is not declared consistently
+    KeyPointerFault,       ///< the wire key is not in the body exactly once at its pointer, or a
+                           ///< second path segment is a wire key
+    DuplicateId,           ///< two definitions in a set share an id
+    BoundOutOfRange,       ///< a numeric bound is outside what the registry allows
+    WireKeyWithoutClass,   ///< a wire key where no receiver-dedup mutation carries it
+    RepeatSafeOnRead,      ///< repeat_safe on a read
+    LiteralWithoutPointer, ///< a rule compares a literal but names no pointer
     RejectedOn2xxNeedsPointer, ///< "rejected" on a success status with no pointer, or the root one
                                ///< and no literal
     RuleOnAmbiguousOnlyStatus, ///< a mutation rule whose range holds a 1xx, 4xx or 5xx status not
                                ///< on the no-effect allow-list, and whose outcome is not ambiguous
     RuleOnRedirect,            ///< a mutation rule on 3xx that is neither ambiguous nor assumed
     EffectAssumedRange,        ///< "effect assumed" outside 300-399 or off a mutation
-    TooManyEntries,            ///< more than kMaxTemplateEntries path segments, params or headers
+    TooManyEntries,            ///< more than kMaxTemplateEntries path segments, params or headers,
+                               ///< kMaxHeaderValueParts parts in a header value, or
+                               ///< kMaxDefinitionsPerPack definitions in one call
     UnusedVariable,            ///< a declared variable no path, query, header or body uses
     Unimplemented,             ///< an enumerator with no validation case (the sweep catches this)
     kCount,
@@ -257,7 +264,7 @@ struct QueryParam {
 };
 
 struct HeaderTemplate {
-    std::string name;                ///< a constant: a token, not reserved
+    std::string name;                ///< a constant: letters, digits and `-`, not reserved
     std::vector<TemplatePart> value; ///< concatenated; no wire key here
 };
 

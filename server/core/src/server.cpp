@@ -6209,7 +6209,8 @@ public:
         }
 
         // Outbound request packs (#9381): every shipped pack must parse and validate, or boot is
-        // refused. Needs no database. The loaded packs are dropped here; nothing reads them yet.
+        // refused. Needs no database. The loaded packs are not kept after the constructor; only
+        // their count is logged.
         // The log line names the file, the fault code, the place and the definition id; no other
         // text from the pack.
         auto packs = outbound::load_packs(kBundledOutboundPacks);

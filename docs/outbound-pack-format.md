@@ -37,7 +37,9 @@ were validated.
 
 ## Schema
 
-Pack keys are the member names of the definition model, except `window_seconds`. Enumerator values
+Apart from the placeholder keys `$var` and `$wire_key`, the keys inside a definition are the member
+names of the definition model, except `window_seconds` (the member is `window`) and
+`guarantee.class` (the model holds the class as the declaration's type). Enumerator values
 are the registry names, exact case. Every object refuses a key that is not listed for it. Nothing
 is defaulted except the keys marked optional. JSON `null` is accepted only for `rules[].literal`
 and inside a body template (not as the whole template).
