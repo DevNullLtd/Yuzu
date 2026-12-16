@@ -52,8 +52,13 @@
 %%%   {guardian_result, Pid, Result, Info} and is first charged to the breaker of the
 %%%   endpoint it went to (charge_info/4, the machinery every other call uses; never
 %%%   a second breaker), so a dead endpoint opens its own breaker after the
-%%%   threshold and no later send goes there. An acknowledged=false answer, a stream
-%%%   limit refusal and a request fault leave the breaker as it is. Half_open, the
+%%%   threshold and no later send goes there. Only what says the ENDPOINT is
+%%%   unhealthy is charged (guardian_breaker_result/2): a success, no connection, a
+%%%   lost connection, a client exception, and a timeout of an entry's first send. An
+%%%   answered gRPC status of any kind (a notification charges those; a Guardian
+%%%   forward does not, as one agent's frame must not open the breaker every call
+%%%   shares), acknowledged=false, a stream limit refusal and a repeated timeout of
+%%%   the same entry leave it as it is. Half_open, the
 %%%   window is ONE (guardian_window/1): with one endpoint the send passes as every
 %%%   call does and decides nothing (the fence needs the endpoint closed); with
 %%%   several endpoints and none closed, the send is the probe of one half_open
@@ -1002,13 +1007,15 @@
     replay_queue_max :: pos_integer(),
     %% Guardian forward workers in flight (at most the drain window, itself at most
     %% MAX_GUARDIAN_INFLIGHT): pid => {AgentId, Seq, StoredAttempts, Reported,
-    %% DeadlineTimer, Ticket}. Reported is true once the worker's result was handled;
+    %% DeadlineTimer, Ticket, Tried}. Reported is true once the worker's result was handled;
     %% a DOWN of a worker that never reported is a crash. Ticket is {Endpoint, Token}
     %% when the send is the probe of a half_open endpoint (several endpoints, none
     %% closed), else `none'; the token is given back when the worker ends without a
-    %% result. Never a frame: those stay in the hold table.
+    %% result. Tried is how many times the entry was sent and failed before this send
+    %% (0 for a first send): a timeout is charged to the breaker on a first send only.
+    %% Never a frame: those stay in the hold table.
     guardian_pids   :: #{pid() => {binary(), pos_integer(), non_neg_integer(), boolean(),
-                                   reference(), guardian_ticket()}},
+                                   reference(), guardian_ticket(), non_neg_integer()}},
     %% HA WS-4 4.1 — the trust-zone/region cluster id this gateway belongs to
     %% (agents are pinned to one cluster, ADR-2002 §7). Stamped onto every
     %% StreamStatusNotification so the server's routing directory can record
@@ -2155,7 +2162,7 @@ handle_info(last_gasp_deadline, State) ->
 handle_info({'EXIT', Pid, _Reason}, #state{guardian_pids = GPids} = State)
   when is_map_key(Pid, GPids) ->
     Before = notify_counts(State),
-    {{AgentId, Seq, Attempts, Reported, TRef, Ticket}, GPids1} = maps:take(Pid, GPids),
+    {{AgentId, Seq, Attempts, Reported, TRef, Ticket, _Tried}, GPids1} = maps:take(Pid, GPids),
     _ = erlang:cancel_timer(TRef),
     State0 = State#state{guardian_pids = GPids1},
     State1 = case Reported of
@@ -2335,7 +2342,7 @@ handle_info({guardian_result, Pid, Result, Info}, #state{guardian_pids = GPids} 
     %% DOWN). It decides the entry's fate and is charged to the breaker of the
     %% endpoint it went to (guardian_answered/5).
     case maps:find(Pid, GPids) of
-        {ok, {_AgentId, _Seq, _Attempts, false, TRef, _Ticket}} = Found ->
+        {ok, {_AgentId, _Seq, _Attempts, false, TRef, _Ticket, _Tried}} = Found ->
             _ = erlang:cancel_timer(TRef),
             {noreply, guardian_answered(Pid, Found, Result, Info, State)};
         _ ->
@@ -2349,7 +2356,7 @@ handle_info({guardian_result, Pid, Result, Info}, #state{guardian_pids = GPids} 
 %% timeout: the send finished, and a timeout would count it as failed.
 handle_info({timeout, TRef, {guardian_deadline, Pid}}, #state{guardian_pids = GPids} = State) ->
     case maps:find(Pid, GPids) of
-        {ok, {AgentId, _Seq, _Attempts, false, TRef, _Ticket}} = Found ->
+        {ok, {AgentId, _Seq, _Attempts, false, TRef, _Ticket, _Tried}} = Found ->
             exit(Pid, kill),
             receive
                 {guardian_result, Pid, Late, LateInfo} ->
@@ -4298,7 +4305,7 @@ guardian_drain_pop(Now, Budget, Ticket, #state{gq = Q} = State) ->
         {wait, Due} ->
             guardian_release(Ticket),
             guardian_arm_timer(Due, Now, State);
-        {ok, AgentId, Seq, _IndexAttempts, Q1} ->
+        {ok, AgentId, Seq, Tried, Q1} ->
             State1 = State#state{gq = Q1},
             case yuzu_gw_guardian_store:take(Seq) of
                 gone ->
@@ -4314,7 +4321,7 @@ guardian_drain_pop(Now, Budget, Ticket, #state{gq = Q} = State) ->
                         false ->
                             guardian_drain_loop(Now, Budget,
                                                 spawn_guardian(AgentId, Seq, Attempts, Frame,
-                                                               Ticket, State1))
+                                                               Ticket, Tried, State1))
                     end
             end
     end.
@@ -4361,34 +4368,67 @@ guardian_arm_timer(Due, Now, #state{gtimer = Timer} = State) ->
 %% it went to (Info names it; `undefined' for a worker killed at its deadline, whose
 %% endpoint nobody knows), so a dead endpoint opens its own breaker and later sends
 %% avoid it.
-guardian_answered(Pid, {ok, {AgentId, Seq, Attempts, false, TRef, Ticket}}, Result, Info, State) ->
+guardian_answered(Pid, {ok, {AgentId, Seq, Attempts, false, TRef, Ticket, Tried}}, Result, Info,
+                  State) ->
     Before = notify_counts(State),
     guardian_release(Ticket),
-    State0 = guardian_charge(Result, Info, Ticket, State),
+    State0 = guardian_charge(Result, Info, Ticket, Tried, State),
     State1 = guardian_outcome(AgentId, Seq, Attempts, Result, Info, State0),
-    Marked = (State1#state.guardian_pids)#{Pid := {AgentId, Seq, Attempts, true, TRef, Ticket}},
+    Marked = (State1#state.guardian_pids)#{Pid := {AgentId, Seq, Attempts, true, TRef, Ticket,
+                                                    Tried}},
     report_notify_counts(Before, settle(State1#state{guardian_pids = Marked})).
 
 %% Charge a send's result to its endpoint's breaker (charge_info/4): the same
 %% machinery every other call uses, never a second breaker. A send that is no probe
 %% counts only while its endpoint is closed and in the generation the send started
 %% under; a probe, only while its endpoint is half_open under that generation (its
-%% success closes the endpoint, its failure reopens it). A result that is no verdict on
-%% the server (a local refusal or encode fault) leaves the breaker as it is, and so does
-%% an acknowledged=false answer: the server answered, so it is not failing, but it
-%% stored nothing, so it proves no recovery either.
-guardian_charge(_Result, undefined, _Ticket, State) ->
+%% success closes the endpoint, its failure reopens it). What is charged is narrower
+%% than for a notification, on purpose (guardian_breaker_result/2).
+guardian_charge(_Result, undefined, _Ticket, _Tried, State) ->
     State;
-guardian_charge(Result, Info, Ticket, State) ->
+guardian_charge(Result, Info, Ticket, Tried, State) ->
     Require = case Ticket of
                   none -> closed;
                   _    -> half_open
               end,
-    charge_info(guardian_breaker_result(Result), Info, Require, State).
+    charge_info(guardian_breaker_result(Result, Tried), Info, Require, State).
 
-guardian_breaker_result({ok, #{acknowledged := false}}) -> unacknowledged;
-guardian_breaker_result({error, too_many_streams})      -> {local_error, too_many_streams};
-guardian_breaker_result(Result)                         -> Result.
+%% What a Guardian result says about the ENDPOINT. A frame is whatever an agent sent, so
+%% what one frame can provoke must not open the breaker every other call shares:
+%%   charged        a success; no connection, a lost connection or a client exception;
+%%                  a timeout, on the entry's first send only
+%%   not charged    an answered gRPC status of any kind (the endpoint answered, whatever
+%%                  it thinks of this frame: a notification charges these, a Guardian
+%%                  forward does not), acknowledged=false, a stream-limit refusal, a
+%%                  local fault, and a timeout of an entry that was sent and failed
+%%                  before (a frame that times out every time on a healthy endpoint
+%%                  could otherwise open its breaker on a node with nothing else
+%%                  succeeding; a dead endpoint times out many entries once each, and
+%%                  opens)
+%% A result that is not charged is given as `unacknowledged', which record_result/3
+%% leaves the breaker untouched for (no failure, no recovery) while the probe token the
+%% call held is still given back.
+guardian_breaker_result({ok, #{acknowledged := false}}, _Tried) ->
+    unacknowledged;
+guardian_breaker_result({error, too_many_streams}, _Tried) ->
+    {local_error, too_many_streams};
+guardian_breaker_result({error, {?GRPC_STATUS_BIN_DEADLINE_EXCEEDED, _}} = Result, Tried) ->
+    first_send_only(Result, Tried);
+guardian_breaker_result({error, {internal, _}} = Result, Tried) ->
+    %% The shape classify_rpc/4 gives a transport failure or an exception of the client.
+    case classify_guardian_result(Result) of
+        {retry, timeout, _} -> first_send_only(Result, Tried);
+        _                   -> Result
+    end;
+guardian_breaker_result({error, {connection_lost, _}} = Result, _Tried) ->
+    Result;
+guardian_breaker_result({error, {Status, _Message}}, _Tried) when is_binary(Status) ->
+    unacknowledged;
+guardian_breaker_result(Result, _Tried) ->
+    Result.
+
+first_send_only(Result, 0)      -> Result;
+first_send_only(_Result, _Tried) -> unacknowledged.
 
 %% One send on its own monitored worker, planned like every upstream call
 %% (do_rpc/6): it goes to an endpoint whose breaker is closed and never fails over (a
@@ -4396,8 +4436,8 @@ guardian_breaker_result(Result)                         -> Result.
 %% opens and none after. A probe (Ticket) goes to its half_open endpoint alone. The
 %% worker reports its result and what it knows of its endpoints to this process (sent
 %% before it exits, so ahead of its DOWN); the message never carries the frame.
-spawn_guardian(AgentId, Seq, Attempts, Frame, Ticket, #state{guardian_pids = GPids,
-                                                             eps = Eps} = State) ->
+spawn_guardian(AgentId, Seq, Attempts, Frame, Ticket, Tried,
+               #state{guardian_pids = GPids, eps = Eps} = State) ->
     Server = self(),
     Timeout = rpc_timeout(),
     Snap = snap_of(State),
@@ -4421,7 +4461,8 @@ spawn_guardian(AgentId, Seq, Attempts, Frame, Ticket, #state{guardian_pids = GPi
     end),
     TRef = erlang:start_timer(Timeout + ?GUARDIAN_DEADLINE_MARGIN_MS, Server,
                               {guardian_deadline, Pid}),
-    State#state{guardian_pids = GPids#{Pid => {AgentId, Seq, Attempts, false, TRef, Ticket}}}.
+    State#state{guardian_pids = GPids#{Pid => {AgentId, Seq, Attempts, false, TRef, Ticket,
+                                               Tried}}}.
 
 %% How a Guardian forward's result decides its entry (the module doc's table):
 %%   delivered              the server took it

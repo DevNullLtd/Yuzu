@@ -59,6 +59,12 @@ guardian_forward_test_() ->
        {timeout, 60, fun half_open_has_one_in_flight/0}},
       {"CH-1 (UP-1): one dead endpoint of two opens its own breaker, the healthy one keeps delivering, the window holds",
        {timeout, 60, fun dead_endpoint_does_not_starve_the_drain/0}},
+      {"one agent's frame answered with an error status, again and again, leaves the breaker closed",
+       {timeout, 60, fun answered_poison_leaves_the_breaker_closed/0}},
+      {"a frame that times out on every try is charged to the breaker once, not once per try",
+       {timeout, 60, fun repeated_timeout_is_charged_once/0}},
+      {"a real dead endpoint still opens its breaker: failures of distinct events, one send each",
+       {timeout, 60, fun dead_endpoint_still_opens/0}},
       {"UP-1: with no healthy endpoint left, a timeout still halves the window",
        {timeout, 60, fun timeout_with_no_healthy_sibling_halves/0}},
       {"a closed breaker drains what an open one held",
@@ -619,6 +625,45 @@ dead_endpoint_does_not_starve_the_drain() ->
     ?assertEqual([?MAX_INFLIGHT], lists:usort(Wins)),
     ?assertEqual(?MAX_INFLIGHT, up_get(gwin)),
     assert_balanced().
+
+%% A frame is agent content: whatever status the server answers it with, repeated, no
+%% heartbeat or other call to reset the count, the endpoint answered and stays closed.
+answered_poison_leaves_the_breaker_closed() ->
+    behave(fun(_N, A, _F) ->
+               case A of
+                   <<"agent-1">> -> {error, {<<"13">>, <<"internal">>}, #{}};
+                   <<"agent-2">> -> {error, {<<"14">>, <<"unavailable">>}, #{}};
+                   <<"agent-3">> -> {error, {<<"8">>, <<"exhausted">>}, #{}};
+                   <<"agent-4">> -> {error, {<<"2">>, <<"unknown">>}, #{}}
+               end
+           end),
+    [fwd(agent(I), I) || I <- lists:seq(1, 4)],
+    %% five rounds of four answered errors each: twenty, past the threshold of 3
+    [begin
+         await(fun() -> calls() >= 4 * K end),
+         expedite()
+     end || K <- lists:seq(1, 5)],
+    ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
+    ?assertEqual(0, c(forward_delivered)),
+    ?assertEqual(4, held()).
+
+%% A frame that times out on every try, on a healthy endpoint with nothing else
+%% succeeding: its first send is charged, its retries are not, so it cannot reach the
+%% threshold (3 here). Real backoff between tries.
+repeated_timeout_is_charged_once() ->
+    behave(fun(_, _, _) -> timeout_answer() end),
+    fwd(agent(1), 1),
+    await(fun() -> c(forward_retried, timeout) >= 5 end),
+    ?assertEqual(closed, yuzu_gw_upstream:circuit_state()).
+
+%% The same failures spread over distinct events (one send each, as a dead endpoint
+%% gives) are charged and open the breaker, by timeout and by lost connection.
+dead_endpoint_still_opens() ->
+    behave(fun(_, _, _) -> timeout_answer() end),
+    [fwd(agent(I), I) || I <- lists:seq(1, 3)],
+    await(fun() -> yuzu_gw_upstream:circuit_state() =:= open end),
+    ?assertEqual(3, c(forward_retried, timeout)),
+    ?assertEqual(open, yuzu_gw_upstream:circuit_state()).
 
 %% The window is cut for a timeout only when it says something about the server as a
 %% whole: with the sibling endpoint not closed (here open) a timeout halves it.
