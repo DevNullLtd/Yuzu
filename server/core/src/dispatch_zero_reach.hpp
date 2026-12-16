@@ -105,14 +105,24 @@
 //     server.cpp's legacy forward read none: `/api/command` builds the command itself and answers
 //     its denial from that build step, through the same wording. See
 //     `ConfinedDispatchOutcome::denied`.
-//   - four-eyes refusal then a stop (#6498): when a retryable refusal (`four_eyes_state_unknown`)
-//     is followed by the run's 60 second deadline or a server shutdown before the step's retry is
-//     sent, workflow_routes.cpp's workflow execute route answers the refusal (with a
-//     `(run stopped: ...)` note on its `denied` row), while the shared REST v1 / MCP sequence
-//     (`workflow_execute.cpp`) answers `deadline_exceeded` or `server_shutdown`. Both write the
-//     step's `denied (late)` row. The legacy tracker forgets a refusal only when a later
-//     attempt reaches the dispatch callback, the sequence judges by the last attempt the engine
-//     announced.
+//   - four-eyes refusal then a stop (#6498): only the retryable refusal
+//     (`four_eyes_state_unknown`) meets this, and the answer depends on where the stop lands.
+//     workflow_routes.cpp's workflow execute route answers the refusal in every case, with a
+//     `(run stopped: ...)` note on its `denied` row. The shared REST v1 / MCP sequence
+//     (`workflow_execute.cpp`) judges by the last attempt the engine announced:
+//       * The deadline always lands, and a shutdown can land, as the next attempt starts. The
+//         engine announces that attempt, then refuses it (`stop_before_attempt`), so the refusal
+//         is no longer the last attempt: the answer is the stop, `deadline_exceeded` or
+//         `server_shutdown` (`interrupted`).
+//       * A shutdown can also land DURING the retry wait. The engine records it
+//         (`end_retry`) and announces nothing more, so the refusal is still the last attempt and
+//         the run is `aborted`. With something sent the answer is `aborted` with reason
+//         `server_shutdown` (the shutdown outranks the refusal's token); with nothing sent it is
+//         `no_agents_reached` with the refusal's token as its reason.
+//     REST v1 and MCP write the step's `denied (late)` row, once, in every case; the legacy
+//     route writes one end-of-run `denied` row for the refusal that stands, with the stop note.
+//     The legacy tracker forgets a refusal only when a later attempt reaches the dispatch
+//     callback, so it answers the refusal in both timings.
 
 #include "dispatch_confined_arms.hpp"
 #include "dispatch_denial.hpp" // DispatchDenialClass, dispatch_denial_class, denial_http_status

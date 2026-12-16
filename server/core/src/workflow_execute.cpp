@@ -1226,11 +1226,14 @@ struct RunProgress {
     /// The four-eyes refusal each step's send last ended on: the attempt it was made on and its
     /// token (the last refusal of an attempt wins, as the engine's own `refusal_stop` does). A
     /// step is audited once however many attempts it took (a refused `four_eyes_state_unknown`
-    /// is retried), and its `denied` row names the step's FIRST refusal. `late_denied` is judged from this
-    /// after the run: only a refusal the step's LAST announced attempt ended on counts, so when a
-    /// later attempt failed for another cause, or the run's deadline or a shutdown stopped it before
-    /// it was made (the engine announces an attempt first), the refusal no longer counts: the run is
-    /// not a four-eyes stop, and the step's `denied` row stays on the record.
+    /// is retried), and its `denied` row names the step's FIRST refusal. `late_denied` is judged
+    /// from this after the run: only a refusal the step's LAST announced attempt ended on counts.
+    /// So when a later attempt failed for another cause, or the run's deadline, or a shutdown
+    /// caught as the next attempt starts, stopped it before it was made (the engine announces an
+    /// attempt first), the refusal no longer counts: the run is not a four-eyes stop, and the
+    /// step's `denied` row stays on the record. A shutdown that lands DURING the retry wait
+    /// announces no further attempt, so the refusal still counts: the run is `aborted`, answered
+    /// as `server_shutdown` when something was sent and by the refusal's token when not.
     struct FourEyesLast {
         int attempt{1};
         std::string token;
@@ -1513,8 +1516,10 @@ WorkflowExecuteOutcome drive_run(const WorkflowExecutePorts& ports, const Workfl
     // step ENDED on, as the engine judges it (`refusal_stop`, reset every attempt): the step's last
     // announced attempt was the refused one, and it reached nobody. A retried
     // `four_eyes_state_unknown` that then succeeded, or then failed for another cause, or that the
-    // run's deadline stopped before the retry was made, is still audited above, but the run is not
-    // judged a four-eyes stop. The first such step names the stop (`four_eyes_stop`).
+    // run's deadline, or a shutdown caught as the next attempt starts, stopped before the retry was
+    // made, is still audited above, but the run is not judged a four-eyes stop. A shutdown during
+    // the retry wait leaves the refusal as the last announced attempt, so it is one. The first
+    // such step names the stop (`four_eyes_stop`).
     std::string four_eyes_stop;
     if (!progress.four_eyes_last.empty()) {
         for (const auto& f : workflow_step_finals(notes, progress.attempts)) {

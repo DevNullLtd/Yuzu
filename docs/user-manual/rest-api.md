@@ -8532,7 +8532,7 @@ its `attempt` number, and the closing audit row is a `success`). A step the engi
 rule classifies a repeat of the key, so the replay says `completed` for a retried-to-success run and
 `partial` for the continue case.
 
-If a step is refused `four_eyes_state_unknown` and the run's 60 second deadline or a server shutdown stops the run before the step's retry is sent, this route answers the stop (`deadline_exceeded`, or `interrupted` with `server_shutdown`), not the refusal; the dashboard route `POST /api/workflows/{id}/execute` answers the refusal there. The step's `denied` audit row for the refusal is written either way.
+If a step is refused `four_eyes_state_unknown` (the one four-eyes refusal that is retried) and the run is stopped before the retry is sent, the answer depends on where the stop lands. The 60 second deadline, and a server shutdown caught as the next attempt starts, are answered as the stop (`deadline_exceeded`, or `interrupted` with `server_shutdown`), not the refusal. A server shutdown that lands during the retry wait leaves the refusal as the step's last attempt, so the run is `aborted`: with something sent the `202` carries `data.status` `aborted` and `data.reason` `server_shutdown`, and with nothing sent the answer is the `503` nothing-reached answer with `error.reason` `four_eyes_state_unknown`. The dashboard route `POST /api/workflows/{id}/execute` answers the refusal in every case. The step's `denied` audit row for the refusal is written in every case.
 
 **Nothing reached `503`:** if the run started but no step reached any agent, the answer is `503`
 with `error.reason` and `error.execution_id` (the run exists and is readable). The reasons are
