@@ -1,4 +1,4 @@
-captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-14 · interactive user (elevated) · leg-hash 0292fd23bb7c
+captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-14 · interactive user (elevated) · leg-hash 6a1345b55131
 == action=search root=C:\yuzu-dev\yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
 match|/C:/yuzu-dev/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|342805ea2805abc4:0073000000093a1e|2|1797275426|system
 extents|342805ea2805abc4:0073000000093a1e|ok|1|0:0:2:resident
@@ -14,4 +14,139 @@ search|ok|none|windows_upcase_v1|seq=0|q=4efbf165|links_skipped=0
 coverage|partial|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=all
 search|failed|unsupported|-|seq=0|q=-|links_skipped=0
 [result_status] UNAVAILABLE / UNKNOWN / files:unsupported
+== action=exists path=C:\Windows\System32\drivers\etc\hosts
+exists|true
+type|file
+size|1405
+[result_status] UNDECLARED / UNKNOWN / 
 
+== action=list_dir path=C:\Windows\System32\drivers\etc
+entry|hosts|file|1405
+entry|hosts.ics|file|444
+entry|lmhosts.sam|file|3683
+entry|networks|file|407
+entry|protocol|file|1358
+entry|services|file|17635
+[result_status] UNDECLARED / UNKNOWN / 
+
+== action=file_hash path=C:\Windows\System32\drivers\etc\hosts
+hash|9321feab332edbba521c7ea3eb978d9844cb4f62a4730dab9cf60fb79649037d
+algorithm|sha256
+size|1405
+[result_status] UNDECLARED / UNKNOWN / 
+
+== action=create_temp
+path|C:\WINDOWS\TEMP\yuzu-391d5e4c88ea2e641a93b5dd96849117.tmp
+persist|true
+[result_status] UNDECLARED / UNKNOWN / 
+
+== action=create_temp_dir
+path|C:\WINDOWS\TEMP\yuzu-41a05a87a8d5aae48423ac53334d0429
+persist|true
+[result_status] UNDECLARED / UNKNOWN / 
+
+== action=read path=C:\Windows\System32\drivers\etc\hosts
+line|1|﻿# Copyright (c) 1993-2009 Microsoft Corp.
+line|2|#
+line|3|# This is a sample HOSTS file used by Microsoft TCP/IP for Windows.
+line|4|#
+line|5|# This file contains the mappings of IP addresses to host names. Each
+line|6|# entry should be kept on an individual line. The IP address should
+line|7|# be placed in the first column followed by the corresponding host name.
+line|8|# The IP address and the host name should be separated by at least one
+line|9|# space.
+line|10|#
+line|11|# Additionally, comments (such as these) may be inserted on individual
+line|12|# lines or following the machine name denoted by a '#' symbol.
+line|13|#
+line|14|# For example:
+line|15|#
+line|16|#      102.54.94.97     rhino.acme.com          # source server
+line|17|#       38.25.63.10     x.acme.com              # x client host
+line|18|
+line|19|# localhost name resolution is handled within DNS itself.
+line|20|#	127.0.0.1       localhost
+line|21|#	::1             localhost
+line|22|# Added by Docker Desktop
+line|23|203.0.113.131 host.docker.internal
+line|24|203.0.113.131 gateway.docker.internal
+line|25|# To allow the same kube context to work on the host and the container:
+line|26|127.0.0.1 kubernetes.docker.internal
+line|27|# End of section
+line|28|# TailscaleHostsSectionStart
+line|29|# This section contains MagicDNS entries for Tailscale.
+line|30|# Do not edit this section manually.
+line|31|
+line|32|198.51.100.77 workstation1.tail0a0a0a.ts.net. workstation1
+line|33|198.51.100.37 mobile1.tail0a0a0a.ts.net. mobile1
+line|34|198.51.100.98 laptop1.tail0a0a0a.ts.net. laptop1
+line|35|198.51.100.121 buildhost1.tail0a0a0a.ts.net. buildhost1
+line|36|
+line|37|# TailscaleHostsSectionEnd
+total_lines|37
+file_size|1405
+[result_status] UNDECLARED / UNKNOWN / 
+
+== action=get_acl path=C:\WINDOWS\TEMP\yuzu_acl_599f97e1\cond.txt
+sddl|O:BAD:PAI(XA;;FA;;;WD;(Member_of {SID(BA)}))
+control|protected,auto_inherited
+ace|allow_conditional|\Everyone|0x001f01ff|-
+[result_status] UNDECLARED / UNKNOWN / 
+
+== action=get_signature path=C:\Windows\System32\notepad.exe
+signature_status|unsigned
+[result_status] UNDECLARED / UNKNOWN / 
+
+== action=find_by_hash directory=C:\Windows\System32\drivers\etc sha256=031da282a9436540be78beab34801f32c1429491e881838b0ddf4f8c16e122cc
+match|C:\Windows\System32\drivers\etc\hosts|1224
+matches_found|1
+[result_status] UNDECLARED / UNKNOWN / 
+
+== action=search_dir root=C:\Windows\System32\drivers\etc pattern=*hosts* match_type=both
+result|C:\Windows\System32\drivers\etc\hosts|file
+result|C:\Windows\System32\drivers\etc\hosts.ics|file
+result|C:\Windows\System32\drivers\etc\lmhosts.sam|file
+total_matches|3
+[result_status] UNDECLARED / UNKNOWN / 
+
+== action=get_version_info path=C:\Windows\System32\notepad.exe
+file_version|6.2.26100.9278
+product_version|10.0.26100.9278
+company_name|Microsoft Corporation
+file_description|Notepad
+internal_name|Notepad
+original_filename|NOTEPAD.EXE.MUI
+product_name|Microsoft® Windows® Operating System
+legal_copyright|© Microsoft Corporation. All rights reserved.
+[result_status] UNDECLARED / UNKNOWN / 
+
+== action=search_content path=C:\Windows\System32\drivers\etc\hosts pattern=localhost
+match|19|# localhost name resolution is handled within DNS itself.
+match|20|#	127.0.0.1       localhost
+match|21|#	::1             localhost
+total_matches|3
+[result_status] UNDECLARED / UNKNOWN / 
+
+== action=replace path=C:\WINDOWS\TEMP\yuzu_capture_599f97e1\yuzu_capture_tmp.txt search=yuzu-capture replace=yuzu-replaced
+replacements_made|1
+file_size_before|24
+file_size_after|12
+[result_status] UNDECLARED / UNKNOWN / 
+
+== action=write_content path=C:\WINDOWS\TEMP\yuzu_capture_599f97e1\yuzu_capture_tmp.txt content="yuzu-capture written" overwrite=true
+status|ok
+bytes_written|20
+path|C:\Windows\Temp\yuzu_capture_599f97e1\yuzu_capture_tmp.txt
+[result_status] UNDECLARED / UNKNOWN / 
+
+== action=append path=C:\WINDOWS\TEMP\yuzu_capture_599f97e1\yuzu_capture_tmp.txt content="yuzu-capture appended"
+status|ok
+bytes_appended|22
+total_size|20
+[result_status] UNDECLARED / UNKNOWN / 
+
+== action=delete_lines path=C:\WINDOWS\TEMP\yuzu_capture_599f97e1\yuzu_capture_tmp.txt start_line=1 end_line=1
+lines_deleted|1
+total_lines_before|2
+total_lines_after|1
+[result_status] UNDECLARED / UNKNOWN / 

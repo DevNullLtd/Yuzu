@@ -25,7 +25,6 @@ export const PLUGIN_ENTRIES = [
   { file: 'agents/plugins/example/README', slug: 'plugins/example', title: 'example' },
   { file: 'agents/plugins/execution_artifacts/README', slug: 'plugins/execution_artifacts', title: 'execution_artifacts' },
   { file: 'agents/plugins/files/README', slug: 'plugins/files', title: 'files' },
-  { file: 'agents/plugins/filesystem/README', slug: 'plugins/filesystem', title: 'filesystem' },
   { file: 'agents/plugins/filesystem_posture/README', slug: 'plugins/filesystem_posture', title: 'filesystem_posture' },
   { file: 'agents/plugins/firewall/README', slug: 'plugins/firewall', title: 'firewall' },
   { file: 'agents/plugins/firmware_posture/README', slug: 'plugins/firmware_posture', title: 'firmware_posture' },
