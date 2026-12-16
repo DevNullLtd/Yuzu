@@ -187,6 +187,8 @@ WIN_NUL = re.compile(r'\bCreateFileW\s*\(\s*L"NUL"\s*,\s*0\s*,')
 WIN_CAP = re.compile(r"\bProbeLane\s*<\s*WinProbeJob\s*>\s*lane\s*\{\s*g_probe_registry\s*,\s*"
                      r"kMaxParkedDescriptorProbes\s*\}")
 WIN_CAP_VALUE = re.compile(r"\bkMaxParkedDescriptorProbes\s*=\s*32\s*;")
+# The stall wait of the ADR (D5).
+WIN_STALL_VALUE = re.compile(r"\bkDescriptorProbeStall\s*\{\s*250\s*\}\s*;")
 # A running process leaves its exit time unwritten.
 WIN_ZEROED = re.compile(r"\bFILETIME\s+created\s*\{\s*\}\s*,\s*exited\s*\{\s*\}")
 # Both are read after the process snapshot, before any process is opened.
@@ -234,6 +236,7 @@ def win_findings(win: str) -> list[str]:
     once(WIN_REGISTRY, "the probe registry is never destroyed (bound through *new)")
     once(WIN_CAP, "the listing's one lane takes the parked cap")
     once(WIN_CAP_VALUE, "the parked cap is 32")
+    once(WIN_STALL_VALUE, "the stall wait is 250 ms")
     once(WIN_ZEROED, "the exit time is zeroed before an identity sample")
     if not WIN_ORDER.search(ident):
         out.append(f"{WIN_TU}: the endpoint tables and the handle snapshot follow the process snapshot")
@@ -309,6 +312,18 @@ def win_self_check(win: str) -> list[str]:
             ("a lane without the cap", swap("g_probe_registry, kMaxParkedDescriptorProbes", "g_probe_registry, 4096"),
              "takes the parked cap"),
             ("another cap", swap("DescriptorProbes = 32", "DescriptorProbes = 4096"), "cap is 32"),
+            ("another stall", swap("ProbeStall{250}", "ProbeStall{5000}"), "stall wait is 250"),
+            ("the snapshot class as a number",
+             swap("nt.system(kSystemExtendedHandleInformation,", "nt.system(64,"), "names that class"),
+            ("a device control", add("DeviceIoControl(h, 1, 0, 0, 0, 0, 0, 0);"), "names DeviceIoControl"),
+            ("a file write", add("WriteFile(h, b, n, &w, 0);"), "names WriteFile"),
+            ("a thread suspended", add("SuspendThread(t);"), "names SuspendThread"),
+            ("a process kill", add("TerminateProcess(p, 0);"), "names TerminateProcess"),
+            ("a token opened", add("OpenProcessToken(p, 0, &t);"), "names OpenProcessToken"),
+            ("a privilege looked up", add("LookupPrivilegeValueW(0, n, &l);"), "names LookupPrivilegeValueW"),
+            ("a thread token", add("SetThreadToken(&t, token);"), "names SetThreadToken"),
+            ("an impersonation", add("ImpersonateLoggedOnUser(t);"), "names ImpersonateLoggedOnUser"),
+            ("a hand release", add("close_handle_(raw);"), "names close_handle_("),
             ("an unzeroed exit time", swap("exited{},", "exited,"), "is zeroed"),
             ("no endpoint tables after the processes", swap("tables = read_endpoint_tables()", "tables = no_tables"),
              "follow the process snapshot"),
@@ -701,6 +716,8 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
             errs.append(f"self-check: did not flag the shared mutant: {name}")
     for name, text, expected in (
             ("a plugin spelling the seam", "auto r = read_open_descriptors_for_test(d, f);",
+             "a plugin names the test seam"),
+            ("a plugin spelling the parked count", "auto n = parked_descriptor_probes_for_test(w);",
              "a plugin names the test seam"),
             ("a plugin including the seam", '#include "open_descriptor_read_seam.hpp"',
              "a plugin names the test seam"),
