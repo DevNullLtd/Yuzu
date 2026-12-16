@@ -60,8 +60,8 @@ namespace sh = yuzu::shared;
 
 using KernelHandle = ScopedWinHandle<&close_handle_>;
 
-/// From the measured listing of one busy host: healthy queries took up to 136 ms and 22 handles
-/// never answered (docs/adr/3012-open-descriptors-of-a-process.md D5).
+/// From one measured host: answered queries took up to 136 ms and 22 objects did not answer
+/// (docs/adr/3012-open-descriptors-of-a-process.md D5).
 constexpr std::chrono::milliseconds kDescriptorProbeStall{250};
 constexpr std::size_t kMaxParkedDescriptorProbes = 32;
 static_assert(kDescriptorProbeStall < kOpenDescriptorsDeadline - kOpenDescriptorsDeadline / 4,
