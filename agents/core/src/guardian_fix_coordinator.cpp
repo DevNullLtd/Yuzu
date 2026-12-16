@@ -1129,7 +1129,6 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
 
     /// May this rule write now? Sets the wake a refusal needs.
     bool admit(const std::string& rule_id, Rule& r, TimePoint now) {
-        r.refused = false; // asked only of a rule nothing holds back
         if (!enabled.load()) {
             r.act_on_next_drift = true;
             return false;
@@ -1145,6 +1144,8 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         r.wake_at.reset();
         if (!dec.remediate)
             log_withheld(rule_id, dec.gave_up);
+        if (dec.remediate)
+            r.refused = false; // a write is going ahead: nothing holds this rule back
         if (dec.next_wake_ms)
             r.wake_at =
                 now + std::chrono::milliseconds{static_cast<std::int64_t>(std::min(
