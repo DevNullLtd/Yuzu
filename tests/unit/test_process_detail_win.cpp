@@ -476,6 +476,7 @@ TEST_CASE("format_sid: an authority of 2^32 or more is written in hex", "[proces
     const auto text = format_sid(longest);
     REQUIRE(text.has_value());
     CHECK(text->size() == 183);
+    CHECK(text->starts_with("S-1-0xffffffffffff-4294967295-"));
 }
 
 TEST_CASE("format_sid: bytes that are not exactly one SID are refused", "[process_detail][agent]") {
