@@ -52,8 +52,7 @@
 /// Authority, asked again on every tick (once per creator, however many of its jobs are active,
 /// except the approval cover, which is asked of each job that holds one, and the read that
 /// confirms a refused slice, which is asked for each refused job). Every answer is three-state:
-///   - stored rows are read only while the job's creator holds global
-///     Forensics:Read, and the job runs only while its creator is an
+///   - the job runs only while its creator is an
 ///     administrator or, for a job created under an approval, while that approval still covers it
 ///     (`Deps::approval_covers`, asked at every turn for the subject recomputed from the stored
 ///     row; it ends 24 hours after the ticket's first use, or with the approval's own lifetime,
@@ -265,8 +264,8 @@ public:
         /// and `cancel` answer `unavailable` as their first statement and a tick does nothing. The
         /// rows are the runner's, so every surface that reaches it inherits them:
         /// `file_search_job.create` and `file_search_job.cancel` (requested, denied, failure),
-        /// `file_search_job.end` (principal system), and the tick's `response.forensics.read` with
-        /// surface `job`. A `requested` row is written before its effect and fails closed (no row,
+        /// `file_search_job.end` (principal system). A `requested` row is written before its effect
+        /// and fails closed (no row,
         /// no effect); every other row is best effort or set-and-proceed, and a sink that cannot
         /// persist one counts it.
         std::function<bool(const AuditEvent&)> audit;
@@ -480,12 +479,7 @@ private:
     [[nodiscard]] bool turn(FileSearchJobStore::JobRow& job, Pass& pass);
     /// Reads and records the answers of the job's in-flight devices. False when the in-flight
     /// list could not be read (counted) or the pass ran out part-way; `spent` tells which.
-    /// `rows_read` is added the stored response rows the reads returned.
-    [[nodiscard]] bool collect(const FileSearchJobStore::JobRow& job, Pass& pass,
-                               std::size_t& rows_read);
-    /// The tick's `response.forensics.read` row for the stored rows one job turn read.
-    void audit_forensics_read(const FileSearchJobStore::JobRow& job, std::size_t rows,
-                              std::int64_t now);
+    [[nodiscard]] bool collect(const FileSearchJobStore::JobRow& job, Pass& pass);
     /// The trial verdict, then completion. True when the job is to end; nullopt when a read
     /// failed (counted), and the job is held. `trial` holds the job's trial rows, read only while
     /// it is on trial; completion is one existence probe, made only once it runs.

@@ -108,9 +108,8 @@ fsj::DeviceView view_of(const FileSearchJobStore::DeviceRow& d) {
 /// A creator's authority as a tick came to know it: definite answers only. An answer that could
 /// not be determined is never stored here; `Pass::authority_unavailable` holds the pass instead.
 struct Authority {
-    bool granted{false}; ///< global Forensics:Read
     /// The creator's administrator role, asked at the first job of this creator that runs on it
-    /// (a job under an approval never asks), and only after a grant.
+    /// (a job under an approval never asks).
     std::optional<bool> administrator;
 };
 
@@ -417,15 +416,6 @@ bool FileSearchJobRunner::finish(const FileSearchJobStore::JobRow& job, std::str
     return applied;
 }
 
-void FileSearchJobRunner::audit_forensics_read(const FileSearchJobStore::JobRow& job,
-                                               std::size_t rows, std::int64_t now) {
-    ForensicsServed served;
-    served.rows = rows;
-    served.plugins.emplace(kSliceCapability.plugin);
-    static_cast<void>(d_.audit(job_event(now, job.created_by, {}, kForensicsReadVerb, "success",
-                                         job.job_id, served.detail(ForensicsSurface::kJob))));
-}
-
 FileSearchJobRunner::Lookup FileSearchJobRunner::find_for(const std::string& job_id,
                                                           const std::string& actor) const {
     if (!d_.store || !d_.admin_for)
@@ -612,8 +602,8 @@ void FileSearchJobRunner::guarded(const std::string& job_id, const std::function
 }
 
 void FileSearchJobRunner::tick() {
-    if (!d_.store || !d_.store->is_open() || !d_.caller_for || !d_.dispatch || !d_.forensics_for ||
-        !d_.admin_for || !d_.read_chunks || !d_.audit || d_.should_stop())
+    if (!d_.store || !d_.store->is_open() || !d_.caller_for || !d_.dispatch || !d_.admin_for ||
+        !d_.read_chunks || !d_.audit || d_.should_stop())
         return;
     const int page_rows =
         d_.active_page_rows > 0 ? d_.active_page_rows : FileSearchJobStore::kActivePageRows;
@@ -669,26 +659,10 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
     guarded(job.job_id, [&] {
         if (pass.authority_unavailable)
             return; // held: an authority that could not answer is not asked again this tick
-        auto known = pass.authority.find(job.created_by);
-        if (known == pass.authority.end()) {
-            const ForensicsVisibility visible = d_.forensics_for(job.created_by);
-            if (!visible) {
-                pass.authority_unavailable = true;
-                return;
-            }
-            known =
-                pass.authority.emplace(job.created_by, Authority{.granted = !visible->has_value()})
-                    .first;
-        }
-        Authority& authority = known->second;
-        if (!authority.granted) {
-            finish(job, "failed", "forensics_read_denied", pass.now);
-            ended = true;
-            return;
-        }
+        Authority& authority = pass.authority[job.created_by];
         if (job.approval_id.empty()) {
-            // A job that runs on its creator's role: the administrator check follows a Forensics
-            // grant, and is asked once per creator per tick.
+            // A job that runs on its creator's role: the administrator check is asked once per
+            // creator per tick.
             if (!authority.administrator) {
                 const auto admin = d_.admin_for(job.created_by);
                 if (!admin) {
@@ -725,12 +699,7 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
                 return;
             }
         }
-        std::size_t rows_read = 0;
-        const bool collected = collect(job, pass, rows_read);
-        // The tick read stored Forensics rows for this job's creator: one row says so, in its own
-        // guarded call so that a sink that throws cannot end the turn.
-        if (rows_read > 0)
-            guarded(job.job_id, [&] { audit_forensics_read(job, rows_read, pass.now); });
+        const bool collected = collect(job, pass);
         if (spent(pass)) {
             cut = true; // a part-collected job gets no verdict
             return;
@@ -775,8 +744,7 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
     return whole;
 }
 
-bool FileSearchJobRunner::collect(const FileSearchJobStore::JobRow& job, Pass& pass,
-                                  std::size_t& rows_read) {
+bool FileSearchJobRunner::collect(const FileSearchJobStore::JobRow& job, Pass& pass) {
     const auto in_flight =
         d_.store->list_devices(job.job_id, fsj::to_token(fsj::DeviceState::in_flight),
                                static_cast<int>(fsj::kMaxInFlightSlices));
@@ -792,7 +760,6 @@ bool FileSearchJobRunner::collect(const FileSearchJobStore::JobRow& job, Pass& p
             store_failed(pass); // unreadable: no stall, asked again next tick
             continue;
         }
-        rows_read += read->chunks.size();
         std::vector<fsj::StoredChunk> chunks;
         chunks.reserve(read->chunks.size());
         for (const SliceChunk& c : read->chunks)

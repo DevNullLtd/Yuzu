@@ -1320,19 +1320,19 @@ TEST_CASE("FileSearchJobRunner: a turn the budget cuts is first in the next pass
         }
     };
 
-    fx.resolver_asked.clear();
+    fx.admin_asked.clear();
     fx.now += 1000;
     runner.tick();
     // B's answer was recorded, but its turn was cut before a verdict, and C was never reached.
-    CHECK(fx.resolver_asked == std::vector<std::string>{"alice", "bob"});
+    CHECK(fx.admin_asked == std::vector<std::string>{"alice", "bob"});
     CHECK(fx.device(b, "b-1000").state == "done");
     CHECK(fx.job(b, "bob").status == "running");
 
     // The cut turn is first in the next pass, with the whole budget; C follows.
-    fx.resolver_asked.clear();
+    fx.admin_asked.clear();
     fx.now += 1000;
     runner.tick();
-    CHECK(fx.resolver_asked == std::vector<std::string>{"bob", "carol"});
+    CHECK(fx.admin_asked == std::vector<std::string>{"bob", "carol"});
     CHECK(fx.job(b, "bob").status == "complete");
     CHECK(fx.job(c, "carol").status == "running");
     CHECK(fx.job(a).status == "running");
@@ -1373,7 +1373,8 @@ TEST_CASE("FileSearchJobRunner: an oldest job that always spends the budget star
     CHECK(fx.job(oldest).status == "complete");
 }
 
-TEST_CASE("FileSearchJobRunner: a creator who loses Forensics:Read between passes is asked afresh",
+TEST_CASE("FileSearchJobRunner: a creator who stops being an administrator between passes is asked "
+          "afresh",
           "[pg][file_search_job]") {
     RunnerPg fx;
     fx.page_rows = 2;
@@ -1386,13 +1387,13 @@ TEST_CASE("FileSearchJobRunner: a creator who loses Forensics:Read between passe
     runner.tick(); // the first page: the first two jobs
     REQUIRE(fx.sent.size() == 2);
 
-    fx.visibility.insert_or_assign("alice", denied());
-    fx.resolver_asked.clear();
+    fx.admin.insert_or_assign("alice", not_admin());
+    fx.admin_asked.clear();
     fx.now += 1000;
     runner.tick(); // the second page: only the third job, asked afresh
-    CHECK(fx.resolver_asked == std::vector<std::string>{"alice"});
+    CHECK(fx.admin_asked == std::vector<std::string>{"alice"});
     CHECK(fx.job(jobs[2]).status == "failed");
-    CHECK(fx.job(jobs[2]).reason == "forensics_read_denied");
+    CHECK(fx.job(jobs[2]).reason == "creator_not_administrator");
     CHECK(fx.sent.size() == 2); // nothing was sent for it
     // The first two did nothing in that tick: nothing was asked of them, read or recorded.
     CHECK(fx.job(jobs[0]).status == "running");
@@ -1404,7 +1405,7 @@ TEST_CASE("FileSearchJobRunner: a creator who loses Forensics:Read between passe
     runner.tick(); // back at the oldest: the revocation is seen
     CHECK(fx.job(jobs[0]).status == "failed");
     CHECK(fx.job(jobs[1]).status == "failed");
-    CHECK(fx.job(jobs[0]).reason == "forensics_read_denied");
+    CHECK(fx.job(jobs[0]).reason == "creator_not_administrator");
 }
 
 TEST_CASE("FileSearchJobRunner: a creator's authority is asked once per tick, however many jobs",
@@ -1416,31 +1417,28 @@ TEST_CASE("FileSearchJobRunner: a creator's authority is asked once per tick, ho
     const auto second = fx.create(runner, agents(2, "b-"), "alice");
     fx.now += 1;
     const auto third = fx.create(runner, agents(2, "c-"), "bob");
-    fx.resolver_asked.clear(); // create() asked the resolver; only the tick is under test
+    fx.resolver_asked.clear(); // create() asked the resolver; the tick asks it nothing
     fx.admin_asked.clear();
     const std::vector<std::string> once_each{"alice", "bob"};
 
     SECTION("a grant") {
         runner.tick();
-        CHECK(fx.resolver_asked == once_each);
+        CHECK(fx.resolver_asked.empty());
         CHECK(fx.admin_asked == once_each);
         CHECK(fx.sent.size() == 6); // every job still had its turn
 
         // The answer lives for one tick: the next asks again, so a revocation is seen.
-        fx.resolver_asked.clear();
         fx.admin_asked.clear();
         fx.now += 1000;
         runner.tick();
-        CHECK(fx.resolver_asked == once_each);
         CHECK(fx.admin_asked == once_each);
     }
     SECTION("a refusal ends every job of that creator from one answer") {
-        fx.visibility.insert_or_assign("alice", denied());
+        fx.admin.insert_or_assign("alice", not_admin());
         runner.tick();
-        CHECK(fx.resolver_asked == once_each);
-        CHECK(fx.admin_asked == std::vector<std::string>{"bob"}); // not asked of a refused one
-        CHECK(fx.job(first).reason == "forensics_read_denied");
-        CHECK(fx.job(second).reason == "forensics_read_denied");
+        CHECK(fx.admin_asked == once_each);
+        CHECK(fx.job(first).reason == "creator_not_administrator");
+        CHECK(fx.job(second).reason == "creator_not_administrator");
         CHECK(fx.job(third, "bob").status == "running");
         CHECK(fx.sent.size() == 2);
     }
@@ -1835,28 +1833,26 @@ TEST_CASE("FileSearchJobRunner: a store that cannot list its active jobs holds t
 
 // ── authority ───────────────────────────────────────────────────────────────
 
-TEST_CASE("FileSearchJobRunner: a creator without Forensics:Read ends the job, no row read",
+TEST_CASE("FileSearchJobRunner: a creator with no Forensics:Read runs to an outcome, and no "
+          "response.forensics.read row is written",
           "[pg][file_search_job]") {
     RunnerPg fx;
     auto runner = fx.make_runner();
     const auto job = fx.create(runner, agents(3));
+    fx.visibility.insert_or_assign("alice", denied());
+    fx.resolver_asked.clear();
     runner.tick();
     REQUIRE(fx.in_flight() == 3);
+    for (const Sent& slice : fx.sent)
+        fx.answer(slice.execution_id, ok_answer(match_rows(0, 1)));
 
-    fx.visibility.insert_or_assign("alice", denied());
-    fx.admin_asked.clear();
     fx.now += 1000;
     runner.tick();
-    CHECK(fx.reads == 0);
-    CHECK(fx.admin_asked.empty()); // the administrator check follows a Forensics grant
-    CHECK(fx.job(job).status == "failed");
-    CHECK(fx.job(job).reason == "forensics_read_denied");
-    CHECK(fx.count_state(job, "unknown") == 3);
-    CHECK(fx.sent.size() == 3);
-
-    const auto refused = runner.create(spec(), agents(1), false, "alice");
-    REQUIRE_FALSE(refused.has_value());
-    CHECK(refused.error() == "forensics_read_required");
+    CHECK(fx.reads == 3);
+    CHECK(fx.resolver_asked.empty()); // the tick asks no Forensics grant
+    CHECK(fx.job(job).status == "complete");
+    CHECK(fx.count_state(job, "done") == 3);
+    CHECK(fx.audit_log.of("response.forensics.read").empty());
 }
 
 TEST_CASE("FileSearchJobRunner: a creator who is no longer an administrator ends the job",
@@ -1896,11 +1892,9 @@ TEST_CASE("FileSearchJobRunner: an unverifiable administrator holds every later 
     fx.admin.insert_or_assign("alice", admin_unavailable());
     fx.now += fsj::kSliceAnswerTimeoutMs + 1;
     fx.answer(fx.sent.front().execution_id, ok_answer(match_rows(0, 1)));
-    fx.resolver_asked.clear();
     fx.admin_asked.clear();
     runner.tick();
 
-    CHECK(fx.resolver_asked == std::vector<std::string>{"alice"});
     CHECK(fx.admin_asked == std::vector<std::string>{"alice"});
     CHECK(fx.reads == 0);
     CHECK(fx.sent.size() == 2);
@@ -1919,39 +1913,6 @@ TEST_CASE("FileSearchJobRunner: an unverifiable administrator holds every later 
     const auto answered = fx.device(held, fx.sent.front().agent_ids.front());
     CHECK(answered.state == "done");
     CHECK(answered.matches == 1);
-}
-
-TEST_CASE("FileSearchJobRunner: an unresolved creator holds every later job, asked once",
-          "[pg][file_search_job]") {
-    RunnerPg fx;
-    auto runner = fx.make_runner();
-    const auto held = fx.create(runner, agents(2), "alice");
-    runner.tick();
-    REQUIRE(fx.sent.size() == 2);
-    fx.now += 1;
-    const auto queued = fx.create(runner, agents(2), "bob"); // never dispatched yet
-
-    // Past the answer timeout, with one answer waiting. Only alice is unresolved: bob is held
-    // because nothing more is asked this tick.
-    fx.visibility.insert_or_assign("alice", unknown());
-    fx.now += fsj::kSliceAnswerTimeoutMs + 1;
-    fx.answer(fx.sent.front().execution_id, ok_answer(match_rows(0, 1)));
-    fx.resolver_asked.clear();
-    fx.admin_asked.clear();
-    runner.tick();
-
-    CHECK(fx.resolver_asked == std::vector<std::string>{"alice"});
-    CHECK(fx.admin_asked.empty()); // the administrator check follows a Forensics grant
-    CHECK(fx.reads == 0);
-    CHECK(fx.sent.size() == 2);
-    for (const auto& d : fx.devices(held)) {
-        CHECK(d.state == "in_flight");
-        CHECK(d.stalls == 0);
-        CHECK(d.matches == 0);
-    }
-    CHECK(fx.count_state(queued, "pending") == 2);
-    CHECK(fx.job(held).status == "running");
-    CHECK(fx.job(queued, "bob").status == "running");
 }
 
 // ── the stored answer, through the production read ──────────────────────────
@@ -2282,7 +2243,7 @@ TEST_CASE("FileSearchJobRunner: the job window ends a held job too", "[pg][file_
     };
     runner.tick();
 
-    fx.visibility.insert_or_assign("alice", unknown());
+    fx.admin.insert_or_assign("alice", admin_unavailable());
     fx.now = fx.job(job).deadline_at_ms;
     const auto sent_before = fx.sent.size();
     runner.tick();
@@ -2541,12 +2502,6 @@ TEST_CASE("FileSearchJobRunner: every end the tick decides is reported once, app
         fx.now += 1000;
         runner.tick();
         expect_end(job, "alice", "complete", "");
-    }
-    SECTION("a creator without Forensics:Read") {
-        const auto job = fx.create(runner, agents(2));
-        fx.visibility.insert_or_assign("alice", denied());
-        runner.tick();
-        expect_end(job, "alice", "failed", "forensics_read_denied");
     }
     SECTION("a creator who stopped being an administrator") {
         const auto job = fx.create(runner, agents(2));
@@ -2925,32 +2880,6 @@ TEST_CASE("FileSearchJobRunner writes a file_search_job.end row for an end that 
         CHECK_FALSE(fx.ends.front().applied);
         CHECK(fx.audit_log.of("file_search_job.end").empty());
     }
-}
-
-TEST_CASE("FileSearchJobRunner writes response.forensics.read with surface job for the rows a turn "
-          "read, and nothing for a turn that read none",
-          "[pg][file_search_job]") {
-    RunnerPg fx;
-    auto runner = fx.make_runner();
-    const auto job = fx.create(runner, agents(2));
-    runner.tick(); // dispatches; nothing is in flight yet when the turn collects
-    CHECK(fx.audit_log.of("response.forensics.read").empty());
-    fx.now += 1000;
-    runner.tick(); // reads each in-flight device and finds no stored row: still nothing to say
-    CHECK(fx.reads == 2);
-    CHECK(fx.audit_log.of("response.forensics.read").empty());
-
-    for (const Sent& slice : fx.sent)
-        fx.answer(slice.execution_id, ok_answer(match_rows(0, 1)));
-    fx.now += 1000;
-    runner.tick();
-    const auto reads = fx.audit_log.of("response.forensics.read");
-    REQUIRE(reads.size() == 1);
-    CHECK(reads.front().principal == "alice");
-    CHECK(reads.front().result == "success");
-    CHECK(reads.front().target_type == "FileSearchJob");
-    CHECK(reads.front().target_id == job);
-    CHECK(reads.front().detail == "forensics_rows=2 plugins=file_search surface=job");
 }
 
 TEST_CASE("FileSearchJobRunner: a background audit row that does not persist changes no job state",
@@ -3592,20 +3521,6 @@ TEST_CASE("FileSearchJobRunner: a job row changed in the database asks a differe
     CHECK(fx.job(job, "carol").status == "failed");
     CHECK(fx.job(job, "carol").reason == "approval_cover_ended");
     CHECK(fx.sent.size() == 3); // nothing new was sent for the changed spec
-}
-
-TEST_CASE("FileSearchJobRunner: Forensics denied ends a covered job before the cover is asked",
-          "[pg][file_search_job]") {
-    RunnerPg fx;
-    auto runner = fx.make_runner();
-    const auto job = *runner.create(spec(), agents(2), false, "carol", "ticket-1");
-    fx.cover_asked.clear(); // create() asked the cover; only the tick is under test
-    fx.visibility.insert_or_assign("carol", denied());
-    runner.tick();
-    CHECK(fx.cover_asked.empty());
-    CHECK(fx.job(job, "carol").status == "failed");
-    CHECK(fx.job(job, "carol").reason == "forensics_read_denied");
-    CHECK(fx.sent.empty());
 }
 
 TEST_CASE("FileSearchJobRunner: a job under an approval with no cover dependency is held",
