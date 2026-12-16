@@ -1286,7 +1286,7 @@ Each SBOM names its file and records its SHA-256, and lists the vcpkg libraries 
 
 ## ⚠️ Breaking: regex `replace` is limited to 64 KiB files, regex `search_content` skips long lines, and `ioc.check` accepts at most 100 domains
 
-**In short.** Affected: any script, instruction or agentic worker that runs `files.replace` with `regex=true` on a file over 64 KiB, relies on `files.search_content` with `regex=true` seeing every line, sends more than 100 `domains` to `ioc.check`, or reads Windows `ioc.check` domain results as clean (they can now be constrained, meaning unknown). Agents refuse or skip these as described below.
+**In short.** Affected: any script, instruction or agentic worker that runs `files.replace` with `regex=true` on a file over 64 KiB, relies on `files.search_content` with `regex=true` seeing every line, sends more than 100 `domains` to `ioc.check`, or reads Windows `ioc.check` domain results as clean (they can be constrained, meaning unknown). Agents refuse or skip these as described below.
 
 **What changed.**
 
