@@ -465,7 +465,7 @@ TEST_CASE("file_search request: a good request is normalised", "[file_search][fi
     CHECK(ok("/a", "files").query.kinds == fsr::Kinds::files);
     CHECK(ok("/a", "directories").query.kinds == fsr::Kinds::directories);
     CHECK(ok("/a", "both").query.kinds == fsr::Kinds::both);
-    CHECK(ok("/a").query.pattern.semantics_id() == "bytes");
+    CHECK(fsr::semantics_id(ok("/a").query.pattern) == "bytes");
     CHECK(ok("/a").cursor.empty());
 }
 

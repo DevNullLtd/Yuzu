@@ -200,7 +200,7 @@ struct WorkInput {
     std::function<std::vector<std::string>(const Unit&)> read_user_roots; // likewise; may be empty
     std::function<fsr::LoadReader()> make_load_reader;                   // likewise; may be empty
     fsr::LoadSignals load_latched{0}; // the signals busy at the last judgement, by value
-    fsr::Pattern pattern;
+    fsr::NameMatcher pattern;
     fsr::Kinds kinds{fsr::Kinds::files};
     std::optional<fsr::VersionFilter> version; // the request's filters: a header is read only when one is set
     std::string product;                       // lower-cased
@@ -380,7 +380,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         const NtfsConsider consider = [&in](std::string_view name, bool is_dir) {
             if (is_dir ? in.kinds == fsr::Kinds::files : in.kinds == fsr::Kinds::directories)
                 return fsr::Match::no;
-            return in.pattern.evaluate(name);
+            return fsr::evaluate(in.pattern, name);
         };
         // A path the NTFS source resolved was never walked: the walk's outcome for the folders on its way is
         // applied here, once per folder per slice. Each such label is the unit's mount point plus the resolved
@@ -612,7 +612,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     SliceResult out;
     const fsr::QueryHash qh = fsr::query_hash(req.query);
     Trailer trailer;
-    trailer.semantics = req.query.pattern.semantics_id();
+    trailer.semantics = fsr::semantics_id(req.query.pattern);
     trailer.query = query_prefix(qh);
     out.query = trailer.query;
 

@@ -11,14 +11,77 @@
 // else is `bad_regex`. Literals go through NameSemantics::canon, and under a rule that folds case
 // an ASCII letter in a literal or a class matches both cases.
 //
+// The limits, NameSemantics and the Match answer that both name matchers use are declared here
+// too: file_search_query.hpp includes this file for its Query.
+//
 // Pure C++ with no OS call and no I/O.
 #pragma once
 
-#include "file_search_query.hpp"
+#include "file_search_position.hpp"
+#include "wire_utf8.hpp"
 
+#include <algorithm>
 #include <bitset>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace yuzu::shared::file_search {
+
+// ---- what both name matchers share ----
+
+inline constexpr std::size_t kMaxPatternBytes = 128;
+// The assert below proves one thing only: a RAW name at the position bound (kMaxNameBytes, 765)
+// fits the matcher before it is canonicalised. It does not prove the canonical form fits, on any
+// OS: the macOS canonicaliser (normalisation and case folding) can expand a name, and the Windows
+// upper-casing sizes its result separately, with nothing checking that it keeps the length. A name
+// either one pushes past this cap is not_evaluated, which the walk records as a `name_too_long` gap
+// (agents/plugins/file_search/src/file_search_driver.hpp), never as a non-match. That gap is the
+// intended honest answer, pinned in test_file_search_query.cpp ("A canonicaliser that expands a
+// short name past the cap"); raising the cap only moves where the gap starts.
+inline constexpr std::size_t kMaxCanonicalNameBytes = 4 * 255;
+static_assert(kMaxCanonicalNameBytes >= kMaxNameBytes,
+              "a raw name a Position can hold must fit the matcher");
+
+/// The answer for one name: not_evaluated is neither a match nor a non-match (see
+/// Pattern::evaluate).
+enum class Match { no, yes, not_evaluated };
+
+using Canonicaliser = std::function<std::string(std::string_view)>;
+
+/// How names are compared: the id is bound into the query hash; canon maps both the pattern and
+/// every candidate name to the form that is compared byte for byte.
+/// CONTRACT: canon is pure, its id names exactly one behaviour, and it never writes a '*' or '?'
+/// its input did not hold; compile() checks the star and literal limits again on its output.
+struct NameSemantics {
+    std::string id;
+    Canonicaliser canon;
+};
+
+[[nodiscard]] inline NameSemantics byte_exact() {
+    return {"bytes", [](std::string_view s) { return std::string(s); }};
+}
+
+/// Folds A-Z to a-z and leaves every other byte alone. Full Unicode case folding and
+/// normalisation need OS services (ICU / CharLowerW / CFString), so an OS leg injects those as its
+/// own NameSemantics; this one is the portable floor.
+[[nodiscard]] inline NameSemantics ascii_case_fold() {
+    return {"ascii_fold", [](std::string_view s) {
+                std::string out(s);
+                for (auto& c : out)
+                    if (c >= 'A' && c <= 'Z')
+                        c = static_cast<char>(c - 'A' + 'a');
+                return out;
+            }};
+}
+
+// ---- the bounded regex ----
 
 inline constexpr std::size_t kMaxRegexProgram = 1024; ///< instructions, the accepting one included
 inline constexpr std::size_t kMaxRegexRepeat = 255;
@@ -429,7 +492,9 @@ public:
     }
 
     [[nodiscard]] std::size_t program_size() const noexcept { return program_.size(); }
-    [[nodiscard]] const std::string& source() const noexcept { return source_; }
+    /// What the query hash binds: the pattern as given (the program follows from it and the
+    /// semantics).
+    [[nodiscard]] const std::string& canonical() const noexcept { return source_; }
     [[nodiscard]] const std::string& semantics_id() const noexcept { return sem_id_; }
 
 private:

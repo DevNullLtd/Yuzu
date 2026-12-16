@@ -118,7 +118,8 @@ static_assert(kMaxRequestCursorBytes <= 64 * 1024,
               "could not be passed back on any surface");
 
 struct Request {
-    fsr::Query query;   // pattern (compiled), kinds, root (normalised), the optional version and product filters
+    fsr::Query
+        query; // name matcher (compiled), kinds, root (normalised), the optional filters and bounds
     std::string cursor; // empty for the first slice
     /// The server's `approval_binding` parameter for a first step it dispatched under an approval, else empty
     /// (an administrator, a job, a bundle). Set by the execute seam, never parsed from the caller's own
