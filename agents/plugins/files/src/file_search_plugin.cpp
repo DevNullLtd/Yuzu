@@ -223,12 +223,12 @@ void publish_heartbeat(const fs_plugin::SliceCounters& c) {
 /// reading judged busy.
 void log_slice(std::string_view action, const fs_plugin::SliceResult& r) {
     if (r.status == fs_plugin::Status::failed)
-        spdlog::warn("file_search: {} {} slice failed: {}", action, r.query, r.reason);
+        spdlog::warn("files: {} {} slice failed: {}", action, r.query, r.reason);
     else if (r.counters.budget_stops != 0)
-        spdlog::info("file_search: {} {} slice stopped at a budget: {}", action, r.query, r.reason);
+        spdlog::info("files: {} {} slice stopped at a budget: {}", action, r.query, r.reason);
     if (const std::string busy = fs_plugin::fsr::load_log_text(r.load, fs_plugin::to_token(r.status));
         !busy.empty())
-        spdlog::info("file_search: {} {} device busy, {}", action, r.query, busy);
+        spdlog::info("files: {} {} device busy, {}", action, r.query, busy);
 }
 
 void after_slice(const fs_plugin::SliceResult& r) {
@@ -275,7 +275,7 @@ void pin_anchor() noexcept {} // an address inside this module
 
 class FileSearchPlugin final : public yuzu::Plugin {
 public:
-    std::string_view name() const noexcept override { return "file_search"; }
+    std::string_view name() const noexcept override { return "files"; }
     std::string_view version() const noexcept override { return "1.0.0"; }
     std::string_view description() const noexcept override {
         return "On-demand, resumable search of the local disks by file or directory name, and on Linux where "
@@ -295,9 +295,11 @@ public:
 
     yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
         if (!pin_module())
-            return std::unexpected(yuzu::PluginError{1, "file_search: the plugin module could not be pinned"});
+            return std::unexpected(
+                yuzu::PluginError{1, "files: the plugin module could not be pinned"});
         if (!fs_plugin::init_cursor_key())
-            return std::unexpected(yuzu::PluginError{1, "file_search: the cursor key could not be drawn"});
+            return std::unexpected(
+                yuzu::PluginError{1, "files: the cursor key could not be drawn"});
         fs_plugin::clear_stop();
         const std::lock_guard<std::mutex> lock(g_heartbeat_mutex);
         g_plugin_ctx = ctx.raw();

@@ -1203,7 +1203,7 @@ agent_test_exe = executable(
                 pkg_inventory_plugin_lib,  # Wave 10 PR10.1-c
                 middleware_plugin_lib,  # SAM.2: test_middleware_local_dispatcher.cpp loads the real plugin by path
                 components_plugin_lib,  # SAM-16: test_components_local_dispatcher.cpp loads the real plugin by path
-                file_search_plugin_lib,  # test_file_search_local_dispatcher.cpp loads the real plugin by path
+                files_plugin_lib,  # test_file_search_local_dispatcher.cpp loads the real plugin by path
                 ],
 )
 # TWO agent tests are [tsan-heavy]: the #3848 concurrency soak against a BLOCKING Spark

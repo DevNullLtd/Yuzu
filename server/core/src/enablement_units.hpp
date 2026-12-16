@@ -242,7 +242,8 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"hardware", "drivers", kWin | kLin},
     {"hardware", "drivers_inventory", kWin | kLin},
     {"hardware", "system", kWin | kLin | kMac},
-    // swap: applicable on every leg. chassis/baseboard/machine_id: read on Windows and Linux, unsupported on macOS.
+    // swap: applicable on every leg. chassis/baseboard/machine_id: read on Windows and Linux,
+    // unsupported on macOS.
     {"hardware", "chassis", kWin | kLin},
     {"hardware", "baseboard", kWin | kLin},
     {"hardware", "swap", kWin | kLin | kMac},
@@ -353,11 +354,11 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"remote_access_audit", "list", kWin | kLin | kMac},
     // process_introspect: constrained on Linux, macOS and Windows (applicable on all three).
     {"process_introspect", "inspect", kWin | kLin | kMac},
-    // file_search: search is constrained on Linux, macOS and Windows; package_files is constrained on
+    // files: search is constrained on Linux, macOS and Windows; package_files is constrained on
     // Linux, and macOS and Windows are `planned` (applicable on all three: a planned leg is still
     // dispatchable and answers unsupported).
-    {"file_search", "search", kWin | kLin | kMac},
-    {"file_search", "package_files", kWin | kLin | kMac},
+    {"files", "search", kWin | kLin | kMac},
+    {"files", "package_files", kWin | kLin | kMac},
     // shares: Linux, Windows and macOS are all supported.
     {"shares", "list", kWin | kLin | kMac},
     {"software_actions", "list_upgradable", kWin | kLin | kMac},

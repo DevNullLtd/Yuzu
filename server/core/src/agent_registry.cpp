@@ -1158,7 +1158,9 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         // example
         {"example.ping", "Returns a 'pong' response"},
         {"example.echo", "Echoes back the supplied message parameter"},
-        {"example.secret_check", "Reports whether the secret named by the secret_ref parameter was delivered to this call, and its length; never the value (reference consumer of per-command secret delivery)"},
+        {"example.secret_check",
+         "Reports whether the secret named by the secret_ref parameter was delivered to this call, "
+         "and its length; never the value (reference consumer of per-command secret delivery)"},
         // update_source_trust
         {"update_source_trust.sources",
          "Package and update-source trust posture, facts only: Linux apt sources (one-line and "
@@ -1169,7 +1171,8 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"mgmt_posture.posture",
          "Management-plane posture, facts only: which plane controls the device (none/ad/ipa on "
          "Linux from sssd/ipa configuration as written), MDM enrolment on macOS; a refused read is "
-         "reported as permission_denied, never as not-joined; read-only, one bounded argv on macOS"},
+         "reported as permission_denied, never as not-joined; read-only, one bounded argv on "
+         "macOS"},
         {"shares.list",
          "Shares this host serves over SMB/NFS: name, path, ro/rw, anonymous access and a few "
          "flags, never ACLs or NFS client host lists; not the mapping/session observations echo "
@@ -1211,56 +1214,76 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "no_such_process* and pid_reused terminal, torn_read (Linux, Windows) retryable; "
          "permission_denied on macOS means a process of another account (a retry does not help "
          "unless the agent runs as root) and on Windows that the kernel refused the open"},
-        {"file_search.search",
+        {"files.search",
          "On-demand, resumable search of the local disks of one device under an absolute root, by "
          "leaf-name pattern: names, types, sizes, times and the extents of every matched file; "
-         "matched files are opened, and a bounded header read happens only when a version or product "
+         "matched files are opened, and a bounded header read happens only when a version or "
+         "product "
          "filter is present; no file content is returned or hashed. One call is one slice: "
          "repeat with the cursor row until a slice answers without one, and read the coverage row "
          "(an empty result is never confusable with a partial or failed one); a busy answer has "
-         "neither and does not end the search. The root is an absolute path, or on Windows a volume label "
-         "such as /C:, or * alone for every local volume of the device, at most 64 (on Linux and macOS it plans as /, and a "
+         "neither and does not end the search. The root is an absolute path, or on Windows a "
+         "volume label "
+         "such as /C:, or * alone for every local volume of the device, at most 64 (on Linux and "
+         "macOS it plans as /, and a "
          "container's overlay root is searched when every layer it names is a local directory; "
-         "a mount that is not searched has its own row, and snapshot (an APFS snapshot mounted away "
-         "from the root, a past state of a volume the search already covers: to search it, name its mount "
-         "point as the root) and volume_unreadable (a Windows volume that could not be queried: retry "
-         "once it answers; a volume still blocked from an earlier attempt is skipped until it returns) are "
+         "a mount that is not searched has its own row, and snapshot (an APFS snapshot mounted "
+         "away "
+         "from the root, a past state of a volume the search already covers: to search it, name "
+         "its mount "
+         "point as the root) and volume_unreadable (a Windows volume that could not be queried: "
+         "retry "
+         "once it answers; a volume still blocked from an earlier attempt is skipped until it "
+         "returns) are "
          "such rows; on Windows the listing "
          "and query of the volumes share one 10 second budget, and an overrun ends the slice with "
-         "mount_table_unreadable: search a volume by naming it as the root). The product filter is a name pattern "
-         "(* at most four times, and ?, ASCII case ignored) matched against the product name the file "
+         "mount_table_unreadable: search a volume by naming it as the root). The product filter is "
+         "a name pattern "
+         "(* at most four times, and ?, ASCII case ignored) matched against the product name the "
+         "file "
          "declares; a declared name over 256 bytes is a version_unreadable gap. "
          "Linux, macOS and "
-         "Windows (fixed volumes only; the product filter is Windows only; folders are walked, except that a whole-volume search by an elevated agent of an "
-         "NTFS volume, on a device with no seek penalty on a reported bus other than USB, FireWire, SD or MMC, reads "
-         "the volume's NTFS file records: matches then come in record order, not path order, names are listed "
-         "whatever the folders' access lists say only while SeBackupPrivilege is enabled on the agent's token, "
-         "what cannot be named is only counted, in gaps_dropped, and the pattern is matched against the one "
-         "name a file record carries, so a file is not found through another of its hard-link names and a "
-         "complete answer, empty or not, does not list a file whose only matching name is a hard link other "
+         "Windows (fixed volumes only; the product filter is Windows only; folders are walked, "
+         "except that a whole-volume search by an elevated agent of an "
+         "NTFS volume, on a device with no seek penalty on a reported bus other than USB, "
+         "FireWire, SD or MMC, reads "
+         "the volume's NTFS file records: matches then come in record order, not path order, names "
+         "are listed "
+         "whatever the folders' access lists say only while SeBackupPrivilege is enabled on the "
+         "agent's token, "
+         "what cannot be named is only counted, in gaps_dropped, and the pattern is matched "
+         "against the one "
+         "name a file record carries, so a file is not found through another of its hard-link "
+         "names and a "
+         "complete answer, empty or not, does not list a file whose only matching name is a hard "
+         "link other "
          "than its record's own name); "
-         "read-only, on by default, AdminOrApproval; stored results are "
-         "readable only with Forensics:Read; busy, device_busy (the device is under load: retry "
+         "read-only, on by default, AdminOrApproval; busy, device_busy (the device is under load: "
+         "retry "
          "after a pause with the same cursor, or with the new one when the answer carries one), "
          "timed_out, rejected, no_progress retryable "
-         "on the same cursor; source_changed (Windows: the same mounts, but the search now uses the other of the "
-         "walk and the file records) is retryable too: repeat the previous cursor after a pause; bad_cursor, "
-         "max_slices, mount_table_changed, ntfs_read_failed, bad_version, bad_product, filter_kinds, product_unsupported terminal; each slice "
+         "on the same cursor; source_changed (Windows: the same mounts, but the search now uses "
+         "the other of the "
+         "walk and the file records) is retryable too: repeat the previous cursor after a pause; "
+         "bad_cursor, "
+         "max_slices, mount_table_changed, ntfs_read_failed, bad_version, bad_product, "
+         "filter_kinds, product_unsupported terminal; each slice "
          "is its own dispatch, and a non-admin on the supervised MCP tier needs ONE approval "
          "for the whole search (the first slice spends it, later slices that carry the cursor "
          "ride it for 24 hours, or until the approval's 7-day lifetime ends, whichever comes "
          "first)"},
-        {"file_search.package_files",
+        {"files.package_files",
          "Where the files of one installed package are, from the dpkg and rpm databases of one "
          "device: the package's instances, then the size, time and extents of each listed regular "
          "file; files are opened and never read and no file content is read or hashed; links are "
          "counted, never followed (the merged-usr alias, accepted by its link text, aside). One "
          "package name per call; Linux only, macOS and Windows answer unsupported. A cut answer "
-         "names next_offset: repeat with offset and the answer's list digest (list_changed: restart "
+         "names next_offset: repeat with offset and the answer's list digest (list_changed: "
+         "restart "
          "at offset 0). Read the coverage row; each answer's verdict is its own. Read-only, on by "
          "default, "
-         "AdminOrApproval, one approval per call; stored results are readable only with "
-         "Forensics:Read; busy, device_busy, timed_out, rejected, internal_error, pkgdb:busy and any "
+         "AdminOrApproval, one approval per call; busy, device_busy, timed_out, rejected, "
+         "internal_error, pkgdb:busy and any "
          "<source>:timeout, <source>:locked or <source>:changed_during_read are retryable"},
         // status
         {"status.version", "Agent version, build number, and git commit hash"},
@@ -1282,15 +1305,34 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"hardware.memory", "Installed memory modules (DIMMs) with size and type"},
         {"hardware.disks", "Physical disk drives with size and media type"},
         {"hardware.drivers", "Installed device drivers with version, date, provider, class"},
-        {"hardware.chassis", "Chassis type, serial and asset tag (read on Windows and Linux; macOS has no public source and answers one unsupported status row)"},
-        {"hardware.baseboard", "Baseboard vendor, product and serial (read on Windows and Linux; macOS has no public source and answers one unsupported status row)"},
-        {"hardware.swap", "Swap devices and page files with total and used size (read on Windows, Linux and macOS; the macOS total is the swap allocated at the time of the read)"},
-        {"hardware.machine_id", "Fixed-label HMAC-SHA256 of the OS machine identifier, a stable pseudonym that is not secret from a holder of the raw id (read on Windows and Linux; macOS has no OS machine identifier beyond the hardware UUID and answers one unsupported status row)"},
+        {"hardware.chassis", "Chassis type, serial and asset tag (read on Windows and Linux; macOS "
+                             "has no public source and answers one unsupported status row)"},
+        {"hardware.baseboard",
+         "Baseboard vendor, product and serial (read on Windows and Linux; macOS has no public "
+         "source and answers one unsupported status row)"},
+        {"hardware.swap",
+         "Swap devices and page files with total and used size (read on Windows, Linux and macOS; "
+         "the macOS total is the swap allocated at the time of the read)"},
+        {"hardware.machine_id",
+         "Fixed-label HMAC-SHA256 of the OS machine identifier, a stable pseudonym that is not "
+         "secret from a holder of the raw id (read on Windows and Linux; macOS has no OS machine "
+         "identifier beyond the hardware UUID and answers one unsupported status row)"},
         // disk_actions
-        {"disk_actions.smart", "Per-physical-drive health: model, transport, media type and, where the OS exposes it, wear indicators"},
-        {"disk_actions.volumes", "Mapping between physical drives and the logical volumes they back, with mount points (block-device mounts only on Linux)"},
-        {"disk_actions.partitions", "Partitions of each physical disk with size, type and mount points (read on Windows via WMI: Win32_DiskPartition view, no Microsoft Reserved partition, drive letters only, unmeasured on dynamic disks/BitLocker/Storage Spaces; read on macOS via diskutil: internal physical disks only; read on Linux from /proc/self/mountinfo and /sys/class/block, with the filesystem type as the partition type)"},
-        {"disk_actions.topology", "LVM, md, multipath and APFS container layers above the physical disks (read on macOS: APFS containers on internal physical disks; read on Linux from sysfs, constrained: LVM, md and multipath layouts are not captured on real hardware; planned on Windows: one unsupported status row)"},
+        {"disk_actions.smart", "Per-physical-drive health: model, transport, media type and, where "
+                               "the OS exposes it, wear indicators"},
+        {"disk_actions.volumes", "Mapping between physical drives and the logical volumes they "
+                                 "back, with mount points (block-device mounts only on Linux)"},
+        {"disk_actions.partitions",
+         "Partitions of each physical disk with size, type and mount points (read on Windows via "
+         "WMI: Win32_DiskPartition view, no Microsoft Reserved partition, drive letters only, "
+         "unmeasured on dynamic disks/BitLocker/Storage Spaces; read on macOS via diskutil: "
+         "internal physical disks only; read on Linux from /proc/self/mountinfo and "
+         "/sys/class/block, with the filesystem type as the partition type)"},
+        {"disk_actions.topology",
+         "LVM, md, multipath and APFS container layers above the physical disks (read on macOS: "
+         "APFS containers on internal physical disks; read on Linux from sysfs, constrained: LVM, "
+         "md and multipath layouts are not captured on real hardware; planned on Windows: one "
+         "unsupported status row)"},
         // os_info
         {"os_info.os_name", "Full OS product name"},
         {"os_info.os_version", "OS version string"},
@@ -1325,7 +1367,8 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"registry.key_exists", "Check if a registry key exists"},
         {"registry.enumerate_keys", "List subkeys under a registry key"},
         {"registry.enumerate_values", "List values in a registry key"},
-        {"registry.get_user_value", "Get a registry value from a specific user's hive (by username or SID)"},
+        {"registry.get_user_value",
+         "Get a registry value from a specific user's hive (by username or SID)"},
         {"registry.list_profiles", "List local user profiles (SID, name, path, hive-load state)"},
         // rdp_control
         {"rdp_control.set_state",
@@ -1385,18 +1428,36 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         // firewall
         {"firewall.state", "Firewall state per profile/backend"},
         {"firewall.rules", "List firewall rules (summary)"},
-        {"firewall.quarantine", "Isolate device from network, allowing the management server and listed exceptions"},
+        {"firewall.quarantine",
+         "Isolate device from network, allowing the management server and listed exceptions"},
         {"firewall.release", "Remove the quarantine firewall rules and restore network access"},
         {"firewall.quarantine_status", "Check whether quarantine rules are currently in force"},
-        {"firewall.quarantine_allow", "Add or remove exceptions on an active quarantine allow-list"},
+        {"firewall.quarantine_allow",
+         "Add or remove exceptions on an active quarantine allow-list"},
         // certificates
         {"certificates.list", "List certificates in system stores"},
         {"certificates.details", "Get details for a certificate by thumbprint"},
         {"certificates.delete", "Delete a certificate by thumbprint from a given store"},
-        {"certificates.discover", "Discover every certificate in the OS stores of a device, with every decoded data point"},
-        {"certificates.protocols", "Report the protocols a device is configured to speak and the certificate each service is configured to present"},
-        {"certificates.scan", "Scan the likely locations of a device for certificate files and keystores (PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS cert9) and report the certificates in them; tries keystore passwords in this order in a machine directory: the secret named by keystore_secret_ref when one is delivered, then none, empty and the Java default, and in a user directory (a home wherever it sits, a service account's included) only none, empty and the Java default; an /etc/passwd that is not read in full leaves no machine directory; per-user profiles of Windows and macOS are not read; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported unsupported"},
-        {"certificates.walk", "Walk the local disks of a device for certificate files and keystores after the likely locations (discover's stores, then scan's places, then every local mount or fixed drive), under approval; network and pseudo filesystems are not walked; Windows profile directories and macOS ones under /Users/<name>, /private/var/root or /Volumes/<volume> are not read, a macOS home kept elsewhere is; tries keystore passwords none, empty and changeit only; a cursor resumes it"},
+        {"certificates.discover",
+         "Discover every certificate in the OS stores of a device, with every decoded data point"},
+        {"certificates.protocols", "Report the protocols a device is configured to speak and the "
+                                   "certificate each service is configured to present"},
+        {"certificates.scan",
+         "Scan the likely locations of a device for certificate files and keystores (PEM, DER, "
+         "PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS cert9) and report the certificates in them; tries "
+         "keystore passwords in this order in a machine directory: the secret named by "
+         "keystore_secret_ref when one is delivered, then none, empty and the Java default, and in "
+         "a user directory (a home wherever it sits, a service account's included) only none, "
+         "empty and the Java default; an /etc/passwd that is not read in full leaves no machine "
+         "directory; per-user profiles of Windows and macOS are not read; NSS cert8, BCFKS, IBM "
+         "KDB, BouncyCastle UBER and Windows SST are reported unsupported"},
+        {"certificates.walk",
+         "Walk the local disks of a device for certificate files and keystores after the likely "
+         "locations (discover's stores, then scan's places, then every local mount or fixed "
+         "drive), under approval; network and pseudo filesystems are not walked; Windows profile "
+         "directories and macOS ones under /Users/<name>, /private/var/root or /Volumes/<volume> "
+         "are not read, a macOS home kept elsewhere is; tries keystore passwords none, empty and "
+         "changeit only; a cursor resumes it"},
         // event_logs
         {"event_logs.errors", "Recent error events from a specified log"},
         {"event_logs.query", "Search events by keyword"},
@@ -1447,34 +1508,59 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "paths under a user profile are withheld; Windows only, read-only, nothing is executed; "
          "macOS and Linux report unsupported"},
         // windows_optional_features
-        {"windows_optional_features.list", "List Windows optional OS features with enabled/disabled/pending state (DISM)"},
-        {"windows_optional_features.info", "Describe one Windows optional feature: display name, state, restart requirement (DISM)"},
+        {"windows_optional_features.list",
+         "List Windows optional OS features with enabled/disabled/pending state (DISM)"},
+        {"windows_optional_features.info",
+         "Describe one Windows optional feature: display name, state, restart requirement (DISM)"},
         // app_control
-        {"app_control.wdac_policy", "Report the configured WDAC (Code Integrity) application-control policy posture (Windows, read-only)"},
-        {"app_control.applocker_policy", "Report AppLocker rule-collection enforcement mode and rule count (Windows, read-only)"},
+        {"app_control.wdac_policy", "Report the configured WDAC (Code Integrity) "
+                                    "application-control policy posture (Windows, read-only)"},
+        {"app_control.applocker_policy",
+         "Report AppLocker rule-collection enforcement mode and rule count (Windows, read-only)"},
         // platform_security
-        {"platform_security.secure_boot", "Report Secure Boot and setup-mode state (efivars on Linux, SecureBoot registry state on Windows; unsupported on macOS)"},
-        {"platform_security.code_integrity", "Report code-signing enforcement posture (Linux LSM and lockdown, macOS Gatekeeper and SIP, Windows CI policy and Device Guard)"},
+        {"platform_security.secure_boot",
+         "Report Secure Boot and setup-mode state (efivars on Linux, SecureBoot registry state on "
+         "Windows; unsupported on macOS)"},
+        {"platform_security.code_integrity",
+         "Report code-signing enforcement posture (Linux LSM and lockdown, macOS Gatekeeper and "
+         "SIP, Windows CI policy and Device Guard)"},
         // local_security_policy
-        {"local_security_policy.password_policy", "Report local password policy posture: length, age, complexity, history (login.defs/pwquality/pam, pwpolicy, secedit; read-only)"},
-        {"local_security_policy.lockout_policy", "Report local account lockout policy posture: threshold, window, duration (faillock/pam, pwpolicy, secedit; read-only)"},
-        {"local_security_policy.audit_policy", "Report local audit policy posture: auditd rule counts, audit_control flags, secedit legacy audit categories (read-only)"},
-        {"local_security_policy.sudoers", "Report sudoers content: per-entry user, run-as, NOPASSWD tag and command allowlist from /etc/sudoers and /etc/sudoers.d (Linux and macOS, read-only; unsupported on Windows)"},
+        {"local_security_policy.password_policy",
+         "Report local password policy posture: length, age, complexity, history "
+         "(login.defs/pwquality/pam, pwpolicy, secedit; read-only)"},
+        {"local_security_policy.lockout_policy",
+         "Report local account lockout policy posture: threshold, window, duration (faillock/pam, "
+         "pwpolicy, secedit; read-only)"},
+        {"local_security_policy.audit_policy",
+         "Report local audit policy posture: auditd rule counts, audit_control flags, secedit "
+         "legacy audit categories (read-only)"},
+        {"local_security_policy.sudoers",
+         "Report sudoers content: per-entry user, run-as, NOPASSWD tag and command allowlist from "
+         "/etc/sudoers and /etc/sudoers.d (Linux and macOS, read-only; unsupported on Windows)"},
         // privacy_permissions
-        {"privacy_permissions.permissions", "Report per-app sensitive-permission grants: camera, microphone, location, full-disk-access equivalents (read-only)"},
+        {"privacy_permissions.permissions",
+         "Report per-app sensitive-permission grants: camera, microphone, location, "
+         "full-disk-access equivalents (read-only)"},
         // system_hardening
-        {"system_hardening.posture", "Report exploit-mitigation and kernel-hardening posture per allowlisted key (value, absent or unreadable)"},
-        {"system_hardening.trace_sessions", "List Windows ETW trace sessions: allowlisted session names with logger mode and loss counters, plus counts of all other sessions (Windows only, read-only)"},
+        {"system_hardening.posture", "Report exploit-mitigation and kernel-hardening posture per "
+                                     "allowlisted key (value, absent or unreadable)"},
+        {"system_hardening.trace_sessions",
+         "List Windows ETW trace sessions: allowlisted session names with logger mode and loss "
+         "counters, plus counts of all other sessions (Windows only, read-only)"},
         // sccm
         // peripherals
-        {"peripherals.usb", "List attached USB devices (vendor/product ids, class, names, serial, hub flag)"},
+        {"peripherals.usb",
+         "List attached USB devices (vendor/product ids, class, names, serial, hub flag)"},
         {"peripherals.pci", "List PCI devices (vendor/device/class codes, driver)"},
         {"peripherals.thunderbolt", "List Thunderbolt/USB4 controllers and attached devices"},
         // san_inventory
-        {"san_inventory.fc_hba", "Fibre Channel adapters with port and node WWN (planned on every OS; one unsupported status row)"},
-        {"san_inventory.iscsi", "iSCSI sessions with initiator name, target and portal (planned on every OS; one unsupported status row)"},
+        {"san_inventory.fc_hba", "Fibre Channel adapters with port and node WWN (planned on every "
+                                 "OS; one unsupported status row)"},
+        {"san_inventory.iscsi", "iSCSI sessions with initiator name, target and portal (planned on "
+                                "every OS; one unsupported status row)"},
         // imprint
-        {"imprint.configure", "Read or set Imprint's local switch and byte budget (the retained file identity index on this device)"},
+        {"imprint.configure", "Read or set Imprint's local switch and byte budget (the retained "
+                              "file identity index on this device)"},
         // pkg_inventory
         {"pkg_inventory.managers",
          "List package managers present on the host with manager-level config facts "
@@ -1491,7 +1577,8 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"sccm.client_version", "Check if SCCM client is installed and report version"},
         {"sccm.site", "Get SCCM site assignment info"},
         // firmware_posture
-        {"firmware_posture.firmware", "Report BIOS/firmware vendor, version, release date and update-pending posture"},
+        {"firmware_posture.firmware",
+         "Report BIOS/firmware vendor, version, release date and update-pending posture"},
         // components
         {"components.java",
          "List Java archives (.jar/.war/.ear) and the libraries nested one level inside them "
@@ -1501,18 +1588,21 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"components.native",
          "List versioned shared libraries (ELF .so on Linux, Mach-O .dylib on macOS, PE .dll "
          "on Windows) shipped inside applications under the machine-wide application roots or the "
-         "optional root parameter's directory, with name, version, version source, path, size and anchor application, at most "
+         "optional root parameter's directory, with name, version, version source, path, size and "
+         "anchor application, at most "
          "5,000 rows (Linux, macOS and Windows; read-only, no subprocess; package-owned trees "
          "are not read; on by default; the kill switch with action=native switches it off)"},
         {"components.python",
          "List installed Python distributions (the METADATA, PKG-INFO or .egg-info file of each) "
-         "under the machine-wide Python roots or the optional root parameter's directory, with name, version, version source, path, size "
+         "under the machine-wide Python roots or the optional root parameter's directory, with "
+         "name, version, version source, path, size "
          "and anchor application, at most 20,000 rows (Linux and macOS; Windows planned; "
          "read-only, no subprocess, nothing is run; per-user installs are read only through the "
          "root parameter; enabled by default)"},
         {"components.node",
          "List installed Node packages (the package.json of each package under a node_modules "
-         "directory) under the machine-wide Node roots or the optional root parameter's directory, with name, version, version source, "
+         "directory) under the machine-wide Node roots or the optional root parameter's directory, "
+         "with name, version, version source, "
          "path, size and anchor application, at most 20,000 rows (Linux and macOS; Windows "
          "planned; read-only, no subprocess, nothing is run; per-user installs are read only "
          "through the root parameter; enabled by default)"},
@@ -1550,10 +1640,10 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"interaction.input", "Show a text input dialog, return entered text"},
         {"interaction.survey", "Show a multi-question survey form, collect responses"},
         {"interaction.set_dnd", "Enable or disable Do Not Disturb mode"},
-        {"interaction.survey_result",
-         "Read the answers collected for a survey sent with an answer window, by stream id or by the survey's command id"},
-        {"interaction.survey_cancel",
-         "Withdraw a pending survey: close its forms and stop asking, keeping the answers already collected"},
+        {"interaction.survey_result", "Read the answers collected for a survey sent with an answer "
+                                      "window, by stream id or by the survey's command id"},
+        {"interaction.survey_cancel", "Withdraw a pending survey: close its forms and stop asking, "
+                                      "keeping the answers already collected"},
         // asset_tags
         {"asset_tags.sync", "Push current structured tags from server; detect changes"},
         {"asset_tags.status", "Report locally cached tags and sync metadata"},

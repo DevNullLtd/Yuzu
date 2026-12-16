@@ -115,7 +115,7 @@ namespace cfs = yuzu::agent::confined_fs;
 
 const Os kOs = Os::windows;
 // A literal: the catch-all must answer without allocating outside its own guarded calls.
-const std::string_view kExceptionProvenance = "windows:file_search:exception";
+const std::string_view kExceptionProvenance = "windows:files:exception";
 
 std::expected<std::string, RequestError> os_normalise_root(std::string_view raw) {
     return wr::normalise_windows_root(raw);

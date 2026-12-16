@@ -1,22 +1,21 @@
-## File Search Definitions
+## Files Definitions
 ## An on-demand search of the local disks of one device by file or directory name, with the
 ## extents of every matched file (search), and where the files of one installed package are
 ## (package_files, Linux only). Names, types, sizes, times and extents: a matched file is
 ## opened and read only when a version or product filter is present, and then only its
 ## executable header is read, to learn the version and product the file declares; no file
 ## content is returned or hashed. Nothing is changed.
-## Plugin: file_search | Actions: search, package_files
+## Plugin: files | Actions: search, package_files
 ##
 ## Dispatched under the FileRetrieval securable with AdminOrApproval, NOT the single-target
-## Forensics securable, so a search can be sent to a group or the fleet. What it stores is
-## withheld from every reader without a global Forensics:Read (Administrator and
-## ForensicsAnalyst by default; Administrator only while RBAC is off). See this plugin's README
-## (agents/plugins/file_search/README.md) and
-## server/core/src/capability_decls/plugin_action_catalogue_file_search.hpp.
+## Forensics securable, so a search can be sent to a group or the fleet. What it stores is read
+## like any other response, at Response:Read within the reader's device scope. See this plugin's
+## README (agents/plugins/files/README.md) and
+## server/core/src/capability_decls/plugin_action_catalogue_files.hpp.
 ##
 ## ON BY DEFAULT: the server seeds no kill switch for this plugin, so an action dispatches
 ## unless an operator turns it off with the server-side plugin-config kill switch
-## (`PUT /api/v1/plugin-config/file_search/kill-switch?action=search {"enabled":false}`; an
+## (`PUT /api/v1/plugin-config/files/kill-switch?action=search {"enabled":false}`; an
 ## action-level ON row overrides a plugin-level OFF, so use the action-level row). The server
 ## never writes that row; it exists only when an operator sets it.
 ##
@@ -32,7 +31,7 @@
 apiVersion: yuzu.io/v1alpha1
 kind: InstructionDefinition
 metadata:
-  id: crossplatform.file_search.search
+  id: crossplatform.files.search
   displayName: File Search
   version: 1.0.0
   description: >
@@ -78,11 +77,8 @@ metadata:
     over the MCP execute_instruction tool one approval covers the whole search (the first slice
     spends it, and each later slice that carries the cursor rides it for 24 hours, or until the
     approval's 7-day lifetime ends, whichever comes first); a bundle step, a workflow step and
-    a schedule need one approval per call or occurrence. What is stored is readable only with
-    Forensics:Read, and the next cursor reaches a caller only as a stored row, so
-    execute_instruction refuses to launch a search under an approval for a non-administrator
-    without a global Forensics:Read (reason forensics_read_required), before any approval ticket
-    is created or consumed. Linux, macOS and Windows are searched; on Windows only fixed local volumes are
+    a schedule need one approval per call or occurrence. Stored
+    results are read at Response:Read within the reader's device scope. Linux, macOS and Windows are searched; on Windows only fixed local volumes are
     searched (a named root is one volume, a root of * is every one), through no-reparse opens, and a cloud placeholder or
     offline folder is never opened for use or listed, and such a file is never read or
     recalled, with a filter too (it is then a version_unreadable gap); the walk names such a file in its match row. A whole-volume search by an
@@ -104,7 +100,7 @@ spec:
   platforms: [windows, linux, darwin]
 
   execution:
-    plugin: file_search
+    plugin: files
     action: search
     concurrency: per-device
 
@@ -267,7 +263,7 @@ spec:
 
   compatibility:
     minAgentVersion: 1.0.0
-    requiredPlugins: [file_search]
+    requiredPlugins: [files]
 
 status:
   phase: active
@@ -276,7 +272,7 @@ status:
 apiVersion: yuzu.io/v1alpha1
 kind: InstructionDefinition
 metadata:
-  id: crossplatform.file_search.package_files
+  id: crossplatform.files.package_files
   displayName: Package Files
   version: 1.0.0
   description: >
@@ -297,8 +293,8 @@ metadata:
     an empty result is never confusable with a failed or partial one. The coverage verdict is of
     that one answer, not of earlier offsets: it is not a snapshot of the whole package, so keep
     every answer's coverage and gap rows. On by default (an operator can switch it off with the
-    plugin kill switch); a non-administrator needs an approval for each call. What is stored is
-    readable only with Forensics:Read.
+    plugin kill switch); a non-administrator needs an approval for each call. Stored results are
+    read at Response:Read within the reader's device scope.
   tags: [filesystem, inventory, packages, extents]
 
 spec:
@@ -306,7 +302,7 @@ spec:
   platforms: [windows, linux, darwin]
 
   execution:
-    plugin: file_search
+    plugin: files
     action: package_files
     concurrency: per-device
 
@@ -416,7 +412,7 @@ spec:
 
   compatibility:
     minAgentVersion: 1.0.0
-    requiredPlugins: [file_search]
+    requiredPlugins: [files]
 
 status:
   phase: active

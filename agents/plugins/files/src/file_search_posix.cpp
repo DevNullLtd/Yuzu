@@ -77,10 +77,10 @@ namespace yuzu::file_search {
 const Os kOs = Os::macos;
 // The exception provenance is a literal per OS: the catch-all must answer without allocating outside its own
 // guarded calls.
-const std::string_view kExceptionProvenance = "macos:file_search:exception";
+const std::string_view kExceptionProvenance = "macos:files:exception";
 #else
 const Os kOs = Os::linux_os;
-const std::string_view kExceptionProvenance = "linux:file_search:exception";
+const std::string_view kExceptionProvenance = "linux:files:exception";
 #endif
 
 // ---- the mount table ----

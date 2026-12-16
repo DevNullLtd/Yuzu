@@ -564,7 +564,7 @@ inline int execute_package_files(yuzu::CommandContext& ctx, std::string_view pac
             const std::string reason = req.error();
             ctx.write_output(format_search_row({.status = Status::invalid, .reason = reason}));
             ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
-                                  "file_search:" + reason);
+                                  "files:" + reason);
             return 1;
         }
         const SliceResult r = run(*req);

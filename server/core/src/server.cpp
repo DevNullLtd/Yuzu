@@ -21628,7 +21628,7 @@ private:
                         }
                         return covered;
                     },
-                // May the creator send the slice's own pair (file_search.search,
+                // May the creator send the slice's own pair (files.search,
                 // FileRetrieval:Read)? The same arming seam the schedule runner and the command
                 // outbox ask, asked by `create` and `precheck` before an approval is minted or
                 // spent.

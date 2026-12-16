@@ -7,8 +7,8 @@
 #include "../authz_model.hpp"
 #include "../command_capability.hpp"
 
-/// @file plugin_action_catalogue_file_search.hpp
-/// One fragment of the command capability catalogue: `file_search`'s two actions
+/// @file plugin_action_catalogue_files.hpp
+/// One fragment of the command capability catalogue: `files`'s two actions
 /// (`agents/plugins/files/src/file_search_plugin.cpp`). Classified by reading the
 /// implementation.
 ///
@@ -52,9 +52,9 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 2> kPluginActionCatalogueFileSearch{{
+inline constexpr std::array<CommandCapability, 2> kPluginActionCatalogueFiles{{
     {
-        .plugin = "file_search",
+        .plugin = "files",
         .action = "search",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
@@ -66,7 +66,7 @@ inline constexpr std::array<CommandCapability, 2> kPluginActionCatalogueFileSear
         .continuation_param = "cursor",
     },
     {
-        .plugin = "file_search",
+        .plugin = "files",
         .action = "package_files",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
@@ -81,21 +81,21 @@ inline constexpr std::array<CommandCapability, 2> kPluginActionCatalogueFileSear
 // Every row must author .execute_gate -- an omission would value-initialize to
 // ExecuteGate::Unspecified (the zero enumerator), a compile failure here rather than a
 // silent runtime gap. See ExecuteGate's doc comment in command_capability.hpp.
-static_assert(::yuzu::server::detail::all_gates_specified(kPluginActionCatalogueFileSearch),
-              "every row in kPluginActionCatalogueFileSearch must author .execute_gate");
+static_assert(::yuzu::server::detail::all_gates_specified(kPluginActionCatalogueFiles),
+              "every row in kPluginActionCatalogueFiles must author .execute_gate");
 
 // The one approval that covers a whole multi-slice search rides on this declaration. Removing it
 // would silently put the cost back at one approval per slice, so it is a build failure instead.
-static_assert(kPluginActionCatalogueFileSearch[0].continuation_param == "cursor",
+static_assert(kPluginActionCatalogueFiles[0].continuation_param == "cursor",
               "the search row must declare its resume parameter (.continuation_param = \"cursor\")");
 // Declaring one here would let a single approval admit calls with any offset: a security decision.
-static_assert(kPluginActionCatalogueFileSearch[1].continuation_param.empty(),
+static_assert(kPluginActionCatalogueFiles[1].continuation_param.empty(),
               "the package_files row must declare no continuation parameter");
-static_assert(std::ranges::all_of(kPluginActionCatalogueFileSearch,
+static_assert(std::ranges::all_of(kPluginActionCatalogueFiles,
                                   [](const CommandCapability& row) {
                                       return row.stored_rows == StoredRowTier::Ordinary;
                                   }),
-              "every row in kPluginActionCatalogueFileSearch stores ordinary rows");
+              "every row in kPluginActionCatalogueFiles stores ordinary rows");
 
 } // namespace detail
 
@@ -103,8 +103,8 @@ static_assert(std::ranges::all_of(kPluginActionCatalogueFileSearch,
 /// `CommandCapabilityRegistry` is composed from. Inline function over file-scope `constexpr`
 /// storage: this header only DECLARES rows, it never aggregates or singleton-owns a registry.
 [[nodiscard]] inline std::span<const CommandCapability>
-plugin_action_catalogue_file_search() noexcept {
-    return detail::kPluginActionCatalogueFileSearch;
+plugin_action_catalogue_files() noexcept {
+    return detail::kPluginActionCatalogueFiles;
 }
 
 } // namespace yuzu::server::capdecls

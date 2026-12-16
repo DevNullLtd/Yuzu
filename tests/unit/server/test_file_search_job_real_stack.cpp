@@ -408,7 +408,7 @@ TEST_CASE("an administrator's job slice clears the production chokepoint and rea
     const auto queued = fx.sent();
     REQUIRE(queued.size() == 1);
     CHECK(queued.front().agent_id == kAgent);
-    CHECK(queued.front().cmd.plugin() == "file_search");
+    CHECK(queued.front().cmd.plugin() == "files");
     CHECK(queued.front().cmd.action() == "search");
 
     // The wire id is the production shape; the `fsjob-` id is the EXECUTION id only.
@@ -421,7 +421,7 @@ TEST_CASE("an administrator's job slice clears the production chokepoint and rea
     // The dispatch record joins the two: the plugin label and the execution id of the claimed slice.
     const auto record = fx.tracker().lookup_command_record(command_id);
     REQUIRE(record.has_value());
-    CHECK(record->plugin == "file_search");
+    CHECK(record->plugin == "files");
     CHECK(record->action == "search");
     CHECK(record->execution_id == fsj::slice_execution_id(*made, kAgent, 1));
     CHECK(record->execution_id == fx.device(*made).execution_id);
@@ -455,7 +455,7 @@ TEST_CASE("the answer ingested under that command id is stored under the record'
     REQUIRE(rows.has_value());
     REQUIRE_FALSE(rows->empty());
     for (const auto& row : *rows) {
-        CHECK(row.plugin == "file_search");
+        CHECK(row.plugin == "files");
         CHECK(row.execution_id == execution_id);
         CHECK(row.agent_id == kAgent);
     }
@@ -587,7 +587,7 @@ TEST_CASE("the chokepoint and the confirming read share one kill switch store: s
     SECTION("switched off for the pair") {
         config.emplace(fx.pool(), codec);
         REQUIRE(config->is_open());
-        REQUIRE(config->set_kill_switch("file_search", "search", false, "stop", "ops").has_value());
+        REQUIRE(config->set_kill_switch("files", "search", false, "stop", "ops").has_value());
         switched_off = true;
     }
     SECTION("unopened store") {
@@ -607,8 +607,7 @@ TEST_CASE("the chokepoint and the confirming read share one kill switch store: s
     CHECK(fx.job(*made).reason == (switched_off ? "kill_switched" : ""));
     // No store wired is unanswerable, never a definite "off".
     CHECK_FALSE(
-        yuzu::server::file_search_job_kill_switch_allows(nullptr, "file_search", "search")
-            .has_value());
+        yuzu::server::file_search_job_kill_switch_allows(nullptr, "files", "search").has_value());
 }
 
 TEST_CASE("a real ticket covers a job: create succeeds for a non-administrator and the slice is sent "
@@ -632,7 +631,7 @@ TEST_CASE("a real ticket covers a job: create succeeds for a non-administrator a
     runner.tick();
     const auto queued = fx.sent();
     REQUIRE(queued.size() == 1);
-    CHECK(queued.front().cmd.plugin() == "file_search");
+    CHECK(queued.front().cmd.plugin() == "files");
     REQUIRE_FALSE(fx.callers_seen.empty());
     CHECK_FALSE(fx.callers_seen.back().principal_is_admin);
     CHECK(fx.callers_seen.back().approval_provenance == ApprovalProvenance::Ticket);

@@ -13,5 +13,5 @@ search|ok|none|windows_upcase_v1|seq=0|q=4efbf165|links_skipped=0
 == action=package_files package=tar
 coverage|partial|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=all
 search|failed|unsupported|-|seq=0|q=-|links_skipped=0
-[result_status] UNAVAILABLE / UNKNOWN / file_search:unsupported
+[result_status] UNAVAILABLE / UNKNOWN / files:unsupported
 

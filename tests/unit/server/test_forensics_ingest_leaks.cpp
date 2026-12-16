@@ -1483,12 +1483,12 @@ TEST_CASE("tracker error_detail: a message with an embedded NUL is recorded with
 TEST_CASE("file_search stores ordinary rows: it is not in the Forensics plugin set",
           "[server][forensics_tier][security]") {
     const auto& set = test::forensics_plugin_set();
-    CHECK_FALSE(set.contains("file_search"));
+    CHECK_FALSE(set.contains("files"));
     CHECK_FALSE(set.contains("FILE_SEARCH")); // the fold is ASCII-case-blind
     const auto filter = ResponseTierFilter::exclude(set, authz::deny_all());
-    CHECK(filter.admits("file_search"));
+    CHECK(filter.admits("files"));
     CHECK(filter.admits(test::kOrdinaryPlugin));
-    CHECK(ResponseTierFilter::for_fixed_plugin_poll(&set).admits("file_search"));
+    CHECK(ResponseTierFilter::for_fixed_plugin_poll(&set).admits("files"));
 }
 
 TEST_CASE("tracker error_detail: a stored free-text error of an interaction execution is reduced "

@@ -1,55 +1,61 @@
 /**
- * test_file_search_local_dispatcher.cpp -- loads the ACTUAL built file_search plugin (file_search.dylib /
+ * test_file_search_local_dispatcher.cpp -- loads the ACTUAL built files plugin (files.dylib /
  * .so / .dll) via PluginHandle::load and drives it through yuzu::agent::LocalDispatcher.
  *
- * RUNS ON ALL THREE PLATFORMS, deliberately: no platform guard on the TU (a guarded dispatcher TU is how a
- * sibling plugin once shipped a compiled-out Windows leg and stayed green). Only the expectations differ per
- * host: the POSIX cases drive one real search over a fixture directory, the Windows cases the same over a
- * fixture under the build root, in the canonical label form (`/C:/...`).
+ * RUNS ON ALL THREE PLATFORMS, deliberately: no platform guard on the TU (a guarded dispatcher TU
+ * is how a sibling plugin once shipped a compiled-out Windows leg and stayed green). Only the
+ * expectations differ per host: the POSIX cases drive one real search over a fixture directory, the
+ * Windows cases the same over a fixture under the build root, in the canonical label form
+ * (`/C:/...`).
  *
- * THE FIXTURE lives under the canonical build root (MESON_BUILD_ROOT) in a yuzu_test_ directory with the
- * test helpers' salt, never under $TMPDIR: /var is a link on macOS and /tmp is often tmpfs or overlay on
- * Linux, neither of which the search would plan as local disk. Whether the fixture's filesystem is one the
- * plan searches decides which of two assertions runs, and the case prints which. It never skips: a volume
- * the plan refuses is asserted to be reported, with its reason, and to yield no match row. The refused
- * branch is only taken on a filesystem the OS itself (statfs, independent of the rows under test) says the
- * plan would refuse: a fixture on ext4, xfs, btrfs or an allow-listed macOS type that was not searched fails
- * with the volume rows shown, so a green run on such a host has always made the positive control.
+ * THE FIXTURE lives under the canonical build root (MESON_BUILD_ROOT) in a yuzu_test_ directory
+ * with the test helpers' salt, never under $TMPDIR: /var is a link on macOS and /tmp is often tmpfs
+ * or overlay on Linux, neither of which the search would plan as local disk. Whether the fixture's
+ * filesystem is one the plan searches decides which of two assertions runs, and the case prints
+ * which. It never skips: a volume the plan refuses is asserted to be reported, with its reason, and
+ * to yield no match row. The refused branch is only taken on a filesystem the OS itself (statfs,
+ * independent of the rows under test) says the plan would refuse: a fixture on ext4, xfs, btrfs or
+ * an allow-listed macOS type that was not searched fails with the volume rows shown, so a green run
+ * on such a host has always made the positive control.
  *
- * Run it with MESON_BUILD_ROOT set (`meson test` always does); without it the plugin is not found and the
- * cases warn and return, which is a false green outside `meson test`.
+ * Run it with MESON_BUILD_ROOT set (`meson test` always does); without it the plugin is not found
+ * and the cases warn and return, which is a false green outside `meson test`.
  *
- * DEVICE LOAD: every case that dispatches a parseable search holds a QuietDeviceLoad, so no result depends on
- * the host's load; the busy case installs its own reading through the same core test seam.
+ * DEVICE LOAD: every case that dispatches a parseable search holds a QuietDeviceLoad, so no result
+ * depends on the host's load; the busy case installs its own reading through the same core test
+ * seam.
  *
  * MUTATION NOTES (each case FAILS if the named production rule is removed):
- *  - descriptors: adding a second action, changing a declared leg (the Windows leg is constrained, rung 1),
- *    or loading the wrong plugin fails the descriptor case.
- *  - package_files: an execute branch that does not route the action, a parameter name that is not read (package,
- *    offset, list), a request error that is not a typed `invalid` trailer with the status 1, an OS with no leg
- *    that opens anything or does not answer a partial coverage row and `unsupported`, or a Linux answer that does
- *    not end in exactly one `search` row after its coverage row, fails the package_files case.
- *  - invalid rows: a parameter error that reaches the filesystem, or that is not a typed `invalid` trailer
- *    with the status 1, fails the refusal case; a forged cursor that is not refused before the mount table
- *    is read fails it too (its fixture root does not exist).
- *  - real slice: a match without its extents row, an extents row whose key is not the match's identity, a
- *    link or FIFO reported as a match, a verdict that is not complete, a trailer without the semantics id,
- *    or a typed status other than OK/FULL fails the slice case.
- *  - name rule: comparing bytes on macOS, or folding on Linux, fails the name case; on Linux the byte-exact
- *    spelling of the pattern is planted beside the decomposed name and must be the only match.
+ *  - descriptors: adding a second action, changing a declared leg (the Windows leg is constrained,
+ * rung 1), or loading the wrong plugin fails the descriptor case.
+ *  - package_files: an execute branch that does not route the action, a parameter name that is not
+ * read (package, offset, list), a request error that is not a typed `invalid` trailer with the
+ * status 1, an OS with no leg that opens anything or does not answer a partial coverage row and
+ * `unsupported`, or a Linux answer that does not end in exactly one `search` row after its coverage
+ * row, fails the package_files case.
+ *  - invalid rows: a parameter error that reaches the filesystem, or that is not a typed `invalid`
+ * trailer with the status 1, fails the refusal case; a forged cursor that is not refused before the
+ * mount table is read fails it too (its fixture root does not exist).
+ *  - real slice: a match without its extents row, an extents row whose key is not the match's
+ * identity, a link or FIFO reported as a match, a verdict that is not complete, a trailer without
+ * the semantics id, or a typed status other than OK/FULL fails the slice case.
+ *  - name rule: comparing bytes on macOS, or folding on Linux, fails the name case; on Linux the
+ * byte-exact spelling of the pattern is planted beside the decomposed name and must be the only
+ * match.
  *  - root: a root that is a link walked instead of refused fails the root case.
- *  - heartbeat: an init that leaves the KV keys in place, or that does not zero the in-memory totals, fails
- *    the heartbeat case (a seeded key survives init, or the count after one slice is not 1).
- *  - pin: an init that does not pin the module fails the pin case on a loader that unloads at the last
- *    dlclose (glibc) when the case runs before any other init in the process. macOS's dyld keeps this
- *    plugin's image resident whether or not it is pinned (checked with a bare dlopen/dlclose pair), so on
- *    that host the case cannot fail; the Linux run is the one that discriminates.
- *  - shutdown: a shutdown that does not set the stop flag, an init that does not clear it, or a shell that
- *    does not hand the flag to the driver fails the shutdown case (the next search is not cancelled, or the
- *    one after a re-init still is).
- *  - load: a shell that does not hand the driver the core load reading fails the busy case (the search runs)
- *    and the quiet coverage checks (every signal reads unchecked); a reader factory whose rate baseline does not
- *    outlive one reading fails the baseline case.
+ *  - heartbeat: an init that leaves the KV keys in place, or that does not zero the in-memory
+ * totals, fails the heartbeat case (a seeded key survives init, or the count after one slice is not
+ * 1).
+ *  - pin: an init that does not pin the module fails the pin case on a loader that unloads at the
+ * last dlclose (glibc) when the case runs before any other init in the process. macOS's dyld keeps
+ * this plugin's image resident whether or not it is pinned (checked with a bare dlopen/dlclose
+ * pair), so on that host the case cannot fail; the Linux run is the one that discriminates.
+ *  - shutdown: a shutdown that does not set the stop flag, an init that does not clear it, or a
+ * shell that does not hand the flag to the driver fails the shutdown case (the next search is not
+ * cancelled, or the one after a re-init still is).
+ *  - load: a shell that does not hand the driver the core load reading fails the busy case (the
+ * search runs) and the quiet coverage checks (every signal reads unchecked); a reader factory whose
+ * rate baseline does not outlive one reading fails the baseline case.
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -147,7 +153,7 @@ constexpr const char* kPluginExt = ".so";
 #endif
 
 fs::path find_plugin() {
-    const std::string lib_name = std::string{"file_search"} + kPluginExt;
+    const std::string lib_name = std::string{"files"} + kPluginExt;
     std::vector<fs::path> candidates;
 #if defined(_MSC_VER)
 #pragma warning(push)
@@ -158,11 +164,11 @@ fs::path find_plugin() {
 #pragma warning(pop)
 #endif
     if (build_root)
-        candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "file_search" / lib_name);
-    candidates.emplace_back(fs::path{"agents"} / "plugins" / "file_search" / lib_name);
-    candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "file_search" / lib_name);
+        candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "files" / lib_name);
+    candidates.emplace_back(fs::path{"agents"} / "plugins" / "files" / lib_name);
+    candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "files" / lib_name);
     for (const char* b : {"build-macos", "build-linux", "build-windows"})
-        candidates.emplace_back(fs::path{b} / "agents" / "plugins" / "file_search" / lib_name);
+        candidates.emplace_back(fs::path{b} / "agents" / "plugins" / "files" / lib_name);
     for (const auto& c : candidates)
         if (std::error_code ec; fs::exists(c, ec))
             return c;
@@ -383,7 +389,7 @@ TEST_CASE("file_search plugin: exactly two actions, `search` and `package_files`
         require_plugin_or_skip();
         return;
     }
-    CHECK(std::string_view{plugin->descriptor->name} == "file_search");
+    CHECK(std::string_view{plugin->descriptor->name} == "files");
     CHECK(std::string_view{plugin->descriptor->version} == "1.0.0");
 
     std::vector<std::string> actions;
@@ -453,7 +459,7 @@ TEST_CASE("file_search plugin: package_files answers a refused request, an OS wi
         CHECK(rows[0] == "search|invalid|" + token + "|-|seq=0|q=-|links_skipped=0");
         CHECK(r.rc == 1);
         CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
-        CHECK(r.result_provenance == "file_search:" + token);
+        CHECK(r.result_provenance == "files:" + token);
     };
     refused({"", "", ""}, "missing_package");
     refused({"pkg", "1", ""}, "missing_list");
@@ -470,13 +476,13 @@ TEST_CASE("file_search plugin: package_files answers a refused request, an OS wi
     CHECK(rows[1] == "search|failed|unsupported|-|seq=0|q=-|links_skipped=0");
     CHECK(r.rc == 0);
     CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
-    CHECK(r.result_provenance == "file_search:unsupported");
+    CHECK(r.result_provenance == "files:unsupported");
 #else
     // Linux: the host's own package database is not a fixture, so only the shape is asserted. The read is one
     // bounded call and a name no database holds lists nothing: a coverage row, then exactly one search row, last,
     // reading ok or a failed database read.
     const QuietDeviceLoad quiet_load;
-    yuzu::agent::StandalonePluginContext pctx("file_search", {});
+    yuzu::agent::StandalonePluginContext pctx("files", {});
     REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
     yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
 
@@ -516,7 +522,7 @@ TEST_CASE("file_search plugin (Windows): a missing or malformed root answers one
         CHECK(rows[0].find("|links_skipped=0") != std::string::npos);
         CHECK(r.rc == 1);
         CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
-        CHECK(r.result_provenance == "file_search:" + token);
+        CHECK(r.result_provenance == "files:" + token);
     };
     // Refused before any pattern is compiled: no semantics and no query to name.
     check({"", "yuzu-fs-control-*.bin", "", ""}, "missing_root", "-|seq=0|q=-|");
@@ -563,7 +569,7 @@ TEST_CASE("file_search plugin (Windows): one real search over a fixture finds th
         return;
     }
     const QuietDeviceLoad quiet_load;
-    yuzu::agent::StandalonePluginContext pctx("file_search", {});
+    yuzu::agent::StandalonePluginContext pctx("files", {});
     REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
     yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
 
@@ -696,7 +702,7 @@ TEST_CASE("file_search plugin (Windows): a version filter over a fixture reports
         return;
     }
     const QuietDeviceLoad quiet_load;
-    yuzu::agent::StandalonePluginContext pctx("file_search", {});
+    yuzu::agent::StandalonePluginContext pctx("files", {});
     REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
     yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
 
@@ -751,7 +757,7 @@ TEST_CASE("file_search plugin (Windows): init pins the module, so it stays mappe
     {
         auto plugin = load_plugin();
         REQUIRE(plugin.has_value());
-        yuzu::agent::StandalonePluginContext pctx("file_search", {});
+        yuzu::agent::StandalonePluginContext pctx("files", {});
         REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
         plugin->descriptor->shutdown(pctx.get());
     } // the PluginHandle is destroyed here: FreeLibrary, which unmaps an unpinned module
@@ -775,14 +781,14 @@ TEST_CASE("file_search plugin (Windows): the heartbeat totals count from this pr
     fs::create_directories(dir_guard.path, ec);
     auto kv = yuzu::agent::KvStore::open(dir_guard.path / "kv_store.db");
     REQUIRE(kv.has_value());
-    REQUIRE(kv->set("file_search", "heartbeat.stalled", "4"));
-    REQUIRE(kv->set("file_search", "heartbeat.slices", "9"));
+    REQUIRE(kv->set("files", "heartbeat.stalled", "4"));
+    REQUIRE(kv->set("files", "heartbeat.slices", "9"));
 
-    yuzu::agent::StandalonePluginContext pctx("file_search", {}, &*kv);
+    yuzu::agent::StandalonePluginContext pctx("files", {}, &*kv);
     REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
     yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
-    CHECK_FALSE(kv->get("file_search", "heartbeat.stalled").has_value());
-    CHECK_FALSE(kv->get("file_search", "heartbeat.slices").has_value());
+    CHECK_FALSE(kv->get("files", "heartbeat.stalled").has_value());
+    CHECK_FALSE(kv->get("files", "heartbeat.slices").has_value());
 
     Fixture fx{"yuzu_test_fs_disp_"};
     const std::string salt = fx.root.filename().string();
@@ -791,10 +797,10 @@ TEST_CASE("file_search plugin (Windows): the heartbeat totals count from this pr
     REQUIRE(r.rc == 0);
     if (const Search one{{}, captured_rows(r.captured)}; fixture_was_searched(one))
         check_quiet_coverage(one.rows);
-    const auto slices = kv->get("file_search", "heartbeat.slices");
+    const auto slices = kv->get("files", "heartbeat.slices");
     REQUIRE(slices.has_value());
     CHECK(*slices == "1");
-    CHECK_FALSE(kv->get("file_search", "heartbeat.stalled").has_value());
+    CHECK_FALSE(kv->get("files", "heartbeat.stalled").has_value());
 }
 
 #else
@@ -816,7 +822,7 @@ TEST_CASE("file_search plugin: a missing or malformed parameter answers one type
         CHECK(rows[0].find("|links_skipped=0") != std::string::npos);
         CHECK(r.rc == 1);
         CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
-        CHECK(r.result_provenance == "file_search:" + token);
+        CHECK(r.result_provenance == "files:" + token);
     };
     // Refused before any pattern is compiled: no semantics and no query to name.
     check({"", "yuzu-fs-control-*.bin", "", ""}, "missing_root", "-|seq=0|q=-|");
@@ -845,7 +851,7 @@ TEST_CASE("file_search plugin: one real search over a fixture finds the controls
         return;
     }
     const QuietDeviceLoad quiet_load;
-    yuzu::agent::StandalonePluginContext pctx("file_search", {});
+    yuzu::agent::StandalonePluginContext pctx("files", {});
     REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
     yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
 
@@ -935,7 +941,7 @@ TEST_CASE("file_search plugin: a version filter over a fixture reports the heade
         return;
     }
     const QuietDeviceLoad quiet_load;
-    yuzu::agent::StandalonePluginContext pctx("file_search", {});
+    yuzu::agent::StandalonePluginContext pctx("files", {});
     REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
     yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
 
@@ -1000,7 +1006,7 @@ TEST_CASE("file_search plugin: the name rule of the OS decides whether a differe
         return;
     }
     const QuietDeviceLoad quiet_load;
-    yuzu::agent::StandalonePluginContext pctx("file_search", {});
+    yuzu::agent::StandalonePluginContext pctx("files", {});
     REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
 
     yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
@@ -1040,7 +1046,7 @@ TEST_CASE("file_search plugin: a root that is a link is refused with its own tok
         return;
     }
     const QuietDeviceLoad quiet_load;
-    yuzu::agent::StandalonePluginContext pctx("file_search", {});
+    yuzu::agent::StandalonePluginContext pctx("files", {});
     REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
 
     yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
@@ -1079,7 +1085,7 @@ TEST_CASE("file_search plugin: init pins the module, so it stays mapped after th
     {
         auto plugin = load_plugin();
         REQUIRE(plugin.has_value());
-        yuzu::agent::StandalonePluginContext pctx("file_search", {});
+        yuzu::agent::StandalonePluginContext pctx("files", {});
         REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
         plugin->descriptor->shutdown(pctx.get());
     } // the PluginHandle is destroyed here: dlclose, which unmaps an unpinned module on a loader that unloads
@@ -1104,15 +1110,15 @@ TEST_CASE("file_search plugin: the heartbeat totals count from this process's st
     auto kv = yuzu::agent::KvStore::open(dir_guard.path / "kv_store.db");
     REQUIRE(kv.has_value());
     // what the last agent process left in the file: a counter this process never counts, and one it will
-    REQUIRE(kv->set("file_search", "heartbeat.stalled", "4"));
-    REQUIRE(kv->set("file_search", "heartbeat.slices", "9"));
+    REQUIRE(kv->set("files", "heartbeat.stalled", "4"));
+    REQUIRE(kv->set("files", "heartbeat.slices", "9"));
 
-    yuzu::agent::StandalonePluginContext pctx("file_search", {}, &*kv);
+    yuzu::agent::StandalonePluginContext pctx("files", {}, &*kv);
     REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
     yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
     // a tag is absent until this process counts something: neither survives init
-    CHECK_FALSE(kv->get("file_search", "heartbeat.stalled").has_value());
-    CHECK_FALSE(kv->get("file_search", "heartbeat.slices").has_value());
+    CHECK_FALSE(kv->get("files", "heartbeat.stalled").has_value());
+    CHECK_FALSE(kv->get("files", "heartbeat.slices").has_value());
 
     Fixture fx{"yuzu_test_fs_disp_"};
     const std::string salt = fx.root.filename().string();
@@ -1122,11 +1128,12 @@ TEST_CASE("file_search plugin: the heartbeat totals count from this process's st
     if (const Search one{{}, captured_rows(r.captured)}; fixture_was_searched(one))
         check_quiet_coverage(one.rows);
     // one real slice: its own count, digits, from zero (the 9 above is gone)
-    const auto slices = kv->get("file_search", "heartbeat.slices");
+    const auto slices = kv->get("files", "heartbeat.slices");
     REQUIRE(slices.has_value());
     CHECK(std::ranges::all_of(*slices, [](unsigned char c) { return c >= '0' && c <= '9'; }));
     CHECK(*slices == "1");
-    CHECK_FALSE(kv->get("file_search", "heartbeat.stalled").has_value()); // a counter that never fired stays absent
+    CHECK_FALSE(kv->get("files", "heartbeat.stalled")
+                    .has_value()); // a counter that never fired stays absent
 }
 
 #endif // !_WIN32
@@ -1170,7 +1177,7 @@ TEST_CASE("file_search plugin: a busy device answers the device_busy trailer alo
     fs::create_directories(dir_guard.path, ec);
     auto kv = yuzu::agent::KvStore::open(dir_guard.path / "kv_store.db");
     REQUIRE(kv.has_value());
-    yuzu::agent::StandalonePluginContext pctx("file_search", {}, &*kv);
+    yuzu::agent::StandalonePluginContext pctx("files", {}, &*kv);
     REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
     yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
 
@@ -1192,8 +1199,8 @@ TEST_CASE("file_search plugin: a busy device answers the device_busy trailer alo
     CHECK(starts(rows[0], "search|busy|device_busy|"));
     CHECK(r.rc == 0);
     CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
-    CHECK(r.result_provenance == "file_search:device_busy");
-    CHECK_FALSE(kv->get("file_search", "heartbeat.slices").has_value());
+    CHECK(r.result_provenance == "files:device_busy");
+    CHECK_FALSE(kv->get("files", "heartbeat.slices").has_value());
 }
 
 // Runs after the pin and heartbeat cases on purpose: it inits the plugin twice. Wiring only: the driver's
@@ -1211,7 +1218,7 @@ TEST_CASE("file_search plugin: shutdown ends the next search cancelled and the n
     write_file(fx.root / ("yuzu-fs-control-" + salt + "-1.bin"), "control");
     const Call call{fx.root.string(), "yuzu-fs-control-" + salt + "-*.bin", "", ""};
 
-    yuzu::agent::StandalonePluginContext pctx("file_search", {});
+    yuzu::agent::StandalonePluginContext pctx("files", {});
     REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
     plugin->descriptor->shutdown(pctx.get()); // sets the stop flag
     const auto stopped = call.run(plugin->descriptor);

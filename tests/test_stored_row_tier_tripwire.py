@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Tripwire: the stored rows of the interaction and certificates plugins stay in the EXISTING Forensics read
-tier, and the file_search rows stay ordinary.
+tier, and the files rows stay ordinary.
 
 ONE catalogue flag on a row (`StoredRowTier::ForensicsRead`) makes `derive_forensics_plugin_set` put the
 plugin in the set every read surface already holds, so the live bus, the failure-text sanitiser, the SQL
 exclusion, the tracker scrub, the result-set refusal, the hardware notice and the `response.forensics.read`
 audit row all apply with no edit: no second tier, no second permission check, no new audit verb. A unit test
-cannot see most of these rows go missing; this gate pins them. file_search is dispatched under FileRetrieval
+cannot see most of these rows go missing; this gate pins them. files is dispatched under FileRetrieval
 with AdminOrApproval and its rows carry no flag: its fragment asserts that at compile time.
 
 The interaction plugin is dispatched under Infrastructure (a dialog or a survey must stay launchable at a
@@ -16,7 +16,7 @@ compile-time check that every row carries the flag, and for the two rows the own
 read) and survey_cancel (Infrastructure Write, no approval).
 
 Pinned over server/core/src (comments stripped): the enum and its ordinary default, the one derivation, the
-two catalogue defect rules and the three properties of EACH file_search row (the fragment holds exactly
+two catalogue defect rules and the three properties of EACH files row (the fragment holds exactly
 FILE_SEARCH_ROWS rows, and each states each property once), its all-Ordinary assert, the row count and the
 two new rows of the interaction fragment; the tier flag named only in the enum, the derivation and the three
 fragments; the plugin named by a string literal only in its fragment, the
@@ -52,7 +52,7 @@ REPO_ROOT = os.path.dirname(HERE)
 SRC = os.path.join("server", "core", "src")
 CAP_HPP = os.path.join(SRC, "command_capability.hpp")
 SET_HPP = os.path.join(SRC, "forensics_plugin_set.hpp")
-FRAGMENT = os.path.join(SRC, "capability_decls", "plugin_action_catalogue_file_search.hpp")
+FRAGMENT = os.path.join(SRC, "capability_decls", "plugin_action_catalogue_files.hpp")
 INTERACTION_FRAGMENT = os.path.join(SRC, "capability_decls", "plugin_action_catalogue_interaction.hpp")
 CERT_FRAGMENT = os.path.join(SRC, "capability_decls", "plugin_action_catalogue_certificates.hpp")
 FILTER_HPP = os.path.join(SRC, "response_tier_filter.hpp")
@@ -91,9 +91,9 @@ REQUIRED: list[tuple[str, str, str, str]] = [
      "a flagged plugin whose name holds '-' cannot be told apart by the hardware poll's command-id split"),
     ("defect-flagged-mixed", SET_HPP, "if (ordinary_elsewhere.contains(plugin))",
      "the tier is per plugin: a flagged plugin with an ordinary row would withhold that row's output too"),
-    ("row-plugin", FRAGMENT, '.plugin = "file_search",', "the rows are the file_search rows"),
+    ("row-plugin", FRAGMENT, '.plugin = "files",', "the rows are the files rows"),
     ("fragment-all-ordinary", FRAGMENT, "return row.stored_rows == StoredRowTier::Ordinary;",
-     "the tier is per plugin: a flagged file_search row would withhold every other row's output too"),
+     "the tier is per plugin: a flagged files row would withhold every other row's output too"),
     ("row-dispatch-securable", FRAGMENT, '.securable = "FileRetrieval",',
      "the dispatch securable stays FileRetrieval, so fleet and group targeting stay possible"),
     ("row-gate", FRAGMENT, ".execute_gate = ExecuteGate::AdminOrApproval,",
@@ -188,13 +188,16 @@ FORBIDDEN: list[tuple[str, str, str]] = [
 TIER_FLAG_FILES = frozenset({CAP_HPP, SET_HPP, FRAGMENT, INTERACTION_FRAGMENT, CERT_FRAGMENT})
 PLUGIN_NAME_FILES = frozenset({FRAGMENT, ENABLEMENT, DESCRIPTIONS})
 TIER_FLAG = re.compile(r"\bStoredRowTier\b|\bstored_rows\b")
-# A quote, or the raw-string opener `"(`, then the name, in any case: a SQL literal ('file_search' inside a
-# string), a case variant and R"(file_search)" are all names. A bare identifier is not (f(file_search)).
-PLUGIN_NAME = re.compile(r'(?:["\']|"\()file_search\b', re.IGNORECASE)
+# A quote, or the raw-string opener `"(`, then the name closed again or followed by an action, in any case: a
+# SQL literal ('files' inside a string), a case variant, R"(files)" and "files.search" are all names; a
+# sentence that begins with the word is not. The job's `kinds` vocabulary also spells "files" and is
+# removed before the search (KINDS_VALUE).
+PLUGIN_NAME = re.compile(r'(?:["\']|"\()files(?:["\']|\)"|\.\w)', re.IGNORECASE)
+KINDS_VALUE = re.compile(r'kinds\s*!=\s*"files"|"files"\s*,\s*"directories"')
 
 # A cheap raw-text prefilter: only a file that mentions one of these is canonicalised.
 _PREFILTER = re.compile(
-    r'file_search|StoredRowTier|stored_rows|response\.restricted|job_match|read_results_page|->results\(|'
+    r'files|StoredRowTier|stored_rows|response\.restricted|job_match|read_results_page|->results\(|'
     r"TierVisibility|restricted_names|same_securable", re.IGNORECASE)
 _SRC_EXTS = (".cpp", ".hpp", ".h", ".cc")
 
@@ -281,9 +284,9 @@ def problems(texts: dict[str, str]) -> list[tuple[str, str]]:
     for path, text in sorted(texts.items()):
         if path not in TIER_FLAG_FILES and TIER_FLAG.search(text):
             found.append(("tier-flag-outside", f"{path} names the stored-row tier flag; only the enum, the "
-                          f"derivation and the file_search, interaction and certificates fragments may{HINT}"))
-        if path not in PLUGIN_NAME_FILES and PLUGIN_NAME.search(text):
-            found.append(("plugin-name-outside", f"{path} names the file_search plugin by a string literal; "
+                          f"derivation and the files, interaction and certificates fragments may{HINT}"))
+        if path not in PLUGIN_NAME_FILES and PLUGIN_NAME.search(KINDS_VALUE.sub("", text)):
+            found.append(("plugin-name-outside", f"{path} names the files plugin by a string literal; "
                           f"a name-keyed special case is a second path around the Forensics set{HINT}"))
     return found + reader_problems(texts)
 
@@ -326,7 +329,7 @@ def selftest() -> int:
     # A lost row, and an added row that states none of the properties.
     fragment = base.get(FRAGMENT, "")
     rows = catalogue_rows(fragment)
-    expect(len(rows) == FILE_SEARCH_ROWS, "the row finder must see every file_search row")
+    expect(len(rows) == FILE_SEARCH_ROWS, "the row finder must see every files row")
     for i, row in enumerate(rows):
         lost = dict(base, **{FRAGMENT: fragment[:row.start()] + fragment[row.end():]})
         expect("row-count" in ids(lost), f"row-count: losing row {i} was NOT detected")
@@ -351,20 +354,20 @@ def selftest() -> int:
            "tier-flag-outside: the flag named in another file was NOT detected")
     expect("tier-flag-outside" in ids(dict(base, **{outside: canonical("if (cap.stored_rows == x) {}")})),
            "tier-flag-outside: .stored_rows read in another file was NOT detected")
-    expect("plugin-name-outside" in ids(dict(base, **{outside: canonical('if (p == "file_search") {}')})),
+    expect("plugin-name-outside" in ids(dict(base, **{outside: canonical('if (p == "files") {}')})),
            "plugin-name-outside: the plugin named in another file was NOT detected")
-    expect("plugin-name-outside" not in ids(dict(base, **{outside: canonical('// "file_search" in a comment')})),
+    expect("plugin-name-outside" not in ids(dict(base, **{outside: canonical('// "files" in a comment')})),
            "plugin-name-outside: a comment mention must not count")
     server_cpp = os.path.join(SRC, "server.cpp")  # the removed default-off seed must not come back
-    seed = canonical('seed_kill_switch_default_off("file_search");')
+    seed = canonical('seed_kill_switch_default_off("files");')
     expect("plugin-name-outside" in ids(dict(base, **{server_cpp: base.get(server_cpp, "") + seed})),
-           "plugin-name-outside: a file_search seed in server.cpp was NOT detected")
-    for what, spelling in (("a SQL literal", 'auto q = "WHERE plugin = \'file_search\'";'),
-                           ("a case variant", 'if (p == "File_Search") {}'),
-                           ("a raw string", 'auto r = R"(file_search)";')):
+           "plugin-name-outside: a files seed in server.cpp was NOT detected")
+    for what, spelling in (("a SQL literal", 'auto q = "WHERE plugin = \'files\'";'),
+                           ("a case variant", 'if (p == "Files") {}'),
+                           ("a raw string", 'auto r = R"(files)";')):
         expect("plugin-name-outside" in ids(dict(base, **{outside: canonical(spelling)})),
                f"plugin-name-outside: {what} in another file was NOT detected")
-    expect("plugin-name-outside" not in ids(dict(base, **{outside: canonical("use(file_search);")})),
+    expect("plugin-name-outside" not in ids(dict(base, **{outside: canonical("use(files);")})),
            "plugin-name-outside: a bare identifier must not count")
 
     # The job results reader: a copy, a deletion and a reordering of each pinned statement.

@@ -1,32 +1,32 @@
 /**
- * file_search_execute.hpp -- the whole body of the plugin's execute() and the ABI seam's try/catch, and the entry
- * points the OS-neutral shell (file_search_shell.cpp) exports to the plugin TU. The OS bindings the shell
- * stands on are declared in file_search_os.hpp.
+ * file_search_execute.hpp -- the whole body of the plugin's execute() and the ABI seam's try/catch,
+ * and the entry points the OS-neutral shell (file_search_shell.cpp) exports to the plugin TU. The
+ * OS bindings the shell stands on are declared in file_search_os.hpp.
  *
- * It sits between the plugin TU (file_search_plugin.cpp: descriptors, init, shutdown, the heartbeat and log
- * hooks) and the pure driver (file_search_driver.hpp). The slice itself is injected (SliceFn), so a test
- * drives the whole execute path without a filesystem, and the allocation-failure case
- * (tests/unit/test_plugin_abi_oom_containment.cpp) compiles this header as the ABI seam under test.
+ * It sits between the plugin TU (file_search_plugin.cpp: descriptors, init, shutdown, the heartbeat
+ * and log hooks) and the pure driver (file_search_driver.hpp). The slice itself is injected
+ * (SliceFn), so a test drives the whole execute path without a filesystem, and the
+ * allocation-failure case (tests/unit/test_plugin_abi_oom_containment.cpp) compiles this header as
+ * the ABI seam under test.
  *
- * WHAT execute() DOES, in order. An unknown action writes one non-row line and returns 1. A request that
- * does not parse writes the `search|invalid|<token>` trailer alone, reports UNAVAILABLE and returns 1. Every
- * other answer is the slice's rows, written as the driver made them (the pool thread writes all rows), a
- * typed status and 0:
- *   ok      OK, and FULL when this slice ended the search with a complete verdict, else PARTIAL
- *   busy    UNAVAILABLE, provenance file_search:busy or file_search:device_busy
- *   invalid UNAVAILABLE, provenance file_search:<reason>  (returns 1)
- *   failed  UNAVAILABLE, provenance file_search:<reason>
- * The status is a coarse summary for the host; the trailer and the coverage row are the answer.
+ * WHAT execute() DOES, in order. An unknown action writes one non-row line and returns 1. A request
+ * that does not parse writes the `search|invalid|<token>` trailer alone, reports UNAVAILABLE and
+ * returns 1. Every other answer is the slice's rows, written as the driver made them (the pool
+ * thread writes all rows), a typed status and 0: ok      OK, and FULL when this slice ended the
+ * search with a complete verdict, else PARTIAL busy    UNAVAILABLE, provenance files:busy or
+ * files:device_busy invalid UNAVAILABLE, provenance files:<reason>  (returns 1) failed UNAVAILABLE,
+ * provenance files:<reason> The status is a coarse summary for the host; the trailer and the
+ * coverage row are the answer.
  *
  * NO EXCEPTION CROSSES THE ABI. A throw in the body (parse, slice, row writes) becomes one
- * `search|failed|internal_error` trailer and UNAVAILABLE; if even that cannot be built (the allocator is
- * failing) the call returns 1 rather than unwind through the SDK's extern "C" export. A first step that
- * rides an approval binding and throws is answered before it reaches this catch, by run_search_call
- * (file_search_start.hpp), as failed/internal_error with its start token; when even that cannot be built
- * this catch answers as for any throw. The after hook is
- * contained separately, where it is called: it runs once the answer is written, so what it throws is dropped
- * and nothing is written for it. A slice's answer ends in exactly ONE `search` row, and telemetry never
- * rewrites it.
+ * `search|failed|internal_error` trailer and UNAVAILABLE; if even that cannot be built (the
+ * allocator is failing) the call returns 1 rather than unwind through the SDK's extern "C" export.
+ * A first step that rides an approval binding and throws is answered before it reaches this catch,
+ * by run_search_call (file_search_start.hpp), as failed/internal_error with its start token; when
+ * even that cannot be built this catch answers as for any throw. The after hook is contained
+ * separately, where it is called: it runs once the answer is written, so what it throws is dropped
+ * and nothing is written for it. A slice's answer ends in exactly ONE `search` row, and telemetry
+ * never rewrites it.
  */
 #pragma once
 
@@ -76,7 +76,7 @@ inline void report_status(yuzu::CommandContext& ctx, const SliceResult& r) {
         return;
     }
     ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
-                          "file_search:" + r.reason);
+                          "files:" + r.reason);
 }
 
 } // namespace execute_detail
@@ -106,7 +106,7 @@ inline int execute_search(yuzu::CommandContext& ctx, std::string_view action, st
             const std::string reason = to_token(req.error());
             ctx.write_output(format_search_row({.status = Status::invalid, .reason = reason}));
             ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
-                                  "file_search:" + reason);
+                                  "files:" + reason);
             return 1;
         }
         req->approval_binding = std::string(approval_binding); // the server's value, never the cursor's

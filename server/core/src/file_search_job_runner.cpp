@@ -3,7 +3,7 @@
 #include "approval_continuation.hpp"
 #include "approval_manager.hpp"
 #include "audit_store.hpp"
-#include "capability_decls/plugin_action_catalogue_file_search.hpp"
+#include "capability_decls/plugin_action_catalogue_files.hpp"
 #include "plugin_config_store.hpp"
 #include "reserved_definition_id.hpp"
 #include "response_store.hpp"
@@ -29,7 +29,7 @@ namespace {
 
 // The pair every slice dispatches, taken from the catalogue row that classifies it.
 constexpr const CommandCapability& kSliceCapability =
-    capdecls::detail::kPluginActionCatalogueFileSearch[0];
+    capdecls::detail::kPluginActionCatalogueFiles[0];
 static_assert(kSliceCapability.action == "search", "a slice runs the search action");
 // `judge` answers `file_retrieval_read_required` for a creator the dispatch chokepoint would refuse:
 // the token names the permission the catalogue row declares, so it cannot drift from the row.

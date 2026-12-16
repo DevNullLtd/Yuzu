@@ -209,8 +209,8 @@ const ExecuteCall* g_execute = nullptr;
 
 int package_execute(YuzuCommandContext* raw, const char*, const YuzuParam*, std::size_t) {
     yuzu::CommandContext ctx{raw};
-    return execute_package_files(ctx, "demo", g_execute->offset, g_execute->list, g_execute->run, {},
-                                 "linux:file_search:exception");
+    return execute_package_files(ctx, "demo", g_execute->offset, g_execute->list, g_execute->run,
+                                 {}, "linux:files:exception");
 }
 
 yuzu::agent::LocalDispatcher::Result dispatch_package(const ExecuteCall& call) {
@@ -735,7 +735,7 @@ TEST_CASE("package_files execute: a refused request is one invalid row and no sl
         CHECK(r.captured == "search|invalid|" + token + "|-|seq=0|q=-|links_skipped=0");
         CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
         CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
-        CHECK(r.result_provenance == "file_search:" + token);
+        CHECK(r.result_provenance == "files:" + token);
     };
     refused("1", "", "missing_list");
     refused("", "not-a-list", "bad_list");
@@ -754,5 +754,5 @@ TEST_CASE("package_files execute: a throwing slice function is contained as one 
     CHECK(r.captured == "search|failed|internal_error|-|seq=0|q=-|links_skipped=0");
     CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
     CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
-    CHECK(r.result_provenance == "linux:file_search:exception");
+    CHECK(r.result_provenance == "linux:files:exception");
 }

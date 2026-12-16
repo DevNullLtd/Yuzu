@@ -6,7 +6,7 @@
 /// callers pass elapsed times and window flags. The one rule that shapes the rest: an answer that
 /// cannot be proven complete is `unknown`, never an empty or finished result.
 ///
-/// Rows are parsed as text only (the shapes are the file_search plugin's, file_search_rows.hpp).
+/// Rows are parsed as text only (the shapes are the files plugin's, file_search_rows.hpp).
 /// The 50-row cap is NOT decided here: the store decides `capped` from the rows it holds, so these
 /// rules never count matches. A chunk's error detail is never an input.
 

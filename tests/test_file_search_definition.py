@@ -16,9 +16,9 @@ from pathlib import Path
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFINITION = REPO_ROOT / "content" / "definitions" / "file_search.yaml"
+DEFINITION = REPO_ROOT / "content" / "definitions" / "files.yaml"
 FRAGMENT = (REPO_ROOT / "server" / "core" / "src" / "capability_decls"
-            / "plugin_action_catalogue_file_search.hpp")
+            / "plugin_action_catalogue_files.hpp")
 PLUGIN_SRC = REPO_ROOT / "agents" / "plugins" / "files" / "src"
 SHARED = REPO_ROOT / "agents" / "shared"
 ROW_HEADERS = [PLUGIN_SRC / "file_search_rows.hpp", PLUGIN_SRC / "file_search_extents.hpp",
@@ -48,7 +48,7 @@ def _int_constant(path: Path, name: str) -> int:
 def _definition(index: int = 0) -> dict:
     docs = [d for d in yaml.safe_load_all(DEFINITION.read_text(encoding="utf-8")) if d]
     assert [d["spec"]["execution"]["action"] for d in docs] == ["search", "package_files"], \
-        "file_search.yaml defines exactly two actions, search then package_files"
+        "files.yaml defines exactly two actions, search then package_files"
     return docs[index]
 
 
@@ -178,8 +178,8 @@ class FileSearchDefinitionContract(unittest.TestCase):
     def test_identity_platforms_gather_approval_and_compatibility_are_pinned(self):
         doc = _definition()
         spec = doc["spec"]
-        self.assertEqual(doc["metadata"]["id"], "crossplatform.file_search.search")
-        self.assertEqual(spec["execution"]["plugin"], "file_search")
+        self.assertEqual(doc["metadata"]["id"], "crossplatform.files.search")
+        self.assertEqual(spec["execution"]["plugin"], "files")
         self.assertEqual(spec["execution"]["action"], "search")
         self.assertEqual(spec["platforms"], ["windows", "linux", "darwin"])
         for column in spec["result"]["columns"]:
@@ -187,7 +187,7 @@ class FileSearchDefinitionContract(unittest.TestCase):
         self.assertEqual(spec["execution"]["concurrency"], "per-device")
         self.assertEqual(spec["gather"]["ttlSeconds"], 300)
         self.assertEqual(spec["permissions"]["executeRoles"], ["admin"])
-        self.assertEqual(spec["compatibility"]["requiredPlugins"], ["file_search"])
+        self.assertEqual(spec["compatibility"]["requiredPlugins"], ["files"])
         self.assertEqual(spec["type"], "question")  # read-only: the catalogue gate relies on it
         self.assertEqual(doc["status"]["phase"], "active")
 
@@ -204,7 +204,7 @@ class FileSearchDefinitionContract(unittest.TestCase):
         for phrase in (
             "names, types, sizes, times and extents", "only when a version or product filter is present",
             "never signature-checked", "no file content is returned or hashed", "on by default",
-            "forensics:read", "not a snapshot",
+            "response:read", "not a snapshot",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
@@ -217,13 +217,13 @@ class PackageFilesDefinition(unittest.TestCase):
     def test_identity_platforms_approval_and_compatibility_are_pinned(self):
         doc = _definition(1)
         spec = doc["spec"]
-        self.assertEqual(doc["metadata"]["id"], "crossplatform.file_search.package_files")
-        self.assertEqual(spec["execution"]["plugin"], "file_search")
+        self.assertEqual(doc["metadata"]["id"], "crossplatform.files.package_files")
+        self.assertEqual(spec["execution"]["plugin"], "files")
         self.assertEqual(spec["type"], "question")
         self.assertEqual(spec["platforms"], ["windows", "linux", "darwin"])
         self.assertEqual(spec["execution"]["concurrency"], "per-device")
         self.assertEqual(spec["permissions"]["executeRoles"], ["admin"])
-        self.assertEqual(spec["compatibility"]["requiredPlugins"], ["file_search"])
+        self.assertEqual(spec["compatibility"]["requiredPlugins"], ["files"])
         self.assertEqual(doc["status"]["phase"], "active")
 
     def test_parameters_and_their_bounds_are_the_agent_s(self):
@@ -265,7 +265,7 @@ class PackageFilesDefinition(unittest.TestCase):
         text = " ".join(_definition(1)["metadata"]["description"].lower().split())
         for phrase in (
             "names, types, sizes, times and extents", "opened and never read", "no file content is read or hashed",
-            "linux only", "on by default", "forensics:read", "not a snapshot", "an approval for each call",
+            "linux only", "on by default", "response:read", "not a snapshot", "an approval for each call",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)

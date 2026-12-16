@@ -53,7 +53,7 @@
 #include "capability_decls/plugin_action_catalogue_remote_access_audit.hpp"
 #include "capability_decls/plugin_action_catalogue_process_introspect.hpp"
 #include "capability_decls/plugin_action_catalogue_certificates.hpp"
-#include "capability_decls/plugin_action_catalogue_file_search.hpp"
+#include "capability_decls/plugin_action_catalogue_files.hpp"
 #include "capability_decls/plugin_action_catalogue_interaction.hpp"
 #include "approval_continuation.hpp"
 #include "command_capability.hpp"
@@ -166,7 +166,8 @@ struct LabeledSpan {
         {"autoruns", capdecls::plugin_action_catalogue_autoruns(), false},
         {"app_usage", capdecls::plugin_action_catalogue_app_usage(), false},
         {"execution_artifacts", capdecls::plugin_action_catalogue_execution_artifacts(), false},
-        {"windows_optional_features", capdecls::plugin_action_catalogue_windows_optional_features(), false},
+        {"windows_optional_features", capdecls::plugin_action_catalogue_windows_optional_features(),
+         false},
         {"peripherals", capdecls::plugin_action_catalogue_peripherals(), false},
         {"san_inventory", capdecls::plugin_action_catalogue_san_inventory(), false},
         {"imprint", capdecls::plugin_action_catalogue_imprint(), false},
@@ -187,7 +188,7 @@ struct LabeledSpan {
         {"shares", capdecls::plugin_action_catalogue_shares(), false},
         {"remote_access_audit", capdecls::plugin_action_catalogue_remote_access_audit(), false},
         {"process_introspect", capdecls::plugin_action_catalogue_process_introspect(), false},
-        {"file_search", capdecls::plugin_action_catalogue_file_search(), false},
+        {"files", capdecls::plugin_action_catalogue_files(), false},
         {"interaction", capdecls::plugin_action_catalogue_interaction(), false},
         {"middleware", capdecls::plugin_action_catalogue_middleware(), false},
         {"virtualization", capdecls::plugin_action_catalogue_virtualization(), false},
@@ -234,7 +235,7 @@ struct LabeledSpan {
         capdecls::plugin_action_catalogue_shares(),
         capdecls::plugin_action_catalogue_remote_access_audit(),
         capdecls::plugin_action_catalogue_process_introspect(),
-        capdecls::plugin_action_catalogue_file_search(),
+        capdecls::plugin_action_catalogue_files(),
         capdecls::plugin_action_catalogue_interaction(),
         capdecls::plugin_action_catalogue_middleware(),
         capdecls::plugin_action_catalogue_virtualization(),
@@ -785,7 +786,7 @@ TEST_CASE("capability catalogue: process_introspect.inspect pins its exact class
     check_row(*classified);
 }
 
-/// Exact-row pin for `file_search.search` and `.package_files`: dispatched under the existing
+/// Exact-row pin for `files.search` and `.package_files`: dispatched under the existing
 /// `FileRetrieval` securable with AdminOrApproval (NOT the single-target Forensics securable, so a
 /// search stays launchable at a group or the fleet), High risk, and ordinary stored rows. The
 /// generic invariants accept ANY seeded securable and ANY stored-row tier, so without this pin a
@@ -793,13 +794,13 @@ TEST_CASE("capability catalogue: process_introspect.inspect pins its exact class
 /// parameter only: `package_files` declares none, so each of its calls is approved on its own.
 /// Checked on the fragment AND as the composed registry classifies it. One row covers each action
 /// at the top tier; contents or a hash would be a new action.
-TEST_CASE("capability catalogue: file_search.search and .package_files pin their exact classification",
+TEST_CASE("capability catalogue: files.search and .package_files pin their exact classification",
           "[server][dispatch][capability]") {
-    const auto rows = capdecls::plugin_action_catalogue_file_search();
+    const auto rows = capdecls::plugin_action_catalogue_files();
     REQUIRE(rows.size() == 2);
     const auto check_row = [](const CommandCapability& r, std::string_view action,
                               std::string_view continuation) {
-        CHECK(r.plugin == "file_search");
+        CHECK(r.plugin == "files");
         CHECK(r.action == action);
         CHECK(r.dispatch_class == DispatchClass::ReadOnly);
         CHECK(r.mutability == Mutability::None);
@@ -821,7 +822,7 @@ TEST_CASE("capability catalogue: file_search.search and .package_files pin their
         const auto [action, continuation] = expected[i];
         INFO("action=" << action);
         check_row(rows[i], action, continuation);
-        const auto classified = registry.classify("file_search", action);
+        const auto classified = registry.classify("files", action);
         REQUIRE(classified.has_value());
         check_row(*classified, action, continuation);
     }
@@ -955,7 +956,8 @@ TEST_CASE("capability catalogue: the interaction rows pin their exact classifica
 /// AlwaysApproval row would be dead text that reads as a promise), and every declared parameter
 /// must be one the server never retains (`kUnretainedInstructionParamKeys`), so a request copy
 /// never holds a resume token.
-TEST_CASE("capability catalogue: only file_search.search and certificates.walk declare a continuation parameter, "
+TEST_CASE("capability catalogue: only files.search and certificates.walk declare a continuation "
+          "parameter, "
           "and every declaring row is one the cover honours and the server never retains",
           "[server][dispatch][capability]") {
     std::size_t declaring = 0;
@@ -966,7 +968,7 @@ TEST_CASE("capability catalogue: only file_search.search and certificates.walk d
             ++declaring;
             INFO("source=" << source.label << " plugin=" << row.plugin << " action=" << row.action
                            << " continuation_param=" << row.continuation_param);
-            CHECK(((row.plugin == "file_search" && row.action == "search") ||
+            CHECK(((row.plugin == "files" && row.action == "search") ||
                    (row.plugin == "certificates" && row.action == "walk")));
             CHECK(approval_continuation::covered_param(row) == row.continuation_param);
             CHECK(is_unretained_instruction_param_key(row.continuation_param));

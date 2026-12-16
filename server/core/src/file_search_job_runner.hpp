@@ -275,7 +275,7 @@ public:
         std::function<std::expected<bool, std::string>(
             const std::string& approval_id, const std::string& creator, const std::string& subject)>
             approval_covers;
-        /// May the stored creator send the slice's own pair (`file_search.search`, which the
+        /// May the stored creator send the slice's own pair (`files.search`, which the
         /// dispatch chokepoint gates on `FileRetrieval:Read`) with this job's `root`, `pattern` and
         /// `kinds`? The shape of `ScheduleRunner::ArmingCheckFn`, bound to the same
         /// `schedule_arming` the schedule runner and the command outbox ask. true = yes; false =

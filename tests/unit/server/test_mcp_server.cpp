@@ -25415,7 +25415,7 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
     yuzu::server::ApprovalManager& appr = *appr_bundle;
 
     static const yuzu::server::CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
-    REQUIRE(registry.classify("file_search", "search").has_value());
+    REQUIRE(registry.classify("files", "search").has_value());
     const auto has_permission = [](std::string_view, std::string_view,
                                    yuzu::server::authz::Operation) { return true; };
 
@@ -25464,9 +25464,8 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
 
     int next_id = 1;
     const auto arguments = [](const std::string& root, const std::string& cursor,
-                              const std::string& approval_id,
-                              const std::string& agent = "dev-1") {
-        nlohmann::json a = {{"plugin", "file_search"},
+                              const std::string& approval_id, const std::string& agent = "dev-1") {
+        nlohmann::json a = {{"plugin", "files"},
                             {"action", "search"},
                             {"agent_ids", nlohmann::json::array({agent})},
                             {"params", {{"root", root}, {"pattern", "*.bin"}}}};
@@ -25689,7 +25688,7 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
 
 // #8891: a covered read whose stored rows are Forensics-tier is refused up front, before any ticket
 // exists, when the caller cannot read those rows (the approval would be spent on results they
-// cannot see). Keyed on the catalogue row, so it covers certificates.walk; file_search.search
+// cannot see). Keyed on the catalogue row, so it covers certificates.walk; files.search
 // stores ordinary rows and is not refused here.
 TEST_CASE("MCP C8 continuation: a covered Forensics-tier read is refused before any ticket for a "
           "caller without Forensics:Read",
@@ -25754,7 +25753,7 @@ TEST_CASE("MCP C8 continuation: a covered Forensics-tier read is refused before 
 
     SECTION("an ordinary covered read mints a ticket for a caller the Forensics resolver denies") {
         ts.forensics_for_test.viewer();
-        const auto body = call("file_search", "search");
+        const auto body = call("files", "search");
         INFO(body.dump());
         REQUIRE(body.contains("error"));
         CHECK(body["error"]["data"].contains("approval_id"));
@@ -25798,7 +25797,7 @@ TEST_CASE("MCP C8 continuation: a covered Forensics-tier read is refused before 
         "a row with no continuation still mints for the same caller, and a reader mints for the "
         "covered row") {
         ts.forensics_for_test.viewer();
-        CHECK(call("file_search", "package_files")["error"]["code"] ==
+        CHECK(call("files", "package_files")["error"]["code"] ==
               yuzu::server::mcp::kApprovalRequired);
         CHECK(appr.pending_count() == 1);
 
@@ -25852,7 +25851,7 @@ TEST_CASE("MCP C8 continuation: a covered read is refused before any ticket when
         },
         "supervised");
 
-    const nlohmann::json args = {{"plugin", "file_search"},
+    const nlohmann::json args = {{"plugin", "files"},
                                  {"action", "search"},
                                  {"agent_ids", nlohmann::json::array({"dev-1"})},
                                  {"params", {{"root", "/data"}}}};

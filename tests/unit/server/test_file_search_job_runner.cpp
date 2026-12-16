@@ -456,7 +456,7 @@ public:
         row.timestamp = timestamp;
         row.status = status;
         row.output = output;
-        row.plugin = "file_search";
+        row.plugin = "files";
         row.execution_id = slice.execution_id;
         REQUIRE(responses->store(row) == StoreOutcome::Stored);
     }
@@ -658,7 +658,7 @@ TEST_CASE("FileSearchJobRunner create and precheck ask the dispatch permission a
     CHECK(created(agents(3), false) == "file_retrieval_read_required");
     REQUIRE(asked.size() == 1);
     CHECK(asked.front().principal == "alice");
-    CHECK(asked.front().plugin == "file_search");
+    CHECK(asked.front().plugin == "files");
     CHECK(asked.front().action == "search");
     CHECK(asked.front().parameters ==
           std::map<std::string, std::string>{{"root", "/srv"}, {"pattern", "*.log"}, {"kinds", "files"}});
@@ -954,7 +954,7 @@ TEST_CASE("FileSearchJobRunner claims a device before dispatching it and reverts
     CHECK(fx.device(job, ids[2]).updated_at_ms == fx.now);
 
     const Sent& first = fx.sent.front();
-    CHECK(first.plugin == "file_search");
+    CHECK(first.plugin == "files");
     CHECK(first.action == "search");
     CHECK(first.agent_ids == std::vector<std::string>{ids[0]});
     CHECK(first.execution_id == fsj::slice_execution_id(job, ids[0], 1));
