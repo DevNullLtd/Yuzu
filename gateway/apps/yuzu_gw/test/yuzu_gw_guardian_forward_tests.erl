@@ -137,6 +137,24 @@ guardian_forward_test_() ->
        {timeout, 60, fun counters_balance_through_a_mixed_run/0}},
       {"the split counters balance through a mixed run: delivered, returned (ttl), lost (rejected) and a refusal (too_large)",
        {timeout, 60, fun split_counters_balance_through_a_mixed_run/0}},
+      {"every give-up reason counts on its table's counter and marks the agent owed exactly when the table says",
+       {timeout, 30, fun give_up_follows_the_table/0}},
+      {"an agent with no live session is never marked owed",
+       {timeout, 30, fun no_session_no_owed_row/0}},
+      {"the refusal at admission marks the agent owed (agent_full, bytes_full, queue_full) but not too_large",
+       {timeout, 30, fun owed_at_the_admission_site/0}},
+      {"a forward ended at dequeue marks owed for ttl and crashed, not for rejected",
+       {timeout, 60, fun owed_at_the_retire_site/0}},
+      {"attempts marks the agent owed",
+       {timeout, 60, fun owed_after_attempts/0}},
+      {"the TTL sweep marks the agent owed",
+       {timeout, 30, fun owed_at_the_sweep_site/0}},
+      {"the recovery of an entry in flight at two restarts marks the agent owed",
+       {timeout, 30, fun owed_at_the_recovery_site/0}},
+      {"a delivered report resets the agent's rounds",
+       {timeout, 30, fun a_delivery_resets_the_owed_rounds/0}},
+      {"the tick sweeps idle replayed rows every 30 s and reports the owed gauges",
+       {timeout, 30, fun the_tick_sweeps_owed_rows_and_reports_the_gauges/0}},
       {"a Guardian result feeds its endpoint's breaker; an unacknowledged answer does not; a single half_open endpoint is not decided by one",
        {timeout, 30, fun guardian_results_feed_the_breaker/0}},
       {"the wake-up carries no frame and the held frames are not in the state",
@@ -1664,6 +1682,259 @@ split_counters_balance_through_a_mixed_run() ->
     ?assertEqual(Rejected + 2, c(forward_lost)),
     ?assertEqual(0, c(forward_lost, ttl)),
     ?assertEqual(0, c(forward_returned, rejected)).
+
+%%%===================================================================
+%%% Owed rows (plan v2 3.2, 3.5)
+%%%===================================================================
+
+%% A live session for each agent, as the registry's lookup_local_session/1 reads it.
+with_sessions(Agents, Fun) ->
+    ok = yuzu_gw_test_registry:ensure(),
+    Pids = [begin
+                P = spawn(fun() -> receive stop -> ok end end),
+                ok = yuzu_gw_registry:register_agent(A, P, <<"s-", A/binary>>, [], <<>>),
+                P
+            end || A <- Agents],
+    try Fun()
+    after
+        [begin ok = yuzu_gw_registry:deregister_agent(A), P ! stop end
+         || {A, P} <- lists:zip(Agents, Pids)]
+    end.
+
+owed(Agent) -> yuzu_gw_guardian_store:owed(Agent).
+
+%% Every reason through the one helper: the counter it is on, and an owed row exactly for
+%% the reasons the table says, for an agent with a session. The table is the oracle, and
+%% the expected values are written out beside it so a changed row is a changed test.
+give_up_follows_the_table() ->
+    Expected = #{ttl => {returned, true}, attempts => {returned, true},
+                 crashed => {returned, true}, queue_full => {returned, true},
+                 bytes_full => {returned, true}, agent_full => {returned, true},
+                 poison => {lost, false}, rejected => {lost, false},
+                 too_large => {lost, false}, unavailable => {lost, false}},
+    ?assertEqual(lists:sort(maps:keys(Expected)), lists:sort(yuzu_gw_guardian:reasons())),
+    Agents = [agent(I) || I <- lists:seq(1, 10)],
+    with_sessions(Agents, fun() ->
+        [begin
+             A = agent(I),
+             {Counter, Owed} = maps:get(R, Expected),
+             Other = case Counter of returned -> forward_lost; lost -> forward_returned end,
+             ok = yuzu_gw_guardian:give_up(A, R),
+             ?assertEqual(1, c(list_to_atom("forward_" ++ atom_to_list(Counter)), R)),
+             ?assertEqual(0, c(Other, R)),
+             ?assertEqual(Owed, owed(A) =/= none),
+             ?assertEqual(#{counter => Counter, owed => Owed},
+                          maps:with([counter, owed], yuzu_gw_guardian:disposition(R)))
+         end || {I, R} <- lists:zip(lists:seq(1, 10), yuzu_gw_guardian:reasons())],
+        ?assertEqual(6, yuzu_gw_guardian_store:owed_count())
+    end).
+
+%% A reconnect always resends the agent's own copy, so an agent with no live session
+%% needs no row, and a session whose process is dead is no session.
+no_session_no_owed_row() ->
+    with_sessions([agent(1)], fun() ->
+        ok = yuzu_gw_guardian:give_up(agent(2), ttl),
+        ?assertEqual(none, owed(agent(2))),
+        ?assertEqual(1, c(forward_returned, ttl)),
+        ok = yuzu_gw_guardian:give_up(agent(1), ttl),
+        ?assertMatch(#{state := owed}, owed(agent(1))),
+        %% its process dies: the registry no longer has a live session for it
+        [{_, Pid, _, _, _, _, _, _}] = ets:lookup(yuzu_gw_agents, agent(1)),
+        ok = yuzu_gw_guardian_store:clear_owed(agent(1)),
+        exit(Pid, kill),
+        await(fun() -> not is_process_alive(Pid) end),
+        ok = yuzu_gw_guardian:give_up(agent(1), ttl),
+        ?assertEqual(none, owed(agent(1)))
+    end).
+
+%% The give-up at admission is made by the agent's own session process through the real
+%% forward_guardian_message/2: the refusals the agent can be asked to send again mark it,
+%% a report over the cap does not.
+owed_at_the_admission_site() ->
+    with_sessions([agent(1), agent(2), agent(3), agent(4)], fun() ->
+        block_workers(),
+        restart_upstream([]),
+        yuzu_gw_guardian_store:delete_table(),
+        application:set_env(yuzu_gw, guardian_hold_max_per_agent, 16),
+        ok = yuzu_gw_guardian_store:ensure_table(),
+        [fwd(agent(1), N) || N <- lists:seq(1, 16)],
+        ?assertEqual(none, owed(agent(1))),
+        fwd(agent(1), 17),
+        ?assertEqual(1, c(forward_returned, agent_full)),
+        ?assertMatch(#{state := owed, rounds := 0}, owed(agent(1))),
+        %% too large: lost, never owed
+        Big = #{plugin => <<"__guard__">>, action => <<"event">>,
+                payload => binary:copy(<<0>>, yuzu_gw_guardian_store:max_payload_bytes() + 1)},
+        ok = yuzu_gw_upstream:forward_guardian_message(agent(2), Big),
+        ?assertEqual(1, c(forward_lost, too_large)),
+        ?assertEqual(none, owed(agent(2))),
+        %% every wake-up is handled before the table goes (see refusals_are_lost_not_accepted/0)
+        barrier(),
+        %% the byte budget
+        yuzu_gw_guardian_store:delete_table(),
+        application:set_env(yuzu_gw, guardian_hold_max_bytes, 1048576),
+        ok = yuzu_gw_guardian_store:ensure_table(fun() -> undefined end,
+                                                 #{min_max_bytes => 1048576,
+                                                   max_frame_bytes => 1048576}),
+        Hog = #{plugin => <<"__guard__">>, payload => <<1>>, output => binary:copy(<<0>>, 900000)},
+        ok = yuzu_gw_upstream:forward_guardian_message(agent(3), Hog),
+        ok = yuzu_gw_upstream:forward_guardian_message(agent(4), Hog),
+        ?assertEqual(1, c(forward_returned, bytes_full)),
+        ?assertEqual(none, owed(agent(3))),
+        ?assertMatch(#{state := owed}, owed(agent(4))),
+        barrier(),
+        %% the entry count
+        yuzu_gw_guardian_store:delete_table(),
+        application:set_env(yuzu_gw, guardian_hold_max, 1000),
+        ok = yuzu_gw_guardian_store:ensure_table(),
+        [yuzu_gw_upstream:forward_guardian_message(agent(100 + I), frame(I))
+         || I <- lists:seq(1, 1000)],
+        ok = yuzu_gw_upstream:forward_guardian_message(agent(2), frame(1)),
+        ?assertEqual(1, c(forward_returned, queue_full)),
+        ?assertMatch(#{state := owed}, owed(agent(2))),
+        barrier(),
+        release_blocked()
+    end).
+
+%% guardian_lost/4: a ttl at dequeue and a crashed are returned and owed; a rejected is lost
+%% and is not.
+owed_at_the_retire_site() ->
+    with_sessions([agent(1), agent(2), agent(3)], fun() ->
+        Ttl = yuzu_gw_guardian_store:ttl_ms(),
+        Old = erlang:monotonic_time(millisecond) - Ttl - 1000,
+        {ok, S} = yuzu_gw_guardian_store:admit(agent(1), frame(1), Old),
+        telemetry:execute([yuzu, gw, guardian, forward_accepted], #{count => 1}, #{}),
+        gen_server:cast(yuzu_gw_upstream, {guardian_wake, S, agent(1)}),
+        await(fun() -> c(forward_returned, ttl) =:= 1 end),
+        ?assertMatch(#{state := owed}, owed(agent(1))),
+        behave(fun(_, A, _) ->
+                   case A of
+                       <<"agent-2">> -> exit(self(), kill), acked();
+                       _             -> {error, {<<"3">>, <<"bad request">>}, #{}}
+                   end
+               end),
+        fwd(agent(2), 2),
+        await(fun() -> c(forward_retried, crashed) =:= 1 end),
+        expedite(),
+        await(fun() -> c(forward_returned, crashed) =:= 1 end),
+        ?assertMatch(#{state := owed}, owed(agent(2))),
+        fwd(agent(3), 3),
+        await(fun() -> c(forward_lost, rejected) =:= 1 end),
+        barrier(),
+        ?assertEqual(none, owed(agent(3))),
+        ?assertEqual(2, yuzu_gw_guardian_store:owed_count())
+    end).
+
+%% Eight counted tries of one poison frame while another agent delivers: returned as
+%% attempts, and the agent is owed.
+owed_after_attempts() ->
+    with_sessions([<<"agent-poison">>], fun() ->
+        fwd(agent(0), 0),
+        await(fun() -> c(forward_delivered) =:= 1 end),
+        behave(fun(_N, A, _F) ->
+                   case A of
+                       <<"agent-poison">> -> {ok, #{acknowledged => false}, #{}};
+                       _ -> acked()
+                   end
+               end),
+        fwd(<<"agent-poison">>, 99),
+        [begin
+             await(fun() -> c(forward_retried, unacknowledged) >= I end),
+             expedite()
+         end || I <- lists:seq(1, ?ANSWERED_LIMIT - 1)],
+        ?assertEqual(none, owed(<<"agent-poison">>)),
+        await(fun() -> c(forward_returned, attempts) =:= 1 end),
+        ?assertMatch(#{state := owed, rounds := 0}, owed(<<"agent-poison">>))
+    end).
+
+owed_at_the_sweep_site() ->
+    with_sessions([agent(1), agent(2)], fun() ->
+        trip_open(),
+        Ttl = yuzu_gw_guardian_store:ttl_ms(),
+        Old = erlang:monotonic_time(millisecond) - Ttl - 1000,
+        [begin
+             {ok, S} = yuzu_gw_guardian_store:admit(agent(I), frame(I), Old),
+             telemetry:execute([yuzu, gw, guardian, forward_accepted], #{count => 1}, #{}),
+             gen_server:cast(yuzu_gw_upstream, {guardian_wake, S, agent(I)})
+         end || I <- [1, 2]],
+        barrier(),
+        yuzu_gw_upstream ! guardian_tick,
+        await(fun() -> c(forward_returned, ttl) =:= 2 end),
+        ?assertMatch(#{state := owed}, owed(agent(1))),
+        ?assertMatch(#{state := owed}, owed(agent(2)))
+    end).
+
+owed_at_the_recovery_site() ->
+    with_sessions([agent(1)], fun() ->
+        restart_upstream([{guardian_forward_max_inflight, 4}]),
+        block_workers(),
+        fwd(agent(1), 1),
+        _ = entered(),
+        exit(whereis(yuzu_gw_upstream), kill),
+        await(fun() -> whereis(yuzu_gw_upstream) =:= undefined end),
+        start_upstream(),
+        _ = entered(),
+        ?assertEqual(none, owed(agent(1))),
+        exit(whereis(yuzu_gw_upstream), kill),
+        await(fun() -> whereis(yuzu_gw_upstream) =:= undefined end),
+        start_upstream(),
+        await(fun() -> c(forward_returned, crashed) =:= 1 end),
+        ?assertMatch(#{state := owed}, owed(agent(1))),
+        release_blocked()
+    end).
+
+%% The row survives a replay that did not settle the agent, and a delivery from the agent
+%% starts its backoff again.
+a_delivery_resets_the_owed_rounds() ->
+    Now = erlang:monotonic_time(millisecond),
+    ok = yuzu_gw_guardian_store:mark_owed(agent(1), Now),
+    ok = yuzu_gw_guardian_store:set_replayed(agent(1), Now),
+    ok = yuzu_gw_guardian_store:mark_owed(agent(1), Now + 1),
+    ?assertMatch(#{rounds := 1}, owed(agent(1))),
+    fwd(agent(1), 1),
+    await(fun() -> c(forward_delivered) =:= 1 end),
+    ?assertMatch(#{rounds := 0, state := owed}, owed(agent(1))),
+    %% an agent with no row gets none by delivering
+    fwd(agent(2), 2),
+    await(fun() -> c(forward_delivered) =:= 2 end),
+    ?assertEqual(none, owed(agent(2))).
+
+the_tick_sweeps_owed_rows_and_reports_the_gauges() ->
+    Now = erlang:monotonic_time(millisecond),
+    Day = 24 * 3600 * 1000,
+    ok = yuzu_gw_guardian_store:mark_owed(agent(1), Now - Day),
+    ok = yuzu_gw_guardian_store:set_replayed(agent(1), Now - Day),
+    ok = yuzu_gw_guardian_store:mark_owed(agent(2), Now - 5000),
+    Test = self(),
+    Id = {?MODULE, owed_gauges, erlang:unique_integer([positive])},
+    ok = telemetry:attach(Id, [yuzu, gw, guardian, owed],
+                          fun(_, M, _, _) -> Test ! {owed, M} end, undefined),
+    try
+        %% a tick sweeps at once when no sweep has run, and again only 30 s after it
+        up_set(gowed_swept_ms, undefined),
+        yuzu_gw_upstream ! guardian_tick,
+        barrier(),
+        ?assertEqual(none, owed(agent(1))),
+        ?assertMatch(#{state := owed}, owed(agent(2))),
+        ok = yuzu_gw_guardian_store:mark_owed(agent(3), Now - Day),
+        ok = yuzu_gw_guardian_store:set_replayed(agent(3), Now - Day),
+        yuzu_gw_upstream ! guardian_tick,
+        barrier(),
+        ?assertMatch(#{state := replayed}, owed(agent(3))),
+        up_set(gowed_swept_ms, erlang:monotonic_time(millisecond) - 30000),
+        yuzu_gw_upstream ! guardian_tick,
+        barrier(),
+        ?assertEqual(none, owed(agent(3))),
+        %% the gauges: one owed agent, about 5 s old (read from the last event)
+        Last = lists:last([M || {owed, M} <- drain_owed_events()]),
+        ?assertMatch(#{agents := 1, oldest_age_seconds := Age} when Age >= 5.0 andalso Age < 20.0,
+                     Last)
+    after
+        telemetry:detach(Id)
+    end.
+
+drain_owed_events() ->
+    receive {owed, _} = E -> [E | drain_owed_events()] after 0 -> [] end.
 
 guardian_results_feed_the_breaker() ->
     %% closed (threshold 3): failures that are not consecutive never open it, a

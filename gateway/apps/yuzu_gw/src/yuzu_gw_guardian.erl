@@ -149,18 +149,37 @@ owed_reasons() -> [R || {R, _, true, _} <- ?GIVE_UPS].
 
 %% @doc Count a give-up: one forward of AgentId that the gateway ended for Reason,
 %% on the counter the table assigns it (`forward_returned' or `forward_lost', whose
-%% `reason' label is Reason). Every end of a forward except delivery goes through
-%% here, so no site chooses a counter.
--spec give_up(term(), reason()) -> ok.
+%% `reason' label is Reason), and, when the table says the reason marks the agent owed,
+%% mark it (see below). Every end of a forward except delivery goes through here, so no
+%% site chooses a counter or decides an owed row.
+%%
+%% The agent is marked only if THIS node holds a live session for it: a reconnect
+%% always resends the agent's own copy (plan 3.2), so an agent with no session needs no
+%% row, and a row for one would only wait for a session that may never come. The check
+%% is the registry's own table read (an ETS lookup and a liveness probe), so it never
+%% blocks the caller, which is the upstream process or an agent's session process.
+-spec give_up(binary(), reason()) -> ok.
 give_up(AgentId, Reason) ->
     give_up(AgentId, Reason, 1).
 
 %% @doc give_up/2 for Count forwards of one agent that ended for the same reason.
--spec give_up(term(), reason(), pos_integer()) -> ok.
-give_up(_AgentId, Reason, Count) when is_integer(Count), Count > 0 ->
-    #{counter := Counter} = disposition(Reason),
+-spec give_up(binary(), reason(), pos_integer()) -> ok.
+give_up(AgentId, Reason, Count) when is_integer(Count), Count > 0 ->
+    #{counter := Counter, owed := Owed} = disposition(Reason),
     telemetry:execute([yuzu, gw, guardian, event_name(Counter)], #{count => Count},
-                      #{reason => Reason}).
+                      #{reason => Reason}),
+    case Owed of
+        true  -> mark_owed(AgentId);
+        false -> ok
+    end.
+
+mark_owed(AgentId) ->
+    case yuzu_gw_registry:lookup_local_session(AgentId) of
+        {ok, _Session} ->
+            yuzu_gw_guardian_store:mark_owed(AgentId, erlang:monotonic_time(millisecond));
+        _NoSession ->
+            ok
+    end.
 
 event_name(returned) -> forward_returned;
 event_name(lost)     -> forward_lost.

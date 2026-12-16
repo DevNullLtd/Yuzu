@@ -242,7 +242,19 @@ guardian_hold_series_test_() ->
            [?assertNotEqual(undefined, prometheus_gauge:value(G, []))
             || G <- [yuzu_gw_guardian_forward_held, yuzu_gw_guardian_forward_held_bytes,
                      yuzu_gw_guardian_forward_oldest_age_seconds,
-                     yuzu_gw_guardian_forward_window]]
+                     yuzu_gw_guardian_forward_window,
+                     yuzu_gw_guardian_owed_agents, yuzu_gw_guardian_owed_oldest_age_seconds]]
+       end},
+      {"the owed event sets the two owed gauges",
+       fun() ->
+           telemetry:execute([yuzu, gw, guardian, owed],
+                             #{agents => 9, oldest_age_seconds => 42.5}, #{}),
+           ?assertEqual(9, prometheus_gauge:value(yuzu_gw_guardian_owed_agents, [])),
+           ?assertEqual(42.5,
+                        prometheus_gauge:value(yuzu_gw_guardian_owed_oldest_age_seconds, [])),
+           telemetry:execute([yuzu, gw, guardian, owed],
+                             #{agents => 0, oldest_age_seconds => 0}, #{}),
+           ?assertEqual(0, prometheus_gauge:value(yuzu_gw_guardian_owed_agents, []))
        end},
       {"con-5: the window gauge is seeded from guardian_forward_max_inflight, not a literal",
        fun() ->

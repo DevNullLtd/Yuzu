@@ -59,6 +59,7 @@
     [yuzu, gw, guardian, forward_lost],
     [yuzu, gw, guardian, forward_recovered],
     [yuzu, gw, guardian, forward_held],
+    [yuzu, gw, guardian, owed],
     [yuzu, gw, guardian, forward_dropped],
 
     %% Heartbeat admission (connection-bound sessions)
@@ -395,6 +396,12 @@ handle_event([yuzu, gw, guardian, forward_held],
     prometheus_gauge:set(yuzu_gw_guardian_forward_held_bytes, [], Bytes),
     prometheus_gauge:set(yuzu_gw_guardian_forward_oldest_age_seconds, [], Oldest),
     prometheus_gauge:set(yuzu_gw_guardian_forward_window, [], Window);
+
+%% The agents the gateway owes a replay (yuzu_gw_guardian_store), once a second.
+handle_event([yuzu, gw, guardian, owed], #{agents := Agents, oldest_age_seconds := Oldest},
+             _Meta, _Config) ->
+    prometheus_gauge:set(yuzu_gw_guardian_owed_agents, [], Agents),
+    prometheus_gauge:set(yuzu_gw_guardian_owed_oldest_age_seconds, [], Oldest);
 
 %% Superseded by forward_returned and forward_lost: nothing emits it any more, the handler stays so a
 %% test or an older producer's event is still counted.
@@ -1088,6 +1095,17 @@ metric_specs() ->
             {labels, []},
             {duration_unit, false},
             {help, "Age of the oldest held Guardian forward, 0 when none is held"}]},
+        {gauge, [
+            {name, yuzu_gw_guardian_owed_agents},
+            {labels, []},
+            {help, "Agents the gateway owes a replay of their Guardian reports: it gave "
+                   "up on a report of theirs (a returned give-up) and has not yet asked "
+                   "them to send again. Sampled once a second"}]},
+        {gauge, [
+            {name, yuzu_gw_guardian_owed_oldest_age_seconds},
+            {labels, []},
+            {duration_unit, false},
+            {help, "Age of the longest-owed agent, 0 when none is owed"}]},
         {gauge, [
             {name, yuzu_gw_guardian_forward_window},
             {labels, []},
@@ -1883,7 +1901,8 @@ seed_metrics() ->
      || R <- guardian_lost_reasons()],
     [prometheus_gauge:set(G, [], 0)
      || G <- [yuzu_gw_guardian_forward_held, yuzu_gw_guardian_forward_held_bytes,
-              yuzu_gw_guardian_forward_oldest_age_seconds]],
+              yuzu_gw_guardian_forward_oldest_age_seconds, yuzu_gw_guardian_owed_agents,
+              yuzu_gw_guardian_owed_oldest_age_seconds]],
     prometheus_gauge:set(yuzu_gw_guardian_forward_window, [], yuzu_gw_upstream:guardian_limit()),
 
     %% METRICS workstream (#5695).

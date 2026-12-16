@@ -263,6 +263,8 @@ peer node) or because it is a histogram; every other family exists from start.
 | `yuzu_gw_guardian_forward_held` | gauge | | Guardian forwards held now (queued, in backoff or in flight). Sampled once a second by the upstream process: a wedged upstream process leaves it at its last value |
 | `yuzu_gw_guardian_forward_held_bytes` | gauge | | Bytes held now: the encoded size of each held frame, not resident memory (see [Memory](gateway.md#guardian-forward-hold)) |
 | `yuzu_gw_guardian_forward_oldest_age_seconds` | gauge | | Age of the oldest held Guardian forward, 0 when none is held |
+| `yuzu_gw_guardian_owed_agents` | gauge | | Agents the gateway owes a replay of their Guardian reports: it gave up on a report of theirs with a `returned` reason (`ttl`, `attempts`, `crashed`, `queue_full`, `bytes_full`, `agent_full`) while this node held a live session for them. Sampled once a second; 0 when nothing is owed. See [Guardian forward hold](gateway.md#guardian-forward-hold) |
+| `yuzu_gw_guardian_owed_oldest_age_seconds` | gauge | | How long the longest-owed agent has been owed, 0 when none is. See [Guardian forward hold](gateway.md#guardian-forward-hold) |
 | `yuzu_gw_guardian_forward_window` | gauge | | The live number of Guardian forwards allowed in flight (the drain window): it starts at `guardian_forward_max_inflight` (50), halves on an unacknowledged answer or a timeout, and grows by one per delivered forward |
 | `yuzu_gw_heartbeat_rejected_total` | counter | `reason` | Heartbeats refused for want of a usable session binding |
 | `yuzu_gw_heartbeat_session_mismatch_total` | counter | `event` | Heartbeats refused because they came on another connection (`event="security"`) |

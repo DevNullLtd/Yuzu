@@ -599,6 +599,8 @@
 %% (the sweep, and the dequeue-side expiry of the drain): at most GUARDIAN_SLICE_US
 %% microseconds of work, and at most GUARDIAN_SLICE_MAX entries as a safety bound.
 -define(GUARDIAN_TICK_MS, 1000).
+%% How often the tick sweeps the owed rows (yuzu_gw_guardian_store:sweep_owed/1).
+-define(OWED_SWEEP_MS, 30000).
 -define(GUARDIAN_ANSWERED_LIMIT, 8).
 -define(GUARDIAN_HEALTHY_WINDOW_MS, 30000).
 -define(GUARDIAN_CRASH_LIMIT, 2).
@@ -1094,7 +1096,10 @@
     %% agents, newest first, as [{Ms, AgentId}], so "the latest delivery by an agent
     %% other than A" is one comparison.
     gfirst = #{} :: #{pos_integer() => {term(), integer()}},
-    gdeliv = [] :: [{integer(), term()}]
+    gdeliv = [] :: [{integer(), term()}],
+    %% The monotonic ms of the last sweep of the owed rows (undefined before the first),
+    %% so the tick sweeps them every OWED_SWEEP_MS and not every second.
+    gowed_swept_ms = undefined :: undefined | integer()
 }).
 
 %%%===================================================================
@@ -2435,8 +2440,10 @@ handle_info({timeout, TRef, guardian_due}, #state{gtimer = {_, TRef}} = State) -
 %% safety net (a drain also follows every result and every breaker move).
 handle_info(guardian_tick, State) ->
     Before = notify_counts(State),
-    State1 = guardian_sweep_start(State),
+    State0 = guardian_sweep_start(State),
+    State1 = guardian_owed_sweep(State0),
     emit_guardian_held(State1),
+    emit_guardian_owed(),
     erlang:send_after(?GUARDIAN_TICK_MS, self(), guardian_tick),
     {noreply, report_notify_counts(Before, settle(State1))};
 
@@ -2794,7 +2801,8 @@ add_trailing_fields(State) when is_tuple(State), element(1, State) =:= state ->
                 yuzu_gw_guardian_queue:new(),       %% gq .. gdrain_cont: the Guardian hold
                 ?MAX_GUARDIAN_INFLIGHT, ?MAX_GUARDIAN_INFLIGHT, #{}, undefined, undefined,
                 false, false,                       %% gsweep, gdrain_cont
-                #{}, []],                           %% gfirst, gdeliv
+                #{}, [],                            %% gfirst, gdeliv
+                undefined],                         %% gowed_swept_ms
     Missing = record_info(size, state) - tuple_size(State),
     case Missing > 0 andalso Missing =< length(Defaults) of
         true  -> settle_upgraded(list_to_tuple(tuple_to_list(State) ++
@@ -4560,6 +4568,8 @@ guardian_outcome(AgentId, Seq, Attempts, Result, Info,
     case classify_guardian_result(Result) of
         delivered ->
             telemetry:execute([yuzu, gw, guardian, forward_delivered], #{count => 1}, #{}),
+            %% A report of this agent got through: its replay backoff starts again.
+            ok = yuzu_gw_guardian_store:note_delivered(AgentId, Now),
             State1 = guardian_leave(AgentId, Seq, delivered, State),
             State1#state{glast_ok_ms = Now, gwin = min(WinMax, Win + 1),
                          gdeliv = note_delivery(AgentId, Now, State1#state.gdeliv)};
@@ -4722,6 +4732,13 @@ guardian_lost(AgentId, Seq, Reason, State) ->
 %%%  7. The TTL is absolute: an entry is expired when it has been held for the TTL
 %%%     since admission, whatever its attempts, its agent or the breaker state (a
 %%%     retry does not reset it; recovery keeps the stamp).
+%%% The owed rows (yuzu_gw_guardian_store) are swept on the same clock and by the same
+%%% reasoning, every 30 s from the tick: a `replayed' row nothing has touched for 30
+%%% minutes (its last replay, a mark, or a delivery from its agent) is deleted. Only
+%%% monotonic readings are compared, in this VM; nothing is persisted, so a node
+%%% restart empties the rows and their stamps together, and a row is bounded by the
+%%% number of agents (one per agent), so no cap on the pass is needed. An `owed' row
+%%% is never swept: the agent still has reports to send.
 %%% Single writer: not a concern; this process is the only deleter by sweep, and the
 %%% table's delete/1 frees each bound exactly once.
 %%%-------------------------------------------------------------------
@@ -4821,6 +4838,33 @@ recover_guardian(#state{gq = Q0} = State) ->
                             "~b indexed again, ~b given up as crashed", [Recovered + Lost, Recovered, Lost])
     end,
     State#state{gq = Q}.
+
+%% Sweep the owed rows (replayed rows nothing touched for 30 minutes go) at most once in
+%% OWED_SWEEP_MS. See RETENTION REASONING above: the same clock and the same reasoning as
+%% the TTL sweep, with the 30 minute bound in yuzu_gw_guardian_store.
+guardian_owed_sweep(#state{gowed_swept_ms = Last} = State) ->
+    Now = erlang:monotonic_time(millisecond),
+    case Last =:= undefined orelse Now - Last >= ?OWED_SWEEP_MS of
+        true ->
+            _ = yuzu_gw_guardian_store:sweep_owed(Now),
+            State#state{gowed_swept_ms = Now};
+        false ->
+            State
+    end.
+
+%% The owed gauges: agents the gateway owes a replay (not yet asked), and the age of the
+%% longest owed one. Both 0 with no table or nothing owed.
+emit_guardian_owed() ->
+    Agents = yuzu_gw_guardian_store:owed_count(),
+    Oldest = case Agents of
+                 0 -> 0;
+                 _ -> case yuzu_gw_guardian_store:owed_oldest_ms() of
+                          undefined -> 0;
+                          Since     -> max(0, erlang:monotonic_time(millisecond) - Since) / 1000
+                      end
+             end,
+    telemetry:execute([yuzu, gw, guardian, owed],
+                      #{agents => Agents, oldest_age_seconds => Oldest}, #{}).
 
 %% The hold's gauges: entries and bytes held, the age of the oldest, the drain window.
 emit_guardian_held(#state{gwin = Win}) ->

@@ -2656,6 +2656,17 @@ read "What can still be lost" below before you rely on it.
   agents' deliveries show that this report itself is the problem; the gateway does not emit it yet),
   `too_large` (over the 128 KiB cap) and `unavailable` (the hold table does not exist: a defect).
   The two counters share no reason, and `lost` is the one that always means a report is gone.
+- **Owed agents.** When the gateway gives up on a report with a `returned` reason and this node
+  holds a live session for the agent, it records that the agent is owed a replay: one small row per
+  agent, in the supervisor's table beside the held reports (so a restart of the upstream process
+  keeps it), counted by `yuzu_gw_guardian_owed_agents` and aged by
+  `yuzu_gw_guardian_owed_oldest_age_seconds`. An agent with no session here needs no row, because a
+  reconnect makes it send its own copy. A report that cannot be sent again (`lost`) marks nobody.
+  The row also holds the backoff for asking the agent to replay: an agent marked owed again within 20
+  minutes of its last replay waits `min(30 minutes, 30 s * 2^rounds)` more, and a report of that agent
+  that gets through resets the rounds. A row of an agent that has been asked to replay and has been
+  quiet for 30 minutes is deleted. This build records the rows and counts them; it does not yet
+  send an agent a `hold` or a `replay` signal, so no agent is asked to send anything yet.
 - **Held, not dropped.** A forward waits while the Guardian lane has no free slot, while the
   breaker does not allow it, and while its own agent has a forward in flight. The gate allows a send
   when the breaker is closed or half open, and never while it is open. With several upstream
@@ -6340,6 +6351,8 @@ that are actually emitted are listed.
 | `yuzu_gw_guardian_forward_held` | gauge | Guardian forwards held now. A restart of the gateway discards them uncounted: wait for 0 before a planned restart |
 | `yuzu_gw_guardian_forward_held_bytes` | gauge | Bytes held now (the encoded size of each held frame, not resident memory) |
 | `yuzu_gw_guardian_forward_oldest_age_seconds` | gauge | Age of the oldest held forward |
+| `yuzu_gw_guardian_owed_agents` | gauge | Agents the gateway owes a replay of their Guardian reports (see "Owed agents" in the hold section); 0 when none |
+| `yuzu_gw_guardian_owed_oldest_age_seconds` | gauge | How long the longest-owed agent has been owed |
 | `yuzu_gw_guardian_forward_window` | gauge | The live number of Guardian forwards allowed in flight (the drain window) |
 | `yuzu_gw_session_limit_rejected_total` | counter | Registrations refused because one connection already holds the configured number of agent sessions, pending plus live (`max_sessions_per_connection`, default 8). Unlabelled, created at 0 at start. A `Register` over the cap is answered `UNAVAILABLE` (14); a `Subscribe` over the cap is also answered `UNAVAILABLE` (14) and is counted the same. A stock agent holds one session per connection (INFERRED), so a rise points to an L4 balancer, forwarder or client that carries several agents on one connection; see "Per-connection session cap" under Configuration. |
 | `yuzu_gw_mgmt_auth_rejected_total` | counter | Management-listener (`:50063`) streams refused by the peer authorization (the SPKI pin and/or, since #6016, the server identity and the serial deny-list), by `reason` (closed set: `pin_mismatch`, `missing_server_auth_eku`, `no_pins_resolved`, `no_pins_configured`, `bad_peer_cert`, `bad_pin_config`, `no_uri_san`, `identity_mismatch`, `identity_unresolved`, `revoked`, `revocation_unknown`, `revocation_stale`, `crl_revoked`, `internal_error`; all created at 0 at start). Alerts: `YuzuGatewayMgmtAuthRejected` (every reason but `pin_mismatch`), `YuzuGatewayMgmtPinMismatch`, `YuzuGatewayMgmtIdentityOutage` |
