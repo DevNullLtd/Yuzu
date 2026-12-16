@@ -102,9 +102,9 @@ public:
     [[nodiscard]] Result<Connection> get(std::int64_t id) const;
     /// Every connection, by id.
     [[nodiscard]] Result<std::vector<Connection>> list() const;
-    /// Replace everything but the slug and the pause flag. With a scheme other than none, an omitted
-    /// credential keeps the stored one, which is allowed only when host, port, path prefix, scheme
-    /// and key header are unchanged (CredentialRequired otherwise). Scheme none drops it.
+    /// Replace everything but the slug and the pause flag. With a scheme other than none, an
+    /// omitted credential keeps the stored one, which is allowed only when host, port, path prefix,
+    /// scheme and key header are unchanged (CredentialRequired otherwise). Scheme none drops it.
     [[nodiscard]] Result<void> update(std::int64_t id, const ConnectionSpec& spec,
                                       const std::optional<CredentialInput>& credential);
     [[nodiscard]] Result<void> set_paused(std::int64_t id, bool paused);
