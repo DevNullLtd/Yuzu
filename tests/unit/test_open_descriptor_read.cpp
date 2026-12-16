@@ -239,12 +239,21 @@ TEST_CASE("a real Windows listing of this process names its File handles, and re
         std::error_code ec;
         std::filesystem::remove(path, ec);
     }};
-    const Handle file{::CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                                    CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    const Handle file{::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+                                    nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)};
     REQUIRE(file);
-    // A duplicate shares the file object, so anything read through it would move this offset.
+    // A duplicate shares the file object, so anything read through it would move this offset, which
+    // is left between bytes there are to read.
     DWORD stored = 0;
     REQUIRE(::WriteFile(file.get(), "abc", 3, &stored, nullptr));
+    REQUIRE(::SetFilePointer(file.get(), 1, nullptr, FILE_BEGIN) == 1);
+    // A pipe holding one byte nobody has read: it is still there after the listing.
+    HANDLE unread_read = nullptr;
+    HANDLE unread_write = nullptr;
+    REQUIRE(::CreatePipe(&unread_read, &unread_write, nullptr, 0));
+    const Handle unread{unread_read};
+    const Handle unread_end{unread_write};
+    REQUIRE(::WriteFile(unread_end.get(), "u", 1, &stored, nullptr));
     const Handle null_device{::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                            nullptr, OPEN_EXISTING, 0, nullptr)};
     REQUIRE(null_device);
@@ -299,7 +308,17 @@ TEST_CASE("a real Windows listing of this process names its File handles, and re
     }));
 
     const DWORD before = handle_count();
-    const auto read = list_self();
+    // A query on the busy end waits for the read. A listing that ran before the reader was inside
+    // ReadFile is answered for it, so list again, a fixed number of times.
+    auto read = list_self();
+    const auto busy_stalled = [&] {
+        if (read.status != BoundedStatus::Completed || read.list.processes.size() != 1)
+            return false;
+        const auto* row = row_numbered(read.list.processes[0], value_of(server));
+        return row != nullptr && row->kind == sh::DescriptorKind::other;
+    };
+    for (int again = 0; again < 3 && !busy_stalled(); ++again)
+        read = list_self();
     REQUIRE(read.status == BoundedStatus::Completed);
     REQUIRE(read.list.outcome == sh::ListOutcome::listed);
     REQUIRE(read.list.processes.size() == 1);
@@ -332,17 +351,20 @@ TEST_CASE("a real Windows listing of this process names its File handles, and re
                e.state == "LISTEN" && e.remote_addr == "0.0.0.0" && e.remote_port == 0;
     }));
 
-    // The busy end is a row: a pipe if it answered, else a stalled `other`.
+    // The busy end did not answer: a stalled `other` row, and the process says so.
     const auto* p = row_numbered(self, value_of(server));
     REQUIRE(p != nullptr);
-    CHECK((p->kind == sh::DescriptorKind::pipe ||
-           (p->kind == sh::DescriptorKind::other && self.stalled > 0)));
+    REQUIRE(p->kind == sh::DescriptorKind::other);
+    REQUIRE(self.stalled >= 1);
 
     // Describing is not reading: the pending read gets the byte written after the listing.
     write_byte();
     REQUIRE(read_done_f.wait_for(10s) == std::future_status::ready);
     CHECK(received == 'x');
-    CHECK(::SetFilePointer(file.get(), 0, nullptr, FILE_CURRENT) == 3);
+    CHECK(::SetFilePointer(file.get(), 0, nullptr, FILE_CURRENT) == 1);
+    DWORD available = 0;
+    CHECK(::PeekNamedPipe(unread.get(), nullptr, 0, nullptr, &available, nullptr));
+    CHECK(available == 1);
     // Every probe thread has ended, so its duplicate is closed; no handle was closed twice.
     CHECK(yuzu::agent::parked_descriptor_probes_for_test(10s) == 0);
     CHECK(handle_count() == before);
