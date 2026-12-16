@@ -581,7 +581,7 @@ class BoundedOsCall(unittest.TestCase):
     def test_selftest_the_cancel_flag_is_never_made_in_the_imprint_plugin(self):
         plugin = "imprint/src/imprint_plugin.cpp"
         self.assertIn(plugin, self.srcs)  # else the plants below are vacuous
-        self.assertIn("make_hash_cancel_flag", self.srcs[plugin])
+        self.assertIn("make_hash_cancel_flag", blank(self.srcs[plugin]))  # the call, not the include comment
         for name in (plugin, "imprint/src/imprint_fs_win.cpp", "imprint/src/imprint_fs_posix.cpp"):
             for line in ("auto c = std::make_shared<std::atomic<bool>>(false);",
                          "auto c = std::allocate_shared<std::atomic<bool>>(a, false);",
