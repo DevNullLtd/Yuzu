@@ -739,7 +739,8 @@ enum class ProbeState : std::uint8_t {
 struct ProbeResult {
     std::shared_ptr<PoolCore> core;
     TpWaitHandle wait; ///< created (never armed) only for an initial establishment
-    detail::EventHandle event; ///< the per-probe auto-reset event the notify is bound to
+    detail::EventHandle event; ///< the per-probe auto-reset event the notify is bound to; empty
+                               ///< for a verification, which registers none (#9604)
     RegKeyHandle key;          ///< target (Target mode) or nearest ancestor (Ancestor mode); null
                                ///< only for a verification's root outcome (see probe_once). A
                                ///< notification is registered on it only when `armed`
@@ -1167,12 +1168,19 @@ struct ProbeJob {
     void probe_once(ProbeResult& r) {
         if (hook && *hook)
             (*hook)(subkey); // test seam: may park (a "hung hive") or throw
-        r.event.reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr)); // auto-reset
-        if (!r.event) {
-            r.err = ::GetLastError();
-            r.stage = "CreateEventW";
-            return;
+        // A verification registers nothing (#9604), so it has no use for an event: only an
+        // arming probe creates one. An unarmed result never reaches an install (commit_locked
+        // refuses it before it reads `event`).
+        if (!is_verification) {
+            r.event.reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr)); // auto-reset
+            if (!r.event) {
+                r.err = ::GetLastError();
+                r.stage = "CreateEventW";
+                return;
+            }
         }
+        // A verification is launched only for a committed watch, which holds its wait already,
+        // so `create_wait` is false for it.
         if (create_wait) {
             r.wait.reset(::CreateThreadpoolWait(&reg_on_wait_cb, wait_ctx, &core->env));
             if (!r.wait) {
@@ -3146,7 +3154,7 @@ private:
         // the last unwatch(), not by stop() (which is sticky).
         registry_engaged_.store(true, std::memory_order_relaxed);
         // Retire the superseded key/event (closing a real key signals the OLD event, which is
-        // exactly why each probe brings its own) - off-lock. A superseded or retired
+        // exactly why each arming probe brings its own) - off-lock. A superseded or retired
         // predefined root is never closed (RegKeyHandle::reset, guard 1): that close would
         // signal every notify pending on the shared pseudo-handle. So its own pending notify
         // registration (about 90 B of kernel paged pool plus the event reference) stays
