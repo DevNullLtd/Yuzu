@@ -4452,7 +4452,7 @@ curl -sS -X POST https://yuzu.example.com/api/v1/tags/query \
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `key` | string | Yes | The tag key. Non-empty, at most 64 bytes, no byte below `0x20` |
-| `value` | string | No | An exact value, at most 448 bytes, no NUL byte (every other byte a tag write stores can be searched for). Omit it (or send `""`) to match every agent that holds the key, whatever its value |
+| `value` | string | No | An exact value, at most 448 bytes, no NUL byte (every other byte a tag write stores can be searched for). A tag write replaces a NUL byte, and each byte that is not valid UTF-8, with one U+FFFD (three bytes) before storing it, so to find a value written that way send the U+FFFD form. The 448-byte limit applies to the value you send, so a stored value that the replacement grew past 448 bytes can only be found by omitting `value`. Omit it (or send `""`) to match every agent that holds the key, whatever its value |
 
 **Response:**
 
