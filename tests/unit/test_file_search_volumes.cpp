@@ -1777,18 +1777,18 @@ TEST_CASE("file_search volumes: a skipped other spelling that the share's row do
           "[file_search][file_search_volumes][firmlinks]") {
     const std::string data = "/System/Volumes/Data";
     Mounts m = boot_container();
-    m.add("/mnt/share", "smbfs", "9:8", "/", "//host/share").add("/Users/a/share", "nfs4", "9:9", "/", "srv:/e");
+    m.add("/mnt/share", "smbfs", "9:8", "/", "//host/share").add("/Users/jsmith/share", "nfs4", "9:9", "/", "srv:/e");
     const VolumePlan p = build_plan(with_firmlinks(m, kLinks), "/", Os::macos);
     REQUIRE(p.valid);
     // /mnt is on no firmlink: the Data volume's mnt/share may be its own directory, and it is not searched
     CHECK(reason_at(p, data + "/mnt/share") == fsr::Reason::network_mount);
-    CHECK(refused_at(p, data + "/Users/a/share") == nullptr); // one directory with /Users/a/share, which has its row
+    CHECK(refused_at(p, data + "/Users/jsmith/share") == nullptr); // one directory with /Users/jsmith/share, which has its row
     // a share listed outside the root: the root-relative spelling the root unit skips is named
     Mounts listed = boot_container();
-    listed.add(data + "/Users/a/share", "nfs4", "9:9", "/", "srv:/e");
+    listed.add(data + "/Users/jsmith/share", "nfs4", "9:9", "/", "srv:/e");
     const VolumePlan users = build_plan(with_firmlinks(listed, kLinks), "/Users", Os::macos);
     REQUIRE(users.valid);
-    CHECK(reason_at(users, "/Users/a/share") == fsr::Reason::network_mount);
+    CHECK(reason_at(users, "/Users/jsmith/share") == fsr::Reason::network_mount);
 }
 
 #if !defined(_WIN32)
