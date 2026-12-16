@@ -3,8 +3,8 @@
 
 The reader looks at EVERY process on the host, so what it may do is pinned in source text:
   * Windows: one OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION only, one OpenProcessToken with
-    TOKEN_QUERY on that handle, and two token queries (integrity level, elevation), each on that
-    token; no account lookup, no privilege, no memory, thread, terminate or image-path call, nothing
+    TOKEN_QUERY on that handle, and three token queries (integrity level, elevation, user), each on
+    that token; no account lookup, no privilege, no memory, thread, terminate or image-path call, nothing
     opens a file;
   * macOS: libproc reads only, each call naming an allow-listed flavour; no task port, no Mach VM,
     no path call; a descriptor is counted, never described, and the descriptor table's size is never
@@ -44,13 +44,13 @@ OPEN_TOKEN = re.compile(r"\bOpenProcessToken\b")
 OPEN_TOKEN_CALL = re.compile(
     r"\bOpenProcessToken\s*\(\s*process\.get\(\)\s*,\s*TOKEN_QUERY\s*,")
 TOKEN_NAME = re.compile(r"\bTOKEN_\w+")
-TOKEN_ALLOWED = {"TOKEN_QUERY", "TOKEN_MANDATORY_LABEL", "TOKEN_ELEVATION"}
+TOKEN_ALLOWED = {"TOKEN_QUERY", "TOKEN_MANDATORY_LABEL", "TOKEN_ELEVATION", "TOKEN_USER"}
 # The information classes read from a token, each by one call on the listed process's own token.
 TOKEN_CLASS = re.compile(r"\bToken[A-Z]\w*")
-TOKEN_CLASS_ALLOWED = {"TokenIntegrityLevel", "TokenElevation", "TokenIsElevated"}
+TOKEN_CLASS_ALLOWED = {"TokenIntegrityLevel", "TokenElevation", "TokenIsElevated", "TokenUser"}
 TOKEN_READ = re.compile(r"\bGetTokenInformation\b")
 TOKEN_READ_CALL = re.compile(r"\bGetTokenInformation\s*\(\s*token\.get\(\)\s*,\s*(\w+)\s*,")
-TOKEN_CLASSES_READ = ["TokenElevation", "TokenIntegrityLevel"]
+TOKEN_CLASSES_READ = ["TokenElevation", "TokenIntegrityLevel", "TokenUser"]
 BANS = re.compile(
     r"\b(AdjustTokenPrivileges|LookupPrivilegeValue\w*|SeDebugPrivilege|SE_DEBUG_NAME|"
     r"DuplicateHandle|ReadProcessMemory|VirtualQueryEx|OpenThread|CreateRemoteThread\w*|"
@@ -227,9 +227,11 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ("a token right joined by a number",
          swap("TOKEN_QUERY, &raw_token", "TOKEN_QUERY | 0x0002, &raw_token"),
          "OpenProcessToken is not called with the limited right"),
-        ("a third token query",
+        ("a fourth token query",
          add("GetTokenInformation(token.get(), TokenElevation, &e, sizeof e, &size);"),
-         "GetTokenInformation must appear exactly 2"),
+         "GetTokenInformation must appear exactly 3"),
+        ("the token owner in place of its user",
+         swap("token.get(), TokenUser", "token.get(), TokenOwner"), "token class TokenOwner"),
         ("another token class", swap("TokenElevation, &elevation", "TokenGroups, &elevation"),
          "token class TokenGroups"),
         ("a variable token class",

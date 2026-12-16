@@ -3,7 +3,8 @@
  * with its own single-flight slot, that binds each OS's calls to the pure row and list assembly in
  * process_detail.hpp and process_detail_win.hpp. The worker owns every descriptor and handle and
  * the caller receives copied rows. Processes are read with limited rights only: no memory, no image
- * path, no command line, and a descriptor is counted, never described.
+ * path, no command line, and a descriptor is counted, never described. On Windows the owner is the
+ * SID of the token's user; no account name is looked up.
  */
 
 #include <yuzu/agent/process_detail_read.hpp>
@@ -12,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -57,13 +59,14 @@ static_assert(sh::kMachineArm64 == IMAGE_FILE_MACHINE_ARM64);
 static_assert(sh::kWinAccessDenied == ERROR_ACCESS_DENIED);
 static_assert(sh::kWinInvalidParameter == ERROR_INVALID_PARAMETER);
 static_assert(sh::kWinInvalidData == ERROR_INVALID_DATA);
+static_assert(sh::kMaxSidBytes == SECURITY_MAX_SID_SIZE);
 #if defined(NTDDI_WIN10_CO) && NTDDI_VERSION >= NTDDI_WIN10_CO && !defined(__MINGW32__)
 static_assert(sh::kProcessMachineTypeInfo == ProcessMachineTypeInfo);
 #endif
 
 using KernelHandle = detail::ScopedWinHandle<&detail::close_handle_>;
 
-/// The three handle-only facts of one pid. Each failed call keeps its own error; deciding what a
+/// The handle-only facts of one pid. Each failed call keeps its own error; deciding what a
 /// failure means, and whether the handle names the listed process, is settle_windows_row.
 sh::WinHandleFacts read_handle_facts(std::uint32_t pid) {
     sh::WinHandleFacts facts;
@@ -107,6 +110,20 @@ sh::WinHandleFacts read_handle_facts(std::uint32_t pid) {
             facts.elevation_err = ::GetLastError();
         else
             facts.elevated = elevation.TokenIsElevated != 0;
+        // The largest answer a TOKEN_USER can have: the struct, then the SID it points into.
+        alignas(TOKEN_USER) unsigned char user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+        if (!::GetTokenInformation(token.get(), TokenUser, user, sizeof user, &size)) {
+            facts.owner_err = ::GetLastError();
+        } else {
+            const PSID sid = reinterpret_cast<const TOKEN_USER*>(user)->User.Sid;
+            const DWORD length = ::IsValidSid(sid) ? ::GetLengthSid(sid) : 0;
+            if (length == 0 || length > facts.owner_sid.size()) {
+                facts.owner_err = ERROR_INVALID_SID;
+            } else {
+                std::memcpy(facts.owner_sid.data(), sid, length);
+                facts.owner_sid_len = length;
+            }
+        }
     }
 
     // IsWow64Process2 is resolved at run time: a static import of an export that kernel32 does not
