@@ -117,7 +117,8 @@ struct StoreOpened;
 class YUZU_EXPORT StoreStop {
 public:
     /// Any thread; never waits for the open. A waiting open() answers TimedOut and a later one
-    /// Rejected (Abandoned at the abandoned-worker cap). A request that arrives as open() answers may leave the store it returns stopped.
+    /// Rejected (Abandoned at the abandoned-worker cap). A request that arrives as open() answers
+    /// may leave the store it returns stopped.
     void request() noexcept;
 
 private:
