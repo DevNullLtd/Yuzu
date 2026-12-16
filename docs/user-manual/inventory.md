@@ -442,7 +442,7 @@ cadences.
   `oversized`, `row_cap`, `byte_cap`, `timeout` and `busy` (a limit was reached),
   `symlink_refused` and `not_regular` (the database, its directory or its
   `.rpm.lock` is a link, or not a regular file or directory), and `unreadable` (a permission or I/O error).
-  The read of one package's file lists (`file_search`'s `package_files` action,
+  The read of one package's file lists (`files`' `package_files` action,
   which writes the token as its `search` row's reason, with no
   `installed_apps:` prefix) uses the same sources and causes, and two more
   cases. It also reads each dpkg package's list file under

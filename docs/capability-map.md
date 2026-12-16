@@ -668,47 +668,47 @@ Partial — read-only posture only (Wave 8 PR8.6; refs #282, `docs/roadmap.md` I
 
 ### 10.1 File and Directory Listing :white_check_mark: `T1`
 
-`filesystem` plugin (cross-platform, admin-required).
+`files` plugin (cross-platform, admin-required).
 
 ### 10.2 File Search by Name :white_check_mark: `T1`
 
-`filesystem` plugin.
+`files` plugin.
 
-`file_search` plugin `search`: on-demand, resumable search of the local disks of a device by leaf-name glob under one absolute root, one slice per call with a cursor the agent authenticates and seals and a per-volume coverage verdict, reporting each match's type, size, modification time and extents (names, types, sizes, times and extents; a matched file is opened and read only when a `version` or `product` filter is present, and then only its executable header, through one bounded agent-core read that reports the version and product the file declares, signature not checked; no file content is returned or hashed). `FileRetrieval` securable, `AdminOrApproval`, on by default (the kill switch turns it off), not single-target; the rows it stores are read in the Forensics tier (global `Forensics:Read`). Linux, macOS and Windows constrained (Windows: fixed volumes, one per search; the product filter is Windows only; a whole-volume search by an elevated agent of an NTFS volume on a device with no seek penalty on a reported bus other than USB, FireWire, SD or MMC reads the volume's NTFS file records, every other search walks). *(Evidence: `agents/plugins/file_search/README.md`.)*
+`files` plugin `search`: on-demand, resumable search of the local disks of a device by leaf-name glob under one absolute root, one slice per call with a cursor the agent authenticates and seals and a per-volume coverage verdict, reporting each match's type, size, modification time and extents (names, types, sizes, times and extents; a matched file is opened and read only when a `version` or `product` filter is present, and then only its executable header, through one bounded agent-core read that reports the version and product the file declares, signature not checked; no file content is returned or hashed). `FileRetrieval` securable, `AdminOrApproval`, on by default (the kill switch turns it off), not single-target; the rows it stores are read in the Forensics tier (global `Forensics:Read`). Linux, macOS and Windows constrained (Windows: fixed volumes, one per search; the product filter is Windows only; a whole-volume search by an elevated agent of an NTFS volume on a device with no seek penalty on a reported bus other than USB, FireWire, SD or MMC reads the volume's NTFS file records, every other search walks). *(Evidence: `agents/plugins/files/README.md`.)*
 
-`file_search` plugin `package_files`: where the files of one installed package are, from the dpkg and rpm databases: the package's instances, and the size, modification time and extents of each listed regular file, under the search's own contract (files are opened and never read; links are counted and never followed, the merged-usr alias, accepted by its link text, aside), one package name per call, paged by offset, with the same securable, gate and stored-row tier but one approval per call. Linux constrained; macOS and Windows planned. *(Evidence: `agents/plugins/file_search/README.md`.)*
+`files` plugin `package_files`: where the files of one installed package are, from the dpkg and rpm databases: the package's instances, and the size, modification time and extents of each listed regular file, under the search's own contract (files are opened and never read; links are counted and never followed, the merged-usr alias, accepted by its link text, aside), one package name per call, paged by offset, with the same securable, gate and stored-row tier but one approval per call. Linux constrained; macOS and Windows planned. *(Evidence: `agents/plugins/files/README.md`.)*
 
 ### 10.3 File Content Read (by Line) :white_check_mark: `T1`
 
-`filesystem` plugin `read` action with `offset` (1-based line number) and `limit` (max lines, configurable) parameters for line-range access.
+`files` plugin `read` action with `offset` (1-based line number) and `limit` (max lines, configurable) parameters for line-range access.
 
 ### 10.4 File Hash Computation :white_check_mark: `T1`
 
-`filesystem` plugin.
+`files` plugin.
 
 ### 10.5 File Deletion :x: `T1` *(verified 2026-09-07)*
 
-**Corrected 2026-09-08 (external audit, Codex Astra C1):** the `filesystem` plugin has no whole-file delete action. Its full and only action set, quoted from the dispatcher, is `acts[] = {"exists", "list_dir", "file_hash", "create_temp", "create_temp_dir", "read", "get_acl", "get_signature", "find_by_hash", "search_dir", "get_version_info", "search", "replace", "write_content", "append", "delete_lines", nullptr}` (`agents/plugins/filesystem/src/filesystem_plugin.cpp:720-725`, unrecognized actions rejected at `:791`; line cites re-checked 2026-11-14). `delete_lines` removes matching lines *from within* a file's content — it does not delete the file itself. No other plugin declares a generic file-delete action (agent-core's handle-relative `confined_fs` deletion primitive exists, but its consumers delete certificate and scratch files, not arbitrary paths; `disk_actions` is read-only: `smart`/`volumes`/`partitions`/`topology`; `content_dist` stages/executes, it does not delete arbitrary paths). **Generic scripting can delete a file** — `rm`/`Remove-Item` via `script_exec` — but that is a different contract from a native, governed, RBAC-scoped delete action. *(Evidence: `filesystem_plugin.cpp:720-725,791`; previously mis-graded Done — no action named at all in the prior row text.)*
+**Corrected 2026-09-08 (external audit, Codex Astra C1):** the `files` plugin has no whole-file delete action. Its full and only action set, quoted from the dispatcher, is `acts[] = {"search", "package_files", "exists", "list_dir", "file_hash", "create_temp", "create_temp_dir", "read", "get_acl", "get_signature", "find_by_hash", "search_dir", "get_version_info", "search_content", "replace", "write_content", "append", "delete_lines", nullptr}` (`agents/plugins/files/src/file_search_plugin.cpp`, `actions()`; unrecognized actions are refused). `delete_lines` removes matching lines *from within* a file's content — it does not delete the file itself. No other plugin declares a generic file-delete action (agent-core's handle-relative `confined_fs` deletion primitive exists, but its consumers delete certificate and scratch files, not arbitrary paths; `disk_actions` is read-only: `smart`/`volumes`/`partitions`/`topology`; `content_dist` stages/executes, it does not delete arbitrary paths). **Generic scripting can delete a file** — `rm`/`Remove-Item` via `script_exec` — but that is a different contract from a native, governed, RBAC-scoped delete action. *(Evidence: `files_actions.cpp`, `file_search_plugin.cpp`; previously mis-graded Done — no action named at all in the prior row text.)*
 
 ### 10.6 Path Existence Check :white_check_mark: `T1`
 
-`filesystem` plugin.
+`files` plugin.
 
 ### 10.7 File Permissions Inspection :white_check_mark: `T2`
 
-`filesystem` plugin `get_acl` action. Windows: full DACL enumeration via GetNamedSecurityInfo — returns each ACE with trustee, access mask, and ace type. Linux/macOS: owner, group and permission bits from `stat()`, plus the extended ACL — the POSIX access/default ACL entries on Linux (`system.posix_acl_*` extended attributes) and the allow/deny entries with principal, rights and inheritance flags on macOS (`acl_get_file`); a filesystem that cannot carry an ACL reports `acl|unsupported`.
+`files` plugin `get_acl` action. Windows: full DACL enumeration via GetNamedSecurityInfo — returns each ACE with trustee, access mask, and ace type. Linux/macOS: owner, group and permission bits from `stat()`, plus the extended ACL — the POSIX access/default ACL entries on Linux (`system.posix_acl_*` extended attributes) and the allow/deny entries with principal, rights and inheritance flags on macOS (`acl_get_file`); a filesystem that cannot carry an ACL reports `acl|unsupported`.
 
 ### 10.8 Digital Signature Verification :white_check_mark: `T2`
 
-`filesystem` plugin `get_signature` action. Windows: Authenticode verification via WinVerifyTrust — reports signature status (valid, invalid, unsigned, untrusted), signer name, and timestamp. macOS: runs `codesign --verify --deep --strict` and reports an honest macOS status (`valid` = intact seal, `unsigned`, `invalid` = a proven broken seal / bad requirement / corrupt sealed resource, `unknown` = trust/policy/notarization failure or unrecognised diagnostic) — a different vocabulary from Authenticode, since codesign/Gatekeeper model trust differently than WinVerifyTrust; `valid` attests seal integrity, not Gatekeeper/notarization trust. Linux: returns platform-unsupported status.
+`files` plugin `get_signature` action. Windows: Authenticode verification via WinVerifyTrust — reports signature status (valid, invalid, unsigned, untrusted), signer name, and timestamp. macOS: runs `codesign --verify --deep --strict` and reports an honest macOS status (`valid` = intact seal, `unsigned`, `invalid` = a proven broken seal / bad requirement / corrupt sealed resource, `unknown` = trust/policy/notarization failure or unrecognised diagnostic) — a different vocabulary from Authenticode, since codesign/Gatekeeper model trust differently than WinVerifyTrust; `valid` attests seal integrity, not Gatekeeper/notarization trust. Linux: returns platform-unsupported status.
 
 ### 10.9 File Version Info :white_check_mark: `T2`
 
-`get_version_info` action in `filesystem` plugin. Windows: GetFileVersionInfoW/VerQueryValueW for VS_FIXEDFILEINFO + string table. Returns file_version, product_version, company_name, file_description, etc. macOS: reads CFBundleShortVersionString and CFBundleVersion from an app bundle's Info.plist via `plutil -extract` (handles both binary and XML plists), reporting `version_status|not_available` when the target carries no Info.plist or version keys rather than failing. Returns platform-unsupported on Linux.
+`get_version_info` action in `files` plugin. Windows: GetFileVersionInfoW/VerQueryValueW for VS_FIXEDFILEINFO + string table. Returns file_version, product_version, company_name, file_description, etc. macOS: reads CFBundleShortVersionString and CFBundleVersion from an app bundle's Info.plist via `plutil -extract` (handles both binary and XML plists), reporting `version_status|not_available` when the target carries no Info.plist or version keys rather than failing. Returns platform-unsupported on Linux.
 
 ### 10.10 File Content Search and Replace :white_check_mark: `T2`
 
-Five new actions in `filesystem` plugin: `search` (line-by-line pattern matching, literal or regex), `replace` (atomic temp+rename), `write_content`, `append`, `delete_lines`. All enforce base_dir restrictions. Pattern capped at 256 chars. Binary detection.
+Five actions of the `files` plugin: `search_content` (line-by-line pattern matching, literal or regex), `replace` (atomic temp+rename), `write_content`, `append`, `delete_lines`. All enforce base_dir restrictions. Pattern capped at 256 chars. Binary detection.
 
 ### 10.11 Directory Hash (Recursive) :x: `T3`
 
@@ -716,7 +716,7 @@ Not implemented. Integrity verification of directory trees.
 
 ### 10.12 Temp File Creation :white_check_mark: `T1`
 
-`yuzu_create_temp_file()` and `yuzu_create_temp_dir()` in SDK with secure permissions (POSIX mkstemps 0600, Windows owner-only DACL). Exposed via filesystem plugin `create_temp`/`create_temp_dir` actions.
+`yuzu_create_temp_file()` and `yuzu_create_temp_dir()` in SDK with secure permissions (POSIX mkstemps 0600, Windows owner-only DACL). Exposed via files plugin `create_temp`/`create_temp_dir` actions.
 
 ### 10.13 File Retrieval (Upload to Server) :large_orange_diamond: `T2` *(verified 2026-11-14)*
 
@@ -724,11 +724,11 @@ Not implemented. Integrity verification of directory trees.
 
 ### 10.14 Find File by Size and Hash :white_check_mark: `T2`
 
-`filesystem` plugin `find_by_hash` action. Searches directory trees for files matching a SHA-256 hash. Used for malware hunting and file integrity verification. Recursive search with configurable root path.
+`files` plugin `find_by_hash` action. Searches directory trees for files matching a SHA-256 hash. Used for malware hunting and file integrity verification. Recursive search with configurable root path.
 
 ### 10.15 Directory Search by Name :white_check_mark: `T2`
 
-`search_dir` action in `filesystem` plugin. `fs::recursive_directory_iterator` (the plugin's one bounded walker, shared with `find_by_hash`) with glob or regex name matching. Parameters: root, pattern, match_type (directories/files/both), max_depth, max_results. Respects base_dir. Bounded at 20 seconds (checked between entries: a single blocked read or listing is not interrupted), 400,000 entries visited and `max_results` matches; a symlink or junction below the root is never followed or matched, a root on a network mount is refused on its spelling before it is touched, a regex lookahead is refused, and what was skipped or cut short is reported in a `truncated` trailer row and a `CONSTRAINED`/`PARTIAL` status (#6478; residuals in the plugin README, Caveat 2).
+`search_dir` action in `files` plugin. `fs::recursive_directory_iterator` (the plugin's one bounded walker, shared with `find_by_hash`) with glob or regex name matching. Parameters: root, pattern, match_type (directories/files/both), max_depth, max_results. Respects base_dir. Bounded at 20 seconds (checked between entries: a single blocked read or listing is not interrupted), 400,000 entries visited and `max_results` matches; a symlink or junction below the root is never followed or matched, a root on a network mount is refused on its spelling before it is touched, a regex lookahead is refused, and what was skipped or cut short is reported in a `truncated` trailer row and a `CONSTRAINED`/`PARTIAL` status (#6478; residuals in the plugin README, Caveat 2).
 
 ### 10.16 Upload Grants and Server Blob Store :large_orange_diamond: `T2` *(new row, v4.1)*
 
@@ -1020,7 +1020,7 @@ Token rotation: `POST /api/v1/tokens/{id}/rotate` and its confirm step (`ApiToke
 
 ### 18.17 Plugin Configuration, Secrets and Kill Switches :white_check_mark: `T2` *(new row, v4.1)*
 
-`/api/v1/plugin-config` (list, get, set per key, and the per-plugin `kill-switch` with optional `action`/`os`) on the `PluginConfig` and `PluginSecret` securables, with MCP twins `list_plugin_config`, `get_plugin_config`, `set_plugin_config`, `delete_plugin_config`, `set_plugin_secret`, `delete_plugin_secret`, `get_plugin_kill_switch` and `set_plugin_kill_switch`. The Forensics-tier plugins `browser_inventory`, `execution_artifacts`, `privacy_permissions`, `process_introspect` and `remote_access_audit` are seeded default-off; `file_search` (also Forensics-tier for what it stores) is on by default. *(Evidence: `server/core/src/plugin_config_parsers.hpp`, `PluginConfigStore::seed_kill_switch_default_off`.)*
+`/api/v1/plugin-config` (list, get, set per key, and the per-plugin `kill-switch` with optional `action`/`os`) on the `PluginConfig` and `PluginSecret` securables, with MCP twins `list_plugin_config`, `get_plugin_config`, `set_plugin_config`, `delete_plugin_config`, `set_plugin_secret`, `delete_plugin_secret`, `get_plugin_kill_switch` and `set_plugin_kill_switch`. The Forensics-tier plugins `browser_inventory`, `execution_artifacts`, `privacy_permissions`, `process_introspect` and `remote_access_audit` are seeded default-off; `files` is on by default. *(Evidence: `server/core/src/plugin_config_parsers.hpp`, `PluginConfigStore::seed_kill_switch_default_off`.)*
 
 ### 18.18 KEK Rotation and Secrets Rewrap :white_check_mark: `T2` *(new row, v4.1)*
 
@@ -1104,7 +1104,7 @@ The `command_id → execution_id` map + `ExecutionEventBus` SSE stream unifying 
 
 ### 20.9 Forensics Tier on Stored-Response Reads :white_check_mark: `T2` *(new row, v4.1)*
 
-Rows written by plugins on the `Forensics` securable, and by a plugin whose catalogue row carries the stored-row flag (`file_search`, `interaction`, `certificates`), are served only to a caller holding GLOBAL `Forensics:Read` (#4990). `ResponseTierFilter` (`server/core/src/response_tier_filter.hpp`) is a required, default-less parameter on every `ResponseStore` read and is pushed into the SQL, so a filtered row is absent, never marked. The Forensics plugin set is derived from the capability catalogue (`forensics_plugin_set.hpp`: both of those groups); an unresolved visibility decision fails closed as a retryable 503 for every caller class; provenance is server-authored per frame (`response_provenance.hpp`); Forensics failure text reaches every sink only through one sanitizer. The system role `ForensicsAnalyst` holds four fleet-wide read pairs and never gains Execute or Write. There is no management-group-scoped Forensics read tier. Deployment contract: fresh database only, every writer on this build (`docs/user-manual/upgrading.md` "Deployment contract"). *(Evidence: `docs/authz-model.md` §4 "Reading the stored rows"; `tests/test_forensics_tier_wiring_lexical.py`.)*
+Rows written by plugins on the `Forensics` securable, and by a plugin whose catalogue row carries the stored-row flag (`interaction`, `certificates`), are served only to a caller holding GLOBAL `Forensics:Read` (#4990). `ResponseTierFilter` (`server/core/src/response_tier_filter.hpp`) is a required, default-less parameter on every `ResponseStore` read and is pushed into the SQL, so a filtered row is absent, never marked. The Forensics plugin set is derived from the capability catalogue (`forensics_plugin_set.hpp`: both of those groups); an unresolved visibility decision fails closed as a retryable 503 for every caller class; provenance is server-authored per frame (`response_provenance.hpp`); Forensics failure text reaches every sink only through one sanitizer. The system role `ForensicsAnalyst` holds four fleet-wide read pairs and never gains Execute or Write. There is no management-group-scoped Forensics read tier. Deployment contract: fresh database only, every writer on this build (`docs/user-manual/upgrading.md` "Deployment contract"). *(Evidence: `docs/authz-model.md` §4 "Reading the stored rows"; `tests/test_forensics_tier_wiring_lexical.py`.)*
 
 ---
 
@@ -1909,9 +1909,8 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | local_security_policy | 🟡 | 🟡 | 🟡 | Security |
 | privacy_permissions | 🟡 | 🟡 | 🟡 | Security |
 | system_hardening | Y | Y | Y | Security |
-| filesystem | Y | Y | Y | File System |
+| files | 🟡 | 🟡 | 🟡 | File System |
 | filesystem_posture | 🟡 | 🟡 | Y | File System |
-| file_search | 🟡 | 🟡 | 🟡 | File System |
 | registry | Y | - | - | System Config |
 | wmi | Y | - | - | System Config |
 | windows_optional_features | Y | - | - | System Config |
@@ -1946,7 +1945,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 - **1.4** Agent OTA updates -- `agents/core/src/updater.cpp`
 - **1.8** Connection diagnostics -- `connection_info` action in diagnostics plugin
 - **4.5** DNS cache dump -- `dns_cache` action in network_config plugin (Windows and Linux; macOS unsupported, see §4.5)
-- **10.3** File read by line range -- `offset`/`limit` params in filesystem plugin
+- **10.3** File read by line range -- `offset`/`limit` params in files plugin
 - **10.12** Temp file creation -- `yuzu_create_temp_file()` in SDK
 - **18.9** HTTPS for dashboard -- `httplib::SSLServer` with OpenSSL
 - **24.6** SDK utility functions -- 4 conversion functions in plugin.h

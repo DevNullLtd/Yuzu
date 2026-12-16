@@ -31,7 +31,7 @@ metadata:
     covers a UNC share, a drive that is not a fixed disk and a root written
     with a \\?\ or \\.\ prefix (pass the plain drive spelling); a host whose /
     is itself a network or paravirtual mount (9p, virtiofs) refuses every root.
-    The root itself is resolved through any symlink, as before. When
+    The root itself is resolved through any symlink. When
     the mount table cannot be read the walk runs without that guard, says so
     with a network_mount_guard|unavailable row ahead of the count, and is
     reported constrained and partial. When anything was skipped or the walk

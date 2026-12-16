@@ -5,7 +5,7 @@ framework behind it is built. Part A is the guide for people who run searches. P
 architecture overview for people who change the code.
 
 Decision record: [ADR-3013](adr/3013-shared-walker-framework.md). The plugin reference for the one
-search that is fully on the framework is [file_search](../agents/plugins/file_search/README.md). This
+search that is fully on the framework is [file_search](../agents/plugins/files/README.md). This
 page does not restate its numbers (budgets, load limits, caps); each section links to the page that owns
 them.
 
@@ -18,16 +18,16 @@ Migration debt table lists the same gaps from the decision side. A paragraph tha
 
 ## 1. Which action answers which question
 
-Four plugins look through a disk. Only `file_search` runs entirely on the shared walker; the other three
-share parts of it and are listed in section 13.
+Three plugins look through a disk. Only the `search` action of `files` runs entirely on the shared walker; its
+`search_dir` and `find_by_hash` do not, and the other two plugins share parts of it (section 13).
 
 | Question | Action | Who may run it | Where the stored rows are readable |
 |---|---|---|---|
-| Which files or directories have a name matching this pattern, under this root? | `file_search` `search` | An administrator, or anyone holding an approval | The restricted read tier (`Forensics:Read`) |
-| Which files does this installed package own, and are they on disk? (Linux only) | `file_search` `package_files` | An administrator, or anyone holding an approval | The restricted read tier |
-| Where is a directory or file named like this, within a fixed budget? | `filesystem` `search_dir` | Anyone with `FileRetrieval:Read` | The ordinary tier |
-| Is there a file with this SHA-256 under this directory? | `filesystem` `find_by_hash` | An administrator, or anyone holding an approval | The ordinary tier |
-| What is in this one directory? | `filesystem` `list_dir` | Anyone with `FileRetrieval:Read` | The ordinary tier |
+| Which files or directories have a name matching this pattern, under this root? | `files` `search` | An administrator, or anyone holding an approval | The ordinary tier (`Response:Read`) |
+| Which files does this installed package own, and are they on disk? (Linux only) | `files` `package_files` | An administrator, or anyone holding an approval | The ordinary tier |
+| Where is a directory or file named like this, within a fixed budget? | `files` `search_dir` | Anyone with `FileRetrieval:Read` | The ordinary tier |
+| Is there a file with this SHA-256 under this directory? | `files` `find_by_hash` | An administrator, or anyone holding an approval | The ordinary tier |
+| What is in this one directory? | `files` `list_dir` | Anyone with `FileRetrieval:Read` | The ordinary tier |
 | Which components are installed under the standard roots, or under one directory? | `components` `java`, `native`, `python`, `node` | Anyone with `Inventory` read | The ordinary tier |
 | Which certificates and keystores are on the device? | `certificates` `discover` (stores), `scan` and `walk` (files) | `discover`: `Security` read; `scan` and `walk`: an administrator or an approval | The restricted read tier, every row |
 
@@ -35,17 +35,13 @@ share parts of it and are listed in section 13.
 compares the bytes of a name on every operating system and has no resumable position, where `search`
 follows the name rule of section 5.
 
-**Proposed (ADR-3013 D13, not built):** the actions of `file_search` and `filesystem` are offered by one
-plugin named `files`; `components` and `certificates` are named as they are. No alias is kept for a name
-that goes.
-
 ## 2. Root, pattern and kinds
 
 `search` takes a mandatory absolute `root`, a mandatory leaf-name `pattern` and an optional `kinds`
 (`files`, the default, `directories` or `both`). The pattern is matched against each entry's own name, never
 the whole path. The exact rules for each parameter, and the closed list of refusal tokens a bad request
 answers with, are in the plugin's
-[request table](../agents/plugins/file_search/README.md#the-request).
+[request table](../agents/plugins/files/README.md#the-request).
 
 - A root is one directory on the local disks of one device. A search may cross several mounts below it;
   each searched mount is one unit.
@@ -57,7 +53,7 @@ answers with, are in the plugin's
   macOS it plans exactly as `/`, and on Windows every volume the system lists is its own unit, discovered
   inside one 10 second budget. A container's overlay root, the volumes of one macOS container, the
   macOS data volume and a snapshot follow the volume plan's rules in the
-  [file_search README](../agents/plugins/file_search/README.md#what-is-searched-and-what-is-not).
+  [file_search README](../agents/plugins/files/README.md#what-is-searched-and-what-is-not).
 
 ## 3. Version and product filters
 
@@ -77,7 +73,7 @@ fact.
   answer is partial.
 
 The grammar, what each executable format declares and the full list of unjudgeable cases are in
-[The version and product filters](../agents/plugins/file_search/README.md#the-version-and-product-filters).
+[The version and product filters](../agents/plugins/files/README.md#the-version-and-product-filters).
 
 ## 4. One call is one slice
 
@@ -96,7 +92,7 @@ row; repeat the same call with that token as `cursor` until a slice answers with
   without a gap (section 5, `consistency`).
 
 The runbook for each answer is in the plugin's
-[how it works](../agents/plugins/file_search/README.md#how-it-works).
+[how it works](../agents/plugins/files/README.md#how-it-works).
 
 ## 5. Reading the answer
 
@@ -132,7 +128,7 @@ delimiter, and a reader recovers the exact name by decoding every escape exactly
 a second pass changes a name that legitimately contains `%`.
 
 The full row grammars are under
-[Outputs](../agents/plugins/file_search/README.md#outputs) in the plugin reference.
+[Outputs](../agents/plugins/files/README.md#outputs) in the plugin reference.
 
 ## 6. Device load checks
 
@@ -144,7 +140,7 @@ not searched until it is not.
 As an operator you see this in three places: a `busy` answer with reason `device_busy`, a slice that ends
 early with `partial` and `device_busy` and a cursor to continue, and the `load_busy` and `load_unchecked`
 sets on the `coverage` row. Limits and per-OS differences are under
-[Device load checks](../agents/plugins/file_search/README.md#device-load-checks); the numbers are not
+[Device load checks](../agents/plugins/files/README.md#device-load-checks); the numbers are not
 restated here because they are defaults pending load testing.
 
 ## 7. Searching many devices
@@ -165,8 +161,8 @@ device's outcome.
 - **Approval.** An administrator's job starts at once. Anyone else makes two requests: the first returns an
   `approval_id`, a different person approves it, and the second spends it. One approval covers the job's
   slices for the cover window stated in the REST reference.
-- **Results.** The creator reads its own job and an administrator any job. Reading the matches needs the
-  global `Forensics:Read` grant on every call, and a page read is audited.
+- **Results.** The creator reads its own job and an administrator any job. Reading the matches needs
+  `Response:Read`, over the devices that grant covers, and a page read is audited.
 - **Reading the verdict.** Job status `complete` means every device settled, not that every device
   answered. Read each device's `state` and `coverage` before treating a complete job as a full answer.
 - **A device ending `capped`.** The job keeps a small, fixed page of matches per device. A device whose
@@ -182,8 +178,8 @@ completeness of the retained matches as two separate facts.
 
 ## 8. From YAML
 
-The definition `crossplatform.file_search.search`
-([content/definitions/file_search.yaml](../content/definitions/file_search.yaml)) runs the same search with
+The definition `crossplatform.files.search`
+([content/definitions/files.yaml](../content/definitions/files.yaml)) runs the same search with
 parameters through `POST /api/v1/instructions/{id}/execute`, with `root` and `pattern` as its parameters.
 
 A workflow step carries no parameters in this build: the workflow parser reads a step's instruction, label,
@@ -201,7 +197,7 @@ On Windows a row names a path in the volume-label form, not as Windows opens it:
 drive and `/Volume{guid}/dir` for a volume GUID path. The drive letter is upper-cased and the GUID
 lower-cased. To open the file a row names, convert the label in four ordered steps. The conversion is the
 one the plugin itself applies to a label
-(`agents/plugins/file_search/src/file_search_win_rules.hpp`, `split_label` and `volume_root_path`).
+(`agents/plugins/files/src/file_search_win_rules.hpp`, `split_label` and `volume_root_path`).
 
 1. **Split.** Split the label at `/`. The first piece is the volume; the rest are the path components.
 2. **Make the root.** A drive `C:` becomes `C:\`. A volume GUID `Volume{guid}` becomes `\\?\Volume{guid}\`.
@@ -228,8 +224,8 @@ label by hand.
 
 Launching and reading are separate decisions. The launch gate is in the table of section 1: for a search
 across a tree it is an administrator or an approval, and an approval, once spent, covers the later slices of
-that one search for a bounded window. Reading what a search stored needs the global `Forensics:Read` grant, so
-a person who launched a search under an approval but does not hold it cannot read the rows.
+that one search for a bounded window. Reading what a search stored needs
+`Response:Read` over the device, as for any stored result.
 
 The decision behind this is [ADR-3013 D7](adr/3013-shared-walker-framework.md): the same gate and the same
 stored tier for every action that searches across a tree from a caller-chosen root. A one-level listing, the
@@ -251,7 +247,7 @@ The framework is layered so that most of it can be tested without a disk. The la
                server/core/src/file_search_job_{api,rules,store,runner}.*
       |        one slice per call, a position to continue
   Plugin       the question and the rows for a match
-               agents/plugins/file_search/src/
+               agents/plugins/files/src/
       |
   Walker       order, bounds, load checks, coverage, position
                agents/shared/fs_walk.hpp, agents/shared/file_search_*.hpp
@@ -298,9 +294,9 @@ shutdown. A page a kept pass serves may be as old as the pass.
 
 | Plugin | Takes from the framework | Carries itself |
 |---|---|---|
-| `file_search` | All of it: ordered walk, plan, governor, load checks, cursor, coverage, names | The question (a name, with optional version and product filters) and the shape of its rows |
+| `files` `search` | All of it: ordered walk, plan, governor, load checks, cursor, coverage, names | The question (a name, with optional version and product filters) and the shape of its rows |
 | `certificates` | `scan` and `walk` list directories through the ordered walk; `walk` plans volumes with the shared plan and paces on the shared governor and load tracker | Its own cursor and stages, its user-directory rule, no operator-chosen root, and a link seen on Linux or macOS is not counted |
-| `filesystem` | Nothing of the walk | Its own `walk_bounded` behind `search_dir` and `find_by_hash` |
+| `files` `search_dir`, `find_by_hash` | Nothing of the walk | Its own `walk_bounded` behind `search_dir` and `find_by_hash` |
 | `components` | The ordered walk, the slice governor and load tracker, the cursor's position, the sealed token and the coverage rows | Its four kinds' per-entry rules and readers, its operator root, and its `cc1` cursor, which binds the position to the plan hash and carries each kind's state across slices |
 
 ## 14. Shipped and proposed, side by side
@@ -309,15 +305,15 @@ The same facts as the ADR's Migration debt table, read by decision.
 
 | ADR decision | This build | Proposed |
 |---|---|---|
-| D3 Every answer states what it covered | `file_search` states coverage and names gaps up to a bound, counting the rest. `certificates` gives a reason on the source for a directory it could not list, and names no path. `filesystem` reports with words of its own. `components` states `gap`, `gaps_dropped` and `coverage` rows. | Every plugin uses the framework's coverage statement. |
-| D4 A call is one slice | `file_search` and `certificates` slice with a sealed, authenticated cursor. `components` slices with a sealed `cc1` cursor over the framework's position. `filesystem` has no resumable position. | Every walk is resumable. |
-| D5 The walk protects the device | Load checks run in `file_search` and in `certificates` `walk`; `certificates` `scan` takes one load reading before its first stage, and `filesystem` takes none; `components` reads the load before each slice and paces on the shared governor. `file_search`, `certificates` `walk` and `components` each keep a per-device slot of their own; `filesystem` has none. | One bound on walk slices at once on a device, shared across plugins. |
-| D7 Choosing where to look | `search`, `package_files`, `find_by_hash`, `scan` and `walk` need an administrator or an approval. `search_dir` has no gate and its stored rows are in the ordinary tier. | One gate and the restricted tier for every cross-tree search action. |
-| D8 The walk lists; reading is separate | The header read of `file_search` re-opens each name match by its path from the root, one open per directory level. `find_by_hash` opens by path. | A held-directory model where the walk can offer one, under ADR-3008 and ADR-3010 in their own change. |
-| D9 One vocabulary | `file_search` compares names by the per-OS rule and states it in its `search` row. The other plugins compare in their own way. | Every consumer reports the same kinds of fact in the same way. |
+| D3 Every answer states what it covered | `files` `search` states coverage and names gaps up to a bound, counting the rest. `certificates` gives a reason on the source for a directory it could not list, and names no path. `files` `search_dir` and `find_by_hash` reports with words of its own. `components` states `gap`, `gaps_dropped` and `coverage` rows. | Every plugin uses the framework's coverage statement. |
+| D4 A call is one slice | `files` `search` and `certificates` slice with a sealed, authenticated cursor. `components` slices with a sealed `cc1` cursor over the framework's position. `files` `search_dir` and `find_by_hash` has no resumable position. | Every walk is resumable. |
+| D5 The walk protects the device | Load checks run in `files` `search` and in `certificates` `walk`; `certificates` `scan` takes one load reading before its first stage, and `files` `search_dir` and `find_by_hash` takes none; `components` reads the load before each slice and paces on the shared governor. `files` `search`, `certificates` `walk` and `components` each keep a per-device slot of their own; `files` `search_dir` and `find_by_hash` has none. | One bound on walk slices at once on a device, shared across plugins. |
+| D7 Choosing where to look | `search`, `package_files`, `find_by_hash`, `scan` and `walk` need an administrator or an approval. `search_dir` has no gate. Stored `files` rows are ordinary rows. | One gate for every cross-tree search action. |
+| D8 The walk lists; reading is separate | The header read of `files` `search` re-opens each name match by its path from the root, one open per directory level. `find_by_hash` opens by path. | A held-directory model where the walk can offer one, under ADR-3008 and ADR-3010 in their own change. |
+| D9 One vocabulary | `files` `search` compares names by the per-OS rule and states it in its `search` row. The other actions compare in their own way. | Every consumer reports the same kinds of fact in the same way. |
 | D10 A walk across the estate | A job over an explicit list of devices; a device ends `capped` at the retained bound. | A target set from a scope, a group or all devices; the search continues past the retained page. |
 | D11 Every surface reaches the same walk | REST, MCP and the YAML definition start and read the search. No console page starts or reads an estate job. A workflow step carries no parameters and is recorded from the dispatch acknowledgment, not from the devices' answers. | The console reaches the job. A step carries parameters and reads the typed outcome. |
-| D13 Consumers move wholesale | `file_search` is wholly on the framework; `certificates` partly; `components` is on it; `filesystem` is not. | Every plugin that walks does so on the framework alone, under the names `files`, `components` and `certificates`. |
+| D13 Consumers move wholesale | `files` `search` is wholly on the framework; `certificates` partly; `components` is on it; `files` `search_dir` and `find_by_hash` are not. | Every plugin that walks does so on the framework alone, under the names `files`, `components` and `certificates`. |
 
 ## 15. Rules for a new consumer
 
@@ -329,11 +325,11 @@ use. A change that touches one of those invariants is a change to the ADR first.
 ## 16. Where the code and tests are
 
 - Walker and shared pieces: `agents/shared/fs_walk*.hpp`, `agents/shared/file_search_*.hpp`.
-- The plugin: `agents/plugins/file_search/` (README, `src/`).
+- The plugin: `agents/plugins/files/` (README, `src/`).
 - Bounded reads: `agents/core/src/` and `agents/core/include/yuzu/agent/`.
 - Server job: `server/core/src/file_search_job_*`, `server/core/src/mcp_file_search_job.*`.
 - Agent tests: `tests/unit/test_file_search_*.cpp`, `tests/unit/test_certificates_walk.cpp`,
   `tests/unit/test_confined_fs_walk.cpp`, and the fixtures `tests/unit/fs_walk_fixture_tree.hpp` and
   `tests/unit/file_search_test_support.hpp`.
 - Server tests: `tests/unit/server/test_file_search_job_*.cpp`, `tests/unit/server/test_mcp_file_search_job.cpp`.
-- Source and tier tripwires: `tests/test_file_search_source_tripwire.py`, `tests/test_file_search_read_tier_tripwire.py`.
+- Source and tier tripwires: `tests/test_file_search_source_tripwire.py`, `tests/test_stored_row_tier_tripwire.py`.

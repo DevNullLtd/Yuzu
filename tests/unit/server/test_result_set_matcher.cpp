@@ -446,7 +446,7 @@ TEST_CASE("matcher: declared columns leave echo and json matching unchanged",
 // key + remainder split and never matches a wider declaration.
 // The schemas are literal copies (this binary has no YAML loader), in the object form
 // embed_content.py stores; the shipped find_by_hash definition is pinned to the same names, types,
-// row_kind values and `discriminator` by tests/test_filesystem_definition.py.
+// row_kind values and `discriminator` by tests/test_files_definition.py.
 namespace {
 const char* kFindByHashSchema =
     R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
@@ -468,7 +468,7 @@ const char* kSearchDirSchema =
     R"({"name":"total_matches","type":"int32"}]})";
 // search_dir 0.5.0 (#6478): the find_by_hash column shape. A literal copy; the shipped definition is
 // pinned to the same names, types, row_kind values, `discriminator` and `partialWhenConstrained` by
-// tests/test_filesystem_definition.py.
+// tests/test_files_definition.py.
 const char* kSearchDir050Schema =
     R"({"partialWhenConstrained":true,)"
     R"("columns":[{"name":"row_kind","type":"string","discriminator":true},)"
