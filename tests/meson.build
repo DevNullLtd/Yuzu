@@ -910,6 +910,7 @@ agent_test_exe = executable(
     'unit/test_file_search_win_shell.cpp',       # file search plugin: the Windows shell over a salted temp tree -- listing, root check, facts and the two ioctls, volume reader, name rule, key, profile roots (body Windows-only)
     'unit/test_file_search_posix_shell.cpp',     # file search plugin: the POSIX shell's own pieces -- extents of real files, the macOS name rule and mount converter, the thread-capability planner (body POSIX-only; the capability syscalls Linux-only and root-only)
     'unit/test_file_search_local_dispatcher.cpp', # file search plugin: real plugin via LocalDispatcher, unguarded on every OS (one real slice over a fixture under the build root on POSIX)
+    'unit/test_files_content_swap.cpp',          # files plugin: the hash actions against an ancestor or leaf swapped for a link, a directory, a junction or a FIFO, over the real bounded chunk reader
     'unit/test_component_scan.cpp',              # components: portable scan over an in-memory tree and a fake clock, archives built as bytes; one POSIX-only case through the real leg
     'unit/test_component_native_scan.cpp',       # components: native-library scan over an in-memory tree and a fake clock; one POSIX-only case through the real leg and parsers (SAM-22)
     'unit/test_component_pkg_scan.cpp',          # components: Python and Node scans over an in-memory tree and a fake clock (SAM-49)
