@@ -23,6 +23,9 @@
  *   macOS: both proc_pid_rusage reads answer, show the same start stamp, and neither carries an exit
  *     stamp (rusage answers for an exited process its parent has not reaped, so an answer alone is
  *     not proof of life).
+ *   Windows (open_descriptors_win.hpp; a descriptor there is a File handle, described through a
+ *     duplicate with no access): the creation time of the process snapshot and of both samples of
+ *     the opened process is one, and neither sample carries an exit time.
  * Rows that pass are a snapshot. Limits of that snapshot: an execve between the reads is not seen
  * (the rows can mix descriptors from before and after it); a descriptor that closes and is reused
  * between its two Linux reads can pair one path's name with another object's kind; a socket join is
@@ -175,7 +178,8 @@ struct DescriptorBudget {
     std::size_t per_process{kMaxDescriptorsPerProcess};
     std::size_t rows_left{kMaxDescriptorRows};
     std::size_t name_bytes_left{kMaxDescriptorNameBytes};
-    std::function<bool()> out_of_time; ///< checked before each process and every 64 descriptors
+    /// Checked before each process and every 64 descriptors (Windows: before every handle).
+    std::function<bool()> out_of_time;
     /// The limit of the whole list that stopped a process, whatever else cut that process first:
     /// `cut_list_cap` or `cut_time_budget`. `listed` while none has. The list reads it, so a process
     /// cut by its own cap or an error still ends the list when the list's cap or time is spent.

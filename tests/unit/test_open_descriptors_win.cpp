@@ -1,7 +1,7 @@
 /**
  * test_open_descriptors_win.cpp -- the Windows side of the open descriptor listing over fixture
  * buffers and plain mirrors: the handle snapshot, the facts of one File handle, the owner-pid
- * tables and the assembly of one process. No Windows header, so it runs on every host.
+ * tables and the assembly of one process. It calls no Windows function, so it runs on every host.
  */
 
 #include <catch2/catch_test_macros.hpp>

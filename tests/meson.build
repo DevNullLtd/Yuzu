@@ -5512,9 +5512,10 @@ test('process detail reader lexical gate',
 
 # The open-descriptor reader (agent core) describes what a process has open and never reads it: the
 # libproc flavours on macOS, the held-descriptor /proc route with one readlinkat and one statx on
-# Linux, no process or file call on Windows, one bounded read on its own slot, the public header's
-# six includes and no seam, and no plugin naming the test seam are pinned in source text. Lexical;
-# carries its own mutation self-test.
+# Linux, the two process rights, the access-free duplicate and the three queries of the Windows
+# listing, one bounded read on its own slot, the public header's six includes and no seam, and no
+# plugin naming the test seam are pinned in source text. Lexical; carries its own mutation
+# self-test.
 test('open descriptor reader lexical gate',
   _python3_test,
   args: [files('test_open_descriptors_lexical.py')],
