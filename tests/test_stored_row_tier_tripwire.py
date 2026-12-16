@@ -42,6 +42,7 @@ Usage: python3 -I tests/test_stored_row_tier_tripwire.py [--selftest]
 """
 from __future__ import annotations
 
+import functools
 import importlib.util
 import os
 import re
@@ -271,6 +272,23 @@ def reader_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
     return found
 
 
+@functools.lru_cache(maxsize=None)
+def file_problems(path: str, text: str) -> list[tuple[str, str]]:
+    """The rules judged one file at a time. Cached: a selftest mutation changes one file, so every
+    other file is answered once per run."""
+    found: list[tuple[str, str]] = []
+    for rid, pattern, why in FORBIDDEN:
+        if re.search(pattern, text):
+            found.append((rid, f"{path} spells a forbidden form: {why}{HINT}"))
+    if path not in TIER_FLAG_FILES and TIER_FLAG.search(text):
+        found.append(("tier-flag-outside", f"{path} names the stored-row tier flag; only the enum, the "
+                      f"derivation and the files, interaction and certificates fragments may{HINT}"))
+    if path not in PLUGIN_NAME_FILES and PLUGIN_NAME.search(KINDS_VALUE.sub("", text)):
+        found.append(("plugin-name-outside", f"{path} names the files plugin by a string literal; "
+                      f"a name-keyed special case is a second path around the Forensics set{HINT}"))
+    return found
+
+
 def problems(texts: dict[str, str]) -> list[tuple[str, str]]:
     """Every violated rule as (id, message); empty when the gate holds."""
     found: list[tuple[str, str]] = []
@@ -287,17 +305,8 @@ def problems(texts: dict[str, str]) -> list[tuple[str, str]]:
     rows = len(catalogue_rows(texts.get(FRAGMENT, "")))
     if rows != FILES_ROWS:
         found.append(("row-count", f"{FRAGMENT} holds {rows} catalogue rows, expected {FILES_ROWS}{HINT}"))
-    for rid, pattern, why in FORBIDDEN:
-        for path, text in sorted(texts.items()):
-            if re.search(pattern, text):
-                found.append((rid, f"{path} spells a forbidden form: {why}{HINT}"))
     for path, text in sorted(texts.items()):
-        if path not in TIER_FLAG_FILES and TIER_FLAG.search(text):
-            found.append(("tier-flag-outside", f"{path} names the stored-row tier flag; only the enum, the "
-                          f"derivation and the files, interaction and certificates fragments may{HINT}"))
-        if path not in PLUGIN_NAME_FILES and PLUGIN_NAME.search(KINDS_VALUE.sub("", text)):
-            found.append(("plugin-name-outside", f"{path} names the files plugin by a string literal; "
-                          f"a name-keyed special case is a second path around the Forensics set{HINT}"))
+        found += file_problems(path, text)
     return found + reader_problems(texts)
 
 
