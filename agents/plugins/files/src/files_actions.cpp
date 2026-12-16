@@ -1110,9 +1110,9 @@ constexpr YuzuActionDescriptor kActionDescriptors[] = {
     },
     {
         "replace",
-        {YUZU_SUPPORT_SUPPORTED, 1, "atomic_write_file", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "atomic_write_file", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "atomic_write_file", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read and write", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read and write", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read and write", nullptr},
     },
     {
         "write_content",
@@ -1128,9 +1128,9 @@ constexpr YuzuActionDescriptor kActionDescriptors[] = {
     },
     {
         "delete_lines",
-        {YUZU_SUPPORT_SUPPORTED, 1, "atomic_write_file", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "atomic_write_file", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "atomic_write_file", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read and write", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read and write", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded chunk read and write", nullptr},
     },
 };
 static_assert(std::size(kActionDescriptors) == yuzu::filesystem::kFileActionCount);
@@ -2583,27 +2583,12 @@ struct FileActions {
             return 1;
         }
 
-        auto base_dir = params.get("base_dir");
-        if (!front_door(ctx, path, base_dir))
+        const auto target = front_door(ctx, path, params.get("base_dir"));
+        if (!target)
             return 1;
-        auto validated = validate_path(path, base_dir);
-        if (validated.empty()) {
-            ctx.write_output("error|path is not accessible or outside allowed base directory");
+        auto original = read_original(ctx, *target);
+        if (!original)
             return 1;
-        }
-
-        std::error_code ec;
-        if (!fs::is_regular_file(validated, ec)) {
-            ctx.write_output("error|path is not a regular file");
-            return 1;
-        }
-
-        auto file_size = fs::file_size(validated, ec);
-        constexpr std::uintmax_t kMaxSize = 100ULL * 1024 * 1024;
-        if (file_size > kMaxSize) {
-            ctx.write_output(std::format("error|file too large ({} bytes, max {})", file_size, kMaxSize));
-            return 1;
-        }
 
         int start_line = 0, end_line = 0;
         try { start_line = std::stoi(std::string{start_str}); } catch (...) {}
@@ -2613,15 +2598,13 @@ struct FileActions {
             return 1;
         }
 
-        // Read all lines
-        std::ifstream f(validated);
-        if (!f) { ctx.write_output("error|failed to open file"); return 1; }
+        // The lines std::getline gives; a '\r' stays with its line, so line endings are kept.
         std::vector<std::string> lines;
-        std::string line;
-        while (std::getline(f, line)) {
-            lines.push_back(std::move(line));
-        }
-        f.close();
+        std::string carry;
+        yuzu::shared::fs_read::feed_lines(carry, original->bytes,
+                                          [&lines](std::string_view line) { lines.emplace_back(line); });
+        if (!carry.empty())
+            lines.push_back(std::move(carry));
 
         int total_before = static_cast<int>(lines.size());
         if (start_line > total_before) {
@@ -2643,10 +2626,14 @@ struct FileActions {
         }
         if (!lines.empty()) content += '\n'; // trailing newline
 
-        if (!atomic_write_file(fs::path(validated), content)) {
-            ctx.write_output("error|failed to write file");
+        const auto done = write_file({.op = yuzu::agent::FileWriteOp::replace,
+                                      .path = *target,
+                                      .bytes = std::move(content),
+                                      .expect = original->stamp,
+                                      .refused_mounts = std::move(original->refused_mounts),
+                                      .create = false});
+        if (!report_write(ctx, done, kOldOrNew))
             return 1;
-        }
 
         ctx.write_output(std::format("lines_deleted|{}", deleted));
         ctx.write_output(std::format("total_lines_before|{}", total_before));
