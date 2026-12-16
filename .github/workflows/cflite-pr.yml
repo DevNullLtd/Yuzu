@@ -20,7 +20,7 @@ on:
     # Only fuzz PRs that can change fuzzed behavior. The harnesses compile
     # first-party C++ directly (no meson/vcpkg), and their entire compile
     # closure is the parser families below (under server/core/src/, agents/shared/ and the
-    # component_inventory ZIP reader) plus tests/fuzz/ itself and two SDK
+    # components ZIP reader) plus tests/fuzz/ itself and two SDK
     # headers: sdk/include/yuzu/plugin.h (the session wire header includes it)
     # and sdk/include/yuzu/string_utils.hpp (the certificate row header reaches
     # it through row_field.hpp) -
@@ -43,7 +43,7 @@ on:
     paths:
       - 'agents/shared/file_search_*'
       - 'agents/plugins/file_search/src/file_search_*'
-      - 'agents/plugins/component_inventory/src/component_walk*'
+      - 'agents/plugins/components/src/component_walk*'
       - 'agents/shared/fs_walk*'
       - 'agents/shared/base64*'
       - 'agents/shared/wire_utf8*'
@@ -64,9 +64,11 @@ on:
       - 'agents/plugins/certificates/src/certificates_keystore_*'
       - 'agents/shared/cert_jwk*'
       - 'agents/shared/network_fstype*'
+      - 'agents/shared/mount_table_read*'
+      - 'agents/shared/posix_secure_read*'
       - 'agents/shared/device_load_reading*'
       - 'agents/shared/battery_parsers*'
-      - 'agents/plugins/component_inventory/src/component_java_parsers*'
+      - 'agents/plugins/components/src/component_java_parsers*'
       - 'server/core/src/preflight_parse*'
       - 'server/core/src/deployment_parse*'
       - 'server/core/src/yaml_scan*'
@@ -77,7 +79,7 @@ on:
       - 'sdk/include/yuzu/plugin.h'
       - 'sdk/include/yuzu/string_utils.hpp'
       - 'agents/shared/zip_directory*'
-      - 'agents/plugins/component_inventory/src/component_native_parsers*'
+      - 'agents/plugins/components/src/component_native_parsers*'
       - 'agents/shared/binary_header_*'
       - 'agents/shared/binary_version*'
       - 'agents/shared/ntfs_usn_*'

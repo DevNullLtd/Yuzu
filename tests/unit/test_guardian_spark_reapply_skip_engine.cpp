@@ -121,6 +121,8 @@ public:
     }
 
     std::expected<void, std::string> watch(const std::string& key, const SparkParams&) override {
+        if (refuse_.load(std::memory_order_relaxed))
+            return std::unexpected("forced watch refusal");
         bool hang = false;
         {
             std::lock_guard<std::mutex> lk{mu_};
@@ -171,6 +173,8 @@ public:
     [[nodiscard]] SparkMechanismStats stats() const override { return {}; }
 
     // ---- control ----
+    void refuse_watches() { refuse_.store(true, std::memory_order_relaxed); }
+    std::atomic<bool> refuse_{false};
     void hang_next_watch() {
         std::lock_guard<std::mutex> lk{mu_};
         hang_next_ = true;
@@ -782,6 +786,70 @@ TEST_CASE("#4415 PR-A (1): an identical full_sync re-push of R healthy rules tou
     }
     CHECK(r.engine->spark_armed_rule_count() == R);
     CHECK(r.engine->policy_generation() == kGen);
+}
+
+TEST_CASE("fix path: a push restarts a rule's fix policy, the server's retry of it does not",
+          "[spark][guardian][reconcile][fix]") {
+    constexpr int R = 2;
+    Rig r;
+    r.open();
+    std::vector<gpb::GuaranteedStateRule> rules;
+    std::vector<std::string> ids;
+    for (int i = 0; i < R; ++i) {
+        ids.push_back("r" + std::to_string(i));
+        rules.push_back(file_rule(ids.back(), r.make_file("t" + std::to_string(i))));
+    }
+    r.dispatch(push_bytes(rules, kGen));
+    REQUIRE(r.wait_armed(R));
+    REQUIRE(r.wait_generation(kGen));
+    CHECK(r.engine->last_fix_repush_marks_for_test() == 0); // first arm
+
+    r.dispatch(push_bytes(rules, kGen)); // an operator re-push to a converged agent
+    CHECK(r.engine->last_fix_repush_marks_for_test() == R);
+    for (const auto& id : ids)
+        CHECK(r.rt().repush_marked_for_test(id));
+
+    // A rule whose watch is refused fails its arm, so the generation is held and the
+    // identical push is applied again, not suppressed.
+    r.sm->refuse_watches();
+    rules.push_back(service_rule("held", "svc"));
+    r.dispatch(push_bytes(rules, kGen + 1));
+    CHECK(r.engine->last_fix_repush_marks_for_test() == R);
+    REQUIRE(r.settle_idle(R));
+    REQUIRE(r.engine->policy_generation() == kGen);
+
+    r.dispatch(push_bytes(rules, kGen + 1)); // the server's retry
+    CHECK(r.engine->last_fix_repush_marks_for_test() == 0);
+    REQUIRE(r.settle_idle(R));
+    // An operator's push that asks for verdicts is never taken for a retry.
+    r.dispatch(push_bytes(rules, kGen + 1, /*full_sync=*/true, /*emit_verdicts=*/true));
+    CHECK(r.engine->last_fix_repush_marks_for_test() == R);
+}
+
+TEST_CASE("spark re-apply skip: a push cut short and retried does not mark its rules again",
+          "[guardian][spark][reapply_skip][fix]") {
+    constexpr int R = 3;
+    Rig r;
+    r.open();
+    std::vector<gpb::GuaranteedStateRule> rules;
+    for (int i = 0; i < R; ++i)
+        rules.push_back(file_rule("r" + std::to_string(i), r.make_file("t" + std::to_string(i))));
+    r.dispatch(push_bytes(rules, kGen));
+    REQUIRE(r.wait_armed(R));
+    REQUIRE(r.wait_generation(kGen));
+
+    // Cut the next push short before its rule loop.
+    r.engine->set_apply_post_drain_hook_for_test(
+        [] { throw std::runtime_error("injected: push cut short"); });
+    try {
+        (void)yuzu::agent::guardian_dispatch_push_bytes_for_test(*r.engine,
+                                                                 push_bytes(rules, kGen + 1));
+    } catch (const std::runtime_error&) {
+    }
+    r.engine->set_apply_post_drain_hook_for_test(nullptr);
+
+    r.dispatch(push_bytes(rules, kGen + 1)); // the server's retry
+    CHECK(r.engine->last_fix_repush_marks_for_test() == 0);
 }
 
 // =================================================================================================

@@ -1,6 +1,7 @@
 // macos_user_home_entry.hpp -- the pure rule for which /Users entry is a real per-user home,
-// shared by its two users: privacy_permissions (which re-exports it) and pkg_inventory. The
-// autoruns and remote_access_audit legs keep their own copy of the rule.
+// shared by privacy_permissions (which re-exports it), pkg_inventory and autoruns. The
+// remote_access_audit leg takes only the uid floor (kMinUserHomeUid): its own eligibility rule keeps
+// an entry that is a link or whose stat fails, where this rule refuses it.
 //
 // Pure constexpr, no OS call and no OS header (so it is not __APPLE__-gated and unit-tests on
 // every host). The caller does the I/O: an fstatat with AT_SYMLINK_NOFOLLOW supplies

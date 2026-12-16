@@ -28,8 +28,8 @@
  *     per rule independently; a health event never overwrites a pending compliance
  *     event for the same rule. Lifecycle is NOT a domain this class accepts - see
  *     GuardianLifecycleLog below and enqueue()'s rejection of it.
- *   - generation-tagged, purged on rule update/disable. A stale entry from a
- *     superseded generation is dropped, never sent.
+ *   - generation-tagged, purged on rule update/disable: a stale verdict from a
+ *     superseded generation is dropped. The result of a fix write is kept and sent.
  *   - event_id + timestamp fixed at ENQUEUE (the caller sets them; this stays free
  *     of clock/randomness). Coalescing replaces with the latest observation's id+ts.
  *   - full-cap => reject (caller leaves the eval pending) + bump the backpressure
@@ -103,6 +103,7 @@ struct OutboxEntry {
 
     bool healthy{true};          ///< Health payload: true = recovered, false = unhealthy
     std::string health_detail;   ///< Health payload: read-error detail (unhealthy)
+    bool write_stalled{false};   ///< Health payload: a fix write is past its deadline
 
     std::string lifecycle_kind;  ///< Lifecycle payload: "armed" | "disarmed" | "errored"
 
@@ -171,7 +172,12 @@ enum class SendResult {
     Retain, ///< stream down / Write()==false; keep the entry and stop draining
 };
 
-/// FIFO, per-(domain,rule_id)-coalesced, capacity-bounded emit buffer.
+/// FIFO, per-(domain,rule_id)-coalesced, capacity-bounded emit buffer. A Compliance
+/// entry that reports a fix attempt has a slot of its own, one for success and one for
+/// failure, so neither a later verdict nor a result of the other outcome overwrites it.
+/// Two unsent results of one rule and outcome fold into the later one, which moves to
+/// the tail and counts the earlier in collapsed_count. A stalled-write health report has a slot of
+/// its own too. drop_rule keeps fix results: the write they describe was made.
 /// Non-thread-safe by design: the runtime serialises access under its registry
 /// mutex. A std::list preserves enqueue order with O(1) coalesce-in-place (the
 /// index maps a key to the node, whose iterator stays valid across other edits)
@@ -194,10 +200,15 @@ public:
     bool enqueue(OutboxEntry e) {
         if (e.domain == OutboxDomain::Lifecycle)
             return false;
-        const Key k{e.domain, e.rule_id};
+        const Key k = key_of(e);
         const auto it = index_.find(k);
         if (it != index_.end()) {
-            *it->second = std::move(e); // coalesce: latest observation wins, keep position
+            const bool fix = k.fix != 0;
+            if (fix)
+                e.drift.collapsed_count += it->second->drift.collapsed_count + 1;
+            *it->second = std::move(e); // coalesce: latest observation wins
+            if (fix) // a result keeps emit order: it must not be sent ahead of older entries
+                pending_.splice(pending_.end(), pending_, it->second);
             return true;
         }
         if (pending_.size() >= capacity_) {
@@ -223,7 +234,7 @@ public:
         std::size_t new_keys = 0;
         std::unordered_set<Key, KeyHash> adding;
         for (const auto& e : entries) {
-            const Key k{e.domain, e.rule_id};
+            const Key k = key_of(e);
             if (index_.find(k) == index_.end() && adding.insert(k).second)
                 ++new_keys;
         }
@@ -255,7 +266,7 @@ public:
             }
             if (r != SendResult::Sent)
                 break;
-            index_.erase(Key{front.domain, front.rule_id});
+            index_.erase(key_of(front));
             pending_.pop_front();
             ++sent;
         }
@@ -280,25 +291,27 @@ public:
     }
 
     /// Pop the head IFF it is STILL the entry with `event_id` - i.e. a coalesce (which
-    /// replaces the node in place with a fresh event_id) or a drop_rule/purge_stale
+    /// gives the entry a fresh event_id) or a drop_rule/purge_stale
     /// during the unlocked send did not replace/remove it. Returns true iff popped.
     /// event_id is globally unique per enqueue, so it pins the exact sent entry.
     bool pop_front_if(std::string_view event_id) {
         if (pending_.empty() || pending_.front().event_id != event_id)
             return false;
-        index_.erase(Key{pending_.front().domain, pending_.front().rule_id});
+        index_.erase(key_of(pending_.front()));
         pending_.pop_front();
         if (pending_.empty())
             ++empty_epoch_;
         return true;
     }
 
-    /// Drop every pending entry for a rule (used on disable / withdraw).
+    /// Drop every pending verdict and health report of a rule (used on disable /
+    /// withdraw). Fix results stay: they are the record of a write already made.
     void drop_rule(const std::string& rule_id) {
         bool removed = false;
         for (auto it = pending_.begin(); it != pending_.end();) {
-            if (it->rule_id == rule_id) {
-                index_.erase(Key{it->domain, it->rule_id});
+            // Only a matching entry builds its Key, which allocates.
+            if (it->rule_id == rule_id && (key_of(*it).fix == 0 || key_of(*it).fix == 3)) {
+                index_.erase(key_of(*it));
                 it = pending_.erase(it);
                 removed = true;
             } else {
@@ -315,7 +328,7 @@ public:
         bool removed = false;
         for (auto it = pending_.begin(); it != pending_.end();) {
             if (it->rule_id == rule_id && it->generation < active_generation) {
-                index_.erase(Key{it->domain, it->rule_id});
+                index_.erase(key_of(*it));
                 it = pending_.erase(it);
                 removed = true;
             } else {
@@ -342,12 +355,24 @@ private:
     struct Key {
         OutboxDomain domain;
         std::string rule_id;
-        bool operator==(const Key& o) const { return domain == o.domain && rule_id == o.rule_id; }
+        std::uint8_t fix{0}; ///< 0 = verdict or health, 1/2 = successful/failed fix, 3 = stall
+        bool operator==(const Key& o) const {
+            return domain == o.domain && rule_id == o.rule_id && fix == o.fix;
+        }
     };
+    [[nodiscard]] static Key key_of(const OutboxEntry& e) {
+        std::uint8_t fix = 0;
+        if (e.domain == OutboxDomain::Compliance && e.drift.remediation_attempted)
+            fix = e.drift.remediation_success ? 1 : 2;
+        else if (e.domain == OutboxDomain::Health && e.write_stalled)
+            fix = 3;
+        return Key{e.domain, e.rule_id, fix};
+    }
     struct KeyHash {
         std::size_t operator()(const Key& k) const {
             return std::hash<std::string>{}(k.rule_id) ^
-                   (static_cast<std::size_t>(k.domain) * 0x9e3779b97f4a7c15ull);
+                   (static_cast<std::size_t>(k.domain) * 0x9e3779b97f4a7c15ull) ^
+                   (static_cast<std::size_t>(k.fix) * 0x517cc1b727220a95ull);
         }
     };
 
@@ -361,8 +386,8 @@ private:
 /// APPEND-ONLY audit log for Lifecycle (guard.armed / guard.disarmed / guard.errored)
 /// entries (ADR-0021 Stage 2 rung 7, audit-on-arm). Deliberately NOT the same
 /// structure as GuardianOutbox: that class coalesces per (domain, rule_id) -
-/// latest wins - and its drop_rule()/purge_stale() erase every domain for a
-/// rule, INCLUDING Lifecycle. Both are correct and desired for a live
+/// latest wins - and its drop_rule()/purge_stale() erase a rule's entries
+/// (drop_rule keeps fix results). Both are correct and desired for a live
 /// compliance/health verdict (only the latest matters, and a withdrawn rule's
 /// stale verdict must not send) but WRONG for an audit trail: a rule armed then
 /// quickly disabled must not have its "armed" evidence silently coalesced away

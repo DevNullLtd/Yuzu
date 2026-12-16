@@ -103,6 +103,12 @@ def problems(agent_src, header_src):
                    "hb_guardian_contain(kHbGuardianSparkFaults, ...) (f)")
     if not re.search(r"enum HbGuardianGroup[^{]*\{[^}]*\bkHbGuardianSparkFaults,", t):
         out.append("kHbGuardianSparkFaults is no longer a slot of the heartbeat containment enum (f)")
+    # (g) #10159: the Spark fix path tags' call site.
+    fix = "emit_guardian_spark_fix_tags("
+    if not re.search(r"try \{ (yuzu::agent::)?" + re.escape(fix) + r" ?tags, ?guardian_->spark_fix_stats\(\) ?\); ?\} "
+                     r"catch \(\.\.\.\) ?\{ ?hb_guardian_contain\( ?kHbGuardianSparkFix,", t):
+        out.append("the spark_fix_stats()/emitter call is no longer in its own try whose catch(...) calls "
+                   "hb_guardian_contain(kHbGuardianSparkFix, ...) (g)")
     return out
 
 
@@ -142,6 +148,9 @@ MUTATIONS = [
      _sub(r"tags, guardian_->spark_fault_stats\(\)\);", "tags, GuardianSparkFaultStats{});"), "(f)"),
     ("fault catch contains the wrong group", "agent",
      _sub(r"hb_guardian_contain\(kHbGuardianSparkFaults,", "hb_guardian_contain(kHbGuardianSparkHealth,"), "(f)"),
+    ("fix emit call deleted", "agent",
+     _sub(r"yuzu::agent::emit_guardian_spark_fix_tags\(\s*tags, guardian_->spark_fix_stats\(\)\);",
+          "(void)0;"), "(g)"),
     ("fault slot dropped from the enum", "agent",
      _sub(r"kHbGuardianSparkFaults,\n(\s*kHbGuardianBaseline,)", r"\1"), "(f)"),
     ("header: fault presence tag inserted before its siblings", "hdr",

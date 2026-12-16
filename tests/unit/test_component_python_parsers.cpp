@@ -20,7 +20,7 @@
 #endif
 
 using namespace std::string_view_literals;
-using namespace yuzu::component_inventory;
+using namespace yuzu::components;
 namespace fs = std::filesystem;
 
 namespace {
@@ -36,7 +36,7 @@ std::string read_fixture(const char* name) {
 } // namespace
 
 TEST_CASE("python metadata: real fixtures yield their name and version",
-          "[runtime][component_inventory][python]") {
+          "[runtime][components][python]") {
     struct Row {
         const char* file;
         const char* name;
@@ -56,7 +56,7 @@ TEST_CASE("python metadata: real fixtures yield their name and version",
 }
 
 TEST_CASE("python metadata: headers only, first Name/Version, either line end",
-          "[runtime][component_inventory][python]") {
+          "[runtime][components][python]") {
     // A Version: in the body is never read.
     CHECK_FALSE(parse_python_metadata("Name: a\n\nVersion: 1.0\n"sv).has_value());
     // First occurrence wins; field names are case-insensitive; continuation ignored.
@@ -79,7 +79,7 @@ TEST_CASE("python metadata: headers only, first Name/Version, either line end",
 }
 
 TEST_CASE("python metadata: a head that ends mid-line is bounded",
-          "[runtime][component_inventory][python]") {
+          "[runtime][components][python]") {
     CHECK(parse_python_metadata("Name: a\nVersion: 1.0\nSummary: tru"sv).has_value());
     const auto d = parse_python_metadata("Name: a\nVersion: 1."sv);
     REQUIRE(d);
@@ -94,14 +94,14 @@ TEST_CASE("python metadata: a head that ends mid-line is bounded",
     CHECK(parse_python_metadata(cut)->version == "1.0");
 }
 
-TEST_CASE("python metadata: the bounds are pinned by literal value", "[runtime][component_inventory][python]") {
+TEST_CASE("python metadata: the bounds are pinned by literal value", "[runtime][components][python]") {
     CHECK(kMaxPythonMetadataBytes == 16384);
     CHECK(kMaxPythonNameBytes == 256);
     CHECK(kMaxPythonVersionBytes == 128);
 }
 
 TEST_CASE("python metadata: a header line cut by the read cap is never taken as complete",
-          "[runtime][component_inventory][python]") {
+          "[runtime][components][python]") {
     // A head of exactly the cap whose last line has no newline ends inside that line.
     const auto head_of = [](std::size_t total, std::string_view prefix, std::string_view tail) {
         std::string s{prefix};
@@ -132,7 +132,7 @@ TEST_CASE("python metadata: a header line cut by the read cap is never taken as 
     CHECK(parse_python_metadata(head_of(16383, "Name: a\nSummary: ", "\nVersion: 1.2"))->version == "1.2");
 }
 
-TEST_CASE("python metadata: bad values are rejected", "[runtime][component_inventory][python]") {
+TEST_CASE("python metadata: bad values are rejected", "[runtime][components][python]") {
     CHECK_FALSE(parse_python_metadata(std::string("Name: a\0b\nVersion: 1\n", 21)).has_value());
     CHECK_FALSE(parse_python_metadata("Name: a\nVersion: \t\n"sv).has_value());
     CHECK_FALSE(parse_python_metadata("Name: a\nVersion: 1\x1f\n"sv).has_value());
@@ -143,7 +143,7 @@ TEST_CASE("python metadata: bad values are rejected", "[runtime][component_inven
     CHECK(parse_python_metadata("Name: a\nVersion: " + std::string(128, '1') + "\n").has_value());
 }
 
-TEST_CASE("python dist directory names", "[runtime][component_inventory][python]") {
+TEST_CASE("python dist directory names", "[runtime][components][python]") {
     struct Row {
         const char* dir;
         const char* name;
@@ -166,7 +166,7 @@ TEST_CASE("python dist directory names", "[runtime][component_inventory][python]
         CHECK_FALSE(python_dist_from_dir(bad).has_value());
 }
 
-TEST_CASE("python metadata leaf and owner", "[runtime][component_inventory][python]") {
+TEST_CASE("python metadata leaf and owner", "[runtime][components][python]") {
     CHECK(is_python_metadata_leaf("METADATA"));
     CHECK(is_python_metadata_leaf("PKG-INFO"));
     CHECK(is_python_metadata_leaf("foo-1.0.egg-info"));
@@ -184,7 +184,7 @@ TEST_CASE("python metadata leaf and owner", "[runtime][component_inventory][pyth
     CHECK_FALSE(python_metadata_owner("METADATA").has_value());
 }
 
-TEST_CASE("python component: metadata, filename, unreadable", "[runtime][component_inventory][python]") {
+TEST_CASE("python component: metadata, filename, unreadable", "[runtime][components][python]") {
     const auto p = "/sp/Foo_Bar-1.0.dist-info/METADATA"sv;
     auto c = python_component(p, "Name: Foo.Bar\nVersion: 1.0.post1\n"sv);
     CHECK(c.name == "Foo.Bar"); // declared name, not normalised

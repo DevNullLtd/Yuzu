@@ -1,0 +1,1 @@
+- **Guardian rule authoring refuses a `REG_DWORD`/`REG_QWORD` `expected` that is not a plain decimal number in range.** A value such as `0x10`, `007` or an out-of-range number was accepted, although the agent cannot write it. Create and re-author answer `400` (REST) or `-32602` (MCP) naming `assertion.params.expected`; the dashboard form is checked by the same code.

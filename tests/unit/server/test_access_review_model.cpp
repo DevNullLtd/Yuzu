@@ -1160,7 +1160,8 @@ TEST_CASE("build_access_review: a management group with a blank name still lists
 }
 
 // B7: the legacy `ITServiceOwner` group role row, which `assign_role` refuses today, is still
-// listed when it is on record (it counts like any role; the export describes what is stored).
+// listed when it is on record (the export describes what is stored). It grants nothing on a
+// group, so it adds nothing to `effective_permission_count` (#7858).
 TEST_CASE("build_access_review: a legacy ITServiceOwner group role row is listed (#6969 B7)",
           "[access_review][model][pg][6969]") {
     ModelHarness h;
@@ -1174,6 +1175,35 @@ TEST_CASE("build_access_review: a legacy ITServiceOwner group role row is listed
     const auto* row = find_scoped(*result, "user", "gina", "grp-legacy");
     REQUIRE(row != nullptr);
     CHECK(row->roles == std::vector<std::string>{"ITServiceOwner"});
+    CHECK(row->effective_permission_count == 0);
+}
+
+TEST_CASE("build_access_review: a refused role on a group row adds nothing to the count (#7858)",
+          "[access_review][model][pg][7858]") {
+    ModelHarness h;
+    h.add_user("gina");
+    h.add_user("olga");
+    h.add_user("fred");
+    const auto gid = make_group(h, "grp-mixed", "Mixed");
+    yuzu::test::plant_group_role_row(h.rbac_db->dsn(), {gid, "user", "gina", "ITServiceOwner"});
+    yuzu::test::plant_group_role_row(h.rbac_db->dsn(), {gid, "user", "gina", "Operator"});
+    yuzu::test::plant_group_role_row(h.rbac_db->dsn(), {gid, "user", "olga", "Operator"});
+    // The same role fleet-wide is a real grant and is counted.
+    REQUIRE(h.rbac->assign_role({"user", "fred", "ITServiceOwner"}).has_value());
+
+    auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr,
+                                      nullptr, h.grants.get());
+    REQUIRE(result.has_value());
+    const auto* mixed = find_scoped(*result, "user", "gina", "grp-mixed");
+    const auto* operator_only = find_scoped(*result, "user", "olga", "grp-mixed");
+    const auto* fleet = h.find(*result, "user", "fred");
+    REQUIRE(mixed != nullptr);
+    REQUIRE(operator_only != nullptr);
+    REQUIRE(fleet != nullptr);
+    CHECK(mixed->roles.size() == 2);
+    CHECK(operator_only->effective_permission_count > 0);
+    CHECK(mixed->effective_permission_count == operator_only->effective_permission_count);
+    CHECK(fleet->effective_permission_count > 0);
 }
 
 // B4: R1 for the grant read. No owner, or an owner whose database is gone, is `unexpected`.

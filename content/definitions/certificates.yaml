@@ -887,9 +887,10 @@ metadata:
     subject alternative name, and the exact encoded bytes), the file it was found in, the format of that
     file and, for a keystore, how it was opened and the alias it gives the certificate. No private key is
     parsed or returned: a key entry of a keystore is skipped unparsed and is reported only as a key
-    answer from the keystore's own metadata. The buffer a read returns and each decrypted safe are wiped
-    when the parse ends; the file reader's own copies of the bytes, what it held when a read failed and
-    OpenSSL's copy of a decoded PKCS#12 and the decode temporary of one de-armored OpenPGP line are freed, not wiped. A keystore password is read only by
+    answer from the keystore's own metadata. The bytes a read returns, the file reader's own chunks, what a
+    failed read held, each decrypted safe and the de-armored bytes of an OpenPGP block are held in a wiping type
+    and zeroed when their owner is destroyed; OpenSSL's copy of a decoded PKCS#12 and the other copies the plugin
+    README lists under "What is wiped, and what is not" are freed, not wiped. A keystore password is read only by
     reference: keystore_secret_ref names a secret configured for the certificates plugin, a reference
     and never a value, and the passwords tried on a keystore file in a machine directory are that secret
     first when one is delivered, then none, the empty password and the Java default, each against the
@@ -1306,10 +1307,10 @@ metadata:
     signature algorithm, every extension, every name and subject alternative name, and the exact encoded
     bytes), the file it was found in, the format of that file and, for a keystore, how it was opened and the
     alias it gives the certificate. No private key is parsed or returned: a key entry of a keystore is
-    skipped unparsed and is reported only as a key answer from the keystore's own metadata. The buffer a
-    read returns and each decrypted safe are wiped when the parse ends; the file reader's own copies of the
-    bytes, what it held when a read failed and OpenSSL's copy of a decoded PKCS#12 and the decode temporary
-    of one de-armored OpenPGP line are freed, not wiped. No secret is fetched: the keystore passwords tried
+    skipped unparsed and is reported only as a key answer from the keystore's own metadata. The bytes a read returns,
+    the file reader's own chunks, what a failed read held, each decrypted safe and the de-armored bytes of an OpenPGP
+    block are held in a wiping type and zeroed when their owner is destroyed; OpenSSL's copy of a decoded PKCS#12 and
+    the other copies the plugin README lists under "What is wiped, and what is not" are freed, not wiped. No secret is fetched: the keystore passwords tried
     are none, the empty password and the Java default, each against the integrity value or MAC (a PKCS#12
     with no MAC: its first encrypted safe), and the row says which opened the file (ks.opened_with), never
     the password. Read-only: nothing is changed. Where it looks, in this order and under one cursor: the
@@ -1391,8 +1392,9 @@ metadata:
     the approval's own seven-day lifetime ends, whichever comes first: a cursor is one device's, so a call
     that continues a walk names the same targets, and a call narrowed to one device is another approval
     subject. The REST API, the UI and definition runs give a non-administrator no way to redeem an approval
-    and refuse the call; an administrator needs none. A non-administrator without a global Forensics:Read
-    can start a walk over raw MCP and cannot continue it. What it stores is readable only with a global
+    and refuse the call; an administrator needs none. The MCP instruction-execution tool refuses to launch a walk
+    under an approval for a non-administrator without a global Forensics:Read, before any approval
+    ticket is created or consumed. What it stores is readable only with a global
     Forensics:Read, as is every certificates action's stored result. File paths, aliases and certificate
     subjects, SSH principals and OpenPGP user ids can name people and machines; the answer is personal data
     to the extent they do.

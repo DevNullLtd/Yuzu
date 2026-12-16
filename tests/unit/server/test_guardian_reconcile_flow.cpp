@@ -690,8 +690,8 @@ TEST_CASE("GuardianReconcileFlow: an agent that re-registers during the load get
     CHECK(rig.gate.claims_size() == 1);  // KEPT, like every other post-admission exit
     CHECK(rig.gate.in_flight() == 0);
     CHECK(rig.duration_count() == 1);
-    // One read at the start, one before the send, both for the agent under test.
-    REQUIRE(rig.session_id_agents.size() == 2);
+    // One read for the gate, one at the start, one before the send, all for this agent.
+    REQUIRE(rig.session_id_agents.size() == 3);
     for (const auto& id : rig.session_id_agents)
         CHECK(id == agent);
     // The log names both causes: a re-registration and a removed session look the same here.
@@ -704,7 +704,7 @@ TEST_CASE("GuardianReconcileFlow: an unchanged session still sends, and asks abo
     steady.run("agent-under-test", 3);
     CHECK(steady.sent.size() == 1);
     CHECK(steady.count("sent") == 1.0);
-    REQUIRE(steady.session_id_agents.size() == 2);
+    REQUIRE(steady.session_id_agents.size() == 3);
     for (const auto& id : steady.session_id_agents)
         CHECK(id == "agent-under-test");
 }
@@ -2144,4 +2144,133 @@ TEST_CASE("GuardianReconcileFlow: audit and now are optional and default", "[gua
     flow.run("agent-1", 3);  // a full successful reconcile with the defaults
     CHECK(rig.sent.size() == 1);
     CHECK(rig.audits.empty());
+}
+
+TEST_CASE("GuardianReconcileFlow: only a delivered push backs the agent off, and a new session undoes it",
+          "[guardian][reconcile_flow][backoff]") {
+    Rig rig;
+    rig.send_result = false;  // nothing reaches the agent: the 25 s slot stays 25 s
+    for (int i = 0; i < 3; ++i) {
+        rig.run();
+        rig.clock.advance(25s);
+    }
+    CHECK(rig.count("undelivered") == 3.0);
+
+    rig.send_result = true;
+    rig.run();  // first delivery
+    rig.clock.advance(25s);
+    rig.run();  // second delivery: now 50 s
+    rig.clock.advance(25s);
+    rig.run();
+    CHECK(rig.count("sent") == 2.0);
+    CHECK(rig.count("rate_limited") == 1.0);
+
+    rig.set_session("sess-2");  // the agent restarted; the claim is past the 25 s floor
+    rig.run();
+    CHECK(rig.count("sent") == 3.0);
+}
+
+TEST_CASE("GuardianReconcileFlow: a gateway-routed push backs off too, and a stuck agent is logged once",
+          "[guardian][reconcile_flow][backoff]") {
+    Rig rig;
+    rig.send_override = yuzu::server::GuardianPushOutcome::sent_remote;
+    yuzu::test::LogCapture log{spdlog::level::warn};
+    const auto warnings = [&] {
+        const std::string text = log.text();
+        std::size_t n = 0;
+        for (auto at = text.find("is persistently behind"); at != std::string::npos;
+             at = text.find("is persistently behind", at + 1))
+            ++n;
+        return n;
+    };
+    for (const auto wait : {25s, 50s, 100s, 200s}) {
+        rig.run();
+        rig.clock.advance(wait);
+    }
+    CHECK(rig.count("sent_remote") == 4.0);
+    CHECK(warnings() == 0);
+    rig.run();  // the fifth delivery reaches the cap
+    CHECK(warnings() == 1);
+    rig.clock.advance(25s);
+    rig.run();
+    CHECK(rig.count("rate_limited") == 1.0);  // sent_remote advanced the back-off
+    rig.clock.advance(300s);
+    rig.run();
+    CHECK(warnings() == 1);  // already marked
+    CHECK(log.text().find("agent_id=agent-1 is persistently behind (reports policy generation 3, "
+                          "server 7)") != std::string::npos);
+}
+
+TEST_CASE("GuardianReconcileFlow: a push built under a newer generation than the cache showed "
+          "restarts the back-off",
+          "[guardian][reconcile_flow][backoff]") {
+    Rig rig;
+    for (const auto wait : {25s, 50s, 100s}) {
+        rig.run();
+        rig.clock.advance(wait);
+    }
+    rig.run();  // fourth delivery under generation 7
+    rig.clock.advance(200s);
+    REQUIRE(rig.gen_cache.get().value() == 7);  // the replica's cache is warm
+    rig.store_generation = 8;                   // a commit the cache has not seen
+    rig.run();
+    REQUIRE(rig.count("sent") == 5.0);
+    REQUIRE(rig.audits.back().detail.find("3 -> 8") != std::string::npos);
+    CHECK(rig.gate.persistently_behind() == 0);
+    rig.clock.advance(25s);
+    rig.run();
+    CHECK(rig.count("sent") == 6.0);
+}
+
+TEST_CASE("GuardianReconcileFlow: a generation read outage does not drop a stuck agent from the "
+          "count",
+          "[guardian][reconcile_flow][backoff]") {
+    Rig rig;
+    for (const auto wait : {25s, 50s, 100s, 200s}) {
+        rig.run();
+        rig.clock.advance(wait);
+    }
+    rig.run();
+    REQUIRE(rig.gate.persistently_behind() == 1);
+    rig.gen_error = "generation read outage";
+    for (int beat = 0; beat < 40; ++beat) {
+        rig.clock.advance(30s);
+        rig.run();
+        rig.gate.sweep();
+    }
+    CHECK(rig.count("degraded") > 0.0);
+    CHECK(rig.gate.persistently_behind() == 1);
+}
+
+TEST_CASE("GuardianReconcileFlow: the stuck-agent warning is logged at most once a minute",
+          "[guardian][reconcile_flow][backoff]") {
+    Rig rig;
+    yuzu::test::LogCapture log{spdlog::level::warn};
+    const auto warnings = [&] {
+        const std::string text = log.text();
+        std::size_t n = 0;
+        for (auto at = text.find("is persistently behind"); at != std::string::npos;
+             at = text.find("is persistently behind", at + 1))
+            ++n;
+        return n;
+    };
+    const auto ramp = [&](const std::string& a, const std::string& b) {
+        for (const auto wait : {25s, 50s, 100s, 200s}) {
+            rig.run(a);
+            rig.run(b);
+            rig.clock.advance(wait);
+        }
+        rig.run(a);  // both reach the cap at the same instant
+        rig.run(b);
+    };
+    ramp("agent-1", "agent-2");
+    CHECK(warnings() == 1);
+    rig.shed_clock.advance(59s);  // the flow's log-throttle clock
+    ramp("agent-3", "agent-4");
+    CHECK(rig.gate.persistently_behind() == 4);
+    CHECK(warnings() == 1);  // inside the minute
+    rig.shed_clock.advance(1s);
+    ramp("agent-5", "agent-6");
+    CHECK(rig.gate.persistently_behind() == 6);
+    CHECK(warnings() == 2);
 }

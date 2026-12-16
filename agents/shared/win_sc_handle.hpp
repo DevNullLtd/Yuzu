@@ -2,8 +2,8 @@
 //
 // Canonical home for the ScHandle pattern (#1822). Closes via CloseServiceHandle --
 // NOT CloseHandle, so agents/core/src/guard_win_handle.hpp's ScopedWinHandle is the
-// wrong owner for this handle type. The existing local copy in
-// agents/core/src/guard_service.cpp:127-147 (and the rdp_control plugin's own copy)
+// wrong owner for this handle type. The existing local copy, class ScHandle in
+// agents/core/src/guard_service.cpp (and the rdp_control plugin's own copy)
 // are left as-is for this change -- migrating them to this shared header is a
 // separate de-dup follow-up (#1844), matching the win_str.hpp (#1681/#1682)
 // precedent of landing the shared header first and sweeping call sites

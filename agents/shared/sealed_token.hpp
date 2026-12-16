@@ -25,6 +25,7 @@
 
 #include <base64.hpp>
 #include <hmac_sha256.hpp>
+#include <secret_bytes.hpp>
 
 #include <algorithm>
 #include <array>
@@ -59,14 +60,14 @@ inline constexpr std::size_t kMacHexBytes = 32; // 16 bytes of HMAC-SHA-256, low
 
 /// `body` XORed in place against the keystream derived under `label` and nonced by `mac`.
 inline void xor_keystream(const Key& key, std::string_view label, std::string_view mac, std::string& body) {
-    const auto seal_key =
-        hmac_sha256_raw(std::string_view(reinterpret_cast<const char*>(key.data()), key.size()), label);
-    const std::string_view k(reinterpret_cast<const char*>(seal_key.data()), seal_key.size());
+    const SecretArray<32> seal_key{
+        hmac_sha256_raw(std::string_view(reinterpret_cast<const char*>(key.data()), key.size()), label)};
+    const std::string_view k(reinterpret_cast<const char*>(seal_key.value.data()), seal_key.value.size());
     std::size_t block = 0;
-    for (std::size_t at = 0; at < body.size(); at += seal_key.size(), ++block) {
-        const auto pad = hmac_sha256_raw(k, std::string(mac) + "." + std::to_string(block));
-        for (std::size_t i = 0; i < pad.size() && at + i < body.size(); ++i)
-            body[at + i] = static_cast<char>(static_cast<unsigned char>(body[at + i]) ^ pad[i]);
+    for (std::size_t at = 0; at < body.size(); at += seal_key.value.size(), ++block) {
+        const SecretArray<32> pad{hmac_sha256_raw(k, std::string(mac) + "." + std::to_string(block))};
+        for (std::size_t i = 0; i < pad.value.size() && at + i < body.size(); ++i)
+            body[at + i] = static_cast<char>(static_cast<unsigned char>(body[at + i]) ^ pad.value[i]);
     }
 }
 

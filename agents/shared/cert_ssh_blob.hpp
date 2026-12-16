@@ -18,6 +18,7 @@
 // find where they end. An ECDSA point is checked for length and 0x04 prefix, not curve membership.
 
 #include <base64.hpp>
+#include <secret_bytes.hpp>
 #include <sha256.hpp>
 
 #include <algorithm>
@@ -612,18 +613,20 @@ inline ReadKeyResult try_read_key(std::string_view s, std::size_t at) {
         return {};
     const auto bend = std::min(s.find_first_of(" \t", b), s.size());
     // b64_pton skips isspace() anywhere, so a trailing CR of a CRLF file does not matter.
-    std::string token;
+    // the token and its decoded blob are held in the wiping type: a file named for a public key can hold a private one
+    yuzu::shared::SecretBytes token;
+    token.reserve(bend - b);
     for (const char c : s.substr(b, bend - b)) {
         if (c != '\r' && c != '\v' && c != '\f')
-            token += c;
+            token.push_back(c);
     }
-    const auto blob = yuzu::shared::base64_decode(token);
+    const auto blob = yuzu::shared::base64_decode<yuzu::shared::SecretBytes>(token.view());
     if (!blob)
         return {};
 
     if (const auto ti = type_info(type_token)) {
         bool unsupported = false;
-        auto facts = decode_key_blob(*blob, &unsupported);
+        auto facts = decode_key_blob(blob->view(), &unsupported);
         if (!facts) {
             ReadKeyResult refused;
             refused.unknown_named = unsupported;
@@ -634,14 +637,14 @@ inline ReadKeyResult try_read_key(std::string_view s, std::size_t at) {
         if (!same)
             return {};
         ReadKeyResult out;
-        out.key = ReadKey{std::move(*facts), std::string(type_token), std::move(*blob)};
+        out.key = ReadKey{std::move(*facts), std::string(type_token), std::string(blob->view())};
         return out;
     }
     // A type this table does not know (ssh-dss, a newer algorithm) is refused: its blob cannot be
     // decoded completely, so it is never fingerprinted or reported as a key. When the blob at
     // least leads with that same well-formed name the refusal is flagged, so the caller can tell
     // "unknown type" from garbage (an OpenSSH 10 ssh-keygen -lf refuses such a key too).
-    detail::Reader r{*blob};
+    detail::Reader r{blob->view()};
     const auto lead = r.str();
     ReadKeyResult out;
     out.unknown_named = lead && *lead == type_token && detail::is_key_type_name(type_token);

@@ -36,7 +36,7 @@
 //
 // FOUR OPENS, ONE MECHANISM. `open_file_no_reparse` opens a regular file for reading (the read
 // primitive behind the runtimes plugin's JVM `release` read); `open_dir_no_reparse` opens a
-// directory below a drive root for listing (the component_inventory and certificates Windows legs);
+// directory below a drive root for listing (the components and certificates Windows legs);
 // `open_file_for_delete_no_reparse` opens a file asking DELETE and nothing else (the agent's
 // KvStore, to move a store aside that the agent account has no entry on). Those three are one call
 // to `no_reparse_detail::open_below_root`, which holds the `drive_relative_name` filter, the root

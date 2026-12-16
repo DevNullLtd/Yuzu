@@ -16,7 +16,8 @@ What it checks (comments and string literals are blanked first, offsets preserve
      longer exists fails (stale table).
   2. A `guarded` entry contains every required call in BLANKED text (so a comment or a string cannot
      satisfy it): `vet_delivery_destination(` and `set_hostname_addr_map(`; the ClickHouse sink also
-     `set_follow_location(false)` and `post_status_with_body_prefix(`.
+     `set_follow_location(false)` and `post_status_with_body_prefix(`; the outbound transport
+     (outbound_transport.cpp, PR 0.2) also `set_follow_location(false)`.
   3. `own-policy` and `intentional` entries carry a non-empty reason.
 
 Lexical only: it cannot prove the verdict is honoured. The behavioural proofs are
@@ -54,6 +55,10 @@ TABLE = {
     "webhook_store.cpp": (G, [], ""),
     "offload_target_store.cpp": (G, [], ""),
     "analytics_sinks.cpp": (G, ["set_follow_location(false)", "post_status_with_body_prefix("], ""),
+    # The outbound HTTP transport (PR 0.2): it vets once, connects each attempt to a vetted address
+    # only (the hostname map), and never follows a redirect. The close guard and the classifier are
+    # separate headers that construct no client (they are not listed: no construct).
+    "outbound_transport.cpp": (G, ["set_follow_location(false)"], ""),
     # A different, reviewed policy.
     "oidc_provider.cpp": (O, [], "OIDC egress policy (oidc_egress_policy.hpp, --oidc-allow-private-networks, --oidc-nat64-prefix)"),
     # Intentionally fixed or operator-set, with the reason.
@@ -136,6 +141,20 @@ class ServerOutboundDestinationWiring(unittest.TestCase):
                 mutated = dict(self.srcs)
                 mutated[name] = self.srcs[name].replace(call, "x_removed(")
                 self.assertTrue(problems(mutated), (name, call))
+
+    def test_the_outbound_transport_is_guarded_and_follows_no_redirect(self):
+        # PR 0.2: the transport's own classification. Guarded (vet + hostname map), and a redirect
+        # is never followed. Dropping either call, or the table entry, must be flagged.
+        cls, extra, _ = TABLE["outbound_transport.cpp"]
+        self.assertEqual(cls, G)
+        self.assertIn("set_follow_location(false)", extra)
+        text = self.srcs["outbound_transport.cpp"]
+        for call in GUARD_CALLS + ["set_follow_location(false)"]:
+            mutated = dict(self.srcs)
+            mutated["outbound_transport.cpp"] = text.replace(call, "x_removed(")
+            self.assertTrue(problems(mutated), call)
+        unlisted = {k: v for k, v in TABLE.items() if k != "outbound_transport.cpp"}
+        self.assertTrue(problems(self.srcs, unlisted))
 
     def test_selftest_unlisted_client_is_caught(self):
         mutated = dict(self.srcs)

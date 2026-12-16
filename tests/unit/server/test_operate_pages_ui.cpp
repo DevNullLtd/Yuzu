@@ -188,6 +188,16 @@ TEST_CASE("operate pages: Approvals copy is exact and claims no second person",
     CHECK(has(html, "Pending requests are expired 7 days after submission, when the next request "
                     "is submitted; until then they stay listed."));
     CHECK(has(html, "The parameter values are not stored with this request."));
+    // A reduced BOUND row (it keeps its digest) has a stored request the reader cannot see: the
+    // "not stored" note is hidden for it and a "withheld" note is shown instead (#4654 hp-2).
+    CHECK(has(html, "<div data-f=\"n-withheld\" hidden>The request this approval is bound to is "
+                    "stored, but it is not shown to you."));
+    {
+        const std::string js(yuzu::server::kYuzuOperateJs);
+        CHECK(has(js, "var withheld = redacted && !!d.digest;"));
+        CHECK(has(js, "field(detail, 'n-withheld').hidden = !withheld;"));
+        CHECK(has(js, "field(detail, 'n-params').hidden = mcp || !!request || withheld;"));
+    }
     CHECK(has(html, "The requesting agent must re-call the tool with this approval id for it to "
                     "run."));
     // Decisions: one Approve and one Reject button, both inside a hidden container the

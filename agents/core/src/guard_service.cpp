@@ -102,6 +102,8 @@ ServiceEmit service_classify_edge(ServiceGuard::Desired want, ServiceState got,
 
 #include <win_str.hpp> // shared yuzu::win wide<->UTF-8 helpers (#1681)
 
+#include "guardian_fix_actions.hpp" // control_service
+
 namespace yuzu::agent {
 namespace {
 
@@ -302,22 +304,8 @@ void ServiceGuard::run() try {
     // (success, action-name). Treats "already in the desired state" race results
     // (1056 ALREADY_RUNNING / 1062 NOT_ACTIVE) as success. Never sc.exe / net.
     auto remediate = [&](Det got) -> std::pair<bool, const char*> {
-        SERVICE_STATUS ss{};
-        if (cfg_.desired == Desired::Running) {
-            if (got == Det::Stopped) {
-                bool ok = StartServiceW(svc.get(), 0, nullptr) ||
-                          GetLastError() == ERROR_SERVICE_ALREADY_RUNNING;
-                return {ok, "service-start"};
-            }
-            if (got == Det::Paused)
-                return {ControlService(svc.get(), SERVICE_CONTROL_CONTINUE, &ss) != 0,
-                        "service-continue"};
-            return {false, "service-start"}; // Absent: cannot start a non-existent service
-        }
-        // Desired::Stopped — got is Running or Paused (Stopped/Absent are compliant)
-        bool ok = ControlService(svc.get(), SERVICE_CONTROL_STOP, &ss) != 0 ||
-                  GetLastError() == ERROR_SERVICE_NOT_ACTIVE;
-        return {ok, "service-stop"};
+        const auto r = fix_actions::control_service(svc.get(), cfg_.desired, got);
+        return {r.success, r.action};
     };
 
     // Classify the terminal observation via the pure, unit-tested service_classify_edge

@@ -219,6 +219,22 @@ inline void stamp_record_owner(DispatchCaller& caller, const auth::Session& sess
     return visible;
 }
 
+/// Is `exec` visible to the caller of the per-target list (`GET /api/v1/executions/{id}/targets`)?
+/// `execution_visible`, or, under an ENGAGED scope, a target row of the run the scope can see
+/// (`visible_target_exists`, `ExecutionTargetPage::visible_any`). The second disjunct exists
+/// because a device dispatch never reached (offline, not_sent, withheld) has a target row and no
+/// `agent_exec_status` row: without it, a confined caller whose only visible devices were never
+/// reached would be refused by the very route that lists them. An unrestricted scope is visible
+/// whatever `visible_target_exists` says; an empty `owner` key never admits through ownership.
+[[nodiscard]] inline bool execution_targets_visible(const Execution& exec,
+                                                    const std::vector<AgentExecStatus>& statuses,
+                                                    bool visible_target_exists,
+                                                    const authz::VisibleSet& scope,
+                                                    const ExecutionOwnerKey& owner) {
+    return execution_visible(exec, statuses, scope, owner) ||
+           (scope.has_value() && visible_target_exists);
+}
+
 /// Recomputed execution counters, projected to only the in-scope agent
 /// rows.
 struct ConfinedCounts {

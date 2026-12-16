@@ -10,11 +10,12 @@ find_program() of a python interpreter outside the single definition.
 """
 import os
 import re
-import subprocess
 import sys
 import unittest
 
 REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, os.path.join(REPO, "scripts", "ci"))
+import bounded_git  # noqa: E402  (bounded git listing, #9637)
 LOOKUP = re.compile(r"find_program\(\s*'python")
 FIND_INSTALLATION = re.compile(r"find_installation\(")
 
@@ -23,13 +24,11 @@ class MesonPythonLookup(unittest.TestCase):
     def test_no_ad_hoc_python_lookup_in_any_meson_build(self):
         # Tracked files only: walking the tree would also scan build dirs and
         # vcpkg_installed (third-party meson.build files, minutes of I/O).
-        try:
-            files = subprocess.run(
-                ["git", "-C", REPO, "ls-files", "*meson.build"],
-                capture_output=True, text=True, check=True, timeout=60,
-            ).stdout.split()
-        except (OSError, subprocess.SubprocessError):
-            self.skipTest("git unavailable: cannot list tracked meson.build files")
+        # Skipped only outside a git checkout (a source tarball). In a checkout a failed or
+        # overrun listing fails the test: skipping would read as a pass (#9637, UP-9637-1).
+        if not os.path.exists(os.path.join(REPO, ".git")):
+            self.skipTest("not a git checkout: cannot list tracked meson.build files")
+        files = bounded_git.ls_files(REPO, "*meson.build")
         offenders, installations = [], []
         for rel in files:
             with open(os.path.join(REPO, rel), encoding="utf-8") as f:

@@ -150,7 +150,7 @@ struct FakeFs {
                 return r;
             }
             took(reads_twice ? 2 * size : size);
-            r.bytes = it->second;
+            r.bytes = yuzu::shared::SecretBytes(std::string_view(it->second));
             return r;
         };
         out.list_dir = [this](std::string_view p, std::size_t cap) {
@@ -1335,7 +1335,7 @@ std::string header_code() {
     return code;
 }
 
-constexpr std::string_view kWipeGuard = "const cd::WipeOnExit wipe{rs.bytes};";
+constexpr std::string_view kHolder = "yuzu::shared::SecretBytes bytes;";
 
 std::size_t count_of(const std::string& code, std::string_view needle) {
     std::size_t n = 0;
@@ -1344,20 +1344,16 @@ std::size_t count_of(const std::string& code, std::string_view needle) {
     return n;
 }
 
-/// What breaks the two memory-handling contracts in `code`: a metadata read that the statement after it does not wipe,
+/// What breaks the two memory-handling contracts in `code`: a metadata read whose bytes are not held in the wiping type,
 /// and an image configuration that is parsed in any way but through the SAX handler.
 std::vector<std::string> memory_findings(const std::string& code) {
     std::vector<std::string> out;
-    std::size_t reads = 0;
-    for (auto pos = code.find("read_small("); pos != std::string::npos; pos = code.find("read_small(", pos + 1)) {
-        ++reads;
-        const auto end = code.find(';', pos);
-        const auto next = end == std::string::npos ? end : code.find_first_not_of(" \t\r\n", end + 1);
-        if (next == std::string::npos || code.compare(next, kWipeGuard.size(), kWipeGuard) != 0)
-            out.push_back("a read is not followed by its wipe guard");
-    }
-    if (reads == 0)
+    if (count_of(code, "read_small(") == 0)
         out.push_back("no read found");
+    if (count_of(code, kHolder) != 1)
+        out.push_back("a read result does not hold its bytes in SecretBytes");
+    if (count_of(code, "WipeOnExit") != 0)
+        out.push_back("a hand-built wipe guard is named");
     if (count_of(code, "parse(") != 2 || count_of(code, "json::parse(") != 1 || count_of(code, "json::sax_parse(") != 1)
         out.push_back("a document is parsed outside with_json, or the SAX parse is gone");
     const auto image = code.find("imagedb/content/sha256/\" + name");
@@ -1376,7 +1372,7 @@ std::string mutated(std::string code, std::string_view from, std::string_view to
 
 } // namespace
 
-TEST_CASE("metadata buffers are wiped and the image configuration is only SAX-parsed (lexical pin) [secret]",
+TEST_CASE("metadata buffers are held in the wiping type and the image configuration is only SAX-parsed (lexical pin) [secret]",
           "[certificates][container_layers]") {
     // LEXICAL, not behavioural: the buffer a read returns is freed by the time the call returns, so a wipe cannot
     // be observed from outside, and a throw-away document leaves no trace in any output.
@@ -1385,7 +1381,7 @@ TEST_CASE("metadata buffers are wiped and the image configuration is only SAX-pa
     CHECK(memory_findings(code).empty());
 
     // each mutation is a copy of the header's code with one of the edits the pin exists to catch
-    const std::string no_guard = mutated(code, kWipeGuard, "");
+    const std::string plain_holder = mutated(code, kHolder, "std::string bytes;");
     const std::string second_parse =
         mutated(code, "parsed = json::sax_parse(",
                 "const json dom = json::parse(bytes, nullptr, false);\nparsed = json::sax_parse(");
@@ -1394,7 +1390,7 @@ TEST_CASE("metadata buffers are wiped and the image configuration is only SAX-pa
                 "with_json(\"image/overlay2/imagedb/content/sha256/\" + name");
     const std::string document_parse =
         mutated(code, "parsed = json::sax_parse(bytes, &sax);", "parsed = !json::parse(bytes).is_null();");
-    CHECK_FALSE(memory_findings(no_guard).empty());
+    CHECK_FALSE(memory_findings(plain_holder).empty());
     CHECK_FALSE(memory_findings(second_parse).empty());
     CHECK_FALSE(memory_findings(through_with_json).empty());
     CHECK_FALSE(memory_findings(document_parse).empty());

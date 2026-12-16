@@ -38,7 +38,6 @@ and clears the fact. Run `--selftest` to run only the fixtures. Wired
 into tests/meson.build (suite 'docs') and docs-lint.yml.
 """
 import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -46,6 +45,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_rbac_query_owner_seam as seam  # noqa: E402  (tokenizer and users-table patterns)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts" / "ci"))
+import bounded_git  # noqa: E402  (bounded git listing, #9637)
 WRITER = "server/core/src/auth_db.cpp"
 SOURCE_SUFFIXES = (".cpp", ".hpp", ".h", ".cc", ".cxx", ".ipp", ".inl", ".mm")
 UPSERT_CALLER = "server/core/src/auth.cpp"
@@ -294,10 +295,8 @@ def main() -> int:
         print("OK: selftest")
         return 0
     failures = []
-    tracked = subprocess.run(
-        ["git", "ls-files", "--", "server"],
-        cwd=REPO_ROOT, capture_output=True, text=True, check=True,
-    ).stdout.splitlines()
+    # Only the source files are read, so only a skip-worktree one of them is refused.
+    tracked = bounded_git.ls_files(REPO_ROOT, "--", "server", reads=lambda rel: rel.endswith(SOURCE_SUFFIXES))
     if WRITER not in tracked:
         failures.append(f"{WRITER} is not tracked; the seam scan has nothing to check")
     scanned = 0

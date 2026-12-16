@@ -800,6 +800,16 @@ public:
     /// identical to a real "zero pending approvals" state.
     std::expected<int, StoreReadError> pending_count_checked() const;
 
+    /// Count of `pending` approvals submitted by one principal, expired-but-not-yet-swept rows
+    /// INCLUDED: the same predicate as `pending_count_checked()` (the fleet count) narrowed by
+    /// submitter, so an owner's count and the fleet count agree on what "pending" means. A SQL
+    /// `COUNT(*)` with no row cap. A store fault is an error, never 0; an empty `submitted_by` is
+    /// an error too (the store reads an empty name as "no filter"), so a caller can never turn it
+    /// into the fleet count. Do not use this for the per-principal admission cap: that is
+    /// `pending_count_for_checked()`, which deliberately excludes stale rows.
+    std::expected<int, StoreReadError>
+    pending_count_by_submitter_checked(const std::string& submitted_by) const;
+
     /// Count of UNEXPIRED PENDING approvals submitted by one principal, with a store fault kept
     /// apart from a genuine zero (an empty `submitted_by` is a genuine 0). Backs the per-principal
     /// sub-cap (governance sec8-MEDIUM-1) at both cap sites (REST/MCP instruction execute, the MCP

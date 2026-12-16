@@ -655,3 +655,32 @@ TEST_CASE("every live is_rbac_enabled() call site is display-only "
     // runs) matches the same line text, so it is pinned by count.
     CHECK(auth_routes_engine_gate_shape == 1);
 }
+
+// ── #7858: a group role row the store refuses to create confers no authority ──────────────────
+//
+// D1. The row is planted by direct SQL (the store will not author it) through the confirming
+// helper, which proves it is stored and listed first. The list-read chokepoint must then answer
+// exactly as it does for a principal with no group row at all.
+TEST_CASE("authorize_list_read: a planted row of a refused role admits nothing (#7858)",
+          "[list_read][rbac][7858][pg][authority_filter]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_tpl);
+    Rig r{rbac_db_.dsn()};
+    REQUIRE(r.rbac.role_permission_allowed_checked("ITServiceOwner", "Response", "Read")
+                .value_or(false)); // the role would admit the read if its row counted
+    yuzu::test::plant_group_role_row_confirmed(r.mgmt_bundle.dsn(), r.mgmt,
+                                               {r.gP, "user", "stale", "ITServiceOwner"});
+
+    const auto none = r.rbac.authorize_list_read("nobody", "Response", "Read", &r.mgmt);
+    const auto stale = r.rbac.authorize_list_read("stale", "Response", "Read", &r.mgmt);
+    CHECK(stale.decision == none.decision);
+    CHECK(stale.decision != ListReadDecision::AdmitScoped);
+    CHECK(stale.visible_agents.empty());
+    CHECK(stale.read_failed == none.read_failed);
+    CHECK_FALSE(stale.read_failed); // an answer, not a degrade
+
+    // The control: an accepted role on the same group does admit its subtree.
+    r.group_assign(r.gP, "stale", "RespReader");
+    const auto kept = r.rbac.authorize_list_read("stale", "Response", "Read", &r.mgmt);
+    CHECK(kept.decision == ListReadDecision::AdmitScoped);
+    CHECK(contains(kept.visible_agents, "a_c1"));
+}

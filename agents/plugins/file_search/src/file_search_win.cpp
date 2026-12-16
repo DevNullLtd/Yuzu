@@ -15,15 +15,17 @@
  * this TU does neither. A match from the records gets its facts and extents from the same leg facts as a
  * walk's match, which also answers kNoteDatalessFolder when a folder on its way is one the walk never lists.
  *
- * ONE OF TWO WINDOWS LEGS. The WinFs of this file is file_search's own leg of the walker seam: it binds
- * agent-core confined_fs, which a shared leaf in agents/shared may not include, and it carries the cloud rules
- * below. The component inventory plugin walks through the shared no-reparse leg (agents/shared/fs_walk_win.hpp),
- * which reads file content and is not used here. Converging the two is #9311.
+ * ONE WINDOWS LEG. The WinFs of this file lists through the shared directory leg (WinDirLeg in
+ * agents/shared/fs_walk_win.hpp), which every consumer of the walker uses: it opens the volume root and each
+ * directory below it through agent-core confined_fs and carries the cloud rules below. What is this plugin's
+ * own is the cloud policy it hands that leg (a populated cloud folder is listed) and the facts of a matched
+ * file: the attribute-only open and the two ioctls.
  *
- * THE PLUGIN OPENS NOTHING BY PATH. The volume root is opened by its GUID path with confined_fs::open_root
- * (so a drive letter re-pointed between slices cannot move it) and every directory below it, every hop of the
- * root path included, with confined_fs::open_dir_at: parent-handle-relative, no reparse followed, long paths
- * work. The only file open is confined_fs::open_file_attributes_at. No label is ever handed to the OS.
+ * THE PLUGIN OPENS NOTHING BY PATH. The shared leg opens the volume root by its GUID path with
+ * confined_fs::open_root (so a drive letter re-pointed between slices cannot move it) and every directory
+ * below it, every hop of the root path included, with confined_fs::open_dir_at: parent-handle-relative, no
+ * reparse followed, long paths work. The only file open this TU makes is confined_fs::open_file_attributes_at.
+ * No label is ever handed to the OS.
  *
  * A MATCHED FILE IS READ ONLY WHEN A FILTER ASKS, and not here: with a `version` or `product` filter the leg
  * hands the unit's volume root, the directory's label components and the entry's name to one bounded agent-core
@@ -73,6 +75,7 @@
 #include "file_search_win_rules.hpp"
 
 #include <bounded_wait.hpp>
+#include <fs_walk_win.hpp>
 #include <user_profile_model.hpp>
 #include <win_profiles.hpp>
 #include <win_placeholder_view.hpp>
@@ -91,7 +94,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -303,106 +305,56 @@ std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) 
 
 namespace {
 
-/// Why a hop or a directory could not be had, already read in the walk's two vocabularies.
-struct OpenFailure {
-    fsw::RootState root{fsw::RootState::other};
-    fsw::ListError list{fsw::ListError::unreadable};
-};
-
-[[nodiscard]] OpenFailure failure_of(cfs::Reason reason, int os_error, std::uint32_t tag) {
-    return {wr::root_state_of(reason, static_cast<std::uint32_t>(os_error), tag),
-            wr::list_error_of(reason, static_cast<std::uint32_t>(os_error), tag)};
+/// The components of `dir` below the walk root, which the shared leg opens hop by hop; nullopt for a directory
+/// that is not under it or whose label does not split.
+[[nodiscard]] std::optional<std::vector<std::string>> below_walk_root(const std::string& dir, const std::string& walk_root) {
+    if (!under(dir, walk_root))
+        return std::nullopt;
+    auto d = wr::split_label(dir);
+    const auto w = wr::split_label(walk_root);
+    if (!d || !w)
+        return std::nullopt;
+    // under() put the walk root's components first in the directory's.
+    d->components.erase(d->components.begin(), d->components.begin() + static_cast<std::ptrdiff_t>(w->components.size()));
+    return std::move(d->components);
 }
 
-/// A directory the handle says is a placeholder (recall or offline bit): closed unread and a dataless gap.
-[[nodiscard]] OpenFailure dataless_failure() {
-    return {fsw::RootState::other, fsw::ListError::dataless};
+/// The walk root's hops below the volume root; none for a label that does not split (the leg then refuses).
+[[nodiscard]] std::vector<std::string> walk_root_components(const std::string& walk_root) {
+    auto label = wr::split_label(walk_root);
+    return label ? std::move(label->components) : std::vector<std::string>{};
 }
 
-[[nodiscard]] std::uint64_t read_u64(const BYTE* p) {
-    std::uint64_t v = 0;
-    for (int i = 7; i >= 0; --i)
-        v = (v << 8) | p[i];
-    return v;
+/// How the shared leg is built for this unit: the plugin's cloud policy (a populated cloud folder is listed, a
+/// recall-marked one never), the unit's own filesystem name (so the leg asks the volume nothing more), and a
+/// refusal of every call when the walk root's label does not split.
+[[nodiscard]] fsw::WinDirLegOptions leg_options(const std::string& walk_root, const std::string& fstype) {
+    fsw::WinDirLegOptions options;
+    options.reparse = cfs::ReparseDirs::allow_populated_cloud;
+    options.fs_name = fstype;
+    options.admit = [splits = wr::split_label(walk_root).has_value()] { return splits; };
+    return options;
 }
 
-/// One unit's filesystem. NOT thread-safe: one walk per leg, as the POSIX leg. Everything it opens, it opens
-/// lazily, on first use, on the thread that walks.
+/// One unit's filesystem: the shared Windows leg for the walk (agents/shared/fs_walk_win.hpp, the ONE leg every
+/// consumer lists through), and the facts of a matched file, which are this plugin's own. NOT thread-safe: one
+/// walk per leg, as the POSIX leg. Everything it opens, it opens lazily, on first use, on the thread that walks.
 class WinFs {
 public:
     WinFs(std::string walk_root, std::string root_field, std::string fstype)
-        : walk_root_(std::move(walk_root)), root_field_(std::move(root_field)),
-          stable_(wr::fs_has_stable_ids(fstype)) {}
+        : root_field_(root_field), stable_(wr::fs_has_stable_ids(fstype)),
+          leg_(std::move(root_field), walk_root_components(walk_root),
+               [walk_root](const std::string& dir) { return below_walk_root(dir, walk_root); },
+               leg_options(walk_root, fstype)) {}
 
-    [[nodiscard]] fsw::RootState root_state() {
-        ensure_open();
-        return failure_ ? failure_->root : fsw::RootState::ok;
-    }
+    [[nodiscard]] fsw::RootState root_state() { return leg_.root_state(); }
 
-    [[nodiscard]] fsw::ListResult list(const std::string& dir, std::size_t cap) {
-        fsw::ListResult out;
-        ensure_open();
-        if (failure_) {
-            out.error = true;
-            out.cause = failure_->list;
-            return out;
-        }
-        const Acquired a = acquire(dir);
-        if (a.failure) {
-            out.error = true;
-            out.cause = a.failure->list;
-            return out;
-        }
-        // Identity: the 128-bit FileIdInfo gives the device (the 64-bit volume serial) and, on NTFS, the id.
-        // Where it is not answered (the FAT family) the id is UNKNOWN: the 32-bit serial zero-extended and 0.
-        FILE_ID_INFO info{};
-        if (::GetFileInformationByHandleEx(a.handle, FileIdInfo, &info, sizeof(info)) != 0) {
-            out.dev = info.VolumeSerialNumber;
-            out.file_id = wr::stable_id(stable_, read_u64(info.FileId.Identifier), read_u64(info.FileId.Identifier + 8));
-        } else {
-            out.dev = volume_->identity().volume_serial;
-        }
-        if (out.dev == 0) { // a listing without a device is not one
-            out.error = true;
-            return out;
-        }
-        // want_file_ids only on NTFS: off it the default class is used and a FAT-family listing id, which is
-        // non-zero and position-derived, is never read, let alone reported.
-        cfs::EnumBudget budget{static_cast<std::uint64_t>(cap) + 1, std::chrono::steady_clock::time_point::max(), stable_};
-        cfs::EnumerateResult listed = cfs::enumerate_at(a.handle, volume_->identity(), budget);
-        if (listed.reason == cfs::Reason::OsError) {
-            out.error = true;
-            out.cause = wr::list_error_of(cfs::Reason::OsError, static_cast<std::uint32_t>(listed.os_error), 0);
-            return out;
-        }
-        if (listed.reason != cfs::Reason::None && listed.reason != cfs::Reason::EntryCap) {
-            out.error = true;
-            return out;
-        }
-        if (listed.reason == cfs::Reason::EntryCap || listed.entries.size() > cap) {
-            out.truncated = true;
-            listed.entries.resize((std::min)(listed.entries.size(), cap));
-        }
-        for (cfs::DirEntry& de : listed.entries) {
-            // A name that cannot round-trip UTF-8 is a gap (classify): its lossy form may equal a real
-            // sibling's, and the walker never merges the two.
-            const wr::Listed l = wr::classify(de.meta.attributes, de.meta.reparse_tag, de.name_invalid);
-            fsw::DirEntry e;
-            e.name = std::move(de.name); // moved, not copied: at the caps the names are tens of MB
-            e.type = l.type;
-            e.gap = l.gap;
-            e.file_id = wr::stable_id(stable_, de.meta.file_id, 0);
-            e.leg_hint = (static_cast<std::uint64_t>(de.meta.attributes) << 32) | de.meta.reparse_tag;
-            out.entries.push_back(std::move(e));
-        }
-        return out;
-    }
+    [[nodiscard]] fsw::ListResult list(const std::string& dir, std::size_t cap) { return leg_.list(dir, cap); }
 
     [[nodiscard]] FileFacts facts(const std::string& dir, const fsw::DirEntry& entry) {
         FileFacts f;
         f.extents.state = ExtentsState::failed;
-        ensure_open();
-        if (failure_)
+        if (leg_.root_state() != fsw::RootState::ok)
             return f;
         const auto attributes = static_cast<std::uint32_t>(entry.leg_hint >> 32);
         const auto tag = static_cast<std::uint32_t>(entry.leg_hint & 0xFFFFFFFFu);
@@ -413,7 +365,7 @@ public:
             f.extents.note = listed.note;
             return f;
         }
-        const Acquired a = acquire(dir);
+        const auto a = leg_.acquire(dir);
         if (a.failure) {
             // A folder on the way that the walk would never list, said apart: for a match from the file
             // records the driver reports that folder's gap instead of the match.
@@ -425,7 +377,7 @@ public:
         }
         if (entry.type == fsw::DirEntry::Type::dir)
             return f; // asked about the hops alone (the file records' source): nothing is opened for a folder
-        const cfs::OpenFileResult opened = cfs::open_file_attributes_at(a.handle, entry.name, volume_->identity());
+        const cfs::OpenFileResult opened = cfs::open_file_attributes_at(a.handle, entry.name, leg_.identity());
         if (!opened.h.valid())
             return f;
         // The same decision again from the HANDLE: an entry that became a link, a directory, an entry the leg
@@ -518,108 +470,6 @@ public:
     }
 
 private:
-    /// A directory of the current path: its handle, or why it could not be had.
-    struct Acquired {
-        HANDLE handle{INVALID_HANDLE_VALUE};
-        std::optional<OpenFailure> failure;
-    };
-
-    /// Opens the volume root, then the walk root hop by hop. Once. A failure is kept and answered by every
-    /// caller. Each hop is opened with the cloud policy, its handle's attributes pass the same recall test as
-    /// a listed directory before the next hop is opened, and a hop is never enumerated: only the final handle
-    /// is kept.
-    void ensure_open() {
-        if (opened_)
-            return;
-        opened_ = true;
-        auto root = cfs::open_root(std::filesystem::path(yuzu::win::to_wide(root_field_)));
-        if (!root.root) {
-            failure_ = failure_of(root.reason, root.os_error, 0);
-            return;
-        }
-        volume_ = std::move(*root.root);
-        const auto label = wr::split_label(walk_root_);
-        if (!label) {
-            failure_ = OpenFailure{};
-            return;
-        }
-        HANDLE parent = volume_->h_.get();
-        cfs::WinHandle held; // the hop just opened; the previous hop closes when it is replaced
-        for (const std::string& hop : label->components) {
-            cfs::OpenDirResult r = cfs::open_dir_at(parent, hop, volume_->identity(), cfs::ReparseDirs::allow_populated_cloud);
-            if (r.reason != cfs::Reason::None) {
-                failure_ = failure_of(r.reason, r.os_error, r.reparse_tag);
-                return;
-            }
-            if (wr::has_recall(r.attributes)) { // a placeholder hop: closed unread
-                failure_ = dataless_failure();
-                return;
-            }
-            held = std::move(r.h);
-            parent = held.get();
-        }
-        stack_.push_back({{}, std::move(held)}); // frame 0: the walk root (an empty path gives the volume root)
-        if (!stack_.front().handle.valid()) {
-            stack_.front().handle = cfs::WinHandle(duplicate_of(volume_->h_.get()));
-            if (!stack_.front().handle.valid())
-                failure_ = OpenFailure{}; // no handle for the walk root: it cannot be listed
-        }
-    }
-
-    /// The directory `dir` (a label at or under the walk root): the common prefix of the held frames is kept
-    /// by exact name, the rest is closed, and only the missing hops are opened, each from the deepest held
-    /// handle. At most kMaxPositionDepth + 1 frames are held (a Position names at most kMaxPositionDepth
-    /// directories below the walk root).
-    [[nodiscard]] Acquired acquire(const std::string& dir) {
-        Acquired out;
-        const auto parts = components_below_walk_root(dir);
-        if (!parts || stack_.empty() || parts->size() + 1 > fsr::kMaxPositionDepth + 1) {
-            out.failure = OpenFailure{};
-            return out;
-        }
-        std::size_t keep = 0; // frames below the walk root that match the path
-        while (keep < parts->size() && keep + 1 < stack_.size() && stack_[keep + 1].name == (*parts)[keep])
-            ++keep;
-        stack_.erase(stack_.begin() + static_cast<std::ptrdiff_t>(keep) + 1, stack_.end());
-        for (std::size_t i = keep; i < parts->size(); ++i) {
-            cfs::OpenDirResult r = cfs::open_dir_at(stack_.back().handle.get(), (*parts)[i], volume_->identity(),
-                                                    cfs::ReparseDirs::allow_populated_cloud);
-            if (r.reason != cfs::Reason::None) {
-                out.failure = failure_of(r.reason, r.os_error, r.reparse_tag);
-                return out;
-            }
-            // The recheck on the OPENED handle, before anything is enumerated: a placeholder is closed unread.
-            // (A tagged directory was already checked inside open_dir_at; an untagged one, the root path, a
-            // hop, or one that changed since it was listed, is checked here.)
-            if (wr::has_recall(r.attributes)) {
-                out.failure = dataless_failure();
-                return out;
-            }
-            stack_.push_back({(*parts)[i], std::move(r.h)});
-        }
-        out.handle = stack_.back().handle.get();
-        return out;
-    }
-
-    [[nodiscard]] std::optional<std::vector<std::string>> components_below_walk_root(const std::string& dir) const {
-        if (!under(dir, walk_root_))
-            return std::nullopt;
-        auto d = wr::split_label(dir);
-        const auto w = wr::split_label(walk_root_);
-        if (!d || !w)
-            return std::nullopt;
-        // under() put the walk root's components first in the directory's.
-        d->components.erase(d->components.begin(), d->components.begin() + static_cast<std::ptrdiff_t>(w->components.size()));
-        return std::move(d->components);
-    }
-
-    [[nodiscard]] static HANDLE duplicate_of(HANDLE h) {
-        HANDLE dup = INVALID_HANDLE_VALUE;
-        if (::DuplicateHandle(::GetCurrentProcess(), h, ::GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS) == 0)
-            return INVALID_HANDLE_VALUE;
-        return dup;
-    }
-
     /// Bytes per cluster, read once on the first file that reaches the ioctl; 0 when it cannot be read (the
     /// mapper then fails the file rather than guess).
     [[nodiscard]] std::uint64_t cluster_bytes() {
@@ -634,18 +484,9 @@ private:
         return cluster_;
     }
 
-    struct Frame {
-        std::string name; // empty for the walk root
-        cfs::WinHandle handle;
-    };
-
-    std::string walk_root_;
     std::string root_field_;
     bool stable_{false}; // listing ids are stable on NTFS only
-    bool opened_{false};
-    std::optional<OpenFailure> failure_;
-    std::optional<cfs::ConfinedRoot> volume_;
-    std::vector<Frame> stack_; // [0] the walk root, then one frame per directory below it
+    fsw::WinDirLeg leg_;
     bool cluster_read_{false};
     std::uint64_t cluster_{0};
 };

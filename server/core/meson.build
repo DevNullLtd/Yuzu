@@ -735,6 +735,11 @@ yuzu_server_core_lib = static_library(
     'src/totp.cpp',
     'src/auto_approve.cpp',
     'src/cidr_match.cpp',
+    'src/outbound_strict_json.cpp', # outbound REST engine (PR 1.1a): strict JSON parser for vendor responses and pack data (pure leaf, no caller yet)
+    'src/outbound_request_definition.cpp', # outbound REST engine (PR 1.1b): request definition validation (pure leaf, no caller yet)
+    'src/outbound_render.cpp', # outbound REST engine (PR 1.1c-1): request renderer and variable digest bytes (pure leaf, no caller yet)
+    'src/outbound_retry_after.cpp', # outbound REST engine (PR 1.1c-1): Retry-After delta and HTTP-date reading, horizon (pure leaf, no caller yet)
+    'src/outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response evaluator and extraction (pure leaf, no caller yet)
     'src/app_shell.cpp',
     'src/enrolment_render.cpp', # Groups and enrolment page: pure enrolment fragment renderers
     'src/groups_render.cpp', # Groups and enrolment page: pure group tree / detail / members renderers
@@ -956,6 +961,7 @@ yuzu_server_core_lib = static_library(
     'src/dex_app_version_failures_owner.cpp',
     'src/inventory_ingestion.cpp',
     'src/inventory_store.cpp',
+    'src/inventory_model.cpp', # pure shared generic-inventory read model (REST v1, legacy and MCP reads)
     'src/software_inventory_store.cpp',
     'src/vuln_finding_store.cpp',
     'src/product_normalize.cpp',
@@ -977,6 +983,7 @@ yuzu_server_core_lib = static_library(
     'src/offline_endpoint_store.cpp',
     'src/notification_store.cpp',
     'src/webhook_store.cpp',
+    'src/outbound_transport.cpp',   # #9380: outbound HTTP transport (no caller yet; the sender lands later)
     'src/offload_target_store.cpp',
     'src/directory_sync.cpp',
     'src/patch_manager.cpp',
@@ -1102,6 +1109,7 @@ yuzu_server_routes_lib = static_library(
     'src/device_estate_routes.cpp',
     'src/hardware_routes.cpp',
     'src/hardware_ui.cpp',
+    'src/hardware_actions_model.cpp',
     'src/hardware_actions_ui.cpp',
     'src/sle_routes.cpp',
     'src/crypto_routes.cpp',  # /crypto slice 1: page + fragments + REST v1 route owner

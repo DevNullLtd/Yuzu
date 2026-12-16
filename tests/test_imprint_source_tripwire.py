@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Imprint source tripwire (ADR-3019, ADR-3008): what the plugin's own text may not contain.
+
+Over agents/plugins/imprint/src/*.{cpp,hpp}, with comments and string/char literals blanked:
+  (a) no directory enumeration of its own: opendir, readdir, scandir, fts, nftw, getdents,
+      getattrlistbulk, FindFirstFile/FindNextFile, NtQueryDirectoryFile and std::filesystem's
+      (recursive_)directory_iterator. The one shared walker (the shared fs_walk) is the only walker
+      a later change may call, and its caller names it here on purpose, in that change;
+  (b) no process spawn: system, popen, fork, vfork, exec*, posix_spawn, CreateProcess*, ShellExecute*,
+      WinExec, and no include of the argv runner;
+  (c) no detached thread (`.detach(` or `->detach(`), and no thread of any other spelling than the
+      one std::thread member of the maintenance worker (std::jthread, std::async, pthread_create,
+      CreateThread, _beginthread*, dispatch_async): exactly one `std::thread`, in
+      imprint_maintenance.hpp;
+  (d) no file-content open in plugin text: no fstream, fopen, freopen, openat, creat, a global
+      ::open, CreateFile*, mmap, and no spelling of the agent-core content read. The store is
+      opened through sqlite and no other file is read;
+  (e) the worker joins in its destructor: the maintenance header holds a `join` call;
+  (f) the two entries the agent calls, `init` and `execute`, each run their body inside the shared
+      containment (`contained(` or `execute_contained(`), so no exception crosses the C ABI.
+
+Stated limits: lexical only. A call through a wrapper with another name is not seen; (d) does not
+see sqlite's own opens. The self-tests plant each violation in memory and require it flagged, and
+require comments and literals not to be sites.
+"""
+import functools
+import pathlib
+import re
+import sys
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SRC = ROOT / "agents" / "plugins" / "imprint" / "src"
+THREAD_HOME = "imprint_maintenance.hpp"
+
+WALK = re.compile(
+    r"\b(opendir|fdopendir|readdir(?:_r)?|scandir|fts_open|fts_read|nftw|ftw|getdents(?:64)?"
+    r"|getattrlistbulk|FindFirstFile(?:Ex)?[AW]?|FindNextFile[AW]?|NtQueryDirectoryFile(?:Ex)?"
+    r"|(?:recursive_)?directory_iterator)\b")
+SPAWN = re.compile(
+    r"\b(system|_wsystem|popen|_popen|fork|vfork|execl|execlp|execle|execv|execvp|execve|fexecve"
+    r"|_?wexec\w+|posix_spawnp?|CreateProcess(?:AsUser|WithLogon|WithToken)?[AW]?"
+    r"|ShellExecute(?:Ex)?[AW]?|WinExec)\s*\(")
+RUNNER = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"][^<>"\n]*\b(?:subprocess_runner|argv_runner)\w*\.hpp[>"]', re.M)
+DETACH = re.compile(r"(?:\.|->)\s*detach\s*\(")
+OTHER_THREAD = re.compile(
+    r"\b(std::jthread|std::async|pthread_create|CreateThread|_beginthread(?:ex)?|dispatch_async)\b")
+STD_THREAD = re.compile(r"\bstd::thread\b")
+FILE_OPEN = re.compile(
+    r"\b(std::[iow]?fstream|[iow]?fstream|fopen|_wfopen|freopen|openat|creat|CreateFile(?:2|[AW])?|mmap"
+    r"|read_file_content_chunk)\b|(?<![\w>)\]])::\s*open\s*\(")
+JOIN = re.compile(r"\bjoin\s*\(")
+PLUGIN_HOME = "imprint_plugin.cpp"
+# The ABI entries and the containment each must call inside its body.
+ENTRIES = (
+    ("init", re.compile(r"\bResult<void>\s+init\s*\("), re.compile(r"\bcontained\s*\(")),
+    ("execute", re.compile(r"\bint\s+execute\s*\("), re.compile(r"\b(?:execute_)?contained\s*\(")),
+)
+TOKEN = re.compile(
+    r"//(?:\\\n|[^\n])*"                                                 # line comment
+    r"|/\*.*?(?:\*/|\Z)"                                                 # block comment
+    r'|\b(?:u8|[uUL])?R"(?P<d>[^ ()\\\n]{0,16})\(.*?(?:\)(?P=d)"|\Z)'    # raw string
+    r"|(?P<num>\b\d(?:'?\w)*)"                                           # 1'000 opens no char
+    r'|"(?:\\.|[^"\\\n])*"?'                                             # string
+    r"|'(?:\\.|[^'\\\n])*'?",                                            # char
+    re.S)
+
+
+@functools.lru_cache(maxsize=None)
+def blank(text):
+    """Blank comments and literals in one left-to-right pass; offsets and newlines are kept."""
+    return TOKEN.sub(lambda m: m["num"] or re.sub(r"[^\n]", " ", m[0]), text)
+
+
+def body_after(code, start):
+    """The text of the brace block that opens after `start` (code is blanked, so braces are real)."""
+    open_at = code.find("{", start)
+    if open_at < 0:
+        return ""
+    depth = 0
+    for i in range(open_at, len(code)):
+        depth += (code[i] == "{") - (code[i] == "}")
+        if depth == 0:
+            return code[open_at:i + 1]
+    return code[open_at:]
+
+
+def sources():
+    return {p.name: p.read_text(encoding="utf-8", errors="replace")
+            for ext in ("*.cpp", "*.hpp") for p in SRC.glob(ext)}
+
+
+def problems(srcs):
+    found, threads = [], 0
+    for name, raw in sorted(srcs.items()):
+        code = blank(raw)
+        for m in WALK.finditer(code):
+            found.append(f"{name}: names {m[1]}: Imprint walks no directory in this change")
+        for m in SPAWN.finditer(code):
+            found.append(f"{name}: calls {m[1]}: the plugin spawns no process")
+        if RUNNER.search(raw):  # raw: an include path in quotes is a literal that blank() would hide
+            found.append(f"{name}: includes the argv runner: the plugin spawns no process")
+        if DETACH.search(code):
+            found.append(f"{name}: detaches a thread, which can outlive the plugin (ADR-3008)")
+        for m in OTHER_THREAD.finditer(code):
+            found.append(f"{name}: names {m[1]}: the one thread is the worker's std::thread")
+        n = len(STD_THREAD.findall(code))
+        threads += n
+        if n and name != THREAD_HOME:
+            found.append(f"{name}: names std::thread outside {THREAD_HOME}")
+        for m in FILE_OPEN.finditer(code):
+            found.append(f"{name}: names {(m[1] or '::open')}: Imprint opens no file but its store")
+    plugin = blank(srcs.get(PLUGIN_HOME, ""))
+    for entry, signature, containment in ENTRIES:
+        m = signature.search(plugin)
+        if not m:
+            found.append(f"{PLUGIN_HOME}: no {entry}( entry found: the containment pin cannot see it")
+        elif not containment.search(body_after(plugin, m.end())):
+            found.append(f"{PLUGIN_HOME}: {entry} runs outside the shared containment: an exception "
+                         f"would cross the plugin ABI")
+    if threads != 1:
+        found.append(f"plugin text names std::thread {threads} times; exactly one, in {THREAD_HOME}")
+    if not JOIN.search(blank(srcs.get(THREAD_HOME, ""))):
+        found.append(f"{THREAD_HOME}: no join( call: the worker must join its thread")
+    return found
+
+
+class ImprintSourceTripwire(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.srcs = sources()
+
+    def run_gate(self, edits=None):
+        return problems({**self.srcs, **(edits or {})})
+
+    def assert_flagged(self, name, text, needle):
+        hits = self.run_gate(edits={name: self.srcs.get(name, "") + "\n" + text})
+        self.assertTrue(any(needle in h for h in hits), f"{needle!r} not flagged in {hits}")
+
+    def test_tree(self):
+        self.assertIn("imprint_plugin.cpp", self.srcs)
+        self.assertIn(THREAD_HOME, self.srcs)
+        self.assertEqual(self.run_gate(), [])
+
+    def test_selftest_planted_violations_are_caught(self):
+        plants = (
+            ("imprint_db.cpp", "void f(){ opendir(p); }", "opendir"),
+            ("imprint_db.cpp", "void f(){ auto d = readdir(h); }", "readdir"),
+            ("imprint_db.cpp", "void f(){ nftw(p, cb, 4, 0); }", "nftw"),
+            ("imprint_db.cpp", "void f(){ FindFirstFileW(p, &d); }", "FindFirstFileW"),
+            ("imprint_db.cpp", "void f(){ for (auto& e : fs::recursive_directory_iterator(p)) {} }",
+             "directory_iterator"),
+            ("imprint_db.cpp", "void f(){ for (auto& e : fs::directory_iterator(p)) {} }",
+             "directory_iterator"),
+            ("imprint_db.cpp", "void f(){ system(\"ls\"); }", "system"),
+            ("imprint_db.cpp", "void f(){ popen(c, \"r\"); }", "popen"),
+            ("imprint_db.cpp", "void f(){ posix_spawn(&p, a, 0, 0, v, e); }", "posix_spawn"),
+            ("imprint_db.cpp", "void f(){ CreateProcessW(a, b, 0, 0, 0, 0, 0, 0, &s, &i); }",
+             "CreateProcessW"),
+            ("imprint_db.cpp", '#include <yuzu/agent/subprocess_runner.hpp>', "argv runner"),
+            ("imprint_db.cpp", "void f(){ t.detach(); }", "detaches"),
+            ("imprint_db.cpp", "void f(){ t->detach(); }", "detaches"),
+            ("imprint_db.cpp", "void f(){ std::jthread t; }", "std::jthread"),
+            ("imprint_db.cpp", "void f(){ auto x = std::async(g); }", "std::async"),
+            ("imprint_db.cpp", "void f(){ pthread_create(&t, 0, g, 0); }", "pthread_create"),
+            ("imprint_db.cpp", "std::thread second_;", "outside"),
+            ("imprint_db.cpp", "void f(){ std::ifstream in(p); }", "fstream"),
+            ("imprint_db.cpp", "void f(){ fopen(p, \"rb\"); }", "fopen"),
+            ("imprint_db.cpp", "void f(){ int fd = ::open(p, 0); }", "::open"),
+            ("imprint_db.cpp", "void f(){ CreateFileW(p, 0, 0, 0, 3, 0, 0); }", "CreateFileW"),
+            ("imprint_db.cpp", "void f(){ mmap(0, n, 1, 2, fd, 0); }", "mmap"),
+            ("imprint_db.cpp", "void f(){ read_file_content_chunk(p, {}, 0, 4, d); }",
+             "read_file_content_chunk"),
+        )
+        for name, text, needle in plants:
+            with self.subTest(plant=needle):
+                self.assert_flagged(name, text, needle)
+
+    def test_selftest_a_second_or_missing_thread_is_caught(self):
+        without = {THREAD_HOME: blank(self.srcs[THREAD_HOME]).replace("std::thread", "std::string")}
+        self.assertTrue(any("exactly one" in h for h in self.run_gate(edits=without)))
+        two = {THREAD_HOME: self.srcs[THREAD_HOME] + "\nstd::thread other_;\n"}
+        self.assertTrue(any("exactly one" in h for h in self.run_gate(edits=two)))
+
+    def test_selftest_an_entry_outside_the_containment_is_caught(self):
+        plugin = self.srcs[PLUGIN_HOME]
+        for entry, needle in (("init", "imprint::contained("), ("execute", "imprint::execute_contained(")):
+            with self.subTest(entry=entry):
+                self.assertIn(needle, plugin)
+                bare = plugin.replace(needle, needle.replace("contained(", "contained_x("), 1)
+                hits = self.run_gate(edits={PLUGIN_HOME: bare})
+                self.assertTrue(any(f"{entry} runs outside" in h for h in hits), hits)
+        missing = self.run_gate(edits={PLUGIN_HOME: "// nothing here\n"})
+        self.assertTrue(any("no init(" in h for h in missing))
+
+    def test_selftest_a_worker_with_no_join_is_caught(self):
+        edit = {THREAD_HOME: re.sub(r"\bjoin\s*\(", "joinx(", self.srcs[THREAD_HOME])}
+        self.assertTrue(any("no join(" in h for h in self.run_gate(edits=edit)))
+
+    def test_selftest_comments_and_literals_are_not_sites(self):
+        text = ('// opendir(p) system(c) std::async fopen(x) mmap(\n'
+                '/* readdir(h)\n posix_spawn( ::open( std::thread */\n'
+                'auto s = "FindFirstFileW( popen( std::ifstream t.detach(";\n'
+                'auto r = R"x(nftw( CreateProcessW( )x";\n'
+                '// #include <subprocess_runner.hpp>\n'
+                'auto t = "#include <subprocess_runner.hpp>";\n'
+                'void f() { my_system(); Imprint::open(p); db.open(p); auto d = std::string("detached"); }\n'
+                'enum class S { detached };\n')
+        self.assertEqual(self.run_gate(edits={"imprint_db.cpp": self.srcs["imprint_db.cpp"] + "\n" + text}), [])
+
+
+if __name__ == "__main__":
+    sys.exit(unittest.main(argv=[sys.argv[0]]) or 0)

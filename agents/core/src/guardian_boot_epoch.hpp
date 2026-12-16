@@ -139,6 +139,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
+#include <string>
 #include <string_view>
 
 namespace yuzu::agent {
@@ -147,6 +149,12 @@ namespace yuzu::agent {
 /// Guardian's own; the key follows the "meta:" convention of meta:policy_generation.
 inline constexpr std::string_view kGuardianBootEpochNamespace = "__guardian__";
 inline constexpr std::string_view kGuardianBootEpochKey = "meta:boot_epoch";
+
+/// Whole-string unsigned decimal parse shared by both persisted-integer readers (the boot
+/// epoch and the stored policy generation): the entire string must be digits, in uint64
+/// range. Empty, a sign, whitespace, trailing text and overflow yield nullopt.
+[[nodiscard]] YUZU_EXPORT std::optional<std::uint64_t>
+parse_guardian_decimal(const std::string& s) noexcept;
 
 /// Every claimed epoch is strictly below this.
 inline constexpr std::uint64_t kGuardianBootEpochCeiling = std::uint64_t{1} << 62;

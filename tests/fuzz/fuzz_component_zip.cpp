@@ -14,7 +14,7 @@
 #include <span>
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
-    namespace ci = yuzu::component_inventory;
+    namespace ci = yuzu::components;
     const std::span<const std::byte> bytes(reinterpret_cast<const std::byte*>(data), size);
 
     // 1. End-record search: the input as the tail, with the honest file size

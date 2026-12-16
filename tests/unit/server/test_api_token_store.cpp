@@ -3171,7 +3171,10 @@ TEST_CASE("ApiTokenStore: rotate_token — a COMMIT failure after the mint arm r
     // discipline as the conflict-arm hook above, via the same guard class.
     std::expected<std::string, std::string> rotated;
     {
-        ScopedPgConnHook hook_guard(store.test_hook_before_mint_commit_, [&pool](pg_conn* conn) {
+        ScopedPgConnHook hook_guard(store.test_hook_before_mint_commit_, [&pool, &store](pg_conn* conn) {
+            // #10225: the mint arm writes the grace-cache entry BEFORE COMMIT,
+            // so it exists here; the eviction guard must remove it below.
+            CHECK(store.rotation_grace_cache_size() == 1);
             const int victim_pid = PQbackendPID(conn);
             REQUIRE(victim_pid > 0);
             {
@@ -3222,6 +3225,51 @@ TEST_CASE("ApiTokenStore: rotate_token — a COMMIT failure after the mint arm r
     REQUIRE(active.size() == 1);
     CHECK(active[0].token_id == predecessor_id);
     CHECK(active[0].rotation_group.empty());
+}
+
+
+TEST_CASE("ApiTokenStore: rotate_token caches the successor's secret before COMMIT, so the "
+          "owner's next rotate re-serves it (#10225)",
+          "[pg][token][rotation]") {
+    // #10225: the mint arm used to write the grace-cache entry only AFTER its
+    // commit released the principal advisory lock, so a same-owner rotate
+    // queued on that lock could see the committed pair, find no entry and be
+    // refused with "rotation grace window elapsed; confirm or revoke". This
+    // pins the ordering without threads: the hook fires inside the mint's
+    // transaction, after the successor INSERT and predecessor stamp and before
+    // COMMIT, and the entry must already be there. Do not call rotate_token
+    // from inside the hook: it holds the principal lock and a pool lease.
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::apitoken_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ApiTokenStore store{pool};
+    REQUIRE(store.is_open());
+
+    auto now = test_now_epoch();
+    REQUIRE(store.create_token("my-pat", "alice", now + k90Days).has_value());
+    const std::string predecessor_id = store.list_active_for_principal("alice")[0].token_id;
+    REQUIRE(store.rotation_grace_cache_size() == 0);
+
+    std::size_t cached_before_commit = 0;
+    std::expected<std::string, std::string> first;
+    {
+        ScopedPgConnHook hook_guard(store.test_hook_before_mint_commit_,
+                                    [&store, &cached_before_commit](pg_conn*) {
+                                        cached_before_commit = store.rotation_grace_cache_size();
+                                    });
+        first = store.rotate_token(predecessor_id, kDefaultOverlapSecs, now, "alice", "", "");
+    }
+    REQUIRE(first.has_value());
+    CHECK(cached_before_commit == 1);
+    CHECK(store.rotation_grace_cache_size() == 1);
+
+    // The owner's repeat inside the grace window re-serves the same secret and
+    // mints nothing.
+    auto second = store.rotate_token(predecessor_id, kDefaultOverlapSecs, now, "alice", "", "");
+    INFO("rotate_token error: " << (second.has_value() ? std::string{"<none>"} : second.error()));
+    REQUIRE(second.has_value());
+    CHECK(*second == *first);
+    CHECK(store.rotation_grace_cache_size() == 1);
+    CHECK(store.list_active_for_principal("alice").size() == 2);
 }
 
 // NOTE: there is no "grace-window re-serve to a different operator" test for
@@ -4716,8 +4764,10 @@ TEST_CASE("ApiTokenStore: concurrent rotate_token calls for the SAME "
     // return DIFFERENT raw values — that would mean a second successor was
     // minted, which the ceiling check below would also catch.
     REQUIRE(results.size() == static_cast<std::size_t>(kThreads));
-    for (const auto& r : results)
+    for (const auto& r : results) {
+        INFO("rotate_token error: " << (r.has_value() ? std::string{"<none>"} : r.error()));
         REQUIRE(r.has_value());
+    }
     for (const auto& r : results)
         CHECK(*r == *results.front());
 

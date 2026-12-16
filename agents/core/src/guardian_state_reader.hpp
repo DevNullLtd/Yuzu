@@ -42,7 +42,9 @@
 // evaluator turns into a real verdict; a TRANSIENT fault (EMFILE, ACCESS_DENIED,
 // a bus transport blip, a mid-transition *_PENDING / activating state, or a bounded
 // I/O failure from the executor) is UNKNOWN, so the evaluator leaves the compliance
-// verdict untouched and raises guard.unhealthy instead of a false drift.
+// verdict untouched and raises guard.unhealthy instead of a false drift. One
+// exception: a Windows SCM *_PENDING state is held with no event until it has lasted
+// Config::service_pending_hold_ms (systemd transitional states are not held).
 
 #include <yuzu/plugin.h> // YUZU_EXPORT
 
@@ -52,6 +54,14 @@
 #include <cstddef>
 
 namespace yuzu::agent {
+
+#ifdef _WIN32
+/// One value of an open key, encoded as the state reader encodes it. On the calling
+/// thread with no deadline, for a caller that is already a bounded worker (the Windows
+/// fix actions). HKEY__* is HKEY.
+[[nodiscard]] ReadResult<RegistrySnapshot> read_registry_value(struct HKEY__* key,
+                                                               const std::string& value_name);
+#endif
 
 class YUZU_EXPORT GuardianStateReader : public IStateReader {
 public:

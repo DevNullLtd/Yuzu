@@ -728,7 +728,7 @@ What exists today:
 - The array includes `certificate_inventory` from 2a-1, before the source or its store exists. Its
   only effects then are the gateway skip and the read filter, which is what closes the window for
   servers at 2a-1 or later (see [Phasing](#phasing-and-pr-order)). 2a-2a adds the seam behind it.
-- `InventoryStore::get`, `query`, `list_tables` and `count` exclude every typed source in SQL
+- `InventoryStore::get`, `query` and `list_tables` exclude every typed source in SQL
   (`plugin <> ALL($1)`).
 - **The purge starts at boot but no longer blocks it (PR 2a-1b).** 2a-1 keeps the existing
   synchronous boot purge, iterating the one array; 2a-1b replaces it. The batched background pass (bounded rows

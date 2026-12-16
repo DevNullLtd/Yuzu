@@ -2335,6 +2335,8 @@
     "privilege_row": true,
     "tests": [
       "tests/test_hardware_definition.py",
+      "tests/unit/server/test_hardware_actions_model.cpp",
+      "tests/unit/server/test_hardware_actions_routes.cpp",
       "tests/unit/server/test_hardware_ci_read_cap_pg.cpp",
       "tests/unit/server/test_hardware_list_model.cpp",
       "tests/unit/server/test_hardware_routes.cpp",

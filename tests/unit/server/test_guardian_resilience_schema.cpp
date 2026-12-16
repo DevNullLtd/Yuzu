@@ -998,3 +998,30 @@ TEST_CASE("derive_rule_spec: a published spark with an assertion it does not arm
         CHECK(derive_error(ok) == "");
     }
 }
+
+// #10159: authoring refuses a numeric `expected` the agent cannot write, with the agent's own parse.
+TEST_CASE("Guardian authoring: REG_DWORD/REG_QWORD expected must be a writable decimal",
+          "[guardian][rule_spec][registry]") {
+    auto body = [](const std::string& type, const std::string& expected) {
+        auto b = good_body("registry-value-equals");
+        b["assertion"]["params"]["value_type"] = type;
+        b["assertion"]["params"]["expected"] = expected;
+        return b;
+    };
+    for (const char* mode : {"audit", "enforce"}) {
+        for (const char* ok : {"0", "16", "4294967295"})
+            CHECK(derive_error(body("REG_DWORD", ok), mode).empty());
+        CHECK(derive_error(body("REG_QWORD", "18446744073709551615"), mode).empty());
+        for (const char* bad : {"0x10", "016", "-1", "+1", " 16", "16 ", "1.0", "", "4294967296"})
+            CHECK(derive_error(body("REG_DWORD", bad), mode).find("assertion.params.expected") == 0);
+        CHECK(derive_error(body("REG_QWORD", "18446744073709551616"), mode)
+                  .find("assertion.params.expected") == 0);
+    }
+    // An omitted `expected` is as unwritable as an empty one.
+    auto omitted = body("REG_DWORD", "1");
+    omitted["assertion"]["params"].erase("expected");
+    CHECK_FALSE(derive_error(omitted).empty());
+    // Text types take any text.
+    CHECK(derive_error(body("REG_SZ", "0x10")).empty());
+    CHECK(derive_error(body("REG_EXPAND_SZ", "")).empty());
+}

@@ -1,0 +1,298 @@
+/**
+ * imprint_plugin.cpp -- Imprint, a retained file identity index (ADR-3019).
+ *
+ * The ABI shell. init opens the owner-only store in the agent's data directory and starts the
+ * maintenance worker; shutdown destroys the worker (which joins its thread) and closes the store;
+ * execute() answers `configure`, the local switch, inside one containment that no exception
+ * crosses. A store that cannot be opened leaves the plugin loaded: every action then answers a
+ * failed status row naming the cause, and nothing is moved or recreated.
+ *
+ * In this build Imprint indexes nothing: no walker, no hashing, no file read outside the data
+ * directory. What it ships is the store, the byte budget with eviction and trim, and the switch
+ * that later builds' index work is gated by.
+ *
+ * Actions:
+ *   "configure" -- reads or sets the local switch and the budget. Parameters (all optional):
+ *       enabled, tags_enabled  "true" | "false"
+ *       budget_bytes, free_disk_floor_bytes  whole bytes
+ *     Every parameter is validated before any is stored. With no parameter it changes nothing.
+ *     It answers one row per setting, then the indexing state and the store's size and entry count:
+ *       setting|<key>|<value>   indexing|state|<state>   store|<figure>|<n>
+ *     (figure: data_bytes, physical_bytes, or entries; `unknown` when it could not be read)
+ */
+
+#include "imprint_db.hpp"
+#include "imprint_maintenance.hpp"
+
+#include <yuzu/plugin.hpp>
+#include <yuzu/string_utils.hpp>
+
+#include <spdlog/spdlog.h>
+
+#include <charconv>
+#include <chrono>
+#include <filesystem>
+#include <format>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace {
+
+namespace imprint = yuzu::imprint;
+
+const YuzuActionDescriptor kActionDescriptors[] = {
+    {
+        /* .action      = */ "configure",
+        /* .linux_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "sqlite", nullptr},
+        /* .macos_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "sqlite", nullptr},
+        /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "sqlite", nullptr},
+    },
+};
+
+#if defined(_WIN32)
+constexpr const char* kLegExceptionToken = "windows:leg:exception";
+#elif defined(__linux__)
+constexpr const char* kLegExceptionToken = "linux:leg:exception";
+#else
+constexpr const char* kLegExceptionToken = "macos:leg:exception";
+#endif
+
+std::optional<bool> parse_bool(std::string_view text) {
+    if (text == "true")
+        return true;
+    if (text == "false")
+        return false;
+    return std::nullopt;
+}
+
+/// A whole number of bytes: digits only, no sign, and it fits an int64.
+std::optional<int64_t> parse_bytes(std::string_view text) {
+    int64_t value = 0;
+    const auto* end = text.data() + text.size();
+    const auto [p, ec] = std::from_chars(text.data(), end, value);
+    if (text.empty() || ec != std::errc{} || p != end || text.front() == '+' || text.front() == '-')
+        return std::nullopt;
+    return value;
+}
+
+int64_t epoch_seconds_now() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+/// Free bytes on the volume holding the store, nullopt when the probe failed.
+std::optional<int64_t> free_disk_bytes(const std::filesystem::path& store) {
+    std::error_code ec;
+    const auto info = std::filesystem::space(store.parent_path(), ec);
+    if (ec)
+        return std::nullopt;
+    return static_cast<int64_t>(info.available);
+}
+
+} // namespace
+
+class ImprintPlugin final : public yuzu::Plugin {
+public:
+    std::string_view name() const noexcept override { return "imprint"; }
+    std::string_view version() const noexcept override { return "1.0.0"; }
+    std::string_view description() const noexcept override {
+        return "Retained file identity index kept on each device: owner-only store, byte budget "
+               "with eviction, and a local switch (indexes nothing yet)";
+    }
+
+    const char* const* actions() const noexcept override {
+        static const char* acts[] = {"configure", nullptr};
+        return acts;
+    }
+
+    const YuzuActionDescriptor* action_descriptors() const noexcept override {
+        return kActionDescriptors;
+    }
+    size_t action_descriptor_count() const noexcept override {
+        return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
+    }
+
+    yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
+        // The whole body is one containment: a failed thread start, an allocation failure or a throwing
+        // filesystem call must not unwind through the C ABI, which carries only a return code. A throw
+        // releases whatever was built and fails the load (the agent records init_failed).
+        const int rc = imprint::contained(
+            [&] {
+                start(ctx);
+                return 0;
+            },
+            [&] {
+                release();
+                spdlog::error("Imprint: init failed; the plugin is not loaded");
+            });
+        if (rc != 0)
+            return std::unexpected(yuzu::PluginError{rc, {}});
+        return {};
+    }
+
+    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {
+        std::unique_ptr<imprint::MaintenanceWorker> worker;
+        std::shared_ptr<imprint::ImprintDb> db;
+        {
+            std::lock_guard lock(mu_);
+            worker = std::move(worker_);
+            db = std::move(db_);
+        }
+        // The worker's destructor signals its thread and joins it: a tick is a bounded batch, so
+        // this returns well inside the agent's shutdown grace. The store closes after.
+        worker.reset();
+        db.reset();
+    }
+
+    int execute(yuzu::CommandContext& ctx, std::string_view action,
+                yuzu::Params params) override {
+        return imprint::execute_contained(ctx, kLegExceptionToken, [&]() -> int {
+            if (action == "configure")
+                return do_configure(ctx, params);
+            ctx.write_output(std::string{"unknown action: "} +
+                             yuzu::util::safe_output_field(
+                                 yuzu::util::sanitize_utf8(std::string{action})));
+            return 1;
+        });
+    }
+
+private:
+    /// Opens the store and starts the worker. May throw: init contains it.
+    void start(yuzu::PluginContext& ctx) {
+        std::filesystem::path dir{std::string{ctx.get_config("agent.data_dir")}};
+        if (dir.empty()) {
+#ifdef _WIN32
+            dir = "C:\\ProgramData\\yuzu\\agent";
+#else
+            dir = "/var/lib/yuzu/agent";
+#endif
+        }
+        auto opened = imprint::ImprintDb::open(dir / "imprint.db");
+        std::lock_guard lock(mu_);
+        worker_.reset();
+        db_.reset();
+        open_error_.clear();
+        if (!opened) {
+            // The plugin stays loaded so `configure` can say why: the ABI carries only the code.
+            open_error_ = opened.error();
+            spdlog::error("Imprint: failed to open the store: {}", open_error_);
+            return;
+        }
+        db_ = std::shared_ptr<imprint::ImprintDb>{std::move(*opened)};
+        worker_ = std::make_unique<imprint::MaintenanceWorker>(
+            [db = db_](const std::function<bool()>& stop) {
+                return imprint::run_tick(*db, stop, epoch_seconds_now());
+            },
+            imprint::kTickInterval);
+    }
+
+    /// Drops the worker (its destructor joins the thread) and the store.
+    void release() {
+        std::lock_guard lock(mu_);
+        worker_.reset();
+        db_.reset();
+    }
+
+    int do_configure(yuzu::CommandContext& ctx, yuzu::Params params) {
+        std::shared_ptr<imprint::ImprintDb> db;
+        std::string open_error;
+        {
+            std::lock_guard lock(mu_);
+            db = db_;
+            open_error = open_error_;
+        }
+        if (!db) {
+            ctx.write_output("error|store_unavailable: " +
+                             yuzu::util::safe_output_field(open_error.empty() ? "not initialised"
+                                                                              : open_error));
+            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
+                                  "imprint:store_unavailable");
+            return 1;
+        }
+        // Phase 1: validate every parameter given; nothing is stored until all of them pass.
+        imprint::SettingsChange change;
+        for (const auto& [key, slot] : {std::pair<std::string_view, std::optional<bool>*>{
+                                            "enabled", &change.enabled},
+                                        std::pair<std::string_view, std::optional<bool>*>{
+                                            "tags_enabled", &change.tags_enabled}}) {
+            if (!params.has(key))
+                continue;
+            const auto value = parse_bool(params.get(key));
+            if (!value) {
+                ctx.write_output(std::format("error|{} must be true or false", key));
+                return 1;
+            }
+            *slot = *value;
+        }
+        for (const auto& [key, slot] : {std::pair<std::string_view, std::optional<int64_t>*>{
+                                            "budget_bytes", &change.budget_bytes},
+                                        std::pair<std::string_view, std::optional<int64_t>*>{
+                                            "free_disk_floor_bytes", &change.free_disk_floor_bytes}}) {
+            if (!params.has(key))
+                continue;
+            const auto value = parse_bytes(params.get(key));
+            if (!value) {
+                ctx.write_output(std::format("error|{} must be a whole number of bytes", key));
+                return 1;
+            }
+            *slot = *value;
+        }
+
+        // Phase 2: one store call writes only the keys the request named and answers the settings
+        // read in that same transaction, so a concurrent call cannot be overwritten with a stale
+        // value and the reply is what was stored. Then tell the worker.
+        const bool changed = change.any();
+        auto settings = changed ? db->update_settings(change) : db->settings();
+        if (!settings) {
+            const char* token = changed ? "settings_not_saved" : "settings_unreadable";
+            ctx.write_output(std::format("error|{}: {}", token,
+                                         yuzu::util::safe_output_field(settings.error())));
+            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
+                                  std::format("imprint:{}", token));
+            return 1;
+        }
+        if (changed) {
+            std::lock_guard lock(mu_);
+            if (worker_)
+                worker_->wake();
+        }
+        report(ctx, *db, *settings);
+        ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, "");
+        return 0;
+    }
+
+    static void report(yuzu::CommandContext& ctx, imprint::ImprintDb& db,
+                       const imprint::Settings& s) {
+        ctx.write_output(std::format("setting|enabled|{}", s.enabled ? "true" : "false"));
+        ctx.write_output(std::format("setting|tags_enabled|{}", s.tags_enabled ? "true" : "false"));
+        ctx.write_output(std::format("setting|budget_bytes|{}", s.budget_bytes));
+        ctx.write_output(std::format("setting|free_disk_floor_bytes|{}", s.free_disk_floor_bytes));
+        ctx.write_output(std::format(
+            "indexing|state|{}",
+            imprint::to_string(db.indexing_state_now(s, free_disk_bytes(db.path())))));
+        const auto bytes = db.storage_bytes();
+        if (bytes.ok) {
+            ctx.write_output(std::format("store|data_bytes|{}", bytes.data_bytes()));
+            ctx.write_output(std::format("store|physical_bytes|{}", bytes.physical_bytes()));
+        } else {
+            ctx.write_output("store|data_bytes|unknown");
+            ctx.write_output("store|physical_bytes|unknown");
+        }
+        // The entry count (ADR-3019 D8 item 2): names, the unit coverage rows count. A count that
+        // could not be read is `unknown`, never 0.
+        const auto entries = db.entry_count();
+        ctx.write_output(entries ? std::format("store|entries|{}", *entries)
+                                 : std::string{"store|entries|unknown"});
+    }
+
+    std::mutex mu_; // guards db_, worker_ and open_error_ against shutdown racing an action
+    std::shared_ptr<imprint::ImprintDb> db_;
+    std::unique_ptr<imprint::MaintenanceWorker> worker_;
+    std::string open_error_;
+};
+
+YUZU_PLUGIN_EXPORT(ImprintPlugin)

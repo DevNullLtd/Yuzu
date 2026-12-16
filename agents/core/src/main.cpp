@@ -554,6 +554,12 @@ int main(int argc, char* argv[]) {
                  "server-side runtime toggle.")
         ->envname("YUZU_AGENT_INVENTORY_DISABLE");
 
+    app.add_flag("--spark-fix-disable", cfg.spark_fix_disable,
+                 "Stop the Guardian Spark detection path from fixing: an enforce rule it "
+                 "detects is reported as drift and nothing is written. Rules run by the "
+                 "legacy guards are not affected. Boot-time only.")
+        ->envname("YUZU_AGENT_SPARK_FIX_DISABLE");
+
     app.add_flag("--spark-disable", cfg.spark_disable,
                  "Disable the SparkEngine detection engine (ADR-0021 Stage-2): it is never "
                  "instantiated, watches nothing, and reports no capability or health "

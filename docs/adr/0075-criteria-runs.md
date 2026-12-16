@@ -74,8 +74,8 @@ version reports and acts on nothing (D1).
 | `evaluate_inventory` has three callers: `POST /api/v1/inventory/evaluate` (read-only, fleet-read `Inventory:Read`), `POST /api/v1/result-sets/from-inventory-query` (scoped `Inventory:Read`) and MCP `create_result_set_from_inventory_query`. | `server/core/src/rest_api_v1.cpp:14988`, `:15013`, `:15112`; `:16149`, `:16203`, `:16474`; `mcp_server.cpp:17650`, `:17915` |
 | `GET /api/v1/inventory/software` already serves `SoftwareInventoryStore` under the same fleet-read `Inventory:Read` gate that `POST /api/v1/inventory/evaluate` uses. | `rest_api_v1.cpp:12516`, `:12538`, `:15013` |
 | All three read the generic `InventoryStore`, which excludes every typed source, `installed_software` included, in SQL. | `rest_api_v1.cpp:16426`; `server/core/src/inventory_store.cpp:134-143`; `typed_inventory_sources.hpp:34-53` |
-| The inventory conditions have their own grammar: a list of `{plugin, field, op, value}` with `op` in `==`, `!=`, `>=`, `<=`, `>`, `<`, `contains`, `exists`, `version_gte`, `version_lte`, `combine` all or any, at most 500 conditions. Its numeric rules infer the domain from the operand's JSON type and tolerate a stored string that only starts with a number. | `server/core/src/inventory_eval.hpp:14-60`, `:101-105`, `:117`; `inventory_eval.cpp:529-570` |
-| Its version operators use a private segment comparator in `inventory_eval.cpp`, not the `compare_versions` of `nvd_db`, which the agent-update path uses. | `inventory_eval.cpp:62-82`, `:539-540`; `nvd_db.cpp:29`; `agent_service_impl.cpp:2663` |
+| The inventory conditions have their own grammar: a list of `{plugin, field, op, value}` with `op` in `==`, `!=`, `>=`, `<=`, `>`, `<`, `contains`, `exists`, `version_gte`, `version_lte`, `combine` all or any, at most 500 conditions. Its numeric rules infer the domain from the operand's JSON type and tolerate a stored string that only starts with a number. | `server/core/src/inventory_eval.hpp:14-60`, `:101-105`, `:117`; `inventory_eval.cpp:531-637` |
+| Its version operators use a private segment comparator in `inventory_eval.cpp`, not the `compare_versions` of `nvd_db`, which the agent-update path uses. | `inventory_eval.cpp:62-114`, `:558-563`; `nvd_db.cpp:29`; `agent_service_impl.cpp:2663` |
 | The MCP tool's input schema requires `conditions`. | `mcp_server.cpp:1623-1640` |
 | The other single-input producer routes: direct create, `from-echo-query`, `from-instruction-result`. | `rest_api_v1.cpp:15816`, `:16548`, `:16660` |
 | `from-instruction-result` and re-eval are gated by `Execution:Execute`. Re-eval checks the gate before it loads the set, so the gate cannot depend on the set's kind. The check was added as a missing-authorization (CWE-862) fix. The MCP tool does the same. | `rest_api_v1.cpp:16660`, `:16677`, `:16871`, `:16877-16890`; `mcp_server.cpp:5784`, `:18290-18311` |
@@ -159,7 +159,7 @@ It does not make the run itself act on anything (D46).
 2. **`inventory_query` moves wholly onto `result_set_matcher`** (D47). The matcher becomes the one
    grammar for inventory criteria. `inventory_eval`'s condition grammar ends, with
    `parse_inventory_condition`, `combine` and its private version comparator
-   (`inventory_eval.hpp:14-105`; `inventory_eval.cpp:62-82`). This is part of slice 1, not a
+   (`inventory_eval.hpp:14-105`; `inventory_eval.cpp:62-114`). This is part of slice 1, not a
    follow-up.
    - The evaluation reads `installed_software` through `SoftwareInventoryStore`'s own read API,
      which already returns each row with its facet's status and `last_confirmed_at`
@@ -280,7 +280,7 @@ keep (D48). Where it differs, the old result is not preserved.
      under that cause. A missing or null value is `missing_value`.
    - The old grammar's leading-number reading, which read `"5 GB"` as 5 and `"1.2.3"` as 1.2 under a
      string operand "so devices that matched before keep matching" (`inventory_eval.hpp:43-57`;
-     `inventory_eval.cpp:556-566`, and the older leading-number read at `:568-597`), ends with that
+     `inventory_eval.cpp:579-589`, and the older leading-number read at `:591-620`), ends with that
      grammar. No flag brings it back. A value that carries a unit is fixed at the collector, which
      should report a typed numeric field.
    - `-0` equals `0`.
@@ -332,7 +332,7 @@ keep (D48). Where it differs, the old result is not preserved.
     `"as":"number"` or `"as":"version"`. Text supports `eq`, `in`, `contains` and `exists` only.
     - An ordering test with no `as`, or naming any other domain, is refused at admission. It never
       falls back to comparing text.
-    - The old lexical fallback (`inventory_eval.hpp:54-56`; `inventory_eval.cpp:599-606`) ends with
+    - The old lexical fallback (`inventory_eval.hpp:54-56`; `inventory_eval.cpp:622-629`) ends with
       the old grammar.
     - `"as":"text"`, byte-wise over UTF-8, can be added later without breaking anything. Comparing
       dates, if wanted, is a future `"as":"date"` domain that really parses dates, not a byte order

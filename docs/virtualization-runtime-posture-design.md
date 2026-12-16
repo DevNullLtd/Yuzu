@@ -228,11 +228,12 @@ The action holds a process-wide flag for its whole run; a concurrent dispatch re
 touching the filesystem or the socket.
 
 **binding (`stat` on a network filesystem):** the HTTP deadline does not cover `stat`, and `stat` of a
-data root on a dead network mount has no deadline. The Linux shell reads `/proc/self/mountinfo` once per
-dispatch and does not `stat` a data root that is on, under or containing a network filesystem
-(`agents/shared/network_fstype.hpp`, the `runtimes` precedent): that root reads `absent` for detection
-purposes with the token `<runtime>:network_fs_skipped`; an unreadable mount table is
-`mountinfo:unreadable` and the data roots are then stat'd anyway. Sockets and config files live under
+data root on a dead network mount has no deadline. The Linux shell reads the mount table once per
+dispatch through the shared reader (`agents/shared/mount_table_read.hpp`: `/proc/self/mountinfo` streamed,
+no link followed at any hop) and does not `stat` a data root that is on, under or containing a network
+filesystem (`agents/shared/network_fstype.hpp`, the `runtimes` precedent): that root reads `absent` for
+detection purposes with the token `<runtime>:network_fs_skipped`; a mount table that cannot be had in full,
+or has a row the parser cannot take, is `mountinfo:unreadable` and the data roots are then stat'd anyway. Sockets and config files live under
 `/run` and `/etc`; they are not guarded.
 
 The read timeout alone does not bound a peer that sends one byte just inside each window, which is why

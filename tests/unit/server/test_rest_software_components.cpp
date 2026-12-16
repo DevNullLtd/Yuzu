@@ -142,7 +142,7 @@ struct CompHarness {
 };
 
 constexpr const char* kPath = "/api/v1/inventory/software/components";
-constexpr const char* kFacet = "component_inventory";
+constexpr const char* kFacet = "components";
 
 V3Component comp(const std::string& name, const std::string& path, const std::string& version,
                  const std::string& kind = "jar") {

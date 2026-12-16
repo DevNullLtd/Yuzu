@@ -21,12 +21,17 @@
  * another. It is never written anywhere. A cursor is a token the agent authenticates and seals under it
  * (file_search_volumes.hpp), so a cursor is valid, and readable, only in the agent process that issued it.
  *
+ * THE START LEDGER. One process-wide StartLedger (file_search_start.hpp), beside the search state but not behind
+ * the slot: run_search_call touches it before and after run_slice under its own mutex, and nothing in it
+ * reads the slot or the state. Nothing is durable; a restart forgets it, as it forgets the cursor key.
+ *
  * THE SLOT. One atomic flag, taken with compare_exchange by run_slice on the pool thread before it reads any
  * state and released only by that pool thread's RAII guard (file_search_driver.hpp). A second concurrent call
  * answers busy at once. A worker never touches it: it sets only its own done flag.
  */
 #include "file_search_execute.hpp"
 #include "file_search_package.hpp"
+#include "file_search_start.hpp"
 
 #include "device_load_read.hpp" // agents/core/src: the device load reading
 
@@ -51,6 +56,13 @@ std::atomic<bool> g_stop{false};
 [[nodiscard]] SearchState& search_state() {
     static SearchState state;
     return state;
+}
+
+/// The start tokens this process has issued, one entry per approval binding. Touched only by
+/// run_search_call, outside the slot, under its own mutex.
+[[nodiscard]] StartLedger& start_ledger() {
+    static StartLedger ledger;
+    return ledger;
 }
 
 /// The process's cursor key. Drawn once, by whichever call comes first; a failed draw is final for the
@@ -134,7 +146,8 @@ SliceResult run_live_slice(const Request& req) {
     b.stop_requested = [] { return g_stop.load(std::memory_order_acquire); };
     b.os = kOs;
     b.cursor_key = cursor_key_holder().key; // all zero if the draw failed: run_slice refuses it
-    return run_slice(req, b);
+    return run_search_call(req, b.cursor_key, start_ledger(),
+                           [&b](const Request& r) { return run_slice(r, b); });
 }
 
 SliceResult run_live_package_slice(const PackageRequest& req) {

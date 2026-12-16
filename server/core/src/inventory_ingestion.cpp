@@ -26,7 +26,7 @@ namespace pb = ::yuzu::agent::v1;
 constexpr const char* kSourceInstalledSoftware = "installed_software";
 
 // The `facet` label of yuzu_inventory_section_ingest_total (and the facet named in the refusal
-// log line): a collector source or component_inventory, else "unknown" - never the agent's raw
+// log line): a collector source or components, else "unknown" - never the agent's raw
 // string.
 std::string facet_label(std::string_view facet) {
     return is_known_v3_facet(facet) ? std::string(facet) : std::string("unknown");
@@ -225,7 +225,7 @@ const char* ingest_v3_blob(SoftwareInventoryStore& store, const std::string& age
 void seed_section_ingest_series(::yuzu::MetricsRegistry& metrics) {
     metrics.describe("yuzu_inventory_section_ingest_total",
                      "Blob-v3 installed-software section outcomes by facet and outcome "
-                     "(facet = a collector source, component_inventory, or unknown; "
+                     "(facet = a collector source, components, or unknown; "
                      "outcome = stored/status_only/need_full/mismatch/rejected/"
                      "error; moves only once a v3 agent reports)",
                      "counter");
@@ -236,7 +236,7 @@ void seed_section_ingest_series(::yuzu::MetricsRegistry& metrics) {
     };
     for (const auto& src : software_catalog::kSoftwareSources)
         seed(std::string(src.value));
-    seed(std::string(kComponentInventoryFacet));
+    seed(std::string(kComponentsFacet));
     seed("unknown");
 
     metrics.describe("yuzu_software_changes_total",

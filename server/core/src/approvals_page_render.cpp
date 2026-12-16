@@ -139,10 +139,16 @@ void append_row(std::string& out, const ApprovalRowView& r, int64_t now) {
     attr(out, "data-def", r.definition_id);
     attr(out, "data-name", r.name);
     attr(out, "data-by", r.submitted_by);
-    attr(out, "data-scope", truncate_utf8(r.scope_expression, kScopeAttrBytes));
+    // A redacted row (#4654) renders none of the withheld fields: not in a cell, not in a
+    // data-* attribute. `bound` and the guards below are the only places that read them.
+    const bool bound =
+        r.redacted ? (!r.request_digest.empty() || r.target_count.has_value())
+                   : !r.request_json.empty();
+    if (!r.redacted)
+        attr(out, "data-scope", truncate_utf8(r.scope_expression, kScopeAttrBytes));
     // The approver cannot read this scope in full: carry the true size so the page can say so
     // and withhold Approve (the controller reads this, the server still decides on the store).
-    const bool scope_clipped = scope_is_clipped(r.scope_expression);
+    const bool scope_clipped = !r.redacted && scope_is_clipped(r.scope_expression);
     if (scope_clipped)
         attr_num(out, "data-scope-clipped", static_cast<int64_t>(r.scope_expression.size()));
     attr_num(out, "data-at", r.submitted_at);
@@ -151,10 +157,20 @@ void append_row(std::string& out, const ApprovalRowView& r, int64_t now) {
     attr(out, "data-rev-by", r.reviewed_by);
     attr_num(out, "data-rev-at", r.reviewed_at);
     attr(out, "data-rev-age", rev_age);
-    attr(out, "data-comment", r.review_comment);
+    if (r.redacted)
+        out += R"( data-redacted="1")";
+    else
+        attr(out, "data-comment", r.review_comment);
     // Bound ticket (#6062): the reviewer reads the frozen request, not a bare digest.
     // Both go through attr() = html_escape; the raw JSON never reaches the markup.
-    if (!r.request_json.empty()) {
+    if (r.redacted) {
+        // The digest identifies the request without disclosing it (the JSON surfaces keep it).
+        if (!r.request_digest.empty())
+            attr(out, "data-digest", r.request_digest);
+        // The size of the frozen target list, as the JSON reduced row's `target_count`.
+        if (r.target_count)
+            attr_num(out, "data-targets", *r.target_count);
+    } else if (!r.request_json.empty()) {
         const auto summary = summarize_bound_request_detail(r.request_json, r.request_digest);
         attr(out, "data-request", summary.text);
         attr(out, "data-digest", r.request_digest);
@@ -164,9 +180,10 @@ void append_row(std::string& out, const ApprovalRowView& r, int64_t now) {
     }
     // A request that cannot be read or bounded is not approvable (the store refuses it
     // too): the controller hides Approve and leaves Reject, the way to clear the row.
-    if (r.unapprovable || (!r.request_json.empty() && !bound_request_is_readable(r.request_json)))
+    if (r.unapprovable ||
+        (!r.redacted && !r.request_json.empty() && !bound_request_is_readable(r.request_json)))
         out += R"( data-unreadable="1")";
-    out += r.excluded ? R"( data-excluded="1")" : R"( data-excluded="0")";
+    out += (r.excluded && !r.redacted) ? R"( data-excluded="1")" : R"( data-excluded="0")";
     out += r.mine ? R"( data-mine="1")" : R"( data-mine="0")";
     out += r.mcp ? R"( data-mcp="1">)" : R"( data-mcp="0">)";
 
@@ -177,8 +194,11 @@ void append_row(std::string& out, const ApprovalRowView& r, int64_t now) {
         out += R"(<span class="tag">MCP</span>)";
     if (scope_clipped)
         out += R"(<span class="tag">Scope clipped</span>)";
-    if (!r.request_json.empty())
+    if (bound)
         out += R"(<span class="tag">Bound</span>)";
+    if (r.redacted && r.target_count)
+        out += R"(<span class="tag">)" + std::to_string(*r.target_count) +
+               (*r.target_count == 1 ? " target" : " targets") + "</span>";
     out += "</span>";
     if (r.name != r.definition_id)
         out += R"(<span class="sub mono">)" + html_escape(r.definition_id) + "</span>";
@@ -192,7 +212,10 @@ void append_row(std::string& out, const ApprovalRowView& r, int64_t now) {
     out += "</td>";
 
     // Scope: clipped copy, no title (the longer copy is in data-scope, once).
-    if (r.scope_expression.empty())
+    if (r.redacted)
+        out += R"(<td><span class="faint">)" +
+               html_escape(std::string(kApprovalRedactedPlaceholder)) + "</span></td>";
+    else if (r.scope_expression.empty())
         out += R"(<td><span class="faint">&mdash;</span></td>)";
     else
         out += R"(<td><code class="clip scope">)" +

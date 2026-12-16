@@ -661,7 +661,8 @@ class CertificatesScanDefinition(unittest.TestCase):
     def test_description_states_the_wording_that_must_not_drift(self):
         text = _words(_scan_definition()["metadata"]["description"])
         for phrase in (
-            "no private key is parsed or returned", "are wiped when the parse ends", "are freed, not wiped",
+            "no private key is parsed or returned", "are held in a wiping type and zeroed when their owner is destroyed",
+            "are freed, not wiped",
             "keystore_secret_ref", "a reference and never a value", "operator_password", "pluginsecret:read",
             "does not say whether another candidate would also have opened it",
             "read-only", "one call is one slice",
@@ -817,7 +818,8 @@ class CertificatesWalkDefinition(unittest.TestCase):
     def test_description_states_the_wording_that_must_not_drift(self):
         text = _words(_walk_definition()["metadata"]["description"])
         for phrase in (
-            "no private key is parsed or returned", "are wiped when the parse ends", "are freed, not wiped",
+            "no private key is parsed or returned", "are held in a wiping type and zeroed when their owner is destroyed",
+            "are freed, not wiped",
             "no secret is fetched", "read-only", "one call is one slice", "a slice is not a snapshot", "coverage row",
             "join on id and occ_id", "on by default", "forensics:read", "personal data", "never opened",
             "then the disks", "is not followed and is not reported", "is not named", "a path rule", "one walk runs at a time", "answers busy with the cursor it was given",

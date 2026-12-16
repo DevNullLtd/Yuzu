@@ -22,11 +22,13 @@ fails when the line is removed.
 """
 
 import re
-import subprocess
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts" / "ci"))
+import bounded_git  # noqa: E402  (bounded git listing, #9637)
 CERTS = "/etc/yuzu/certs"
 PG_TARGET = "/var/lib/postgresql"
 
@@ -45,18 +47,20 @@ EXPECTED_IN_SCOPE = {
 }
 
 
+COMPOSE_NAME = re.compile(r"(^|/)[^/]*compose[^/]*\.ya?ml$")
+
+
 def tracked_composes():
     try:
-        out = subprocess.run(
-            ["git", "-C", str(ROOT), "ls-files"],
-            check=True, capture_output=True, text=True,
-        ).stdout.splitlines()
-    except (OSError, subprocess.CalledProcessError):
+        # Only the compose files are read, so only a skip-worktree one of them is refused.
+        out = bounded_git.ls_files(ROOT, reads=COMPOSE_NAME.search)
+    except bounded_git.SkipWorktreeError:
+        raise  # the walk below would read the absent or stale copy
+    except RuntimeError:
         out = [str(p.relative_to(ROOT)).replace("\\", "/")
                for p in ROOT.rglob("*compose*.y*ml")
                if ".git" not in p.parts and "worktrees" not in p.parts]
-    return sorted(p for p in out
-                  if re.search(r"(^|/)[^/]*compose[^/]*\.ya?ml$", p))
+    return sorted(p for p in out if COMPOSE_NAME.search(p))
 
 
 def _strip_comment(line):

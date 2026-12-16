@@ -47,7 +47,7 @@
  * unprivileged, answered from the kernel's cache). A Versions root that is on, under or contains a
  * network mount (a mount-on `/Library`, `/Library/Frameworks/...`, or anything beneath the Versions
  * directory) is skipped before any syscall touches it and records `macos:runtimes:network_fs_skipped`.
- * When the table cannot be read the walk runs guarded only by that read and records
+ * When the snapshot cannot be read there are no mounts, so the walk has no mount guard, and it records
  * `macos:runtimes:mountinfo_unreadable` (the token keeps the Linux leg's name). Residuals a plugin
  * cannot close: a mount that appears after the snapshot, a stacked filesystem over a dead network
  * mount, and a network type the deny-list does not name.
@@ -85,7 +85,7 @@ inline constexpr std::array<std::string_view, 1> kPythonMacRoots{kPythonVersions
 /// Info.plist read bound (a real one is ~1 KiB).
 inline constexpr std::size_t kMaxPlistBytes = 256 * 1024;
 
-/// The mount snapshot could not be read (the walk then runs guarded only by what it did read).
+/// The mount snapshot could not be read (no mounts, so the walk has no mount guard).
 inline constexpr std::string_view kTokMountsUnreadable = "macos:runtimes:mountinfo_unreadable";
 
 /// Re-spells the walk layer's `linux:runtimes:<cause>` tokens as `macos:runtimes:<cause>`.

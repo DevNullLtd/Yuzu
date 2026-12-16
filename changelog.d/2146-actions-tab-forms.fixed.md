@@ -1,0 +1,2 @@
+- **The Actions tab's parameter tables no longer make the Hardware record page scroll sideways on narrower screens** such as a tablet in portrait: long default, constraint and description text wraps, and a table that still cannot fit scrolls inside its own box (#2146).
+- **The Actions tab now stops Run when an integer field holds anything but a whole number**, such as `1e1` or `1.5`. It used to send the text as typed, and a plugin could read `1e1` as `1` (#2146).

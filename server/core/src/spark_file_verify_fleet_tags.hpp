@@ -91,8 +91,9 @@ inline constexpr SparkCountRow kSparkFileVerifyRows[] = {
     {"yuzu.spark_file_path_lost_stuck",
      "yuzu_fleet_agents_spark_file_path_lost_stuck",
         "Agents that had a watched directory lost whose cancelled read had not drained after 30 "
-        "s at least once (heartbeat tag yuzu.spark_file_path_lost_stuck). The watch stays "
-        "faulted until the read drains. Counts only agents in "
+        "s at least once (heartbeat tag yuzu.spark_file_path_lost_stuck). The read is then set "
+        "aside and the watch retries; past one set-aside read per directory or 32 per agent "
+        "the watch stays faulted until a read drains. Counts only agents in "
         "yuzu_fleet_agents_spark_file_verify_reporting for the same os. Since that agent "
         "process started, not currently. Per core replica (sum across replicas): an agent with "
         "no heartbeat for more than 90 s leaves the count. Names no agent, agent-reported, no "

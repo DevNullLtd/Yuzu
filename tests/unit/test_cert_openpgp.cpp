@@ -42,6 +42,7 @@
 #include <cert_x509.hpp>
 
 #include "cert_ssh_openpgp_fixtures.hpp"
+#include "secret_wipe_probe.hpp"
 
 #include <algorithm>
 #include <map>
@@ -231,7 +232,7 @@ TEST_CASE("cert_openpgp: armor: a public block decodes to the binary export; a b
           "[cert_openpgp]") {
     for (const fx::PgpKeyFixture* k : {&fx::kAlice, &fx::kBob, &fx::kCarol, &fx::kEveRevoked}) {
         CAPTURE(k->name);
-        std::string out;
+        yuzu::shared::SecretBytes out;
         std::vector<cert::ArmorBlock> blocks;
         CHECK(cert::dearmor_public_blocks(k->armored, out, blocks));
         REQUIRE(blocks.size() == 1);
@@ -240,7 +241,7 @@ TEST_CASE("cert_openpgp: armor: a public block decodes to the binary export; a b
     }
     const std::string good(fx::kAlice.armored);
     const auto run = [](const std::string& text, std::size_t& blocks_n, bool& refused) {
-        std::string out;
+        yuzu::shared::SecretBytes out;
         std::vector<cert::ArmorBlock> blocks;
         const bool clean = cert::dearmor_public_blocks(text, out, blocks);
         blocks_n = blocks.size();
@@ -274,7 +275,7 @@ TEST_CASE("cert_openpgp: armor: a public block decodes to the binary export; a b
     const std::string other =
         "-----BEGIN PGP MESSAGE-----\n\nAAAAAAAAAAAAAAAAAAAA\n-----END PGP MESSAGE-----\n"
         "-----BEGIN PGP SIGNATURE-----\n\nQUJDREVGR0hJSktM\n-----END PGP SIGNATURE-----\n";
-    std::string out;
+    yuzu::shared::SecretBytes out;
     std::vector<cert::ArmorBlock> blocks;
     CHECK(cert::dearmor_public_blocks(other, out, blocks));
     CHECK(blocks.empty());
@@ -383,7 +384,7 @@ TEST_CASE("cert_openpgp: the de-armor buffer is reserved up front, so it never r
     const std::string begin = "-----BEGIN PGP PUBLIC KEY BLOCK-----\n";
     REQUIRE(text.starts_with(begin));
     text.insert(begin.size(), "Comment: " + std::string(100000, 'x') + "\n");
-    std::string out;
+    yuzu::shared::SecretBytes out;
     std::vector<cert::ArmorBlock> blocks;
     CHECK(cert::dearmor_public_blocks(text, out, blocks));
     CHECK(out.size() < 4096);
@@ -1019,4 +1020,73 @@ TEST_CASE("cert_openpgp: crc24 is the RFC 4880 checksum", "[cert_openpgp]") {
     CHECK(cert::crc24(sp(Bytes{})) == 0xB704CE);
     const std::string nine = "123456789";
     CHECK(cert::crc24({reinterpret_cast<const unsigned char*>(nine.data()), nine.size()}) == 0x21CF02);
+}
+
+TEST_CASE("cert_openpgp: armor: each decoded body line and the CRC line are wiped as they go, the output when it dies",
+          "[cert_openpgp][wipe]") {
+    const yuzu::test::WipeProbe probe;
+    const void* block = nullptr;
+    std::size_t cap = 0;
+    {
+        yuzu::shared::SecretBytes out;
+        std::vector<cert::ArmorBlock> blocks;
+        REQUIRE(cert::dearmor_public_blocks(fx::kAlice.armored, out, blocks));
+        // every line's decode block and the CRC's are gone while `out` is alive: at least two, all zero
+        CHECK(yuzu::test::WipeProbe::count() >= 2);
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+        block = out.data();
+        cap = out.capacity();
+        CHECK(yuzu::test::WipeProbe::records_of(block).empty()); // the output itself is still live
+    }
+    CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
+}
+
+TEST_CASE("cert_openpgp: armor: a body line that is no base64 and a CRC line that does not match leave every decode block wiped",
+          "[cert_openpgp][wipe]") {
+    // kAlice's armor as lines: the first body line follows the blank line that ends the headers, the CRC line starts with `=`
+    std::vector<std::string> lines;
+    for (std::size_t at = 0; at < fx::kAlice.armored.size();) {
+        const auto nl = fx::kAlice.armored.find('\n', at);
+        lines.emplace_back(fx::kAlice.armored.substr(at, nl == std::string_view::npos ? nl : nl - at));
+        at = nl == std::string_view::npos ? fx::kAlice.armored.size() : nl + 1;
+    }
+    const auto blank = std::ranges::find(lines, std::string{});
+    REQUIRE(blank != lines.end());
+    const auto crc = std::ranges::find_if(lines, [](const std::string& l) { return l.starts_with("="); });
+    REQUIRE(crc != lines.end());
+    const std::size_t first_body = static_cast<std::size_t>(blank - lines.begin()) + 1;
+    REQUIRE(static_cast<std::size_t>(crc - lines.begin()) >= first_body + 3); // the control: three body lines at least
+    const auto joined = [&](const std::vector<std::string>& l) {
+        std::string out;
+        for (const std::string& s : l)
+            out += s + "\n";
+        return out;
+    };
+    const auto refused_leaves_nothing_unwiped = [&](const std::string& armor) {
+        const yuzu::test::WipeProbe probe;
+        const void* block = nullptr;
+        std::size_t cap = 0;
+        {
+            yuzu::shared::SecretBytes out;
+            std::vector<cert::ArmorBlock> blocks;
+            CHECK_FALSE(cert::dearmor_public_blocks(armor, out, blocks));
+            REQUIRE(blocks.size() == 1);
+            CHECK(blocks[0].refused);
+            CHECK(yuzu::test::WipeProbe::count() >= 3); // the control: the decode blocks of the lines before the refusal
+            CHECK(yuzu::test::WipeProbe::every_record_zero());
+            block = out.data();
+            cap = out.capacity();
+        }
+        CHECK(yuzu::test::WipeProbe::wiped_once(block, cap)); // the scratch, when its owner ends
+    };
+    SECTION("a body line that is not base64, after lines that decoded") {
+        std::vector<std::string> bad = lines;
+        bad[first_body + 2] = std::string(bad[first_body + 2].size(), '!');
+        refused_leaves_nothing_unwiped(joined(bad));
+    }
+    SECTION("a CRC line that does not match the body") {
+        std::vector<std::string> bad = lines;
+        bad[static_cast<std::size_t>(crc - lines.begin())] = "=AAAA";
+        refused_leaves_nothing_unwiped(joined(bad));
+    }
 }

@@ -24,6 +24,7 @@
 #include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
+#include "web_utils.hpp" // html_escape
 #include "test_approval_manager_pg_helper.hpp"
 #include <yuzu/server/auth.hpp>
 
@@ -73,6 +74,12 @@ struct Harness {
     bool probe_allow{true};
     std::vector<std::pair<std::string, std::string>> probe_calls;
 
+    // The read tier's request-level answer (#4654). Default: wired and ALLOWED, so every test that
+    // predates the tier sees full rows exactly as before. `nullopt` = the probe could not decide.
+    bool tier_wired{true};
+    std::optional<TierAuthority> tier_answer{TierAuthority::kApproveAllowed};
+    int tier_calls{0};
+
     yuzu::server::test::TestRouteSink sink;
 
     void wire() {
@@ -108,6 +115,11 @@ struct Harness {
                                         const std::string& op) {
                 probe_calls.push_back({type, op});
                 return probe_allow;
+            };
+        if (tier_wired)
+            deps.tier_fn = [this](const httplib::Request&) {
+                ++tier_calls;
+                return tier_answer;
             };
         approvals_fragment::register_approvals_fragment_routes(sink, deps);
     }
@@ -932,6 +944,28 @@ TEST_CASE("approvals_fragment_routes: wiring -- server.cpp still calls "
     // Both render-only probes are bound (an unbound one silently hides the controls).
     CHECK(src.find(".probe_perm_fn =") != std::string::npos);
     CHECK(src.find("wf_deps.probe_perm_fn = ") != std::string::npos);
+    // The read tier (#4654) is the ONE shared closure, never a second probe lambda: the fragment's
+    // Deps names `approval_tier_fn`, and the tier probe (Approval:Approve) is called from one place
+    // in server.cpp. The only other caller is the owner-admission closure (Approval:Read, R8),
+    // which the fragments do not use (they stay on their own gate).
+    const auto reg = src.find("register_approvals_fragment_routes(");
+    REQUIRE(reg != std::string::npos);
+    const auto block_end = src.find("instruction_store = instruction_store_.get()", reg);
+    REQUIRE(block_end != std::string::npos);
+    CHECK(src.substr(reg, block_end - reg).find(".tier_fn = approval_tier_fn") !=
+          std::string::npos);
+    std::size_t probes = 0;
+    for (auto at = src.find("probe_permission_for_read_tier("); at != std::string::npos;
+         at = src.find("probe_permission_for_read_tier(", at + 1))
+        ++probes;
+    CHECK(probes == 2); // the tier closure and the owner-admission closure, nothing else
+    std::size_t approve_probes = 0;
+    for (auto at = src.find("probe_permission_for_read_tier(req, \"Approval\", \"Approve\")");
+         at != std::string::npos;
+         at = src.find("probe_permission_for_read_tier(req, \"Approval\", \"Approve\")", at + 1))
+        ++approve_probes;
+    CHECK(approve_probes == 1);
+    CHECK(src.substr(reg, block_end - reg).find("approval_read_probe_fn") == std::string::npos);
 }
 
 // ── Bound tickets (#6062) ────────────────────────────────────────────────
@@ -1201,4 +1235,251 @@ TEST_CASE("approvals_fragment_routes: Approve is withheld exactly when the store
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error() == kBoundRequestUnreadableMessage);
     }
+}
+
+// ── Read tier (#4654) ────────────────────────────────────────────────────
+
+namespace {
+
+constexpr const char* kTierRequest =
+    R"({"definition":{"name":"SecretDefName","hash":"hashvalue1"},)"
+    R"("params":{"flag":"SecretParamValue"},"targets":["SecretHost-1","SecretHost-2"]})";
+
+/// One bound pending ticket from `submitter1` carrying a populated request, scope and (after the
+/// decision-free state) a comment, so that every withheld field has text to search for.
+struct TierFixture {
+    yuzu::test::ApprovalManagerPg mgr;
+    std::string id;
+    TierFixture() {
+        BoundRequest br{kTierRequest, {"excludedroot1"}};
+        auto r = mgr->submit_bound("guardian.deploy.r1", "submitter1", "SecretScopeExpr",
+                                   ApprovalOrigin::kGuardianDeploy, br);
+        REQUIRE(r.has_value());
+        id = *r;
+    }
+};
+
+void check_no_withheld_text(const std::string& body) {
+    for (const char* needle : {"SecretDefName", "SecretParamValue", "SecretHost-1", "SecretHost-2",
+                               "SecretScopeExpr", "SecretComment", "excludedroot1", "hashvalue1",
+                               "data-request", "data-scope", "data-comment"})
+        CHECK(body.find(needle) == std::string::npos);
+}
+
+} // namespace
+
+TEST_CASE("read tier: /fragments/approvals?view=page withholds a "
+          "populated request from a principal outside the tier",
+          "[pg][server][routes][approvals_fragment_routes][read_tier]") {
+    TierFixture f;
+    Harness h;
+    h.approval_manager = f.mgr.get();
+    h.auth_username = "outsider1";
+    h.tier_answer = TierAuthority::kApproveDenied;
+    h.wire();
+    auto res = h.sink.Get("/fragments/approvals?view=page");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->body.find(f.id) != std::string::npos); // the row is listed
+    CHECK(res->body.find("data-redacted=\"1\"") != std::string::npos);
+    CHECK(res->body.find("(redacted - confined view)") != std::string::npos);
+    check_no_withheld_text(res->body);
+    // Kept: the digest (it names no content), submitter, status, mine, mcp.
+    CHECK(res->body.find(" data-by=\"submitter1\"") != std::string::npos);
+    CHECK(res->body.find(" data-status=\"pending\"") != std::string::npos);
+    CHECK(res->body.find(" data-mine=\"0\"") != std::string::npos);
+    CHECK(res->body.find(" data-mcp=\"0\"") != std::string::npos);
+    CHECK(res->body.find(" data-digest=\"") != std::string::npos);
+    CHECK(res->body.find("<span class=\"tag\">Bound</span>") != std::string::npos);
+    // The JSON reduced row's target_count (two frozen targets), without naming them.
+    CHECK(res->body.find(" data-targets=\"2\"") != std::string::npos);
+    CHECK(res->body.find("<span class=\"tag\">2 targets</span>") != std::string::npos);
+}
+
+TEST_CASE("read tier: /fragments/approvals withholds a populated "
+          "request from a principal outside the tier",
+          "[pg][server][routes][approvals_fragment_routes][read_tier]") {
+    TierFixture f;
+    Harness h;
+    h.approval_manager = f.mgr.get();
+    h.auth_username = "outsider1";
+    h.tier_answer = TierAuthority::kApproveDenied;
+    h.wire();
+    auto res = h.sink.Get("/fragments/approvals");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->body.find(f.id.substr(0, 12)) != std::string::npos);
+    CHECK(res->body.find("data-redacted=\"1\"") != std::string::npos);
+    CHECK(res->body.find("(redacted - confined view)") != std::string::npos);
+    check_no_withheld_text(res->body);
+    CHECK(res->body.find("<details>") == std::string::npos);
+    // What the JSON reduced row keeps of a bound ticket: definition id, digest, target count.
+    CHECK(res->body.find("Bound request. Definition <code>guardian.deploy.r1</code>. 2 targets. "
+                         "Digest <code>") != std::string::npos);
+    const auto stored = f.mgr->get(f.id);
+    REQUIRE(stored.has_value());
+    REQUIRE_FALSE(stored->request_digest.empty());
+    CHECK(res->body.find("Digest <code>" + stored->request_digest + "</code>") !=
+          std::string::npos);
+    // A reduced row offers no decision control even if the render hint says the viewer may decide.
+    CHECK(res->body.find("hx-post=\"/api/approvals/") == std::string::npos);
+}
+
+TEST_CASE("read tier: an approver and the submitter see full rows, "
+          "identical to the pre-tier output",
+          "[pg][server][routes][approvals_fragment_routes][read_tier]") {
+    TierFixture f;
+    for (const char* url : {"/fragments/approvals?view=page", "/fragments/approvals"}) {
+        SECTION(std::string("approver, ") + url) {
+            Harness h;
+            h.approval_manager = f.mgr.get();
+            h.auth_username = "reviewer1";
+            h.tier_answer = TierAuthority::kApproveAllowed;
+            h.wire();
+            auto res = h.sink.Get(url);
+            REQUIRE(res);
+            CHECK(res->body.find("SecretScopeExpr") != std::string::npos);
+            CHECK(res->body.find("SecretHost-1") != std::string::npos);
+            CHECK(res->body.find("data-redacted") == std::string::npos);
+            CHECK(res->body.find("(redacted - confined view)") == std::string::npos);
+        }
+        SECTION(std::string("submitter without Approve, ") + url) {
+            Harness h;
+            h.approval_manager = f.mgr.get();
+            h.auth_username = "submitter1";
+            h.tier_answer = TierAuthority::kApproveDenied;
+            h.wire();
+            auto res = h.sink.Get(url);
+            REQUIRE(res);
+            CHECK(res->body.find("SecretScopeExpr") != std::string::npos);
+            CHECK(res->body.find("SecretHost-1") != std::string::npos);
+            CHECK(res->body.find("data-redacted") == std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("read tier: a history-only list is tiered per row, "
+          "outside the pending path",
+          "[pg][server][routes][approvals_fragment_routes][read_tier]") {
+    yuzu::test::ApprovalManagerPg mgr;
+    auto theirs = mgr->submit("def-h1", "submitter1", "SecretScopeTheirs", "",
+                              ApprovalOrigin::kInstruction);
+    auto mine = mgr->submit("def-h2", "outsider1", "SecretScopeMine", "",
+                            ApprovalOrigin::kInstruction);
+    REQUIRE(theirs.has_value());
+    REQUIRE(mine.has_value());
+    REQUIRE(mgr->approve(*theirs, "reviewer9", "SecretComment").has_value());
+    REQUIRE(mgr->reject(*mine, "reviewer9", "SecretComment2").has_value());
+
+    Harness h;
+    h.approval_manager = mgr.get();
+    h.auth_username = "outsider1";
+    h.tier_answer = TierAuthority::kApproveDenied;
+    h.wire();
+    auto res = h.sink.Get("/fragments/approvals?view=page&status=");
+    REQUIRE(res);
+    // The other person's decided row is reduced; the viewer's own row is full.
+    CHECK(res->body.find("SecretScopeTheirs") == std::string::npos);
+    CHECK(res->body.find("SecretComment\"") == std::string::npos);
+    CHECK(res->body.find("SecretScopeMine") != std::string::npos);
+    CHECK(res->body.find("SecretComment2") != std::string::npos);
+    CHECK(count_of(res->body, "data-redacted=\"1\"") == 1);
+    // No pending row, so the can-decide probe never ran; the tier was still resolved once.
+    CHECK(h.probe_calls.empty());
+    CHECK(h.tier_calls == 1);
+}
+
+TEST_CASE("read tier: an unwired or unavailable tier probe renders the "
+          "degraded note and no rows, in both views",
+          "[pg][server][routes][approvals_fragment_routes][read_tier]") {
+    TierFixture f;
+    for (const char* url : {"/fragments/approvals?view=page", "/fragments/approvals"}) {
+        SECTION(std::string("unwired, ") + url) {
+            Harness h;
+            h.approval_manager = f.mgr.get();
+            h.tier_wired = false;
+            h.wire();
+            auto res = h.sink.Get(url);
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            // Its own note: the store read succeeded, the reviewer-permission check did not.
+            CHECK(res->body ==
+                  "<div class=\"empty-state\" data-degraded=\"tier\">" +
+                      html_escape(std::string(operate_pages::kApprovalsTierUnavailableNote)) +
+                      "</div>");
+            CHECK(res->body.find("data-degraded=\"store\"") == std::string::npos);
+            CHECK(res->body.find("Approval store unavailable") == std::string::npos);
+        }
+        SECTION(std::string("unavailable, ") + url) {
+            Harness h;
+            h.approval_manager = f.mgr.get();
+            h.tier_answer = std::nullopt;
+            h.wire();
+            auto res = h.sink.Get(url);
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            CHECK(res->body.find("data-degraded=\"tier\"") != std::string::npos);
+            CHECK(res->body.find("data-degraded=\"store\"") == std::string::npos);
+            CHECK(res->body.find("reviewer-permission check could not be completed") !=
+                  std::string::npos);
+            CHECK(res->body.find(f.id) == std::string::npos);
+            CHECK(res->body.find("<tr") == std::string::npos);
+            CHECK(res->body.find("No approval requests.") == std::string::npos);
+            CHECK(h.tier_calls == 1);
+        }
+    }
+}
+
+TEST_CASE("read tier: the denied note and the no-store note are "
+          "unchanged and never reach the tier probe",
+          "[server][routes][approvals_fragment_routes][read_tier]") {
+    SECTION("denied: a 200 data-denied note, tier never asked") {
+        Harness h;
+        h.perm_allow = false;
+        h.tier_answer = std::nullopt; // would degrade if it were asked
+        h.wire();
+        auto res = h.sink.Get("/fragments/approvals");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(res->body.find("data-denied=\"true\"") != std::string::npos);
+        CHECK(res->body.find("data-degraded") == std::string::npos);
+        CHECK(h.tier_calls == 0);
+    }
+    SECTION("no store: Not available, tier never asked") {
+        Harness h;
+        h.tier_answer = std::nullopt;
+        h.wire();
+        auto res = h.sink.Get("/fragments/approvals?view=page");
+        REQUIRE(res);
+        CHECK(res->body == "<div class=\"empty-state\">Not available</div>");
+        CHECK(h.tier_calls == 0);
+    }
+}
+
+TEST_CASE("read tier: the tier probe adds no permission gate call; "
+          "three reduced renders make exactly the existing gate and can-decide calls",
+          "[pg][server][routes][approvals_fragment_routes][read_tier]") {
+    // perm_fn and probe_perm_fn are the closures that write `auth.permission_required` rows on a
+    // refusal; the tier closure is separate and, in production, is the non-auditing probe. So the
+    // number of denial-capable calls is the pin: one Read gate per render, and the existing
+    // can-decide probe only for another person's pending row. The tier adds none.
+    TierFixture f;
+    Harness h;
+    h.approval_manager = f.mgr.get();
+    h.auth_username = "outsider1";
+    h.tier_answer = TierAuthority::kApproveDenied;
+    h.probe_allow = false;
+    h.wire();
+    for (int i = 0; i < 3; ++i) {
+        auto res = h.sink.Get(i == 1 ? "/fragments/approvals" : "/fragments/approvals?view=page");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+    }
+    CHECK(h.tier_calls == 3);
+    REQUIRE(h.perm_calls.size() == 3);
+    for (const auto& c : h.perm_calls)
+        CHECK(c == std::pair<std::string, std::string>{"Approval", "Read"});
+    REQUIRE(h.probe_calls.size() == 3);
+    for (const auto& c : h.probe_calls)
+        CHECK(c == std::pair<std::string, std::string>{"Approval", "Approve"});
 }

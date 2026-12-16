@@ -87,8 +87,9 @@
 /// argument named `cursor` that is not an instruction parameter (a paging argument): two calls that differ only
 /// in it bind one subject. Add a name here only knowing that.
 ///
-/// What still holds a token: the cursor each slice issues is stored as its `cursor` result row in the
-/// Forensics tier. The agent seals the token, so no stored copy of it shows a name the search found.
+/// What still holds a token: the cursor each slice issues is stored as its `cursor` result row (in the
+/// Forensics tier for `file_search` and `certificates`, outside it for `components`, whose rows are not in that tier).
+/// The agent seals the token, so no stored copy of it shows a name the search found.
 
 #include "sha256_hex.hpp"
 

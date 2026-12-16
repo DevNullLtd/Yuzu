@@ -1,0 +1,108 @@
+/**
+ * imprint_maintenance.hpp -- the maintenance worker: the plugin's one thread, and the tick it runs.
+ *
+ * The worker owns a std::thread. Its destructor signals the thread and joins it, so no thread
+ * outlives the plugin (ADR-3019 invariant 7). A tick is a bounded run of batches that checks the
+ * stop request between batches, so a join returns within one batch of eviction or trim, or within
+ * one coalesce of at most kMaxCoalesceNames names (the one step that deletes more than a batch).
+ * In this build a tick reads the settings and enforces the byte budget; it walks nothing, hashes
+ * nothing and reads no file outside the data directory.
+ */
+#pragma once
+
+#include "imprint_db.hpp"
+
+#include <yuzu/plugin.hpp>
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+
+namespace yuzu::imprint {
+
+/// Batches one tick runs at most before it returns and lets the worker wait.
+inline constexpr int kMaxBatchesPerTick = 8;
+/// Names evicted and pages trimmed per batch.
+inline constexpr int64_t kBatchRows = 500;
+inline constexpr int64_t kBatchPages = 256;
+/// How long an idle worker waits before its next tick unless it is woken.
+inline constexpr std::chrono::seconds kTickInterval{60};
+
+enum class TickOutcome {
+    idle,        ///< nothing to do: the switch is off, or the store is within its budget
+    more,        ///< a batch ran and the budget is not yet met: tick again at once
+    store_error, ///< the settings or the store could not be read or written
+};
+
+/// One tick: up to kMaxBatchesPerTick batches, each reading the stored settings under the store lock
+/// that runs it. Off means no index work and no store write: the settings are read and nothing else.
+/// `stop_requested` is checked between batches.
+[[nodiscard]] TickOutcome run_tick(ImprintDb& db, const std::function<bool()>& stop_requested,
+                                   int64_t now_epoch_seconds);
+
+/// The plugin's ABI containment, for every entry the agent calls: init and execute. Runs `leg` so that
+/// no exception leaves it. A throw runs `on_throw` (itself contained: if it throws too, nothing
+/// unwinds) and the call answers 1. A template, so the unit tests drive it with legs and handlers that
+/// throw, and with an allocator that refuses.
+template <class Leg, class OnThrow>
+int contained(Leg&& leg, OnThrow&& on_throw) {
+    try {
+        return leg();
+    } catch (...) {
+        try {
+            on_throw();
+        } catch (...) {
+        }
+        return 1;
+    }
+}
+
+/// An action body inside `contained`: a throw gets one `error|<token>` row and an UNAVAILABLE typed
+/// status, and the action fails with 1.
+template <class Leg>
+int execute_contained(yuzu::CommandContext& ctx, std::string_view token, Leg&& leg) {
+    return contained(std::forward<Leg>(leg), [&] {
+        ctx.write_output(std::string{"error|"} + std::string{token});
+        ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
+                              std::string{token});
+    });
+}
+
+/// The plugin's one worker thread. Runs `tick` at once, then again after each `interval` or sooner
+/// when woken, and at once again while the tick answers `more`.
+class MaintenanceWorker {
+public:
+    using Tick = std::function<TickOutcome(const std::function<bool()>& stop_requested)>;
+
+    MaintenanceWorker(Tick tick, std::chrono::milliseconds interval);
+    /// Signals the thread and joins it.
+    ~MaintenanceWorker();
+    MaintenanceWorker(const MaintenanceWorker&) = delete;
+    MaintenanceWorker& operator=(const MaintenanceWorker&) = delete;
+
+    /// Runs a tick soon (the settings changed).
+    void wake();
+    /// Asks the thread to stop after its current batch; does not wait.
+    void request_stop();
+    /// Waits for the thread to end. Idempotent.
+    void join();
+
+private:
+    void run();
+
+    Tick tick_;
+    std::chrono::milliseconds interval_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool stop_{false};
+    bool wake_{false};
+    std::thread thread_;
+};
+
+} // namespace yuzu::imprint

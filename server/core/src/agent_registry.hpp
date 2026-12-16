@@ -31,6 +31,7 @@
 #include <yuzu/metrics.hpp>
 #include <yuzu/protective_actions.hpp>
 #include "agent.grpc.pb.h"
+#include "approval_continuation.hpp" // covered_param, bind_parameters (the approval binding)
 #include "command_capability.hpp"
 #include "command_capability_parsers.hpp"
 #include "dispatch_caller.hpp"
@@ -289,7 +290,7 @@ class ClassifiedCommand; // Forward decl — completed below; needed as an
     const std::unordered_map<std::string, std::string>& parameters = {},
     const std::string& payload = {}, int stagger_seconds = 0, int delay_seconds = 0,
     const std::string& target_arm = {}, const std::string& execution_id = {},
-    const SecretOpenFn& open_secret = {});
+    const SecretOpenFn& open_secret = {}, std::string_view continuation_binding = {});
 
 /// PLAN item 3 (PLAN-011, provenance not syntax): the type-level guarantee
 /// that a `pb::CommandRequest` reaching `AgentRegistry::send_to`/`send_to_all`
@@ -354,7 +355,7 @@ private:
         const CommandCapability&, const KillSwitchFn&,
         std::string_view, std::string_view, const std::string&,
         const std::unordered_map<std::string, std::string>&, const std::string&, int, int,
-        const std::string&, const std::string&, const SecretOpenFn&);
+        const std::string&, const std::string&, const SecretOpenFn&, std::string_view);
 
     explicit ClassifiedCommand(pb::CommandRequest cmd,
                                std::unordered_set<std::string> kill_switched_os = {})
@@ -458,7 +459,7 @@ kill_switch_denial(const CommandCapability& cap, const KillSwitchFn& action_allo
     const std::unordered_map<std::string, std::string>& parameters,
     const std::string& payload, int stagger_seconds, int delay_seconds,
     const std::string& target_arm, const std::string& execution_id,
-    const SecretOpenFn& open_secret) {
+    const SecretOpenFn& open_secret, std::string_view continuation_binding) {
     auto kill_switched_os = kill_switch_denial(cap, action_allowed);
     if (!kill_switched_os) {
         return std::unexpected(kill_switched_os.error());
@@ -468,7 +469,15 @@ kill_switch_denial(const CommandCapability& cap, const KillSwitchFn& action_allo
     cmd.set_command_id(command_id);
     cmd.set_plugin(std::string(cap.plugin));
     cmd.set_action(std::string(cap.action));
-    for (const auto& [k, v] : parameters)
+    // A covered row (`continuation_param`) carries the server's approval binding and never a
+    // caller-typed one (`approval_continuation::bind_parameters`); every other row's parameters
+    // are used untouched. The bound map feeds the wire copy, the tag and the secret attach.
+    const bool covered = !approval_continuation::covered_param(cap).empty();
+    const auto bound = covered ? approval_continuation::bind_parameters(parameters,
+                                                                       continuation_binding)
+                               : std::unordered_map<std::string, std::string>{};
+    const auto& wire_parameters = covered ? bound : parameters;
+    for (const auto& [k, v] : wire_parameters)
         (*cmd.mutable_parameters())[k] = v;
     if (!payload.empty())
         cmd.set_payload(payload);
@@ -477,13 +486,14 @@ kill_switch_denial(const CommandCapability& cap, const KillSwitchFn& action_allo
     if (delay_seconds > 0)
         cmd.set_delay_seconds(delay_seconds);
 
-    const std::map<std::string, std::string> ordered_params(parameters.begin(), parameters.end());
+    const std::map<std::string, std::string> ordered_params(wire_parameters.begin(),
+                                                            wire_parameters.end());
     cmd.set_dispatch_tag(
         compute_dispatch_tag(cap, raw_plugin, raw_action, ordered_params, target_arm, execution_id));
 
     // ADR-3011: LAST, after classify, authorize, the kill switch and the tag: the one place a
     // secret is opened. It enters the wire message only, never `parameters` or the tag above.
-    if (auto attached = attach_dispatch_secrets(cap, parameters, open_secret, cmd); !attached) {
+    if (auto attached = attach_dispatch_secrets(cap, wire_parameters, open_secret, cmd); !attached) {
         return std::unexpected(std::move(attached.error()));
     }
 

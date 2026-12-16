@@ -11,10 +11,15 @@
 
 #include "virtualization_legs.hpp"
 
+#if !defined(_WIN32)
+#include <mount_table_read.hpp>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <format>
 #include <initializer_list>
 #include <map>
@@ -983,6 +988,49 @@ TEST_CASE("runtime seam: a data root on a network mount is never stat'd", "[virt
     CHECK(std::count(unreadable.stat_calls.begin(), unreadable.stat_calls.end(), "/var/lib/docker") ==
           1); // with no table the roots are stat'd anyway
 }
+
+#if !defined(_WIN32)
+TEST_CASE("runtime seam: a table with a row that does not parse leaves the mounts unreadable, the rest of it fills the guard",
+          "[virtualization][runtime][network_mount]") {
+    // The production chain of virtualization_linux.cpp over a table text served in one read: the shared reader kept to the
+    // listed network types, reduced to its network mounts, answered only when whole, then set_network_mounts.
+    const auto fake_over = [](std::string table) {
+        namespace fsw = yuzu::shared::fs_walk;
+        RuntimeFs mapped;
+        set_network_mounts(
+            mapped, fsw::whole_mounts(fsw::network_mounts_of(fsw::read_mount_entries_stream(
+                        [table = std::move(table), pos = std::size_t{0}](char* buf, std::size_t len) mutable -> ssize_t {
+                            const std::size_t n = std::min(len, table.size() - pos);
+                            std::memcpy(buf, table.data() + pos, n);
+                            pos += n;
+                            return static_cast<ssize_t>(n);
+                        },
+                        fsw::keeps_network_mount))));
+        Fake f;
+        f.network_mounts = mapped.network_mounts;
+        f.mountinfo_unreadable = mapped.mountinfo_unreadable;
+        return f;
+    };
+    const std::string table = "37 25 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                              "36 25 0:32 / /var/lib/docker rw - nfs4 server:/export rw\n";
+
+    Fake whole = fake_over(table);
+    CHECK(whole.network_mounts == std::vector<std::string>{"/var/lib/docker"});
+    CHECK_FALSE(whole.mountinfo_unreadable);
+    const Posture guarded = whole.run("");
+    CHECK(has_token(guarded, "docker:network_fs_skipped"));
+    CHECK(std::count(whole.stat_calls.begin(), whole.stat_calls.end(), "/var/lib/docker") == 0);
+
+    for (const std::string& broken : {table + "no separator here\n", "no separator here\n" + table}) {
+        Fake f = fake_over(broken);
+        CHECK(f.mountinfo_unreadable);
+        CHECK(f.network_mounts.empty()); // the mounts of the rows that did parse are not used
+        const Posture p = f.run("");
+        CHECK(has_token(p, "mountinfo:unreadable"));
+        CHECK(std::count(f.stat_calls.begin(), f.stat_calls.end(), "/var/lib/docker") == 1); // with no table the roots are stat'd anyway
+    }
+}
+#endif
 
 TEST_CASE("runtime seam: a default socket the agent could connect to is reported, never probed",
           "[virtualization][runtime][overprivileged]") {

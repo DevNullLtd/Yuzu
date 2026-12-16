@@ -163,7 +163,7 @@ REQUIRED: list[tuple[str, str, str]] = [
      "the execution tracker must receive the plugin set (error text sanitization)"),
     ("policy-evaluator-set",
      r"PolicyEvaluator::Deps\{[^;]{0,1500}?(?P<k>\.forensics_plugins=" + _FP + r")",
-     "the policy evaluator must receive the plugin set (a Forensics check scores unknown)"),
+     "the policy evaluator must receive the plugin set (its verdict read and its fixed token need it; unset scores unknown)"),
     ("response-routes-set",
      r"response::Deps\{[^;]{0,700}?(?P<k>\.forensics_plugins=" + _FP + r")",
      "the response routes must receive the plugin set"),

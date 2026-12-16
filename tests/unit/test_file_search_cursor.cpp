@@ -58,8 +58,9 @@ fs::Cursor deep_cursor(std::size_t depth) {
     c.prior_gaps = 5;
     c.position.root_dev = 0x11;
     c.position.root_file_id = 0x22;
+    c.position.root_birth = 0xFEDCBA98765432ULL; // all seven bytes distinct, the top one set
     for (std::size_t i = 0; i < depth; ++i)
-        c.position.dirs.push_back({"d" + std::to_string(i), 100 + i, 200 + i});
+        c.position.dirs.push_back({"d" + std::to_string(i), 100 + i, 200 + i, 0x01020304050607ULL + i});
     if (depth != 0)
         c.position.after = "last";
     return c;
@@ -93,6 +94,18 @@ TEST_CASE("valid_component / valid_position", "[file_search]") {
     CHECK_FALSE(fs::valid_position(pos({"ok", ".."})));
     CHECK_FALSE(fs::valid_position(pos({"ok"}, "a/b")));
     CHECK(fs::valid_position(pos({"ok"}, "fine")));
+
+    // A creation time is at most 56 bits, at the root and in every frame.
+    auto born = pos({"a", "b"});
+    born.root_birth = fs::kBirthMicrosMax;
+    born.dirs[1].birth = fs::kBirthMicrosMax;
+    CHECK(fs::valid_position(born));
+    auto root_over = born;
+    root_over.root_birth = fs::kBirthMicrosMax + 1;
+    CHECK_FALSE(fs::valid_position(root_over));
+    auto frame_over = born;
+    frame_over.dirs[0].birth = fs::kBirthMicrosMax + 1;
+    CHECK_FALSE(fs::valid_position(frame_over));
 }
 
 TEST_CASE("walk_order: depth-first vectors", "[file_search]") {
@@ -186,6 +199,28 @@ TEST_CASE("cursor token: round-trips at depth 0, 1 and kMaxPositionDepth", "[fil
     CHECK(*big == c);
 }
 
+TEST_CASE("cursor token: the creation time is seven bytes, little-endian, at the root and in every frame",
+          "[file_search]") {
+    auto c = deep_cursor(2);
+    c.position.root_birth = 0x0102030405060AULL;
+    c.position.dirs[0].birth = 0x11121314151617ULL;
+    c.position.dirs[1].birth = fs::kBirthMicrosMax;
+    const auto body = body_of(c);
+    const std::size_t root_at = 1 + 16 + 8 + 4 + 4 + 8 + 8;
+    CHECK(body.substr(root_at, 7) == std::string("\x0a\x06\x05\x04\x03\x02\x01", 7));
+    const std::size_t frame0 = root_at + 7 + 1 + 2 + c.position.dirs[0].name.size() + 8 + 8;
+    CHECK(body.substr(frame0, 7) == std::string("\x17\x16\x15\x14\x13\x12\x11", 7));
+    const std::size_t frame1 = frame0 + 7 + 2 + c.position.dirs[1].name.size() + 8 + 8;
+    CHECK(body.substr(frame1, 7) == std::string(7, '\xff'));
+    const auto back = fs::decode_cursor(fs::encode_cursor(c), c.query_hash);
+    REQUIRE(back);
+    CHECK(*back == c);
+    // a creation time past 56 bits is never written
+    auto over = c;
+    over.position.root_birth = fs::kBirthMicrosMax + 1;
+    CHECK(fs::encode_cursor(over).empty());
+}
+
 TEST_CASE("cursor token: the deepest position of the longest names fits the token bound", "[file_search]") {
     static_assert(fs::kMaxNameBytes == 765);
     auto c = deep_cursor(fs::kMaxPositionDepth);
@@ -195,6 +230,7 @@ TEST_CASE("cursor token: the deepest position of the longest names fits the toke
     REQUIRE(fs::valid_position(c.position));
     const auto token = fs::encode_cursor(c);
     CHECK(token.size() <= fs::kMaxCursorTokenBytes);
+    CHECK(token.size() == 65'356); // the layout's own figure: one more directory would not fit
     const auto back = fs::decode_cursor(token, c.query_hash);
     REQUIRE(back);
     CHECK(*back == c);
@@ -241,8 +277,8 @@ TEST_CASE("cursor token: framing errors", "[file_search]") {
 
     // a declared name longer than the remaining body is truncated, never an over-read
     auto lying = full;
-    lying[1 + 16 + 8 + 4 + 4 + 8 + 8 + 1] = '\xff';
-    lying[1 + 16 + 8 + 4 + 4 + 8 + 8 + 2] = '\xff';
+    lying[1 + 16 + 8 + 4 + 4 + 8 + 8 + 7 + 1] = '\xff';
+    lying[1 + 16 + 8 + 4 + 4 + 8 + 8 + 7 + 2] = '\xff';
     CHECK(err(token_of_body(lying)) == E::truncated);
 }
 
@@ -277,7 +313,8 @@ TEST_CASE("cursor token: position errors", "[file_search]") {
 TEST_CASE("cursor token: non-canonical base64 spellings are bad_base64", "[file_search]") {
     // test_base64.cpp pins the decoder's rules; this pins that decode_cursor hands the token to that
     // strict decoder untouched: one spelling per class, no URL-safe mapping, trim or re-padding.
-    const auto c = deep_cursor(1);
+    auto c = deep_cursor(1);
+    c.position.after = "lastx";
     const auto good = fs::encode_cursor(c);
     const auto bad_base64 = [&](const std::string& t) {
         const auto r = fs::decode_cursor(t, c.query_hash);
@@ -285,7 +322,7 @@ TEST_CASE("cursor token: non-canonical base64 spellings are bad_base64", "[file_
         CHECK(r.error() == fs::CursorError::bad_base64);
     };
     REQUIRE(fs::decode_cursor(good, c.query_hash));
-    REQUIRE(good.ends_with("==")); // the body is 76 bytes, 1 mod 3
+    REQUIRE(good.ends_with("==")); // the body is 91 bytes, 1 mod 3
 
     for (const char bad : {'-', '_', '='}) { // URL-safe alphabet, padding mid-token
         auto t = good;
@@ -387,6 +424,23 @@ TEST_CASE("strictly_advances: ordinary transition", "[file_search]") {
     CHECK_FALSE(root(5, 0, 9, 6)); // a known device changes while the file id is learned
     CHECK_FALSE(root(0, 6, 5, 7)); // a known file id changes while the device is learned
     CHECK_FALSE(root(5, 6, 9, 6)); // a known device changes
+
+    // The creation time is compared only when both cursors know it.
+    const auto born = [&](std::uint64_t pb, std::uint64_t nb) {
+        auto p = first;
+        p.position.root_birth = pb;
+        auto n = p;
+        n.sequence = 2;
+        n.position.after = "b";
+        n.position.root_birth = nb;
+        return fs::strictly_advances(p, n);
+    };
+    CHECK(born(7, 7));
+    CHECK(born(0, 7));        // learned
+    CHECK(born(7, 0));        // not read this time: not a change
+    CHECK(born(0, 0));
+    CHECK_FALSE(born(7, 8));  // another creation time under the same device and file id needs a generation step
+    CHECK_FALSE(born(8, 7));
 
     auto with_gaps = first;
     with_gaps.prior_gaps = 4;

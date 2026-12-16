@@ -2645,7 +2645,7 @@ TEST_CASE("openapi documents: every operation has a unique, well-formed and pinn
     // docs/user-manual/upgrading.md and in the change's changelog fragment. The count is
     // derived from the document (it is the number of operations); the one hand-kept number
     // for it lives in the typed-response test's exclusion list, not here.
-    static const std::string kOperationIdChecksum = "\"4d55a8963a2f940c\"";
+    static const std::string kOperationIdChecksum = "\"b37e82e2cdb05684\"";
     static const std::regex kShape("^[a-z][A-Za-z0-9]*$");
     for (const bool with_guides : {false, true}) {
         INFO("form: " << form_name(with_guides));
@@ -2785,6 +2785,45 @@ TEST_CASE("openapi documents: x-yuzu-guide is on every tag in the guides form on
         CHECK(tag["x-yuzu-guide"].is_object());
         CHECK_FALSE(tag["x-yuzu-guide"].empty());
     }
+}
+
+TEST_CASE("openapi documents: the Approvals guide describes the read tier and owner admission and "
+          "no longer claims a bare gate or a 404/empty answer on a store failure (#4654 C3)",
+          "[openapi][structure][guides][approvals]") {
+    const json full = json::parse(document_text(true));
+    const json* guide = nullptr;
+    for (const auto& tag : full["tags"]) {
+        if (tag.value("name", "") == "Approvals")
+            guide = &tag["x-yuzu-guide"];
+    }
+    REQUIRE(guide != nullptr);
+    const std::string whole = guide->dump();
+    CHECK(whole.find("Approval:Read admits all three routes") != std::string::npos);
+    CHECK(whole.find("reduced row") != std::string::npos);
+    CHECK(whole.find("request_digest and target_count") != std::string::npos);
+    CHECK(whole.find("owner admission") != std::string::npos);
+    CHECK(whole.find("a signed-in session or an ordinary user API or MCP token; a service-scoped "
+                     "or engine token is refused") != std::string::npos);
+    CHECK(whole.find("ordinary signed-in sessions only") == std::string::npos);
+    CHECK(whole.find("top-level admission field with the value owner") != std::string::npos);
+    CHECK(whole.find("status=<status> tier=<full|reduced>") != std::string::npos);
+    // The three routes declare the optional owner marker (#4654 arch-1).
+    const auto declares_marker = [](const json& schema) {
+        return schema.contains("properties") && schema["properties"].contains("admission") &&
+               schema["properties"]["admission"]["enum"] == json::array({"owner"});
+    };
+    const auto& paths = full["paths"];
+    CHECK(declares_marker(paths["/approvals"]["get"]["responses"]["200"]["content"]
+                               ["application/json"]["schema"]));
+    CHECK(declares_marker(paths["/approvals/{id}"]["get"]["responses"]["200"]["content"]
+                               ["application/json"]["schema"]));
+    CHECK(declares_marker(full["components"]["schemas"]["ApprovalPendingCountResponse"]));
+    // The stale claims.
+    CHECK(whole.find("gates all three routes") == std::string::npos);
+    CHECK(whole.find("anyone holding it sees the whole") == std::string::npos);
+    CHECK(whole.find("A failed read answers 404") == std::string::npos);
+    CHECK(whole.find("answer with an empty list or a zero when the store fails") ==
+          std::string::npos);
 }
 
 TEST_CASE("openapi documents: every tag an operation uses is declared in the tag list",
@@ -2929,8 +2968,9 @@ TEST_CASE("openapi documents: the corrected success schemas match their handlers
         {"/guaranteed-state/status",
          kOne,
          false,
-         {"total_rules", "compliant_rules", "drifted_rules", "errored_rules", "uncertain_rules",
-          "unordered_agents", "unordered_agent_ids", "note"},
+         {"total_rules", "compliant_rules", "drifted_rules", "errored_rules",
+          "offline_errored_rules", "uncertain_rules", "unordered_agents", "unordered_agent_ids",
+          "note"},
          false,
          "",
          {}},
@@ -2938,7 +2978,7 @@ TEST_CASE("openapi documents: the corrected success schemas match their handlers
          kOne,
          false,
          {"agent_id", "total_rules", "compliant_rules", "drifted_rules", "errored_rules",
-          "uncertain_rules", "note"},
+          "uncertain_rules", "agent_online", "note"},
          false,
          "",
          {}},

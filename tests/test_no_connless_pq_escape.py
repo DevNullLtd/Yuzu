@@ -20,11 +20,12 @@ PQescapeIdentifier) take a PGconn and are NOT matched. Wired into
 tests/meson.build (suite 'docs') and docs-lint.yml (merge ref).
 """
 import re
-import subprocess
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts" / "ci"))
+import bounded_git  # noqa: E402  (bounded git listing, #9637)
 ROOTS = ["server", "common", "agents", "sdk", "gateway", "tests", "tools"]
 EXTS = (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hxx", ".mm", ".m", ".ipp")
 PATTERN = re.compile(r"\bPQescapeString\b|\bPQescapeBytea\b")
@@ -70,12 +71,10 @@ def _selfcheck() -> None:
 
 def main() -> int:
     _selfcheck()
-    out = subprocess.run(
-        ["git", "ls-files", "--", *ROOTS],
-        cwd=REPO_ROOT, capture_output=True, text=True, check=True,
-    ).stdout
+    # Only the C/C++ sources are read, so only a skip-worktree one of them is refused.
+    tracked = bounded_git.ls_files(REPO_ROOT, "--", *ROOTS, reads=lambda rel: rel.endswith(EXTS))
     hits = []
-    for rel in out.splitlines():
+    for rel in tracked:
         if not rel.endswith(EXTS):
             continue
         p = REPO_ROOT / rel

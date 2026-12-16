@@ -135,7 +135,9 @@ struct AccessReviewRow {
                                  ///< engine: owner_username; orphan: ""
     std::vector<std::string> roles; ///< DIRECT role grants only — see file header R2 note
     int effective_permission_count{0}; ///< distinct (securable_type,operation) allow-permissions
-                                        ///< the `roles` above grant, computed type-correctly
+                                        ///< the `roles` above grant, computed type-correctly; on a
+                                        ///< group-scoped row a role the group store refuses is
+                                        ///< listed but not counted (#7858)
     std::int64_t last_activity_ms{0};  ///< epoch ms; 0 when unknown/not applicable
     std::string last_activity_kind;    ///< "last_used" | "n/a"; only an engine principal with a
                                        ///< recorded use is "last_used"

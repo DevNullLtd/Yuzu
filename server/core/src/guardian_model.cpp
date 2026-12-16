@@ -3,7 +3,9 @@
 #include "baseline_store.hpp"
 #include "guaranteed_state_store.hpp"
 
+#include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace yuzu::server {
 
@@ -24,14 +26,30 @@ GuardianReadFault fault_of(const UnrepresentedPendingError& e) noexcept {
 
 } // namespace
 
+std::vector<std::string>
+guardian_online_scope(const std::optional<std::vector<std::string>>& agent_scope,
+                      const std::vector<std::string>& online_agent_ids) {
+    if (!agent_scope)
+        return online_agent_ids;
+    const std::unordered_set<std::string> online(online_agent_ids.begin(), online_agent_ids.end());
+    std::vector<std::string> out;
+    for (const auto& id : *agent_scope)
+        if (online.contains(id))
+            out.push_back(id);
+    return out;
+}
+
 std::optional<GuardianStatusRollup>
 guardian_status_rollup(GuaranteedStateStore& store,
-                       const std::optional<std::vector<std::string>>& agent_scope) {
+                       const std::optional<std::vector<std::string>>& agent_scope,
+                       const std::vector<std::string>& online_agent_ids) {
     // ADR-0038 catastrophic-read set: a degraded read must never render as a
     // silent 0 that would misreport the fleet as compliant (mirrors the
     // pre-existing inline logic this replaces in rest_api_v1.cpp verbatim).
     auto rule_names_result = store.rule_names();
-    auto errored_result = store.errored_rule_count(agent_scope);
+    auto errored_result = store.errored_rule_count(
+        std::optional{guardian_online_scope(agent_scope, online_agent_ids)});
+    auto any_errored_result = store.errored_rule_count(agent_scope);
     auto uncertain_result = store.uncertain_rule_count(agent_scope);
     // UP-14: the agents whose latest unpaired event is later than their pair clock, or whose pair
     // clock is recorded more than 300 s in the database's future (the future-clock arm), under the
@@ -39,13 +57,18 @@ guardian_status_rollup(GuaranteedStateStore& store,
     // the count). A failed read degrades the whole rollup like the three above, never a silent
     // zero.
     auto unordered_result = store.unordered_agents(agent_scope);
-    if (!rule_names_result || !errored_result || !uncertain_result || !unordered_result)
+    if (!rule_names_result || !errored_result || !any_errored_result || !uncertain_result ||
+        !unordered_result)
         return std::nullopt;
     GuardianStatusRollup out;
     out.total_rules = static_cast<std::int64_t>(rule_names_result->size());
     out.compliant_rules = 0;
     out.drifted_rules = 0;
     out.errored_rules = static_cast<std::int64_t>(*errored_result);
+    // Distinct rules errored anywhere in scope, less those errored on an online agent. Clamped
+    // because a census write can land between the two reads.
+    out.offline_errored_rules = std::max<std::int64_t>(
+        0, static_cast<std::int64_t>(*any_errored_result) - out.errored_rules);
     out.uncertain_rules = static_cast<std::int64_t>(*uncertain_result);
     out.unordered_agents = unordered_result->count;
     out.unordered_agent_ids = std::move(unordered_result->ids);

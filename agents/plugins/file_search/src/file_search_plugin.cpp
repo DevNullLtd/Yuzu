@@ -315,7 +315,7 @@ public:
                                          params.get("kinds"), params.get("cursor"), &fs_plugin::os_name_semantics,
                                          &fs_plugin::run_live_slice, &after_slice, fs_plugin::kExceptionProvenance,
                                          &fs_plugin::os_normalise_root, params.get("version"), params.get("product"),
-                                         fs_plugin::os_product_filter_supported());
+                                         fs_plugin::os_product_filter_supported(), params.get("approval_binding"));
     }
 };
 
