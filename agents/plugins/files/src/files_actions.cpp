@@ -14,18 +14,18 @@
  *                        Windows, Info.plist (CFBundleShortVersionString /
  *                        CFBundleVersion) via plutil on macOS.
  *   "search_content"  — Search file contents for a pattern.
- *   "replace"         — Find/replace text in a file (atomic write).
+ *   "replace"         — Find/replace text in a file.
  *   "write_content"   — Write or overwrite file contents.
  *   "append"          — Append content to a file.
  *   "delete_lines"    — Delete a range of lines from a file.
  *
  * Security:
- *   - All paths are canonicalized via std::filesystem::canonical() to
- *     resolve symlinks and prevent traversal attacks.
+ *   - The content and write actions take a path as spelled: the front door refuses a
+ *     relative or `..` spelling, and a link at any component is refused at the open.
+ *     The metadata actions canonicalise.
  *   - An optional base_dir parameter restricts access to a subtree.
- *   - Temp files use mkstemps() (POSIX) / CreateFile+CREATE_NEW (Windows)
- *     with restrictive permissions to prevent TOCTOU races.
- *   - Write operations use atomic temp+rename to prevent partial writes.
+ *   - Every write goes through agent core's one bounded write (write_file_content):
+ *     replace and overwrite are atomic, a temporary entry is owner-only.
  *   - This plugin requires admin role on the server side.
  *
  * Output is pipe-delimited via write_output():
@@ -966,6 +966,32 @@ struct Original {
 inline constexpr std::string_view kOldOrNew = "the file holds the complete old or the complete new content";
 inline constexpr std::string_view kAbsentOrComplete = "once the blocked write ends the file is absent or complete";
 inline constexpr std::string_view kMayBeAppended = "some or all of the bytes may have been appended";
+inline constexpr std::string_view kTempMayRemain = "a temporary entry may have been left behind";
+
+// create_temp and create_temp_dir: an entry in `directory` (the system's temporary directory when it is empty),
+// removed again before the answer unless it persists.
+int create_temp_entry(yuzu::CommandContext& ctx, yuzu::agent::FileWriteRequest request, std::string_view directory,
+                      std::string_view persist) {
+    if (!directory.empty()) {
+        const auto target = front_door(ctx, directory, {});
+        if (!target)
+            return 1;
+        auto refused = admit_target(ctx, *target);
+        if (!refused)
+            return 1;
+        request.path = *target;
+        request.refused_mounts = std::move(*refused);
+    }
+    request.keep = persist == "true";
+    const auto done = write_file(std::move(request));
+    if (!report_write(ctx, done, kTempMayRemain))
+        return 1;
+    ctx.write_output(std::format("path|{}", path_bytes(path_from_bytes(done.created_path).make_preferred())));
+    ctx.write_output(std::format("persist|{}", persist));
+    if (persist != "true")
+        ctx.write_output("cleanup|deleted");
+    return 0;
+}
 
 // ── Regex subject SIZE limit (F9) ──────────────────────────────────────
 // Operator-pattern regex runs only on subjects up to this size. This is a SIZE limit and nothing
@@ -1012,10 +1038,10 @@ bool has_nested_quantifiers(std::string_view pattern) {
 //
 // One row per file action, in the order of the plugin's actions() list. Legs reflect what
 // this TU does TODAY, read directly off the #ifdef structure below:
-//   - exists/list_dir/create_temp/create_temp_dir/replace/write_content/
-//     append/delete_lines are pure std::filesystem /
-//     std::ifstream / std::ofstream / yuzu_create_temp_{file,dir} calls —
-//     native, in-process, every OS (rung 1).
+//   - exists/list_dir are pure std::filesystem calls — native, in-process,
+//     every OS (rung 1).
+//   - create_temp/create_temp_dir/replace/write_content/append/delete_lines:
+//     agent-core's bounded write (write_file_content), every OS (rung 1).
 //   - read, search_content, file_hash: agent-core's bounded chunk reads (read_file_content_chunk),
 //     split into lines or hashed with SHA-256 in-process, every OS (rung 1).
 //   - get_acl: Windows uses GetNamedSecurityInfo/DACL enumeration (native,
@@ -1054,15 +1080,15 @@ constexpr YuzuActionDescriptor kActionDescriptors[] = {
     },
     {
         "create_temp",
-        {YUZU_SUPPORT_SUPPORTED, 1, "yuzu_create_temp_file", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "yuzu_create_temp_file", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "yuzu_create_temp_file", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
     },
     {
         "create_temp_dir",
-        {YUZU_SUPPORT_SUPPORTED, 1, "yuzu_create_temp_dir", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "yuzu_create_temp_dir", nullptr},
-        {YUZU_SUPPORT_SUPPORTED, 1, "yuzu_create_temp_dir", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "agent-core bounded write", nullptr},
     },
     {
         "read",
@@ -1352,41 +1378,11 @@ struct FileActions {
             return 1;
         }
 
-        // Validate directory if provided
-        if (!directory.empty()) {
-            auto validated = validate_path(directory, {});
-            if (validated.empty()) {
-                ctx.write_output("error|directory does not exist or is not accessible");
-                return 1;
-            }
-            std::error_code ec;
-            if (!fs::is_directory(validated, ec)) {
-                ctx.write_output("error|specified directory is not a directory");
-                return 1;
-            }
-        }
-
-        char path_buf[512]{};
-        int rc = yuzu_create_temp_file(std::string{prefix}.c_str(), std::string{suffix}.c_str(),
-                                       directory.empty() ? nullptr : std::string{directory}.c_str(),
-                                       path_buf, sizeof(path_buf));
-
-        if (rc != 0) {
-            ctx.write_output("error|failed to create temporary file");
-            return 1;
-        }
-
-        ctx.write_output(std::format("path|{}", path_buf));
-        ctx.write_output(std::format("persist|{}", persist));
-
-        // If not persistent, delete the file when this action completes
-        if (persist != "true") {
-            std::error_code ec;
-            fs::remove(path_buf, ec);
-            ctx.write_output("cleanup|deleted");
-        }
-
-        return 0;
+        return create_temp_entry(ctx,
+                                 {.op = yuzu::agent::FileWriteOp::make_temp_file,
+                                  .prefix = std::string{prefix},
+                                  .suffix = std::string{suffix}},
+                                 directory, persist);
     }
 
     int do_read(yuzu::CommandContext& ctx, yuzu::Params params) {
@@ -1484,39 +1480,8 @@ struct FileActions {
             return 1;
         }
 
-        if (!directory.empty()) {
-            auto validated = validate_path(directory, {});
-            if (validated.empty()) {
-                ctx.write_output("error|directory does not exist or is not accessible");
-                return 1;
-            }
-            std::error_code ec;
-            if (!fs::is_directory(validated, ec)) {
-                ctx.write_output("error|specified directory is not a directory");
-                return 1;
-            }
-        }
-
-        char path_buf[512]{};
-        int rc = yuzu_create_temp_dir(std::string{prefix}.c_str(),
-                                      directory.empty() ? nullptr : std::string{directory}.c_str(),
-                                      path_buf, sizeof(path_buf));
-
-        if (rc != 0) {
-            ctx.write_output("error|failed to create temporary directory");
-            return 1;
-        }
-
-        ctx.write_output(std::format("path|{}", path_buf));
-        ctx.write_output(std::format("persist|{}", persist));
-
-        if (persist != "true") {
-            std::error_code ec;
-            fs::remove_all(path_buf, ec);
-            ctx.write_output("cleanup|deleted");
-        }
-
-        return 0;
+        return create_temp_entry(
+            ctx, {.op = yuzu::agent::FileWriteOp::make_temp_dir, .prefix = std::string{prefix}}, directory, persist);
     }
 
     // ── get_acl: Return file/directory ACL permissions ────────────────────
