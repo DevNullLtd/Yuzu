@@ -599,6 +599,32 @@ table_with_a_small_memory_limit_is_clamped_test() ->
         ?assertEqual(256 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
     end).
 
+%% qe8-1: production's ensure_table/0 reads the shedder's own memory source
+%% (yuzu_gw_memory_shedder:system_memory_bytes/0), not a fixed value: every test above
+%% passes its own MemFun, so a change of that one argument would otherwise go unseen
+%% (on a roomy box the clamp is invisible).
+ensure_table_reads_the_shedders_memory_source_test() ->
+    MiB = 1048576,
+    ok = yuzu_gw_guardian_store:delete_table(),
+    [application:unset_env(yuzu_gw, K) || K <- ?KEYS],
+    ok = meck:new(yuzu_gw_memory_shedder, [passthrough, no_link]),
+    try
+        ok = meck:expect(yuzu_gw_memory_shedder, system_memory_bytes, fun() -> 1024 * MiB end),
+        ok = yuzu_gw_guardian_store:ensure_table(),
+        ?assertEqual(trunc(1024 * MiB * 0.15),
+                     maps:get(max_bytes, yuzu_gw_guardian_store:limits())),
+        ?assert(meck:called(yuzu_gw_memory_shedder, system_memory_bytes, [])),
+        %% and a limit that is not known leaves the 256 MiB default
+        ok = yuzu_gw_guardian_store:delete_table(),
+        ok = meck:expect(yuzu_gw_memory_shedder, system_memory_bytes, fun() -> undefined end),
+        ok = yuzu_gw_guardian_store:ensure_table(),
+        ?assertEqual(256 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
+    after
+        catch meck:unload(yuzu_gw_memory_shedder),
+        yuzu_gw_guardian_store:delete_table(),
+        [application:unset_env(yuzu_gw, K) || K <- ?KEYS]
+    end.
+
 an_explicit_byte_budget_is_never_clamped_test() ->
     MiB = 1048576,
     with_store([{guardian_hold_max_bytes, 200 * MiB}], fun() -> 512 * MiB end, fun() ->

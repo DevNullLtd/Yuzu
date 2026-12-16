@@ -657,13 +657,30 @@ code_change_reads_the_configured_slow_phase() ->
     Old1 = setelement(field_index(unacked_max_ms), Old0, 900),
     PreSlow = list_to_tuple(lists:sublist(tuple_to_list(Old1),
                                           field_index(unacked_slow_after_ms) - 1)),
-    %% The four slow-phase fields, `eps' (#5648, appended after them) and the eight fields
-    %% of the Guardian hold (gq .. gdrain_cont, appended after `eps') are cut off.
-    ?assertEqual(Size - 13, tuple_size(PreSlow)),
+    %% The four slow-phase fields, `eps' (#5648, appended after them) and the Guardian hold's
+    %% fields (gq .. gdrain_cont, appended after `eps') are cut off. The count is derived
+    %% from the record, not written down: the cut runs from the first slow-phase field to
+    %% the last field of the record, and `eps' sits between the slow phase and the hold.
+    ?assertEqual(Size, field_index(gdrain_cont)),
+    ?assert(field_index(unacked_slow_after_ms) < field_index(eps)),
+    ?assert(field_index(eps) < field_index(gq)),
+    Cut = field_index(gdrain_cont) - field_index(unacked_slow_after_ms) + 1,
+    ?assertEqual(Size - Cut, tuple_size(PreSlow)),
     application:set_env(yuzu_gw, notify_unacked_slow_after_ms, 1000),
     application:set_env(yuzu_gw, notify_unacked_slow_max_ms, 700),
     {ok, Up1} = yuzu_gw_upstream:code_change(old, PreSlow, []),
     ?assertEqual(Size, tuple_size(Up1)),
+    %% The Guardian hold's fields come back at their defaults: no entry indexed, the full
+    %% window, nothing in flight or timed, and no continue-chain recorded as in flight
+    %% (a stale `true' there would stop the sweep or the dequeue expiry for ever).
+    ?assertEqual(yuzu_gw_guardian_queue:new(), element(field_index(gq), Up1)),
+    ?assertEqual(50, element(field_index(gwin_max), Up1)),
+    ?assertEqual(50, element(field_index(gwin), Up1)),
+    ?assertEqual(#{}, element(field_index(gfails), Up1)),
+    ?assertEqual(undefined, element(field_index(glast_ok_ms), Up1)),
+    ?assertEqual(undefined, element(field_index(gtimer), Up1)),
+    ?assertEqual(false, element(field_index(gsweep), Up1)),
+    ?assertEqual(false, element(field_index(gdrain_cont), Up1)),
     ?assertEqual(1000, element(field_index(unacked_slow_after_ms), Up1)),
     ?assertEqual(900, element(field_index(unacked_slow_max_ms), Up1)),
     ?assertEqual(1, element(field_index(notify_unacked_slow), Up1)),
