@@ -700,6 +700,8 @@ present_again(#data{session_id = SessionId, register_req = Req}) ->
             {error, malformed_response};
         {error, {?GRPC_STATUS_BIN_FAILED_PRECONDITION, _}} ->
             {error, superseded};
+        {error, {overloaded, _Ms}} ->
+            {error, overloaded};
         {error, Reason} when is_atom(Reason) ->
             {error, Reason};
         {error, _} ->

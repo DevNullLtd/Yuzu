@@ -29,6 +29,8 @@ refusal_status_test_() ->
                      fun register_overloaded_is_unavailable/0}},
       {timeout, 30, {"Register refused for the length of the queue names its turn",
                      fun register_wait_too_long_names_the_turn/0}},
+      {timeout, 30, {"Register refused by a stopping gateway carries no delay",
+                     fun register_while_stopping_has_no_delay/0}},
       {timeout, 30, {"the agent's grpc-timeout bounds the upstream Register",
                      fun register_carries_the_agent_deadline/0}},
       {timeout, 30, {"Register and inventory with the upstream client not running are UNAVAILABLE",
@@ -63,6 +65,13 @@ register_circuit_open_is_unavailable() ->
     %% 0 sends no field.
     application:set_env(yuzu_gw, register_retry_hint_ms, 0),
     ?assertMatch({grpc_error, {?GRPC_STATUS_UNAVAILABLE, _}}, Refused()).
+
+%% Another gateway can take the agent now, so it is not told to stay away.
+register_while_stopping_has_no_delay() ->
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    ok = yuzu_gw_upstream_regulator:refuse_all(),
+    ?assertMatch({grpc_error, {?GRPC_STATUS_UNAVAILABLE, _}},
+                 yuzu_gw_agent_service:register(ctx(#{}), req(<<"a6">>))).
 
 %% The queue is too long for this agent: it is told the turn the regulator gave it.
 register_wait_too_long_names_the_turn() ->

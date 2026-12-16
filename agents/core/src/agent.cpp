@@ -2303,7 +2303,8 @@ public:
         // Reconnect delays use decorrelated jitter (reconnect_backoff.hpp, #5990, HA WS-13):
         // a node loss drops a whole share of the fleet at one instant, and a fixed ladder
         // would bring them all back in lock step. `reconnect_count` still decides WHETHER to
-        // wait; `reconnect_backoff` decides HOW LONG, from its own previous delay. It is reset
+        // wait; `reconnect_backoff` decides HOW LONG, from its own previous delay, unless the
+        // refusal asked for longer (`retry_after_secs`). The backoff is reset
         // when registration has fully succeeded (below), when a provisioned certificate is
         // about to be used for the mTLS re-Register, and on the first enrolled-but-no-cert
         // retry (so that retry grows from the base, not from an approval wait's long delay);
@@ -2385,7 +2386,8 @@ public:
 
         while (!stop_requested_.load(std::memory_order_acquire)) {
             if (reconnect_count > 0) {
-                // Decorrelated jitter: random in [1 s, 3 x the previous delay], at most 5 min.
+                // Decorrelated jitter: random in [1 s, 3 x the previous delay], at most 5 min,
+                // unless the refusal asked for longer (retry_after_secs).
                 const auto uniform_in = [&reconnect_rng](int lo, int hi) {
                     return std::uniform_int_distribution<int>{lo, hi}(reconnect_rng);
                 };

@@ -101,9 +101,7 @@
 %%%
 %%% == The wait queue ==
 %%%
-%%% A caller that finds no free permit waits, it is not refused (an agent whose
-%%% retry has no jitter would otherwise be refused again in lockstep). The wait
-%%% is bounded three ways:
+%%% A caller that finds no free permit waits, within three bounds:
 %%%   - by length: upstream_register_queue_max (default 10000, two of a 5,000
 %%%     agent fleet) and upstream_inventory_queue_max (default 1000). A caller
 %%%     that finds its queue full is refused at once (`overloaded'). Replays
@@ -114,7 +112,10 @@
 %%%     skipped. Nothing is served for a caller that has given up.
 %%%   - by outlook (register only): a Register whose place in the queue would be
 %%%     served later than half of the time it has left is refused at once
-%%%     (`overloaded', counted wait_too_long). The expected wait is
+%%%     (`overloaded', counted wait_too_long). No more than ?OUTLOOK_MAX_MS of
+%%%     that time counts (the agent daemon's own Register deadline), so a caller
+%%%     that names a longer one cannot fill the queue past the point where real
+%%%     agents are refused. The expected wait is
 %%%     (waiting + 1) x pace / permits, where pace is a moving average of how
 %%%     long a Register holds its permit. Without this bound the length limit
 %%%     alone let a burst wait longer than its agents do: 10,000 waiting, served
@@ -124,7 +125,10 @@
 %%%     of full length (yuzu_gw_upstream holds only such a call's timeout
 %%%     against the server). Until the first call has finished there is no pace
 %%%     and the other two bounds apply alone. A permit handed back without a call
-%%%     (unused/1) is not measured.
+%%%     (unused/1) is not measured, and one whose holder died only when it was
+%%%     held longer than the pace: the call was cut short, so its time is a
+%%%     lower bound. (Otherwise Registers reset as soon as they are granted
+%%%     would make the server look fast and switch this bound off.)
 %%%
 %%% == When a refused Register should come back ==
 %%%
@@ -132,14 +136,25 @@
 %%% delay is back in 1 to 3 s: in a burst the returning agents took the CPU the
 %%% admitted registrations needed. So a Register refused for the queue is told
 %%% when to return (`{overloaded, Ms}', sent to the agent by
-%%% yuzu_gw_agent_service): each one gets the next free turn after the queue and
+%%% yuzu_gw_agent_service): each one gets the next turn after the queue and
 %%% after the turns given out before it, one turn every pace / permits ms. The
 %%% refused agents then come back about as fast as they can be served. The
 %%% return is ?RETURN_LEAD_MS before the turn, so that the queue does not run
-%%% dry when the server turns out faster, and at most ?RETURN_MAX_MS away, so
-%%% that a slow spell does not send the fleet away for longer than it lasts. A
-%%% turn is advice, not a reservation: an agent that does not return, or returns
-%%% early, holds nothing.
+%%% dry when the server turns out faster, and at most ?RETURN_MAX_MS away.
+%%%
+%%% What is kept is the NUMBER of turns ahead, used up as time passes at the
+%%% current pace, not the time of the last one: when a slow server recovers, the
+%%% turns given out next are near again at once. Agents sent away during the
+%%% slow spell keep the time they were told, which is why ?RETURN_MAX_MS is short:
+%%% with 60 s instead of 30 s, a simulated enrolment that met a 5 s stall took
+%%% 102 s instead of 73 s, most of the rest with idle permits.
+%%%
+%%% A turn is advice, not a reservation: an agent that does not return, or
+%%% returns early, holds nothing. Only a caller that came with a real agent's
+%%% time (?TURN_MIN_LEFT_MS or more left) uses one up: it is refused only when
+%%% the queue is long for everyone, whereas a caller with a very short deadline
+%%% is refused for almost any queue and could otherwise push the turns of real
+%%% agents out at will.
 %%%
 %%% == Priority ==
 %%%
@@ -198,10 +213,14 @@
 %% The weight of one finished call in the pace average: at 48 permits the
 %% average follows a change of the server's speed within a few rounds of calls.
 -define(PACE_WEIGHT, 1 / 32).
+%% The most of a caller's time that counts for the outlook bound: the agent
+%% daemon's deadline for a Register (kRegisterTimeout, agents/core/src/agent.cpp).
+-define(OUTLOOK_MAX_MS, 30000).
 %% See "When a refused Register should come back".
+-define(TURN_MIN_LEFT_MS, 20000).
 -define(RETURN_LEAD_MS, 5000).
 -define(RETURN_MIN_MS, 1000).
--define(RETURN_MAX_MS, 60000).
+-define(RETURN_MAX_MS, 30000).
 
 %% Cell slots: held then waiting, per class, in this order.
 -define(SLOT_REGISTER_HELD, 1).
@@ -245,8 +264,10 @@
     %% how long a Register holds its permit, in ms (a moving average), or
     %% `undefined' before the first one finished
     pace     = undefined :: float() | undefined,
-    %% the last turn given to a refused Register (monotonic ms)
-    turn     = undefined :: float() | undefined,
+    %% the turns still ahead for refused Registers, the queue included, as of
+    %% turns_at (monotonic ms); see drain_turns/2
+    turns    = 0.0 :: float(),
+    turns_at = 0 :: integer(),
     stopping = false :: boolean()
 }).
 
@@ -259,8 +280,9 @@ start_link() ->
 
 %% @doc Wait for a permit of Class until Deadline (monotonic milliseconds).
 %% `{error, overloaded}' when the class's wait queue is full or a Register would
-%% be served too late (see "The wait queue" in the module doc), `{error,
-%% deadline}' when the deadline passed first (or had passed), `{error,
+%% be served too late (see "The wait queue" in the module doc); for a Register,
+%% once one has been timed, `{error, {overloaded, Ms}}' with the time after
+%% which to come back. `{error, deadline}' when the deadline passed first (or had passed), `{error,
 %% stopping}' during a planned stop, `{error, unavailable}' when this process
 %% is not running. A permit is handed back with done/1; a caller that dies
 %% holding one frees it by its death.
@@ -286,7 +308,8 @@ ask(Class, Deadline) when Class =:= register; Class =:= replay; Class =:= invent
                             %% receive_response/2 abandoned the request: a grant
                             %% sent after this point is dropped by the alias, and
                             %% the cancel frees it.
-                            gen_server:cast(Pid, {cancel, Tag}),
+                            %% (No call is made under it, so it is not measured.)
+                            gen_server:cast(Pid, {unused, Tag}),
                             {error, deadline};
                         {error, {_Reason, _}} ->
                             {error, unavailable}
@@ -297,7 +320,7 @@ ask(Class, Deadline) when Class =:= register; Class =:= replay; Class =:= invent
 %% @doc Hand a permit back. Safe to call twice, and after this process restarted.
 -spec done(permit()) -> ok.
 done({Pid, Tag}) ->
-    gen_server:cast(Pid, {cancel, Tag}).
+    gen_server:cast(Pid, {done, Tag}).
 
 %% @doc Hand back a permit that no call was made under, so that the time it was
 %% held is not taken for the time a call takes.
@@ -423,7 +446,7 @@ handle_call({ask, Tag, Class, Deadline}, {Pid, _} = From, St) ->
                     case refuse_wait(Class, Deadline - Now, St) of
                         {true, Why} ->
                             refused(Class, Why),
-                            {Answer, St1} = next_turn(Class, Now, St),
+                            {Answer, St1} = next_turn(Class, Deadline - Now, Now, St),
                             {reply, {refused, Answer}, St1};
                         false ->
                             {noreply, enqueue(Tag, From, Class, Deadline, St)}
@@ -436,19 +459,19 @@ handle_call(refuse_all, _From, St) ->
 handle_call(_Req, _From, St) ->
     {reply, {error, unknown_call}, St}.
 
-handle_cast({cancel, Tag}, St) ->
-    {noreply, grant_next(release(Tag, St))};
-handle_cast({unused, Tag}, #st{pace = Pace} = St) ->
-    St1 = release(Tag, St),
-    {noreply, grant_next(St1#st{pace = Pace})};
+handle_cast({done, Tag}, St) ->
+    {noreply, grant_next(release(Tag, done, St))};
+handle_cast({unused, Tag}, St) ->
+    {noreply, grant_next(release(Tag, unused, St))};
 handle_cast({server_capacity, Capacity}, St) ->
-    {noreply, grant_next(apply_capacity(Capacity, St, false))};
+    St1 = drain_turns(erlang:monotonic_time(millisecond), St),
+    {noreply, grant_next(apply_capacity(Capacity, St1, false))};
 handle_cast(_Msg, St) ->
     {noreply, St}.
 
 handle_info({'DOWN', Mon, process, _Pid, _Reason}, #st{mons = Mons} = St) ->
     case maps:find(Mon, Mons) of
-        {ok, Tag} -> {noreply, grant_next(release(Tag, St))};
+        {ok, Tag} -> {noreply, grant_next(release(Tag, killed, St))};
         error     -> {noreply, St}
     end;
 handle_info(_Info, St) ->
@@ -532,7 +555,7 @@ refuse_wait(Class, Left, #st{waiting = W, qmax = QMax} = St) ->
     case maps:get(Class, W) >= maps:get(Class, QMax) of
         true  -> {true, queue_full};
         false ->
-            case expected_wait(Class, St) > Left / 2 of
+            case expected_wait(Class, St) > min(Left, ?OUTLOOK_MAX_MS) / 2 of
                 true  -> {true, wait_too_long};
                 false -> false
             end
@@ -547,29 +570,48 @@ expected_wait(register, #st{pace = Pace, waiting = #{register := W}, limit = #{r
 expected_wait(_Class, _St) ->
     0.
 
-%% The refusal of a caller for the length of the queue: with the ms after which
-%% a Register should return, once the pace is known.
-next_turn(register, Now, #st{pace = Pace, turn = Last, limit = #{register := L}} = St)
+%% The refusal of a caller (with Left ms) for the length of the queue: with the
+%% ms after which a Register should return, once the pace is known.
+next_turn(register, Left, Now, #st{pace = Pace, waiting = #{register := W}} = St0)
   when is_float(Pace) ->
-    AfterQueue = Now + expected_wait(register, St),
-    Turn = case Last of
-               undefined -> AfterQueue;
-               _         -> max(AfterQueue, Last + Pace / L)
-           end,
+    #st{turns = Ahead} = St = drain_turns(Now, St0),
+    Step = turn_ms(St),
     %% The turns are not given out further ahead than an agent is sent away.
-    Kept = min(Turn, float(Now + ?RETURN_MAX_MS + ?RETURN_LEAD_MS)),
-    {{overloaded, max(?RETURN_MIN_MS, round(Kept - Now) - ?RETURN_LEAD_MS)}, St#st{turn = Kept}};
-next_turn(_Class, _Now, St) ->
+    Turn = min(max(W, Ahead) + 1, (?RETURN_MAX_MS + ?RETURN_LEAD_MS) / Step),
+    Ms = max(?RETURN_MIN_MS, round(Turn * Step) - ?RETURN_LEAD_MS),
+    {{overloaded, Ms}, case Left >= ?TURN_MIN_LEFT_MS of
+                           true  -> St#st{turns = float(Turn)};
+                           false -> St
+                       end};
+next_turn(_Class, _Left, _Now, St) ->
     {overloaded, St}.
 
-%% A permit of Class, granted at Since, came back: take the time into the pace.
-measure(register, Since, #st{pace = Pace} = St) ->
+%% The ms between two turns (never 0: it is divided by).
+turn_ms(#st{pace = Pace, limit = #{register := L}}) ->
+    max(0.001, Pace / L).
+
+%% Use up the turns that passed since they were last counted, at the pace (and
+%% the limit) in force until now: called before either of them changes.
+drain_turns(Now, #st{pace = Pace, turns = Ahead, turns_at = At} = St)
+  when is_float(Pace), Ahead > 0 ->
+    St#st{turns = max(0.0, Ahead - (Now - At) / turn_ms(St)), turns_at = Now};
+drain_turns(Now, St) ->
+    St#st{turns_at = Now}.
+
+%% A permit of Class, granted at Since, came back: take the time into the pace,
+%% unless it says nothing about how long a call takes.
+measure(register, Since, How, #st{pace = Pace} = St) when How =/= unused ->
     Ms = erlang:convert_time_unit(erlang:monotonic_time() - Since, native, microsecond) / 1000,
-    St#st{pace = case Pace of
-                     undefined -> Ms;
-                     _         -> Pace + (Ms - Pace) * ?PACE_WEIGHT
-                 end};
-measure(_Class, _Since, St) ->
+    case Pace of
+        _ when How =:= killed, (Pace =:= undefined orelse Ms =< Pace) ->
+            St;
+        undefined ->
+            St#st{pace = Ms};
+        _ ->
+            St1 = drain_turns(erlang:monotonic_time(millisecond), St),
+            St1#st{pace = Pace + (Ms - Pace) * ?PACE_WEIGHT}
+    end;
+measure(_Class, _Since, _How, St) ->
     St.
 
 hold(Tag, Pid, Class, Deadline, Asked, #st{entries = E, mons = M, held = H} = St) ->
@@ -602,14 +644,15 @@ enqueue(Tag, {Pid, _} = From, Class, Deadline, #st{entries = E, mons = M, waitin
     St1.
 
 %% Forget Tag, whether it holds a permit or waits for one. The queue keeps the
-%% tag as a tombstone that grant_next/1 skips; compact/2 bounds them.
-release(Tag, #st{entries = E, mons = M, held = H, waiting = W} = St) ->
+%% tag as a tombstone that grant_next/1 skips; compact/2 bounds them. How a
+%% held permit came back decides whether it is measured (measure/4).
+release(Tag, How, #st{entries = E, mons = M, held = H, waiting = W} = St) ->
     case maps:take(Tag, E) of
         error ->
             St;
         {#entry{mon = Mon, class = Class, since = Since, from = held}, E1} ->
             erlang:demonitor(Mon, [flush]),
-            St1 = (measure(Class, Since, St))#st{entries = E1, mons = maps:remove(Mon, M),
+            St1 = (measure(Class, Since, How, St))#st{entries = E1, mons = maps:remove(Mon, M),
                         held = H#{Class := maps:get(Class, H) - 1}},
             emit(Class, St1),
             St1;

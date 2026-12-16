@@ -52,11 +52,27 @@ permit_test_() ->
                      fun hopeless_wait_is_refused_at_once/0}},
       {timeout, 30, {"a permit handed back without a call says nothing about the server's pace",
                      fun unused_permit_is_not_measured/0}},
-      {timeout, 60, {"registers refused for the queue are told to return in turn",
+      {timeout, 30, {"too long is more than half of the time left, and is counted as such",
+                     fun wait_too_long_is_half_of_the_time_left/0}},
+      {timeout, 30, {"registers refused for the queue are told to return in turn",
                      fun refused_registers_get_successive_turns/0}},
+      {timeout, 30, {"a recovered server shortens the turns given out next",
+                     fun turns_come_near_again_when_the_server_recovers/0}},
+      {timeout, 30, {"callers with a very short deadline use no turns",
+                     fun short_deadlines_use_no_turns/0}},
+      {timeout, 30, {"a caller with a very long deadline does not skip the outlook bound",
+                     fun a_long_deadline_does_not_skip_the_outlook/0}},
+      {timeout, 30, {"a holder that was killed is not measured as a fast call",
+                     fun killed_holder_is_not_a_fast_call/0}},
+      {timeout, 30, {"a permit under which no call was made is not measured",
+                     fun no_call_is_not_measured/0}},
       {timeout, 30, {"the regulator runs at high priority", fun regulator_priority_is_high/0}},
       {timeout, 30, {"a timeout forced by the caller's own deadline does not open the breaker",
                      fun cut_short_timeout_is_not_a_failure/0}},
+      {timeout, 30, {"a call cut short does not wipe out the failures before it",
+                     fun cut_short_timeout_is_not_a_success/0}},
+      {timeout, 30, {"a probe cut short leaves the breaker half open, and the next one decides",
+                     fun cut_short_probe_leaves_half_open/0}},
       {timeout, 30, {"a timeout of a call that had its full time opens the breaker",
                      fun full_timeout_is_a_failure/0}},
       {timeout, 30, {"a long upstream_rpc_timeout_ms does not hide a hung server",
@@ -203,32 +219,117 @@ hopeless_wait_is_refused_at_once() ->
      || I <- lists:seq(1, 11)],
     ?assertNot(lists:member(<<"hopeless">>, rpc_tokens())).
 
-%% One permit at about 200 ms a call, so one turn every 200 ms: registers
-%% refused one after the other are told to return one after the other, not all
-%% at once, and never more than a minute away.
+%% The refusal is counted under its own reason, and "half of the time left" is
+%% half: with a wait of about 1.5 s, 2.5 s is too little and 5 s is enough.
+wait_too_long_is_half_of_the_time_left() ->
+    application:set_env(yuzu_gw, upstream_register_concurrency, 1),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    Holders = busy_at(500, 2),
+    Test = self(),
+    ok = telemetry:attach(?MODULE, [yuzu, gw, upstream, permit_refused],
+                          fun(_, _, Meta, _) -> Test ! {refused, Meta} end, none),
+    try
+        ?assertMatch({error, {overloaded, _}}, ask(2500)),
+        receive {refused, Meta} ->
+                ?assertMatch(#{class := register, reason := wait_too_long}, Meta)
+        after 1000 -> error(not_counted)
+        end
+    after
+        telemetry:detach(?MODULE)
+    end,
+    Waiter = spawn(fun() -> ask(5000) end),
+    await_waiting(3),
+    kill([Waiter | Holders]).
+
+%% One permit and calls of 1 s, so one turn a second: registers refused one
+%% after the other are told to return one after the other, not all at once, and
+%% never more than half a minute away.
 refused_registers_get_successive_turns() ->
     application:set_env(yuzu_gw, upstream_register_concurrency, 1),
-    mock_latency(200),
     _ = yuzu_gw_test_upstream:start_upstream(),
-    ?assertMatch({ok, _}, register_within(<<"measured">>, 30000)),
+    Holders = full_at(1000),
+    Returns = [refused_for(30000) || _ <- lists:seq(1, 40)],
+    %% After about 15 waiting, less the lead of 5 s.
+    ?assert(hd(Returns) > 5000),
+    ?assert(hd(Returns) < 20000),
+    ?assertEqual(Returns, lists:sort(Returns)),
+    ?assert(length(lists:usort(Returns)) > 8),
+    ?assertEqual(30000, lists:last(Returns)),
+    kill(Holders).
+
+%% The server was slow and has recovered: the turns given out while it was slow
+%% must not keep the agents refused now away (the first version kept the TIME
+%% of the last turn, and permits stood idle for up to a minute).
+turns_come_near_again_when_the_server_recovers() ->
+    application:set_env(yuzu_gw, upstream_register_concurrency, 1),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    Slow = full_at(1000),
+    _ = [refused_for(30000) || _ <- lists:seq(1, 40)],
+    ?assertEqual(30000, refused_for(30000)),
+    kill(Slow),
+    await_register(fun(#{held := H, waiting := W}) -> H =:= 0 andalso W =:= 0 end),
+    _ = [begin {ok, P} = ask(30000), ok = yuzu_gw_upstream_regulator:done(P) end
+         || _ <- lists:seq(1, 120)],
+    %% The pace is about 22 ms now, so four places in the queue are about 90 ms.
+    Holders = busy(3),
+    ?assert(refused_for(100) < 5000),
+    kill(Holders).
+
+%% A caller with a very short deadline is refused for almost any queue, so it
+%% must not use up turns: it could push those of real agents out at will.
+short_deadlines_use_no_turns() ->
+    application:set_env(yuzu_gw, upstream_register_concurrency, 1),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    Holders = full_at(1000),
+    First = refused_for(1000),
+    _ = [refused_for(1000) || _ <- lists:seq(1, 200)],
+    ?assert(refused_for(30000) =< First + 1000),
+    kill(Holders).
+
+%% A caller that names a day as its deadline is judged like one with an agent's.
+a_long_deadline_does_not_skip_the_outlook() ->
+    application:set_env(yuzu_gw, upstream_register_concurrency, 1),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    Holders = full_at(1000),
+    ?assertMatch({error, {overloaded, _}}, ask(24 * 3600 * 1000)),
+    kill(Holders).
+
+%% A Register reset as soon as it has its permit is not a fast server.
+killed_holder_is_not_a_fast_call() ->
+    application:set_env(yuzu_gw, upstream_register_concurrency, 1),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    teach(500),
+    [begin
+         {Pid, Mon} = spawn_monitor(fun() -> {ok, _} = ask(30000), exit(reset) end),
+         receive {'DOWN', Mon, process, Pid, Why} -> ?assertEqual(reset, Why) end
+     end || _ <- lists:seq(1, 300)],
+    Holders = busy(2),
+    ?assertMatch({error, {overloaded, _}}, ask(2500)),
+    kill(Holders).
+
+%% The same through the upstream: callers that were granted a permit after the
+%% breaker opened made no call, and the pace must not be taken from them.
+no_call_is_not_measured() ->
+    application:set_env(yuzu_gw, upstream_register_concurrency, 1),
+    yuzu_gw_test_upstream:set_breaker_env(1),
     Test = self(),
-    [spawn(fun() -> Test ! {done, I, register_within(I, 30000)} end) || I <- lists:seq(1, 11)],
-    await_waiting(10),
-    Refuse = fun() ->
-                     {error, {overloaded, Ms}} = register_within(<<"hopeless">>, 1000),
-                     Ms
-             end,
-    Returns = [Refuse() || _ <- lists:seq(1, 60)],
-    %% The first turns are nearer than the lead: back after the least delay.
-    ?assertEqual(1000, hd(Returns)),
-    %% 60 turns of 200 ms after a queue of about 2 s, less the lead of 5 s.
-    Last = lists:last(Returns),
-    ?assert(Last > 5000),
-    ?assert(Last < 20000),
-    Spread = lists:usort([Ms || Ms <- Returns, Ms > 1000]),
-    ?assert(length(Spread) > 20),
-    ?assertEqual(60000, lists:max([Refuse() || _ <- lists:seq(1, 400)])),
-    [receive {done, I, _} -> ok after 10000 -> error({hung, I}) end || I <- lists:seq(1, 11)].
+    ok = meck:expect(yuzu_grpc_client, unary,
+                     fun(_Meta, _Path, _Req, _Def, _Opts) ->
+                         Test ! {held, self()},
+                         receive go -> ok after 10000 -> ok end,
+                         {error, econnrefused}
+                     end),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    N = 200,
+    _ = [spawn(fun() -> Test ! {done, register_within(I, 30000)} end) || I <- lists:seq(1, N)],
+    await_waiting(N - 1),
+    timer:sleep(500),
+    release_calls(N),
+    ?assertEqual(open, yuzu_gw_upstream:circuit_state()),
+    ?assert(length(rpc_tokens()) < 10),
+    Holders = busy(2),
+    ?assertMatch({error, {overloaded, _}}, ask(2000)),
+    kill(Holders).
 
 %% Permits handed back unused (the breaker opened while the caller waited) must
 %% not teach the regulator that the server answers in no time.
@@ -262,6 +363,38 @@ cut_short_timeout_is_not_a_failure() ->
          _ = sys:get_state(yuzu_gw_upstream),
          ?assertEqual(closed, yuzu_gw_upstream:circuit_state())
      end || Result <- timeouts()].
+
+cut_short_timeout_is_not_a_success() ->
+    yuzu_gw_test_upstream:set_breaker_env(2),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    mock_result({error, timeout}),
+    ?assertEqual(closed, state_after(30000)),
+    ?assertEqual(closed, state_after(2000)),
+    ?assertEqual(open, state_after(30000)).
+
+cut_short_probe_leaves_half_open() ->
+    yuzu_gw_test_upstream:set_breaker_env(1),
+    application:set_env(yuzu_gw, circuit_breaker_reset_timeout_ms, 200),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    mock_result({error, timeout}),
+    ?assertEqual(open, state_after(30000)),
+    await_half_open(500),
+    ?assertEqual(half_open, state_after(2000)),
+    ?assertEqual(half_open, state_after(2000)),
+    ?assertEqual(open, state_after(30000)).
+
+%% The breaker after one Register whose caller gives up in Ms.
+state_after(Ms) ->
+    ?assertMatch({error, _}, register_within(<<"call">>, Ms)),
+    _ = sys:get_state(yuzu_gw_upstream),
+    yuzu_gw_upstream:circuit_state().
+
+await_half_open(0) -> error(not_half_open);
+await_half_open(N) ->
+    case yuzu_gw_upstream:circuit_state() of
+        half_open -> ok;
+        _         -> timer:sleep(10), await_half_open(N - 1)
+    end.
 
 full_timeout_is_a_failure() ->
     [begin
@@ -318,6 +451,50 @@ bump_peak(In) ->
     case In > P of
         true -> ets:insert(?TAB, {peak, In});
         false -> ok
+    end.
+
+%% A register permit asked of the regulator itself, by a caller with Ms left.
+ask(Ms) ->
+    yuzu_gw_upstream_regulator:ask(register, erlang:monotonic_time(millisecond) + Ms).
+
+refused_for(Ms) ->
+    {error, {overloaded, Return}} = ask(Ms),
+    Return.
+
+%% The first timed call sets the pace: one of Ms.
+teach(Ms) ->
+    {ok, P} = ask(30000),
+    timer:sleep(Ms),
+    ok = yuzu_gw_upstream_regulator:done(P).
+
+%% Processes that take the one permit and N places in the queue behind it, and
+%% keep them until kill/1.
+busy(N) ->
+    Pids = [spawn(fun() -> {ok, _} = ask(30000), timer:sleep(60000) end)
+            || _ <- lists:seq(1, N + 1)],
+    await_waiting(N),
+    Pids.
+
+busy_at(PaceMs, N) ->
+    teach(PaceMs),
+    busy(N).
+
+%% The queue as long as callers with an agent's deadline make it at this pace:
+%% the next one is refused.
+full_at(PaceMs) ->
+    busy_at(PaceMs, 15000 div PaceMs - 1).
+
+kill(Pids) ->
+    [exit(P, kill) || P <- Pids],
+    ok.
+
+%% Let every blocked call go until N callers have their answer.
+release_calls(0) -> ok;
+release_calls(N) ->
+    receive
+        {held, P}             -> P ! go, release_calls(N);
+        {done, {error, _}}    -> release_calls(N - 1)
+    after 10000 -> error({no_answer, N})
     end.
 
 %% A Register whose caller gives up in Ms.

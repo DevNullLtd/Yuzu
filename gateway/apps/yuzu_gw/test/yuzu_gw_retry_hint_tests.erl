@@ -26,6 +26,8 @@ hint_test_() ->
        fun setting/0}]}.
 
 trailer_field() ->
+    %% The agent's side of this name and of the 300 s cap is pinned by
+    %% tests/unit/test_reconnect_backoff.cpp.
     Name = yuzu_gw_retry_hint:trailer_name(),
     ?assertEqual(<<"x-yuzu-retry-after-ms">>, Name),
     ?assertEqual(#{Name => <<"5000">>}, yuzu_gw_retry_hint:trailers(5000)),

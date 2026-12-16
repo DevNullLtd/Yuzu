@@ -1493,6 +1493,9 @@ proxied_attempt(Method, Class, Request, Deadline, Pause, Metadata, Failover) ->
                 {ok, Permit} ->
                     Result = try permitted_call(Method, Class, Request, Deadline, Metadata,
                                                 Failover) of
+                                 {unsent, Failed} ->
+                                     yuzu_gw_upstream_regulator:unused(Permit),
+                                     Failed;
                                  {not_called, _} = None ->
                                      %% The time this permit was held is not the time
                                      %% a call takes; done/1 below then finds nothing.
@@ -1544,7 +1547,8 @@ stream_limit_pause(Class, Deadline, Pause, Retry) ->
 %% Holding a permit. The breaker is read again (it may have opened while the
 %% caller waited), and so is the clock: a caller that has run out of time makes
 %% no RPC. `{not_called, Why}' says that nothing was sent and the breaker is told
-%% nothing. Otherwise the result goes to this process by cast, with the endpoint
+%% nothing; `{unsent, Error}' that the request could not be encoded, which the
+%% breaker is told. Otherwise the result goes to this process by cast, with the endpoint
 %% it was charged to and every endpoint's generation read before the call
 %% (do_rpc/6), and is returned to the caller without waiting for it. A call gun
 %% refused locally for the server's stream limit is `{not_called, stream_limit}':
@@ -1578,7 +1582,10 @@ permitted_call(Method, Class, Request, Deadline, Metadata, Failover) ->
                             {not_called, circuit_open};
                         {Result, Info} ->
                             report_attempts(Gen, breaker_result(Result, Info), Info),
-                            public_result(Result)
+                            case Result of
+                                {local_error, _} -> {unsent, public_result(Result)};
+                                _                -> public_result(Result)
+                            end
                     end
             end
     end.

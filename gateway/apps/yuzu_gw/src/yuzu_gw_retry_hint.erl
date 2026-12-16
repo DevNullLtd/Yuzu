@@ -11,8 +11,10 @@
 %%% refusal that waiting cannot cure (an invalid agent id, a full connection)
 %%% must not tell the agent to come back later.
 %%%
-%%% The field name is this module's ?TRAILER and nowhere else: the Register
-%%% handler asks trailers/1 for the map, and tests ask trailer_name/0.
+%%% In the gateway the field name is this module's ?TRAILER and nowhere else: the
+%%% Register handler asks trailers/1 for the map, and tests ask trailer_name/0.
+%%% The agent daemon has its own copy (kRetryAfterTrailer, reconnect_backoff.hpp);
+%%% a test on each side pins the literal, so change both or neither.
 %%%
 %%% == The delay ==
 %%%
@@ -36,7 +38,8 @@
 %%% For one refused because the server cannot be reached, or whose deadline
 %%% passed in the queue (spread_trailers/0), there is no turn to give: a random
 %%% delay from Base to 3 x Base, so that agents refused together do not return
-%%% together. A Base of 0 sends neither.
+%%% together. One refused because the gateway is stopping gets no delay: another
+%%% gateway can take it at once. A Base of 0 sends neither.
 %%%
 %%% ?MAX_MS is the agent daemon's longest reconnect delay (300 s): a larger
 %%% value would be clamped there, so none is ever sent.

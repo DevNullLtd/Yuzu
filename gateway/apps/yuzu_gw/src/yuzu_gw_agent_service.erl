@@ -295,6 +295,10 @@ register_upstream(Ctx, RegisterReq, PeerAddr, Reservation) ->
             hinted(retryable_error(<<"Registration">>, overloaded),
                    yuzu_gw_retry_hint:turn_trailers(AfterMs));
 
+        {error, stopping} ->
+            %% No time to stay away: another gateway can take the agent now.
+            retryable_error(<<"Registration">>, stopping);
+
         {error, Reason} when ?RETRYABLE(Reason) ->
             %% No turn to give: spread the return, so that the agents refused
             %% together do not come back together.

@@ -62,6 +62,9 @@ struct EngineSource {
 static_assert(kReconnectBaseSecs == 1);
 static_assert(kMaxReconnectDelaySecs == 300);
 static_assert(ReconnectBackoff{}.previous() == 1);
+// The gateway's side of this name and of the 300 s cap is pinned by
+// gateway/apps/yuzu_gw/test/yuzu_gw_retry_hint_tests.erl.
+static_assert(kRetryAfterTrailer == "x-yuzu-retry-after-ms");
 
 TEST_CASE("a new backoff starts at the base, and the first retry is drawn from 1..3 s",
           "[agent][reconnect_backoff]") {
@@ -408,8 +411,8 @@ TEST_CASE("a hinted wait is never shorter than the hint or the agent's own delay
     // Own delay shorter: the hint, plus up to a tenth.
     CHECK(hinted_delay(2, 40, FixedSource{0}) == 40);
     CHECK(hinted_delay(2, 40, TopSource{}) == 44);
-    // At least one second of spread for a short hint.
-    CHECK(hinted_delay(1, 3, TopSource{}) == 4);
+    // At least three seconds of spread for a short hint.
+    CHECK(hinted_delay(1, 5, TopSource{}) == 8);
     // Own delay longer: kept.
     CHECK(hinted_delay(90, 40, TopSource{}) == 90);
     // Never above the cap, and a faulty source cannot shorten or stretch the wait.

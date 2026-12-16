@@ -40,7 +40,7 @@
  *
  * A refusal can say when to come back (#10067): a gateway that sheds load answers Register
  * UNAVAILABLE with the trailer kRetryAfterTrailer, in ms. The wait is then the longer of the
- * agent's own delay and that time plus up to a tenth (hinted_delay), never above the cap. The
+ * agent's own delay and that time plus a random part (hinted_delay), never above the cap. The
  * hint is not fed back into previous(): the agent's own delay keeps growing by its own
  * draws, so one long hint does not make the waits after it long too.
  *
@@ -125,13 +125,18 @@ inline std::optional<int> parse_retry_after_secs(std::string_view value) noexcep
     return static_cast<int>((std::min(ms, kCapMs) + 999) / 1000);
 }
 
+/// The least spread of hinted_delay(): a gateway can give one hint to thousands of agents within a
+/// second, and the first own delay (1..3 s) spreads no less.
+inline constexpr int kMinHintSpreadSecs = 3;
+
 /// The wait after a refusal that asked for `hint_secs`: never shorter than the agent's own
-/// `own_delay` or than the hint, with a spread of up to a tenth (at least 1 s) above the hint so
-/// that agents given the same hint do not return together. Never above the cap.
+/// `own_delay` or than the hint, with a spread of up to a tenth (at least kMinHintSpreadSecs)
+/// above the hint so that agents given the same hint do not return together. Never above the cap,
+/// so a hint at the cap has no spread.
 /// `uniform_in` is as for ReconnectBackoff::next().
 template <class UniformIn>
 int hinted_delay(int own_delay, int hint_secs, UniformIn&& uniform_in) {
-    const int spread = std::max(1, hint_secs / 10);
+    const int spread = std::max(kMinHintSpreadSecs, hint_secs / 10);
     const int extra = std::clamp(static_cast<int>(uniform_in(0, spread)), 0, spread);
     return std::min(std::max(own_delay, hint_secs + extra), kMaxReconnectDelaySecs);
 }
