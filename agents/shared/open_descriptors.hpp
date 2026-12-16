@@ -85,8 +85,18 @@ enum class LinkState : std::uint8_t { linked, unlinked, unknown };
 /// is Linux's answer for a socket in none of the four tables read once at the start of the call: a
 /// UNIX-domain, netlink or other non-IP socket, a socket in another network namespace, a socket
 /// opened after the tables were read, or one a concurrent table change hid from that read; not
-/// proof that it is not an IP socket. `unavailable`: the answer could not be read.
-enum class EndpointState : std::uint8_t { none, joined, not_ip, not_in_tables, unavailable };
+/// proof that it is not an IP socket. On Windows it says the process owns no endpoint in the four
+/// owner-pid tables. `unavailable`: the answer could not be read. `pid_only` (Windows, which gives
+/// no socket identity): the socket's process has endpoints, listed in its `pid_endpoints`, and
+/// which of them is this socket's is not known.
+enum class EndpointState : std::uint8_t {
+    none,
+    joined,
+    not_ip,
+    not_in_tables,
+    unavailable,
+    pid_only
+};
 
 struct SocketEndpoint {
     std::string proto; ///< "tcp" | "tcp6" | "udp" | "udp6"
@@ -127,12 +137,18 @@ constexpr bool outcome_has_rows(ProcessOutcome outcome) {
 
 struct ProcessDescriptors {
     std::uint32_t pid{0};
-    std::uint64_t start_token{0}; ///< identity: start ticks (Linux) or start stamp (macOS)
+    std::uint64_t start_token{0}; ///< identity: start ticks, start stamp or creation time, by OS
     ProcessOutcome outcome{ProcessOutcome::unreadable};
-    int error{0};                 ///< errno of the first failing call, 0 when none
+    int error{0};                 ///< first failing call's errno (Windows: Win32 code), 0 if none
     std::size_t vanished{0};      ///< descriptors that closed or changed under the read: no row
     std::size_t refused{0};       ///< reads the OS refused
     std::vector<OpenDescriptor> rows;
+    /// Into OpenDescriptorList::endpoints: what the OS attributes to the pid and not to one handle
+    /// (Windows; empty elsewhere).
+    std::vector<std::uint32_t> pid_endpoints;
+    /// Rows of handles that were not described: the describe did not answer in time, the handle
+    /// matched a probe that is still stuck, or no probe thread was available (Windows).
+    std::size_t stalled{0};
 };
 
 enum class ListOutcome : std::uint8_t {
