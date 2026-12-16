@@ -84,7 +84,8 @@ covers the wait for the slot and the call together.
   as long as it is open, and the slot, the driver and the D6 constants do not apply to it. The worker opens,
   uses and closes the `sqlite3*`; a caller waits with a deadline and a stop flag and never enters SQLite. The
   statuses keep their meanings per store: `Busy` means the turn was not obtained and nothing ran; `TimedOut` ends
-  the handle, and every later call on it answers `Abandoned`; a stop answers a waiting caller `TimedOut` and later
+  the handle, and every later call on it answers `Abandoned` (a budget already spent, or spent before the worker
+  starts the call, also answers `TimedOut`, runs nothing and leaves the handle as it was); a stop answers a waiting caller `TimedOut` and later
   calls `Rejected`. The worker's own progress handler ends a statement nobody waits for; an ended worker closes
   without a checkpoint, and closing rolls an open transaction back. A write that answered `TimedOut` can have
   landed or not, and is atomic either way. At most four workers that callers gave up on may be unexited before

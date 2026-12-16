@@ -8,9 +8,10 @@
  *
  * What a caller sees (BoundedStatus):
  *   Completed  the call answered; sqlite_rc and error say what SQLite said.
- *   Busy       the turn was not obtained in time. Nothing ran; the store stays usable.
- *   TimedOut   no answer. No rows. A write may have landed or not; it is atomic either way.
- *   Abandoned  an earlier call was TimedOut: the handle is ended for good.
+ *   Busy       another call held the turn until the deadline. Nothing ran; the store stays usable.
+ *   TimedOut   no answer. No rows. A write may have landed or not; it is atomic either way. A call
+ *              the worker never started (its budget was spent) ran nothing and ends nothing.
+ *   Abandoned  an earlier call gave up on the running worker: the handle is ended for good.
  *   Rejected   the store is closed, or setup failed (allocation, thread start).
  * One deadline covers the wait for the turn and the call. The layer logs nothing.
  *

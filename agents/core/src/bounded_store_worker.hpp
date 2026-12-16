@@ -11,7 +11,8 @@
  * is the last one: the thread destroys the context, then answers. The mutex guards flags only and
  * is never held while a job or the context's destructor runs.
  *
- * A caller never waits past its deadline. One that gives up on a running job, or a job that throws,
+ * A caller never waits past its deadline. A job the thread has not taken by then is withdrawn and
+ * the worker stays as it was. One that gives up on a running job, or a job that throws,
  * ends the worker for good: later calls answer Abandoned, and the thread destroys the context when
  * the job returns. Completed or TimedOut is decided once, under the mutex. request_stop() answers
  * every waiting caller TimedOut at once and refuses later calls with Rejected; a worker ended
@@ -69,11 +70,13 @@ public:
     }
 
     /// Runs `job` on the worker, after any job already there; `until` bounds the wait for the turn
-    /// and the job together. Busy: the turn was not obtained in time and nothing ran. Rejected: the
-    /// worker takes no more jobs, and the job did not run. TimedOut: no answer (the deadline
-    /// passed, request_stop() was called while this caller waited, or the job threw). Abandoned:
-    /// the worker was ended by an earlier call, so the job did not run.
+    /// and the job together. Busy: another caller held the turn until the deadline and nothing
+    /// ran. Rejected: the worker takes no more jobs, and the job did not run. TimedOut: no answer
+    /// (the deadline passed or was already spent, request_stop() was called while this caller
+    /// waited, or the job threw). Abandoned: the worker was ended by an earlier call, so the job
+    /// did not run.
     [[nodiscard]] BoundedStatus run(std::chrono::steady_clock::time_point until, Job job) {
+        Job withdrawn; // destroyed after the lock is released
         std::unique_lock lock{mtx_};
         if (ended_)
             return BoundedStatus::Abandoned;
@@ -89,15 +92,22 @@ public:
             return BoundedStatus::TimedOut;
         if (closed_)
             return BoundedStatus::Rejected;
-        // A spent budget on a free worker starts nothing either.
-        if (busy_ || std::chrono::steady_clock::now() >= until)
+        if (busy_)
             return BoundedStatus::Busy;
+        if (std::chrono::steady_clock::now() >= until) // spent: nothing starts
+            return BoundedStatus::TimedOut;
         job_ = std::move(job);
         busy_ = true;
         done_ = false;
         cv_.notify_all();
         cv_.wait_until(lock, until, [this] { return done_ || stop_; });
         if (!done_) {
+            if (job_) { // the thread has not taken it: nothing runs and nothing is stuck
+                withdrawn = std::exchange(job_, nullptr);
+                busy_ = false;
+                cv_.notify_all();
+                return BoundedStatus::TimedOut;
+            }
             give_up_locked();
             return BoundedStatus::TimedOut;
         }

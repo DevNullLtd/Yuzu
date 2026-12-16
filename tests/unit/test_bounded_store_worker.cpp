@@ -189,23 +189,102 @@ TEST_CASE("store worker: a job past its deadline is TimedOut and ends the worker
           BoundedStatus::Abandoned);
 }
 
-TEST_CASE("store worker: a result at the deadline is exactly one of two outcomes",
+TEST_CASE("store worker: a spent budget is TimedOut, runs nothing and keeps the worker",
+          "[bounded_store][agent]") {
+    const auto worker = started();
+    const auto ran = std::make_shared<std::atomic<int>>(0);
+    CHECK(worker->run(std::chrono::steady_clock::now() - 1s,
+                      [ran](Context&, const std::atomic<bool>&) {
+                          ++*ran;
+                          return true;
+                      }) == BoundedStatus::TimedOut);
+    CHECK(worker->run(soon(), [](Context&, const std::atomic<bool>&) { return true; }) ==
+          BoundedStatus::Completed);
+    CHECK(*ran == 0);
+    worker->request_stop();
+    CHECK(worker->wait_exited(30s));
+}
+
+TEST_CASE("store worker: a job the thread has not taken is withdrawn at the deadline",
+          "[bounded_store][agent]") {
+    const auto hold = std::make_shared<Gate>();
+    const auto ran = std::make_shared<std::atomic<int>>(0);
+    std::shared_ptr<Worker> worker;
+    {
+        const GateOpener opener{hold};
+        // A thread that waits before it serves, so it cannot take the job in time.
+        REQUIRE(Worker::start(worker, [hold](auto body) {
+                    std::thread{[hold, body = std::move(body)]() mutable {
+                        hold->block();
+                        body();
+                    }}.detach();
+                }) == BoundedStatus::Completed);
+        must_return_within(kHung, "run on a thread not serving yet", [&] {
+            CHECK(worker->run(shortly(), [ran](Context&, const std::atomic<bool>&) {
+                ++*ran;
+                return true;
+            }) == BoundedStatus::TimedOut);
+        });
+        CHECK(g_abandoned_store_workers == 0);
+    }
+    CHECK(worker->run(soon(), [](Context&, const std::atomic<bool>&) { return true; }) ==
+          BoundedStatus::Completed);
+    CHECK(*ran == 0);
+    worker->request_stop();
+    CHECK(worker->wait_exited(30s));
+}
+
+TEST_CASE("store worker: a queued caller's job runs on what is left of its one deadline",
+          "[bounded_store][agent]") {
+    const auto worker = started();
+    const auto first_gate = std::make_shared<Gate>();
+    const auto second_gate = std::make_shared<Gate>();
+    BoundedStatus queued = BoundedStatus::Rejected;
+    {
+        const GateOpener second_opener{second_gate};
+        {
+            const GateOpener first_opener{first_gate};
+            Joined holder{[&] { (void)worker->run(soon(), blocked_on(first_gate)); }};
+            CHECK(first_gate->wait_entered());
+            Joined waiter{[&] {
+                must_return_within(kHung, "queued run past its deadline", [&] {
+                    queued = worker->run(std::chrono::steady_clock::now() + 2 * kMissed,
+                                         blocked_on(second_gate));
+                });
+            }};
+            CHECK(worker->wait_queued(30s));
+            first_gate->open();
+        }
+        CHECK(second_gate->wait_entered());
+        CHECK(queued == BoundedStatus::TimedOut);
+        CHECK(worker->run(soon(), [](Context&, const std::atomic<bool>&) { return true; }) ==
+              BoundedStatus::Abandoned);
+    }
+    CHECK(worker->wait_exited(30s));
+}
+
+TEST_CASE("store worker: a result at the deadline agrees with what the next call sees",
           "[bounded_store][agent]") {
     // Either side of the race is correct; what must hold is that the next call agrees with it.
     for (int i = 0; i < 50; ++i) {
         const auto worker = started();
+        const auto ran = std::make_shared<std::atomic<bool>>(false);
         const auto outcome = worker->run(std::chrono::steady_clock::now() + 1ms,
-                                         [](Context&, const std::atomic<bool>&) { return true; });
+                                         [ran](Context&, const std::atomic<bool>&) {
+                                             *ran = true;
+                                             return true;
+                                         });
         const auto next =
             worker->run(soon(), [](Context&, const std::atomic<bool>&) { return true; });
-        if (outcome == BoundedStatus::TimedOut) {
-            CHECK(next == BoundedStatus::Abandoned);
-        } else {
-            CHECK((outcome == BoundedStatus::Completed || outcome == BoundedStatus::Busy));
-            CHECK(next == BoundedStatus::Completed);
-        }
         worker->request_stop();
         REQUIRE(worker->wait_exited(30s));
+        if (outcome == BoundedStatus::TimedOut) {
+            // The job started and the worker ended, or it never ran and the worker is healthy.
+            CHECK(next == (*ran ? BoundedStatus::Abandoned : BoundedStatus::Completed));
+        } else {
+            CHECK(outcome == BoundedStatus::Completed);
+            CHECK(next == BoundedStatus::Completed);
+        }
         CHECK(g_abandoned_store_workers == 0);
     }
 }
