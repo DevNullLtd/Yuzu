@@ -23209,6 +23209,35 @@ TEST_CASE("MCP get_execution_targets: the read tier and read-only mode serve it,
     REQUIRE(tool != tools.end());
     CHECK(tool->at("annotations").at("readOnlyHint") == true);
     CHECK(tool->at("annotations").at("idempotentHint") == true);
+
+    // The description names the sibling, the source of the id, the freshness, what an empty or
+    // partial list means and the retryable errors.
+    const auto text = tool->at("description").get<std::string>();
+    CHECK(text.size() < 4096);
+    for (const char* clause :
+         {"get_execution_status", "execute_instruction", "list_executions", "query_responses",
+          "read when it is called", "targets_incomplete", "never reads a device's absence",
+          "retry_after_ms"}) {
+        INFO(clause);
+        CHECK(text.find(clause) != std::string::npos);
+    }
+
+    // The schema bounds the id and serves the tracker's own token lists.
+    const auto& in = tool->at("inputSchema").at("properties");
+    CHECK(in.at("execution_id").at("maxLength") == 128);
+    std::vector<std::string> dispositions(yuzu::server::kTargetDispositionTokens.begin(),
+                                          yuzu::server::kTargetDispositionTokens.end());
+    std::vector<std::string> outcomes(yuzu::server::kTargetOutcomeTokens.begin(),
+                                      yuzu::server::kTargetOutcomeTokens.end());
+    outcomes.push_back("none");
+    CHECK(in.at("disposition").at("items").at("enum") == nlohmann::json(dispositions));
+    CHECK(in.at("outcome").at("items").at("enum") == nlohmann::json(outcomes));
+    const auto& row =
+        tool->at("outputSchema").at("properties").at("targets").at("items").at("properties");
+    outcomes.pop_back();
+    outcomes.insert(outcomes.begin(), ""); // undecided
+    CHECK(row.at("disposition").at("enum") == nlohmann::json(dispositions));
+    CHECK(row.at("outcome").at("enum") == nlohmann::json(outcomes));
 }
 
 TEST_CASE("MCP get_execution_targets: the body conforms to the advertised output schema and never "
