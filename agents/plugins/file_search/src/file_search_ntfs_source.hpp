@@ -26,7 +26,7 @@
  * name that matched.
  *
  * BUDGETS are walk_ordered's: entries (records finished here), rows, the byte budget and cancel hook
- * (`rows_full`, `Emitted::no_room`) and the deadline, asked before every record and between a file's names. A
+ * (`stop_requested`, `Emitted::no_room`) and the deadline, asked before every record and between a file's names. A
  * file's names are counted all or none: each is made first (`NtfsEmit::make`, which counts nothing) and they
  * are counted together (`commit`). On a slice that already holds a row, a file whose names do not all fit what
  * is left of the budget or the time is dropped whole (`discard`) and the slice ends before it, at the last
@@ -185,11 +185,11 @@ class Slice {
 public:
     Slice(const NtfsOps& ops, const std::string& mount_point, const fsw::WalkLimits& limits,
           fsr::Clock::time_point deadline, const NtfsConsider& consider, const NtfsEmit& emit,
-          const std::function<bool()>& rows_full, const std::function<void()>& pace,
+          const std::function<bool()>& stop_requested, const std::function<void()>& pace,
           const std::function<fsr::Clock::time_point()>& now,
           const std::function<void(std::chrono::milliseconds)>& sleep)
         : ops_(ops), mount_point_(mount_point), limits_(limits), deadline_(deadline), consider_(consider),
-          emit_(emit), rows_full_(rows_full), pace_(pace), now_(now), sleep_(sleep) {}
+          emit_(emit), stop_requested_(stop_requested), pace_(pace), now_(now), sleep_(sleep) {}
 
     [[nodiscard]] NtfsEnumResult run(const fsr::Position& resume) {
         fsw::OrderedResult& walk = out_.walk;
@@ -229,7 +229,7 @@ private:
     [[nodiscard]] bool capped() {
         if (out_.walk.stats.entries >= limits_.max_entries)
             out_.walk.stop = fsw::Stop::budget_entries;
-        else if (out_.walk.rows >= limits_.max_rows || (rows_full_ && rows_full_()))
+        else if (out_.walk.rows >= limits_.max_rows || (stop_requested_ && stop_requested_()))
             out_.walk.stop = fsw::Stop::section_rows;
         else
             return false;
@@ -483,7 +483,7 @@ private:
     fsr::Clock::time_point deadline_;
     const NtfsConsider& consider_;
     const NtfsEmit& emit_;
-    const std::function<bool()>& rows_full_;
+    const std::function<bool()>& stop_requested_;
     const std::function<void()>& pace_;
     const std::function<fsr::Clock::time_point()>& now_;
     const std::function<void(std::chrono::milliseconds)>& sleep_;
@@ -502,10 +502,10 @@ private:
 [[nodiscard]] inline NtfsEnumResult
 enumerate_ntfs(const NtfsOps& ops, const std::string& mount_point, const fsr::Position& resume,
                const fsw::WalkLimits& limits, fsr::Clock::time_point deadline, const NtfsConsider& consider,
-               const NtfsEmit& emit, const std::function<bool()>& rows_full, const std::function<void()>& pace,
+               const NtfsEmit& emit, const std::function<bool()>& stop_requested, const std::function<void()>& pace,
                const std::function<fsr::Clock::time_point()>& now,
                const std::function<void(std::chrono::milliseconds)>& sleep) {
-    return ntfs_source_detail::Slice(ops, mount_point, limits, deadline, consider, emit, rows_full, pace, now, sleep)
+    return ntfs_source_detail::Slice(ops, mount_point, limits, deadline, consider, emit, stop_requested, pace, now, sleep)
         .run(resume);
 }
 

@@ -5,7 +5,9 @@
  *
  * PARAMETERS (a missing parameter reads as ""):
  *   root     mandatory. The POSIX form (normalise_root): absolute, at most kMaxRootBytes, no NUL, no "//",
- *            no "." or ".." component. One trailing '/' is stripped; "/" is the whole filesystem. The
+ *            no "." or ".." component. One trailing '/' is stripped; "/" is the whole filesystem. The text
+ *            `*` alone (fsr::kAllVolumesRoot) is every local volume, on every OS; it is not a path, so no
+ *            normaliser sees it and every other text that starts with it is refused. The
  *            Windows form is the OS shell's own normaliser (file_search_win_rules.hpp), handed to
  *            parse_request: it answers the same canonical '/'-joined label shape. A root that is a link,
  *            missing or not a directory is the driver's to answer, from the leg, because that needs the
@@ -17,8 +19,9 @@
  *            content is decoded (and refused if forged) by the driver, which holds the query hash.
  *   version  optional: the version filter of file_search_query.hpp (an operator and 1 to 5 components). With
  *            it, only files whose own header declares a matching version are reported.
- *   product  optional: a product name, compared ASCII-case-insensitively with the product name a file's header
- *            declares. Only where the OS shell can answer it (`product_supported`; today Windows only).
+ *   product  optional: a product name pattern (the name pattern language: `*`, at most four, and `?`),
+ *            compared ASCII-case-insensitively with the product name a file's header declares. Only where
+ *            the OS shell can answer it (`product_supported`; Windows only).
  *            A filter is only for kinds=files.
  *
  * ERROR TOKENS are a closed set: they are what the `search` trailer says on an invalid call, including
@@ -117,6 +120,10 @@ static_assert(kMaxRequestCursorBytes <= 64 * 1024,
 struct Request {
     fsr::Query query;   // pattern (compiled), kinds, root (normalised), the optional version and product filters
     std::string cursor; // empty for the first slice
+    /// The server's `approval_binding` parameter for a first step it dispatched under an approval, else empty
+    /// (an administrator, a job, a bundle). Set by the execute seam, never parsed from the caller's own
+    /// parameters; file_search_start.hpp reads it, the driver never does.
+    std::string approval_binding{};
 };
 
 /// The root a request may carry, normalised, or the reason it may not (the POSIX rule).
@@ -153,7 +160,7 @@ using RootNormaliser = std::expected<std::string, RequestError> (*)(std::string_
 parse_request(std::string_view root, std::string_view pattern, std::string_view kinds, std::string_view cursor,
               const fsr::NameSemantics& semantics, RootNormaliser normalise = &normalise_root,
               std::string_view version = {}, std::string_view product = {}, bool product_supported = false) {
-    auto r = normalise(root);
+    auto r = root == fsr::kAllVolumesRoot ? std::expected<std::string, RequestError>(std::string(root)) : normalise(root);
     if (!r)
         return std::unexpected(r.error());
 
@@ -203,7 +210,7 @@ parse_request(std::string_view root, std::string_view pattern, std::string_view 
     if (query.has_filter() && k != fsr::Kinds::files)
         return std::unexpected(RequestError::filter_kinds);
 
-    return Request{std::move(query), std::string(cursor)};
+    return Request{std::move(query), std::string(cursor), {}};
 }
 
 } // namespace yuzu::file_search

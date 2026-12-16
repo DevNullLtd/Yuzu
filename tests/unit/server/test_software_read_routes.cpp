@@ -58,18 +58,18 @@ SoftwareHostRow host_row(const std::string& id, std::int64_t last_seen = 1'699'0
     return r;
 }
 
-// A device with a component_inventory facet row as given.
+// A device with a components facet row as given.
 SoftwareHostRow host_with_components(const std::string& id, const std::string& status,
                                      const std::string& token, bool enabled = true) {
     auto r = host_row(id);
-    r.facets.push_back({"component_inventory", status, token, enabled, 1'699'000'100, 1, 1});
+    r.facets.push_back({"components", status, token, enabled, 1'699'000'100, 1, 1});
     return r;
 }
 
 // The store's component_incomplete rule, from the C++ twin of kRowStatusCaseSql.
 bool component_incomplete(const SoftwareHostRow& h, const std::string& kind) {
     for (const auto& f : h.facets) {
-        if (f.facet != "component_inventory")
+        if (f.facet != "components")
             continue;
         if (software_list::derive_component_status(f.status, f.enabled, f.token) != "current")
             return true;

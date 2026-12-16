@@ -13,8 +13,8 @@
 // bound whether or not it exists, and so does the listing of an include glob and every candidate that came
 // from a listing (a wildcard leaf), whether or not it is still there; a plan candidate that was never listed
 // and is not there does not. An include glob's pattern is capped at kMaxGlobLeafBytes. Memory held by a leg is
-// the row in hand plus one file buffer per include level; that assembled buffer is wiped before it is
-// released, on a parser exception too. The reader's own chunk copies are the reader's, and are not wiped.
+// the row in hand plus one file buffer per include level; that buffer is a wiping buffer (SecretBytes), zeroed
+// when it is released, on a parser exception too. The reader's chunk buffers are wiping buffers as well.
 //
 // STOP RULES. The leg asks out_of_time() before every boundary call; when it answers true, or the
 // sink answers false, the leg makes no further call and returns `interrupted`. A call in flight is
@@ -32,7 +32,7 @@
 //
 // PATHS. A path a config file names (an include, a certificate) is host data: it is read only through
 // the boundary. A path with a `..` component, one that names a secret store (the spellings names_secret
-// lists: ipsec.secrets, *.key, the private and key directories, ssh host keys) or, on Windows, a `:` past
+// lists: ipsec.secrets, *.key and the keystore extensions, the private and key directories, ssh host keys) or, on Windows, a `:` past
 // the drive prefix (a data stream: a config may not name one) is refused before any call
 // (partial|include_path_refused). On macOS a path goes through the one alias table macos_private_alias()
 // because the reader follows no link. A listing names every matching entry it does not enter (a link, a
@@ -59,7 +59,7 @@
 #include <cert_rows.hpp>
 #include <fs_read.hpp>
 #include <fs_walk.hpp>
-#include <network_fstype.hpp>
+#include <secret_bytes.hpp>
 
 #include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/agent/win_cert_store_read.hpp>
@@ -112,7 +112,7 @@ enum class ReadStatus {
 
 struct FileRead {
     ReadStatus status = ReadStatus::unreadable;
-    std::string text;
+    yuzu::shared::SecretBytes text;
     yuzu::agent::BoundedStatus answer = yuzu::agent::BoundedStatus::Completed; ///< meaningful for `unanswered`
 };
 /// Reads one regular file whole, up to kMaxConfigBytes, following no link.
@@ -144,8 +144,8 @@ using ReadRegFn = std::function<yuzu::agent::win::RegRead(const yuzu::agent::win
 
 /// Reads ONE certificate file into the caller-owned `out` (at most kMaxObjectBytes, judged by the reader's
 /// budget before the bytes are held; on any status but ok `out` holds nothing). The path has been judged by
-/// path_refused already. The caller wipes `out`: a certificate file can hold a private key block.
-using ReadCertFileFn = std::function<ReadStatus(const std::string& path, std::string& out)>;
+/// path_refused already. `out` is a SecretBytes: it wipes its block when it is destroyed, and a certificate file can hold a private key block.
+using ReadCertFileFn = std::function<ReadStatus(const std::string& path, yuzu::shared::SecretBytes& out)>;
 /// Finds the certificate with SHA-1 thumbprint `sha1` in the machine system store `store`: one bounded
 /// agent-core call that answers the SHA-256 identity only. Bound on Windows only.
 using FindCertFn = std::function<yuzu::agent::win::CertStoreFind(const std::string& store,
@@ -242,7 +242,8 @@ struct SourceSpec {
 }
 
 /// True when any component of the path names a secret store the report never opens: `ipsec.secrets`, any
-/// `*.key` file, a `private` directory under `swanctl`, `ssl`, `tls` or `ipsec.d` (so `/etc/swanctl/private`,
+/// `*.key` file or key-file extension (`*.p12`, `*.pfx`, `*.pkcs12`, `*.p8`, `*.jks`, `*.keystore`: a keystore holds
+/// private keys whatever certificate is also in it), a `private` directory under `swanctl`, `ssl`, `tls` or `ipsec.d` (so `/etc/swanctl/private`,
 /// `/etc/ssl/private`, `/etc/pki/tls/private`, `/etc/ipsec.d/private` and their `/private/etc` and Homebrew
 /// forms all match), the swanctl key directories (`rsa`, `ecdsa`, `bliss`, `pkcs8`, `pkcs12`), and a leaf
 /// named `ssh_host_*_key` or `privkey*.pem`. Every component is judged, not only the leaf; `fold_case`
@@ -253,6 +254,7 @@ struct SourceSpec {
 /// copies only named settings and follows no key directive, and the reader's refusals; this list only stops
 /// the report from asking for the stores whose names give them away.
 [[nodiscard]] inline bool names_secret(std::string_view path, bool fold_case) {
+    static constexpr std::array<std::string_view, 7> kKeyFileExtensions = {".key", ".p12", ".pfx", ".pkcs12", ".p8", ".jks", ".keystore"};
     std::string prev;
     std::size_t i = 0;
     while (i <= path.size()) {
@@ -264,7 +266,8 @@ struct SourceSpec {
         const bool private_dir = part == "private" && (prev == "swanctl" || prev == "ssl" || prev == "tls" || prev == "ipsec.d");
         const bool key_leaf = leaf && ((part.starts_with("ssh_host_") && part.ends_with("_key")) ||
                                        (part.starts_with("privkey") && part.ends_with(".pem")));
-        if (part == "ipsec.secrets" || part.ends_with(".key") || private_dir || key_dir || key_leaf)
+        const bool key_file = std::ranges::any_of(kKeyFileExtensions, [&](std::string_view ext) { return part.ends_with(ext); });
+        if (part == "ipsec.secrets" || key_file || private_dir || key_dir || key_leaf)
             return true;
         if (!part.empty() && part != ".")
             prev = part;
@@ -364,17 +367,8 @@ using Clock = std::function<std::chrono::steady_clock::time_point()>;
 /// be read in full. An unreadable table is NOT an empty host: nothing is read or listed without one.
 using RefusedMounts = std::optional<std::vector<std::string>>;
 
-/// Linux: the strict reading of /proc/self/mountinfo `text` (every FUSE client the list does not know to be
-/// local, and an overlay over a network mount, are refused too); nullopt when the table was not read in full.
-[[nodiscard]] inline RefusedMounts linux_refused_mounts(bool table_read, std::string_view text) {
-    if (!table_read)
-        return std::nullopt;
-    return yuzu::shared::network_mount_points(text, /*strict=*/true);
-}
-
 /// One regular file, read whole through `reader` up to `max_bytes` (kMaxConfigBytes for a config file), every chunk against `deadline`;
-/// the assembled bytes of a read that did not complete are wiped, never returned (the reader's per-chunk
-/// copies are not wiped here). Answers
+/// the assembled bytes of a read that did not complete are dropped, their block wiped, never returned. Answers
 /// mount_table_unreadable, with no call, when the mount table could not be read.
 [[nodiscard]] inline FileRead read_config_file(const std::string& path, const RefusedMounts& refused_mounts,
                                                std::chrono::steady_clock::time_point deadline, const ReaderFn& reader,
@@ -425,16 +419,15 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
         out.status = ReadStatus::out_of_time;
         break;
     }
-    detail::wipe(r.bytes); // the assembled buffer of a read that did not complete; the chunk copies are the reader's
     return out;
 }
 
-/// ONE certificate file a binding names, read through `reader` into the caller-owned `out` (the caller wipes it):
+/// ONE certificate file a binding names, read through `reader` into the caller-owned `out`, a wiping buffer:
 /// at most kMaxObjectBytes, so a file one byte past it answers over_bound. The shells bind the OS reader and the
 /// clock in make_cert_file_reader (protocols_reader.cpp); the bound is chosen here, where a test reaches it.
 [[nodiscard]] inline ReadStatus read_cert_object(const std::string& path, const RefusedMounts& refused_mounts,
                                                  std::chrono::steady_clock::time_point deadline, const ReaderFn& reader,
-                                                 const Clock& now, std::string& out) {
+                                                 const Clock& now, yuzu::shared::SecretBytes& out) {
     auto r = read_config_file(path, refused_mounts, deadline, reader, now, kMaxObjectBytes);
     out = std::move(r.text);
     return r.status;
@@ -459,7 +452,6 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
         return out;
     }
     auto typed = reader(dir, *refused_mounts, 0, 1);
-    detail::wipe(typed.chunk.bytes); // a regular file's byte is never kept
     if (typed.call != yuzu::agent::BoundedStatus::Completed) {
         out.status = ListStatus::unanswered;
         out.answer = typed.call;
@@ -487,6 +479,8 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
         return out;
     case fr::ReadStatus::placeholder:
     case fr::ReadStatus::io:
+    case fr::ReadStatus::busy: // a transient lack reads as its io answer here
+    case fr::ReadStatus::partial: // never a chunk's answer (read_bounded refuses it as invalid)
     case fr::ReadStatus::unanswered:
     case fr::ReadStatus::changed:
         out.status = ListStatus::unreadable;
@@ -665,20 +659,20 @@ public:
             break;
         }
         present_ = true;
-        const detail::WipeOnExit wipe_text{fr.text}; // wiped when `use` returns or throws
+        std::string_view text = fr.text.view(); // the buffer wipes itself when `fr` goes out of scope
         if (decode == Decode::text) {
-            if (fr.text.starts_with("\xEF\xBB\xBF")) // a UTF-8 byte-order mark is not part of the first line
-                fr.text.erase(0, 3);
-            const bool utf16_mark = fr.text.starts_with("\xFF\xFE") || fr.text.starts_with("\xFE\xFF");
-            if (utf16_mark || fr.text.find('\0') != std::string::npos) { // UTF-16 or binary: no line walker reads it
+            if (text.starts_with("\xEF\xBB\xBF")) // a UTF-8 byte-order mark is not part of the first line
+                text.remove_prefix(3);
+            const bool utf16_mark = text.starts_with("\xFF\xFE") || text.starts_with("\xFE\xFF");
+            if (utf16_mark || text.find('\0') != std::string_view::npos) { // UTF-16 or binary: no line walker reads it
                 end_.partial(reason::unsupported_encoding);
                 return true;
             }
         }
-        live_ += fr.text.size();
+        live_ += text.size();
         peak_ = (std::max)(peak_, live_); // parenthesised: a Windows header may define the max macro
-        const bool more = use(std::as_const(path), std::string_view(fr.text));
-        live_ -= fr.text.size();
+        const bool more = use(std::as_const(path), text);
+        live_ -= text.size();
         return more && !end_.interrupted;
     }
 

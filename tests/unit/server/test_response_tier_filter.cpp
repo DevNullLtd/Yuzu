@@ -646,3 +646,19 @@ TEST_CASE("ResponseTierFilter::refuse_unwired and for_fixed_plugin_poll",
     CHECK(unwired.restricts());
     CHECK(unwired.refuses_every_row());
 }
+
+TEST_CASE("ResponseTierFilter::policy_verdict_read admits every row when the set is wired (#9402)",
+          "[server][responses][security][forensics]") {
+    const auto set = make_set({"app_usage"});
+    const auto f = ResponseTierFilter::policy_verdict_read(&set);
+    CHECK_FALSE(f.restricts());
+    CHECK(f.admits("app_usage"));
+    CHECK(f.admits("shellexec"));
+}
+
+TEST_CASE("ResponseTierFilter::policy_verdict_read with no set refuses every row (#9402)",
+          "[server][responses][security][forensics]") {
+    const auto f = ResponseTierFilter::policy_verdict_read(nullptr);
+    CHECK(f.refuses_every_row());
+    CHECK_FALSE(f.admits("shellexec"));
+}

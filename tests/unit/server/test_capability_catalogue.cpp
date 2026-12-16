@@ -32,13 +32,14 @@
 #include "capability_decls/plugin_action_catalogue_windows_optional_features.hpp"
 #include "capability_decls/plugin_action_catalogue_peripherals.hpp"
 #include "capability_decls/plugin_action_catalogue_san_inventory.hpp"
+#include "capability_decls/plugin_action_catalogue_imprint.hpp"
 #include "capability_decls/plugin_action_catalogue_printing.hpp"
 #include "capability_decls/plugin_action_catalogue_browser_policy.hpp"
 #include "capability_decls/plugin_action_catalogue_update_source_trust.hpp"
 #include "capability_decls/plugin_action_catalogue_app_control.hpp"
 #include "capability_decls/plugin_action_catalogue_firmware_posture.hpp"
 #include "capability_decls/plugin_action_catalogue_middleware.hpp"
-#include "capability_decls/plugin_action_catalogue_component_inventory.hpp"
+#include "capability_decls/plugin_action_catalogue_components.hpp"
 #include "capability_decls/plugin_action_catalogue_runtimes.hpp"
 #include "capability_decls/plugin_action_catalogue_platform_security.hpp"
 #include "capability_decls/plugin_action_catalogue_browser_inventory.hpp"
@@ -168,12 +169,13 @@ struct LabeledSpan {
         {"windows_optional_features", capdecls::plugin_action_catalogue_windows_optional_features(), false},
         {"peripherals", capdecls::plugin_action_catalogue_peripherals(), false},
         {"san_inventory", capdecls::plugin_action_catalogue_san_inventory(), false},
+        {"imprint", capdecls::plugin_action_catalogue_imprint(), false},
         {"printing", capdecls::plugin_action_catalogue_printing(), false},
         {"browser_policy", capdecls::plugin_action_catalogue_browser_policy(), false},
         {"update_source_trust", capdecls::plugin_action_catalogue_update_source_trust(), false},
         {"app_control", capdecls::plugin_action_catalogue_app_control(), false},
         {"firmware_posture", capdecls::plugin_action_catalogue_firmware_posture(), false},
-        {"component_inventory", capdecls::plugin_action_catalogue_component_inventory(), false},
+        {"components", capdecls::plugin_action_catalogue_components(), false},
         {"runtimes", capdecls::plugin_action_catalogue_runtimes(), false},
         {"platform_security", capdecls::plugin_action_catalogue_platform_security(), false},
         {"browser_inventory", capdecls::plugin_action_catalogue_browser_inventory(), false},
@@ -214,12 +216,13 @@ struct LabeledSpan {
         capdecls::plugin_action_catalogue_windows_optional_features(),
         capdecls::plugin_action_catalogue_peripherals(),
         capdecls::plugin_action_catalogue_san_inventory(),
+        capdecls::plugin_action_catalogue_imprint(),
         capdecls::plugin_action_catalogue_printing(),
         capdecls::plugin_action_catalogue_browser_policy(),
         capdecls::plugin_action_catalogue_update_source_trust(),
         capdecls::plugin_action_catalogue_app_control(),
         capdecls::plugin_action_catalogue_firmware_posture(),
-        capdecls::plugin_action_catalogue_component_inventory(),
+        capdecls::plugin_action_catalogue_components(),
         capdecls::plugin_action_catalogue_runtimes(),
         capdecls::plugin_action_catalogue_platform_security(),
         capdecls::plugin_action_catalogue_browser_inventory(),
@@ -590,6 +593,39 @@ TEST_CASE("capability catalogue: shares.list pins its exact classification",
     CHECK(row.risk_tier == authz::RiskTier::Low);
     CHECK(row.system_reserved == false);
     CHECK(row.execute_gate == ExecuteGate::None);
+}
+
+/// Exact-row pins for the two signed-in-user Windows reads. `printing.printer_connections` is
+/// `Inventory`:Read and `network_config.mapped_drives` is `Infrastructure`:Read, both ReadOnly,
+/// Low risk, no execute gate and the Ordinary stored-row tier. The generic invariants accept any valid
+/// seeded securable, so without this pin a swap to another one would go unnoticed.
+TEST_CASE("capability catalogue: printing.printer_connections and network_config.mapped_drives pin "
+          "their exact classification",
+          "[server][dispatch][capability]") {
+    struct Expected {
+        std::string_view plugin;
+        std::string_view action;
+        std::string_view securable;
+    };
+    constexpr Expected kExpected[] = {
+        {"printing", "printer_connections", "Inventory"},
+        {"network_config", "mapped_drives", "Infrastructure"},
+    };
+    const auto registry = build_registry(all_labeled_sources());
+    for (const auto& e : kExpected) {
+        const auto row = registry.classify(e.plugin, e.action);
+        REQUIRE(row.has_value());
+        CHECK(row->plugin == e.plugin);
+        CHECK(row->action == e.action);
+        CHECK(row->dispatch_class == DispatchClass::ReadOnly);
+        CHECK(row->mutability == Mutability::None);
+        CHECK(row->securable == e.securable);
+        CHECK(row->operation == authz::Operation::Read);
+        CHECK(row->risk_tier == authz::RiskTier::Low);
+        CHECK_FALSE(row->system_reserved);
+        CHECK(row->execute_gate == ExecuteGate::None);
+        CHECK(row->stored_rows == StoredRowTier::Ordinary);
+    }
 }
 
 /// Exact-row pin for `virtualization.host`. A read-only device-facts read (VM or not, which
@@ -1221,20 +1257,20 @@ TEST_CASE("capability catalogue: runtimes.dotnet, runtimes.jvm and runtimes.pyth
     }
 }
 
-/// Exact-row pin for `component_inventory.scan`, `.native`, `.python` and `.node`, the four rows of
+/// Exact-row pin for `components.java`, `.native`, `.python` and `.node`, the four rows of
 /// its fragment. `Inventory` (a software-inventory fact), not `Infrastructure`: all four are seeded
 /// securables, so the generic invariants accept either and only this pin catches a silent
 /// re-typing. `native` is on by default and switched off by the action-level kill switch, so its gate
 /// stays None: a gate here would be a second, different off-switch. `python` and `node` ship enabled, gate None.
-TEST_CASE("capability catalogue: component_inventory's four rows pin their exact classification",
+TEST_CASE("capability catalogue: components's four rows pin their exact classification",
           "[server][dispatch][capability]") {
-    const auto rows = capdecls::plugin_action_catalogue_component_inventory();
+    const auto rows = capdecls::plugin_action_catalogue_components();
     REQUIRE(rows.size() == 4);
-    const char* const kActions[] = {"scan", "native", "python", "node"};
+    const char* const kActions[] = {"java", "native", "python", "node"};
     for (std::size_t i = 0; i < 4; ++i) {
         const auto& row = rows[i];
         INFO("action " << kActions[i]);
-        CHECK(row.plugin == "component_inventory");
+        CHECK(row.plugin == "components");
         CHECK(row.action == kActions[i]);
         CHECK(row.dispatch_class == DispatchClass::ReadOnly);
         CHECK(row.mutability == Mutability::None);
@@ -1243,6 +1279,39 @@ TEST_CASE("capability catalogue: component_inventory's four rows pin their exact
         CHECK(row.risk_tier == authz::RiskTier::Low);
         CHECK_FALSE(row.system_reserved);
         CHECK(row.execute_gate == ExecuteGate::None);
+    }
+}
+
+/// The five `components` rows together, the operator root's ruling in code: reading a named directory is
+/// the read the rows already are (names, versions and paths), so the rows stay ReadOnly, ungated,
+/// `Inventory`-typed and in the tier they store in, and none declares a continuation (the sealed `cursor` is
+/// the agent's own, erased from records, and covers no spent approval). `sweep` alone is system-reserved.
+/// Moving a row to a gate, the Forensics tier or a continuation is a security decision (owner ruling
+/// 2026-12-14); this case is what makes it a visible diff.
+TEST_CASE("capability catalogue: the five components rows keep today's tier, no gate and no continuation",
+          "[server][dispatch][capability]") {
+    std::vector<CommandCapability> rows;
+    for (const auto& r : capdecls::plugin_action_catalogue_components())
+        rows.push_back(r);
+    const auto core = capdecls::core_dispatch_capabilities();
+    const auto sweep = std::find_if(core.begin(), core.end(), [](const auto& r) {
+        return r.plugin == "components" && r.action == "sweep";
+    });
+    REQUIRE(sweep != core.end());
+    rows.push_back(*sweep);
+    REQUIRE(rows.size() == 5);
+    for (const auto& row : rows) {
+        INFO("action " << row.action);
+        CHECK(row.plugin == "components");
+        CHECK(row.dispatch_class == DispatchClass::ReadOnly);
+        CHECK(row.mutability == Mutability::None);
+        CHECK(row.securable == "Inventory");
+        CHECK(row.operation == authz::Operation::Read);
+        CHECK(row.risk_tier == authz::RiskTier::Low);
+        CHECK(row.execute_gate == ExecuteGate::None);
+        CHECK(row.stored_rows == StoredRowTier::Ordinary);
+        CHECK(row.continuation_param.empty());
+        CHECK(row.system_reserved == (row.action == "sweep"));
     }
 }
 
@@ -1506,4 +1575,24 @@ TEST_CASE("capability catalogue: san_inventory.fc_hba and san_inventory.iscsi pi
         CHECK_FALSE(it->system_reserved);
         CHECK(it->execute_gate == ExecuteGate::None);
     }
+}
+
+/// Exact-row pin for `imprint.configure`: it writes the plugin's own store, so it is
+/// Mutating/Reversible on `Infrastructure:Write` at Medium risk, behind the same
+/// `AdminOrApproval` gate as `echo.configure`. The generic invariants accept any seeded securable
+/// and any gate, so only this pin catches the gate being dropped.
+TEST_CASE("capability catalogue: imprint.configure pins its exact classification and gate",
+          "[server][dispatch][capability]") {
+    const auto rows = capdecls::plugin_action_catalogue_imprint();
+    REQUIRE(rows.size() == 1);
+    const auto& r = rows[0];
+    CHECK(r.plugin == "imprint");
+    CHECK(r.action == "configure");
+    CHECK(r.dispatch_class == DispatchClass::Mutating);
+    CHECK(r.mutability == Mutability::Reversible);
+    CHECK(r.securable == "Infrastructure");
+    CHECK(r.operation == authz::Operation::Write);
+    CHECK(r.risk_tier == authz::RiskTier::Medium);
+    CHECK_FALSE(r.system_reserved);
+    CHECK(r.execute_gate == ExecuteGate::AdminOrApproval);
 }

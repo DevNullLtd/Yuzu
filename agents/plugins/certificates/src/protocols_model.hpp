@@ -23,9 +23,13 @@
 // partial (reason value_over_bound), so kMaxProtoRowBytes bounds the largest row a source can emit.
 //
 // Secrets: a parser copies only the keys of its constexpr allow-list into a Setting; nothing else of a
-// file reaches the model (see AllowList). Of what is copied, a certificate reference is cut by make_binding
-// and a setting value that names a PIN is withheld by make_setting, the one constructor of each, so no
-// emitter shows either.
+// file reaches the model (see AllowList). Two parsers copy a name an administrator chose and are the
+// exceptions: parse_crypto_policy_name copies the first meaningful line of a crypto-policies file (the policy
+// and sub-policies in force) and parse_gnutls_config copies every `[priorities]` key with its value (the
+// priority strings the configuration names). Each emits that text as a Setting's name or value and nothing
+// else of the file, bounded by kMaxProtoValueBytes like every value. Of what is copied, a certificate
+// reference is cut by make_binding and a setting value that names a PIN is withheld by make_setting, the one
+// constructor of each, so no emitter shows either.
 
 #include <row_field.hpp>
 #include <wire_utf8.hpp>
@@ -334,7 +338,7 @@ struct ParseEnd {
 
 namespace detail {
 /// Overwrites a text buffer through a volatile pointer, so a compiler cannot drop the stores as dead, then
-/// empties it. Used for every buffer that may hold a secret before it is released. It zeroes the whole
+/// empties it. Used for a setting value or a reference that names a PIN before it is replaced. It zeroes the whole
 /// CAPACITY, not just size(): a failed read clears the string before the wipe and a BOM is erased from the
 /// front, and in both the secret bytes sit past size(). (Earlier heap blocks the string grew out of are freed,
 /// not wiped: #9493.)
@@ -344,16 +348,6 @@ inline void wipe(std::string& s) {
     for (std::size_t i = 0; i < s.size(); ++i)
         p[i] = 0;
     s.clear();
-}
-
-/// The same for a byte buffer (a decoded object's DER): the whole capacity, through a volatile pointer, then
-/// emptied.
-inline void wipe(std::vector<unsigned char>& v) {
-    v.resize(v.capacity());
-    volatile unsigned char* p = v.data();
-    for (std::size_t i = 0; i < v.size(); ++i)
-        p[i] = 0;
-    v.clear();
 }
 
 /// True when `text` names a PKCS#11 PIN (`pin-value` or `pin-source`, ASCII case folded) anywhere in it. The one
@@ -366,29 +360,6 @@ inline void wipe(std::vector<unsigned char>& v) {
     };
     return names("pin-value") || names("pin-source");
 }
-
-/// Wipes a buffer when the scope ends, by return or by an exception.
-struct WipeOnExit {
-    std::string& s;
-    explicit WipeOnExit(std::string& buffer) : s(buffer) {}
-    WipeOnExit(const WipeOnExit&) = delete;
-    WipeOnExit& operator=(const WipeOnExit&) = delete;
-    ~WipeOnExit() { wipe(s); }
-};
-
-/// Wipes the DER of every object of a parsed file when the scope ends, by return or by an exception: a
-/// rejected body may be key bytes.
-template <typename Objects>
-struct WipeObjectsOnExit {
-    Objects& objects;
-    explicit WipeObjectsOnExit(Objects& o) : objects(o) {}
-    WipeObjectsOnExit(const WipeObjectsOnExit&) = delete;
-    WipeObjectsOnExit& operator=(const WipeObjectsOnExit&) = delete;
-    ~WipeObjectsOnExit() {
-        for (auto& o : objects)
-            wipe(o.der);
-    }
-};
 
 // Replaces an over-bound field with `-` and notes its byte length in `scope`. True when replaced. The
 // replacement is swapped in, not assigned: an assignment keeps the old heap capacity (it only shrinks size()),

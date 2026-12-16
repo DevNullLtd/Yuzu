@@ -12,7 +12,7 @@ related: >-
   statement of that relationship). The CVE-matching engine that consumes this ADR's output
   is ADR-0023 (vuln correlation engine), `status: accepted` (merged via PR #1914).
   0018/0019 (server-authoritative vulnerability matching / tri-state findings — downstream
-  consumer, language-ecosystem regime). 0024-software-licensing-entitlements (PR 1920, open —
+  consumer, language-ecosystem regime). 3018-software-licensing-entitlements (PR 1920, open —
   downstream consumer for license/entitlement matching). docs/roadmap.md Issue 18.5 ("SBOM
   Ingest" — companion, import-side of the same capability) and Issue 18.7 (this capability,
   generation-side; added to `docs/roadmap.md` Phase 18, status: Proposed, 2026-07-08).
@@ -89,7 +89,7 @@ artifact a future feature could project this data into or out of (Decision 6).
 This was originally scoped as one piece of a larger monolithic CVE-matching ADR (0025, retired —
 see `supersedes`). It is split out into its own ADR because:
 
-1. **It has consumers beyond CVE matching.** License/entitlement tracking (the open ADR-0024
+1. **It has consumers beyond CVE matching.** License/entitlement tracking (the open ADR-3018
    Software Licensing & Entitlements proposal, PR #1920) needs exactly this per-component data;
    supply-chain/attack-surface visibility is a distinct, independently valuable use.
 2. **It is *mechanism*, not *interpretation*, under ADR-1005's own test**
@@ -1008,7 +1008,7 @@ of this schema — not designed here, and not the at-rest format.
 - **CycloneDX and SPDX serve different downstream consumers Yuzu already has.** CycloneDX is the
   security/VEX-oriented standard (matches this CVE-matching workstream); SPDX 3.0's
   Security/Licensing profiles are the license-compliance-oriented standard (matches the open
-  ADR-0024 SLE proposal). A future export feature likely wants to support **both**, for different
+  ADR-3018 SLE proposal). A future export feature likely wants to support **both**, for different
   audiences — this is a reason to keep the internal schema format-neutral, not a reason to pick one
   external format to store in.
 
@@ -1293,7 +1293,7 @@ principle, and shared-schema intent. It explicitly **does not** fully specify:
 non-CVE consumers actually materializing (per architect review, cross-referencing ADR-1005's own
 "a store whose sole consumer is an interpretation layer moves out with that layer" principle).**
 This ADR argues the store stays core-side because it names consumers beyond CVE matching (licensing/
-ADR-0024, supply-chain visibility, Context point 1). If those consumers never materialize and
+ADR-3018, supply-chain visibility, Context point 1). If those consumers never materialize and
 CVE-matching ends up the only real reader, the store's core placement is contingent on that fact,
 not permanently settled by this ADR — worth re-checking if and when ADR-1005 is accepted.
 
@@ -1372,7 +1372,7 @@ retirement PR itself.
   on-demand path alongside the passive schedule, not as a replacement for it.
 - **Build this as a private implementation detail of the CVE-matching engine, no shared schema, no
   roadmap linkage.** Rejected — throws away reusable value already anticipated by ADR-0018 and
-  needed by the open ADR-0024 SLE proposal.
+  needed by the open ADR-3018 SLE proposal.
 - **Wait for roadmap Issue 18.5 (import) and skip first-party generation.** Rejected as
   insufficient on its own — many endpoints have no CI-produced SBOM to import; generation is
   needed for those, and the two are complementary, not substitutes.
@@ -1416,7 +1416,7 @@ retirement PR itself.
 | 0018 / 0019 (server-authoritative matching / tri-state findings) | Downstream consumer — this ADR's output feeds the language-ecosystem regime of CVE matching. |
 | ADR-0023 (vuln correlation engine, PR #1914, merged 2026-07-07, `status: accepted`) | Downstream consumer of this ADR's schema; that document does not re-specify collection, it assumes this ADR's output as an input. **Open interface contract (Decision 2):** that document still needs an on-demand re-match trigger, keyed off the `component_inventory` action's completion for an agent/scope (not off the `vuln_scan.scan` instruction name specifically) to complete the ad-hoc "refresh a subset, see current vulnerabilities" workflow this ADR's collection half already supports. |
 | 1005 (headless platform / use-case engines, PR #1918/#1926 — merged the proposal text to `dev`; the ADR itself is `status: proposed`, not yet accepted) | This capability is *mechanism* under its Decision-2 test — unaffected by that ADR's outcome. |
-| 0024 (SLE, PR #1920, open) | Downstream consumer — license/entitlement matching needs the same per-endpoint component data. |
+| 3018 (SLE, PR #1920, open) | Downstream consumer — license/entitlement matching needs the same per-endpoint component data. |
 | roadmap Issue 18.1 (Vulnerability Lifecycle) | Named future home (Decision 7) for the *findings*-side history (open→remediated→re-opened, SLA tracking) this ADR deliberately excludes from the component inventory itself. |
 | roadmap Issue 18.5 (SBOM Ingest) | Companion, not duplicate — import-side of the same capability; shares one internal schema across generate/ingest/export (Decisions 5–6). |
 | roadmap Issue 18.7 (`docs/roadmap.md` Phase 18, status: Proposed — entry added following adversarial review, 2026-07-08) | Tracks this ADR's deferred *collection/implementation* items only (Decision 8). Does **not** cover the export/import projection feature — Decision 6 explicitly keeps that as unnumbered future work, not part of Issue 18.7's scope. |
@@ -1523,10 +1523,11 @@ without a version; the sole pom is trusted for that reason, and the row says `po
 archive with no pom or manifest, take the file name's word, and a qualifier word the parser does not
 know reads as a classifier (nested `guava-31.1-jre.jar` reads `31.1`).
 
-**Bounds as built.** 400,000 directory entries and 45 seconds per scan (one deadline covering the walk,
-the archive reads and the parsing, checked between directories and between archives, so one blocked
-read is not interrupted), 32 directory levels, 50,000 entries per directory listing, 3,000 rows per
-application folder, 20,000 rows per scan. Per archive: a 16 MiB central directory, 1,024-byte entry
+**Bounds as built.** 2,000,000 directory entries and 43 seconds of walking per slice of a scan (one deadline
+covering the walk, the archive reads and the parsing, checked before every listing and before each candidate
+file is opened; a file already open is read to its per-file caps, and `sweep` and `native` also check before
+each read, so one blocked read is not interrupted), 32 directory levels, 50,000 names a page of a directory
+listing, 3,000 rows per application folder, 20,000 rows per scan. Per archive: a 16 MiB central directory, 1,024-byte entry
 names, and the `pom.properties` and `MANIFEST.MF` entries read only up to 64 KiB compressed and 64 KiB
 inflated. ZIP64 archives are not enumerated.
 
@@ -1676,8 +1677,8 @@ file-name row with `unreadable`. The same rule holds on the other legs: an ELF `
 `ET_DYN`, or a thin Mach-O `filetype` other than `MH_DYLIB`, gives no row once the whole file header has stated
 it; a universal file still gets a file-name row when an unreadable slice is, or may be, a dylib.
 
-**Known limits.** The open, listing and read calls carry no deadline of their own, so the 45 second
-budget is checked between operations and a dead fixed volume can park one call, as it can for the
+**Known limits.** The open, listing and read calls carry no deadline of their own, so the 43 second
+deadline is checked between calls and a dead fixed volume can park one call, as it can for the
 `runtimes` plugin's read of the same primitive.
 
 ## Update (2026-11-26) — one shared walk for all component kinds (`sweep`)
@@ -1703,9 +1704,9 @@ work an operator requests (enforcement on the endpoint is not delivered).
 
 | Bound | Per cycle | Kind of limit |
 |---|---|---|
-| 45 seconds, one deadline taken after the roots are planned | all kinds | Budget: ends the walk; `budget_time` |
-| 400,000 directory entries, one counter | all kinds | Budget, never passed: ends the walk; `budget_entries` |
-| 50,000 entries in one listing | the kinds walking that directory | `dir_truncated`; the walk goes on |
+| 43 seconds of walking in a 45 second slice, one deadline taken before the roots are planned | all kinds | Budget: ends the slice, which carries a cursor (`slice_end`) |
+| 2,000,000 directory entries, one counter | all kinds | Budget, never passed: ends the slice, as time does |
+| 50,000 names a page of one listing | the kinds walking that directory | A larger directory is read page by page; where a leg cannot page it, `dir_truncated` and the walk goes on |
 | Depth from the kind's own root | per kind | `depth`; the other kinds go on |
 | 3,000 rows per application folder | per kind, root and folder | `anchor_rows`; the walk goes on |
 | 20,000 rows (`native` 5,000) | per kind | `section_rows`; the kind closes, the others go on |
@@ -1778,16 +1779,16 @@ protocol change, not built (#9054).
 
 | Bound | Value |
 |---|---|
-| Time, one deadline for all kinds | 45 seconds (`SweepLimits::max_wall`), checked between calls; the caller's hard stop is 60 seconds |
-| Directory entries, one counter | 400,000 (`SweepLimits::max_entries`) |
-| Entries read from one directory | 50,000 (`max_dir_entries`) |
+| Time, one deadline for all kinds | 43 seconds of walking in a 45 second slice (`kWalkWall`, `kSliceWall`), checked before every listing, file open and file read; the caller's hard stop is 60 seconds |
+| Directory entries, one counter | 2,000,000 (`SweepLimits::max_entries`), counted from the call |
+| Names read from one directory page | 50,000 (`max_dir_entries`) |
 | Depth from each kind's own root | 32; 8 for Python; at most 8 nested `node_modules` |
 | Rows per application folder | 3,000 |
 | Rows per kind | 20,000; 5,000 for native |
 | Rows and row text of the cycle | 20,000 rows and 3 MiB, a sixteenth of each budget kept for every walked kind (`SharedBudget`), so with four kinds walked one dense kind gets at most 13/16 |
 | One section | 20,000 rows and the report's byte budget, then cut |
 
-An on-demand action is a separate walk of one kind with its own 45 seconds and 400,000 entries.
+An on-demand action is a separate walk of one kind with its own 43 seconds of walking and 2,000,000 entries per slice.
 
 **Not built.** A count of devices with incomplete coverage on the component search, and the MCP and UI
 legs of the coverage filter (the REST filter ships; the MCP twin is a recorded exception).
@@ -1798,3 +1799,67 @@ the last cycle is published per device (`cycle_entries`, `cycle_ms`) and the sha
 is the gauge `yuzu_software_facet_devices_at_limit`, behind the warning alert
 `YuzuInventoryComponentCycleAtLimit`, which is the kill criterion for the daily collection. The
 reference is [The Daily Sync](../user-manual/daily-sync.md).
+
+## Update (2026-12-15) — components: the shared ordered walk, an operator root and a resumable pass
+
+**Names.** The plugin is `components` and its Java action is `java`, beside `native`, `python`, `node` and
+`sweep`. The facet is `components`, its switches are `components` and `components_<java|python|node|native>`,
+its status tokens are `<os>:components:<cause>` and its cost tags are `yuzu.plugin.components.*`. The Updates
+above carry the names they were written under.
+
+**The walk (Decision 4).** Every action walks with the ordered walk of `agents/shared/fs_walk.hpp`
+(ADR-3013): depth first, the names of a directory in byte order, each directory listed at most once per call.
+The plugin keeps its four kinds' rules (roots, candidate names, pruned trees, depth, row quotas) and their
+readers outside the walker, and a candidate is read as the walk finds it. What the walk holds is the listing of
+each directory on the path to where it is, at most 48 MiB, so a listing past that is a `memory_cap` gap; a
+directory over 50,000 names is read page by page, with the deadline asked inside a page; a directory on
+another device than an operator root is an `other_device` gap; a directory replaced during a read is
+`dir_changed`; the text of the rows a kind holds is bounded in bytes (`budget_row_bytes`: 8 MiB for an
+on-demand action, a share of 3 MiB for `sweep`). The completeness rule is unchanged in kind: a gap, a cut or
+a refused read is a cause on the status row of each kind that was searching there, and the places are named
+by `gap` rows (1,000 at most in a slice, then `gaps_dropped`).
+
+**Bounds, per slice.** 2,000,000 directory entries, and 43 seconds of walking inside a 45 second slice (the
+last 2 seconds build the answer), counted from the call, with the clock started before the roots are planned.
+The caller's hard stop is 60 seconds. These bounds end a slice, not a pass: the slice answers with the
+position and `slice_end`, and the next call resumes from it. Per slice: the directory entries, the walking
+time, the rows kept, the row text and the gap rows. Per pass, carried by the cursor: each kind's candidates
+against its cap, and the rows of the application folder the position lies inside (a Java archive's nested rows
+count, so over the slices of one pass a folder keeps the rows it would keep in one). A collection's slices are
+joined by the daily sync, which cuts the section at 20,000 rows (`cut=rows`).
+
+**An operator root (Decision 1).** The four on-demand actions take an optional `root`, one absolute directory
+read in place of their machine roots; `sweep` takes none and the daily collection passes none, so Decision 1's
+machine-scope rule holds for the collection and for every call without a `root`. A root is judged as text
+first, then on disk, and a root that is refused is a `constrained` answer with one cause and no rows:
+`root_invalid`, `root_refused` (a network mount or a path under one, a pseudo-filesystem path, a drive that is
+not fixed), `root_link`, `root_not_found`, `root_not_directory` or `root_unreadable`. The read stays on the
+root's device: a mount below it is refused by path when the run-start mount table names it, and otherwise its
+directory is opened, its device read and compared, and the directory is refused before one name of it is
+listed (`other_device`). Owner ruling 2026-12-14: a root adds no gate and no tier; what it reaches is what the
+action already returns (names, versions, paths, sizes and times, never content), under `Inventory` read. The
+root itself reaches any directory the agent can read, per-user installs included, and the answer names the
+directories it could not read (`gap` rows) and shows whether a path exists, is a directory and is readable
+(`root_not_found`, `root_not_directory`, `root_unreadable`). Putting `root` behind a gate or the rows in the
+Forensics tier is a security decision.
+
+**Continuation (ADR-3013 D4, D5 and D9).** A pass is the slices of one read. The cursor is a `cc1`
+token sealed under a key drawn once per agent process, bound to a hash of the plan (OS, action, kinds, roots or
+operator root, the refused mount lists and the limits that change a verdict), kept out of the execution
+record. Its seal and the request it was issued for (OS, action, kinds, operator root, limits) are checked
+before the slot is tried and before any boundary call; the full plan is checked
+after the targets are planned (the mount table is read, the roots are opened and the Python parents are listed first) and before the walk. A token that is not this process's or this request's, or whose plan the
+disk changed between two slices, answers `bad_cursor`. One walk runs at a time: a second call answers
+`walk_in_progress`, and a busy device (the file search's load signals, read before the slice and during it)
+answers `device_busy`; both are answered before the targets are planned, each with one status row and no rows.
+A slice the device's load ends after it began answers `device_busy` beside its rows, its coverage row and a
+cursor row. A pass is not a snapshot: the `coverage` row says `complete` only of a
+finished pass with no unread place in any slice. The daily sync drives the pass, at most 8 slices and 6 minutes
+for a collection, and an unfinished pass is partial (`<kind>=part`, `lim=1`): a later slice refused for
+`walk_in_progress`, `device_busy` or `bad_cursor`, or ended by the device's load, ends the collection that way
+and keeps the rows already gathered.
+
+**Not built.** A Windows directory call that does not return is not interrupted (#8498); the open and fstat of
+a directory on another device still happen before its enumeration is refused, and a refusal before the open
+is #8442; no bound on walk slices running at once spans plugins (ADR-3013 D5); and a slice keeps nothing
+between two calls, so a pass retraces the path to its position with one listing per level.

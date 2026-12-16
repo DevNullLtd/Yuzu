@@ -66,7 +66,7 @@ __declspec(allocate(".CRT$XCB"))
 #include "sync_source_installed_software.hpp" // ADR-0016 source #1
 #include "sync_source_app_perf.hpp"           // DEX app-perf-over-time B1 source
 #include "sync_source_device_ci.hpp"          // ADR-0016 device-CI inventory source
-#include "sync_source_software_licensing.hpp" // SLE (ADR-0024) software_licensing source
+#include "sync_source_software_licensing.hpp" // SLE (ADR-3018) software_licensing source
 #include "sync_source_app_usage.hpp"          // Wave 7 PR7.2 app_usage (last_used) source
 #include "dex_event.hpp" // SignalObservation -> GuaranteedStateEvent mapping (proto-aware)
 #include "dex_linux_proc.hpp" // A4 Linux heartbeat perf reads (parse_proc_stat / parse_commit_pct)
@@ -1354,6 +1354,7 @@ public:
         // restart, a restored snapshot - handing thousands of agents the same full journal
         // scan and token burst in the same second (C0 flip-checklist item 12).
         guardian_->set_maintenance_jitter(true);
+        guardian_->set_spark_fix_disabled(cfg_.spark_fix_disable); // before wire_spark_engine()
         // start_local() (the pre-network cached-rule re-arm) is DEFERRED until after
         // the SparkEngine is constructed, started, and wired below (ADR-0021 rung
         // 7.7a): wire_spark_engine() must run before start_local() (the header
@@ -2932,7 +2933,7 @@ public:
                     // Optional sixth device_ci plugin: san_inventory (fc_hba / iscsi
                     // sections). Absent -> those sections report plugin_not_loaded.
                     const YuzuPluginDescriptor* san_descriptor = nullptr;
-                    // SLE (ADR-0024): the software_licensing source's backing plugin.
+                    // SLE (ADR-3018): the software_licensing source's backing plugin.
                     const YuzuPluginDescriptor* license_descriptor = nullptr;
                     // Wave 7 PR7.2: the app_usage source's backing plugin (last-used
                     // state, read-only over Echo's usage_daily fold).
@@ -3071,7 +3072,7 @@ public:
                                                                    diskact_descriptor,
                                                                    san_descriptor,
                                                                    collector_workers_));
-                        // SLE (ADR-0024): detected software licences. Idles when the
+                        // SLE (ADR-3018): detected software licences. Idles when the
                         // license_scan plugin isn't loaded (null descriptor). The
                         // per-user user_ref knob (Decision 11) and its persisted
                         // k_agent (roadmap R16, `license_scan` KvStore namespace) are
@@ -3289,6 +3290,7 @@ public:
                             kHbGuardianSparkHealth,
                             kHbGuardianSparkFaults,
                             kHbGuardianBaseline,
+                            kHbGuardianSparkFix,
                             kHbGuardianGroupCount
                         };
                         std::array<std::uint64_t, kHbGuardianGroupCount> hb_guardian_failures{};
@@ -3742,6 +3744,15 @@ public:
                                                       "Guardian heartbeat Spark fault counters "
                                                       "failed (the fault tags were skipped this "
                                                       "tick)");
+                              }
+                              // #10159, its own try: the fix path's switch and lost reports.
+                              try {
+                                  yuzu::agent::emit_guardian_spark_fix_tags(
+                                      tags, guardian_->spark_fix_stats());
+                              } catch (...) {
+                                  hb_guardian_contain(kHbGuardianSparkFix,
+                                                      "Guardian heartbeat Spark fix path tags "
+                                                      "failed (they were skipped this tick)");
                               }
                               // Group D2 (after D, its own try so it can neither drop an older
                               // tag nor be dropped by one): #4045, the Spark baseline-persist

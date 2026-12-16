@@ -10,6 +10,7 @@
 #include "certificates_discover.hpp"
 #include "protocols_model.hpp"
 #include "protocols_parsers_tls.hpp"
+#include "secret_wipe_probe.hpp"
 
 #include <cert_rows.hpp>
 
@@ -197,71 +198,55 @@ TEST_CASE("protocols model: a sink that answers false stops the emitter at once"
     CHECK(out.rows() == 0);
 }
 
-TEST_CASE("protocols model: wipe empties a buffer, also when the scope that held it ends by an exception",
-          "[protocols][model]") {
+TEST_CASE("protocols model: wipe empties a text buffer", "[protocols][model]") {
     std::string s(64, 'k');
     detail::wipe(s);
     CHECK(s.empty());
-
-    std::string t = "secret";
-    try {
-        const detail::WipeOnExit guard{t};
-        throw std::runtime_error("a parser threw");
-    } catch (const std::runtime_error&) {
-    }
-    CHECK(t.empty());
 }
 
-TEST_CASE("protocols model: the objects guard empties every object's DER on a normal exit and on a throw",
-          "[protocols][model]") {
-    // the production type: parse_cert_file's FileObject, whose DER is a byte vector
+TEST_CASE("protocols model: a parsed object's DER is a wiping block, wiped when the object goes, a throw included",
+          "[protocols][model][wipe]") {
     using Obj = yuzu::certificates_discover::FileObject;
-    std::vector<Obj> objects(3);
-    objects[0].der.assign(48, 'k');
-    objects[1].der.assign({'s', 'h', 'o', 'r', 't'});
+    const yuzu::test::WipeProbe probe;
+    const void* normal = nullptr;
+    std::size_t normal_cap = 0;
     {
-        const detail::WipeObjectsOnExit guard{objects};
-        CHECK(objects[0].der.size() == 48); // wiped at the end of the scope, not at its start
+        std::vector<Obj> objects(2);
+        yuzu::certificates_discover::assign_der(objects[0], std::string(48, 'k'));
+        CHECK(objects[0].der.size() == 48); // wiped when the objects go, not before
+        normal = objects[0].der.data();
+        normal_cap = objects[0].der.capacity();
+        CHECK(yuzu::test::WipeProbe::records_of(normal).empty());
     }
-    for (const auto& o : objects)
-        CHECK(o.der.empty());
-
-    std::vector<Obj> again(2);
-    again[0].der.assign(6, 's');
-    again[1].der.assign(4, 'm');
+    CHECK(yuzu::test::WipeProbe::wiped_once(normal, normal_cap));
+    const void* thrown = nullptr;
+    std::size_t thrown_cap = 0;
     try {
-        const detail::WipeObjectsOnExit guard{again};
+        std::vector<Obj> again(1);
+        yuzu::certificates_discover::assign_der(again[0], std::string(32, 's'));
+        thrown = again[0].der.data();
+        thrown_cap = again[0].der.capacity();
         throw std::runtime_error("a decoder threw mid-loop");
     } catch (const std::runtime_error&) {
     }
-    for (const auto& o : again)
-        CHECK(o.der.empty());
+    CHECK(yuzu::test::WipeProbe::wiped_once(thrown, thrown_cap));
 }
 
-TEST_CASE("protocols model: the byte-buffer wipe zeroes the whole capacity, spare bytes included", "[protocols][model]") {
-    std::vector<unsigned char> v(64, 'k');
-    v.resize(5); // the other 59 bytes stay in the allocation, still holding 'k'
-    const unsigned char* const kept = v.data();
-    const auto capacity = v.capacity();
-    REQUIRE(capacity >= 64);
-    detail::wipe(v);
-    CHECK(v.empty());
-    CHECK(v.data() == kept); // the allocation is the same one: the bytes below are the ones that held the key
-    for (std::size_t i = 0; i < capacity; ++i)
-        CHECK(kept[i] == 0);
-}
-
-TEST_CASE("protocols model: the objects guard zeroes the DER bytes themselves, not only its length", "[protocols][model]") {
-    using Obj = yuzu::certificates_discover::FileObject;
-    std::vector<Obj> objects(1);
-    objects[0].der.assign(32, 'k');
-    const unsigned char* const kept = objects[0].der.data();
+TEST_CASE("protocols model: a retained byte buffer wipes the whole capacity, spare bytes included",
+          "[protocols][model][wipe]") {
+    const yuzu::test::WipeProbe probe;
+    unsigned char* block = nullptr;
+    std::size_t capacity = 0;
     {
-        const detail::WipeObjectsOnExit guard{objects};
+        yuzu::shared::SecretOctets v;
+        v.reserve(64);
+        const std::array<unsigned char, 5> key{'k', 'k', 'k', 'k', 'k'};
+        v.append(std::span<const unsigned char>(key)); // the other bytes of the block stay in the allocation
+        block = v.data();
+        capacity = v.capacity();
+        REQUIRE(capacity >= 64);
     }
-    REQUIRE(objects[0].der.data() == kept);
-    for (std::size_t i = 0; i < 32; ++i)
-        CHECK(kept[i] == 0);
+    CHECK(yuzu::test::WipeProbe::wiped_once(block, capacity));
 }
 
 TEST_CASE("protocols model: an allow-list matches keys case-insensitively and nothing else", "[protocols][model]") {
@@ -694,6 +679,47 @@ TEST_CASE("protocols tls: each crypto-policies back-end that carries TLS setting
                                     ctx("linux.crypto_policies", "crypto-policies", "/etc/crypto-policies/back-ends/java.config"), out));
     });
     CHECK(jv.rows.size() == 1);
+}
+
+TEST_CASE("protocols tls: the two name-copying parsers emit what an administrator chose as a name, and no more, bounded",
+          "[protocols][tls][secrets]") {
+    // crypto-policies: the first meaningful line is the name; a later line, whatever it holds, reaches no row
+    const auto policy = run([&](Emitter& out) {
+        REQUIRE(parse_crypto_policy_name("# note\nFIPS:OSPP\nkey=/etc/ssl/private/server.p12\n",
+                                         ctx("linux.crypto_policies", "crypto-policies", "/etc/crypto-policies/config"), "policy", out));
+    });
+    REQUIRE(policy.rows.size() == 1);
+    CHECK(as_setting(policy.rows[0]).value == "FIPS:OSPP");
+    CHECK(as_setting(policy.rows[0]).key == "policy");
+    // GnuTLS: every [priorities] key with its value; a key of any other section that is not allow-listed reaches no row
+    const auto gnu = run([&](Emitter& out) {
+        REQUIRE(parse_gnutls_config("[priorities]\nSYSTEM=NONE:+VERS-TLS1.2\nSite-Choice=NORMAL:-VERS-SSL3.0\n"
+                                    "[global]\ntrust = /etc/ssl/private/ca.p12\n[overrides]\npassword = x\n",
+                                    ctx("linux.crypto_policies", "crypto-policies", "/etc/crypto-policies/back-ends/gnutls.config"),
+                                    "crypto_policies.gnutls", out));
+    });
+    REQUIRE(gnu.rows.size() == 2);
+    CHECK(as_setting(gnu.rows[0]).key == "system");
+    CHECK(as_setting(gnu.rows[1]).key == "site-choice");
+    CHECK(as_setting(gnu.rows[1]).value == "NORMAL:-VERS-SSL3.0");
+    // both are bounded like every value: over kMaxProtoValueBytes the text is dashed with its length and the source is partial
+    const std::string big(kMaxProtoValueBytes + 10, 'A');
+    const auto big_policy = run([&](Emitter& out) {
+        REQUIRE(parse_crypto_policy_name(big + "\n", ctx("linux.crypto_policies", "crypto-policies", "/etc/crypto-policies/config"), "policy", out));
+    });
+    REQUIRE(big_policy.rows.size() == 1);
+    CHECK(as_setting(big_policy.rows[0]).value == "-");
+    CHECK(big_policy.end.state == CoverageState::partial);
+    CHECK(big_policy.end.reason == reason::value_over_bound);
+    const auto big_gnu = run([&](Emitter& out) {
+        REQUIRE(parse_gnutls_config("[priorities]\nSYSTEM=" + big + "\n",
+                                    ctx("linux.crypto_policies", "crypto-policies", "/etc/crypto-policies/back-ends/gnutls.config"),
+                                    "crypto_policies.gnutls", out));
+    });
+    REQUIRE(big_gnu.rows.size() == 1);
+    CHECK(as_setting(big_gnu.rows[0]).value == "-");
+    CHECK(big_gnu.end.state == CoverageState::partial);
+    CHECK(big_gnu.end.reason == reason::value_over_bound);
 }
 
 TEST_CASE("protocols tls: GnuTLS overrides keep only their allow-listed keys", "[protocols][tls]") {

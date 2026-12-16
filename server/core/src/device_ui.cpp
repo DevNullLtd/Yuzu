@@ -37,10 +37,12 @@ namespace {
 
 std::string esc(const std::string& s) { return html_escape(s); }
 
-// raw column name -> display header text, for render_device_live_generic's <th>.
-// Backs the round-3 item 11 "physical-kit" kinds only; an unrecognised key falls
-// back to itself unchanged — never crash on a column a future kind introduces.
-std::string column_label(const std::string& raw) {
+} // namespace
+
+// raw column name -> display header text, for render_device_live_generic's <th> and for the
+// Hardware record's stored-section tables (hardware_ui.cpp). An unrecognised key falls back to
+// itself unchanged — never crash on a column a future kind introduces.
+std::string device_column_label(const std::string& raw) {
     static const std::unordered_map<std::string, std::string> kLabels{
         {"index", "#"},
         {"model", "Model"},
@@ -86,10 +88,32 @@ std::string column_label(const std::string& raw) {
         {"security", "Security"},
         {"bssid", "BSSID"},
         {"interface_or_channel", "Interface / channel"},
+        {"idx", "#"},
+        {"socket_designation", "Socket"},
+        {"stepping", "Stepping"},
+        {"manufacturer", "Manufacturer"},
+        {"part_number", "Part number"},
+        {"serial", "Serial"},
+        {"total_mb", "Total (MB)"},
+        {"source", "Source"},
+        {"disk", "Disk"},
+        {"partition", "Partition"},
+        {"size_bytes", "Size (bytes)"},
+        {"topo_kind", "Kind"},
+        {"uuid", "UUID"},
+        {"members", "Members"},
+        {"port_wwn", "Port WWN"},
+        {"node_wwn", "Node WWN"},
+        {"driver", "Driver"},
+        {"initiator_name", "Initiator"},
+        {"target", "Target"},
+        {"portal", "Portal"},
     };
     const auto it = kLabels.find(raw);
     return it == kLabels.end() ? raw : it->second;
 }
+
+namespace {
 
 std::string url_encode(const std::string& s) {
     static const char* kHex = "0123456789ABCDEF";
@@ -972,7 +996,7 @@ std::string render_device_live_generic(const std::vector<std::string>& columns,
         return "<div class=\"gp-note\">Not available on this platform, or the table is empty.</div>";
     const std::string colspan = std::to_string(columns.size());
     std::string h = "<table class=\"ls-tbl\"><thead><tr>";
-    for (const auto& c : columns) h += "<th>" + esc(column_label(c)) + "</th>";
+    for (const auto& c : columns) h += "<th>" + esc(device_column_label(c)) + "</th>";
     h += "</tr></thead><tbody>";
     for (const auto& row : rows) {
         h += "<tr>";

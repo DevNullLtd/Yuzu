@@ -8,11 +8,14 @@
 #include "api_token_model.hpp" // #2146 Batch B4: shared REST+MCP API-token JSON builders
 #include "api_token_store.hpp"
 #include "approval_manager.hpp"
+#include "approval_read_admission.hpp" // ApprovalReadProbeFn (#4654 R8)
+#include "approval_read_tier.hpp" // ApprovalTierFn (#4654)
 #include "audit_store.hpp"
 #include "auth_routes.hpp" // #4037: ListReadGate — get_guardian_status's require_list_read confinement seam
 #include "authz_gates.hpp" // #3290 Phase 2: authz::FleetReadGate — query_installed_software's real confinement seam
 #include "guardian_push_intent.hpp" // #5718: PushIntentFn -- GuardianPushFn's fourth parameter
 #include "mcp_tool_deps.hpp" // ToolDeps: provider closures a registry handler may reach
+#include "hardware_actions_model.hpp" // HwActionSources: the list_device_actions providers
 #include "authz_model.hpp" // #1788: VisibleSet — MCP dispatch confinement (in_scope/filter_to_scope)
 #include "ca_routes.hpp" // IssueCodeSigningFn/CodeSigningIssuance (free at yuzu::server scope, unlike
                          // CaRoutes::PublishCrlFn below) — reused verbatim by issue_code_signing_cert
@@ -113,7 +116,7 @@ class HttpRouteSink; // #2542 PR-6: register_routes(HttpRouteSink&, ...) overloa
 class SoftwareInventoryStore; // typed daily-sync software store (ADR-0016)
 class SoftwareLifecycleStore; // SAM-29: lifecycle-rule twins (list/import/delete_software_lifecycle_rules)
 class ProductRegistryStore;  // SAM-29: normalisation curation twins
-class SoftwareLicensingStore; // ADR-0024 discovery store (query_software_licenses)
+class SoftwareLicensingStore; // ADR-3018 discovery store (query_software_licenses)
 class AppUsageStore; // wave 7 PR7.2 app-usage projection (get_agent_app_usage)
 // EnginePrincipalStore backs BOTH the PR 4.2 role-assignment MCP twins
 // (assign_engine_role/unassign_engine_role/list_engine_roles) AND the PR 4.3
@@ -703,6 +706,20 @@ public:
         forensics_visibility_fn_ = std::move(fn);
     }
 
+    /// #4654 - the request-level `Approval:Approve` answer behind the approval READ TIER of
+    /// `list_pending_approvals` (`approval_read_tier.hpp`); read live per request. Unset is NOT
+    /// permissive and NOT restrictive: the tool answers an internal error with no rows, never a
+    /// silently full or reduced list.
+    void set_approval_tier_fn(ApprovalTierFn fn) { approval_tier_fn_ = std::move(fn); }
+
+    /// #4654 R8/R8a - the non-auditing `Approval:Read` answer behind OWNER ADMISSION on
+    /// `list_pending_approvals` and `get_pending_approval_count` (`approval_read_admission.hpp`);
+    /// read live per request. Unset turns owner admission OFF: both tools behave as they did before
+    /// it existed, and it never admits anyone.
+    void set_approval_read_probe_fn(ApprovalReadProbeFn fn) {
+        approval_read_probe_fn_ = std::move(fn);
+    }
+
     /// The provider closures a registry tool handler may reach (mcp_tool_deps.hpp),
     /// passed to every registry handler as `ctx.deps`. The SAME closure instances
     /// `HardwareRoutes::Deps` receives, wired beside `set_fleet_read_fn` in the
@@ -711,6 +728,16 @@ public:
     /// as this McpServer, which outlives every request. Unset leaves every closure
     /// empty and the handlers answer an internal error.
     void set_tool_deps(ToolDeps deps) { tool_deps_ = std::move(deps); }
+
+    /// `list_device_actions`: the SAME catalogue providers the Actions lens and
+    /// `GET /api/v1/hardware/{id}/actions` are built from (server.cpp passes the same closure
+    /// objects), plus the same definition-parameter rule. Set once before `build_handler`. An
+    /// unset `actions_fn` makes the tool answer an internal error, never an empty list; an unset
+    /// rule omits the definition-derived parameters for every caller.
+    void set_hardware_action_sources(HwActionSources sources, HwDefinitionReadFn definition_read_fn) {
+        hw_action_sources_ = std::move(sources);
+        hw_definition_read_fn_ = std::move(definition_read_fn);
+    }
 
     /// #4037 — the injected-callback twin of `AuthRoutes::require_list_read`
     /// (ADR-0017), backing `get_guardian_status`'s real confinement and
@@ -1148,7 +1175,7 @@ public:
                             // caller has not wired the flag in, not the production posture.
                             const bool* mcp_streamed_post_enabled = nullptr,
                             std::vector<std::string> allowed_origins = {},
-                            // ADR-0024: backs the query_software_licenses discovery read
+                            // ADR-3018: backs the query_software_licenses discovery read
                             // (the MCP twin of GET /api/v1/sle/agents/{id}).
                             SoftwareLicensingStore* software_licensing_store = nullptr,
                             // PR 4.2 (design §4.1): backs assign_engine_role /
@@ -1541,8 +1568,13 @@ private:
     FleetReadFn fleet_read_fn_;
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990 - see set_forensics_plugin_set
     ForensicsVisibilityFn forensics_visibility_fn_;         // #4990 - see set_forensics_visibility_fn
+    ApprovalTierFn approval_tier_fn_;                       // #4654 - see set_approval_tier_fn
+    ApprovalReadProbeFn approval_read_probe_fn_;            // #4654 R8 - see set_approval_read_probe_fn
     // See set_tool_deps above; `&tool_deps_` is ToolCallContext::deps.
     ToolDeps tool_deps_;
+    // See set_hardware_action_sources above.
+    HwActionSources hw_action_sources_;
+    HwDefinitionReadFn hw_definition_read_fn_;
     // #4037 — see set_list_read_fn above.
     ListReadFn list_read_fn_;
     // #4036 (api-parity Batch A) — see set_preflight_run_store above.

@@ -201,6 +201,8 @@ the paged shape and the export mode is recorded here rather than as a separate r
 
 **Fleet application usage twin (`get_dex_apps_usage`).** `GET /api/v1/dex/apps/usage` (for each application on the Apps list: the devices that ran it, its run time and launches over a 30-day basis and its crashes and hangs per hour of use, in the cells of a chosen slice) has the MCP twin `get_dex_apps_usage`. Both call one `DexApi::apps_usage` read and one serializer (`dex_apps_usage_json`), so the body is the same. A row keyed on a `/api/v1` route may only be an `exception:` row, which would be false for a route that has a twin, so the earlier `exception:#8096` row and its pin in `STRICT_EXCEPTION_PINS` are removed. The pair is ledgered through the Apps tab Usage view row, `get.fragments-dex-apps-usage` (`GET /fragments/dex/apps/usage`), whose REST twin is the route and whose MCP twin is the tool. Its permission shape differs from a single-gate tool: the declared pair is `GuaranteedState:Read` (the REST route's first gate, which the generic tier, approval and service-scope checks act on) and the handler then also requires `Forensics:Read`, as the route does; see the 2026-11-21 entry of `docs/adr/1005-headless-platform-use-case-engines.md`.
 
+**Known asymmetry on the generic inventory reads.** `GET /api/v1/inventory/tables` (`list_inventory_tables`), `GET /api/v1/inventory/{agent_id}/{plugin}` (`get_agent_inventory`) and `POST /api/v1/inventory/query` (`query_inventory`) read one store through one shared model and gate, but the surfaces differ in four recorded ways. The MCP result carries `scope_basis` `authority_scoped` for a management-group-confined caller and the REST bodies do not; the MCP results are one object (`results` or `tables`) where the REST bodies are the A4 envelope with `data` and `pagination`; `get_agent_inventory` pages the rows of one device (all its plugins, or one with `plugin`) where the REST route returns the single record of one device and plugin, and a device outside the caller's scope is an empty `results` on MCP and `404` on REST; and a permission lookup that cannot be read is the gate's own `503` with `retry_after_ms` on both, while a degraded store read is a JSON-RPC `-32603` with `retry_after_ms` on MCP and `503` with `retry_after_ms` on REST. `POST /api/v1/inventory/evaluate` has no MCP twin of its own (the MCP tool `create_result_set_from_inventory_query` runs the same evaluator). The legacy `/api/inventory/*` routes keep their frozen shapes and take no `offset`. The rows stay as they are; the gap is recorded here and tracked by `#2146` (revisit by 2027-03-31, a placeholder date, not a decision).
+
 **Known asymmetry on the audit pair.** `GET /api/v1/audit` and `query_audit_log` share one row set, but the MCP tool also publishes `has_more` and refuses a string filter over 1024 characters; the REST route does neither (a short page is its last page, and its filters are unbounded). The row stays `twinned`; the gap is recorded here and tracked by `#5887` (revisit by 2026-11-15).
 
 **Known asymmetry on the dashboard API-token pair.** `POST /api/settings/api-tokens` and `DELETE /api/settings/api-tokens/{id}` apply the same permission, MFA step-up, store-availability, tier/TTL and ownership rules as `POST /api/v1/tokens` and `DELETE /api/v1/tokens/{id}`. They differ in being narrower or in shape: the form has no `scope_service` (no service-scoped minting) and takes `ttl_hours` where the REST route takes `expires_at`; its audit rows are written through `AuditStore::log` and carry no user-agent, principal-class or session-id stamp; and MCP `create_api_token` has no step-up, by design (an MCP-tier token is required, with approval at the supervised tier). The rows stay `twinned`. The Settings page cannot yet prompt for the step-up code, so an MFA-enrolled operator whose proof has expired is refused, sees only the error toast "MFA step-up required" (no prompt) and must re-authenticate.
@@ -220,13 +222,15 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 
 **File search job routes and their MCP twins.** `POST /api/v1/file-search/jobs`, `GET /api/v1/file-search/jobs/{id}`, `POST /api/v1/file-search/jobs/{id}/cancel` and `GET /api/v1/file-search/jobs/{id}/results` are twinned by the MCP tools `create_file_search_job`, `get_file_search_job`, `cancel_file_search_job` and `get_file_search_job_results`, which call the same ports as the routes (#10065). The 2026-12-11 entry of `docs/adr/1005-headless-platform-use-case-engines.md` removes their four exception rows and records where the tools' gates differ from the routes'.
 
+**Execution target list route and its MCP twin.** `GET /api/v1/executions/{id}/targets` (one page of a run's recorded target list, including the devices the dispatch never reached) is twinned by the MCP tool `get_execution_targets`, which reads through `ExecutionTracker::get_targets_checked`, admits through `execution_targets_visible` and builds its body with the route's builder. A twinned v1 route carries no ledger row. The 2026-12-15 entry of `docs/adr/1005-headless-platform-use-case-engines.md` removes its exception row and records where the tool differs from the route.
+
 ## Summary
 
 <!-- BEGIN GENERATED: check-api-parity.py - do not hand-edit; regenerate with `python3 scripts/ci/check-api-parity.py --render-doc` and splice between these markers -->
 
 | Domain | Rows | Twinned | Untwinned |
 |---|---:|---:|---:|
-| devices | 24 | 15 | 9 |
+| devices | 24 | 16 | 8 |
 | inventory | 6 | 5 | 1 |
 | dex | 32 | 25 | 7 |
 | guardian | 18 | 12 | 6 |
@@ -249,12 +253,12 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | ota | 15 | 1 | 14 |
 | enrollment | 21 | 4 | 17 |
 | crypto | 5 | 5 | 0 |
-| other | 82 | 34 | 48 |
-| **Total** | **355** | **163** | **192** |
+| other | 82 | 37 | 45 |
+| **Total** | **355** | **167** | **188** |
 
-Registered `/api/vN/*` routes: 319. OpenAPI `paths` entries: 318. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 261.
+Registered `/api/vN/*` routes: 321. OpenAPI `paths` entries: 320. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 263.
 
-Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 192. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 66.
+Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 188. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 62.
 
 <!-- END GENERATED -->
 

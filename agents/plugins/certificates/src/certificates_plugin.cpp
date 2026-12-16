@@ -134,6 +134,7 @@ using namespace yuzu::certificates_linux;
 // builds it (the Windows leg links libcrypto for the same extractor).
 #include "certificates_contained.hpp"
 #include "certificates_discover.hpp"
+#include "certificates_file_leg.hpp" // the walker leg the `walk` action keeps between slices
 #include "protocols_action.hpp" // the `protocols` action (ADR-3010): its driver, over the three OS shells
 #include "certificates_scan.hpp" // the `scan` action: its candidate rule, readers and per-OS plan
 #include "certificates_ssh_openpgp.hpp" // the decode seam: one decoder per object kind
@@ -2268,15 +2269,19 @@ bool delete_cert_macos(yuzu::CommandContext& ctx, std::string_view thumbprint,
 constexpr std::chrono::seconds kDiscoverActionBudget{60};
 
 /// The cursor key: drawn once for the process, and drawn again after a failed draw. Dispatches run on any thread,
-/// so the draw and every copy of the key sit under one lock; the key stays all zero (refused by the driver as
-/// `key_unavailable`) until a draw succeeds.
-yuzu::shared::sealed_token::Key discover_key() noexcept {
+/// so the draw and every copy of the key sit under one lock. A draw lands in a local SecretArray and is copied into
+/// the static only when it succeeded and is not all zero, so a failed or all-zero draw is zeroed by the local's
+/// destructor; the key stays all zero (refused by the driver as `key_unavailable`) until a draw succeeds.
+yuzu::shared::SecretArray<yuzu::shared::sealed_token::kKeyBytes> discover_key() noexcept {
     static std::mutex mu;
-    static yuzu::shared::sealed_token::Key key{}; // never destroyed before the last use: a static of the plugin image
+    static yuzu::shared::SecretArray<yuzu::shared::sealed_token::kKeyBytes> key{}; // a static of the plugin image
     const std::lock_guard lock(mu);
-    if (!yuzu::shared::sealed_token::key_is_set(key) &&
-        (RAND_bytes(key.data(), static_cast<int>(key.size())) != 1 || !yuzu::shared::sealed_token::key_is_set(key)))
-        key = {}; // a failed or all-zero draw is no key: never seal under it
+    if (!yuzu::shared::sealed_token::key_is_set(key.value)) {
+        yuzu::shared::SecretArray<yuzu::shared::sealed_token::kKeyBytes> drawn{};
+        if (RAND_bytes(drawn.value.data(), static_cast<int>(drawn.value.size())) == 1 &&
+            yuzu::shared::sealed_token::key_is_set(drawn.value))
+            key.value = drawn.value;
+    }
     return key;
 }
 
@@ -2369,6 +2374,13 @@ int run_slice_action(YuzuPluginContext* plugin_ctx, yuzu::CommandContext& ctx, y
     return cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
 }
 
+/// The one walk slot: a second call, or shutdown, takes it or answers busy. The walker leg kept between slices
+/// (cd::walk_held_leg) is touched only by whoever holds it.
+std::mutex& walk_slot() {
+    static std::mutex slot;
+    return slot;
+}
+
 /// One slice of `walk` (ADR-3010 D12): the same driver, cursor key and rows, over the stages of certificates_walk.hpp
 /// (discover's plan, scan's plan, the notes, the disks) under its own cursor label. One walk runs at a time per
 /// device: a second call, or a busy device, answers `busy` with the cursor it was given before any plan is built. The
@@ -2381,8 +2393,18 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
     namespace fsr = yuzu::shared::file_search;
     const cd::Request req = cd::parse_request([&](std::string_view name) { return std::string(params.get(name)); },
                                               std::span<const std::string_view>(cw::kWalkSourceKinds));
-    static std::mutex slot;
-    return cw::with_walk_slot(slot, [&](bool in_progress) {
+    return cw::with_walk_slot(walk_slot(), [&](bool in_progress) {
+        // A held leg is released by the first call that finds it expired, by one that starts a new pass, by a slice that
+        // does not continue the pass and at shutdown; on POSIX a plan change (the key it was built for) releases it
+        // too. The Windows legs are one set under one key, so there a changed plan is a refused cursor, which ends the
+        // call with `invalid`.
+        cd::HeldLeg& held = cd::walk_held_leg();
+        // the guard drops the leg at its construction when this call must release it, and again at the end of the
+        // call unless a slice left a pass to continue: a refused cursor or a failed slice drops it
+        cd::HeldLegRelease release(held, !in_progress,
+                                   cd::release_before_slice(in_progress, req.cursor.empty(), [&held] {
+                                       return held.expired(cd::HeldLeg::Clock::now());
+                                   }));
 #if defined(__APPLE__)
         const yuzu::shared::DatalessMaterializationOff dataless;
         const bool view_ok = dataless.engaged();
@@ -2420,12 +2442,18 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
         env.decode = yuzu::certificates_ssh_openpgp::decode_object;
         env.cursor = cw::kWalkCursor;
         env.busy_reason = [&] { return cw::walk_busy(in_progress, [&] { return load.precheck(sleep); }); };
+        // one read of the disks per slice, shared by the scan stage (which judges the same Windows ProfileList) and the volume stage
+        const cw::VolumesFn volumes = cw::read_once([] { return cw::read_walk_volumes(); });
         env.stages = cw::walk_stages(
             walk, [&walk] { return cd::build_platform_plan(walk.platform); },
-            [&walk] { return yuzu::certificates_scan::build_scan_plan(walk.platform, nullptr); }, // the walk names no secret
-            [] { return cw::read_walk_volumes(); },
+            [&walk, volumes] { // the walk names no secret
+                return yuzu::certificates_scan::build_scan_plan(walk.platform, nullptr, [volumes] { return volumes().windows; });
+            },
+            volumes,
             [](const cw::WalkUnit& unit, const std::function<bool()>& unit_stop) { return cw::make_walk_leg(unit, unit_stop); });
-        return cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
+        const cd::SliceResult result = cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); });
+        release.settle(result.status);
+        return result.exit_code;
     });
 }
 
@@ -2611,10 +2639,12 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          ".ssh and .gnupg are read by file name when root or the user's own account owns the file with one link, "
          "and every other root reads a directory with either name by the same file names, under the same rule with "
          "the owner of the file's own directory, so a certificate file there is not opened; "
-         "keystore passwords tried on a machine root: the secret the dispatch names by "
-         "reference (keystore_secret_ref) when one is delivered, then none, empty and the Java default, and on a "
-         "per-user profile root only none, empty and the Java default; the certificates of the code signature of a "
-         "PE or Mach-O image (a .exe, .dll, .sys, .ocx, .cpl, .efi, .mui or .dylib name whose first 64 KiB are an "
+         "keystore passwords tried in a machine directory: the secret the dispatch names by "
+         "reference (keystore_secret_ref) when one is delivered, then none, empty and the Java default, and in a "
+         "user directory (a home wherever it sits, a service account's included) only none, empty and the Java "
+         "default, and an /etc/passwd that is not read in full leaves no machine directory; the certificates of the "
+         "code signature of a PE or Mach-O image (a .exe, .dll, .sys, .ocx, .cpl, .efi, .mui or .dylib name whose "
+         "first 64 KiB are an "
          "image header; only the headers and the signature region are read, each region twice) and of a .cat "
          "catalogue are reported with their role and are never verified; a JWK or JWKS file yields public keys "
          "only and a file with a private member yields nothing; a configuration or provisioning profile yields its "
@@ -2749,7 +2779,12 @@ public:
         return {};
     }
     // `ctx_` is left alone: a write here would race an `execute` still running on a pool thread.
-    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {}
+    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {
+        // Only the slot's holder may touch the leg. A walk still running owns it and the leg ends with the process.
+        const std::unique_lock<std::mutex> lock(walk_slot(), std::try_to_lock);
+        const yuzu::certificates_discover::HeldLegRelease release(yuzu::certificates_discover::walk_held_leg(),
+                                                                  lock.owns_lock());
+    }
 
     int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
 

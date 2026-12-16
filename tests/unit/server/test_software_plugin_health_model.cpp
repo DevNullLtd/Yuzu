@@ -22,7 +22,7 @@ TEST_CASE("plugin_health_json: shares, plugin name and null denominators",
                                                       {"oversize", 1}, {"not_collected", 10}});
     a.slowest.push_back({"agent-1", 900});
     a.slowest.push_back({"agent-2", 800});
-    const FacetHealth empty = make("component_inventory", {});
+    const FacetHealth empty = make("components", {});
 
     const auto j = sph::plugin_health_json({a, empty}, {{"agent-1", "host-1"}}, 1234, "");
     REQUIRE(j["as_of"] == 1234);
@@ -39,7 +39,7 @@ TEST_CASE("plugin_health_json: shares, plugin name and null denominators",
     CHECK(f0["slowest"][1]["hostname"].is_null());
 
     const auto& f1 = j["facets"][1];
-    CHECK(f1["plugin"] == "component_inventory");
+    CHECK(f1["plugin"] == "components");
     CHECK(f1["collecting"] == 0);
     CHECK(f1["timeout_share"].is_null());
     CHECK(f1["failing_share"].is_null());
@@ -79,19 +79,19 @@ TEST_CASE("publish_facet_health_gauges: devices_at_limit is its own per-facet fa
           "the plugin-health JSON does not carry it",
           "[software_plugin_health][model]") {
     yuzu::MetricsRegistry m;
-    FacetHealth a = make("component_inventory", {{"full", 3}});
+    FacetHealth a = make("components", {{"full", 3}});
     a.devices_at_limit = 2;
     FacetHealth b = make("installed_software.dpkg", {{"full", 1}});
     sph::publish_facet_health_gauges(m, {a, b});
     auto text = m.serialize();
-    CHECK(text.find("yuzu_software_facet_devices_at_limit{facet=\"component_inventory\"} 2") !=
+    CHECK(text.find("yuzu_software_facet_devices_at_limit{facet=\"components\"} 2") !=
           std::string::npos);
     CHECK(text.find("yuzu_software_facet_devices_at_limit{facet=\"installed_software.dpkg\"} 0") !=
           std::string::npos);
 
     sph::publish_facet_health_gauges(m, {b});
     text = m.serialize();
-    CHECK(text.find("yuzu_software_facet_devices_at_limit{facet=\"component_inventory\"}") ==
+    CHECK(text.find("yuzu_software_facet_devices_at_limit{facet=\"components\"}") ==
           std::string::npos);
 
     // The JSON body is the same whatever the at-limit count.

@@ -77,8 +77,9 @@ constexpr std::string_view kResponses[] = {"query_responses", "aggregate_respons
 // #2146 batch B: cancel_execution and record_execution_rerun join the family - same securable
 // pair (Execution:Execute) as dispatch, but tracker-record-only: neither sends anything to a device.
 constexpr std::string_view kExecutionsAudit[] = {"get_execution_status", "get_execution_children",
-                                                 "list_executions", "query_audit_log",
-                                                 "cancel_execution", "record_execution_rerun"};
+                                                 "get_execution_targets", "list_executions",
+                                                 "query_audit_log", "cancel_execution",
+                                                 "record_execution_rerun"};
 constexpr std::string_view kInventory[] = {"query_inventory", "list_inventory_tables",
                                            "get_agent_inventory", "query_installed_software",
                                            "query_software_licenses", "get_agent_app_usage",
@@ -153,7 +154,10 @@ constexpr std::string_view kExecution[] = {"execute_instruction", "execute_instr
                                            "sync_hardware_software",
                                            "get_software_sync_status", // SAM-21
                                            "create_file_search_job", "get_file_search_job",
-                                           "cancel_file_search_job", "get_file_search_job_results"};
+                                           "cancel_file_search_job", "get_file_search_job_results",
+                                           // #2146: the read that names what a device can be
+                                           // asked to run; it dispatches nothing.
+                                           "list_device_actions"};
 constexpr std::string_view kRemediation[] = {"quarantine_device", "list_quarantined_devices"};
 // gap-matrix #10 (ADR-1005 A5 parity): issue_code_signing_cert joins the
 // family — same Security securable domain, same "Certificates" mental model.

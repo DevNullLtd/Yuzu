@@ -838,14 +838,14 @@ spec:
 
   result:
     # match|<path>|<size>
-    # network_mount_guard|unavailable   (only when the mount table could not be read in full)
+    # network_mount_guard|unavailable   (only when the mount table could not be read in full or, on Linux, has a row that does not parse)
     # truncated|<reason>|visited=N|hashed=N|skipped_unreadable=N|skipped_symlink=N|skipped_not_regular=N|skipped_oversize=N|skipped_network_mount=N   (only when something was skipped or the walk stopped early)
     # matches_found|<count>   (always last)
     columns:
       - name: row_kind
         type: string
         discriminator: true
-        description: 'Row shape discriminator (the wire row''s leading tag). Values: match (one per file whose SHA-256 equals the target), truncated (at most one, only when something was skipped or the walk stopped early), matches_found (exactly one, always last), network_mount_guard (at most one, after any match rows and ahead of the other two, only when the mount table could not be read in full). Only match rows are data rows to column matchers; the other kinds have a different field count and never match.'
+        description: 'Row shape discriminator (the wire row''s leading tag). Values: match (one per file whose SHA-256 equals the target), truncated (at most one, only when something was skipped or the walk stopped early), matches_found (exactly one, always last), network_mount_guard (at most one, after any match rows and ahead of the other two, only when the mount table could not be read in full or, on Linux, has a row that does not parse). Only match rows are data rows to column matchers; the other kinds have a different field count and never match.'
         values: [match, truncated, matches_found, network_mount_guard]
         example: match
         platforms: [windows, linux, darwin]
