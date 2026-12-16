@@ -360,7 +360,7 @@ could not resolve, so both of its probes failed); they were not used for any cla
      `yuzu_gw_upstream_circuit_transitions_total` and the victim's `/readyz` once a second, to see whether
      the breaker opens and a VIP ejects the node (finding 4); a later single run (`ws13-0-f3-dropped-upstream-100-agents.md`) partly did this (features on, churn, about 1.3 s sampling; a VIP ejection inferred, not sampled) and saw the breaker open at +14 s;
   3. a positive control for refusals: lower the gateway's register queue limit (`upstream_register_queue_max`)
-     until "the gateway is busy" is produced and appears in an agent log, then repeat a kill (finding 9); done once, on a single kill with a one-permit, no-queue gateway, in `ws13-0-refusal-positive-control.md`;
+     until "the gateway is busy" is produced and appears in an agent log, then repeat a kill (finding 9); done once, on a single kill with a one-permit (concurrency 1, queue 0) gateway, in `ws13-0-refusal-positive-control.md`;
   4. an H7 control that proves the management address was the only difference;
   5. a re-run of the early-harness runs on the corrected clock, to replace the corrections described above;
   6. the finding 10 experiment, with the management address on a node other than the victim, repeated

@@ -26,16 +26,17 @@ refusal reach the agent's log, in a form a search for "the gateway is busy" find
 - **Rig [measured].** The same 100-agent rig as the F2 and F3 records: server, Postgres, three clustered
   gateways, an HAProxy L4 VIP, CoreDNS and 100 real agents over TLS, on one host, image tag `s6-57f31114f8`.
   The agents were the ones left running with DEX, inventory and Spark enabled after the F3 run, and the rig had
-  been up for 28 hours with no fault active. At the start gateway-1 held 50 agents, gateway-2 held 50 and
+  been up for about 28 hours with no fault active [measured, `docker ps`]. At the start gateway-1 held 50 agents, gateway-2 held 50 and
   gateway-3 held none.
 - **Limits lowered on one gateway [measured].** Gateway-3 was recreated with a scratch copy of
   `deploy/docker/reference-gateway-sys.config` that adds `{upstream_register_concurrency, 1}` and
   `{upstream_register_queue_max, 0}`. The repository file was not edited, and the scratch copy is archived (see
   `ws13-0-run-data-archive.md`). The gateway's `yuzu_gw_upstream_permit_limit{class="register"}` read 1
   afterwards (the default is 48, with a wait queue of 10,000 [code,
-  `yuzu_gw_upstream_regulator.erl:154-156,315-326`]). With one permit and no queue, a `Register` that finds the
-  permit held is refused at once as `overloaded` [code, `yuzu_gw_upstream_regulator.erl` header, "The wait
-  queue"]. Gateways 1 and 2 kept their default limits.
+  `yuzu_gw_upstream_regulator.erl:154-156,315-326`]). With one permit and no queue, a `Register` that finds no
+  free permit is refused at once as `overloaded` [code, `yuzu_gw_upstream_regulator.erl:359-367`; the register
+  limit is shared with replay holders, so a held replay permit also counts as held, and an already-expired
+  caller is counted as `deadline` first]. Gateways 1 and 2 kept their default limits.
 - **Fault [measured].** One kill: `docker kill` of gateway-1 at 2026-12-16T00:11:31Z, with a 1 Hz sampler on
   gateways 2 and 3 started about 5 s earlier and run for 150 s after the kill. No iptables fault, no churn, no
   dispatch probes.
@@ -46,38 +47,64 @@ refusal reach the agent's log, in a form a search for "the gateway is busy" find
 ## Result
 
 - **Gateway-3 refused 54 registrations [measured].** Its `queue_full` counter for the register class rose from
-  0 to 54 (first seen about 17 s after the kill, flat from about 50 s after it, sampled about once a second);
+  0 to 54 (first seen about 9 s after the kill, flat from about 50 s after it, sampled about once a second);
   its `deadline` counter stayed 0. Gateway-2's counters stayed 0 throughout.
 - **The refusal reached the agent logs [measured].** The 100 agents' container logs since the start of the run
   contain **54 lines** reading "Failed to register with server: Registration not forwarded: the gateway is busy;
-  retry" (`[error]` level), spread over **20 agents**. The count matches the gateway's counter exactly. The
-  first such line is stamped 00:11:40 and the last 00:12:19. Of the 20 agents, 9 were refused once, 2 twice, 3
+  retry" (`[error]` level), spread over **20 agents**. The count equals the gateway's counter in this run; that
+  is an observation, not a guarantee that every counted refusal is logged by an agent (the gateway's own
+  re-presentation of a session takes a register permit too and has no agent log line [code,
+  `yuzu_gw_upstream.erl:1038-1044`], and an agent that gives up before the reply would be counted and not
+  logged; the equal counts show neither occurred here). The
+  first such line is stamped 00:11:40 and the last 00:12:19 (agent container clock, UTC; it agrees with the
+  sampler's first sighting within a second). Of the 20 agents, 9 were refused once, 2 twice, 3
   three times, 3 four times and one each five, seven and eight times.
 - **Every refused agent registered afterwards [measured].** Each of the 20 logs a "Registered with server" line
   after its last refusal. All 50 of gateway-1's agents logged "Connection lost" and then registered, and the
   sampler shows gateway-3 holding 50 agents and gateway-2 still 50 (100 attached) about 60 s after the kill
   (about 1 s sampling). Under HAProxy's `leastconn`, gateway-2 was already at 50, so all 50 of gateway-1's
   agents went to gateway-3, the node with the lowered limits [inferred from the final counts].
-- **So a search for "the gateway is busy" in agent logs is a working detector for this refusal [measured, one
-  run].** The gateway counter and the agent logs agree one for one.
+- **So a search for "the gateway is busy" in agent logs detects this one refusal, `overloaded` on the register
+  class [measured, one run].** The gateway counter and the agent logs agree one for one. **The counter is the
+  authoritative signal and the agent log a cross-check**: container logs rotate and agents restart, and the
+  counter is per gateway and per reason.
 
 ## What this does and does not establish
 
-- It establishes the detector, so the absence of the line in the earlier records is evidence that the gateway
-  did not refuse a registration **for that reason** in those runs, provided no refusal other than this one was
-  at issue. It does not establish that the gateway's permit counters stayed at zero in those runs: they were not
-  sampled there, so that stays [inferred] from the absence of the log line.
+- It establishes the detector for **one** refusal reason. The gateway answers four other retryable refusals with
+  other texts (`yuzu_gw_agent_service.erl:577-595`): "the server is unreachable" (circuit open), "could not reach
+  the server in time" (deadline), "the gateway is stopping" and "the gateway's upstream client is restarting".
+  A search for "the gateway is busy" cannot see any of them, and during a gateway kill several are at least as
+  plausible. The control exercised only `overloaded`. Its `deadline` counter read 0, and the other reasons'
+  counters were not recorded.
+- So the absence of "the gateway is busy" in the earlier records means that, **if those agent logs are complete**,
+  no gateway refused a registration as `overloaded` in a fleet of that size. It does not show the permit counters
+  stayed at zero (they were not sampled there, so that is [inferred]), it says nothing about the other four
+  reasons, and the control did not test whether those earlier logs are complete.
 - It does not say how close a default-limit gateway comes to refusing. At 48 permits and a 10,000-entry queue,
   gateway-3 would not have refused any of these 50 registrations [inferred from the limits; not run], and the
   13.0 record's argument that a few hundred agents cannot fill that queue is unchanged by this run.
 - The time to attach (about 60 s for 50 agents on one node) is a property of a one-permit, no-queue gateway
   under a deliberately forced burst. **Do not compare it with the 13.0 recovery times or quote it as a recovery
   time.**
-- The refused agents retried every 1 to 3 s in the one log read (agent 14: 3 s, 1 s, 2 s, 1 s, 1 s)
-  [measured]. That is the agent's own backoff, not a gateway property, and one log is not a survey of it.
+- The refused agents chose their own reconnect delays (agent 14's first five were 3 s, 1 s, 2 s, 1 s and 1 s), and
+  the gaps between refusals in the two longest logs ranged from 1 s to 15 s [measured]. That is the agent's
+  backoff, not a gateway property, and two logs are not a survey of it.
 - Agents also logged "failed to connect to all addresses" through the VIP before it ejected the killed gateway
-  (25 of the 50 agents' logs). That is the F2/F3 health-check topic and is not analysed here.
+  (25 of the 50 agents that had been on gateway-1). That is the F2/F3 health-check topic and is not analysed here.
 - One host, one run, one kill, and a sampler at about 1 s.
+
+## For an operator, and the rig's state afterwards
+
+- No shipped alert fires on register refusals. `docs/prometheus/yuzu-alerts.yml` mentions
+  `yuzu_gw_upstream_permit_refused_total{class="register"}` only in the description of `YuzuGatewayUpstreamSlow`
+  (about line 1788), which fires on `yuzu_gw_upstream_slow == 1`; no rule expression uses the counter [code].
+  Whether that alert would have fired in a no-queue burst like this one was not checked, and no rule change is
+  proposed here.
+- After the run gateway-1 was started again and gateway-3 was recreated from the repository's unmodified
+  `reference-gateway-sys.config`; all three gateways then reported ready with `permit_limit{class="register"}` 48,
+  and 49, 50 and 1 agents were attached to gateways 1, 2 and 3 at that moment [measured]. The rig is up with no
+  fault active, and the agents still have DEX, inventory and Spark enabled.
 
 ## Raw data
 
