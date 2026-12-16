@@ -114,7 +114,7 @@ struct StoreOpened;
 /// holds it. One open at a time per object; a request stays.
 class YUZU_EXPORT StoreStop {
 public:
-    /// Any thread; never waits for the open. An open() waiting now answers TimedOut and a later one
+    /// Any thread; never waits for the open. A waiting open() answers TimedOut and a later one
     /// Rejected. A request that arrives as open() answers may leave the store it returns stopped.
     void request() noexcept;
 
