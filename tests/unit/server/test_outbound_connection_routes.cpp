@@ -1,0 +1,751 @@
+/**
+ * test_outbound_connection_routes.cpp -- PR 1.4: /api/v1/outbound/connections over an in-process
+ * TestRouteSink (no socket), a real Postgres store and a fake name lookup.
+ */
+#include "outbound_connection_routes.hpp"
+
+#include "outbound_connection_pg_support.hpp"
+#include "outbound_credential_injection.hpp" // detail::append_base64 (leak scan)
+#include "test_route_sink.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <nlohmann/json.hpp>
+#include <spdlog/sinks/ostream_sink.h>
+#include <spdlog/spdlog.h>
+
+#include <atomic>
+#include <cctype>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using namespace yuzu::server;
+using namespace yuzu::server::outbound;
+using yuzu::server::test::TestRouteSink;
+using json = nlohmann::json;
+
+namespace {
+
+constexpr const char* kBase = "/api/v1/outbound/connections";
+
+struct AuditRow {
+    std::string action, result, target_type, target_id, detail;
+    [[nodiscard]] std::string line() const {
+        return action + " " + result + " " + target_type + " " + target_id + " " + detail;
+    }
+};
+
+struct Harness {
+    yuzu::test::AdminStoreFixture pg;
+
+    // Session and gates.
+    std::string mcp_tier;
+    std::string auth_source{"api_token"};
+    bool authenticated{true};
+    std::optional<std::string> denied_op; // perm_fn refuses this operation
+    bool step_up_ok{true};
+    std::vector<std::string> perm_calls;
+    std::vector<std::string> step_up_labels;
+
+    std::vector<AuditRow> audit;
+    std::set<std::string> audit_fails; // results whose row does not persist
+
+    // Name lookup.
+    std::shared_ptr<std::atomic<int>> lookups = std::make_shared<std::atomic<int>>(0);
+    std::vector<std::string> answers{"93.184.216.34"};
+    net::ResolveStatus answer_status{net::ResolveStatus::kOk};
+
+    bool wire_auth{true};
+    bool wire_store{true};
+    int pool_size{kHostLookupPoolSize};
+
+    OutboundConnectionRoutes routes;
+    TestRouteSink sink; // after the route owner
+
+    void start() {
+        OutboundConnectionRoutes::Deps deps;
+        if (wire_auth) {
+            deps.auth_fn = [this](const httplib::Request&,
+                                  httplib::Response& res) -> std::optional<auth::Session> {
+                if (!authenticated) {
+                    res.status = 401;
+                    return std::nullopt;
+                }
+                return session();
+            };
+            deps.perm_fn = [this](const httplib::Request&, httplib::Response& res,
+                                  const std::string& type, const std::string& op) {
+                perm_calls.push_back(type + ":" + op);
+                if (denied_op && *denied_op == op) {
+                    res.status = 403;
+                    res.set_content(R"({"error":{"code":403,"message":"no"}})", "application/json");
+                    return false;
+                }
+                return true;
+            };
+        }
+        deps.audit_fn = [this](const httplib::Request&, const std::string& action,
+                               const std::string& result, const std::string& type,
+                               const std::string& id, const std::string& detail) {
+            if (audit_fails.count(result))
+                return false;
+            audit.push_back({action, result, type, id, detail});
+            return true;
+        };
+        deps.write_gate = WriteGate{
+            [this](const httplib::Request&) -> std::optional<auth::Session> { return session(); },
+            {}};
+        deps.step_up_fn = [this](const httplib::Request&, httplib::Response& res,
+                                 const auth::Session&, const std::string& label) {
+            step_up_labels.push_back(label);
+            if (!step_up_ok) {
+                res.status = 401;
+                return false;
+            }
+            return true;
+        };
+        if (wire_store) {
+            deps.store = pg.store.get();
+            deps.catalogue = &yuzu::test::admin_catalogue();
+        }
+        deps.lookup = [calls = lookups, this](const std::string&) {
+            ++*calls;
+            return net::ResolveResult{answer_status, answers};
+        };
+        deps.resolver_pool = std::make_shared<net::ResolverPool>(pool_size);
+        routes.register_routes(sink, std::move(deps));
+    }
+
+    [[nodiscard]] auth::Session session() const {
+        auth::Session s;
+        s.username = "alice";
+        s.role = auth::Role::admin;
+        s.mcp_tier = mcp_tier;
+        s.auth_source = auth_source;
+        return s;
+    }
+
+    std::unique_ptr<httplib::Response> call(const std::string& method, const std::string& path,
+                                            const std::string& body = {}) {
+        auto res = sink.dispatch(method, path, body);
+        REQUIRE(res);
+        return res;
+    }
+    std::unique_ptr<httplib::Response> get(const std::string& suffix = {}) {
+        return call("GET", kBase + suffix);
+    }
+
+    [[nodiscard]] std::vector<std::string> results(const std::string& action) const {
+        std::vector<std::string> out;
+        for (const auto& row : audit)
+            if (row.action == action)
+                out.push_back(row.result);
+        return out;
+    }
+    [[nodiscard]] std::size_t count() {
+        const auto rows = pg.store->list();
+        REQUIRE(rows.has_value());
+        return rows->size();
+    }
+    [[nodiscard]] Connection stored(std::int64_t id) {
+        const auto c = pg.store->get(id);
+        REQUIRE(c.has_value());
+        return *c;
+    }
+    std::int64_t create(const json& body) {
+        const auto res = call("POST", kBase, body.dump());
+        INFO(res->body);
+        REQUIRE(res->status == 201);
+        return json::parse(res->body)["data"]["id"].get<std::int64_t>();
+    }
+};
+
+json create_body(std::string slug = "records") {
+    return {{"slug", std::move(slug)},
+            {"host", "records.example.com"},
+            {"path_prefix", "/a/b"},
+            {"auth_scheme", "bearer_static"},
+            {"allowed_definitions",
+             json::array({{{"pack", "example_api"}, {"definition_id", "get_record"}}})},
+            {"credential", {{"secret", "tok-123456"}}}};
+}
+
+/// The replace body that repeats `c`, without a credential.
+json replace_body(const Connection& c) {
+    json allowed = json::array();
+    for (const auto& ref : c.spec.allowed)
+        allowed.push_back({{"pack", ref.pack}, {"definition_id", ref.id}});
+    json body{{"slug", c.spec.slug},
+              {"host", c.spec.host},
+              {"port", c.spec.port},
+              {"path_prefix", c.spec.path_prefix},
+              {"auth_scheme", std::string{name(c.spec.auth)}},
+              {"allowed_definitions", allowed},
+              {"revision", c.revision}};
+    if (!c.spec.api_key_header.empty())
+        body["api_key_header"] = c.spec.api_key_header;
+    return body;
+}
+
+std::string path_of(std::int64_t id, const std::string& action = {}) {
+    return std::string{kBase} + "/" + std::to_string(id) + action;
+}
+
+std::string message_of(const httplib::Response& res) {
+    return json::parse(res.body)["error"]["message"].get<std::string>();
+}
+
+struct Mutation {
+    const char* method;
+    const char* suffix; // after the id; nullptr = the collection
+    const char* op;
+    const char* action;
+    const char* label;
+};
+
+constexpr Mutation kMutations[] = {
+    {"POST", nullptr, "Write", "outbound.connection.create",
+     "POST /api/v1/outbound/connections"},
+    {"PUT", "", "Write", "outbound.connection.update",
+     "PUT /api/v1/outbound/connections/{id}"},
+    {"DELETE", "", "Delete", "outbound.connection.delete",
+     "DELETE /api/v1/outbound/connections/{id}"},
+    {"POST", "/pause", "Write", "outbound.connection.pause",
+     "POST /api/v1/outbound/connections/{id}/pause"},
+    {"POST", "/resume", "Write", "outbound.connection.resume",
+     "POST /api/v1/outbound/connections/{id}/resume"},
+};
+
+/// The path and body of mutation `m` against the existing connection `id`.
+std::pair<std::string, std::string> request_for(Harness& h, const Mutation& m, std::int64_t id) {
+    if (m.suffix == nullptr)
+        return {kBase, create_body("second").dump()};
+    std::string body;
+    if (std::string_view{m.method} == "PUT")
+        body = replace_body(h.stored(id)).dump();
+    return {path_of(id, m.suffix), body};
+}
+
+/// Nothing about the one stored connection moved and no second one appeared.
+void check_unchanged(Harness& h, std::int64_t id) {
+    REQUIRE(h.count() == 1);
+    const auto c = h.stored(id);
+    CHECK(c.revision == 1);
+    CHECK_FALSE(c.paused);
+}
+
+class LogCapture {
+public:
+    LogCapture() : saved_(spdlog::default_logger()) {
+        sink_ = std::make_shared<spdlog::sinks::ostream_sink_mt>(stream_);
+        auto logger = std::make_shared<spdlog::logger>("outbound_admin_capture", sink_);
+        logger->set_level(spdlog::level::trace);
+        logger->set_pattern("%v");
+        spdlog::set_default_logger(logger);
+    }
+    ~LogCapture() { spdlog::set_default_logger(saved_); }
+    LogCapture(const LogCapture&) = delete;
+    LogCapture& operator=(const LogCapture&) = delete;
+    [[nodiscard]] std::string text() const { return stream_.str(); }
+
+private:
+    std::ostringstream stream_;
+    std::shared_ptr<spdlog::sinks::ostream_sink_mt> sink_;
+    std::shared_ptr<spdlog::logger> saved_;
+};
+
+std::string base64_of(std::string_view s) {
+    std::string out;
+    outbound::detail::append_base64(out, s);
+    return out;
+}
+
+std::string hex_of(std::string_view s) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::string out;
+    for (const char c : s) {
+        out += kDigits[static_cast<unsigned char>(c) >> 4];
+        out += kDigits[static_cast<unsigned char>(c) & 0xF];
+    }
+    return out;
+}
+
+std::string url_encoded_of(std::string_view s) {
+    static constexpr char kDigits[] = "0123456789ABCDEF";
+    std::string out;
+    for (const char c : s) {
+        const auto b = static_cast<unsigned char>(c);
+        if (std::isalnum(b) || c == '-' || c == '.' || c == '_' || c == '~') {
+            out += c;
+        } else {
+            out += '%';
+            out += kDigits[b >> 4];
+            out += kDigits[b & 0xF];
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("outbound connection routes[pg]: create, read, replace, pause, resume and delete",
+          "[pg][outbound_connection_routes]") {
+    Harness h;
+    h.start();
+
+    const auto made = h.call("POST", kBase, create_body().dump());
+    INFO(made->body);
+    REQUIRE(made->status == 201);
+    CHECK(made->get_header_value("Cache-Control") == "no-store, private");
+    CHECK(made->get_header_value("Vary") == "Authorization, Cookie, X-Yuzu-Token");
+    CHECK_FALSE(made->get_header_value("X-Correlation-Id").empty());
+    const auto body = json::parse(made->body);
+    CHECK(body["meta"]["api_version"] == "v1");
+    const auto id = body["data"]["id"].get<std::int64_t>();
+    CHECK(made->get_header_value("Location") == path_of(id));
+    CHECK(body["data"]["slug"] == "records");
+    CHECK(body["data"]["port"] == 443);
+    CHECK(body["data"]["has_credential"] == true);
+    CHECK(body["data"]["revision"] == 1);
+    CHECK(body["data"]["paused"] == false);
+    CHECK(body["data"]["allowed_definitions"][0]["available"] == true);
+    CHECK_FALSE(body["data"].contains("audit_persisted"));
+    CHECK(h.results("outbound.connection.create") ==
+          std::vector<std::string>{"attempted", "success"});
+    CHECK(h.audit[0].target_type == "OutboundConnection");
+    CHECK(h.audit[0].target_id == "new");
+    CHECK(h.audit[1].target_id == std::to_string(id));
+    CHECK(h.audit[1].detail.find("credential=set") != std::string::npos);
+
+    const auto rows_before_reads = h.audit.size();
+    const auto one = h.get("/" + std::to_string(id));
+    CHECK(one->status == 200);
+    CHECK(json::parse(one->body)["data"] == body["data"]);
+    CHECK(one->get_header_value("Cache-Control") == "no-store, private");
+    const auto all = h.get();
+    CHECK(all->status == 200);
+    const auto listed = json::parse(all->body)["data"];
+    CHECK(listed["total"] == 1);
+    CHECK(listed["connections"][0] == body["data"]);
+    CHECK(h.audit.size() == rows_before_reads); // reads write no row
+
+    auto replace = replace_body(h.stored(id));
+    replace["allowed_definitions"] =
+        json::array({{{"pack", "other_api"}, {"definition_id", "ping"}}});
+    const auto put = h.call("PUT", path_of(id), replace.dump());
+    INFO(put->body);
+    REQUIRE(put->status == 200);
+    CHECK(json::parse(put->body)["data"]["revision"] == 2);
+    CHECK(h.stored(id).spec.allowed == std::vector<DefinitionRef>{{"other_api", "ping"}});
+    CHECK(h.results("outbound.connection.update") ==
+          std::vector<std::string>{"attempted", "success"});
+    CHECK(h.audit.back().detail.find("credential=kept") != std::string::npos);
+    CHECK(h.audit.back().detail.find("added=other_api:ping") != std::string::npos);
+    CHECK(h.audit.back().detail.find("removed=example_api:get_record") != std::string::npos);
+
+    const auto paused = h.call("POST", path_of(id, "/pause"));
+    REQUIRE(paused->status == 200);
+    CHECK(json::parse(paused->body)["data"]["paused"] == true);
+    CHECK(h.call("POST", path_of(id, "/pause"))->status == 200); // idempotent, audited again
+    CHECK(h.results("outbound.connection.pause").size() == 4);
+    const auto resumed = h.call("POST", path_of(id, "/resume"));
+    REQUIRE(resumed->status == 200);
+    CHECK(json::parse(resumed->body)["data"]["paused"] == false);
+
+    const auto gone = h.call("DELETE", path_of(id));
+    REQUIRE(gone->status == 200);
+    CHECK(json::parse(gone->body)["data"] == json{{"id", id}, {"removed", true}});
+    CHECK(h.count() == 0);
+    CHECK(h.results("outbound.connection.delete") ==
+          std::vector<std::string>{"attempted", "success"});
+    CHECK(h.audit.back().detail.find("slug=records") != std::string::npos);
+    CHECK(h.get("/" + std::to_string(id))->status == 404);
+}
+
+TEST_CASE("outbound connection routes[pg]: permission, step-up and operation per route",
+          "[pg][outbound_connection_routes]") {
+    Harness h;
+    h.start();
+    const auto id = h.create(create_body());
+    for (const auto& m : kMutations) {
+        INFO(m.label);
+        const auto [path, body] = request_for(h, m, id);
+        h.perm_calls.clear();
+        h.step_up_labels.clear();
+        h.audit.clear();
+
+        h.denied_op = m.op;
+        CHECK(h.call(m.method, path, body)->status == 403);
+        CHECK(h.perm_calls == std::vector<std::string>{std::string{"OutboundConnection:"} + m.op});
+        CHECK(h.step_up_labels.empty());
+        h.denied_op.reset();
+
+        h.step_up_ok = false;
+        CHECK(h.call(m.method, path, body)->status == 401);
+        CHECK(h.step_up_labels == std::vector<std::string>{m.label});
+        h.step_up_ok = true;
+
+        CHECK(h.results(m.action).empty());
+        check_unchanged(h, id);
+    }
+    h.perm_calls.clear();
+    h.denied_op = "Read";
+    CHECK(h.get()->status == 403);
+    CHECK(h.get("/" + std::to_string(id))->status == 403);
+    CHECK(h.perm_calls == std::vector<std::string>{"OutboundConnection:Read",
+                                                   "OutboundConnection:Read"});
+    h.denied_op.reset();
+    h.authenticated = false;
+    CHECK(h.get()->status == 401);
+}
+
+TEST_CASE("outbound connection routes[pg]: a cross-site cookie write changes nothing",
+          "[pg][outbound_connection_routes]") {
+    Harness h;
+    h.start();
+    const auto id = h.create(create_body());
+    h.auth_source = "local";
+    for (const auto& m : kMutations) {
+        INFO(m.label);
+        const auto [path, body] = request_for(h, m, id);
+        const auto res = h.sink.dispatch(m.method, path, body, "application/json",
+                                         {{"Host", "yuzu.example.com"},
+                                          {"Origin", "https://evil.example.com"}});
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        check_unchanged(h, id);
+    }
+}
+
+TEST_CASE("outbound connection routes[pg]: an MCP-tier token never writes over REST",
+          "[pg][outbound_connection_routes]") {
+    Harness h;
+    h.start();
+    const auto id = h.create(create_body());
+    for (const std::string tier : {"readonly", "operator", "supervised"}) {
+        h.mcp_tier = tier;
+        h.auth_source = "mcp_token";
+        for (const auto& m : kMutations) {
+            INFO(tier << " " << m.label);
+            const auto [path, body] = request_for(h, m, id);
+            h.audit.clear();
+            CHECK(h.call(m.method, path, body)->status == 403);
+            CHECK(h.results(m.action) == std::vector<std::string>{"denied"});
+            check_unchanged(h, id);
+        }
+        CHECK(h.get()->status == 200);
+    }
+}
+
+TEST_CASE("outbound connection routes[pg]: unwired gates, a missing or closed store give 503",
+          "[pg][outbound_connection_routes]") {
+    SECTION("no auth or permission gate") {
+        Harness h;
+        h.wire_auth = false;
+        h.start();
+        CHECK(h.get()->status == 503);
+        CHECK(h.call("POST", kBase, create_body().dump())->status == 503);
+        CHECK(h.count() == 0);
+    }
+    SECTION("no store") {
+        Harness h;
+        h.wire_store = false;
+        h.start();
+        CHECK(h.get()->status == 503);
+        CHECK(h.get("/1")->status == 503);
+        for (const auto& m : kMutations) {
+            INFO(m.label);
+            const std::string path = m.suffix == nullptr ? std::string{kBase} : path_of(1, m.suffix);
+            CHECK(h.call(m.method, path, create_body().dump())->status == 503);
+        }
+        CHECK(h.lookups->load() == 0);
+    }
+    SECTION("a store that did not open") {
+        Harness h;
+        // An unparseable DSN gives an invalid pool, so this store never opens.
+        pg::PgPool bad{{.conninfo = "this is not a conninfo string"}};
+        h.pg.store = std::make_unique<OutboundConnectionStore>(bad, *h.pg.codec,
+                                                               yuzu::test::admin_catalogue());
+        h.start();
+        CHECK(h.get()->status == 503);
+        CHECK(h.call("DELETE", path_of(1))->status == 503);
+        h.pg.store.reset();
+    }
+}
+
+TEST_CASE("outbound connection routes[pg]: no attempted row, no change",
+          "[pg][outbound_connection_routes]") {
+    Harness h;
+    h.start();
+    const auto id = h.create(create_body());
+    h.audit_fails = {"attempted"};
+    for (const auto& m : kMutations) {
+        INFO(m.label);
+        const auto [path, body] = request_for(h, m, id);
+        const auto res = h.call(m.method, path, body);
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        check_unchanged(h, id);
+    }
+}
+
+TEST_CASE("outbound connection routes[pg]: a lost success row keeps the 2xx and says so",
+          "[pg][outbound_connection_routes]") {
+    Harness h;
+    h.start();
+    h.audit_fails = {"success"};
+    const auto lost = [](const httplib::Response& res, int status) {
+        INFO(res.body);
+        CHECK(res.status == status);
+        CHECK(res.get_header_value("Sec-Audit-Failed") == "true");
+        CHECK(json::parse(res.body)["data"]["audit_persisted"] == false);
+    };
+    const auto made = h.call("POST", kBase, create_body().dump());
+    lost(*made, 201);
+    const auto id = json::parse(made->body)["data"]["id"].get<std::int64_t>();
+    lost(*h.call("PUT", path_of(id), replace_body(h.stored(id)).dump()), 200);
+    lost(*h.call("POST", path_of(id, "/pause")), 200);
+    lost(*h.call("POST", path_of(id, "/resume")), 200);
+    lost(*h.call("DELETE", path_of(id)), 200);
+    CHECK(h.count() == 0);
+}
+
+TEST_CASE("outbound connection routes[pg]: unknown ids, taken slug and stale revision",
+          "[pg][outbound_connection_routes]") {
+    Harness h;
+    h.start();
+    const auto id = h.create(create_body());
+    for (const std::string bad : {"999999", "99999999999999999999999999"}) {
+        INFO(bad);
+        CHECK(h.get("/" + bad)->status == 404);
+        h.audit.clear();
+        CHECK(h.call("DELETE", std::string{kBase} + "/" + bad)->status == 404);
+        CHECK(h.call("POST", std::string{kBase} + "/" + bad + "/pause")->status == 404);
+        CHECK(h.call("PUT", std::string{kBase} + "/" + bad,
+                     replace_body(h.stored(id)).dump())
+                  ->status == 404);
+        REQUIRE(h.audit.size() == 3);
+        for (const auto& row : h.audit)
+            CHECK(row.result == "denied");
+    }
+
+    h.audit.clear();
+    const auto taken = h.call("POST", kBase, create_body().dump());
+    CHECK(taken->status == 409);
+    CHECK(h.results("outbound.connection.create") ==
+          std::vector<std::string>{"attempted", "denied"});
+
+    auto stale = replace_body(h.stored(id));
+    stale["revision"] = 7;
+    const auto changed = h.call("PUT", path_of(id), stale.dump());
+    CHECK(changed->status == 409);
+    CHECK_FALSE(json::parse(changed->body)["error"].contains("retry_after_ms") &&
+                !json::parse(changed->body)["error"]["retry_after_ms"].is_null());
+    CHECK(h.stored(id).revision == 1);
+
+    auto renamed = replace_body(h.stored(id));
+    renamed["slug"] = "renamed";
+    CHECK(h.call("PUT", path_of(id), renamed.dump())->status == 400);
+    CHECK(h.stored(id).spec.slug == "records");
+}
+
+TEST_CASE("outbound connection routes[pg]: replace keeps the credential or demands it",
+          "[pg][outbound_connection_routes]") {
+    Harness h;
+    h.start();
+    const auto id = h.create(create_body());
+    auto moved = replace_body(h.stored(id));
+    moved["port"] = 8443;
+    const auto refused = h.call("PUT", path_of(id), moved.dump());
+    CHECK(refused->status == 400);
+    CHECK(message_of(*refused) == "credential is required");
+    CHECK(h.stored(id).spec.port == 443);
+    moved["credential"] = {{"secret", "tok-new"}};
+    CHECK(h.call("PUT", path_of(id), moved.dump())->status == 200);
+    CHECK(h.stored(id).spec.port == 8443);
+    CHECK(h.audit.back().detail.find("credential=set") != std::string::npos);
+
+    auto open = replace_body(h.stored(id));
+    open["auth_scheme"] = "none";
+    open["credential"] = {{"secret", "tok"}};
+    CHECK(h.call("PUT", path_of(id), open.dump())->status == 400);
+    open.erase("credential");
+    CHECK(h.call("PUT", path_of(id), open.dump())->status == 200);
+    CHECK(h.audit.back().detail.find("credential=none") != std::string::npos);
+}
+
+TEST_CASE("outbound connection routes[pg]: the host is judged on create and on a host change",
+          "[pg][outbound_connection_routes]") {
+    Harness h;
+    h.start();
+
+    h.answers = {"10.0.0.5"};
+    const auto private_host = h.call("POST", kBase, create_body().dump());
+    CHECK(private_host->status == 400);
+    CHECK(private_host->body.find("10.0.0.5") == std::string::npos);
+    CHECK(private_host->body.find("private") == std::string::npos);
+    CHECK(h.count() == 0);
+    CHECK(h.results("outbound.connection.create") == std::vector<std::string>{"denied"});
+
+    h.answer_status = net::ResolveStatus::kNotFound;
+    h.answers = {};
+    const auto unresolved = h.call("POST", kBase, create_body().dump());
+    CHECK(unresolved->status == 400);
+    CHECK(message_of(*unresolved) == "the host did not resolve to a public address");
+    CHECK(h.count() == 0);
+
+    auto literal = create_body("literal");
+    literal["host"] = "10.0.0.9";
+    CHECK(h.call("POST", kBase, literal.dump())->status == 400);
+    CHECK(h.count() == 0);
+
+    h.answer_status = net::ResolveStatus::kOk;
+    h.answers = {"93.184.216.34"};
+    const auto id = h.create(create_body());
+
+    // Unchanged host: no lookup, so an outage does not block a replace, pause, resume or delete.
+    h.answer_status = net::ResolveStatus::kNotFound;
+    h.answers = {};
+    const int before = h.lookups->load();
+    auto same = replace_body(h.stored(id));
+    same["allowed_definitions"] = json::array();
+    CHECK(h.call("PUT", path_of(id), same.dump())->status == 200);
+    CHECK(h.call("POST", path_of(id, "/pause"))->status == 200);
+    CHECK(h.call("POST", path_of(id, "/resume"))->status == 200);
+    CHECK(h.lookups->load() == before);
+
+    auto moved = replace_body(h.stored(id));
+    moved["host"] = "other.example.com";
+    moved["credential"] = {{"secret", "tok-new"}};
+    CHECK(h.call("PUT", path_of(id), moved.dump())->status == 400);
+    CHECK(h.lookups->load() == before + 1);
+    CHECK(h.stored(id).spec.host == "records.example.com");
+    CHECK(h.call("DELETE", path_of(id))->status == 200);
+    CHECK(h.lookups->load() == before + 1);
+}
+
+TEST_CASE("outbound connection routes[pg]: a full lookup pool is a retryable 503",
+          "[pg][outbound_connection_routes]") {
+    Harness h;
+    h.pool_size = 0;
+    h.start();
+    const auto res = h.call("POST", kBase, create_body().dump());
+    CHECK(res->status == 503);
+    CHECK(json::parse(res->body)["error"]["retry_after_ms"] == 5000);
+    CHECK(h.results("outbound.connection.create") == std::vector<std::string>{"failure"});
+    CHECK(h.count() == 0);
+}
+
+TEST_CASE("outbound connection routes[pg]: a refused body writes one denied row",
+          "[pg][outbound_connection_routes]") {
+    Harness h;
+    h.start();
+    const auto id = h.create(create_body());
+    const auto refused = [&](const std::string& method, const std::string& path,
+                             const std::string& body, const std::string& action,
+                             const std::string& target) {
+        h.audit.clear();
+        const auto res = h.call(method, path, body);
+        INFO(body << " -> " << res->body);
+        CHECK(res->status == 400);
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].action == action);
+        CHECK(h.audit[0].result == "denied");
+        CHECK(h.audit[0].target_id == target);
+    };
+    const std::string create_action = "outbound.connection.create";
+    refused("POST", kBase, "not json", create_action, "new");
+    auto unknown = create_body("x");
+    unknown["paused"] = true;
+    refused("POST", kBase, unknown.dump(), create_action, "new");
+    auto bad_slug = create_body("Bad Slug");
+    refused("POST", kBase, bad_slug.dump(), create_action, "new");
+    auto no_cred = create_body("x");
+    no_cred.erase("credential");
+    refused("POST", kBase, no_cred.dump(), create_action, "new");
+    auto unknown_def = create_body("x");
+    unknown_def["allowed_definitions"] =
+        json::array({{{"pack", "example_api"}, {"definition_id", "nope"}}});
+    refused("POST", kBase, unknown_def.dump(), create_action, "new");
+    refused("PUT", path_of(id), "{}", "outbound.connection.update", std::to_string(id));
+    check_unchanged(h, id);
+
+    h.audit.clear();
+    const std::string huge(kConnectionBodyMaxBytes + 1, 'a');
+    CHECK(h.call("POST", kBase, huge)->status == 413);
+}
+
+TEST_CASE("outbound connection routes[pg]: T-LEAK no credential in a reply, audit row or log",
+          "[pg][outbound_connection_routes][security]") {
+    LogCapture logs;
+    Harness h;
+    h.start();
+    const std::string user = "leak user+name";
+    const std::string basic_secret = "Basic S3cret/with space&=?%";
+    const std::string bearer_secret = "Bearer+S3cret/value==&?";
+    const std::string key_secret = "Key+S3cret/value==&?";
+
+    std::string replies;
+    const auto send = [&](const std::string& method, const std::string& path,
+                          const std::string& body = {}) {
+        const auto res = h.call(method, path, body);
+        replies += res->body + "\n";
+        for (const auto& [name, value] : res->headers)
+            replies += name + ": " + value + "\n";
+        return res;
+    };
+    const auto make = [&](const std::string& slug, const std::string& scheme,
+                          const json& credential) {
+        auto body = create_body(slug);
+        body["auth_scheme"] = scheme;
+        body["credential"] = credential;
+        if (scheme == "api_key_header")
+            body["api_key_header"] = "X-Service-Key";
+        const auto res = send("POST", kBase, body.dump());
+        REQUIRE(res->status == 201);
+        const auto id = json::parse(res->body)["data"]["id"].get<std::int64_t>();
+        // Errors after a credential was read: taken slug, a moved destination, a refused host.
+        CHECK(send("POST", kBase, body.dump())->status == 409);
+        auto replace = replace_body(h.stored(id));
+        replace["credential"] = credential;
+        replace["revision"] = 99;
+        CHECK(send("PUT", path_of(id), replace.dump())->status == 409);
+        replace["revision"] = h.stored(id).revision;
+        CHECK(send("PUT", path_of(id), replace.dump())->status == 200);
+        replace["unknown"] = credential;
+        CHECK(send("PUT", path_of(id), replace.dump())->status == 400);
+        send("GET", path_of(id));
+        send("POST", path_of(id, "/pause"));
+    };
+    make("leak_basic", "basic", {{"user", user}, {"secret", basic_secret}});
+    make("leak_bearer", "bearer_static", {{"secret", bearer_secret}});
+    make("leak_key", "api_key_header", {{"secret", key_secret}});
+    send("GET", kBase);
+
+    std::string audit;
+    for (const auto& row : h.audit)
+        audit += row.line() + "\n";
+    REQUIRE(replies.find("leak_basic") != std::string::npos); // the scan reads replies
+    REQUIRE(audit.find("leak_basic") != std::string::npos);
+    REQUIRE(logs.text().find("outbound_connection_store") != std::string::npos);
+
+    std::vector<std::string> needles{user, basic_secret, bearer_secret, key_secret};
+    for (std::size_t i = 0; i < 4; ++i) {
+        const std::string raw = needles[i];
+        needles.push_back(base64_of(raw));
+        needles.push_back(url_encoded_of(raw));
+        needles.push_back(hex_of(raw));
+    }
+    needles.push_back(base64_of(user + ":" + basic_secret));
+    for (const auto& needle : needles) {
+        INFO("needle " << needle);
+        CHECK(replies.find(needle) == std::string::npos);
+        CHECK(audit.find(needle) == std::string::npos);
+        CHECK(logs.text().find(needle) == std::string::npos);
+    }
+}

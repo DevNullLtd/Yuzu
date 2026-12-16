@@ -71,6 +71,7 @@
 #include "device_removals_page_model.hpp" // device_removals_page::Reader (the removals feed)
 #include "hardware_list_model.hpp" // HardwareCiDetail
 #include "inventory_types.hpp"    // InventoryDevicesResult
+#include "outbound_connection.hpp" // outbound::Connection / ConnectionError (store-free)
 #include "quarantine_visible.hpp" // QuarantineListFn
 
 #include <httplib.h>
@@ -223,6 +224,16 @@ struct ToolDeps {
         const std::string& window, const std::string& platform_scope, const DexUsageSlice& slice,
         std::int64_t floor, const authz::VisibleSet& visible)>;
     DexAppsUsageFn dex_apps_usage_fn;
+
+    // Outbound connections (mcp_tools_outbound.cpp): the two reads of the connection store that
+    // REST GET /api/v1/outbound/connections[/{id}] makes. Read-only. Empty when the store is not
+    // wired.
+    using OutboundListFn = std::function<
+        std::expected<std::vector<outbound::Connection>, outbound::ConnectionError>()>;
+    using OutboundGetFn = std::function<std::expected<outbound::Connection,
+                                                      outbound::ConnectionError>(std::int64_t id)>;
+    OutboundListFn outbound_list_fn;
+    OutboundGetFn outbound_get_fn;
 };
 
 } // namespace yuzu::server::mcp

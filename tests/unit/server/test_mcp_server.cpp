@@ -3622,8 +3622,9 @@ TEST_CASE("MCP 2383: RBAC catalogue mirrors have the expected cardinality", "[mc
     // AnalyticsConfig — Settings read-twins) = 33,
     // + 3 #4031 additions (Directory, Enrollment, OidcConfig) = 36,
     // + 2 Wave 7 (Forensics, Decommission — PR7.2) = 38,
-    // + 1 ADR-0070 R1 (RevocationSource, slice 2b-1a) = 39.
-    CHECK(rbac_securables_for_test().size() == 39);
+    // + 1 ADR-0070 R1 (RevocationSource, slice 2b-1a) = 39,
+    // + 1 (OutboundConnection) = 40.
+    CHECK(rbac_securables_for_test().size() == 40);
 }
 
 TEST_CASE("MCP 2383: three-way dispatch classifier — knownness decides first", "[mcp][2g]") {
