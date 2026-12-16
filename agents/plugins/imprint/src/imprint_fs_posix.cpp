@@ -28,7 +28,7 @@ ScopeGuard make_fs_scope() {
 }
 
 UnitFs make_unit_fs(const ImprintUnit& unit, std::shared_ptr<std::atomic<bool>> cancel) {
-    return unit_fs_of({unit.walk_root, unit.prune, unit.fs_type}, std::move(cancel), true);
+    return unit_fs_of({unit.walk_root, unit.prune, unit.fs_type}, std::move(cancel));
 }
 
 } // namespace yuzu::imprint

@@ -71,7 +71,7 @@ ScopeGuard make_fs_scope() {
 }
 
 UnitFs make_unit_fs(const ImprintUnit& unit, std::shared_ptr<std::atomic<bool>> cancel) {
-    UnitFs fs = unit_fs_of({unit.walk_root, unit.prune, unit.fs_type}, std::move(cancel), true);
+    UnitFs fs = unit_fs_of({unit.walk_root, unit.prune, unit.fs_type}, std::move(cancel));
     fs.stamp = [stamp = std::move(fs.stamp)](const std::string& dir, const fsw::DirEntry& entry) {
         const auto attributes = static_cast<std::uint32_t>(entry.leg_hint >> 32);
         if (fsw::win_rules::has_recall(attributes)) { // decided from the listing: a placeholder is never opened

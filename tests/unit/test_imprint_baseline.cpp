@@ -347,7 +347,6 @@ struct Rig {
     OpenSeams seams; // the store's fault points: set one, then reopen()
     std::vector<std::string> hashed_paths;
     std::vector<std::chrono::milliseconds> deadlines;
-    bool paces_hash{true}; // whether the fake hash stretches its deadline, as the POSIX one does
     std::unique_ptr<fsr::LoadTracker> load;
     int stamp_calls{0};
     int scope_held{0};
@@ -483,7 +482,6 @@ struct Rig {
             deadlines.push_back(deadline);
             return hasher(path, deadline);
         };
-        u.paces_hash = paces_hash;
         silent = std::make_shared<Unanswered>(Unanswered::none);
         u.unanswered = [this, silent = silent] { return unanswered != Unanswered::none ? unanswered : *silent; };
         u.ops.list = [this, silent = silent, inner = u.ops.list](const std::string& d, std::size_t cap) {
@@ -1069,21 +1067,6 @@ TEST_CASE("imprint baseline: a batch hashes pending files smallest first and rec
     CHECK(r.deadlines[0] == paced_hash_deadline(5, r.limits.duty_percent));
     CHECK(r.deadlines[2] == paced_hash_deadline(300, r.limits.duty_percent));
     CHECK(r.calls_outside_scope == 0);
-}
-
-TEST_CASE("imprint baseline: a hash that does not pace between its reads gets the unstretched deadline",
-          "[imprint][baseline][digest]") {
-    Rig r;
-    r.paces_hash = false; // a shell whose hash takes no nap inside its deadline
-    r.limits.duty_percent = 50;
-    r.add_file("/r/big", 1, 300);
-    r.add_file("/r/small", 2, 5);
-    r.enumerate_all();
-    CHECK(r.batch() == BatchOutcome::pass_done);
-    REQUIRE(r.deadlines.size() == 2);
-    CHECK(r.deadlines[0] == paced_hash_deadline(5, 100));
-    CHECK(r.deadlines[1] == paced_hash_deadline(300, 100));
-    CHECK(r.deadlines[0] != paced_hash_deadline(5, 50)); // the stretched one is what a pacing hash gets
 }
 
 TEST_CASE("imprint baseline: a pass over nothing pending still begins and ends", "[imprint][baseline][digest]") {

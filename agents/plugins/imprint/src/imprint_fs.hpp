@@ -45,9 +45,8 @@ namespace yuzu::imprint {
 
 /// The filesystem of one volume through agent core's bounded reads. A listing or a stamp that did not complete
 /// sets `unanswered`, and the listing reads as an error, never as an empty directory. A hash that did not
-/// complete leaves its file pending. `paces_hash`: whether the hash worker naps between its reads.
-[[nodiscard]] inline UnitFs unit_fs_of(yuzu::agent::WalkVolume volume, std::shared_ptr<std::atomic<bool>> cancel,
-                                       bool paces_hash) {
+/// complete leaves its file pending.
+[[nodiscard]] inline UnitFs unit_fs_of(yuzu::agent::WalkVolume volume, std::shared_ptr<std::atomic<bool>> cancel) {
     namespace fsw = yuzu::shared::fs_walk;
     namespace ya = yuzu::agent;
     const auto vol = std::make_shared<const ya::WalkVolume>(std::move(volume));
@@ -100,7 +99,6 @@ namespace yuzu::imprint {
         answer.after = r.after;
         return answer;
     };
-    fs.paces_hash = paces_hash;
     fs.unanswered = [missed] { return *missed; };
     return fs;
 }

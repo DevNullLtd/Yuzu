@@ -207,8 +207,6 @@ struct UnitFs {
     /// Hashes the file at `path`; the shell's worker paces its own reads, and the plugin's cancel flag ends it as
     /// `interrupted`.
     std::function<HashAnswer(const std::string& path, std::chrono::milliseconds deadline)> hash;
-    /// Whether the hash worker naps inside the hash's own deadline (the caller then stretches the deadline by it).
-    bool paces_hash{false};
     /// What the first listing or stamp of this unit that did not complete was: what the walk saw is then no
     /// statement about the disk. Null: every read answers.
     std::function<Unanswered()> unanswered;
@@ -291,8 +289,8 @@ inline constexpr int64_t kDigestBatchFiles = 32;
 static_assert(kDigestBatchWindow < yuzu::shared::file_search::kMaxSlice);
 
 /// The deadline of one hash. `handle_hash_deadline`, agent core's rule for the file's size, stretched by
-/// 100/duty where the hash is paced between its reads (the duty nap must not eat the budget: pass 100 where
-/// it is not: UnitFs::paces_hash), and kept inside what the batch's governor can pace.
+/// 100/duty (the hash worker naps between its reads, and the nap must not eat the budget), and kept inside what
+/// the batch's governor can pace.
 [[nodiscard]] constexpr std::chrono::milliseconds paced_hash_deadline(uint64_t size, unsigned duty_percent) noexcept {
     const auto base = yuzu::agent::win::handle_hash_deadline(size);
     const auto scaled = base * 100 / std::max(duty_percent, 1u);

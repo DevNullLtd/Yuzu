@@ -286,8 +286,8 @@ BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const std::vec
                     spdlog::warn("Imprint: a hash was not started: the filesystem scope could not be set");
                     return BatchOutcome::yielded;
                 }
-                const unsigned duty = at->second.fs->paces_hash ? paced_limits.duty_percent : 100u;
-                answer = at->second.fs->hash(path, paced_hash_deadline(static_cast<uint64_t>(file.size), duty));
+                answer = at->second.fs->hash(
+                    path, paced_hash_deadline(static_cast<uint64_t>(file.size), paced_limits.duty_percent));
             }
             verdict = classify(file, answer);
         }
