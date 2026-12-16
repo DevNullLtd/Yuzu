@@ -46,8 +46,8 @@ for the text of the link and `statx` for the type, inode and link count; macOS a
 record of the descriptor's type; Windows duplicates a File handle with no access rights and asks the
 duplicate for its device type, standard information and name. `tests/test_open_descriptors_lexical.py`
 pins the calls in source text, and a unit case lists this process while it holds a pipe with unread bytes and a file at a
-non-zero offset and checks both afterwards (on Windows the pipe has a read pending, which a byte written after the
-listing reaches).
+non-zero offset and checks both afterwards (on Windows it also holds a second pipe with a read pending, which a byte
+written after the listing reaches).
 
 ### D2. A row
 
@@ -228,7 +228,8 @@ The list has its own outcome: `listed`; `cut_process_cap` (more than 16,384 proc
 listed); `cut_list_cap` and `cut_time_budget` (the list stopped, `not_read` counts the processes not
 reached and the entries read are kept; a limit of the whole list ends the list at the process that
 reached it, whichever cut that process reports for itself); `failed` (the process enumeration did not finish or held no
-process, `list_error` set, no entries); `unsupported`. A listing that is not `listed` is never
+process, or on Windows the handle snapshot could not be read or is malformed; `list_error` set, no
+entries); `unsupported`. A listing that is not `listed` is never
 reported as one, and a call that did not complete (`TimedOut`, `Busy`, `Abandoned`, `Rejected`)
 returns an empty list with outcome `failed` and `list_error` 0.
 
@@ -263,12 +264,14 @@ that is not a list makes the listing `failed`.
 | Names | the link text; a deleted file's text ends in ` (deleted)`; a pipe is `pipe:[N]`, a socket `socket:[N]` | the vnode path; a pipe or socket has an empty name; kinds without a vnode (kqueue, shared memory and the like) are `other` and named by a closed label | the NT object name (`\Device\...`); an anonymous pipe, and a pipe client whose server closed, have an empty name |
 | `object_id` | inode | vnode inode, pipe handle, socket id | none (0): the kernel object address is never reported |
 | `link_state` | from the link count when the answer carries it, else `unknown` | from the vnode's link count; `unknown` for a pipe or socket | a file or directory: `unlinked` when delete-pending or with no link, else `linked`; other kinds `unknown` |
-| Socket endpoints | joined by inode to the agent's own `/proc/<pid>/net/{tcp,tcp6,udp,udp6}` | taken from the same libproc answer as the socket id | per process, in `pid_endpoints`; a row is `pid_only`, `not_in_tables` or `unavailable` |
+| Socket endpoints | joined by inode to the agent's own `/proc/<pid>/net/{tcp,tcp6,udp,udp6}` | taken from the same libproc answer as the socket id | per process, in `pid_endpoints`, for the processes whose rows are returned; a row is `pid_only`, `not_in_tables` or `unavailable` |
 | UNIX-domain sockets | `not_in_tables`, no path | `not_ip`, no path | a socket row in no owner-pid table: `pid_only` when its process has other endpoints, else `not_in_tables` |
 
 The Windows kind comes from the device type and the standard information, never from the name: a socket
 is the named-pipe device type whose standard query answers "not implemented", and a disk object that
-refuses that query is a volume or raw disk (`device`). What the two cannot separate is `other`.
+refuses that query is a volume or raw disk (`device`). What the two cannot separate is `other`. The
+socket rule is not a proof: any named-pipe-device object answering "not implemented" reads `socket`
+(on the measured host all 179 such handles were `\Device\Afd`).
 
 ### D8. Rights used
 
