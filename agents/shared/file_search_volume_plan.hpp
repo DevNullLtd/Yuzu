@@ -59,9 +59,10 @@
  *
  * NETWORK SPELLINGS. network_spellings is the one set of the places no walk opens: each network or strict-network
  * mount of the table as listed and, on macOS, in its other spelling under or outside the Data volume, whether or not
- * a firmlink pair verified. A mount whose walk would start at or below one is refused (behind_network_mount, or
- * network_mount when it is the share itself), and one strictly below a walk root is pruned (Unit::network). Paths
- * compare in one folded spelling (detail::plan_spelling).
+ * a firmlink pair verified. A walk that would start at or below one is refused: the share's own row reads
+ * network_mount (fstype_not_allowed for a bare or unlisted fuse mount) and any other mount's behind_network_mount. A
+ * share strictly below a walk root is pruned (Unit::network). Paths compare in one folded spelling
+ * (detail::plan_spelling).
  *
  * PRUNING. A unit's prune set is its network spellings and every in-scope mount point strictly BELOW its walk root,
  * refused and dropped mounts included, never an ancestor. The walk never lists them and reports nothing for them: the
