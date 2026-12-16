@@ -387,8 +387,8 @@ sh::WinDescribe describe_handle(ProbeLane<WinProbeJob>& lane, HANDLE process, co
                 return std::nullopt;
             }
             held->hold(::GetCurrentProcessId(), reinterpret_cast<std::uintptr_t>(duplicate.get()));
-            return WinProbeJob{std::move(duplicate), std::move(held), nt,
-                               {.name = std::move(name)}};
+            return WinProbeJob{
+                std::move(duplicate), std::move(held), nt, {.name = std::move(name)}};
         });
     if (answered)
         return {.facts = std::move(*answered)};

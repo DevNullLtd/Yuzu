@@ -12,11 +12,11 @@
  * so the caller never holds what a job owns. The thread is detached and never joined, holds its own
  * state, logs nothing and touches no object with static storage.
  *
- * A probe with no answer inside its stall wait retires its thread: its probe is listed as stuck, and
- * the thread is counted as parked until its job is destroyed. The probe is unlisted when its query
- * returns, before the job is destroyed; a retire that lands while the job is being destroyed lists it
- * until that destruction ends. The thread ends by itself and posts nothing; the next ask starts
- * another. The parked count is capped, so a lane never gathers stuck threads without limit.
+ * A probe with no answer inside its stall wait retires its thread: its probe is listed as stuck,
+ * and the thread is counted as parked until its job is destroyed. The probe is unlisted when its
+ * query returns, before the job is destroyed; a retire that lands while the job is being destroyed
+ * lists it until that destruction ends. The thread ends by itself and posts nothing; the next ask
+ * starts another. The parked count is capped, so a lane never gathers stuck threads without limit.
  *
  * A duplicate is itself a handle, of the process that reads. A job names its own in the registry
  * (HeldProbeHandle), and every lane of that registry reads it as stuck while it is named, so no
@@ -83,9 +83,9 @@ public:
         const std::lock_guard lock{mutex_};
         return parked_;
     }
-    /// Whether a listed probe is of the object `key` names, or `key` is a handle some job holds (the
-    /// same pid and value). A probe is unlisted before its job releases what it holds, unless the
-    /// retire lands during that release: it then stays listed until the job is destroyed.
+    /// Whether a listed probe is of the object `key` names, or `key` is a handle some job holds
+    /// (the same pid and value). A probe is unlisted before its job releases what it holds, unless
+    /// the retire lands during that release: it then stays listed until the job is destroyed.
     [[nodiscard]] bool stuck(const ProbeKey& key) const {
         const std::lock_guard lock{mutex_};
         return std::ranges::any_of(
@@ -148,8 +148,8 @@ private:
 };
 
 /// The name of one duplicate a job holds, for as long as this lives. Built before the duplicate is
-/// made, so naming it never allocates. Its owner destroys it before the duplicate is closed: a value
-/// the OS reuses after the close is never skipped for it.
+/// made, so naming it never allocates. Its owner destroys it before the duplicate is closed: a
+/// value the OS reuses after the close is never skipped for it.
 class HeldProbeHandle {
 public:
     explicit HeldProbeHandle(std::shared_ptr<ProbeRegistry> registry)
