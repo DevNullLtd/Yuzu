@@ -70,7 +70,9 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       search of the root or of every volume search the Data volume once, which a plugin reaches only through the
       bounded agent-core function;
   (o) no spelling of `write_file_content` (agents/core/include/yuzu/agent/file_content_write.hpp) in a plugin except
-      files/src/files_actions.cpp, the one caller: the bounded write behind the six write actions of the files plugin.
+      files/src/files_actions.cpp, the one caller: the bounded write behind the six write actions of the files plugin;
+      and that file spells no direct write of its own (`ofstream`, `write_file_atomic`, a std::filesystem rename,
+      remove, create_directory or copy).
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -210,6 +212,10 @@ DETACH = re.compile(r"\.\s*detach\s*\(")
 UNBOUNDED_PKGDB = re.compile(r"\b(read_package_files|read_host_packages)\b")
 CONTENT_READ = re.compile(r"\b(read_file_content_chunk)\b")
 CONTENT_WRITE = re.compile(r"\b(write_file_content)\b")
+# (o): the one file that writes, and the spellings of a write that would bypass the bounded function.
+WRITE_ACTIONS = "files/src/files_actions.cpp"
+DIRECT_WRITE = re.compile(
+    r"\b(ofstream|write_file_atomic\w*|(?:fs|std::filesystem)::(?:rename|remove\w*|create_director\w*|copy\w*))")
 ONE_CALLER_READ = re.compile(r"\b(read_efi_variable|read_volume_names|read_macos_firmlinks)\b")
 HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded)\b")
 # (j): agent-core's handle hash unit, relative to agents/core.
@@ -320,6 +326,9 @@ def scan(name, raw, seam):
         if (name, m[1]) not in ALLOWED:
             found.append(f"{name}: names {m[1]}, the bounded file write: its one plugin caller is "
                          "files/src/files_actions.cpp (ADR-3008)")
+    for m in DIRECT_WRITE.finditer(code if name == WRITE_ACTIONS else ""):
+        found.append(f"{name}: spells {m[1]}, a direct write: the write actions write only through "
+                     "write_file_content (ADR-3008)")
     for m in ONE_CALLER_READ.finditer(code):
         if (name, m[1]) not in ALLOWED:
             found.append(f"{name}: names {m[1]}, a bounded agent-core read with one allowed plugin caller: only the "
@@ -534,6 +543,24 @@ class BoundedOsCall(unittest.TestCase):
         ):
             with self.subTest(line=line):
                 self.assert_flagged(name, needle, edits=self.append(name, line))
+
+    def test_selftest_the_write_actions_file_spells_no_direct_write(self):
+        actions = "files/src/files_actions.cpp"
+        for line, needle in (
+            ("std::ofstream out(p, std::ios::binary);", "spells ofstream"),
+            ("auto r = yuzu::shared::write_file_atomic(p, c);", "spells write_file_atomic"),
+            ("auto r = yuzu::shared::write_file_atomic_at(d, n, c);", "spells write_file_atomic_at"),
+            ("fs::rename(a, b);", "spells fs::rename"),
+            ("std::filesystem::remove_all(p, ec);", "spells std::filesystem::remove_all"),
+            ("fs::create_directories(p, ec);", "spells fs::create_directories"),
+            ("fs::copy_file(a, b, ec);", "spells fs::copy_file"),
+        ):
+            with self.subTest(line=line):
+                self.assert_flagged(actions, needle, edits=self.append(actions, line))
+        # the rule is that file's alone, and neither a comment nor a literal is a spelling
+        other = "shares/src/planted.cpp"
+        self.assertEqual(self.run_gate(edits=self.append(other, "std::ofstream out(p);")), [])
+        self.assertEqual(self.run_gate(edits=self.append(actions, '// std::ofstream\nauto s = "fs::rename";')), [])
 
     def test_selftest_dropped_wiring_is_caught(self):
         shares, users = "shares/src/shares_win.cpp", "users/src/users_plugin.cpp"
