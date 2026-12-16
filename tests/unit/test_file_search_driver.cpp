@@ -2369,21 +2369,27 @@ TEST_CASE("file_search driver: a refused mount appearing between slices is repor
 TEST_CASE("file_search driver: volumes dropped by the cap keep a later slice partial when the table shrinks",
           "[file_search][file_search_driver]") {
     Rig rig;
-    rig.mounts.add("/r/a", "ext4", "8:2");
-    const std::string units_only = rig.mounts.text;
-    for (int i = 0; i < 70; ++i)
-        rig.mounts.add("/r/t" + std::to_string(i), "tmpfs", "0:7", "/", "tmpfs");
-    rig.fs.add_file("/r/a/yuzu-fs-control-1.bin", "");
-    const SliceResult one = checked_slice(make_request(kCtl), rig.b);
-    REQUIRE_FALSE(one.cursor.empty());
-    CHECK(count_rows(Run{{one}}, "volumes_dropped|") == 1);
-
-    rig.mounts.text = units_only; // every refused mount goes away: the plan now drops nothing
-    const SliceResult two = checked_slice(make_request(kCtl, "/r", "files", one.cursor), rig.b);
-    CHECK(two.status == Status::ok);
-    CHECK(two.cursor.empty());
-    CHECK(count_rows(Run{{two}}, "volumes_dropped|") == 0);
-    CHECK(starts(row_of(two, "coverage|"), "coverage|partial|"));
+    // only searched volumes, so nothing but the drop itself can make the verdict partial: 71 units, 64 planned
+    const auto add = [&rig](int i) {
+        const std::string mp = "/r/u" + std::string(i < 10 ? "0" : "") + std::to_string(i);
+        rig.mounts.add(mp, "ext4", "8:" + std::to_string(20 + i));
+        rig.fs.add_file(mp + "/yuzu-fs-control.bin", "");
+    };
+    for (int i = 0; i < 63; ++i)
+        add(i);
+    const std::string within_cap = rig.mounts.text;
+    for (int i = 63; i < 70; ++i)
+        add(i);
+    const Run run = search(rig, kCtl, "/r", "files", [&](std::size_t slice) {
+        if (slice != 0)
+            rig.mounts.text = within_cap; // the volumes past the cap go away: the same trees, nothing dropped now
+    });
+    REQUIRE(run.slices.size() == 64);
+    CHECK(run.last().status == Status::ok);
+    CHECK(run.last().cursor.empty());
+    CHECK(count_rows(Run{{run.slices.front()}}, "volumes_dropped|") == 1);
+    CHECK(count_rows(Run{{run.last()}}, "volumes_dropped|") == 0);
+    CHECK(starts(row_of(run.last(), "coverage|"), "coverage|partial|"));
 }
 
 TEST_CASE("file_search driver: a resumed slice whose unit root can no longer be listed completes with one gap and a partial verdict",
