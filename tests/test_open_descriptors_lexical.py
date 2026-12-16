@@ -281,6 +281,7 @@ def win_self_check(win: str) -> list[str]:
         return apply
 
     dup = "&raw, 0, FALSE, 0)"
+    held = "std::unique_ptr<HeldProbeHandle> held;"
     errs = []
     for name, mutate, expected in (
             ("a second OpenProcess", add("::OpenProcess(0, FALSE, 1);"), "one OpenProcess"),
@@ -303,7 +304,7 @@ def win_self_check(win: str) -> list[str]:
             ("a name in another registry",
              swap("HeldProbeHandle>(g_probe_registry)", "HeldProbeHandle>(other)"), "in the probe registry"),
             ("a name that outlives the close",
-             swap("KernelHandle duplicate;", "KernelHandle duplicate; int between;"),
+             lambda s: swap(held, "KernelHandle duplicate;", last=True)(swap("KernelHandle duplicate;", held)(s)),
              "destroyed before its close"),
             ("an object address in a log", add("log(entry.object);"), "read once"),
             ("a key's address in a log", add("log(key.object);"), "read once"),
@@ -386,7 +387,7 @@ LANE_ADMISSION = re.compile(r"parked\s*\(\s*\)\s*>=\s*max_parked_\s*\|\|\s*\(\s*
                             r"\s*\(\s*\)\s*\)\s*\)\s*return\s+std\s*::\s*unexpected\s*\(\s*ProbeMiss\s*::\s*"
                             r"no_lane\s*\)\s*;.*?\bmake\s*\(\s*\)", re.S)
 # A right to another process's handles, and a duplication whose source is not this process.
-FOREIGN_RIGHT = re.compile(r"\b(PROCESS_DUP_HANDLE|PROCESS_ALL_ACCESS|NtDuplicateObject)\b")
+FOREIGN_RIGHT = re.compile(r"\b(PROCESS_DUP_HANDLE|PROCESS_ALL_ACCESS|(?:Nt|Zw)DuplicateObject)\b")
 FOREIGN_SOURCE = re.compile(r"\bDuplicateHandle\s*\((?!\s*(?:::\s*)?GetCurrentProcess\s*\(\s*\)\s*,)")
 
 
@@ -443,6 +444,8 @@ def scope_self_check(shared: dict[str, str]) -> list[str]:
             ("every right", "auto r = PROCESS_ALL_ACCESS;", "names PROCESS_ALL_ACCESS"),
             ("the native call by name", 'p = GetProcAddress(n, "NtDuplicateObject");',
              "names NtDuplicateObject"),
+            ("the native call by its Zw name", 'p = GetProcAddress(n, "ZwDuplicateObject");',
+             "names ZwDuplicateObject"),
             ("a foreign source", "::DuplicateHandle(process, h, GetCurrentProcess(), &d, 0, FALSE, 0);",
              "from another process")):
         if not any(expected in f for f in scope_findings(shared, {other: text})):
