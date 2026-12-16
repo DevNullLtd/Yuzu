@@ -150,7 +150,8 @@ struct ProcessDescriptors {
     /// (Windows; empty elsewhere).
     std::vector<std::uint32_t> pid_endpoints;
     /// Rows of handles that were not described: the describe did not answer in time, the handle
-    /// matched a probe that is still stuck, or no probe thread was available (Windows).
+    /// matched a probe that is still stuck or is a duplicate a probe holds, or no probe thread was
+    /// available (Windows).
     std::size_t stalled{0};
 };
 

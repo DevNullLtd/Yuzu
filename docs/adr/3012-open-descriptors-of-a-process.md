@@ -179,8 +179,9 @@ between.
   the handle value, from when it is made until just before it is closed. An entry that names one,
   parked or still running, in this listing's lane or another's, is not duplicated or queried: it reads
   `stalled`, so the agent process's outcome is then `partial_enumeration_error`. This holds with or
-  without object addresses. A handle that reuses the value of a duplicate still named when an earlier
-  handle snapshot's entry is checked reads `stalled` in that listing only.
+  without object addresses. A snapshot entry of the agent's own process whose handle value a duplicate
+  has taken since the snapshot reads `stalled`, in that listing only, if the duplicate is still named
+  when the entry is checked.
 - **Windows: closing a duplicate can block** for as long as the query on it could (measured: a pipe or
   socket with a read pending after its owner closed, and a share-0 file with a lock waited for, until
   the owner process ended). So a handle is duplicated only once a probe thread can take it, every
@@ -194,11 +195,13 @@ between.
   with child processes the probe owned, the peer watched for 1 to 2 s). While the agent holds its
   duplicate of another program's pipe or socket handle, that program's own close can behave
   differently. With a pipe read or a synchronous socket receive pending, the owner's close call
-  returns at once where it would otherwise wait; the peer is disconnected when it would be
-  otherwise. With an overlapped socket, the owner's close does not cancel a pending receive or
+  returns at once where it would otherwise wait; the peer is disconnected at the same point as without
+  the duplicate. With an overlapped socket, the owner's close does not cancel a pending receive or
   accept, sends no reset for the receive and leaves a listening port open until the duplicate is
-  released. The duplicate is released after its queries answer. A parked duplicate is held, with
-  these effects, until the other program's operation ends.
+  released. The duplicate is released after its queries answer. A query on the duplicate parked in the
+  synchronous pipe and socket cases, so there the duplicate is held, and the owner's close returns at
+  once, until the other program's operation ends. No query on an overlapped socket parked, so the
+  overlapped effects last only while its queries run.
 - **Windows: endpoints are per process.** The four owner-pid tables are read once, after the process
   snapshot. They name a pid, not a handle. An AF_UNIX socket is a socket row and is in none of them.
 

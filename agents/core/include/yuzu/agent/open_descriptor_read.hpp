@@ -12,8 +12,8 @@
  * those of the process are in ProcessDescriptors::pid_endpoints, and the row says `pid_only`,
  * `not_in_tables` or `unavailable`. `error` is a Win32 code. Each query on a duplicated handle
  * runs on a probe thread: a handle that does not answer inside its stall wait, matches a query
- * still stuck or finds no probe thread is a row of kind `other` with an unreadable name, counted
- * in `stalled`. A stuck probe keeps its zero-access duplicate until the OS answers. A listing of
+ * still stuck, is a duplicate a probe holds or finds no probe thread is a row of kind `other` with
+ * an unreadable name, counted in `stalled`. A stuck probe keeps its zero-access duplicate until the OS answers. A listing of
  * the agent's own process shows the reader's own handles too: the NUL handle it holds to read the
  * File type from the same snapshot, and any duplicate a stuck probe holds.
  *
