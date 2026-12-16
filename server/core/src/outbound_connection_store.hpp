@@ -87,6 +87,9 @@ public:
 
     OutboundConnectionStore(const OutboundConnectionStore&) = delete;
     OutboundConnectionStore& operator=(const OutboundConnectionStore&) = delete;
+    OutboundConnectionStore(OutboundConnectionStore&&) = delete;
+    OutboundConnectionStore& operator=(OutboundConnectionStore&&) = delete;
+    ~OutboundConnectionStore() = default;
 
     [[nodiscard]] bool is_open() const noexcept { return open_; }
 

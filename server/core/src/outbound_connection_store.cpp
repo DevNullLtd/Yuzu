@@ -228,6 +228,9 @@ struct Binding {
                  bytes_of(name(spec.auth)), bytes_of(spec.api_key_header)} {}
     Binding(const Binding&) = delete;
     Binding& operator=(const Binding&) = delete;
+    Binding(Binding&&) = delete;
+    Binding& operator=(Binding&&) = delete;
+    ~Binding() = default;
 
     std::string port;
     std::array<Bytes, kBoundFields> fields; ///< borrows from `port` and from the spec

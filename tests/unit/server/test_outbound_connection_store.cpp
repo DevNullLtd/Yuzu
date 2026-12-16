@@ -51,8 +51,8 @@ namespace {
 constexpr const char* kDegrade = "yuzu_server_outbound_connection_read_degrade_total";
 
 const DefinitionCatalogue& catalogue() {
-    static const DefinitionCatalogue instance = yuzu::test::connection_catalogue();
-    return instance;
+    static const DefinitionCatalogue kCatalogue = yuzu::test::connection_catalogue();
+    return kCatalogue;
 }
 
 void run_sql(const std::string& dsn, const std::string& sql) {

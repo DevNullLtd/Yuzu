@@ -27,8 +27,8 @@ using yuzu::test::spec_for;
 namespace {
 
 const DefinitionCatalogue& catalogue() {
-    static const DefinitionCatalogue instance = yuzu::test::connection_catalogue();
-    return instance;
+    static const DefinitionCatalogue kCatalogue = yuzu::test::connection_catalogue();
+    return kCatalogue;
 }
 
 std::optional<Err> check(const ConnectionSpec& spec) {

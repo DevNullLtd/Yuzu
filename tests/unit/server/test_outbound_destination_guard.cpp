@@ -456,7 +456,7 @@ TEST_CASE("destination policy: public_only per class, literal and resolved paths
 TEST_CASE("destination policy: public_only refuses a name with any private answer",
           "[outbound_destination_guard][security]") {
     const auto policy = DestinationPolicy::public_only();
-    const auto verdict = [&](std::vector<std::string> addrs) {
+    const auto verdict = [&](const std::vector<std::string>& addrs) {
         auto lookup = [addrs](const std::string&) {
             return answer(addrs);
         };
