@@ -70,6 +70,7 @@ struct Connection {
     std::int64_t id = 0;
     ConnectionSpec spec; ///< a store read returns `allowed` sorted by pack, then id
     bool paused = false;
+    std::int64_t revision = 0; ///< moves with every update; update takes the one the caller read
     std::int64_t created_at = 0; ///< seconds since the epoch, written by the database
     std::int64_t updated_at = 0;
 

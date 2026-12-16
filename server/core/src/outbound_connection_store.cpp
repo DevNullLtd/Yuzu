@@ -254,9 +254,8 @@ void count_degrade(yuzu::MetricsRegistry* metrics, const char* reason) {
 }
 
 /// A read: a bounded lease, the one statement, and every failure counted and returned.
-std::expected<std::vector<Connection>, Error> read(pg::PgPool& pool, bool open,
-                                                   yuzu::MetricsRegistry* metrics,
-                                                   std::optional<std::int64_t> id) {
+std::expected<std::vector<Connection>, Error>
+read(pg::PgPool& pool, bool open, yuzu::MetricsRegistry* metrics, std::optional<std::int64_t> id) {
     if (!open) {
         count_degrade(metrics, kReasonStoreNotOpen);
         return std::unexpected(Error::StoreUnavailable);
@@ -431,7 +430,8 @@ OutboundConnectionStore::Result<std::vector<Connection>> OutboundConnectionStore
 }
 
 OutboundConnectionStore::Result<void>
-OutboundConnectionStore::update(std::int64_t id, const ConnectionSpec& spec,
+OutboundConnectionStore::update(std::int64_t id, std::int64_t /*revision*/,
+                                const ConnectionSpec& spec,
                                 const std::optional<CredentialInput>& credential) {
     if (!open_)
         return std::unexpected(Error::StoreUnavailable);

@@ -33,6 +33,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -143,6 +144,13 @@ struct Fixture {
         return metrics.counter(kDegrade, {{"reason", reason}}).value();
     }
 
+    /// An update with the revision the row has now (1 when it cannot be read).
+    auto update(std::int64_t id, const ConnectionSpec& spec,
+                const std::optional<CredentialInput>& credential) {
+        const auto now = store->get(id);
+        return store->update(id, now ? now->revision : 1, spec, credential);
+    }
+
     std::int64_t create(const ConnectionSpec& spec, std::string_view user = "",
                         std::string_view secret = "s3cret-token") {
         std::optional<CredentialInput> cred;
@@ -164,7 +172,9 @@ struct Fixture {
         const auto text = value("SELECT encode(credential, 'hex') FROM "
                                 "outbound_connection_store.connection WHERE id = " +
                                 std::to_string(id));
-        const auto nibble = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+        const auto nibble = [](char c) {
+            return c <= '9' ? c - '0' : c - 'a' + 10;
+        };
         std::vector<std::uint8_t> out;
         for (std::size_t i = 0; i + 1 < text.size(); i += 2)
             out.push_back(static_cast<std::uint8_t>(nibble(text[i]) * 16 + nibble(text[i + 1])));
@@ -287,7 +297,7 @@ TEST_CASE("connection store: a store that did not open refuses everything",
 
     const auto spec = spec_for(AuthScheme::None);
     CHECK(error_of(store.create(spec, std::nullopt)) == Err::StoreUnavailable);
-    CHECK(error_of(store.update(1, spec, std::nullopt)) == Err::StoreUnavailable);
+    CHECK(error_of(store.update(1, 1, spec, std::nullopt)) == Err::StoreUnavailable);
     CHECK(error_of(store.set_paused(1, true)) == Err::StoreUnavailable);
     CHECK(error_of(store.remove(1)) == Err::StoreUnavailable);
     CHECK(count("store_not_open") == 0); // writes are not reads
@@ -394,8 +404,8 @@ TEST_CASE("connection store[pg]: a refused write stores nothing", "[pg][outbound
     CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "0");
 
     const auto id = f.create(spec);
-    CHECK(error_of(f.store->update(id, bad, good)) == Err::DestinationRefused);
-    CHECK(error_of(f.store->update(id, spec, spaced)) == Err::BadCredential);
+    CHECK(error_of(f.update(id, bad, good)) == Err::DestinationRefused);
+    CHECK(error_of(f.update(id, spec, spaced)) == Err::BadCredential);
     CHECK(f.get(id).spec == spec);
 }
 
@@ -407,7 +417,7 @@ TEST_CASE("connection store[pg]: the slug is unique and cannot change",
     CHECK(error_of(f.store->create(spec, std::nullopt)) == Err::SlugTaken);
     auto renamed = spec;
     renamed.slug = "two";
-    CHECK(error_of(f.store->update(id, renamed, std::nullopt)) == Err::SlugImmutable);
+    CHECK(error_of(f.update(id, renamed, std::nullopt)) == Err::SlugImmutable);
     CHECK(f.get(id).spec.slug == "one");
     CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection_definition") == "2");
 }
@@ -433,7 +443,7 @@ TEST_CASE("connection store[pg]: the allowed list is replaced with the row, or n
     const auto id = f.create(spec);
     auto next = spec;
     next.allowed = {{"other_api", "ping"}};
-    REQUIRE(f.store->update(id, next, std::nullopt).has_value());
+    REQUIRE(f.update(id, next, std::nullopt).has_value());
     CHECK(f.get(id).spec.allowed == next.allowed);
 
     f.sql("CREATE FUNCTION public.refuse_insert() RETURNS trigger LANGUAGE plpgsql AS "
@@ -443,7 +453,7 @@ TEST_CASE("connection store[pg]: the allowed list is replaced with the row, or n
           "EXECUTE FUNCTION public.refuse_insert()");
     auto broken = spec;
     broken.host = "other.example.com";
-    CHECK(error_of(f.store->update(id, broken, std::nullopt)) == Err::DbError);
+    CHECK(error_of(f.update(id, broken, std::nullopt)) == Err::DbError);
     CHECK(f.get(id).spec == next);
     CHECK(error_of(f.store->create(spec_for(AuthScheme::None, "second"), std::nullopt)) ==
           Err::DbError);
@@ -467,7 +477,7 @@ TEST_CASE("connection store[pg]: pause, resume, remove and a missing id",
     CHECK(error_of(f.store->get(id)) == Err::NotFound);
     CHECK(error_of(f.store->set_paused(id, true)) == Err::NotFound);
     CHECK(error_of(f.store->remove(id)) == Err::NotFound);
-    CHECK(error_of(f.store->update(id, spec_for(AuthScheme::None), std::nullopt)) == Err::NotFound);
+    CHECK(error_of(f.update(id, spec_for(AuthScheme::None), std::nullopt)) == Err::NotFound);
     const auto listed = f.store->list();
     REQUIRE(listed.has_value());
     CHECK(listed->empty());
@@ -482,7 +492,7 @@ TEST_CASE("connection store[pg]: a change of destination needs the credential ag
     const auto id = f.create(spec, "", "first-key");
     const auto refused = [&](const char* what, const ConnectionSpec& next) {
         INFO(what);
-        const auto r = f.store->update(id, next, std::nullopt);
+        const auto r = f.update(id, next, std::nullopt);
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error() == Err::CredentialRequired);
     };
@@ -507,13 +517,12 @@ TEST_CASE("connection store[pg]: a change of destination needs the credential ag
     // Unchanged destination: the stored credential stays.
     next = spec;
     next.allowed = {{"example_api", "ping"}};
-    REQUIRE(f.store->update(id, next, std::nullopt).has_value());
+    REQUIRE(f.update(id, next, std::nullopt).has_value());
     CHECK(f.sealed(id)[6] == "first-key");
 
     // A new destination with a credential.
     next.host = "other.example.com";
-    REQUIRE(f.store->update(id, next, CredentialInput{as_bytes(""), as_bytes("second-key")})
-                .has_value());
+    REQUIRE(f.update(id, next, CredentialInput{as_bytes(""), as_bytes("second-key")}).has_value());
     CHECK(f.sealed(id)[0] == "other.example.com");
     CHECK(f.sealed(id)[6] == "second-key");
 
@@ -521,12 +530,12 @@ TEST_CASE("connection store[pg]: a change of destination needs the credential ag
     auto none = next;
     none.auth = AuthScheme::None;
     none.api_key_header = "";
-    CHECK(error_of(f.store->update(id, none, CredentialInput{as_bytes(""), as_bytes("x")})) ==
+    CHECK(error_of(f.update(id, none, CredentialInput{as_bytes(""), as_bytes("x")})) ==
           Err::CredentialNotWanted);
-    REQUIRE(f.store->update(id, none, std::nullopt).has_value());
+    REQUIRE(f.update(id, none, std::nullopt).has_value());
     CHECK(f.value("SELECT (credential IS NULL)::int FROM outbound_connection_store.connection") ==
           "1");
-    CHECK(error_of(f.store->update(id, next, std::nullopt)) == Err::CredentialRequired);
+    CHECK(error_of(f.update(id, next, std::nullopt)) == Err::CredentialRequired);
 }
 
 TEST_CASE("connection store[pg]: the sealed plaintext is the destination and the exact credential",
@@ -550,9 +559,8 @@ TEST_CASE("connection store[pg]: the sealed plaintext is the destination and the
 
     // A change of scheme alone is a new destination: it needs the credential and is sealed anew.
     auto changed = spec_for(AuthScheme::BearerStatic, "basic_one");
-    CHECK(error_of(f.store->update(basic, changed, std::nullopt)) == Err::CredentialRequired);
-    REQUIRE(f.store->update(basic, changed, CredentialInput{as_bytes(""), as_bytes("t2")})
-                .has_value());
+    CHECK(error_of(f.update(basic, changed, std::nullopt)) == Err::CredentialRequired);
+    REQUIRE(f.update(basic, changed, CredentialInput{as_bytes(""), as_bytes("t2")}).has_value());
     CHECK(f.sealed(basic)[3] == "bearer_static");
 }
 
@@ -582,7 +590,7 @@ TEST_CASE("connection store[pg]: without an initialised codec no credential is w
     CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "0");
     const auto id = f.create(spec_for(AuthScheme::None));
     auto spec = spec_for(AuthScheme::BearerStatic);
-    CHECK(error_of(f.store->update(id, spec, CredentialInput{as_bytes(""), as_bytes("tok")})) ==
+    CHECK(error_of(f.update(id, spec, CredentialInput{as_bytes(""), as_bytes("tok")})) ==
           Err::StoreUnavailable);
     CHECK(f.get(id).spec.auth == AuthScheme::None);
 }
@@ -602,6 +610,173 @@ TEST_CASE("connection store[pg]: a KEK rotation rewraps the credential",
     CHECK(f.sealed(id)[6] == "rotate-me");
 }
 
+// ── concurrent writers ─────────────────────────────────────────────────────
+
+namespace {
+
+/// Joins on scope exit. Declare before the connection that blocks the thread, so that a failing
+/// check releases the lock first.
+struct Joiner {
+    std::thread thread;
+    Joiner() = default;
+    Joiner(const Joiner&) = delete;
+    Joiner& operator=(const Joiner&) = delete;
+    ~Joiner() { join(); }
+    void join() {
+        if (thread.joinable())
+            thread.join();
+    }
+};
+
+/// Wait until `n` backends of this database wait for a lock.
+void wait_for_lock_waiters(const Fixture& f, int n) {
+    for (int i = 0; i < 400; ++i) {
+        if (std::stoi(f.value("SELECT count(*) FROM pg_stat_activity WHERE datname = "
+                              "current_database() AND wait_event_type = 'Lock'")) >= n)
+            return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    FAIL("no " << n << " lock waiters");
+}
+
+std::string kek_version_of(const Fixture& f, std::int64_t id) {
+    return f.value("SELECT encode(substring(credential from 2 for 4), 'hex') FROM "
+                   "outbound_connection_store.connection WHERE id = " +
+                   std::to_string(id));
+}
+
+/// Stops a write between its row statement and its allowed list until commit() is called.
+struct ListLock {
+    PgConn conn;
+    explicit ListLock(const Fixture& f) : conn{PQconnectdb(f.dsn().c_str())} {
+        exec("BEGIN");
+        exec("LOCK TABLE outbound_connection_store.connection_definition IN SHARE MODE");
+    }
+    void commit() { exec("COMMIT"); }
+    void exec(const char* sql) const { REQUIRE(PgResult{PQexec(conn.get(), sql)}.ok()); }
+};
+
+} // namespace
+
+TEST_CASE("connection store[pg]: an update with a stale revision changes nothing",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "first");
+    const auto read = f.get(id);
+    CHECK(read.revision == 1);
+
+    auto one = read.spec;
+    one.allowed = {{"example_api", "ping"}};
+    REQUIRE(f.store->update(id, read.revision, one, std::nullopt).has_value());
+    CHECK(f.get(id).revision == 2);
+
+    auto two = read.spec;
+    two.host = "other.example.com";
+    const CredentialInput second{as_bytes(""), as_bytes("second")};
+    CHECK(error_of(f.store->update(id, read.revision, two, second)) == Err::Changed);
+    CHECK(f.get(id).spec == one);
+    CHECK(f.get(id).revision == 2);
+    CHECK(f.sealed(id)[6] == "first");
+
+    // Pausing is not an update: the revision stays.
+    REQUIRE(f.store->set_paused(id, true).has_value());
+    CHECK(f.get(id).revision == 2);
+    REQUIRE(f.store->update(id, 2, two, second).has_value());
+    CHECK(f.get(id).revision == 3);
+    CHECK(f.get(id).paused);
+}
+
+TEST_CASE("connection store[pg]: a create that races a KEK rotation seals again under the new key",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    PgConn rotator{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(rotator.get()) == CONNECTION_OK);
+    std::optional<OutboundConnectionStore::Result<std::int64_t>> created;
+    Joiner writer;
+    ListLock lock{f};
+    writer.thread = std::thread([&] {
+        created = f.store->create(spec_for(AuthScheme::BearerStatic),
+                                  CredentialInput{as_bytes(""), as_bytes("tok")});
+    });
+    wait_for_lock_waiters(f, 1);
+    // The row is not committed, so the rotation's re-wrap does not see it.
+    REQUIRE(f.codec->rotate_kek(rotator.get()).has_value());
+    lock.commit();
+    writer.join();
+    REQUIRE(created.has_value());
+    REQUIRE(created->has_value());
+    CHECK(kek_version_of(f, **created) == "00000002");
+    CHECK(f.sealed(**created)[6] == "tok");
+}
+
+TEST_CASE("connection store[pg]: an update that races a KEK rotation seals again under the new key",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "old");
+    PgConn rotator{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(rotator.get()) == CONNECTION_OK);
+    auto next = spec_for(AuthScheme::BearerStatic);
+    next.host = "other.example.com";
+    std::optional<OutboundConnectionStore::Result<void>> updated;
+    bool rotated = false;
+    Joiner writer;
+    Joiner rotation;
+    ListLock lock{f};
+    writer.thread = std::thread([&] {
+        updated = f.store->update(id, 1, next, CredentialInput{as_bytes(""), as_bytes("new")});
+    });
+    wait_for_lock_waiters(f, 1);
+    // The re-wrap reads the old blob and then waits for the row the update holds.
+    rotation.thread =
+        std::thread([&] { rotated = f.codec->rotate_kek(rotator.get()).has_value(); });
+    wait_for_lock_waiters(f, 2);
+    lock.commit();
+    writer.join();
+    rotation.join();
+    CHECK(rotated);
+    REQUIRE(updated.has_value());
+    REQUIRE(updated->has_value());
+    CHECK(kek_version_of(f, id) == "00000002");
+    CHECK(f.sealed(id)[0] == "other.example.com");
+    CHECK(f.sealed(id)[6] == "new");
+}
+
+TEST_CASE("connection store[pg]: a failed second seal is an error, and the row is stored",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    f.sql("CREATE FUNCTION public.refuse_update() RETURNS trigger LANGUAGE plpgsql AS "
+          "$$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$;"
+          "CREATE TRIGGER refuse_update BEFORE UPDATE ON outbound_connection_store.connection "
+          "FOR EACH ROW EXECUTE FUNCTION public.refuse_update()");
+    PgConn rotator{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(rotator.get()) == CONNECTION_OK);
+    std::optional<OutboundConnectionStore::Result<std::int64_t>> created;
+    Joiner writer;
+    ListLock lock{f};
+    writer.thread = std::thread([&] {
+        created = f.store->create(spec_for(AuthScheme::BearerStatic),
+                                  CredentialInput{as_bytes(""), as_bytes("tok")});
+    });
+    wait_for_lock_waiters(f, 1);
+    REQUIRE(f.codec->rotate_kek(rotator.get()).has_value());
+    lock.commit();
+    writer.join();
+    REQUIRE(created.has_value());
+    CHECK(error_of(*created) == Err::DbError);
+    CHECK(error_of(f.store->create(spec_for(AuthScheme::BearerStatic),
+                                   CredentialInput{as_bytes(""), as_bytes("tok")})) ==
+          Err::SlugTaken);
+    const auto listed = f.store->list();
+    REQUIRE(listed.has_value());
+    REQUIRE(listed->size() == 1);
+    const auto id = listed->front().id;
+    CHECK(kek_version_of(f, id) == "00000001");
+    // A re-wrap brings it onto the active key.
+    f.sql("DROP TRIGGER refuse_update ON outbound_connection_store.connection");
+    REQUIRE(f.codec->rewrap_all(rotator.get()).has_value());
+    CHECK(kek_version_of(f, id) == "00000002");
+}
+
 // ── failure posture ────────────────────────────────────────────────────────
 
 TEST_CASE("connection store[pg]: a failing query is an error and is counted",
@@ -616,7 +791,8 @@ TEST_CASE("connection store[pg]: a failing query is an error and is counted",
     CHECK(f.degrades("query_error") == 2);
     CHECK(error_of(f.store->set_paused(id, true)) == Err::DbError);
     CHECK(error_of(f.store->remove(id)) == Err::DbError);
-    CHECK(error_of(f.store->update(id, snapshot.spec, std::nullopt)) == Err::DbError);
+    CHECK(error_of(f.store->update(id, snapshot.revision, snapshot.spec, std::nullopt)) ==
+          Err::DbError);
     const auto created = f.store->create(spec_for(AuthScheme::None, "after"), std::nullopt);
     REQUIRE_FALSE(created.has_value());
     CHECK(created.error() == Err::DbError);

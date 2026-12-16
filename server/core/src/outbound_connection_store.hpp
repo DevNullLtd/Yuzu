@@ -67,7 +67,8 @@ public:
     /// Replace everything but the slug and the pause flag. With a scheme other than none, an
     /// omitted credential keeps the stored one, which is allowed only when host, port, path prefix,
     /// scheme and key header are unchanged (CredentialRequired otherwise). Scheme none drops it.
-    [[nodiscard]] Result<void> update(std::int64_t id, const ConnectionSpec& spec,
+    [[nodiscard]] Result<void> update(std::int64_t id, std::int64_t revision,
+                                      const ConnectionSpec& spec,
                                       const std::optional<CredentialInput>& credential);
     [[nodiscard]] Result<void> set_paused(std::int64_t id, bool paused);
     [[nodiscard]] Result<void> remove(std::int64_t id);
