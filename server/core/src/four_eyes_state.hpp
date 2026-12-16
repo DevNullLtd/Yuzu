@@ -7,6 +7,14 @@
 /// THE ROW. One row, `approval_manager.four_eyes_state` (id 1: enforcing, since, build, changed
 /// by), created by the approval store's migration v5. Absent reads as off.
 ///
+/// THE DATABASE GUARD (migration v6). A trigger on the table refuses an UPDATE that turns an
+/// enforcing row off, a DELETE of an enforcing row, and any TRUNCATE, unless the transaction set
+/// `yuzu.four_eyes_transition = 'four_eyes_state'`, which `transition` does (transaction-local).
+/// So a direct SQL turn-off or delete that does not go through `transition` fails loudly. It is
+/// not tamper-proof: a database role that sets the same setting, drops or disables the trigger or
+/// the table, restores an older backup, or an older server build (which ignores the row) can still
+/// turn four-eyes off without an audit row. Detection of that is a later phase (P10).
+///
 /// EVERY TRANSITION IS ONE TRANSACTION (`transition`): `pg_advisory_xact_lock`, read the row,
 /// and only when it differs from the target write it and the critical audit row
 /// (`four_eyes_critical_audit.hpp`, on the same connection), then commit. A failed audit row

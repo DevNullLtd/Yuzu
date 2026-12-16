@@ -34,6 +34,12 @@ constexpr const char* kUpsertSql =
     "ON CONFLICT (id) DO UPDATE SET enforcing = EXCLUDED.enforcing, since_ms = EXCLUDED.since_ms, "
     "build = EXCLUDED.build, changed_by = EXCLUDED.changed_by";
 
+/// Tells the database guard (approval_manager migration v6) that this transaction is the audited
+/// transition, so a turn-off is allowed. Transaction-local (set_config's third argument), so it
+/// ends with the transaction. A raw SQL turn-off that does not set it is refused.
+constexpr const char* kTransitionSettingSql =
+    "SELECT set_config('yuzu.four_eyes_transition', 'four_eyes_state', true)";
+
 constexpr const char* kSystemPrincipal = "system:four-eyes";
 
 /// Statement timeouts of a transition, set first inside its transaction (SET LOCAL), so a held
@@ -135,6 +141,8 @@ FourEyesTransitionResult FourEyesState::transition(bool to_on, std::string_view 
             already = true;
             return true;
         }
+        if (!pg::exec_params(conn, kTransitionSettingSql, std::vector<std::string>{}).ok())
+            return false;
         if (!pg::exec_params(conn, kUpsertSql,
                              std::vector<std::string>{to_on ? "true" : "false", options_.build,
                                                       std::string(changed_by)})

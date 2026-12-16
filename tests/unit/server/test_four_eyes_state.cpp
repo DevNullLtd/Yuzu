@@ -569,3 +569,86 @@ TEST_CASE("four-eyes state: a refresh after stop writes nothing", "[pg][store][f
     CHECK(row_state(fx.pool) == "<none>");
     CHECK(audit_rows(fx.pool, "four_eyes.enabled") == 0);
 }
+
+namespace {
+
+/// Runs one statement on a connection and reports whether it succeeded (no REQUIRE: the guard
+/// tests expect refusals).
+bool try_exec(PGconn* conn, const char* sql) {
+    auto r = pg::exec_params(conn, sql, std::vector<std::string>{});
+    return r.ok();
+}
+
+} // namespace
+
+TEST_CASE("four-eyes state: the database guard refuses a direct SQL turn-off, delete and truncate",
+          "[pg][store][four_eyes]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx{db.dsn()};
+    CHECK(scalar(fx.pool, "SELECT count(*) FROM pg_trigger WHERE tgrelid = "
+                          "'approval_manager.four_eyes_state'::regclass AND NOT tgisinternal") == "2");
+    yuzu::MetricsRegistry m;
+    auto s = fx.make(true, false, &m);
+    REQUIRE_FALSE(s->boot().has_value());
+    REQUIRE(row_state(fx.pool) == "true");
+
+    auto lease = fx.pool.acquire();
+    PGconn* c = lease.get();
+    // A turn-off, a delete and a truncate that do not go through the transition are refused, and
+    // the row is unchanged.
+    CHECK_FALSE(try_exec(c, "UPDATE approval_manager.four_eyes_state SET enforcing = false"));
+    CHECK_FALSE(try_exec(c, "DELETE FROM approval_manager.four_eyes_state"));
+    CHECK_FALSE(try_exec(c, "TRUNCATE approval_manager.four_eyes_state"));
+    CHECK(row_state(fx.pool) == "true");
+    // The same statements with some other setting value are refused too.
+    CHECK(try_exec(c, "BEGIN"));
+    CHECK(try_exec(c, "SELECT set_config('yuzu.four_eyes_transition', 'something_else', true)"));
+    CHECK_FALSE(try_exec(c, "UPDATE approval_manager.four_eyes_state SET enforcing = false"));
+    CHECK(try_exec(c, "ROLLBACK"));
+    CHECK(row_state(fx.pool) == "true");
+    // An on-to-on write is allowed.
+    CHECK(try_exec(c, "UPDATE approval_manager.four_eyes_state SET build = 'edited'"));
+    CHECK(scalar(fx.pool, "SELECT build FROM approval_manager.four_eyes_state WHERE id = 1") == "edited");
+    // The transition setting is transaction-local: setting it in one transaction (here an allowed
+    // on-to-on write) does not carry over to the next statement on the same connection.
+    CHECK(try_exec(c, "BEGIN"));
+    CHECK(try_exec(c, "SELECT set_config('yuzu.four_eyes_transition', 'four_eyes_state', true)"));
+    CHECK(try_exec(c, "UPDATE approval_manager.four_eyes_state SET build = 'edited-again'"));
+    CHECK(try_exec(c, "COMMIT"));
+    CHECK_FALSE(try_exec(c, "UPDATE approval_manager.four_eyes_state SET enforcing = false"));
+    CHECK(row_state(fx.pool) == "true");
+    // A truncate is refused even with the setting.
+    CHECK(try_exec(c, "BEGIN"));
+    CHECK(try_exec(c, "SELECT set_config('yuzu.four_eyes_transition', 'four_eyes_state', true)"));
+    CHECK_FALSE(try_exec(c, "TRUNCATE approval_manager.four_eyes_state"));
+    CHECK(try_exec(c, "ROLLBACK"));
+    CHECK(row_state(fx.pool) == "true");
+    lease = {};
+
+    // The server's own transition still turns it off, with its audit row.
+    CHECK(s->transition(false, "test") == FourEyesTransitionResult::Changed);
+    CHECK(row_state(fx.pool) == "false");
+    CHECK(audit_rows(fx.pool, "four_eyes.disabled") == 1);
+    // And on again, then off again through a boot with the acknowledge option.
+    CHECK(s->transition(true, "test") == FourEyesTransitionResult::Changed);
+    CHECK(row_state(fx.pool) == "true");
+    yuzu::MetricsRegistry m2;
+    auto ack = fx.make(false, true, &m2);
+    REQUIRE_FALSE(ack->boot().has_value());
+    CHECK(row_state(fx.pool) == "false");
+    CHECK(audit_rows(fx.pool, "four_eyes.disabled") == 2);
+}
+
+TEST_CASE("four-eyes state: the database guard allows a write that does not turn the row off",
+          "[pg][store][four_eyes]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx{db.dsn()};
+    // An absent row: a delete finds nothing and is allowed.
+    exec(fx.pool, "DELETE FROM approval_manager.four_eyes_state");
+    // An insert and an off row: an off-to-on write and a delete of an off row are allowed.
+    exec(fx.pool, "INSERT INTO approval_manager.four_eyes_state (id, enforcing, since_ms) "
+                  "VALUES (1, false, 1)");
+    exec(fx.pool, "UPDATE approval_manager.four_eyes_state SET enforcing = true");
+    CHECK(row_state(fx.pool) == "true");
+    exec(fx.pool, "UPDATE approval_manager.four_eyes_state SET enforcing = true, build = 'x'");
+}

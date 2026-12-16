@@ -681,7 +681,7 @@ TEST_CASE("Echo rename: definition-id references follow in schedules and executi
     CHECK(version_of(dsn, "execution_tracker") == "13"); // v8 is the rename step; v9 (#3678), v10,
                                                           // v11, v12 (#9219) and v13 (#9163)
                                                           // follow it
-    CHECK(version_of(dsn, "approval_manager") == "5"); // v5 adds four_eyes_state (#6498)
+    CHECK(version_of(dsn, "approval_manager") == "6"); // v5 adds four_eyes_state (#6498), v6 its guard
     CHECK(version_of(dsn, "device_token_store") == "2");
     CHECK(version_of(dsn, "policy_store") == "6"); // v6 adds policy_fragments.instruction_pairs (WP06 F4)
     CHECK(version_of(dsn, "workflow_engine") == "3");
