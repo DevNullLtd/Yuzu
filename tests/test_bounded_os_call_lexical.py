@@ -67,6 +67,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       `StoreWorker` in a plugin: agent-core
       owns a plugin's SQLite connection only for a file named in ALLOWED in this gate, on purpose, in the change
       that adds the consumer; ALLOWED holds no entry for it.
+  (n) `BoundedStore`'s exported calls take no `std::function` and no default argument (ADR-3008 D5), and `exec`
+      hands its worker copies of the SQL and the parameters, never the caller's views (D3).
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -210,6 +212,13 @@ HANDLE_HASH_FORBIDDEN = re.compile(
 HANDLE_HASH_SIGNATURE = re.compile(r"\bhash_file_handle_bounded\s*\([^)]*(std::function|=)")
 FILE_EA = re.compile(r"\b(read_tag_ea_bounded|write_tag_ea_bounded)\b")
 BOUNDED_STORE = re.compile(r"\b(BoundedStore|StoreWorker)\b")
+# (n): the store's exported header and its unit, relative to agents/core. A statement nobody waits for is cut at
+# once, so no unit test can see a borrowed argument: the copies are pinned as text.
+STORE_UNIT = ("include/yuzu/agent/bounded_store.hpp", "src/bounded_store.cpp")
+STORE_SIGNATURE = re.compile(r"\b(?:open|exec|close|wal_bytes)\s*\([^;{)]*(std::function|=)")
+STORE_COPIES = (("sql", re.compile(r"\bsql\s*=\s*std::string\{\s*sql\s*\}")),
+                ("params", re.compile(
+                    r"\bparams\s*=\s*std::vector<StoreValue>\(\s*params\.begin\(\)\s*,\s*params\.end\(\)\s*\)")))
 # (l): agent-core's tag attribute unit, relative to agents/core. Its one open is ReOpenFile on the duplicate with
 # attribute rights only (FILE_READ_EA, FILE_WRITE_EA, FILE_READ_ATTRIBUTES, SYNCHRONIZE), so no other access right
 # the gate can name, no CreateFile and no privilege or backup spelling. A list of spellings: a numeric mask, or a
@@ -390,6 +399,20 @@ def core_problems(core_srcs):
     return found
 
 
+def store_sources():
+    return {rel: (ROOT / "agents" / "core" / rel).read_text(encoding="utf-8") for rel in STORE_UNIT}
+
+
+def store_problems(store_srcs):
+    """(n): BoundedStore's exported signatures, and the argument copies its worker runs on."""
+    header, source = (blank(store_srcs[rel]) for rel in STORE_UNIT)
+    found = [f"{STORE_UNIT[0]}: an exported store call takes {m[1]!r}: no std::function and no default argument "
+             "(ADR-3008 D5)" for m in STORE_SIGNATURE.finditer(header)]
+    found += [f"{STORE_UNIT[1]}: exec does not copy `{name}` for its worker (ADR-3008 D3)"
+              for name, pattern in STORE_COPIES if not pattern.search(source)]
+    return found
+
+
 def problems(srcs, table, seam_names):
     found, counts = [], {}
     seam = re.compile(r"\b(" + "|".join(sorted(seam_names)) + r")\b")
@@ -447,6 +470,25 @@ class BoundedOsCall(unittest.TestCase):
         self.assertIn("set_hooks_for_test", self.seams)
         self.assertEqual(self.run_gate(), [])
         self.assertEqual(core_problems(self.core), [])
+
+    def test_store_unit(self):
+        srcs = store_sources()
+        self.assertEqual(store_problems(srcs), [])
+        header, source = STORE_UNIT
+        for rel, old, new, needle in (
+            (header, "StoreLimits limits, std::chrono::milliseconds deadline);",
+             "StoreLimits limits, std::chrono::milliseconds deadline = {});", "takes '='"),
+            (header, "wal_bytes(std::chrono::milliseconds deadline);",
+             "wal_bytes(std::function<void()> then);", "takes 'std::function'"),
+            (source, "sql = std::string{sql}", "sql", "copy `sql`"),
+            (source, "params = std::vector<StoreValue>(params.begin(), params.end())", "params",
+             "copy `params`"),
+        ):
+            with self.subTest(new=new):
+                self.assertIn(old, srcs[rel])
+                got = store_problems({**srcs, rel: srcs[rel].replace(old, new)})
+                self.assertEqual(len(got), 1, got)
+                self.assertIn(needle, got[0])
 
     def test_selftest_planted_violations_are_caught(self):
         new = "shares/src/planted.cpp"
