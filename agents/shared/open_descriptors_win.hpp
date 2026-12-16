@@ -512,6 +512,35 @@ assemble_windows_descriptors(std::uint32_t pid, std::optional<std::uint64_t> lis
 
 // ── the list ────────────────────────────────────────────────────────────────
 
+/// The pids of one listing and their creation stamps, from the process snapshot.
+struct WinListedPids {
+    PidEnumeration pids;
+    std::unordered_map<std::uint32_t, std::uint64_t> created;
+};
+
+/// The process `only`, or every process but the Idle entry. A walk that is not a list is an
+/// enumeration error, never an absent pid; a full row cap sets `more`. A named pid the snapshot
+/// lacks is still asked for, with no stamp.
+inline WinListedPids settle_windows_pids(const SysProcWalk& walk,
+                                         std::optional<std::uint32_t> only) {
+    WinListedPids out;
+    if (walk.end == WalkEnd::malformed) {
+        out.pids.error = kWinInvalidData;
+        return out;
+    }
+    if (only)
+        out.pids.pids = {*only};
+    out.pids.more = walk.end == WalkEnd::row_cap;
+    for (const SysProcRow& entry : walk.rows) {
+        if (entry.pid == 0 || (only && entry.pid != *only))
+            continue;
+        out.created.emplace(entry.pid, static_cast<std::uint64_t>(entry.create_time_100ns));
+        if (!only)
+            out.pids.pids.push_back(entry.pid);
+    }
+    return out;
+}
+
 /// The whole listing. `created` is the process snapshot's creation stamps by pid. A handle snapshot
 /// that was not a listing answers `failed` with no process, never processes with nothing open.
 inline OpenDescriptorList

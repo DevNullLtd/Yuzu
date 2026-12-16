@@ -845,6 +845,42 @@ TEST_CASE("list: a failed or empty enumeration or handle snapshot is failed, wit
     }
 }
 
+TEST_CASE("pids: the listing's processes and stamps come from the process snapshot",
+          "[open_descriptors][agent]") {
+    SysProcWalk walk;
+    walk.rows = {{.pid = 0, .create_time_100ns = 1}, // the Idle entry
+                 {.pid = 4, .create_time_100ns = 7},
+                 {.pid = kPid, .create_time_100ns = static_cast<std::int64_t>(kCreated)}};
+    walk.end = WalkEnd::end_of_list;
+
+    const auto all = settle_windows_pids(walk, std::nullopt);
+    CHECK(all.pids.error == 0);
+    CHECK_FALSE(all.pids.more);
+    CHECK(all.pids.pids == std::vector<std::uint32_t>{4, kPid});
+    CHECK(all.created ==
+          std::unordered_map<std::uint32_t, std::uint64_t>{{4, 7}, {kPid, kCreated}});
+
+    const auto one = settle_windows_pids(walk, kPid);
+    CHECK(one.pids.pids == std::vector<std::uint32_t>{kPid});
+    CHECK(one.created == std::unordered_map<std::uint32_t, std::uint64_t>{{kPid, kCreated}});
+
+    // A named pid the snapshot lacks is still asked for, with no stamp: it reads exited.
+    const auto absent = settle_windows_pids(walk, kPid + 4);
+    CHECK(absent.pids.pids == std::vector<std::uint32_t>{kPid + 4});
+    CHECK(absent.created.empty());
+
+    walk.end = WalkEnd::row_cap;
+    CHECK(settle_windows_pids(walk, std::nullopt).pids.more);
+
+    // A walk that is not a list is a failed enumeration, never an absent pid.
+    walk.end = WalkEnd::malformed;
+    for (const std::optional<std::uint32_t> only : {std::optional<std::uint32_t>{}, {kPid}}) {
+        const auto failed = settle_windows_pids(walk, only);
+        CHECK(failed.pids.error == kWinInvalidData);
+        CHECK(failed.pids.pids.empty());
+    }
+}
+
 TEST_CASE("list: composed caps and time budget, at and around each boundary",
           "[open_descriptors][agent]") {
     using enum ProcessOutcome;
